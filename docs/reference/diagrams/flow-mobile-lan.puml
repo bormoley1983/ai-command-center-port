@@ -1,0 +1,66 @@
+@startuml flow-mobile-lan
+' Data flow 6 — Mobile access over LAN
+title Mobile access over LAN\nSources: MobileBridge.swift (MobileServer/MobilePairing), MobileAPI.swift, Resources/Mobile/app.js, Desk.swift (MobileAccessPanel)
+
+autonumber
+actor Owner
+participant "Desk" as Desk
+participant "MobileBridge\n+ MobilePairing" as Bridge
+participant "MobileServer\n(NWListener :8765)" as Server
+participant "MobileAPI\n(@MainActor)" as API
+participant "Workspace /\nAgents" as Core
+participant "Phone PWA\n(app.js)" as PWA
+
+== Pairing (once) ==
+Owner -> Desk: opens "Доступ с телефона…"
+Desk -> Bridge: attach(store, agents)
+Bridge -> Bridge: MobilePairing.token(in: workspace dir)\n(read or create 32-hex, 0600)
+Desk --> Owner: MobileAccessPanel shows QR:\nhttp://<mac-ip>:8765/?token=<32hex>
+Owner -> PWA: opens link (camera/scan)
+PWA -> PWA: stores token in localStorage,\nstrips ?token= from URL (history.replaceState)
+
+== Board session ==
+PWA -> Server: GET /api/board\nAuthorization: Bearer <token>
+Server -> Server: MobileExchange: read head+body\n(2 MiB cap, 20s timeout)
+Server -> API: handler hops to MAIN queue\nMobileAPI.respond(to:)
+API -> API: MobilePairing.matches(credential, token)\n(constant-time)
+alt token valid
+  API -> Core: board summary\n(cards on working board, live timers,\npending counts, approvals counts)
+  Core --> API: Board + Agents state
+  API --> PWA: JSON (Cache-Control: no-store)\nprojects, stages, cards[]\n(folder paths omitted for remote sessions)
+else token invalid
+  API --> PWA: 401 {"error":"Нужен код доступа…"}
+  PWA -> PWA: clears token, shows pairing screen
+end
+
+== Sending an instruction ==
+PWA -> Server: POST /api/cards/<id>/message {text}
+alt a run is active on the card
+  API -> Core: agents.enqueueMessage(cardID, text)\nqueuedMessages[] persisted + Activity("Поручение")
+  API --> PWA: {queued:true, card:detail}
+else idle
+  API -> Core: agents.launch(card, command:text)
+  Core --> API: scheduled/launched
+  API --> PWA: {card:detail} (fresh state)
+end
+note right of API
+  remoteID/requestID UUID gives
+  idempotency across retries
+  (remoteMessages[id] = queued)
+end note
+
+== Approvals / stop / viewed ==
+PWA -> Server: POST /api/cards/<id>/approval {token, allow}
+API -> Core: agents.answerApproval(request, for, allow)
+API --> PWA: {card:detail}
+PWA -> Server: POST …/stop  (runID check for remote)
+PWA -> Server: POST …/viewed {resultID}
+note over PWA, Server
+  Static assets (index.html, app.js, css,
+  manifest, portraits) served with
+  max-age=600; JSON always no-store.
+  Android shell hosts the SAME PWA from
+  bundled assets (CSP-locked) and adds
+  QR scan + OkHttp for relay mode.
+end note
+@enduml

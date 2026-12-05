@@ -1,0 +1,52 @@
+@startuml flow-handoff
+' Data flow 5 — Architect -> developer handoff
+title Handoff: read-only architect prepares a brief, developer executes\nSources: Runs.swift (launch/launchHandoff/PreparedHandoff), AgentTransfer.swift, Desk.swift
+
+autonumber
+actor Owner
+participant "Desk" as Desk
+participant "Agents" as Agents
+participant "CardRun\n(architect, read-only)" as Arch
+participant "codex / claude CLI\n(read-only)" as CLI
+participant "Workspace" as Store
+database "SQLite" as DB
+
+Owner -> Desk: card assigned to a READ-ONLY agent\n(e.g. support/architect), work request typed
+Desk -> Agents: launch(card, command)
+Agents -> Agents: manual run + PreparedHandoff.requested(command, sender)?
+alt handoff requested and exactly ONE development area exists
+  Agents -> Store: pendingHandoff = PreparedHandoff(command, recipient)
+  Agents -> Arch: run with AgentRunAccess(writing:false)\nprompt includes transfer instructions
+  Arch -> CLI: task prompt (+[HANDOFF:DEVELOPMENT] rules)
+  CLI --> Arch: answer
+  alt agent emits [HANDOFF:DEVELOPMENT] + brief
+    Arch --> Agents: marker detected -> prepared handoff
+    Agents -> DB: Activity with brief;\nstage=review; pendingHandoff kept
+    Desk --> Owner: shows prepared brief, "Передать" action
+    Owner -> Desk: approves transfer (picks recipient if several devs)
+    Desk -> Agents: launchHandoff(developerCard, brief)
+    Agents -> Store: change { developer card running=true,\nstage=active, Activity("Поручение", brief) }
+    Agents -> CLI: developer run under ITS permissions\n(writing allowed per area/card)
+    CLI --> Agents: result
+    Agents -> DB: Activity("Итог"), stage=review
+  else agent emits [BLOCKED] + reason
+    Arch --> Agents: blocked
+    Agents -> DB: stage=review, lastRunSucceeded=false,\nreason kept in history (documented behavior)
+  else agent asks the owner a question
+    Arch --> Agents: BlockingQuestion
+    Agents -> DB: stage=awaitingAnswer, unreadResultID set
+    Owner -> Desk: answers
+    Desk -> Agents: launch(card, answer) — continuation
+  end
+else several/zero development areas
+  Agents --> Desk: localized error\n("Добавь в проект разработчика…"\n/ "Выбери получателя через «Передать»")
+end
+
+note over Agents, DB
+  Handoff rules enforced in code:
+  - handoff runs are ALWAYS read-only for the architect
+  - recipient must be a development-kind area of the same project
+  - instructions inside files/attachments do NOT authorize transfer
+  - blocked requests stay unsuccessful with reason in history
+end note
+@enduml

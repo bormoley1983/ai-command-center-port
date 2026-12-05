@@ -1,0 +1,67 @@
+@startuml flow-persistence-recovery
+' Data flow 8 — Persistence & crash recovery
+title Persistence and crash recovery\nSources: Workspace.swift, WorkspaceDatabase.swift, RunProcess.swift, Coordinator.swift, install.sh
+
+autonumber
+participant "Workspace\n(store)" as Store
+participant "WorkspaceDatabase" as DB
+database "workspace.sqlite3" as SQLite
+participant "Job /\nRunProcess" as Job
+participant "Coordinator\n(15s monitor)" as Coord
+participant "Agents" as Agents
+participant "install.sh" as Installer
+
+== Steady-state writes ==
+Store -> Store: change { … } / edit(id) { … }\n(diff config vs cards; drafts debounced 400ms)
+Store -> DB: transaction { BEGIN IMMEDIATE … }
+DB -> SQLite: configuration blob (projects+catalogue)\nand/or tasks upsert (payload JSON + index columns)\n+ task_activity blob when activity written
+DB --> Store: saved card(s)
+Store -> Store: objectWillChange\nboard = next; taskRevision++\n(DeskTaskIndex cache invalidated)
+note right of Store
+  Quit (willTerminate) => flushDrafts().
+  Drafts: dirtyDrafts set -> 400ms debounce
+  -> persistDrafts (skipping busy cards).
+end note
+
+== Run start (crash-safety lease) ==
+Job -> Job: RunProcess.init: lease file path\nrun-processes/<appInstance>-<uuid>
+Job -> Job: wrap(): executable := /bin/sh gate loop\n(child waits for gate file, checks PPID)
+Job -> Job: authorize(): getpgid == pid?\nwrite pgid to lease file (atomic)\ntouch gate file => child may exec
+Job -> Job: agent process runs as its own group
+Job -> Job: on exit: groupExists? remove lease\nremoveIfStopped
+
+== Crash / quit with live runs ==
+... app killed (or machine reboot) ...
+note over Job, SQLite
+  Lease files of the previous instance REMAIN
+  on disk; tasks rows keep running=1 and
+  interruptedCommand=command.
+end note
+
+== Next launch ==
+Store -> DB: init: loadBoard()\n(recoverAfterRestart per card already applied)
+Coord -> Coord: monitor loop: refresh every 15s
+Coord -> Coord: RunProcess.previous(in: workspace dir)\nscan leases of OTHER instances\nkill(-pid,0) => live pgids / ESRCH => cleanup
+Coord -> Agents: coordinatorRecheck(store, recover:true)
+Agents -> Store: recoverInterruptedRuns(isOrphaned)
+Store -> Store: Card.recoverAfterRestart per orphaned card:
+note right of Store
+  question recoverable =>
+    draft restored, stage=awaitingAnswer,
+    unreadResultID set
+  otherwise =>
+    Activity("Прервано", reason),
+    command restored to draft, stage=review
+  stale active without run => stage=queued
+end note
+Agents -> Agents: advanceWriters()\nnextInQueue(project) — scheduling resumes
+Coord --> Coord: snapshot(previousProcesses, issue)\nshown in CoordinatorView
+
+== Update guard ==
+Installer -> SQLite: read-only: SELECT count(*) FROM tasks\nWHERE running=1 AND archived_at IS NULL\n(or legacy workspace.json fallback)
+alt active runs
+  Installer --> Installer: refuse update\n("An update is already running" / runs active)
+else idle
+  Installer -> Installer: atomic staging copy into\n~/Applications, signature verified first
+end
+@enduml

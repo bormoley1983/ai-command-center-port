@@ -1,0 +1,98 @@
+@startuml card-state-machine
+' Main logical breakdown — Card & run lifecycle state machine
+' Composite: stored Stage (persisted) + computed stage (Agents.stage(for:)) + run phases.
+skinparam shadowing false
+
+title AI Command Center — Card & run lifecycle (logical breakdown)
+
+state "Card stage machine" as CardSM {
+  state "inbox\n(К разбору)" as Inbox
+  state "queued\n(Ожидают очереди)" as Queued
+  state "active\n(В работе)" as Active
+  state "awaitingAnswer\n(Ждёт ответа)\n«set by orchestrator»" as Awaiting
+  state "review\n(На проверке)" as Review
+  state "done\n(Готово)" as Done
+  state "archived\n(archived_at set,\nremoved from board)" as Archived
+
+  [*] --> Inbox : card created\n(stage default)
+  Inbox --> Queued : owner queues /\nenqueue(ids) triage
+  Queued --> Active : batch run starts /\nowner launches
+  Inbox --> Active : owner launches directly
+  Active --> Awaiting : agent asked a question\n(BlockingQuestion, role=Вопрос)
+  Active --> Review : run finished\n(result unread badge)
+  Awaiting --> Active : owner answered\n(continuation run)
+  Review --> Active : owner sends follow-up\n(launch)
+  Review --> Done : owner accepts result
+  Done --> Review : source updated /\nreopened
+  Inbox --> Archived : archiveCard
+  Queued --> Archived : archiveCard
+  Review --> Archived : archiveCard
+  Done --> Archived : manual / auto\n(archiveAfterDays)
+  Archived --> [*] : restoreCard\n(back to board, area re-pick)
+}
+
+note right of Awaiting
+  Agents.stage(for:) computes the DISPLAYED stage:
+  - approvals pending OR stored stage==awaitingAnswer => awaitingAnswer
+  - in project queue OR (stage==active && no run) => queued
+  - otherwise the stored card.stage
+  awaitingAnswer IS persisted: the finish path sets it when a run
+  ends with a question (Runs.swift), and recoverAfterRestart sets it
+  when crash recovery restores a recoverable question. queued can
+  also be stored manually (owner drag; Stage.manual).
+end note
+
+state "Run lifecycle (CardRun)" as RunSM {
+  state "created" as Created
+  state "queued for writers\n(write lock wait)" as WriterWait
+  state "planning\n(read-only WritePlan step)" as Planning
+  state "implementation\n(write step, staged)" as Impl
+  state "verification\n(checks step)" as Verify
+  state "awaiting approval\n(gate on CLI request)" as Approval
+  state "finishing\n(accept -> Activity)" as Finishing
+  state "stopped\n(SIGINT->SIGKILL group)" as Stopped
+  state "failed\n(quota / error / cancel)" as Failed
+
+  [*] --> Created : Agents.launch\n(running=true persisted)
+  Created --> WriterWait : write run & lock busy
+  WriterWait --> Planning : lock granted
+  Created --> Planning : planned access, step 0
+  Created --> Impl : read-only / workspace-write / full
+  Planning --> Impl : WritePlan kind=files/folder/operation
+  Planning --> Awaiting : kind=question
+  Impl --> Approval : CLI requests permission
+  Approval --> Impl : allowed (paths locked) /\ndenied (continues)
+  Impl --> Verify : edits merged, checks planned
+  Verify --> Finishing : done/blocked/failed reported
+  Impl --> Finishing : answer accepted (no checks)
+  Finishing --> [*] : Activity written,\nstage=review|awaitingAnswer,\nlock released
+  Impl --> Stopped : owner stop
+  Verify --> Stopped : owner stop
+  Stopped --> [*] : "Остановлено" entry
+  Failed --> [*] : "Ошибка" entry,\nquotaUntil cooldown
+}
+
+state "Persistence invariants" as Inv {
+  note as N1
+    running=true + interruptedCommand persisted
+    BEFORE the first CLI spawn => crash leaves
+    a recoverable marker (RunProcess lease too).
+  end note
+  note as N2
+    recoverAfterRestart():
+    question recoverable => draft restored,
+    stage=awaitingAnswer;
+    interrupted => Activity("Прервано"),
+    command back to draft, stage=review;
+    stale active => queued.
+  end note
+  note as N3
+    queuedMessages: instructions that arrive
+    WHILE a run is active; merged into the
+    draft of the next run (restoreQueuedMessages).
+  end note
+}
+
+CardSM -[hidden]-> RunSM
+RunSM -[hidden]-> Inv
+@enduml

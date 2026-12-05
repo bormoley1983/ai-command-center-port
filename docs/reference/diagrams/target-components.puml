@@ -1,0 +1,73 @@
+@startuml target-components
+' TARGET C4 Level 3 — Components of the buro-core daemon (ported system)
+!include <C4/C4_Component>
+top to bottom direction
+
+title TARGET — C4 Level 3: buro-core daemon components
+
+ContainerDb(storeDb, "workspace.sqlite3", "schema v1 kept")
+ContainerDb(settingsDb, "settings.json", "replaces UserDefaults; portable")
+System_Ext(codexCli, "codex CLI")
+System_Ext(claudeCli, "claude CLI")
+System_Ext(localRT, "Local AI runtime", "Ollama / llama.cpp / LM Studio")
+System_Ext(ui, "Desktop UI / Phone PWA", "HTTP clients")
+System_Ext(relay, "Buro Relay")
+
+Container_Boundary(daemon, "buro-core daemon (Rust, tokio)") {
+
+    component api as "api" "HTTP+WS server (axum). SAME routes/JSON as MobileAPI (/api/board, /api/cards/…) + /api/desktop/* extras. Bearer pairing, constant-time compare. Serves desktop UI + PWA assets."
+    component board as "board" "Ports of Workspace.swift: Board aggregate, change()/edit() single mutation path, draft debouncing, archive/restore, catalogue reconciliation."
+    component db as "db" "rusqlite: configuration/tasks/task_activity blobs, FTS5 archive, transactions, lazy activity loading (LRU cache)."
+    component scheduler as "scheduler" "Ports of Agents: run registry, per-project triage queues, writer locks (WriteScope conflicts), approvals registry, timers, quota cooldowns, completion signals."
+    component run as "run" "Ports of CardRun: team-mode plans, implementation/verification phases, planning/replanning, prompt assembly, round verdicts, token/time accounting, cancellation."
+    component adapter as "engines::adapter\n(trait EngineAdapter)" "discover / check_auth / list_models / quote_usage / build_request / spawn / parse_event -> normalized EngineEvent / approvals transport. THE seam for local AI."
+    component codexAd as "engines::codex" "CLI exec + app-server JSON-RPC (port of CodexAppServer)."
+    component claudeAd as "engines::claude" "CLI stream-json + stdio approval channel (port)."
+    component localAd as "engines::local (NEW)" "OpenAI-compatible client: /v1/chat/completions SSE, tool-calling loop, JSON mode / grammar-constrained WritePlan, model probe. No quota => always-available fallback."
+    component safety as "safety" "WritePlan validation, StagedEdits 3-way merge, WriteScope locks, RunProcess leases (pgid unix / Job Object Windows), AtomicFile."
+    component sandbox as "sandbox/" "macOS: sandbox-exec (kept). Linux: bwrap|docker. Windows: WSL2 | staged-only mode. Trait-selected per platform."
+    component proc as "proc/" "ProcessControl trait: spawn, graceful stop, kill, group_alive, lease scan. unix: setsid/kill(-pgid). windows: Job Objects + TerminateProcess."
+    component tools as "tools/" "Embedded MCP server (port of ProjectToolSession) + built-in read/glob/grep/edit tool set for local engines; ProjectBrowser via shell webview/CDP; SSH/FTP clients."
+    component remote as "remote/" "Relay client: WSS + backoff, ECDH/HKDF/AES-GCM frames (port of RelayCrypto), device pins, keyring storage (Credential Manager / Secret Service / Keychain)."
+    component pairing as "pairing/" "mobile-token, QR payload, constant-time compare — unchanged design."
+    component stats as "stats/" "MeasuredActivity/TokenBreakdown aggregation; API for UI charts (replaces Swift Charts)."
+    component recovery as "recovery/" "Coordinator: lease scan, orphan recovery, interrupted-run repair — unchanged logic."
+    component stt as "stt/ (NEW)" "whisper.cpp sidecar/FFI dictation; DictationDictionary corrections port; replaces Speech framework."
+}
+
+Rel(api, board, "commands / reads")
+Rel(api, scheduler, "launch/stop/approve")
+Rel(api, ui, "JSON (LAN + shell)")
+Rel(board, db, "transactions")
+Rel(db, storeDb, "SQLite")
+Rel(board, settingsDb, "settings")
+Rel(scheduler, run, "creates / drives")
+Rel(run, adapter, "steps")
+Rel(adapter, codexAd, "")
+Rel(adapter, claudeAd, "")
+Rel(adapter, localAd, "")
+Rel(codexAd, codexCli, "stdio")
+Rel(claudeAd, claudeCli, "stdio")
+Rel(localAd, localRT, "HTTP SSE")
+Rel(run, safety, "plans/staging/locks")
+Rel(safety, sandbox, "containment")
+Rel(safety, proc, "process control")
+Rel(proc, codexCli, "spawn/kill")
+Rel(scheduler, tools, "MCP per run")
+Rel(tools, codexCli, "MCP tools/call")
+Rel(localAd, tools, "function-calling loop")
+Rel(recovery, scheduler, "recheck")
+Rel(recovery, board, "recover runs")
+Rel(remote, relay, "WSS frames")
+Rel(remote, pairing, "identity")
+Rel(stats, db, "aggregates")
+Rel(stt, api, "transcripts")
+
+note right of adapter
+  EngineEvent (normalized):
+  Progress | Model | Tokens | Command |
+  Question | Result | Quota | Error
+  Everything downstream (run, scheduler,
+  UI, phone) consumes ONLY this.
+end note
+@enduml

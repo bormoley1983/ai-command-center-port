@@ -1,0 +1,260 @@
+@startuml domain-model
+' Main logical breakdown — Domain model
+' Plain PlantUML class diagram of the persisted domain.
+skinparam classAttributeIconSize 0
+skinparam shadowing false
+
+title AI Command Center — Domain model (logical breakdown)\nPersisted shapes: configuration blob (projects+catalogue) and tasks/task_activity blobs in workspace.sqlite3
+
+enum Engine {
+  codex = "Codex"
+  claude = "Claude Code"
+  --
+  +other: Engine
+}
+
+enum Stage {
+  inbox = "К разбору"
+  queued = "Ожидают очереди"
+  active = "В работе"
+  awaitingAnswer = "Ждёт ответа"
+  review = "На проверке"
+  done = "Готово"
+  --
+  {static} columns: [Stage]
+  {static} manual: [Stage]
+  +manuallyAssignable: Bool
+  --
+  rawValue IS the storage key (Russian)
+}
+
+enum RoleKind {
+  support
+  development
+  marketing
+  custom
+}
+
+enum TeamMode {
+  single
+  automatic
+  parallel
+  sequence
+  rounds
+  peerReview
+  --
+  +plan(first, limit): [[Engine]]
+  +resolved(writing): TeamMode
+  +supportsWriting: Bool
+}
+
+enum AgentApprovalPolicy {
+  onRequest = "on-request"
+  automatic = "auto-review"
+  never
+}
+
+enum AgentFileAccess {
+  readOnly = "read-only"
+  workspace = "workspace-write"
+  planned = "planned-files"
+  full = "danger-full-access"
+}
+
+enum PromptPart {
+  rules / template / single / team
+  queue / handoff / consensus
+  review / readMode / writeMode / editor
+}
+
+class Board {
+  +projects: [Project]
+  +cards: [Card]
+  +agentCatalogue: [Area]
+  --
+  +appendNewCard(card): Card
+  +refreshAgents()
+  +area(for card): Area?
+  +projectStatus(for, isExecuting): ProjectStatus?
+  --
+  Codable v1|v2; init throws on unknown version
+}
+
+class Project {
+  +id: UUID
+  +name: String
+  +folder: String  «absolute»
+  +areaOrder: [UUID]?
+  +backdrop: ProjectBackdrop?
+  +archiveAfterDays: Int?
+  +connections: ProjectConnections?  «browser/ssh/ftp»
+  +fullAccessForNewTasks: Bool?
+  +areas: [Area]  «copies of catalogue entries»
+}
+
+class Area {
+  «agent»
+  +id: UUID  «assignment id»
+  +catalogueID: UUID?  «catalogue link»
+  +name: String  «area name»
+  +agent: String  «performer name»
+  +kind: RoleKind
+  +rules: String
+  +tileRGB: Int?
+  +defaultEngine: Engine?
+  +modelDefaults: [String:AgentModelDefaults]?
+  +portrait: String?
+  +prompts: [String:String]?  «PromptPart -> text»
+  +reviewWorker: Engine?
+  +team: TeamMode?
+  +rounds: Int?
+  +approvalPolicies: [String:AgentApprovalPolicy]?
+  +projectFileEdits: Bool?
+  --
+  +identity: AgentIdentity  «(area, agent)»
+  +canEditProjectFiles: Bool
+  +photo: String
+}
+
+class Card {
+  +id: UUID
+  +project: UUID
+  +area: UUID
+  +title / hasCustomTitle
+  +detail / reference / source
+  +stage: Stage
+  +starredAt: Date?
+  +engine: Engine
+  +codexModel / claudeModel: String?
+  +codexEffort / claudeEffort: ReasoningEffort?
+  +codexSpeed / claudeSpeed: SpeedTier?
+  +reviewWorker / team / rounds
+  +fileEdits: Bool?
+  +approvalPolicies / fileAccessOverrides: [String:…]?
+  +defaultFileAccess: AgentFileAccess?
+  +draft: String
+  +activity: [Activity]  «@TaskActivity»
+  +activitySummary: TaskActivitySummary?
+  +documents / draftDocuments: [CardDocument]?
+  +handoffRoot: UUID?
+  +sourceVersion: Int?
+  +feedContext / feedGroup / feedOpen
+  +ticketInfo / ticketPosts
+  +inReplyQueue / restoredToBoard
+  +archivedAt / archivedAgent
+  +unreadResultID: UUID?
+  +running: Bool?
+  +lastRunSucceeded: Bool?
+  +workedSeconds: Double?
+  +interruptedCommand: String?
+  +queuedMessages: [QueuedCardMessage]?
+  +remoteMessages: [UUID:Bool]?
+  +pendingHandoff: PreparedHandoff?
+  +updated: Date
+  --
+  +assign(to area)
+  +recoverAfterRestart(): Bool
+  +restoreQueuedMessages(command)
+  +tokenReadout(run) / tokens(in run)
+  +onWorkingBoard: Bool
+  +isSupportTicket: Bool
+}
+
+class Activity {
+  +id: UUID
+  +date: Date
+  +label: String  «Поручение/Запуск/Codex/Claude/Прервано/…»
+  +text: String
+  +attachedFiles: [String]?
+  +peerCardID / sentPrompt
+  +runID: UUID?
+  +role: String?  «Вопрос/Итог/…»
+  +authorName / authorPortrait
+  +requestedModel / reportedModel
+  +requestedEffort / requestedSpeed
+  +speedApplied: Bool?
+  +tokens: TokenUsage?
+  +tokenMeasurements: [AgentTokenMeasurement]?
+  +seconds: Double?
+  --
+  +heading: String
+}
+
+class TokenUsage {
+  +input / cachedInput / output / total: Int
+  --
+  +init?(codex:)  «cached included in input»
+  +init?(claude:)  «cache separate»
+  +sum([TokenUsage]): TokenUsage
+}
+
+class Workspace {
+  «ObservableObject, @MainActor»
+  +board: Board
+  +file: URL  «workspace.json (legacy)»
+  +profile: UserProfile
+  +error: String?
+  +taskRevision / archiveRevision: Int
+  --
+  +change(apply): Bool  «ONLY mutation path»
+  +edit(id, apply): Bool
+  +setDraft / flushDrafts
+  +archiveCard / archiveOverdue / restoreCard
+  +merge(cards)  «feed/ticket upsert by (project,source,reference)»
+  +instructions(for, command, writing): (folder, prompt)
+  +recoverInterruptedRuns(where)
+}
+
+class WorkspaceDatabase {
+  «SQLite3»
+  +loadBoard(): Board?
+  +saveConfiguration(board)
+  +save(card, position, replacing): Card
+  +transaction<T>(changes): T
+  +archive(card, position, previous)
+  +archivedRows(project, query, limit, offset): [ArchivedTaskRow]  «FTS5»
+  +activity(for id): [Activity]  «NSCache»
+  +completedRuns(): Set<UUID>
+}
+
+Board "1" *-- "0..*" Project
+Board "1" *-- "0..*" Card
+Board "1" *-- "0..*" Area : agentCatalogue
+Project "1" *-- "0..*" Area : assignments
+Project "1" *-- "0..*" Card
+Area "1" --> "0..*" Card : serves
+Card "1" *-- "0..*" Activity
+Activity --> TokenUsage
+Card --> Stage
+Card --> Engine
+Card --> TeamMode
+Area --> RoleKind
+Area --> TeamMode
+Area --> AgentApprovalPolicy : per engine
+Card --> AgentFileAccess : overrides
+Workspace "1" *-- "1" Board
+Workspace "1" --> "0..1" WorkspaceDatabase
+WorkspaceDatabase ..> Board : JSON blobs
+WorkspaceDatabase ..> Card : JSON blobs
+WorkspaceDatabase ..> Activity : task_activity blobs
+
+note right of Area
+  An Area inside a Project is a COPY.
+  Authoritative record: agentCatalogue
+  (catalogueID). refreshAgents() reconciles
+  by identity (area name + agent name).
+end note
+
+note bottom of Card
+  Uniqueness: id always; imported cards also
+  (project, source, reference).
+  remoteMessages = idempotency keys for
+  phone/relay sends (UUID == Activity.id).
+end note
+
+note left of Workspace
+  All mutations go through change()/edit()
+  inside ONE SQLite transaction, then the
+  in-memory board is swapped and published.
+end note
+@enduml

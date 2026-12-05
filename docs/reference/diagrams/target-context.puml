@@ -1,0 +1,44 @@
+@startuml target-context
+' TARGET C4 Level 1 — System context after the port (Windows/Linux/macOS + local AI)
+!include <C4/C4_Context>
+
+title TARGET — C4 Level 1: System Context (Windows/Linux/macOS + local AI)
+
+Person(owner, "Owner", "Same workflows as today: board, tasks, reviews, approvals, voice dictation — on any desktop OS; phone unchanged.")
+
+System(core, "AI Command Center (ported)", "Local-first project board. Cross-platform: buro-core daemon (any OS) + desktop UI in a web shell or browser + unchanged phone PWA/relay contract. Engines: Codex CLI, Claude Code CLI, and LOCAL models.", "Target: Rust daemon + Tauri v2 shell (or Node-core variant); macOS/Linux/Windows")
+
+SystemDb_Ext(projectFolder, "Project folders", "Source trees on the owner's disk (now also Windows paths / WSL2).", "filesystem")
+
+System_Ext(codexCli, "Codex CLI", "OpenAI agent engine (subprocess). Discovery becomes configurable per platform.", "external binary")
+System_Ext(claudeCli, "Claude Code CLI", "Anthropic agent engine (subprocess).", "external binary")
+System_Ext(localRuntime, "Local AI runtime (NEW)", "Ollama / llama.cpp server / LM Studio / vLLM. OpenAI-compatible /v1 API + tool calling. Offline inference, no quota, no per-token cost.", "local HTTP service")
+System_Ext(localSTT, "Local speech (NEW)", "whisper.cpp dictation replaces the macOS Speech framework.", "local sidecar/FFI")
+
+System_Ext(phone, "Phone", "UNCHANGED: PWA in browser (LAN) or Android shell (LAN/relay).", "PWA / Android WebView")
+System_Ext(relay, "Buro Relay (optional)", "UNCHANGED: self-hosted opaque router, E2E encrypted frames, token hashes only.", "Node.js + SQLite")
+System_Ext(vendorClouds, "OpenAI / Anthropic clouds", "Inference for CLI engines only; local engines never leave the machine.", "HTTPS")
+
+Rel(owner, core, "Board, tasks, reviews, approvals, dictation", "desktop UI (shell or browser)")
+Rel(owner, phone, "Board from anywhere", "touch UI")
+Rel(core, projectFolder, "Agent cwd; staged edits merge back", "file I/O")
+Rel(core, codexCli, "Runs tasks (cloud engine)", "subprocess stdio")
+Rel(core, claudeCli, "Runs tasks (cloud engine)", "subprocess stdio")
+Rel(core, localRuntime, "Runs tasks (local engine), tools loop, model list", "HTTP /v1 (SSE)")
+Rel(core, localSTT, "Dictation transcripts", "local IPC")
+Rel(codexCli, vendorClouds, "Inference", "HTTPS")
+Rel(claudeCli, vendorClouds, "Inference", "HTTPS")
+Rel(phone, core, "Board data + commands (SAME JSON contract as today)", "HTTP (LAN)")
+Rel(phone, relay, "Encrypted frames", "WSS")
+Rel(core, relay, "Host tunnel (unchanged protocol)", "WSS (outbound)")
+Rel(relay, phone, "Opaque frame routing", "WSS")
+
+note bottom of core
+  Unchanged by the port: Relay, Android shell,
+  phone PWA JSON contract, workspace.sqlite3
+  schema v1, .aiagent format, E2E crypto design.
+  New: local engine adapter, hybrid routing
+  (local/cloud/automatic per area), offline mode,
+  configurable CLI paths, per-platform sandbox.
+end note
+@enduml

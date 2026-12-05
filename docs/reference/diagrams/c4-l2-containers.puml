@@ -1,0 +1,42 @@
+@startuml c4-l2-containers
+' C4 Level 2 — Containers (current system, v0.7.29)
+!include <C4/C4_Container>
+
+title AI Command Center — C4 Level 2: Containers
+
+Person(owner, "Owner", "Desktop user of the board")
+Person(phoneUser, "Phone user", "Same owner, away from the Mac (LAN or anywhere)")
+
+System_Boundary(sys, "AI Command Center") {
+    Container(desktop, "Desktop app", "Swift 5, SwiftUI + AppKit, single binary 'Buro' (swiftc build, arm64 macOS 15)", "Board UI, orchestration, CLI spawning, HTTP servers, persistence. Everything owner-facing runs @MainActor.")
+    ContainerDb(store, "Workspace store", "SQLite 3 (WAL, FTS5) + files", "~/Library/Application Support/AI Command Center/: configuration, tasks, task_activity, archive_search; Documents/; run-processes/ leases; mobile-token")
+    Container(mcp, "Embedded MCP tool server", "HTTP on 127.0.0.1 (in-process)", "Project tools for agents: browser (WKWebView), ssh_run, ftp_list/read/upload. Path-token protected, approval-gated.")
+    Container(pwa, "Phone web UI (PWA)", "Vanilla JS + HTML + CSS, served by the desktop app", "Board, card chat, approvals, pairing. Same JSON contract for LAN and relay modes.")
+    Container(relay, "Buro Relay (optional, self-hosted)", "Node.js >= 22, node:sqlite, ws; Docker/Caddy deploy", "Opaque WSS frame router + host/device registry (token hashes only). No preconfigured endpoint.")
+    Container(android, "Android shell", "Java, WebView + OkHttp + zxing", "Thin native host for the PWA: QR pairing, HTTPS registration, WSS tunnel, CSP-locked bundled assets.")
+}
+
+SystemDb_Ext(projectFolder, "Project folders", "Source trees the agents operate on")
+System_Ext(codexCli, "Codex CLI", "OpenAI agent engine (subprocess)")
+System_Ext(claudeCli, "Claude Code CLI", "Anthropic agent engine (subprocess)")
+System_Ext(browser, "Phone browser", "Safari/Chrome on the phone (LAN mode or PWA install)")
+
+Rel(owner, desktop, "Uses", "desktop UI")
+Rel(phoneUser, android, "Uses", "app")
+Rel(phoneUser, browser, "Uses (alternative)", "https")
+Rel(desktop, store, "Reads/writes in transactions", "SQLite3 C API")
+Rel(desktop, projectFolder, "cwd for agents; staged edits merge back", "file I/O")
+Rel(desktop, codexCli, "Spawns & streams", "stdio JSONL / app-server JSON-RPC")
+Rel(desktop, claudeCli, "Spawns & streams", "stdio stream-json")
+Rel(desktop, mcp, "Hosts per run", "loopback HTTP")
+Rel(codexCli, mcp, "Calls tools", "MCP JSON-RPC (injected URL)")
+Rel(claudeCli, mcp, "Calls tools", "MCP JSON-RPC (--mcp-config)")
+Rel(pwa, desktop, "Board data + commands", "HTTP :8765 (LAN, bearer token)")
+Rel(browser, pwa, "Loads & runs", "http")
+Rel(android, pwa, "Hosts bundled copy", "WebMessagePort bridge")
+Rel(android, relay, "Registers device, tunnel frames", "HTTPS + WSS")
+Rel(relay, desktop, "Tunnel: encrypted frames, device registry", "WSS (desktop dials out)")
+Rel(pwa, relay, "Off-LAN mode: encrypted frames", "WSS via relay.js + WebCrypto")
+
+footer docs/02-architecture.md — Relay/Android/PWA are unchanged by the port plan (docs/04)
+@enduml

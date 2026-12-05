@@ -1,0 +1,71 @@
+@startuml c4-l3-desktop-components
+' C4 Level 3 — Components of the macOS desktop app (current system)
+!include <C4/C4_Component>
+top to bottom direction
+
+title AI Command Center — C4 Level 3: Desktop app components
+
+ContainerDb(storeDb, "workspace.sqlite3", "SQLite (WAL, FTS5)")
+System_Ext(codexCli, "codex CLI", "subprocess")
+System_Ext(claudeCli, "claude CLI", "subprocess")
+System_Ext(phone, "Phone PWA / Android", "HTTP client")
+System_Ext(relay, "Buro Relay", "WSS peer")
+
+Container_Boundary(app, "Desktop app 'Buro' (SwiftUI + AppKit, @MainActor core)") {
+
+    component ui as "Presentation layer" "Desk, CardDetail, CoordinatorView, StatisticsView, ArchivePanel, panels (mobile/project/agent/prompts), Style/ThemeManager, LanguageManager, ReleaseHistory. Swift View files."
+    component store as "Workspace (store)" "ObservableObject. Board aggregate, single mutation path change()/edit(), draft debouncing, archive & restore, agent catalogue reconciliation."
+    component db as "WorkspaceDatabase" "Raw SQLite3 C API: configuration/tasks/task_activity blobs, FTS5 archive search, transactions, lazy ActivityReference + NSCache."
+    component agents as "Agents (orchestrator)" "Run registry, per-project triage queues, writer locks (WriteScope conflicts), approvals registry, timers, quota cooldowns, completion sound. Injected execute/isolation seams for tests."
+    component run as "CardRun (run state machine)" "Team-mode plan [[Engine]], implementation/verification phases, planning & replanning, prompt assembly, round verdicts (RoundDecision), token/time accounting, cancellation."
+    component job as "Job (process runner)" "Per-invocation lifecycle: TMPDIR sandbox dir, RunProcess lease wrap, stdin prompt, stdout JSONL pump, SIGINT->SIGKILL group cancel, stderr capture."
+    component cli as "LocalCLI" "Binary discovery (macOS paths+PATH), env scrubbing (OPENAI_*/ANTHROPIC_*), auth status checks, full argument matrix per access/approval mode."
+    component parser as "AgentOutput (JSONL parser)" "Dual-engine event parser: Claude system/init, rate_limit_event, result, stream_event, assistant/user tool calls; Codex thread/item/turn events. Model, tokens, quota, command progress."
+    component codexServer as "CodexAppServer transport" "Codex app-server JSON-RPC over stdio for interactive runs: approvals requested/resolved, permission writes -> RunResources, usage."
+    component claudeChannel as "ClaudeApprovalChannel" "stdio permission-prompt tool for Claude stream-json runs; enforces permission-mode invariant."
+    component safety as "Safety layer" "WritePlan validation, StagedEdits (copies + 3-way merge), WriteScope path locks, RunProcess leases/gates, AtomicFile, ScratchDirectory."
+    component isolate as "WriteIsolation" "macOS sandbox-exec profiles for codex/claude over staged copies; TMPDIR redirection; fallback detection."
+    component mobile as "MobileServer + MobileBridge + MobileAPI" "NWListener HTTP :8765, bearer-token pairing (constant-time), board/card/approval/stop/viewed JSON API, PWA static assets."
+    component remote as "RemoteMobile + RelayCrypto" "Relay host identity (Keychain), WSS client with backoff, device pins, ECDH P-256 + HKDF + AES-GCM request/response frames, replay index."
+    component tools as "ProjectToolSession (MCP)" "Loopback MCP server per run: browser_open/snapshot/click/fill, ssh_run, ftp_list/read/upload; approval gate (90s), policy filtering."
+    component browser as "ProjectBrowser + ProjectRemoteTools" "WKWebView control (snapshot refs, click/fill) and SSH/FTP clients for project tools."
+    component coord as "Coordinator" "15s monitor: previous-instance process leases, orphan recovery into history, writer queue advancement."
+    component voice as "Voice / dictation" "Speech framework + AVFoundation; ContinuousDictation, DictationDictionary corrections; inserts into editable text."
+    component limits as "UsageLimits + AgentQuota" "Codex/Claude quota windows for automatic engine choice; quota-exceeded detection and cooldowns."
+}
+
+Rel(ui, store, "renders / commands")
+Rel(ui, agents, "progress, approvals, timers")
+Rel(store, db, "transactions (blobs)")
+Rel(db, storeDb, "SQLite3")
+Rel(agents, run, "creates / drives")
+Rel(run, job, "spawn steps")
+Rel(job, cli, "path/auth/args")
+Rel(job, codexCli, "exec / app-server", "stdio")
+Rel(job, claudeCli, "exec -p", "stdio")
+Rel(job, parser, "stdout lines")
+Rel(job, codexServer, "approvals!=never (codex)")
+Rel(job, claudeChannel, "interactive approvals (claude)")
+Rel(codexServer, codexCli, "JSON-RPC", "stdio")
+Rel(claudeChannel, claudeCli, "prompt/answers", "stdin")
+Rel(run, safety, "plans, staging, locks")
+Rel(safety, isolate, "sandbox profiles")
+Rel(isolate, safety, "copy merge-back")
+Rel(agents, limits, "engine choice / cooldown")
+Rel(coord, agents, "recheck / recover")
+Rel(coord, store, "recover interrupted runs")
+Rel(store, db, "activity blobs")
+Rel(mobile, store, "board reads (main queue)")
+Rel(mobile, agents, "launch/stop/approve")
+Rel(phone, mobile, "HTTP :8765", "LAN")
+Rel(remote, store, "identity in Keychain")
+Rel(remote, relay, "WSS /v1/connect", "encrypted frames")
+Rel(phone, remote, "tunnel requests", "via relay")
+Rel(job, tools, "starts per run", "loopback :random")
+Rel(tools, browser, "executes")
+Rel(codexCli, tools, "MCP tools/call")
+Rel(claudeCli, tools, "MCP tools/call")
+Rel(voice, ui, "transcript insertion")
+
+footer docs/02-architecture.md sections 3-12
+@enduml

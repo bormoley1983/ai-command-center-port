@@ -1,0 +1,63 @@
+@startuml flow-task-execution
+' Data flow 1 — Task execution, single engine, happy path
+title Task execution — single engine (happy path)\nSources: Desk.swift, Runs.swift (launch/startStep/finish), Agents.swift (Job.run), WorkspaceDatabase.swift
+
+autonumber
+actor Owner
+participant "Desk\n(SwiftUI)" as Desk
+participant "Workspace\n(store)" as Store
+participant "Agents\n(orchestrator)" as Agents
+participant "CardRun" as Run
+participant "Job" as Job
+participant "codex CLI\n(subprocess)" as CLI
+database "SQLite\n(tasks, task_activity)" as DB
+
+Owner -> Desk: type instruction on card, press Run
+Desk -> Store: edit(card) { draft, documents }
+Desk -> Agents: launch(card, command, store)
+
+Agents -> Store: change { running=true, stage=active,\ninterruptedCommand=command,\nActivity("Поручение", id) }
+Store -> DB: BEGIN IMMEDIATE … COMMIT\n(one transaction)
+Store --> Agents: saved card
+Agents -> Run: init CardRun(card, area, folder,\nmode=.single, plan=[[codex]])
+note right of Run
+  Write runs join waitingWriters;
+  WriteScope conflict check vs other
+  holders (activeConflict)
+end note
+
+Agents -> Job: run(engine:.codex, cwd:folder,\nprompt, writing, progress)
+Job -> Job: LocalCLI.path(.codex)\nLocalCLI.authenticated(.codex)\nenv scrub (OPENAI_*/ANTHROPIC_*)
+Job -> Job: RunProcess.wrap: /bin/sh gate\nauthorize: record pgid on disk\n(gate file released => child may exec)
+Job -> CLI: Process.run (stdin=prompt file)
+
+loop stdout JSONL lines
+  CLI --> Job: {"type":"item.started"/"item.completed", …}
+  Job -> Job: AgentOutput.consume(line)\n→ model, progress detail, tokens, commands
+  Job --> Agents: progress callback (debounced 2s)
+  Agents --> Desk: @Published progress/started/workers
+  Desk --> Owner: tile shows live status + timer
+end
+
+CLI --> Job: {"type":"turn.completed", usage:{…}}\n{"type":"item.completed","item":{"type":"agent_message","text":answer}}
+Job -> Job: exit 0, answer non-empty
+Job --> Agents: return answer
+
+Agents -> Run: accept(answer, from:.codex)
+Run --> Agents: final text
+Agents -> Store: change { Activity("Итог", tokens, seconds, runID),\nstage=review, running=false,\nlastRunSucceeded=true }
+Store -> DB: transaction (tasks + task_activity)
+Agents -> Agents: release write lock,\nstop timer, completion sound
+
+Desk --> Owner: card in "На проверке" with result\n(unread badge if question)
+
+alt owner asks a follow-up while idle
+  Owner -> Desk: send message
+  Desk -> Agents: launch(card, message)
+  note over Agents: same flow from step 4
+else quota / failure variant
+  CLI --> Job: turn.failed / error / non-zero exit
+  Job --> Agents: throw BuroError / AgentQuotaExceeded
+  Agents -> Store: Activity("Ошибка"/"Прервано"), stage=review,\nquotaUntil[engine] cooldown
+end
+@enduml
