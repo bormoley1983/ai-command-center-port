@@ -6,6 +6,8 @@ Draft provider contract fixtures, collect sanitized upstream scenarios, inventor
 
 Reuse the implemented F0 shell, database wrapper, migration runner and test harness. Validate each merged domain seam before building against it. A1 depends on F1/F3 and verified F4/F6 process and event ownership. A2 depends on F1/F2 and the F4/F6 recoverable operation contracts. A3 depends on F1/F2 and uses F3–F5 run projections as they settle. A4/A5 depend on the verified F4–F6 workspace, access, review and apply paths. Implement the portions of S1/S2/S5 needed for the advertised M1b modes before enabling them. M1 release depends on full M0 acceptance. If a prerequisite lands late or changes, update the fixture and dependency map before wiring dependent behavior. [M0 plan](../first-deliverable-pack/development-plan.md)
 
+The [implementation task specifications](tasks/README.md) define detailed contracts, dependencies, acceptance cases and handoffs for each work item.
+
 ## Work sequence
 
 | Patch | Work | Exit evidence |

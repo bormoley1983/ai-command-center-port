@@ -6,6 +6,8 @@ Planning draft based on [develop at 994a769](https://github.com/bormoley1983/ai-
 - [Development and validation plan](development-plan.md) maps work to A1–A5, identifies what can start while M0 is in progress, and defines the release evidence.
 - [Alignment review and pack roadmap](alignment-and-roadmap.md) records decisions from the F0 and upstream review and sequences delivery through M3.
 
+The [implementation task specifications](tasks/README.md) define detailed contracts, dependencies, acceptance cases and handoffs for each work item.
+
 ## User outcome
 
 From the authenticated local board, the user clones or opens a project, organizes cards across areas, and uses locally installed Codex or Claude Code for verified read-only roles, or LiteLLM for the existing workflow. A team can carry out two independently scoped tasks, surface pending approvals and conflicts, and deliver one reviewed proposal for human acceptance. A user with only LiteLLM still has the existing single-worker workflow.
