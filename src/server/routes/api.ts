@@ -1,7 +1,7 @@
 import { FastifyInstance } from 'fastify';
 
-export async function apiRoutes(server: FastifyInstance) {
-  server.register(async (api) => {
+export async function apiRoutes(server: FastifyInstance): Promise<void> {
+  server.register(async (api: FastifyInstance) => {
     api.get('/api/v1/info', {
       schema: {
         response: {
@@ -15,7 +15,7 @@ export async function apiRoutes(server: FastifyInstance) {
           },
         },
       },
-    }, async (request, reply) => {
+    }, async (_request, _reply) => {
       return {
         name: 'AI Command Center Port',
         version: '0.1.0',

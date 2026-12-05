@@ -1,6 +1,6 @@
 import { FastifyInstance } from 'fastify';
 
-export async function healthRoutes(server: FastifyInstance) {
+export async function healthRoutes(server: FastifyInstance): Promise<void> {
   server.get('/health', {
     schema: {
       response: {
@@ -14,7 +14,7 @@ export async function healthRoutes(server: FastifyInstance) {
         },
       },
     },
-  }, async (request, reply) => {
+  }, async (_request, _reply) => {
     return {
       status: 'ok',
       timestamp: new Date().toISOString(),

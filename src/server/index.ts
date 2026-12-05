@@ -1,10 +1,10 @@
-import Fastify from 'fastify';
+import Fastify, { FastifyInstance } from 'fastify';
 import cookie from '@fastify/cookie';
 import { config } from './config.js';
 import { registerRoutes } from './routes/index.js';
 import { logger } from './logger.js';
 
-export async function createServer() {
+export async function createServer(): Promise<FastifyInstance> {
   const server = Fastify({
     logger: {
       level: config.logLevel,
@@ -67,9 +67,10 @@ function isLoopbackHost(host: string): boolean {
 
 // Start server if running directly
 if (import.meta.url === `file://${process.argv[1]}`) {
-  const start = async () => {
+  const start = async (): Promise<void> => {
+    let server: FastifyInstance | undefined;
     try {
-      const server = await createServer();
+      server = await createServer();
       
       await server.listen({
         port: config.port,
@@ -78,7 +79,11 @@ if (import.meta.url === `file://${process.argv[1]}`) {
 
       logger.info(`Server listening on http://${config.host}:${config.port}`);
     } catch (err) {
-      server.log.error(err);
+      if (server) {
+        server.log.error(err);
+      } else {
+        logger.error(err);
+      }
       process.exit(1);
     }
   };

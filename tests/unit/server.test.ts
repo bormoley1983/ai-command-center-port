@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { createServer } from '../src/server/index.js';
+import { createServer } from '../../src/server/index.js';
 
 describe('Server', () => {
   it('creates server instance', async () => {
