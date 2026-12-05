@@ -19,7 +19,9 @@ import type { DatabaseSync } from 'node:sqlite';
 // runner pipelines) do not yet recognize. Loading it through createRequire
 // keeps the import working under vitest, tsx, and compiled ESM output alike.
 const nodeRequire = createRequire(import.meta.url);
-const { DatabaseSync: DatabaseSyncCtor } = nodeRequire('node:sqlite') as typeof import('node:sqlite');
+const { DatabaseSync: DatabaseSyncCtor } = nodeRequire(
+  'node:sqlite',
+) as typeof import('node:sqlite');
 
 export interface OpenDatabaseOptions {
   /** File path, or ':memory:' for tests. */
@@ -68,9 +70,15 @@ export function openDatabase(options: OpenDatabaseOptions): AppDatabase {
   const db = new DatabaseSyncCtor(path);
 
   if (configure) {
+    // busy_timeout MUST be set before journal_mode: the WAL pragma acquires
+    // an exclusive lock, and the default timeout of 0 makes it fail
+    // immediately ("database is locked") when another connection is
+    // mid-transaction — observed on simultaneous start during F0
+    // crash-recovery validation. With the timeout set first, the pragma
+    // waits for the other writer instead of failing.
+    db.exec(`PRAGMA busy_timeout = ${Math.trunc(busyTimeoutMs)}`);
     db.exec('PRAGMA journal_mode = WAL');
     db.exec('PRAGMA foreign_keys = ON');
-    db.exec(`PRAGMA busy_timeout = ${Math.trunc(busyTimeoutMs)}`);
     db.exec('PRAGMA synchronous = NORMAL');
   }
 

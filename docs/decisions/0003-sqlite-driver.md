@@ -15,7 +15,7 @@ Use the built-in `node:sqlite` API (`DatabaseSync`) with WAL mode, enforced fore
 ## Validation Results (2026-12-05, Windows, Node 26.12.1 / SQLite 3.54.0)
 
 Suite: `tests/integration/sqlite-driver.test.ts` (24 tests) and
-`tests/integration/crash-recovery.test.ts` (4 tests, real process SIGKILL).
+`tests/integration/crash-recovery.test.ts` (5 tests, real process SIGKILL).
 All pass. Key findings:
 
 | Requirement | Result | Evidence |
@@ -42,6 +42,7 @@ All pass. Key findings:
 3. **`node:sqlite` has no `backup()` method** in Node 26's `DatabaseSync`.
 4. **Vite/vitest cannot resolve `node:sqlite` statically** (bundled resolver predates the builtin). Production and test code loads it via `createRequire(import.meta.url)` — keep this pattern; do not add static `import ... from 'node:sqlite'` in modules processed by Vite.
 5. Synchronous API: writer transactions must stay short; batch inserts belong in one transaction (validated bounds above).
+6. **`PRAGMA busy_timeout` must be set before `PRAGMA journal_mode = WAL`**: the WAL pragma acquires an exclusive lock, and with the default timeout of 0 it fails immediately with "database is locked" when another connection is mid-transaction or mid-schema-change. This surfaced as a simultaneous-start flake in F0 CI (Windows job). `openDatabase()` sets `busy_timeout` first; the cross-process regression test is `crash-recovery.test.ts` → "openDatabase does not fail while another process holds the write lock".
 
 ## Validation Requirements (original F0 criteria — all now covered)
 
