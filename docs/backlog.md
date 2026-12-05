@@ -34,6 +34,8 @@ These refine the milestones below; see [source comparison](source-comparison.md)
 
 ## M1 — Agent and project capability
 
+See the [second deliverable pack](second-deliverable-pack/README.md) for M1 scope, M0 dependency gates, patch order and acceptance evidence.
+
 - [ ] **A1 CLI adapters:** optional Codex and Claude integrations with availability, version, existing auth, event handling, cancellation and error tests.
 - [ ] **A2 Project onboarding:** clone repositories using local Git credentials; handle failures and avoid leaking secrets.
 - [ ] **A3 Source-style board:** complete projects, areas, stages, cards, agent status and run history; inventory source behavior.
