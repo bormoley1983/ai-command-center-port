@@ -1,0 +1,77 @@
+@startuml flow-team-modes
+' Data flow 2 — Team modes & automatic engine choice
+title Team modes and automatic engine choice\nSources: Prompts.swift (TeamMode), Runs.swift (begin/selectWorker/startStep/accept), UsageLimits.swift
+
+autonumber
+actor Owner
+participant "Agents" as Agents
+participant "UsageLimits" as Limits
+participant "CardRun" as Run
+participant "codex CLI" as Codex
+participant "claude CLI" as Claude
+database "SQLite" as DB
+
+== automatic mode: engine chosen by quota ==
+Owner -> Agents: launch(card, mode=.automatic)
+Agents -> Limits: read snapshot\n(Codex + Claude quota windows)
+alt some engine has remaining quota
+  Limits --> Agents: preferredEngine = e.g. .claude
+  Agents -> Run: selectWorker(.claude), plan=[[claude]]
+  Run -> Claude: Job.run (as in flow 1)
+else both exhausted
+  Limits --> Agents: nil
+  Agents -> DB: Activity("Ошибка запуска",\n"Лимиты … исчерпаны"), finish failed
+end
+
+== parallel mode: plan [[codex, claude]] ==
+Owner -> Agents: launch(card, mode=.parallel)
+Agents -> Run: plan = [[codex],[claude]] (same prompt)
+note over Run: both engines run CONCURRENTLY\n(two Jobs under one CardRun)
+Run -> Codex: Job.run(step 0)
+Run -> Claude: Job.run(step 0)
+Codex --> Run: answer A
+Claude --> Run: answer B
+Run -> Run: first usable answer wins\n(cards keep both in history)
+
+== sequence mode: plan [[codex],[claude]] ==
+Run -> Codex: step 0: execute task
+Codex --> Run: result text
+Run -> Claude: step 1: prompt = base + previous text\n("проверяет ответ")
+Claude --> Run: verification/extension
+
+== peerReview mode: worker + reviewer ==
+Run -> Codex: step 0: implement (writing allowed)
+Codex --> Run: implementation result
+Run -> Claude: step 1: review prompt (area review template),\nchecks limited to changed code
+Claude --> Run: review verdict
+
+== rounds mode: [[codex],[claude]] x N, consensus ==
+loop round r = 1..N
+  Run -> Codex: proposal / previous conclusion
+  Codex --> Run: RoundDecision JSON\n{agreement, difference, conclusion}
+  alt agreement or last round
+    Run -> DB: final Activity("Итог", conclusion)
+  else
+    Run -> Claude: step 2r: react to proposal
+    Claude --> Run: RoundDecision JSON
+  end
+end
+note right of Run
+  accept(): agreement => conclusion shown;
+  disagreement on last round => conclusion
+  still shown to owner (documented behavior)
+end note
+
+== write runs add plan + verification steps ==
+Owner -> Agents: launch(card, writing=true, access=.planned)
+Agents -> Run: phase=implementation, planning=true
+Run -> Codex: PLAN step (read-only, WritePlan.schema\nstructured output)
+Codex --> Run: WritePlan JSON {kind, changes, checks}
+Run -> Run: configureReservation: StageFiles +\nwrite lock (WriteScope conflict check)
+Run -> Codex: WRITE step (staged copies, sandbox)
+Codex --> Run: edits + merge report
+Run -> DB: StagedEdits 3-way merge into project folder
+Run -> Codex: VERIFY step (planned check commands,\nsandbox, one attempt each)
+Codex --> Run: done/blocked/failed + evidence
+Run -> DB: Activity("Итог"/"Вопрос", tokens, seconds)
+@enduml

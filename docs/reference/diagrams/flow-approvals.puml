@@ -1,0 +1,62 @@
+@startuml flow-approvals
+' Data flow 3 — Approvals: runtime permission requests (Codex app-server + Claude stdio)
+title Approvals — runtime permission requests\nSources: CodexAppServer.swift, Agents.swift (ClaudeApprovalChannel), Runs.swift (answerApproval), AgentApprovals.swift, AgentApprovalPanel.swift
+
+autonumber
+participant "codex / claude CLI" as CLI
+participant "Job /\nCodexAppServer /\nClaudeApprovalChannel" as Transport
+participant "CardRun" as Run
+participant "Agents\n(approvals registry)" as Agents
+participant "AgentApprovalPanel\n(Desk) or Phone\n(MobileAPI)" as UI
+actor Owner
+database "SQLite" as DB
+
+CLI -> Transport: needs privileged action\n(write outside plan / bash / web / MCP state change)
+note right of CLI
+  Codex: app-server JSON-RPC
+    approval/requested {command, reason, paths}
+  Claude: stdio permission-prompt tool
+    request over stream-json stdin
+end note
+
+Transport -> Run: AgentApprovalEvent.requested
+Run -> Agents: onApproval(.requested(AgentApproval))
+Agents -> Agents: approvals[cardID] += request\n(token, engine, title, reason,\ndetails, writeResources, reply closure)
+Agents --> UI: @Published approvals (desk panel)\n/ GET card detail shows approvals (phone)
+
+alt Codex app-server path
+  Transport -> Transport: CodexApprovalResources.permissionWrites /\npatchWrites -> RunResources (path set,\nsanitized; unsafe => full "/" fallback)
+end
+
+Owner -> UI: reviews command/reason/paths
+UI -> Agents: answerApproval(request, for card, allow)
+
+alt allow = true
+  Agents -> Agents: conflict check:\nrequested paths vs writers{}\n(and previous-run leases via RunProcess)
+  alt conflict (another writer holds overlapping root,\nor previous process still alive)
+    Agents --> UI: refuse + localized error\n("Запрос требует полного доступа…\nСейчас пишет задача «…»")
+    UI --> Owner: stays pending / error shown
+  else no conflict
+    Agents -> Agents: writers[cardID] += paths
+    Agents -> Transport: request.reply(true)
+    Transport -> CLI: approval granted (JSON-RPC result /\nstdin response)
+    Agents -> DB: Activity("Действие разрешено",\nengine · title, runID)
+    CLI -> CLI: proceeds with the action
+  end
+else allow = false
+  Agents -> Transport: request.reply(false)
+  Transport -> CLI: denied
+  CLI -> CLI: continues within its rights
+  Agents -> DB: Activity("Действие отклонено", engine · title)
+end
+
+Agents -> Agents: removeApproval(request.id)\nreset run clock if needed
+note over Agents, UI
+  Policy resolution: card -> area -> default onRequest.
+  automatic: Codex reviewer=auto_review, Claude
+  permission-mode=auto (invariant checked on
+  system/init; mismatch => run fails loudly).
+  Project tools: requireApproval with 90s
+  timeout => auto-deny.
+end note
+@enduml

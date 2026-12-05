@@ -1,0 +1,54 @@
+@startuml c4-l3-relay-mobile-components
+' C4 Level 3 — Relay server, Android shell and phone PWA (current system)
+!include <C4/C4_Component>
+top to bottom direction
+
+title AI Command Center — C4 Level 3: Relay + phone side components
+
+Container_Boundary(relayBox, "Buro Relay (Node.js >= 22, self-hosted, optional)") {
+    component httpApi as "HTTP API (server.mjs)" "POST /v1/hosts/register (bootstrap code), /v1/devices/register (pair code), GET /v1/device, host management: pair-code, devices list/approve/revoke. Bearer tokens (43-char base64url), JSON body caps, umask 077."
+    component wsRouter as "WSS router (server.mjs + ws)" "Upgrade /v1/connect with Bearer auth; binary frames only; 16-byte device-UUID routing prefix; 2 MiB cap; 20s ping heartbeat; 128 socket cap; host<->device relay. Routes opaque bytes — no crypto knowledge."
+    component relayStore as "Store (store.mjs)" "node:sqlite STRICT tables: hosts(id, token_hash), codes(token_hash, host_id, expires_at), devices(id, host_id, token_hash, name, expires_at). SHA-256 hashes only; bootstrap 10min, pair 5min, unapproved 15min, <=16 devices/host."
+    component admin as "admin.mjs" "Console utility: issues the bootstrap code for first host registration."
+    component deploy as "Deployment" "Dockerfile (node:24-slim, read-only, cap-drop, healthcheck), compose.yaml, Caddyfile (TLS+HSTS reverse proxy), traefik.cc-api.yaml."
+}
+
+Container_Boundary(androidBox, "Android shell (Java, minSdk 24)") {
+    component mainActivity as "MainActivity" "WebView host for bundled PWA at https://appassets.androidplatform.net; CSP-locked asset interception; WebMessagePort bridge; QR scan (zxing); OkHttp HTTP (register/status) + WSS tunnel (binary frames, 20s ping); redirect/SSL-redirect disabled."
+    component assets as "Bundled PWA assets" "Copied from Resources/Mobile + Portraits at Gradle build (copyPhoneAssets Sync task)."
+}
+
+Container_Boundary(pwaBox, "Phone PWA (Resources/Mobile, vanilla JS)") {
+    component appJs as "app.js" "Pairing (token from ?token= -> localStorage), board rendering, card chat, approvals, stop/viewed actions; polls or uses BuroRemote when tunnel present."
+    component relayJs as "relay.js" "Relay mode client: device registration, WSS connection to /v1/connect, hello/request/response frame sequencing with monotonic index."
+    component relayCryptoJs as "relay-crypto.js" "WebCrypto: P-256 ECDH, HKDF-SHA256 (salt 'buro-relay-v1', info '<host>:<device>:<direction>'), AES-GCM seal/open — mirrors Swift RelayCrypto."
+    component indexHtml as "index.html + app.css + manifest" "PWA shell, dark theme, installable manifest."
+}
+
+System_Ext(mac, "Mac desktop app", "MobileServer (LAN) + RemoteMobile (relay host side)")
+ContainerDb(relayDb, "relay.sqlite", "on the relay host")
+
+Rel(admin, relayStore, "issues bootstrap code")
+Rel(httpApi, relayStore, "enroll/authenticate/approve/revoke")
+Rel(wsRouter, relayStore, "authenticate(token)")
+Rel(wsRouter, relayDb, "via Store")
+Rel(deploy, httpApi, "TLS termination + proxy")
+Rel(mainActivity, assets, "serves via shouldInterceptRequest")
+Rel(mainActivity, appJs, "hosts in WebView")
+Rel(appJs, relayJs, "uses when relay configured")
+Rel(relayJs, relayCryptoJs, "seal/open frames")
+Rel(appJs, mac, "LAN mode: /api/board, /api/cards/...", "HTTP :8765 bearer token")
+Rel(mainActivity, httpApi, "POST /v1/devices/register, GET /v1/device", "HTTPS")
+Rel(mainActivity, wsRouter, "WSS /v1/connect (device token)", "binary frames")
+Rel(relayJs, wsRouter, "WSS /v1/connect (device token)", "frames via shell")
+Rel(mac, wsRouter, "WSS /v1/connect (host token)", "encrypted frames routed by UUID")
+Rel(relayStore, relayDb, "node:sqlite WAL")
+
+note right of wsRouter
+  Frame = deviceUUID(16B) || AES-GCM(nonce|ct|tag)
+  Keys: HKDF(ECDH P-256) per direction.
+  Relay never decrypts; stores no message content.
+end note
+
+footer docs/02-architecture.md sections 8-9; flows: flow-mobile-lan.puml, flow-relay-remote.puml
+@enduml

@@ -1,0 +1,293 @@
+@startuml c4-l4-core-code
+' C4 Level 4 — Code: domain + orchestration core (current system)
+' Plain PlantUML class diagram; file:line references in notes.
+skinparam classAttributeIconSize 0
+skinparam packageStyle rectangle
+
+title AI Command Center — C4 Level 4: Core domain & orchestration code
+
+package "Domain (Sources/Workspace.swift)" {
+    class Board {
+        +projects: [Project]
+        +cards: [Card]
+        +agentCatalogue: [Area]
+        +appendNewCard(card): Card
+        +refreshAgents()
+        +projectStatus(for): ProjectStatus?
+        --
+        Codable v1/v2 migration
+    }
+    class Project {
+        +id: UUID
+        +name: String
+        +folder: String  «absolute path»
+        +areas: [Area]
+        +connections: ProjectConnections?
+        +archiveAfterDays: Int?
+        +fullAccessForNewTasks: Bool?
+    }
+    class Area {
+        «agent»
+        +name: String  «area»
+        +agent: String  «performer»
+        +kind: RoleKind
+        +rules: String
+        +defaultEngine: Engine?
+        +team: TeamMode?
+        +rounds: Int?
+        +approvalPolicies: [String:AgentApprovalPolicy]?
+        +prompts: [String:String]?
+        +canEditProjectFiles: Bool
+        +identity: AgentIdentity
+    }
+    class Card {
+        +id: UUID
+        +project: UUID
+        +area: UUID
+        +title / detail / reference / source
+        +stage: Stage
+        +engine: Engine
+        +codexModel / claudeModel / efforts / speeds
+        +team / rounds / fileEdits
+        +approvalPolicies / fileAccessOverrides
+        +draft: String
+        +activity: [Activity]  «@TaskActivity lazy»
+        +documents / draftDocuments: [CardDocument]?
+        +queuedMessages: [QueuedCardMessage]?
+        +remoteMessages: [UUID:Bool]?  «idempotency»
+        +pendingHandoff: PreparedHandoff?
+        +running: Bool?
+        +interruptedCommand: String?
+        +unreadResultID: UUID?
+        +recoverAfterRestart(): Bool
+        +tokenReadout(run): (session, total)
+    }
+    class Activity {
+        +id: UUID
+        +label: String  «Поручение/Запуск/Codex/…»
+        +text: String
+        +role: String?  «Вопрос/Итог/…»
+        +runID: UUID?
+        +requestedModel / reportedModel
+        +tokens: TokenUsage?
+        +tokenMeasurements: [AgentTokenMeasurement]?
+        +seconds: Double?
+    }
+    enum Stage {
+        inbox
+        queued
+        active
+        awaitingAnswer
+        review
+        done
+        --
+        rawValue is persisted (Russian)
+    }
+    enum Engine {
+        codex
+        claude
+    }
+    enum TeamMode {
+        single
+        automatic
+        parallel
+        sequence
+        rounds
+        peerReview
+        --
+        +plan(first, limit): [[Engine]]
+        +resolved(writing): TeamMode
+    }
+    class TokenUsage {
+        +input / cachedInput / output / total
+        +init?(codex:) / init?(claude:)
+    }
+}
+
+package "Store (Sources/Workspace.swift, WorkspaceDatabase.swift)" {
+    class Workspace {
+        «ObservableObject, @MainActor»
+        +board: Board
+        +file: URL
+        +profile: UserProfile
+        +error: String?
+        +change(apply): Bool
+        +edit(id, apply): Bool
+        +setDraft / flushDrafts
+        +archiveCard / restoreCard / archiveOverdue
+        +merge(cards)  «feed upsert»
+        +instructions(for, command, writing): (folder, prompt)
+        +recoverInterruptedRuns(where)
+        -taskRevision / archiveRevision: Int
+    }
+    class WorkspaceDatabase {
+        «SQLite3 C API»
+        +loadBoard(): Board?
+        +saveConfiguration(board)
+        +save(card, position, replacing): Card
+        +transaction<T>(changes): T
+        +archive / removeFromArchive / archivedRows(FTS5)
+        +activity(for): [Activity]  «NSCache 64/12MB»
+        +completedRuns(): Set<UUID>
+        --
+        schema user_version=1
+        WAL, FK on, busy_timeout 3000
+    }
+    class TaskActivity <<@propertyWrapper>> {
+        lazy DB-backed [Activity]
+    }
+}
+
+package "Orchestration (Sources/Runs.swift, Agents.swift)" {
+    class Agents {
+        «ObservableObject, @MainActor»
+        -runs: [UUID:CardRun]
+        -queued: [UUID:[QueuedAnalysis]]
+        -writers: [UUID:RunResources]  «write locks»
+        -approvals: [UUID:[AgentApproval]]
+        -quotaUntil: [Engine:Date]
+        +launch(card, command, …)
+        +launchNewCard / launchHandoff
+        +enqueue(ids) / enqueueMessage(…)
+        +stop / stopAll
+        +answerApproval(request, for, allow)
+        +stage(for card): Stage
+        +coordinatorRuns / coordinatorRecheck / coordinatorCancel
+        --
+        execute: Runner  «test seam»
+    }
+    class CardRun {
+        «per-card run»
+        +plan: [[Engine]] / step / round
+        +phase: implementation|verification
+        +planning / planned / replans
+        +writePlan: WritePlan?
+        +stageFiles / draft: StagedEdits?
+        +jobs: [Engine:Job]
+        +reservation: RunResources?
+        +stopped / failed / awaitingAnswer
+        +prompt(for, scratch): String
+        +access(for engine): AgentRunAccess
+        +accept(text, from engine): String?
+        +recordTokens / takeSeconds
+    }
+    class Job {
+        +run(engine, cwd, prompt, writing, progress): String
+        +cancel()
+        +start(process, temporary)
+        -process / lease: RunProcess?
+        -reportedModel / reportedTokens
+        +onApproval: (AgentApprovalEvent)->Void
+    }
+    class AgentOutput {
+        +consume(bytes, engine): String?  «JSONL»
+        +answer / failure / model / tokens
+        +quota: AgentQuotaExceeded?
+        +commands: AgentCommandProgress
+    }
+    class LocalCLI {
+        {static} +path(engine): URL
+        {static} +environment(): [String:String]  «scrubs OPENAI_*/ANTHROPIC_*»
+        {static} +authenticated(engine, binary, cwd)
+        {static} +args(engine, writing, model, effort, speed, …): [String]
+    }
+    class RunProcess {
+        «crash-safety leases»
+        +wrap(process)  «/bin/sh gate»
+        +authorize(process)  «record pgid»
+        {static} +previous(in dir): (live, issue)
+        {static} +groupExists(pid): Bool
+    }
+    class Coordinator {
+        +monitor(store, agents)  «15s loop»
+        +refresh(store, agents)
+    }
+}
+
+package "Safety (Sources/WritePlan.swift, StagedEdits.swift, WriteScope.swift, AgentApprovals.swift)" {
+    class WritePlan {
+        «structured output»
+        +kind: files|folder|operation|read|question
+        +changes: [Change]  «edit/create/delete/move»
+        +dependencies / checkResources / checkFiles / checks / reason
+        +files(in folder): StageFiles
+        {static} +schema: String  «JSON Schema»
+    }
+    class StagedEdits {
+        +scope(including files): StageFiles
+        +merge(): [Conflict]?  «3-way: base/current/proposal»
+        -directory: URL  «$TMPDIR/Buro-edits-uuid»
+    }
+    class WriteScope {
+        +root: String  «realpath»
+        +conflicts(with other): Bool
+        +contains(path): Bool
+    }
+    class AgentRunAccess {
+        +sandbox: AgentFileAccess
+        +approvals: AgentApprovalPolicy
+        +plansFiles: Bool
+    }
+    enum AgentFileAccess {
+        readOnly
+        workspace
+        planned
+        full
+    }
+    enum AgentApprovalPolicy {
+        onRequest
+        automatic
+        never
+    }
+}
+
+Board "1" *-- "0..*" Project
+Board "1" *-- "0..*" Card
+Board "1" *-- "0..*" Area : catalogue
+Project "1" *-- "3..*" Area : assignments (copies)
+Project "1" *-- "0..*" Card
+Area "1" -- "0..*" Card : assigned
+Card "1" *-- "0..*" Activity
+Card --> Stage
+Card --> Engine
+Card --> TeamMode
+Activity --> TokenUsage
+Area --> TeamMode
+
+Workspace "1" *-- "1" Board
+Workspace "1" *-- "0..1" WorkspaceDatabase
+Workspace ..> TaskActivity : cards use
+WorkspaceDatabase ..> Board : blobs
+WorkspaceDatabase ..> Card : blobs
+TaskActivity ..> WorkspaceDatabase : lazy load
+
+Agents "1" o-- "0..*" CardRun : runs
+Agents --> Workspace : persists
+CardRun "1" *-- "0..*" Job : per engine/step
+CardRun --> WritePlan
+CardRun --> StagedEdits
+CardRun --> WriteScope
+Job --> LocalCLI : discovery/args
+Job --> AgentOutput : parses
+Job --> RunProcess : lease
+RunProcess ..> Coordinator : orphan scan
+Coordinator --> Agents : recheck/recover
+Coordinator --> Workspace : recover runs
+CardRun --> AgentRunAccess
+AgentRunAccess --> AgentFileAccess
+AgentRunAccess --> AgentApprovalPolicy
+
+note right of Agents
+  Writer locks: writers[cardID] holds
+  RunResources paths; activeConflict()
+  blocks overlapping WriteScope roots.
+end note
+
+note bottom of RunProcess
+  Gate: child waits for gate file while
+  parent records pgid on disk BEFORE exec.
+  Crash => lease file remains => recovery.
+end note
+
+footer docs/02-architecture.md §3-§7; L4 mobile/network: c4-l4-mobile-code.puml
+@enduml
