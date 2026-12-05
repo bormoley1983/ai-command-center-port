@@ -1,4 +1,4 @@
-﻿# Product and technical specification — cross-platform AI Command Center
+# Product and technical specification — cross-platform AI Command Center
 
 Status: agreed MVP direction, ready for implementation planning. Date: 2026-12-05.
 This document records the owner's answers. Where detail is not decided, requirements below describe a proposed implementation or an explicit decision still needed, not existing behavior. The [source reference](source-reference.md) identifies the independent upstream application and its reviewed revision. The upstream macOS app remains independently maintained.
@@ -95,3 +95,18 @@ Automate domain, persistence, routing, isolation and policy tests on all three O
 ## 12. Implementation decisions still needed
 
 Choose Node version, web/server frameworks, database and migration mechanism; identify precise upstream access-mode semantics; define default concurrency/runtime and stuck thresholds; select isolation backends and unrestricted-mode confirmation; choose coordinator/reviewer provider defaults; specify Git clone URL validation, local authentication and certificate lifecycle; define progress-log filename and atomic multi-worktree coordination; define integration strategy and compatibility matrix for the selected CLI and LiteLLM versions. Record decisions and security tradeoffs in ADRs before implementing dependent capabilities.
+
+## 13. Source-informed implementation requirements
+
+A targeted comparison is recorded in [source comparison](source-comparison.md), with source links and verification cases. It strengthens the agreed design without changing the owner's choices:
+
+- For planned writes, produce and validate a structured read-only plan of operations, canonical paths, dependencies and verification resources; reserve conflicting paths and shared resources and revalidate before integration. Start with conservative project-wide reservation if necessary; do not enable parallel writes without tested coordination.
+- Track base/current/proposed versions and conflicts. Validate path, link and file-type behavior on each platform; preflight changes, detect concurrent mutation, and report incomplete rollback. Worktrees and staging are not sandboxes.
+- Model file scope, approval policy and effective platform containment independently. On delegation, retries, handoff and recovery, effective access cannot widen beyond approved authority. Automatic approval remains subject to hard policy and provider support.
+- An independent review invocation has read-only access by default and reports findings, evidence, checks actually performed and limitations. Persist blocked questions and pending approvals as explicit states; user acceptance remains separate.
+- Gate child work on durable ownership/lease registration where feasible; reconcile process identity, locks, approvals and side effects on restart. Automatically resume only when safety is established; otherwise pause. Source interruption recovery is a fallback, not evidence of exactly-once execution.
+- Construct a minimal per-engine child environment and prevent credential leakage. Do not impose the source's subscription-only authentication rules; detect supported auth and optional provider availability.
+
+## 14. Source implementation reuse
+
+Follow the [source reuse plan](source-reuse.md): use Git worktrees and Git's merge implementation; adapt relevant upstream write-plan contracts, agent protocol cases, review templates and test scenarios; evaluate selective reuse of the upstream browser UI through a measured spike. Translate the source's Swift orchestration and safety algorithms into the chosen cross-platform core rather than requiring a macOS-only Swift build. Preserve source provenance and applicable notices. Source PWA/relay compatibility and workspace import remain later goals. Every candidate must pass platform, security and behavior tests before adoption.

@@ -1,6 +1,14 @@
-﻿# Implementation backlog
+# Implementation backlog
 
-The agreed scope is in the [specification](specification.md); the [port map](port-map.md) links responsibilities to upstream source. Items below are local planning items, not GitHub issues. Record implementation decisions and link issues as work begins.
+The agreed scope is in the [specification](specification.md); the [port map](port-map.md) links responsibilities to upstream source. Items below are local planning items, not GitHub issues. Record implementation decisions and link issues as work begins. Follow the [source reuse plan](source-reuse.md) to select and attribute source material.
+
+## Source reuse gates
+
+- [ ] **U1 Test assets:** adapt relevant upstream Modes, Approvals, CommandCenter and Routing cases into platform-independent tests with sanitized fixtures and source attribution; do not reuse the macOS-only verification script as CI.
+- [ ] **U2 UI spike:** evaluate selective reuse of upstream mobile web components against the new API and chosen UI framework; document keep/adapt/reject and tests without adding PWA/relay parity to the MVP.
+- [ ] **U3 Protocol and plan:** adapt source WritePlan schema, reviewer prompts and CLI event cases with explicit versioning; verify current CLI capabilities and retain provenance.
+- [ ] **U4 Integration:** use installed Git worktrees and merge-file, and port source staged-merge and reservation test cases; test platform paths and rollback behavior.
+- [ ] **U5 Attribution:** record source URL, revision and modifications for every copied or translated file, and retain applicable license notices.
 
 ## M0 — First usable vertical slice
 
@@ -10,6 +18,17 @@ The agreed scope is in the [specification](specification.md); the [port map](por
 - [ ] **V4 Plan and run:** coordinator proposes a plan and assignments; user approves; run one local worker with bounded tools, observable events and explicit access policy.
 - [ ] **V5 Review and outcome:** independent agent reviews at least once; display result and history; user accepts or rejects. Store concise progress in a locally ignored project file.
 - [ ] **V6 Recovery and verification:** checkpoint and safely resume; pause ambiguous side effects. Add end-to-end vertical-slice tests and document known limits. Do not expose unrestricted or LAN execution until its security work is complete.
+
+## Source-informed acceptance tasks
+
+These refine the milestones below; see [source comparison](source-comparison.md) for evidence, constraints and tests.
+
+- [ ] **P1 Write planning and reservations (V4 initially conservative; A4/S2 before parallel writes):** structured paths, operations, dependencies and shared verification resources; canonical validation, overlap/queue/replan and stale-plan handling. Test conflicting and disjoint work and dependency cycles.
+- [ ] **P2 Integration safety (V5/A5):** compare base/current/proposed, validate paths and links on each OS, preflight and detect concurrent edits, report conflicts and partial rollback. Preserve agent-assisted resolution with user review.
+- [ ] **P3 Effective access (V4/S1):** separate scope, approvals and actual containment; enforce non-escalation across delegation, handoff, retry and recovery. Test unsupported capabilities and unrestricted labeling.
+- [ ] **P4 Review and waiting states (V5):** independent read-only reviewer by default, evidence/checks/limitations, durable questions and approvals, bounded review cycles and user acceptance.
+- [ ] **P5 Process ownership and recovery (V6/S5):** durable intent and gated child launch, platform-specific identity and orphan reconciliation, no replay when outcome is ambiguous. Fault-inject each crash boundary.
+- [ ] **P6 Provider environment (V3/A1):** minimal per-adapter environment and credential isolation, independently optional providers, explicit capability/auth failures. Test that secrets do not leak to unrelated children or logs.
 
 ## M1 — Agent and project capability
 
