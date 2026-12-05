@@ -9,6 +9,7 @@
  * no test exercised the rejection branches.
  */
 import { describe, it, expect, afterEach } from 'vitest';
+import { connect } from 'node:net';
 import type { FastifyInstance } from 'fastify';
 import { createServer } from '../../src/server/index.js';
 
@@ -19,8 +20,8 @@ afterEach(async () => {
   server = undefined;
 });
 
-async function build(): Promise<FastifyInstance> {
-  server = await createServer();
+async function build(options?: Parameters<typeof createServer>[0]): Promise<FastifyInstance> {
+  server = await createServer(options);
   return server;
 }
 
@@ -59,6 +60,31 @@ describe('Host validation (DNS-rebinding protection)', () => {
       headers: { host: '127.0.0.2:3000' },
     });
     expect(res.statusCode).toBe(403);
+  });
+
+  it('rejects a request without a Host header (HTTP/1.0)', async () => {
+    const s = await build({ clientDir: null });
+    await s.listen({ port: 0, host: '127.0.0.1' });
+    const address = s.server.address();
+    const port = typeof address === 'object' && address !== null ? address.port : -1;
+
+    // HTTP/1.0 permits omitting Host; the guard must still fail closed.
+    const response = await new Promise<string>((resolve, reject) => {
+      const socket = connect({ port, host: '127.0.0.1' }, () => {
+        socket.write('GET /health HTTP/1.0\r\n\r\n');
+      });
+      let data = '';
+      socket.on('data', (chunk) => {
+        data += chunk.toString();
+      });
+      socket.on('end', () => resolve(data));
+      socket.on('error', reject);
+    });
+    expect(response).toContain('403');
+    expect(response).toContain('invalid_host');
+
+    await s.close();
+    server = undefined;
   });
 });
 

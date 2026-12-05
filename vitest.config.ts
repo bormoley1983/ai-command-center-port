@@ -20,6 +20,10 @@ export default defineConfig({
       provider: 'v8',
       reporter: ['text', 'json', 'json-summary', 'html', 'lcov'],
       reportsDirectory: './coverage',
+      // Instrument every production source file, including ones no test
+      // imports yet (F0 review item 7): unimported files surface in the
+      // report at 0% and fail the per-module gate instead of hiding.
+      all: true,
       include: ['src/**/*.ts'],
       exclude: [
         'src/**/*.test.ts',
@@ -30,12 +34,12 @@ export default defineConfig({
         // rather than dropped silently.
         'src/client/**/*',
         'src/**/types.ts',
-        // Server entry: the module-guarded listen/exit/signal paths only
-        // run in a real process. The request hooks and routes it wires up
-        // ARE measured (tests/integration/security.test.ts + route tests);
-        // the compiled entry itself is exercised by `npm run smoke:dist`
-        // (scripts/smoke-dist.mjs) in CI on all three platforms.
-        'src/server/index.ts',
+        // The server entry IS measured (F0 review item 7): startup,
+        // shutdown and main-module detection are testable injected code
+        // (tests/integration/server-entry.test.ts); the only unmeasured
+        // statement is the isMainModule() guard body, which runs
+        // exclusively in a real process and is exercised by
+        // `npm run smoke:dist` in CI on all three platforms.
       ],
       thresholds: {
         lines: 90,

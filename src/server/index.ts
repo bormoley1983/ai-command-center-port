@@ -13,18 +13,6 @@ import { logger, loggerOptions } from './logger.js';
 import { isLoopbackHostname, parseHostHeader, explicitBindAddress } from './loopback.js';
 import { sendError, mapErrorToEnvelope } from './errors.js';
 
-function isMainModule(): boolean {
-  const argv1 = process.argv[1];
-  if (!argv1) {
-    return false;
-  }
-  try {
-    return realpathSync.native(argv1) === realpathSync.native(fileURLToPath(import.meta.url));
-  } catch {
-    return false;
-  }
-}
-
 /** Baseline security headers on every response, including 403/404s. */
 function registerSecurityHeaders(server: FastifyInstance): void {
   server.addHook('onSend', async (_request, reply) => {
@@ -138,56 +126,142 @@ export async function createServer(options: CreateServerOptions = {}): Promise<F
   return server;
 }
 
+// ---------------------------------------------------------------------------
+// Process entry (F0 review item 7): startup, shutdown and main-module
+// detection are testable, injected code — the entry file is no longer
+// excluded from coverage. The only statement that runs exclusively in a
+// real process is the isMainModule() guard at the bottom; the compiled
+// entry itself is exercised by `npm run smoke:dist` on all platforms.
+// ---------------------------------------------------------------------------
+
+/** True when this module was launched directly as the process entry. */
+export function isMainModule(): boolean {
+  const argv1 = process.argv[1];
+  if (!argv1) {
+    return false;
+  }
+  try {
+    return realpathSync.native(argv1) === realpathSync.native(fileURLToPath(import.meta.url));
+  } catch {
+    return false;
+  }
+}
+
+export interface StartServerOptions {
+  /** Bind port override (tests use an OS-assigned free port). */
+  port?: number;
+  /** Bind host override (defaults to the explicit loopback bind from config). */
+  host?: string;
+}
+
+/**
+ * Create the server, bind an explicit loopback address and start
+ * listening. config.parseConfig has already rejected non-loopback HOST
+ * values in every mode; the HTTP Host/Origin checks stay independent of
+ * the binding.
+ */
+export async function startServer(options: StartServerOptions = {}): Promise<FastifyInstance> {
+  const server = await createServer();
+  const bindHost = options.host ?? explicitBindAddress(config.host);
+  const port = options.port ?? config.port;
+  await server.listen({ port, host: bindHost });
+  logger.info(`Server listening on http://${bindHost}:${port}`);
+  return server;
+}
+
+export type ExitFn = (code: number) => void;
+
+export interface ShutdownDeps {
+  /** Process-exit override (tests inject a spy instead of exiting). */
+  exit?: ExitFn;
+}
+
+/**
+ * Graceful shutdown: stop accepting connections, let in-flight requests
+ * finish, then exit. (F6 extends this with interrupted-work
+ * reconciliation; F0 only needs clean process termination.) A second
+ * signal while shutting down is ignored.
+ */
+export function createShutdownHandler(
+  server: FastifyInstance,
+  deps: ShutdownDeps = {},
+): (signal: NodeJS.Signals) => void {
+  const exit: ExitFn =
+    deps.exit ??
+    ((code: number): void => {
+      process.exit(code);
+    });
+  let shuttingDown = false;
+  return (signal: NodeJS.Signals): void => {
+    if (shuttingDown) {
+      return;
+    }
+    shuttingDown = true;
+    logger.info({ signal }, 'Shutdown signal received; closing server');
+    server
+      .close()
+      .then(() => {
+        logger.info('Server closed; exiting');
+        exit(0);
+      })
+      .catch((err: unknown) => {
+        logger.error({ err }, 'Error during shutdown');
+        exit(1);
+      });
+  };
+}
+
+/**
+ * Install SIGINT/SIGTERM shutdown handlers. Returns a disposer that
+ * removes them again (tests use it to avoid polluting the runner's
+ * process listeners).
+ */
+export function installShutdownHandlers(
+  server: FastifyInstance,
+  deps: ShutdownDeps = {},
+): () => void {
+  const handler = createShutdownHandler(server, deps);
+  process.on('SIGINT', handler);
+  process.on('SIGTERM', handler);
+  return () => {
+    process.off('SIGINT', handler);
+    process.off('SIGTERM', handler);
+  };
+}
+
+export interface RunMainDeps {
+  start?: () => Promise<FastifyInstance>;
+  install?: (server: FastifyInstance, deps: ShutdownDeps) => () => void;
+  exit?: ExitFn;
+}
+
+/**
+ * Process entry sequence: start the server, install shutdown handlers.
+ * Failures are logged and exit non-zero. Returns the started server
+ * (undefined when startup failed) so tests can close it. Every side
+ * effect is injectable, so this is fully testable
+ * (tests/integration/server-entry.test.ts).
+ */
+export async function runMain(deps: RunMainDeps = {}): Promise<FastifyInstance | undefined> {
+  const start = deps.start ?? ((): Promise<FastifyInstance> => startServer());
+  const install = deps.install ?? installShutdownHandlers;
+  const exit: ExitFn =
+    deps.exit ??
+    ((code: number): void => {
+      process.exit(code);
+    });
+  try {
+    const server = await start();
+    install(server, { exit });
+    return server;
+  } catch (err) {
+    logger.error(err);
+    exit(1);
+    return undefined;
+  }
+}
+
 // Start server if running directly
 if (isMainModule()) {
-  const start = async (): Promise<void> => {
-    let server: FastifyInstance | undefined;
-    try {
-      server = await createServer();
-
-      // config.parseConfig has already rejected non-loopback HOST values in
-      // every mode; bind an explicit loopback address (never 0.0.0.0) and
-      // keep the Host/Origin request checks independent of the binding.
-      const bindHost = explicitBindAddress(config.host);
-      await server.listen({
-        port: config.port,
-        host: bindHost,
-      });
-
-      logger.info(`Server listening on http://${bindHost}:${config.port}`);
-    } catch (err) {
-      if (server) {
-        server.log.error(err);
-      } else {
-        logger.error(err);
-      }
-      process.exit(1);
-    }
-
-    // Graceful shutdown: stop accepting connections, let in-flight requests
-    // finish, then exit. (F6 extends this with interrupted-work
-    // reconciliation; F0 only needs clean process termination.)
-    let shuttingDown = false;
-    const shutdown = (signal: NodeJS.Signals): void => {
-      if (shuttingDown) {
-        return;
-      }
-      shuttingDown = true;
-      logger.info({ signal }, 'Shutdown signal received; closing server');
-      server
-        ?.close()
-        .then(() => {
-          logger.info('Server closed; exiting');
-          process.exit(0);
-        })
-        .catch((err: unknown) => {
-          logger.error({ err }, 'Error during shutdown');
-          process.exit(1);
-        });
-    };
-    process.on('SIGINT', () => shutdown('SIGINT'));
-    process.on('SIGTERM', () => shutdown('SIGTERM'));
-  };
-
-  start();
+  void runMain();
 }
