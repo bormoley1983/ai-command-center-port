@@ -12,7 +12,7 @@
  * Backup strategy: `VACUUM INTO ?` (online backup, verified in F0).
  * `serialize()/deserialize()` was found unreliable in Node 26 and is not used.
  */
-import { copyFileSync, mkdirSync, rmSync, statSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, renameSync, rmSync, statSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, resolve } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
@@ -130,8 +130,9 @@ export function execWalWithRetry(db: DatabaseSync, deadlineMs: number): void {
 /**
  * Run one pragma-setup stage, attributing failures to the stage and
  * preserving the SQLite error code and underlying cause.
+ * Exported for unit tests (tests/unit/database-init.test.ts).
  */
-function runInitStage(stage: string, fn: () => void): void {
+export function runInitStage(stage: string, fn: () => void): void {
   try {
     fn();
   } catch (err) {
@@ -230,17 +231,235 @@ export function backupDatabase(source: AppDatabase, targetPath: string): void {
 }
 
 /**
- * Restore a backup file over the live database path. The source database must
- * be closed first. Refuses non-file sources and clears stale WAL/SHM
- * sidecars so the restored file opens cleanly.
+ * Restore a verified backup over the live database path.
+ *
+ * Safety contract (F0 review item 4) — a failed restore must never discard
+ * committed data:
+ * - The backup is staged beside the target and validated read-only
+ *   (integrity_check + schema/migration metadata) BEFORE anything is
+ *   touched; an invalid backup never reaches the target.
+ * - The target must be exclusively accessible: a live write lock is
+ *   refused. A corrupt target is replaceable (that is the recovery path).
+ * - The original database and its WAL/SHM sidecars are moved aside (never
+ *   deleted) until the replacement rename succeeds; any replacement
+ *   failure rolls the original back into place.
+ * - Stale sidecars of the replaced database are removed only after the
+ *   replacement is in place.
+ *
+ * The source database must be closed before restoring. Backups are
+ * expected to be `VACUUM INTO` output (a consistent single file).
  */
 export function restoreDatabase(backupPath: string, targetPath: string): void {
-  const stats = statSync(backupPath);
-  if (!stats.isFile()) {
-    throw new Error(`Backup source is not a file: ${backupPath}`);
+  const resolvedTarget = resolve(targetPath);
+  const stagedPath = `${resolvedTarget}.restore-staged`;
+  const savedPath = `${resolvedTarget}.pre-restore`;
+  const sidecarSuffixes = ['-wal', '-shm'] as const;
+
+  // Clear leftovers from a previously crashed restore.
+  rmSync(stagedPath, { force: true });
+  rmSync(savedPath, { force: true });
+
+  runRestoreStage('source-check', () => {
+    const stats = statSync(backupPath);
+    if (!stats.isFile()) {
+      throw new Error(`Backup source is not a file: ${backupPath}`);
+    }
+  });
+
+  try {
+    runRestoreStage('staging', () => {
+      mkdirSync(dirname(resolvedTarget), { recursive: true });
+      copyFileSync(backupPath, stagedPath);
+    });
+    runRestoreStage('validation', () => {
+      validateBackupFile(stagedPath);
+    });
+    runRestoreStage('exclusivity', () => {
+      assertTargetExclusivelyAccessible(resolvedTarget);
+    });
+  } catch (err) {
+    // Nothing has touched the target yet; drop the staged copy.
+    rmSync(stagedPath, { force: true });
+    throw err;
   }
-  copyFileSync(backupPath, targetPath);
-  for (const suffix of ['-wal', '-shm']) {
-    rmSync(targetPath + suffix, { force: true });
+
+  let movedAside = false;
+  try {
+    if (existsSync(resolvedTarget)) {
+      runRestoreStage('move-aside', () => {
+        renameSync(resolvedTarget, savedPath);
+        movedAside = true;
+        for (const suffix of sidecarSuffixes) {
+          const sidecar = resolvedTarget + suffix;
+          if (existsSync(sidecar)) {
+            renameSync(sidecar, savedPath + suffix);
+          }
+        }
+      });
+    }
+    runRestoreStage('replace', () => {
+      renameSync(stagedPath, resolvedTarget);
+    });
+  } catch (err) {
+    if (movedAside) {
+      // Rollback: put the original (and its sidecars) back.
+      let rollbackOk = false;
+      let rollbackErr: unknown;
+      try {
+        if (existsSync(resolvedTarget)) {
+          rmSync(resolvedTarget, { force: true });
+        }
+        renameSync(savedPath, resolvedTarget);
+        for (const suffix of sidecarSuffixes) {
+          const savedSidecar = savedPath + suffix;
+          if (existsSync(savedSidecar)) {
+            renameSync(savedSidecar, resolvedTarget + suffix);
+          }
+        }
+        rollbackOk = true;
+      } catch (e) {
+        rollbackErr = e;
+      }
+      if (rollbackOk) {
+        rmSync(stagedPath, { force: true });
+        throw new Error(
+          `Restore replacement failed; the previous database was restored to ${resolvedTarget}: ${restoreMessage(err)}`,
+          { cause: err },
+        );
+      }
+      // Keep both artifacts for manual recovery.
+      throw new Error(
+        `Restore replacement failed AND rollback failed — manual recovery required. ` +
+          `Original database: ${savedPath}. Validated backup: ${stagedPath}. ` +
+          `Underlying error: ${restoreMessage(err)}; rollback error: ${restoreMessage(rollbackErr)}`,
+        { cause: err },
+      );
+    }
+    rmSync(stagedPath, { force: true });
+    throw new Error(
+      `Restore failed during replacement; the existing database was not touched: ${restoreMessage(err)}`,
+      { cause: err },
+    );
   }
+
+  // Success: the replacement is in place. Drop the saved original and stale
+  // sidecars. Cleanup failures must not fail the restore — the target is
+  // already correct; worst case a .pre-restore file remains behind.
+  try {
+    rmSync(savedPath, { force: true });
+    for (const suffix of sidecarSuffixes) {
+      rmSync(savedPath + suffix, { force: true });
+    }
+  } catch {
+    // Intentionally swallowed (see above).
+  }
+}
+
+function restoreMessage(err: unknown): string {
+  if (err instanceof Error) {
+    return err.message;
+  }
+  if (
+    err !== null &&
+    typeof err === 'object' &&
+    'message' in err &&
+    typeof (err as { message?: unknown }).message === 'string'
+  ) {
+    return (err as { message: string }).message;
+  }
+  return String(err);
+}
+
+function runRestoreStage(stage: string, fn: () => void): void {
+  try {
+    fn();
+  } catch (err) {
+    throw new Error(`Restore failed at stage "${stage}": ${restoreMessage(err)}`, { cause: err });
+  }
+}
+
+/**
+ * Open a candidate backup read-only and verify integrity plus the expected
+ * schema/migration metadata. A corrupt or foreign file fails here — before
+ * the target is touched.
+ */
+function validateBackupFile(path: string): void {
+  const db = new DatabaseSyncCtor(path, { readOnly: true });
+  try {
+    const integrity = db.prepare('PRAGMA integrity_check').get() as
+      { integrity_check?: string } | undefined;
+    if (integrity?.integrity_check !== 'ok') {
+      throw new Error(`integrity_check did not return ok (got ${JSON.stringify(integrity)})`);
+    }
+    // The schema must be queryable; if the database carries migration
+    // records, they must be readable and well-shaped.
+    db.prepare('SELECT COUNT(*) AS c FROM sqlite_master').get();
+    const tables = db
+      .prepare(
+        "SELECT COUNT(*) AS c FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations'",
+      )
+      .get() as { c?: number } | undefined;
+    if ((tables?.c ?? 0) > 0) {
+      db.prepare('SELECT version, checksum FROM schema_migrations').all();
+    }
+  } finally {
+    db.close();
+  }
+}
+
+/**
+ * Refuse to replace a target another process is actively writing. A corrupt
+ * target (not a database) is replaceable — restoring over it is the
+ * recovery path; anything else unexpected is refused.
+ */
+function assertTargetExclusivelyAccessible(path: string): void {
+  if (!existsSync(path)) {
+    return;
+  }
+  let db: DatabaseSync;
+  try {
+    db = new DatabaseSyncCtor(path);
+  } catch (err) {
+    if (isCorruptTargetError(err)) {
+      // Corrupt/unreadable target: replacement is the recovery path.
+      return;
+    }
+    throw new Error(`Restore target could not be opened: ${restoreMessage(err)}`, { cause: err });
+  }
+  try {
+    db.exec('PRAGMA busy_timeout = 250');
+    db.exec('BEGIN IMMEDIATE');
+    db.exec('ROLLBACK');
+  } catch (err) {
+    // A corrupt target can surface here instead of at open: the file header
+    // is only validated at the first file-touching statement, and the open
+    // may succeed lazily. Restoring over it is still the recovery path.
+    if (isCorruptTargetError(err)) {
+      return;
+    }
+    throw new Error(
+      `Restore target is not exclusively accessible — close all connections to ${path} and retry: ${restoreMessage(err)}`,
+      { cause: err },
+    );
+  } finally {
+    try {
+      db.close();
+    } catch {
+      // Best-effort close of the probe connection.
+    }
+  }
+}
+
+/**
+ * True for errors saying the target file is not a usable database
+ * (26 = SQLITE_NOTADB, also used for encrypted files; 11 = SQLITE_CORRUPT).
+ * Exported for unit tests (tests/unit/database-init.test.ts).
+ */
+export function isCorruptTargetError(err: unknown): boolean {
+  const code = (err as { errcode?: number } | null)?.errcode;
+  return (
+    code === 26 ||
+    code === 11 ||
+    /not a database|malformed|encrypted|corrupt/i.test(restoreMessage(err))
+  );
 }

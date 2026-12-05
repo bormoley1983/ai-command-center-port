@@ -9,7 +9,12 @@
  */
 import { describe, it, expect } from 'vitest';
 import type { DatabaseSync } from 'node:sqlite';
-import { execWalWithRetry, isTransientLockError } from '../../src/server/db/database.js';
+import {
+  execWalWithRetry,
+  isTransientLockError,
+  isCorruptTargetError,
+  runInitStage,
+} from '../../src/server/db/database.js';
 
 interface FakeHandles {
   db: DatabaseSync;
@@ -102,6 +107,12 @@ describe('execWalWithRetry', () => {
     expect(() => execWalWithRetry(fake.db, 1000)).toThrow(/did not become WAL/);
     expect(fake.attempts()).toBe(1);
   });
+
+  it('throws when the pragma returns no row at all', () => {
+    const fake = fakeHandles(() => undefined);
+    expect(() => execWalWithRetry(fake.db, 1000)).toThrow(/did not become WAL/);
+    expect(fake.attempts()).toBe(1);
+  });
 });
 
 describe('isTransientLockError', () => {
@@ -125,5 +136,61 @@ describe('isTransientLockError', () => {
     expect(isTransientLockError(sqliteError('table widgets already exists', 1))).toBe(false);
     expect(isTransientLockError({ errcode: 26, message: 'file is not a database' })).toBe(false);
     expect(isTransientLockError({})).toBe(false);
+  });
+});
+
+describe('isCorruptTargetError', () => {
+  it('is true for NOTADB and CORRUPT result codes', () => {
+    expect(isCorruptTargetError(sqliteError('file is not a database', 26))).toBe(true);
+    expect(isCorruptTargetError(sqliteError('database disk image is malformed', 11))).toBe(true);
+    expect(isCorruptTargetError({ errcode: 26 })).toBe(true);
+  });
+
+  it('is true for corrupt/encrypted messages even without a result code', () => {
+    expect(isCorruptTargetError(new Error('file is not a database'))).toBe(true);
+    expect(isCorruptTargetError({ message: 'file is encrypted or is not a database' })).toBe(true);
+  });
+
+  it('is false for busy, other errors, and non-objects', () => {
+    expect(isCorruptTargetError(sqliteError('database is locked', 5))).toBe(false);
+    expect(isCorruptTargetError(new Error('disk I/O error'))).toBe(false);
+    expect(isCorruptTargetError(null)).toBe(false);
+    expect(isCorruptTargetError('unexpected failure')).toBe(false);
+  });
+});
+
+describe('runInitStage', () => {
+  it('attributes failures to the stage with the SQLite code and cause', () => {
+    const cause = Object.assign(new Error('sqlite boom'), { errcode: 5 });
+    expect(() =>
+      runInitStage('journal_mode=WAL', (): void => {
+        throw cause;
+      }),
+    ).toThrow(/stage "journal_mode=WAL"/);
+    try {
+      runInitStage('journal_mode=WAL', (): void => {
+        throw cause;
+      });
+    } catch (err) {
+      expect((err as Error).message).toMatch(/SQLite code 5/);
+      expect((err as Error).cause).toBe(cause);
+    }
+  });
+
+  it('handles errors without a result code', () => {
+    expect(() =>
+      runInitStage('x', (): void => {
+        throw new Error('plain failure');
+      }),
+    ).toThrow(/SQLite code \(none\)/);
+  });
+
+  it('handles non-Error throws', () => {
+    expect(() =>
+      runInitStage('x', (): void => {
+        // biome-ignore lint: deliberately throwing a non-Error
+        throw 'bare string';
+      }),
+    ).toThrow(/bare string/);
   });
 });

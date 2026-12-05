@@ -13,8 +13,18 @@
  * Crash recovery and simultaneous-start behavior are covered by
  * tests/integration/crash-recovery.test.ts (real process kills).
  */
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { mkdtempSync, rmSync, existsSync, writeFileSync } from 'node:fs';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import {
+  mkdtempSync,
+  rmSync,
+  existsSync,
+  writeFileSync,
+  readFileSync,
+  copyFileSync,
+  renameSync,
+  mkdirSync,
+} from 'node:fs';
+import type { PathLike } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -37,6 +47,21 @@ import {
 } from '../../src/server/db/migrations.js';
 import { baselineMigration, allMigrations } from '../../src/server/db/migrations-baseline.js';
 import { concurrencyMigrations } from '../fixtures/migrations-concurrency.js';
+
+// Fault-injection harness for the restore tests (F0 review item 4): wrap
+// the three fs operations restoreDatabase relies on in spies around the
+// real implementations so individual tests can force failures at staging,
+// replacement and cleanup. Every other test in this file runs on the real
+// implementations by default.
+vi.mock('node:fs', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs')>();
+  return {
+    ...actual,
+    copyFileSync: vi.fn(actual.copyFileSync),
+    renameSync: vi.fn(actual.renameSync),
+    rmSync: vi.fn(actual.rmSync),
+  };
+});
 
 let dir: string;
 let dbPath: string;
@@ -313,6 +338,369 @@ describe('backup and restore', () => {
   it('refuses to restore from a non-file source', () => {
     app = openDatabase({ path: dbPath });
     expect(() => restoreDatabase(dir, join(dir, 'x.db'))).toThrow(/not a file/);
+  });
+
+  // Restore safety (F0 review item 4): a failed restore must never discard
+  // committed data. The helpers below inject failures into the fs calls
+  // restoreDatabase makes, via the node:fs mock at the top of this file.
+
+  async function resetFsMocks(): Promise<void> {
+    const actualFs = await vi.importActual<typeof import('node:fs')>('node:fs');
+    vi.mocked(copyFileSync).mockImplementation(actualFs.copyFileSync as typeof copyFileSync);
+    vi.mocked(renameSync).mockImplementation(actualFs.renameSync as typeof renameSync);
+    vi.mocked(rmSync).mockImplementation(actualFs.rmSync as typeof rmSync);
+  }
+
+  /** Create a valid backup at `bakPath` holding one row in `table`. */
+  function makeBackup(bakPath: string, table: string, value: string): void {
+    const source = openDatabase({ path: join(dir, `${table}-source.db`) });
+    source.db.exec(`CREATE TABLE ${table} (v TEXT)`);
+    source.statement(`INSERT INTO ${table} (v) VALUES (?)`).run(value);
+    backupDatabase(source, bakPath);
+    source.close();
+  }
+
+  it('restores over an existing database and leaves no staging artifacts', () => {
+    // Target with its own (different) content.
+    app = openDatabase({ path: dbPath });
+    app.db.exec('CREATE TABLE current_data (v TEXT)');
+    app.statement('INSERT INTO current_data (v) VALUES (?)').run('old-current');
+    app.close();
+    app = undefined;
+
+    const bakPath = join(dir, 'restore-src.db');
+    makeBackup(bakPath, 'restored', 'from-backup');
+
+    restoreDatabase(bakPath, dbPath);
+
+    const restored = openDatabase({ path: dbPath });
+    app = restored;
+    const rows = restored.statement<{ v: string }>('SELECT v FROM restored').all();
+    expect(rows.map((r) => r.v)).toEqual(['from-backup']);
+    // Full replacement, not a merge: the old table is gone.
+    const stale = restored
+      .statement<{ c: number }>(
+        "SELECT COUNT(*) AS c FROM sqlite_master WHERE name = 'current_data'",
+      )
+      .get()!;
+    expect(stale.c).toBe(0);
+    // No staging or saved-original artifacts remain.
+    expect(existsSync(`${dbPath}.restore-staged`)).toBe(false);
+    expect(existsSync(`${dbPath}.pre-restore`)).toBe(false);
+  });
+
+  it('refuses an invalid backup and leaves the target untouched', () => {
+    app = openDatabase({ path: dbPath });
+    app.db.exec('CREATE TABLE keep (v TEXT)');
+    app.statement('INSERT INTO keep (v) VALUES (?)').run('committed');
+    app.close();
+    app = undefined;
+
+    const badBackup = join(dir, 'garbage.db');
+    writeFileSync(badBackup, 'this is not a SQLite database');
+
+    expect(() => restoreDatabase(badBackup, dbPath)).toThrow(/validation/);
+
+    // The target still opens with its committed data, and no staged copy
+    // was left behind.
+    const reopened = openDatabase({ path: dbPath });
+    app = reopened;
+    expect(reopened.statement<{ v: string }>('SELECT v FROM keep').all()).toEqual([
+      { v: 'committed' },
+    ]);
+    expect(existsSync(`${dbPath}.restore-staged`)).toBe(false);
+  });
+
+  it('refuses a target that another connection holds open for writing', () => {
+    app = openDatabase({ path: dbPath });
+    app.db.exec('CREATE TABLE keep (v TEXT)');
+    app.db.exec('BEGIN IMMEDIATE');
+    app.statement('INSERT INTO keep (v) VALUES (?)').run('locked');
+
+    const bakPath = join(dir, 'src.db');
+    makeBackup(bakPath, 'fresh', 'unused');
+
+    expect(() => restoreDatabase(bakPath, dbPath)).toThrow(/exclusively accessible/);
+
+    // Commit (not roll back) so the row is durable committed data that the
+    // untouched target must still contain.
+    app.db.exec('COMMIT');
+    app.close();
+    app = undefined;
+
+    // The target was not touched: its committed row is still there.
+    const reopened = openDatabase({ path: dbPath });
+    app = reopened;
+    expect(reopened.statement<{ v: string }>('SELECT v FROM keep').all()).toEqual([
+      { v: 'locked' },
+    ]);
+  });
+
+  it('replaces a corrupt target (the recovery path)', () => {
+    const bakPath = join(dir, 'src.db');
+    makeBackup(bakPath, 'recovered', 'rescued');
+
+    // Corrupt target: garbage where the database should be. Restoring over
+    // it is the documented recovery path, so it must not be refused.
+    writeFileSync(dbPath, 'corrupted bytes, not a database');
+
+    restoreDatabase(bakPath, dbPath);
+
+    const restored = openDatabase({ path: dbPath });
+    app = restored;
+    expect(restored.statement<{ v: string }>('SELECT v FROM recovered').all()).toEqual([
+      { v: 'rescued' },
+    ]);
+  });
+
+  it('keeps the target untouched when staging fails', async () => {
+    app = openDatabase({ path: dbPath });
+    app.db.exec('CREATE TABLE keep (v TEXT)');
+    app.statement('INSERT INTO keep (v) VALUES (?)').run('committed');
+    app.close();
+    app = undefined;
+
+    const bakPath = join(dir, 'src.db');
+    makeBackup(bakPath, 'fresh', 'unused');
+
+    try {
+      vi.mocked(copyFileSync).mockImplementationOnce(((): never => {
+        throw new Error('simulated staging failure');
+      }) as typeof copyFileSync);
+
+      expect(() => restoreDatabase(bakPath, dbPath)).toThrow(/staging/);
+    } finally {
+      await resetFsMocks();
+    }
+
+    const reopened = openDatabase({ path: dbPath });
+    app = reopened;
+    expect(reopened.statement<{ v: string }>('SELECT v FROM keep').all()).toEqual([
+      { v: 'committed' },
+    ]);
+    expect(existsSync(`${dbPath}.restore-staged`)).toBe(false);
+    expect(existsSync(`${dbPath}.pre-restore`)).toBe(false);
+  });
+
+  it('rolls the original back into place when the replacement rename fails', async () => {
+    const actualFs = await vi.importActual<typeof import('node:fs')>('node:fs');
+    const realRename = actualFs.renameSync;
+
+    app = openDatabase({ path: dbPath });
+    app.db.exec('CREATE TABLE keep (v TEXT)');
+    app.statement('INSERT INTO keep (v) VALUES (?)').run('original');
+    app.close();
+    app = undefined;
+
+    const bakPath = join(dir, 'src.db');
+    makeBackup(bakPath, 'fresh', 'from-backup');
+
+    try {
+      // Call 1 (target -> saved-original) runs for real; call 2 (staged ->
+      // target, the replacement rename) fails.
+      vi.mocked(renameSync)
+        .mockImplementationOnce(((from: PathLike, to: PathLike): void => {
+          realRename(from, to);
+        }) as typeof renameSync)
+        .mockImplementationOnce(((): never => {
+          throw new Error('simulated replace failure');
+        }) as typeof renameSync);
+
+      expect(() => restoreDatabase(bakPath, dbPath)).toThrow(/previous database was restored/);
+    } finally {
+      await resetFsMocks();
+    }
+
+    // The original database is back in place with its committed data.
+    const reopened = openDatabase({ path: dbPath });
+    app = reopened;
+    expect(reopened.statement<{ v: string }>('SELECT v FROM keep').all()).toEqual([
+      { v: 'original' },
+    ]);
+    expect(existsSync(`${dbPath}.restore-staged`)).toBe(false);
+    expect(existsSync(`${dbPath}.pre-restore`)).toBe(false);
+  });
+
+  it('still completes the restore when post-replace cleanup fails', async () => {
+    app = openDatabase({ path: dbPath });
+    app.db.exec('CREATE TABLE keep (v TEXT)');
+    app.statement('INSERT INTO keep (v) VALUES (?)').run('pre-restore-data');
+    app.close();
+    app = undefined;
+
+    const bakPath = join(dir, 'src.db');
+    makeBackup(bakPath, 'fresh', 'from-backup');
+
+    // Fail only the success-cleanup removal of the saved original (the
+    // third rmSync call: two leftover-cleanup calls run first). The
+    // restore itself must still succeed — the target is already correct.
+    let rmCalls = 0;
+    const actualFs = await vi.importActual<typeof import('node:fs')>('node:fs');
+    const realRm = actualFs.rmSync;
+    vi.mocked(rmSync).mockImplementation(((target: PathLike, options?: unknown): void => {
+      rmCalls += 1;
+      if (rmCalls > 2 && String(target).endsWith('.pre-restore')) {
+        throw new Error('simulated cleanup failure');
+      }
+      realRm(target, options as Parameters<typeof realRm>[1]);
+    }) as typeof rmSync);
+
+    try {
+      restoreDatabase(bakPath, dbPath);
+      const restored = openDatabase({ path: dbPath });
+      app = restored;
+      expect(restored.statement<{ v: string }>('SELECT v FROM fresh').all()).toEqual([
+        { v: 'from-backup' },
+      ]);
+    } finally {
+      await resetFsMocks();
+      // The swallowed cleanup failure may leave the saved original behind;
+      // remove it so the temp directory cleans up.
+      rmSync(`${dbPath}.pre-restore`, { force: true });
+    }
+  });
+
+  it('reports manual recovery when both replacement and rollback fail', async () => {
+    const actualFs = await vi.importActual<typeof import('node:fs')>('node:fs');
+    const realRename = actualFs.renameSync;
+
+    app = openDatabase({ path: dbPath });
+    app.db.exec('CREATE TABLE keep (v TEXT)');
+    app.statement('INSERT INTO keep (v) VALUES (?)').run('original');
+    app.close();
+    app = undefined;
+
+    const bakPath = join(dir, 'src.db');
+    makeBackup(bakPath, 'fresh', 'from-backup');
+
+    try {
+      // (1) target -> saved-original: real. (2) staged -> target: fails.
+      // (3) rollback saved -> target: also fails. Both artifacts must be
+      // kept for manual recovery.
+      vi.mocked(renameSync)
+        .mockImplementationOnce(((from: PathLike, to: PathLike): void => {
+          realRename(from, to);
+        }) as typeof renameSync)
+        .mockImplementationOnce(((): never => {
+          throw new Error('simulated replace failure');
+        }) as typeof renameSync)
+        .mockImplementationOnce(((): never => {
+          throw new Error('simulated rollback failure');
+        }) as typeof renameSync);
+
+      expect(() => restoreDatabase(bakPath, dbPath)).toThrow(/manual recovery required/);
+
+      // The original and the validated backup are preserved for recovery.
+      expect(existsSync(`${dbPath}.pre-restore`)).toBe(true);
+      expect(existsSync(`${dbPath}.restore-staged`)).toBe(true);
+    } finally {
+      await resetFsMocks();
+      rmSync(`${dbPath}.pre-restore`, { force: true });
+      rmSync(`${dbPath}.restore-staged`, { force: true });
+    }
+  });
+
+  it('fails cleanly when replacement fails and nothing was moved aside', async () => {
+    // Fresh target path: no move-aside happens, so a failed replacement
+    // rename must leave no artifacts and claim nothing was touched.
+    const freshTarget = join(dir, 'fresh-target.db');
+    const bakPath = join(dir, 'src.db');
+    makeBackup(bakPath, 'fresh', 'from-backup');
+
+    try {
+      vi.mocked(renameSync).mockImplementationOnce(((): never => {
+        throw new Error('simulated replace failure');
+      }) as typeof renameSync);
+
+      expect(() => restoreDatabase(bakPath, freshTarget)).toThrow(/was not touched/);
+    } finally {
+      await resetFsMocks();
+    }
+
+    expect(existsSync(`${freshTarget}.restore-staged`)).toBe(false);
+    expect(existsSync(freshTarget)).toBe(false);
+  });
+
+  it('moves stale sidecars aside with the original', () => {
+    // A target with leftover -wal/-shm files (e.g. from a crash): the
+    // restore must move the sidecars together with the database and leave
+    // no stale sidecars next to the restored file.
+    app = openDatabase({ path: dbPath });
+    app.db.exec('CREATE TABLE keep (v TEXT)');
+    app.statement('INSERT INTO keep (v) VALUES (?)').run('original');
+    app.close();
+    app = undefined;
+
+    // Simulate crash leftovers next to a closed database.
+    writeFileSync(`${dbPath}-wal`, 'dummy wal');
+    writeFileSync(`${dbPath}-shm`, 'dummy shm');
+
+    const bakPath = join(dir, 'src.db');
+    makeBackup(bakPath, 'fresh', 'from-backup');
+
+    restoreDatabase(bakPath, dbPath);
+
+    // No stale sidecars or saved artifacts remain next to the target
+    // (checked before reopening, which would legitimately recreate WAL
+    // sidecars for the restored file).
+    expect(existsSync(`${dbPath}-wal`)).toBe(false);
+    expect(existsSync(`${dbPath}-shm`)).toBe(false);
+    expect(existsSync(`${dbPath}.pre-restore`)).toBe(false);
+
+    const restored = openDatabase({ path: dbPath });
+    app = restored;
+    expect(restored.statement<{ v: string }>('SELECT v FROM fresh').all()).toEqual([
+      { v: 'from-backup' },
+    ]);
+  });
+
+  it('refuses a target that is not a regular file (directory)', () => {
+    const dirTarget = join(dir, 'target-directory');
+    mkdirSync(dirTarget);
+    const bakPath = join(dir, 'src.db');
+    makeBackup(bakPath, 'fresh', 'unused');
+
+    expect(() => restoreDatabase(bakPath, dirTarget)).toThrow(/could not be opened/);
+  });
+
+  it('refuses a backup that opens but fails integrity_check', () => {
+    // A backup whose pages are corrupted mid-file (header intact) opens but
+    // must fail validation on integrity_check — before the target is touched.
+    const source = openDatabase({ path: join(dir, 'payload-source.db') });
+    source.db.exec('CREATE TABLE payload (id INTEGER PRIMARY KEY, body TEXT)');
+    for (let i = 0; i < 50; i++) {
+      source
+        .statement('INSERT INTO payload (body) VALUES (?)')
+        .run(`row-${'x'.repeat(40)}-${String(i)}`);
+    }
+    const corruptBackup = join(dir, 'corrupt.db');
+    backupDatabase(source, corruptBackup);
+    source.close();
+
+    // Corrupt the cell-pointer array on page 2 (verified by probe: byte
+    // surgery here makes integrity_check fail while the file still opens;
+    // free-space offsets like +300 are NOT detected).
+    const buffer = readFileSync(corruptBackup);
+    const offset = 4096 + 16;
+    for (let i = 0; i < 64; i++) {
+      buffer[offset + i] = 0xff;
+    }
+    writeFileSync(corruptBackup, buffer);
+
+    // Target with committed data that must survive the refused restore.
+    app = openDatabase({ path: dbPath });
+    app.db.exec('CREATE TABLE keep (v TEXT)');
+    app.statement('INSERT INTO keep (v) VALUES (?)').run('committed');
+    app.close();
+    app = undefined;
+
+    expect(() => restoreDatabase(corruptBackup, dbPath)).toThrow(/validation|integrity/);
+
+    const reopened = openDatabase({ path: dbPath });
+    app = reopened;
+    expect(reopened.statement<{ v: string }>('SELECT v FROM keep').all()).toEqual([
+      { v: 'committed' },
+    ]);
   });
 });
 

@@ -232,10 +232,24 @@ npx playwright install-deps
 If you see "database is locked":
 
 ```bash
-# Stop all running instances
-# Delete lock file if it exists
-rm ./data/dev.sqlite-shm
-rm ./data/dev.sqlite-wal
+# 1. Stop all running instances — the usual cause is a second process
+#    (or a stale server) holding the write lock.
+#
+# 2. Do NOT delete the -wal/-shm files while the database may hold
+#    committed data: a live WAL can contain transactions that were
+#    committed but not yet checkpointed, and deleting it loses them.
+#
+# 3. After stopping the processes, let SQLite checkpoint and clean up
+#    the sidecars by opening and closing the database once:
+sqlite3 ./data/dev.sqlite "PRAGMA wal_checkpoint(TRUNCATE);"
+#
+# 4. Verify the database before trusting or replacing it:
+sqlite3 ./data/dev.sqlite "PRAGMA integrity_check;"
+#
+# 5. If the database is corrupt or lost, restore from a backup — the
+#    restore path validates the backup (integrity + schema metadata)
+#    before replacing anything, keeps the original until the
+#    replacement is verified, and rolls back on failure.
 ```
 
 ## Getting Help

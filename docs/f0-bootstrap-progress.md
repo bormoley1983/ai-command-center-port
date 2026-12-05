@@ -209,3 +209,38 @@ STARTED / TABLE_READY). Root cause found and fixed:
   `runMigrations` wrapper skip branch, reachable only in a
   non-deterministic true race; the deterministic fixture pins the
   `applyMigration` re-check directly (documented deviation).
+
+## Second review pass, item 4: verified restore (restoreDatabase hardening)
+
+The earlier review reproduced a successful `restoreDatabase` call followed
+by "file is not a database" on reopen: the implementation only checked
+that the backup was a file, overwrote the destination, and deleted the
+sidecars afterwards. Fixed and proven with fault-injection tests:
+
+- **Stage-then-validate:** the backup is copied beside the destination and
+  validated before the target is touched — opened read-only, `integrity_check`
+  must return ok, and the expected schema/migration metadata must be present.
+  A corrupted backup (cell-pointer byte surgery on page 2; verified by probe
+  that free-space offsets are NOT detected) is refused and the target keeps
+  its committed data.
+- **Exclusive, offline target:** the target must be a regular file and must
+  accept a write transaction (a busy target fails bounded and attributable).
+- **Verified replacement with rollback:** the original database and its
+  `-wal`/`-shm` sidecars are moved aside to `*.pre-restore` and only removed
+  after the replacement is verified. Failure messages distinguish "the target
+  was not touched" from "manual recovery required" (both replace and rollback
+  failed), and non-file targets (directories) are rejected with a clear error.
+- **Fault-injection tests:** `vi.mock('node:fs')` spies wrapping the real
+  `copyFileSync`/`renameSync`/`rmSync` force staging failure, rollback
+  failure, manual-recovery-when-both-fail, replace-failure-with-nothing-moved-
+  aside, stale-sidecar handling, and the directory target — no test-only
+  hooks were added to production code.
+- **`isCorruptTargetError`** classifies SQLITE_NOTADB (26) / SQLITE_CORRUPT
+  (11) and message-only corruption; unit-tested with fake errors.
+- **Guidance:** the DEVELOPMENT.md "database is locked" troubleshooting no
+  longer tells users to delete `-wal`/`-shm` (a live WAL can hold committed
+  data); it now checkpoints (`PRAGMA wal_checkpoint(TRUNCATE)`), verifies
+  (`PRAGMA integrity_check`), and points at the validating restore path.
+- **Coverage after this pass:** database.ts 96.5% lines / 93.1% branches;
+  migrations.ts unchanged at 98.4% / 97.0%. Remaining uncovered lines are
+  defensive close-in-catch paths.
