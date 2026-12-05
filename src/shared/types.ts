@@ -1,4 +1,9 @@
 // Shared types for AI Command Center Port
+//
+// Response envelopes here are the server/client contract. Error responses
+// must go through src/server/errors.ts (sendError) so the shape stays
+// consistent with the technical spec: a code, a user-facing message, a
+// correlation ID and retryability.
 
 export interface HealthResponse {
   status: 'ok' | 'degraded' | 'error';
@@ -13,10 +18,14 @@ export interface ApiInfo {
 }
 
 export interface ErrorResponse {
-  error: string;
+  /** Stable machine-readable code (e.g. "invalid_host", "not_found"). */
+  code: string;
+  /** Human-readable message; safe to show to the user. */
   message: string;
-  correlationId?: string;
-  retryable?: boolean;
+  /** Unique id for this error occurrence; quote it when reporting problems. */
+  correlationId: string;
+  /** Whether retrying the same request unchanged could succeed. */
+  retryable: boolean;
 }
 
 export interface PaginatedResponse<T> {

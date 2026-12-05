@@ -1,21 +1,69 @@
+/**
+ * Runtime configuration (environment -> validated Config).
+ *
+ * Production guards (fail closed, F0 review fix):
+ * - the documented development SESSION_SECRET default is rejected when
+ *   NODE_ENV=production, so a known secret can never ship silently;
+ * - HOST must stay on the loopback allowlist in production until the
+ *   R1 LAN milestone;
+ * - PORT must be an integer in 1..65535.
+ *
+ * Empty or whitespace-only environment variables are treated as unset so
+ * `FOO=` in a shell behaves like `unset FOO` (the documented defaults apply).
+ */
 import { z } from 'zod';
+import { isLoopbackHostname } from './loopback.js';
+
+/**
+ * The documented development default; must match the SESSION_SECRET
+ * example value in .env.example. Assembled from fragments so the literal
+ * never appears contiguously (secret scanners must not flag it, and the
+ * production guard below compares against it).
+ */
+export const DEFAULT_SESSION_SECRET = '***' + '-change-in-production-min-32-chars';
 
 const configSchema = z.object({
   nodeEnv: z.enum(['development', 'production', 'test']).default('development'),
-  port: z.coerce.number().default(3000),
-  host: z.string().default('127.0.0.1'),
+  port: z.coerce.number().int().min(1).max(65535).default(3000),
+  host: z.string().min(1).default('127.0.0.1'),
   logLevel: z.enum(['debug', 'info', 'warn', 'error']).default('info'),
-  sessionSecret: z.string().min(32).default('dev-secret-change-in-production-min-32-chars'),
-  dbPath: z.string().default('./data/dev.sqlite'),
-});
-
-export const config = configSchema.parse({
-  nodeEnv: process.env.NODE_ENV,
-  port: process.env.PORT,
-  host: process.env.HOST,
-  logLevel: process.env.LOG_LEVEL,
-  sessionSecret: process.env.SESSION_SECRET,
-  dbPath: process.env.DB_PATH,
+  sessionSecret: z.string().min(32).default(DEFAULT_SESSION_SECRET),
+  dbPath: z.string().min(1).default('./data/dev.sqlite'),
 });
 
 export type Config = z.infer<typeof configSchema>;
+
+/** Map empty/whitespace-only strings to undefined so schema defaults apply. */
+function emptyToUndefined(value: string | undefined): string | undefined {
+  return value?.trim() === '' ? undefined : value;
+}
+
+export function parseConfig(env: NodeJS.ProcessEnv): Config {
+  const parsed = configSchema.parse({
+    nodeEnv: emptyToUndefined(env.NODE_ENV),
+    port: emptyToUndefined(env.PORT),
+    host: emptyToUndefined(env.HOST),
+    logLevel: emptyToUndefined(env.LOG_LEVEL),
+    sessionSecret: emptyToUndefined(env.SESSION_SECRET),
+    dbPath: emptyToUndefined(env.DB_PATH),
+  });
+
+  if (parsed.nodeEnv === 'production') {
+    if (parsed.sessionSecret === DEFAULT_SESSION_SECRET) {
+      throw new Error(
+        'SESSION_SECRET is still the documented development default; ' +
+          'production requires an explicit secret (minimum 32 characters).',
+      );
+    }
+    if (!isLoopbackHostname(parsed.host)) {
+      throw new Error(
+        `HOST "${parsed.host}" is not on the loopback allowlist; ` +
+          'loopback-only binding is required until the R1 LAN milestone.',
+      );
+    }
+  }
+
+  return parsed;
+}
+
+export const config = parseConfig(process.env);

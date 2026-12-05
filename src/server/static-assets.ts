@@ -17,6 +17,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { FastifyInstance } from 'fastify';
 import fastifyStatic from '@fastify/static';
+import { sendError } from './errors.js';
 
 export interface StaticAssetsOptions {
   /** Directory containing the built client (index.html + assets/). */
@@ -69,10 +70,11 @@ export async function registerStaticAssets(
     // unmatched paths fall through to the SPA handler below.
   });
 
-  // Immutable caching for hashed build assets only.
+  // Immutable caching for hashed build assets only, and only for successful
+  // responses (a 404 under /assets/ must not be cached by browsers).
   server.addHook('onSend', async (request, reply, payload) => {
     const url = request.url.split('?')[0];
-    if (url.startsWith('/assets/')) {
+    if (url.startsWith('/assets/') && reply.statusCode >= 200 && reply.statusCode < 400) {
       reply.header('Cache-Control', IMMUTABLE_ASSET_CACHE);
     }
     return payload;
@@ -90,12 +92,6 @@ export async function registerStaticAssets(
       reply.type('text/html');
       return reply.sendFile('index.html');
     }
-    reply
-      .code(404)
-      .type('application/json')
-      .send({
-        code: 'not_found',
-        message: `No route for ${request.method} ${url}`,
-      });
+    sendError(reply, 404, 'not_found', `No route for ${request.method} ${url}`);
   });
 }

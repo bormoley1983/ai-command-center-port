@@ -1,4 +1,6 @@
 import { FastifyInstance } from 'fastify';
+import { VERSION } from '../version.js';
+import type { ApiInfo } from '../../shared/types.js';
 
 export async function apiRoutes(server: FastifyInstance): Promise<void> {
   server.register(async (api: FastifyInstance) => {
@@ -18,10 +20,10 @@ export async function apiRoutes(server: FastifyInstance): Promise<void> {
           },
         },
       },
-      async (_request, _reply) => {
+      async (_request, _reply): Promise<ApiInfo> => {
         return {
           name: 'AI Command Center Port',
-          version: '0.1.0',
+          version: VERSION,
           apiVersion: 'v1',
         };
       },

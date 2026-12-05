@@ -143,7 +143,11 @@ describe('registerStaticAssets', () => {
       url: '/api/v1/nope',
     });
     expect(response.statusCode).toBe(404);
-    expect(response.json()).toMatchObject({ code: 'not_found' });
+    expect(response.json()).toMatchObject({
+      code: 'not_found',
+      correlationId: expect.any(String),
+      retryable: false,
+    });
   });
 
   it('treats /health as API surface (typed 404, never the shell)', async () => {
@@ -152,7 +156,11 @@ describe('registerStaticAssets', () => {
     // typed 404 rather than the SPA shell.
     const response = await server.inject({ method: 'GET', url: '/health' });
     expect(response.statusCode).toBe(404);
-    expect(response.json()).toMatchObject({ code: 'not_found' });
+    expect(response.json()).toMatchObject({
+      code: 'not_found',
+      correlationId: expect.any(String),
+      retryable: false,
+    });
   });
 
   it('returns 404 for missing asset-like paths instead of the shell', async () => {

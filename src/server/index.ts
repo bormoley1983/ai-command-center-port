@@ -1,11 +1,13 @@
-import Fastify, { FastifyInstance } from 'fastify';
+import Fastify, { type FastifyInstance } from 'fastify';
 import cookie from '@fastify/cookie';
 import { realpathSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { config } from './config.js';
 import { registerRoutes } from './routes/index.js';
 import { registerStaticAssets, resolveClientDir } from './static-assets.js';
-import { logger } from './logger.js';
+import { logger, loggerOptions } from './logger.js';
+import { isLoopbackHostname, parseHostHeader } from './loopback.js';
+import { sendError } from './errors.js';
 
 function isMainModule(): boolean {
   const argv1 = process.argv[1];
@@ -19,48 +21,44 @@ function isMainModule(): boolean {
   }
 }
 
-export async function createServer(): Promise<FastifyInstance> {
-  const server = Fastify({
-    logger: {
-      level: config.logLevel,
-      transport: {
-        target: 'pino-pretty',
-        options: {
-          translateTime: 'HH:MM:ss Z',
-          ignore: 'pid,hostname',
-        },
-      },
-    },
+/** Baseline security headers on every response, including 403/404s. */
+function registerSecurityHeaders(server: FastifyInstance): void {
+  server.addHook('onSend', async (_request, reply) => {
+    reply.header('X-Content-Type-Options', 'nosniff');
+    reply.header('X-Frame-Options', 'DENY');
+    reply.header('Referrer-Policy', 'no-referrer');
+    reply.header(
+      'Content-Security-Policy',
+      "default-src 'self'; base-uri 'self'; frame-ancestors 'none'; object-src 'none'; form-action 'self'",
+    );
   });
+}
+
+export async function createServer(): Promise<FastifyInstance> {
+  const server = Fastify({ logger: loggerOptions });
 
   // Register plugins
   await server.register(cookie, {
     secret: config.sessionSecret,
   });
 
-  // Security headers
+  registerSecurityHeaders(server);
+
+  // Host/Origin validation: loopback-only binding guard (DNS-rebinding
+  // protection) and cross-origin rejection. Host parsing lives in
+  // loopback.ts so bracketed IPv6 ("[::1]:3000") is handled correctly.
   server.addHook('onRequest', async (request, reply) => {
-    // Validate Host header - loopback only
     const host = request.headers.host;
-    if (!host || !isLoopbackHost(host)) {
-      reply.code(403).send({
-        error: 'Invalid host',
-        message: 'Only loopback connections are allowed',
-      });
+    const hostname = host !== undefined ? parseHostHeader(host) : undefined;
+    if (hostname === undefined || !isLoopbackHostname(hostname)) {
+      sendError(reply, 403, 'invalid_host', 'Only loopback connections are allowed');
       return;
     }
 
-    // Validate Origin header for cross-origin protection
     const origin = request.headers.origin;
-    if (origin) {
-      const expectedOrigin = `http://${host}`;
-      if (origin !== expectedOrigin) {
-        reply.code(403).send({
-          error: 'Invalid origin',
-          message: 'Cross-origin requests are not allowed',
-        });
-        return;
-      }
+    if (origin && origin !== `http://${host}`) {
+      sendError(reply, 403, 'invalid_origin', 'Cross-origin requests are not allowed');
+      return;
     }
   });
 
@@ -77,16 +75,6 @@ export async function createServer(): Promise<FastifyInstance> {
   }
 
   return server;
-}
-
-function isLoopbackHost(host: string): boolean {
-  const hostname = host.split(':')[0];
-  return (
-    hostname === 'localhost' ||
-    hostname === '127.0.0.1' ||
-    hostname === '::1' ||
-    hostname === '[::1]'
-  );
 }
 
 // Start server if running directly
@@ -110,6 +98,30 @@ if (isMainModule()) {
       }
       process.exit(1);
     }
+
+    // Graceful shutdown: stop accepting connections, let in-flight requests
+    // finish, then exit. (F6 extends this with interrupted-work
+    // reconciliation; F0 only needs clean process termination.)
+    let shuttingDown = false;
+    const shutdown = (signal: NodeJS.Signals): void => {
+      if (shuttingDown) {
+        return;
+      }
+      shuttingDown = true;
+      logger.info({ signal }, 'Shutdown signal received; closing server');
+      server
+        ?.close()
+        .then(() => {
+          logger.info('Server closed; exiting');
+          process.exit(0);
+        })
+        .catch((err: unknown) => {
+          logger.error({ err }, 'Error during shutdown');
+          process.exit(1);
+        });
+    };
+    process.on('SIGINT', () => shutdown('SIGINT'));
+    process.on('SIGTERM', () => shutdown('SIGTERM'));
   };
 
   start();

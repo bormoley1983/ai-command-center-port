@@ -1,4 +1,6 @@
 import { FastifyInstance } from 'fastify';
+import { VERSION } from '../version.js';
+import type { HealthResponse } from '../../shared/types.js';
 
 export async function healthRoutes(server: FastifyInstance): Promise<void> {
   server.get(
@@ -17,11 +19,11 @@ export async function healthRoutes(server: FastifyInstance): Promise<void> {
         },
       },
     },
-    async (_request, _reply) => {
+    async (_request, _reply): Promise<HealthResponse> => {
       return {
         status: 'ok',
         timestamp: new Date().toISOString(),
-        version: '0.1.0',
+        version: VERSION,
       };
     },
   );
