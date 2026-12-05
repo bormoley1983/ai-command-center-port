@@ -22,7 +22,7 @@ MVP:
 - Per-project and per-task configuration for Git actions, including branch, commit and push permissions. Push approval is the default and automatic push may be explicitly enabled.
 - One user; browser access locally or over an explicitly enabled LAN connection. English UI, with localization support designed in.
 - Configurable project retention. Default: retain task history and full model conversations until deleted; provide deletion controls.
-- Runtime and concurrent agent-count limits at project/task scope; track cloud usage where available, without claiming a hard spending cap. Pause the affected task at a limit and ask the user to extend it.
+- Configurable runtime and concurrent agent-count limits at project/task scope; local model runtime and usage have no default limits. Track cloud usage where available, without claiming a hard spending cap. Pause the affected task at an applicable limit and ask the user to extend it.
 - Browser UI for approvals and questions with a visible pending count.
 
 Later: external plugin integrations, UI-managed Git credentials, OS credential-store UI for provider secrets, desktop or external notifications, source phone PWA and relay interoperability, workspace import, configurable tracking/committing of the progress log, broader routing rules, headless/server deployment and possible llama.cpp integration. The existing phone/relay contracts are references, not MVP requirements. LiteLLM may connect to local or cloud providers; the user controls model routing and data disclosure.
@@ -46,7 +46,7 @@ Minimum run lifecycle: draft → planning → awaiting plan approval → executi
 ## 5. Orchestration and parallel work
 
 1. The coordinator creates a plan, tasks, assignments and proposed agent roles. Display provider/model, access modes, concurrency/runtime limits and anticipated Git actions where known.
-2. The user approves the plan. The coordinator may then adjust work and delegate autonomously within the approved project budget and access policy. The enforceable MVP budget comprises runtime and concurrent agent count; usage/cost is informational if available. Changes exceeding access, execution or limit boundaries require approval or pause.
+2. The user approves the plan. The coordinator may then adjust work and delegate autonomously within the approved project budget and access policy. The enforceable MVP budget comprises applicable runtime and concurrent agent-count limits; local model runtime and usage have no default limits. Usage/cost is informational if available. Changes exceeding access, execution or limit boundaries require approval or pause.
 3. Use separate Git worktrees for parallel agents where possible. For non-Git projects use staged copies. Track ownership and base revision, prevent overlapping changes from silently overwriting one another and integrate through the coordinator.
 4. A designated agent may attempt merge-conflict resolution. Record the resolution and require user review. Do not silently discard conflicting work.
 5. Run at least one independent review by default; configurable further review cycles follow. User accepts or rejects the final result.
@@ -110,3 +110,6 @@ A targeted comparison is recorded in [source comparison](source-comparison.md), 
 ## 14. Source implementation reuse
 
 Follow the [source reuse plan](source-reuse.md): use Git worktrees and Git's merge implementation; adapt relevant upstream write-plan contracts, agent protocol cases, review templates and test scenarios; evaluate selective reuse of the upstream browser UI through a measured spike. Translate the source's Swift orchestration and safety algorithms into the chosen cross-platform core rather than requiring a macOS-only Swift build. Preserve source provenance and applicable notices. Source PWA/relay compatibility and workspace import remain later goals. Every candidate must pass platform, security and behavior tests before adoption.
+## 15. First-deliverable decisions
+
+The more detailed [first-deliverable specification](first-deliverable-spec.md) incorporates the owner Q&A, including metrics, local authentication, patch approval, review-loop limits and local unlimited runtime/usage defaults. It supersedes earlier first-slice descriptions where they differ; broader MVP milestones remain as described here.

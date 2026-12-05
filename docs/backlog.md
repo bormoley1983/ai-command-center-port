@@ -12,6 +12,8 @@ The agreed scope is in the [specification](specification.md); the [port map](por
 
 ## M0 — First usable vertical slice
 
+Use the detailed [first-deliverable specification and patch breakdown](first-deliverable-spec.md) for current scope and acceptance; it includes local account setup, proposed-workspace command approvals, Git/non-Git support, metrics and review loops.
+
 - [ ] **V1 Bootstrap:** select and document Node version, package manager, web/server frameworks and storage; create a reproducible developer setup and CI on Windows, Linux and macOS.
 - [ ] **V2 Core project and board:** create a local-folder project, area and card; persist lifecycle, history and settings; provide authenticated localhost access and a minimal responsive UI.
 - [ ] **V3 LiteLLM integration:** configure one separately managed endpoint and model with environment/external secrets; capability and availability reporting; deterministic test double.
@@ -44,7 +46,7 @@ These refine the milestones below; see [source comparison](source-comparison.md)
 - [ ] **S2 OS isolation:** select and test platform containment and process cleanup. No silent downgrade; explicitly enabled unrestricted mode is labeled.
 - [ ] **S3 Git permissions:** configure branch, commit and push per project/task; approve each push by default, with explicit automatic option.
 - [ ] **S4 Routing and assistance:** local worker, cloud reviewer and assisted presets; project/task configuration, opt-in fallback, stuck detection and bounded cloud-to-local handoff.
-- [ ] **S5 Limits and recovery:** enforce runtime and agent count, pause on limits, reconcile interrupted side effects, and track usage when available.
+- [ ] **S5 Limits and recovery:** enforce applicable runtime and agent count, with local model runtime/usage unlimited by default; pause on applicable limits, reconcile interrupted side effects, and track usage when available.
 
 ## M3 — Connectivity, data and release
 
