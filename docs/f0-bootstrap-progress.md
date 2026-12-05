@@ -314,3 +314,49 @@ the logged request ID. Fixed:
   v5 separates logger config from pino instances) and `clientDir`
   (null disables static serving) so tests can capture logs and pin the
   no-build path.
+
+## Second review pass, item 7: coverage gate measures everything it promises
+
+The client and the server entry were excluded from coverage, the checker
+accepted empty/aggregate-only summaries and had no expected-file
+inventory, and the negative tests only fed synthetic percentages into the
+checker. All three gaps closed:
+
+- **Server entry instrumented (commit f6544b6):** startup, shutdown and
+  main-module detection are now exported, injectable functions
+  (`startServer`, `createShutdownHandler`, `installShutdownHandlers`,
+  `runMain`, `isMainModule`) covered by
+  `tests/integration/server-entry.test.ts` (real binds on OS-assigned
+  free ports, spied `process.exit`, listener install/dispose). The only
+  unmeasured statement is the `isMainModule()` guard body, which runs
+  exclusively in a real process and is exercised by `smoke:dist` on all
+  three platforms. **index.ts: 98.5% lines / 97.9% branches.**
+- **Client instrumented (commit 8aaf6b5):** jsdom component tests
+  (`tests/unit/client-app.test.tsx`) cover the App status polling
+  (connecting/online/offline, non-ok responses, non-Error rejections,
+  version fallback), the K1 polling lifecycle (re-poll, timer
+  cancellation, cancelled-guard) and the main.tsx bootstrap (render +
+  missing-container error). **App.tsx and main.tsx: 100% lines / 100%
+  branches.** Backlog V1b done; vitest browser mode proved unnecessary.
+- **Checker hardened (commit 5cab97e):** `collectProductionSources()`
+  builds the inventory (every non-test .ts/.tsx under src/**); any
+  inventory file missing from the report is a violation; empty and
+  aggregate-only summaries are rejected; invalid percentages and files
+  with no recorded lines fail (zero branch/function points are accepted
+  — istanbul reports them vacuously at 100%); keys are normalized to
+  repo-relative slash paths; an empty inventory refuses to pass. Current
+  result: "all 16 production modules meet 90% thresholds (inventory
+  complete, metrics valid)".
+- **Real-pipeline negative verification (CI job
+  "Coverage gate verification (ubuntu)"):** the actual
+  `npm run test:coverage` is run against two deliberate fixtures — an
+  unimported production module (surfaces at 0% via `coverage.all: true`)
+  and a partially covered module whose global aggregate still passes —
+  and the job asserts the gate FAILS naming both, then removes the
+  fixtures and asserts it passes again. Validated locally before push:
+  7 violations naming both fixtures, then a clean pass.
+- **Per-platform evidence:** every Test job now uploads its full
+  `coverage/` directory as a `coverage-<os>` artifact (14-day retention)
+  alongside the existing Codecov lcov upload.
+- **Coverage state:** 246 tests; All files 98.9% statements / 97.1%
+  branches; every first-party module >= 90% lines and branches.

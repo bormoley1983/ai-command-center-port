@@ -64,9 +64,19 @@ jobs:
 
       - name: Smoke compiled server
         # Exercises dist/server/index.js (health, Host rejection, shell
-        # serving, graceful shutdown). The e2e job runs against tsx, so
-        # without this step the compiled entry would never be tested.
+        # serving, loopback guards, graceful shutdown). The e2e job runs
+        # against tsx, so without this step the compiled entry would
+        # never be tested.
         run: npm run smoke:dist
+
+      - name: Upload coverage report
+        # Per-platform coverage evidence (F0 review item 7): the full
+        # report directory (text/json/lcov/html) for this OS.
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-${{ matrix.os }}
+          path: coverage/
+          retention-days: 14
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
@@ -74,6 +84,91 @@ jobs:
           name: dist-${{ matrix.os }}
           path: dist/
           retention-days: 7
+
+  coverage-gate-verification:
+    name: Coverage gate verification (ubuntu)
+    runs-on: ubuntu-latest
+    # F0 review item 7: prove the REAL coverage pipeline fails for a
+    # deliberately unimported production fixture and for a below-threshold
+    # module whose global aggregate still passes — then remove the
+    # fixtures and prove the gate passes again.
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: '.nvmrc'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Create negative fixtures
+        run: |
+          cat > src/server/__coverage_fixture_unimported.ts <<'EOF'
+          export function neverImported(): string {
+            return 'this module is deliberately not imported by any test';
+          }
+          export function alsoNeverUsed(a: number, b: number): number {
+            if (a > b) {
+              return a - b;
+            }
+            return b - a;
+          }
+          EOF
+          cat > src/server/__coverage_fixture_partial.ts <<'EOF'
+          export function partialCover(a: boolean, b: boolean): string {
+            if (a) {
+              if (b) {
+                return 'aa';
+              }
+              return 'ab';
+            }
+            if (b) {
+              return 'ba';
+            }
+            return 'bb';
+          }
+          EOF
+          cat > tests/unit/__coverage_fixture_partial.test.ts <<'EOF'
+          import { describe, it, expect } from 'vitest';
+          import { partialCover } from '../../src/server/__coverage_fixture_partial.js';
+
+          describe('coverage fixture (temporary)', () => {
+            it('covers only one path of the fixture module', () => {
+              expect(partialCover(true, true)).toBe('aa');
+            });
+          });
+          EOF
+
+      - name: Coverage gate must fail with the fixtures present
+        run: |
+          set +e
+          npm run test:coverage > coverage-verify.log 2>&1
+          code=$?
+          set -e
+          if [ "$code" -eq 0 ]; then
+            echo "coverage gate PASSED with fixtures present — it should have failed"
+            exit 1
+          fi
+          grep -q "__coverage_fixture_unimported" coverage-verify.log || {
+            echo "unimported fixture was not reported by the gate"
+            exit 1
+          }
+          grep -q "__coverage_fixture_partial" coverage-verify.log || {
+            echo "below-threshold fixture was not reported by the gate"
+            exit 1
+          }
+          echo "coverage gate failed as expected, naming both fixtures"
+
+      - name: Remove fixtures and verify the gate passes again
+        run: |
+          rm src/server/__coverage_fixture_unimported.ts \
+             src/server/__coverage_fixture_partial.ts \
+             tests/unit/__coverage_fixture_partial.test.ts
+          npm run test:coverage
 
   e2e:
     name: E2E Tests (${{ matrix.os }})

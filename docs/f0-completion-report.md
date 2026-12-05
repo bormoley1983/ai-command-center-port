@@ -101,9 +101,10 @@ The author's audit of 7101629 found ~30 gaps. Fixed in this pass:
   red/green test evidence. The initial F0 commits did not capture red-phase
   artifacts. The review-fix pass followed red → green (new tests were run
   against unfixed code and their failures demonstrated before fixing).
-- **Browser coverage:** `src/client` is validated by E2E but not
-  instrumented for coverage; deferred to backlog V1b, with the exclusion
-  rationale documented in `vitest.config.ts`.
+- **Browser coverage:** `src/client` was validated by E2E only during the
+  first F0 pass; the review-fix pass instrumented it with jsdom component
+  tests (backlog V1b done — see the F0 acceptance checklist for the exact
+  evidence).
 - **Backward migrations:** an original ADR 0003 criterion; the
   forward-only immutable-version design is deliberate and tracked in the
   backlog.
