@@ -4,11 +4,16 @@
  * Design (per ADR 0003 validation requirements):
  * - `schema_migrations` table records applied versions with checksums.
  * - Migrations apply in version order, each inside its own transaction.
- * - A failing migration rolls back completely and is recorded as failed so
- *   the next run surfaces the error instead of silently skipping.
+ * - A failing migration rolls back completely; the thrown error names the
+ *   migration and the underlying SQL error. Nothing is recorded for a
+ *   failed migration, so the next run retries it and surfaces the error
+ *   again rather than silently skipping.
  * - Re-running is idempotent: applied versions are skipped.
  * - Concurrent runners serialize on the database writer lock (WAL +
- *   busy_timeout); the second runner sees the first's recorded version.
+ *   busy_timeout). Because a runner's initial "what is applied" read can
+ *   be stale by the time it acquires the lock, each migration re-checks
+ *   inside its write transaction (see applyMigration) instead of trusting
+ *   the initial read — a version is never applied twice.
  */
 import { createHash } from 'node:crypto';
 import type { AppDatabase } from './database.js';
@@ -32,8 +37,14 @@ export interface MigrationRecord {
 export interface MigrationResult {
   applied: MigrationRecord[];
   skipped: number;
-  failed?: { version: number; name: string; error: string };
 }
+
+/**
+ * Outcome of applying a single migration inside its write transaction.
+ * `skipped` means another runner applied (or is applying) the same
+ * version; the in-transaction re-check caught it.
+ */
+export type ApplyOutcome = 'applied' | 'skipped';
 
 export function migrationChecksum(migration: Migration): string {
   return createHash('sha256').update(migration.sql.join('\n;\n')).digest('hex');
@@ -53,9 +64,62 @@ export function ensureMigrationsTable(app: AppDatabase): void {
 export function appliedMigrations(app: AppDatabase): MigrationRecord[] {
   return app
     .statement<MigrationRecord>(
-      'SELECT version, name, checksum AS checksum, applied_at AS appliedAt FROM schema_migrations ORDER BY version',
+      'SELECT version, name, checksum, applied_at AS appliedAt FROM schema_migrations ORDER BY version',
     )
     .all();
+}
+
+/**
+ * Apply one migration atomically, or skip it when the version is already
+ * recorded.
+ *
+ * The applied-state re-check happens AFTER `BEGIN IMMEDIATE` acquires the
+ * write lock: the caller's initial read (outside any transaction) can be
+ * stale when a concurrent runner commits in between, and only the
+ * in-transaction view is authoritative. Without this re-check two
+ * concurrent runners can both decide a version is pending; the loser then
+ * fails on the version primary key (or re-runs non-idempotent DDL).
+ *
+ * A failing migration rolls back completely and rethrows with the
+ * migration identity and underlying error attached; nothing is recorded,
+ * so the next run retries and surfaces the error again.
+ */
+export function applyMigration(
+  app: AppDatabase,
+  migration: Migration,
+  checksum: string,
+): ApplyOutcome {
+  try {
+    app.db.exec('BEGIN IMMEDIATE');
+    const row = app
+      .statement<{ count: number }>(
+        'SELECT COUNT(*) AS count FROM schema_migrations WHERE version = ?',
+      )
+      .get(migration.version);
+    if (row !== undefined && row.count > 0) {
+      app.db.exec('ROLLBACK');
+      return 'skipped';
+    }
+
+    for (const sql of migration.sql) {
+      app.db.exec(sql);
+    }
+    app
+      .statement('INSERT INTO schema_migrations (version, name, checksum) VALUES (?, ?, ?)')
+      .run(migration.version, migration.name, checksum);
+    app.db.exec('COMMIT');
+    return 'applied';
+  } catch (err) {
+    try {
+      app.db.exec('ROLLBACK');
+    } catch {
+      // Transaction may already be aborted; rollback of a failed BEGIN is a no-op.
+    }
+    const error = err instanceof Error ? err.message : String(err);
+    throw new Error(
+      `Migration ${migration.version} (${migration.name}) failed and was rolled back: ${error}`,
+    );
+  }
 }
 
 /**
@@ -97,32 +161,18 @@ export function runMigrations(app: AppDatabase, migrations: readonly Migration[]
       continue;
     }
 
-    try {
-      app.db.exec('BEGIN IMMEDIATE');
-      for (const sql of migration.sql) {
-        app.db.exec(sql);
-      }
-      app
-        .statement('INSERT INTO schema_migrations (version, name, checksum) VALUES (?, ?, ?)')
-        .run(migration.version, migration.name, checksum);
-      app.db.exec('COMMIT');
+    const outcome = applyMigration(app, migration, checksum);
+    if (outcome === 'applied') {
       result.applied.push({
         version: migration.version,
         name: migration.name,
         checksum,
         appliedAt: new Date().toISOString(),
       });
-    } catch (err) {
-      try {
-        app.db.exec('ROLLBACK');
-      } catch {
-        // Transaction may already be aborted; rollback of a failed BEGIN is a no-op.
-      }
-      const error = err instanceof Error ? err.message : String(err);
-      result.failed = { version: migration.version, name: migration.name, error };
-      throw new Error(
-        `Migration ${migration.version} (${migration.name}) failed and was rolled back: ${error}`,
-      );
+    } else {
+      // Another runner applied this version between our initial read and
+      // our write transaction; the re-check caught it.
+      result.skipped += 1;
     }
   }
 

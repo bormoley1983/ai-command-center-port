@@ -14,9 +14,11 @@
  * tests/integration/crash-recovery.test.ts (real process kills).
  */
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { mkdtempSync, rmSync, existsSync } from 'node:fs';
+import { spawn } from 'node:child_process';
+import { mkdtempSync, rmSync, existsSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
   openDatabase,
   backupDatabase,
@@ -26,10 +28,13 @@ import {
 import {
   runMigrations,
   appliedMigrations,
+  ensureMigrationsTable,
+  applyMigration,
   migrationChecksum,
   type Migration,
 } from '../../src/server/db/migrations.js';
 import { baselineMigration, allMigrations } from '../../src/server/db/migrations-baseline.js';
+import { concurrencyMigrations } from '../fixtures/migrations-concurrency.js';
 
 let dir: string;
 let dbPath: string;
@@ -211,9 +216,12 @@ describe('migration runner', () => {
         },
       },
       statement: () => ({
-        get: () => undefined,
-        all: () => [],
-        run: () => ({ changes: 0, lastInsertRowid: 0 }),
+        get: (): undefined => undefined,
+        all: (): never[] => [],
+        run: (): { changes: number; lastInsertRowid: number } => ({
+          changes: 0,
+          lastInsertRowid: 0,
+        }),
       }),
       close: () => undefined,
       path: ':memory:',
@@ -450,4 +458,220 @@ describe('driver metadata', () => {
     const [major, minor] = row.v.split('.').map(Number);
     expect(major! * 100 + minor!).toBeGreaterThanOrEqual(344);
   });
+});
+
+describe('node:sqlite feature support (ADR 0003 §6)', () => {
+  it('enforces CHECK constraints', () => {
+    const mem = openDatabase({ path: ':memory:' });
+    try {
+      mem.db.exec('CREATE TABLE bounded (n INTEGER NOT NULL CHECK (n > 0 AND n < 100))');
+      expect(() => mem.db.exec('INSERT INTO bounded (n) VALUES (50)')).not.toThrow();
+      expect(() => mem.db.exec('INSERT INTO bounded (n) VALUES (0)')).toThrow(
+        /CHECK constraint failed/i,
+      );
+      expect(() => mem.db.exec('INSERT INTO bounded (n) VALUES (100)')).toThrow(
+        /CHECK constraint failed/i,
+      );
+    } finally {
+      mem.close();
+    }
+  });
+
+  it('supports STORED generated columns', () => {
+    const mem = openDatabase({ path: ':memory:' });
+    try {
+      mem.db.exec(
+        'CREATE TABLE doubled (n INTEGER, n2 INTEGER GENERATED ALWAYS AS (n * 2) STORED)',
+      );
+      mem.db.exec('INSERT INTO doubled (n) VALUES (21)');
+      const row = mem.statement<{ n2: number }>('SELECT n2 FROM doubled').get()!;
+      expect(row.n2).toBe(42);
+    } finally {
+      mem.close();
+    }
+  });
+
+  it('provides the JSON1 extension', () => {
+    const mem = openDatabase({ path: ':memory:' });
+    try {
+      const row = mem
+        .statement<{ a: number }>(`SELECT json_extract('{"a": 1}', '$.a') AS a`)
+        .get()!;
+      expect(row.a).toBe(1);
+    } finally {
+      mem.close();
+    }
+  });
+});
+
+/**
+ * Migration concurrency (ADR 0003 "Concurrent migration safety").
+ *
+ * The unit test pins the in-transaction re-check directly; the
+ * cross-process test races a holder and a runner over the same version
+ * with a coordinated stale-read, using the real applyMigration /
+ * runMigrations functions.
+ */
+describe('migration concurrency', () => {
+  it('applyMigration skips when the version was applied after the initial read (TOCTOU guard)', () => {
+    app = openDatabase({ path: dbPath });
+    ensureMigrationsTable(app);
+    const migration: Migration = concurrencyMigrations[0];
+    const checksum = migrationChecksum(migration);
+
+    expect(applyMigration(app, migration, checksum)).toBe('applied');
+    // A second runner whose applied-versions read went stale before it
+    // acquired the write lock must skip via the in-transaction re-check
+    // instead of double-applying (which would hit the version primary key
+    // or re-run the non-idempotent CREATE TABLE).
+    expect(applyMigration(app, migration, checksum)).toBe('skipped');
+
+    const records = app
+      .statement<{ version: number }>('SELECT version FROM schema_migrations')
+      .all();
+    expect(records).toHaveLength(1);
+  });
+
+  it('concurrent holder/runner processes apply each migration exactly once', async () => {
+    const childScript = fileURLToPath(
+      new URL('../fixtures/scripts/migrate-child.ts', import.meta.url),
+    );
+    const goApply = join(dir, 'go-apply.signal');
+
+    interface ChildClosed {
+      code: number | null;
+      stdout: string;
+      stderr: string;
+    }
+    interface Child {
+      proc: ReturnType<typeof spawn>;
+      seen: (marker: string) => Promise<void>;
+      closed: Promise<ChildClosed>;
+    }
+
+    function spawnChild(role: 'holder' | 'runner'): Child {
+      const proc = spawn(
+        process.execPath,
+        ['--import', 'tsx', childScript, role, dbPath, goApply],
+        { stdio: ['ignore', 'pipe', 'pipe'] },
+      );
+      let stdout = '';
+      let stderr = '';
+      const seenMarkers = new Set<string>();
+      const waiters: Array<{ marker: string; resolve: () => void }> = [];
+      proc.stdout?.on('data', (chunk: Buffer) => {
+        const text = chunk.toString();
+        stdout += text;
+        for (const line of text.split('\n')) {
+          const trimmed = line.trim();
+          seenMarkers.add(trimmed);
+          for (const waiter of waiters) {
+            if (waiter.marker === trimmed) {
+              waiter.resolve();
+            }
+          }
+        }
+      });
+      proc.stderr?.on('data', (chunk: Buffer) => {
+        stderr += chunk.toString();
+      });
+      const closed = new Promise<ChildClosed>((resolve) => {
+        proc.once('close', (code) => resolve({ code, stdout, stderr }));
+        proc.once('error', (err) =>
+          resolve({ code: -1, stdout: `${stdout}\n${String(err)}`, stderr }),
+        );
+      });
+      const seen = (marker: string): Promise<void> =>
+        seenMarkers.has(marker)
+          ? Promise.resolve()
+          : new Promise<void>((resolve) => {
+              waiters.push({ marker, resolve });
+            });
+      return { proc, seen, closed };
+    }
+
+    function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+      return new Promise<T>((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error(`timed out waiting for ${label}`)), ms);
+        promise.then(
+          (value) => {
+            clearTimeout(timer);
+            resolve(value);
+          },
+          (err: unknown) => {
+            clearTimeout(timer);
+            reject(err);
+          },
+        );
+      });
+    }
+
+    function parseResult(stdout: string): Record<string, unknown> | undefined {
+      const line = stdout
+        .split('\n')
+        .map((l) => l.trim())
+        .find((l) => l.startsWith('RESULT '));
+      return line
+        ? (JSON.parse(line.slice('RESULT '.length)) as Record<string, unknown>)
+        : undefined;
+    }
+
+    const holder = spawnChild('holder');
+    const runner = spawnChild('runner');
+
+    try {
+      await withTimeout(holder.seen('TABLE_READY'), 60_000, 'holder TABLE_READY');
+      await withTimeout(runner.seen('STARTED'), 60_000, 'runner STARTED');
+      // The runner prints STARTED before its first applied-state read and
+      // the holder applies only after this signal, so the runner's initial
+      // read is stale by construction. Release the holder to race for v1.
+      writeFileSync(goApply, 'go');
+
+      const [holderClosed, runnerClosed] = await withTimeout(
+        Promise.all([holder.closed, runner.closed]),
+        60_000,
+        'children to exit',
+      );
+
+      expect(holderClosed.code, `holder stderr: ${holderClosed.stderr}`).toBe(0);
+      expect(runnerClosed.code, `runner stderr: ${runnerClosed.stderr}`).toBe(0);
+
+      const holderResult = parseResult(holderClosed.stdout);
+      const runnerResult = parseResult(runnerClosed.stdout);
+      expect(holderResult, `holder stdout: ${holderClosed.stdout}`).toBeDefined();
+      expect(runnerResult, `runner stdout: ${runnerClosed.stdout}`).toBeDefined();
+
+      // Interleaving-independent accounting: two processes contest version
+      // 1, so exactly one of them applies it and the loser must skip via
+      // the re-check. Version 2 is only ever attempted by the runner.
+      const holderApplied = holderResult?.outcome === 'applied' ? 1 : 0;
+      const holderSkipped = holderResult?.outcome === 'skipped' ? 1 : 0;
+      const runnerApplied = (runnerResult?.applied as number) ?? 0;
+      const runnerSkipped = (runnerResult?.skipped as number) ?? 0;
+      expect(holderApplied + runnerApplied).toBe(2);
+      expect(holderSkipped + runnerSkipped).toBe(1);
+
+      const verify = openDatabase({ path: dbPath });
+      try {
+        const versions = verify
+          .statement<{ version: number }>('SELECT version FROM schema_migrations ORDER BY version')
+          .all();
+        expect(versions.map((v) => v.version)).toEqual([1, 2]);
+        const widgets = verify.statement<{ c: number }>('SELECT COUNT(*) AS c FROM widgets').get()!;
+        expect(widgets.c).toBe(2);
+        const integrity = verify
+          .statement<{ integrity_check: string }>('PRAGMA integrity_check')
+          .get()!;
+        expect(integrity.integrity_check).toBe('ok');
+      } finally {
+        verify.close();
+      }
+    } finally {
+      for (const child of [holder, runner]) {
+        if (child.proc.exitCode === null && child.proc.signalCode === null) {
+          child.proc.kill('SIGKILL');
+        }
+      }
+    }
+  }, 120_000);
 });
