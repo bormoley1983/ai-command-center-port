@@ -6,7 +6,7 @@ A planned cross-platform port of [AI Command Center](https://github.com/nvlab-pr
 
 1. [Source and provenance](docs/source-reference.md) identifies the original project, reviewed revision, and documentation snapshot.
 2. [Port map](docs/port-map.md) maps source components to proposed work and acceptance evidence.
-3. [Development backlog](docs/backlog.md) provides milestones, dependencies, and issue-ready tasks.
+3. [First deliverable pack](docs/first-deliverable-pack/README.md) defines the M0 implementation contracts, patch order and acceptance evidence. The [development backlog](docs/backlog.md) tracks M0 and subsequent milestones.
 4. [Compatibility and verification](docs/compatibility.md) specifies the contract tests and security requirements.
 5. [Architecture decisions](docs/decisions/0001-project-direction.md) records what is proposed and what remains undecided.
 6. [Reference documentation](docs/reference/README.md) contains the source review, diagrams, data flows and port analysis.
@@ -19,4 +19,4 @@ The original project remains independently usable. Preserve attribution and appl
 
 ## Development status
 
-The agreed direction is a Node.js/TypeScript service with a browser UI, with local models accessed through a separately managed LiteLLM endpoint. See the [detailed specification](docs/specification.md) and [first vertical slice](docs/backlog.md). Frameworks, storage and platform containment still need implementation decisions. No application, build or test commands exist yet.
+The agreed direction is a Node.js/TypeScript service with a browser UI and a separately managed LiteLLM endpoint. See the [product specification](docs/specification.md) for MVP scope and the [M0 decision record](docs/decisions/0002-first-deliverable.md) for first-deliverable choices and validation gates. Implementation and runtime validation are pending.

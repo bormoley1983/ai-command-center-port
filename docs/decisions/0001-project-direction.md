@@ -1,4 +1,4 @@
-﻿# ADR 0001: Project direction
+# ADR 0001: Project direction
 
 Status: accepted product direction, technical details pending. Date: 2026-12-05.
 
@@ -17,4 +17,4 @@ The independently maintained upstream application is a macOS Swift project. This
 
 ## Consequences and pending decisions
 
-Choose specific frameworks, storage, supported versions, isolation backends and defaults in follow-on ADRs. Platform behavior and source compatibility require tests. The first vertical slice is intentionally smaller than the MVP. Security modes must accurately describe actual containment, and unsafe recovery must pause rather than replay ambiguous side effects.
+The [first-deliverable decision record](0002-first-deliverable.md) applies this direction to M0. Framework, storage and platform choices depend on the recorded validation gates. Subsequent milestones add the broader workflows and connectivity described above.

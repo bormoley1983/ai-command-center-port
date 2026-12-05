@@ -1,6 +1,6 @@
 # First deliverable — implementation Q&A
 
-Status: session answers 1–31 recorded below; worksheet topics above are not numbered to match the interactive session. This is a decision worksheet, not an accepted specification. Capture owner answers and any implementation ADRs before the affected code is written. The [product specification](specification.md) and [backlog](backlog.md) govern agreed scope. Resolve these questions in small groups; use tests derived from decisions before implementing behavior.
+Status: historical worksheet for owner answers 1–31. The answer table preserves the original discussion and status notes. Use the [first-deliverable scope](first-deliverable-spec.md), [technical specification](first-deliverable-pack/technical-specification.md) and [development plan](first-deliverable-pack/development-plan.md) for the current implementation baseline and test requirements.
 
 ## Agreed outcome
 

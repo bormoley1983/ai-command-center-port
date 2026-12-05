@@ -1,6 +1,6 @@
-﻿# Compatibility and verification
+# Compatibility and verification
 
-Compatibility is a goal to prove, not a guarantee. Keep tests and fixture provenance in the port repository as features are implemented. Compare with the [pinned source](source-reference.md), and record intentional deviations.
+Use the [M0 acceptance matrix](first-deliverable-pack/development-plan.md#acceptance-matrix) for the first deliverable. The source workspace, phone-client and relay contracts below apply when those later compatibility features are implemented. Keep tests and fixture provenance in the port repository. Compare with the [pinned source](source-reference.md) and record intentional deviations.
 
 ## Data
 
@@ -12,12 +12,12 @@ Capture route, method, request, response, error, authentication and pairing beha
 
 ## Execution and security
 
-Test task lifecycle, queued and concurrent runs, cancellation, approvals, recovery and merge conflicts. Test path traversal, symlinks, unexpected tool calls, malformed outputs and permission denial. Staging, approval prompts and Windows Job Objects do not themselves sandbox arbitrary code or network access. WSL2 is not sufficient by itself; configure and verify isolation. When containment is unavailable, disable unrestricted execution or explicitly limit the product to a safe, enforced tool set. Define trust boundaries and test them for each platform before enabling write tasks.
+Test task lifecycle, queued and concurrent runs, cancellation, approvals, recovery and merge conflicts. Test path traversal, symlinks, unexpected tool calls, malformed outputs and permission denial. Staging, approval prompts and Windows Job Objects do not themselves sandbox arbitrary code or network access. WSL2 is not sufficient by itself; configure and verify isolation. If required containment is unavailable, make the affected action unavailable. Enable a separately verified unrestricted path only when the user explicitly opts in and specifically approves the command. Define trust boundaries and test them for each platform before enabling write tasks.
 
 ## Local models
 
-Exercise streaming, tool calling, malformed JSON, context limits, cancellation and unavailable endpoints for each supported runtime/model. Treat quota reporting and token usage as optional. Bound tool iterations and resource use. Never silently send a local-only request to a cloud provider.
+Exercise streaming, tool calling, malformed JSON, context limits, cancellation and unavailable endpoints for each supported runtime/model. Treat quota reporting and token usage as optional. Bound tool payload sizes and review cycles. Local model roles have no default runtime or usage quota. Never silently send a local-only request to a cloud provider.
 
 ## Release gate
 
-CI should run applicable automated tests on each supported OS. Release candidates require real client interoperability, migration on a disposable copy, platform containment tests, packaging checks and a documented limitations list. Link results to the relevant backlog items.
+Run applicable CI on Windows, Linux and macOS. For M0, publish the evidence required by the development plan. Later releases that ship source-compatible clients, workspace migration or installers also require the corresponding interoperability, migration and packaging evidence.
