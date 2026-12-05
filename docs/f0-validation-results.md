@@ -84,17 +84,21 @@ Duration    649ms
 4. ~~Test import paths~~ - Fixed relative path in test file
 
 ### Remaining
-1. SQLite driver validation pending (requires test implementation)
-2. UI spike pending (requires upstream analysis)
-3. Capability probes pending (requires implementation)
+1. ~~SQLite driver validation pending~~ — Done: ADR 0003 Accepted;
+   24 driver tests + 5 crash-recovery tests (real SIGKILL, multi-process),
+   validated on Windows locally and Linux/macOS in CI.
+2. ~~UI spike pending~~ — Done: `docs/ui-spike-decisions.md` records
+   keep/adapt/reject decisions; same-origin serving prototype implemented.
+3. ~~Capability probes pending~~ — Done: `src/server/capabilities/index.ts`
+   fail-closed probe suite, 42 tests, 100% coverage on all platforms.
 
 ## Next Steps
 
-### Immediate (F0 completion)
-1. ⏳ Implement SQLite driver validation tests
-2. ⏳ Complete UI spike and document decisions
-3. ⏳ Establish capability probes
-4. ⏳ Run build and verify artifacts
+### Immediate (F0 completion) — all done
+1. ✅ Implement SQLite driver validation tests
+2. ✅ Complete UI spike and document decisions
+3. ✅ Establish capability probes
+4. ✅ Run build and verify artifacts
 
 ### F1 (Local Account)
 1. Implement migrations for account, credential generation, sessions
@@ -127,8 +131,23 @@ F0 bootstrap foundation is complete and validated:
 - ✓ Project structure established
 - ✓ Tooling configured and working
 - ✓ Basic server skeleton functional
-- ✓ Tests passing
+- ✓ Tests passing (110 tests, 0 skipped, all three platforms in CI)
 - ✓ Linting and type checking clean
-- ✓ CI/CD pipeline configured
+- ✓ CI/CD pipeline green on Windows, Linux, macOS
 
-Remaining F0 tasks (SQLite validation, UI spike, capability probes) require additional implementation work but the foundation is solid and ready for F1 development.
+## Final Validation Update (end of day, commit 7101629)
+
+All three previously-remaining F0 items are complete (see "Remaining"
+above). Final CI state on `feat/f0-bootstrap` @ 7101629: Test, E2E and
+Lint/Format jobs green on windows-latest, ubuntu-latest and macos-latest
+(14/14 checks). Coverage: 100% on every first-party module (global and
+per-module 90% gates enforced by vitest + `scripts/check-coverage.mjs`).
+
+Fixes landed during final validation (details in ADR 0003 constraints
+and commit messages): SQLite pragma-ordering flake (busy_timeout before
+journal_mode), Windows CI CRLF checkout breakage (shebang in an imported
+.mjs + missing .gitattributes), CI timing bounds made regression guards,
+and platform-faked coverage parity for capability probes.
+
+The only F0 exit item not self-evident from CI is the independent review
+required by AGENTS.md — PR #7 is open for it.

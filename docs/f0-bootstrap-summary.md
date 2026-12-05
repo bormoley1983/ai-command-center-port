@@ -1,7 +1,9 @@
 # F0 Bootstrap - Implementation Summary
 
 ## Status
-In Progress - Foundation established, validation pending
+Complete — all F0 exit criteria verified; CI green on Windows, Linux and
+macOS (commit 7101629, 2026-12-05). Awaiting independent review and
+maintainer merge (PR #7).
 
 ## Completed Work
 
@@ -12,148 +14,116 @@ In Progress - Foundation established, validation pending
 - Established src/server, src/client, src/shared structure
 
 ### 2. Development Tooling ✅
-- TypeScript configuration (tsconfig.json, tsconfig.test.json)
+- TypeScript configuration (typecheck config + separate server build config)
 - Vite config for frontend build
-- Vitest config with 90% coverage thresholds
+- Vitest config with 90% coverage thresholds (global)
 - Playwright config for E2E tests
 - ESLint config with TypeScript rules
+- Prettier config (`.prettierrc.json`) covering src/tests/scripts
+- `.gitattributes` pinning LF checkouts on all platforms
 - Git ignore patterns
 
 ### 3. CI/CD Pipeline ✅
 - GitHub Actions workflow (.github/workflows/ci.yml)
-- Matrix testing: Windows, Linux, macOS
-- Lint, typecheck, test, build jobs
-- Coverage reporting
-- E2E test jobs with Playwright
+- Matrix testing: Windows, Linux, macOS — triggered on all branch pushes
+  and pull requests, with concurrency cancellation
+- Lint, typecheck, test, coverage, build jobs; E2E jobs with Playwright
+- Coverage reporting (Codecov, ubuntu)
+- All jobs green at commit 7101629
 
 ### 4. Architecture Decision Records ✅
-- ADR 0003: SQLite driver selection (node:sqlite vs Better-sqlite3)
+- ADR 0003: SQLite driver selection — **Accepted** (`node:sqlite` validated
+  on Windows locally and Linux/macOS in CI; 8 binding constraints recorded)
 - ADR 0004: Web framework selection (Fastify)
-- Both ADRs include validation requirements and test plans
 
-### 5. Basic Application Skeleton ✅
-- Fastify server with loopback binding
-- Host/Origin validation for security
-- Health check endpoint (/health)
-- API info endpoint (/api/v1/info)
-- Configuration with Zod validation
-- Structured logging with Pino
+### 5. Application Skeleton + Persistence ✅
+- Fastify server with loopback binding, Host/Origin validation
+- Health check endpoint (/health), API info endpoint (/api/v1/info)
+- Configuration with Zod validation; structured logging with Pino
+- SQLite persistence layer (`src/server/db/database.ts`): WAL, FK,
+  busy_timeout, prepared-statement caching, `VACUUM INTO` backup/restore
+- Transactional, checksummed migration runner (`src/server/db/migrations.ts`)
 
-### 6. Documentation ✅
-- DEVELOPMENT.md with setup instructions
-- Updated .gitignore
-- This summary document
+### 6. Validation Suites ✅
+- `tests/integration/sqlite-driver.test.ts` (24 tests): migrations,
+  backup/restore, crash recovery, latency bounds, simultaneous opens
+- `tests/integration/crash-recovery.test.ts` (5 tests): real SIGKILL crash
+  cycles, committed-data survival, uncommitted rollback, multi-process
+  simultaneous start, cross-process write-lock regression
+- `tests/integration/fixture-harness.test.ts` (13 tests): synthetic
+  non-Git and Git (M0-02 shape) fixture projects
+- `tests/unit/capabilities.test.ts` (42 tests): fail-closed capability
+  probes with platform-faked branch coverage on every runner
+- `tests/unit/check-coverage.test.ts` (8 tests): prove the per-module
+  coverage gate fails for uncovered code and sub-threshold modules
+- `tests/unit/server.test.ts` + `tests/integration/static-assets.test.ts`
+  + `tests/e2e/smoke.spec.ts`: server and same-origin client serving
 
-## Pending Work (F0 Exit Criteria)
+### 7. Capability Probes ✅
+- `src/server/capabilities/index.ts`: canonical identity, hardlinks,
+  symlinks, case sensitivity (fact-based), reparse/junction detection,
+  process spawn, detached termination (injectable timing), git
+- Fail-closed policy: unproven capabilities stay disabled in dependent
+  features; `facts` carry structured findings
 
-### 1. SQLite Driver Validation ⏳
-**Required before pinning driver:**
-- [ ] Implement validation test suite (tests/integration/sqlite-driver.test.ts)
-- [ ] Test migration support
-- [ ] Test backup/restore
-- [ ] Test crash recovery
-- [ ] Test event loop latency
-- [ ] Validate on Windows, Linux, macOS
-- [ ] Document results and make final decision
+### 8. UI Spike (backlog U2) ✅
+- `docs/ui-spike-decisions.md`: keep/adapt/reject decisions for the
+  upstream `Resources/Mobile` UI (pinned revision 91cad1c)
+- Same-origin client serving prototype (`src/server/static-assets.ts`)
+- U1 (upstream test adaptation) deliberately left open in the backlog
 
-### 2. Security Validation ⏳
-- [ ] Test Origin/Host validation
-- [ ] Test CSRF protection
-- [ ] Test session security
-- [ ] Verify loopback binding refuses external connections
+### 9. Coverage Enforcement ✅
+- Vitest global thresholds: 90% lines/branches/functions/statements
+- `scripts/check-coverage.mjs`: per-module gate (vitest cannot enforce
+  per-file thresholds) — fails CI for uncovered code, demonstrated by
+  its own test suite
+- Current state: 100% on every first-party module (Windows and Linux)
 
-### 3. Dependency Installation ⏳
-**Note:** Node.js permission issues on development machine
-- [ ] Resolve Node.js access (use nvm-windows or system Node.js)
-- [ ] Run `npm ci` to install dependencies
-- [ ] Verify all tools work (lint, typecheck, test, build)
+## Exit Criteria — Final State
 
-### 4. Test Harness Setup ⏳
-- [ ] Create synthetic fixture harness
-- [ ] Set up test database
-- [ ] Create test utilities
-- [ ] Verify 90% coverage enforcement works
-
-### 5. UI Spike ⏳
-**Per backlog U2:**
-- [ ] Prototype same-origin board interactions
-- [ ] Record keep/adapt/reject decisions for upstream UI
-- [ ] Document evidence and attribution
-
-### 6. Capability Probes ⏳
-- [ ] Establish canonical workspace probes
-- [ ] Establish process capability probes
-- [ ] Document unproven capabilities (leave disabled)
-
-## Next Steps
-
-### Immediate (Blocked on Node.js Access)
-1. Resolve Node.js permission issues on development machine
-2. Run `npm ci` to install dependencies
-3. Run `npm run lint`, `npm run typecheck`, `npm run test` to verify setup
-4. Fix any configuration issues discovered
-
-### SQLite Validation
-1. Implement validation test suite per ADR 0003
-2. Run tests on all three platforms
-3. Document performance metrics
-4. Make final driver decision
-5. Update ADR 0003 with results
-
-### Security Implementation
-1. Implement session management
-2. Add CSRF protection
-3. Create security test suite
-4. Validate all security requirements
-
-### UI Spike
-1. Review upstream UI patterns
-2. Create prototype board interactions
-3. Document decisions
-4. Create evidence report
-
-## Validation Checklist
-
-Before marking F0 complete, verify:
-
-- [ ] Fresh `npm ci` works on all platforms
-- [ ] `npm run lint` passes
-- [ ] `npm run typecheck` passes
-- [ ] `npm run test` passes with 90% coverage
-- [ ] `npm run build` succeeds
-- [ ] CI passes on Windows, Linux, macOS
-- [ ] SQLite driver validated and pinned
-- [ ] Security validation tests pass
-- [ ] UI spike documented
-- [ ] Capability probes established
-- [ ] All ADRs updated with results
+- [x] Fresh `npm ci` works on all platforms (CI matrix, every run)
+- [x] `npm run lint` passes (0 errors)
+- [x] `npm run typecheck` passes
+- [x] `npm run test` passes — 110 tests, 0 skipped, all three platforms
+- [x] `npm run test:coverage` passes — global + per-module 90% gates
+- [x] `npm run build` succeeds; compiled server smoke-tested same-origin
+- [x] CI passes on Windows, Linux, macOS (all checks green at 7101629)
+- [x] SQLite driver validated and pinned (ADR 0003 Accepted)
+- [x] Security baseline tested: loopback binding, Host/Origin validation,
+      cross-origin rejection (CSRF token flow and sessions are F1 scope)
+- [x] UI spike documented (decisions + same-origin prototype)
+- [x] Capability probes established, fail-closed, 100% covered
+- [x] All ADRs updated with results
 
 ## Notes
 
-### Node.js Version
-- Target: Node.js 26.x LTS
-- Development machine has nvm-windows with 26.13.1 installed
-- Current issue: Permission denied on node.exe execution
-- Resolution needed: Fix permissions or use alternative Node.js installation
+### Node.js Access (resolved)
+- Direct `node.exe` execution is denied on the dev machine; Node commands
+  run through `cmd.exe /c` (Node 26.12.1, npm 12.2.2). CI uses
+  `actions/setup-node` with 26.x on all three platforms.
 
 ### Dependencies
-All dependencies are pinned in package.json:
-- Fastify 5.2.0 (web framework)
-- React 19.0.0 (UI framework)
-- TypeScript 5.7.2 (language)
-- Vitest 2.1.8 (testing)
-- Playwright 1.49.1 (E2E testing)
+- All dependency versions are pinned in package.json + package-lock.json
+  (`npm ci` reproduces them exactly on every platform).
 
 ### Coverage Requirements
-- 90% lines minimum (global and per-module)
-- 90% branches minimum (global and per-module)
-- 90% functions minimum
-- 90% statements minimum
-- Configured in vitest.config.ts
+- 90% lines/branches/functions/statements, global and per-module
+  (AGENTS.md). Vitest enforces the global thresholds;
+  `scripts/check-coverage.mjs` enforces the per-module gate.
+- Platform-conditional code must be covered on every runner via
+  platform-faked tests (see ADR 0003 and the capabilities test suite).
+
+## Next Steps
+F1 (Local Account) per `docs/first-deliverable-pack/development-plan.md`:
+migrations for accounts/credentials/sessions, host setup/reset,
+login/logout, rate limiting, CSRF token validation. Branch from
+`origin/develop` after this PR merges.
 
 ## References
-- [Development Plan](docs/first-deliverable-pack/development-plan.md)
-- [Technical Specification](docs/first-deliverable-pack/technical-specification.md)
-- [ADR 0003: SQLite Driver](docs/decisions/0003-sqlite-driver.md)
-- [ADR 0004: Web Framework](docs/decisions/0004-web-framework.md)
-- [Backlog](docs/backlog.md)
+- [Development Plan](first-deliverable-pack/development-plan.md)
+- [Technical Specification](first-deliverable-pack/technical-specification.md)
+- [ADR 0003: SQLite Driver](decisions/0003-sqlite-driver.md)
+- [ADR 0004: Web Framework](decisions/0004-web-framework.md)
+- [Backlog](backlog.md)
+- [F0 Validation Results](f0-validation-results.md)
+- [F0 Progress Log](f0-bootstrap-progress.md)

@@ -74,12 +74,13 @@ Last updated: 2026-12-05 (branch `feat/f0-bootstrap`)
    keep/adapt/reject decisions for the upstream `Resources/Mobile` UI
    (@ 91cad1c); same-origin serving implemented (`src/server/static-assets.ts`)
    with the client shell polling the API same-origin; E2E smoke spec added.
-2. **CI cross-platform confirmation:** the suite runs on Windows locally;
-   Linux/macOS confirmation comes from the CI matrix on push (the SQLite
-   validation, crash-recovery and fixture tests are platform-independent
-   by design; reparse tests are platform-conditional).
+2. ~~**CI cross-platform confirmation**~~ Done: the CI matrix is green on
+   Windows, Linux and macOS at commit 7101629 (Test, E2E and Lint/Format
+   jobs, 14/14 checks). Platform-conditional coverage gaps found on
+   POSIX runners were fixed with platform-faked tests (coverage parity
+   on every runner).
 3. **Independent review** of this task per AGENTS.md (reviewer independent
-   of the author).
+   of the author). PR #7 is open for it.
 
 ## Gate status after UI spike (Windows, Node 26.12.1)
 - `npm run lint` / `typecheck` — PASS
@@ -89,10 +90,25 @@ Last updated: 2026-12-05 (branch `feat/f0-bootstrap`)
   `GET /` → shell, `GET /api/v1/info` → JSON, unknown `/api/*` → typed 404
 
 ## Known issues
-- The concurrent-writer crash test flaked once under full-suite parallel
-  load (child exit 1); it has passed 6/6 isolated runs and every full run
-  since. Child stderr is now captured into the assertion message, so a
-  recurrence is diagnosable. If it reappears in CI, investigate with the
-  captured stderr before changing timing.
+- ~~The concurrent-writer crash test flaked under full-suite parallel
+  load~~ **Resolved**: root cause found via a CRLF-checkout reproduction —
+  `PRAGMA journal_mode = WAL` ran before `PRAGMA busy_timeout`, so the
+  pragma failed immediately ("database is locked") when another writer was
+  mid-transaction. Fixed in `database.ts` and the crash-child script;
+  regression test added ("openDatabase does not fail while another process
+  holds the write lock"); ADR 0003 constraint #6. 10/10 stress runs after
+  the fix.
 - `node:sqlite` is experimental in Node 26; the validation suite is the
   regression gate, and CI runs it on every push on all three platforms.
+
+## Final state (commit 7101629, 2026-12-05)
+- CI green on all three platforms (Test, E2E, Lint/Format — 14/14 checks).
+- 110 tests, 0 skipped on every platform; coverage 100% on all
+  first-party modules (Windows and Linux verified).
+- crash-recovery suite is now 5 tests (cross-process write-lock regression
+  test added); capabilities suite is platform-faked for coverage parity.
+- CI-only failures fixed during validation: pragma ordering (flake),
+  Windows CRLF checkout + shebang (SyntaxError), coverage-step timing
+  bounds (now CI-conditional regression guards — ADR 0003 #7), and the
+  per-module gate on POSIX (platform-faked tests — ADR 0003 #8).
+- F0 is ready for independent review and merge (PR #7 → develop).
