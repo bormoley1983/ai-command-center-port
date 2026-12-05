@@ -15,9 +15,11 @@
  */
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { spawn } from 'node:child_process';
+import { build } from 'esbuild';
+import type { Plugin } from 'esbuild';
 import { mkdtempSync, rmSync, existsSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   openDatabase,
@@ -505,12 +507,33 @@ describe('node:sqlite feature support (ADR 0003 §6)', () => {
 });
 
 /**
+ * esbuild does not map TypeScript's NodeNext `.js` import specifiers back
+ * to their `.ts` sources. This tiny resolver does, so the real production
+ * db modules can be bundled into a self-contained child script and the
+ * child can run on plain `node` — no tsx cold-start in the child path,
+ * which proved flaky under coverage load on shared CI runners.
+ */
+const jsToTsPlugin: Plugin = {
+  name: 'js-to-ts',
+  setup(buildCtx): void {
+    buildCtx.onResolve({ filter: /\.js$/ }, (args): { path: string } | null => {
+      if (!args.path.startsWith('.')) {
+        return null;
+      }
+      const tsPath = resolve(args.resolveDir, `${args.path.slice(0, -3)}.ts`);
+      return existsSync(tsPath) ? { path: tsPath } : null;
+    });
+  },
+};
+
+/**
  * Migration concurrency (ADR 0003 "Concurrent migration safety").
  *
  * The unit test pins the in-transaction re-check directly; the
  * cross-process test races a holder and a runner over the same version
  * with a coordinated stale-read, using the real applyMigration /
- * runMigrations functions.
+ * runMigrations functions. The children run from an esbuild bundle of
+ * those real modules (spawned with plain node).
  */
 describe('migration concurrency', () => {
   it('applyMigration skips when the version was applied after the initial read (TOCTOU guard)', () => {
@@ -537,6 +560,19 @@ describe('migration concurrency', () => {
       new URL('../fixtures/scripts/migrate-child.ts', import.meta.url),
     );
     const goApply = join(dir, 'go-apply.signal');
+    // Bundle the child once with esbuild so both processes start on plain
+    // node (no tsx/esbuild-service cold start inside the race window).
+    const bundlePath = join(dir, 'migrate-child.bundle.mjs');
+    await build({
+      entryPoints: [childScript],
+      outfile: bundlePath,
+      bundle: true,
+      platform: 'node',
+      format: 'esm',
+      target: 'node22',
+      plugins: [jsToTsPlugin],
+      logLevel: 'silent',
+    });
 
     interface ChildClosed {
       code: number | null;
@@ -550,11 +586,9 @@ describe('migration concurrency', () => {
     }
 
     function spawnChild(role: 'holder' | 'runner'): Child {
-      const proc = spawn(
-        process.execPath,
-        ['--import', 'tsx', childScript, role, dbPath, goApply],
-        { stdio: ['ignore', 'pipe', 'pipe'] },
-      );
+      const proc = spawn(process.execPath, [bundlePath, role, dbPath, goApply], {
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
       let stdout = '';
       let stderr = '';
       const seenMarkers = new Set<string>();
@@ -584,8 +618,23 @@ describe('migration concurrency', () => {
       const seen = (marker: string): Promise<void> =>
         seenMarkers.has(marker)
           ? Promise.resolve()
-          : new Promise<void>((resolve) => {
+          : new Promise<void>((resolve, reject) => {
               waiters.push({ marker, resolve });
+              // Fail fast with the child's output if it dies before
+              // printing the marker, instead of waiting out the timeout
+              // with no diagnostics (this is how the tsx cold-start flake
+              // on CI runners presented).
+              void closed.then((info): void => {
+                if (!seenMarkers.has(marker)) {
+                  reject(
+                    new Error(
+                      `child exited (code ${String(info.code)}) before printing "${marker}"` +
+                        `\nstdout: ${info.stdout || '(empty)'}` +
+                        `\nstderr: ${info.stderr || '(empty)'}`,
+                    ),
+                  );
+                }
+              });
             });
       return { proc, seen, closed };
     }
@@ -673,5 +722,5 @@ describe('migration concurrency', () => {
         }
       }
     }
-  }, 120_000);
+  }, 180_000);
 });

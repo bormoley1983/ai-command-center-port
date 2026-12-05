@@ -15,7 +15,9 @@
  * in-transaction re-check and skip — not fail on the version primary key
  * or re-run non-idempotent DDL.
  *
- * Run: node --import tsx migrate-child.ts <holder|runner> <dbPath> <goApplySignal>
+ * Run (the integration test bundles this file with esbuild and spawns
+ * plain node on the bundle; for manual runs):
+ *   node --import tsx migrate-child.ts <holder|runner> <dbPath> <goApplySignal>
  * stdout: a marker line, then a "RESULT {json}" line. Exit code 0 on success.
  */
 import { existsSync } from 'node:fs';
