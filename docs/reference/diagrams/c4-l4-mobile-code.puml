@@ -1,0 +1,205 @@
+@startuml c4-l4-mobile-code
+' C4 Level 4 — Code: mobile access, relay client, project tools (current system)
+skinparam classAttributeIconSize 0
+skinparam packageStyle rectangle
+
+title AI Command Center — C4 Level 4: Mobile & network code
+
+package "LAN server (Sources/MobileBridge.swift, MobileAPI.swift)" {
+    class MobileServer {
+        «NWListener TCP»
+        +port: UInt16?
+        +start() / cancel()
+        -listener: NWListener
+        -handler: (MobileRequest, reply)->Void
+        --
+        default port 8765; any interface;
+        2 MiB body cap; 20s response timeout
+    }
+    class MobileExchange {
+        «per connection»
+        -buffer / received / retained
+        +start() / receive() / finish(response)
+        --
+        reads head+body, 413 on oversize,
+        self-retains until answered/closed
+    }
+    class MobileRequest {
+        +method / path / query / headers / body
+        +credential: String?  «Bearer or ?token=»
+        +json: [String:Any]
+    }
+    class MobileResponse {
+        +status / type / body / cacheable
+        +bytes: Data  «HTTP/1.1 writer»
+        {static} +json / fault / file
+    }
+    class MobileBridge {
+        «singleton, @MainActor»
+        +running / issue / port / token
+        +enabled: Bool  «UserDefaults»
+        +address / pairingLink: String?
+        +attach(store, agents)
+        +setPort / renewToken / start / stop
+        --
+        EADDRINUSE retry x5
+    }
+    class MobileAPI {
+        «@MainActor»
+        +respond(to request): MobileResponse
+        +respondAuthenticated(to, remote): MobileResponse
+        -board(remote) / detail(card) / summary(card)
+        -send(card, text, remoteID)
+        -approve(card, body)
+        --
+        GET /api/board
+        GET /api/cards/<id>
+        POST /api/cards/<id>/message|approval|stop|viewed
+        assets: Resources/Mobile/*
+    }
+    class MobilePairing {
+        {static} +token(in dir): String  «32 hex, 0600»
+        {static} +reset(in dir): String
+        {static} +matches(offered, expected): Bool  «constant-time»
+    }
+    class MobileNetwork {
+        {static} +localAddress(): String?  «getifaddrs, en0 first»
+    }
+}
+
+package "Relay client (Sources/RemoteMobile.swift, RelayCrypto.swift)" {
+    class RemoteMobile {
+        «singleton, @MainActor»
+        +registered / online / enabled / busy
+        +devices: [RelayDevice]
+        +invitation: RelayPairCode?
+        +base: URL?  «https relay endpoint»
+        +configure(address) / register(code)
+        +issueInvitation() / refresh()
+        +approve(device) / revoke(device)
+        +pairingLink: String?  «buropair://connect?»
+        -connect()  «WSS task, backoff 1->30s»
+        +receive(frame): Data?  «hello/request routing»
+        -load() / save()  «Keychain buro-relay-host-v1»
+        --
+        maxPayload 2 MiB; replies >1.5MB rejected
+    }
+    class RelayHost <<Codable>> {
+        +registration: {id, token}
+        +privateKey: Data  «P-256»
+        +devices: [UUID:Data]  «pinned pub keys»
+    }
+    class RelayKeys {
+        +request: SymmetricKey
+        +response: SymmetricKey
+        --
+        init(host, device, privateKey, publicKey)
+        HKDF-SHA256, salt 'buro-relay-v1',
+        info '<host>:<device>:<direction>'
+        {static} +open(data, key): RelayFrame
+        {static} +seal(frame, key): Data  «AES-GCM»
+    }
+    class RelayFrame <<Codable>> {
+        +type: hello|ready|request|response
+        +id: UUID
+        +session: UUID?
+        +index: Int?  «monotonic, replay guard»
+        +method / path / body / status
+    }
+    class RelayDevice {
+        +id / name / approved
+        +publicKey: Data?
+        +fingerprint: String?  «SHA256 first 6 bytes»
+    }
+}
+
+package "Project tools (Sources/ProjectToolSession.swift, ProjectBrowser.swift, ProjectRemoteTools.swift)" {
+    class ProjectToolSession {
+        «embedded MCP, per run»
+        +serverName = 'buro_project'
+        +start(): URL?  «127.0.0.1:random /mcp/<token>»
+        +stop()
+        +claudeAllowedTools: [String]
+        -handle(request, respond)  «JSON-RPC»
+        -call(tool, arguments): String
+        -requireApproval(title, details)  «90s timeout»
+        --
+        Tools: browser_open/snapshot/click/fill,
+        ssh_run, ftp_list/read/upload
+    }
+    class ProjectBrowser {
+        «WKWebView»
+        +open(url) / snapshot()
+        +target(ref) / interact(ref, text)
+    }
+    class ProjectRemoteTools {
+        {static} +ssh(host, command)
+        {static} +ftp(config, password, operation, path, …)
+        {static} +transferLimit = 256 KiB
+    }
+}
+
+package "Relay server (Relay/*.mjs — Node.js)" {
+    class Server <<server.mjs>> {
+        +HTTP: /healthz, /v1/hosts/register,
+          /v1/devices/register, /v1/device,
+          /v1/host/{pair-code,devices,approve,revoke}
+        +WSS: /v1/connect (upgrade, Bearer)
+        -sockets: Map<id,{principal,socket,alive}>
+        -heartbeat 20s ping/pong
+        --
+        binary frames only; 16B UUID route prefix;
+        2 MiB cap; max 128 sockets; umask 077
+    }
+    class Store <<store.mjs>> {
+        «node:sqlite STRICT, WAL»
+        +health() / backup(dest)
+        +issueCode(hostID?): {code, expiresAt}
+        +enroll(code, name?): {id, token, hostID}?
+        +authenticate(token): principal?
+        +devices(hostID) / approve(hostID, id) / revoke(hostID, id)
+        --
+        bootstrap 10min, pair 5min,
+        unapproved 15min, <=16 devices/host,
+        SHA-256 token hashes only
+    }
+    class Admin <<admin.mjs>> {
+        issues bootstrap code
+    }
+}
+
+MobileServer "1" *-- "0..*" MobileExchange : connections
+MobileServer --> MobileAPI : handler hops to main queue
+MobileBridge --> MobileServer : owns
+MobileBridge --> MobilePairing : token
+MobileBridge --> MobileNetwork : address
+MobileAPI --> MobilePairing : matches(credential)
+MobileAPI --> MobileResponse : builds
+RemoteMobile --> RelayKeys : seal/open frames
+RemoteMobile --> RelayFrame : encode/decode
+RemoteMobile --> RelayHost : Keychain
+RelayHost --> RelayDevice : pins
+ProjectToolSession ..> MobileServer : reuses (loopback)
+ProjectToolSession --> ProjectBrowser : browser tools
+ProjectToolSession --> ProjectRemoteTools : ssh/ftp
+Server --> Store : authenticate/enroll
+Admin --> Store : issueCode
+
+note right of RemoteMobile
+  receive(frame):
+   16B deviceUUID -> pinned key?
+   -> AES-GCM open (request key)
+   -> hello: new session, reply ready
+   -> request: index > last? -> MobileAPI
+      .respondAuthenticated(remote:true)
+   -> reply sealed with RESPONSE key
+end note
+
+note bottom of Server
+  Device frame:  UUID||payload  -> host socket
+  Host frame:    UUID||payload  -> device socket
+  Relay decrypts nothing; no message store.
+end note
+
+footer docs/02-architecture.md §8-§10; sequences: flow-mobile-lan.puml, flow-relay-remote.puml, flow-project-tools.puml
+@enduml

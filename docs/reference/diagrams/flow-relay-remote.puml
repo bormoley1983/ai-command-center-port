@@ -1,0 +1,65 @@
+@startuml flow-relay-remote
+' Data flow 7 — Remote access through the self-hosted relay (E2E encrypted)
+title Remote access through the relay (end-to-end encrypted)\nSources: RemoteMobile.swift, RelayCrypto.swift, Relay/server.mjs, Relay/store.mjs, Android MainActivity.java, Resources/Mobile/relay.js + relay-crypto.js
+
+autonumber
+actor Owner
+participant "Relay admin\n(console)" as Admin
+participant "Relay server\n(Node.js)" as Relay
+participant "RemoteMobile\n(Mac, @MainActor)" as Mac
+participant "Keychain" as KC
+participant "Phone shell\n(MainActivity + PWA)" as Phone
+participant "MobileAPI\n(remote:true)" as API
+
+== Host registration (once) ==
+Admin -> Relay: issue bootstrap code (10 min TTL)
+Mac -> Relay: POST /v1/hosts/register {code}
+Relay -> Relay: store.enroll(code): hash lookup,\ninsert host(id, sha256(token))
+Relay --> Mac: {id, token} (43-char base64url bearer)
+Mac -> Mac: generate P-256 keypair
+Mac -> KC: save RelayHost{registration, privateKey,\ndevices:{}} (buro-relay-host-v1)
+Mac -> Relay: WSS /v1/connect (Bearer host token)\nheartbeat 20s, backoff 1->30s
+
+== Device pairing ==
+Owner -> Mac: "пригласить устройство"
+Mac -> Relay: POST /v1/host/pair-code (Bearer)
+Relay --> Mac: {code, expiresAt} (5 min)
+Mac --> Owner: buropair://connect?relay=…&code=…&host=…&key=<P-256 x963>\n(QR in MobileAccessPanel)
+Owner -> Phone: scan / open link
+Phone -> Relay: POST /v1/devices/register {code, name, devicePubKey}
+Relay -> Relay: enroll device (<=16/host,\nunapproved TTL 15 min)
+Relay --> Phone: {id, token} (approved:false)
+Phone -> Relay: WSS /v1/connect (device token)\n=> 403 until approved
+Owner -> Mac: approves device (RelayAccessPanel)
+Mac -> Relay: POST /v1/host/devices/<id>/approve
+Mac -> KC: pin device public key into RelayHost.devices
+Relay --> Mac: {approved:true}
+Phone -> Relay: WSS reconnect => accepted
+
+== Encrypted request path (relay decrypts NOTHING) ==
+Phone -> Phone: frame = deviceUUID(16B) ||\nAES-GCM( HKDF(ECDH(devicePriv, hostPub)) )\nkeys: request/response direction-separated\nfirst: hello{session} ; then request{index, method, path, body}
+Phone -> Relay: WSS binary frame
+Relay -> Relay: route by UUID prefix\nto host socket (opaque)
+Relay -> Mac: WSS frame
+Mac -> Mac: RemoteMobile.receive(frame):\n1) UUID -> pinned device key?\n2) AES-GCM open with REQUEST key\n3) hello -> create session, seal ready{session}\n   with RESPONSE key\n4) request -> index > last? (replay guard)
+Mac -> API: respondAuthenticated(to: request, remote:true)
+note right of API
+  Same code path as LAN:
+  board / card detail / message /
+  approval / stop / viewed.
+  folder paths omitted; replies
+  >1.5 MB rejected with 413 hint;
+  POST 200 collapsed to {"accepted":true}
+  when too large.
+end note
+API --> Mac: MobileResponse
+Mac -> Relay: frame = UUID || AES-GCM(response key, response{body,status})
+Relay -> Phone: routed frame
+Phone -> Phone: open with response key -> render
+
+== Teardown ==
+Owner -> Mac: revoke device
+Mac -> Relay: DELETE /v1/host/devices/<id>
+Mac -> KC: remove pinned key
+Relay -> Phone: socket terminated (401 on reconnect)
+@enduml

@@ -1,0 +1,35 @@
+@startuml c4-l1-context
+' C4 Level 1 — System Context (current system, v0.7.29)
+!include <C4/C4_Context>
+
+title AI Command Center — C4 Level 1: System Context
+
+Person(owner, "Owner", "Runs projects on their Mac; reviews agent results, answers questions, approves permissions. Also uses a phone (browser or Android shell).")
+
+System(acc, "AI Command Center", "Local-first project board. Orchestrates Codex CLI / Claude Code agents inside project folders, keeps board+history on the Mac, serves a phone UI over LAN or an encrypted relay.", "Swift 5 / SwiftUI+AppKit, macOS 15+, binary 'Buro'")
+
+SystemDb_Ext(projectFolder, "Project folders", "Source trees on the owner's disk. Agents read/write here under sandbox, approval and write-isolation guards.", "filesystem")
+
+System_Ext(codexCli, "Codex CLI", "OpenAI agent engine. Spawned as a subprocess: 'codex exec --json' or app-server JSON-RPC over stdio. Reaches OpenAI services.", "external binary")
+System_Ext(claudeCli, "Claude Code CLI", "Anthropic agent engine. Spawned as a subprocess: 'claude -p --output-format stream-json' with stdio permission prompts. Reaches Anthropic services.", "external binary")
+
+System_Ext(phone, "Phone", "Board UI without the Mac's keyboard: PWA in a browser (LAN) or in the Android shell (LAN or relay).", "PWA (vanilla JS) / Android WebView shell")
+
+System_Ext(relay, "Buro Relay (optional)", "Self-hosted opaque router for off-LAN phone access. Stores only SHA-256 token hashes; all frames end-to-end encrypted (P-256 ECDH + AES-GCM). Never sees board data.", "Node.js >= 22 + SQLite, Docker/Caddy")
+
+System_Ext(vendorClouds, "OpenAI / Anthropic clouds", "Model inference for the agent CLIs. Outside the system boundary; billing stays with the owner's CLI subscriptions.", "HTTPS")
+
+Rel(owner, acc, "Creates tasks, assigns agents, reviews results, approves/denies permissions, dictates by voice", "SwiftUI desktop UI")
+Rel(owner, phone, "Reads board, sends instructions, answers questions, approves from anywhere", "touch UI")
+Rel(acc, projectFolder, "Spawns agents with cwd = project folder; reads/writes files under guards", "POSIX processes")
+Rel(acc, codexCli, "Runs tasks, streams JSONL events, collects tokens/quota", "subprocess stdio")
+Rel(acc, claudeCli, "Runs tasks, streams stream-json events, relays approval prompts", "subprocess stdio")
+Rel(codexCli, vendorClouds, "Inference", "HTTPS")
+Rel(claudeCli, vendorClouds, "Inference", "HTTPS")
+Rel(phone, acc, "LAN: board JSON + commands (bearer-token pairing)", "HTTP :8765")
+Rel(phone, relay, "Off-LAN: encrypted frames (device UUID + AES-GCM)", "WSS :443")
+Rel(acc, relay, "Host side of the tunnel: registration, device approval, encrypted frames", "WSS (outbound)")
+Rel(relay, phone, "Routes opaque binary frames by device UUID", "WSS")
+
+footer Generated from source review @ 91cad1c — see docs/02-architecture.md
+@enduml

@@ -1,0 +1,71 @@
+@startuml flow-project-tools
+' Data flow 9 — Project tools via the embedded MCP server
+title Project tools — embedded MCP server per run\nSources: ProjectToolSession.swift, ProjectBrowser.swift, ProjectRemoteTools.swift, Agents.swift (Job.run toolSession), CLI arg injection
+
+autonumber
+participant "Agents / Job" as Job
+participant "ProjectToolSession\n(loopback MCP :random)" as MCP
+participant "codex / claude CLI" as CLI
+participant "Owner UI\n(approvals)" as UI
+participant "ProjectBrowser\n(WKWebView)" as Browser
+participant "ProjectRemoteTools\n(SSH / FTP)" as Remote
+
+== Session start ==
+Job -> Job: run starts; project has connections\n(browser origin / SSH host / FTP root)?
+alt no connections or no applicable tools
+  Job -> Job: toolSession = nil (no injection)
+else configured
+  Job -> MCP: start(): MobileServer on 127.0.0.1:<ephemeral>,\npath /mcp/<64-hex token>, Origin header rejected
+  MCP --> Job: URL http://127.0.0.1:<port>/mcp/<token>
+  Job -> CLI: inject: codex -c mcp_servers.buro_project.url=…\nclaude --mcp-config {"buro_project":{"type":"http","url":…}}\n+ --strict-mcp-config
+  note right of MCP
+    Tool list filtered by configuration AND policy:
+    never => read-only tools only
+    automatic => state-changing excluded from
+      --allowedTools but still gated at call time
+  end note
+end
+
+== Agent calls a tool ==
+CLI -> MCP: POST /mcp/<token>  JSON-RPC\ninitialize -> tools/list -> tools/call
+MCP -> MCP: verify: active session, Host header pinned,\npath token (constant-time), no Origin
+alt read-only tool (browser_open / browser_snapshot / ftp_list / ftp_read)
+  alt browser tool
+    MCP -> Browser: open(url) / snapshot()
+    Browser --> MCP: page text + control refs
+  else ftp read
+    MCP -> Remote: ftp list/read (<=256 KiB)
+    Remote --> MCP: listing / file content
+  end
+  MCP --> CLI: result text (isError=false)
+else state-changing tool (browser_click / browser_fill / ssh_run / ftp_upload)
+  MCP -> UI: requireApproval(title, details)\nvia job.onApproval(.requested) => Agents.approvals
+  alt owner allows within 90s
+    UI --> MCP: true
+    MCP -> MCP: job.markRemoteAction()
+    alt browser
+      MCP -> Browser: interact(ref, text)
+      Browser --> MCP: resulting page
+    else ssh
+      MCP -> Remote: ssh(host, command)
+      Remote --> MCP: exit status + output
+    else ftp upload
+      MCP -> Remote: ftp upload (<=256 KiB)
+      Remote --> MCP: ok
+    end
+    MCP --> CLI: result text
+  else denied or timeout
+    MCP --> CLI: error text "The action was not approved."
+  end
+end
+
+== Session end ==
+Job -> MCP: stop() (defer): server cancelled,\nbrowser task cancelled,\npending approval auto-denied (reply false)
+note over MCP, CLI
+  One tool call at a time per session (busy guard).
+  Job cancellation tears the session down.
+  ProjectBrowser targets the configured project
+  origin only; FTP/SSH credentials come from
+  ProjectConnectionSettings (Keychain-backed).
+end note
+@enduml

@@ -1,0 +1,81 @@
+@startuml flow-write-isolation
+' Data flow 4 — Write isolation: plan -> reserve -> stage -> merge -> verify
+title Write isolation (planned-files access)\nSources: WritePlan.swift, Runs.swift (preparePlan/configureReservation/startStep), StagedEdits.swift, WriteScope.swift, WriteIsolation (sandbox-exec)
+
+autonumber
+participant "Agents" as Agents
+participant "CardRun" as Run
+participant "Job" as Job
+participant "codex / claude CLI" as CLI
+participant "StagedEdits" as Stage
+participant "WriteScope" as Scope
+participant "project folder\n(canonical)" as Folder
+database "SQLite" as DB
+
+== 1. PLAN step (read-only, structured output) ==
+Agents -> Run: start(run): planned access, step 0
+Run -> Job: read-only Job with\nWritePlan.schema (--output-schema / --json-schema)
+Job -> CLI: "read the project, plan the changes"
+CLI --> Job: WritePlan JSON\n{kind, changes[edit/create/delete/move],\ndependencies, checkResources, checks, reason}
+Job --> Run: WritePlan
+alt kind = read
+  Run -> Run: plannedReading = true (no local writes)
+else kind = question
+  Run -> DB: stage=awaitingAnswer, Activity("Вопрос")
+else kind = folder / operation
+  Run -> Run: folder-level or operation stage\n(per-action approvals, full-folder reservation)
+else kind = files
+  Run -> Run: continue to reserve
+end
+
+== 2. RESERVE (write lock) ==
+Run -> Scope: WriteScope(folder).root (realpath)
+Run -> Run: StageFiles = writePlan.files(in: root)\n(paths validated inside project)
+Run -> Agents: reserve writers[cardID] = RunResources(paths)
+alt another run holds overlapping root
+  Agents --> Run: conflict: card «…» owns the path\n(wait queue / error naming the owner)
+else free
+  Agents --> Run: lock granted
+end
+
+== 3. STAGE (agent works on copies) ==
+Run -> Stage: scope(including StageFiles)
+Stage -> Folder: read base versions of declared files
+Stage -> Stage: copies into\n$TMPDIR/Buro-edits-<uuid>/\n(record base Data+mode per path)
+Run -> Job: write Job with bounds prompt\n("write only to these copies")
+alt Codex
+  Job -> CLI: sandbox-exec profile\n(only staged paths + TMPDIR writable)
+else Claude
+  Job -> CLI: /bin/sh wrapper via\nWriteIsolation.claudeArguments;\nCLAUDE_CODE_TMPDIR redirected
+end
+CLI --> Job: edits on copies + answer\n(state done/failed/replan contract)
+
+== 4. MERGE (3-way back into canonical folder) ==
+Job --> Run: answer + staged changes
+Run -> Stage: merge()
+Stage -> Folder: 3-way merge per file\n(base, current, proposal)
+alt file changed underneath (Conflict)
+  Stage --> Run: StagedEdits.Conflict(path, current, draft)
+  Run -> DB: blocked merge; owner resolves\n(mergeAttempts; "Применение" stage label)
+else clean
+  Stage --> Run: merged
+  Run -> DB: Activity("Правки применены", …)
+end
+
+== 5. VERIFY (planned checks) ==
+Run -> Job: verification-phase Job:\nplanned check commands, sandbox,\nTMPDIR redirected, one attempt each
+Job -> CLI: run checks
+CLI --> Job: results (exit codes, output)
+Job --> Run: done / blocked / failed + evidence
+Run -> DB: final Activity("Итог"/"Вопрос",\ntokens per model, seconds, runID)
+Run -> Agents: release write lock; stage=review|awaitingAnswer
+
+note over Run, DB
+  revalidateReservation(): if the working tree
+  changed while a run waited, the plan is
+  re-resolved before staging.
+  Full-access and workspace-write modes skip
+  staging (direct sandboxed writes) — the
+  staged path is the default for parallel writes.
+end note
+@enduml

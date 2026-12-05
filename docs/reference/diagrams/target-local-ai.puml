@@ -1,0 +1,84 @@
+@startuml target-local-ai
+' TARGET — Local AI stack: engines, routing, tool bridge, offline mode
+title TARGET — Local AI functionality (engine abstraction + runtimes + routing)
+
+skinparam componentStyle rectangle
+skinparam shadowing false
+
+package "buro-core daemon" {
+    [engines::adapter\ntrait EngineAdapter] as Adapter
+    [engines::codex] as CodexAd
+    [engines::claude] as ClaudeAd
+    [engines::local] as LocalAd
+    [scheduler\n(routing: local | cloud | automatic)] as Scheduler
+    [safety\n(WritePlan, StagedEdits,\nWriteScope locks, approvals)] as Safety
+    [tools/\nMCP server + built-in\nread/glob/grep/edit tools] as Tools
+    [stats/] as Stats
+}
+
+package "Cloud engines (existing)" {
+    [codex CLI] as Codex
+    [claude CLI] as Claude
+}
+
+package "Local runtimes (new, OpenAI-compatible)" {
+    [Ollama\n127.0.0.1:11434\nrecommended default] as Ollama
+    [llama.cpp server\nGGUF, GBNF grammar\nconstrained JSON] as Lcpp
+    [LM Studio\ndesktop app] as LMStudio
+    [vLLM\nLinux, GPU-heavy] as VLLM
+}
+
+package "Local voice (new)" {
+    [whisper.cpp\ndictation sidecar] as Whisper
+    [DictationDictionary\ncorrections (ported)] as Dict
+}
+
+package "settings.json" {
+    [engine registry:\nendpoint, models,\ndefaultModel, tools,\nquota=null] as Reg
+    [routing policy:\ndefault + byArea] as Routing
+}
+
+Adapter <.. CodexAd
+Adapter <.. ClaudeAd
+Adapter <.. LocalAd
+Scheduler --> Adapter : builds steps\nper plan/mode
+CodexAd --> Codex : subprocess stdio\n(app-server JSON-RPC)
+ClaudeAd --> Claude : subprocess stdio\n(stream-json)
+LocalAd --> Ollama : HTTP /v1/chat/completions\n(SSE) + tools
+LocalAd --> Lcpp : same API + JSON mode
+LocalAd --> LMStudio : same API
+LocalAd --> VLLM : same API
+LocalAd --> Tools : function-calling loop\n(approval-gated)
+Codex --> Tools : MCP injection
+Claude --> Tools : MCP injection
+Tools --> Safety : state-changing calls\ngated (90s)
+LocalAd --> Safety : WritePlan via JSON mode /\nGBNF; edits via staged copies
+Safety --> Stats : tokens/seconds accounting\n(local: cost = 0)
+Whisper --> Dict : partial transcripts
+Dict --> Scheduler : text into editable fields / prompts
+Reg --> Adapter : profiles
+Routing --> Scheduler : per area/card choice
+
+note right of LocalAd
+  Capabilities vs cloud engines:
+  - streaming progress: YES (SSE deltas)
+  - token usage: YES (usage field, no cost)
+  - quota: NONE => "automatic" routing
+    checks model availability and capacity
+  - approvals: APP-LEVEL ONLY (no provider
+    protocol) => every state-changing tool
+    call passes requireApproval
+  - agentic reliability: model-dependent =>
+    hybrid routing default (local for
+    analysis/read-only, cloud for writes)
+end note
+
+note bottom of Safety
+  The safety model is ENGINE-INDEPENDENT by design:
+  plan -> reserve -> stage -> 3-way merge works the
+  same for local engines; sandbox containment varies
+  per platform (sandbox-exec / bwrap|docker / WSL2|
+  restricted tools). Staging is not a sandbox;
+  safety architecture — only a new adapter.
+end note
+@enduml

@@ -1,0 +1,54 @@
+@startuml target-containers
+' TARGET C4 Level 2 — Containers of the ported system
+!include <C4/C4_Container>
+
+title TARGET — C4 Level 2: Containers (Windows / Linux / macOS)
+
+Person(owner, "Owner")
+Person(phoneUser, "Phone user")
+
+System_Boundary(sys, "AI Command Center (ported)") {
+    Container(daemon, "buro-core daemon", "Rust (tokio/axum, rusqlite) — or Node/TS variant", "Single cross-platform binary: store, orchestration, engine adapters, safety, LAN API (SAME contract as MobileAPI), relay client, embedded MCP server, recovery. Can run headless as a user service.")
+    Container(shell, "Desktop shell", "Tauri v2 (WebView2 / WKWebView / WebKitGTK)", "Thin window: hosts the desktop UI, menus/shortcuts/tray, updater. Or open the UI in any browser.")
+    Container(desktopUI, "Desktop UI", "TypeScript web app", "Full board: sidebar, agent tiles, stage lanes, card chat, approvals, stats charts, settings, archive. Extends the phone PWA; reuses its JSON contract.")
+    ContainerDb(store, "Workspace store", "SQLite 3 (WAL, FTS5) — schema v1 KEPT", "Same files as today, portable byte-for-byte: configuration/tasks/task_activity/archive_search, Documents/, run-processes/ leases, mobile-token, settings.json (replaces UserDefaults).")
+    Container(mcp, "Embedded MCP tool server", "loopback HTTP (in daemon)", "Unchanged design: browser/ssh/ftp tools, path-token, approval gate.")
+    Container(pwa, "Phone web UI (PWA)", "UNCHANGED vanilla JS", "Served by the daemon; same routes and fields.")
+    Container(relay, "Buro Relay (optional)", "UNCHANGED Node.js", "Self-hosted router.")
+    Container(android, "Android shell", "UNCHANGED Java", "PWA host + QR + OkHttp/WSS.")
+}
+
+SystemDb_Ext(projectFolder, "Project folders")
+System_Ext(codexCli, "Codex CLI")
+System_Ext(claudeCli, "Claude Code CLI")
+System_Ext(localRuntime, "Local AI runtime", "Ollama / llama.cpp / LM Studio (OpenAI-compatible)")
+System_Ext(phone, "Phone browser")
+
+Rel(owner, shell, "Uses", "desktop UI")
+Rel(phoneUser, android, "Uses")
+Rel(phoneUser, phone, "Uses")
+Rel(shell, desktopUI, "hosts")
+Rel(shell, daemon, "localhost API + lifecycle", "HTTP/WS")
+Rel(desktopUI, daemon, "/api/* (desktop extras under /api/desktop/*)", "HTTP/WS")
+Rel(daemon, store, "transactions", "SQLite")
+Rel(daemon, projectFolder, "cwd + staged merge", "file I/O")
+Rel(daemon, codexCli, "spawns", "stdio")
+Rel(daemon, claudeCli, "spawns", "stdio")
+Rel(daemon, localRuntime, "chat/completions + tools", "HTTP SSE")
+Rel(daemon, mcp, "hosts per run")
+Rel(codexCli, mcp, "tools/call")
+Rel(claudeCli, mcp, "tools/call")
+Rel(pwa, daemon, "board + commands", "HTTP (LAN)")
+Rel(phone, pwa, "loads")
+Rel(android, pwa, "hosts bundled copy")
+Rel(android, relay, "register + tunnel")
+Rel(relay, daemon, "tunnel frames", "WSS")
+Rel(pwa, relay, "off-LAN frames")
+
+note right of daemon
+  API parity rule: the daemon serves the
+  EXISTING phone PWA unchanged during
+  migration; new desktop-only endpoints
+  are namespaced /api/desktop/*.
+end note
+@enduml
