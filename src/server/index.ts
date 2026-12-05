@@ -6,7 +6,7 @@ import { config } from './config.js';
 import { registerRoutes } from './routes/index.js';
 import { registerStaticAssets, resolveClientDir } from './static-assets.js';
 import { logger, loggerOptions } from './logger.js';
-import { isLoopbackHostname, parseHostHeader } from './loopback.js';
+import { isLoopbackHostname, parseHostHeader, explicitBindAddress } from './loopback.js';
 import { sendError } from './errors.js';
 
 function isMainModule(): boolean {
@@ -84,12 +84,16 @@ if (isMainModule()) {
     try {
       server = await createServer();
 
+      // config.parseConfig has already rejected non-loopback HOST values in
+      // every mode; bind an explicit loopback address (never 0.0.0.0) and
+      // keep the Host/Origin request checks independent of the binding.
+      const bindHost = explicitBindAddress(config.host);
       await server.listen({
         port: config.port,
-        host: config.host,
+        host: bindHost,
       });
 
-      logger.info(`Server listening on http://${config.host}:${config.port}`);
+      logger.info(`Server listening on http://${bindHost}:${config.port}`);
     } catch (err) {
       if (server) {
         server.log.error(err);

@@ -6,7 +6,11 @@
  * legitimate IPv6 loopback requests.
  */
 import { describe, it, expect } from 'vitest';
-import { parseHostHeader, isLoopbackHostname } from '../../src/server/loopback.js';
+import {
+  parseHostHeader,
+  isLoopbackHostname,
+  explicitBindAddress,
+} from '../../src/server/loopback.js';
 
 describe('parseHostHeader', () => {
   it('extracts the hostname from host:port forms', () => {
@@ -44,5 +48,16 @@ describe('isLoopbackHostname', () => {
     expect(isLoopbackHostname('127.0.0.2')).toBe(false); // strict allowlist, not 127/8
     expect(isLoopbackHostname('2001:db8::1')).toBe(false);
     expect(isLoopbackHostname('')).toBe(false);
+  });
+});
+
+describe('explicitBindAddress', () => {
+  it('normalizes localhost to an explicit IPv4 loopback address', () => {
+    expect(explicitBindAddress('localhost')).toBe('127.0.0.1');
+  });
+
+  it('passes explicit loopback addresses through unchanged', () => {
+    expect(explicitBindAddress('127.0.0.1')).toBe('127.0.0.1');
+    expect(explicitBindAddress('::1')).toBe('::1');
   });
 });

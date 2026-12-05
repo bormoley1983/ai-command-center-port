@@ -51,3 +51,14 @@ export function parseHostHeader(host: string): string | undefined {
 export function isLoopbackHostname(hostname: string): boolean {
   return LOOPBACK_HOSTNAMES.has(hostname);
 }
+
+/**
+ * Map an allowlisted loopback hostname to an explicit bind address.
+ *
+ * "localhost" resolution is DNS-dependent (some hosts resolve it to ::1
+ * first, others to 127.0.0.1), so the listener binds an explicit address:
+ * IPv4 loopback for "localhost", the address itself otherwise.
+ */
+export function explicitBindAddress(hostname: string): string {
+  return hostname === 'localhost' ? '127.0.0.1' : hostname;
+}

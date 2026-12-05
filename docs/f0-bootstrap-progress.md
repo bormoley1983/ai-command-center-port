@@ -244,3 +244,27 @@ sidecars afterwards. Fixed and proven with fault-injection tests:
 - **Coverage after this pass:** database.ts 96.5% lines / 93.1% branches;
   migrations.ts unchanged at 98.4% / 97.0%. Remaining uncovered lines are
   defensive close-in-catch paths.
+
+## Second review pass, item 5: loopback enforcement in every runtime mode
+
+The loopback HOST guard previously ran only when NODE_ENV=production, so a
+non-loopback HOST could still reach `listen()` in development and test, and
+`npm start` does not force production mode. Fixed:
+
+- **`parseConfig` now rejects non-loopback HOST values in every mode**
+  (development, test, production) at config-parse time — before Fastify is
+  even created. The production-only SESSION_SECRET guard is unchanged.
+- **Explicit loopback bind:** `explicitBindAddress()` (loopback.ts) maps
+  `localhost` to the explicit IPv4 loopback address (DNS-dependent
+  resolution is not an explicit bind); `listen()` binds that address. The
+  HTTP Host/Origin request checks remain independent of the binding.
+- **Unit tests:** non-loopback HOST rejected in each of the three modes;
+  loopback hosts (127.0.0.1, ::1, localhost) accepted in each mode;
+  `explicitBindAddress` mapping. Existing Host/Origin tests untouched.
+- **Compiled-entry verification (smoke:dist, runs on all three OSes in
+  CI):** spawning the built `dist/server/index.js` with HOST=0.0.0.0 in
+  development, test and production each exits non-zero with the allowlist
+  error and never opens a listener (port connect refused); a real IPv6
+  `[::1]` bind + `/health` request is asserted where the runner has an
+  IPv6 stack (skipped with a notice on EADDRNOTAVAIL/EAFNOSUPPORT). IPv4
+  loopback connections were already asserted by the main smoke sections.

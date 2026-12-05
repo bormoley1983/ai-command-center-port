@@ -1,11 +1,12 @@
 /**
- * Configuration parsing and production guards (F0 review fix).
+ * Configuration parsing and runtime guards (F0 review fixes).
  *
  * Guards verified here:
  * - the documented development SESSION_SECRET default is rejected in
  *   production (fail-closed instead of silently shipping a known secret);
- * - a non-loopback HOST is rejected in production until the R1 LAN
- *   milestone;
+ * - a non-loopback HOST is rejected in EVERY runtime mode until the R1
+ *   LAN milestone (dev and test included — the value must never reach
+ *   listen() through a non-production mode);
  * - the port must be a valid integer in 1..65535.
  *
  * Each case re-imports the config module with stubbed environment so the
@@ -57,6 +58,35 @@ describe('config production guards', () => {
     vi.stubEnv('NODE_ENV', 'development');
     const mod = await loadConfig();
     expect(mod.config.sessionSecret).toBe(DEFAULT_SESSION_SECRET);
+  });
+});
+
+describe('config loopback guard in every mode', () => {
+  it.each(['development', 'test', 'production'])(
+    'rejects a non-loopback HOST in %s mode',
+    async (mode) => {
+      vi.stubEnv('NODE_ENV', mode);
+      if (mode === 'production') {
+        vi.stubEnv('SESSION_SECRET', 'an-explicit-secret-of-sufficient-length');
+      }
+      vi.stubEnv('HOST', '0.0.0.0');
+      await expect(loadConfig()).rejects.toThrow(/loopback allowlist/i);
+    },
+  );
+
+  it.each([
+    ['development', '127.0.0.1'],
+    ['development', 'localhost'],
+    ['test', '::1'],
+    ['production', '127.0.0.1'],
+  ] as const)('accepts the loopback host %s in %s mode', async (mode, host) => {
+    vi.stubEnv('NODE_ENV', mode);
+    if (mode === 'production') {
+      vi.stubEnv('SESSION_SECRET', 'an-explicit-secret-of-sufficient-length');
+    }
+    vi.stubEnv('HOST', host);
+    const mod = await loadConfig();
+    expect(mod.config.host).toBe(host);
   });
 });
 
