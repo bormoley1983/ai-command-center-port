@@ -24,15 +24,14 @@ export default defineConfig({
       // imports yet (F0 review item 7): unimported files surface in the
       // report at 0% and fail the per-module gate instead of hiding.
       all: true,
-      include: ['src/**/*.ts'],
+      include: ['src/**/*.ts', 'src/**/*.tsx'],
       exclude: [
         'src/**/*.test.ts',
+        'src/**/*.test.tsx',
         'src/**/*.spec.ts',
-        // Browser code is exercised end-to-end by the Playwright smoke
-        // suite (tests/e2e) but not yet instrumented for coverage; adding
-        // vitest browser-mode coverage is tracked in docs/backlog.md (V1b)
-        // rather than dropped silently.
-        'src/client/**/*',
+        'src/**/*.spec.tsx',
+        // Ambient declarations carry no runtime statements.
+        'src/client/vite-env.d.ts',
         'src/**/types.ts',
         // The server entry IS measured (F0 review item 7): startup,
         // shutdown and main-module detection are testable injected code
@@ -40,6 +39,10 @@ export default defineConfig({
         // statement is the isMainModule() guard body, which runs
         // exclusively in a real process and is exercised by
         // `npm run smoke:dist` in CI on all three platforms.
+        // The client IS measured too (F0 review item 7): component tests
+        // in tests/unit/client-app.test.tsx (jsdom) cover the shell and
+        // bootstrap; the built-client delivery path stays covered by the
+        // Playwright e2e suite and smoke:dist.
       ],
       thresholds: {
         lines: 90,
