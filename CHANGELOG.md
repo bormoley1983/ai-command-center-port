@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Aligned M0 scope, architecture decisions, source reuse and acceptance gates with the first deliverable pack.
+
 - Defined the first usable deliverable, architecture proposal, user decisions and test-first patch breakdown.
 
 - Prepared first-deliverable implementation questions and acceptance planning.

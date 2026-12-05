@@ -5,20 +5,20 @@ The agreed scope is in the [specification](specification.md); the [port map](por
 ## Source reuse gates
 
 - [ ] **U1 Test assets:** adapt relevant upstream Modes, Approvals, CommandCenter and Routing cases into platform-independent tests with sanitized fixtures and source attribution; do not reuse the macOS-only verification script as CI.
-- [ ] **U2 UI spike:** evaluate selective reuse of upstream mobile web components against the new API and chosen UI framework; document keep/adapt/reject and tests without adding PWA/relay parity to the MVP.
+- [ ] **U2 UI spike:** validate upstream board and retry interaction patterns during F0. Reuse suitable behavior and fixtures through the new same-origin UI, and document evidence and attribution.
 - [ ] **U3 Protocol and plan:** adapt source WritePlan schema, reviewer prompts and CLI event cases with explicit versioning; verify current CLI capabilities and retain provenance.
 - [ ] **U4 Integration:** use installed Git worktrees and merge-file, and port source staged-merge and reservation test cases; test platform paths and rollback behavior.
 - [ ] **U5 Attribution:** record source URL, revision and modifications for every copied or translated file, and retain applicable license notices.
 
 ## M0 — First usable vertical slice
 
-Use the detailed [first-deliverable specification and patch breakdown](first-deliverable-spec.md) for current scope and acceptance; it includes local account setup, proposed-workspace command approvals, Git/non-Git support, metrics and review loops.
+Use the [first deliverable pack](first-deliverable-pack/README.md) for the technical design, F0–F6 patch sequence and acceptance criteria. V1 maps to F0, V2 to F1/F2, V3 to F3, V4 to F3/F4, V5 to F5/F6 and V6 to F6, with command ownership beginning in F4.
 
 - [ ] **V1 Bootstrap:** select and document Node version, package manager, web/server frameworks and storage; create a reproducible developer setup and CI on Windows, Linux and macOS.
-- [ ] **V2 Core project and board:** create a local-folder project, area and card; persist lifecycle, history and settings; provide authenticated localhost access and a minimal responsive UI.
+- [ ] **V2 Core project and board:** provision and reset the local account; register Git and non-Git folders; persist the default area, cards, lifecycle and history; deliver an authenticated, responsive loopback UI.
 - [ ] **V3 LiteLLM integration:** configure one separately managed endpoint and model with environment/external secrets; capability and availability reporting; deterministic test double.
 - [ ] **V4 Plan and run:** coordinator proposes a plan and assignments; user approves; run one local worker with bounded tools, observable events and explicit access policy.
-- [ ] **V5 Review and outcome:** independent agent reviews at least once; display result and history; user accepts or rejects. Store concise progress in a locally ignored project file.
+- [ ] **V5 Review and outcome:** independently review each candidate proposal, preserve history, implement bounded correction and permitted fallback, and bind user acceptance to the reviewed revision. Provide task/project/global metrics, flow issues, retention/deletion and the local progress log.
 - [ ] **V6 Recovery and verification:** checkpoint and safely resume; pause ambiguous side effects. Add end-to-end vertical-slice tests and document known limits. Do not expose unrestricted or LAN execution until its security work is complete.
 
 ## Source-informed acceptance tasks
@@ -26,7 +26,7 @@ Use the detailed [first-deliverable specification and patch breakdown](first-del
 These refine the milestones below; see [source comparison](source-comparison.md) for evidence, constraints and tests.
 
 - [ ] **P1 Write planning and reservations (V4 initially conservative; A4/S2 before parallel writes):** structured paths, operations, dependencies and shared verification resources; canonical validation, overlap/queue/replan and stale-plan handling. Test conflicting and disjoint work and dependency cycles.
-- [ ] **P2 Integration safety (V5/A5):** compare base/current/proposed, validate paths and links on each OS, preflight and detect concurrent edits, report conflicts and partial rollback. Preserve agent-assisted resolution with user review.
+- [ ] **P2 Integration safety (V5/V6 then A5):** capture eligible live files, compare base/current/proposed, validate path identity and journal application and guarded rollback. Re-review and reapprove resolved proposals. Test concurrent edits and incomplete rollback.
 - [ ] **P3 Effective access (V4/S1):** separate scope, approvals and actual containment; enforce non-escalation across delegation, handoff, retry and recovery. Test unsupported capabilities and unrestricted labeling.
 - [ ] **P4 Review and waiting states (V5):** independent read-only reviewer by default, evidence/checks/limitations, durable questions and approvals, bounded review cycles and user acceptance.
 - [ ] **P5 Process ownership and recovery (V6/S5):** durable intent and gated child launch, platform-specific identity and orphan reconciliation, no replay when outcome is ambiguous. Fault-inject each crash boundary.
@@ -51,7 +51,7 @@ These refine the milestones below; see [source comparison](source-comparison.md)
 ## M3 — Connectivity, data and release
 
 - [ ] **R1 LAN:** explicit enablement, authentication, HTTPS with user-supplied and app-generated certificates, origin/host protections and documented trust setup.
-- [ ] **R2 Privacy:** project retention policy defaulting to indefinite, user deletion, secret redaction and safe logs.
+- [ ] **R2 Privacy:** extend and verify M0 retention, deletion and redaction across the later CLI, LAN and integration surfaces.
 - [ ] **R3 Offline:** local tasks operate without internet when local LiteLLM/model are available; no silent cloud fallback.
 - [ ] **R4 Release:** platform packaging and launcher before public release; complete platform, security, interoperability and recovery test matrix and known limitations.
 

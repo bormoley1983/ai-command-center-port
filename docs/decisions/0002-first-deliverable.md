@@ -1,0 +1,13 @@
+# ADR 0002 — First deliverable implementation baseline
+
+Status: planned implementation baseline, awaiting independent review and validation. The [product direction](0001-project-direction.md) and [owner Q&A](../first-deliverable-qa.md) establish scope. The [technical specification](../first-deliverable-pack/technical-specification.md) contains contract details and proposed numeric defaults. The [development plan](../first-deliverable-pack/development-plan.md) defines the evidence needed to ship.
+
+| Area | Baseline choice | Validation or follow-up |
+| --- | --- | --- |
+| Runtime and storage | Start with Node 26 LTS, npm lockfile, Fastify, React/Vite, Vitest, Playwright and a built-in SQLite driver trial. Use a fresh schema. | F0 pins versions and checks the stack, driver maturity, migrations, concurrent startup, backup/restore and CI on three platforms. Evaluate a maintained alternative if the driver fails. |
+| Browser and provider | One loopback-only same-origin service, local account credentials, revision-aware API mutations and cursor polling. One separately managed LiteLLM endpoint, environment-provided credential and explicit role routing. | F0–F3 prove the browser/auth boundary and provider behavior. Start implementation from the proposed session, polling and retry defaults in the technical specification and validate them through tests. |
+| Workspace and tools | Capture eligible live files, use a detached Git worktree where feasible or a reported private copy, and serialize writes per project. Separate scope, command approval and OS containment. | F0/F4 establish capability per platform. Enable a command path only with verified launch and reconciliation. Require separate explicit opt-in and command approval for unrestricted execution. |
+| Review and integration | Require a separate read-only review per proposal. Bind checks, review and user acceptance to the immutable revision. Reapprove changed bases or bytes after resolution. | F5/F6 verify bounded correction cycles, permitted reviewer fallback, exact applied bytes and no silent partial application. |
+| Recovery and reporting | Persist decisions, command and file operation intent, and completion evidence. Reconcile ambiguous effects and deduplicate metrics by invocation. Retain by default with configurable project policy. | F4–F6 fault-inject process and apply boundaries, prove metrics and retention behavior, and publish limitations. |
+
+The M0 design allows a usable Windows workflow while recording capabilities per OS. Later milestones retain CLI, LAN, parallel teams and interoperability work. Changes to the planned stack or operating defaults should reference validation results and update the technical specification in the same change.

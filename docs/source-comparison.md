@@ -1,6 +1,8 @@
-﻿# Source comparison and port decisions
+# Source comparison and port decisions
 
 Reviewed against source commit [`91cad1c8f82579df35cc81f33a08ed49f6217dbd`](https://github.com/bormoley1983/ai-command-center/tree/91cad1c8f82579df35cc81f33a08ed49f6217dbd). The local source checkout at `378fd7d` has no changes under `Sources/` relative to that commit. This is a targeted source review, not a complete audit or runtime verification. The [port specification](specification.md) is authoritative for the new implementation; the [reference snapshot](reference/README.md) is historical analysis. Source links below are pinned. "MVP" means a port requirement, not implemented behavior.
+
+The [first deliverable review](first-deliverable-pack/review.md) rechecked the pinned source against merged PR #3. Follow the [technical specification](first-deliverable-pack/technical-specification.md) for how these findings are applied in M0, including immutable proposal acceptance and guarded recovery.
 
 ## Adopt in the MVP
 

@@ -1,6 +1,6 @@
 # Port map
 
-Source links are pinned to the reviewed commit. Destinations describe responsibilities, not agreed package names. The linked [backlog](backlog.md) gives implementation order; [compatibility](compatibility.md) defines evidence. No row is complete until tests establish its behavior. The [source reuse plan](source-reuse.md) specifies direct reuse, translation, test adaptation and deferred candidates.
+Source links are pinned to the reviewed commit. The table maps source responsibilities across the roadmap. The [first deliverable pack](first-deliverable-pack/README.md) defines which responsibilities and tests ship in M0. The [backlog](backlog.md) gives implementation order, the [reuse plan](source-reuse.md) records source decisions, and [compatibility](compatibility.md) sets evidence for later interoperability.
 
 | Source reference | Proposed responsibility | Acceptance evidence |
 |---|---|---|

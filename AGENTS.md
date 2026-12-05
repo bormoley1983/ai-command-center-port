@@ -1,8 +1,14 @@
-﻿# Project contribution guidance
+# Project contribution guidance
 
 ## Scope and source
 
 Follow [the product specification](docs/specification.md), [implementation backlog](docs/backlog.md), and relevant accepted decisions in `docs/decisions/`. Use [source provenance](docs/source-reference.md), [port map](docs/port-map.md), [source comparison](docs/source-comparison.md) and [reuse plan](docs/source-reuse.md) to understand and attribute upstream behavior. The reference snapshot is historical analysis, not an overriding specification. Preserve applicable licenses and notices. Do not claim compatibility without evidence.
+
+## Branch and pull request workflow
+
+For implementation and documentation changes, start a new task branch from the current `origin/develop`. Check the working tree and coordinate before switching branches or changing shared state. Commit only task changes on that branch. Push the branch to `origin` and open a pull request targeting `develop`. Include the scope, verification results and any pending independent review in the pull request.
+
+Keep `develop` as the integration branch. Route changes through pull requests and leave the merge to the authorized reviewer or maintainer. A task branch may be pushed for review while independent review is pending.
 
 ## Specification-driven delivery
 
