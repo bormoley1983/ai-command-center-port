@@ -1,8 +1,24 @@
 import Fastify, { FastifyInstance } from 'fastify';
 import cookie from '@fastify/cookie';
+import { realpathSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import { config } from './config.js';
 import { registerRoutes } from './routes/index.js';
 import { logger } from './logger.js';
+
+function isMainModule(): boolean {
+  const argv1 = process.argv[1];
+  if (!argv1) {
+    return false;
+  }
+  try {
+    return (
+      realpathSync.native(argv1) === realpathSync.native(fileURLToPath(import.meta.url))
+    );
+  } catch {
+    return false;
+  }
+}
 
 export async function createServer(): Promise<FastifyInstance> {
   const server = Fastify({
@@ -66,7 +82,7 @@ function isLoopbackHost(host: string): boolean {
 }
 
 // Start server if running directly
-if (import.meta.url === `file://${process.argv[1]}`) {
+if (isMainModule()) {
   const start = async (): Promise<void> => {
     let server: FastifyInstance | undefined;
     try {

@@ -1,7 +1,15 @@
 import { defineConfig } from 'vitest/config';
 import path from 'path';
+import { fileURLToPath } from 'node:url';
+
+const rootDir = path.dirname(fileURLToPath(import.meta.url));
 
 export default defineConfig({
+  esbuild: {
+    // Node 26 targets; avoids "Unrecognized target environment ES2024" from
+    // older esbuild versions bundled with the test runner.
+    target: 'esnext',
+  },
   test: {
     globals: true,
     environment: 'node',
@@ -27,8 +35,8 @@ export default defineConfig({
   },
   resolve: {
     alias: {
-      '@': path.resolve(__dirname, 'src'),
-      '@shared': path.resolve(__dirname, 'src/shared'),
+      '@': path.resolve(rootDir, 'src'),
+      '@shared': path.resolve(rootDir, 'src/shared'),
     },
   },
 });

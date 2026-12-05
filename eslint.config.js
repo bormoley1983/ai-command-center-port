@@ -25,6 +25,9 @@ export default [
     },
     rules: {
       ...typescriptEslint.configs.recommended.rules,
+      // TypeScript itself catches undefined identifiers; the base rule
+      // false-positives on TS-only constructs (e.g. the NodeJS namespace).
+      'no-undef': 'off',
       '@typescript-eslint/no-unused-vars': ['error', { argsIgnorePattern: '^_' }],
       '@typescript-eslint/explicit-function-return-type': 'warn',
       '@typescript-eslint/no-explicit-any': 'warn',
@@ -33,6 +36,20 @@ export default [
       'no-console': ['warn', { allow: ['warn', 'error'] }],
       'eqeqeq': ['error', 'always'],
       'curly': ['error', 'all'],
+    },
+  },
+  {
+    files: ['**/*.mjs'],
+    languageOptions: {
+      ecmaVersion: 'latest',
+      sourceType: 'module',
+      globals: {
+        ...globals.node,
+      },
+    },
+    rules: {
+      'no-console': 'off',
+      eqeqeq: ['error', 'always'],
     },
   },
   {
