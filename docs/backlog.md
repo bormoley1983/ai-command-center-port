@@ -4,8 +4,8 @@ The agreed scope is in the [specification](specification.md); the [port map](por
 
 ## Source reuse gates
 
-- [ ] **U1 Test assets:** adapt relevant upstream Modes, Approvals, CommandCenter and Routing cases into platform-independent tests with sanitized fixtures and source attribution; do not reuse the macOS-only verification script as CI. *(F0 established the harness in tests/fixtures/harness.ts — deterministic synthetic content, credential-free Git identity; adapting the upstream test cases themselves remains open.)*
-- [x] **U2 UI spike:** validate upstream board and retry interaction patterns during F0. Reuse suitable behavior and fixtures through the new same-origin UI, and document evidence and attribution. *(Decisions recorded in docs/ui-spike-decisions.md against upstream Resources/Mobile @ 91cad1c; same-origin serving proven by src/server/static-assets.ts and the client shell prototype. Code-level board reuse lands with F2 under the recorded keep/adapt/reject decisions.)*
+- [ ] **U1 Test assets:** adapt relevant upstream Modes, Approvals, CommandCenter and Routing cases into platform-independent tests with sanitized fixtures and source attribution; do not reuse the macOS-only verification script as CI. _(F0 established the harness in tests/fixtures/harness.ts — deterministic synthetic content, credential-free Git identity; adapting the upstream test cases themselves remains open.)_
+- [x] **U2 UI spike:** validate upstream board and retry interaction patterns during F0. Reuse suitable behavior and fixtures through the new same-origin UI, and document evidence and attribution. _(Decisions recorded in docs/ui-spike-decisions.md against upstream Resources/Mobile @ 91cad1c; same-origin serving proven by src/server/static-assets.ts and the client shell prototype. Code-level board reuse lands with F2 under the recorded keep/adapt/reject decisions.)_
 - [ ] **U3 Protocol and plan:** adapt source WritePlan schema, reviewer prompts and CLI event cases with explicit versioning; verify current CLI capabilities and retain provenance.
 - [ ] **U4 Integration:** use installed Git worktrees and merge-file, and port source staged-merge and reservation test cases; test platform paths and rollback behavior.
 - [ ] **U5 Attribution:** record source URL, revision and modifications for every copied or translated file, and retain applicable license notices.
@@ -14,7 +14,8 @@ The agreed scope is in the [specification](specification.md); the [port map](por
 
 Use the [first deliverable pack](first-deliverable-pack/README.md) for the technical design, F0–F6 patch sequence and acceptance criteria. V1 maps to F0, V2 to F1/F2, V3 to F3, V4 to F3/F4, V5 to F5/F6 and V6 to F6, with command ownership beginning in F4.
 
-- [ ] **V1 Bootstrap:** select and document Node version, package manager, web/server frameworks and storage; create a reproducible developer setup and CI on Windows, Linux and macOS.
+- [ ] **V1 Bootstrap:** select and document Node version, package manager, web/server frameworks and storage; create a reproducible developer setup and CI on Windows, Linux and macOS. _(Done in F0: Node pinned via .nvmrc + CI node-version-file, npm via lockfile, Fastify + React/Vite + node:sqlite decided in ADRs 0003/0004/0005, DEVELOPMENT.md setup, 3-platform CI with lint/typecheck/test/coverage/build/smoke/audit gates.)_
+- [ ] **V1b Browser coverage instrumentation:** `src/client` is exercised by the Playwright E2E smoke suite but not instrumented for coverage (excluded in vitest.config.ts with rationale). Add vitest browser-mode (or jsdom component) coverage for the client shell so the F0 evidence gate "coverage including instrumented browser code" is fully met.
 - [ ] **V2 Core project and board:** provision and reset the local account; register Git and non-Git folders; persist the default area, cards, lifecycle and history; deliver an authenticated, responsive loopback UI.
 - [ ] **V3 LiteLLM integration:** configure one separately managed endpoint and model with environment/external secrets; capability and availability reporting; deterministic test double.
 - [ ] **V4 Plan and run:** coordinator proposes a plan and assignments; user approves; run one local worker with bounded tools, observable events and explicit access policy.
@@ -58,3 +59,7 @@ These refine the milestones below; see [source comparison](source-comparison.md)
 ## Later
 
 Workspace import; existing PWA/relay compatibility; headless deployment; external plugins/integrations; in-app credentials and OS secret-store UI; richer routing rules; configurable tracked progress log; desktop/external notifications; additional languages; optional direct llama.cpp integration. Reprioritize based on use and record scope changes.
+
+**Tooling chore (from the F0 review):** upgrade vitest 2 → 5 to clear the dev-chain advisories (tinypool, @vitest/mocker, vite/esbuild, glob/minimatch — all test/build-only; `npm audit --omit=dev` is gated green in CI and production deps are advisory-free since the F0 review fixes). The major upgrade needs its own migration pass with the full suite green on all three platforms; do not bundle it into feature work.
+
+**Migration downgrades (from the F0 review):** the original ADR 0003 criteria listed "forward and backward migrations"; F0 implemented forward-only immutable versions (every change is a new migration). Add downgrade support only if F1+ needs it — revisit when the first schema change beyond the baseline arrives.

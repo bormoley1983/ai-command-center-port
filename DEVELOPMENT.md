@@ -6,15 +6,17 @@ This document describes how to set up the development environment for AI Command
 
 ### Required Software
 
-1. **Node.js 26.x LTS**
-   - Download from [nodejs.org](https://nodejs.org/)
-   - Verify: `node --version` should show `v26.x.x`
-   - Windows: Use [nvm-windows](https://github.com/coreybutler/nvm-windows) for version management
-   - Linux/macOS: Use [nvm](https://github.com/nvm-sh/nvm) or [fnm](https://github.com/Schniz/fnm)
+1. **Node.js 26 (pinned: `.nvmrc`)**
+   - The repo pins the exact version in `.nvmrc` (currently `26.12.1`); CI
+     reads the same file via `node-version-file`
+   - Windows: use [nvm-windows](https://github.com/coreybutler/nvm-windows)
+   - Linux/macOS: use [nvm](https://github.com/nvm-sh/nvm) or [fnm](https://github.com/Schniz/fnm)
+   - Verify: `node --version` should match `.nvmrc`
 
 2. **npm 11.x or later**
    - Comes with Node.js 26.x
-   - Verify: `npm --version` should show `11.x.x`
+   - Dependencies are pinned exactly in `package-lock.json`; `npm ci`
+     reproduces them on every platform
 
 3. **Git**
    - Download from [git-scm.com](https://git-scm.com/)
@@ -28,40 +30,63 @@ This document describes how to set up the development environment for AI Command
 ## Initial Setup
 
 1. **Clone the repository**
+
    ```bash
    git clone https://github.com/bormoley1983/ai-command-center-port.git
    cd ai-command-center-port
    ```
 
 2. **Install dependencies**
+
    ```bash
    npm ci
    ```
 
-3. **Set up environment variables**
+3. **Set up environment variables (optional)**
+
    ```bash
    cp .env.example .env
    # Edit .env with your configuration
    ```
+
+   `npm run dev` and `npm run start` load `.env` when it exists (Node's
+   `--env-file-if-exists`); documented defaults apply when it does not.
 
 4. **Verify setup**
    ```bash
    npm run lint
    npm run typecheck
    npm run test
+   npm run build && npm run smoke:dist
    ```
 
 ## Development Workflow
 
 ### Running the Development Server
 
+Two supported workflows:
+
+**Single server (production-like, same-origin):**
+
 ```bash
-npm run dev
+npm run build   # once after client changes
+npm run dev     # API + built client on http://localhost:3000
 ```
 
-This starts:
-- Backend API server on `http://localhost:3000`
-- Frontend dev server on `http://localhost:5173` (with hot reload)
+When a build exists, the server serves `dist/client` from the same origin
+as the API — no CORS, no proxy.
+
+**Two terminals (client hot reload):**
+
+```bash
+npm run dev         # terminal 1: API on http://localhost:3000
+npm run dev:client  # terminal 2: Vite dev server on http://localhost:5173
+```
+
+The Vite dev server proxies `/api` to `:3000` (see `vite.config.ts`).
+
+`npm run start` runs the compiled server (`dist/server`) the way production
+does.
 
 ### Building for Production
 
@@ -70,6 +95,7 @@ npm run build
 ```
 
 Outputs to `dist/`:
+
 - `dist/server/` - Backend API
 - `dist/client/` - Frontend static assets
 
@@ -85,8 +111,11 @@ npm run test:watch
 # With coverage
 npm run test:coverage
 
-# E2E tests (requires build)
+# E2E tests (requires build + Playwright browsers)
 npm run test:e2e
+
+# Compiled-server smoke test (requires build)
+npm run smoke:dist
 ```
 
 ### Code Quality
@@ -110,40 +139,47 @@ npm run typecheck
 ```
 ai-command-center-port/
 ├── src/
-│   ├── server/          # Backend API (Fastify)
-│   │   ├── routes/      # API route handlers
-│   │   ├── services/    # Business logic
-│   │   ├── db/          # Database layer
-│   │   └── index.ts     # Server entry point
-│   ├── client/          # Frontend React app
-│   │   ├── components/  # React components
-│   │   ├── pages/       # Page components
-│   │   ├── hooks/       # React hooks
-│   │   └── main.tsx     # Client entry point
-│   └── shared/          # Shared types and utilities
-│       ├── types.ts     # TypeScript types
-│       └── utils.ts     # Utility functions
+│   ├── server/
+│   │   ├── routes/          # /health + /api/v1 route plugins
+│   │   ├── db/              # node:sqlite layer + migration runner
+│   │   ├── capabilities/    # fail-closed capability probes
+│   │   ├── config.ts        # Zod-validated env config + production guards
+│   │   ├── errors.ts        # typed error envelope (sendError)
+│   │   ├── loopback.ts      # Host-header parsing + loopback allowlist
+│   │   ├── logger.ts        # shared Pino config (redaction paths)
+│   │   ├── static-assets.ts # same-origin client serving + SPA fallback
+│   │   ├── version.ts       # single-source app version (drift-tested)
+│   │   └── index.ts         # server entry (createServer + main guard)
+│   ├── client/              # React shell (built by Vite)
+│   └── shared/              # shared types (server/client contract)
+├── scripts/
+│   ├── check-coverage.mjs   # per-module coverage gate
+│   └── smoke-dist.mjs       # compiled-server smoke test
 ├── tests/
-│   ├── unit/            # Unit tests
-│   ├── integration/     # Integration tests
-│   └── e2e/             # End-to-end tests (Playwright)
-├── docs/                # Documentation
-│   ├── decisions/       # Architecture Decision Records
-│   ├── first-deliverable-pack/  # M0 specifications
-│   └── reference/       # Source analysis
-└── .github/
-    └── workflows/       # CI/CD pipelines
+│   ├── unit/                # unit tests
+│   ├── integration/         # sqlite, crash recovery, security, assets
+│   ├── fixtures/            # synthetic harness + child-process fixtures
+│   └── e2e/                 # Playwright end-to-end smoke
+├── docs/                    # documentation, ADRs, first-deliverable pack
+└── .github/workflows/       # CI (3-platform matrix)
 ```
+
+Domain layers (services, board views, account handling) arrive with F1+;
+this tree lists what exists today.
 
 ## Database
 
-The application uses SQLite for local data storage.
+The application uses SQLite (built-in `node:sqlite`, see ADR 0003) for local
+data storage.
 
-### Development Database
+### Status in F0
 
-- Location: `./data/dev.sqlite`
-- Created automatically on first run
-- Migrations run automatically on startup
+- The persistence layer (`src/server/db/`) and the migration runner are
+  implemented and validated by the test suite (WAL, crash recovery,
+  concurrent migrations, backup/restore via `VACUUM INTO`).
+- The running F0 server does not open the database yet — wiring arrives
+  with F1 (local account) together with the first domain migrations.
+- Configured location: `./data/dev.sqlite` (`DB_PATH` overrides it).
 
 ### Database Commands
 
@@ -160,19 +196,21 @@ sqlitebrowser ./data/dev.sqlite
 ### Node.js Version Issues
 
 If you see "Unsupported Node.js version":
-```bash
-# Windows (nvm-windows)
-nvm install 26.13.1
-nvm use 26.13.1
 
-# Linux/macOS (nvm)
-nvm install 26
-nvm use 26
+```bash
+# Linux/macOS (nvm): both commands read .nvmrc
+nvm install
+nvm use
+
+# Windows (nvm-windows): pass the version from .nvmrc
+nvm install 26.12.1
+nvm use 26.12.1
 ```
 
 ### Permission Errors (Windows)
 
 If you get "Permission denied" errors:
+
 - Run terminal as Administrator
 - Or use nvm-windows to install Node.js in user directory
 - Check antivirus isn't blocking node.exe
@@ -180,6 +218,7 @@ If you get "Permission denied" errors:
 ### Playwright Browser Issues
 
 If E2E tests fail:
+
 ```bash
 # Reinstall browsers
 npx playwright install --force
@@ -191,6 +230,7 @@ npx playwright install-deps
 ### Database Lock Errors
 
 If you see "database is locked":
+
 ```bash
 # Stop all running instances
 # Delete lock file if it exists
@@ -210,16 +250,20 @@ rm ./data/dev.sqlite-wal
 ### Code Style
 
 - TypeScript strict mode enabled
-- ESLint for code quality
-- Prettier for formatting
-- Pre-commit hooks via Husky
+- ESLint for code quality — zero-warning gate (`--max-warnings 0`),
+  covers src, tests, scripts and root config files
+- Prettier for formatting (`npm run format` / `npm run format:check`)
+- Pre-commit hooks via Husky + lint-staged (`.husky/pre-commit` runs
+  eslint --fix + prettier on staged files)
 
 ### Testing Requirements
 
-- 90% line coverage minimum
-- 90% branch coverage minimum
-- All tests must pass before merge
-- E2E tests for critical paths
+- 90% lines/branches/functions/statements, global and per first-party
+  module (vitest thresholds + `scripts/check-coverage.mjs`; run
+  `npm run test:coverage`)
+- All tests must pass before merge; E2E smoke covers critical paths
+- CI additionally gates: build, compiled-server smoke (`npm run
+smoke:dist`) and production dependency audit (`npm audit --omit=dev`)
 
 ### Git Workflow
 

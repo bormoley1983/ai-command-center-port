@@ -1,9 +1,11 @@
 # F0 Bootstrap - Validation Results
 
 ## Date
+
 2026-12-05
 
 ## Environment
+
 - Node.js: v26.12.1 (via hermes tools)
 - npm: 12.2.2
 - OS: Windows 11
@@ -57,6 +59,7 @@ Duration    649ms
 ```
 
 ### Test Coverage
+
 - Server creation: ✓
 - Health check endpoint: ✓
 - API info endpoint: ✓
@@ -64,12 +67,14 @@ Duration    649ms
 ## Security Validation
 
 ### Implemented
+
 - ✓ Loopback binding (127.0.0.1 only)
 - ✓ Host header validation
 - ✓ Origin header validation for cross-origin protection
 - ✓ CSRF protection framework (cookie plugin registered)
 
 ### Pending (F1)
+
 - [ ] Session management implementation
 - [ ] CSRF token validation on mutations
 - [ ] Rate limiting
@@ -78,12 +83,14 @@ Duration    649ms
 ## Known Issues
 
 ### Resolved
+
 1. ~~Node.js permission issues~~ - Resolved by using hermes tools Node.js installation
 2. ~~Missing fastify-type-provider-json-schema~~ - Removed (not needed, Fastify has built-in support)
 3. ~~Lint errors~~ - Fixed all TypeScript and ESLint issues
 4. ~~Test import paths~~ - Fixed relative path in test file
 
 ### Remaining
+
 1. ~~SQLite driver validation pending~~ — Done: ADR 0003 Accepted;
    24 driver tests + 5 crash-recovery tests (real SIGKILL, multi-process),
    validated on Windows locally and Linux/macOS in CI.
@@ -95,12 +102,14 @@ Duration    649ms
 ## Next Steps
 
 ### Immediate (F0 completion) — all done
+
 1. ✅ Implement SQLite driver validation tests
 2. ✅ Complete UI spike and document decisions
 3. ✅ Establish capability probes
 4. ✅ Run build and verify artifacts
 
 ### F1 (Local Account)
+
 1. Implement migrations for account, credential generation, sessions
 2. Build host setup/reset commands
 3. Implement login/logout UI
@@ -128,6 +137,7 @@ npm run test:e2e
 ## Conclusion
 
 F0 bootstrap foundation is complete and validated:
+
 - ✓ Project structure established
 - ✓ Tooling configured and working
 - ✓ Basic server skeleton functional
@@ -151,3 +161,19 @@ and platform-faked coverage parity for capability probes.
 
 The only F0 exit item not self-evident from CI is the independent review
 required by AGENTS.md — PR #7 is open for it.
+
+## Review-Fix Pass Update (after the author's self-audit)
+
+The self-audit of 7101629 found ~30 gaps; the fix pass on this branch
+covered: tested Host/Origin rejection + IPv6 Host parsing, typed error
+envelope with correlation IDs, security headers, log redaction, production
+config guards, migration-runner concurrency re-check (+ cross-process race
+test), CHECK/generated-column/JSON1 feature tests, dependency hardening
+(prod advisories cleared, `npm audit --omit=dev` gated in CI), Node pinning
+(.nvmrc), a real pre-commit hook, the `--max-warnings 0` lint gate, `.env`
+loading, and a documentation truthfulness pass (ADR 0004 Accepted, ADR 0005
+added, capability matrix committed, README/DEVELOPMENT corrected).
+
+Current local state (Windows): 144 tests passing, coverage gates pass,
+lint/typecheck/build/smoke:dist/audit all green. Snapshot numbers in the
+sections above (e.g. "3 tests", mid-F0 lint results) are historical.

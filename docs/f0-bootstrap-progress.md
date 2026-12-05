@@ -5,6 +5,7 @@ Last updated: 2026-12-05 (branch `feat/f0-bootstrap`)
 ## Completed
 
 ### Foundation (commit 1a88dd6, c03fc87)
+
 - TypeScript strict-mode project, pinned dependencies, package-lock.json
 - Fastify server skeleton: loopback binding, Host/Origin validation,
   `/health` and `/api/v1/info` endpoints, Zod config, Pino logging
@@ -15,6 +16,7 @@ Last updated: 2026-12-05 (branch `feat/f0-bootstrap`)
 - DEVELOPMENT.md, .env.example
 
 ### SQLite driver validation (commit 66ab963) — ADR 0003 Accepted
+
 - `tests/integration/sqlite-driver.test.ts` (24 tests): WAL, FK enforcement,
   prepared statements, transactions, migration runner (apply/order,
   idempotency, failure rollback, checksum drift, duplicate detection,
@@ -28,12 +30,14 @@ Last updated: 2026-12-05 (branch `feat/f0-bootstrap`)
   for node:sqlite under Vite)
 
 ### Build pipeline (commits 66ab963, and coverage-gate commit)
+
 - Split typecheck (noEmit) and server build (NodeNext emit) configs
 - Minimal React client shell; `npm run build` produces dist/server + dist/client
 - Compiled server smoke-tested: health, info, cross-origin 403
 - Robust main-module detection (realpath)
 
 ### Synthetic fixture harness (this commit)
+
 - `tests/fixtures/harness.ts`: deterministic sandboxes, non-Git projects,
   Git projects with the exact M0-02 shape (staged/modified/untracked),
   credential-free and machine-config-free Git identity, `gitStatus(-uall)`
@@ -41,6 +45,7 @@ Last updated: 2026-12-05 (branch `feat/f0-bootstrap`)
 - `tests/integration/fixture-harness.test.ts` (13 tests)
 
 ### Capability probes (this commit)
+
 - `src/server/capabilities/index.ts`: fail-closed probe suite —
   canonical identity, hardlinks, symlinks, case sensitivity (fact),
   reparse/junction detection, process spawn, detached termination
@@ -51,6 +56,7 @@ Last updated: 2026-12-05 (branch `feat/f0-bootstrap`)
   plus mocked failure paths for every branch
 
 ### Coverage enforcement (this commit)
+
 - Vitest global thresholds: 90% lines/branches/functions/statements
 - `scripts/check-coverage.mjs` (+ `.d.mts`): per-module gate — vitest
   cannot enforce per-file thresholds, so CI runs this against the
@@ -63,6 +69,7 @@ Last updated: 2026-12-05 (branch `feat/f0-bootstrap`)
   `src/**/index.ts` exclusion was hiding the capabilities module
 
 ## Current gate status (Windows, Node 26.12.1)
+
 - `npm run lint` — PASS (0 errors, 0 warnings)
 - `npm run typecheck` — PASS
 - `npm run test` — PASS (93 passed, 1 platform-skipped)
@@ -70,6 +77,7 @@ Last updated: 2026-12-05 (branch `feat/f0-bootstrap`)
 - `npm run build` — PASS; compiled server smoke-tested
 
 ## Remaining F0 work
+
 1. ~~**UI spike (backlog U2)**~~ Done: `docs/ui-spike-decisions.md` records
    keep/adapt/reject decisions for the upstream `Resources/Mobile` UI
    (@ 91cad1c); same-origin serving implemented (`src/server/static-assets.ts`)
@@ -83,6 +91,7 @@ Last updated: 2026-12-05 (branch `feat/f0-bootstrap`)
    of the author). PR #7 is open for it.
 
 ## Gate status after UI spike (Windows, Node 26.12.1)
+
 - `npm run lint` / `typecheck` — PASS
 - `npm run test` — PASS (108 passed, 1 platform-skipped)
 - `npm run test:coverage` — PASS (global ≥90%; per-module gate passes)
@@ -90,6 +99,7 @@ Last updated: 2026-12-05 (branch `feat/f0-bootstrap`)
   `GET /` → shell, `GET /api/v1/info` → JSON, unknown `/api/*` → typed 404
 
 ## Known issues
+
 - ~~The concurrent-writer crash test flaked under full-suite parallel
   load~~ **Resolved**: root cause found via a CRLF-checkout reproduction —
   `PRAGMA journal_mode = WAL` ran before `PRAGMA busy_timeout`, so the
@@ -102,6 +112,7 @@ Last updated: 2026-12-05 (branch `feat/f0-bootstrap`)
   regression gate, and CI runs it on every push on all three platforms.
 
 ## Final state (commit 7101629, 2026-12-05)
+
 - CI green on all three platforms (Test, E2E, Lint/Format — 14/14 checks).
 - 110 tests, 0 skipped on every platform; coverage 100% on all
   first-party modules (Windows and Linux verified).
@@ -112,3 +123,43 @@ Last updated: 2026-12-05 (branch `feat/f0-bootstrap`)
   bounds (now CI-conditional regression guards — ADR 0003 #7), and the
   per-module gate on POSIX (platform-faked tests — ADR 0003 #8).
 - F0 is ready for independent review and merge (PR #7 → develop).
+
+## Review-fix pass (after the author's self-audit of 7101629)
+
+The self-audit found ~30 gaps (security, correctness, dependencies,
+tooling, documentation truthfulness). Fixed on this branch:
+
+- **Security:** Host/Origin rejection now tested
+  (`tests/integration/security.test.ts`); IPv6 Host parsing fixed
+  (`src/server/loopback.ts`); typed error envelope with correlation IDs
+  (`src/server/errors.ts`); baseline security headers; log redaction
+  (`src/server/logger.ts`); production config guards (`src/server/config.ts`).
+- **Database:** migration runner re-checks applied state inside the write
+  transaction (`applyMigration`) + stale-read unit test + cross-process
+  holder/runner race (`tests/fixtures/scripts/migrate-child.ts`);
+  CHECK/generated-column/JSON1 feature tests added.
+- **Dependencies:** removed unused `@fastify/multipart` and `@vitest/ui`;
+  `@fastify/static` 8→11 and `zod` 3→4 — `npm audit --omit=dev` clean and
+  gated in CI; dev-chain advisories tracked in the backlog (vitest 5 chore).
+- **Tooling:** Node pinned via `.nvmrc` + CI `node-version-file`; real
+  `.husky/pre-commit` (lint-staged); `--max-warnings 0` gate; ESLint scope
+  widened to scripts + root configs; `.env` loaded by dev/start scripts;
+  `dev:client`/`start`/`smoke:dist` scripts; compiled-server smoke step in
+  CI (`scripts/smoke-dist.mjs`).
+- **Documentation:** ADR 0004 Accepted (+ phantom dependency corrected),
+  ADR 0005 added (browser runner), ADR 0003 per-criterion status,
+  capability matrix committed (`docs/f0-capability-matrix.md`),
+  README/DEVELOPMENT/completion-report/CHANGELOG corrected, backlog
+  updated (V1 evidence, V1b, chores, migration downgrades).
+
+### Gate status after the review-fix pass (Windows, Node 26.12.1)
+
+- `npm run lint` — PASS (0 errors, 0 warnings, `--max-warnings 0`)
+- `npm run typecheck` — PASS
+- `npm run test` — PASS (144 passed, 0 skipped)
+- `npm run test:coverage` — PASS (global + per-module gates; migrations.ts
+  97.7% lines, the rest 100%)
+- `npm run build` + `npm run smoke:dist` — PASS (health, typed 403 on
+  external Host, shell with security headers, clean shutdown)
+- `npm audit --omit=dev` — 0 vulnerabilities
+- CI re-green on the review-fix commits: pending push.

@@ -1,15 +1,19 @@
 # ADR 0003: SQLite Driver Selection
 
 ## Status
-Accepted — `node:sqlite` validated on Windows (Node 26.12.1, SQLite 3.54.0) on 2026-12-05. Linux/macOS runs pending CI; the validation suite runs on all three platforms in CI automatically.
+
+Accepted — `node:sqlite` validated on Windows (Node 26.12.1, SQLite 3.54.0) on 2026-12-05. The same validation suite runs on Linux and macOS in CI on every push (all three platforms green). The review-fix pass added CHECK-constraint, generated-column, JSON1 and migration-concurrency tests; the per-criterion status below is current as of that pass.
 
 ## Context
+
 The first deliverable requires a local SQLite database for persistence. Node.js 26 LTS introduces the experimental `node:sqlite` API. We need to decide between:
+
 1. Built-in `node:sqlite` (experimental, zero dependencies)
 2. Better-sqlite3 (mature, synchronous, native bindings)
 3. Other alternatives (sql.js, etc.)
 
 ## Decision
+
 Use the built-in `node:sqlite` API (`DatabaseSync`) with WAL mode, enforced foreign keys, `busy_timeout`, and prepared-statement caching. Backup uses `VACUUM INTO`. Better-sqlite3 remains the documented fallback if any platform fails the validation suite in CI.
 
 ## Validation Results (2026-12-05, Windows, Node 26.12.1 / SQLite 3.54.0)
@@ -18,25 +22,30 @@ Suite: `tests/integration/sqlite-driver.test.ts` (24 tests) and
 `tests/integration/crash-recovery.test.ts` (5 tests, real process SIGKILL).
 All pass. Key findings:
 
-| Requirement | Result | Evidence |
-| --- | --- | --- |
-| WAL journal mode | Pass | `PRAGMA journal_mode` returns `wal` on file DBs |
-| Foreign keys | Pass | FK violation rejected per connection (`PRAGMA foreign_keys = ON`) |
-| Prepared statements | Pass | Cached per SQL string via `AppDatabase.statement()` |
-| Transaction rollback | Pass | Explicit ROLLBACK and `ON CONFLICT ROLLBACK` conflict algorithm both verified |
-| Migration apply/order | Pass | `schema_migrations` table, version-ordered, transactional |
-| Migration idempotency | Pass | Re-run skips applied versions |
-| Migration failure rollback | Pass | Failed migration leaves DB unchanged, error names the migration |
-| Checksum drift detection | Pass | Editing an applied migration throws |
-| Backup (VACUUM INTO) | Pass | Consistent single-file copy; reflects committed snapshot only |
-| Restore | Pass | Copy over live path + WAL/SHM sidecar cleanup; verified content |
-| Crash recovery (SIGKILL) | Pass | Committed rows survive; uncommitted rolled back; `integrity_check = ok`; 3 consecutive crash cycles clean |
-| Simultaneous start (multi-process) | Pass | Two processes open same DB; writers serialize via `busy_timeout`; both commits land |
-| Simultaneous start (single-process) | Pass | Second writer gets `SQLITE_BUSY` after timeout, no corruption |
-| Event-loop latency | Pass | Median single-statement round-trip < 1ms; 1000-row batch insert < 100ms; 5000-row batch < 250ms |
-| In-memory databases | Pass | `:memory:` works without filesystem side effects |
+| Requirement                         | Result | Evidence                                                                                                                               |
+| ----------------------------------- | ------ | -------------------------------------------------------------------------------------------------------------------------------------- |
+| WAL journal mode                    | Pass   | `PRAGMA journal_mode` returns `wal` on file DBs                                                                                        |
+| Foreign keys                        | Pass   | FK violation rejected per connection (`PRAGMA foreign_keys = ON`)                                                                      |
+| Prepared statements                 | Pass   | Cached per SQL string via `AppDatabase.statement()`                                                                                    |
+| Transaction rollback                | Pass   | Explicit ROLLBACK and `ON CONFLICT ROLLBACK` conflict algorithm both verified                                                          |
+| Migration apply/order               | Pass   | `schema_migrations` table, version-ordered, transactional                                                                              |
+| Migration idempotency               | Pass   | Re-run skips applied versions                                                                                                          |
+| Migration failure rollback          | Pass   | Failed migration leaves DB unchanged, error names the migration                                                                        |
+| Checksum drift detection            | Pass   | Editing an applied migration throws                                                                                                    |
+| Backup (VACUUM INTO)                | Pass   | Consistent single-file copy; reflects committed snapshot only                                                                          |
+| Restore                             | Pass   | Copy over live path + WAL/SHM sidecar cleanup; verified content                                                                        |
+| Crash recovery (SIGKILL)            | Pass   | Committed rows survive; uncommitted rolled back; `integrity_check = ok`; 3 consecutive crash cycles clean                              |
+| Simultaneous start (multi-process)  | Pass   | Two processes open same DB; writers serialize via `busy_timeout`; both commits land                                                    |
+| Simultaneous start (single-process) | Pass   | Second writer gets `SQLITE_BUSY` after timeout, no corruption                                                                          |
+| Event-loop latency                  | Pass   | Median single-statement round-trip < 1ms; 1000-row batch insert < 100ms; 5000-row batch < 250ms                                        |
+| In-memory databases                 | Pass   | `:memory:` works without filesystem side effects                                                                                       |
+| CHECK constraints                   | Pass   | Violating inserts rejected (review-fix pass)                                                                                           |
+| Generated columns                   | Pass   | STORED generated column computed on insert (review-fix pass)                                                                           |
+| JSON1 extension                     | Pass   | `json_extract` round-trip (review-fix pass)                                                                                            |
+| Concurrent migration safety         | Pass   | In-transaction re-check; stale-read unit test + cross-process holder/runner race — each version applied exactly once (review-fix pass) |
 
 ### Constraints discovered (binding for F1+)
+
 1. **`VACUUM INTO` cannot run inside an open transaction** on the same connection (`cannot VACUUM from within a transaction`). Backup must be scheduled outside writer transactions. Covered by a regression test.
 2. **`serialize()`/`deserialize()` is unreliable** in Node 26 (`deserialize` fails with "unable to open database file" on a WAL database). Not used; `VACUUM INTO` is the backup mechanism.
 3. **`node:sqlite` has no `backup()` method** in Node 26's `DatabaseSync`.
@@ -46,43 +55,55 @@ All pass. Key findings:
 7. **CI latency bounds are regression guards, not criteria**: under `vitest --coverage` on shared runners the same operations run several times slower, so `sqlite-driver.test.ts` uses 10x-looser bounds when `process.env.CI` is set (median < 10ms, 1000-row batch < 500ms, 5000-row batch < 1000ms). The F0 criteria (< 1ms / < 100ms / < 250ms) are enforced on developer machines and evidenced by the table above.
 8. **No shebang in modules imported by tests**: Vite's esbuild transform fails to strip `#!` when the working copy has CRLF line endings (Windows CI checked out CRLF despite LF-committed content). `.gitattributes` now pins `* text=auto eol=lf`; `scripts/check-coverage.mjs` also carries a note forbidding the shebang.
 
-## Validation Requirements (original F0 criteria — all now covered)
+## Validation Requirements (original F0 criteria — status after the review-fix pass)
+
+Status key: covered by tests · partially covered · not implemented (deliberate, tracked).
 
 ### 1. Migration Support
-- Schema creation and versioning
-- Transaction rollback on failure
-- Forward and backward migrations
-- Concurrent migration safety
+
+- Schema creation and versioning — covered (`schema_migrations`, checksums)
+- Transaction rollback on failure — covered (failed migration rolls back; error names it)
+- Concurrent migration safety — covered (`applyMigration` re-checks inside the write transaction; stale-read unit test + cross-process holder/runner race test)
+- Forward and backward migrations — **not implemented (deliberate)**: migrations are immutable and forward-only; every change is a new version. Downgrade support is tracked in the backlog and will be revisited only if F1+ needs it.
 
 ### 2. Backup and Restore
-- Online backup without stopping writes
-- Point-in-time recovery
-- Backup integrity verification
-- Cross-platform backup compatibility
+
+- Online backup without stopping writes — covered (`VACUUM INTO` snapshot while a concurrent writer transaction is open; committed-data snapshot asserted)
+- Point-in-time recovery — **not implemented**: `VACUUM INTO` yields snapshot backups, not WAL-archived PITR
+- Backup integrity verification — covered (restored content identical; crash drills end with `PRAGMA integrity_check = ok`)
+- Cross-platform backup compatibility — **partially covered**: backup/restore run per platform in CI on all three OSes; a Windows-created backup restored on Linux (or vice versa) is not tested
 
 ### 3. Crash Recovery
-- WAL mode behavior after unclean shutdown
-- Journal rollback correctness
-- No data corruption on process kill
-- Recovery time under 5 seconds
+
+- WAL mode behavior after unclean shutdown — covered (real SIGKILL cycles)
+- Journal rollback correctness — covered (uncommitted inserts rolled back)
+- No data corruption on process kill — covered (committed rows survive; `integrity_check = ok`; 3 consecutive crash cycles clean)
+- Recovery time under 5 seconds — covered (recovery is immediate on next open; open-while-locked regression covered cross-process)
 
 ### 4. Event Loop Latency
-- Synchronous API does not block event loop > 1ms for typical queries
-- Prepared statement performance
-- Batch insert performance (1000 rows < 100ms)
+
+- Synchronous API does not block event loop for typical queries — covered (lag + latency tests; CI uses looser regression-guard bounds, constraint 7)
+- Prepared statement performance — covered
+- Batch insert performance (1000 rows < 100ms) — covered (local bounds; CI guard < 500ms)
 
 ### 5. Platform Coverage
-- Windows 10/11 (x64, ARM64)
-- Linux (glibc, musl)
-- macOS (Intel, Apple Silicon)
+
+- Windows x64 — covered (local validation + CI on every push)
+- Windows ARM64 — **not covered** (no runner in the CI matrix)
+- Linux (glibc) — covered (CI on every push)
+- Linux (musl) — **not covered** (no runner in the CI matrix)
+- macOS (Apple Silicon) — covered (CI on every push)
+- macOS (Intel) — **not covered** (no Intel runner in the CI matrix)
 
 ### 6. Feature Support
-- Foreign keys enforcement
-- CHECK constraints
-- Generated columns
-- JSON1 extension (if needed)
+
+- Foreign keys enforcement — covered
+- CHECK constraints — covered (added in the review-fix pass)
+- Generated columns — covered (added in the review-fix pass)
+- JSON1 extension — covered (`json_extract` round-trip, added in the review-fix pass)
 
 ## Test Plan
+
 Create `tests/integration/sqlite-driver.test.ts` with:
 
 ```typescript
@@ -92,19 +113,19 @@ describe('SQLite Driver Validation', () => {
     it('rolls back failed migration');
     it('handles concurrent migration attempts');
   });
-  
+
   describe('Backup', () => {
     it('backs up without stopping writes');
     it('restores to exact state');
     it('verifies backup integrity');
   });
-  
+
   describe('Crash Recovery', () => {
     it('recovers from unclean shutdown');
     it('rolls back incomplete transactions');
     it('preserves committed data');
   });
-  
+
   describe('Performance', () => {
     it('prepared statements execute < 1ms');
     it('1000 row batch insert < 100ms');
@@ -114,7 +135,9 @@ describe('SQLite Driver Validation', () => {
 ```
 
 ## Fallback Criteria
+
 Switch to Better-sqlite3 if:
+
 - `node:sqlite` fails any validation test
 - Platform-specific bugs on Windows or macOS
 - Event loop blocking > 5ms on typical queries
@@ -123,30 +146,35 @@ Switch to Better-sqlite3 if:
 ## Consequences
 
 ### Positive (node:sqlite)
+
 - Zero external dependencies
 - Built-in, no native compilation
 - Consistent with Node.js release cycle
 - Smaller install footprint
 
 ### Negative (node:sqlite)
+
 - Experimental API, may change
 - Synchronous API (event loop blocking risk)
 - Limited production experience
 - Fewer community resources
 
 ### Positive (Better-sqlite3)
+
 - Mature, widely used
 - Asynchronous API
 - Better performance with native bindings
 - Extensive documentation
 
 ### Negative (Better-sqlite3)
+
 - Native compilation required
 - Platform-specific binaries
 - Larger dependency footprint
 - Potential ABI compatibility issues
 
 ## Next Steps
+
 1. ~~Implement validation test suite in F0~~ Done: `tests/integration/sqlite-driver.test.ts`, `tests/integration/crash-recovery.test.ts`
 2. ~~Run on all three platforms~~ Windows done locally; CI matrix runs all three on every push (see `.github/workflows/ci.yml`)
 3. ~~Document results and performance metrics~~ Done above
@@ -154,6 +182,7 @@ Switch to Better-sqlite3 if:
 5. Re-evaluate only if a CI platform fails the validation suite (fallback: Better-sqlite3)
 
 ## References
+
 - [Node.js SQLite API](https://nodejs.org/api/sqlite.html)
 - [Better-sqlite3 Documentation](https://github.com/WiseLibs/better-sqlite3)
 - [SQLite WAL Mode](https://www.sqlite.org/wal.html)
