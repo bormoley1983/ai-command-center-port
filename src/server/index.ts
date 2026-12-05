@@ -4,6 +4,7 @@ import { realpathSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { config } from './config.js';
 import { registerRoutes } from './routes/index.js';
+import { registerStaticAssets, resolveClientDir } from './static-assets.js';
 import { logger } from './logger.js';
 
 function isMainModule(): boolean {
@@ -67,6 +68,15 @@ export async function createServer(): Promise<FastifyInstance> {
 
   // Register routes
   await registerRoutes(server);
+
+  // Same-origin client serving when a built client exists (F0 UI spike).
+  // Dev mode uses the Vite server + proxy instead; CI test jobs run
+  // without a build.
+  const clientDir = resolveClientDir();
+  if (clientDir) {
+    await registerStaticAssets(server, { clientDir });
+    server.log.info({ clientDir }, 'Serving built client on the same origin');
+  }
 
   return server;
 }

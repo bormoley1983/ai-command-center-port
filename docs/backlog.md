@@ -4,8 +4,8 @@ The agreed scope is in the [specification](specification.md); the [port map](por
 
 ## Source reuse gates
 
-- [ ] **U1 Test assets:** adapt relevant upstream Modes, Approvals, CommandCenter and Routing cases into platform-independent tests with sanitized fixtures and source attribution; do not reuse the macOS-only verification script as CI.
-- [ ] **U2 UI spike:** validate upstream board and retry interaction patterns during F0. Reuse suitable behavior and fixtures through the new same-origin UI, and document evidence and attribution.
+- [ ] **U1 Test assets:** adapt relevant upstream Modes, Approvals, CommandCenter and Routing cases into platform-independent tests with sanitized fixtures and source attribution; do not reuse the macOS-only verification script as CI. *(F0 established the harness in tests/fixtures/harness.ts — deterministic synthetic content, credential-free Git identity; adapting the upstream test cases themselves remains open.)*
+- [x] **U2 UI spike:** validate upstream board and retry interaction patterns during F0. Reuse suitable behavior and fixtures through the new same-origin UI, and document evidence and attribution. *(Decisions recorded in docs/ui-spike-decisions.md against upstream Resources/Mobile @ 91cad1c; same-origin serving proven by src/server/static-assets.ts and the client shell prototype. Code-level board reuse lands with F2 under the recorded keep/adapt/reject decisions.)*
 - [ ] **U3 Protocol and plan:** adapt source WritePlan schema, reviewer prompts and CLI event cases with explicit versioning; verify current CLI capabilities and retain provenance.
 - [ ] **U4 Integration:** use installed Git worktrees and merge-file, and port source staged-merge and reservation test cases; test platform paths and rollback behavior.
 - [ ] **U5 Attribution:** record source URL, revision and modifications for every copied or translated file, and retain applicable license notices.

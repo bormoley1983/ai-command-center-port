@@ -82,6 +82,9 @@ jobs:
       - name: Install Playwright browsers
         run: npx playwright install --with-deps
 
+      - name: Build (E2E runs against the built client on :3000)
+        run: npm run build
+
       - name: Run E2E tests
         run: npm run test:e2e
 

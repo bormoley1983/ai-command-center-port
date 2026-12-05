@@ -13,6 +13,9 @@ export default defineConfig({
   test: {
     globals: true,
     environment: 'node',
+    // Playwright specs live in tests/e2e and run under `npm run test:e2e`;
+    // keep them out of the vitest run.
+    exclude: ['tests/e2e/**', 'node_modules/**', 'dist/**'],
     coverage: {
       provider: 'v8',
       reporter: ['text', 'json', 'json-summary', 'html', 'lcov'],

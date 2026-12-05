@@ -70,15 +70,23 @@ Last updated: 2026-12-05 (branch `feat/f0-bootstrap`)
 - `npm run build` — PASS; compiled server smoke-tested
 
 ## Remaining F0 work
-1. **UI spike (backlog U2):** prototype same-origin board interactions and
-   record keep/adapt/reject decisions for the upstream UI with evidence
-   and attribution. Not started.
+1. ~~**UI spike (backlog U2)**~~ Done: `docs/ui-spike-decisions.md` records
+   keep/adapt/reject decisions for the upstream `Resources/Mobile` UI
+   (@ 91cad1c); same-origin serving implemented (`src/server/static-assets.ts`)
+   with the client shell polling the API same-origin; E2E smoke spec added.
 2. **CI cross-platform confirmation:** the suite runs on Windows locally;
    Linux/macOS confirmation comes from the CI matrix on push (the SQLite
    validation, crash-recovery and fixture tests are platform-independent
    by design; reparse tests are platform-conditional).
 3. **Independent review** of this task per AGENTS.md (reviewer independent
    of the author).
+
+## Gate status after UI spike (Windows, Node 26.12.1)
+- `npm run lint` / `typecheck` — PASS
+- `npm run test` — PASS (108 passed, 1 platform-skipped)
+- `npm run test:coverage` — PASS (global ≥90%; per-module gate passes)
+- `npm run build` — PASS; compiled server smoke-tested same-origin:
+  `GET /` → shell, `GET /api/v1/info` → JSON, unknown `/api/*` → typed 404
 
 ## Known issues
 - The concurrent-writer crash test flaked once under full-suite parallel
