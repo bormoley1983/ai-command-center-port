@@ -43,6 +43,8 @@ All pass. Key findings:
 4. **Vite/vitest cannot resolve `node:sqlite` statically** (bundled resolver predates the builtin). Production and test code loads it via `createRequire(import.meta.url)` — keep this pattern; do not add static `import ... from 'node:sqlite'` in modules processed by Vite.
 5. Synchronous API: writer transactions must stay short; batch inserts belong in one transaction (validated bounds above).
 6. **`PRAGMA busy_timeout` must be set before `PRAGMA journal_mode = WAL`**: the WAL pragma acquires an exclusive lock, and with the default timeout of 0 it fails immediately with "database is locked" when another connection is mid-transaction or mid-schema-change. This surfaced as a simultaneous-start flake in F0 CI (Windows job). `openDatabase()` sets `busy_timeout` first; the cross-process regression test is `crash-recovery.test.ts` → "openDatabase does not fail while another process holds the write lock".
+7. **CI latency bounds are regression guards, not criteria**: under `vitest --coverage` on shared runners the same operations run several times slower, so `sqlite-driver.test.ts` uses 10x-looser bounds when `process.env.CI` is set (median < 10ms, 1000-row batch < 500ms, 5000-row batch < 1000ms). The F0 criteria (< 1ms / < 100ms / < 250ms) are enforced on developer machines and evidenced by the table above.
+8. **No shebang in modules imported by tests**: Vite's esbuild transform fails to strip `#!` when the working copy has CRLF line endings (Windows CI checked out CRLF despite LF-committed content). `.gitattributes` now pins `* text=auto eol=lf`; `scripts/check-coverage.mjs` also carries a note forbidding the shebang.
 
 ## Validation Requirements (original F0 criteria — all now covered)
 

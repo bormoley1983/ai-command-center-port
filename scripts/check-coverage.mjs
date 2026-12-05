@@ -1,7 +1,13 @@
-#!/usr/bin/env node
 /**
  * Per-module coverage gate (AGENTS.md: "at least 90% lines and 90% branches
  * for each first-party production module/package").
+ *
+ * NOTE: this file must not start with a `#!` shebang. Vite's esbuild
+ * transform fails to strip a shebang when the working copy has CRLF line
+ * endings ("SyntaxError: Invalid or unexpected token", misattributed to the
+ * importing test file) — observed on GitHub's Windows runners. The script is
+ * always invoked as `node scripts/check-coverage.mjs`, so a shebang adds
+ * nothing. `.gitattributes` additionally pins LF checkouts repo-wide.
  *
  * Vitest enforces global thresholds only; this script reads the Istanbul
  * JSON summary produced by `vitest run --coverage` and fails when ANY

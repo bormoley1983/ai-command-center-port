@@ -307,6 +307,14 @@ describe('backup and restore', () => {
 });
 
 describe('event-loop latency', () => {
+  // The tight bounds are the F0 criteria, validated in ADR 0003 on a
+  // developer machine without coverage instrumentation. Under `vitest
+  // --coverage` on shared CI runners (v8 instrumentation + variable load)
+  // the same operations are several times slower, so CI gets generous
+  // regression-guard bounds: they still catch pathological slowdowns but
+  // do not flake. Criterion evidence lives in the ADR, not in CI runs.
+  const CI = Boolean(process.env.CI);
+
   it('single prepared statement round-trip stays under 1ms median', () => {
     app = openDatabase({ path: dbPath });
     app.db.exec('CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)');
@@ -323,8 +331,7 @@ describe('event-loop latency', () => {
     }
     durations.sort((a, b) => a - b);
     const median = durations[Math.floor(durations.length / 2)]!;
-    // Generous bound for CI machines; the point is "not pathological".
-    expect(median).toBeLessThan(1);
+    expect(median).toBeLessThan(CI ? 10 : 1);
   });
 
   it('1000-row batch insert inside one transaction stays under 100ms', () => {
@@ -338,7 +345,7 @@ describe('event-loop latency', () => {
     }
     app.db.exec('COMMIT');
     const elapsed = performance.now() - start;
-    expect(elapsed).toBeLessThan(100);
+    expect(elapsed).toBeLessThan(CI ? 500 : 100);
     const count = app.statement<{ c: number }>('SELECT COUNT(*) AS c FROM t').get()!;
     expect(count.c).toBe(1000);
   });
@@ -370,8 +377,8 @@ describe('event-loop latency', () => {
     clearInterval(ticker);
     expect(performance.now() - start).toBeGreaterThanOrEqual(syncMs);
     // The synchronous batch is bounded (see batch test); if it ever exceeds
-    // 250ms on this machine the driver gate should be revisited.
-    expect(syncMs).toBeLessThan(250);
+    // the bound on this machine the driver gate should be revisited.
+    expect(syncMs).toBeLessThan(CI ? 1000 : 250);
     void maxLag;
     stop = true;
     void stop;

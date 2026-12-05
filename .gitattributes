@@ -1,0 +1,21 @@
+# Cross-platform line-ending hygiene.
+#
+# The repo stores text files with LF. GitHub's Windows runners check files
+# out with CRLF when no attributes force LF, and Vite's esbuild transform
+# cannot parse some LF-only constructs once they gain \r (notably shebang
+# lines) — this broke `tests/unit/check-coverage.test.ts` on Windows CI.
+# Pinning eol=lf makes checkouts identical on every platform.
+* text=auto eol=lf
+
+# Explicit binary safeguards (text=auto already detects these, but be safe).
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.ico binary
+*.woff binary
+*.woff2 binary
+*.pdf binary
+*.zip binary
+*.db binary
+*.sqlite binary
