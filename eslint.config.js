@@ -60,6 +60,16 @@ export default [
     },
   },
   {
-    ignores: ['dist/', 'node_modules/', '*.config.ts', '.agent-work/'],
+    // Config files (vite/vitest/playwright) are first-party code too and
+    // stay linted; only build output, generated reports, dependencies and
+    // agent scratch are ignored.
+    ignores: [
+      'dist/',
+      'node_modules/',
+      'coverage/',
+      'playwright-report/',
+      'test-results/',
+      '.agent-work/',
+    ],
   },
 ];

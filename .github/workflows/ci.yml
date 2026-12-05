@@ -28,11 +28,16 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: '26.x'
+          node-version-file: '.nvmrc'
           cache: 'npm'
 
       - name: Install dependencies
         run: npm ci
+
+      - name: Audit production dependencies
+        # Production runtime deps must stay advisory-free; dev-chain
+        # advisories are triaged in docs/backlog.md (vitest major upgrade).
+        run: npm audit --omit=dev --audit-level=moderate
 
       - name: Run linter
         run: npm run lint
@@ -57,6 +62,12 @@ jobs:
       - name: Build
         run: npm run build
 
+      - name: Smoke compiled server
+        # Exercises dist/server/index.js (health, Host rejection, shell
+        # serving, graceful shutdown). The e2e job runs against tsx, so
+        # without this step the compiled entry would never be tested.
+        run: npm run smoke:dist
+
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
         with:
@@ -79,7 +90,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: '26.x'
+          node-version-file: '.nvmrc'
           cache: 'npm'
 
       - name: Install dependencies
@@ -112,7 +123,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: '26.x'
+          node-version-file: '.nvmrc'
           cache: 'npm'
 
       - name: Install dependencies

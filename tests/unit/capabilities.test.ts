@@ -244,7 +244,7 @@ describe('hardlink failure paths', () => {
   it('reports unsupported when link content does not match', () => {
     // The link is created but reads back wrong content: the probe must not
     // claim inode-sharing support.
-    mockState.readFileSyncImpl = () => 'wrong-content';
+    mockState.readFileSyncImpl = (): string => 'wrong-content';
     const result = probeHardlinks();
     expect(result.status).toBe('unsupported');
     expect(result.detail).toContain('did not share');
@@ -268,7 +268,7 @@ describe('symlink failure paths', () => {
 
   it('reports supported when lstat detects the symlink', () => {
     mockState.symlinkNoop = true;
-    mockState.lstatStub = { isSymbolicLink: () => true };
+    mockState.lstatStub = { isSymbolicLink: (): boolean => true };
     const result = probeSymlinks();
     expect(result.status).toBe('supported');
     expect(result.detail).toContain('detected via lstat');
@@ -276,7 +276,7 @@ describe('symlink failure paths', () => {
 
   it('reports unproven when lstat does not report the symlink', () => {
     mockState.symlinkNoop = true;
-    mockState.lstatStub = { isSymbolicLink: () => false };
+    mockState.lstatStub = { isSymbolicLink: (): boolean => false };
     const result = probeSymlinks();
     expect(result.status).toBe('unproven');
     expect(result.detail).toContain('does not report');
@@ -304,7 +304,7 @@ describe('case sensitivity failure paths', () => {
     // On case-sensitive hosts statSync(lower) throws ENOENT (covered above);
     // faking a successful stat covers the case-insensitive branch on every
     // platform so coverage does not depend on the runner's filesystem.
-    mockState.statSyncResult = { isFile: () => true };
+    mockState.statSyncResult = { isFile: (): boolean => true };
     const result = probeCaseSensitivity();
     expect(result.status).toBe('supported');
     expect(result.facts?.caseSensitive).toBe(false);
@@ -312,7 +312,7 @@ describe('case sensitivity failure paths', () => {
   });
 
   it('reports unproven when the probe clobbers the original file', () => {
-    mockState.readFileSyncImpl = () => 'clobbered';
+    mockState.readFileSyncImpl = (): string => 'clobbered';
     const result = probeCaseSensitivity();
     expect(result.status).toBe('unproven');
     expect(result.detail).toContain('clobbered');
@@ -355,7 +355,7 @@ describe('reparse detection failure paths (platform faked for parity)', () => {
 
   it('reports unproven when junction is not detected', () => {
     mockState.symlinkNoop = true;
-    mockState.lstatStub = { isSymbolicLink: () => false };
+    mockState.lstatStub = { isSymbolicLink: (): boolean => false };
     const result = withPlatform('win32', probeReparseDetection);
     expect(result.status).toBe('unproven');
     expect(result.detail).toContain('not detected');
@@ -363,7 +363,7 @@ describe('reparse detection failure paths (platform faked for parity)', () => {
 
   it('reports supported when lstat flags a reparse point', () => {
     mockState.symlinkNoop = true;
-    mockState.lstatStub = { isSymbolicLink: () => false, reparsePoint: true };
+    mockState.lstatStub = { isSymbolicLink: (): boolean => false, reparsePoint: true };
     const result = withPlatform('win32', probeReparseDetection);
     expect(result.status).toBe('supported');
     expect(result.detail).toContain('detected');
@@ -379,14 +379,14 @@ describe('reparse detection failure paths (platform faked for parity)', () => {
 
 describe('process spawn failure paths', () => {
   it('reports unproven on unexpected exit status', () => {
-    mockState.spawnSyncImpl = () => ({ status: 7, stdout: '', stderr: '' });
+    mockState.spawnSyncImpl = (): unknown => ({ status: 7, stdout: '', stderr: '' });
     const result = probeProcessSpawn();
     expect(result.status).toBe('unproven');
     expect(result.detail).toContain('7');
   });
 
   it('reports unproven when spawnSync throws', () => {
-    mockState.spawnSyncImpl = () => {
+    mockState.spawnSyncImpl = (): never => {
       throw errno('ENOENT');
     };
     const result = probeProcessSpawn();
@@ -405,9 +405,9 @@ describe('detached termination failure paths', () => {
   }, 10_000);
 
   it('reports unproven when the child exits before the kill', async () => {
-    mockState.spawnImpl = () => {
+    mockState.spawnImpl = (): unknown => {
       const child = new EventEmitter() as EventEmitter & { kill: (s: string) => boolean };
-      child.kill = () => true;
+      child.kill = (): boolean => true;
       queueMicrotask(() => child.emit('exit', 0, null));
       return child;
     };
@@ -417,7 +417,7 @@ describe('detached termination failure paths', () => {
   }, 10_000);
 
   it('reports unproven when spawn throws synchronously', async () => {
-    mockState.spawnImpl = () => {
+    mockState.spawnImpl = (): never => {
       throw errno('ENOENT');
     };
     const result = await probeDetachedTermination({ killDelayMs: 50, timeoutMs: 500 });
@@ -426,9 +426,9 @@ describe('detached termination failure paths', () => {
   }, 10_000);
 
   it('reports unproven when the child emits an error event', async () => {
-    mockState.spawnImpl = () => {
+    mockState.spawnImpl = (): unknown => {
       const child = new EventEmitter() as EventEmitter & { kill: (s: string) => boolean };
-      child.kill = () => true;
+      child.kill = (): boolean => true;
       queueMicrotask(() => child.emit('error', errno('ENOENT')));
       return child;
     };
@@ -438,9 +438,9 @@ describe('detached termination failure paths', () => {
   }, 10_000);
 
   it('reports unsupported when the child cannot be killed', async () => {
-    mockState.spawnImpl = () => {
+    mockState.spawnImpl = (): unknown => {
       const child = new EventEmitter() as EventEmitter & { kill: (s: string) => boolean };
-      child.kill = () => false; // kill refused
+      child.kill = (): boolean => false; // kill refused
       return child;
     };
     const result = await probeDetachedTermination({ killDelayMs: 20, timeoutMs: 5_000 });
@@ -451,14 +451,14 @@ describe('detached termination failure paths', () => {
 
 describe('git failure paths', () => {
   it('reports unsupported when git exits non-zero', () => {
-    mockState.spawnSyncImpl = () => ({ status: 1, stdout: '', stderr: 'boom' });
+    mockState.spawnSyncImpl = (): unknown => ({ status: 1, stdout: '', stderr: 'boom' });
     const result = probeGit();
     expect(result.status).toBe('unsupported');
     expect(result.detail).toContain('disabled');
   });
 
   it('reports unsupported when git is not installed', () => {
-    mockState.spawnSyncImpl = () => {
+    mockState.spawnSyncImpl = (): never => {
       throw errno('ENOENT');
     };
     const result = probeGit();
@@ -467,7 +467,7 @@ describe('git failure paths', () => {
   });
 
   it('reports unsupported when stdout is not a version string', () => {
-    mockState.spawnSyncImpl = () => ({ status: 0, stdout: 'not git', stderr: '' });
+    mockState.spawnSyncImpl = (): unknown => ({ status: 0, stdout: 'not git', stderr: '' });
     const result = probeGit();
     expect(result.status).toBe('unsupported');
   });

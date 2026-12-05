@@ -18,7 +18,7 @@
  * summary is missing/unreadable.
  */
 import { readFileSync, realpathSync } from 'node:fs';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
 
 export const DEFAULT_THRESHOLDS = Object.freeze({
   lines: 90,

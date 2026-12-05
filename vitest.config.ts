@@ -24,12 +24,17 @@ export default defineConfig({
       exclude: [
         'src/**/*.test.ts',
         'src/**/*.spec.ts',
+        // Browser code is exercised end-to-end by the Playwright smoke
+        // suite (tests/e2e) but not yet instrumented for coverage; adding
+        // vitest browser-mode coverage is tracked in docs/backlog.md (V1b)
+        // rather than dropped silently.
         'src/client/**/*',
         'src/**/types.ts',
-        // Server entry bootstrap: module-guarded listen/exit path exercised
-        // by smoke tests, not unit tests. Documented per AGENTS.md exclusion
-        // rules; every other module is measured, including index.ts barrels
-        // that contain real behavior (e.g. src/server/capabilities/index.ts).
+        // Server entry: the module-guarded listen/exit/signal paths only
+        // run in a real process. The request hooks and routes it wires up
+        // ARE measured (tests/integration/security.test.ts + route tests);
+        // the compiled entry itself is exercised by `npm run smoke:dist`
+        // (scripts/smoke-dist.mjs) in CI on all three platforms.
         'src/server/index.ts',
       ],
       thresholds: {

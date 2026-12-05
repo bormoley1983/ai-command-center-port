@@ -54,7 +54,7 @@ export function App(): JSX.Element {
     };
 
     void poll();
-    return () => {
+    return (): void => {
       cancelled = true;
       if (timer) {
         clearTimeout(timer);
