@@ -137,7 +137,10 @@ tooling, documentation truthfulness). Fixed on this branch:
 - **Database:** migration runner re-checks applied state inside the write
   transaction (`applyMigration`) + stale-read unit test + cross-process
   holder/runner race (`tests/fixtures/scripts/migrate-child.ts`);
-  CHECK/generated-column/JSON1 feature tests added.
+  CHECK/generated-column/JSON1 feature tests added. The race test's
+  children are bundled with esbuild and run on plain node (the original
+  `node --import tsx` spawn flaked on loaded CI runners); marker waits
+  fail fast with the child's stdout/stderr for diagnosability.
 - **Dependencies:** removed unused `@fastify/multipart` and `@vitest/ui`;
   `@fastify/static` 8→11 and `zod` 3→4 — `npm audit --omit=dev` clean and
   gated in CI; dev-chain advisories tracked in the backlog (vitest 5 chore).
@@ -162,4 +165,5 @@ tooling, documentation truthfulness). Fixed on this branch:
 - `npm run build` + `npm run smoke:dist` — PASS (health, typed 403 on
   external Host, shell with security headers, clean shutdown)
 - `npm audit --omit=dev` — 0 vulnerabilities
-- CI re-green on the review-fix commits: pending push.
+- CI re-green on the review-fix commits: **done** — all 14 checks pass on
+  `0c10d61` (push + PR runs, Windows/Linux/macOS: Test, E2E, Lint/Format).

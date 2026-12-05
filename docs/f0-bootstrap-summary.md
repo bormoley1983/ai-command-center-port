@@ -6,9 +6,9 @@ Complete — all F0 exit criteria verified; CI green on Windows, Linux and
 macOS (commit 7101629, 2026-12-05). The author's self-audit then drove a
 review-fix pass (security tests, migration concurrency, dependency
 hardening, tooling gates, documentation truthfulness — details and honest
-deviation notes in the completion report); CI re-green on the review-fix
-commits is pending. Awaiting independent review and maintainer merge
-(PR #7).
+deviation notes in the completion report); CI is re-green on the
+review-fix commits (all 14 checks at 0c10d61). Awaiting independent
+review and maintainer merge (PR #7).
 
 ## Completed Work
 
@@ -120,8 +120,8 @@ commits is pending. Awaiting independent review and maintainer merge
 - [x] `npm run test:coverage` passes — global + per-module 90% gates
 - [x] `npm run build` succeeds; compiled server smoke-tested same-origin
       (`npm run smoke:dist`, also a CI step on all three platforms)
-- [x] CI passes on Windows, Linux, macOS (all checks green at 7101629;
-      re-green on the review-fix commits pending push)
+- [x] CI passes on Windows, Linux, macOS (all checks green at 7101629 and
+      re-green on the review-fix commits at 0c10d61)
 - [x] SQLite driver validated and pinned (ADR 0003 Accepted)
 - [x] Security baseline tested: loopback binding, Host/Origin validation
       (incl. bracketed IPv6), cross-origin rejection, typed error envelope,
