@@ -38,6 +38,8 @@ const mockState = vi.hoisted(() => ({
   mkdtempError: null as Error | null,
   /** When set, statSync throws (used for the case-sensitivity catch path). */
   statSyncError: null as Error | null,
+  /** When set, statSync returns this stub (case-insensitive fact path). */
+  statSyncResult: null as { isFile: () => boolean } | null,
   /** When set, readFileSync returns this content for every read. */
   readFileSyncImpl: null as ((path: unknown) => string) | null,
   spawnSyncImpl: null as ((...args: unknown[]) => unknown) | null,
@@ -88,6 +90,9 @@ vi.mock('node:fs', async (importOriginal) => {
       if (mockState.statSyncError) {
         throw mockState.statSyncError;
       }
+      if (mockState.statSyncResult) {
+        return mockState.statSyncResult as ReturnType<typeof actual.statSync>;
+      }
       return actual.statSync(...args);
     }) as typeof actual.statSync,
     readFileSync: ((...args: Parameters<typeof actual.readFileSync>) => {
@@ -127,6 +132,7 @@ beforeEach(() => {
   mockState.realpathValue = null;
   mockState.mkdtempError = null;
   mockState.statSyncError = null;
+  mockState.statSyncResult = null;
   mockState.readFileSyncImpl = null;
   mockState.spawnSyncImpl = null;
   mockState.spawnImpl = null;
@@ -143,6 +149,21 @@ function errno(code: string): Error {
   const err = new Error(code) as NodeJS.ErrnoException;
   err.code = code;
   return err;
+}
+
+/**
+ * Run `fn` with `process.platform` faked, so platform-conditional probe
+ * branches are exercised on every host platform (coverage parity between
+ * Windows and POSIX runners). Restores the original value afterwards.
+ */
+function withPlatform<T>(platform: string, fn: () => T): T {
+  const original = process.platform;
+  Object.defineProperty(process, 'platform', { value: platform, configurable: true });
+  try {
+    return fn();
+  } finally {
+    Object.defineProperty(process, 'platform', { value: original, configurable: true });
+  }
 }
 
 describe('individual probes (real environment)', () => {
@@ -279,6 +300,17 @@ describe('case sensitivity failure paths', () => {
     expect(result.detail).toContain('case-sensitive');
   });
 
+  it('reports case-insensitive fact when the lower-case name resolves to a file', () => {
+    // On case-sensitive hosts statSync(lower) throws ENOENT (covered above);
+    // faking a successful stat covers the case-insensitive branch on every
+    // platform so coverage does not depend on the runner's filesystem.
+    mockState.statSyncResult = { isFile: () => true };
+    const result = probeCaseSensitivity();
+    expect(result.status).toBe('supported');
+    expect(result.facts?.caseSensitive).toBe(false);
+    expect(result.detail).toContain('case-insensitive');
+  });
+
   it('reports unproven when the probe clobbers the original file', () => {
     mockState.readFileSyncImpl = () => 'clobbered';
     const result = probeCaseSensitivity();
@@ -294,63 +326,54 @@ describe('case sensitivity failure paths', () => {
   });
 });
 
-describe('reparse detection failure paths (Windows)', () => {
-  const isWin = process.platform === 'win32';
+describe('reparse detection failure paths (platform faked for parity)', () => {
+  // Every branch runs on every host platform by faking process.platform, so
+  // coverage does not depend on the CI runner's OS — the win32 junction
+  // branch is otherwise unreachable on POSIX hosts and left the module
+  // below the 90% per-module gate there.
 
   it('reports not-applicable on non-Windows platforms (platform faked)', () => {
     // Covers the POSIX early-return branch on any host platform.
-    const original = process.platform;
-    Object.defineProperty(process, 'platform', { value: 'linux', configurable: true });
-    try {
-      const result = probeReparseDetection();
-      expect(result.status).toBe('unsupported');
-      expect(result.detail).toContain('not applicable');
-    } finally {
-      Object.defineProperty(process, 'platform', { value: original, configurable: true });
-    }
+    const result = withPlatform('linux', probeReparseDetection);
+    expect(result.status).toBe('unsupported');
+    expect(result.detail).toContain('not applicable');
   });
 
-  it.skipIf(!isWin)('reports unsupported when junction creation is refused', () => {
+  it('reports unsupported when junction creation is refused', () => {
     mockState.symlinkSyncError = errno('EPERM');
-    const result = probeReparseDetection();
+    const result = withPlatform('win32', probeReparseDetection);
     expect(result.status).toBe('unsupported');
     expect(result.detail).toContain('disabled');
   });
 
-  it.skipIf(!isWin)('reports unknown code when the refusal carries none', () => {
+  it('reports unknown code when the refusal carries none', () => {
     mockState.symlinkSyncError = new Error('refused');
-    const result = probeReparseDetection();
+    const result = withPlatform('win32', probeReparseDetection);
     expect(result.status).toBe('unsupported');
     expect(result.detail).toContain('unknown');
   });
 
-  it.skipIf(!isWin)('reports unproven when junction is not detected', () => {
+  it('reports unproven when junction is not detected', () => {
     mockState.symlinkNoop = true;
     mockState.lstatStub = { isSymbolicLink: () => false };
-    const result = probeReparseDetection();
+    const result = withPlatform('win32', probeReparseDetection);
     expect(result.status).toBe('unproven');
     expect(result.detail).toContain('not detected');
   });
 
-  it.skipIf(!isWin)('reports supported when lstat flags a reparse point', () => {
+  it('reports supported when lstat flags a reparse point', () => {
     mockState.symlinkNoop = true;
     mockState.lstatStub = { isSymbolicLink: () => false, reparsePoint: true };
-    const result = probeReparseDetection();
+    const result = withPlatform('win32', probeReparseDetection);
     expect(result.status).toBe('supported');
     expect(result.detail).toContain('detected');
   });
 
-  it.skipIf(!isWin)('reports unproven when sandbox creation fails', () => {
+  it('reports unproven when sandbox creation fails', () => {
     mockState.mkdtempError = errno('EACCES');
-    const result = probeReparseDetection();
+    const result = withPlatform('win32', probeReparseDetection);
     expect(result.status).toBe('unproven');
     expect(result.detail).toContain('probe failed');
-  });
-
-  it.skipIf(isWin)('is not applicable on POSIX and stays disabled', () => {
-    const result = probeReparseDetection();
-    expect(result.status).toBe('unsupported');
-    expect(result.detail).toContain('not applicable');
   });
 });
 
