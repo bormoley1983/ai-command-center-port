@@ -12,3 +12,4 @@ data/*.sqlite-shm
 data/*.sqlite-wal
 *.tsbuildinfo
 .eslintcache
+.agent-work/
