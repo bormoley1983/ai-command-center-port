@@ -268,3 +268,49 @@ non-loopback HOST could still reach `listen()` in development and test, and
   `[::1]` bind + `/health` request is asserted where the runner has an
   IPv6 stack (skipped with a notice on EADDRNOTAVAIL/EAFNOSUPPORT). IPv4
   loopback connections were already asserted by the main smoke sections.
+
+## Second review pass, item 6: request lifecycle termination + complete error contract
+
+The review reported FST_ERR_REP_ALREADY_SENT after rejected /health
+requests, a missing common error handler, a typed 404 that only existed
+when static assets were registered, and a correlation ID separate from
+the logged request ID. Fixed:
+
+- **Rejection paths return the sent reply:** `sendError` now returns the
+  FastifyReply and the Host/Origin hooks `return sendError(...)` — the
+  documented Fastify v5 contract for stopping the lifecycle from an
+  async hook.
+- **Finding (honest deviation):** on the pinned Fastify 5.12.8 the OLD
+  send-without-return pattern did NOT reproduce the double send: a probe
+  with the exact f10cfaa hook code (both `inject` and a real HTTP
+  socket, full createServer) showed the lifecycle stops when the reply
+  is sent, and FST_ERR_REP_ALREADY_SENT never appeared. The reported CI
+  log line could not be reproduced from the f10cfaa code on this
+  version (job-log download is admin-blocked, so the original log could
+  not be re-inspected). The prescribed return-reply contract is
+  implemented regardless — it is version-robust — and the canary tests
+  below pin the behavior against future Fastify versions.
+- **Common error handler + typed 404 independent of static serving:**
+  `createServer` registers a typed-404 not-found handler when no client
+  build exists, and a `setErrorHandler` mapping framework 4xx and
+  unexpected 5xx through `mapErrorToEnvelope` (normalized codes:
+  bad_request/not_found/method_not_allowed/.../server_error; generic
+  message for 5xx — no internals leak; retryable flag). When a client
+  build exists, the SPA-aware handler keeps API/asset paths as typed 404s
+  (Fastify v5 forbids setting the not-found handler twice, so exactly
+  one is registered per mode).
+- **One request identifier:** the envelope's `correlationId` IS the
+  Fastify request id (logged under the `reqId` label), echoed as
+  `x-request-id`; error logs carry the same id explicitly.
+- **Tests (tests/integration/error-contract.test.ts +
+  tests/unit/errors.test.ts):** rejected requests never reach later
+  hooks/route processing (canary hooks) and log no duplicate-reply
+  warning; envelope correlationId matches the logged reqId; unknown API
+  routes get the typed envelope with AND without a client build;
+  framework validation 400, deliberate 4xx, and unexpected 5xx map to
+  the envelope; 5xx messages do not leak internals and are logged under
+  the same correlation id.
+- **Test-infra note:** `createServer` accepts `loggerInstance` (Fastify
+  v5 separates logger config from pino instances) and `clientDir`
+  (null disables static serving) so tests can capture logs and pin the
+  no-build path.
