@@ -13,9 +13,7 @@ function isMainModule(): boolean {
     return false;
   }
   try {
-    return (
-      realpathSync.native(argv1) === realpathSync.native(fileURLToPath(import.meta.url))
-    );
+    return realpathSync.native(argv1) === realpathSync.native(fileURLToPath(import.meta.url));
   } catch {
     return false;
   }
@@ -97,7 +95,7 @@ if (isMainModule()) {
     let server: FastifyInstance | undefined;
     try {
       server = await createServer();
-      
+
       await server.listen({
         port: config.port,
         host: config.host,

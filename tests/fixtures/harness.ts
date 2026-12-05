@@ -163,7 +163,13 @@ export function createGitProject(sandbox: Sandbox, seed = 2): GitProjectFixture 
   const untracked = ['scratch/notes.txt'];
   writeFileAbs(join(path, untracked[0]!), syntheticContent(seed * 1000 + 30));
 
-  return { path, files: [...baseline, ...staged, ...modified, ...untracked], staged, modified, untracked };
+  return {
+    path,
+    files: [...baseline, ...staged, ...modified, ...untracked],
+    staged,
+    modified,
+    untracked,
+  };
 }
 
 /** Porcelain status lines for a Git fixture (e.g. ['A  src/staged.txt', ...]). */

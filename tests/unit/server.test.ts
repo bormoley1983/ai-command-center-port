@@ -14,13 +14,13 @@ describe('Server', () => {
       method: 'GET',
       url: '/health',
     });
-    
+
     expect(response.statusCode).toBe(200);
     const body = response.json();
     expect(body).toHaveProperty('status', 'ok');
     expect(body).toHaveProperty('timestamp');
     expect(body).toHaveProperty('version');
-    
+
     await server.close();
   });
 
@@ -30,13 +30,13 @@ describe('Server', () => {
       method: 'GET',
       url: '/api/v1/info',
     });
-    
+
     expect(response.statusCode).toBe(200);
     const body = response.json();
     expect(body).toHaveProperty('name', 'AI Command Center Port');
     expect(body).toHaveProperty('version');
     expect(body).toHaveProperty('apiVersion', 'v1');
-    
+
     await server.close();
   });
 });

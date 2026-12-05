@@ -66,8 +66,7 @@ export function App(): JSX.Element {
     <main className="app-shell">
       <h1>AI Command Center</h1>
       <p>
-        Bootstrap shell — board and account views land with F1/F2 (see
-        docs/ui-spike-decisions.md).
+        Bootstrap shell — board and account views land with F1/F2 (see docs/ui-spike-decisions.md).
       </p>
       <p data-testid="api-status" aria-live="polite">
         {status.state === 'online' && `API online (v${status.version})`}

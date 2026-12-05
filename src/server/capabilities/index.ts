@@ -69,13 +69,28 @@ export function probeCanonicalIdentity(): CapabilityResult {
       const file = join(sandbox, 'probe.txt');
       writeFileSync(file, 'x');
       const real = realpathSync(file);
-      if (!real || !real.startsWith('/') && !/^[a-zA-Z]:[\\/]/.test(real)) {
-        return { id, category: 'filesystem', status: 'unsupported', detail: 'realpath did not return an absolute path' };
+      if (!real || (!real.startsWith('/') && !/^[a-zA-Z]:[\\/]/.test(real))) {
+        return {
+          id,
+          category: 'filesystem',
+          status: 'unsupported',
+          detail: 'realpath did not return an absolute path',
+        };
       }
-      return { id, category: 'filesystem', status: 'supported', detail: 'realpathSync resolves canonical absolute identity' };
+      return {
+        id,
+        category: 'filesystem',
+        status: 'supported',
+        detail: 'realpathSync resolves canonical absolute identity',
+      };
     });
   } catch (err) {
-    return { id, category: 'filesystem', status: 'unproven', detail: `realpath probe failed: ${String(err)}` };
+    return {
+      id,
+      category: 'filesystem',
+      status: 'unproven',
+      detail: `realpath probe failed: ${String(err)}`,
+    };
   }
 }
 
@@ -91,11 +106,20 @@ export function probeHardlinks(): CapabilityResult {
       const same = readFileSync(b, 'utf8') === 'hardlink-probe';
       const statA = statSync(a);
       const statB = statSync(b);
-      const sameInode =
-        statA.ino !== 0 && statA.ino === statB.ino && statA.dev === statB.dev;
+      const sameInode = statA.ino !== 0 && statA.ino === statB.ino && statA.dev === statB.dev;
       return same && sameInode
-        ? { id, category: 'filesystem', status: 'supported', detail: 'hard links created and share an inode' }
-        : { id, category: 'filesystem', status: 'unsupported', detail: 'hard link did not share inode content' };
+        ? {
+            id,
+            category: 'filesystem',
+            status: 'supported',
+            detail: 'hard links created and share an inode',
+          }
+        : {
+            id,
+            category: 'filesystem',
+            status: 'unsupported',
+            detail: 'hard link did not share inode content',
+          };
     });
   } catch (err) {
     const code = (err as NodeJS.ErrnoException)?.code;
@@ -133,11 +157,26 @@ export function probeSymlinks(): CapabilityResult {
       }
       const st = lstatSync(link);
       return st.isSymbolicLink()
-        ? { id, category: 'filesystem', status: 'supported', detail: 'symlinks created and detected via lstat' }
-        : { id, category: 'filesystem', status: 'unproven', detail: 'symlink created but lstat does not report it' };
+        ? {
+            id,
+            category: 'filesystem',
+            status: 'supported',
+            detail: 'symlinks created and detected via lstat',
+          }
+        : {
+            id,
+            category: 'filesystem',
+            status: 'unproven',
+            detail: 'symlink created but lstat does not report it',
+          };
     });
   } catch (err) {
-    return { id, category: 'filesystem', status: 'unproven', detail: `symlink probe failed: ${String(err)}` };
+    return {
+      id,
+      category: 'filesystem',
+      status: 'unproven',
+      detail: `symlink probe failed: ${String(err)}`,
+    };
   }
 }
 
@@ -183,7 +222,12 @@ export function probeCaseSensitivity(): CapabilityResult {
       };
     });
   } catch (err) {
-    return { id, category: 'filesystem', status: 'unproven', detail: `case sensitivity probe failed: ${String(err)}` };
+    return {
+      id,
+      category: 'filesystem',
+      status: 'unproven',
+      detail: `case sensitivity probe failed: ${String(err)}`,
+    };
   }
 }
 
@@ -200,7 +244,8 @@ export function probeReparseDetection(): CapabilityResult {
       id,
       category: 'filesystem',
       status: 'unsupported',
-      detail: 'Windows reparse points are not applicable on this platform; symlink detection applies instead',
+      detail:
+        'Windows reparse points are not applicable on this platform; symlink detection applies instead',
     };
   }
   try {
@@ -220,13 +265,29 @@ export function probeReparseDetection(): CapabilityResult {
         };
       }
       const st = lstatSync(junction);
-      const detected = st.isSymbolicLink() || (st as unknown as { reparsePoint?: boolean }).reparsePoint === true;
+      const detected =
+        st.isSymbolicLink() || (st as unknown as { reparsePoint?: boolean }).reparsePoint === true;
       return detected
-        ? { id, category: 'filesystem', status: 'supported', detail: 'junction created and detected as a reparse point' }
-        : { id, category: 'filesystem', status: 'unproven', detail: 'junction created but not detected; reparse protections stay disabled' };
+        ? {
+            id,
+            category: 'filesystem',
+            status: 'supported',
+            detail: 'junction created and detected as a reparse point',
+          }
+        : {
+            id,
+            category: 'filesystem',
+            status: 'unproven',
+            detail: 'junction created but not detected; reparse protections stay disabled',
+          };
     });
   } catch (err) {
-    return { id, category: 'filesystem', status: 'unproven', detail: `reparse probe failed: ${String(err)}` };
+    return {
+      id,
+      category: 'filesystem',
+      status: 'unproven',
+      detail: `reparse probe failed: ${String(err)}`,
+    };
   }
 }
 
@@ -238,10 +299,25 @@ export function probeProcessSpawn(): CapabilityResult {
       timeout: 10_000,
     });
     return result.status === 42
-      ? { id, category: 'process', status: 'supported', detail: 'child processes spawn, run and report exit codes' }
-      : { id, category: 'process', status: 'unproven', detail: `child exited with unexpected status ${String(result.status)}` };
+      ? {
+          id,
+          category: 'process',
+          status: 'supported',
+          detail: 'child processes spawn, run and report exit codes',
+        }
+      : {
+          id,
+          category: 'process',
+          status: 'unproven',
+          detail: `child exited with unexpected status ${String(result.status)}`,
+        };
   } catch (err) {
-    return { id, category: 'process', status: 'unproven', detail: `spawn probe failed: ${String(err)}` };
+    return {
+      id,
+      category: 'process',
+      status: 'unproven',
+      detail: `spawn probe failed: ${String(err)}`,
+    };
   }
 }
 
@@ -262,7 +338,9 @@ export interface DetachedProbeOptions {
   timeoutMs?: number;
 }
 
-export function probeDetachedTermination(options: DetachedProbeOptions = {}): Promise<CapabilityResult> {
+export function probeDetachedTermination(
+  options: DetachedProbeOptions = {},
+): Promise<CapabilityResult> {
   const { killDelayMs = 500, timeoutMs = 15_000 } = options;
   const id = 'process.detached-termination';
   return new Promise<CapabilityResult>((resolve) => {
@@ -291,7 +369,12 @@ export function probeDetachedTermination(options: DetachedProbeOptions = {}): Pr
       });
       child.on('error', (err) => {
         clearTimeout(timeout);
-        done({ id, category: 'process', status: 'unproven', detail: `detached spawn failed: ${String(err)}` });
+        done({
+          id,
+          category: 'process',
+          status: 'unproven',
+          detail: `detached spawn failed: ${String(err)}`,
+        });
       });
       child.on('exit', () => {
         clearTimeout(timeout);
@@ -327,7 +410,12 @@ export function probeDetachedTermination(options: DetachedProbeOptions = {}): Pr
       }, killDelayMs);
     } catch (err) {
       clearTimeout(timeout);
-      done({ id, category: 'process', status: 'unproven', detail: `detached probe failed: ${String(err)}` });
+      done({
+        id,
+        category: 'process',
+        status: 'unproven',
+        detail: `detached probe failed: ${String(err)}`,
+      });
     }
   });
 }
@@ -337,7 +425,11 @@ export function probeGit(): CapabilityResult {
   const id = 'tool.git';
   try {
     const result = spawnSync('git', ['--version'], { timeout: 10_000, encoding: 'utf8' });
-    if (result.status === 0 && typeof result.stdout === 'string' && result.stdout.startsWith('git version')) {
+    if (
+      result.status === 0 &&
+      typeof result.stdout === 'string' &&
+      result.stdout.startsWith('git version')
+    ) {
       return {
         id,
         category: 'tool',
@@ -345,9 +437,19 @@ export function probeGit(): CapabilityResult {
         detail: result.stdout.trim(),
       };
     }
-    return { id, category: 'tool', status: 'unsupported', detail: 'git not usable; Git-specific features stay disabled' };
+    return {
+      id,
+      category: 'tool',
+      status: 'unsupported',
+      detail: 'git not usable; Git-specific features stay disabled',
+    };
   } catch (err) {
-    return { id, category: 'tool', status: 'unsupported', detail: `git probe failed (${String(err)}); Git features stay disabled` };
+    return {
+      id,
+      category: 'tool',
+      status: 'unsupported',
+      detail: `git probe failed (${String(err)}); Git features stay disabled`,
+    };
   }
 }
 

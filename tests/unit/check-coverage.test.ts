@@ -21,7 +21,12 @@ interface FileStub {
   statements: MetricStub;
 }
 
-function fileMetrics(lines: number, branches: number, functions = 100, statements = lines): FileStub {
+function fileMetrics(
+  lines: number,
+  branches: number,
+  functions = 100,
+  statements = lines,
+): FileStub {
   return {
     lines: { pct: lines, covered: Math.round(lines), total: 100 },
     branches: { pct: branches, covered: Math.round(branches), total: 100 },

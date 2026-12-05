@@ -112,9 +112,7 @@ describe('registerStaticAssets', () => {
       url: '/assets/app-abc123.js',
     });
     expect(response.statusCode).toBe(200);
-    expect(response.headers['cache-control']).toBe(
-      'public, max-age=31536000, immutable',
-    );
+    expect(response.headers['cache-control']).toBe('public, max-age=31536000, immutable');
   });
 
   it('serves navigation routes through the SPA fallback', async () => {

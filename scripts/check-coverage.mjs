@@ -29,10 +29,7 @@ const METRIC_KEYS = ['lines', 'branches', 'functions', 'statements'];
  * The 'TOTAL' aggregate entry is skipped: per-file checks are stricter and
  * global thresholds are enforced separately by vitest.
  */
-export function checkSummary(
-  summary,
-  thresholds = DEFAULT_THRESHOLDS,
-) {
+export function checkSummary(summary, thresholds = DEFAULT_THRESHOLDS) {
   if (!summary || typeof summary !== 'object') {
     return ['coverage summary is missing or not an object'];
   }
@@ -68,10 +65,7 @@ function isMainModule() {
     return false;
   }
   try {
-    return (
-      realpathSync.native(argv1) ===
-      realpathSync.native(fileURLToPath(import.meta.url))
-    );
+    return realpathSync.native(argv1) === realpathSync.native(fileURLToPath(import.meta.url));
   } catch {
     return false;
   }

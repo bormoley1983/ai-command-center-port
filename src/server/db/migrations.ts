@@ -103,9 +103,7 @@ export function runMigrations(app: AppDatabase, migrations: readonly Migration[]
         app.db.exec(sql);
       }
       app
-        .statement(
-          'INSERT INTO schema_migrations (version, name, checksum) VALUES (?, ?, ?)',
-        )
+        .statement('INSERT INTO schema_migrations (version, name, checksum) VALUES (?, ?, ?)')
         .run(migration.version, migration.name, checksum);
       app.db.exec('COMMIT');
       result.applied.push({

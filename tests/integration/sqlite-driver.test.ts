@@ -94,9 +94,7 @@ describe('node:sqlite driver basics', () => {
     app = openDatabase({ path: dbPath });
     // ON CONFLICT ROLLBACK is the SQLite conflict algorithm that aborts the
     // entire transaction (not just the statement) on violation.
-    app.db.exec(
-      'CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT NOT NULL ON CONFLICT ROLLBACK)',
-    );
+    app.db.exec('CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT NOT NULL ON CONFLICT ROLLBACK)');
     app.db.exec('BEGIN IMMEDIATE');
     app.statement('INSERT INTO t (v) VALUES (?)').run('kept-in-tx');
     expect(() => app!.statement('INSERT INTO t (v) VALUES (?)').run(null)).toThrow(
@@ -177,7 +175,7 @@ describe('migration runner', () => {
       name: 'auto-abort',
       sql: [
         'CREATE TABLE guarded (v TEXT NOT NULL ON CONFLICT ROLLBACK)',
-        "INSERT INTO guarded (v) VALUES (NULL)",
+        'INSERT INTO guarded (v) VALUES (NULL)',
       ],
     };
     expect(() => runMigrations(app!, [aborting])).toThrow(
@@ -261,9 +259,7 @@ describe('backup and restore', () => {
     restoreDatabase(bakPath, restoredPath);
     const restored = openDatabase({ path: restoredPath });
     app = restored;
-    const after = restored
-      .statement<{ body: string }>('SELECT body FROM notes')
-      .all();
+    const after = restored.statement<{ body: string }>('SELECT body FROM notes').all();
     expect(after.map((r) => r.body)).toEqual(['before backup']);
     // Migrations table survived too.
     expect(appliedMigrations(restored)).toHaveLength(1);

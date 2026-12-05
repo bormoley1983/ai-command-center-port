@@ -90,9 +90,12 @@ export async function registerStaticAssets(
       reply.type('text/html');
       return reply.sendFile('index.html');
     }
-    reply.code(404).type('application/json').send({
-      code: 'not_found',
-      message: `No route for ${request.method} ${url}`,
-    });
+    reply
+      .code(404)
+      .type('application/json')
+      .send({
+        code: 'not_found',
+        message: `No route for ${request.method} ${url}`,
+      });
   });
 }
