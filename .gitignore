@@ -1,2 +1,14 @@
-﻿# Local agent notes, session summaries, and coordination.
-.agent-work/
+﻿node_modules/
+dist/
+coverage/
+playwright-report/
+test-results/
+*.log
+.DS_Store
+.env
+.env.local
+data/*.sqlite
+data/*.sqlite-shm
+data/*.sqlite-wal
+*.tsbuildinfo
+.eslintcache
