@@ -1,12 +1,25 @@
 /**
- * Per-module coverage gate tests (F0 bootstrap).
+ * Per-module coverage gate tests (F0 bootstrap; hardened for F0 review
+ * item 7).
  *
  * The development plan requires CI to "prove it fails for uncovered
  * production code and a module below the threshold". These tests feed the
- * gate synthetic summaries and prove it catches every violation class.
+ * gate synthetic summaries and prove it catches every violation class —
+ * including the item-7 classes: empty/aggregate-only reports, missing
+ * inventory files and invalid metrics. The REAL pipeline (actual
+ * instrumented run with deliberate fixtures) is proven end-to-end by the
+ * CI "Coverage gate verification" job.
  */
 import { describe, it, expect } from 'vitest';
-import { checkSummary, DEFAULT_THRESHOLDS } from '../../scripts/check-coverage.mjs';
+import { fileURLToPath } from 'node:url';
+import {
+  checkSummary,
+  collectProductionSources,
+  isNonProductionSource,
+  normalizeKey,
+  normalizeSummary,
+  DEFAULT_THRESHOLDS,
+} from '../../scripts/check-coverage.mjs';
 
 interface MetricStub {
   pct: number;
@@ -106,5 +119,133 @@ describe('checkSummary', () => {
       { lines: 85, branches: 85, functions: 90, statements: 90 },
     );
     expect(strict).toHaveLength(2);
+  });
+});
+
+describe('checkSummary hardening (F0 review item 7)', () => {
+  it('rejects an empty summary instead of passing', () => {
+    const violations = checkSummary({});
+    expect(violations).toHaveLength(1);
+    expect(violations[0]).toContain('empty');
+  });
+
+  it('rejects an aggregate-only summary (no per-file entries)', () => {
+    const violations = checkSummary({
+      total: fileMetrics(99, 99),
+      TOTAL: fileMetrics(99, 99),
+      'All files': fileMetrics(99, 99),
+    });
+    expect(violations).toHaveLength(1);
+    expect(violations[0]).toContain('empty');
+  });
+
+  it('fails when an inventory file is missing from the report', () => {
+    const violations = checkSummary(
+      { 'src/server/a.ts': fileMetrics(95, 95) },
+      DEFAULT_THRESHOLDS,
+      ['src/server/a.ts', 'src/server/b.ts', 'src/client/App.tsx'],
+    );
+    const missing = violations.filter((v) => v.includes('missing from the coverage report'));
+    expect(missing).toHaveLength(2);
+    expect(missing.some((v) => v.includes('src/server/b.ts'))).toBe(true);
+    expect(missing.some((v) => v.includes('src/client/App.tsx'))).toBe(true);
+  });
+
+  it('passes the inventory check when every file is reported', () => {
+    const violations = checkSummary(
+      { 'src/server/a.ts': fileMetrics(95, 95), 'src/server/b.ts': fileMetrics(95, 95) },
+      DEFAULT_THRESHOLDS,
+      ['src/server/a.ts', 'src/server/b.ts'],
+    );
+    expect(violations).toEqual([]);
+  });
+
+  it('rejects invalid percentages instead of silently passing', () => {
+    const base = fileMetrics(95, 95);
+    const violations = checkSummary({
+      'a.ts': { ...base, lines: { pct: 'abc', covered: 1, total: 10 } },
+      'b.ts': { ...base, branches: { pct: 150, covered: 15, total: 10 } },
+      'c.ts': { ...base, functions: { pct: -5, covered: 0, total: 10 } },
+    });
+    expect(violations.filter((v) => v.includes('invalid'))).toHaveLength(3);
+  });
+
+  it('rejects files with no recorded lines (instrumentation gaps)', () => {
+    const base = fileMetrics(95, 95);
+    const violations = checkSummary({
+      'a.ts': { ...base, lines: { pct: 100, covered: 0, total: 0 } },
+    });
+    expect(violations.some((v) => v.includes('no recorded lines'))).toBe(true);
+  });
+
+  it('accepts zero branch/function points (vacuously covered at 100%)', () => {
+    const base = fileMetrics(95, 95);
+    const violations = checkSummary({
+      'a.ts': {
+        ...base,
+        branches: { pct: 100, covered: 0, total: 0 },
+        functions: { pct: 100, covered: 0, total: 0 },
+      },
+    });
+    expect(violations).toEqual([]);
+  });
+});
+
+describe('normalizeKey / normalizeSummary', () => {
+  const root = 'D:/repo/acc';
+
+  it('turns absolute platform paths into repo-relative slash paths', () => {
+    expect(normalizeKey('D:\\repo\\acc\\src\\server\\config.ts', root)).toBe(
+      'src/server/config.ts',
+    );
+    expect(normalizeKey('D:/repo/acc/src/server/config.ts', root)).toBe('src/server/config.ts');
+    expect(normalizeKey('./src/server/config.ts', root)).toBe('src/server/config.ts');
+  });
+
+  it('drops aggregate entries and normalizes the rest', () => {
+    const normalized = normalizeSummary(
+      {
+        total: { pct: 99 },
+        TOTAL: { pct: 99 },
+        'All files': { pct: 99 },
+        'D:\\repo\\acc\\src\\server\\config.ts': { pct: 95 },
+      },
+      root,
+    );
+    expect(Object.keys(normalized)).toEqual(['src/server/config.ts']);
+  });
+});
+
+describe('production-source inventory', () => {
+  it('classifies non-production sources', () => {
+    expect(isNonProductionSource('server/a.test.ts')).toBe(true);
+    expect(isNonProductionSource('client/a.test.tsx')).toBe(true);
+    expect(isNonProductionSource('server/a.spec.ts')).toBe(true);
+    expect(isNonProductionSource('client/vite-env.d.ts')).toBe(true);
+    expect(isNonProductionSource('shared/types.ts')).toBe(true);
+    expect(isNonProductionSource('server/config.ts')).toBe(false);
+    expect(isNonProductionSource('client/App.tsx')).toBe(false);
+  });
+
+  it('collects the real repository inventory', () => {
+    const rootDir = fileURLToPath(new URL('../..', import.meta.url));
+    const inventory: string[] = collectProductionSources(rootDir);
+
+    expect(inventory).toContain('src/server/config.ts');
+    expect(inventory).toContain('src/server/index.ts');
+    expect(inventory).toContain('src/server/db/database.ts');
+    expect(inventory).toContain('src/client/App.tsx');
+    expect(inventory).toContain('src/client/main.tsx');
+
+    // Excluded classes never enter the inventory.
+    expect(inventory.some((f) => f.includes('.test.'))).toBe(false);
+    expect(inventory.some((f) => f.includes('.spec.'))).toBe(false);
+    expect(inventory.some((f) => f.endsWith('.d.ts'))).toBe(false);
+    expect(inventory).not.toContain('src/shared/types.ts');
+    expect(inventory).not.toContain('src/client/vite-env.d.ts');
+
+    // Sorted and slash-normalized.
+    expect(inventory).toEqual([...inventory].sort());
+    expect(inventory.every((f) => !f.includes('\\'))).toBe(true);
   });
 });
