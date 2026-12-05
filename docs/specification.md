@@ -1,4 +1,4 @@
-﻿# Product and technical specification — cross-platform AI Command Center
+# Product and technical specification — cross-platform AI Command Center
 
 Status: agreed MVP direction, ready for implementation planning. Date: 2026-12-05.
 This document records the owner's answers. Where detail is not decided, requirements below describe a proposed implementation or an explicit decision still needed, not existing behavior. The [source reference](source-reference.md) identifies the independent upstream application and its reviewed revision. The upstream macOS app remains independently maintained.
@@ -22,7 +22,7 @@ MVP:
 - Per-project and per-task configuration for Git actions, including branch, commit and push permissions. Push approval is the default and automatic push may be explicitly enabled.
 - One user; browser access locally or over an explicitly enabled LAN connection. English UI, with localization support designed in.
 - Configurable project retention. Default: retain task history and full model conversations until deleted; provide deletion controls.
-- Runtime and concurrent agent-count limits at project/task scope; track cloud usage where available, without claiming a hard spending cap. Pause the affected task at a limit and ask the user to extend it.
+- Configurable runtime and concurrent agent-count limits at project/task scope; local model runtime and usage have no default limits. Track cloud usage where available, without claiming a hard spending cap. Pause the affected task at an applicable limit and ask the user to extend it.
 - Browser UI for approvals and questions with a visible pending count.
 
 Later: external plugin integrations, UI-managed Git credentials, OS credential-store UI for provider secrets, desktop or external notifications, source phone PWA and relay interoperability, workspace import, configurable tracking/committing of the progress log, broader routing rules, headless/server deployment and possible llama.cpp integration. The existing phone/relay contracts are references, not MVP requirements. LiteLLM may connect to local or cloud providers; the user controls model routing and data disclosure.
@@ -46,7 +46,7 @@ Minimum run lifecycle: draft → planning → awaiting plan approval → executi
 ## 5. Orchestration and parallel work
 
 1. The coordinator creates a plan, tasks, assignments and proposed agent roles. Display provider/model, access modes, concurrency/runtime limits and anticipated Git actions where known.
-2. The user approves the plan. The coordinator may then adjust work and delegate autonomously within the approved project budget and access policy. The enforceable MVP budget comprises runtime and concurrent agent count; usage/cost is informational if available. Changes exceeding access, execution or limit boundaries require approval or pause.
+2. The user approves the plan. The coordinator may then adjust work and delegate autonomously within the approved project budget and access policy. The enforceable MVP budget comprises applicable runtime and concurrent agent-count limits; local model runtime and usage have no default limits. Usage/cost is informational if available. Changes exceeding access, execution or limit boundaries require approval or pause.
 3. Use separate Git worktrees for parallel agents where possible. For non-Git projects use staged copies. Track ownership and base revision, prevent overlapping changes from silently overwriting one another and integrate through the coordinator.
 4. A designated agent may attempt merge-conflict resolution. Record the resolution and require user review. Do not silently discard conflicting work.
 5. Run at least one independent review by default; configurable further review cycles follow. User accepts or rejects the final result.
@@ -95,3 +95,21 @@ Automate domain, persistence, routing, isolation and policy tests on all three O
 ## 12. Implementation decisions still needed
 
 Choose Node version, web/server frameworks, database and migration mechanism; identify precise upstream access-mode semantics; define default concurrency/runtime and stuck thresholds; select isolation backends and unrestricted-mode confirmation; choose coordinator/reviewer provider defaults; specify Git clone URL validation, local authentication and certificate lifecycle; define progress-log filename and atomic multi-worktree coordination; define integration strategy and compatibility matrix for the selected CLI and LiteLLM versions. Record decisions and security tradeoffs in ADRs before implementing dependent capabilities.
+
+## 13. Source-informed implementation requirements
+
+A targeted comparison is recorded in [source comparison](source-comparison.md), with source links and verification cases. It strengthens the agreed design without changing the owner's choices:
+
+- For planned writes, produce and validate a structured read-only plan of operations, canonical paths, dependencies and verification resources; reserve conflicting paths and shared resources and revalidate before integration. Start with conservative project-wide reservation if necessary; do not enable parallel writes without tested coordination.
+- Track base/current/proposed versions and conflicts. Validate path, link and file-type behavior on each platform; preflight changes, detect concurrent mutation, and report incomplete rollback. Worktrees and staging are not sandboxes.
+- Model file scope, approval policy and effective platform containment independently. On delegation, retries, handoff and recovery, effective access cannot widen beyond approved authority. Automatic approval remains subject to hard policy and provider support.
+- An independent review invocation has read-only access by default and reports findings, evidence, checks actually performed and limitations. Persist blocked questions and pending approvals as explicit states; user acceptance remains separate.
+- Gate child work on durable ownership/lease registration where feasible; reconcile process identity, locks, approvals and side effects on restart. Automatically resume only when safety is established; otherwise pause. Source interruption recovery is a fallback, not evidence of exactly-once execution.
+- Construct a minimal per-engine child environment and prevent credential leakage. Do not impose the source's subscription-only authentication rules; detect supported auth and optional provider availability.
+
+## 14. Source implementation reuse
+
+Follow the [source reuse plan](source-reuse.md): use Git worktrees and Git's merge implementation; adapt relevant upstream write-plan contracts, agent protocol cases, review templates and test scenarios; evaluate selective reuse of the upstream browser UI through a measured spike. Translate the source's Swift orchestration and safety algorithms into the chosen cross-platform core rather than requiring a macOS-only Swift build. Preserve source provenance and applicable notices. Source PWA/relay compatibility and workspace import remain later goals. Every candidate must pass platform, security and behavior tests before adoption.
+## 15. First-deliverable decisions
+
+The more detailed [first-deliverable specification](first-deliverable-spec.md) incorporates the owner Q&A, including metrics, local authentication, patch approval, review-loop limits and local unlimited runtime/usage defaults. It supersedes earlier first-slice descriptions where they differ; broader MVP milestones remain as described here.
