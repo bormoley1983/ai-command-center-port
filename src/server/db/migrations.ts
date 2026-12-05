@@ -50,6 +50,50 @@ export function migrationChecksum(migration: Migration): string {
   return createHash('sha256').update(migration.sql.join('\n;\n')).digest('hex');
 }
 
+/**
+ * Checksum drift for an already-applied version. Both the fast path
+ * (`runMigrations`) and the in-transaction re-check (`applyMigration`)
+ * throw this, so a sequential run and a concurrent runner report the same
+ * error semantics when two builds disagree about a version's SQL.
+ */
+export class ChecksumMismatchError extends Error {
+  readonly version: number;
+  readonly migrationName: string;
+  readonly recordedChecksum: string;
+  readonly candidateChecksum: string;
+
+  constructor(
+    version: number,
+    migrationName: string,
+    recordedChecksum: string,
+    candidateChecksum: string,
+  ) {
+    super(
+      `Migration checksum mismatch for version ${version} (${migrationName}): ` +
+        `recorded ${recordedChecksum}, code has ${candidateChecksum}. Migrations are immutable; ` +
+        `add a new migration instead of editing an applied one.`,
+    );
+    this.name = 'ChecksumMismatchError';
+    this.version = version;
+    this.migrationName = migrationName;
+    this.recordedChecksum = recordedChecksum;
+    this.candidateChecksum = candidateChecksum;
+  }
+}
+
+export function checksumMismatchError(
+  migration: Migration,
+  recordedChecksum: string,
+  candidateChecksum: string,
+): ChecksumMismatchError {
+  return new ChecksumMismatchError(
+    migration.version,
+    migration.name,
+    recordedChecksum,
+    candidateChecksum,
+  );
+}
+
 export function ensureMigrationsTable(app: AppDatabase): void {
   app.db.exec(`
     CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -71,7 +115,7 @@ export function appliedMigrations(app: AppDatabase): MigrationRecord[] {
 
 /**
  * Apply one migration atomically, or skip it when the version is already
- * recorded.
+ * recorded with the same checksum.
  *
  * The applied-state re-check happens AFTER `BEGIN IMMEDIATE` acquires the
  * write lock: the caller's initial read (outside any transaction) can be
@@ -80,9 +124,15 @@ export function appliedMigrations(app: AppDatabase): MigrationRecord[] {
  * concurrent runners can both decide a version is pending; the loser then
  * fails on the version primary key (or re-runs non-idempotent DDL).
  *
+ * The re-check compares the recorded CHECKSUM, not just version existence:
+ * a concurrently applied version whose SQL disagrees with the candidate is
+ * reported with the same `ChecksumMismatchError` semantics as the fast
+ * path, so two builds can never silently disagree about the schema while
+ * one of them reports a successful skip.
+ *
  * A failing migration rolls back completely and rethrows with the
- * migration identity and underlying error attached; nothing is recorded,
- * so the next run retries and surfaces the error again.
+ * migration identity and the underlying SQLite error attached as `cause`;
+ * nothing is recorded, so the next run retries and surfaces the error again.
  */
 export function applyMigration(
   app: AppDatabase,
@@ -92,12 +142,13 @@ export function applyMigration(
   try {
     app.db.exec('BEGIN IMMEDIATE');
     const row = app
-      .statement<{ count: number }>(
-        'SELECT COUNT(*) AS count FROM schema_migrations WHERE version = ?',
-      )
+      .statement<{ checksum: string }>('SELECT checksum FROM schema_migrations WHERE version = ?')
       .get(migration.version);
-    if (row !== undefined && row.count > 0) {
+    if (row !== undefined) {
       app.db.exec('ROLLBACK');
+      if (row.checksum !== checksum) {
+        throw checksumMismatchError(migration, row.checksum, checksum);
+      }
       return 'skipped';
     }
 
@@ -110,6 +161,11 @@ export function applyMigration(
     app.db.exec('COMMIT');
     return 'applied';
   } catch (err) {
+    // Checksum drift is a contract error, not a failed migration: surface
+    // it with the same semantics as the fast path (no rollback wrapping).
+    if (err instanceof ChecksumMismatchError) {
+      throw err;
+    }
     try {
       app.db.exec('ROLLBACK');
     } catch {
@@ -118,6 +174,7 @@ export function applyMigration(
     const error = err instanceof Error ? err.message : String(err);
     throw new Error(
       `Migration ${migration.version} (${migration.name}) failed and was rolled back: ${error}`,
+      { cause: err },
     );
   }
 }
@@ -151,11 +208,7 @@ export function runMigrations(app: AppDatabase, migrations: readonly Migration[]
 
     if (existing) {
       if (existing.checksum !== checksum) {
-        throw new Error(
-          `Migration checksum mismatch for version ${migration.version} (${migration.name}): ` +
-            `recorded ${existing.checksum}, code has ${checksum}. Migrations are immutable; ` +
-            `add a new migration instead of editing an applied one.`,
-        );
+        throw checksumMismatchError(migration, existing.checksum, checksum);
       }
       result.skipped += 1;
       continue;

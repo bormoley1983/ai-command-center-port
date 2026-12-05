@@ -3,6 +3,8 @@
  *
  * Driver: built-in `node:sqlite` (DatabaseSync), validated per ADR 0003.
  * - WAL journal mode for concurrent readers during short writer transactions
+ *   (switched with a bounded retry: a failed mode switch can return
+ *   SQLITE_BUSY without invoking the busy handler — see execWalWithRetry)
  * - Foreign keys enforced per connection
  * - busy_timeout to serialize concurrent opens (simultaneous start)
  * - Prepared statements are cached per SQL string
@@ -60,6 +62,92 @@ export interface CachedStatement<T> {
 
 const DEFAULT_BUSY_TIMEOUT_MS = 5000;
 
+/**
+ * SQLite result code for SQLITE_BUSY ("database is locked").
+ */
+const SQLITE_BUSY = 5;
+
+/**
+ * True for transient SQLite lock errors worth retrying.
+ * Exported for unit tests (tests/unit/database-init.test.ts): the transient
+ * paths are otherwise only reachable cross-process.
+ */
+export function isTransientLockError(err: unknown): boolean {
+  if (err === null || typeof err !== 'object') {
+    return false;
+  }
+  const e = err as { errcode?: number; message?: string };
+  return e.errcode === SQLITE_BUSY || /database is locked|SQLITE_BUSY/i.test(e.message ?? '');
+}
+
+/** Synchronous sleep (openDatabase is called at startup and in tests). */
+function sleepMs(ms: number): void {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+/**
+ * Switch the database to WAL journal mode with a bounded retry.
+ *
+ * `PRAGMA journal_mode = WAL` acquires locks to rewrite the file header and,
+ * unlike ordinary statements, a failed mode switch can return SQLITE_BUSY
+ * WITHOUT invoking the busy handler — so busy_timeout alone does not cover
+ * it. Reproduced on all three CI platforms: two processes opening the same
+ * fresh database at (near-)simultaneously failed ~28% of synchronized runs
+ * with "database is locked" at this exact pragma. Retrying with small
+ * backoff until a deadline makes fresh-start initialization reliable; the
+ * other process wins the switch within milliseconds and the loser then
+ * observes the (persistent) WAL mode and returns immediately.
+ *
+ * Exported for unit tests (tests/unit/database-init.test.ts): the retry
+ * branches are exercised with a fake DatabaseSync because real transient
+ * mode-switch locks are only reachable cross-process.
+ */
+export function execWalWithRetry(db: DatabaseSync, deadlineMs: number): void {
+  const deadline = Date.now() + deadlineMs;
+  let backoffMs = 5;
+  for (;;) {
+    try {
+      // journal_mode returns a row; read it so we can verify the mode
+      // actually took effect instead of trusting a silent exec().
+      const row = db.prepare('PRAGMA journal_mode = WAL').get() as
+        { journal_mode?: string } | undefined;
+      const mode = String(row?.journal_mode ?? '').toLowerCase();
+      // ':memory:' databases report 'memory' — that is success, not failure.
+      if (mode === 'wal' || mode === 'memory') {
+        return;
+      }
+      throw new Error(`journal_mode did not become WAL (database reports "${mode}")`);
+    } catch (err) {
+      if (!isTransientLockError(err) || Date.now() >= deadline) {
+        throw err;
+      }
+      sleepMs(backoffMs);
+      backoffMs = Math.min(backoffMs * 2, 100);
+    }
+  }
+}
+
+/**
+ * Run one pragma-setup stage, attributing failures to the stage and
+ * preserving the SQLite error code and underlying cause.
+ */
+function runInitStage(stage: string, fn: () => void): void {
+  try {
+    fn();
+  } catch (err) {
+    const code =
+      err !== null && typeof err === 'object' && 'errcode' in err
+        ? String((err as { errcode?: unknown }).errcode)
+        : '(none)';
+    throw new Error(
+      `database initialization failed at stage "${stage}" (SQLite code ${code}): ${
+        err instanceof Error ? err.message : String(err)
+      }`,
+      { cause: err },
+    );
+  }
+}
+
 export function openDatabase(options: OpenDatabaseOptions): AppDatabase {
   const { path, busyTimeoutMs = DEFAULT_BUSY_TIMEOUT_MS, configure = true } = options;
 
@@ -70,16 +158,35 @@ export function openDatabase(options: OpenDatabaseOptions): AppDatabase {
   const db = new DatabaseSyncCtor(path);
 
   if (configure) {
-    // busy_timeout MUST be set before journal_mode: the WAL pragma acquires
-    // an exclusive lock, and the default timeout of 0 makes it fail
-    // immediately ("database is locked") when another connection is
-    // mid-transaction — observed on simultaneous start during F0
-    // crash-recovery validation. With the timeout set first, the pragma
-    // waits for the other writer instead of failing.
-    db.exec(`PRAGMA busy_timeout = ${Math.trunc(busyTimeoutMs)}`);
-    db.exec('PRAGMA journal_mode = WAL');
-    db.exec('PRAGMA foreign_keys = ON');
-    db.exec('PRAGMA synchronous = NORMAL');
+    try {
+      // busy_timeout MUST be set before journal_mode: the WAL pragma acquires
+      // an exclusive lock, and the default timeout of 0 makes ordinary
+      // statements fail immediately ("database is locked") when another
+      // connection is mid-transaction — observed on simultaneous start
+      // during F0 crash-recovery validation. The mode switch itself can
+      // bypass the busy handler entirely, so it additionally gets a bounded
+      // retry below (execWalWithRetry).
+      runInitStage('busy_timeout', () => {
+        db.exec(`PRAGMA busy_timeout = ${Math.trunc(busyTimeoutMs)}`);
+      });
+      runInitStage('journal_mode=WAL', () => {
+        execWalWithRetry(db, busyTimeoutMs);
+      });
+      runInitStage('foreign_keys', () => {
+        db.exec('PRAGMA foreign_keys = ON');
+      });
+      runInitStage('synchronous', () => {
+        db.exec('PRAGMA synchronous = NORMAL');
+      });
+    } catch (err) {
+      // A connection whose initialization failed must not be left open.
+      try {
+        db.close();
+      } catch {
+        // Closing a partially-initialized connection is best-effort.
+      }
+      throw err;
+    }
   }
 
   const cache = new Map<string, ReturnType<DatabaseSync['prepare']>>();

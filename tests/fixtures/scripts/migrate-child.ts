@@ -1,40 +1,47 @@
 /**
- * Migration-runner child process for the concurrency test
+ * Migration-race child fixtures for the cross-process concurrency test
  * (tests/integration/sqlite-driver.test.ts).
  *
- * Two roles race for migration version 1 against the same database file:
- * - holder: creates schema_migrations, prints TABLE_READY, waits for the
- *   parent's go-apply signal file, then calls applyMigration(v1) — the
- *   real production function.
- * - runner: prints STARTED (before its first applied-state read), then
- *   runs runMigrations() over the full list.
+ * The parent pre-initializes the database and the migrations table, then
+ * races two roles over migration version 1 using the real production
+ * functions:
+ * - holder: opens the DB, prints HOLDER_READY, waits for the parent's
+ *   go-apply signal file, then calls applyMigration(v1).
+ * - stale-runner: opens the DB, reads the applied-migration list (the
+ *   stale read — the parent only releases this process after the holder
+ *   committed, so the read is guaranteed to predate the holder's commit),
+ *   prints STALE_READ_DONE, waits for the parent's release signal, then
+ *   calls applyMigration(v1) — the in-transaction re-check must skip it —
+ *   followed by applyMigration(v2).
  *
- * The parent coordinates through stdout markers and the signal file, so
- * the runner's initial read is always stale with respect to the holder's
- * apply. Whichever process loses the write-lock race for v1 must hit the
- * in-transaction re-check and skip — not fail on the version primary key
- * or re-run non-idempotent DDL.
+ * Coordination through stdout markers and signal files makes the stale-read
+ * path deterministic: without the in-transaction re-check, the runner's
+ * applyMigration(v1) re-runs non-idempotent DDL ("table widgets already
+ * exists") and this fixture exits 1 with diagnostics.
  *
- * Run (the integration test bundles this file with esbuild and spawns
- * plain node on the bundle; for manual runs):
- *   node --import tsx migrate-child.ts <holder|runner> <dbPath> <goApplySignal>
- * stdout: a marker line, then a "RESULT {json}" line. Exit code 0 on success.
+ * Run (the test bundles this file with esbuild and spawns plain node on
+ * the bundle; for manual runs):
+ *   node --import tsx migrate-child.ts <holder|stale-runner> <dbPath> <signalDir>
+ * stdout: marker lines, then a "RESULT {json}" line. Exit code 0 on success.
  */
 import { existsSync } from 'node:fs';
+import { join } from 'node:path';
 import { openDatabase } from '../../../src/server/db/database.js';
 import {
   applyMigration,
-  ensureMigrationsTable,
+  appliedMigrations,
   migrationChecksum,
-  runMigrations,
 } from '../../../src/server/db/migrations.js';
 import { concurrencyMigrations } from '../migrations-concurrency.js';
 
-const [role, dbPath, goApplySignal] = process.argv.slice(2);
-if (!role || !dbPath || !goApplySignal) {
-  console.error('usage: migrate-child.ts <holder|runner> <dbPath> <goApplySignal>');
+const [role, dbPath, signalDir] = process.argv.slice(2);
+if (!role || !dbPath || !signalDir || (role !== 'holder' && role !== 'stale-runner')) {
+  console.error('usage: migrate-child.ts <holder|stale-runner> <dbPath> <signalDir>');
   process.exit(2);
 }
+
+const goApply = join(signalDir, 'go-apply.signal');
+const releaseRunner = join(signalDir, 'release-runner.signal');
 
 function waitForSignal(signalPath: string, deadlineMs = 30_000): void {
   const deadline = Date.now() + deadlineMs;
@@ -46,38 +53,64 @@ function waitForSignal(signalPath: string, deadlineMs = 30_000): void {
   }
 }
 
+/** Fail with stage attribution, SQLite code, node code and stack. */
+function fail(stage: string, err: unknown): never {
+  // Prefer the deepest cause for driver codes: wrapped errors (openDatabase's
+  // stage attribution keeps the underlying SQLite error in `cause`).
+  const top = err as { message?: string; stack?: string };
+  const root =
+    err !== null && typeof err === 'object' && 'cause' in err && err.cause instanceof Error
+      ? err.cause
+      : err;
+  const e = root as { errcode?: number; code?: string };
+  console.error(
+    `migrate-child [${role}] failed at stage "${stage}": ${top?.message ?? String(err)}` +
+      ` (sqlite code ${String(e?.errcode ?? '(none)')}, node code ${String(e?.code ?? '(none)')})`,
+  );
+  if (top?.stack) {
+    console.error(top.stack.split('\n').slice(0, 5).join('\n'));
+  }
+  process.exit(1);
+}
+
+const [v1, v2] = concurrencyMigrations;
+if (!v1 || !v2) {
+  console.error('migrate-child: fixture migration list is incomplete');
+  process.exit(2);
+}
+
+let app;
 try {
-  const app = openDatabase({ path: dbPath });
-  try {
-    if (role === 'holder') {
-      ensureMigrationsTable(app);
-      process.stdout.write('TABLE_READY\n');
-      waitForSignal(goApplySignal);
-      const [v1] = concurrencyMigrations;
-      if (!v1) {
-        throw new Error('holder: migration list is empty');
-      }
-      const outcome = applyMigration(app, v1, migrationChecksum(v1));
-      process.stdout.write(`RESULT ${JSON.stringify({ role, outcome })}\n`);
-    } else if (role === 'runner') {
-      // The parent creates the go-apply signal only after seeing STARTED,
-      // so this initial read is guaranteed to happen before the holder's
-      // apply — the stale-read scenario the re-check exists for.
-      process.stdout.write('STARTED\n');
-      const result = runMigrations(app, concurrencyMigrations);
-      process.stdout.write(
-        `RESULT ${JSON.stringify({ role, applied: result.applied.length, skipped: result.skipped })}\n`,
-      );
-    } else {
-      throw new Error(`unknown role: ${role}`);
-    }
-  } finally {
-    app.close();
+  app = openDatabase({ path: dbPath });
+} catch (err) {
+  fail('openDatabase', err);
+}
+
+try {
+  if (role === 'holder') {
+    process.stdout.write('HOLDER_READY\n');
+    waitForSignal(goApply);
+    const outcome = applyMigration(app, v1, migrationChecksum(v1));
+    process.stdout.write(`RESULT ${JSON.stringify({ role, outcome })}\n`);
+  } else {
+    // Stale read: the parent releases this process only after the holder
+    // committed v1, so this applied-versions read is guaranteed stale.
+    const applied = appliedMigrations(app);
+    process.stdout.write(`STALE_READ_DONE staleReadCount=${applied.length}\n`);
+    waitForSignal(releaseRunner);
+    const v1Outcome = applyMigration(app, v1, migrationChecksum(v1));
+    const v2Outcome = applyMigration(app, v2, migrationChecksum(v2));
+    process.stdout.write(
+      `RESULT ${JSON.stringify({
+        role,
+        v1: v1Outcome,
+        v2: v2Outcome,
+        staleReadCount: applied.length,
+      })}\n`,
+    );
   }
 } catch (err) {
-  console.error(
-    `migrate-child [${role}] failed:`,
-    err instanceof Error ? err.message : String(err),
-  );
-  process.exit(1);
+  fail(role === 'holder' ? 'holder-apply' : 'stale-runner-apply', err);
+} finally {
+  app.close();
 }

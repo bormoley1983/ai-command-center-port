@@ -167,3 +167,45 @@ tooling, documentation truthfulness). Fixed on this branch:
 - `npm audit --omit=dev` — 0 vulnerabilities
 - CI re-green on the review-fix commits: **done** — all 14 checks pass on
   `0c10d61` (push + PR runs, Windows/Linux/macOS: Test, E2E, Lint/Format).
+
+## Second review pass (independent review of f10cfaa, items 1–3: SQLite startup + migration tests)
+
+The reviewer's run showed four CI Test jobs failing with "database is
+locked" in the migration concurrency test (children exiting before
+STARTED / TABLE_READY). Root cause found and fixed:
+
+- **Root cause (reproduced locally):** `PRAGMA journal_mode = WAL` on a
+  _fresh_ database can return SQLITE_BUSY **without invoking the busy
+  handler**, so `busy_timeout` alone does not cover it. A synchronized
+  two-process fresh-open harness failed **17/60** runs at the WAL pragma
+  (stage-attributed); the same signature matched all four CI job
+  annotations at f10cfaa. After the fix: **0/40** synchronized runs.
+- **`openDatabase` hardening:** bounded retry around the WAL mode switch
+  (the resulting mode is verified, not assumed), per-stage failure
+  attribution carrying the SQLite code and `cause`, and close-on-failure
+  so a partially initialized connection is never left open.
+- **Checksum-aware re-check:** `applyMigration`'s in-transaction re-check
+  now compares the recorded **checksum**, not just version existence; a
+  concurrently applied version with conflicting SQL throws the same
+  `ChecksumMismatchError` as the fast path (no silent schema disagreement),
+  and transaction failures preserve the SQLite `cause`.
+- **Deterministic stale-read race:** the parent pre-initializes the DB and
+  migrations table; the runner's applied-versions read parks behind a
+  fixture-owned barrier; the holder commits v1 before the runner is
+  released — the in-transaction re-check path is exercised on every run.
+  Stdout is parsed by complete lines (chunk-split markers could be missed
+  and presented as timeouts); cleanup awaits child exit. **Mutation-checked:**
+  disabling the re-check turns the test red (runner exits 1 on
+  "table widgets already exists"); restoring it turns it green.
+- **New coverage:** `tests/integration/db-init-concurrency.test.ts`
+  (8 barrier-synchronized racing fresh openers + WAL/integrity assertions;
+  deadline-expiry under a held write lock with bounded, attributable
+  failure and committed-data preservation), an in-process blocked-WAL test,
+  `tests/unit/database-init.test.ts` (fake-db retry branches), and a
+  checksum-conflict-under-lock test. Child fixtures now report stage,
+  SQLite code, node code and stack with cause unwrapping.
+- **Coverage state after this pass:** database.ts 98.4% lines / 90.9%
+  branches; migrations.ts 98.4% / 97.0% — lines 228–229 are the
+  `runMigrations` wrapper skip branch, reachable only in a
+  non-deterministic true race; the deterministic fixture pins the
+  `applyMigration` re-check directly (documented deviation).

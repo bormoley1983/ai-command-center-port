@@ -14,13 +14,12 @@
  * tests/integration/crash-recovery.test.ts (real process kills).
  */
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { spawn } from 'node:child_process';
-import { build } from 'esbuild';
-import type { Plugin } from 'esbuild';
 import { mkdtempSync, rmSync, existsSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { buildChildBundle } from '../fixtures/build-child.js';
+import { spawnChild, parseResultLine } from '../fixtures/child-runner.js';
 import {
   openDatabase,
   backupDatabase,
@@ -33,6 +32,7 @@ import {
   ensureMigrationsTable,
   applyMigration,
   migrationChecksum,
+  ChecksumMismatchError,
   type Migration,
 } from '../../src/server/db/migrations.js';
 import { baselineMigration, allMigrations } from '../../src/server/db/migrations-baseline.js';
@@ -436,6 +436,36 @@ describe('simultaneous opens (single process)', () => {
       writer2.close();
     }
   });
+
+  it('openDatabase fails bounded and attributable when the WAL switch is blocked', () => {
+    // In-process mirror of the cross-process deadline-expiry case: a raw
+    // connection holds a write lock on a non-WAL database, so the opener's
+    // WAL mode switch keeps failing until its bounded retry deadline
+    // expires. Covers the retry loop, the failure wrap (stage + SQLite code
+    // + cause) and the close-on-failure path inside openDatabase.
+    const holder = openDatabase({ path: dbPath, configure: false });
+    holder.db.exec('BEGIN IMMEDIATE');
+    holder.db.exec('CREATE TABLE held (id INTEGER PRIMARY KEY)');
+    const startedAt = Date.now();
+    let caught: unknown;
+    try {
+      openDatabase({ path: dbPath, busyTimeoutMs: 150 });
+    } catch (err) {
+      caught = err;
+    } finally {
+      holder.db.exec('COMMIT');
+      holder.close();
+    }
+    expect(caught).toBeInstanceOf(Error);
+    expect((caught as Error).message).toMatch(/journal_mode=WAL/);
+    expect((caught as Error).message).toMatch(/database is locked/);
+    // The underlying SQLite error is preserved as the cause, with its
+    // result code (5 = SQLITE_BUSY).
+    const cause = (caught as Error & { cause?: { errcode?: number } }).cause;
+    expect(cause?.errcode).toBe(5);
+    // Bounded: the retry deadline (150ms) plus slack, not the holder's life.
+    expect(Date.now() - startedAt).toBeLessThan(10_000);
+  });
 });
 
 describe('in-memory databases', () => {
@@ -507,34 +537,17 @@ describe('node:sqlite feature support (ADR 0003 §6)', () => {
 });
 
 /**
- * esbuild does not map TypeScript's NodeNext `.js` import specifiers back
- * to their `.ts` sources. This tiny resolver does, so the real production
- * db modules can be bundled into a self-contained child script and the
- * child can run on plain `node` — no tsx cold-start in the child path,
- * which proved flaky under coverage load on shared CI runners.
- */
-const jsToTsPlugin: Plugin = {
-  name: 'js-to-ts',
-  setup(buildCtx): void {
-    buildCtx.onResolve({ filter: /\.js$/ }, (args): { path: string } | null => {
-      if (!args.path.startsWith('.')) {
-        return null;
-      }
-      const tsPath = resolve(args.resolveDir, `${args.path.slice(0, -3)}.ts`);
-      return existsSync(tsPath) ? { path: tsPath } : null;
-    });
-  },
-};
-
-/**
  * Migration concurrency (ADR 0003 "Concurrent migration safety").
  *
- * The unit test pins the in-transaction re-check directly; the
- * cross-process test races a holder and a runner over the same version
- * with a coordinated stale-read, using the real applyMigration /
- * runMigrations functions. The children run from an esbuild bundle of
- * those real modules (spawned with plain node).
+ * The unit tests pin the in-transaction re-check directly (skip when the
+ * recorded checksum matches; reject with the same drift error when it
+ * conflicts). The cross-process test constructs the stale read
+ * deterministically with a fixture-owned barrier and drives the real
+ * applyMigration functions from an esbuild bundle (spawned with plain
+ * node). The fresh-start initialization race lives in
+ * tests/integration/db-init-concurrency.test.ts.
  */
+
 describe('migration concurrency', () => {
   it('applyMigration skips when the version was applied after the initial read (TOCTOU guard)', () => {
     app = openDatabase({ path: dbPath });
@@ -555,150 +568,87 @@ describe('migration concurrency', () => {
     expect(records).toHaveLength(1);
   });
 
-  it('concurrent holder/runner processes apply each migration exactly once', async () => {
+  it('rejects a conflicting checksum discovered under the write lock (same semantics as the fast path)', () => {
+    app = openDatabase({ path: dbPath });
+    ensureMigrationsTable(app);
+    const original = concurrencyMigrations[0];
+    expect(applyMigration(app, original, migrationChecksum(original))).toBe('applied');
+
+    // A second build with different SQL for the same version must not be
+    // silently skipped just because the version exists: the in-transaction
+    // re-check compares the recorded checksum and reports the same drift
+    // error as the sequential fast path.
+    const conflicting: Migration = {
+      ...original,
+      sql: ['CREATE TABLE widgets (id INTEGER PRIMARY KEY, label TEXT NOT NULL, extra TEXT)'],
+    };
+    expect(() => applyMigration(app!, conflicting, migrationChecksum(conflicting))).toThrow(
+      ChecksumMismatchError,
+    );
+    expect(() => applyMigration(app!, conflicting, migrationChecksum(conflicting))).toThrow(
+      /checksum mismatch/i,
+    );
+
+    // The winner's schema and migration record are intact.
+    const records = app
+      .statement<{ version: number; checksum: string }>(
+        'SELECT version, checksum FROM schema_migrations',
+      )
+      .all();
+    expect(records).toHaveLength(1);
+    expect(records[0]!.checksum).toBe(migrationChecksum(original));
+    const columns = app
+      .statement<{ name: string }>("SELECT name FROM pragma_table_info('widgets')")
+      .all()
+      .map((r) => r.name);
+    expect(columns).toEqual(['id', 'label']);
+  });
+
+  it('holder and stale-runner apply each migration exactly once through the re-check', async () => {
     const childScript = fileURLToPath(
       new URL('../fixtures/scripts/migrate-child.ts', import.meta.url),
     );
-    const goApply = join(dir, 'go-apply.signal');
-    // Bundle the child once with esbuild so both processes start on plain
-    // node (no tsx/esbuild-service cold start inside the race window).
     const bundlePath = join(dir, 'migrate-child.bundle.mjs');
-    await build({
-      entryPoints: [childScript],
-      outfile: bundlePath,
-      bundle: true,
-      platform: 'node',
-      format: 'esm',
-      target: 'node22',
-      plugins: [jsToTsPlugin],
-      logLevel: 'silent',
-    });
+    await buildChildBundle({ entry: childScript, outfile: bundlePath });
 
-    interface ChildClosed {
-      code: number | null;
-      stdout: string;
-      stderr: string;
-    }
-    interface Child {
-      proc: ReturnType<typeof spawn>;
-      seen: (marker: string) => Promise<void>;
-      closed: Promise<ChildClosed>;
+    // Pre-initialize so this test exercises only the migration race; the
+    // fresh-start initialization race has its own suite
+    // (tests/integration/db-init-concurrency.test.ts).
+    const preinit = openDatabase({ path: dbPath });
+    try {
+      ensureMigrationsTable(preinit);
+    } finally {
+      preinit.close();
     }
 
-    function spawnChild(role: 'holder' | 'runner'): Child {
-      const proc = spawn(process.execPath, [bundlePath, role, dbPath, goApply], {
-        stdio: ['ignore', 'pipe', 'pipe'],
-      });
-      let stdout = '';
-      let stderr = '';
-      const seenMarkers = new Set<string>();
-      const waiters: Array<{ marker: string; resolve: () => void }> = [];
-      proc.stdout?.on('data', (chunk: Buffer) => {
-        const text = chunk.toString();
-        stdout += text;
-        for (const line of text.split('\n')) {
-          const trimmed = line.trim();
-          seenMarkers.add(trimmed);
-          for (const waiter of waiters) {
-            if (waiter.marker === trimmed) {
-              waiter.resolve();
-            }
-          }
-        }
-      });
-      proc.stderr?.on('data', (chunk: Buffer) => {
-        stderr += chunk.toString();
-      });
-      const closed = new Promise<ChildClosed>((resolve) => {
-        proc.once('close', (code) => resolve({ code, stdout, stderr }));
-        proc.once('error', (err) =>
-          resolve({ code: -1, stdout: `${stdout}\n${String(err)}`, stderr }),
-        );
-      });
-      const seen = (marker: string): Promise<void> =>
-        seenMarkers.has(marker)
-          ? Promise.resolve()
-          : new Promise<void>((resolve, reject) => {
-              waiters.push({ marker, resolve });
-              // Fail fast with the child's output if it dies before
-              // printing the marker, instead of waiting out the timeout
-              // with no diagnostics (this is how the tsx cold-start flake
-              // on CI runners presented).
-              void closed.then((info): void => {
-                if (!seenMarkers.has(marker)) {
-                  reject(
-                    new Error(
-                      `child exited (code ${String(info.code)}) before printing "${marker}"` +
-                        `\nstdout: ${info.stdout || '(empty)'}` +
-                        `\nstderr: ${info.stderr || '(empty)'}`,
-                    ),
-                  );
-                }
-              });
-            });
-      return { proc, seen, closed };
-    }
-
-    function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
-      return new Promise<T>((resolve, reject) => {
-        const timer = setTimeout(() => reject(new Error(`timed out waiting for ${label}`)), ms);
-        promise.then(
-          (value) => {
-            clearTimeout(timer);
-            resolve(value);
-          },
-          (err: unknown) => {
-            clearTimeout(timer);
-            reject(err);
-          },
-        );
-      });
-    }
-
-    function parseResult(stdout: string): Record<string, unknown> | undefined {
-      const line = stdout
-        .split('\n')
-        .map((l) => l.trim())
-        .find((l) => l.startsWith('RESULT '));
-      return line
-        ? (JSON.parse(line.slice('RESULT '.length)) as Record<string, unknown>)
-        : undefined;
-    }
-
-    const holder = spawnChild('holder');
-    const runner = spawnChild('runner');
+    const holder = spawnChild(process.execPath, [bundlePath, 'holder', dbPath, dir]);
+    const runner = spawnChild(process.execPath, [bundlePath, 'stale-runner', dbPath, dir]);
 
     try {
-      await withTimeout(holder.seen('TABLE_READY'), 60_000, 'holder TABLE_READY');
-      await withTimeout(runner.seen('STARTED'), 60_000, 'runner STARTED');
-      // The runner prints STARTED before its first applied-state read and
-      // the holder applies only after this signal, so the runner's initial
-      // read is stale by construction. Release the holder to race for v1.
-      writeFileSync(goApply, 'go');
+      // Deterministic stale-read construction: the runner reads the applied
+      // list (empty - the holder has not committed yet) and parks at the
+      // barrier; only then does the holder apply v1.
+      await holder.waitForLine('HOLDER_READY');
+      const staleLine = await runner.waitForLine('STALE_READ_DONE');
+      expect(staleLine).toContain('staleReadCount=0');
 
-      const [holderClosed, runnerClosed] = await withTimeout(
-        Promise.all([holder.closed, runner.closed]),
-        60_000,
-        'children to exit',
-      );
-
+      writeFileSync(join(dir, 'go-apply.signal'), 'go');
+      const holderClosed = await holder.closed;
       expect(holderClosed.code, `holder stderr: ${holderClosed.stderr}`).toBe(0);
-      expect(runnerClosed.code, `runner stderr: ${runnerClosed.stderr}`).toBe(0);
-
-      const holderResult = parseResult(holderClosed.stdout);
-      const runnerResult = parseResult(runnerClosed.stdout);
+      const holderResult = parseResultLine(holderClosed.stdout);
       expect(holderResult, `holder stdout: ${holderClosed.stdout}`).toBeDefined();
-      expect(runnerResult, `runner stdout: ${runnerClosed.stdout}`).toBeDefined();
+      expect(holderResult?.outcome).toBe('applied');
 
-      // Interleaving-independent accounting: two processes contest version
-      // 1, so exactly one of them applies it and the loser must skip via
-      // the re-check. Version 2 is only ever attempted by the runner.
-      const holderApplied = holderResult?.outcome === 'applied' ? 1 : 0;
-      const holderSkipped = holderResult?.outcome === 'skipped' ? 1 : 0;
-      const runnerApplied = (runnerResult?.applied as number) ?? 0;
-      const runnerSkipped = (runnerResult?.skipped as number) ?? 0;
-      expect(holderApplied + runnerApplied).toBe(2);
-      expect(holderSkipped + runnerSkipped).toBe(1);
+      // The holder's commit is now durable; releasing the runner guarantees
+      // its in-transaction re-check observes version 1.
+      writeFileSync(join(dir, 'release-runner.signal'), 'go');
+      const runnerClosed = await runner.closed;
+      expect(runnerClosed.code, `runner stderr: ${runnerClosed.stderr}`).toBe(0);
+      const runnerResult = parseResultLine(runnerClosed.stdout);
+      expect(runnerResult, `runner stdout: ${runnerClosed.stdout}`).toBeDefined();
+      expect(runnerResult?.v1).toBe('skipped');
+      expect(runnerResult?.v2).toBe('applied');
+      expect(runnerResult?.staleReadCount).toBe(0);
 
       const verify = openDatabase({ path: dbPath });
       try {
@@ -716,11 +666,8 @@ describe('migration concurrency', () => {
         verify.close();
       }
     } finally {
-      for (const child of [holder, runner]) {
-        if (child.proc.exitCode === null && child.proc.signalCode === null) {
-          child.proc.kill('SIGKILL');
-        }
-      }
+      // Cleanup always awaits child exit (no orphans between runs).
+      await Promise.all([holder.killAndAwait(), runner.killAndAwait()]);
     }
   }, 180_000);
 });
