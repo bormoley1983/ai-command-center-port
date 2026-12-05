@@ -166,11 +166,66 @@ describe('migration runner', () => {
     expect(() => runMigrations(app!, [edited])).toThrow(/checksum mismatch/i);
   });
 
+  it('survives a ROLLBACK failure when the transaction already auto-aborted', () => {
+    app = openDatabase({ path: dbPath });
+    // A NOT NULL ... ON CONFLICT ROLLBACK violation aborts the whole
+    // transaction automatically; the runner's follow-up ROLLBACK then fails
+    // ("no transaction is active") and must be swallowed, with the original
+    // migration error still reported.
+    const aborting: Migration = {
+      version: 2,
+      name: 'auto-abort',
+      sql: [
+        'CREATE TABLE guarded (v TEXT NOT NULL ON CONFLICT ROLLBACK)',
+        "INSERT INTO guarded (v) VALUES (NULL)",
+      ],
+    };
+    expect(() => runMigrations(app!, [aborting])).toThrow(
+      /Migration 2 \(auto-abort\) failed and was rolled back/,
+    );
+    // The table creation was part of the aborted transaction: gone.
+    const tables = app!
+      .statement<{ name: string }>(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'guarded'",
+      )
+      .all();
+    expect(tables).toHaveLength(0);
+  });
+
   it('rejects duplicate migration versions', () => {
     app = openDatabase({ path: dbPath });
     const dup: Migration = { version: 1, name: 'duplicate', sql: ['SELECT 1'] };
     expect(() => runMigrations(app!, [baselineMigration, dup])).toThrow(
       /Duplicate migration version: 1/,
+    );
+  });
+
+  it('reports failures thrown as non-Error values', () => {
+    // The runner must not assume Error instances: a fake database that
+    // throws a bare string still produces a named, actionable failure.
+    const fakeApp = {
+      db: {
+        exec: (sql: string) => {
+          if (sql.includes('BEGIN')) {
+            // biome-ignore lint: deliberately throwing a non-Error
+            throw 'bare-string-failure';
+          }
+        },
+      },
+      statement: () => ({
+        get: () => undefined,
+        all: () => [],
+        run: () => ({ changes: 0, lastInsertRowid: 0 }),
+      }),
+      close: () => undefined,
+      path: ':memory:',
+      prepare: () => {
+        throw new Error('prepare should not be called');
+      },
+    } as unknown as AppDatabase;
+
+    expect(() => runMigrations(fakeApp, [baselineMigration])).toThrow(
+      /Migration 1 \(baseline\) failed and was rolled back: bare-string-failure/,
     );
   });
 

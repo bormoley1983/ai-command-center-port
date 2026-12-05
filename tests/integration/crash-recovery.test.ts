@@ -151,6 +151,15 @@ describe('simultaneous start (multi-process)', () => {
       stdio: ['ignore', 'pipe', 'pipe'],
     });
 
+    let errA = '';
+    let errB = '';
+    a.stderr?.on('data', (chunk: Buffer) => {
+      errA += chunk.toString();
+    });
+    b.stderr?.on('data', (chunk: Buffer) => {
+      errB += chunk.toString();
+    });
+
     const [exitA, exitB] = await Promise.all([
       new Promise<{ code: number | null }>((resolve) =>
         a.on('exit', (code) => resolve({ code })),
@@ -160,8 +169,9 @@ describe('simultaneous start (multi-process)', () => {
       ),
     ]);
 
-    expect(exitA.code).toBe(0);
-    expect(exitB.code).toBe(0);
+    // Child stderr is included in the assertion message for diagnosis.
+    expect(exitA.code, `writer A stderr: ${errA}`).toBe(0);
+    expect(exitB.code, `writer B stderr: ${errB}`).toBe(0);
 
     const db = openDb();
     try {

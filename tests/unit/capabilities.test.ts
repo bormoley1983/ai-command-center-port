@@ -1,0 +1,484 @@
+/**
+ * Capability probe tests (F0 bootstrap).
+ *
+ * Probes must complete with a definitive status on every platform and never
+ * throw. Platform-specific values are not asserted; only the contract:
+ * definitive status, safe detail, and fail-closed semantics for unproven
+ * capabilities. Failure paths are exercised with injected module mocks so
+ * every branch is covered on a single platform.
+ */
+import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { EventEmitter } from 'node:events';
+import {
+  runCapabilityProbes,
+  probeCanonicalIdentity,
+  probeHardlinks,
+  probeSymlinks,
+  probeCaseSensitivity,
+  probeReparseDetection,
+  probeProcessSpawn,
+  probeDetachedTermination,
+  probeGit,
+  allProbes,
+  type CapabilityResult,
+} from '../../src/server/capabilities/index.js';
+
+// --- Mock state (hoisted so vi.mock factories can see it) -----------------
+const mockState = vi.hoisted(() => ({
+  linkSyncError: null as Error | null,
+  symlinkSyncError: null as Error | null,
+  /** When true, symlinkSync becomes a no-op (file never created). */
+  symlinkNoop: false,
+  /** When set, lstatSync returns this stub instead of the real stat. */
+  lstatStub: null as { isSymbolicLink: () => boolean; reparsePoint?: boolean } | null,
+  realpathError: null as Error | null,
+  /** When set, realpathSync returns this value instead of resolving. */
+  realpathValue: null as string | null,
+  /** When set, mkdtempSync throws (sandbox creation failure). */
+  mkdtempError: null as Error | null,
+  /** When set, statSync throws (used for the case-sensitivity catch path). */
+  statSyncError: null as Error | null,
+  /** When set, readFileSync returns this content for every read. */
+  readFileSyncImpl: null as ((path: unknown) => string) | null,
+  spawnSyncImpl: null as ((...args: unknown[]) => unknown) | null,
+  spawnImpl: null as ((...args: unknown[]) => unknown) | null,
+}));
+
+vi.mock('node:fs', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs')>();
+  return {
+    ...actual,
+    linkSync: ((...args: Parameters<typeof actual.linkSync>) => {
+      if (mockState.linkSyncError) {
+        throw mockState.linkSyncError;
+      }
+      return actual.linkSync(...args);
+    }) as typeof actual.linkSync,
+    symlinkSync: ((...args: Parameters<typeof actual.symlinkSync>) => {
+      if (mockState.symlinkSyncError) {
+        throw mockState.symlinkSyncError;
+      }
+      if (mockState.symlinkNoop) {
+        return undefined;
+      }
+      return actual.symlinkSync(...args);
+    }) as typeof actual.symlinkSync,
+    lstatSync: ((...args: Parameters<typeof actual.lstatSync>) => {
+      if (mockState.lstatStub) {
+        return mockState.lstatStub as ReturnType<typeof actual.lstatSync>;
+      }
+      return actual.lstatSync(...args);
+    }) as typeof actual.lstatSync,
+    realpathSync: ((...args: Parameters<typeof actual.realpathSync>) => {
+      if (mockState.realpathError) {
+        throw mockState.realpathError;
+      }
+      if (mockState.realpathValue !== null) {
+        return mockState.realpathValue;
+      }
+      return actual.realpathSync(...args);
+    }) as typeof actual.realpathSync,
+    mkdtempSync: ((...args: Parameters<typeof actual.mkdtempSync>) => {
+      if (mockState.mkdtempError) {
+        throw mockState.mkdtempError;
+      }
+      return actual.mkdtempSync(...args);
+    }) as typeof actual.mkdtempSync,
+    statSync: ((...args: Parameters<typeof actual.statSync>) => {
+      if (mockState.statSyncError) {
+        throw mockState.statSyncError;
+      }
+      return actual.statSync(...args);
+    }) as typeof actual.statSync,
+    readFileSync: ((...args: Parameters<typeof actual.readFileSync>) => {
+      if (mockState.readFileSyncImpl) {
+        return mockState.readFileSyncImpl(args[0]) as ReturnType<typeof actual.readFileSync>;
+      }
+      return actual.readFileSync(...args);
+    }) as typeof actual.readFileSync,
+  };
+});
+
+vi.mock('node:child_process', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:child_process')>();
+  return {
+    ...actual,
+    spawnSync: ((...args: unknown[]) => {
+      if (mockState.spawnSyncImpl) {
+        return mockState.spawnSyncImpl(...args);
+      }
+      return (actual.spawnSync as (...a: unknown[]) => unknown)(...args);
+    }) as typeof actual.spawnSync,
+    spawn: ((...args: unknown[]) => {
+      if (mockState.spawnImpl) {
+        return mockState.spawnImpl(...args);
+      }
+      return (actual.spawn as (...a: unknown[]) => unknown)(...args);
+    }) as typeof actual.spawn,
+  };
+});
+
+beforeEach(() => {
+  mockState.linkSyncError = null;
+  mockState.symlinkSyncError = null;
+  mockState.symlinkNoop = false;
+  mockState.lstatStub = null;
+  mockState.realpathError = null;
+  mockState.realpathValue = null;
+  mockState.mkdtempError = null;
+  mockState.statSyncError = null;
+  mockState.readFileSyncImpl = null;
+  mockState.spawnSyncImpl = null;
+  mockState.spawnImpl = null;
+});
+
+function expectDefinitive(result: CapabilityResult): void {
+  expect(['supported', 'unsupported', 'unproven']).toContain(result.status);
+  expect(result.id).toBeTruthy();
+  expect(result.detail.length).toBeGreaterThan(0);
+  expect(['filesystem', 'process', 'tool']).toContain(result.category);
+}
+
+function errno(code: string): Error {
+  const err = new Error(code) as NodeJS.ErrnoException;
+  err.code = code;
+  return err;
+}
+
+describe('individual probes (real environment)', () => {
+  it('canonical identity probe completes', () => {
+    expectDefinitive(probeCanonicalIdentity());
+  });
+
+  it('hardlink probe completes', () => {
+    expectDefinitive(probeHardlinks());
+  });
+
+  it('symlink probe completes without throwing (Windows may refuse)', () => {
+    expectDefinitive(probeSymlinks());
+  });
+
+  it('case sensitivity probe completes and carries a fact when reliable', () => {
+    const result = probeCaseSensitivity();
+    expectDefinitive(result);
+    if (result.status === 'supported') {
+      expect(result.facts).toBeDefined();
+      expect(typeof result.facts?.caseSensitive).toBe('boolean');
+    }
+  });
+
+  it('reparse detection probe completes (platform-dependent)', () => {
+    expectDefinitive(probeReparseDetection());
+  });
+
+  it('process spawn probe completes', () => {
+    expectDefinitive(probeProcessSpawn());
+  });
+
+  it('detached termination probe completes and supports termination', async () => {
+    const result = await probeDetachedTermination();
+    expectDefinitive(result);
+    // On any machine able to run these tests, a detached child can be
+    // started and killed; anything else is an environment defect.
+    expect(result.status).toBe('supported');
+  }, 20_000);
+
+  it('git probe completes', () => {
+    expectDefinitive(probeGit());
+  });
+});
+
+describe('canonical identity failure paths', () => {
+  it('reports unsupported when realpath yields a non-absolute path', () => {
+    mockState.realpathValue = 'relative/not/absolute';
+    const result = probeCanonicalIdentity();
+    expect(result.status).toBe('unsupported');
+    expect(result.detail).toContain('absolute');
+  });
+
+  it('reports unproven when realpath throws', () => {
+    mockState.realpathError = errno('EACCES');
+    const result = probeCanonicalIdentity();
+    expect(result.status).toBe('unproven');
+    expect(result.detail).toContain('probe failed');
+  });
+});
+
+describe('hardlink failure paths', () => {
+  it('reports unsupported when link creation is refused', () => {
+    mockState.linkSyncError = errno('EPERM');
+    const result = probeHardlinks();
+    expect(result.status).toBe('unsupported');
+    expect(result.detail).toContain('EPERM');
+    expect(result.detail).toContain('disabled');
+  });
+
+  it('reports unknown code when the refusal carries none', () => {
+    mockState.linkSyncError = new Error('refused');
+    const result = probeHardlinks();
+    expect(result.status).toBe('unsupported');
+    expect(result.detail).toContain('unknown');
+  });
+
+  it('reports unsupported when link content does not match', () => {
+    // The link is created but reads back wrong content: the probe must not
+    // claim inode-sharing support.
+    mockState.readFileSyncImpl = () => 'wrong-content';
+    const result = probeHardlinks();
+    expect(result.status).toBe('unsupported');
+    expect(result.detail).toContain('did not share');
+  });
+});
+
+describe('symlink failure paths', () => {
+  it('reports unsupported when symlink creation is refused', () => {
+    mockState.symlinkSyncError = errno('EPERM');
+    const result = probeSymlinks();
+    expect(result.status).toBe('unsupported');
+    expect(result.detail).toContain('EPERM');
+  });
+
+  it('reports unknown code when the refusal carries none', () => {
+    mockState.symlinkSyncError = new Error('refused');
+    const result = probeSymlinks();
+    expect(result.status).toBe('unsupported');
+    expect(result.detail).toContain('unknown');
+  });
+
+  it('reports supported when lstat detects the symlink', () => {
+    mockState.symlinkNoop = true;
+    mockState.lstatStub = { isSymbolicLink: () => true };
+    const result = probeSymlinks();
+    expect(result.status).toBe('supported');
+    expect(result.detail).toContain('detected via lstat');
+  });
+
+  it('reports unproven when lstat does not report the symlink', () => {
+    mockState.symlinkNoop = true;
+    mockState.lstatStub = { isSymbolicLink: () => false };
+    const result = probeSymlinks();
+    expect(result.status).toBe('unproven');
+    expect(result.detail).toContain('does not report');
+  });
+
+  it('reports unproven when probing throws unexpectedly', () => {
+    mockState.symlinkNoop = true;
+    // symlinkNoop without an lstat stub: real lstatSync throws ENOENT
+    // because the file was never created.
+    const result = probeSymlinks();
+    expect(result.status).toBe('unproven');
+  });
+});
+
+describe('case sensitivity failure paths', () => {
+  it('reports case-sensitive fact when stat of the lower-case name fails', () => {
+    mockState.statSyncError = errno('ENOENT');
+    const result = probeCaseSensitivity();
+    expect(result.status).toBe('supported');
+    expect(result.facts?.caseSensitive).toBe(true);
+    expect(result.detail).toContain('case-sensitive');
+  });
+
+  it('reports unproven when the probe clobbers the original file', () => {
+    mockState.readFileSyncImpl = () => 'clobbered';
+    const result = probeCaseSensitivity();
+    expect(result.status).toBe('unproven');
+    expect(result.detail).toContain('clobbered');
+  });
+
+  it('reports unproven when sandbox creation fails', () => {
+    mockState.mkdtempError = errno('EACCES');
+    const result = probeCaseSensitivity();
+    expect(result.status).toBe('unproven');
+    expect(result.detail).toContain('probe failed');
+  });
+});
+
+describe('reparse detection failure paths (Windows)', () => {
+  const isWin = process.platform === 'win32';
+
+  it('reports not-applicable on non-Windows platforms (platform faked)', () => {
+    // Covers the POSIX early-return branch on any host platform.
+    const original = process.platform;
+    Object.defineProperty(process, 'platform', { value: 'linux', configurable: true });
+    try {
+      const result = probeReparseDetection();
+      expect(result.status).toBe('unsupported');
+      expect(result.detail).toContain('not applicable');
+    } finally {
+      Object.defineProperty(process, 'platform', { value: original, configurable: true });
+    }
+  });
+
+  it.skipIf(!isWin)('reports unsupported when junction creation is refused', () => {
+    mockState.symlinkSyncError = errno('EPERM');
+    const result = probeReparseDetection();
+    expect(result.status).toBe('unsupported');
+    expect(result.detail).toContain('disabled');
+  });
+
+  it.skipIf(!isWin)('reports unknown code when the refusal carries none', () => {
+    mockState.symlinkSyncError = new Error('refused');
+    const result = probeReparseDetection();
+    expect(result.status).toBe('unsupported');
+    expect(result.detail).toContain('unknown');
+  });
+
+  it.skipIf(!isWin)('reports unproven when junction is not detected', () => {
+    mockState.symlinkNoop = true;
+    mockState.lstatStub = { isSymbolicLink: () => false };
+    const result = probeReparseDetection();
+    expect(result.status).toBe('unproven');
+    expect(result.detail).toContain('not detected');
+  });
+
+  it.skipIf(!isWin)('reports supported when lstat flags a reparse point', () => {
+    mockState.symlinkNoop = true;
+    mockState.lstatStub = { isSymbolicLink: () => false, reparsePoint: true };
+    const result = probeReparseDetection();
+    expect(result.status).toBe('supported');
+    expect(result.detail).toContain('detected');
+  });
+
+  it.skipIf(!isWin)('reports unproven when sandbox creation fails', () => {
+    mockState.mkdtempError = errno('EACCES');
+    const result = probeReparseDetection();
+    expect(result.status).toBe('unproven');
+    expect(result.detail).toContain('probe failed');
+  });
+
+  it.skipIf(isWin)('is not applicable on POSIX and stays disabled', () => {
+    const result = probeReparseDetection();
+    expect(result.status).toBe('unsupported');
+    expect(result.detail).toContain('not applicable');
+  });
+});
+
+describe('process spawn failure paths', () => {
+  it('reports unproven on unexpected exit status', () => {
+    mockState.spawnSyncImpl = () => ({ status: 7, stdout: '', stderr: '' });
+    const result = probeProcessSpawn();
+    expect(result.status).toBe('unproven');
+    expect(result.detail).toContain('7');
+  });
+
+  it('reports unproven when spawnSync throws', () => {
+    mockState.spawnSyncImpl = () => {
+      throw errno('ENOENT');
+    };
+    const result = probeProcessSpawn();
+    expect(result.status).toBe('unproven');
+    expect(result.detail).toContain('probe failed');
+  });
+});
+
+describe('detached termination failure paths', () => {
+  it('reports unproven when the deadline expires before termination', async () => {
+    // Real child that outlives a 50ms deadline; the kill delay never fires
+    // before the probe resolves.
+    const result = await probeDetachedTermination({ timeoutMs: 50, killDelayMs: 60_000 });
+    expect(result.status).toBe('unproven');
+    expect(result.detail).toContain('timed out');
+  }, 10_000);
+
+  it('reports unproven when the child exits before the kill', async () => {
+    mockState.spawnImpl = () => {
+      const child = new EventEmitter() as EventEmitter & { kill: (s: string) => boolean };
+      child.kill = () => true;
+      queueMicrotask(() => child.emit('exit', 0, null));
+      return child;
+    };
+    const result = await probeDetachedTermination({ killDelayMs: 60_000, timeoutMs: 5_000 });
+    expect(result.status).toBe('unproven');
+    expect(result.detail).toContain('before termination');
+  }, 10_000);
+
+  it('reports unproven when spawn throws synchronously', async () => {
+    mockState.spawnImpl = () => {
+      throw errno('ENOENT');
+    };
+    const result = await probeDetachedTermination({ killDelayMs: 50, timeoutMs: 500 });
+    expect(result.status).toBe('unproven');
+    expect(result.detail).toContain('probe failed');
+  }, 10_000);
+
+  it('reports unproven when the child emits an error event', async () => {
+    mockState.spawnImpl = () => {
+      const child = new EventEmitter() as EventEmitter & { kill: (s: string) => boolean };
+      child.kill = () => true;
+      queueMicrotask(() => child.emit('error', errno('ENOENT')));
+      return child;
+    };
+    const result = await probeDetachedTermination({ killDelayMs: 60_000, timeoutMs: 5_000 });
+    expect(result.status).toBe('unproven');
+    expect(result.detail).toContain('spawn failed');
+  }, 10_000);
+
+  it('reports unsupported when the child cannot be killed', async () => {
+    mockState.spawnImpl = () => {
+      const child = new EventEmitter() as EventEmitter & { kill: (s: string) => boolean };
+      child.kill = () => false; // kill refused
+      return child;
+    };
+    const result = await probeDetachedTermination({ killDelayMs: 20, timeoutMs: 5_000 });
+    expect(result.status).toBe('unsupported');
+    expect(result.detail).toContain('could not be terminated');
+  }, 10_000);
+});
+
+describe('git failure paths', () => {
+  it('reports unsupported when git exits non-zero', () => {
+    mockState.spawnSyncImpl = () => ({ status: 1, stdout: '', stderr: 'boom' });
+    const result = probeGit();
+    expect(result.status).toBe('unsupported');
+    expect(result.detail).toContain('disabled');
+  });
+
+  it('reports unsupported when git is not installed', () => {
+    mockState.spawnSyncImpl = () => {
+      throw errno('ENOENT');
+    };
+    const result = probeGit();
+    expect(result.status).toBe('unsupported');
+    expect(result.detail).toContain('probe failed');
+  });
+
+  it('reports unsupported when stdout is not a version string', () => {
+    mockState.spawnSyncImpl = () => ({ status: 0, stdout: 'not git', stderr: '' });
+    const result = probeGit();
+    expect(result.status).toBe('unsupported');
+  });
+});
+
+describe('probe report', () => {
+  it('runs every probe and assembles a report', async () => {
+    const report = await runCapabilityProbes();
+    expect(report.platform).toBe(process.platform);
+    expect(report.arch).toBe(process.arch);
+    expect(new Date(report.probedAt).toISOString()).toBe(report.probedAt);
+    expect(report.results).toHaveLength(allProbes.length);
+    for (const result of report.results) {
+      expectDefinitive(result);
+    }
+  }, 30_000);
+
+  it('isSupported only returns true for supported capabilities', async () => {
+    const report = await runCapabilityProbes();
+    expect(report.isSupported('fs.canonical-identity')).toBe(
+      report.results.some((r) => r.id === 'fs.canonical-identity' && r.status === 'supported'),
+    );
+    // Unknown ids are never supported (fail-closed).
+    expect(report.isSupported('fs.does-not-exist')).toBe(false);
+  }, 30_000);
+
+  it('process spawn is supported on any machine running the tests', async () => {
+    const report = await runCapabilityProbes();
+    // If this fails, the test environment itself is broken.
+    expect(report.isSupported('process.spawn')).toBe(true);
+  }, 30_000);
+
+  it('canonical identity is supported (fundamental fs requirement)', async () => {
+    const report = await runCapabilityProbes();
+    expect(report.isSupported('fs.canonical-identity')).toBe(true);
+  }, 30_000);
+});
