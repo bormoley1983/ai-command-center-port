@@ -3,13 +3,13 @@ import { createServer } from '../../src/server/index.js';
 
 describe('Server', () => {
   it('creates server instance', async () => {
-    const server = await createServer();
+    const server = await createServer({ db: null });
     expect(server).toBeDefined();
     await server.close();
   });
 
   it('responds to health check', async () => {
-    const server = await createServer();
+    const server = await createServer({ db: null });
     const response = await server.inject({
       method: 'GET',
       url: '/health',
@@ -25,7 +25,7 @@ describe('Server', () => {
   });
 
   it('responds to api info', async () => {
-    const server = await createServer();
+    const server = await createServer({ db: null });
     const response = await server.inject({
       method: 'GET',
       url: '/api/v1/info',

@@ -21,7 +21,10 @@ afterEach(async () => {
 });
 
 async function build(options?: Parameters<typeof createServer>[0]): Promise<FastifyInstance> {
-  server = await createServer(options);
+  // F0 tests exercise the pre-auth server surface; auth routes are opt-in
+  // (createServer's default opens config.dbPath, which these tests must
+  // not touch). F1 wiring is covered by tests/integration/server-auth.test.ts.
+  server = await createServer({ db: null, ...options });
   return server;
 }
 

@@ -45,7 +45,7 @@ function getFreePort(): Promise<number> {
 describe('startServer', () => {
   it('binds the given port, serves /health and closes cleanly', async () => {
     const port = await getFreePort();
-    server = await startServer({ port, host: '127.0.0.1' });
+    server = await startServer({ port, host: '127.0.0.1', db: null });
     expect(server.server.listening).toBe(true);
 
     const res = await server.inject({ method: 'GET', url: '/health' });
@@ -58,12 +58,13 @@ describe('startServer', () => {
   it('falls back to the configured port and loopback host when unmodified', async () => {
     // Re-import the entry with a stubbed PORT so the module-level config
     // parse picks up an OS-assigned free port; startServer() with no
-    // overrides must bind exactly that.
+    // port/host overrides must bind exactly that. db: null keeps the F0
+    // health-check focus off the database (F1 wiring has its own suite).
     const port = await getFreePort();
     vi.stubEnv('PORT', String(port));
     vi.resetModules();
     const mod = await import('../../src/server/index.js');
-    server = await mod.startServer();
+    server = await mod.startServer({ db: null });
 
     const address = server.server.address();
     const boundPort = typeof address === 'object' && address !== null ? address.port : -1;
@@ -185,7 +186,7 @@ describe('createShutdownHandler', () => {
 describe('installShutdownHandlers', () => {
   it('registers SIGINT/SIGTERM handlers whose invocation closes the server, and the disposer removes them', async () => {
     const port = await getFreePort();
-    server = await startServer({ port, host: '127.0.0.1' });
+    server = await startServer({ port, host: '127.0.0.1', db: null });
 
     const sigintBefore = process.listenerCount('SIGINT');
     const sigtermBefore = process.listenerCount('SIGTERM');
@@ -253,8 +254,12 @@ describe('runMain', () => {
   it('uses the real startServer and process.exit defaults when deps are omitted', async () => {
     // Fresh module instance with a stubbed PORT so the default start path
     // (startServer with config.port) binds an OS-assigned free port.
+    // DB_PATH is stubbed to an in-memory database so the default start's
+    // F1 database wiring never touches the working tree (the auth routes
+    // come up empty; this test is about start/exit defaults).
     const port = await getFreePort();
     vi.stubEnv('PORT', String(port));
+    vi.stubEnv('DB_PATH', ':memory:');
     vi.resetModules();
     const mod = await import('../../src/server/index.js');
 
