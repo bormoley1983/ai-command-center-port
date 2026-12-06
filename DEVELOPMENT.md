@@ -83,10 +83,18 @@ npm run dev         # terminal 1: API on http://localhost:3000
 npm run dev:client  # terminal 2: Vite dev server on http://localhost:5173
 ```
 
-The Vite dev server proxies `/api` to `:3000` (see `vite.config.ts`).
+The Vite dev server proxies `/api` to the backend documented host and
+port: `HOST`/`PORT` from your environment or `.env` (defaults
+`127.0.0.1:3000`, matching `src/server/config.ts`) — a custom backend
+port in `.env` is followed, not ignored (see `vite.config.ts`,
+`devProxyTarget`).
 
 `npm run start` runs the compiled server (`dist/server`) the way production
-does.
+does. Static discovery only accepts VERIFIED build output (an `index.html`
+referencing `/assets/` plus an `assets/` directory), so a source tree can
+never be mistaken for a build; `ACC_CLIENT_DIR` can point at an explicit
+build directory and fails loudly when it does not contain verified build
+output.
 
 ### Building for Production
 
@@ -111,7 +119,8 @@ npm run test:watch
 # With coverage
 npm run test:coverage
 
-# E2E tests (requires build + Playwright browsers)
+# E2E tests (builds the client and runs the compiled server via
+# `npm start`; requires Playwright browsers)
 npm run test:e2e
 
 # Compiled-server smoke test (requires build)

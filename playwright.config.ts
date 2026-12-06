@@ -26,7 +26,11 @@ export default defineConfig({
     },
   ],
   webServer: {
-    command: 'npm run dev',
+    // F0 review item 10: E2E verifies the COMPILED same-origin path —
+    // build (no-op if current) then run dist/server via npm start, the
+    // way production does. A checkout without dist/ is therefore enough
+    // to run the E2E suite end to end.
+    command: 'npm run build && npm start',
     url: 'http://localhost:3000',
     reuseExistingServer: !process.env.CI,
     timeout: 120 * 1000,

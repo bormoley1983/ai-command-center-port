@@ -423,3 +423,40 @@ checker. All three gaps closed:
   case-variant write. 55 capability tests total.
 - **Process-tree containment explicitly left to F4** (matrix
   "Documented unproven capabilities" item 4).
+
+## Second review — item 10: static serving and dev workflow
+
+- **Verified build output only:** `isVerifiedBuildOutput()` requires an
+  `index.html` that references `/assets/` PLUS an existing `assets/`
+  directory — the source `src/client/index.html` (dev entry reference,
+  no assets/) can never be mistaken for a Vite build. `findBuiltClient`
+  and `resolveClientDir` use it; `ACC_CLIENT_DIR` is authoritative and
+  fails loudly when it does not point at verified build output (a
+  misconfigured override can no longer silently degrade to API-only).
+- **Dev proxy from the documented backend host/port:** `vite.config.ts`
+  resolves the `/api` proxy target via `devProxyTarget(env)` —
+  `HOST`/`PORT` from the environment/`.env` (defaults `127.0.0.1:3000`,
+  matching `src/server/config.ts`) instead of hardcoded 3000; unit-tested.
+- **Playwright verifies the compiled path:** the webServer command is
+  now `npm run build && npm start`, so E2E runs against the compiled
+  server serving `dist/client` (same-origin) even from a checkout
+  without dist.
+- **Bare `/api` reserved:** the SPA fallback treats `/api` and `/api/*`
+  (and `/health`) as API surface — bare `/api` returns a typed 404,
+  never the shell (GET and non-GET).
+- **Fingerprinted-only immutable caching:** `onSend` sets the immutable
+  header only for `name-<hash>.<ext>` assets (hash >= 6 chars) under
+  `/assets/` on 2xx/3xx responses; unhashed assets keep the conservative
+  `max-age=0` default and 404s carry no cache header.
+- **Live verification (Windows, this machine):**
+  - no-dist two-terminal workflow: Vite (5173) served the source shell,
+    its `/api` proxy reached the backend, and the backend WITHOUT dist
+    returned a typed 404 for `/` (source tree not served as a build);
+  - custom port: backend on `PORT=4100` (3000 dead), Vite proxy
+    followed the env and returned the API JSON;
+  - compiled same-origin (`npm start`): `/` 200 shell; bare `/api`
+    typed 404; hashed asset 200 + `immutable`; unhashed asset 200 +
+    `max-age=0` (no immutable); missing asset 404 with no cache header;
+  - E2E chromium 2/2 through the new `build && npm start` webServer.
+- **Gates:** 271 tests; static-assets.ts 95.0/94.1; total 98.0/95.4;
+  lint/typecheck/format clean; build + smoke:dist pass.
