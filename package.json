@@ -23,6 +23,8 @@
     "test:e2e:ui": "playwright test --ui",
     "smoke:dist": "node scripts/smoke-dist.mjs",
     "capabilities:report": "tsx scripts/capability-report.mjs",
+    "account:setup": "tsx --env-file-if-exists=.env src/server/cli/host-auth.ts setup",
+    "account:reset": "tsx --env-file-if-exists=.env src/server/cli/host-auth.ts reset",
     "format": "prettier --write \"{src,tests,scripts}/**/*.{ts,tsx,mjs,mts,json,css}\"",
     "format:check": "prettier --check \"{src,tests,scripts}/**/*.{ts,tsx,mjs,mts,json,css}\"",
     "prepare": "husky"
