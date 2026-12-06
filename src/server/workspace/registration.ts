@@ -1,0 +1,302 @@
+/**
+ * Workspace registration (F2, technical specification "accounts and
+ * board": "Register an existing accessible directory using its canonical
+ * filesystem identity. Reject duplicates, overlapping registered roots,
+ * and aliases of the application's private data directory. Show the
+ * Git/workspace strategy, exclusions, and capability status.").
+ *
+ * This module is the ONLY database surface for projects (routes and any
+ * future host command go through it), mirroring the F1 account-store
+ * contract:
+ *
+ * - Identity: the registered root is stored as its CANONICAL filesystem
+ *   identity (absolute, symlink/junction-resolved — workspace/identity.ts;
+ *   the F0 `fs.canonical-identity` probe proves alias resolution on the
+ *   live filesystem).
+ *
+ * - Rejections, all inside ONE write transaction (BEGIN IMMEDIATE) so
+ *   concurrent registrations serialize on the SQLite writer lock and the
+ *   checks can never be raced — the same in-transaction re-check pattern
+ *   the F0 migration runner and F1 account creation use:
+ *   * duplicate alias (409),
+ *   * duplicate root — same canonical directory (409),
+ *   * overlapping root — parent/child of an existing registration (409),
+ *   * the application's private data directory, in any overlap direction
+ *     (409): registering the data directory itself, a path inside it, or
+ *     an ancestor of it would expose app-private state as a workspace.
+ *
+ * - Git recognition is a registration-time fact: a `.git` entry exists in
+ *   the root (directory = repository, file = linked worktree/submodule).
+ *   A directory NESTED inside a repository is reported non-Git here;
+ *   repository-aware detection (`git rev-parse`) belongs to the F4
+ *   worktree work and is deliberately not guessed at.
+ *
+ * - `registered_at` comes from the injectable clock (tests control time);
+ *   `revision` starts at 1 for the expected-revision mutation contract.
+ */
+import { accessSync, constants, existsSync, statSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
+import { config } from '../config.js';
+import {
+  probeCanonicalIdentity,
+  probeCaseSensitivity,
+  probeGit,
+  type CapabilityResult,
+} from '../capabilities/index.js';
+import type { AppDatabase } from '../db/database.js';
+import {
+  duplicateAliasError,
+  duplicateRootError,
+  inaccessibleDirectoryError,
+  invalidAliasError,
+  notADirectoryError,
+  overlappingRootError,
+  pathNotFoundError,
+  privateDataDirectoryError,
+} from './errors.js';
+import { canonicalizePath, pathsEqual, pathsOverlap } from './identity.js';
+
+/** Maximum length of a project alias (display name). */
+export const MAX_ALIAS_LENGTH = 128;
+
+export type AliasPolicyResult = { ok: true } | { ok: false; reason: string };
+
+/**
+ * Alias policy: non-empty after trimming, within MAX_ALIAS_LENGTH.
+ * Aliases are case-SENSITIVE display identifiers (the schema's UNIQUE is
+ * exact); the board shows them as given.
+ */
+export function validateAlias(alias: string): AliasPolicyResult {
+  if (alias.trim().length === 0) {
+    return { ok: false, reason: 'Project alias must not be empty.' };
+  }
+  if (alias.length > MAX_ALIAS_LENGTH) {
+    return {
+      ok: false,
+      reason: `Project alias must be at most ${String(MAX_ALIAS_LENGTH)} characters long`,
+    };
+  }
+  return { ok: true };
+}
+
+export interface ProjectRecord {
+  id: number;
+  alias: string;
+  /** Canonical filesystem identity at registration time. */
+  rootPath: string;
+  /** Registration-time Git recognition (a `.git` entry exists). */
+  gitDetected: boolean;
+  /** ISO-8601, written from the service clock. */
+  registeredAt: string;
+  /** Expected-revision contract basis (technical specification routes). */
+  revision: number;
+}
+
+interface ProjectRow {
+  id: number;
+  alias: string;
+  rootPath: string;
+  gitDetected: number;
+  registeredAt: string;
+  revision: number;
+}
+
+const PROJECT_SELECT = `
+  SELECT id, alias, root_path AS rootPath, git_detected AS gitDetected,
+         registered_at AS registeredAt, revision
+  FROM projects
+`;
+
+function toRecord(row: ProjectRow): ProjectRecord {
+  return { ...row, gitDetected: row.gitDetected === 1 };
+}
+
+/**
+ * The application's private data directory: the directory holding the
+ * configured database. Projects may never overlap it in any direction.
+ */
+export function defaultPrivateDataDir(): string {
+  return dirname(resolve(config.dbPath));
+}
+
+export interface RegisterProjectDeps {
+  /** Injectable clock for `registered_at` (tests control time). */
+  now?: () => Date;
+  /** Override the private data directory (tests isolate sandboxes). */
+  privateDataDir?: string;
+  /**
+   * Accessibility check for the candidate directory (default: fs
+   * accessSync R_OK). Injectable so the refusal path is testable on every
+   * platform — Windows ACLs do not fail accessSync the way POSIX
+   * permissions do.
+   */
+  isReadable?: (path: string) => boolean;
+}
+
+/**
+ * Canonicalize leniently: the private data directory may not exist yet on
+ * a fresh install (the database itself creates it). A missing data
+ * directory still yields a valid comparison basis via `resolve`.
+ */
+function canonicalizeLenient(path: string): string {
+  try {
+    return canonicalizePath(path);
+  } catch {
+    return resolve(path);
+  }
+}
+
+/** Best-effort readability check (fs accessSync R_OK). */
+function directoryIsReadable(path: string): boolean {
+  try {
+    accessSync(path, constants.R_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Stat + accessibility gate before anything is stored. */
+function assertAccessibleDirectory(
+  inputPath: string,
+  isReadable?: (path: string) => boolean,
+): void {
+  let stats;
+  try {
+    stats = statSync(resolve(inputPath));
+  } catch (err) {
+    if ((err as { code?: string } | null)?.code === 'ENOENT') {
+      throw pathNotFoundError(inputPath);
+    }
+    throw inaccessibleDirectoryError(inputPath);
+  }
+  if (!stats.isDirectory()) {
+    throw notADirectoryError(inputPath);
+  }
+  const resolved = resolve(inputPath);
+  const readable = isReadable?.(resolved) ?? directoryIsReadable(resolved);
+  if (!readable) {
+    throw inaccessibleDirectoryError(inputPath);
+  }
+}
+
+/**
+ * Registration-time Git recognition: a `.git` entry exists in the root
+ * (directory = repository; file = linked worktree or submodule pointer).
+ */
+export function detectGit(canonicalRoot: string): boolean {
+  return existsSync(join(canonicalRoot, '.git'));
+}
+
+/**
+ * Register an existing accessible directory as a project. Returns the
+ * stored record. Throws WorkspaceError (400/409) for every rejection in
+ * the module docstring; the database is unchanged on rejection.
+ */
+export function registerProject(
+  app: AppDatabase,
+  input: { path: string; alias: string },
+  deps: RegisterProjectDeps = {},
+): ProjectRecord {
+  const aliasPolicy = validateAlias(input.alias);
+  if (!aliasPolicy.ok) {
+    throw invalidAliasError(aliasPolicy.reason);
+  }
+  const alias = input.alias.trim();
+
+  assertAccessibleDirectory(input.path, deps.isReadable);
+
+  // Canonical identity (realpath resolves symlinks/junctions/8.3 forms).
+  // statSync already proved existence, so a realpath failure here is an
+  // I/permissions problem, not a missing path.
+  let canonical: string;
+  try {
+    canonical = canonicalizePath(input.path);
+  } catch {
+    throw inaccessibleDirectoryError(input.path);
+  }
+
+  // Private data directory guard — ANY overlap direction (itself, inside,
+  // or an ancestor containing it) would expose app-private state.
+  const privateDir = canonicalizeLenient(deps.privateDataDir ?? defaultPrivateDataDir());
+  if (pathsOverlap(canonical, privateDir)) {
+    throw privateDataDirectoryError();
+  }
+
+  const gitDetected = detectGit(canonical) ? 1 : 0;
+  const registeredAt = (deps.now?.() ?? new Date()).toISOString();
+
+  app.db.exec('BEGIN IMMEDIATE');
+  try {
+    // Root facts first (identity), then the display name.
+    const rows = app.statement<ProjectRow>(`SELECT root_path AS rootPath FROM projects`).all();
+    for (const row of rows) {
+      if (pathsEqual(canonical, row.rootPath)) {
+        app.db.exec('ROLLBACK');
+        throw duplicateRootError();
+      }
+      if (pathsOverlap(canonical, row.rootPath)) {
+        app.db.exec('ROLLBACK');
+        throw overlappingRootError();
+      }
+    }
+    const aliasRow = app
+      .statement<{ id: number }>('SELECT id FROM projects WHERE alias = ?')
+      .get(alias);
+    if (aliasRow !== undefined) {
+      app.db.exec('ROLLBACK');
+      throw duplicateAliasError(alias);
+    }
+
+    const result = app
+      .statement(
+        `INSERT INTO projects (alias, root_path, git_detected, registered_at, revision)
+         VALUES (?, ?, ?, ?, 1)`,
+      )
+      .run(alias, canonical, gitDetected, registeredAt);
+    app.db.exec('COMMIT');
+
+    return {
+      id: Number(result.lastInsertRowid),
+      alias,
+      rootPath: canonical,
+      gitDetected: gitDetected === 1,
+      registeredAt,
+      revision: 1,
+    };
+  } catch (err) {
+    try {
+      app.db.exec('ROLLBACK');
+    } catch {
+      // The transaction may already be aborted (constraint violation);
+      // rolling back a failed BEGIN is a no-op (F0/F1 pattern).
+    }
+    throw err;
+  }
+}
+
+/** All registered projects, ordered by alias (stable board order). */
+export function listProjects(app: AppDatabase): ProjectRecord[] {
+  return app.statement<ProjectRow>(`${PROJECT_SELECT} ORDER BY alias`).all().map(toRecord);
+}
+
+/** One project by id, or undefined. */
+export function getProject(app: AppDatabase, id: number): ProjectRecord | undefined {
+  const row = app.statement<ProjectRow>(`${PROJECT_SELECT} WHERE id = ?`).get(id);
+  return row === undefined ? undefined : toRecord(row);
+}
+
+/**
+ * Capability status for a registered root (technical specification: "Show
+ * the Git/workspace strategy, exclusions, and capability status."). The
+ * filesystem probes are scoped to the project directory — results are
+ * only valid for that volume/settings (CapabilityResult.probedIn).
+ * Fail-closed: an unproven probe disables the dependent feature surface.
+ */
+export function projectCapabilitySnapshot(rootPath: string): CapabilityResult[] {
+  return [
+    probeGit(),
+    probeCanonicalIdentity({ dir: rootPath }),
+    probeCaseSensitivity({ dir: rootPath }),
+  ];
+}
