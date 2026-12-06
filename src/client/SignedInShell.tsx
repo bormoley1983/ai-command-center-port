@@ -8,11 +8,11 @@
  *   shell polls /api/v1/info only while signed in — "do no work on
  *   navigation GETs" also applies client-side (no polling on the login
  *   view).
- * - BoardSpike (F0 prototype) stays as the shell's representative
- *   content until the F2 board replaces it.
+ * - The F2 board (Board.tsx) is the shell's content; it runs its own
+ *   cursor-based event polling (K1) inside.
  */
 import { useEffect, useState, type JSX } from 'react';
-import { BoardSpike } from './BoardSpike.js';
+import { Board } from './Board.js';
 import { logout } from './auth.js';
 
 type ApiStatus =
@@ -118,7 +118,7 @@ export function SignedInShell({ username, onSignedOut }: SignedInShellProps): JS
         {status.state === 'connecting' && 'Connecting to API…'}
         {status.state === 'offline' && `API offline: ${status.message}`}
       </p>
-      <BoardSpike />
+      <Board />
     </section>
   );
 }

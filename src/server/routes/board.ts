@@ -224,7 +224,19 @@ export async function boardRoutes(
       },
     },
     async (request) => {
-      return { cards: listCards(db, request.query.projectId) };
+      const cards = listCards(db, request.query.projectId);
+      // K5 (ui-spike-decisions): the card list shows lifecycle AND the
+      // latest outcome — attach each card's most recent attempt
+      // (one indexed query per card; boards are small by design).
+      return {
+        cards: cards.map((card) => {
+          const attempts = listAttempts(db, card.id);
+          return {
+            ...card,
+            latestAttempt: attempts.length > 0 ? attempts[attempts.length - 1]! : null,
+          };
+        }),
+      };
     },
   );
 

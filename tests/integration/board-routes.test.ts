@@ -654,6 +654,18 @@ describe('attempts through the API', () => {
     const attempts = (detail.json() as { attempts: Array<{ status: string }> }).attempts;
     expect(attempts).toHaveLength(1);
     expect(attempts[0]!.status).toBe('succeeded');
+
+    // K5: the card list carries the latest outcome per card.
+    const list = await server.inject({
+      method: 'GET',
+      url: '/api/v1/cards',
+      headers: headersWith(jar),
+    });
+    const listed = (
+      list.json() as { cards: Array<{ id: number; latestAttempt: { status: string } | null }> }
+    ).cards;
+    expect(listed).toHaveLength(1);
+    expect(listed[0]!.latestAttempt).toMatchObject({ status: 'succeeded' });
     await server.close();
   });
 });

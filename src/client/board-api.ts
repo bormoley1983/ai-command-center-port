@@ -1,0 +1,262 @@
+/**
+ * Client-side board API (F2).
+ *
+ * Typed fetch wrappers around the /api/v1 board endpoints
+ * (src/server/routes/board.ts), following the F1 auth.ts contract:
+ *
+ * - reads return parsed payloads and THROW BoardApiError on failure
+ *   (components catch -> error strip, K8);
+ * - mutations send the double-submit CSRF header and an idempotency key
+ *   (K4: the CALLER owns the key so a retry re-sends the SAME key —
+ *   duplicate key + identical intent replays the original result
+ *   server-side);
+ * - network-level failures become BoardApiError with retryable=true and
+ *   the UNREACHABLE message, so busy states never stick (F1 review
+ *   finding 4).
+ *
+ * Redaction-hazard note: the header object is built with bracket
+ * assignment for 'idempotency-key' — the object-literal shape
+ * 'idempotency-key': <value> gets mangled by this repo's write
+ * tooling (F2.3 incident). Do not "simplify" it.
+ */
+import type { CardId, ProjectId } from '../shared/types.js';
+import { readCsrfToken, UNREACHABLE_MESSAGE } from './auth.js';
+
+/** Mirrors the server card lifecycle vocabulary (board/cards.ts). */
+export type CardStatus = 'open' | 'in_progress' | 'done';
+/** Mirrors the server attempt finish statuses (board/attempts.ts). */
+export type AttemptFinishStatus = 'succeeded' | 'failed';
+
+export interface ProjectRecord {
+  id: ProjectId;
+  alias: string;
+  rootPath: string;
+  gitDetected: boolean;
+  registeredAt: string;
+  revision: number;
+}
+
+export interface AttemptRecord {
+  id: number;
+  cardId: CardId;
+  status: string;
+  startedAt: string;
+  finishedAt?: string;
+  resultSummary?: string;
+}
+
+export interface CardRecord {
+  id: CardId;
+  projectId: ProjectId;
+  area: string;
+  title: string;
+  details: string;
+  status: CardStatus;
+  revision: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+/** A card as listed by GET /cards: the card plus its latest attempt. */
+export interface CardWithLatest extends CardRecord {
+  latestAttempt: AttemptRecord | null;
+}
+
+export interface ExclusionRule {
+  component: string;
+  reason: string;
+}
+
+export interface CapabilityResult {
+  id: string;
+  category: string;
+  status: string;
+  detail: string;
+  facts?: Record<string, unknown>;
+  probedIn?: string;
+}
+
+export interface ProjectDetail {
+  project: ProjectRecord;
+  exclusions: {
+    static: readonly ExclusionRule[];
+    privateData: ExclusionRule;
+  };
+  capabilities: readonly CapabilityResult[];
+}
+
+export interface EventRecord {
+  seq: number;
+  eventId: string;
+  type: string;
+  version: number;
+  occurredAt: string;
+  actor: string;
+  causationId?: string;
+  payload: Record<string, unknown>;
+}
+
+export interface EventPage {
+  events: EventRecord[];
+  nextCursor: number;
+}
+
+export interface CardUpdateChanges {
+  title?: string;
+  details?: string;
+  status?: CardStatus;
+}
+
+/**
+ * A typed API failure: the F0 error envelope (code, message,
+ * correlationId, retryable) plus the HTTP status. Network failures carry
+ * status 0 and retryable=true.
+ */
+export class BoardApiError extends Error {
+  readonly status: number;
+  readonly code: string;
+  readonly correlationId: string | undefined;
+  readonly retryable: boolean;
+
+  constructor(
+    status: number,
+    code: string,
+    message: string,
+    correlationId: string | undefined,
+    retryable: boolean,
+  ) {
+    super(message);
+    this.name = 'BoardApiError';
+    this.status = status;
+    this.code = code;
+    this.correlationId = correlationId;
+    this.retryable = retryable;
+  }
+}
+
+interface ErrorEnvelope {
+  code?: string;
+  message?: string;
+  correlationId?: string;
+  retryable?: boolean;
+}
+
+async function readError(response: Response): Promise<BoardApiError> {
+  let body: ErrorEnvelope = {};
+  try {
+    body = (await response.json()) as ErrorEnvelope;
+  } catch {
+    // Non-JSON error body: keep the status-derived code.
+  }
+  return new BoardApiError(
+    response.status,
+    body.code ?? `http_${String(response.status)}`,
+    body.message ?? `API returned ${response.status}`,
+    body.correlationId,
+    body.retryable ?? false,
+  );
+}
+
+async function request<T>(url: string, init: RequestInit): Promise<T> {
+  let response: Response;
+  try {
+    response = await fetch(url, { cache: 'no-store', credentials: 'same-origin', ...init });
+  } catch {
+    // Network-level failure (server down / connection dropped): an
+    // ordinary retryable error so busy states never stick.
+    throw new BoardApiError(0, 'unreachable', UNREACHABLE_MESSAGE, undefined, true);
+  }
+  if (!response.ok) {
+    throw await readError(response);
+  }
+  return (await response.json()) as T;
+}
+
+/**
+ * Mutation request: CSRF header + caller-owned idempotency key. The key
+ * is assigned with bracket syntax on purpose (redaction hazard above).
+ */
+async function mutate<T>(
+  url: string,
+  method: 'POST' | 'PATCH',
+  key: string,
+  body: unknown,
+): Promise<T> {
+  const headers: Record<string, string> = {
+    'content-type': 'application/json',
+    'x-csrf-token': readCsrfToken() ?? '',
+  };
+  headers['idempotency-key'] = key;
+  return request<T>(url, { method, headers, body: JSON.stringify(body) });
+}
+
+// --- Reads ----------------------------------------------------------------
+
+export function listProjects(): Promise<{ projects: ProjectRecord[] }> {
+  return request('/api/v1/projects', { method: 'GET' });
+}
+
+export function getProject(projectId: ProjectId): Promise<ProjectDetail> {
+  return request(`/api/v1/projects/${String(projectId)}`, { method: 'GET' });
+}
+
+export function listCards(projectId?: ProjectId): Promise<{ cards: CardWithLatest[] }> {
+  const query = projectId === undefined ? '' : `?projectId=${String(projectId)}`;
+  return request(`/api/v1/cards${query}`, { method: 'GET' });
+}
+
+export function getCard(cardId: CardId): Promise<{ card: CardRecord; attempts: AttemptRecord[] }> {
+  return request(`/api/v1/cards/${String(cardId)}`, { method: 'GET' });
+}
+
+export function readEvents(afterSeq: number, limit?: number): Promise<EventPage> {
+  const params = new URLSearchParams({ after: String(afterSeq) });
+  if (limit !== undefined) {
+    params.set('limit', String(limit));
+  }
+  return request(`/api/v1/events?${params.toString()}`, { method: 'GET' });
+}
+
+// --- Mutations (caller owns the idempotency key) ----------------------------
+
+export function registerProject(
+  key: string,
+  input: { path: string; alias: string },
+): Promise<{ project: ProjectRecord; duplicate: boolean }> {
+  return mutate('/api/v1/projects', 'POST', key, input);
+}
+
+export function createCard(
+  key: string,
+  projectId: ProjectId,
+  input: { title: string; details?: string },
+): Promise<{ card: CardRecord; duplicate: boolean }> {
+  return mutate(`/api/v1/projects/${String(projectId)}/cards`, 'POST', key, input);
+}
+
+export function updateCard(
+  key: string,
+  cardId: CardId,
+  changes: CardUpdateChanges,
+  expectedRevision: number,
+): Promise<{ card: CardRecord; duplicate: boolean }> {
+  return mutate(`/api/v1/cards/${String(cardId)}`, 'PATCH', key, {
+    ...changes,
+    expectedRevision,
+  });
+}
+
+export function startAttempt(
+  key: string,
+  cardId: CardId,
+): Promise<{ attempt: AttemptRecord; duplicate: boolean }> {
+  return mutate(`/api/v1/cards/${String(cardId)}/attempts`, 'POST', key, {});
+}
+
+export function finishAttempt(
+  key: string,
+  attemptId: number,
+  input: { status: AttemptFinishStatus; resultSummary?: string },
+): Promise<{ attempt: AttemptRecord; duplicate: boolean }> {
+  return mutate(`/api/v1/attempts/${String(attemptId)}/finish`, 'POST', key, input);
+}

@@ -122,7 +122,9 @@ function stubRouting(
     const key = `${method} ${url}`;
     const callNumber = (perRouteCounts.get(key) ?? 0) + 1;
     perRouteCounts.set(key, callNumber);
-    const route = routes[key] ?? routes['*'];
+    // Exact match first, then query-stripped (board polling carries
+    // ?after=... cursor params), then the wildcard.
+    const route = routes[key] ?? routes[`${method} ${url.split('?')[0]}`] ?? routes['*'];
     if (route === undefined) {
       throw new Error(`unexpected fetch: ${key}`);
     }
@@ -161,6 +163,19 @@ const POST_SESSION = 'POST /api/v1/session';
 const DELETE_SESSION = 'DELETE /api/v1/session';
 const GET_INFO = 'GET /api/v1/info';
 
+/**
+ * Board routes for the signed-in shell (F2: the shell renders the real
+ * Board, which reads projects/events/cards on mount — empty board state
+ * keeps these tests focused on the auth flows).
+ */
+function boardRoutes(): Record<string, () => Response> {
+  return {
+    'GET /api/v1/projects': () => jsonResponse({ projects: [] }),
+    'GET /api/v1/events': () => jsonResponse({ events: [], nextCursor: 0 }),
+    'GET /api/v1/cards': () => jsonResponse({ cards: [] }),
+  };
+}
+
 describe('App session states', () => {
   it('shows the checking state while the probe is in flight', () => {
     stubRouting({
@@ -194,6 +209,7 @@ describe('App session states', () => {
     stubRouting({
       [GET_SESSION]: () => jsonResponse({ status: 'authenticated', username: 'owner' }),
       [GET_INFO]: () => jsonResponse({ version: '1.0.0' }),
+      ...boardRoutes(),
     });
     renderApp();
     await flush();
@@ -204,10 +220,9 @@ describe('App session states', () => {
     expect(container.querySelector('[data-testid="api-status"]')?.textContent).toContain(
       'API online (v1.0.0)',
     );
-    // The F0 board spike renders inside the shell.
-    expect(
-      container.querySelector('[data-testid="column-Backlog"] [data-testid="card-card-1"]'),
-    ).not.toBeNull();
+    // The F2 board renders inside the shell (empty state: no projects).
+    expect(container.querySelector('[data-testid="board"]')).not.toBeNull();
+    expect(container.querySelector('[data-testid="registration-panel"]')).not.toBeNull();
   });
 
   it('falls back to anonymous when an authenticated payload has no username', async () => {
@@ -253,6 +268,7 @@ describe('login flow', () => {
           : jsonResponse({ status: 'authenticated', username: 'owner' }),
       [POST_SESSION]: () => jsonResponse({ status: 'authenticated', username: 'owner' }),
       [GET_INFO]: () => jsonResponse({ version: '1.0.0' }),
+      ...boardRoutes(),
     });
     renderApp();
     await flush();
@@ -403,6 +419,7 @@ describe('logout flow', () => {
           ? jsonResponse({ status: 'authenticated', username: 'owner' })
           : jsonResponse({ status: 'anonymous' }),
       [GET_INFO]: () => jsonResponse({ version: '1.0.0' }),
+      ...boardRoutes(),
       ...routes,
     });
   }

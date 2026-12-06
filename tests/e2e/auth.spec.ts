@@ -23,8 +23,11 @@ test('signs in through the login form into the signed-in shell', async ({ page }
 
   await expect(page.getByTestId('shell-header')).toBeVisible({ timeout: 15_000 });
   await expect(page.getByTestId('signed-in-as')).toContainText(account.username);
-  // The shell's representative content (the F0 board spike) is reachable.
-  await expect(page.getByTestId('card-card-1')).toBeVisible();
+  // The F2 board is the shell's content (empty state: the E2E database
+  // has accounts but no registered projects yet — the registration
+  // panel is the board's empty state).
+  await expect(page.getByTestId('board')).toBeVisible();
+  await expect(page.getByTestId('registration-panel')).toBeVisible();
 });
 
 test('shows a generic error for a wrong sign-in value and stays signed out', async ({ page }) => {
