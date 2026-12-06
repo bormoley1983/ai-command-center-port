@@ -536,3 +536,44 @@ checker. All three gaps closed:
 - **Gates:** 286 tests (19 files); lint/typecheck/format clean;
   coverage gate green (all 18 production modules >= 90%); build +
   smoke:dist pass.
+
+## Second review — item 13: toolchain pins, ADR alignment, backup interchange
+
+- **Exact npm version recorded + enforced:** `engines.npm: "11.20.0"`
+  (the npm bundled with Node 26.12.1 — the `.nvmrc` pin; confirmed via
+  the Node release index) + `.npmrc` `engine-strict=true` (install/ci
+  fails on any other npm). DEVELOPMENT.md records the exact toolchain;
+  CI logs node/npm versions per Test job (toolchain evidence in the job
+  summary). Verified locally: `npm ci` passes with engine-strict.
+- **Direct dependencies exact-pinned:** all 26 direct dependencies
+  pinned to their lockfile-resolved versions per the plan's F0
+  requirement ("Pin Node, package manager and dependency versions");
+  the dependency tree is unchanged (pins == resolved versions; lockfile
+  diff is the 27 root specifier entries only). Transitive deps stay
+  locked by `package-lock.json` (`npm ci`).
+- **ADR 0003 aligned with the actual support contract:** forward-only
+  migrations and snapshot-based recovery stated as the contract (PITR
+  and downgrades explicitly out, tracked in the backlog); developer-
+  machine latency bounds stated as the acceptance criteria (CI bounds
+  are regression guards); the restore row updated to the verified-
+  restore contract (item 4); platform coverage re-recorded per
+  architecture/libc target (Windows x64, Linux x64 glibc, macOS arm64
+  covered; Windows ARM64, musl, macOS Intel explicitly NOT covered)
+  with the per-Node-release SQLite version note (3.54.0 on 26.12.1,
+  3.54.1 on 26.13.1 — local evidence).
+- **Measured recovery drill:** `tests/integration/backup-drill.test.ts`
+  — backup → loss → verified restore with MEASURED duration asserted
+  under the ADR's 5s criterion (local: ~3-5ms), restore-over-live-target
+  replacement, and corrupt-backup refusal BEFORE the target is touched
+  (pre-restore validation, item 4) with target bytes unchanged.
+- **CI artifact interchange:** `scripts/backup-interchange.mjs`
+  (export/import via the real db modules; JSON evidence with platform/
+  arch/node/SQLite versions + measured restore duration; `--evidence`
+  file for job summaries) + three CI jobs chaining
+  linux-export → windows-import+export → linux-import, so a backup
+  created on one OS is restored (verified-restore path) on another on
+  every push. Local round-trip verified on Windows (export → corrupt
+  rejected at validation with exit 1 and target untouched → good backup
+  re-import over live target).
+- **Gates:** 289 tests; lint/typecheck/format clean; coverage gate
+  green; build + smoke:dist pass.

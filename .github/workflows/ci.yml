@@ -31,6 +31,18 @@ jobs:
           node-version-file: '.nvmrc'
           cache: 'npm'
 
+      - name: Toolchain evidence
+        # F0 review item 13: record the exact node/npm versions CI runs
+        # with (.nvmrc pins Node; Node 26.12.1 bundles npm 11.20.0, the
+        # version enforced via package.json engines + .npmrc engine-strict).
+        shell: bash
+        run: |
+          {
+            echo "### Toolchain (${{ matrix.os }})"
+            echo "- node: $(node --version)"
+            echo "- npm: $(npm --version)"
+          } >> "$GITHUB_STEP_SUMMARY"
+
       - name: Install dependencies
         run: npm ci
 
@@ -214,6 +226,139 @@ jobs:
           name: capability-report-${{ matrix.os }}
           path: capability-report.json
           retention-days: 14
+
+  backup-export-linux:
+    name: Backup interchange (linux export)
+    runs-on: ubuntu-latest
+    # F0 review item 13: CI artifact interchange proving a backup created
+    # on one OS restores on another. Chain: linux export -> windows
+    # import + export -> linux import. Each step prints/writes a JSON
+    # evidence record (platform, arch, node + SQLite versions, measured
+    # restore duration) appended to the job summary.
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: '.nvmrc'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Export SQLite backup (evidence)
+        run: npx tsx scripts/backup-interchange.mjs export --db=interchange-source.db --backup=db-backup-linux.sqlite --evidence=export-evidence.json
+
+      - name: Append evidence to job summary
+        shell: bash
+        run: |
+          {
+            echo "### Backup export evidence (linux)"
+            echo '```json'
+            cat export-evidence.json
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload backup artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: db-backup-linux
+          path: db-backup-linux.sqlite
+          retention-days: 14
+
+  backup-import-windows:
+    name: Backup interchange (windows import + export)
+    needs: backup-export-linux
+    runs-on: windows-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: '.nvmrc'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Download linux backup
+        uses: actions/download-artifact@v4
+        with:
+          name: db-backup-linux
+          path: received/
+
+      - name: Import linux backup on Windows (verified restore)
+        run: npx tsx scripts/backup-interchange.mjs import --backup=received/db-backup-linux.sqlite --target=restored.db --evidence=import-evidence.json
+
+      - name: Append evidence to job summary
+        shell: bash
+        run: |
+          {
+            echo "### Backup import evidence (windows, from linux backup)"
+            echo '```json'
+            cat import-evidence.json
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Export windows backup
+        run: npx tsx scripts/backup-interchange.mjs export --db=win-source.db --backup=db-backup-windows.sqlite --evidence=export-win-evidence.json
+
+      - name: Append evidence to job summary
+        shell: bash
+        run: |
+          {
+            echo "### Backup export evidence (windows)"
+            echo '```json'
+            cat export-win-evidence.json
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload windows backup artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: db-backup-windows
+          path: db-backup-windows.sqlite
+          retention-days: 14
+
+  backup-import-linux:
+    name: Backup interchange (linux import)
+    needs: backup-import-windows
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: '.nvmrc'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Download windows backup
+        uses: actions/download-artifact@v4
+        with:
+          name: db-backup-windows
+          path: received/
+
+      - name: Import windows backup on Linux (verified restore)
+        run: npx tsx scripts/backup-interchange.mjs import --backup=received/db-backup-windows.sqlite --target=restored.db --evidence=import-evidence.json
+
+      - name: Append evidence to job summary
+        shell: bash
+        run: |
+          {
+            echo "### Backup import evidence (linux, from windows backup)"
+            echo '```json'
+            cat import-evidence.json
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
 
   e2e:
     name: E2E Tests (${{ matrix.os }})

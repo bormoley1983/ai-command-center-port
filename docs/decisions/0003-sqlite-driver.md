@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted — `node:sqlite` validated on Windows (Node 26.12.1, SQLite 3.54.0) on 2026-12-05. The same validation suite runs on Linux and macOS in CI on every push (all three platforms green). The review-fix pass added CHECK-constraint, generated-column, JSON1 and migration-concurrency tests; the per-criterion status below is current as of that pass.
+Accepted — `node:sqlite` validated on Windows (Node 26.12.1, SQLite 3.54.0) on 2026-12-05. The same validation suite runs on Linux and macOS in CI on every push (all three platforms green). The review-fix pass added CHECK-constraint, generated-column, JSON1 and migration-concurrency tests; the per-criterion status below is current as of that pass. The second review pass aligned the "Validation Requirements" section with the actual F0 support contract (forward-only migrations, snapshot-based recovery, developer-machine latency bounds as the acceptance criteria) and added the measured recovery drill + cross-OS backup interchange CI.
 
 ## Context
 
@@ -22,27 +22,27 @@ Suite: `tests/integration/sqlite-driver.test.ts` (24 tests) and
 `tests/integration/crash-recovery.test.ts` (5 tests, real process SIGKILL).
 All pass. Key findings:
 
-| Requirement                         | Result | Evidence                                                                                                                               |
-| ----------------------------------- | ------ | -------------------------------------------------------------------------------------------------------------------------------------- |
-| WAL journal mode                    | Pass   | `PRAGMA journal_mode` returns `wal` on file DBs                                                                                        |
-| Foreign keys                        | Pass   | FK violation rejected per connection (`PRAGMA foreign_keys = ON`)                                                                      |
-| Prepared statements                 | Pass   | Cached per SQL string via `AppDatabase.statement()`                                                                                    |
-| Transaction rollback                | Pass   | Explicit ROLLBACK and `ON CONFLICT ROLLBACK` conflict algorithm both verified                                                          |
-| Migration apply/order               | Pass   | `schema_migrations` table, version-ordered, transactional                                                                              |
-| Migration idempotency               | Pass   | Re-run skips applied versions                                                                                                          |
-| Migration failure rollback          | Pass   | Failed migration leaves DB unchanged, error names the migration                                                                        |
-| Checksum drift detection            | Pass   | Editing an applied migration throws                                                                                                    |
-| Backup (VACUUM INTO)                | Pass   | Consistent single-file copy; reflects committed snapshot only                                                                          |
-| Restore                             | Pass   | Copy over live path + WAL/SHM sidecar cleanup; verified content                                                                        |
-| Crash recovery (SIGKILL)            | Pass   | Committed rows survive; uncommitted rolled back; `integrity_check = ok`; 3 consecutive crash cycles clean                              |
-| Simultaneous start (multi-process)  | Pass   | Two processes open same DB; writers serialize via `busy_timeout`; both commits land                                                    |
-| Simultaneous start (single-process) | Pass   | Second writer gets `SQLITE_BUSY` after timeout, no corruption                                                                          |
-| Event-loop latency                  | Pass   | Median single-statement round-trip < 1ms; 1000-row batch insert < 100ms; 5000-row batch < 250ms                                        |
-| In-memory databases                 | Pass   | `:memory:` works without filesystem side effects                                                                                       |
-| CHECK constraints                   | Pass   | Violating inserts rejected (review-fix pass)                                                                                           |
-| Generated columns                   | Pass   | STORED generated column computed on insert (review-fix pass)                                                                           |
-| JSON1 extension                     | Pass   | `json_extract` round-trip (review-fix pass)                                                                                            |
-| Concurrent migration safety         | Pass   | In-transaction re-check; stale-read unit test + cross-process holder/runner race — each version applied exactly once (review-fix pass) |
+| Requirement                         | Result | Evidence                                                                                                                                                                                                                                                                                                        |
+| ----------------------------------- | ------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| WAL journal mode                    | Pass   | `PRAGMA journal_mode` returns `wal` on file DBs                                                                                                                                                                                                                                                                 |
+| Foreign keys                        | Pass   | FK violation rejected per connection (`PRAGMA foreign_keys = ON`)                                                                                                                                                                                                                                               |
+| Prepared statements                 | Pass   | Cached per SQL string via `AppDatabase.statement()`                                                                                                                                                                                                                                                             |
+| Transaction rollback                | Pass   | Explicit ROLLBACK and `ON CONFLICT ROLLBACK` conflict algorithm both verified                                                                                                                                                                                                                                   |
+| Migration apply/order               | Pass   | `schema_migrations` table, version-ordered, transactional                                                                                                                                                                                                                                                       |
+| Migration idempotency               | Pass   | Re-run skips applied versions                                                                                                                                                                                                                                                                                   |
+| Migration failure rollback          | Pass   | Failed migration leaves DB unchanged, error names the migration                                                                                                                                                                                                                                                 |
+| Checksum drift detection            | Pass   | Editing an applied migration throws                                                                                                                                                                                                                                                                             |
+| Backup (VACUUM INTO)                | Pass   | Consistent single-file copy; reflects committed snapshot only                                                                                                                                                                                                                                                   |
+| Restore                             | Pass   | Verified restore (review item 4): backup staged + validated read-only (integrity_check + schema/migration metadata) BEFORE the target is touched; original + WAL/SHM sidecars moved aside (`.pre-restore`) until the replacement rename succeeds; rollback on failure; measured drill in `backup-drill.test.ts` |
+| Crash recovery (SIGKILL)            | Pass   | Committed rows survive; uncommitted rolled back; `integrity_check = ok`; 3 consecutive crash cycles clean                                                                                                                                                                                                       |
+| Simultaneous start (multi-process)  | Pass   | Two processes open same DB; writers serialize via `busy_timeout`; both commits land                                                                                                                                                                                                                             |
+| Simultaneous start (single-process) | Pass   | Second writer gets `SQLITE_BUSY` after timeout, no corruption                                                                                                                                                                                                                                                   |
+| Event-loop latency                  | Pass   | Median single-statement round-trip < 1ms; 1000-row batch insert < 100ms; 5000-row batch < 250ms                                                                                                                                                                                                                 |
+| In-memory databases                 | Pass   | `:memory:` works without filesystem side effects                                                                                                                                                                                                                                                                |
+| CHECK constraints                   | Pass   | Violating inserts rejected (review-fix pass)                                                                                                                                                                                                                                                                    |
+| Generated columns                   | Pass   | STORED generated column computed on insert (review-fix pass)                                                                                                                                                                                                                                                    |
+| JSON1 extension                     | Pass   | `json_extract` round-trip (review-fix pass)                                                                                                                                                                                                                                                                     |
+| Concurrent migration safety         | Pass   | In-transaction re-check; stale-read unit test + cross-process holder/runner race — each version applied exactly once (review-fix pass)                                                                                                                                                                          |
 
 ### Constraints discovered (binding for F1+)
 
@@ -55,7 +55,7 @@ All pass. Key findings:
 7. **CI latency bounds are regression guards, not criteria**: under `vitest --coverage` on shared runners the same operations run several times slower, so `sqlite-driver.test.ts` uses 10x-looser bounds when `process.env.CI` is set (median < 10ms, 1000-row batch < 500ms, 5000-row batch < 1000ms). The F0 criteria (< 1ms / < 100ms / < 250ms) are enforced on developer machines and evidenced by the table above.
 8. **No shebang in modules imported by tests**: Vite's esbuild transform fails to strip `#!` when the working copy has CRLF line endings (Windows CI checked out CRLF despite LF-committed content). `.gitattributes` now pins `* text=auto eol=lf`; `scripts/check-coverage.mjs` also carries a note forbidding the shebang.
 
-## Validation Requirements (original F0 criteria — status after the review-fix pass)
+## Validation Requirements (F0 support contract — aligned after the second review)
 
 Status key: covered by tests · partially covered · not implemented (deliberate, tracked).
 
@@ -64,36 +64,48 @@ Status key: covered by tests · partially covered · not implemented (deliberate
 - Schema creation and versioning — covered (`schema_migrations`, checksums)
 - Transaction rollback on failure — covered (failed migration rolls back; error names it)
 - Concurrent migration safety — covered (`applyMigration` re-checks inside the write transaction; stale-read unit test + cross-process holder/runner race test)
-- Forward and backward migrations — **not implemented (deliberate)**: migrations are immutable and forward-only; every change is a new version. Downgrade support is tracked in the backlog and will be revisited only if F1+ needs it.
+- Forward migrations — covered. Backward/downgrade migrations are **out of the F0 support contract (deliberate)**: migrations are immutable and forward-only; every change is a new version. Downgrade support is tracked in the backlog (docs/backlog.md) and will be revisited only if F1+ needs it.
 
 ### 2. Backup and Restore
 
 - Online backup without stopping writes — covered (`VACUUM INTO` snapshot while a concurrent writer transaction is open; committed-data snapshot asserted)
-- Point-in-time recovery — **not implemented**: `VACUUM INTO` yields snapshot backups, not WAL-archived PITR
-- Backup integrity verification — covered (restored content identical; crash drills end with `PRAGMA integrity_check = ok`)
-- Cross-platform backup compatibility — **partially covered**: backup/restore run per platform in CI on all three OSes; a Windows-created backup restored on Linux (or vice versa) is not tested
+- Point-in-time recovery is **out of the F0 support contract**: the contract is snapshot-based recovery (`VACUUM INTO` backups); WAL-archived PITR is not implemented and not planned without a new decision.
+- Backup integrity verification — covered (pre-restore read-only validation: `integrity_check` + schema/migration metadata BEFORE the target is touched; restored content identical; **measured** recovery drill in `tests/integration/backup-drill.test.ts` — backup → loss → verified restore asserted under 5s; crash drills end with `PRAGMA integrity_check = ok`)
+- Cross-platform backup compatibility — covered: the CI artifact interchange (`backup-export-linux` → `backup-import-windows` → `backup-import-linux`) restores a Linux-created backup on Windows and a Windows-created backup on Linux on every push; each run records platform/arch/node/SQLite versions and the measured restore duration as job-summary evidence (`scripts/backup-interchange.mjs`).
 
 ### 3. Crash Recovery
 
 - WAL mode behavior after unclean shutdown — covered (real SIGKILL cycles)
 - Journal rollback correctness — covered (uncommitted inserts rolled back)
 - No data corruption on process kill — covered (committed rows survive; `integrity_check = ok`; 3 consecutive crash cycles clean)
-- Recovery time under 5 seconds — covered (recovery is immediate on next open; open-while-locked regression covered cross-process)
+- Recovery time under 5 seconds — covered (**measured**: `backup-drill.test.ts` asserts the verified-restore cycle completes under 5s; recovery on next open is immediate; open-while-locked regression covered cross-process)
 
 ### 4. Event Loop Latency
 
-- Synchronous API does not block event loop for typical queries — covered (lag + latency tests; CI uses looser regression-guard bounds, constraint 7)
+- Synchronous API does not block event loop for typical queries — covered (lag + latency tests)
+- **Acceptance criteria are the developer-machine bounds**: median single-statement round-trip < 1ms; 1000-row batch insert < 100ms; 5000-row batch < 250ms. The CI bounds (10x looser — constraint 7) are regression guards, not acceptance criteria; under `vitest --coverage` on shared runners the same operations run several times slower.
 - Prepared statement performance — covered
 - Batch insert performance (1000 rows < 100ms) — covered (local bounds; CI guard < 500ms)
 
 ### 5. Platform Coverage
 
-- Windows x64 — covered (local validation + CI on every push)
-- Windows ARM64 — **not covered** (no runner in the CI matrix)
-- Linux (glibc) — covered (CI on every push)
-- Linux (musl) — **not covered** (no runner in the CI matrix)
-- macOS (Apple Silicon) — covered (CI on every push)
-- macOS (Intel) — **not covered** (no Intel runner in the CI matrix)
+Evidence per architecture/libc target (F0 review item 13 — recorded so
+unproven targets are never implied):
+
+| Target               | Evidence                                                           |
+| -------------------- | ------------------------------------------------------------------ |
+| Windows x64          | covered (local validation + CI on every push)                      |
+| Windows ARM64        | **not covered** (no runner in the CI matrix)                       |
+| Linux x64 (glibc)    | covered (CI on every push; the Ubuntu runner's libc)               |
+| Linux (musl/Alpine)  | **not covered** (no runner in the CI matrix; no evidence)          |
+| macOS arm64          | covered (CI on every push)                                         |
+| macOS Intel (x64)    | **not covered** (no Intel runner in the CI matrix)                 |
+| Cross-OS interchange | covered (CI `backup-*` jobs restore each OS's backup on the other) |
+
+`node:sqlite` bundles one SQLite version per Node release: SQLite 3.54.0
+with Node 26.12.1 (the `.nvmrc` pin; validated on Windows), 3.54.1 with
+Node 26.13.1 (local evidence). The interchange CI jobs record each
+platform's runtime SQLite version as evidence.
 
 ### 6. Feature Support
 

@@ -13,10 +13,16 @@ This document describes how to set up the development environment for AI Command
    - Linux/macOS: use [nvm](https://github.com/nvm-sh/nvm) or [fnm](https://github.com/Schniz/fnm)
    - Verify: `node --version` should match `.nvmrc`
 
-2. **npm 11.x or later**
-   - Comes with Node.js 26.x
-   - Dependencies are pinned exactly in `package-lock.json`; `npm ci`
-     reproduces them on every platform
+2. **npm 11.20.0 (exact — enforced)**
+   - The npm bundled with Node.js 26.12.1 (the `.nvmrc` pin); CI runs
+     that exact npm and logs node/npm versions per job (toolchain
+     evidence in the job summary)
+   - Enforced: `package.json` `engines.npm: "11.20.0"` + `.npmrc`
+     `engine-strict=true` — `npm ci`/`npm install` fail on any other npm
+   - Direct dependencies are exact-pinned in `package.json` per the plan's
+     F0 requirement ("Pin Node, package manager and dependency
+     versions"); transitive dependencies are pinned by
+     `package-lock.json` — always install with `npm ci`
 
 3. **Git**
    - Download from [git-scm.com](https://git-scm.com/)
