@@ -144,19 +144,22 @@ export class LoginRateLimiter {
     const accountBinding = accountHits + accountPending >= this.perAccountMax;
     const hostBinding = this.host.hits.length + this.hostPending >= this.hostWideMax;
     if (accountBinding || hostBinding) {
-      // Report the binding window. A pending-only account block has no
-      // recorded hits yet (the account window entry does not exist in
-      // the map until the first failure is recorded), so the account
-      // retry-after is only available when an entry exists — otherwise
+      // Report the LONGER of the binding windows: with both recorded
+      // windows full, the account wait can be shorter than the
+      // host-wide one (different window lengths, or the account window
+      // cleared by a success while the host window still holds older
+      // hits) — the client must wait for the limit that binds longest
+      // (P3 follow-up). A pending-only account block has no recorded
+      // hits yet (the account window entry does not exist in the map
+      // until the first failure is recorded), so it contributes 0 and
       // the 1-second floor below applies (capacity returns when the
       // in-flight verifications finish).
-      let retryAfterSec = 0;
-      if (accountBinding && account !== undefined) {
-        retryAfterSec = this.retryAfter(account, this.perAccountWindowMs);
-      } else if (hostBinding) {
-        retryAfterSec = this.retryAfter(this.host, this.hostWideWindowMs);
-      }
-      return { ok: false, retryAfterSec: Math.max(retryAfterSec, 1) };
+      const accountSec =
+        accountBinding && account !== undefined
+          ? this.retryAfter(account, this.perAccountWindowMs)
+          : 0;
+      const hostSec = hostBinding ? this.retryAfter(this.host, this.hostWideWindowMs) : 0;
+      return { ok: false, retryAfterSec: Math.max(accountSec, hostSec, 1) };
     }
     this.hostPending += 1;
     this.pendingAccounts.set(username, accountPending + 1);

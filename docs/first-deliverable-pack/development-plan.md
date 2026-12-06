@@ -13,15 +13,15 @@ Implement in the order below. This table defines the F0–F6 sequence for the [f
 | **F6 Integration and recovery** · V5/V6, P2/P5, U4/U5 | Add application journaling, stale proposal handling, conflict-resolution proposal and guarded rollback. Reconcile interrupted operations and locks on startup. Complete user-facing errors and runbook, dependency/source inventory and first-pack smoke demo.                                                                                                                                                                                                                                                                                  | Git and non-Git passes, rejection, stale preimages, races, partial rollback and orphan cases pass. Release evidence includes supported capabilities, limitations and a real configured LiteLLM run on Windows.                                                                                                          |
 
 > **Note (F1 independent review):** the idempotent-mutations migration was
-> originally listed under F1. F1's only durable write is session issuance
-> at login, which is retry-safe without a mutation table — a retried login
-> issues an additional session; nothing is applied twice. The
-> technical specification's idempotency-key contract ("duplicate key with
-> identical intent returns the original result") first becomes load-bearing
-> in F2, where durable card/attempt mutations and event replay arrive, so
-> the migration moves to F2 and lands with that durable state (the F0 K4
-> spike already proved the contract). F1 exit criteria are unaffected:
-> M0-01 contains no mutation replay.
+> originally listed under F1. F1 accepts those retry semantics — setup,
+> reset and logout write durable state, and a retried login issues an
+> additional session — but none of them requires an idempotency table at
+> this stage. The technical specification's idempotency-key contract
+> ("duplicate key with identical intent returns the original result") is
+> F2's replay contract for board mutations: the migration moves to F2 and
+> lands with the durable card/attempt state there (the F0 K4 spike already
+> proved the contract). F1 exit criteria are unaffected: M0-01 contains no
+> mutation replay.
 
 ## Acceptance matrix
 

@@ -158,6 +158,28 @@ describe('LoginRateLimiter: reservations (concurrent attempts)', () => {
     expect(limiter.reserve('owner').ok).toBe(true);
     expect(limiter.reserve('owner').ok).toBe(false);
   });
+
+  it('reports the longer wait when both recorded windows are full', () => {
+    // P3 follow-up: the account window can expire sooner than the
+    // host-wide one (shorter window length here). The Retry-After must
+    // not send the client back before the limit that binds longest
+    // lifts — the host-wide window still holds the older failure.
+    let now = 0;
+    const limiter = new LoginRateLimiter({
+      perAccountMax: 1,
+      hostWideMax: 1,
+      perAccountWindowMs: 30_000,
+      hostWideWindowMs: 120_000,
+      now: (): number => now,
+    });
+    limiter.recordFailure('owner'); // t=0: both windows full
+    now = 10_000; // t=10s: account wait 20s, host wait 110s
+    const blocked = limiter.reserve('owner');
+    if (blocked.ok) {
+      throw new Error('expected the attempt to be blocked');
+    }
+    expect(blocked.retryAfterSec).toBe(110);
+  });
 });
 
 describe('LoginRateLimiter: host-wide window', () => {
