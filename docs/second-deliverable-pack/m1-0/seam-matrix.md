@@ -11,7 +11,7 @@ matrix is the verification record.
 | Field | Value |
 | --- | --- |
 | Reviewed `develop` SHA | `e8b08cc` (merge of PR #8 — the M1 task specifications) |
-| F0 implementation reference | `feat/f0-bootstrap` @ `36b42ff` — PR #7 open, awaiting independent review; CI 28/28 green; acceptance record: `docs/f0-acceptance-checklist.md` on that branch |
+| F0 implementation reference | `feat/f0-bootstrap` @ `36b42ff` — PR #7 open, awaiting independent review; CI 28/28 green (confirmed at this PR head, 2026-12-06 — the acceptance checklist distinguishes code-final `aaca10b` from the PR head); acceptance record: `docs/f0-acceptance-checklist.md` on that branch |
 | F1–F6 merged status | not started — no branches or PRs; each remains a prerequisite per task |
 | Upstream reference | `91cad1c8f82579df35cc81f33a08ed49f6217dbd` (nvlab-pro mirror), Apache-2.0; behavioral adaptation only — no upstream code copied ([source-reuse policy](../../source-reuse.md)) |
 
