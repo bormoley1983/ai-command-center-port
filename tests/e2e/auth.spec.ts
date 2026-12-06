@@ -1,0 +1,62 @@
+/**
+ * M0-01 browser story (F1): sign in from the login form, use the
+ * signed-in shell, keep the session across a reload, sign out — against
+ * the COMPILED server with the account provisioned by global-setup.ts.
+ *
+ * The API-level half of M0-01 (fresh install -> no_account probe, host
+ * setup + second-setup rejection, reset revoking sessions while rows
+ * survive, invalid cookie/origin/host refusal) lives in
+ * tests/integration/m0-01-acceptance.test.ts; the first-run panel and
+ * session-error views are covered by the jsdom client tests.
+ */
+import { test, expect } from '@playwright/test';
+import { readE2eAccount, signIn } from './helpers.js';
+
+test('signs in through the login form into the signed-in shell', async ({ page }) => {
+  const account = readE2eAccount();
+  await page.goto('/');
+  await expect(page.getByTestId('login-form')).toBeVisible({ timeout: 15_000 });
+
+  await page.getByTestId('login-username').fill(account.username);
+  await page.getByTestId('login-password').fill(account.phrase);
+  await page.getByTestId('login-submit').click();
+
+  await expect(page.getByTestId('shell-header')).toBeVisible({ timeout: 15_000 });
+  await expect(page.getByTestId('signed-in-as')).toContainText(account.username);
+  // The shell's representative content (the F0 board spike) is reachable.
+  await expect(page.getByTestId('card-card-1')).toBeVisible();
+});
+
+test('shows a generic error for a wrong sign-in value and stays signed out', async ({ page }) => {
+  await page.goto('/');
+  await expect(page.getByTestId('login-form')).toBeVisible({ timeout: 15_000 });
+
+  await page.getByTestId('login-username').fill(readE2eAccount().username);
+  await page.getByTestId('login-password').fill('definitely-not-the-value');
+  await page.getByTestId('login-submit').click();
+
+  const error = page.getByTestId('login-error');
+  await expect(error).toBeVisible({ timeout: 15_000 });
+  // Generic by contract: one fixed message for every credential failure
+  // (the indistinguishability of wrong-username vs wrong-password is
+  // asserted at the API level in tests/integration/auth-routes.test.ts).
+  await expect(error).toContainText(/invalid username or password/i);
+  await expect(page.getByTestId('shell-header')).toHaveCount(0);
+});
+
+test('keeps the session across a reload', async ({ page }) => {
+  await signIn(page);
+  await page.reload();
+  await expect(page.getByTestId('shell-header')).toBeVisible({ timeout: 15_000 });
+});
+
+test('signs out back to the login form and stays signed out', async ({ page }) => {
+  await signIn(page);
+  await page.getByTestId('logout-button').click();
+  await expect(page.getByTestId('login-form')).toBeVisible({ timeout: 15_000 });
+  await expect(page.getByTestId('shell-header')).toHaveCount(0);
+
+  // The session cookie is gone: a fresh navigation stays signed out.
+  await page.reload();
+  await expect(page.getByTestId('login-form')).toBeVisible({ timeout: 15_000 });
+});

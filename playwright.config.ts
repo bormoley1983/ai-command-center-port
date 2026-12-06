@@ -1,7 +1,19 @@
 import { defineConfig, devices } from '@playwright/test';
+import { E2E_DB_PATH, E2E_DIR } from './tests/e2e/paths.js';
+
+// Export the per-run throwaway directory to globalSetup and the spec
+// workers (child processes inherit the runner's environment at spawn).
+// Playwright starts the webServer BEFORE globalSetup, so the server may
+// already hold the database open when setup provisions the account —
+// a unique per-run directory keeps every run isolated and fresh.
+process.env.ACC_E2E_DIR = E2E_DIR;
 
 export default defineConfig({
   testDir: './tests/e2e',
+  // Provisions the account the specs sign in with (F1 / M0-01 browser
+  // story); teardown removes the per-run directory best-effort.
+  globalSetup: './tests/e2e/global-setup.ts',
+  globalTeardown: './tests/e2e/global-teardown.ts',
   fullyParallel: true,
   forbidOnly: !!process.env.CI,
   retries: process.env.CI ? 2 : 0,
@@ -30,9 +42,14 @@ export default defineConfig({
     // build (no-op if current) then run dist/server via npm start, the
     // way production does. A checkout without dist/ is therefore enough
     // to run the E2E suite end to end.
+    //
+    // F1: the server runs against the throwaway database global-setup
+    // provisioned (DB_PATH is merged into the command environment), so
+    // the suite never touches ./data/dev.sqlite.
     command: 'npm run build && npm start',
     url: 'http://localhost:3000',
     reuseExistingServer: !process.env.CI,
     timeout: 120 * 1000,
+    env: { DB_PATH: E2E_DB_PATH },
   },
 });
