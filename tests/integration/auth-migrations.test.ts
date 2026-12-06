@@ -1,0 +1,197 @@
+/**
+ * F1 auth migration (version 2) validation.
+ *
+ * Covers the schema contract of `migrations-auth.ts`:
+ * - fresh install: all tables/indexes/columns land with the registry
+ * - upgrade path: a version-1 database (F0 baseline only) upgrades cleanly,
+ *   preserving existing data and bumping the app_meta marker
+ * - foreign keys are enforced (sessions/credentials must reference an account)
+ * - usernames are unique
+ * - the generation default and the "session timestamps are service-written"
+ *   contract (no database defaults on sessions timestamps) hold
+ *
+ * The single-account product rule ("first setup succeeds, second setup is
+ * rejected") is intentionally NOT a database constraint — it is enforced by
+ * the setup command inside its write transaction and tested there
+ * (tests/integration/host-account-commands.test.ts).
+ */
+import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { openDatabase, type AppDatabase } from '../../src/server/db/database.js';
+import { runMigrations, appliedMigrations } from '../../src/server/db/migrations.js';
+import { baselineMigration, allMigrations } from '../../src/server/db/migrations-baseline.js';
+import { authMigration } from '../../src/server/db/migrations-auth.js';
+
+let app: AppDatabase;
+
+beforeEach(() => {
+  app = openDatabase({ path: ':memory:' });
+});
+
+afterEach(() => {
+  app.close();
+});
+
+function tableColumns(table: string): string[] {
+  return app
+    .statement<{ name: string }>(`PRAGMA table_info(${table})`)
+    .all()
+    .map((row) => row.name);
+}
+
+function insertAccount(username: string): number {
+  const result = app.statement('INSERT INTO accounts (username) VALUES (?)').run(username);
+  return Number(result.lastInsertRowid);
+}
+
+function insertCredentials(
+  accountId: number,
+  overrides: Partial<{ salt: string; hash: string }> = {},
+): void {
+  app
+    .statement(
+      `INSERT INTO credentials (account_id, scrypt_n, scrypt_r, scrypt_p, salt, hash)
+       VALUES (?, 32768, 8, 1, ?, ?)`,
+    )
+    .run(accountId, overrides.salt ?? 'aabbccdd', overrides.hash ?? 'deadbeef');
+}
+
+function insertSession(accountId: number, generation: number, nowIso: string): void {
+  app
+    .statement(
+      `INSERT INTO sessions (token_hash, account_id, generation, created_at, last_seen_at, expires_at)
+       VALUES (?, ?, ?, ?, ?, ?)`,
+    )
+    .run(`hash-${accountId}-${generation}`, accountId, generation, nowIso, nowIso, nowIso);
+}
+
+describe('auth migration (version 2)', () => {
+  it('creates the accounts/credentials/sessions schema on a fresh install', () => {
+    const result = runMigrations(app, allMigrations);
+    expect(result.applied.map((m) => m.version)).toEqual([1, 2]);
+
+    expect(tableColumns('accounts')).toEqual(['id', 'username', 'created_at']);
+    expect(tableColumns('credentials')).toEqual([
+      'account_id',
+      'scrypt_n',
+      'scrypt_r',
+      'scrypt_p',
+      'salt',
+      'hash',
+      'generation',
+      'updated_at',
+    ]);
+    expect(tableColumns('sessions')).toEqual([
+      'token_hash',
+      'account_id',
+      'generation',
+      'created_at',
+      'last_seen_at',
+      'expires_at',
+    ]);
+
+    // Per-account invalidation index exists.
+    const indexes = app
+      .statement<{ name: string }>(
+        "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'sessions'",
+      )
+      .all()
+      .map((row) => row.name);
+    expect(indexes).toContain('idx_sessions_account');
+
+    // The app_meta marker stays truthful.
+    const meta = app
+      .statement<{ value: string }>("SELECT value FROM app_meta WHERE key = 'schema_version'")
+      .get()!;
+    expect(meta.value).toBe('2');
+  });
+
+  it('upgrades a version-1 database cleanly, preserving existing data', () => {
+    // Simulate an F0-era database: baseline applied, nothing else.
+    runMigrations(app, [baselineMigration]);
+    app
+      .statement("INSERT INTO app_meta (key, value) VALUES ('interchange_marker', 'keep-me')")
+      .run();
+    const before = appliedMigrations(app);
+    expect(before).toHaveLength(1);
+
+    const result = runMigrations(app, allMigrations);
+    expect(result.applied).toHaveLength(1);
+    expect(result.applied[0]!.version).toBe(2);
+    expect(result.skipped).toBe(1);
+
+    // Existing data survived; the marker was bumped, not reset.
+    const marker = app
+      .statement<{ value: string }>("SELECT value FROM app_meta WHERE key = 'interchange_marker'")
+      .get()!;
+    expect(marker.value).toBe('keep-me');
+    const meta = app
+      .statement<{ value: string }>("SELECT value FROM app_meta WHERE key = 'schema_version'")
+      .get()!;
+    expect(meta.value).toBe('2');
+
+    // The new tables are usable on the upgraded database.
+    const accountId = insertAccount('owner');
+    insertCredentials(accountId);
+    insertSession(accountId, 1, '2026-12-06T00:00:00.000Z');
+    expect(app.statement<{ c: number }>('SELECT COUNT(*) AS c FROM sessions').get()!.c).toBe(1);
+  });
+
+  it('enforces foreign keys from credentials and sessions to accounts', () => {
+    runMigrations(app, allMigrations);
+
+    expect(() => insertCredentials(999)).toThrow(/FOREIGN KEY constraint failed/);
+    expect(() => insertSession(999, 1, '2026-12-06T00:00:00.000Z')).toThrow(
+      /FOREIGN KEY constraint failed/,
+    );
+
+    // A real account satisfies both.
+    const accountId = insertAccount('owner');
+    insertCredentials(accountId);
+    insertSession(accountId, 1, '2026-12-06T00:00:00.000Z');
+    expect(app.statement<{ c: number }>('SELECT COUNT(*) AS c FROM credentials').get()!.c).toBe(1);
+  });
+
+  it('rejects duplicate usernames', () => {
+    runMigrations(app, allMigrations);
+    insertAccount('owner');
+    expect(() => insertAccount('owner')).toThrow(/UNIQUE constraint failed/);
+  });
+
+  it('defaults the credential generation to 1 and stamps updated_at', () => {
+    runMigrations(app, allMigrations);
+    const accountId = insertAccount('owner');
+    insertCredentials(accountId);
+
+    const row = app
+      .statement<{ generation: number; updated_at: string }>(
+        'SELECT generation, updated_at FROM credentials',
+      )
+      .get()!;
+    expect(row.generation).toBe(1);
+    expect(row.updated_at).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/);
+  });
+
+  it('requires service-written timestamps on sessions (no database defaults)', () => {
+    runMigrations(app, allMigrations);
+    const accountId = insertAccount('owner');
+
+    // Omitting created_at must fail: the session service owns these values
+    // (its injectable clock drives expiry), a DB-side default would bypass it.
+    expect(() =>
+      app
+        .statement(
+          `INSERT INTO sessions (token_hash, account_id, generation, last_seen_at, expires_at)
+           VALUES ('h1', ?, 1, '2026-12-06T00:00:00.000Z', '2026-12-07T00:00:00.000Z')`,
+        )
+        .run(accountId),
+    ).toThrow(/NOT NULL constraint failed: sessions.created_at/);
+  });
+
+  it('the auth migration is registered exactly once with version 2', () => {
+    const versions = allMigrations.map((m) => m.version);
+    expect(new Set(versions).size).toBe(versions.length);
+    expect(allMigrations).toContain(authMigration);
+    expect(authMigration.version).toBe(2);
+    expect(authMigration.name).toBe('auth');
+  });
+});
