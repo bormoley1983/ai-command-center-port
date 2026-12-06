@@ -17,6 +17,50 @@ Branch: `feat/f2-board-workspace` (base `cdc367a` = merged `origin/develop`).
 | `a7c201b` | F2.3 board API — projects, cards, attempts, cursor events                  |
 | `8c4d76d` | F2.4 board UI — real board replaces the spike; spike removed               |
 | `9a7937d` | F2.5 M0-02 acceptance evidence — integration + browser story               |
+| `2007ec1` | F2.5 evidence doc                                                          |
+| `16ca728` | Review remediation — all seven P2 findings (see below)                     |
+
+## Review remediation (independent review of `2007ec1`)
+
+All seven P2 findings fixed on this branch; evidence per finding:
+
+1. **Only one project registerable in the browser** — the registration
+   form is now reachable once projects exist via an "Add project" action
+   (toggle + Cancel); the freshly registered project is selected.
+   Covered by `board.test.tsx` (Add project describe) and the E2E test
+   "registers a Git fixture AND a non-Git directory through the UI".
+2. **Switching projects could leave actions bound to the previous
+   record** — project and card controls render only when the loaded
+   record matches the current selection (`detail.project.id ===
+selectedProjectId`, `cardDetail.card.id === view.cardId`); loading
+   indicators cover the mismatch. Covered by the "hides controls of the
+   previous project" test + the K3 stale guards.
+3. **Failed refresh could strand the board stale under "Live"** — the
+   poller advances the cursor only after the consumer applied the events
+   (`onEvents` rejection holds the cursor and re-delivers at the active
+   interval); a `project.registered` event reloads the project list
+   (other-tab registrations become visible). Covered by
+   `board-polling.test.ts` (cursor-hold) + `board.test.tsx`
+   (project.registered reload).
+4. **Polls could overlap and move the cursor backwards** — single flight:
+   only one poll request in flight; visibility/active-state changes
+   during a poll apply at the end of the tick. Covered by
+   `board-polling.test.ts` (single-flight + active-flip tests).
+5. **Detail GET could recreate a deleted workspace directory** — probes
+   never create directories (`resolveProbeDir` returns undefined for a
+   missing dir → fail-closed `unproven`); the snapshot reports an
+   unavailable root explicitly. Covered by `capabilities.test.ts`
+   (missing probe directory) + `board-routes.test.ts` (unavailable root
+   not recreated).
+6. **Private-data guard could check the wrong directory** — the guard
+   and the reported exclusion derive from the ACTIVE database
+   (`privateDataDirFor(db)`), not `config.dbPath`; in-memory databases
+   skip the guard (nothing persistent to protect). Covered by
+   `workspace.test.ts` + `workspace-registration.test.ts` (active-db
+   guard).
+7. **Expired/revoked session left the board open** — any board request
+   401 notifies the app shell, which re-probes the session and falls
+   back to the login view. Covered by `board-api.test.ts` (handler on 401) + `client-auth.test.tsx` (login view fallback).
 
 ## Criteria → evidence
 
@@ -35,10 +79,11 @@ keyboard.
      `gitDetected` flag; the Git project's presented exclusions cover
      `.git` (`m0-02-acceptance.test.ts` §3; also
      `tests/integration/workspace-registration.test.ts`).
-   - Browser: the Git fixture registers through the real form against
-     the COMPILED server and shows the "Git repository" badge + `.git`
-     exclusion (`tests/e2e/board.spec.ts` "registers the Git fixture
-     through the form…").
+   - Browser: the Git fixture AND a non-Git directory register through
+     the real form against the COMPILED server (one browser test, F2
+     review finding 1); the Git fixture shows the "Git repository" badge
+     - `.git` exclusion (`tests/e2e/board.spec.ts` "registers a Git
+       fixture AND a non-Git directory through the UI").
 
 2. **Duplicate aliases and overlapping roots rejected consistently**
    - Duplicate alias → 409 `conflict` "already registered"; duplicate
@@ -85,10 +130,10 @@ inline error strip + connection status (K8), board↔card navigation
 (K11). The BoardSpike prototype, spike route and spike tests were
 REMOVED in `8c4d76d` (per the decisions doc + backlog U2).
 
-## Gates (at `9a7937d`)
+## Gates (at `16ca728`, review remediation)
 
 - `npm run lint`, `npm run format:check`, `npm run typecheck`: OK.
-- `npm run test:coverage`: **590/590** tests; ≥90% lines AND branches
+- `npm run test:coverage`: **605/605** tests; ≥90% lines AND branches
   globally and per first-party module (coverage-gate script enforces).
 - `npm run build`: OK.
 - E2E (chromium): **10/10** (4 auth + 4 board + 2 smoke) against the
@@ -101,7 +146,7 @@ REMOVED in `8c4d76d` (per the decisions doc + backlog U2).
 
 ```
 npm ci
-npm run test:coverage                      # unit + integration (590)
+npm run test:coverage                      # unit + integration (605)
 npx playwright test --project=chromium     # E2E (needs dist build)
 ```
 
