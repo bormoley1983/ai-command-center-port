@@ -360,3 +360,66 @@ checker. All three gaps closed:
   alongside the existing Codecov lcov upload.
 - **Coverage state:** 246 tests; All files 98.9% statements / 97.1%
   branches; every first-party module >= 90% lines and branches.
+
+## Second review — items 8-9: capability probe honesty
+
+**Item 8 — filesystem probes no longer overstate what was measured.**
+
+- **Scoping:** every fs probe records `probedIn` (the directory it
+  exercised) and accepts an explicit probe directory
+  (`runCapabilityProbes({ probeDir })` / per-probe `{ dir }`), so
+  consumers can re-probe the actual workspace volume instead of trusting
+  a temp-dir capture. Tests pin `probedIn` for a scoped run.
+- **Canonical identity now tests alias resolution:** a file symlink (or,
+  the privilege-free Windows fallback, a directory junction) must resolve
+  to the same canonical path as its target — plain realpath of an
+  ordinary file is no longer the claim. When no link type can be created,
+  the result is `unproven` (fact `aliasResolutionVerified`).
+- **Hardlink probe verifies the link count:** content + inode +
+  `nlink === 2` must all hold (facts `inodeShared`,
+  `linkCountVerified`); an unverifiable count stays fail-closed. Windows
+  NTFS verified: `nlink=2` after `linkSync`.
+- **Case probe distinguishes precise outcomes:** ENOENT for the case
+  variant is evidence, a successful stat is evidence, and ANY other
+  error (access denied, ...) is NOT evidence and yields `unproven`. A
+  decisive write-through signal must agree with the lookup; contradictory
+  signals are `unproven`, never guessed. Tests cover access-denied
+  lookup and both contradiction combinations.
+- **Reparse naming is honest:** the probe names exactly what it verifies
+  — a Windows junction (symlink `'junction'` type) created and detected
+  via lstat (facts `junctionCreated`, `junctionDetected`) — and the
+  matrix documents that other reparse types are NOT covered.
+- **Unmocked CI publication:** `npm run capabilities:report`
+  (`scripts/capability-report.mjs`) runs the real probes with no mocks
+  and prints/writes the JSON report (`--out=`, `--dir=`). New CI job
+  "Capability probes" runs it on all three OSes, appends it to the job
+  summary and uploads `capability-report-<os>` (14-day retention).
+  Verified locally on Windows: nine results, all supported except
+  `fs.symlinks` (EPERM, expected non-admin behavior).
+- **Fact gating documented:** the matrix carries a fact table consumers
+  MUST gate on (`isSupported()` alone is not sufficient).
+
+**Item 9 — termination probes prove what they claim.**
+
+- **Ordinary and detached termination are reported separately:**
+  `process.termination` (non-detached) and
+  `process.detached-termination` (detached on EVERY platform, including
+  Windows — the previous revision used a non-detached child there and
+  could not prove detached termination). Facts carry the launch mode
+  (`launchedDetached`) and the observed outcome (`terminatedOnDemand`,
+  `exitVerified`).
+- **Exit reason is verified:** a child that exits spontaneously (before
+  the kill) is `unproven`, never success; success requires the exit to
+  match the probe's kill (SIGKILL on POSIX, non-zero code with no signal
+  on Windows).
+- **Cleanup is guaranteed on every resolve path:** timers are cleared on
+  resolve; a child that survives a refused kill gets a bounded, unref'd
+  safety-net kill; the timeout deadline kills and unrefs the child before
+  resolving `unproven`. Test: after a timed-out probe the child's exit
+  event is asserted (no survivor).
+- **Tests:** real spontaneous exit, confirmed termination (both modes,
+  exit-verified detail + facts), timeout-with-cleanup, refused kill
+  (injected kill), spawn error, spawn throw, alias mismatch, failed
+  case-variant write. 55 capability tests total.
+- **Process-tree containment explicitly left to F4** (matrix
+  "Documented unproven capabilities" item 4).

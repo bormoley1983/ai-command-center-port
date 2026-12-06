@@ -9,6 +9,9 @@
  */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { EventEmitter } from 'node:events';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
 import {
   runCapabilityProbes,
   probeCanonicalIdentity,
@@ -17,6 +20,7 @@ import {
   probeCaseSensitivity,
   probeReparseDetection,
   probeProcessSpawn,
+  probeOrdinaryTermination,
   probeDetachedTermination,
   probeGit,
   allProbes,
@@ -34,14 +38,18 @@ const mockState = vi.hoisted(() => ({
   realpathError: null as Error | null,
   /** When set, realpathSync returns this value instead of resolving. */
   realpathValue: null as string | null,
+  /** When set, realpathSync consults this function (per-path control). */
+  realpathByPath: null as ((p: string) => string) | null,
   /** When set, mkdtempSync throws (sandbox creation failure). */
   mkdtempError: null as Error | null,
   /** When set, statSync throws (used for the case-sensitivity catch path). */
   statSyncError: null as Error | null,
-  /** When set, statSync returns this stub (case-insensitive fact path). */
-  statSyncResult: null as { isFile: () => boolean } | null,
+  /** When set, statSync returns this stub (case fact / link-count paths). */
+  statSyncResult: null as { isFile?: () => boolean; nlink?: number } | null,
   /** When set, readFileSync returns this content for every read. */
   readFileSyncImpl: null as ((path: unknown) => string) | null,
+  /** When set, writeFileSync throws for paths containing this substring. */
+  writeFileSyncErrorOn: null as string | null,
   spawnSyncImpl: null as ((...args: unknown[]) => unknown) | null,
   spawnImpl: null as ((...args: unknown[]) => unknown) | null,
 }));
@@ -75,6 +83,9 @@ vi.mock('node:fs', async (importOriginal) => {
       if (mockState.realpathError) {
         throw mockState.realpathError;
       }
+      if (mockState.realpathByPath) {
+        return mockState.realpathByPath(String(args[0]));
+      }
       if (mockState.realpathValue !== null) {
         return mockState.realpathValue;
       }
@@ -101,6 +112,15 @@ vi.mock('node:fs', async (importOriginal) => {
       }
       return actual.readFileSync(...args);
     }) as typeof actual.readFileSync,
+    writeFileSync: ((...args: Parameters<typeof actual.writeFileSync>) => {
+      if (
+        mockState.writeFileSyncErrorOn !== null &&
+        String(args[0]).includes(mockState.writeFileSyncErrorOn)
+      ) {
+        throw errno('EACCES');
+      }
+      return actual.writeFileSync(...args);
+    }) as typeof actual.writeFileSync,
   };
 });
 
@@ -130,10 +150,12 @@ beforeEach(() => {
   mockState.lstatStub = null;
   mockState.realpathError = null;
   mockState.realpathValue = null;
+  mockState.realpathByPath = null;
   mockState.mkdtempError = null;
   mockState.statSyncError = null;
   mockState.statSyncResult = null;
   mockState.readFileSyncImpl = null;
+  mockState.writeFileSyncErrorOn = null;
   mockState.spawnSyncImpl = null;
   mockState.spawnImpl = null;
 });
@@ -292,30 +314,64 @@ describe('symlink failure paths', () => {
 });
 
 describe('case sensitivity failure paths', () => {
-  it('reports case-sensitive fact when stat of the lower-case name fails', () => {
+  it('reports case-sensitive fact when the case variant is a distinct path', () => {
+    // ENOENT for the case variant is evidence of case-sensitivity; the
+    // write-through signal must confirm coexistence (mocked so the
+    // outcome is deterministic on every host filesystem).
     mockState.statSyncError = errno('ENOENT');
+    mockState.readFileSyncImpl = (): string => 'upper';
     const result = probeCaseSensitivity();
     expect(result.status).toBe('supported');
     expect(result.facts?.caseSensitive).toBe(true);
     expect(result.detail).toContain('case-sensitive');
   });
 
-  it('reports case-insensitive fact when the lower-case name resolves to a file', () => {
-    // On case-sensitive hosts statSync(lower) throws ENOENT (covered above);
-    // faking a successful stat covers the case-insensitive branch on every
-    // platform so coverage does not depend on the runner's filesystem.
+  it('reports case-insensitive fact when the case variant aliases the original', () => {
+    // A successful stat plus a clobbering write-through proves
+    // case-insensitivity on every host filesystem (mocked).
     mockState.statSyncResult = { isFile: (): boolean => true };
+    mockState.readFileSyncImpl = (): string => 'lower';
     const result = probeCaseSensitivity();
     expect(result.status).toBe('supported');
     expect(result.facts?.caseSensitive).toBe(false);
     expect(result.detail).toContain('case-insensitive');
   });
 
-  it('reports unproven when the probe clobbers the original file', () => {
+  it('reports unproven for non-ENOENT lookup errors (not evidence)', () => {
+    // An access-denied lookup says nothing about case sensitivity; the
+    // probe must fail closed instead of guessing.
+    mockState.statSyncError = errno('EACCES');
+    const result = probeCaseSensitivity();
+    expect(result.status).toBe('unproven');
+    expect(result.detail).toContain('not evidence');
+  });
+
+  it('reports unproven on contradictory signals', () => {
+    // Stat says "same file" but the write-through says "coexist":
+    // contradictory evidence must never resolve to a fact.
+    mockState.statSyncResult = { isFile: (): boolean => true };
+    mockState.readFileSyncImpl = (): string => 'upper';
+    const result = probeCaseSensitivity();
+    expect(result.status).toBe('unproven');
+    expect(result.detail).toContain('contradictory');
+  });
+
+  it('reports unproven when the write outcome contradicts the lookup', () => {
+    // Lookup says "distinct path" but the write-through clobbered the
+    // original: contradictory evidence, never a fact.
+    mockState.statSyncResult = { isFile: (): boolean => false };
     mockState.readFileSyncImpl = (): string => 'clobbered';
     const result = probeCaseSensitivity();
     expect(result.status).toBe('unproven');
-    expect(result.detail).toContain('clobbered');
+    expect(result.detail).toContain('contradictory');
+  });
+
+  it('reports unproven when the case-variant write fails', () => {
+    // A failed write-through is not evidence either way; fail closed.
+    mockState.writeFileSyncErrorOn = 'caseprobe.txt';
+    const result = probeCaseSensitivity();
+    expect(result.status).toBe('unproven');
+    expect(result.detail).toContain('case-variant write failed');
   });
 
   it('reports unproven when sandbox creation fails', () => {
@@ -504,4 +560,140 @@ describe('probe report', () => {
     const report = await runCapabilityProbes();
     expect(report.isSupported('fs.canonical-identity')).toBe(true);
   }, 30_000);
+
+  it('scopes filesystem probes to the requested directory (probedIn)', async () => {
+    // F0 review item 8: results must be scoped to the directory actually
+    // exercised, so consumers can re-probe a workspace on another volume.
+    const scopeDir = mkdtempSync(join(tmpdir(), 'acc-cap-scope-'));
+    try {
+      const report = await runCapabilityProbes({ probeDir: scopeDir });
+      const fsResults = report.results.filter((r) => r.category === 'filesystem');
+      expect(fsResults.length).toBeGreaterThan(0);
+      for (const result of fsResults) {
+        // The reparse probe reports its scope even on the POSIX
+        // not-applicable path; every fs probe records probedIn.
+        expect(result.probedIn).toBe(resolve(scopeDir));
+      }
+    } finally {
+      rmSync(scopeDir, { recursive: true, force: true });
+    }
+  }, 30_000);
+});
+
+describe('canonical identity alias resolution (F0 review item 8)', () => {
+  it('reports unproven when no link type can be created', () => {
+    // File symlinks AND the junction fallback both refused: plain-realpath
+    // support alone must not claim canonical alias resolution.
+    mockState.symlinkSyncError = errno('EPERM');
+    const result = probeCanonicalIdentity();
+    expect(result.status).toBe('unproven');
+    expect(result.detail).toContain('alias resolution');
+  });
+
+  it('reports unproven when the alias resolves to a different canonical path', () => {
+    // A link that resolves somewhere else must NOT count as verified
+    // canonical identity (fail-closed on mismatched resolution).
+    mockState.realpathByPath = (p: string): string =>
+      p.includes('alias') ? '/somewhere/else' : '/canonical/path';
+    const result = probeCanonicalIdentity();
+    expect(result.status).toBe('unproven');
+    expect(result.detail).toContain('did not resolve to the same canonical path');
+  });
+
+  it('verifies alias resolution in the real environment', () => {
+    const result = probeCanonicalIdentity();
+    if (result.status === 'supported') {
+      expect(result.facts?.aliasResolutionVerified).toBe(true);
+      expect(result.detail).toMatch(/symlink|junction/);
+    }
+  });
+});
+
+describe('hardlink link-count verification (F0 review item 8)', () => {
+  it('verifies inode and link count in the real environment', () => {
+    const result = probeHardlinks();
+    if (result.status === 'supported') {
+      expect(result.facts?.inodeShared).toBe(true);
+      expect(result.facts?.linkCountVerified).toBe(true);
+    }
+  });
+
+  it('reports unsupported when the link count is not verifiable', () => {
+    // Content and inode match but stat reports nlink=1: consumers need a
+    // working link count, so this stays fail-closed.
+    mockState.statSyncResult = { nlink: 1 };
+    const result = probeHardlinks();
+    expect(result.status).toBe('unsupported');
+    expect(result.detail).toContain('did not share');
+  });
+});
+
+describe('detached termination honesty (F0 review item 9)', () => {
+  it('reports ordinary termination separately from detached termination', async () => {
+    // The two probes must report distinct capability ids and launch-mode
+    // facts; consumers gate on the fact they actually need.
+    const [ordinary, detached] = await Promise.all([
+      probeOrdinaryTermination(),
+      probeDetachedTermination(),
+    ]);
+    expect(ordinary.id).toBe('process.termination');
+    expect(detached.id).toBe('process.detached-termination');
+    expect(ordinary.facts?.launchedDetached).toBe(false);
+    expect(detached.facts?.launchedDetached).toBe(true);
+    for (const result of [ordinary, detached]) {
+      expect(result.status).toBe('supported');
+      expect(result.facts?.terminatedOnDemand).toBe(true);
+      expect(result.facts?.exitVerified).toBe(true);
+      expect(result.detail).toContain('exit verified');
+    }
+  }, 20_000);
+
+  it('reports unproven for a child that exits spontaneously', async () => {
+    // Real child that exits immediately: the probe must NOT count this as
+    // a successful termination.
+    const result = await probeDetachedTermination({
+      childScript: 'process.exit(0)',
+      killDelayMs: 5_000,
+      timeoutMs: 10_000,
+    });
+    expect(result.status).toBe('unproven');
+    expect(result.detail).toContain('exited before termination probe completed');
+  }, 15_000);
+
+  it('verifies the exit reason on confirmed termination', async () => {
+    const result = await probeDetachedTermination();
+    expect(result.status).toBe('supported');
+    expect(result.detail).toContain('exit verified');
+    expect(result.facts?.launchedDetached).toBe(true);
+    expect(result.facts?.terminatedOnDemand).toBe(true);
+    expect(result.facts?.exitVerified).toBe(true);
+  }, 20_000);
+
+  it('kills the child when the deadline expires (no survivor)', async () => {
+    // The deadline must not resolve while leaving a live probe child.
+    let captured: import('node:child_process').ChildProcess | undefined;
+    const result = await probeDetachedTermination({
+      timeoutMs: 100,
+      killDelayMs: 60_000,
+      onChild: (child) => {
+        captured = child;
+      },
+    });
+    expect(result.status).toBe('unproven');
+    expect(result.detail).toContain('timed out');
+
+    // The safety-net kill must reap the child: wait for its exit event.
+    const exited = await new Promise<boolean>((resolveExit) => {
+      if (!captured) {
+        resolveExit(false);
+        return;
+      }
+      const timer = setTimeout(() => resolveExit(false), 5_000);
+      captured.once('exit', () => {
+        clearTimeout(timer);
+        resolveExit(true);
+      });
+    });
+    expect(exited).toBe(true);
+  }, 15_000);
 });
