@@ -8,6 +8,12 @@ import { realpathSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { config } from './config.js';
 import { registerRoutes } from './routes/index.js';
+import { openDatabase, type AppDatabase } from './db/database.js';
+import { runMigrations } from './db/migrations.js';
+import { allMigrations } from './db/migrations-baseline.js';
+import { authRoutes } from './routes/auth.js';
+import { LoginRateLimiter } from './auth/rate-limit.js';
+import type { SessionDeps } from './auth/sessions.js';
 import { registerStaticAssets, resolveClientDir } from './static-assets.js';
 import { logger, loggerOptions } from './logger.js';
 import { isLoopbackHostname, parseHostHeader, explicitBindAddress } from './loopback.js';
@@ -45,6 +51,27 @@ export interface CreateServerOptions {
    * serving entirely (tests and API-only deployments).
    */
   clientDir?: string | null;
+  /**
+   * Database for the auth routes (F1). Resolution:
+   * - an instance: that connection is used and NOT closed with the
+   *   server (the caller stays the owner);
+   * - `null`: auth routes are not registered (F0 tests and API-only
+   *   deployments without an account store);
+   * - unset: the database at `dbPath` (default `config.dbPath`) is
+   *   opened, migrated and OWNED — closed when the server closes.
+   * Migrations are idempotent: restarting never rewrites applied
+   * versions, and a fresh install starts with the schema and no account
+   * (the host setup command creates it — M0-01).
+   */
+  db?: AppDatabase | null;
+  /** Path opened + owned when `db` is unset (default: config.dbPath). */
+  dbPath?: string;
+  /** Login rate limiter (tests inject a fake clock). */
+  rateLimiter?: LoginRateLimiter;
+  /** Secure attribute for session/CSRF cookies — HTTPS only (F1: false). */
+  cookieSecure?: boolean;
+  /** Injectable session clock (tests). */
+  sessionDeps?: SessionDeps;
 }
 
 export async function createServer(options: CreateServerOptions = {}): Promise<FastifyInstance> {
@@ -107,6 +134,35 @@ export async function createServer(options: CreateServerOptions = {}): Promise<F
   // Register routes
   await registerRoutes(server);
 
+  // --- F1: service database + auth routes -------------------------------
+  // Resolved per the `db` option contract above. The owned connection is
+  // closed through the onClose hook; a shared instance is left to its
+  // owner. Auth routes register BEFORE static serving so /api/v1/session
+  // matches as a route, not through the typed-404 handler.
+  let ownedDb: AppDatabase | null = null;
+  let authDb: AppDatabase | null;
+  if (options.db === undefined) {
+    ownedDb = openDatabase({ path: options.dbPath ?? config.dbPath });
+    runMigrations(ownedDb, allMigrations);
+    authDb = ownedDb;
+  } else {
+    authDb = options.db;
+  }
+  server.addHook('onClose', async () => {
+    if (ownedDb !== null) {
+      ownedDb.close();
+    }
+  });
+
+  if (authDb !== null) {
+    await server.register(authRoutes, {
+      db: authDb,
+      rateLimiter: options.rateLimiter ?? new LoginRateLimiter(),
+      cookieSecure: options.cookieSecure ?? false,
+      sessionDeps: options.sessionDeps,
+    });
+  }
+
   // Same-origin client serving when a built client exists (F0 UI spike).
   // Dev mode uses the Vite server + proxy instead; CI test jobs run
   // without a build.
@@ -159,6 +215,10 @@ export interface StartServerOptions {
   port?: number;
   /** Bind host override (defaults to the explicit loopback bind from config). */
   host?: string;
+  /** Database for the auth routes (see CreateServerOptions.db). */
+  db?: AppDatabase | null;
+  /** Database path when `db` is unset (default: config.dbPath). */
+  dbPath?: string;
 }
 
 /**
@@ -168,7 +228,7 @@ export interface StartServerOptions {
  * the binding.
  */
 export async function startServer(options: StartServerOptions = {}): Promise<FastifyInstance> {
-  const server = await createServer();
+  const server = await createServer({ db: options.db, dbPath: options.dbPath });
   const bindHost = options.host ?? explicitBindAddress(config.host);
   const port = options.port ?? config.port;
   await server.listen({ port, host: bindHost });

@@ -10,6 +10,7 @@
  * - all requests use the app origin (same-origin delivery).
  */
 import { test, expect, type Request } from '@playwright/test';
+import { signIn } from './helpers.js';
 
 interface SyncRequestRecord {
   url: string;
@@ -17,7 +18,7 @@ interface SyncRequestRecord {
 }
 
 test('representative interaction: clicking a card moves it between columns', async ({ page }) => {
-  await page.goto('/');
+  await signIn(page);
 
   const card = page.getByTestId('card-card-1');
   await expect(card).toBeVisible();
@@ -39,7 +40,7 @@ test('failed request + retry: same identity, one logical update, same origin', a
     }
   });
 
-  await page.goto('/');
+  await signIn(page);
 
   // First attempt: the spike endpoint deterministically fails it.
   await page.getByTestId('sync-button').click();

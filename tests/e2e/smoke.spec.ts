@@ -1,14 +1,16 @@
 /**
- * Basic same-origin E2E smoke (F0 UI spike evidence).
+ * Basic same-origin E2E smoke (F0 UI spike evidence, F1 sign-in gate).
  *
  * Verifies the delivered client shell loads from the API origin and
- * reaches the API same-origin (status indicator flips to online).
- * The full board E2E suite arrives with F1/F2.
+ * reaches the API same-origin (status indicator flips to online). The
+ * shell's API status only renders inside the signed-in shell (F1), so
+ * the smoke signs in first; the full account story lives in auth.spec.ts.
  */
 import { test, expect } from '@playwright/test';
+import { signIn } from './helpers.js';
 
 test('shell loads and reaches the API on the same origin', async ({ page }) => {
-  await page.goto('/');
+  await signIn(page);
 
   await expect(page.getByRole('heading', { name: 'AI Command Center' })).toBeVisible();
 

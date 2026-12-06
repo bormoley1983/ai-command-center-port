@@ -12,7 +12,7 @@ import { createServer } from '../../src/server/index.js';
 let server: FastifyInstance;
 
 beforeAll(async () => {
-  server = await createServer({ clientDir: null });
+  server = await createServer({ clientDir: null, db: null });
   await server.ready();
 });
 

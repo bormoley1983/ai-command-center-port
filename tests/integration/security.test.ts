@@ -21,7 +21,10 @@ afterEach(async () => {
 });
 
 async function build(options?: Parameters<typeof createServer>[0]): Promise<FastifyInstance> {
-  server = await createServer(options);
+  // F0 tests exercise the pre-auth server surface; auth routes are opt-in
+  // (createServer's default opens config.dbPath, which these tests must
+  // not touch). F1 wiring is covered by tests/integration/server-auth.test.ts.
+  server = await createServer({ db: null, ...options });
   return server;
 }
 
@@ -107,6 +110,37 @@ describe('Origin validation (cross-origin rejection)', () => {
       headers: { host: '[::1]:3000', origin: 'http://[::1]:3000' },
     });
     expect(res.statusCode).toBe(200);
+  });
+
+  it('accepts the Vite dev-proxy shape (browser Host forwarded, matching Origin)', async () => {
+    // F1 review finding 3: `npm run dev:client` serves the app on
+    // :5173 and proxies /api to the backend. With changeOrigin: false
+    // the backend sees the browser's own Host (localhost:5173 —
+    // loopback, accepted by the Host guard) and the matching Origin,
+    // so sign-in through the dev flow passes the guard. The real
+    // browser check lives in tests/e2e-dev/login-dev.spec.ts.
+    const s = await build();
+    const res = await s.inject({
+      method: 'GET',
+      url: '/health',
+      headers: { host: 'localhost:5173', origin: 'http://localhost:5173' },
+    });
+    expect(res.statusCode).toBe(200);
+  });
+
+  it('rejects the rewritten-Host shape changeOrigin: true would produce', async () => {
+    // Pins WHY the dev proxy must not rewrite Host: the backend would
+    // see the target's Host (127.0.0.1:3000) against the browser's
+    // Origin (http://localhost:5173) — the pair mismatches and every
+    // login POST through the dev server would be refused.
+    const s = await build();
+    const res = await s.inject({
+      method: 'GET',
+      url: '/health',
+      headers: { host: '127.0.0.1:3000', origin: 'http://localhost:5173' },
+    });
+    expect(res.statusCode).toBe(403);
+    expect(res.json()).toMatchObject({ code: 'invalid_origin', retryable: false });
   });
 
   it('rejects a cross-origin Origin header with a typed 403', async () => {
