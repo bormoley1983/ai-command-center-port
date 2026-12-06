@@ -84,6 +84,26 @@ export async function createServer(options: CreateServerOptions = {}): Promise<F
     return undefined;
   });
 
+  // One request identifier everywhere: the envelope's correlationId is
+  // request.id (logged by Fastify under the reqId label), and the log
+  // lines below carry it explicitly as well.
+  //
+  // ORDERING (Fastify semantics, verified against 5.12.8): route
+  // contexts capture the error handler when the route is compiled, and
+  // `await server.register(plugin)` compiles plugin routes IMMEDIATELY.
+  // A handler set after route registration therefore never applies to
+  // plugin routes (they keep Fastify's default error serialization).
+  // The handler must be installed BEFORE registerRoutes runs.
+  server.setErrorHandler((error, request, reply) => {
+    const mapping = mapErrorToEnvelope(error);
+    if (mapping.statusCode >= 500) {
+      request.log.error({ err: error, correlationId: request.id }, 'unhandled request error');
+    } else {
+      request.log.warn({ correlationId: request.id, code: mapping.code }, 'client error');
+    }
+    return sendError(reply, mapping.statusCode, mapping.code, mapping.message, mapping.retryable);
+  });
+
   // Register routes
   await registerRoutes(server);
 
@@ -109,19 +129,6 @@ export async function createServer(options: CreateServerOptions = {}): Promise<F
       sendError(reply, 404, 'not_found', `No route for ${request.method} ${url}`);
     });
   }
-
-  // One request identifier everywhere: the envelope's correlationId is
-  // request.id (logged by Fastify under the reqId label), and the log
-  // lines below carry it explicitly as well.
-  server.setErrorHandler((error, request, reply) => {
-    const mapping = mapErrorToEnvelope(error);
-    if (mapping.statusCode >= 500) {
-      request.log.error({ err: error, correlationId: request.id }, 'unhandled request error');
-    } else {
-      request.log.warn({ correlationId: request.id, code: mapping.code }, 'client error');
-    }
-    return sendError(reply, mapping.statusCode, mapping.code, mapping.message, mapping.retryable);
-  });
 
   return server;
 }

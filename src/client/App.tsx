@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import type { JSX } from 'react';
+import { BoardSpike } from './BoardSpike.js';
 
 type ApiStatus =
   | { state: 'connecting' }
@@ -73,6 +74,7 @@ export function App(): JSX.Element {
         {status.state === 'connecting' && 'Connecting to API…'}
         {status.state === 'offline' && `API offline: ${status.message}`}
       </p>
+      <BoardSpike />
     </main>
   );
 }

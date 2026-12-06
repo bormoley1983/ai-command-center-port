@@ -27,7 +27,7 @@ record attribution here (Apache-2.0, upstream revision above).
   buttons disabled while deciding), stop button, message composer with
   queue-vs-send label switching.
 - Retry/idempotency: remote sends carry `requestID: crypto.randomUUID()`;
-  unacknowledged messages persist in `localStorage` and retry as the *same*
+  unacknowledged messages persist in `localStorage` and retry as the _same_
   message ("Delivery unconfirmed. Tap Send to retry the same message.").
 - Race safety: stale-response guards (`if (state.cardID === id)`) before
   rendering async results; auto-scroll suppressed unless the user is at the
@@ -42,43 +42,43 @@ record attribution here (Apache-2.0, upstream revision above).
 
 ### KEEP (reuse the pattern in the port)
 
-| # | Pattern | Port application |
-| --- | --- | --- |
-| K1 | Adaptive polling: fast interval while runs are active, slower when idle, refresh on tab visibility | Same mechanism per technical spec: cursor-based event polling, start at 1 s during active/waiting runs, back off when hidden or disconnected |
-| K2 | Approval panel bound to a request identity; buttons disabled while deciding | Port decisions carry decision IDs and expected run versions; UI disables during the mutation and shows typed errors |
-| K3 | Stale-response guards before rendering async results | Required with event polling + navigation; compare cursor/card identity before render |
-| K4 | Message idempotency (`requestID`) with retry of the *same* message | Port mutations carry idempotency keys (technical spec); duplicate key + identical intent returns the original result |
-| K5 | Card marks information architecture (approval, question, running+progress, clock, unread) | F2 card list shows lifecycle, pending decisions and latest outcomes per spec |
-| K6 | Cards as `<button>` elements — keyboard accessible | F2 board must work "by keyboard and at narrow viewport widths" (spec); keep semantic buttons |
-| K7 | Auto-scroll with at-bottom threshold | Run/progress log views |
-| K8 | Inline error strip + connection status indicator | Port shows typed error envelopes (code, message, correlation ID, retryability) |
-| K9 | Client-side run clocks ticking from server start timestamps | Active-time metrics display (F5) |
-| K10 | Escape-by-default rendering; links restricted to http(s); file references inert | Model-controlled text must never become affordances (spec: progress log excludes text that could be mistaken for permission grants) |
-| K11 | Screen/state model board ↔ card with explicit back navigation | F2 navigation structure |
+| #   | Pattern                                                                                            | Port application                                                                                                                             |
+| --- | -------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------- |
+| K1  | Adaptive polling: fast interval while runs are active, slower when idle, refresh on tab visibility | Same mechanism per technical spec: cursor-based event polling, start at 1 s during active/waiting runs, back off when hidden or disconnected |
+| K2  | Approval panel bound to a request identity; buttons disabled while deciding                        | Port decisions carry decision IDs and expected run versions; UI disables during the mutation and shows typed errors                          |
+| K3  | Stale-response guards before rendering async results                                               | Required with event polling + navigation; compare cursor/card identity before render                                                         |
+| K4  | Message idempotency (`requestID`) with retry of the _same_ message                                 | Port mutations carry idempotency keys (technical spec); duplicate key + identical intent returns the original result                         |
+| K5  | Card marks information architecture (approval, question, running+progress, clock, unread)          | F2 card list shows lifecycle, pending decisions and latest outcomes per spec                                                                 |
+| K6  | Cards as `<button>` elements — keyboard accessible                                                 | F2 board must work "by keyboard and at narrow viewport widths" (spec); keep semantic buttons                                                 |
+| K7  | Auto-scroll with at-bottom threshold                                                               | Run/progress log views                                                                                                                       |
+| K8  | Inline error strip + connection status indicator                                                   | Port shows typed error envelopes (code, message, correlation ID, retryability)                                                               |
+| K9  | Client-side run clocks ticking from server start timestamps                                        | Active-time metrics display (F5)                                                                                                             |
+| K10 | Escape-by-default rendering; links restricted to http(s); file references inert                    | Model-controlled text must never become affordances (spec: progress log excludes text that could be mistaken for permission grants)          |
+| K11 | Screen/state model board ↔ card with explicit back navigation                                      | F2 navigation structure                                                                                                                      |
 
 ### ADAPT (same intent, port-specific mechanism)
 
-| # | Upstream | Port adaptation |
-| --- | --- | --- |
-| A1 | Full board/card re-fetch polling | Cursor-based `GET /runs/{id}/events?after={seq}&limit={n}`; resync from fresh state snapshot when a cursor expires (technical spec) |
-| A2 | Bearer token in `localStorage` + `?token=*** handoff | HttpOnly, SameSite=Strict cookies; server-side hashed tokens; CSRF protection on cookie-backed mutations (F1). 401 → login screen (keep the flow, change the mechanism) |
-| A3 | `innerHTML` string assembly with manual `escaped()` | React (pinned stack); default escaping plus explicit link whitelist. The upstream escaping *semantics* carry over, not the code |
-| A4 | Hand-rolled markdown subset | Keep a minimal hand-rolled subset initially (matches upstream scope: headings, lists, quotes, fences, bold/italic, links, inline code); revisit a vetted library only if F5 needs richer evidence rendering |
-| A5 | Poll intervals 1500/3000 ms | Spec values: 1 s during active/waiting runs, backoff when hidden/disconnected |
-| A6 | Project selection persisted in `localStorage` | Persist per-user selection server-side (app settings) so it survives browsers/devices |
-| A7 | Unread/pending state in `localStorage` | Server-authoritative event history; UI derives state from the event stream (DB remains authoritative per spec) |
-| A8 | Queue-vs-send label switching | Keep the composer states; port adds explicit command approval UI (F4) which upstream lacks |
+| #   | Upstream                                             | Port adaptation                                                                                                                                                                                             |
+| --- | ---------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| A1  | Full board/card re-fetch polling                     | Cursor-based `GET /runs/{id}/events?after={seq}&limit={n}`; resync from fresh state snapshot when a cursor expires (technical spec)                                                                         |
+| A2  | Bearer token in `localStorage` + `?token=*** handoff | HttpOnly, SameSite=Strict cookies; server-side hashed tokens; CSRF protection on cookie-backed mutations (F1). 401 → login screen (keep the flow, change the mechanism)                                     |
+| A3  | `innerHTML` string assembly with manual `escaped()`  | React (pinned stack); default escaping plus explicit link whitelist. The upstream escaping _semantics_ carry over, not the code                                                                             |
+| A4  | Hand-rolled markdown subset                          | Keep a minimal hand-rolled subset initially (matches upstream scope: headings, lists, quotes, fences, bold/italic, links, inline code); revisit a vetted library only if F5 needs richer evidence rendering |
+| A5  | Poll intervals 1500/3000 ms                          | Spec values: 1 s during active/waiting runs, backoff when hidden/disconnected                                                                                                                               |
+| A6  | Project selection persisted in `localStorage`        | Persist per-user selection server-side (app settings) so it survives browsers/devices                                                                                                                       |
+| A7  | Unread/pending state in `localStorage`               | Server-authoritative event history; UI derives state from the event stream (DB remains authoritative per spec)                                                                                              |
+| A8  | Queue-vs-send label switching                        | Keep the composer states; port adds explicit command approval UI (F4) which upstream lacks                                                                                                                  |
 
 ### REJECT (do not carry over)
 
-| # | Upstream behavior | Reason |
-| --- | --- | --- |
-| R1 | Token in `localStorage` and URL query handoff | XSS-exfiltratable and leaks via history/referrer; replaced by A2 cookie sessions |
-| R2 | Bearer `Authorization` header API auth | Spec mandates cookie sessions + CSRF for the loopback UI |
-| R3 | Pairing screen, QR flow, `window.BuroRemote`, relay.js, relay-crypto.js | Remote/relay interoperability is post-M0 (backlog R1/later); M0 is local-first with host-provisioned accounts |
-| R4 | `/portrait/` avatar proxy, server-driven `data-theme` | Out of M0 scope; revisit with desktop parity work (A3 milestone) |
-| R5 | Full innerHTML re-render each poll | Performance, accessibility and focus-loss issues; React state updates replace it |
-| R6 | Russian UI strings/comments | Port UI is English per spec ("An English responsive board") |
+| #   | Upstream behavior                                                       | Reason                                                                                                        |
+| --- | ----------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------- |
+| R1  | Token in `localStorage` and URL query handoff                           | XSS-exfiltratable and leaks via history/referrer; replaced by A2 cookie sessions                              |
+| R2  | Bearer `Authorization` header API auth                                  | Spec mandates cookie sessions + CSRF for the loopback UI                                                      |
+| R3  | Pairing screen, QR flow, `window.BuroRemote`, relay.js, relay-crypto.js | Remote/relay interoperability is post-M0 (backlog R1/later); M0 is local-first with host-provisioned accounts |
+| R4  | `/portrait/` avatar proxy, server-driven `data-theme`                   | Out of M0 scope; revisit with desktop parity work (A3 milestone)                                              |
+| R5  | Full innerHTML re-render each poll                                      | Performance, accessibility and focus-loss issues; React state updates replace it                              |
+| R6  | Russian UI strings/comments                                             | Port UI is English per spec ("An English responsive board")                                                   |
 
 ## Same-origin prototype (F0 evidence)
 
@@ -94,6 +94,40 @@ proves the delivery path F1/F2 build on:
 
 F2 replaces the shell with the real board; the spike's decision table above
 is the binding input for that work.
+
+## Board + retry prototype (F0 evidence, review item 11)
+
+The client now carries a small SYNTHETIC board prototype
+(`src/client/BoardSpike.tsx`) plus a spike-only endpoint
+(`POST /api/v1/spike/sync`, `src/server/routes/spike.ts`) that exercises
+the kept patterns end to end:
+
+- **K6 (representative interaction):** cards are semantic `<button>`
+  elements; clicking a card moves it between the Backlog and Done
+  columns (Playwright-verified).
+- **K4 (idempotent retry with stable request identity):** "Sync" submits
+  with `crypto.randomUUID()`; the endpoint deterministically fails the
+  first attempt (retryable 503 envelope — the lost-response situation
+  K4 exists for). "Retry" re-sends the SAME requestId; the server
+  applies the update exactly once and repeats return the original
+  result (`applied: false, duplicate: true`). Key reuse with a
+  different intent is a 409.
+- **K2 (disabled during mutation):** the action button is disabled
+  while the sync is in flight.
+- **K8 (inline error strip + recovery):** a failed sync shows the
+  retryable message and the truncated request identity; retry recovers
+  visibly ("Synced" + applied counter).
+
+Playwright (`tests/e2e/board-spike.spec.ts`, compiled server) asserts:
+the retry resolves to ONE logical update (applied counter = 1), the UI
+recovers, both attempts carry the same requestId, and every request
+uses the app origin. jsdom component tests
+(`tests/unit/client-app.test.tsx`) and endpoint integration tests
+(`tests/integration/spike-sync.test.ts`) cover the same contract.
+
+Attribution: behavioral patterns only (no upstream code copied). The
+full board arrives with F2, which removes this prototype and its spike
+endpoint together; the decision table above is the binding input.
 
 ## Attribution
 

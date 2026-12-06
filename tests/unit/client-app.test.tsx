@@ -11,6 +11,7 @@ import { describe, it, expect, afterEach, beforeEach, vi } from 'vitest';
 import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { App } from '../../src/client/App.js';
+import { BoardSpike } from '../../src/client/BoardSpike.js';
 
 // React 19 requires the act-environment flag for act() to run cleanly.
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -183,5 +184,188 @@ describe('main.tsx bootstrap', () => {
     await expect(import('../../src/client/main.js')).rejects.toThrow(
       /Root container #root not found/,
     );
+  });
+});
+
+// ---------------------------------------------------------------------------
+// BoardSpike (F0 review item 11): synthetic board + idempotent retry.
+// ---------------------------------------------------------------------------
+
+function renderBoardSpike(): void {
+  root = createRoot(container);
+  act(() => {
+    root?.render(createElement(BoardSpike));
+  });
+}
+
+interface SyncCall {
+  url: string;
+  body: Record<string, unknown>;
+}
+
+/** Stub fetch, routing every call through the scripted handler. */
+function stubFetchRecording(
+  handler: (body: Record<string, unknown>, callNumber: number) => Response | Promise<Response>,
+): SyncCall[] {
+  const calls: SyncCall[] = [];
+  vi.stubGlobal('fetch', (async (input: unknown, init?: { body?: string }): Promise<Response> => {
+    const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+    calls.push({ url: String(input), body });
+    return handler(body, calls.length);
+  }) as unknown as typeof fetch);
+  return calls;
+}
+
+function clickTestId(testId: string): void {
+  const element = container.querySelector(`[data-testid="${testId}"]`);
+  expect(element, `element ${testId} not found`).toBeTruthy();
+  act(() => {
+    element?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+  });
+}
+
+describe('BoardSpike representative interaction (K6)', () => {
+  it('renders the synthetic board and moves a card on click', () => {
+    renderBoardSpike();
+    // card-1 starts in Backlog.
+    expect(
+      container.querySelector('[data-testid="column-Backlog"] [data-testid="card-card-1"]'),
+    ).not.toBeNull();
+    clickTestId('card-card-1');
+    // The representative interaction moved it to Done.
+    expect(
+      container.querySelector('[data-testid="column-Done"] [data-testid="card-card-1"]'),
+    ).not.toBeNull();
+    expect(
+      container.querySelector('[data-testid="column-Backlog"] [data-testid="card-card-1"]'),
+    ).toBeNull();
+    // Moving it again returns it to Backlog.
+    clickTestId('card-card-1');
+    expect(
+      container.querySelector('[data-testid="column-Backlog"] [data-testid="card-card-1"]'),
+    ).not.toBeNull();
+  });
+});
+
+describe('BoardSpike failed-request-then-retry (K4/K2/K8)', () => {
+  it('shows the error strip, retries the SAME requestId and recovers to one applied update', async () => {
+    const calls = stubFetchRecording((body, callNumber) => {
+      // Deterministic spike semantics: first attempt fails, retry applies.
+      if (callNumber === 1) {
+        return jsonResponse(
+          { code: 'transient_failure', message: 'simulated transient failure' },
+          false,
+          503,
+        )();
+      }
+      return jsonResponse({ requestId: body.requestId, applied: true, duplicate: false })();
+    });
+
+    renderBoardSpike();
+    clickTestId('sync-button');
+    await flush();
+
+    // K8: inline error strip with the retryable message + request identity.
+    const errorText = container.querySelector('[data-testid="sync-error"]')?.textContent ?? '';
+    expect(errorText).toContain('simulated transient failure');
+    expect(errorText).toContain('request ');
+
+    clickTestId('retry-button');
+    await flush();
+
+    // Visible recovery + exactly one applied update (K4).
+    expect(container.querySelector('[data-testid="sync-status"]')?.textContent).toContain('Synced');
+    expect(container.querySelector('[data-testid="sync-count"]')?.textContent).toContain(
+      'Applied updates: 1',
+    );
+
+    // Stable request identity: both attempts carried the SAME requestId,
+    // sent same-origin (relative URL) to the spike endpoint.
+    expect(calls).toHaveLength(2);
+    expect(calls[0].url).toBe('/api/v1/spike/sync');
+    expect(calls[1].url).toBe('/api/v1/spike/sync');
+    expect(calls[1].body.requestId).toBe(calls[0].body.requestId);
+    expect(typeof calls[0].body.requestId).toBe('string');
+    expect((calls[0].body.requestId as string).length).toBeGreaterThan(0);
+  });
+
+  it('never increments the applied counter for a duplicate replay', async () => {
+    stubFetchRecording((_body, callNumber) => {
+      if (callNumber === 1) {
+        return jsonResponse({ code: 'transient_failure', message: 'failed' }, false, 503)();
+      }
+      // Server returns the ORIGINAL result (duplicate: true, applied: false).
+      return jsonResponse({ requestId: 'x', applied: false, duplicate: true })();
+    });
+
+    renderBoardSpike();
+    clickTestId('sync-button');
+    await flush();
+    clickTestId('retry-button');
+    await flush();
+
+    expect(container.querySelector('[data-testid="sync-status"]')?.textContent).toContain('Synced');
+    expect(container.querySelector('[data-testid="sync-count"]')?.textContent).toContain(
+      'Applied updates: 0',
+    );
+  });
+
+  it('falls back to the status message when the error payload has none (and json() rejects)', async () => {
+    stubFetchRecording(() => {
+      return {
+        ok: false,
+        status: 503,
+        json: async (): Promise<unknown> => {
+          throw new Error('no body');
+        },
+      } as unknown as Response;
+    });
+
+    renderBoardSpike();
+    clickTestId('sync-button');
+    await flush();
+
+    expect(container.querySelector('[data-testid="sync-error"]')?.textContent).toContain(
+      'API returned 503',
+    );
+  });
+
+  it('shows "unreachable" for non-Error rejections', async () => {
+    vi.stubGlobal('fetch', (async (): Promise<Response> => {
+      // biome-ignore lint: deliberately rejecting with a non-Error
+      throw 'network down';
+    }) as unknown as typeof fetch);
+
+    renderBoardSpike();
+    clickTestId('sync-button');
+    await flush();
+
+    expect(container.querySelector('[data-testid="sync-error"]')?.textContent).toContain(
+      'unreachable',
+    );
+  });
+
+  it('disables the action while the mutation is in flight (K2)', async () => {
+    let resolveFetch: ((value: Response) => void) | undefined;
+    vi.stubGlobal(
+      'fetch',
+      (() =>
+        new Promise<Response>((resolve) => {
+          resolveFetch = resolve;
+        })) as unknown as typeof fetch,
+    );
+
+    renderBoardSpike();
+    clickTestId('sync-button');
+
+    const syncingButton = container.querySelector(
+      '[data-testid="sync-button"]',
+    ) as HTMLButtonElement;
+    expect(syncingButton.disabled).toBe(true);
+    expect(syncingButton.textContent).toContain('Syncing');
+
+    resolveFetch?.(await jsonResponse({ requestId: 'r', applied: true, duplicate: false })());
+    await flush();
+    expect(container.querySelector('[data-testid="sync-status"]')?.textContent).toContain('Synced');
   });
 });

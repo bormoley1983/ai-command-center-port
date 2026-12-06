@@ -460,3 +460,43 @@ checker. All three gaps closed:
   - E2E chromium 2/2 through the new `build && npm start` webServer.
 - **Gates:** 271 tests; static-assets.ts 95.0/94.1; total 98.0/95.4;
   lint/typecheck/format clean; build + smoke:dist pass.
+
+## Second review — item 11: board + retry prototype
+
+- **Synthetic board (K6):** `src/client/BoardSpike.tsx` renders two
+  columns with three synthetic cards as semantic `<button>` elements;
+  clicking a card moves it between columns (the representative
+  interaction). Rendered inside the app shell.
+- **Idempotent retry (K4):** `POST /api/v1/spike/sync`
+  (`src/server/routes/spike.ts`, spike-only, removed with F2) records
+  the intent on the first attempt and fails it with a retryable 503
+  envelope (the lost-response situation); a retry with the SAME
+  requestId applies exactly once; repeats return the original result
+  (`applied: false, duplicate: true`); key reuse with a different
+  intent is a 409. The client retry re-sends the same
+  `crypto.randomUUID()` identity; the applied counter increments once.
+- **K2/K8:** the action button is disabled in flight; failures show an
+  inline error strip with the retryable message + truncated request
+  identity, and recovery is visible ("Synced").
+- **Verification:** Playwright `tests/e2e/board-spike.spec.ts`
+  (compiled server): card interaction, fail→retry recovery, applied
+  counter = 1 (single logical update), both attempts carry the same
+  requestId, all requests same-origin. jsdom component tests +
+  endpoint integration tests cover the same contract (59 targeted
+  tests green).
+- **Latent bug found and fixed (Fastify error-handler ordering):**
+  item 11's validation test exposed that plugin-registered routes were
+  NOT using the server's error handler — Fastify 5.12.8 compiles plugin
+  routes immediately on `await server.register(...)`, and route contexts
+  capture the error handler at compile time, so the handler installed
+  AFTER route registration never applied to plugin routes (verified
+  with minimal A/B repros: await-register + handler-last → default
+  serialization; handler-first or no-await → custom handler). The
+  common error handler is now installed BEFORE `registerRoutes`, so
+  every route (health, api, spike, and future F1+ routes) maps
+  expected/unexpected errors to the shared envelope. The spike-sync
+  validation test pins the regression (it failed before the fix).
+- **Framework behavior pinned:** Fastify 5 strips unknown body
+  properties during schema compilation (`additionalProperties: false`
+  does not reject them); the test documents this instead of asserting
+  a rejection Fastify does not perform.
