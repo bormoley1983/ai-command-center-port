@@ -73,18 +73,20 @@ afterEach(() => {
 });
 
 describe('migration v3', () => {
-  it('applies the board-projects migration and bumps the schema marker', () => {
-    const marker = app
-      .statement<{ value: string }>("SELECT value FROM app_meta WHERE key = 'schema_version'")
-      .get()!;
-    expect(marker.value).toBe('3');
+  it('applies the board-projects migration (the marker reflects the latest version)', () => {
     const record = app
       .statement<{ version: number; name: string }>(
         'SELECT version, name FROM schema_migrations WHERE version = 3',
       )
       .get()!;
     expect(record.name).toBe('board-projects');
-    // The table is queryable.
+    // The marker tracks the LATEST applied migration (v4 board-state
+    // follows v3 in the registry), never disagreeing with schema_migrations.
+    const marker = app
+      .statement<{ value: string }>("SELECT value FROM app_meta WHERE key = 'schema_version'")
+      .get()!;
+    expect(marker.value).toBe('4');
+    // The projects table is queryable.
     expect(app.statement<{ c: number }>('SELECT COUNT(*) AS c FROM projects').get()!.c).toBe(0);
   });
 });

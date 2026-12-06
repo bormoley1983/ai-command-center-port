@@ -36,6 +36,7 @@
  */
 import { accessSync, constants, existsSync, statSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
+import { appendEvent } from '../board/events.js';
 import { config } from '../config.js';
 import {
   probeCanonicalIdentity,
@@ -44,6 +45,7 @@ import {
   type CapabilityResult,
 } from '../capabilities/index.js';
 import type { AppDatabase } from '../db/database.js';
+import { withWriteTransaction } from '../db/transaction.js';
 import {
   duplicateAliasError,
   duplicateRootError,
@@ -131,6 +133,12 @@ export interface RegisterProjectDeps {
    * permissions do.
    */
   isReadable?: (path: string) => boolean;
+  /**
+   * Who performs the registration (recorded on the `project.registered`
+   * event; the route layer passes the session username). Defaults to
+   * 'system' for host-context callers.
+   */
+  actor?: string;
 }
 
 /**
@@ -226,17 +234,16 @@ export function registerProject(
   const gitDetected = detectGit(canonical) ? 1 : 0;
   const registeredAt = (deps.now?.() ?? new Date()).toISOString();
 
-  app.db.exec('BEGIN IMMEDIATE');
-  try {
+  return withWriteTransaction(app, () => {
     // Root facts first (identity), then the display name.
-    const rows = app.statement<ProjectRow>(`SELECT root_path AS rootPath FROM projects`).all();
+    const rows = app
+      .statement<{ rootPath: string }>('SELECT root_path AS rootPath FROM projects')
+      .all();
     for (const row of rows) {
       if (pathsEqual(canonical, row.rootPath)) {
-        app.db.exec('ROLLBACK');
         throw duplicateRootError();
       }
       if (pathsOverlap(canonical, row.rootPath)) {
-        app.db.exec('ROLLBACK');
         throw overlappingRootError();
       }
     }
@@ -244,7 +251,6 @@ export function registerProject(
       .statement<{ id: number }>('SELECT id FROM projects WHERE alias = ?')
       .get(alias);
     if (aliasRow !== undefined) {
-      app.db.exec('ROLLBACK');
       throw duplicateAliasError(alias);
     }
 
@@ -254,25 +260,28 @@ export function registerProject(
          VALUES (?, ?, ?, ?, 1)`,
       )
       .run(alias, canonical, gitDetected, registeredAt);
-    app.db.exec('COMMIT');
+    const projectId = Number(result.lastInsertRowid);
+    // State and events together (technical specification "event records"):
+    // the registration event lands in the SAME transaction as the row.
+    appendEvent(
+      app,
+      {
+        type: 'project.registered',
+        actor: deps.actor ?? 'system',
+        payload: { projectId, alias, rootPath: canonical, gitDetected: gitDetected === 1 },
+      },
+      { now: deps.now },
+    );
 
     return {
-      id: Number(result.lastInsertRowid),
+      id: projectId,
       alias,
       rootPath: canonical,
       gitDetected: gitDetected === 1,
       registeredAt,
       revision: 1,
     };
-  } catch (err) {
-    try {
-      app.db.exec('ROLLBACK');
-    } catch {
-      // The transaction may already be aborted (constraint violation);
-      // rolling back a failed BEGIN is a no-op (F0/F1 pattern).
-    }
-    throw err;
-  }
+  });
 }
 
 /** All registered projects, ordered by alias (stable board order). */

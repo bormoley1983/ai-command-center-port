@@ -11,7 +11,7 @@
  */
 import type { Migration } from './migrations.js';
 import { authMigration } from './migrations-auth.js';
-import { boardProjectsMigration } from './migrations-board.js';
+import { boardProjectsMigration, boardStateMigration } from './migrations-board.js';
 
 export const baselineMigration: Migration = {
   version: 1,
@@ -33,4 +33,5 @@ export const allMigrations: readonly Migration[] = [
   baselineMigration,
   authMigration,
   boardProjectsMigration,
+  boardStateMigration,
 ];
