@@ -14,6 +14,8 @@ Baseline: [develop at 7880cac](https://github.com/bormoley1983/ai-command-center
 | M1-5 | M1b | [Combined review and apply](m1-5-team-integration.md) depends on M1-4 and the M0 review and apply pipeline. |
 | M1-6 | Both | [Release verification](m1-6-release-evidence.md) runs separately at M1a and M1b. Both checkpoints require M0 acceptance. |
 
+M1-0's deliverables — the seam matrix, fixture inventory, decision records and the readiness/gating map — live in [m1-0/](../m1-0/) and are updated as M0 seams land (verify each named seam against merged code before use).
+
 Use task IDs for branches, acceptance checks and evidence. The suffixes in M1-1a/b/c identify the three A1 implementation tasks. M1-4 and M1-5 share an integration checkpoint contract. Land that contract with scheduler tests against a fake integration port, then wire real integration before enabling dependent workers.
 
 ## Shared implementation rules
