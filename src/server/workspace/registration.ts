@@ -37,7 +37,6 @@
 import { accessSync, constants, existsSync, statSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { appendEvent } from '../board/events.js';
-import { config } from '../config.js';
 import {
   probeCanonicalIdentity,
   probeCaseSensitivity,
@@ -115,10 +114,21 @@ function toRecord(row: ProjectRow): ProjectRecord {
 
 /**
  * The application's private data directory: the directory holding the
- * configured database. Projects may never overlap it in any direction.
+ * ACTIVE database. Projects may never overlap it in any direction.
+ *
+ * Derived from the database in use — NOT from config.dbPath — because
+ * createServer may open an override path or a shared instance (F2 review
+ * finding 6): a service started with an override must guard ITS actual
+ * database directory, not the configured default.
+ *
+ * An in-memory database has no persistent private directory (nothing on
+ * disk to protect): returns null and the overlap guard is skipped.
  */
-export function defaultPrivateDataDir(): string {
-  return dirname(resolve(config.dbPath));
+export function privateDataDirFor(db: AppDatabase): string | null {
+  if (db.path === ':memory:') {
+    return null;
+  }
+  return dirname(resolve(db.path));
 }
 
 export interface RegisterProjectDeps {
@@ -225,9 +235,14 @@ export function registerProject(
   }
 
   // Private data directory guard — ANY overlap direction (itself, inside,
-  // or an ancestor containing it) would expose app-private state.
-  const privateDir = canonicalizeLenient(deps.privateDataDir ?? defaultPrivateDataDir());
-  if (pathsOverlap(canonical, privateDir)) {
+  // or an ancestor containing it) would expose app-private state. The
+  // protected directory is derived from the ACTIVE database (deps
+  // override for tests); an in-memory database has nothing to protect.
+  const privateDir =
+    deps.privateDataDir !== undefined
+      ? canonicalizeLenient(deps.privateDataDir)
+      : privateDataDirFor(app);
+  if (privateDir !== null && pathsOverlap(canonical, privateDir)) {
     throw privateDataDirectoryError();
   }
 
@@ -301,11 +316,39 @@ export function getProject(app: AppDatabase, id: number): ProjectRecord | undefi
  * filesystem probes are scoped to the project directory — results are
  * only valid for that volume/settings (CapabilityResult.probedIn).
  * Fail-closed: an unproven probe disables the dependent feature surface.
+ *
+ * READ-ONLY contract (F2 review finding 5): a root that was moved or
+ * deleted after registration is reported as unproven with an explicit
+ * detail — the probes never recreate workspace directories (a detail GET
+ * must not resurrect a deleted root).
  */
 export function projectCapabilitySnapshot(rootPath: string): CapabilityResult[] {
+  const rootAvailable = directoryExists(rootPath);
   return [
     probeGit(),
-    probeCanonicalIdentity({ dir: rootPath }),
-    probeCaseSensitivity({ dir: rootPath }),
+    rootAvailable
+      ? probeCanonicalIdentity({ dir: rootPath })
+      : unavailableWorkspaceResult('fs.canonical-identity', rootPath),
+    rootAvailable
+      ? probeCaseSensitivity({ dir: rootPath })
+      : unavailableWorkspaceResult('fs.case-sensitivity', rootPath),
   ];
+}
+
+/** True when rootPath is an existing directory (stat, no throw). */
+function directoryExists(path: string): boolean {
+  try {
+    return statSync(path).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+function unavailableWorkspaceResult(id: string, rootPath: string): CapabilityResult {
+  return {
+    id,
+    category: 'filesystem',
+    status: 'unproven',
+    detail: `workspace root unavailable (${rootPath} moved or deleted); not recreated — workspace-scoped capabilities stay disabled`,
+  };
 }

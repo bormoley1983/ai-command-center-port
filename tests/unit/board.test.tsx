@@ -383,6 +383,58 @@ describe('empty state + registration', () => {
   });
 });
 
+describe('Add project action (F2 review finding 1)', () => {
+  beforeEach(() => {
+    state = {
+      projects: [projectA],
+      cardsByProject: { 1: [] },
+      detailByProject: { 1: detailA },
+      cardById: {},
+    };
+  });
+
+  it('registers a second project without dropping to the API', async () => {
+    renderBoard();
+    await settle();
+    // The form is hidden once a project exists; the action reveals it.
+    expect(byTestId('registration-panel')).toBeNull();
+    expect(byTestId('add-project-button')).not.toBeNull();
+    click('add-project-button');
+    expect(byTestId('registration-panel')).not.toBeNull();
+    expect(byTestId('add-project-button')).toBeNull();
+
+    setInput('reg-path', 'D:/DEV/beta-dir');
+    setInput('reg-alias', 'Beta Dir');
+    click('register-button');
+    await settle();
+
+    // The POST carried the new workspace; the picker now has two
+    // projects and the freshly registered one is selected.
+    const post = calls.find(
+      (call) => call.url === '/api/v1/projects' && call.init?.method === 'POST',
+    );
+    expect(post).toBeDefined();
+    expect(JSON.parse(String(post?.init?.body))).toEqual({
+      path: 'D:/DEV/beta-dir',
+      alias: 'Beta Dir',
+    });
+    const select = byTestId('project-select') as HTMLSelectElement;
+    expect(select.options).toHaveLength(2);
+    expect(select.value).toBe('101');
+    expect(text('project-root')).toBe('D:/DEV/beta-dir');
+  });
+
+  it('closes the form again on Cancel', async () => {
+    renderBoard();
+    await settle();
+    click('add-project-button');
+    expect(byTestId('registration-panel')).not.toBeNull();
+    click('cancel-register-button');
+    expect(byTestId('registration-panel')).toBeNull();
+    expect(byTestId('add-project-button')).not.toBeNull();
+  });
+});
+
 describe('project picker + strategy strip', () => {
   beforeEach(() => {
     state = {
@@ -421,6 +473,48 @@ describe('project picker + strategy strip', () => {
     setSelect('project-select', '2');
     await settle();
     expect(text('git-badge')).toBe('Not a Git repository');
+  });
+
+  it('hides controls of the previous project while the new one loads (F2 review finding 2)', async () => {
+    state = {
+      projects: [projectA, projectB],
+      cardsByProject: {
+        1: [card({ id: 10, title: 'Alpha Card' })],
+        2: [card({ id: 30, projectId: 2, title: 'Beta Card' })],
+      },
+      detailByProject: {
+        1: detailA,
+        2: {
+          project: projectB,
+          exclusions: detailA.exclusions,
+          capabilities: detailA.capabilities,
+        },
+      },
+      cardById: {},
+      deferCardListsFor: 2,
+    };
+    renderBoard();
+    await settle();
+    expect(byTestId('card-10')).not.toBeNull();
+
+    setSelect('project-select', '2');
+    await flush();
+    // Project 2's card list is pending: NO stale controls from project 1
+    // stay usable while the new record loads (or fails to load).
+    expect(byTestId('card-10')).toBeNull();
+    expect(byTestId('card-30')).toBeNull();
+    expect(byTestId('project-strip')).toBeNull();
+    expect(byTestId('project-loading')).not.toBeNull();
+
+    // Resolve project 2's deferred card list.
+    const resolvers = pendingCardResolvers;
+    pendingCardResolvers = [];
+    for (const resolve of resolvers) {
+      resolve([card({ id: 30, projectId: 2, title: 'Beta Card' })]);
+    }
+    await settle();
+    expect(byTestId('card-30')).not.toBeNull();
+    expect(byTestId('project-loading')).toBeNull();
   });
 });
 
@@ -880,7 +974,49 @@ describe('event-driven refresh (A7)', () => {
     expect(cardsCallsAfter).toBeGreaterThan(cardsCallsBefore);
   });
 
-  it('swallows a failed refresh (board view) and keeps rendering', async () => {
+  it('reloads the project list on a project.registered event (F2 review finding 3)', async () => {
+    // A registration from ANOTHER tab/host must become visible without
+    // a manual reload: the event handler refetches the project list.
+    state = {
+      projects: [projectA],
+      cardsByProject: { 1: [] },
+      detailByProject: { 1: detailA },
+      cardById: {},
+      eventPages: [
+        {
+          events: [
+            {
+              seq: 1,
+              eventId: 'evt-reg',
+              type: 'project.registered',
+              version: 1,
+              occurredAt: '2026-06-01T12:00:00.000Z',
+              actor: 'other-tab',
+              payload: { projectId: 2 },
+            },
+          ],
+          nextCursor: 1,
+        },
+      ],
+    };
+    renderBoard();
+    await settle();
+    expect((byTestId('project-select') as HTMLSelectElement).options).toHaveLength(1);
+
+    // Another tab registers project B; the poll delivers its event and
+    // the handler reloads the list.
+    state.projects = [projectA, projectB];
+    act(() => {
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    });
+    await settle();
+    expect((byTestId('project-select') as HTMLSelectElement).options).toHaveLength(2);
+  });
+
+  it('keeps rendering when the board refresh fails (the poller holds the cursor)', async () => {
     state = {
       projects: [projectA],
       cardsByProject: { 1: [card({ id: 10, title: 'Card Ten' })] },
@@ -891,8 +1027,9 @@ describe('event-driven refresh (A7)', () => {
     await settle();
     expect(byTestId('card-10')).not.toBeNull();
 
-    // Now the refresh's detail fetch fails: the refresh catch swallows
-    // it (last rendered state stays) and the board keeps rendering.
+    // The refresh's detail fetch fails: the STRICT refresh propagates to
+    // the poller, which holds the cursor and re-delivers the same events;
+    // the last rendered state stays (F2 review finding 3).
     state.failures = { '/api/v1/projects/1': 500 };
     state.eventPages = [eventPage];
     act(() => {
@@ -905,7 +1042,7 @@ describe('event-driven refresh (A7)', () => {
     expect(byTestId('card-10')).not.toBeNull();
   });
 
-  it('swallows a failed refresh (card view) and keeps the card screen', async () => {
+  it('keeps the card screen when the card refresh fails (the poller holds the cursor)', async () => {
     state = {
       projects: [projectA],
       cardsByProject: { 1: [card({ id: 10, title: 'Card Ten' })] },
@@ -918,8 +1055,9 @@ describe('event-driven refresh (A7)', () => {
     await settle();
     expect(byTestId('card-detail')).not.toBeNull();
 
-    // Now the refresh's card fetch fails: the refresh catch swallows it
-    // (last rendered state stays) and the card screen keeps rendering.
+    // The refresh's card fetch fails: the strict refresh propagates to
+    // the poller (cursor held, same events re-delivered); the card
+    // screen keeps its last rendered state.
     state.failures = { '/api/v1/cards/10': 500 };
     state.eventPages = [eventPage];
     act(() => {

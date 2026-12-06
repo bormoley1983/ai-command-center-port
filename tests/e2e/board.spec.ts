@@ -23,6 +23,7 @@ import { randomUUID } from 'node:crypto';
 import { signIn } from './helpers.js';
 import {
   createGitProject,
+  createNonGitProject,
   createSandbox,
   gitAvailable,
   type GitProjectFixture,
@@ -49,13 +50,16 @@ test.afterEach(() => {
  * Ensures a project is selected: registers the Git fixture through the
  * form when the board is empty (fresh database / first attempt), else
  * selects the existing project (retry / later tests in this file).
+ * Returns the SELECTED project's alias (retry-safe: the retry path
+ * discovers it from the picker instead of assuming a registration).
  */
-async function ensureGitProjectSelected(page: import('@playwright/test').Page): Promise<void> {
+async function ensureGitProjectSelected(page: import('@playwright/test').Page): Promise<string> {
   const panel = page.getByTestId('registration-panel');
   const picker = page.getByTestId('project-select');
   if (await panel.isVisible()) {
+    const alias = `e2e-git-${randomUUID().slice(0, 8)}`;
     await page.getByTestId('reg-path').fill(gitProject.path);
-    await page.getByTestId('reg-alias').fill(`e2e-git-${randomUUID().slice(0, 8)}`);
+    await page.getByTestId('reg-alias').fill(alias);
     await page.getByTestId('register-button').click();
     await expect(picker).toBeVisible({ timeout: 15_000 });
   } else {
@@ -63,11 +67,17 @@ async function ensureGitProjectSelected(page: import('@playwright/test').Page): 
     await picker.selectOption({ index: 0 });
   }
   await expect(page.getByTestId('project-strip')).toBeVisible({ timeout: 15_000 });
+  // The selected project's alias (picker option label).
+  const selectedId = await picker.inputValue();
+  const option = picker.locator(`option[value="${selectedId}"]`);
+  return ((await option.textContent()) ?? '').trim();
 }
 
-test('registers the Git fixture through the form and shows it on the board', async ({ page }) => {
+test('registers a Git fixture AND a non-Git directory through the UI (F2 review finding 1)', async ({
+  page,
+}) => {
   await signIn(page);
-  await ensureGitProjectSelected(page);
+  const gitAlias = await ensureGitProjectSelected(page);
 
   // The registered fixture is the selected project; the strategy strip
   // recognises it as a Git repository.
@@ -76,6 +86,28 @@ test('registers the Git fixture through the form and shows it on the board', asy
   // The presented exclusions cover .git (the fixture's version-control
   // metadata is excluded from any future snapshot scope).
   await expect(page.getByTestId('exclusions')).toContainText('.git');
+
+  // A SECOND workspace registers through the Add project action — no
+  // API detour (F2 review finding 1: the form must stay reachable).
+  const nonGit = createNonGitProject(sandbox, 3);
+  await page.getByTestId('add-project-button').click();
+  await expect(page.getByTestId('registration-panel')).toBeVisible({ timeout: 15_000 });
+  await page.getByTestId('reg-path').fill(nonGit.path);
+  await page.getByTestId('reg-alias').fill(`e2e-plain-${randomUUID().slice(0, 8)}`);
+  await page.getByTestId('register-button').click();
+
+  // The freshly registered project is selected; the strip recognises it
+  // as non-Git.
+  await expect(page.getByTestId('project-root')).toContainText('non-git-3', {
+    timeout: 15_000,
+  });
+  await expect(page.getByTestId('git-badge')).toHaveText('Not a Git repository');
+
+  // Switching back to the Git fixture restores its strategy (both
+  // registrations coexist in the picker).
+  await page.getByTestId('project-select').selectOption({ label: gitAlias });
+  await expect(page.getByTestId('git-badge')).toHaveText('Git repository', { timeout: 15_000 });
+  await expect(page.getByTestId('project-root')).toContainText('e2e-board-');
 });
 
 test('creates a card, opens it, runs an attempt, and returns to the board', async ({ page }) => {

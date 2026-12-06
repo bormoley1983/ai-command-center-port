@@ -308,4 +308,103 @@ describe('useEventPolling', () => {
     // The catch guard discards the rejection: no disconnected status.
     expect(onStatus).not.toHaveBeenCalled();
   });
+
+  it('holds the cursor and re-delivers when onEvents rejects (F2 review finding 3)', async () => {
+    // A failed APPLY (e.g. the view refresh failed) must not strand the
+    // board: the cursor stays put and the SAME page is re-delivered at
+    // the active interval until the apply succeeds.
+    const onEvents = vi
+      .fn<(events: EventRecord[]) => Promise<void>>()
+      .mockRejectedValueOnce(new Error('refresh failed'))
+      .mockResolvedValue(undefined);
+    const poll = vi
+      .fn<() => Promise<EventPage>>()
+      .mockResolvedValueOnce(page([event(1)], 1)) // mount tick: apply fails
+      .mockResolvedValueOnce(page([event(1)], 1)) // retry: same cursor, same page
+      .mockResolvedValueOnce(page([event(2)], 2)); // after success: advances
+    render({ poll, isActive: () => false, onEvents, onStatus: vi.fn() });
+
+    // The mount tick's apply failed; the cursor stayed at 0.
+    await settleTick();
+    expect(onEvents).toHaveBeenCalledTimes(1);
+
+    // Retry at the ACTIVE interval — same cursor, same events.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(ACTIVE_POLL_MS);
+    });
+    expect(poll).toHaveBeenCalledTimes(2);
+    expect(poll).toHaveBeenLastCalledWith(0, 100);
+    expect(onEvents).toHaveBeenCalledTimes(2);
+
+    // The apply succeeded: the cursor advanced and the next page flows.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(IDLE_POLL_MS);
+    });
+    expect(poll).toHaveBeenLastCalledWith(1, 100);
+    expect(onEvents).toHaveBeenCalledTimes(3);
+  });
+
+  it('keeps a single poll in flight (F2 review finding 4)', async () => {
+    // Two concurrent polls could read the same cursor and a late
+    // response could move the cursor backwards — only one request is
+    // allowed in flight; a visibility change during it applies at the
+    // end of the tick.
+    let resolvePoll: ((value: EventPage) => void) | undefined;
+    const poll = vi.fn(
+      () =>
+        new Promise<EventPage>((resolve) => {
+          resolvePoll = resolve;
+        }),
+    );
+    render({ poll, isActive: () => false, onEvents: vi.fn(), onStatus: vi.fn() });
+
+    // The mount tick is in flight (poll pending).
+    expect(poll).toHaveBeenCalledTimes(1);
+
+    // A visibility change during the flight must NOT start a second poll.
+    act(() => {
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(poll).toHaveBeenCalledTimes(1);
+
+    // Resolve the in-flight poll: the pending reschedule applies at the
+    // end of the tick — exactly ONE follow-up poll, never two.
+    resolvePoll?.(page([], 0));
+    await settleTick();
+    expect(poll).toHaveBeenCalledTimes(1);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(IDLE_POLL_MS);
+    });
+    expect(poll).toHaveBeenCalledTimes(2);
+  });
+
+  it('applies an active-state flip made during a poll at the end of the tick (F2 review finding 4)', async () => {
+    let resolvePoll: ((value: EventPage) => void) | undefined;
+    const poll = vi.fn(
+      () =>
+        new Promise<EventPage>((resolve) => {
+          resolvePoll = resolve;
+        }),
+    );
+    const base = { poll, onEvents: vi.fn(), onStatus: vi.fn() };
+    render({ ...base, isActive: () => false, activeSignal: 0 });
+    expect(poll).toHaveBeenCalledTimes(1);
+
+    // The active-state flip arrives while the poll is in flight: no
+    // second request starts now...
+    rerender({ ...base, isActive: () => true, activeSignal: 1 });
+    expect(poll).toHaveBeenCalledTimes(1);
+
+    // ...but once the tick ends, the NEXT schedule uses the active
+    // interval (1s), not the idle one.
+    resolvePoll?.(page([], 0));
+    await settleTick();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(ACTIVE_POLL_MS);
+    });
+    expect(poll).toHaveBeenCalledTimes(2);
+  });
 });

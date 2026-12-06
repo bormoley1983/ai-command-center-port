@@ -19,11 +19,11 @@ import {
 } from '../../src/server/workspace/exclusions.js';
 import {
   MAX_ALIAS_LENGTH,
-  defaultPrivateDataDir,
+  privateDataDirFor,
   detectGit,
   validateAlias,
 } from '../../src/server/workspace/registration.js';
-import { config } from '../../src/server/config.js';
+import type { AppDatabase } from '../../src/server/db/database.js';
 
 /** Run `fn` with a faked process.platform, always restoring the original. */
 function withPlatform<T>(platform: string, fn: () => T): T {
@@ -201,8 +201,15 @@ describe('detectGit', () => {
   });
 });
 
-describe('defaultPrivateDataDir', () => {
-  it('is the directory of the configured database path', () => {
-    expect(defaultPrivateDataDir()).toBe(dirname(resolve(config.dbPath)));
+describe('privateDataDirFor', () => {
+  it('is the directory of the ACTIVE database (F2 review finding 6)', () => {
+    // createServer may open an override path or a shared instance — the
+    // guard follows the database in use, NOT config.dbPath.
+    const fake = { path: join(tmpdir(), 'acc-fake-db', 'data', 'app.sqlite') } as AppDatabase;
+    expect(privateDataDirFor(fake)).toBe(dirname(resolve(fake.path)));
+  });
+
+  it('is null for an in-memory database (nothing persistent to protect)', () => {
+    expect(privateDataDirFor({ path: ':memory:' } as AppDatabase)).toBeNull();
   });
 });

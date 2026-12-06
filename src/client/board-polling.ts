@@ -6,6 +6,16 @@
  *   the cursor by `nextCursor`, and keeps it across disconnects — a
  *   reconnecting client resumes exactly where it left off (the server's
  *   empty-page contract guarantees the cursor never moves backwards).
+ *   The cursor advances ONLY after the consumer applied the events
+ *   successfully (onEvents resolved): a failed apply (e.g. the view
+ *   refresh failed) keeps the cursor so the SAME events are re-delivered
+ *   on the next poll — a failed refresh can never strand the board on
+ *   stale data under a "Live" indicator (F2 review finding 3).
+ * - SINGLE FLIGHT (F2 review finding 4): only ONE poll request is in
+ *   flight. A visibility or active-state change during a poll does not
+ *   start a second request — two concurrent polls could read the same
+ *   cursor and a late response could move the cursor backwards. Interval
+ *   changes are applied when the in-flight tick finishes.
  * - ADAPTIVE INTERVALS (K1/A5): 1s while runs/mutations are active
  *   (spec: "start at 1 s during active/waiting runs"), 3s idle, and a
  *   further backoff (5s) while the tab is HIDDEN or the poll is
@@ -41,11 +51,19 @@ export interface EventPollingOptions {
    * count of running attempts + a busy flag). Intervals are otherwise
    * decided at schedule time — without this signal a run starting
    * mid-interval would wait out the idle interval before fast polling
-   * begins (K1: "fast interval while runs are active").
+   * begins (K1: "fast interval while runs are active"). While a poll is
+   * in flight the change is applied at the end of the tick (single
+   * flight, F2 review finding 4).
    */
   activeSignal?: number;
-  /** Called with each NON-EMPTY batch of new events (views refetch). */
-  onEvents: (events: EventRecord[]) => void;
+  /**
+   * Called with each NON-EMPTY batch of new events (views refetch). May
+   * return a promise: when it REJECTS (the apply failed — e.g. the view
+   * refresh failed), the cursor is NOT advanced and the same events are
+   * re-delivered at the active interval on the next poll (F2 review
+   * finding 3).
+   */
+  onEvents: (events: EventRecord[]) => void | Promise<void>;
   /** Connection status for the K8 indicator. */
   onStatus: (status: PollingStatus) => void;
   /** Events per poll (default DEFAULT_POLL_LIMIT). */
@@ -72,6 +90,14 @@ export function useEventPolling(options: EventPollingOptions): void {
     let timer: ReturnType<typeof setTimeout> | undefined;
     let cursor = 0;
     let disconnected = false;
+    // Single flight (F2 review finding 4): while a poll is in flight,
+    // reschedule requests (visibility / active-state changes) do not
+    // start a second request — they are applied when the tick ends.
+    let inFlight = false;
+    let reschedulePending = false;
+    // An apply failure (onEvents rejection): re-deliver the same page
+    // at the active interval instead of waiting out the idle interval.
+    let retrySoon = false;
 
     const nextDelay = (): number => {
       if (document.hidden || disconnected) {
@@ -82,6 +108,11 @@ export function useEventPolling(options: EventPollingOptions): void {
 
     const schedule = (delay: number): void => {
       if (cancelled) {
+        return;
+      }
+      if (inFlight) {
+        // Never overlap polls: apply at the end of the in-flight tick.
+        reschedulePending = true;
         return;
       }
       if (timer !== undefined) {
@@ -101,9 +132,10 @@ export function useEventPolling(options: EventPollingOptions): void {
     scheduleRef.current = reschedule;
 
     const tick = async (): Promise<void> => {
-      if (cancelled) {
+      if (cancelled || inFlight) {
         return;
       }
+      inFlight = true;
       try {
         const page: EventPage = await optionsRef.current.poll(
           cursor,
@@ -112,12 +144,25 @@ export function useEventPolling(options: EventPollingOptions): void {
         if (cancelled) {
           return;
         }
+        // Apply the events BEFORE advancing the cursor: a failed apply
+        // keeps the cursor so the same events are re-delivered (F2
+        // review finding 3).
+        if (page.events.length > 0) {
+          try {
+            await optionsRef.current.onEvents(page.events);
+          } catch {
+            if (cancelled) {
+              return;
+            }
+            // The connection is fine; the APPLY failed — re-deliver the
+            // same page soon (the cursor stays put).
+            retrySoon = true;
+            return;
+          }
+        }
         cursor = page.nextCursor;
         disconnected = false;
         optionsRef.current.onStatus('connected');
-        if (page.events.length > 0) {
-          optionsRef.current.onEvents(page.events);
-        }
         schedule(nextDelay());
       } catch {
         if (cancelled) {
@@ -128,6 +173,22 @@ export function useEventPolling(options: EventPollingOptions): void {
         disconnected = true;
         optionsRef.current.onStatus('disconnected');
         schedule(HIDDEN_POLL_MS);
+      } finally {
+        inFlight = false;
+        // Apply any interval change that arrived during the flight
+        // (F2 review finding 4) — skipped once cancelled (no reschedule
+        // after unmount). No `return` here: that would trip
+        // no-unsafe-finally (a return in finally swallows control flow).
+        if (!cancelled) {
+          if (retrySoon) {
+            retrySoon = false;
+            reschedulePending = false;
+            schedule(ACTIVE_POLL_MS);
+          } else if (reschedulePending) {
+            reschedulePending = false;
+            reschedule();
+          }
+        }
       }
     };
 
@@ -153,8 +214,9 @@ export function useEventPolling(options: EventPollingOptions): void {
   }, []);
 
   // Active-state flips reschedule the pending tick with the new interval
-  // (K1). Runs on mount too — a harmless re-derivation of the same
-  // interval (the in-flight first tick reschedules itself afterwards).
+  // (K1). Runs on mount too — while the first tick is in flight the
+  // change is applied at its end (single flight); otherwise it is a
+  // harmless re-derivation of the same interval.
   useEffect(() => {
     scheduleRef.current?.();
   }, [options.activeSignal]);

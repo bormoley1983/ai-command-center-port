@@ -19,6 +19,7 @@ import {
   listProjects,
   readEvents,
   registerProject,
+  setUnauthorizedHandler,
   startAttempt,
   updateCard,
 } from '../../src/client/board-api.js';
@@ -213,5 +214,36 @@ describe('error mapping', () => {
     expect((error as BoardApiError).code).toBe('unreachable');
     expect((error as BoardApiError).retryable).toBe(true);
     expect((error as BoardApiError).message).toBe(UNREACHABLE_MESSAGE);
+  });
+});
+
+describe('unauthorized handling (F2 review finding 7)', () => {
+  it('notifies the registered handler on a 401 and still throws the typed error', async () => {
+    // An expired/revoked session must let the app shell re-probe and
+    // fall back to the login view — the handler fires, and the caller
+    // still receives the typed 401 (in-flight callers settle normally).
+    const handler = vi.fn();
+    setUnauthorizedHandler(handler);
+    try {
+      stubFetch(errorResponse(401, { code: 'unauthorized', message: 'Authentication required.' }));
+      const error = await listProjects().catch((err: unknown) => err);
+      expect(error).toBeInstanceOf(BoardApiError);
+      expect((error as BoardApiError).status).toBe(401);
+      expect(handler).toHaveBeenCalledTimes(1);
+    } finally {
+      setUnauthorizedHandler(null);
+    }
+  });
+
+  it('does not notify on non-401 errors', async () => {
+    const handler = vi.fn();
+    setUnauthorizedHandler(handler);
+    try {
+      stubFetch(errorResponse(503, {}));
+      await listProjects().catch(() => undefined);
+      expect(handler).not.toHaveBeenCalled();
+    } finally {
+      setUnauthorizedHandler(null);
+    }
   });
 });

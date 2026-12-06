@@ -141,6 +141,19 @@ interface ErrorEnvelope {
   retryable?: boolean;
 }
 
+/**
+ * The app shell registers a handler here (App.tsx): when ANY board
+ * request gets a 401 (expired or revoked session), the shell re-probes
+ * the session and falls back to the login view — instead of the board
+ * showing an ordinary error under a "Reconnecting" indicator forever
+ * (F2 review finding 7). Set to null on shell teardown.
+ */
+let unauthorizedHandler: (() => void) | null = null;
+
+export function setUnauthorizedHandler(handler: (() => void) | null): void {
+  unauthorizedHandler = handler;
+}
+
 async function readError(response: Response): Promise<BoardApiError> {
   let body: ErrorEnvelope = {};
   try {
@@ -165,6 +178,12 @@ async function request<T>(url: string, init: RequestInit): Promise<T> {
     // Network-level failure (server down / connection dropped): an
     // ordinary retryable error so busy states never stick.
     throw new BoardApiError(0, 'unreachable', UNREACHABLE_MESSAGE, undefined, true);
+  }
+  if (response.status === 401) {
+    // Expired/revoked session: let the shell re-probe and fall back to
+    // the login view (F2 review finding 7). The typed 401 still throws
+    // below so in-flight callers settle normally.
+    unauthorizedHandler?.();
   }
   if (!response.ok) {
     throw await readError(response);

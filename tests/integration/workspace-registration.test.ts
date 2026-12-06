@@ -151,14 +151,30 @@ describe('registerProject', () => {
     expect(record.alias).toBe('Trimmed');
   });
 
-  it('uses the configured data directory as the private-data guard by default', () => {
-    // No privateDataDir override: the default (dirname of the configured
-    // dbPath) applies. A temp fixture never overlaps it, so registration
-    // succeeds — the guard's refusal behaviour is covered with the
-    // explicit override below (same code path).
-    const project = createNonGitProject(sandbox, 10);
-    const record = registerProject(app, { path: project.path, alias: 'Default Guard' });
-    expect(record.alias).toBe('Default Guard');
+  it('guards the ACTIVE database directory by default (F2 review finding 6)', () => {
+    // No privateDataDir override: the guard derives from the ACTIVE
+    // database — this suite's database lives in the sandbox, so a
+    // project INSIDE the database's directory is rejected even though
+    // config.dbPath points elsewhere.
+    const inside = projectDir('inside-db-dir');
+    expectWorkspaceError(
+      () => registerProject(app, { path: inside, alias: 'Inside Guard' }),
+      409,
+      'private state',
+    );
+  });
+
+  it('allows registration outside the active database directory', () => {
+    // A sibling sandbox (outside dirname of the active database)
+    // registers fine with the default guard.
+    const outside = createSandbox('acc-ws-outside-');
+    try {
+      const project = createNonGitProject(outside, 11);
+      const record = registerProject(app, { path: project.path, alias: 'Outside Guard' });
+      expect(record.alias).toBe('Outside Guard');
+    } finally {
+      outside.cleanup();
+    }
   });
 });
 

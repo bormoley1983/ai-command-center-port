@@ -20,7 +20,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { randomUUID } from 'node:crypto';
-import { mkdirSync, realpathSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, realpathSync, rmSync } from 'node:fs';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -436,6 +436,41 @@ describe('GET /api/v1/projects + detail', () => {
       headers: headersWith(jar),
     });
     expectEnvelope(malformed, { status: 400, code: 'bad_request', messagePart: 'Invalid id' });
+    await server.close();
+  });
+
+  it('reports an unavailable root without recreating it (F2 review finding 5)', async () => {
+    // The detail GET runs filesystem probes scoped to the registered
+    // root. If the root was moved/deleted after registration, the GET
+    // must report the workspace-scoped capabilities as unavailable and
+    // must NOT recreate the directory (read-only contract).
+    await makeAccount();
+    const server = await buildServer();
+    const jar = await signIn(server);
+    const dir = makeProjectDir('moved');
+    const created = await registerProjectViaApi(server, jar, dir, 'Moved');
+    const id = (created.json() as { project: { id: number } }).project.id;
+
+    rmSync(dir, { recursive: true, force: true });
+
+    const res = await server.inject({
+      method: 'GET',
+      url: `/api/v1/projects/${String(id)}`,
+      headers: headersWith(jar),
+    });
+    expect(res.statusCode).toBe(200);
+    const body = res.json() as {
+      project: { alias: string };
+      capabilities: Array<{ id: string; status: string; detail: string }>;
+    };
+    const fsCapabilities = body.capabilities.filter((c) => c.id.startsWith('fs.'));
+    expect(fsCapabilities.length).toBeGreaterThan(0);
+    for (const capability of fsCapabilities) {
+      expect(capability.status).toBe('unproven');
+      expect(capability.detail).toContain('moved or deleted');
+    }
+    // The directory stays absent — the detail GET never recreates it.
+    expect(existsSync(dir)).toBe(false);
     await server.close();
   });
 });

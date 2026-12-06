@@ -256,6 +256,32 @@ describe('App session states', () => {
     expect(sessionCalls).toBe(2);
     expect(container.querySelector('[data-testid="login-form"]')).not.toBeNull();
   });
+
+  it('falls back to the login view when a board request gets a 401 (F2 review finding 7)', async () => {
+    // An expired/revoked session surfaces as a 401 from the board's
+    // first read. The app re-probes the session (the second probe
+    // reports anonymous) and falls back to the login form — instead of
+    // leaving the signed-in board open under a "Reconnecting" indicator.
+    stubRouting({
+      [GET_SESSION]: (_call, callNumber) =>
+        callNumber === 1
+          ? jsonResponse({ status: 'authenticated', username: 'owner' })
+          : jsonResponse({ status: 'anonymous' }),
+      [GET_INFO]: () => jsonResponse({ version: '1.0.0' }),
+      ...boardRoutes(),
+      // Override: the board's first read hits an expired session.
+      'GET /api/v1/projects': () =>
+        jsonResponse({ code: 'unauthorized', message: 'Authentication required.' }, false, 401),
+    });
+    renderApp();
+    await flush();
+    // The shell rendered first (board mounts, then its 401 triggers the
+    // re-probe) — give the chain time to settle.
+    await flush();
+    await flush();
+    expect(container.querySelector('[data-testid="login-form"]')).not.toBeNull();
+    expect(container.querySelector('[data-testid="shell-header"]')).toBeNull();
+  });
 });
 
 describe('login flow', () => {

@@ -61,8 +61,8 @@ import {
   listProjects,
   registerProject,
   projectCapabilitySnapshot,
+  privateDataDirFor,
   MAX_ALIAS_LENGTH,
-  defaultPrivateDataDir,
 } from '../workspace/registration.js';
 import { exclusionsForProject } from '../workspace/exclusions.js';
 
@@ -203,7 +203,10 @@ export async function boardRoutes(
     }
     return {
       project,
-      exclusions: exclusionsForProject(defaultPrivateDataDir()),
+      // The presented private-data exclusion is derived from the ACTIVE
+      // database (F2 review finding 6); an in-memory database has no
+      // persistent private directory.
+      exclusions: exclusionsForProject(privateDataDirFor(db) ?? ':memory:'),
       capabilities: projectCapabilitySnapshot(project.rootPath),
     };
   });

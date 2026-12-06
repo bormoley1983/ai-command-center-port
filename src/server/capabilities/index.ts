@@ -35,6 +35,7 @@
  */
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import {
+  existsSync,
   linkSync,
   mkdirSync,
   mkdtempSync,
@@ -91,15 +92,28 @@ export interface FsProbeOptions {
   dir?: string;
 }
 
-/** Resolve the probe base directory (creating it when explicitly given). */
-function resolveProbeDir(explicit?: string): string {
+/**
+ * Resolve the probe base directory WITHOUT ever creating it (F2 review
+ * finding 5): a read path (the project detail route) must not recreate
+ * a workspace root that was moved or deleted after registration. An
+ * explicitly given directory that does not exist yields `undefined`;
+ * the calling probe reports that as `unproven` (fail-closed).
+ */
+function resolveProbeDir(explicit?: string): string | undefined {
   if (explicit !== undefined && explicit.trim() !== '') {
     const resolved = resolve(explicit);
-    mkdirSync(resolved, { recursive: true });
-    return resolved;
+    return existsSync(resolved) ? resolved : undefined;
   }
   return tmpdir();
 }
+
+/** Fail-closed result for a filesystem probe whose directory is gone. */
+function unavailableFsProbe(id: string, detail: string): CapabilityResult {
+  return { id, category: 'filesystem', status: 'unproven', detail };
+}
+
+const UNAVAILABLE_DIR_DETAIL =
+  'probe directory unavailable (moved or deleted); probes never create workspace directories';
 
 function withSandbox<T>(baseDir: string, fn: (sandbox: string) => T): T {
   const sandbox = mkdtempSync(join(baseDir, 'acc-cap-'));
@@ -121,6 +135,9 @@ function withSandbox<T>(baseDir: string, fn: (sandbox: string) => T): T {
 export function probeCanonicalIdentity(options: FsProbeOptions = {}): CapabilityResult {
   const id = 'fs.canonical-identity';
   const baseDir = resolveProbeDir(options.dir);
+  if (baseDir === undefined) {
+    return unavailableFsProbe(id, UNAVAILABLE_DIR_DETAIL);
+  }
   try {
     return withSandbox(baseDir, (sandbox) => {
       const file = join(sandbox, 'probe.txt');
@@ -209,6 +226,9 @@ export function probeCanonicalIdentity(options: FsProbeOptions = {}): Capability
 export function probeHardlinks(options: FsProbeOptions = {}): CapabilityResult {
   const id = 'fs.hardlinks';
   const baseDir = resolveProbeDir(options.dir);
+  if (baseDir === undefined) {
+    return unavailableFsProbe(id, UNAVAILABLE_DIR_DETAIL);
+  }
   try {
     return withSandbox(baseDir, (sandbox) => {
       const a = join(sandbox, 'a.txt');
@@ -262,6 +282,9 @@ export function probeHardlinks(options: FsProbeOptions = {}): CapabilityResult {
 export function probeSymlinks(options: FsProbeOptions = {}): CapabilityResult {
   const id = 'fs.symlinks';
   const baseDir = resolveProbeDir(options.dir);
+  if (baseDir === undefined) {
+    return unavailableFsProbe(id, UNAVAILABLE_DIR_DETAIL);
+  }
   try {
     return withSandbox(baseDir, (sandbox) => {
       const target = join(sandbox, 'target.txt');
@@ -325,6 +348,9 @@ export function probeSymlinks(options: FsProbeOptions = {}): CapabilityResult {
 export function probeCaseSensitivity(options: FsProbeOptions = {}): CapabilityResult {
   const id = 'fs.case-sensitivity';
   const baseDir = resolveProbeDir(options.dir);
+  if (baseDir === undefined) {
+    return unavailableFsProbe(id, UNAVAILABLE_DIR_DETAIL);
+  }
   try {
     return withSandbox(baseDir, (sandbox) => {
       mkdirSync(sandbox, { recursive: true });
@@ -431,6 +457,9 @@ export function probeReparseDetection(options: FsProbeOptions = {}): CapabilityR
       detail:
         'Windows reparse points are not applicable on this platform; symlink detection applies instead',
     };
+  }
+  if (baseDir === undefined) {
+    return unavailableFsProbe(id, UNAVAILABLE_DIR_DETAIL);
   }
   try {
     return withSandbox(baseDir, (sandbox) => {

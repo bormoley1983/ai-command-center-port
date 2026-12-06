@@ -79,6 +79,14 @@ section[aria-label='New card'] textarea {
   min-height: 4rem;
 }
 
+/* F2 review finding 1: the registration form's action row (Register +
+   Cancel when projects already exist). */
+.registration-actions {
+  display: flex;
+  gap: 0.5rem;
+  align-items: center;
+}
+
 /* Project picker + strategy strip. */
 .project-picker {
   display: flex;
