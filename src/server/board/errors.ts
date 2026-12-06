@@ -111,3 +111,8 @@ export function noChangesError(): BoardError {
 export function invalidResultSummaryError(): BoardError {
   return new BoardError(400, 'Attempt result summary must be at most 4000 characters.');
 }
+
+/** A route id parameter is not a positive integer (never reaches SQLite). */
+export function invalidIdError(raw: string): BoardError {
+  return new BoardError(400, `Invalid id: ${raw}`);
+}

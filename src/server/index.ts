@@ -12,6 +12,7 @@ import { openDatabase, type AppDatabase } from './db/database.js';
 import { runMigrations } from './db/migrations.js';
 import { allMigrations } from './db/migrations-baseline.js';
 import { authRoutes } from './routes/auth.js';
+import { boardRoutes } from './routes/board.js';
 import { LoginRateLimiter } from './auth/rate-limit.js';
 import type { SessionDeps } from './auth/sessions.js';
 import { registerStaticAssets, resolveClientDir } from './static-assets.js';
@@ -159,6 +160,12 @@ export async function createServer(options: CreateServerOptions = {}): Promise<F
       db: authDb,
       rateLimiter: options.rateLimiter ?? new LoginRateLimiter(),
       cookieSecure: options.cookieSecure ?? false,
+      sessionDeps: options.sessionDeps,
+    });
+    // F2 board API: every route is session-guarded, so the board shares
+    // the auth database (and is absent when there is no account store).
+    await server.register(boardRoutes, {
+      db: authDb,
       sessionDeps: options.sessionDeps,
     });
   }
