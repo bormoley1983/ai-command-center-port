@@ -105,23 +105,78 @@ function gitNullDevice(): string {
   return process.platform === 'win32' ? 'NUL' : '/dev/null';
 }
 
-function git(cwd: string, ...args: string[]): string {
+/**
+ * System environment values Git needs on each platform (F0 review item
+ * 12). Everything else is excluded — the fixture env must be minimal,
+ * not inherited.
+ */
+const SYSTEM_ENV_KEYS_POSIX = ['PATH', 'HOME', 'TMPDIR'] as const;
+const SYSTEM_ENV_KEYS_WIN32 = [
+  'PATH',
+  'PATHEXT',
+  'SYSTEMROOT',
+  'SYSTEMDRIVE',
+  'COMSPEC',
+  'TEMP',
+  'TMP',
+  'USERPROFILE',
+  'HOMEDRIVE',
+  'HOMEPATH',
+] as const;
+
+/**
+ * Minimal, platform-aware environment for fixture Git operations
+ * (F0 review item 12): Git otherwise inherits repository, worktree,
+ * index, object-store and configuration overrides from the parent
+ * environment (GIT_DIR, GIT_WORK_TREE, GIT_INDEX_FILE,
+ * GIT_OBJECT_DIRECTORY, GIT_CONFIG_COUNT/KEY/VALUE, GIT_TEMPLATE_DIR,
+ * ...) plus unrelated credentials (SSH_AUTH_SOCK, tokens, proxies).
+ *
+ * The sanitized env keeps only the system values Git needs, adds a
+ * deterministic credential-free identity, neutralizes global/system
+ * Git config, and forces deterministic (C locale) output. Callers'
+ * GIT_* and credential variables NEVER reach fixture Git operations.
+ * Exported for direct testing.
+ */
+export function sanitizedGitEnv(): NodeJS.ProcessEnv {
+  const allow = new Set<string>(
+    process.platform === 'win32' ? SYSTEM_ENV_KEYS_WIN32 : SYSTEM_ENV_KEYS_POSIX,
+  );
+  const env: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(process.env)) {
+    if (value === undefined) {
+      continue;
+    }
+    // Windows env keys are case-insensitive; POSIX keys are not.
+    if (allow.has(process.platform === 'win32' ? key.toUpperCase() : key)) {
+      env[key] = value;
+    }
+  }
+
   const nullDevice = gitNullDevice();
+  return {
+    ...env,
+    // Deterministic, credential-free, machine-config-free Git identity.
+    GIT_AUTHOR_NAME: 'Fixture',
+    GIT_AUTHOR_EMAIL: 'fixture@example.invalid',
+    GIT_COMMITTER_NAME: 'Fixture',
+    GIT_COMMITTER_EMAIL: 'fixture@example.invalid',
+    // Isolate from global/system Git config (aliases, hooks, includes,
+    // credential helpers, gpgsign, ...).
+    GIT_CONFIG_GLOBAL: nullDevice,
+    GIT_CONFIG_SYSTEM: nullDevice,
+    GIT_CONFIG_NOSYSTEM: '1',
+    // Deterministic porcelain output regardless of the caller's locale.
+    LC_ALL: 'C',
+  };
+}
+
+function git(cwd: string, ...args: string[]): string {
   return execFileSync('git', args, {
     cwd,
     encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'pipe'],
-    env: {
-      ...process.env,
-      // Deterministic, credential-free, machine-config-free Git identity.
-      GIT_AUTHOR_NAME: 'Fixture',
-      GIT_AUTHOR_EMAIL: 'fixture@example.invalid',
-      GIT_COMMITTER_NAME: 'Fixture',
-      GIT_COMMITTER_EMAIL: 'fixture@example.invalid',
-      GIT_CONFIG_GLOBAL: nullDevice,
-      GIT_CONFIG_SYSTEM: nullDevice,
-      GIT_CONFIG_NOSYSTEM: '1',
-    },
+    env: sanitizedGitEnv(),
   });
 }
 

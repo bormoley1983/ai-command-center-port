@@ -500,3 +500,39 @@ checker. All three gaps closed:
   properties during schema compilation (`additionalProperties: false`
   does not reject them); the test documents this instead of asserting
   a rejection Fastify does not perform.
+
+## Second review — item 12: Git fixture environment + upstream case triage (U1)
+
+- **Sanitized Git environment:** fixture Git operations no longer
+  inherit the caller's environment. `sanitizedGitEnv()` builds a
+  minimal, platform-aware env: only the system values Git needs survive
+  (POSIX: PATH/HOME/TMPDIR; Windows: PATH/PATHEXT/SYSTEMROOT/SYSTEMDRIVE/
+  COMSPEC/TEMP/TMP/USERPROFILE/HOMEDRIVE/HOMEPATH, matched
+  case-insensitively), all inherited `GIT_*` overrides (repo/worktree/
+  index/object-store/config/template-dir) and unrelated credentials
+  (SSH_AUTH_SOCK, tokens, proxies, askpass) are excluded, a
+  deterministic credential-free identity is set, global/system Git
+  config is null'd, and `LC_ALL=C` makes porcelain output deterministic.
+- **Review-required verification:** `tests/integration/fixture-harness.test.ts`
+  points conflicting GIT variables (GIT_DIR/GIT_WORK_TREE/GIT_INDEX_FILE/
+  GIT_OBJECT_DIRECTORY + config and identity injection) at ANOTHER
+  disposable repo, then creates and operates the Git fixture under the
+  polluted env and proves containment: the fixture's own status/index/
+  commit are produced, the commit author is the fixture identity (not
+  the injected one), and the other repo's HEAD, index bytes and worktree
+  file are byte-identical afterwards. Unit tests pin the allowlist
+  behavior per platform. The fixture suite's direct git reads now use
+  the sanitized env too.
+- **Upstream case triage (U1):** all 45 scenarios across upstream
+  Modes.swift (20), Approvals.swift (13), CommandCenter.swift (11) and
+  Routing.swift (1) at revision 91cad1c8f82579df35cc81f33a08ed49f6217dbd
+  are triaged in docs/upstream-test-triage.md: the F0-portable upstream
+  behavior (temp-dir fixture isolation) is hardened and verified as
+  above; the remaining 44 all require later features (F2–F6) and are
+  moved to their owning milestones with the explicit acceptance test
+  each must add; the macOS-only microphone scenario stays rejected per
+  U1. Attribution recorded (Apache-2.0, behavioral adaptation only —
+  no upstream code copied). Backlog U1 marked done for F0 scope.
+- **Gates:** 286 tests (19 files); lint/typecheck/format clean;
+  coverage gate green (all 18 production modules >= 90%); build +
+  smoke:dist pass.
