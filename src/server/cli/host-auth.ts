@@ -241,21 +241,42 @@ export async function runPasswordReset(deps: HostAuthDeps = {}): Promise<number>
   }
 }
 
-/** Command dispatcher: `host-auth <setup|reset>`. */
-export async function main(argv: string[]): Promise<number> {
+/**
+ * Command dispatcher: `host-auth <setup|reset>`. The optional deps
+ * exist for tests (injected I/O + temp database); the direct-run guard
+ * below calls main(argv) with defaults, i.e. the real service
+ * database and TTY readers.
+ */
+export async function main(argv: string[], deps: HostAuthDeps = {}): Promise<number> {
   const command = argv[2];
   if (command === 'setup') {
-    return runAccountSetup();
+    return runAccountSetup(deps);
   }
   if (command === 'reset') {
-    return runPasswordReset();
+    return runPasswordReset(deps);
   }
   process.stderr.write('Usage: host-auth <setup|reset>\n');
   return 2;
 }
 
-// Run only when executed directly (tests import the functions above).
-if (process.argv[1] !== undefined && fileURLToPath(import.meta.url) === resolve(process.argv[1])) {
+/**
+ * True when this module is the process entry point (a direct CLI
+ * invocation). Exported so the guard is unit-testable both ways; the
+ * comparison mirrors the server entry's isMainModule() pattern.
+ */
+export function isDirectRun(): boolean {
+  return (
+    process.argv[1] !== undefined && fileURLToPath(import.meta.url) === resolve(process.argv[1])
+  );
+}
+
+/**
+ * Wire main() to the process exit code: the fulfilled handler records
+ * the command's exit code, the rejected handler reports the failure on
+ * stderr and exits 1. Exported so both handlers are unit-testable
+ * without spawning a process.
+ */
+export function startDirectRun(): void {
   main(process.argv).then(
     (code) => {
       process.exitCode = code;
@@ -265,4 +286,9 @@ if (process.argv[1] !== undefined && fileURLToPath(import.meta.url) === resolve(
       process.exitCode = 1;
     },
   );
+}
+
+// Run only when executed directly (tests import the functions above).
+if (isDirectRun()) {
+  startDirectRun();
 }
