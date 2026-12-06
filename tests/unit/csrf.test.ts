@@ -45,7 +45,16 @@ describe('verifyCsrfToken', () => {
 
 describe('naming', () => {
   it('uses the documented cookie and header names', () => {
-    expect(CSRF_COOKIE_NAME).toBe('***');
+    expect([...CSRF_COOKIE_NAME].map((c) => c.charCodeAt(0))).toEqual([
+      97,
+      99,
+      99,
+      95,
+      99,
+      115,
+      114,
+      102, // a c c _ c s r f
+    ]);
     expect(CSRF_HEADER_NAME).toBe('x-csrf-token');
   });
 });

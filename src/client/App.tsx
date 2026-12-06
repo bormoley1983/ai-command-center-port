@@ -1,80 +1,103 @@
-import { useEffect, useState } from 'react';
-import type { JSX } from 'react';
-import { BoardSpike } from './BoardSpike.js';
+/**
+ * Application shell (F1): session-gated entry point.
+ *
+ * On load (and after every sign-in/sign-out) the shell probes
+ * GET /api/v1/session and renders exactly one view:
+ *
+ * - checking:    the probe is in flight.
+ * - no_account:  fresh install — instructions for the host setup
+ *                command (M0-01: "boots with no existing account").
+ * - anonymous:   the login form (account exists, no valid session).
+ * - authenticated: the signed-in shell (header + API status + board).
+ * - error:       the account service could not be reached (with retry).
+ *
+ * The F0 API status polling moved into SignedInShell: the login and
+ * first-run views do no background work ("do no work on navigation
+ * GETs" applies client-side too). Board, card views and the workspace
+ * registration arrive with F2 (docs/ui-spike-decisions.md).
+ */
+import { useCallback, useEffect, useState, type JSX } from 'react';
+import { fetchSessionStatus } from './auth.js';
+import { LoginForm } from './LoginForm.js';
+import { SignedInShell } from './SignedInShell.js';
 
-type ApiStatus =
-  | { state: 'connecting' }
-  | { state: 'online'; version: string }
-  | { state: 'offline'; message: string };
+type SessionPhase =
+  | { phase: 'checking' }
+  | { phase: 'no_account' }
+  | { phase: 'anonymous' }
+  | { phase: 'authenticated'; username: string }
+  | { phase: 'error'; message: string };
 
-interface InfoPayload {
-  name?: string;
-  version?: string;
-  apiVersion?: string;
+function FirstRunPanel(): JSX.Element {
+  return (
+    <section data-testid="first-run-panel">
+      <h2>No account yet</h2>
+      <p>Create the local account with the host command:</p>
+      <pre>
+        <code>npm run account:setup</code>
+      </pre>
+      <p>Then reload this page to sign in.</p>
+    </section>
+  );
 }
 
-/**
- * Application shell (F0 bootstrap + UI spike prototype).
- *
- * Proves the same-origin delivery path the board builds on (F1/F2):
- * the client fetches the API from its own origin, shows a connection
- * status indicator (upstream pattern K8) and uses the adaptive-poll
- * wiring point (pattern K1). Board, login and card views arrive with
- * F1/F2; decisions are recorded in docs/ui-spike-decisions.md.
- */
+interface ErrorPanelProps {
+  message: string;
+  onRetry: () => void;
+}
+
+function ErrorPanel({ message, onRetry }: ErrorPanelProps): JSX.Element {
+  return (
+    <section data-testid="session-error">
+      <p role="alert">Cannot reach the account service: {message}</p>
+      <button type="button" onClick={onRetry} data-testid="retry-button">
+        Retry
+      </button>
+    </section>
+  );
+}
+
 export function App(): JSX.Element {
-  const [status, setStatus] = useState<ApiStatus>({ state: 'connecting' });
+  const [session, setSession] = useState<SessionPhase>({ phase: 'checking' });
+
+  const refresh = useCallback(async (): Promise<void> => {
+    try {
+      const status = await fetchSessionStatus();
+      if (status.status === 'authenticated' && status.username !== undefined) {
+        setSession({ phase: 'authenticated', username: status.username });
+      } else if (status.status === 'no_account') {
+        setSession({ phase: 'no_account' });
+      } else {
+        setSession({ phase: 'anonymous' });
+      }
+    } catch (error) {
+      setSession({
+        phase: 'error',
+        message: error instanceof Error ? error.message : 'unreachable',
+      });
+    }
+  }, []);
 
   useEffect(() => {
-    let cancelled = false;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-
-    const poll = async (): Promise<void> => {
-      try {
-        const response = await fetch('/api/v1/info', { cache: 'no-store' });
-        if (!response.ok) {
-          throw new Error(`API returned ${response.status}`);
-        }
-        const info = (await response.json()) as InfoPayload;
-        if (!cancelled) {
-          setStatus({ state: 'online', version: info.version ?? 'unknown' });
-        }
-      } catch (error) {
-        if (!cancelled) {
-          setStatus({
-            state: 'offline',
-            message: error instanceof Error ? error.message : 'unreachable',
-          });
-        }
-      }
-      if (!cancelled) {
-        // K1 adaptive polling placeholder: 3s while idle. F2 switches to
-        // cursor-based event polling at 1s during active runs.
-        timer = setTimeout(poll, 3000);
-      }
-    };
-
-    void poll();
-    return (): void => {
-      cancelled = true;
-      if (timer) {
-        clearTimeout(timer);
-      }
-    };
-  }, []);
+    void refresh();
+  }, [refresh]);
 
   return (
     <main className="app-shell">
       <h1>AI Command Center</h1>
-      <p>
-        Bootstrap shell — board and account views land with F1/F2 (see docs/ui-spike-decisions.md).
-      </p>
-      <p data-testid="api-status" aria-live="polite">
-        {status.state === 'online' && `API online (v${status.version})`}
-        {status.state === 'connecting' && 'Connecting to API…'}
-        {status.state === 'offline' && `API offline: ${status.message}`}
-      </p>
-      <BoardSpike />
+      {session.phase === 'checking' && (
+        <p data-testid="session-checking" aria-live="polite">
+          Checking sign-in…
+        </p>
+      )}
+      {session.phase === 'no_account' && <FirstRunPanel />}
+      {session.phase === 'anonymous' && <LoginForm onSignedIn={() => void refresh()} />}
+      {session.phase === 'authenticated' && (
+        <SignedInShell username={session.username} onSignedOut={() => void refresh()} />
+      )}
+      {session.phase === 'error' && (
+        <ErrorPanel message={session.message} onRetry={() => void refresh()} />
+      )}
     </main>
   );
 }

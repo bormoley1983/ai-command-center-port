@@ -1,0 +1,116 @@
+/**
+ * Signed-in shell (F1): the app chrome shown after a successful sign-in.
+ *
+ * - Header: "Signed in as {username}" + sign-out button (DELETE the
+ *   session with the CSRF header, then the App re-probes and falls back
+ *   to the login view).
+ * - The F0 API status polling (upstream pattern K8) lives here now: the
+ *   shell polls /api/v1/info only while signed in — "do no work on
+ *   navigation GETs" also applies client-side (no polling on the login
+ *   view).
+ * - BoardSpike (F0 prototype) stays as the shell's representative
+ *   content until the F2 board replaces it.
+ */
+import { useEffect, useState, type JSX } from 'react';
+import { BoardSpike } from './BoardSpike.js';
+import { logout } from './auth.js';
+
+type ApiStatus =
+  | { state: 'connecting' }
+  | { state: 'online'; version: string }
+  | { state: 'offline'; message: string };
+
+interface InfoPayload {
+  name?: string;
+  version?: string;
+  apiVersion?: string;
+}
+
+interface SignedInShellProps {
+  username: string;
+  /** Called after a successful sign-out so the App re-probes the session. */
+  onSignedOut: () => void;
+}
+
+export function SignedInShell({ username, onSignedOut }: SignedInShellProps): JSX.Element {
+  const [status, setStatus] = useState<ApiStatus>({ state: 'connecting' });
+  const [signingOut, setSigningOut] = useState(false);
+  const [logoutError, setLogoutError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+
+    const poll = async (): Promise<void> => {
+      try {
+        const response = await fetch('/api/v1/info', { cache: 'no-store' });
+        if (!response.ok) {
+          throw new Error(`API returned ${response.status}`);
+        }
+        const info = (await response.json()) as InfoPayload;
+        if (!cancelled) {
+          setStatus({ state: 'online', version: info.version ?? 'unknown' });
+        }
+      } catch (error) {
+        if (!cancelled) {
+          setStatus({
+            state: 'offline',
+            message: error instanceof Error ? error.message : 'unreachable',
+          });
+        }
+      }
+      if (!cancelled) {
+        // K1 adaptive polling placeholder: 3s while idle. F2 switches to
+        // cursor-based event polling at 1s during active runs.
+        timer = setTimeout(poll, 3000);
+      }
+    };
+
+    void poll();
+    return (): void => {
+      cancelled = true;
+      if (timer) {
+        clearTimeout(timer);
+      }
+    };
+  }, []);
+
+  const handleLogout = async (): Promise<void> => {
+    setSigningOut(true);
+    setLogoutError(null);
+    const result = await logout();
+    setSigningOut(false);
+    if (result.ok) {
+      onSignedOut();
+    } else {
+      setLogoutError(result.message ?? 'Sign-out failed');
+    }
+  };
+
+  return (
+    <section>
+      <header className="shell-header" data-testid="shell-header">
+        <span data-testid="signed-in-as">Signed in as {username}</span>
+        <button
+          type="button"
+          disabled={signingOut}
+          onClick={() => void handleLogout()}
+          data-testid="logout-button"
+        >
+          {signingOut ? 'Signing out…' : 'Sign out'}
+        </button>
+      </header>
+      {logoutError !== null && (
+        <p role="alert" data-testid="logout-error">
+          {logoutError}
+        </p>
+      )}
+      <p data-testid="api-status" aria-live="polite">
+        {status.state === 'online' && `API online (v${status.version})`}
+        {status.state === 'connecting' && 'Connecting to API…'}
+        {status.state === 'offline' && `API offline: ${status.message}`}
+      </p>
+      <BoardSpike />
+    </section>
+  );
+}

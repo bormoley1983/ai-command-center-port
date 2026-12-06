@@ -30,7 +30,7 @@
 import { createHash, randomBytes } from 'node:crypto';
 import type { AppDatabase } from '../db/database.js';
 
-export const SESSION_COOKIE_NAME = '***';
+export { SESSION_COOKIE_NAME } from '../../shared/auth-contract.js';
 /** Idle (sliding) expiry: 12 hours, in ms (12 * 3600 * 1000). */
 export const IDLE_EXPIRY_MS = 43200000;
 /** Absolute expiry: 24 hours from creation, in ms (24 * 3600 * 1000). */

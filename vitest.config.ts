@@ -13,6 +13,12 @@ export default defineConfig({
   test: {
     globals: true,
     environment: 'node',
+    // jsdom cookie support requires a real http origin (the default
+    // about:blank origin silently drops document.cookie writes); the
+    // client auth tests read the CSRF cookie through document.cookie.
+    environmentOptions: {
+      jsdom: { url: 'http://localhost/' },
+    },
     // Playwright specs live in tests/e2e and run under `npm run test:e2e`;
     // keep them out of the vitest run.
     exclude: ['tests/e2e/**', 'node_modules/**', 'dist/**'],

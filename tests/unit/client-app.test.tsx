@@ -10,7 +10,7 @@
 import { describe, it, expect, afterEach, beforeEach, vi } from 'vitest';
 import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import { App } from '../../src/client/App.js';
+import { SignedInShell } from '../../src/client/SignedInShell.js';
 import { BoardSpike } from '../../src/client/BoardSpike.js';
 
 // React 19 requires the act-environment flag for act() to run cleanly.
@@ -35,10 +35,10 @@ afterEach(() => {
   vi.resetModules();
 });
 
-function renderApp(): void {
+function renderShell(): void {
   root = createRoot(container);
   act(() => {
-    root?.render(createElement(App));
+    root?.render(createElement(SignedInShell, { username: 'owner', onSignedOut: (): void => {} }));
   });
 }
 
@@ -58,10 +58,10 @@ function jsonResponse(payload: unknown, ok = true, status = 200): () => Promise<
     }) as Response;
 }
 
-describe('App status polling', () => {
+describe('SignedInShell status polling (F0 logic, moved from App in F1)', () => {
   it('shows the connecting state before the first response', () => {
     vi.stubGlobal('fetch', jsonResponse({ version: '9.9.9' }));
-    renderApp();
+    renderShell();
     expect(container.textContent).toContain('Connecting to API');
   });
 
@@ -70,14 +70,14 @@ describe('App status polling', () => {
       'fetch',
       jsonResponse({ name: 'AI Command Center Port', version: '9.9.9', apiVersion: 'v1' }),
     );
-    renderApp();
+    renderShell();
     await flush();
     expect(container.textContent).toContain('API online (v9.9.9)');
   });
 
   it('falls back to "unknown" when the payload has no version', async () => {
     vi.stubGlobal('fetch', jsonResponse({}));
-    renderApp();
+    renderShell();
     await flush();
     expect(container.textContent).toContain('API online (vunknown)');
   });
@@ -86,14 +86,14 @@ describe('App status polling', () => {
     vi.stubGlobal('fetch', (async () => {
       throw new Error('network down');
     }) as unknown as typeof fetch);
-    renderApp();
+    renderShell();
     await flush();
     expect(container.textContent).toContain('API offline: network down');
   });
 
   it('shows the offline status for a non-ok response', async () => {
     vi.stubGlobal('fetch', jsonResponse({}, false, 503));
-    renderApp();
+    renderShell();
     await flush();
     expect(container.textContent).toContain('API offline: API returned 503');
   });
@@ -103,19 +103,19 @@ describe('App status polling', () => {
       // biome-ignore lint: deliberately rejecting with a non-Error
       throw 'string failure';
     }) as unknown as typeof fetch);
-    renderApp();
+    renderShell();
     await flush();
     expect(container.textContent).toContain('API offline: unreachable');
   });
 });
 
-describe('App polling lifecycle', () => {
+describe('SignedInShell polling lifecycle', () => {
   it('polls again after the idle interval and stops after unmount', async () => {
     vi.useFakeTimers();
     const fetchMock = vi.fn(async () => jsonResponse({ version: '1.0.0' })());
     vi.stubGlobal('fetch', fetchMock);
 
-    renderApp();
+    renderShell();
     await flush();
     const callsAfterFirst = fetchMock.mock.calls.length;
     expect(callsAfterFirst).toBeGreaterThanOrEqual(1);
@@ -148,7 +148,7 @@ describe('App polling lifecycle', () => {
         })) as unknown as typeof fetch,
     );
 
-    renderApp();
+    renderShell();
     // Unmount while the first fetch is still pending (cleanup path with
     // no timer yet — covers the cancelled guard and the timer-less cleanup).
     act(() => {

@@ -38,7 +38,7 @@ import { CSRF_COOKIE_NAME } from '../../src/server/auth/csrf.js';
 import { LoginRateLimiter } from '../../src/server/auth/rate-limit.js';
 
 const FLOOR = { n: CALIBRATION_LADDER[0]!, r: SCRYPT_R, p: SCRYPT_P };
-const TEST_PASSWORD = '***';
+const TEST_PASSWORD = 'correcthorsebattery';
 
 let server: FastifyInstance | undefined;
 let dir: string | undefined;

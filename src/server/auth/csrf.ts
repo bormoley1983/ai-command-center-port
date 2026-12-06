@@ -23,7 +23,7 @@
  */
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 
-export const CSRF_COOKIE_NAME = '***';
+export { CSRF_COOKIE_NAME } from '../../shared/auth-contract.js';
 export const CSRF_HEADER_NAME = 'x-csrf-token';
 
 /** A fresh 256-bit token, hex. */
