@@ -1,5 +1,11 @@
 # F0 Bootstrap - Implementation Summary
 
+> Historical document — the single F0 acceptance record is
+> [f0-acceptance-checklist.md](f0-acceptance-checklist.md). The status
+> below was accurate at its revision (commit 7101629 + the first
+> review-fix pass); the second-review fix pass (items 1–14) is recorded
+> in the checklist and the progress log.
+
 ## Status
 
 Complete — all F0 exit criteria verified; CI green on Windows, Linux and

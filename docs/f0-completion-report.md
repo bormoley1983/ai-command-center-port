@@ -1,11 +1,22 @@
 # F0 Bootstrap Completion Report
 
+> **Historical document — not the acceptance record.** The single F0
+> acceptance record is [f0-acceptance-checklist.md](f0-acceptance-checklist.md)
+> (second review, item 14). This report predates the second-review fix
+> pass (items 1–14) and its numbers are frozen at the revision below;
+> the checklist carries the exact SHAs, verdicts and evidence links.
+
 ## Executive Summary
 
-F0 Bootstrap is complete: project skeleton, persistence layer, capability
-probes, UI spike, three-platform CI with full quality gates, and the
-review-fix pass that closed the gaps found in the author's self-audit of
-the F0 implementation (commit 7101629).
+F0 Bootstrap implementation is complete; acceptance is recorded in
+[f0-acceptance-checklist.md](f0-acceptance-checklist.md) and awaits
+independent verification on the final commit (per AGENTS.md, the
+implementer's own reports are not that sign-off). This report describes
+the project skeleton, persistence layer, capability probes, UI spike,
+three-platform CI with full quality gates, and the review-fix pass that
+closed the gaps found in the author's self-audit of the F0
+implementation (commit 7101629), plus the second-review pass (items
+1–14, commits `71218ea`…`aaca10b`).
 
 This report replaces an earlier draft written mid-F0 that had gone stale
 (it declared completion while listing finished work as "remaining" and
@@ -113,10 +124,14 @@ The author's audit of 7101629 found ~30 gaps. Fixed in this pass:
 
 ## Remaining F0 Items
 
-- **U1** (adapt upstream test cases) remains open per the backlog — the
-  harness is in place; the adaptation itself is tracked.
-- **Independent review** of PR #7 — required by AGENTS.md; this report is
-  authored by the implementer and is not that sign-off.
+- ~~**U1** (adapt upstream test cases)~~ — done at `b7bdcc4`: sanitized
+  Git fixture environment + 45-scenario upstream triage
+  ([upstream-test-triage.md](upstream-test-triage.md)); the F0-portable
+  isolation behavior is verified by
+  `tests/integration/fixture-harness.test.ts`.
+- **Independent review** of PR #7 — required by AGENTS.md; this report
+  is authored by the implementer and is not that sign-off. The
+  acceptance checklist records what the reviewer verifies.
 
 ## Next Phase: F1 Local Account
 
