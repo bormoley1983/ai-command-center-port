@@ -48,7 +48,7 @@ import {
   validatePasswordPolicy,
   type ScryptParams,
 } from '../auth/credentials.js';
-import { createAccount, resetPassword } from '../auth/account-store.js';
+import { createAccount, resetPassword, validateUsername } from '../auth/account-store.js';
 import { AuthError } from '../auth/errors.js';
 
 export interface HostAuthDeps {
@@ -175,9 +175,13 @@ export async function runAccountSetup(deps: HostAuthDeps = {}): Promise<number> 
     // (service-managed) database is already migrated and unaffected.
     runMigrations(app, allMigrations);
 
+    // The username policy is the login API's contract (empty or over the
+    // schema's cap): validate BEFORE any hashing or writing, so setup can
+    // never create an account the API would reject (F1 review finding 1).
     const username = (await resolved.readLine('Local account username: ')).trim();
-    if (username.length === 0) {
-      resolved.writeError('Username must not be empty.');
+    const usernamePolicy = validateUsername(username);
+    if (!usernamePolicy.ok) {
+      resolved.writeError(usernamePolicy.reason);
       return 1;
     }
 

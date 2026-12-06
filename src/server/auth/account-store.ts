@@ -22,8 +22,35 @@
  *   lives in credentials.ts. Tests may store synthetic material.
  */
 import type { AppDatabase } from '../db/database.js';
-import type { HashedCredential, StoredCredentialMaterial } from './credentials.js';
+import {
+  MAX_USERNAME_LENGTH,
+  type HashedCredential,
+  type StoredCredentialMaterial,
+} from './credentials.js';
 import { accountAlreadyExistsError, noAccountError } from './errors.js';
+
+export type UsernamePolicyResult = { ok: true } | { ok: false; reason: string };
+
+/**
+ * Username policy — the login API's contract: the body schema caps
+ * usernames at MAX_USERNAME_LENGTH characters, and the host commands
+ * must not create an account that API could not accept (F1 review
+ * finding 1). Enforced by the host commands before writing AND by
+ * createAccount itself (this module is the only database surface for
+ * accounts, so the check is the last writer's line of defence).
+ */
+export function validateUsername(username: string): UsernamePolicyResult {
+  if (username.length === 0) {
+    return { ok: false, reason: 'Username must not be empty.' };
+  }
+  if (username.length > MAX_USERNAME_LENGTH) {
+    return {
+      ok: false,
+      reason: `Username must be at most ${MAX_USERNAME_LENGTH} characters long`,
+    };
+  }
+  return { ok: true };
+}
 
 export interface AccountRecord {
   id: number;
@@ -80,6 +107,14 @@ export function createAccount(
   app: AppDatabase,
   input: { username: string; credential: HashedCredential },
 ): number {
+  const usernamePolicy = validateUsername(input.username);
+  if (!usernamePolicy.ok) {
+    // Defence in depth: the host commands validate before writing, and
+    // the login schema bounds the HTTP path. Reaching here means a
+    // caller bypassed both — fail loudly rather than store an account
+    // the login API would reject.
+    throw new Error(usernamePolicy.reason);
+  }
   app.db.exec('BEGIN IMMEDIATE');
   try {
     const existing = app.statement<{ c: number }>('SELECT COUNT(*) AS c FROM accounts').get()!;

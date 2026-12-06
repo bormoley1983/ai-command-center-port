@@ -16,9 +16,29 @@
  * a rejected attempt; `recordSuccess` after a valid one. The clock is
  * injectable so window behavior is deterministic in tests (no sleeps).
  *
+ * RESERVATIONS (F1 review finding 2): the route checks the limit BEFORE
+ * the asynchronous scrypt verification and records failures AFTER it, so
+ * without a reservation N concurrent attempts all pass the check while
+ * none has been recorded yet — the limits do not bound concurrent
+ * hashing. `reserve` holds capacity for the duration of a verification
+ * (pending counts toward both windows) and `release` returns it when the
+ * verification finishes; recording is unchanged.
+ *
  * The 429 response carries Retry-After at the route layer; the error
  * message stays generic (no account-existence signal).
  */
+
+/** A held rate-limit capacity token for one in-flight verification. */
+export interface LoginReservation {
+  /**
+   * Return the held capacity. Call exactly once (the route does so in a
+   * `finally`); repeat calls are no-ops.
+   */
+  release(): void;
+}
+
+export type LoginReservationResult =
+  { ok: true; reservation: LoginReservation } | { ok: false; retryAfterSec: number };
 
 export interface RateLimitOptions {
   /** Failures per account window before blocking (default 5). */
@@ -53,6 +73,10 @@ export class LoginRateLimiter {
 
   private readonly accounts = new Map<string, Window>();
   private readonly host: Window = { hits: [] };
+  /** In-flight reservations per account (capacity held during verification). */
+  private readonly pendingAccounts = new Map<string, number>();
+  /** In-flight reservations host-wide. */
+  private hostPending = 0;
 
   constructor(options: RateLimitOptions = {}) {
     this.perAccountMax = options.perAccountMax ?? 5;
@@ -81,7 +105,9 @@ export class LoginRateLimiter {
   /**
    * Whether a new attempt for `username` may proceed. Blocked when the
    * account window is full OR the host-wide window is full; retryAfterSec
-   * reports whichever window is binding.
+   * reports whichever window is binding. This is the RECORDED-window
+   * query; admission of a new attempt goes through reserve(), which also
+   * counts in-flight reservations.
    */
   check(username: string): LoginLimitState {
     this.prune(this.host, this.hostWideWindowMs);
@@ -96,6 +122,72 @@ export class LoginRateLimiter {
       }
     }
     return { allowed: true, retryAfterSec: 0 };
+  }
+
+  /**
+   * Reserve capacity for an in-flight verification (F1 review finding
+   * 2). Blocked when recorded hits PLUS pending reservations reach
+   * either limit — so concurrent attempts cannot slip past the limit
+   * while earlier ones are still hashing. The returned reservation must
+   * be released exactly once when the verification finishes (the route
+   * does so in a `finally`); releasing does NOT record anything —
+   * recordFailure/recordSuccess still own the windows.
+   */
+  reserve(username: string): LoginReservationResult {
+    this.prune(this.host, this.hostWideWindowMs);
+    const account = this.accounts.get(username);
+    if (account !== undefined) {
+      this.prune(account, this.perAccountWindowMs);
+    }
+    const accountHits = account?.hits.length ?? 0;
+    const accountPending = this.pendingAccounts.get(username) ?? 0;
+    const accountBinding = accountHits + accountPending >= this.perAccountMax;
+    const hostBinding = this.host.hits.length + this.hostPending >= this.hostWideMax;
+    if (accountBinding || hostBinding) {
+      // Report the binding window. A pending-only account block has no
+      // recorded hits yet (the account window entry does not exist in
+      // the map until the first failure is recorded), so the account
+      // retry-after is only available when an entry exists — otherwise
+      // the 1-second floor below applies (capacity returns when the
+      // in-flight verifications finish).
+      let retryAfterSec = 0;
+      if (accountBinding && account !== undefined) {
+        retryAfterSec = this.retryAfter(account, this.perAccountWindowMs);
+      } else if (hostBinding) {
+        retryAfterSec = this.retryAfter(this.host, this.hostWideWindowMs);
+      }
+      return { ok: false, retryAfterSec: Math.max(retryAfterSec, 1) };
+    }
+    this.hostPending += 1;
+    this.pendingAccounts.set(username, accountPending + 1);
+    let released = false;
+    return {
+      ok: true,
+      reservation: {
+        // Arrow: `this` stays the limiter (an object-literal method
+        // would bind `this` to the reservation itself).
+        release: (): void => {
+          if (released) {
+            return; // exactly-once guard
+          }
+          released = true;
+          this.releasePending(username);
+        },
+      },
+    };
+  }
+
+  /** Return one held reservation (host-wide + the account's count). */
+  private releasePending(username: string): void {
+    this.hostPending = Math.max(0, this.hostPending - 1);
+    const pending = (this.pendingAccounts.get(username) ?? 1) - 1;
+    if (pending <= 0) {
+      // Drop empty entries: random usernames must not grow the map
+      // without bound over a long-running service.
+      this.pendingAccounts.delete(username);
+    } else {
+      this.pendingAccounts.set(username, pending);
+    }
   }
 
   /** Record a failed attempt for `username` (both dimensions). */

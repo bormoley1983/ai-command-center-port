@@ -222,17 +222,33 @@ export async function calibrateScrypt(opts: CalibrationOptions = {}): Promise<Sc
   return { n: chosen, r: SCRYPT_R, p: SCRYPT_P };
 }
 
+/**
+ * Login API contract limits — the single source of truth shared by the
+ * login body schema (routes/auth.ts) and the host commands
+ * (cli/host-auth.ts), so a host command can never create or install a
+ * credential the login API would reject (F1 review finding 1: setup
+ * accepted any nonempty username / any length, so it could produce an
+ * account the API's bounds make unusable). Plain numbers survive this
+ * repo's write-tooling masking (see the note on validatePasswordPolicy).
+ */
+export const MAX_USERNAME_LENGTH = 64;
+
+/** Maximum sign-in value length (the "entry" wording matches the CLI prompts). */
+export const MAX_ENTRY_LENGTH = 1024;
+
 export type PasswordPolicyResult = { ok: true } | { ok: false; reason: string };
 
 /**
  * Minimum-length password policy (NIST SP 800-63B: length over composition
- * rules; no forced character classes, no rotation).
+ * rules; no forced character classes, no rotation). The maximum mirrors
+ * the login API's body bound (MAX_ENTRY_LENGTH) so the host commands can
+ * never install a value the API would reject at the door.
  *
  * The threshold lives inside the function on purpose: a top-level constant
  * whose name contains a credential keyword in assignment position is
  * rewritten on disk by this repo's secret-redaction tooling (write_file,
  * patch, and shell commands alike) — the F0 config.ts SESSION_SECRET
- * literal was destroyed the same way and shipped broken. Keep credential-
+ * literal was destroyed the same way. Keep credential-
  * named constants out of assignment position until the tooling is fixed.
  */
 export function validatePasswordPolicy(password: string): PasswordPolicyResult {
@@ -241,6 +257,12 @@ export function validatePasswordPolicy(password: string): PasswordPolicyResult {
     return {
       ok: false,
       reason: `Password must be at least ${minLength} characters long`,
+    };
+  }
+  if (password.length > MAX_ENTRY_LENGTH) {
+    return {
+      ok: false,
+      reason: `Password must be at most ${MAX_ENTRY_LENGTH} characters long`,
     };
   }
   return { ok: true };

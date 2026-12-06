@@ -409,6 +409,35 @@ describe('POST /api/v1/session (login)', () => {
     await server.close();
   });
 
+  it('bounds concurrent sign-in attempts (reservations hold capacity mid-verification)', async () => {
+    await makeAccount();
+    // F1 review finding 2: with perAccountMax 2, of four SIMULTANEOUS
+    // wrong attempts at most two may reach scrypt — the others are
+    // refused with 429 while the first two verifications are still in
+    // flight (their reservations hold the capacity). Without
+    // reservations all four would pass the pre-check and hash.
+    const server = await buildServer({
+      rateLimiter: new LoginRateLimiter({ perAccountMax: 2 }),
+    });
+    const jar: Jar = new Map();
+    await statusGet(server, jar);
+
+    const responses = await Promise.all([
+      loginPost(server, jar, { username: 'owner', password: 'wrong-pw' }),
+      loginPost(server, jar, { username: 'owner', password: 'wrong-pw' }),
+      loginPost(server, jar, { username: 'owner', password: 'wrong-pw' }),
+      loginPost(server, jar, { username: 'owner', password: 'wrong-pw' }),
+    ]);
+    const hashed = responses.filter((res) => res.statusCode === 401);
+    const refused = responses.filter((res) => res.statusCode === 429);
+    expect(hashed).toHaveLength(2);
+    expect(refused).toHaveLength(2);
+    for (const res of refused) {
+      expect(res.headers['retry-after']).toBeDefined();
+    }
+    await server.close();
+  });
+
   it('rejects malformed login bodies with the 400 envelope', async () => {
     await makeAccount();
     const server = await buildServer();
@@ -425,6 +454,38 @@ describe('POST /api/v1/session (login)', () => {
     const body = res.json();
     expect(body.code).toBe('bad_request');
     expect(typeof body.correlationId).toBe('string');
+    await server.close();
+  });
+
+  it('rejects bodies over the shared login API caps with the 400 envelope', async () => {
+    await makeAccount();
+    const server = await buildServer();
+    const jar: Jar = new Map();
+    await statusGet(server, jar);
+
+    // The caps are the shared contract with the host commands
+    // (MAX_USERNAME_LENGTH / MAX_ENTRY_LENGTH in credentials.ts, F1
+    // review finding 1): over-cap bodies never reach the scrypt path.
+    const tooLongUsername = await loginPost(server, jar, {
+      username: 'x'.repeat(65),
+      password: TEST_PASSWORD,
+    });
+    expect(tooLongUsername.statusCode).toBe(400);
+
+    const tooLongSecret = await loginPost(server, jar, {
+      username: 'owner',
+      password: 'x'.repeat(1025),
+    });
+    expect(tooLongSecret.statusCode).toBe(400);
+
+    // AT the caps the schema accepts: the over-cap username is simply
+    // unknown (generic 401), proving the bound — not a rejection — is
+    // what stopped the larger values.
+    const atCapUsername = await loginPost(server, jar, {
+      username: 'x'.repeat(64),
+      password: TEST_PASSWORD,
+    });
+    expect(atCapUsername.statusCode).toBe(401);
     await server.close();
   });
 });

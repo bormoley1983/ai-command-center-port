@@ -160,6 +160,32 @@ describe('account:setup', () => {
       expect(getAccount(app)).toBeUndefined();
     });
   });
+
+  it('refuses a username over the login API cap and writes nothing', async () => {
+    // Same bound as the login body schema (F1 review finding 1): setup
+    // must not create an account the API would reject at the door.
+    const { deps, errors } = makeDeps({
+      readLine: async (): Promise<string> => 'x'.repeat(65),
+    });
+    const code = await runAccountSetup(deps);
+    expect(code).toBe(1);
+    expect(errors.join(' ')).toMatch(/at most 64 characters/);
+    withDb((app) => {
+      expect(getAccount(app)).toBeUndefined();
+    });
+  });
+
+  it('refuses a sign-in value over the login API cap and writes nothing', async () => {
+    const { deps, errors } = makeDeps({
+      readHidden: async (): Promise<string> => 'x'.repeat(1025),
+    });
+    const code = await runAccountSetup(deps);
+    expect(code).toBe(1);
+    expect(errors.join(' ')).toMatch(/at most 1024 characters/);
+    withDb((app) => {
+      expect(getAccount(app)).toBeUndefined();
+    });
+  });
 });
 
 describe('account:reset', () => {
@@ -228,6 +254,21 @@ describe('account:reset', () => {
     const code = await runPasswordReset(deps);
     expect(code).toBe(1);
     expect(errors.join(' ')).toMatch(/did not match/i);
+    withDb((app) => {
+      expect(loadCredentialByUsername(app, 'owner')!.generation).toBe(1);
+    });
+  });
+
+  it('leaves the credential untouched when the new value exceeds the login cap', async () => {
+    // A reset must not revoke every session to install a value the login
+    // API would reject (F1 review finding 1).
+    await seedAccountWithSession();
+    const { deps, errors } = makeDeps({
+      readHidden: async (): Promise<string> => 'x'.repeat(1025),
+    });
+    const code = await runPasswordReset(deps);
+    expect(code).toBe(1);
+    expect(errors.join(' ')).toMatch(/at most 1024 characters/);
     withDb((app) => {
       expect(loadCredentialByUsername(app, 'owner')!.generation).toBe(1);
     });

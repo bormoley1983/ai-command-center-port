@@ -72,6 +72,22 @@ describe('account-store: first-run setup', () => {
     expect(account!.createdAt).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/);
   });
 
+  it('rejects a username over the login API cap before writing anything', () => {
+    // The login body schema caps usernames at 64 characters; a host
+    // account above the cap could never sign in, so the last writer
+    // must refuse it (F1 review finding 1).
+    expect(() =>
+      createAccount(app, { username: 'x'.repeat(65), credential: material('too-long') }),
+    ).toThrow(/at most 64 characters/);
+    expect(countAccounts(app)).toBe(0);
+    // The cap itself is accepted.
+    const accountId = createAccount(app, {
+      username: 'x'.repeat(64),
+      credential: material('at-cap'),
+    });
+    expect(accountId).toBeGreaterThan(0);
+  });
+
   it('rejects the second setup and leaves the database unchanged', () => {
     createAccount(app, { username: 'owner', credential: material('first') });
 

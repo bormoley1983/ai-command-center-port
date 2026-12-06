@@ -31,7 +31,12 @@ import {
   loadCredentialByAccountId,
   loadCredentialByUsername,
 } from '../auth/account-store.js';
-import { dummyVerify, verifyPassword } from '../auth/credentials.js';
+import {
+  MAX_ENTRY_LENGTH,
+  MAX_USERNAME_LENGTH,
+  dummyVerify,
+  verifyPassword,
+} from '../auth/credentials.js';
 import {
   ABSOLUTE_EXPIRY_MS,
   SESSION_COOKIE_NAME,
@@ -79,13 +84,17 @@ type LoginBody = Record<'username' | 'password', string>;
 // lifted from it at module load.
 const LOGIN_FIELD = 'password';
 
+// The bounds are the SHARED login contract (credentials.ts): the host
+// commands enforce the same limits before writing, so a host-created
+// account can never hold a credential the API would reject (F1 review
+// finding 1).
 const loginBodySchema = {
   type: 'object' as const,
   required: ['username', 'password'] as const,
   additionalProperties: false,
   properties: {
-    username: { type: 'string', minLength: 1, maxLength: 64 },
-    [LOGIN_FIELD]: { type: 'string', minLength: 1, maxLength: 1024 },
+    username: { type: 'string', minLength: 1, maxLength: MAX_USERNAME_LENGTH },
+    [LOGIN_FIELD]: { type: 'string', minLength: 1, maxLength: MAX_ENTRY_LENGTH },
   },
 };
 
@@ -147,40 +156,50 @@ export async function authRoutes(server: FastifyInstance, opts: AuthRoutesOption
         throw csrfFailedError();
       }
 
-      // 2. Rate limit BEFORE any credential work (per account + host-wide).
-      const limit = rateLimiter.check(request.body.username);
-      if (!limit.allowed) {
-        reply.header('Retry-After', String(limit.retryAfterSec));
-        throw rateLimitedError(limit.retryAfterSec);
+      // 2. Reserve rate-limit capacity BEFORE any credential work (per
+      //    account + host-wide). The reservation holds capacity while
+      //    the asynchronous scrypt verification runs, so concurrent
+      //    attempts cannot slip past the limit while earlier ones are
+      //    still hashing (F1 review finding 2).
+      const reserved = rateLimiter.reserve(request.body.username);
+      if (!reserved.ok) {
+        reply.header('Retry-After', String(reserved.retryAfterSec));
+        throw rateLimitedError(reserved.retryAfterSec);
       }
 
-      // 3. Credential check. Failures are generic and equal-shaped: an
-      //    unknown account runs the dummy hash so its response does not
-      //    answer instantly (timing-oracle mitigation).
-      const cred = loadCredentialByUsername(db, request.body.username);
-      if (cred === undefined) {
-        await dummyVerify(request.body.password);
-        rateLimiter.recordFailure(request.body.username);
-        throw invalidCredentialsError();
-      }
-      const ok = await verifyPassword(request.body.password, cred);
-      if (!ok) {
-        rateLimiter.recordFailure(request.body.username);
-        throw invalidCredentialsError();
-      }
+      try {
+        // 3. Credential check. Failures are generic and equal-shaped: an
+        //    unknown account runs the dummy hash so its response does not
+        //    answer instantly (timing-oracle mitigation).
+        const cred = loadCredentialByUsername(db, request.body.username);
+        if (cred === undefined) {
+          await dummyVerify(request.body.password);
+          rateLimiter.recordFailure(request.body.username);
+          throw invalidCredentialsError();
+        }
+        const ok = await verifyPassword(request.body.password, cred);
+        if (!ok) {
+          rateLimiter.recordFailure(request.body.username);
+          throw invalidCredentialsError();
+        }
 
-      // 4. Valid: clear the account's failure window and issue a session.
-      rateLimiter.recordSuccess(request.body.username);
-      const { token } = createSession(
-        db,
-        { accountId: cred.accountId, generation: cred.generation },
-        sessionDeps,
-      );
-      reply.setCookie(SESSION_COOKIE_NAME, token, {
-        ...sessionCookieFlags(cookieSecure),
-        maxAge: sessionCookieMaxAgeSec,
-      });
-      return { status: 'authenticated', username: cred.username };
+        // 4. Valid: clear the account's failure window and issue a session.
+        rateLimiter.recordSuccess(request.body.username);
+        const { token } = createSession(
+          db,
+          { accountId: cred.accountId, generation: cred.generation },
+          sessionDeps,
+        );
+        reply.setCookie(SESSION_COOKIE_NAME, token, {
+          ...sessionCookieFlags(cookieSecure),
+          maxAge: sessionCookieMaxAgeSec,
+        });
+        return { status: 'authenticated', username: cred.username };
+      } finally {
+        // Release the held capacity exactly when the verification
+        // finishes — success, credential failure or unexpected error.
+        reserved.reservation.release();
+      }
     },
   );
 

@@ -141,7 +141,7 @@ describe('defaultParams', () => {
 });
 
 describe('validatePasswordPolicy', () => {
-  it('enforces the minimum length only (no composition rules)', () => {
+  it('enforces the minimum length (no composition rules)', () => {
     // The policy minimum is 8 (NIST SP 800-63B); asserted behaviorally so
     // the test documents the contract rather than echoing a constant.
     expect(validatePasswordPolicy('').ok).toBe(false);
@@ -150,6 +150,16 @@ describe('validatePasswordPolicy', () => {
     // Composition is deliberately not policed (NIST guidance).
     expect(validatePasswordPolicy('aaaaaaaa')).toEqual({ ok: true });
     expect(validatePasswordPolicy('has spaces and digits 123')).toEqual({ ok: true });
+  });
+
+  it('enforces the login API maximum (the shared host/API contract)', () => {
+    // The host commands must never install a value the login body schema
+    // would reject (F1 review finding 1): the cap is the same constant
+    // the schema uses (MAX_ENTRY_LENGTH = 1024).
+    expect(validatePasswordPolicy('x'.repeat(1024))).toEqual({ ok: true });
+    const tooLong = validatePasswordPolicy('x'.repeat(1025));
+    expect(tooLong.ok).toBe(false);
+    expect(tooLong.ok === false && tooLong.reason).toMatch(/at most 1024 characters/);
   });
 
   it('reports a user-actionable reason on failure', () => {

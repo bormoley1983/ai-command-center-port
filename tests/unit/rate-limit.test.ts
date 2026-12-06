@@ -97,6 +97,69 @@ describe('LoginRateLimiter: per-account window', () => {
   });
 });
 
+describe('LoginRateLimiter: reservations (concurrent attempts)', () => {
+  // F1 review finding 2: the route checks the limit BEFORE the async
+  // scrypt verification and records failures AFTER — without a
+  // reservation, N concurrent attempts all pass the check while none
+  // has been recorded yet. Reservations make pending verifications
+  // consume capacity.
+  it('holds capacity while a verification is in flight (nothing recorded yet)', () => {
+    const limiter = new LoginRateLimiter({ perAccountMax: 2, hostWideMax: 10 });
+    const first = limiter.reserve('owner');
+    const second = limiter.reserve('owner');
+    expect(first.ok).toBe(true);
+    expect(second.ok).toBe(true);
+
+    // Both in flight: the third attempt is blocked even though
+    // recordFailure was never called.
+    const third = limiter.reserve('owner');
+    if (third.ok) {
+      throw new Error('expected the third reservation to be blocked');
+    }
+    expect(third.retryAfterSec).toBeGreaterThan(0);
+  });
+
+  it('releasing returns the capacity', () => {
+    const limiter = new LoginRateLimiter({ perAccountMax: 1, hostWideMax: 10 });
+    const held = limiter.reserve('owner');
+    expect(held.ok).toBe(true);
+    expect(limiter.reserve('owner').ok).toBe(false);
+    if (held.ok) {
+      held.reservation.release();
+    }
+    expect(limiter.reserve('owner').ok).toBe(true);
+  });
+
+  it('release is exactly-once and records nothing', () => {
+    const limiter = new LoginRateLimiter({ perAccountMax: 2, hostWideMax: 10 });
+    const held = limiter.reserve('owner');
+    if (!held.ok) {
+      throw new Error('expected a reservation');
+    }
+    held.reservation.release();
+    held.reservation.release(); // no-op
+    // No failures were recorded: the recorded window is still empty...
+    expect(limiter.check('owner').allowed).toBe(true);
+    // ...and the pending count returned to zero (a fresh reserve fits).
+    expect(limiter.reserve('owner').ok).toBe(true);
+  });
+
+  it('bounds host-wide concurrency across rotating usernames', () => {
+    const limiter = new LoginRateLimiter({ perAccountMax: 10, hostWideMax: 2 });
+    expect(limiter.reserve('user1').ok).toBe(true);
+    expect(limiter.reserve('user2').ok).toBe(true);
+    expect(limiter.reserve('user3').ok).toBe(false);
+  });
+
+  it('counts pending against the recorded window (hits + pending >= max)', () => {
+    const limiter = new LoginRateLimiter({ perAccountMax: 2, hostWideMax: 10 });
+    limiter.recordFailure('owner');
+    // One recorded hit + one pending reservation reaches the max.
+    expect(limiter.reserve('owner').ok).toBe(true);
+    expect(limiter.reserve('owner').ok).toBe(false);
+  });
+});
+
 describe('LoginRateLimiter: host-wide window', () => {
   it('blocks once the host-wide failure budget is exhausted (username rotation cannot bypass)', () => {
     const limiter = new LoginRateLimiter({ hostWideMax: 3, now: fakeClock().now });
