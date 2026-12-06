@@ -1,0 +1,421 @@
+name: CI
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+    branches: [develop, main]
+
+# Supersede in-progress runs for the same ref to avoid duplicate work
+# (push + pull_request events for the same branch).
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [windows-latest, ubuntu-latest, macos-latest]
+      fail-fast: false
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: '.nvmrc'
+          cache: 'npm'
+
+      - name: Toolchain evidence
+        # F0 review item 13: record the exact node/npm versions CI runs
+        # with (.nvmrc pins Node; Node 26.12.1 bundles npm 11.20.0, the
+        # version enforced via package.json engines + .npmrc engine-strict).
+        shell: bash
+        run: |
+          {
+            echo "### Toolchain (${{ matrix.os }})"
+            echo "- node: $(node --version)"
+            echo "- npm: $(npm --version)"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Audit production dependencies
+        # Production runtime deps must stay advisory-free; dev-chain
+        # advisories are triaged in docs/backlog.md (vitest major upgrade).
+        run: npm audit --omit=dev --audit-level=moderate
+
+      - name: Run linter
+        run: npm run lint
+
+      - name: Run type check
+        run: npm run typecheck
+
+      - name: Run unit tests
+        run: npm run test
+
+      - name: Run coverage
+        run: npm run test:coverage
+
+      - name: Upload coverage to Codecov
+        uses: codecov/codecov-action@v4
+        with:
+          files: ./coverage/lcov.info
+          flags: ${{ matrix.os }}
+          name: coverage-${{ matrix.os }}
+        if: matrix.os == 'ubuntu-latest'
+
+      - name: Build
+        run: npm run build
+
+      - name: Smoke compiled server
+        # Exercises dist/server/index.js (health, Host rejection, shell
+        # serving, loopback guards, graceful shutdown). The e2e job runs
+        # against tsx, so without this step the compiled entry would
+        # never be tested.
+        run: npm run smoke:dist
+
+      - name: Upload coverage report
+        # Per-platform coverage evidence (F0 review item 7): the full
+        # report directory (text/json/lcov/html) for this OS.
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-${{ matrix.os }}
+          path: coverage/
+          retention-days: 14
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.os }}
+          path: dist/
+          retention-days: 7
+
+  coverage-gate-verification:
+    name: Coverage gate verification (ubuntu)
+    runs-on: ubuntu-latest
+    # F0 review item 7: prove the REAL coverage pipeline fails for a
+    # deliberately unimported production fixture and for a below-threshold
+    # module whose global aggregate still passes — then remove the
+    # fixtures and prove the gate passes again.
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: '.nvmrc'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Create negative fixtures
+        run: |
+          cat > src/server/__coverage_fixture_unimported.ts <<'EOF'
+          export function neverImported(): string {
+            return 'this module is deliberately not imported by any test';
+          }
+          export function alsoNeverUsed(a: number, b: number): number {
+            if (a > b) {
+              return a - b;
+            }
+            return b - a;
+          }
+          EOF
+          cat > src/server/__coverage_fixture_partial.ts <<'EOF'
+          export function partialCover(a: boolean, b: boolean): string {
+            if (a) {
+              if (b) {
+                return 'aa';
+              }
+              return 'ab';
+            }
+            if (b) {
+              return 'ba';
+            }
+            return 'bb';
+          }
+          EOF
+          cat > tests/unit/__coverage_fixture_partial.test.ts <<'EOF'
+          import { describe, it, expect } from 'vitest';
+          import { partialCover } from '../../src/server/__coverage_fixture_partial.js';
+
+          describe('coverage fixture (temporary)', () => {
+            it('covers only one path of the fixture module', () => {
+              expect(partialCover(true, true)).toBe('aa');
+            });
+          });
+          EOF
+
+      - name: Coverage gate must fail with the fixtures present
+        run: |
+          set +e
+          npm run test:coverage > coverage-verify.log 2>&1
+          code=$?
+          set -e
+          if [ "$code" -eq 0 ]; then
+            echo "coverage gate PASSED with fixtures present — it should have failed"
+            exit 1
+          fi
+          grep -q "__coverage_fixture_unimported" coverage-verify.log || {
+            echo "unimported fixture was not reported by the gate"
+            exit 1
+          }
+          grep -q "__coverage_fixture_partial" coverage-verify.log || {
+            echo "below-threshold fixture was not reported by the gate"
+            exit 1
+          }
+          echo "coverage gate failed as expected, naming both fixtures"
+
+      - name: Remove fixtures and verify the gate passes again
+        run: |
+          rm src/server/__coverage_fixture_unimported.ts \
+             src/server/__coverage_fixture_partial.ts \
+             tests/unit/__coverage_fixture_partial.test.ts
+          npm run test:coverage
+
+  capability-probes:
+    name: Capability probes (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    # F0 review item 8: an UNMOCKED command that publishes the real
+    # capability results on each OS (artifact + job summary), so the
+    # capability matrix can be reconciled against per-platform evidence
+    # instead of a single dev-machine capture.
+    strategy:
+      matrix:
+        os: [windows-latest, ubuntu-latest, macos-latest]
+      fail-fast: false
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: '.nvmrc'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Publish unmocked capability report
+        run: npm run capabilities:report -- --out=capability-report.json
+
+      - name: Append report to job summary
+        shell: bash
+        run: |
+          {
+            echo "### Capability report (${{ matrix.os }})"
+            echo '```json'
+            cat capability-report.json
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload capability report
+        uses: actions/upload-artifact@v4
+        with:
+          name: capability-report-${{ matrix.os }}
+          path: capability-report.json
+          retention-days: 14
+
+  backup-export-linux:
+    name: Backup interchange (linux export)
+    runs-on: ubuntu-latest
+    # F0 review item 13: CI artifact interchange proving a backup created
+    # on one OS restores on another. Chain: linux export -> windows
+    # import + export -> linux import. Each step prints/writes a JSON
+    # evidence record (platform, arch, node + SQLite versions, measured
+    # restore duration) appended to the job summary.
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: '.nvmrc'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Export SQLite backup (evidence)
+        run: npx tsx scripts/backup-interchange.mjs export --db=interchange-source.db --backup=db-backup-linux.sqlite --evidence=export-evidence.json
+
+      - name: Append evidence to job summary
+        shell: bash
+        run: |
+          {
+            echo "### Backup export evidence (linux)"
+            echo '```json'
+            cat export-evidence.json
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload backup artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: db-backup-linux
+          path: db-backup-linux.sqlite
+          retention-days: 14
+
+  backup-import-windows:
+    name: Backup interchange (windows import + export)
+    needs: backup-export-linux
+    runs-on: windows-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: '.nvmrc'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Download linux backup
+        uses: actions/download-artifact@v4
+        with:
+          name: db-backup-linux
+          path: received/
+
+      - name: Import linux backup on Windows (verified restore)
+        run: npx tsx scripts/backup-interchange.mjs import --backup=received/db-backup-linux.sqlite --target=restored.db --evidence=import-evidence.json
+
+      - name: Append evidence to job summary
+        shell: bash
+        run: |
+          {
+            echo "### Backup import evidence (windows, from linux backup)"
+            echo '```json'
+            cat import-evidence.json
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Export windows backup
+        run: npx tsx scripts/backup-interchange.mjs export --db=win-source.db --backup=db-backup-windows.sqlite --evidence=export-win-evidence.json
+
+      - name: Append evidence to job summary
+        shell: bash
+        run: |
+          {
+            echo "### Backup export evidence (windows)"
+            echo '```json'
+            cat export-win-evidence.json
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload windows backup artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: db-backup-windows
+          path: db-backup-windows.sqlite
+          retention-days: 14
+
+  backup-import-linux:
+    name: Backup interchange (linux import)
+    needs: backup-import-windows
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: '.nvmrc'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Download windows backup
+        uses: actions/download-artifact@v4
+        with:
+          name: db-backup-windows
+          path: received/
+
+      - name: Import windows backup on Linux (verified restore)
+        run: npx tsx scripts/backup-interchange.mjs import --backup=received/db-backup-windows.sqlite --target=restored.db --evidence=import-evidence.json
+
+      - name: Append evidence to job summary
+        shell: bash
+        run: |
+          {
+            echo "### Backup import evidence (linux, from windows backup)"
+            echo '```json'
+            cat import-evidence.json
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  e2e:
+    name: E2E Tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [windows-latest, ubuntu-latest, macos-latest]
+      fail-fast: false
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: '.nvmrc'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Install Playwright browsers
+        run: npx playwright install --with-deps
+
+      - name: Build (E2E runs against the built client on :3000)
+        run: npm run build
+
+      - name: Run E2E tests
+        run: npm run test:e2e
+
+      - name: Upload E2E artifacts
+        uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: playwright-report-${{ matrix.os }}
+          path: playwright-report/
+          retention-days: 7
+
+  lint:
+    name: Lint and Format
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: '.nvmrc'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Check formatting
+        run: npm run format:check
+
+      - name: Run linter
+        run: npm run lint

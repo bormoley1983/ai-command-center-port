@@ -1,0 +1,254 @@
+/**
+ * Per-module coverage gate (AGENTS.md: "at least 90% lines and 90% branches
+ * for each first-party production module/package").
+ *
+ * NOTE: this file must not start with a `#!` shebang. Vite's esbuild
+ * transform fails to strip a shebang when the working copy has CRLF line
+ * endings ("SyntaxError: Invalid or unexpected token", misattributed to
+ * the importing test file) — observed on GitHub's Windows runners. The
+ * script is always invoked as `node scripts/check-coverage.mjs`, so a
+ * shebang adds nothing. `.gitattributes` additionally pins LF checkouts
+ * repo-wide.
+ *
+ * Vitest enforces global thresholds only; this script reads the Istanbul
+ * JSON summary produced by `vitest run --coverage` and fails when ANY
+ * first-party file is below the thresholds. F0 review item 7 hardened it:
+ *
+ * - a PRODUCTION-SOURCE INVENTORY is collected from src/** (every .ts/.tsx
+ *   that is not a test, ambient declaration or type-only module) and any
+ *   inventory file missing from the report is a violation — an excluded or
+ *   silently dropped production file can no longer pass the gate;
+ * - empty summaries (no per-file entries, e.g. aggregate-only reports)
+ *   are rejected;
+ * - invalid metrics (non-numeric or out-of-range percentages, zero
+ *   statement counts) are rejected instead of silently passing;
+ * - summary keys are normalized to repo-relative slash paths (the raw
+ *   report uses absolute platform paths, and the aggregate key casing
+ *   varies by reporter).
+ *
+ * Run via `npm run coverage:check` (or as part of `npm run test:coverage`).
+ *
+ * Exit codes: 0 = all files meet thresholds, 1 = violations found or the
+ * summary is missing/unreadable.
+ */
+import { readFileSync, readdirSync, realpathSync } from 'node:fs';
+import { join, relative, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+export const DEFAULT_THRESHOLDS = Object.freeze({
+  lines: 90,
+  branches: 90,
+  functions: 90,
+  statements: 90,
+});
+
+const METRIC_KEYS = ['lines', 'branches', 'functions', 'statements'];
+
+/** Aggregate keys that are not per-file entries (casing varies by reporter). */
+const AGGREGATE_KEYS = new Set(['total', 'TOTAL', 'All files']);
+
+/** Case-insensitive prefix compare on Windows, ordinal elsewhere. */
+function comparePaths(a, b) {
+  if (process.platform === 'win32') {
+    return a.toLowerCase() < b.toLowerCase() ? -1 : a.toLowerCase() > b.toLowerCase() ? 1 : 0;
+  }
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+/** True for test files, ambient declarations and type-only modules. */
+export function isNonProductionSource(relativePath) {
+  const p = relativePath.replace(/\\/g, '/');
+  return (
+    p.endsWith('.test.ts') ||
+    p.endsWith('.test.tsx') ||
+    p.endsWith('.spec.ts') ||
+    p.endsWith('.spec.tsx') ||
+    p.endsWith('.d.ts') ||
+    p.endsWith('.d.tsx') ||
+    p === 'types.ts' ||
+    p.endsWith('/types.ts')
+  );
+}
+
+/**
+ * Collect the production-source inventory: every .ts/.tsx under <root>/src
+ * that is not a test, ambient declaration or type-only module. Paths are
+ * repo-relative with forward slashes (e.g. "src/server/config.ts").
+ */
+export function collectProductionSources(rootDir) {
+  const srcDir = join(rootDir, 'src');
+  const results = [];
+
+  const walk = (dir) => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const full = join(dir, entry.name);
+      if (entry.isDirectory()) {
+        walk(full);
+        continue;
+      }
+      if (!entry.isFile() || !/\.tsx?$/.test(entry.name)) {
+        continue;
+      }
+      const rel = relative(srcDir, full).replace(/\\/g, '/');
+      if (isNonProductionSource(rel)) {
+        continue;
+      }
+      results.push(`src/${rel}`);
+    }
+  };
+
+  walk(srcDir);
+  return results.sort();
+}
+
+/** Normalize a summary/report key to a repo-relative slash path. */
+export function normalizeKey(key, rootDir) {
+  const root = rootDir.replace(/\\/g, '/');
+  let k = key.replace(/\\/g, '/');
+  if (comparePaths(k.slice(0, root.length), root) === 0 && k.startsWith(root)) {
+    k = k.slice(root.length);
+  }
+  return k.replace(/^\.\//, '').replace(/^\//, '');
+}
+
+/**
+ * Normalize a raw coverage summary: drop aggregate entries and turn
+ * absolute platform paths into repo-relative slash paths.
+ */
+export function normalizeSummary(summary, rootDir) {
+  const normalized = {};
+  for (const [key, metrics] of Object.entries(summary)) {
+    if (AGGREGATE_KEYS.has(key)) {
+      continue;
+    }
+    normalized[normalizeKey(key, rootDir)] = metrics;
+  }
+  return normalized;
+}
+
+/**
+ * Check a coverage summary object (Istanbul coverage-summary.json shape,
+ * keys already normalized via normalizeSummary). Returns a list of
+ * human-readable violations; empty means the gate passes.
+ *
+ * When `inventory` is provided (collectProductionSources output), files
+ * missing from the report are violations — the gate fails on an incomplete
+ * report instead of accepting whatever the instrumentation produced.
+ */
+export function checkSummary(summary, thresholds = DEFAULT_THRESHOLDS, inventory) {
+  if (!summary || typeof summary !== 'object') {
+    return ['coverage summary is missing or not an object'];
+  }
+
+  const entries = Object.entries(summary).filter(([file]) => !AGGREGATE_KEYS.has(file));
+  if (entries.length === 0) {
+    return ['coverage summary is empty (no per-file entries)'];
+  }
+
+  const violations = [];
+  const reported = new Set(entries.map(([file]) => file));
+
+  if (inventory !== undefined) {
+    for (const file of inventory) {
+      if (!reported.has(file)) {
+        violations.push(`${file}: missing from the coverage report (production inventory)`);
+      }
+    }
+  }
+
+  for (const [file, metrics] of entries) {
+    if (!metrics || typeof metrics !== 'object') {
+      violations.push(`${file}: no metrics recorded`);
+      continue;
+    }
+    // A production file must actually carry line coverage data; zero
+    // lines means an instrumentation gap or a type-only file that should
+    // not be in the inventory. (Zero branch/function points are fine —
+    // istanbul reports them vacuously at 100%.)
+    const linesMetric = metrics.lines;
+    if (
+      linesMetric &&
+      typeof linesMetric === 'object' &&
+      (typeof linesMetric.total !== 'number' || linesMetric.total <= 0)
+    ) {
+      violations.push(
+        `${file}: no recorded lines (total=${String(linesMetric.total)}) — ` +
+          'instrumentation gap or type-only file',
+      );
+    }
+    for (const key of METRIC_KEYS) {
+      const metric = metrics[key];
+      if (!metric || typeof metric !== 'object') {
+        violations.push(`${file}: missing ${key} metric`);
+        continue;
+      }
+      const pct = metric.pct;
+      if (typeof pct !== 'number' || !Number.isFinite(pct) || pct < 0 || pct > 100) {
+        violations.push(`${file}: invalid ${key} percentage (${String(pct)})`);
+        continue;
+      }
+      if (pct < thresholds[key]) {
+        violations.push(
+          `${file}: ${key} ${pct}% < ${thresholds[key]}% (${String(metric.covered)}/${String(metric.total)})`,
+        );
+      }
+    }
+  }
+  return violations;
+}
+
+function isMainModule() {
+  const argv1 = process.argv[1];
+  if (!argv1) {
+    return false;
+  }
+  try {
+    return realpathSync.native(argv1) === realpathSync.native(fileURLToPath(import.meta.url));
+  } catch {
+    return false;
+  }
+}
+
+if (isMainModule()) {
+  const rootDir = resolve(fileURLToPath(import.meta.url), '..', '..');
+  const summaryPath = process.argv[2] ?? join(rootDir, 'coverage', 'coverage-summary.json');
+
+  let summary;
+  try {
+    summary = JSON.parse(readFileSync(summaryPath, 'utf8'));
+  } catch (err) {
+    console.error(`coverage:check: cannot read ${summaryPath}: ${String(err)}`);
+    console.error('Run `npm run test:coverage` first.');
+    process.exit(1);
+  }
+
+  const inventory = collectProductionSources(rootDir);
+  if (inventory.length === 0) {
+    console.error('coverage:check: production source inventory is empty — refusing to pass');
+    process.exit(1);
+  }
+
+  const normalized = normalizeSummary(summary, rootDir);
+  const violations = checkSummary(normalized, DEFAULT_THRESHOLDS, inventory);
+
+  // Report files outside the inventory are worth a warning (stray test
+  // helpers under src/, freshly added files, ...) but not a gate failure.
+  const inventorySet = new Set(inventory);
+  for (const file of Object.keys(normalized)) {
+    if (!inventorySet.has(file)) {
+      console.warn(`coverage:check: note: ${file} is in the report but not in the inventory`);
+    }
+  }
+
+  if (violations.length > 0) {
+    console.error(`coverage:check: ${violations.length} violation(s):`);
+    for (const v of violations) {
+      console.error(`  - ${v}`);
+    }
+    process.exit(1);
+  }
+  console.log(
+    `coverage:check: all ${inventory.length} production modules meet 90% thresholds ` +
+      '(inventory complete, metrics valid)',
+  );
+}

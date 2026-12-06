@@ -1,0 +1,274 @@
+import Fastify, {
+  type FastifyBaseLogger,
+  type FastifyInstance,
+  type FastifyServerOptions,
+} from 'fastify';
+import cookie from '@fastify/cookie';
+import { realpathSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import { config } from './config.js';
+import { registerRoutes } from './routes/index.js';
+import { registerStaticAssets, resolveClientDir } from './static-assets.js';
+import { logger, loggerOptions } from './logger.js';
+import { isLoopbackHostname, parseHostHeader, explicitBindAddress } from './loopback.js';
+import { sendError, mapErrorToEnvelope } from './errors.js';
+
+/** Baseline security headers on every response, including 403/404s. */
+function registerSecurityHeaders(server: FastifyInstance): void {
+  server.addHook('onSend', async (_request, reply) => {
+    reply.header('X-Content-Type-Options', 'nosniff');
+    reply.header('X-Frame-Options', 'DENY');
+    reply.header('Referrer-Policy', 'no-referrer');
+    reply.header(
+      'Content-Security-Policy',
+      "default-src 'self'; base-uri 'self'; frame-ancestors 'none'; object-src 'none'; form-action 'self'",
+    );
+  });
+}
+
+export interface CreateServerOptions {
+  /**
+   * Logger CONFIG for the Fastify instance. Defaults to the shared
+   * redacted loggerOptions.
+   */
+  logger?: FastifyServerOptions['logger'];
+  /**
+   * Logger INSTANCE (a pino logger). Fastify v5 keeps config and
+   * instance options separate; tests pass a pino instance writing to a
+   * collecting stream to assert on log lines (e.g. "no duplicate-reply
+   * warnings"). Takes precedence over `logger` when set.
+   */
+  loggerInstance?: FastifyBaseLogger;
+  /**
+   * Built client directory to serve same-origin. `undefined` probes the
+   * conventional locations (resolveClientDir); `null` disables static
+   * serving entirely (tests and API-only deployments).
+   */
+  clientDir?: string | null;
+}
+
+export async function createServer(options: CreateServerOptions = {}): Promise<FastifyInstance> {
+  const server = Fastify(
+    options.loggerInstance !== undefined
+      ? { loggerInstance: options.loggerInstance }
+      : { logger: options.logger ?? loggerOptions },
+  );
+
+  // Register plugins
+  await server.register(cookie, {
+    secret: config.sessionSecret,
+  });
+
+  registerSecurityHeaders(server);
+
+  // Host/Origin validation: loopback-only binding guard (DNS-rebinding
+  // protection) and cross-origin rejection. Host parsing lives in
+  // loopback.ts so bracketed IPv6 ("[::1]:3000") is handled correctly.
+  //
+  // The rejection paths RETURN the sent reply: in Fastify v5 an async
+  // hook must return the reply object to stop the request lifecycle.
+  // Sending without returning let the lifecycle continue into the route
+  // handler, which attempted a second send (FST_ERR_REP_ALREADY_SENT —
+  // the CI failure fixed by F0 review item 6).
+  server.addHook('onRequest', async (request, reply) => {
+    const host = request.headers.host;
+    const hostname = host !== undefined ? parseHostHeader(host) : undefined;
+    if (hostname === undefined || !isLoopbackHostname(hostname)) {
+      return sendError(reply, 403, 'invalid_host', 'Only loopback connections are allowed');
+    }
+
+    const origin = request.headers.origin;
+    if (origin && origin !== `http://${host}`) {
+      return sendError(reply, 403, 'invalid_origin', 'Cross-origin requests are not allowed');
+    }
+    return undefined;
+  });
+
+  // One request identifier everywhere: the envelope's correlationId is
+  // request.id (logged by Fastify under the reqId label), and the log
+  // lines below carry it explicitly as well.
+  //
+  // ORDERING (Fastify semantics, verified against 5.12.8): route
+  // contexts capture the error handler when the route is compiled, and
+  // `await server.register(plugin)` compiles plugin routes IMMEDIATELY.
+  // A handler set after route registration therefore never applies to
+  // plugin routes (they keep Fastify's default error serialization).
+  // The handler must be installed BEFORE registerRoutes runs.
+  server.setErrorHandler((error, request, reply) => {
+    const mapping = mapErrorToEnvelope(error);
+    if (mapping.statusCode >= 500) {
+      request.log.error({ err: error, correlationId: request.id }, 'unhandled request error');
+    } else {
+      request.log.warn({ correlationId: request.id, code: mapping.code }, 'client error');
+    }
+    return sendError(reply, mapping.statusCode, mapping.code, mapping.message, mapping.retryable);
+  });
+
+  // Register routes
+  await registerRoutes(server);
+
+  // Same-origin client serving when a built client exists (F0 UI spike).
+  // Dev mode uses the Vite server + proxy instead; CI test jobs run
+  // without a build.
+  const clientDir = options.clientDir !== undefined ? options.clientDir : resolveClientDir();
+
+  // Typed 404 + common error handler, independent of static serving
+  // (F0 review item 6). Fastify v5 forbids setting the not-found handler
+  // twice, so exactly one is registered:
+  // - with a built client, registerStaticAssets installs the SPA-aware
+  //   handler (shell for navigation GETs; typed 404 envelope for API and
+  //   asset-like paths);
+  // - without one, the typed 404 below covers every unmatched route, so
+  //   the error contract holds with or without a client build.
+  if (clientDir) {
+    await registerStaticAssets(server, { clientDir });
+    server.log.info({ clientDir }, 'Serving built client on the same origin');
+  } else {
+    server.setNotFoundHandler((request, reply) => {
+      const url = request.url.split('?')[0];
+      sendError(reply, 404, 'not_found', `No route for ${request.method} ${url}`);
+    });
+  }
+
+  return server;
+}
+
+// ---------------------------------------------------------------------------
+// Process entry (F0 review item 7): startup, shutdown and main-module
+// detection are testable, injected code — the entry file is no longer
+// excluded from coverage. The only statement that runs exclusively in a
+// real process is the isMainModule() guard at the bottom; the compiled
+// entry itself is exercised by `npm run smoke:dist` on all platforms.
+// ---------------------------------------------------------------------------
+
+/** True when this module was launched directly as the process entry. */
+export function isMainModule(): boolean {
+  const argv1 = process.argv[1];
+  if (!argv1) {
+    return false;
+  }
+  try {
+    return realpathSync.native(argv1) === realpathSync.native(fileURLToPath(import.meta.url));
+  } catch {
+    return false;
+  }
+}
+
+export interface StartServerOptions {
+  /** Bind port override (tests use an OS-assigned free port). */
+  port?: number;
+  /** Bind host override (defaults to the explicit loopback bind from config). */
+  host?: string;
+}
+
+/**
+ * Create the server, bind an explicit loopback address and start
+ * listening. config.parseConfig has already rejected non-loopback HOST
+ * values in every mode; the HTTP Host/Origin checks stay independent of
+ * the binding.
+ */
+export async function startServer(options: StartServerOptions = {}): Promise<FastifyInstance> {
+  const server = await createServer();
+  const bindHost = options.host ?? explicitBindAddress(config.host);
+  const port = options.port ?? config.port;
+  await server.listen({ port, host: bindHost });
+  logger.info(`Server listening on http://${bindHost}:${port}`);
+  return server;
+}
+
+export type ExitFn = (code: number) => void;
+
+export interface ShutdownDeps {
+  /** Process-exit override (tests inject a spy instead of exiting). */
+  exit?: ExitFn;
+}
+
+/**
+ * Graceful shutdown: stop accepting connections, let in-flight requests
+ * finish, then exit. (F6 extends this with interrupted-work
+ * reconciliation; F0 only needs clean process termination.) A second
+ * signal while shutting down is ignored.
+ */
+export function createShutdownHandler(
+  server: FastifyInstance,
+  deps: ShutdownDeps = {},
+): (signal: NodeJS.Signals) => void {
+  const exit: ExitFn =
+    deps.exit ??
+    ((code: number): void => {
+      process.exit(code);
+    });
+  let shuttingDown = false;
+  return (signal: NodeJS.Signals): void => {
+    if (shuttingDown) {
+      return;
+    }
+    shuttingDown = true;
+    logger.info({ signal }, 'Shutdown signal received; closing server');
+    server
+      .close()
+      .then(() => {
+        logger.info('Server closed; exiting');
+        exit(0);
+      })
+      .catch((err: unknown) => {
+        logger.error({ err }, 'Error during shutdown');
+        exit(1);
+      });
+  };
+}
+
+/**
+ * Install SIGINT/SIGTERM shutdown handlers. Returns a disposer that
+ * removes them again (tests use it to avoid polluting the runner's
+ * process listeners).
+ */
+export function installShutdownHandlers(
+  server: FastifyInstance,
+  deps: ShutdownDeps = {},
+): () => void {
+  const handler = createShutdownHandler(server, deps);
+  process.on('SIGINT', handler);
+  process.on('SIGTERM', handler);
+  return () => {
+    process.off('SIGINT', handler);
+    process.off('SIGTERM', handler);
+  };
+}
+
+export interface RunMainDeps {
+  start?: () => Promise<FastifyInstance>;
+  install?: (server: FastifyInstance, deps: ShutdownDeps) => () => void;
+  exit?: ExitFn;
+}
+
+/**
+ * Process entry sequence: start the server, install shutdown handlers.
+ * Failures are logged and exit non-zero. Returns the started server
+ * (undefined when startup failed) so tests can close it. Every side
+ * effect is injectable, so this is fully testable
+ * (tests/integration/server-entry.test.ts).
+ */
+export async function runMain(deps: RunMainDeps = {}): Promise<FastifyInstance | undefined> {
+  const start = deps.start ?? ((): Promise<FastifyInstance> => startServer());
+  const install = deps.install ?? installShutdownHandlers;
+  const exit: ExitFn =
+    deps.exit ??
+    ((code: number): void => {
+      process.exit(code);
+    });
+  try {
+    const server = await start();
+    install(server, { exit });
+    return server;
+  } catch (err) {
+    logger.error(err);
+    exit(1);
+    return undefined;
+  }
+}
+
+// Start server if running directly
+if (isMainModule()) {
+  void runMain();
+}
