@@ -19,9 +19,11 @@ export default defineConfig({
     environmentOptions: {
       jsdom: { url: 'http://localhost/' },
     },
-    // Playwright specs live in tests/e2e and run under `npm run test:e2e`;
-    // keep them out of the vitest run.
-    exclude: ['tests/e2e/**', 'node_modules/**', 'dist/**'],
+    // Playwright specs live in tests/e2e (main suite) and tests/e2e-dev
+    // (dev-mode check, playwright.dev.config.ts); they run under
+    // `npm run test:e2e` / `npm run test:e2e:dev` — keep them out of the
+    // vitest run.
+    exclude: ['tests/e2e/**', 'tests/e2e-dev/**', 'node_modules/**', 'dist/**'],
     coverage: {
       provider: 'v8',
       reporter: ['text', 'json', 'json-summary', 'html', 'lcov'],

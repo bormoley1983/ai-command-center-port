@@ -59,7 +59,19 @@ export default defineConfig(({ mode }) => {
       proxy: {
         '/api': {
           target: devProxyTarget(env),
-          changeOrigin: true,
+          // F1 review finding 3: do NOT rewrite Host. The backend's
+          // origin guard requires Origin === http://<Host>; with
+          // changeOrigin: true the backend saw Host=127.0.0.1:3000
+          // while the browser's Origin stayed http://localhost:5173,
+          // so every login POST was refused with 403 invalid_origin
+          // and sign-in through `npm run dev:client` never worked.
+          // Forwarding the browser's Host (localhost:5173 — loopback,
+          // which the Host guard accepts) keeps the pair matching.
+          // The DNS-rebinding protection is unaffected: an attacker
+          // site's Origin still mismatches the victim's Host.
+          // Pinned by tests/unit/vite-config.test.ts + the dev-mode
+          // browser check (playwright.dev.config.ts).
+          changeOrigin: false,
         },
       },
     },

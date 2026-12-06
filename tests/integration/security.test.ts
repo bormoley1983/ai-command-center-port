@@ -112,6 +112,37 @@ describe('Origin validation (cross-origin rejection)', () => {
     expect(res.statusCode).toBe(200);
   });
 
+  it('accepts the Vite dev-proxy shape (browser Host forwarded, matching Origin)', async () => {
+    // F1 review finding 3: `npm run dev:client` serves the app on
+    // :5173 and proxies /api to the backend. With changeOrigin: false
+    // the backend sees the browser's own Host (localhost:5173 —
+    // loopback, accepted by the Host guard) and the matching Origin,
+    // so sign-in through the dev flow passes the guard. The real
+    // browser check lives in tests/e2e-dev/login-dev.spec.ts.
+    const s = await build();
+    const res = await s.inject({
+      method: 'GET',
+      url: '/health',
+      headers: { host: 'localhost:5173', origin: 'http://localhost:5173' },
+    });
+    expect(res.statusCode).toBe(200);
+  });
+
+  it('rejects the rewritten-Host shape changeOrigin: true would produce', async () => {
+    // Pins WHY the dev proxy must not rewrite Host: the backend would
+    // see the target's Host (127.0.0.1:3000) against the browser's
+    // Origin (http://localhost:5173) — the pair mismatches and every
+    // login POST through the dev server would be refused.
+    const s = await build();
+    const res = await s.inject({
+      method: 'GET',
+      url: '/health',
+      headers: { host: '127.0.0.1:3000', origin: 'http://localhost:5173' },
+    });
+    expect(res.statusCode).toBe(403);
+    expect(res.json()).toMatchObject({ code: 'invalid_origin', retryable: false });
+  });
+
   it('rejects a cross-origin Origin header with a typed 403', async () => {
     const s = await build();
     const res = await s.inject({

@@ -20,6 +20,7 @@
     "test:coverage": "vitest run --coverage && node scripts/check-coverage.mjs",
     "coverage:check": "node scripts/check-coverage.mjs",
     "test:e2e": "playwright test",
+    "test:e2e:dev": "playwright test --config playwright.dev.config.ts",
     "test:e2e:ui": "playwright test --ui",
     "smoke:dist": "node scripts/smoke-dist.mjs",
     "capabilities:report": "tsx scripts/capability-report.mjs",

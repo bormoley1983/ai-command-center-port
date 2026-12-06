@@ -46,9 +46,15 @@ export default defineConfig({
     // F1: the server runs against the throwaway database global-setup
     // provisioned (DB_PATH is merged into the command environment), so
     // the suite never touches ./data/dev.sqlite.
+    //
+    // F1 review finding 6: NEVER reuse an app already listening on the
+    // port. globalSetup provisions the account in THIS run's throwaway
+    // database — a reused server would point the browser at a different
+    // database (missing account, or worse, someone else's data). Fail
+    // loudly instead: free the port, or run the suite elsewhere.
     command: 'npm run build && npm start',
     url: 'http://localhost:3000',
-    reuseExistingServer: !process.env.CI,
+    reuseExistingServer: false,
     timeout: 120 * 1000,
     env: { DB_PATH: E2E_DB_PATH },
   },

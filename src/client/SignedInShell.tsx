@@ -78,12 +78,20 @@ export function SignedInShell({ username, onSignedOut }: SignedInShellProps): JS
   const handleLogout = async (): Promise<void> => {
     setSigningOut(true);
     setLogoutError(null);
-    const result = await logout();
-    setSigningOut(false);
-    if (result.ok) {
-      onSignedOut();
-    } else {
-      setLogoutError(result.message ?? 'Sign-out failed');
+    try {
+      const result = await logout();
+      if (result.ok) {
+        onSignedOut();
+      } else {
+        setLogoutError(result.message ?? 'Sign-out failed');
+      }
+    } catch {
+      // Last-resort guard: logout() already converts fetch rejections
+      // into failed results, but the busy state must never stick even
+      // if something upstream throws (F1 review finding 4).
+      setLogoutError('Sign-out failed. Please try again.');
+    } finally {
+      setSigningOut(false);
     }
   };
 

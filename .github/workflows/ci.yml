@@ -390,6 +390,12 @@ jobs:
       - name: Run E2E tests
         run: npm run test:e2e
 
+      - name: Run dev-mode E2E (Vite proxy sign-in)
+        # F1 review finding 3: the dev flow (npm run dev:client -> Vite
+        # proxy -> backend) must sign in successfully; the origin guard
+        # rejects the rewritten-Host shape. Chromium-only by config.
+        run: npm run test:e2e:dev
+
       - name: Upload E2E artifacts
         uses: actions/upload-artifact@v4
         if: failure()

@@ -20,7 +20,25 @@ import { describe, it, expect, afterEach, beforeEach, vi } from 'vitest';
 import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { App } from '../../src/client/App.js';
-import { readCsrfToken, fetchSessionStatus, CSRF_COOKIE_NAME } from '../../src/client/auth.js';
+import {
+  readCsrfToken,
+  fetchSessionStatus,
+  login,
+  logout,
+  UNREACHABLE_MESSAGE,
+  CSRF_COOKIE_NAME,
+} from '../../src/client/auth.js';
+
+// Wrap login/logout so the last-resort catch guards in LoginForm /
+// SignedInShell (F1 review finding 4) can be exercised: those catches
+// fire only if something OTHER than a fetch rejection throws inside the
+// submit handler, which no legitimate path does. Default behaviour is
+// the real implementation (vi.fn(actual...)), so every other test in
+// this file is unaffected.
+vi.mock('../../src/client/auth.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/client/auth.js')>();
+  return { ...actual, login: vi.fn(actual.login), logout: vi.fn(actual.logout) };
+});
 // Cross-boundary contract: the client's cookie name must equal the
 // server's (the client bundle cannot import server code, so the constant
 // is duplicated — this test pins the two together at runtime).
@@ -319,6 +337,59 @@ describe('login flow', () => {
       'Too many sign-in attempts.',
     );
   });
+
+  it('surfaces a rejected request (network down) and re-enables the form', async () => {
+    // F1 review finding 4: a dropped connection used to leave the busy
+    // state stuck (button disabled, no error). The rejection must now
+    // surface as a message and the submit button must come back.
+    document.cookie = `${CSRF_COOKIE_NAME}=csrf-token-abc`;
+    stubRouting({
+      [GET_SESSION]: () => jsonResponse({ status: 'anonymous' }),
+      [POST_SESSION]: (): Response => {
+        throw new Error('network down');
+      },
+    });
+    renderApp();
+    await flush();
+    setInput('login-username', 'owner');
+    setInput('login-password', 'correct…rtery');
+    submitForm();
+    await flush();
+
+    expect(container.querySelector('[data-testid="login-error"]')?.textContent).toContain(
+      'Cannot reach the server',
+    );
+    const submit = container.querySelector(
+      '[data-testid="login-submit"]',
+    ) as HTMLButtonElement | null;
+    expect(submit?.disabled).toBe(false);
+    expect(container.querySelector('[data-testid="login-form"]')).not.toBeNull();
+  });
+
+  it('an unexpected throw from login() still clears busy and shows the fallback error', async () => {
+    // The last-resort catch (F1 review finding 4): login() converts
+    // fetch rejections into results, so this guard only fires if
+    // something else throws — the form must still recover.
+    document.cookie = `${CSRF_COOKIE_NAME}=csrf-token-abc`;
+    stubRouting({
+      [GET_SESSION]: () => jsonResponse({ status: 'anonymous' }),
+    });
+    vi.mocked(login).mockRejectedValueOnce(new Error('unexpected'));
+    renderApp();
+    await flush();
+    setInput('login-username', 'owner');
+    setInput('login-password', 'some-…lue');
+    submitForm();
+    await flush();
+
+    expect(container.querySelector('[data-testid="login-error"]')?.textContent).toContain(
+      'Sign-in failed',
+    );
+    const submit = container.querySelector(
+      '[data-testid="login-submit"]',
+    ) as HTMLButtonElement | null;
+    expect(submit?.disabled).toBe(false);
+  });
 });
 
 describe('logout flow', () => {
@@ -374,6 +445,49 @@ describe('logout flow', () => {
       'CSRF token missing or invalid.',
     );
   });
+
+  it('rejected request (network down) keeps the shell, shows the error and re-enables sign-out', async () => {
+    // F1 review finding 4: the busy state must never stick on a dropped
+    // connection — the error shows and the button comes back.
+    stubAuthThenAnon({
+      [DELETE_SESSION]: (): Response => {
+        throw new Error('network down');
+      },
+    });
+    renderApp();
+    await flush();
+    clickTestId('logout-button');
+    await flush();
+
+    expect(container.querySelector('[data-testid="shell-header"]')).not.toBeNull();
+    expect(container.querySelector('[data-testid="logout-error"]')?.textContent).toContain(
+      'Cannot reach the server',
+    );
+    const logoutButton = container.querySelector(
+      '[data-testid="logout-button"]',
+    ) as HTMLButtonElement | null;
+    expect(logoutButton?.disabled).toBe(false);
+  });
+
+  it('an unexpected throw from logout() still clears busy and shows the fallback error', async () => {
+    // The last-resort catch (F1 review finding 4): the shell must
+    // recover even if something other than a fetch rejection throws.
+    stubAuthThenAnon({});
+    vi.mocked(logout).mockRejectedValueOnce(new Error('unexpected'));
+    renderApp();
+    await flush();
+    clickTestId('logout-button');
+    await flush();
+
+    expect(container.querySelector('[data-testid="shell-header"]')).not.toBeNull();
+    expect(container.querySelector('[data-testid="logout-error"]')?.textContent).toContain(
+      'Sign-out failed',
+    );
+    const logoutButton = container.querySelector(
+      '[data-testid="logout-button"]',
+    ) as HTMLButtonElement | null;
+    expect(logoutButton?.disabled).toBe(false);
+  });
 });
 
 describe('auth.ts units', () => {
@@ -390,5 +504,19 @@ describe('auth.ts units', () => {
   it('fetchSessionStatus throws with the status on a non-ok response', async () => {
     vi.stubGlobal('fetch', (async () => jsonResponse({}, false, 503)) as unknown as typeof fetch);
     await expect(fetchSessionStatus()).rejects.toThrow('API returned 503');
+  });
+
+  it('login()/logout() convert a rejected fetch into a failure result', async () => {
+    // F1 review finding 4: the wrappers must not throw on network
+    // failure — callers rely on a result shape to clear busy state.
+    vi.stubGlobal('fetch', (async () => {
+      throw new Error('network down');
+    }) as unknown as typeof fetch);
+    const loginResult = await login('owner', 'correct…rtery');
+    expect(loginResult.ok).toBe(false);
+    expect(loginResult.message).toBe(UNREACHABLE_MESSAGE);
+    const logoutResult = await logout();
+    expect(logoutResult.ok).toBe(false);
+    expect(logoutResult.message).toBe(UNREACHABLE_MESSAGE);
   });
 });

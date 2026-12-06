@@ -42,6 +42,16 @@ export interface AuthActionResult {
   message?: string;
 }
 
+/**
+ * Network-level failure message (fetch rejected: server down or
+ * connection dropped). login()/logout() convert rejections into
+ * ordinary failed results carrying this message, so the UI always has
+ * something actionable to show and the busy state never sticks (F1
+ * review finding 4).
+ */
+export const UNREACHABLE_MESSAGE =
+  'Cannot reach the server. Check that it is running and try again.';
+
 /** Read a cookie value (the CSRF token must be JS-readable by design). */
 export function readCookie(name: string): string | undefined {
   const match = document.cookie.match(new RegExp(`(?:^|;\\s*)${name}=([^;]*)`));
@@ -73,15 +83,24 @@ export async function fetchSessionStatus(): Promise<SessionStatus> {
 }
 
 export async function login(username: string, secret: string): Promise<AuthActionResult> {
-  const response = await fetch('/api/v1/session', {
-    method: 'POST',
-    headers: {
-      'content-type': 'application/json',
-      'x-csrf-token': readCsrfToken() ?? '',
-    },
-    credentials: 'same-origin',
-    body: JSON.stringify({ username, password: secret }),
-  });
+  let response: Response;
+  try {
+    response = await fetch('/api/v1/session', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-csrf-token': readCsrfToken() ?? '',
+      },
+      credentials: 'same-origin',
+      body: JSON.stringify({ username, password: secret }),
+    });
+  } catch {
+    // A rejected fetch (server down, connection dropped) becomes an
+    // ordinary failed result: callers clear their busy state and show
+    // this message instead of hanging on a disabled button (F1 review
+    // finding 4).
+    return { ok: false, message: UNREACHABLE_MESSAGE };
+  }
   if (response.ok) {
     return { ok: true };
   }
@@ -90,11 +109,17 @@ export async function login(username: string, secret: string): Promise<AuthActio
 }
 
 export async function logout(): Promise<AuthActionResult> {
-  const response = await fetch('/api/v1/session', {
-    method: 'DELETE',
-    headers: { 'x-csrf-token': readCsrfToken() ?? '' },
-    credentials: 'same-origin',
-  });
+  let response: Response;
+  try {
+    response = await fetch('/api/v1/session', {
+      method: 'DELETE',
+      headers: { 'x-csrf-token': readCsrfToken() ?? '' },
+      credentials: 'same-origin',
+    });
+  } catch {
+    // See login(): a rejected fetch never leaves the caller stuck.
+    return { ok: false, message: UNREACHABLE_MESSAGE };
+  }
   if (response.ok || response.status === 401) {
     return { ok: true };
   }

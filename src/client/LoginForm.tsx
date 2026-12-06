@@ -23,13 +23,21 @@ export function LoginForm({ onSignedIn }: LoginFormProps): JSX.Element {
     event.preventDefault();
     setBusy(true);
     setError(null);
-    const result = await login(username, secret);
-    setBusy(false);
-    if (result.ok) {
-      setSecret('');
-      onSignedIn();
-    } else {
-      setError(result.message ?? 'Sign-in failed');
+    try {
+      const result = await login(username, secret);
+      if (result.ok) {
+        setSecret('');
+        onSignedIn();
+      } else {
+        setError(result.message ?? 'Sign-in failed');
+      }
+    } catch {
+      // Last-resort guard: login() already converts fetch rejections
+      // into failed results, but the busy state must never stick even
+      // if something upstream throws (F1 review finding 4).
+      setError('Sign-in failed. Please try again.');
+    } finally {
+      setBusy(false);
     }
   };
 
