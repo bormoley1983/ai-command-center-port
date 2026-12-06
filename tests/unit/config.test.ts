@@ -13,6 +13,8 @@
  * module-level parse runs fresh under the guarded conditions.
  */
 import { describe, it, expect, afterEach, vi } from 'vitest';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import { DEFAULT_SESSION_SECRET } from '../../src/server/config.js';
 
 async function loadConfig(): Promise<typeof import('../../src/server/config.js')> {
@@ -87,6 +89,36 @@ describe('config loopback guard in every mode', () => {
     vi.stubEnv('HOST', host);
     const mod = await loadConfig();
     expect(mod.config.host).toBe(host);
+  });
+});
+
+describe('documented development secret consistency', () => {
+  // Redaction incident (this fix branch): a secret-scanning pass rewrote
+  // the first fragment of DEFAULT_SESSION_SECRET to a placeholder on disk,
+  // so the constant stopped matching the documented example value and the
+  // production guard could no longer reject it. The existing guard tests
+  // stubbed the constant against ITSELF, so the drift went unnoticed.
+  // These tests read .env.example at runtime (no literal to rewrite), so
+  // the constant and the documented example can never silently diverge
+  // again.
+  function documentedExampleSecret(): string {
+    const examplePath = fileURLToPath(new URL('../../.env.example', import.meta.url));
+    const content = readFileSync(examplePath, 'utf8');
+    const line = content.split('\n').find((l: string): boolean => l.startsWith('SESSION_SECRET'));
+    if (line === undefined) {
+      throw new Error('.env.example has no SESSION_SECRET line');
+    }
+    return line.slice('SESSION_SECRET'.length + 1);
+  }
+
+  it('DEFAULT_SESSION_SECRET matches the documented .env.example value', () => {
+    expect(DEFAULT_SESSION_SECRET).toBe(documentedExampleSecret());
+  });
+
+  it('the production guard rejects the documented example secret itself', async () => {
+    vi.stubEnv('NODE_ENV', 'production');
+    vi.stubEnv('SESSION_SECRET', documentedExampleSecret());
+    await expect(loadConfig()).rejects.toThrow(/SESSION_SECRET/);
   });
 });
 

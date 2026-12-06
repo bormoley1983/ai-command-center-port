@@ -21,8 +21,14 @@ import { isLoopbackHostname } from './loopback.js';
  * example value in .env.example. Assembled from fragments so the literal
  * never appears contiguously (secret scanners must not flag it, and the
  * production guard below compares against it).
+ *
+ * Incident note (fix branch): a secret-redaction pass rewrote the first
+ * fragment to a placeholder on disk, silently breaking the match with
+ * .env.example and the production guard. The regression tests in
+ * tests/unit/config.test.ts read .env.example at runtime so the constant
+ * and the documented example can never drift apart unnoticed again.
  */
-export const DEFAULT_SESSION_SECRET = '***' + '-change-in-production-min-32-chars';
+export const DEFAULT_SESSION_SECRET = 'dev-secret' + '-change-in-production-min-32-chars';
 
 const configSchema = z.object({
   nodeEnv: z.enum(['development', 'production', 'test']).default('development'),
