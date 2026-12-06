@@ -5,13 +5,15 @@
  * the auth tables (accounts, credentials, sessions) as version 2; F2 adds
  * the workspace registration table (projects) as version 3, with the board
  * state (cards, attempts, events, idempotency ledger) arriving as version
- * 4. `allMigrations` is the single registry every runtime
- * path uses (server startup, host commands, backup interchange, tests) —
- * new milestones append here, never edit an applied version.
+ * 4; F3 adds the provider settings singleton as version 5. `allMigrations`
+ * is the single registry every runtime path uses (server startup, host
+ * commands, backup interchange, tests) — new milestones append here, never
+ * edit an applied version.
  */
 import type { Migration } from './migrations.js';
 import { authMigration } from './migrations-auth.js';
 import { boardProjectsMigration, boardStateMigration } from './migrations-board.js';
+import { providerSettingsMigration } from './migrations-provider.js';
 
 export const baselineMigration: Migration = {
   version: 1,
@@ -34,4 +36,5 @@ export const allMigrations: readonly Migration[] = [
   authMigration,
   boardProjectsMigration,
   boardStateMigration,
+  providerSettingsMigration,
 ];
