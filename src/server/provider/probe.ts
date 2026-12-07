@@ -105,11 +105,24 @@ const completionSchema = z.object({
   choices: z
     .array(
       z.object({
-        message: z.object({ role: z.string() }).passthrough(),
+        message: z.object({ role: z.string(), content: z.unknown() }).passthrough(),
       }),
     )
     .min(1),
 });
+
+/** True when the completion content is a string holding a JSON object. */
+function isJsonObjectString(content: unknown): boolean {
+  if (typeof content !== 'string') {
+    return false;
+  }
+  try {
+    const parsed: unknown = JSON.parse(content);
+    return typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed);
+  } catch {
+    return false;
+  }
+}
 
 function joinUrl(endpoint: string, path: string): string {
   return `${endpoint.replace(/\/+$/, '')}${path}`;
@@ -227,6 +240,7 @@ async function probeCapability(
   signal: AbortSignal,
   alias: string,
   payload: Record<string, unknown>,
+  options: { requireJsonContent?: boolean } = {},
 ): Promise<ProbeCheck> {
   const fetchImpl = deps.fetchImpl ?? fetch;
   const apiKey = deps.apiKey ?? litellmApiKeyFromEnv();
@@ -279,7 +293,43 @@ async function probeCapability(
       detail: 'completion response failed schema validation',
     };
   }
+  if (
+    options.requireJsonContent === true &&
+    !isJsonObjectString(
+      (body as { choices?: Array<{ message?: { content?: unknown } }> }).choices?.[0]?.message
+        ?.content,
+    )
+  ) {
+    // F3 review P2 (gap 8): structured output must actually be honored.
+    // A model that ignores response_format and answers with plain text
+    // does NOT support structured output — reporting it 'supported'
+    // would fail the role gate open.
+    return {
+      id: 'tool-calling',
+      status: 'unsupported',
+      detail: 'model returned plain text instead of the requested JSON object',
+    };
+  }
   return { id: 'tool-calling', status: 'supported', detail: 'capability request accepted' };
+}
+
+/**
+ * The distinct model aliases the probe must capability-test: the
+ * default model plus every alias the role overrides resolve to (F3
+ * review P2, gap 8 — each override model is probed itself, never
+ * inheriting the default model's results). Aliases that fail route
+ * resolution are skipped; the role gate reports the problem.
+ */
+function collectRoleAliases(settings: ProviderSettings): string[] {
+  const aliases = new Set<string>([settings.defaultModel]);
+  for (const role of PROVIDER_ROLES) {
+    try {
+      aliases.add(resolveModelRouteForRole(settings, role).alias);
+    } catch {
+      // Resolution problem — the role gate reports it; nothing to probe.
+    }
+  }
+  return [...aliases];
 }
 
 /**
@@ -353,36 +403,55 @@ export async function probeProvider(
   }
 
   // 2. Capability probes (tool-calling + structured output) — only
-  // when the endpoint is reachable and authenticated.
+  // when the endpoint is reachable and authenticated. EACH distinct
+  // alias any role resolves to is probed ITSELF (F3 review P2, gap 8):
+  // a role override model must not inherit the default model's
+  // capability results — an unprobed override would fail the role gate
+  // open.
   const capabilityReady = checks.every((check) => check.status === 'supported');
+  const capabilityByAlias = new Map<
+    string,
+    { toolCalling: ProbeCheck; structuredOutput: ProbeCheck }
+  >();
   if (capabilityReady) {
-    const toolCheck = await probeCapability(
-      settings,
-      deps,
-      AbortSignal.timeout(timeoutMs),
-      settings.defaultModel,
-      {
-        messages: [{ role: 'user', content: 'probe' }],
-        tools: [
-          { type: 'function', function: { name: 'probe_tool', parameters: { type: 'object' } } },
-        ],
-        tool_choice: 'auto',
-        max_tokens: 1,
-      },
-    );
-    checks.push({ ...toolCheck, id: 'tool-calling' });
-    const jsonCheck = await probeCapability(
-      settings,
-      deps,
-      AbortSignal.timeout(timeoutMs),
-      settings.defaultModel,
-      {
-        messages: [{ role: 'user', content: 'probe' }],
-        response_format: { type: 'json_object' },
-        max_tokens: 1,
-      },
-    );
-    checks.push({ ...jsonCheck, id: 'structured-output' });
+    for (const alias of collectRoleAliases(settings)) {
+      const toolCheck = await probeCapability(
+        settings,
+        deps,
+        AbortSignal.timeout(timeoutMs),
+        alias,
+        {
+          messages: [{ role: 'user', content: 'probe' }],
+          tools: [
+            { type: 'function', function: { name: 'probe_tool', parameters: { type: 'object' } } },
+          ],
+          tool_choice: 'auto',
+          max_tokens: 1,
+        },
+        { requireJsonContent: false },
+      );
+      const jsonCheck = await probeCapability(
+        settings,
+        deps,
+        AbortSignal.timeout(timeoutMs),
+        alias,
+        {
+          messages: [{ role: 'user', content: 'probe' }],
+          response_format: { type: 'json_object' },
+          max_tokens: 1,
+        },
+        { requireJsonContent: true },
+      );
+      capabilityByAlias.set(alias, {
+        toolCalling: { ...toolCheck, id: 'tool-calling' },
+        structuredOutput: { ...jsonCheck, id: 'structured-output' },
+      });
+    }
+    // The report's headline capability checks reflect the DEFAULT model.
+    const defaultCaps = capabilityByAlias.get(settings.defaultModel);
+    if (defaultCaps !== undefined) {
+      checks.push(defaultCaps.toolCalling, defaultCaps.structuredOutput);
+    }
   } else {
     // The models stage already failed (or the default model is not
     // offered): capability requests cannot mean anything — report them
@@ -395,8 +464,7 @@ export async function probeProvider(
     }
   }
 
-  // 3. Role gates.
-  const allSupported = checks.every((check) => check.status === 'supported');
+  // 3. Role gates — each gated on its OWN alias's capability results.
   const offeredAliases = modelsResult.ok ? modelsResult.aliases : [];
   const roles: ProbeRoleGate[] = PROVIDER_ROLES.map((role) => {
     let alias: string;
@@ -415,7 +483,14 @@ export async function probeProvider(
       resolutionProblem = error instanceof Error ? error.message : String(error);
     }
     const aliasAvailable = offeredAliases.includes(alias);
-    const permitted = allSupported && aliasAvailable && resolutionProblem === null;
+    // F3 review P2 (gap 8): the role is permitted only when ITS OWN
+    // alias's capability probes succeeded — a role override model is
+    // never permitted on the default model's results.
+    const aliasCaps = capabilityByAlias.get(alias);
+    const capabilitiesSupported =
+      aliasCaps?.toolCalling.status === 'supported' &&
+      aliasCaps?.structuredOutput.status === 'supported';
+    const permitted = capabilitiesSupported && aliasAvailable && resolutionProblem === null;
     const denialReason =
       permitted === false
         ? (resolutionProblem ??

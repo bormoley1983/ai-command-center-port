@@ -272,6 +272,83 @@ describe('probe transport failures (stubbed fetch)', () => {
   });
 });
 
+describe('structured-output + role-override probing (F3 review P2)', () => {
+  /** A fetch stub that routes on the request URL + completion body. */
+  function routedFetch(
+    models: string[],
+    completionFor: (model: unknown, wantsJson: boolean) => Response,
+  ): typeof fetch {
+    return (async (input: unknown, init?: unknown): Promise<Response> => {
+      const url = String(input);
+      if (url.endsWith('/v1/models')) {
+        return new Response(JSON.stringify({ data: models.map((id) => ({ id })) }), {
+          status: 200,
+        });
+      }
+      const raw = (init as { body?: string } | undefined)?.body;
+      const parsed = (raw === undefined ? {} : JSON.parse(raw)) as Record<string, unknown>;
+      const wantsJson =
+        (parsed.response_format as { type?: string } | undefined)?.type === 'json_object';
+      return completionFor(parsed.model, wantsJson);
+    }) as unknown as typeof fetch;
+  }
+
+  const completion = (content: string): Response =>
+    new Response(JSON.stringify({ choices: [{ message: { role: 'assistant', content } }] }), {
+      status: 200,
+    });
+
+  it('marks structured-output unsupported when the model answers plain text in JSON mode', async () => {
+    // The endpoint ignores response_format and returns PLAIN TEXT for the
+    // JSON-mode request. The probe must NOT report structured-output as
+    // supported (that would fail the role gate open).
+    const report = await probeProvider(settings('https://example.invalid'), {
+      fetchImpl: routedFetch(['fake-local'], (_model, wantsJson) =>
+        wantsJson ? completion('I am plain text, not JSON') : completion('ok'),
+      ),
+    });
+    expect(checkOf(report, 'tool-calling')?.status).toBe('supported');
+    expect(checkOf(report, 'structured-output')?.status).toBe('unsupported');
+    expect(checkOf(report, 'structured-output')?.detail).toContain('plain text');
+    expect(report.allRolesPermitted).toBe(false);
+    for (const gate of report.roles) {
+      expect(gate.permitted).toBe(false);
+    }
+  });
+
+  it('probes a role override model itself and denies it on its OWN capabilities', async () => {
+    // The default model is capable; the reviewer override ('weak-model')
+    // ignores JSON mode. The override must be probed ITSELF (not inherit
+    // the default's results) and denied on its own failure.
+    const report = await probeProvider(
+      settings('https://example.invalid', {
+        models: [
+          { alias: 'fake-local', classification: 'local', operatorConfirmedLocal: true },
+          { alias: 'weak-model', classification: 'local', operatorConfirmedLocal: true },
+        ],
+        roleOverrides: { reviewer: 'weak-model' },
+      }),
+      {
+        fetchImpl: routedFetch(['fake-local', 'weak-model'], (model, wantsJson) =>
+          model === 'weak-model' && wantsJson
+            ? completion('plain text from the weak model')
+            : completion(wantsJson ? '{"ok":true}' : 'ok'),
+        ),
+      },
+    );
+    // Default-model roles are permitted...
+    expect(gateOf(report, 'coordinator')?.permitted).toBe(true);
+    expect(gateOf(report, 'worker')?.permitted).toBe(true);
+    // ...the override role is denied on ITS OWN probe (it was probed
+    // itself, not inherited from the default model).
+    const reviewer = gateOf(report, 'reviewer');
+    expect(reviewer?.alias).toBe('weak-model');
+    expect(reviewer?.permitted).toBe(false);
+    expect(reviewer?.denialReason).toContain('provider check');
+    expect(report.allRolesPermitted).toBe(false);
+  });
+});
+
 describe('parseInvocationUsage', () => {
   it('treats a missing usage object as "not provided"', () => {
     expect(parseInvocationUsage(undefined)).toEqual({ ok: true, usage: null });

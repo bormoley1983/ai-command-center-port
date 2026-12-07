@@ -117,6 +117,16 @@ function usageFor(mode: LitellmFakeUsageMode): Record<string, unknown> | undefin
   }
 }
 
+/** True when the text parses as a JSON object (not an array or scalar). */
+function isJsonObjectText(text: string): boolean {
+  try {
+    const parsed: unknown = JSON.parse(text);
+    return typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed);
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Start the fake on an OS-assigned loopback port. Resolves once the
  * server is listening; `close()` is idempotent and also drops idle
@@ -198,6 +208,14 @@ export async function startLitellmFake(options: LitellmFakeOptions = {}): Promis
           return;
         }
         const usage = usageFor(usageMode);
+        // JSON mode: a model that honors response_format answers with a
+        // JSON object — never plain text. The probe verifies structured
+        // output by parsing the content (F3 review P2), so the fake must
+        // behave like a JSON-mode-capable model here: use the configured
+        // responseText when it is already a JSON object, otherwise a
+        // minimal JSON object.
+        const content =
+          wantsJsonMode && !isJsonObjectText(responseText) ? '{"probe":"ok"}' : responseText;
         send(200, {
           id: 'chatcmpl-fake',
           object: 'chat.completion',
@@ -206,7 +224,7 @@ export async function startLitellmFake(options: LitellmFakeOptions = {}): Promis
           choices: [
             {
               index: 0,
-              message: { role: 'assistant', content: responseText },
+              message: { role: 'assistant', content },
               finish_reason: 'stop',
             },
           ],
