@@ -1,0 +1,15 @@
+# Dependencies, local data, credentials and Git state must not enter the image.
+.git
+.agent-work
+node_modules
+dist
+coverage
+data
+.env
+.env.*
+!.env.example
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+playwright-report
+test-results

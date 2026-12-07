@@ -1,4 +1,4 @@
-﻿node_modules/
+node_modules/
 dist/
 coverage/
 playwright-report/
@@ -13,3 +13,4 @@ data/*.sqlite-wal
 *.tsbuildinfo
 .eslintcache
 .agent-work/
+.env.container

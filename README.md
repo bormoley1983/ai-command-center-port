@@ -12,7 +12,7 @@ npm run account:setup
 npm run launch
 ```
 
-Open http://127.0.0.1:3000 and sign in. On Windows PowerShell, use `npm.cmd` in place of `npm` if script execution is disabled. For configuration, provider setup, troubleshooting, and other run commands, see the [user guide](docs/running.md).
+Open http://127.0.0.1:3000 and sign in. On Windows PowerShell, use `npm.cmd` in place of `npm` if script execution is disabled. For configuration, provider setup, troubleshooting, and the experimental Docker Compose flow, see the [user guide](docs/running.md).
 
 ## Start here
 

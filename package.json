@@ -29,7 +29,8 @@
     "format": "prettier --write \"{src,tests,scripts}/**/*.{ts,tsx,mjs,mts,json,css}\"",
     "format:check": "prettier --check \"{src,tests,scripts}/**/*.{ts,tsx,mjs,mts,json,css}\"",
     "prepare": "husky",
-    "launch": "npm run build && npm start"
+    "launch": "npm run build && npm start",
+    "test:container": "node tests/containers/verify.mjs"
   },
   "dependencies": {
     "@fastify/cookie": "11.1.5",

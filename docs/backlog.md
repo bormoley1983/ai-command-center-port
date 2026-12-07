@@ -10,6 +10,10 @@ The agreed scope is in the [specification](specification.md); the [port map](por
 - [ ] **U4 Integration:** use installed Git worktrees and merge-file, and port source staged-merge and reservation test cases; test platform paths and rollback behavior.
 - [ ] **U5 Attribution:** record source URL, revision and modifications for every copied or translated file, and retain applicable license notices.
 
+## Optional local container flow
+
+- [ ] **Docker Compose:** build and operate the current local app with persistent storage and loopback host publishing. Complete the [container acceptance checks](container-acceptance.md), interactive account setup/reset, real provider connectivity, and independent review before claiming support. Containerized workspace execution remains outside this flow.
+
 ## M0 — First usable vertical slice
 
 Use the [first deliverable pack](first-deliverable-pack/README.md) for the technical design, F0–F6 patch sequence and acceptance criteria. V1 maps to F0, V2 to F1/F2, V3 to F3, V4 to F3/F4, V5 to F5/F6 and V6 to F6, with command ownership beginning in F4.
