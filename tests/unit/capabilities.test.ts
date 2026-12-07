@@ -22,6 +22,7 @@ import {
   probeProcessSpawn,
   probeOrdinaryTermination,
   probeDetachedTermination,
+  probeGroupTermination,
   probeGit,
   allProbes,
   type CapabilityResult,
@@ -503,6 +504,173 @@ describe('detached termination failure paths', () => {
     expect(result.status).toBe('unsupported');
     expect(result.detail).toContain('could not be terminated');
   }, 10_000);
+});
+
+/**
+ * A fake ChildProcess for spawnImpl-driven failure paths: an
+ * EventEmitter with a kill method and a stdout emitter.
+ */
+function fakeChildProcess(): EventEmitter & {
+  kill: (signal: string) => boolean;
+  stdout: EventEmitter | null;
+} {
+  const child = new EventEmitter() as EventEmitter & {
+    kill: (signal: string) => boolean;
+    stdout: EventEmitter | null;
+  };
+  child.kill = (): boolean => true;
+  child.stdout = new EventEmitter();
+  return child;
+}
+
+describe('process group termination (F4.4)', () => {
+  it('proves the group kill in the real environment (child AND grandchild die)', async () => {
+    const result = await probeGroupTermination();
+    expectDefinitive(result);
+    // On any machine able to run these tests, a detached group can be
+    // killed tree-wide; anything else is an environment defect (the
+    // same precedent as the detached-termination probe).
+    expect(result.status).toBe('supported');
+    expect(result.facts?.groupKilled).toBe(true);
+    expect(result.facts?.bothDead).toBe(true);
+    expect(result.detail).toContain('child AND grandchild');
+  }, 30_000);
+
+  it('reports unsupported when the group kill is refused (and reaps the child)', async () => {
+    let captured: import('node:child_process').ChildProcess | undefined;
+    const result = await probeGroupTermination({
+      killImpl: (): boolean => false,
+      onChild: (child) => {
+        captured = child;
+      },
+    });
+    expect(result.status).toBe('unsupported');
+    expect(result.detail).toContain('refused');
+    expect(result.facts?.killRefused).toBe(true);
+
+    // The safety net must reap the surviving child.
+    const exited = await new Promise<boolean>((resolveExit) => {
+      if (!captured) {
+        resolveExit(false);
+        return;
+      }
+      const timer = setTimeout(() => resolveExit(false), 5_000);
+      captured.once('exit', () => {
+        clearTimeout(timer);
+        resolveExit(true);
+      });
+    });
+    expect(exited).toBe(true);
+  }, 20_000);
+
+  it('reports unproven when processes survive the group kill (and reaps the child)', async () => {
+    const result = await probeGroupTermination({
+      isDeadImpl: (): boolean => false, // nothing ever dies (mocked)
+      verifyWindowMs: 300,
+    });
+    expect(result.status).toBe('unproven');
+    expect(result.detail).toContain('survived');
+  }, 20_000);
+
+  it('reports unproven when the deadline expires before the child reports', async () => {
+    // A fake child that never emits: the deadline resolves it.
+    mockState.spawnImpl = (): unknown => fakeChildProcess();
+    const result = await probeGroupTermination({ timeoutMs: 100 });
+    expect(result.status).toBe('unproven');
+    expect(result.detail).toContain('timed out');
+  }, 10_000);
+
+  it('reports unproven when the child exits before reporting its pids', async () => {
+    mockState.spawnImpl = (): unknown => {
+      const child = fakeChildProcess();
+      queueMicrotask(() => child.emit('exit', 0, null));
+      return child;
+    };
+    const result = await probeGroupTermination({ timeoutMs: 200 });
+    expect(result.status).toBe('unproven');
+    expect(result.detail).toContain('timed out');
+  }, 10_000);
+
+  it('reports unproven when spawn throws synchronously', async () => {
+    mockState.spawnImpl = (): never => {
+      throw errno('ENOENT');
+    };
+    const result = await probeGroupTermination({ timeoutMs: 500 });
+    expect(result.status).toBe('unproven');
+    expect(result.detail).toContain('probe failed');
+  }, 10_000);
+
+  it('reports unproven when the child emits an error event', async () => {
+    mockState.spawnImpl = (): unknown => {
+      const child = fakeChildProcess();
+      queueMicrotask(() => child.emit('error', errno('ENOENT')));
+      return child;
+    };
+    const result = await probeGroupTermination({ timeoutMs: 5_000 });
+    expect(result.status).toBe('unproven');
+    expect(result.detail).toContain('spawn failed');
+  }, 10_000);
+
+  it('reports unproven when the child reports unparseable ids', async () => {
+    mockState.spawnImpl = (): unknown => {
+      const child = fakeChildProcess();
+      queueMicrotask(() => child.stdout?.emit('data', Buffer.from('not-json\n')));
+      return child;
+    };
+    const result = await probeGroupTermination({ timeoutMs: 5_000 });
+    expect(result.status).toBe('unproven');
+    expect(result.detail).toContain('did not report its process ids');
+  }, 10_000);
+
+  it('exercises the Windows taskkill branch on any host (platform faked)', async () => {
+    // The platform stub must hold across the ASYNC probe (withPlatform
+    // is synchronous and would restore too early), so the win32 branch
+    // runs deterministically on every host.
+    const original = process.platform;
+    Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
+    try {
+      // win32 success path: taskkill reports success; the mocked
+      // deadness check confirms both pids died.
+      mockState.spawnSyncImpl = (): unknown => ({ status: 0, stdout: '', stderr: '' });
+      const supported = await probeGroupTermination({ isDeadImpl: (): boolean => true });
+      expect(supported.status).toBe('supported');
+
+      // win32 failure path: taskkill unavailable -> refused.
+      mockState.spawnSyncImpl = (): never => {
+        throw errno('ENOENT');
+      };
+      const refused = await probeGroupTermination();
+      expect(refused.status).toBe('unsupported');
+      expect(refused.detail).toContain('refused');
+    } finally {
+      Object.defineProperty(process, 'platform', { value: original, configurable: true });
+    }
+  }, 20_000);
+
+  it('exercises the POSIX group-kill branch on any host (platform faked)', async () => {
+    // Platform stub held across the async probe + process.kill spied:
+    // the POSIX branch runs deterministically on every host.
+    const killSpy = vi.spyOn(process, 'kill');
+    const original = process.platform;
+    Object.defineProperty(process, 'platform', { value: 'linux', configurable: true });
+    try {
+      // POSIX success path: kill(-pid) accepted; deadness confirmed.
+      killSpy.mockImplementation((() => true) as unknown as typeof process.kill);
+      const supported = await probeGroupTermination({ isDeadImpl: (): boolean => true });
+      expect(supported.status).toBe('supported');
+
+      // POSIX refusal path: kill(-pid) throws (ESRCH) -> refused.
+      killSpy.mockImplementation((() => {
+        throw errno('ESRCH');
+      }) as unknown as typeof process.kill);
+      const refused = await probeGroupTermination();
+      expect(refused.status).toBe('unsupported');
+      expect(refused.detail).toContain('refused');
+    } finally {
+      killSpy.mockRestore();
+      Object.defineProperty(process, 'platform', { value: original, configurable: true });
+    }
+  }, 20_000);
 });
 
 describe('git failure paths', () => {
