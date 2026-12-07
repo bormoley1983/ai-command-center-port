@@ -76,6 +76,20 @@ export function planRevisionConflictError(message: string): RunError {
 }
 
 /**
+ * A coordinator planning call is already in flight for this run
+ * (409 — F3 review P2): a second request with a fresh idempotency key
+ * would reach the provider a second time while only one result can
+ * commit (the loser's transaction hits a stale run version). Refuse
+ * the duplicate before it spends provider quota.
+ */
+export function planAlreadyInProgressError(runId: number): RunError {
+  return new RunError(
+    409,
+    `A planning call is already in progress for run ${String(runId)}; wait for it to settle.`,
+  );
+}
+
+/**
  * The decision payload is malformed for its kind (e.g. a command grant
  * without the executable/arguments/working-directory/effective-policy
  * bindings — spec: "Command grants additionally bind executable,

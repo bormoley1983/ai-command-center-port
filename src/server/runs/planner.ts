@@ -36,6 +36,7 @@ import {
   freezePlanRevision,
   getPlanRevision,
   getRun,
+  listPlanRevisions,
   recordDecision,
   savePlanRevision,
   transitionRun,
@@ -51,6 +52,7 @@ import {
   invalidDecisionError,
   invalidRunInputError,
   invalidRunTransitionError,
+  planAlreadyInProgressError,
   planRevisionConflictError,
   runNotFoundError,
   staleRunVersionError,
@@ -121,7 +123,37 @@ export interface PlanRunDeps extends RunDeps, RoleCallDeps {
  * `provider-failed` (run failed; the reason is on the run's transition
  * event and in `providerFailure`).
  */
+/**
+ * Coordinator calls in flight per run (F3 review P2, gap 6). A second
+ * planRun for a run whose first coordinator call has not settled is
+ * refused: both calls would reach the provider while only one result
+ * can commit (the loser's transaction hits a stale run version).
+ * Process-local by design — a restart clears the set (the in-flight
+ * call died with the process), so a post-restart retry proceeds; the
+ * stranded-idempotency-claim concern is the idempotency layer's.
+ */
+const inFlightPlanRuns = new Set<number>();
+
 export async function planRun(
+  app: AppDatabase,
+  settings: ProviderSettings,
+  input: PlanRunInput,
+  deps: PlanRunDeps,
+): Promise<PlanRunOutcome> {
+  // The check-then-add is synchronous (no await between the two), so
+  // two concurrent requests cannot both pass the guard for one run.
+  if (inFlightPlanRuns.has(input.runId)) {
+    throw planAlreadyInProgressError(input.runId);
+  }
+  inFlightPlanRuns.add(input.runId);
+  try {
+    return await executePlanRun(app, settings, input, deps);
+  } finally {
+    inFlightPlanRuns.delete(input.runId);
+  }
+}
+
+async function executePlanRun(
   app: AppDatabase,
   settings: ProviderSettings,
   input: PlanRunInput,
@@ -318,6 +350,19 @@ export function applyDecision(
           // extra work" (M0-03).
           throw planRevisionConflictError(
             `plan revision ${String(revision.revision)} is already approved (frozen); approvals are not repeatable`,
+          );
+        }
+        // F3 review P1 (gap 1): approval must target the revision
+        // CURRENTLY awaiting approval — the run's latest revision.
+        // A rejected revision stays UNFROZEN (reject does not freeze),
+        // so after reject(rev 1) -> replan(rev 2), approving rev 1
+        // with the current run version would freeze the stale rejected
+        // plan and start work on it. Refuse: the target must be the
+        // revision the operator is actually approving.
+        const latest = listPlanRevisions(app, input.runId).at(-1);
+        if (latest?.revision !== revision.revision) {
+          throw planRevisionConflictError(
+            `plan revision ${String(input.targetPlanRevision)} is not the revision awaiting approval (latest is ${String(latest?.revision ?? 'none')}); approval must target the revision currently awaiting approval`,
           );
         }
         // Freeze the approved revision, then move on.
