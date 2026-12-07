@@ -92,6 +92,13 @@ interface LedgerRow {
   result: string;
 }
 
+/** The async ledger row additionally reads created_at (staleness reaping). */
+interface AsyncLedgerRow {
+  intentHash: string;
+  result: string;
+  createdAt: string;
+}
+
 export interface RunIdempotentDeps {
   /** Injectable clock for the ledger's created_at (tests control time). */
   now?: () => Date;
@@ -162,6 +169,17 @@ export function runIdempotent<T>(
  */
 const PENDING_SENTINEL = '__idempotency_pending__';
 
+/**
+ * A pending claim older than this is STALE — its applier crashed before
+ * finalizing the result (phase 2/3 never ran) and can no longer be
+ * running (F3 review P2, gap 7). The window comfortably exceeds the
+ * provider call timeout (PROVIDER_CALL_TIMEOUT_MS = 30s bounds the plan
+ * flow's apply), so a LIVE applier can never reach it; only a dead one
+ * can. Reaping stale claims lets a retry recover instead of hanging
+ * "in progress" forever after a crash.
+ */
+export const STALE_CLAIM_MS = 120_000;
+
 export interface RunIdempotentAsyncInput<T> {
   /**
    * Client-supplied idempotency key (non-empty, bounded). Missing
@@ -211,18 +229,34 @@ export async function runIdempotentAsync<T>(
   // Phase 1: claim the key (or replay / conflict / in-progress).
   const claim = withWriteTransaction(app, () => {
     const existing = app
-      .statement<LedgerRow>(
-        'SELECT intent_hash AS intentHash, result FROM idempotency_keys WHERE key = ?',
+      .statement<AsyncLedgerRow>(
+        'SELECT intent_hash AS intentHash, result, created_at AS createdAt FROM idempotency_keys WHERE key = ?',
       )
       .get(key);
     if (existing !== undefined) {
       if (existing.intentHash !== hash) {
         throw idempotencyConflictError();
       }
-      if (existing.result === PENDING_SENTINEL) {
+      if (existing.result !== PENDING_SENTINEL) {
+        // A completed row replays the original result.
+        return { claimed: false as const, result: JSON.parse(existing.result) as T };
+      }
+      // A pending row is in progress — UNLESS it is STALE: a claim whose
+      // applier crashed before finalizing the result can no longer be
+      // applied by anyone. Older than the staleness window (which
+      // comfortably exceeds the provider call timeout, so a live applier
+      // can never reach it), reap the dead claim so the retry re-claims
+      // and applies instead of hanging "in progress" forever (F3 review
+      // P2, gap 7).
+      const now = deps.now?.() ?? new Date();
+      const ageMs = now.getTime() - Date.parse(existing.createdAt);
+      if (ageMs < STALE_CLAIM_MS) {
         throw idempotencyInProgressError();
       }
-      return { claimed: false as const, result: JSON.parse(existing.result) as T };
+      app
+        .statement('DELETE FROM idempotency_keys WHERE key = ? AND result = ?')
+        .run(key, PENDING_SENTINEL);
+      // fall through: claim fresh below
     }
     app
       .statement(

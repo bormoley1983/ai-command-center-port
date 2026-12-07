@@ -30,14 +30,23 @@ afterEach(() => {
 
 const INTENT = { runId: 1, expectedStateVersion: 1, localOnly: null };
 
-/** Insert a pending claim directly (the in-flight scenario). */
-function insertPendingClaim(key: string, intent: unknown): void {
+/**
+ * Insert a pending claim directly (the in-flight scenario). createdAt
+ * defaults to now — a YOUNG pending claim is genuinely in progress.
+ * Pass an old date to simulate a claim stranded by a crash before the
+ * result was finalized (the stale-reaping scenario, F3 review P2).
+ */
+function insertPendingClaim(
+  key: string,
+  intent: unknown,
+  createdAt = new Date().toISOString(),
+): void {
   app
     .statement(
       `INSERT INTO idempotency_keys (key, intent_hash, resource_type, result, created_at)
-       VALUES (?, ?, 'run.plan', '__idempotency_pending__', '2026-12-06T00:00:00.000Z')`,
+       VALUES (?, ?, 'run.plan', '__idempotency_pending__', ?)`,
     )
-    .run(key, intentHash(intent));
+    .run(key, intentHash(intent), createdAt);
 }
 
 describe('runIdempotentAsync', () => {
@@ -121,6 +130,39 @@ describe('runIdempotentAsync', () => {
     expect(thrown).toBeInstanceOf(Error);
     expect((thrown as { statusCode: number }).statusCode).toBe(409);
     expect((thrown as Error).message).toContain('in progress');
+  });
+
+  it('reaps a STALE pending claim (crashed applier) so the retry applies (F3 review P2)', async () => {
+    // A claim stranded by a crash before the result was finalized: its
+    // applier can no longer be running. Older than the staleness window
+    // (STALE_CLAIM_MS, which exceeds the provider call timeout), a retry
+    // reaps the dead claim and applies instead of hanging "in progress"
+    // forever.
+    insertPendingClaim('plan-key-7', INTENT, '2020-01-01T00:00:00.000Z');
+    let applied = 0;
+    const outcome = await runIdempotentAsync(app, {
+      key: 'plan-key-7',
+      resourceType: 'run.plan',
+      intent: INTENT,
+      apply: async () => {
+        applied += 1;
+        return { runId: 1, revision: 1 };
+      },
+    });
+    expect(applied).toBe(1);
+    expect(outcome.duplicate).toBe(false);
+    expect(outcome.result).toEqual({ runId: 1, revision: 1 });
+    // The reaped claim became a stored result: a further retry replays it
+    // (the dead applier can never overwrite it — its phase-3 UPDATE matches
+    // no pending row).
+    const replay = await runIdempotentAsync(app, {
+      key: 'plan-key-7',
+      resourceType: 'run.plan',
+      intent: INTENT,
+      apply: async () => ({ runId: 999 }),
+    });
+    expect(replay.duplicate).toBe(true);
+    expect(replay.result).toEqual({ runId: 1, revision: 1 });
   });
 
   it('releases the claim when apply fails (a retry may apply)', async () => {
