@@ -9,7 +9,7 @@
  * registrations (the M0-02 seed).
  */
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { mkdirSync, realpathSync, writeFileSync } from 'node:fs';
+import { mkdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { openDatabase, type AppDatabase } from '../../src/server/db/database.js';
 import { runMigrations } from '../../src/server/db/migrations.js';
@@ -162,6 +162,35 @@ describe('registerProject', () => {
       409,
       'private state',
     );
+  });
+
+  it('rejects a workspace inside a SYMLINKED private data directory (F2 review P3)', () => {
+    // The guard canonicalizes the ACTIVE database directory before
+    // comparing: a database reached through a symlink/junction still
+    // guards its REAL directory. This is the macOS CI failure the fix
+    // addresses — /tmp is a symlink to /private/tmp there, and the
+    // uncanonicalized guard let a project inside the database's
+    // directory through (the overlap comparison missed it).
+    const realRoot = join(sandbox.root, 'real-db-dir');
+    mkdirSync(realRoot, { recursive: true });
+    const linkRoot = join(sandbox.root, 'link-db-dir');
+    symlinkSync(realRoot, linkRoot, process.platform === 'win32' ? 'junction' : 'dir');
+    // A database opened THROUGH the link: its private directory derives
+    // from the LINKED path but must canonicalize to the real one.
+    const linkedApp = openDatabase({ path: join(linkRoot, 'linked.sqlite') });
+    try {
+      runMigrations(linkedApp, allMigrations);
+      const project = join(linkRoot, 'project');
+      mkdirSync(project, { recursive: true });
+      expectWorkspaceError(
+        () => registerProject(linkedApp, { path: project, alias: 'Symlinked Guard' }),
+        409,
+        'private state',
+      );
+    } finally {
+      linkedApp.close();
+      rmSync(linkRoot, { force: true });
+    }
   });
 
   it('allows registration outside the active database directory', () => {

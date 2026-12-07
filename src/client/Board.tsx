@@ -221,29 +221,43 @@ export function Board(): JSX.Element {
     })();
   }, [view]);
 
+  // F2 review (P2): view-refresh callbacks must act on the CURRENT
+  // selection — an in-flight mutation or a delayed event batch outlives
+  // project switches, and refreshing the selection captured at start
+  // time overwrote the newly selected project's view (the render gates
+  // then hid it, stranding the board on "Loading project…"). This
+  // mirror is updated during render so it is fresh before any promise
+  // callback runs; being state-derived, a discarded concurrent render
+  // can only ever hold the same state value.
+  const selectionRef = useRef({ view, selectedProjectId });
+  selectionRef.current = { view, selectedProjectId };
+
   /**
    * Server-authoritative refetch of the current screen (A7). STRICT
    * variant: failures PROPAGATE so the event-polling layer can hold the
    * cursor and re-deliver the same events (F2 review finding 3 — a
    * failed refresh must not strand the board on stale data under
    * "Live"). A stale-response discard (generation moved on) is NOT a
-   * failure: it resolves normally.
+   * failure: it resolves normally. Reads the CURRENT selection at call
+   * time (F2 review P2) — stable identity, no stale closures.
    */
   const refreshCurrentViewStrict = useCallback(async (): Promise<void> => {
-    if (view.name === 'card') {
+    const current = selectionRef.current;
+    if (current.view.name === 'card') {
       const gen = ++genRef.current;
-      const detailPage = await getCard(view.cardId);
+      const detailPage = await getCard(current.view.cardId);
       if (genRef.current !== gen) {
         return;
       }
       setCardDetail(detailPage);
       return;
     }
-    if (selectedProjectId !== null) {
+    if (current.selectedProjectId !== null) {
       const gen = ++genRef.current;
+      const projectId = current.selectedProjectId;
       const [projectDetail, cardPage] = await Promise.all([
-        getProject(selectedProjectId),
-        listCards(selectedProjectId),
+        getProject(projectId),
+        listCards(projectId),
       ]);
       if (genRef.current !== gen) {
         return;
@@ -251,7 +265,7 @@ export function Board(): JSX.Element {
       setDetail(projectDetail);
       setCards(cardPage.cards);
     }
-  }, [view, selectedProjectId]);
+  }, []);
 
   /** Lenient variant for the mutation path: keeps the last rendered
    *  state on failure (the mutation result itself is already applied). */
@@ -287,6 +301,24 @@ export function Board(): JSX.Element {
     [refreshCurrentViewStrict],
   );
 
+  // F2 review (P2): a failed INITIAL project-list load used to strand
+  // the board forever — projects stayed null, the registration panel
+  // (gated on projects !== null) stayed hidden, and nothing retried the
+  // list even after the connection came back. When polling reports the
+  // connection RECOVERED (disconnected -> connected), retry the initial
+  // load so the board becomes usable again.
+  const pollingStatusRef = useRef<PollingStatus>('connected');
+  const handlePollingStatus = useCallback(
+    (status: PollingStatus): void => {
+      if (status === 'connected' && pollingStatusRef.current === 'disconnected') {
+        void loadProjects();
+      }
+      pollingStatusRef.current = status;
+      setPollingStatus(status);
+    },
+    [loadProjects],
+  );
+
   // K1/A1: adaptive cursor polling; any event refetches the current view.
   // activeSignal flips the pending interval when a run starts/stops or a
   // mutation goes busy/idle (the hook applies it at the end of the
@@ -299,7 +331,7 @@ export function Board(): JSX.Element {
     isActive: () => mutation.busy || runningAttemptCount > 0,
     activeSignal: (mutation.busy ? 1 : 0) + runningAttemptCount,
     onEvents: applyEvents,
-    onStatus: setPollingStatus,
+    onStatus: handlePollingStatus,
   });
 
   /** Run one mutation with K2 busy state, K4 same-key retry and K8 errors. */

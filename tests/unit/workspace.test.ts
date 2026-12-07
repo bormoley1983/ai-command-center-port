@@ -8,7 +8,7 @@
  * OS — the suite must behave identically on all three CI runners.
  */
 import { describe, expect, it } from 'vitest';
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { canonicalizePath, pathsEqual, pathsOverlap } from '../../src/server/workspace/identity.js';
@@ -101,6 +101,24 @@ describe('pathsEqual / pathsOverlap (platform rules)', () => {
       expect(pathsEqual('C:\\Dev\\Foo', 'c:/dev/foo')).toBe(true);
       expect(pathsOverlap('C:\\Dev\\Foo', 'c:\\DEV\\foo\\inner')).toBe(true);
       expect(pathsOverlap('C:\\Dev\\Foo', 'C:\\Dev2')).toBe(false);
+    });
+  });
+
+  it('treats a literal POSIX backslash as a path character (F2 review P3)', () => {
+    withPlatform('linux', () => {
+      // On POSIX a backslash is a valid filename character, NOT a
+      // separator: `a\b` and `a/b` are DISTINCT paths and must not
+      // compare equal (the unnormalized comparison did).
+      expect(pathsEqual('/w/a\\b', '/w/a/b')).toBe(false);
+      expect(pathsOverlap('/w/a\\b', '/w/a/b')).toBe(false);
+      expect(pathsOverlap('/w/a', '/w/a\\b')).toBe(false);
+      expect(pathsEqual('/w/a\\b', '/w/a\\b')).toBe(true);
+      expect(pathsOverlap('/w/a', '/w/a/b')).toBe(true);
+    });
+    withPlatform('win32', () => {
+      // On Windows the backslash IS a separator (and case is folded).
+      expect(pathsEqual('C:\\w\\a\\b', 'c:/w/a/b')).toBe(true);
+      expect(pathsOverlap('C:\\w\\a', 'C:\\w\\a\\b')).toBe(true);
     });
   });
 
@@ -207,6 +225,23 @@ describe('privateDataDirFor', () => {
     // guard follows the database in use, NOT config.dbPath.
     const fake = { path: join(tmpdir(), 'acc-fake-db', 'data', 'app.sqlite') } as AppDatabase;
     expect(privateDataDirFor(fake)).toBe(dirname(resolve(fake.path)));
+  });
+
+  it('canonicalizes an EXISTING database directory (F2 review P3)', () => {
+    // A symlinked data directory must guard its REAL directory: the
+    // comparison basis is the canonical identity, like the workspace
+    // root (macOS: /tmp is a symlink to /private/tmp — the
+    // uncanonicalized guard missed the overlap entirely).
+    const real = tempDir('acc-fake-db-real-');
+    const link = join(real, 'link');
+    symlinkSync(real, link, process.platform === 'win32' ? 'junction' : 'dir');
+    try {
+      const fake = { path: join(link, 'app.sqlite') } as AppDatabase;
+      expect(privateDataDirFor(fake)).toBe(realpathSync(real));
+    } finally {
+      rmSync(link, { force: true });
+      rmSync(real, { recursive: true, force: true });
+    }
   });
 
   it('is null for an in-memory database (nothing persistent to protect)', () => {

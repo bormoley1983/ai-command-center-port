@@ -192,3 +192,113 @@ test('keeps actions available at a narrow viewport (single column)', async ({ pa
   await card.click();
   await expect(page.getByTestId('card-detail')).toBeVisible({ timeout: 15_000 });
 });
+
+/**
+ * Registers a project through the UI (the Add project action when the
+ * board already has projects; the empty-state panel on a fresh
+ * database). Asserts the fresh project became selected via its strip.
+ */
+async function registerProjectViaUi(
+  page: import('@playwright/test').Page,
+  path: string,
+  alias: string,
+  rootMarker: string,
+): Promise<void> {
+  const panel = page.getByTestId('registration-panel');
+  if (!(await panel.isVisible())) {
+    await page.getByTestId('add-project-button').click();
+    await expect(panel).toBeVisible({ timeout: 15_000 });
+  }
+  await page.getByTestId('reg-path').fill(path);
+  await page.getByTestId('reg-alias').fill(alias);
+  await page.getByTestId('register-button').click();
+  // The freshly registered project is selected: its strip shows its root.
+  await expect(page.getByTestId('project-root')).toContainText(rootMarker, { timeout: 15_000 });
+}
+
+test('a mutation settling after a project switch keeps the new selection (F2 review P2)', async ({
+  page,
+}) => {
+  await signIn(page);
+  // Two projects: the mutation runs in A while the user switches to B.
+  const aliasA = `e2e-mut-a-${randomUUID().slice(0, 8)}`;
+  const aliasB = `e2e-mut-b-${randomUUID().slice(0, 8)}`;
+  const projectA = createNonGitProject(sandbox, 21);
+  const projectB = createNonGitProject(sandbox, 22);
+  await registerProjectViaUi(page, projectA.path, aliasA, 'non-git-21');
+  await registerProjectViaUi(page, projectB.path, aliasB, 'non-git-22');
+
+  // Select A; delay the card-creation response so the switch happens
+  // WHILE the mutation is in flight (the project select is NOT disabled
+  // during a mutation — K2 disables action buttons only).
+  await page.getByTestId('project-select').selectOption({ label: aliasA });
+  await expect(page.getByTestId('project-strip')).toBeVisible({ timeout: 15_000 });
+  let releaseCreate: (() => void) | undefined;
+  const gate = new Promise<void>((resolve) => {
+    releaseCreate = resolve;
+  });
+  await page.route('**/api/v1/projects/*/cards', async (route) => {
+    if (route.request().method() === 'POST') {
+      await gate;
+    }
+    await route.fallback();
+  });
+  const title = `In-flight ${randomUUID().slice(0, 8)}`;
+  await page.getByTestId('new-title').fill(title);
+  await page.getByTestId('create-card-button').click();
+
+  // Switch to B while the create is in flight.
+  await page.getByTestId('project-select').selectOption({ label: aliasB });
+  await expect(page.getByTestId('project-strip')).toBeVisible({ timeout: 15_000 });
+
+  // Let the mutation settle — the refresh must target the CURRENT
+  // selection (B), not the stale one (A): B's view stays loaded (it is
+  // NOT stranded on "Loading project…", and B is unaffected by A's
+  // card).
+  releaseCreate?.();
+  await expect(page.getByTestId('project-loading')).toHaveCount(0, { timeout: 15_000 });
+  await expect(page.getByTestId('default-area')).toBeVisible({ timeout: 15_000 });
+  await expect(page.getByRole('button', { name: new RegExp(title) })).toHaveCount(0);
+
+  // A carries the new card (the mutation targeted A).
+  await page.getByTestId('project-select').selectOption({ label: aliasA });
+  await expect(page.getByRole('button', { name: new RegExp(title) })).toBeVisible({
+    timeout: 15_000,
+  });
+  await page.unroute('**/api/v1/projects/*/cards');
+});
+
+test('recovers the empty board when polling reconnects (F2 review P2)', async ({ page }) => {
+  // Block the project list AND the event stream from the first
+  // navigation: the initial load fails and polling reports disconnected.
+  // (The events URL carries a query string — `?after=…&limit=…` — so
+  // the route uses a regex; a trailing-glob pattern would miss it.)
+  let online = false;
+  await page.route('**/api/v1/projects', (route) => (online ? route.fallback() : route.abort()));
+  await page.route(/\/api\/v1\/events/, (route) => (online ? route.fallback() : route.abort()));
+
+  await signIn(page);
+
+  // The initial list load failed: the error strip shows and the board
+  // is stranded (no registration panel, no picker).
+  await expect(page.getByTestId('error-strip')).toBeVisible({ timeout: 15_000 });
+  await expect(page.getByTestId('polling-status')).toHaveText('Reconnecting…');
+  await expect(page.getByTestId('registration-panel')).toHaveCount(0);
+  await expect(page.getByTestId('project-select')).toHaveCount(0);
+
+  // The connection recovers: polling returns to Live and the initial
+  // project-list load is RETRIED — the board becomes usable again (the
+  // registration panel on a fresh database, the picker once projects
+  // exist — shared-state tolerant).
+  online = true;
+  await expect(page.getByTestId('polling-status')).toHaveText('Live', { timeout: 20_000 });
+  await expect
+    .poll(
+      async () =>
+        (await page.getByTestId('registration-panel').count()) +
+        (await page.getByTestId('project-select').count()),
+      { timeout: 20_000 },
+    )
+    .toBeGreaterThan(0);
+  await expect(page.getByTestId('error-strip')).toHaveCount(0, { timeout: 15_000 });
+});

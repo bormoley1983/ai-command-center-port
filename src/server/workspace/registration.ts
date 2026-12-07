@@ -121,6 +121,15 @@ function toRecord(row: ProjectRow): ProjectRecord {
  * finding 6): a service started with an override must guard ITS actual
  * database directory, not the configured default.
  *
+ * The directory is CANONICALIZED before comparison (F2 review P3): a
+ * workspace root is stored/compared as its realpath identity, so the
+ * protected directory must be canonical too — otherwise a SYMLINKED
+ * data directory misses the overlap entirely (macOS: /tmp is a symlink
+ * to /private/tmp, and the uncanonicalized guard let a project inside
+ * the database's directory through). Canonicalization is lenient: a
+ * not-yet-existing directory (fresh install) still yields a valid
+ * comparison basis via `resolve`.
+ *
  * An in-memory database has no persistent private directory (nothing on
  * disk to protect): returns null and the overlap guard is skipped.
  */
@@ -128,7 +137,7 @@ export function privateDataDirFor(db: AppDatabase): string | null {
   if (db.path === ':memory:') {
     return null;
   }
-  return dirname(resolve(db.path));
+  return canonicalizeLenient(dirname(resolve(db.path)));
 }
 
 export interface RegisterProjectDeps {

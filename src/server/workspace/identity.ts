@@ -42,10 +42,20 @@ export function canonicalizePath(input: string): string {
   return realpathSync(resolve(input));
 }
 
-/** Normalize a canonical path for comparison (separators + case). */
+/**
+ * Normalize a canonical path for comparison (separators + case).
+ *
+ * Separator normalization is PLATFORM-AWARE (F2 review P3): a backslash
+ * is a separator only on Windows. On POSIX a literal backslash is a
+ * valid path character, so `a\b` and `a/b` are DISTINCT paths —
+ * normalizing backslashes there would compare distinct paths as equal.
+ * Case folding stays tied to the platform rule below.
+ */
 function normalized(path: string): string {
-  const unified = path.replace(/\\/g, '/');
-  return caseInsensitive() ? unified.toLowerCase() : unified;
+  if (!caseInsensitive()) {
+    return path;
+  }
+  return path.replace(/\\/g, '/').toLowerCase();
 }
 
 /** Split a normalized path into its components (drops empty segments). */
