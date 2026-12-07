@@ -14,6 +14,7 @@ import type { Migration } from './migrations.js';
 import { authMigration } from './migrations-auth.js';
 import { boardProjectsMigration, boardStateMigration } from './migrations-board.js';
 import { providerSettingsMigration } from './migrations-provider.js';
+import { runsMigration } from './migrations-runs.js';
 
 export const baselineMigration: Migration = {
   version: 1,
@@ -37,4 +38,5 @@ export const allMigrations: readonly Migration[] = [
   boardProjectsMigration,
   boardStateMigration,
   providerSettingsMigration,
+  runsMigration,
 ];
