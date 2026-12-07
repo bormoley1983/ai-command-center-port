@@ -431,11 +431,14 @@ describe('GET /api/v1/runs/:id + events', () => {
       planRevisions: unknown[];
       questions: unknown[];
       decisions: unknown[];
+      failureReason: string | null;
     };
     expect(body.run.id).toBe(runId);
     expect(body.planRevisions).toEqual([]);
     expect(body.questions).toEqual([]);
     expect(body.decisions).toEqual([]);
+    // A run that never failed carries no failure reason (F3 review P3).
+    expect(body.failureReason).toBeNull();
 
     const events = await server.inject({
       method: 'GET',
@@ -722,6 +725,46 @@ describe('POST /api/v1/runs/:id/plan', () => {
     expect(body.outcome).toBe('provider-failed');
     expect(body.run.state).toBe('failed');
     expect(body.providerFailure).toBeDefined();
+    await server.close();
+  });
+
+  it('persists the failure reason on the detail so a reopened failed run recovers it (F3 review P3, gap 12)', async () => {
+    await makeAccount();
+    const endpoint = await startLitellmFake({ responseText: 'not json at all' });
+    liveFakes.push(endpoint);
+    const server = await buildServer();
+    const jar = await signIn(server);
+    await saveSettings(server, jar, endpoint.url);
+    const created = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs',
+      payload: { cardId, projectId, goal: 'feature' },
+      headers: mutationHeaders(jar, randomUUID()),
+    });
+    const runId = (created.json() as { run: { id: number } }).run.id;
+    const plan = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/plan`,
+      payload: { expectedStateVersion: 1 },
+      headers: mutationHeaders(jar, randomUUID()),
+    });
+    expect(plan.statusCode).toBe(200);
+    expect((plan.json() as { outcome: string }).outcome).toBe('provider-failed');
+
+    // The failure reason is persisted on the run's DETAIL (recorded on
+    // the failed transition event) — reopening the failed run recovers
+    // the actionable reason instead of showing only "Failed". This is
+    // the server-side guarantee behind the panel no longer holding the
+    // reason in component state.
+    const detail = await server.inject({
+      method: 'GET',
+      url: `/api/v1/runs/${String(runId)}`,
+      headers: headersWith(jar),
+    });
+    expect(detail.statusCode).toBe(200);
+    const detailBody = detail.json() as { run: { state: string }; failureReason: string | null };
+    expect(detailBody.run.state).toBe('failed');
+    expect(detailBody.failureReason).toContain('provider failure:');
     await server.close();
   });
 

@@ -38,6 +38,7 @@ import {
   DECISION_KINDS,
   createRun,
   getRun,
+  getRunFailureReason,
   listDecisions,
   listPlanRevisions,
   listQuestions,
@@ -230,6 +231,10 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
       planRevisions: listPlanRevisions(db, id),
       questions: listQuestions(db, id),
       decisions: listDecisions(db, id),
+      // F3 review P3 (gap 12): the failed-run reason is persisted on the
+      // transition event, so reopening a failed run recovers the
+      // actionable provider error (not component state alone).
+      failureReason: getRunFailureReason(db, id),
     };
   });
 

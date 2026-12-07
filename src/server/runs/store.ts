@@ -384,6 +384,31 @@ export function listRunsForCard(app: AppDatabase, cardId: number): RunRecord[] {
   return rows.map(rowToRun);
 }
 
+/**
+ * The reason a run entered `failed` (F3 review P3, gap 12): the reason
+ * recorded on the run's `run.transitioned` event for the `failed`
+ * transition — the provider failure message. It is PERSISTED with the
+ * event, so reopening a failed run recovers the actionable reason
+ * (it must not live only in component state, which a reselect or a
+ * remount would drop). `failed` is terminal, so at most one such event
+ * exists; the scan is defensive. Returns null when the run never
+ * failed (or the event carried no reason).
+ */
+export function getRunFailureReason(app: AppDatabase, runId: number): string | null {
+  const rows = app
+    .statement<{ payload: string }>(
+      `SELECT payload FROM events WHERE run_id = ? AND type = 'run.transitioned' ORDER BY seq`,
+    )
+    .all(runId);
+  for (const row of rows) {
+    const payload = JSON.parse(row.payload) as { to?: unknown; reason?: unknown };
+    if (payload.to === 'failed' && typeof payload.reason === 'string') {
+      return payload.reason;
+    }
+  }
+  return null;
+}
+
 export interface TransitionRunInput {
   to: RunState;
   /** The state version the caller read; a mismatch is a typed 409. */

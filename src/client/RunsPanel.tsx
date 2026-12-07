@@ -105,7 +105,6 @@ export function RunsPanel(props: RunsPanelProps): JSX.Element {
   const [newGoal, setNewGoal] = useState('');
   const [localOnly, setLocalOnly] = useState(false);
   const [answerText, setAnswerText] = useState('');
-  const [providerFailure, setProviderFailure] = useState<string | null>(null);
 
   // K3: request generation — stale responses are discarded. The runs
   // list and the run detail get SEPARATE counters: a detail load must
@@ -164,7 +163,6 @@ export function RunsPanel(props: RunsPanelProps): JSX.Element {
   useEffect(() => {
     setSelectedRunId(null);
     setDetail(null);
-    setProviderFailure(null);
     setAnswerText('');
   }, [cardId]);
 
@@ -185,7 +183,6 @@ export function RunsPanel(props: RunsPanelProps): JSX.Element {
     await onSubmit('create run', (key) =>
       createRun(key, { cardId, projectId, goal }).then(async (result) => {
         setNewGoal('');
-        setProviderFailure(null);
         setSelectedRunId(result.run.id);
         await loadRuns();
       }),
@@ -197,12 +194,11 @@ export function RunsPanel(props: RunsPanelProps): JSX.Element {
       planRun(key, run.id, {
         expectedStateVersion: run.stateVersion,
         ...(localOnly ? { localOnly: true } : {}),
-      }).then(async (result) => {
-        if (result.outcome === 'provider-failed') {
-          setProviderFailure(result.providerFailure ?? 'Provider failure');
-        } else {
-          setProviderFailure(null);
-        }
+      }).then(async () => {
+        // The provider-failure reason is persisted server-side (on the
+        // run's failed-transition event) and surfaces through the
+        // refetched detail — it is NOT held in component state (F3
+        // review P3, gap 12), so reopening a failed run recovers it.
         await loadDetail(run.id);
       }),
     );
@@ -268,6 +264,10 @@ export function RunsPanel(props: RunsPanelProps): JSX.Element {
     detailMatches && detail !== null
       ? (detail.questions.find((question) => question.state === 'open') ?? null)
       : null;
+  // F3 review P3 (gap 12): the failed-run reason comes from the SERVER
+  // detail (persisted on the failed-transition event), not component
+  // state — so reopening a failed run recovers the actionable reason.
+  const failureReason = detailMatches && detail !== null ? detail.failureReason : null;
 
   return (
     <section aria-label="Runs" data-testid="runs-panel">
@@ -300,7 +300,6 @@ export function RunsPanel(props: RunsPanelProps): JSX.Element {
                 className={item.id === selectedRunId ? 'run-button run-selected' : 'run-button'}
                 onClick={() => {
                   setSelectedRunId(item.id);
-                  setProviderFailure(null);
                   setAnswerText('');
                 }}
                 data-testid={`run-${item.id}`}
@@ -357,9 +356,9 @@ export function RunsPanel(props: RunsPanelProps): JSX.Element {
             </p>
           )}
 
-          {providerFailure !== null && run.state === 'failed' && (
+          {failureReason !== null && run.state === 'failed' && (
             <p className="run-provider-failure" role="alert" data-testid="run-provider-failure">
-              Provider failure: {providerFailure}
+              {failureReason}
             </p>
           )}
 
@@ -375,18 +374,49 @@ export function RunsPanel(props: RunsPanelProps): JSX.Element {
                 )}
               </h5>
               <p className="plan-goal">{revision.goal}</p>
+              {/* F3 review P2 (gap 11): the approval screen shows the
+                  FULL plan — role assignments and read scope are part of
+                  what the operator approves, not just paths/executables. */}
+              <p className="plan-roles" data-testid="plan-roles">
+                Roles: coordinator {revision.roleAssignments.coordinator}, worker{' '}
+                {revision.roleAssignments.worker}, reviewer {revision.roleAssignments.reviewer}
+              </p>
+              {revision.readScope.length > 0 && (
+                <p className="plan-read-scope" data-testid="plan-read-scope">
+                  Read scope: {revision.readScope.join(', ')}
+                </p>
+              )}
               <ul className="plan-steps">
                 {revision.steps.map((step, index) => (
                   <li key={String(index)} data-testid={`plan-step-${String(index)}`}>
                     <span className="plan-step-kind">{step.kind}</span>{' '}
-                    {step.changes.map((change) => change.path).join(', ')}
+                    {step.changes
+                      .map((change) =>
+                        // F3 review P2 (gap 11): a move's destination is
+                        // part of the change being approved — show
+                        // source → destination, not just the source path.
+                        change.operation === 'move' && typeof change.destination === 'string'
+                          ? `${change.path} → ${change.destination}`
+                          : change.path,
+                      )
+                      .join(', ')}
                     {step.reason === '' ? '' : ` — ${step.reason}`}
                   </li>
                 ))}
               </ul>
               {revision.commands.length > 0 && (
                 <p className="plan-commands" data-testid="plan-commands">
-                  Commands: {revision.commands.map((command) => command.executable).join(', ')}{' '}
+                  Commands:{' '}
+                  {revision.commands
+                    .map((command) =>
+                      // F3 review P2 (gap 11): the command's ARGUMENTS are
+                      // part of what is being approved — show them, not
+                      // just the executable name.
+                      command.arguments.length > 0
+                        ? `${command.executable} ${command.arguments.join(' ')}`
+                        : command.executable,
+                    )
+                    .join(', ')}{' '}
                   (each needs a fresh approval at execution)
                 </p>
               )}

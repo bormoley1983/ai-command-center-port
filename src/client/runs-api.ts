@@ -118,6 +118,12 @@ export interface RunDetail {
   planRevisions: PlanRevisionRecord[];
   questions: RunQuestionRecord[];
   decisions: RunDecisionRecord[];
+  /**
+   * The reason the run entered `failed` (persisted on the transition
+   * event — F3 review P3): reopening a failed run recovers the
+   * actionable provider error. Null when the run never failed.
+   */
+  failureReason: string | null;
 }
 
 /** The planner flow outcome (provider failures are outcomes, not throws). */

@@ -209,7 +209,13 @@ function routeFetch(): (input: unknown, init?: RequestInit) => Promise<Response>
       const body = JSON.parse(String(init.body ?? '{}')) as { cardId: number; goal: string };
       const id = nextRunId++;
       const created = run({ id, cardId: body.cardId, goal: body.goal });
-      state.runById[id] = { run: created, planRevisions: [], questions: [], decisions: [] };
+      state.runById[id] = {
+        run: created,
+        planRevisions: [],
+        questions: [],
+        decisions: [],
+        failureReason: null,
+      };
       state.runsByCard[body.cardId] = [...(state.runsByCard[body.cardId] ?? []), id];
       return ok({ run: created, duplicate: false }, 201);
     }
@@ -231,6 +237,13 @@ function routeFetch(): (input: unknown, init?: RequestInit) => Promise<Response>
       const detail = state.runById[id]!;
       if (state.planOutcome === 'failed') {
         const failed = bumpRun(id, { state: 'failed' });
+        // The server persists the failure reason on the run's detail
+        // (the failed-transition event); the panel renders it from there
+        // (F3 review P3, gap 12) — not from component state.
+        state.runById[id] = {
+          ...state.runById[id],
+          failureReason: 'provider failure: endpoint authentication failed (HTTP 401)',
+        };
         return ok({
           outcome: 'provider-failed',
           run: failed,
@@ -450,6 +463,7 @@ function seedRun(cardId: number, runRecord: RunRecord, detail: Partial<RunDetail
     planRevisions: [],
     questions: [],
     decisions: [],
+    failureReason: null,
     ...detail,
   };
 }
@@ -666,6 +680,31 @@ describe('runs panel — planner flow', () => {
     expect(text('run-terminal')).toContain('failed');
   });
 
+  it('keeps the provider failure reason when the failed run is reopened (F3 review P3, gap 12)', async () => {
+    state.planOutcome = 'failed';
+    seedRun(10, run({ id: 50, state: 'draft', stateVersion: 1, goal: 'Ship the feature' }));
+    seedRun(10, run({ id: 51, state: 'draft', stateVersion: 1, goal: 'Other run' }));
+    await openCard(10);
+    // Auto-select picks the latest run (51); select run 50 and fail it.
+    click('run-50');
+    await settle();
+    click('start-planning');
+    await settle();
+    expect(text('run-detail-state')).toBe('Failed');
+    expect(text('run-provider-failure')).toContain('endpoint authentication failed (HTTP 401)');
+
+    // Switch to run 51, then BACK to the failed run 50: the reason must
+    // still show — it is persisted server-side on the detail, NOT held
+    // in component state that a reselect would drop (the old behaviour).
+    click('run-51');
+    await settle();
+    expect(byTestId('run-provider-failure')).toBeNull();
+    click('run-50');
+    await settle();
+    expect(text('run-detail-state')).toBe('Failed');
+    expect(text('run-provider-failure')).toContain('endpoint authentication failed (HTTP 401)');
+  });
+
   it('offers the Replan control for a run in the planning state', async () => {
     seedRun(10, run({ id: 50, state: 'planning', stateVersion: 2 }));
     await openCard(10);
@@ -792,6 +831,56 @@ describe('runs panel — decisions', () => {
     expect(text('plan-step-0')).not.toContain(' — ');
     expect(byTestId('plan-commands')).not.toBeNull();
     expect(text('plan-commands')).toContain('npm');
+  });
+
+  it('shows the FULL plan on the approval screen — move destinations, command arguments, roles, read scope (F3 review P2, gap 11)', async () => {
+    seedRun(10, run({ id: 50, state: 'awaiting_plan_approval', stateVersion: 3 }), {
+      planRevisions: [
+        planRevision({
+          steps: [
+            {
+              kind: 'files',
+              changes: [
+                { operation: 'move', path: 'src/old.ts', destination: 'src/new.ts' },
+                { operation: 'create', path: 'src/added.ts' },
+              ],
+              dependencies: [],
+              checkResources: [],
+              checkFiles: [],
+              checks: '',
+              reason: 'reorganize',
+            },
+          ],
+          roleAssignments: {
+            coordinator: 'local',
+            worker: 'worker-alias',
+            reviewer: 'reviewer-alt',
+          },
+          readScope: ['src/', 'docs/'],
+          commands: [
+            {
+              id: 'cmd-1',
+              executable: 'npm',
+              arguments: ['test', '--watch'],
+              workingDirectory: '.',
+            },
+          ],
+        }),
+      ],
+    });
+    await openCard(10);
+    // The move's DESTINATION shows (source -> destination), not just the source.
+    expect(text('plan-step-0')).toContain('src/old.ts → src/new.ts');
+    // The command's ARGUMENTS show, not just the executable name.
+    expect(text('plan-commands')).toContain('npm test --watch');
+    // Role assignments show.
+    expect(byTestId('plan-roles')).not.toBeNull();
+    expect(text('plan-roles')).toContain('worker-alias');
+    expect(text('plan-roles')).toContain('reviewer-alt');
+    // Read scope shows.
+    expect(byTestId('plan-read-scope')).not.toBeNull();
+    expect(text('plan-read-scope')).toContain('src/');
+    expect(text('plan-read-scope')).toContain('docs/');
   });
 
   it('surfaces decision errors in the strip and retries the SAME key (K4/K8)', async () => {
