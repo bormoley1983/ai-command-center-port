@@ -48,6 +48,7 @@ import type { WorkspaceError } from '../../src/server/workspace/errors.js';
 let app: AppDatabase;
 let sandboxRoot: string;
 let workspaceRoot: string;
+let privateDir: string;
 let projectId: number;
 let cardId: number;
 let runId: number;
@@ -168,6 +169,7 @@ function makeCtx(
     runId: overrides.runId ?? runId,
     actor: 'worker-1',
     now: DEPS.now,
+    privateDataDir: privateDir,
     ...(overrides.bounds !== undefined ? { bounds: overrides.bounds } : {}),
   };
 }
@@ -213,6 +215,10 @@ beforeEach(() => {
   app = openDatabase({ path: ':memory:' });
   runMigrations(app, allMigrations);
   sandboxRoot = mkdtempSync(join(tmpdir(), 'acc-tools-sandbox-'));
+  // The proposed-content store fails closed without a private directory
+  // (F4.5: "Keep snapshots in private storage").
+  privateDir = join(sandboxRoot, 'private');
+  mkdirSync(privateDir, { recursive: true });
   seedWorkspace();
   toolsFsMock.throwReaddir.clear();
   toolsFsMock.throwLstat.clear();

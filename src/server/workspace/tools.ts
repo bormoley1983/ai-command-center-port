@@ -35,10 +35,15 @@
  *   (shape 400 / identity-security 403).
  * - PROPOSALS ARE INTENTS: propose-write records a durable operation
  *   (kind file_create|file_edit|file_delete|file_move) in INTENT
- *   status with per-path before identities — nothing is applied here.
- *   F4.5 assembles immutable proposals from these intents; F6 applies
- *   them through the journal. The authorized-input identity binds the
- *   proposal to the frozen revision (+ the recorded reason, if any).
+ *   status with per-path BEFORE identities and the INTENDED AFTER
+ *   identities ("Persist application intent and the expected
+ *   before/after identities per path before mutating" — F4.5). The
+ *   proposed content is stored content-addressed in PRIVATE storage
+ *   (F6 applies the exact bytes from there) — nothing is applied to the
+ *   workspace here. F4.5 assembles immutable proposals from these
+ *   intents; F6 applies them through the journal. The authorized-input
+ *   identity binds the proposal to the frozen revision (+ the recorded
+ *   reason, if any).
  *
  * The dispatch context carries the workspace root (the run's
  * materialized worktree/copy — the worker operates in the MATERIALIZED
@@ -61,6 +66,7 @@ import {
   type WorkspaceError,
 } from './errors.js';
 import { isExcluded } from './exclusions.js';
+import { storeProposedContent } from './content-store.js';
 import { resolveToolPath, type PathGuard, type ResolvedToolPath } from './path-guard.js';
 import { recordOperationIntent, recordOperationPaths, type OperationRecord } from './operations.js';
 
@@ -95,6 +101,9 @@ export const DEFAULT_TOOL_BOUNDS: ToolBounds = {
   maxWriteBytes: 4 * 1024 * 1024,
 };
 
+/** Default mode for created files (edits preserve the source mode). */
+const DEFAULT_FILE_MODE = 0o100644;
+
 /**
  * The dispatch context, built by the orchestration layer (F4.6) per
  * worker session: the run's MATERIALIZED workspace root + its guard +
@@ -111,6 +120,13 @@ export interface ToolDispatchContext {
   actor: string;
   now: () => Date;
   bounds?: Partial<ToolBounds>;
+  /**
+   * The app's private data directory for proposed-content storage
+   * (F4.5: "Keep snapshots in private storage"). Production derives it
+   * from the database (privateDataDirFor); tests inject a temp dir.
+   * Omitted + an in-memory database -> the content store fails closed.
+   */
+  privateDataDir?: string;
 }
 
 // ---------------------------------------------------------------------------
@@ -563,7 +579,11 @@ function beforeIdentity(
 /**
  * Propose a write (WORKER ONLY): the operation is recorded as a
  * durable INTENT operation (kind file_create|file_edit|file_delete|
- * file_move) with per-path before identities — nothing is applied.
+ * file_move) with per-path before identities AND the intended after
+ * identities — nothing is applied. The proposed content (create/edit)
+ * is stored content-addressed in private storage; its digest rides in
+ * the intended after identity (F4.5 proposals / F6 application read it
+ * from there).
  *
  * Dispatch validation (immediately before use): role (worker only),
  * current plan, approved (frozen) revision containing the exact
@@ -601,36 +621,85 @@ export function proposeWriteTool(
       throw invalidOperationError(`move destination already exists: ${input.moveTo}`);
     }
   }
+  // Build the per-path BEFORE + INTENDED AFTER identities BEFORE
+  // recording anything (spec: "Persist application intent and the
+  // expected before/after identities per path before mutating"): a
+  // refusal here (e.g. a non-regular edit target) must not leave an
+  // orphaned intent operation behind. The proposed content is stored
+  // CONTENT-ADDRESSED in private storage (F4.5: "Keep snapshots in
+  // private storage" — F6 applies the exact bytes from there); the
+  // intended after identity carries its digest + supported metadata.
+  const paths: Array<{
+    relPath: string;
+    beforeIdentity?: unknown;
+    afterIdentity?: unknown;
+  }> = [];
   if (input.operation === 'create' || input.operation === 'edit') {
     if (input.content === undefined) {
       throw invalidOperationError(`${input.operation} requires content`);
     }
-    const size = Buffer.byteLength(input.content, 'utf8');
     const bounds = boundsOf(ctx);
+    const size = Buffer.byteLength(input.content, 'utf8');
     if (size > bounds.maxWriteBytes) {
       throw toolBoundError(
         `write payload is ${String(size)} bytes, above the bound of ${String(bounds.maxWriteBytes)} bytes`,
       );
     }
-  }
-  if (input.operation === 'delete' && sourceResolved.isDirectory) {
-    throw invalidOperationError(`delete target is a directory: ${input.relPath}`);
-  }
-
-  // Build the per-path before identities BEFORE recording anything: a
-  // refusal here (e.g. a non-regular edit target) must not leave an
-  // orphaned intent operation behind.
-  const paths: Array<{ relPath: string; beforeIdentity?: unknown }> = [
-    { relPath: sourceResolved.relPath, beforeIdentity: beforeIdentity(ctx, sourceResolved) },
-  ];
-  if (input.operation === 'move' && destinationResolved !== undefined) {
-    paths.push({
-      relPath: destinationResolved.relPath,
-      // Destination rows carry the move source (audit: which move this
-      // destination belongs to — listOperationPaths order is source
-      // first, destination second).
-      beforeIdentity: { kind: 'absent', moveTo: sourceResolved.relPath },
+    const stored = storeProposedContent(ctx.app, input.content, {
+      privateDataDir: ctx.privateDataDir,
     });
+    // Edits preserve the source mode; creates use the default.
+    const mode =
+      input.operation === 'edit' ? (sourceResolved.mode ?? DEFAULT_FILE_MODE) : DEFAULT_FILE_MODE;
+    paths.push({
+      relPath: sourceResolved.relPath,
+      beforeIdentity: beforeIdentity(ctx, sourceResolved),
+      afterIdentity: {
+        kind: 'file',
+        digest: stored.digest,
+        size: stored.size,
+        mode,
+        executable: (mode & 0o111) !== 0,
+      },
+    });
+  } else if (input.operation === 'delete') {
+    if (sourceResolved.isDirectory) {
+      throw invalidOperationError(`delete target is a directory: ${input.relPath}`);
+    }
+    paths.push({
+      relPath: sourceResolved.relPath,
+      beforeIdentity: beforeIdentity(ctx, sourceResolved),
+      afterIdentity: { kind: 'absent' },
+    });
+  } else {
+    // move: the source becomes absent; the destination carries the
+    // SOURCE's identity facts (the content does not change — the
+    // before-identity digest, computed within the write bound, is
+    // reused; above the bound the size proxies identity, as documented
+    // in beforeIdentity).
+    const sourceFacts = beforeIdentity(ctx, sourceResolved);
+    paths.push({
+      relPath: sourceResolved.relPath,
+      beforeIdentity: sourceFacts,
+      afterIdentity: { kind: 'absent' },
+    });
+    if (destinationResolved !== undefined) {
+      paths.push({
+        relPath: destinationResolved.relPath,
+        // Destination rows carry the move source (audit: which move
+        // this destination belongs to — listOperationPaths order is
+        // source first, destination second).
+        beforeIdentity: { kind: 'absent', moveTo: sourceResolved.relPath },
+        afterIdentity: {
+          kind: 'file',
+          ...(typeof sourceFacts.digest === 'string' ? { digest: sourceFacts.digest } : {}),
+          size: sourceFacts.size,
+          mode: sourceFacts.mode,
+          executable: sourceFacts.executable === true,
+          moveTo: sourceResolved.relPath,
+        },
+      });
+    }
   }
 
   // Record the durable INTENT operation (F4.5 assembles proposals from

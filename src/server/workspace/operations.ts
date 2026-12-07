@@ -349,14 +349,19 @@ export function markOperationFailed(
 }
 
 /**
- * Record per-path before identities for an operation (the expected
- * preimage identities, persisted BEFORE mutating). Duplicate rel_paths
- * within one operation conflict (typed 400).
+ * Record per-path identities for an operation (the expected
+ * preimage/postimage identities, persisted BEFORE mutating — spec:
+ * "Persist application intent and the expected before/after identities
+ * per path before mutating"). `afterIdentity` is the INTENDED
+ * postimage recorded at intent time (F4.3b/F4.5); F6 overwrites it
+ * with the OBSERVED postimage at application time (a mismatch is the
+ * F6 conflict signal). Duplicate rel_paths within one operation
+ * conflict (typed 400).
  */
 export function recordOperationPaths(
   app: AppDatabase,
   operationId: string,
-  paths: Array<{ relPath: string; beforeIdentity?: unknown }>,
+  paths: Array<{ relPath: string; beforeIdentity?: unknown; afterIdentity?: unknown }>,
 ): OperationPathRecord[] {
   return withWriteTransaction(app, () => {
     requireOperation(app, operationId);
@@ -378,12 +383,16 @@ export function recordOperationPaths(
         entry.beforeIdentity === undefined
           ? null
           : validateIdentity(entry.beforeIdentity, 'before_identity');
+      const after =
+        entry.afterIdentity === undefined
+          ? null
+          : validateIdentity(entry.afterIdentity, 'after_identity');
       app
         .statement(
-          `INSERT INTO operation_paths (operation_id, rel_path, before_identity, state)
-           VALUES (?, ?, ?, 'pending')`,
+          `INSERT INTO operation_paths (operation_id, rel_path, before_identity, after_identity, state)
+           VALUES (?, ?, ?, ?, 'pending')`,
         )
-        .run(operationId, entry.relPath, before);
+        .run(operationId, entry.relPath, before, after);
     }
     return listOperationPaths(app, operationId);
   });
@@ -448,7 +457,11 @@ export function listOperationPaths(app: AppDatabase, operationId: string): Opera
     .map(toPath);
 }
 
-/** List operations (optionally filtered by run and/or status). */
+/** List operations (optionally filtered by run and/or status).
+ *  Ordered by INSERTION (rowid) — the append-only log order: `id` is a
+ *  random UUID (lexicographic order would be meaningless), and
+ *  `intent_at` ties under an injected fixed clock. Proposal assembly
+ *  depends on this order (the worker's proposal sequence). */
 export function listOperations(
   app: AppDatabase,
   filter: { runId?: number; status?: OperationStatus } = {},
@@ -465,7 +478,7 @@ export function listOperations(
   }
   const where = clauses.length > 0 ? ` WHERE ${clauses.join(' AND ')}` : '';
   return app
-    .statement<OperationRow>(`SELECT ${OPERATION_COLUMNS} FROM operations${where} ORDER BY id`)
+    .statement<OperationRow>(`SELECT ${OPERATION_COLUMNS} FROM operations${where} ORDER BY rowid`)
     .all(...params)
     .map(toOperation);
 }

@@ -86,7 +86,7 @@ describe('migration v3', () => {
     const marker = app
       .statement<{ value: string }>("SELECT value FROM app_meta WHERE key = 'schema_version'")
       .get()!;
-    expect(marker.value).toBe('7');
+    expect(marker.value).toBe('8');
     // The projects table is queryable.
     expect(app.statement<{ c: number }>('SELECT COUNT(*) AS c FROM projects').get()!.c).toBe(0);
   });
