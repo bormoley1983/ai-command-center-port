@@ -150,3 +150,65 @@ export function snapshotVerifyError(relPath: string, reason: string): WorkspaceE
     `Materialized tree verification failed for ${relPath}: ${reason}.`,
   );
 }
+
+// --- F4.3b: bounded tool dispatch -------------------------------------------
+
+/**
+ * The calling role may not perform the action — "The coordinator and
+ * reviewer are read-only. Workers can use bounded read/list/search and
+ * propose writes within the approved snapshot." Typed 403.
+ */
+export function toolRoleError(role: string, action: string): WorkspaceError {
+  return new WorkspaceError(
+    403,
+    `role '${role}' may not perform '${action}' (coordinator and reviewer are read-only)`,
+  );
+}
+
+/**
+ * The path is outside the approved scope — "New scopes require approval
+ * by default." Typed 403.
+ */
+export function toolScopeError(relPath: string, scope: string): WorkspaceError {
+  return new WorkspaceError(
+    403,
+    `path '${relPath}' is outside the approved ${scope} — new scopes require approval`,
+  );
+}
+
+/**
+ * The plan precondition for the tool is not met (no plan revision /
+ * no approved revision for a write). Typed 409.
+ */
+export function toolPlanError(reason: string): WorkspaceError {
+  return new WorkspaceError(409, reason);
+}
+
+/**
+ * The tool payload exceeds its bound ("bounded read/list/search").
+ * Typed 400.
+ */
+export function toolBoundError(reason: string): WorkspaceError {
+  return new WorkspaceError(400, reason);
+}
+
+/**
+ * Map a path-guard refusal to a typed error: shape refusals (the
+ * supplied path is malformed) are 400s; identity/security refusals
+ * (unverifiable or forbidden path identity) are 403s — "If safe
+ * mutation cannot be established, block that operation."
+ */
+export function pathRefusalError(reason: string, detail: string): WorkspaceError {
+  const shapeReasons = new Set([
+    'empty',
+    'absolute',
+    'device-path',
+    'alternate-stream',
+    'reserved-name',
+    'traversal',
+    'not-found',
+    'case-collision',
+  ]);
+  const statusCode = shapeReasons.has(reason) ? 400 : 403;
+  return new WorkspaceError(statusCode, `${reason}: ${detail}`);
+}

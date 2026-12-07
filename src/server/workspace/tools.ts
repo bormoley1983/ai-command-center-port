@@ -1,0 +1,674 @@
+/**
+ * Bounded file tools + dispatch validation (F4.3b).
+ *
+ * Technical specification ("Workspace and command policy"): "The
+ * coordinator and reviewer are read-only. Workers can use bounded
+ * read/list/search and propose writes within the approved snapshot.
+ * Tool dispatch validates role, current plan, scope, action, and
+ * approval immediately before use. New scopes require approval by
+ * default. Optional adjustments stay within the approved bounding
+ * policy and cannot grant new permissions or destinations. Record the
+ * reason and revision even for allowed adjustments."
+ *
+ * Contract:
+ *
+ * - ROLES: coordinator and reviewer may use the read tools (read /
+ *   list / search); only the worker may propose writes. Enforced at
+ *   dispatch, immediately before use — never cached.
+ * - CURRENT PLAN: every tool call requires the run to have a plan
+ *   revision; writes additionally require an APPROVED (frozen) plan
+ *   revision whose changes contain the exact operation + path (moves:
+ *   path AND destination). A write outside the approved changes is a
+ *   scope refusal — "New scopes require approval by default" (the
+ *   approval flow for new scopes is the decision/grant mechanism,
+ *   F4.6/F4.7 — this module refuses, it never grants).
+ * - SCOPE (reads): read/list/search results are confined to the plan's
+ *   `readScope` (prefix match, platform case rules). The search walk
+ *   root is scope-checked too; results are filtered by scope as
+ *   defense in depth.
+ * - BOUNDS: reads are refused above maxReadBytes (never silently
+ *   truncated — a partial file would mislead an editor), listings and
+ *   search results above their caps are refused with the count, write
+ *   payloads above maxWriteBytes are refused.
+ * - PATH IDENTITY: every path passes the F4.3a guard BEFORE any
+ *   filesystem access by the tool; guard refusals map to typed errors
+ *   (shape 400 / identity-security 403).
+ * - PROPOSALS ARE INTENTS: propose-write records a durable operation
+ *   (kind file_create|file_edit|file_delete|file_move) in INTENT
+ *   status with per-path before identities — nothing is applied here.
+ *   F4.5 assembles immutable proposals from these intents; F6 applies
+ *   them through the journal. The authorized-input identity binds the
+ *   proposal to the frozen revision (+ the recorded reason, if any).
+ *
+ * The dispatch context carries the workspace root (the run's
+ * materialized worktree/copy — the worker operates in the MATERIALIZED
+ * workspace, never the live project root) and the guard for it.
+ */
+import { createHash } from 'node:crypto';
+import { lstatSync, readdirSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import type { AppDatabase } from '../db/database.js';
+import { getRun, listPlanRevisions, type PlanRevisionRecord } from '../runs/store.js';
+import { runNotFoundError } from '../runs/errors.js';
+import type { WriteChange } from '../runs/plan-schema.js';
+import {
+  invalidOperationError,
+  pathRefusalError,
+  toolBoundError,
+  toolPlanError,
+  toolRoleError,
+  toolScopeError,
+  type WorkspaceError,
+} from './errors.js';
+import { isExcluded } from './exclusions.js';
+import { resolveToolPath, type PathGuard, type ResolvedToolPath } from './path-guard.js';
+import { recordOperationIntent, recordOperationPaths, type OperationRecord } from './operations.js';
+
+// ---------------------------------------------------------------------------
+// Vocabulary
+// ---------------------------------------------------------------------------
+
+/** The calling roles (plan roleAssignments vocabulary). */
+export type ToolRole = 'coordinator' | 'worker' | 'reviewer';
+
+/** The tool actions. */
+export type ToolAction = 'read' | 'list' | 'search' | 'propose-write';
+
+/** The write operations (plan change operations). */
+export type WriteOperation = 'create' | 'edit' | 'delete' | 'move';
+
+export interface ToolBounds {
+  /** Reads above this size are refused (default 1 MiB). */
+  maxReadBytes: number;
+  /** Directory listings above this many entries are refused (default 1000). */
+  maxListEntries: number;
+  /** Search results above this many matches are refused (default 500). */
+  maxSearchResults: number;
+  /** Write payloads above this size are refused (default 4 MiB). */
+  maxWriteBytes: number;
+}
+
+export const DEFAULT_TOOL_BOUNDS: ToolBounds = {
+  maxReadBytes: 1024 * 1024,
+  maxListEntries: 1000,
+  maxSearchResults: 500,
+  maxWriteBytes: 4 * 1024 * 1024,
+};
+
+/**
+ * The dispatch context, built by the orchestration layer (F4.6) per
+ * worker session: the run's MATERIALIZED workspace root + its guard +
+ * the run identity. `actor` rides along for the audit layer (the
+ * event stream records it; the operation record binds the revision).
+ */
+export interface ToolDispatchContext {
+  app: AppDatabase;
+  /** The run's materialized workspace root (worktree/copy). */
+  root: string;
+  /** The path identity guard for that root. */
+  guard: PathGuard;
+  runId: number;
+  actor: string;
+  now: () => Date;
+  bounds?: Partial<ToolBounds>;
+}
+
+// ---------------------------------------------------------------------------
+// Dispatch validation (immediately before use — never cached)
+// ---------------------------------------------------------------------------
+
+function boundsOf(ctx: ToolDispatchContext): ToolBounds {
+  return { ...DEFAULT_TOOL_BOUNDS, ...(ctx.bounds ?? {}) };
+}
+
+/** Normalize a path for comparison (forward slashes). */
+function normalizePath(path: string): string {
+  return path.replace(/\\/g, '/');
+}
+
+/** Case-fold for comparison on case-insensitive filesystems. */
+function foldFor(guard: PathGuard, path: string): string {
+  const normalized = normalizePath(path);
+  return guard.caseSensitive ? normalized : normalized.toLowerCase();
+}
+
+/** True when `relPath` is the scope entry or lies under it (prefix match). */
+function isWithinScope(guard: PathGuard, relPath: string, scopePaths: readonly string[]): boolean {
+  const target = foldFor(guard, relPath);
+  return scopePaths.some((entry) => {
+    const normalized = normalizePath(entry).replace(/\/+$/, '');
+    if (normalized === '') {
+      return false;
+    }
+    const folded = guard.caseSensitive ? normalized : normalized.toLowerCase();
+    return target === folded || target.startsWith(`${folded}/`);
+  });
+}
+
+/** Resolve a guard result or throw the typed refusal. */
+function resolveOrThrow(
+  ctx: ToolDispatchContext,
+  relPath: string,
+  options: { mustExist?: boolean } = {},
+): ResolvedToolPath {
+  const result = resolveToolPath(ctx.guard, relPath, options);
+  if (!result.ok) {
+    throw pathRefusalError(result.reason, result.detail);
+  }
+  return result;
+}
+
+interface DispatchState {
+  run: { projectId: number };
+  revisions: PlanRevisionRecord[];
+}
+
+/**
+ * The dispatch validation shared by EVERY tool call: role permission,
+ * current plan existence, scope, (for writes) approval. Runs
+ * immediately before the tool's own work — nothing is cached between
+ * calls.
+ */
+function dispatch(ctx: ToolDispatchContext, action: ToolAction, role: ToolRole): DispatchState {
+  // 1. ROLE — coordinator/reviewer are read-only.
+  if (action === 'propose-write' && role !== 'worker') {
+    throw toolRoleError(role, action);
+  }
+
+  // 2. CURRENT PLAN — the run exists and has a plan revision.
+  const run = getRun(ctx.app, ctx.runId);
+  if (run === undefined) {
+    throw runNotFoundError(ctx.runId);
+  }
+  const revisions = listPlanRevisions(ctx.app, ctx.runId);
+  if (revisions.length === 0) {
+    throw toolPlanError(
+      `run ${String(ctx.runId)} has no plan revision; tools require a current plan`,
+    );
+  }
+  return { run: { projectId: run.projectId }, revisions };
+}
+
+/**
+ * Validate a WRITE against the approved plan: an APPROVED (frozen)
+ * revision must contain the exact operation + path (moves: path AND
+ * destination). Returns the authorizing revision. New scopes are
+ * refused — never granted (the approval flow is F4.6/F4.7).
+ */
+function requireApprovedChange(
+  ctx: ToolDispatchContext,
+  revisions: readonly PlanRevisionRecord[],
+  operation: WriteOperation,
+  relPath: string,
+  moveTo: string | undefined,
+): PlanRevisionRecord {
+  const frozen = revisions.filter((revision) => revision.frozen);
+  if (frozen.length === 0) {
+    throw toolPlanError(
+      `run ${String(ctx.runId)} has no approved (frozen) plan revision; writes require approval`,
+    );
+  }
+  const target = foldFor(ctx.guard, relPath);
+  const destination = moveTo === undefined ? undefined : foldFor(ctx.guard, moveTo);
+  for (const revision of frozen) {
+    for (const step of revision.steps) {
+      for (const change of step.changes) {
+        if (!matchesChange(ctx.guard, change, operation, target, destination)) {
+          continue;
+        }
+        return revision;
+      }
+    }
+  }
+  throw toolScopeError(
+    moveTo === undefined ? relPath : `${relPath} -> ${moveTo}`,
+    'plan operations',
+  );
+}
+
+function matchesChange(
+  guard: PathGuard,
+  change: WriteChange,
+  operation: WriteOperation,
+  target: string,
+  destination: string | undefined,
+): boolean {
+  if (change.operation !== operation) {
+    return false;
+  }
+  if (foldFor(guard, change.path) !== target) {
+    return false;
+  }
+  if (operation === 'move') {
+    if (destination === undefined) {
+      return false;
+    }
+    const changeDestination =
+      change.destination === undefined || change.destination === null
+        ? undefined
+        : foldFor(guard, change.destination);
+    return changeDestination === destination;
+  }
+  return true;
+}
+
+// ---------------------------------------------------------------------------
+// Read tools
+// ---------------------------------------------------------------------------
+
+export interface ReadResult {
+  relPath: string;
+  content: string;
+  digest: string;
+  size: number;
+}
+
+/**
+ * Read a file (worker/coordinator/reviewer). Bounded: files above
+ * maxReadBytes are REFUSED (never silently truncated — a partial file
+ * would mislead an editor). Scope: within the plan's readScope.
+ */
+export function readFileTool(
+  ctx: ToolDispatchContext,
+  input: { role: ToolRole; relPath: string },
+): ReadResult {
+  const { revisions } = dispatch(ctx, 'read', input.role);
+  const latest = revisions[revisions.length - 1]!;
+  if (!isWithinScope(ctx.guard, input.relPath, latest.readScope)) {
+    throw toolScopeError(input.relPath, 'read scope');
+  }
+  const resolved = resolveOrThrow(ctx, input.relPath, { mustExist: true });
+  if (!resolved.isFile) {
+    throw invalidOperationError(`path is not a regular file: ${input.relPath}`);
+  }
+  const bounds = boundsOf(ctx);
+  if ((resolved.size ?? 0) > bounds.maxReadBytes) {
+    throw toolBoundError(
+      `file is ${String(resolved.size)} bytes, above the read bound of ${String(bounds.maxReadBytes)} bytes`,
+    );
+  }
+  const content = readFileSync(resolved.absPath);
+  const digest = createHash('sha256').update(content).digest('hex');
+  return {
+    relPath: resolved.relPath,
+    content: content.toString('utf8'),
+    digest,
+    size: content.byteLength,
+  };
+}
+
+export interface ListEntry {
+  name: string;
+  kind: 'file' | 'directory' | 'link' | 'other';
+  size?: number;
+}
+
+export interface ListResult {
+  relPath: string;
+  entries: ListEntry[];
+}
+
+/**
+ * List a directory (all roles). `relPath` omitted/empty lists the
+ * workspace root. Scope-checked (readScope); excluded components are
+ * skipped; listings above maxListEntries are refused with the count.
+ */
+export function listDirTool(
+  ctx: ToolDispatchContext,
+  input: { role: ToolRole; relPath?: string },
+): ListResult {
+  const { revisions } = dispatch(ctx, 'list', input.role);
+  const latest = revisions[revisions.length - 1]!;
+  const relPath = input.relPath ?? '';
+  const isRoot = relPath === '' || relPath === '.';
+  if (!isRoot && !isWithinScope(ctx.guard, relPath, latest.readScope)) {
+    throw toolScopeError(relPath, 'read scope');
+  }
+
+  let dirAbs: string;
+  let dirRel: string;
+  if (isRoot) {
+    dirAbs = ctx.guard.root;
+    dirRel = '';
+  } else {
+    const resolved = resolveOrThrow(ctx, relPath, { mustExist: true });
+    if (!resolved.isDirectory) {
+      throw invalidOperationError(`path is not a directory: ${relPath}`);
+    }
+    dirAbs = resolved.absPath;
+    dirRel = resolved.relPath;
+  }
+
+  const bounds = boundsOf(ctx);
+  let names: string[];
+  try {
+    names = readdirSync(dirAbs);
+  } catch {
+    names = [];
+  }
+  if (names.length > bounds.maxListEntries) {
+    throw toolBoundError(
+      `directory has ${String(names.length)} entries, above the list bound of ${String(bounds.maxListEntries)}`,
+    );
+  }
+  const entries: ListEntry[] = [];
+  for (const name of names) {
+    const entryRel = dirRel === '' ? name : `${dirRel}/${name}`;
+    if (isExcluded(entryRel, ctx.guard.exclusionRules)) {
+      continue;
+    }
+    try {
+      const stats = lstatSync(join(dirAbs, name));
+      entries.push({
+        name,
+        kind: stats.isSymbolicLink()
+          ? 'link'
+          : stats.isDirectory()
+            ? 'directory'
+            : stats.isFile()
+              ? 'file'
+              : 'other',
+        ...(stats.isFile() ? { size: stats.size } : {}),
+      });
+    } catch {
+      // A vanished entry mid-listing: skip it (the listing reflects a
+      // moment in time; bounded and best-effort by design).
+      continue;
+    }
+  }
+  return { relPath: dirRel, entries };
+}
+
+export interface SearchMatch {
+  relPath: string;
+  kind: 'file' | 'directory' | 'link' | 'other';
+}
+
+export interface SearchResult {
+  pattern: string;
+  matches: SearchMatch[];
+}
+
+/** Compile a search pattern: '*' wildcards within one component, or a
+ * plain substring when the pattern has no '*'. Case rules follow the
+ * guard (case-insensitive folding on case-insensitive filesystems). */
+function matchesPattern(pattern: string, name: string, caseSensitive: boolean): boolean {
+  const needle = caseSensitive ? name : name.toLowerCase();
+  const hay = caseSensitive ? pattern : pattern.toLowerCase();
+  if (!hay.includes('*')) {
+    return needle.includes(hay);
+  }
+  // Glob: split on '*' and require an ordered subsequence match within
+  // the single component (no '/' crossing).
+  const parts = hay.split('*');
+  let cursor = 0;
+  for (let index = 0; index < parts.length; index += 1) {
+    const part = parts[index]!;
+    if (part === '') {
+      continue;
+    }
+    const found = needle.indexOf(part, cursor);
+    if (found < 0) {
+      return false;
+    }
+    if (index === 0 && found !== 0) {
+      return false; // leading literal must anchor
+    }
+    cursor = found + part.length;
+  }
+  const last = parts[parts.length - 1]!;
+  if (last !== '' && !needle.endsWith(last)) {
+    return false; // trailing literal must anchor
+  }
+  return true;
+}
+
+/**
+ * Search file/directory NAMES (all roles). Recursive from `relPath`
+ * (default: the workspace root); the walk skips excluded components;
+ * results are confined to the plan's readScope (defense in depth — the
+ * walk root is scope-checked by dispatch). Results above
+ * maxSearchResults are refused with the count.
+ */
+export function searchTool(
+  ctx: ToolDispatchContext,
+  input: { role: ToolRole; pattern: string; relPath?: string },
+): SearchResult {
+  const { revisions } = dispatch(ctx, 'search', input.role);
+  const latest = revisions[revisions.length - 1]!;
+  const startRel = input.relPath ?? '';
+  const isRoot = startRel === '' || startRel === '.';
+  if (!isRoot && !isWithinScope(ctx.guard, startRel, latest.readScope)) {
+    throw toolScopeError(startRel, 'read scope');
+  }
+
+  const bounds = boundsOf(ctx);
+  const matches: SearchMatch[] = [];
+  const stack: string[] = [];
+  if (isRoot) {
+    stack.push('');
+  } else {
+    const resolved = resolveOrThrow(ctx, startRel, { mustExist: true });
+    if (!resolved.isDirectory) {
+      throw invalidOperationError(`search root is not a directory: ${startRel}`);
+    }
+    stack.push(resolved.relPath);
+  }
+  while (stack.length > 0 && matches.length <= bounds.maxSearchResults) {
+    const relDir = stack.pop()!;
+    const absDir = relDir === '' ? ctx.guard.root : join(ctx.guard.root, relDir);
+    let names: string[];
+    try {
+      names = readdirSync(absDir);
+    } catch {
+      continue;
+    }
+    for (const name of names) {
+      const entryRel = relDir === '' ? name : `${relDir}/${name}`;
+      if (isExcluded(entryRel, ctx.guard.exclusionRules)) {
+        continue;
+      }
+      let stats;
+      try {
+        stats = lstatSync(join(absDir, name));
+      } catch {
+        continue;
+      }
+      const kind: SearchMatch['kind'] = stats.isSymbolicLink()
+        ? 'link'
+        : stats.isDirectory()
+          ? 'directory'
+          : stats.isFile()
+            ? 'file'
+            : 'other';
+      if (matchesPattern(input.pattern, name, ctx.guard.caseSensitive)) {
+        // Scope filter (defense in depth): only readScope members.
+        if (isWithinScope(ctx.guard, entryRel, latest.readScope)) {
+          matches.push({ relPath: entryRel, kind });
+          if (matches.length > bounds.maxSearchResults) {
+            throw toolBoundError(
+              `more than ${String(bounds.maxSearchResults)} matches for pattern '${input.pattern}'`,
+            );
+          }
+        }
+      }
+      // Descend only into IN-SCOPE directories (prefix property: an
+      // out-of-scope directory cannot contain an in-scope entry).
+      if (stats.isDirectory() && isWithinScope(ctx.guard, entryRel, latest.readScope)) {
+        stack.push(entryRel);
+      }
+    }
+  }
+  return { pattern: input.pattern, matches };
+}
+
+// ---------------------------------------------------------------------------
+// Write proposals (worker only)
+// ---------------------------------------------------------------------------
+
+export interface ProposeWriteInput {
+  role: ToolRole;
+  operation: WriteOperation;
+  relPath: string;
+  /** New content (create/edit); utf8. */
+  content?: string;
+  /** Move destination (move only). */
+  moveTo?: string;
+  /** Recorded with the proposal (audit: "record the reason ... even
+   * for allowed adjustments"). */
+  reason?: string;
+}
+
+export interface ProposeWriteResult {
+  operation: OperationRecord;
+  /** The frozen revision that authorized the write. */
+  authorization: { revisionId: number; revision: number; frozenAt: string | null };
+}
+
+/** Build a before-identity document from resolved facts (+ bounded digest).
+ *  M0 patch operations are limited to REGULAR files (spec): anything
+ *  else that reaches here is a typed refusal, not a silent identity. */
+function beforeIdentity(
+  ctx: ToolDispatchContext,
+  resolved: ResolvedToolPath,
+): Record<string, unknown> {
+  const bounds = boundsOf(ctx);
+  if (!resolved.exists) {
+    return { kind: 'absent' };
+  }
+  if (!resolved.isFile) {
+    throw invalidOperationError(`not a regular file: ${resolved.relPath}`);
+  }
+  const identity: Record<string, unknown> = {
+    kind: 'file',
+    size: resolved.size,
+    mode: resolved.mode,
+    nlink: resolved.nlink,
+    executable: ((resolved.mode ?? 0) & 0o111) !== 0,
+  };
+  // The content digest is computed only within the write bound (hashing
+  // an unbounded file is not a tool operation); the size still proxies
+  // identity above the bound (documented).
+  if ((resolved.size ?? 0) <= bounds.maxWriteBytes) {
+    try {
+      const content = readFileSync(resolved.absPath);
+      identity.digest = createHash('sha256').update(content).digest('hex');
+    } catch {
+      // A vanished file mid-proposal: the size/mode facts stand.
+    }
+  }
+  return identity;
+}
+
+/**
+ * Propose a write (WORKER ONLY): the operation is recorded as a
+ * durable INTENT operation (kind file_create|file_edit|file_delete|
+ * file_move) with per-path before identities — nothing is applied.
+ *
+ * Dispatch validation (immediately before use): role (worker only),
+ * current plan, approved (frozen) revision containing the exact
+ * operation + path (moves: path AND destination), path identity (guard)
+ * + action state (create: must not exist; edit/delete: must exist;
+ * move: source exists, destination must not), payload bound.
+ */
+export function proposeWriteTool(
+  ctx: ToolDispatchContext,
+  input: ProposeWriteInput,
+): ProposeWriteResult {
+  const { run, revisions } = dispatch(ctx, 'propose-write', input.role);
+  const authorizationRevision = requireApprovedChange(
+    ctx,
+    revisions,
+    input.operation,
+    input.relPath,
+    input.moveTo,
+  );
+
+  // Action state + path identity via the guard.
+  const sourceResolved = resolveOrThrow(ctx, input.relPath, {
+    mustExist: input.operation !== 'create',
+  });
+  if (input.operation === 'create' && sourceResolved.exists) {
+    throw invalidOperationError(`create target already exists: ${input.relPath}`);
+  }
+  let destinationResolved: ResolvedToolPath | undefined;
+  if (input.operation === 'move') {
+    // requireApprovedChange matched a move change, which structurally
+    // requires a destination — moveTo is guaranteed here (an
+    // unspecified one matches no change and never reaches this point).
+    destinationResolved = resolveOrThrow(ctx, input.moveTo as string);
+    if (destinationResolved.exists) {
+      throw invalidOperationError(`move destination already exists: ${input.moveTo}`);
+    }
+  }
+  if (input.operation === 'create' || input.operation === 'edit') {
+    if (input.content === undefined) {
+      throw invalidOperationError(`${input.operation} requires content`);
+    }
+    const size = Buffer.byteLength(input.content, 'utf8');
+    const bounds = boundsOf(ctx);
+    if (size > bounds.maxWriteBytes) {
+      throw toolBoundError(
+        `write payload is ${String(size)} bytes, above the bound of ${String(bounds.maxWriteBytes)} bytes`,
+      );
+    }
+  }
+  if (input.operation === 'delete' && sourceResolved.isDirectory) {
+    throw invalidOperationError(`delete target is a directory: ${input.relPath}`);
+  }
+
+  // Build the per-path before identities BEFORE recording anything: a
+  // refusal here (e.g. a non-regular edit target) must not leave an
+  // orphaned intent operation behind.
+  const paths: Array<{ relPath: string; beforeIdentity?: unknown }> = [
+    { relPath: sourceResolved.relPath, beforeIdentity: beforeIdentity(ctx, sourceResolved) },
+  ];
+  if (input.operation === 'move' && destinationResolved !== undefined) {
+    paths.push({
+      relPath: destinationResolved.relPath,
+      // Destination rows carry the move source (audit: which move this
+      // destination belongs to — listOperationPaths order is source
+      // first, destination second).
+      beforeIdentity: { kind: 'absent', moveTo: sourceResolved.relPath },
+    });
+  }
+
+  // Record the durable INTENT operation (F4.5 assembles proposals from
+  // these; F6 applies them through the journal).
+  const kindByOperation: Record<WriteOperation, string> = {
+    create: 'file_create',
+    edit: 'file_edit',
+    delete: 'file_delete',
+    move: 'file_move',
+  };
+  const authorizedInputIdentity: Record<string, unknown> = {
+    kind: 'plan_revision',
+    revisionId: authorizationRevision.id,
+    revision: authorizationRevision.revision,
+    frozenAt: authorizationRevision.frozenAt,
+    ...(input.reason !== undefined ? { reason: input.reason } : {}),
+  };
+  const operation = recordOperationIntent(
+    ctx.app,
+    {
+      kind: kindByOperation[input.operation],
+      runId: ctx.runId,
+      projectId: run.projectId,
+      authorizedInputIdentity,
+    },
+    { now: ctx.now },
+  );
+  recordOperationPaths(ctx.app, operation.id, paths);
+
+  return {
+    operation,
+    authorization: {
+      revisionId: authorizationRevision.id,
+      revision: authorizationRevision.revision,
+      frozenAt: authorizationRevision.frozenAt,
+    },
+  };
+}
+
+// Re-export the error type for route/orchestration catch sites.
+export type { WorkspaceError };
