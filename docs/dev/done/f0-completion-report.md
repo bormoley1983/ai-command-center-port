@@ -1,7 +1,7 @@
 # F0 Bootstrap Completion Report
 
 > **Historical document — not the acceptance record.** The single F0
-> acceptance record is [f0-acceptance-checklist.md](f0-acceptance-checklist.md)
+> acceptance record is [f0-acceptance-checklist.md](../../f0-acceptance-checklist.md)
 > (second review, item 14). This report predates the second-review fix
 > pass (items 1–14) and its numbers are frozen at the revision below;
 > the checklist carries the exact SHAs, verdicts and evidence links.
@@ -9,7 +9,7 @@
 ## Executive Summary
 
 F0 Bootstrap implementation is complete; acceptance is recorded in
-[f0-acceptance-checklist.md](f0-acceptance-checklist.md) and awaits
+[f0-acceptance-checklist.md](../../f0-acceptance-checklist.md) and awaits
 independent verification on the final commit (per AGENTS.md, the
 implementer's own reports are not that sign-off). This report describes
 the project skeleton, persistence layer, capability probes, UI spike,
@@ -126,7 +126,7 @@ The author's audit of 7101629 found ~30 gaps. Fixed in this pass:
 
 - ~~**U1** (adapt upstream test cases)~~ — done at `b7bdcc4`: sanitized
   Git fixture environment + 45-scenario upstream triage
-  ([upstream-test-triage.md](upstream-test-triage.md)); the F0-portable
+  ([upstream-test-triage.md](../../upstream-test-triage.md)); the F0-portable
   isolation behavior is verified by
   `tests/integration/fixture-harness.test.ts`.
 - **Independent review** of PR #7 — required by AGENTS.md; this report

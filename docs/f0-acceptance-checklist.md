@@ -4,9 +4,9 @@ The single F0 acceptance record (second review, item 14). Every F0
 acceptance criterion is listed with the exact SHA it was verified at,
 the verdict, the test/artifact link, and the owner of anything open.
 The older progress documents
-([completion report](f0-completion-report.md),
-[progress log](f0-bootstrap-progress.md),
-[summary](f0-bootstrap-summary.md)) are history; **this checklist is
+([completion report](dev/done/f0-completion-report.md),
+[progress log](dev/done/f0-bootstrap-progress.md),
+[summary](dev/done/f0-bootstrap-summary.md)) are history; **this checklist is
 the acceptance record** and they link here.
 
 Per AGENTS.md ("Independent task review"), this document is authored by

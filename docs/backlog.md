@@ -65,3 +65,7 @@ Workspace import; existing PWA/relay compatibility; headless deployment; externa
 **Tooling chore (from the F0 review):** upgrade vitest 2 → 5 to clear the dev-chain advisories (tinypool, @vitest/mocker, vite/esbuild, glob/minimatch — all test/build-only; `npm audit --omit=dev` is gated green in CI and production deps are advisory-free since the F0 review fixes). The major upgrade needs its own migration pass with the full suite green on all three platforms; do not bundle it into feature work.
 
 **Migration downgrades (from the F0 review):** the original ADR 0003 criteria listed "forward and backward migrations"; F0 implemented forward-only immutable versions (every change is a new migration). Add downgrade support only if F1+ needs it — revisit when the first schema change beyond the baseline arrives.
+
+## Development status and documentation organization
+
+F0–F3 are implemented and merged; F4 is in progress on a separate branch. Completion of a patch does not close acceptance evidence shared with later work: V1 independent verification and the real Windows LiteLLM demonstration for V3 remain open. See [development status](dev/status.md) for evidence, branch context and the documentation/log policy. Shared F4 planning documents remain in place until F4 is complete.

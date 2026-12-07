@@ -179,21 +179,19 @@ ai-command-center-port/
 └── .github/workflows/       # CI (3-platform matrix)
 ```
 
-Domain layers (services, board views, account handling) arrive with F1+;
-this tree lists what exists today.
+The tree above is a partial guide to the bootstrap layout; account, board and provider layers were added in F1-F3. See [development status](status.md) for current milestone status.
 
 ## Database
 
 The application uses SQLite (built-in `node:sqlite`, see ADR 0003) for local
 data storage.
 
-### Status in F0
+### Current status
 
 - The persistence layer (`src/server/db/`) and the migration runner are
   implemented and validated by the test suite (WAL, crash recovery,
   concurrent migrations, backup/restore via `VACUUM INTO`).
-- The running F0 server does not open the database yet — wiring arrives
-  with F1 (local account) together with the first domain migrations.
+- The server opens the database for account, board and provider state.
 - Configured location: `./data/dev.sqlite` (`DB_PATH` overrides it).
 
 ### Database Commands
@@ -269,9 +267,9 @@ sqlite3 ./data/dev.sqlite "PRAGMA integrity_check;"
 
 ## Getting Help
 
-- Check [documentation](docs/) for specifications
-- Review [backlog](docs/backlog.md) for planned work
-- See [AGENTS.md](AGENTS.md) for contribution guidelines
+- Check [documentation](..) for specifications
+- Review [backlog](../backlog.md) for planned work
+- See [AGENTS.md](../../AGENTS.md) for contribution guidelines
 - Open an issue for bugs or questions
 
 ## Development Notes
@@ -305,7 +303,7 @@ smoke:dist`) and production dependency audit (`npm audit --omit=dev`)
 
 ## Resources
 
-- [Product Specification](docs/specification.md)
-- [First Deliverable Pack](docs/first-deliverable-pack/README.md)
-- [Architecture Decisions](docs/decisions/)
-- [Contributing Guidelines](AGENTS.md)
+- [Product Specification](../specification.md)
+- [First Deliverable Pack](../first-deliverable-pack/README.md)
+- [Architecture Decisions](../decisions)
+- [Contributing Guidelines](../../AGENTS.md)

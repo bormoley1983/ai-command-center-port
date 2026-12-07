@@ -9,7 +9,7 @@ endpoint; the deterministic-fake half is complete and documented below. Tracked 
 the backlog until evidence exists").
 
 This doc maps the F3 exit evidence and M0-03 acceptance criteria to concrete tests and
-commands, in the same shape as `docs/f2-board-evidence.md`.
+commands, in the same shape as `docs/dev/done/f2-board-evidence.md`.
 
 ## Scope delivered (F3.1–F3.5)
 

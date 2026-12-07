@@ -3,7 +3,7 @@
 Last updated: 2026-12-06 (branch `feat/f0-bootstrap`)
 
 > Historical progress log — the single F0 acceptance record is
-> [f0-acceptance-checklist.md](f0-acceptance-checklist.md) (exact SHAs,
+> [f0-acceptance-checklist.md](../../f0-acceptance-checklist.md) (exact SHAs,
 > verdicts, evidence links, red/green records and open-item owners).
 
 ## Completed
