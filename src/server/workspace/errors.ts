@@ -15,6 +15,16 @@
  *   directory (technical specification: "Reject duplicates, overlapping
  *   registered roots, and aliases of the application's private data
  *   directory.").
+ *
+ * F4 adds the workspace execution vocabulary (reservations, verification
+ * resources, durable operations):
+ * - 400: invalid reservation/operation input (run/project mismatch,
+ *   missing fields, illegal status transitions, invalid identities).
+ * - 404: the reservation/operation does not exist.
+ * - 409: the project already has a held reservation from ANOTHER run
+ *   ("Reserve the project for each executing or unresolved write
+ *   attempt" — writes serialize per project), or a named verification
+ *   resource is held by another reservation.
  */
 
 export class WorkspaceError extends Error {
@@ -71,4 +81,46 @@ export function privateDataDirectoryError(): WorkspaceError {
     409,
     'The application data directory holds private state and cannot be registered as a project.',
   );
+}
+
+// --- F4: reservations, verification resources, durable operations -----------
+
+/** The reservation/operation input is invalid (mismatch, missing, illegal). */
+export function invalidReservationError(reason: string): WorkspaceError {
+  return new WorkspaceError(400, reason);
+}
+
+/** The reservation does not exist. */
+export function reservationNotFoundError(reservationId: number): WorkspaceError {
+  return new WorkspaceError(404, `Reservation ${String(reservationId)} not found.`);
+}
+
+/**
+ * The project already has a held reservation from ANOTHER run — writes
+ * serialize per project ("Reserve the project for each executing or
+ * unresolved write attempt"; decision 0002). Typed 409.
+ */
+export function reservationConflictError(runId: number, holderRunId: number): WorkspaceError {
+  return new WorkspaceError(
+    409,
+    `The project is reserved by run ${String(holderRunId)}; run ${String(runId)} cannot acquire a second write reservation (overlapping writes to the same original are not allowed).`,
+  );
+}
+
+/** A named verification resource is held by another reservation. */
+export function resourceConflictError(name: string, holderReservationId: number): WorkspaceError {
+  return new WorkspaceError(
+    409,
+    `Verification resource "${name}" is held by reservation ${String(holderReservationId)}.`,
+  );
+}
+
+/** The operation input is invalid (mismatch, missing, illegal transition). */
+export function invalidOperationError(reason: string): WorkspaceError {
+  return new WorkspaceError(400, reason);
+}
+
+/** The operation does not exist. */
+export function operationNotFoundError(operationId: string): WorkspaceError {
+  return new WorkspaceError(404, `Operation ${operationId} not found.`);
 }
