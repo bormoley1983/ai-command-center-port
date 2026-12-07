@@ -45,9 +45,11 @@ import {
   recordSnapshot,
   type SnapshotEntry,
 } from '../../src/server/workspace/snapshot.js';
+import { isCredentialPath } from '../../src/server/workspace/exclusions.js';
 import {
   recordOperationIntent,
   recordOperationPaths,
+  listOperations,
 } from '../../src/server/workspace/operations.js';
 import { acquireReservation } from '../../src/server/workspace/reservations.js';
 import type { WorkspaceError } from '../../src/server/workspace/errors.js';
@@ -191,6 +193,56 @@ describe('captureBaseline — eligible live files', () => {
     expect(entryFor(result.entries, 'README.md')).toBeDefined();
   });
 
+  it('excludes credential-bearing files from eligibility (F4 review P2, gap 5)', () => {
+    const fixture = createNonGitProject(sandbox);
+    // Ordinary credential-bearing files at various depths + names.
+    writeFileSync(join(fixture.path, '.env'), 'SECRET=one');
+    writeFileSync(join(fixture.path, '.env.local'), 'SECRET=two');
+    writeFileSync(join(fixture.path, 'id_rsa'), 'PRIVATE KEY');
+    writeFileSync(join(fixture.path, 'server.key'), 'PRIVATE KEY');
+    writeFileSync(join(fixture.path, 'cert.pem'), 'CERT');
+    writeFileSync(join(fixture.path, '.npmrc'), '//registry/:_authToken=***');
+    mkdirSync(join(fixture.path, 'config'), { recursive: true });
+    writeFileSync(join(fixture.path, 'config', 'credentials.json'), '{"token":"***"}');
+    // A NON-credential file that merely MENTIONS credentials must still
+    // be captured (exclusion is filename-based, not content-based).
+    writeFileSync(join(fixture.path, 'src', 'credentials-guide.txt'), 'how to store secrets');
+
+    const result = captureBaseline(fixture.path);
+    const paths = result.entries.map((entry) => entry.relPath);
+    for (const cred of [
+      '.env',
+      '.env.local',
+      'id_rsa',
+      'server.key',
+      'cert.pem',
+      '.npmrc',
+      'config/credentials.json',
+    ]) {
+      expect(paths, cred).not.toContain(cred);
+    }
+    // The legitimate guide is captured (only credential FILENAMES excluded).
+    expect(paths).toContain('src/credentials-guide.txt');
+    // Eligible content is untouched.
+    expect(entryFor(result.entries, 'README.md')).toBeDefined();
+  });
+
+  it('isCredentialPath matches credential filenames at any depth (unit)', () => {
+    expect(isCredentialPath('.env')).toBe(true);
+    expect(isCredentialPath('.env.production')).toBe(true);
+    expect(isCredentialPath('config/id_ed25519')).toBe(true);
+    expect(isCredentialPath('tls/server.key')).toBe(true);
+    expect(isCredentialPath('certs/ca.pem')).toBe(true);
+    expect(isCredentialPath('.npmrc')).toBe(true);
+    expect(isCredentialPath('secrets/credentials.json')).toBe(true);
+    expect(isCredentialPath('back\\slashes\\.env')).toBe(true); // backslash normalization
+    // Non-credential paths.
+    expect(isCredentialPath('src/main.txt')).toBe(false);
+    expect(isCredentialPath('src/credentials-guide.txt')).toBe(false);
+    expect(isCredentialPath('keyboards.txt')).toBe(false); // not *.key
+    expect(isCredentialPath('monkey.pem.txt')).toBe(false); // not *.pem
+  });
+
   it('records absent-path markers for expected paths that do not exist', () => {
     const fixture = createNonGitProject(sandbox);
     const result = captureBaseline(fixture.path, {
@@ -220,6 +272,27 @@ describe('captureBaseline — eligible live files', () => {
     // The recorded digest is of the STABLE (post-mutation) content.
     const readme = entryFor(result.entries, 'README.md');
     expect(readme?.identity.digest).toBe(sha256('changed mid-capture'));
+  });
+
+  it('retries when an EARLIER file changes while a LATER file is hashed (F4 review P2, gap 4)', () => {
+    const fixture = createNonGitProject(sandbox);
+    // Mutate README.md (already hashed by the time this fires) while a
+    // DIFFERENT file is being hashed. The per-file stat-hash-stat cannot
+    // see this (README's own window was clean) and the path-set recheck
+    // only compares names — the post-pass digest re-verification must
+    // catch the stale digest and retry the WHOLE capture.
+    let mutated = false;
+    const result = captureBaseline(fixture.path, {
+      onBeforeHash: (relPath) => {
+        if (relPath !== 'README.md' && !mutated) {
+          mutated = true;
+          writeFileSync(join(fixture.path, 'README.md'), 'changed after its hash window');
+        }
+      },
+    });
+    expect(result.attempts).toBeGreaterThan(1);
+    const readme = entryFor(result.entries, 'README.md');
+    expect(readme?.identity.digest).toBe(sha256('changed after its hash window'));
   });
 
   it('retries when the tree structure changes mid-capture (path-set recheck)', () => {
@@ -330,6 +403,31 @@ describe('compareSnapshotToLive — staleness basis', () => {
     expect(comparison.changed).toEqual(['src/main.txt']);
     expect(comparison.added).toEqual(['src/new.txt']);
     expect(comparison.removed).toEqual(['data/records.csv']);
+  });
+
+  it('detects a file appearing at an absent-marker path (F4 review P2, gap 3)', () => {
+    const fixture = createNonGitProject(sandbox);
+    // Capture with an expected path that does not exist yet -> absent marker.
+    const captured = captureBaseline(fixture.path, { expectedPaths: ['src/planned.ts'] });
+    expect(entryFor(captured.entries, 'src/planned.ts')?.identity.kind).toBe('absent');
+    const operation = recordSnapshot(app, {
+      runId,
+      projectId,
+      entries: captured.entries,
+      capturedAt: captured.capturedAt,
+      mode: 'copy',
+      path: join(sandbox.root, 'materialized'),
+    });
+    // The previously-absent path is now occupied live.
+    writeFileSync(join(fixture.path, 'src', 'planned.ts'), 'now present');
+    const comparison = compareSnapshotToLive(app, operation.id, fixture.path);
+    // The absent expectation is violated -> changed (NOT silently empty,
+    // and NOT "added": the snapshot already knew the path). Before the
+    // fix this produced an EMPTY diff — the absent marker was skipped in
+    // the snapshot pass and counted as "known" in the added pass.
+    expect(comparison.changed).toEqual(['src/planned.ts']);
+    expect(comparison.added).toEqual([]);
+    expect(comparison.removed).toEqual([]);
   });
 });
 
@@ -493,6 +591,54 @@ describe('materializeBaseline — private detached worktree (Git fixtures)', () 
     });
     expect(result.mode).toBe('worktree');
     expect(existsSync(marker)).toBe(false);
+  });
+
+  it('performs NO checkout — the worktree index stays empty (F4 review P1, gap 2)', () => {
+    if (!gitAvailable()) {
+      return;
+    }
+    const fixture = createGitProject(sandbox);
+    const captured = captureBaseline(fixture.path);
+    const targetDir = join(sandbox.root, 'materialized');
+    const result = materializeBaseline(fixture.path, captured.entries, {
+      targetDir,
+      gitDetected: true,
+    });
+    expect(result.mode).toBe('worktree');
+    // --no-checkout: the worktree index was never populated from HEAD.
+    // External (repo-local) filters run during CHECKOUT — with no
+    // checkout there is no filter execution surface at all. The
+    // snapshot content is supplied by the sync, so nothing is lost.
+    expect(git(targetDir, 'ls-files').trim()).toBe('');
+    // The working tree still carries the snapshot content.
+    expect(existsSync(join(targetDir, 'README.md'))).toBe(true);
+  });
+
+  it('never runs a repository-configured external filter (F4 review P1, gap 2)', () => {
+    if (!gitAvailable()) {
+      return;
+    }
+    const fixture = createGitProject(sandbox);
+    // A repository-LOCAL external filter: defined in the repo's OWN
+    // .git/config (which the global/system config neutralization cannot
+    // reach) and bound to tracked files via .gitattributes. The smudge
+    // command fails — under a checkout-based materialization git would
+    // run it during `worktree add` and the checkout would FAIL (copy
+    // fallback). With --no-checkout the filter never runs, so
+    // materialization stays a verified worktree.
+    git(fixture.path, 'config', 'filter.hostile.smudge', 'exit 1');
+    writeFileSync(join(fixture.path, '.gitattributes'), '*.txt filter=hostile\n');
+    git(fixture.path, 'add', '--', '.gitattributes');
+    git(fixture.path, 'commit', '-m', 'bind txt files to hostile filter');
+    const captured = captureBaseline(fixture.path);
+    const targetDir = join(sandbox.root, 'materialized');
+    const result = materializeBaseline(fixture.path, captured.entries, {
+      targetDir,
+      gitDetected: true,
+    });
+    expect(result.mode).toBe('worktree');
+    expect(result.gitReason).toBeUndefined();
+    expect(existsSync(join(targetDir, 'README.md'))).toBe(true);
   });
 
   it('prunes checked-out content that is not in the snapshot', () => {
@@ -714,5 +860,35 @@ describe('recordSnapshot + comparison extras', () => {
     });
     expect(comparison.removed).toEqual(['data', 'data/records.csv']);
     expect(comparison.changed).toEqual([]);
+  });
+
+  it('rolls back the intent when path recording fails (F4 review P2, gap 10)', () => {
+    // The second entry has an EMPTY relPath -> recordOperationPaths
+    // throws mid-loop (after the first path row). The intent was
+    // recorded BEFORE the paths. With ATOMIC recording the whole unit
+    // rolls back — no orphaned intent survives the throw. Before the
+    // fix the intent committed in its own transaction and was stranded.
+    const entries: SnapshotEntry[] = [
+      {
+        relPath: 'README.md',
+        identity: { kind: 'file', digest: 'a'.repeat(64), size: 1, executable: false },
+      },
+      {
+        relPath: '   ',
+        identity: { kind: 'file', digest: 'b'.repeat(64), size: 1, executable: false },
+      },
+    ];
+    expect(() =>
+      recordSnapshot(app, {
+        runId,
+        projectId,
+        entries,
+        capturedAt: '2026-12-07T00:00:00.000Z',
+        mode: 'copy',
+        path: join(sandbox.root, 'materialized'),
+      }),
+    ).toThrow();
+    // No orphaned intent: the run has no operations at all.
+    expect(listOperations(app, { runId })).toHaveLength(0);
   });
 });

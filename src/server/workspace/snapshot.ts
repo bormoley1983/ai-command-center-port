@@ -78,8 +78,14 @@ import {
 } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import type { AppDatabase } from '../db/database.js';
+import { withWriteTransaction } from '../db/transaction.js';
 import { invalidOperationError, snapshotUnstableError, snapshotVerifyError } from './errors.js';
-import { DEFAULT_EXCLUSIONS, isExcluded, type ExclusionRule } from './exclusions.js';
+import {
+  DEFAULT_EXCLUSIONS,
+  isCredentialPath,
+  isExcluded,
+  type ExclusionRule,
+} from './exclusions.js';
 import {
   getOperation,
   markOperationCompleted,
@@ -197,7 +203,7 @@ function captureOnce(
     }
     for (const name of names) {
       const relPath = relDir === '' ? name : `${relDir}/${name}`;
-      if (isExcluded(relPath, rules)) {
+      if (isExcluded(relPath, rules) || isCredentialPath(relPath)) {
         continue;
       }
       const absPath = join(root, relPath);
@@ -265,7 +271,7 @@ function walkPathSet(root: string, rules: readonly ExclusionRule[]): Set<string>
     }
     for (const name of names) {
       const relPath = relDir === '' ? name : `${relDir}/${name}`;
-      if (isExcluded(relPath, rules)) {
+      if (isExcluded(relPath, rules) || isCredentialPath(relPath)) {
         continue;
       }
       paths.add(relPath);
@@ -314,10 +320,35 @@ export function captureBaseline(root: string, deps: CaptureDeps = {}): CaptureRe
     if (mixed) {
       continue;
     }
+    // F4 review P2 (gap 4): the per-file stat-hash-stat only catches a
+    // change to the file BEING hashed. A file edited after its own hash
+    // window (while a LATER file is captured) keeps a stale digest that
+    // the path-set recheck (names only) cannot see. Re-hash every
+    // captured file and compare digests: any drift means the capture
+    // mixed two live states -> retry the WHOLE capture ("do not mix
+    // snapshots").
+    const drifted = entries.some((entry) => {
+      if (entry.identity.kind !== 'file') {
+        return false;
+      }
+      try {
+        return hashFile(join(root, entry.relPath)).digest !== entry.identity.digest;
+      } catch {
+        return true; // vanished/unreadable since the hash: unstable
+      }
+    });
+    if (drifted) {
+      continue;
+    }
     // Absent markers for expected paths that do not exist live.
     const finalEntries = [...entries];
     for (const expected of deps.expectedPaths ?? []) {
       const normalized = expected.replace(/\\/g, '/');
+      // Credential paths are excluded from eligibility entirely — no
+      // marker either way (they are never captured, never materialized).
+      if (isCredentialPath(normalized)) {
+        continue;
+      }
       if (!captured.has(normalized)) {
         finalEntries.push({ relPath: normalized, identity: { kind: 'absent' } });
       }
@@ -595,11 +626,17 @@ function materializeCopy(
 }
 
 /**
- * Detached worktree materialization: `git worktree add --detach` with
- * checkout hooks disabled (empty core.hooksPath) and LFS/smudge filters
- * off (no implicit network — worktree add never fetches; LFS smudge
- * COULD fetch, so it is disabled), then the snapshot content is synced
- * over the checkout and extras pruned, then verified.
+ * Detached worktree materialization: `git worktree add --detach
+ * --no-checkout`. F4 review P1 (gap 2): the service-owned
+ * materialization must not run repository-configured external filters.
+ * The previous command disabled hooks and LFS filters, but OTHER
+ * repository-local filters (bound via .gitattributes and defined in the
+ * repo's OWN .git/config — which the global/system config neutralization
+ * cannot reach) still smudged during checkout. `--no-checkout` removes
+ * the surface entirely: no checkout means no filters run. Nothing is
+ * lost — the checkout content was redundant (the snapshot sync below
+ * overwrites it and pruning removes the rest). Hooks stay disabled
+ * (empty core.hooksPath) and LFS filters off as defense in depth.
  */
 function materializeWorktree(root: string, entries: SnapshotEntry[], targetDir: string): void {
   const hooksDir = join(dirname(targetDir), '.acc-empty-hooks');
@@ -621,6 +658,7 @@ function materializeWorktree(root: string, entries: SnapshotEntry[], targetDir: 
         'worktree',
         'add',
         '--detach',
+        '--no-checkout',
         targetDir,
         'HEAD',
       ],
@@ -663,50 +701,59 @@ export interface RecordSnapshotInput {
 /**
  * Persist a captured+materialized snapshot as a durable operation of
  * kind 'snapshot': intent -> paths (identity documents) -> started ->
- * completed, in one nested-transaction flow (the F4.1 stores compose).
+ * completed, ATOMICALLY in one write transaction (the F4.1 stores
+ * compose — the outermost transaction owns BEGIN/COMMIT/ROLLBACK, so a
+ * failure anywhere rolls back the whole unit; F4 review P2, gap 10).
  */
 export function recordSnapshot(
   app: AppDatabase,
   input: RecordSnapshotInput,
   deps: { now?: () => Date } = {},
 ): OperationRecord {
-  const operation = recordOperationIntent(
-    app,
-    {
-      kind: 'snapshot',
-      runId: input.runId,
-      projectId: input.projectId,
-      ...(input.reservationId !== undefined ? { reservationId: input.reservationId } : {}),
-      authorizedInputIdentity: { kind: 'baseline_capture', capturedAt: input.capturedAt },
-    },
-    deps,
-  );
-  recordOperationPaths(
-    app,
-    operation.id,
-    input.entries.map((entry) => ({
-      relPath: entry.relPath,
-      beforeIdentity: entry.identity,
-    })),
-  );
-  markOperationStarted(app, operation.id, {
-    ownerEvidence: { kind: 'service_instance', pid: process.pid },
-  });
-  return markOperationCompleted(
-    app,
-    operation.id,
-    {
-      output: {
-        mode: input.mode,
-        path: input.path,
-        entryCount: input.entries.length,
-        capturedAt: input.capturedAt,
-        ...(input.gitReason !== undefined ? { gitReason: input.gitReason } : {}),
+  // F4 review P2 (gap 10): the intent used to commit BEFORE the path
+  // rows, so a path-recording error stranded an orphaned intent even
+  // though recordSnapshot threw. Wrapping the whole flow in the outer
+  // write transaction makes it all-or-nothing: any throw rolls back the
+  // intent, the paths, and the status transitions together.
+  return withWriteTransaction(app, () => {
+    const operation = recordOperationIntent(
+      app,
+      {
+        kind: 'snapshot',
+        runId: input.runId,
+        projectId: input.projectId,
+        ...(input.reservationId !== undefined ? { reservationId: input.reservationId } : {}),
+        authorizedInputIdentity: { kind: 'baseline_capture', capturedAt: input.capturedAt },
       },
-      reconciliationStatus: 'verified',
-    },
-    deps,
-  );
+      deps,
+    );
+    recordOperationPaths(
+      app,
+      operation.id,
+      input.entries.map((entry) => ({
+        relPath: entry.relPath,
+        beforeIdentity: entry.identity,
+      })),
+    );
+    markOperationStarted(app, operation.id, {
+      ownerEvidence: { kind: 'service_instance', pid: process.pid },
+    });
+    return markOperationCompleted(
+      app,
+      operation.id,
+      {
+        output: {
+          mode: input.mode,
+          path: input.path,
+          entryCount: input.entries.length,
+          capturedAt: input.capturedAt,
+          ...(input.gitReason !== undefined ? { gitReason: input.gitReason } : {}),
+        },
+        reconciliationStatus: 'verified',
+      },
+      deps,
+    );
+  });
 }
 
 export interface SnapshotRecord {
@@ -791,10 +838,18 @@ export function compareSnapshotToLive(
   const changed: string[] = [];
   const removed: string[] = [];
   for (const [relPath, identity] of snapshotByPath) {
-    if (identity.kind === 'absent') {
-      continue; // absent markers are expectations, not live state
-    }
     const liveIdentity = liveByPath.get(relPath);
+    if (identity.kind === 'absent') {
+      // An absent marker records the expectation that the path stays
+      // ABSENT. If the live tree now has the path, the expectation is
+      // violated — report it as changed. It is NOT "added" (the
+      // snapshot already knew the path). Without this, a newly occupied
+      // absent-marker path produced an EMPTY diff (F4 review P2, gap 3).
+      if (liveIdentity !== undefined) {
+        changed.push(relPath);
+      }
+      continue;
+    }
     if (liveIdentity === undefined) {
       removed.push(relPath);
     } else if (!identitiesEqual(identity, liveIdentity)) {

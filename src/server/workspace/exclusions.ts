@@ -68,3 +68,56 @@ export function isExcluded(relativePath: string, rules: readonly ExclusionRule[]
   const parts = relativePath.replace(/\\/g, '/').split('/');
   return parts.some((part) => rules.some((rule) => rule.component === part));
 }
+
+/**
+ * Credential file exclusion (F4 eligibility rule — the spec's "avoid
+ * copying control directories, credentials, generated caches, and
+ * app-private artifacts"). The module header defers credentials here:
+ * they are ENFORCEMENT (snapshot eligibility), deliberately NOT part of
+ * the board's presented static list.
+ *
+ * Credential files are matched by FILENAME at ANY depth (a secret-bearing
+ * file carries its secrets wherever it sits), not by directory component.
+ * The patterns are deliberately conservative — a false exclusion costs
+ * the worker one file in a baseline snapshot, while a miss copies a
+ * secret into the private workspace:
+ * - dotenv files: `.env` and `.env.<suffix>` (.env.local, .env.production)
+ * - private key / secret material: *.pem, *.key, *.p12, *.pfx, *.p8
+ * - SSH private keys: id_rsa, id_ed25519, id_ecdsa, id_dsa (+ -sk variants)
+ * - registry/credential config: .npmrc, .netrc, _netrc, .pypirc,
+ *   .git-credentials, .htpasswd, credentials, credentials.json
+ */
+export function isCredentialPath(relativePath: string): boolean {
+  const parts = relativePath.replace(/\\/g, '/').split('/');
+  return parts.some(isCredentialComponent);
+}
+
+const CREDENTIAL_EXACT = new Set([
+  '.npmrc',
+  '.netrc',
+  '_netrc',
+  '.pypirc',
+  '.git-credentials',
+  '.htpasswd',
+  'credentials',
+  'credentials.json',
+]);
+
+function isCredentialComponent(name: string): boolean {
+  // Dotenv files: .env and any .env.<suffix> variant.
+  if (name === '.env' || name.startsWith('.env.')) {
+    return true;
+  }
+  if (CREDENTIAL_EXACT.has(name)) {
+    return true;
+  }
+  // Private key / secret material by extension.
+  if (/\.(pem|key|p12|pfx|p8)$/i.test(name)) {
+    return true;
+  }
+  // Conventional SSH private key names.
+  if (/^id_(rsa|ed25519|ecdsa|dsa)(-sk)?$/i.test(name)) {
+    return true;
+  }
+  return false;
+}
