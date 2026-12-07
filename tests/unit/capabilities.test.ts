@@ -9,7 +9,7 @@
  */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { EventEmitter } from 'node:events';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import {
@@ -526,6 +526,41 @@ describe('git failure paths', () => {
     mockState.spawnSyncImpl = (): unknown => ({ status: 0, stdout: 'not git', stderr: '' });
     const result = probeGit();
     expect(result.status).toBe('unsupported');
+  });
+});
+
+describe('missing probe directory (F2 review finding 5)', () => {
+  // A read path (the project detail route) must NEVER recreate a
+  // workspace root that was moved or deleted after registration: the
+  // probes fail closed and the directory stays absent.
+
+  it('reports unproven without creating a missing probe directory', () => {
+    const missing = join(tmpdir(), 'acc-cap-missing', 'nested', 'deep');
+    const result = probeCanonicalIdentity({ dir: missing });
+    expect(result.status).toBe('unproven');
+    expect(result.detail).toContain('never create');
+    expect(existsSync(missing)).toBe(false);
+    rmSync(join(tmpdir(), 'acc-cap-missing'), { recursive: true, force: true });
+  });
+
+  it('every filesystem probe fails closed on a missing directory', () => {
+    const missing = join(tmpdir(), 'acc-cap-missing-all');
+    const probes = [
+      probeCanonicalIdentity,
+      probeHardlinks,
+      probeSymlinks,
+      probeCaseSensitivity,
+      probeReparseDetection,
+    ] as const;
+    for (const probe of probes) {
+      // The reparse probe is platform-gated; fake win32 for parity so
+      // the missing-directory guard runs on every host platform.
+      const result = withPlatform('win32', () => probe({ dir: missing }));
+      expect(result.status).toBe('unproven');
+      expect(result.detail).toContain('never create');
+    }
+    expect(existsSync(missing)).toBe(false);
+    rmSync(missing, { recursive: true, force: true });
   });
 });
 

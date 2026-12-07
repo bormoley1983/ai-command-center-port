@@ -1,0 +1,450 @@
+/**
+ * Board routes (F2): the versioned JSON surface for projects, cards,
+ * attempts and the event stream.
+ *
+ * Contract (technical specification, routes):
+ * - "Expose versioned JSON routes under /api/v1 for sessions,
+ *   projects/cards, ... Mutations carry an idempotency key and an
+ *   expected revision. A duplicate key with identical intent returns the
+ *   original result, and conflicting reuse or stale approval returns a
+ *   typed 409."
+ * - "The browser polls persisted events by cursor from the same origin"
+ *   -> GET /api/v1/events?after={seq}&limit={n} returns ordered events
+ *   and the next cursor (the run-scoped /runs/{id}/events of the spec
+ *   arrives with F3 runs).
+ * - "Show the Git/workspace strategy, exclusions, and capability status"
+ *   -> the project detail carries the exclusions policy and the
+ *   capability snapshot (probes scoped to the registered root).
+ *
+ * Guards (F1 machinery, reused):
+ * - every route runs behind `requireSession` (typed 401 without a valid
+ *   session cookie);
+ * - every MUTATION is CSRF-gated (double-submit) and requires an
+ *   `idempotency-key***   session record behind the cookie when needed; the actor
+ *   recorded on events is the session username (the guard only decides
+ *   admission).
+ *
+ * Errors are typed (AuthError / WorkspaceError / BoardError) and map onto
+ * the standard envelope through the server error handler (installed
+ * before routes — F0 ordering rule).
+ */
+import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
+import type { AppDatabase } from '../db/database.js';
+import { CSRF_COOKIE_NAME, CSRF_HEADER_NAME, verifyCsrfToken } from '../auth/csrf.js';
+import { authenticationRequiredError, csrfFailedError } from '../auth/errors.js';
+import { loadCredentialByAccountId } from '../auth/account-store.js';
+import { SESSION_COOKIE_NAME, verifySession, type SessionDeps } from '../auth/sessions.js';
+import { requireSession } from './auth.js';
+import { runIdempotent } from '../board/idempotency.js';
+import { readEvents } from '../board/events.js';
+import {
+  createCard,
+  getCard,
+  listCards,
+  updateCard,
+  CARD_STATUSES,
+  MAX_TITLE_LENGTH,
+  MAX_DETAILS_LENGTH,
+  type CardStatus,
+} from '../board/cards.js';
+import {
+  finishAttempt,
+  listAttempts,
+  startAttempt,
+  ATTEMPT_FINISH_STATUSES,
+  MAX_RESULT_SUMMARY_LENGTH,
+  type AttemptFinishStatus,
+} from '../board/attempts.js';
+import { cardNotFoundError, invalidIdError, projectNotFoundError } from '../board/errors.js';
+import {
+  getProject,
+  listProjects,
+  registerProject,
+  projectCapabilitySnapshot,
+  privateDataDirFor,
+  MAX_ALIAS_LENGTH,
+} from '../workspace/registration.js';
+import { exclusionsForProject } from '../workspace/exclusions.js';
+
+/** Filesystem paths in the registration body are bounded generously. */
+const MAX_PATH_LENGTH = 4096;
+/** Query integer bound for the event cursor page size. */
+const MAX_EVENT_LIMIT = 1000;
+
+export interface BoardRoutesOptions {
+  db: AppDatabase;
+  /** Injectable session clock (tests). */
+  sessionDeps?: SessionDeps;
+  /** Injectable mutation clock (tests). */
+  now?: () => Date;
+}
+
+interface IdParams {
+  Params: { id: string };
+}
+
+interface CardUpdateBody {
+  title?: string;
+  details?: string;
+  status?: string;
+  expectedRevision: number;
+}
+
+/** The `x-csrf-token` header as a string (arrays/missing -> undefined). */
+function csrfHeader(request: FastifyRequest): string | undefined {
+  const value = request.headers[CSRF_HEADER_NAME];
+  return typeof value === 'string' ? value : undefined;
+}
+
+/** The `idempotency-key` header as a string (arrays/missing -> undefined). */
+function idempotencyKeyHeader(request: FastifyRequest): string | undefined {
+  const value = request.headers['idempotency-key'];
+  return typeof value === 'string' ? value : undefined;
+}
+
+/**
+ * Parse a positive-integer route id. Malformed ids never reach SQLite
+ * (typed 400 instead of a binding surprise).
+ */
+function parseIdParam(raw: string): number {
+  const id = Number(raw);
+  if (!Number.isSafeInteger(id) || id <= 0) {
+    throw invalidIdError(raw);
+  }
+  return id;
+}
+
+export async function boardRoutes(
+  server: FastifyInstance,
+  opts: BoardRoutesOptions,
+): Promise<void> {
+  const { db } = opts;
+  const sessionDeps: SessionDeps = opts.sessionDeps ?? {};
+  const guard = requireSession(db, sessionDeps);
+
+  /**
+   * The acting user: the session record behind the (already admitted)
+   * cookie, re-read for the event actor. Defense in depth — an invalid
+   * session here means the guard let something through; fail closed.
+   */
+  function actorFor(request: FastifyRequest): string {
+    const token = request.cookies[SESSION_COOKIE_NAME];
+    if (token === undefined) {
+      throw authenticationRequiredError();
+    }
+    const verification = verifySession(db, token, sessionDeps);
+    if (!verification.valid) {
+      throw authenticationRequiredError();
+    }
+    const cred = loadCredentialByAccountId(db, verification.session.accountId);
+    if (cred === undefined) {
+      throw authenticationRequiredError();
+    }
+    return cred.username;
+  }
+
+  /** CSRF gate for one mutation (throws the typed 403). */
+  function assertCsrf(request: FastifyRequest): void {
+    if (!verifyCsrfToken(csrfHeader(request), request.cookies[CSRF_COOKIE_NAME])) {
+      throw csrfFailedError();
+    }
+  }
+
+  // --- GET /api/v1/projects: the registered board projects --------------
+  server.get('/api/v1/projects', { preHandler: guard }, async () => {
+    return { projects: listProjects(db) };
+  });
+
+  // --- POST /api/v1/projects: register a project -------------------------
+  server.post<{ Body: { path: string; alias: string } }>(
+    '/api/v1/projects',
+    {
+      preHandler: guard,
+      schema: {
+        body: {
+          type: 'object' as const,
+          required: ['path', 'alias'] as const,
+          additionalProperties: false,
+          properties: {
+            path: { type: 'string', minLength: 1, maxLength: MAX_PATH_LENGTH },
+            alias: { type: 'string', minLength: 1, maxLength: MAX_ALIAS_LENGTH },
+          },
+        },
+      },
+    },
+    async (request, reply: FastifyReply) => {
+      assertCsrf(request);
+      const key = idempotencyKeyHeader(request) ?? '';
+      const actor = actorFor(request);
+      const body = request.body;
+      const outcome = runIdempotent(
+        db,
+        {
+          key,
+          resourceType: 'project.register',
+          intent: { path: body.path, alias: body.alias },
+          apply: () =>
+            registerProject(db, { path: body.path, alias: body.alias }, { actor, now: opts.now }),
+        },
+        { now: opts.now },
+      );
+      return reply
+        .code(outcome.duplicate ? 200 : 201)
+        .send({ project: outcome.result, duplicate: outcome.duplicate });
+    },
+  );
+
+  // --- GET /api/v1/projects/:id: strategy + exclusions + capabilities ----
+  server.get<IdParams>('/api/v1/projects/:id', { preHandler: guard }, async (request) => {
+    const id = parseIdParam(request.params.id);
+    const project = getProject(db, id);
+    if (project === undefined) {
+      throw projectNotFoundError(id);
+    }
+    return {
+      project,
+      // The presented private-data exclusion is derived from the ACTIVE
+      // database (F2 review finding 6); an in-memory database has no
+      // persistent private directory.
+      exclusions: exclusionsForProject(privateDataDirFor(db) ?? ':memory:'),
+      capabilities: projectCapabilitySnapshot(project.rootPath),
+    };
+  });
+
+  // --- GET /api/v1/cards: all cards, optionally one project --------------
+  server.get<{ Querystring: { projectId?: number } }>(
+    '/api/v1/cards',
+    {
+      preHandler: guard,
+      schema: {
+        querystring: {
+          type: 'object' as const,
+          additionalProperties: false,
+          properties: {
+            projectId: { type: 'integer', minimum: 1 },
+          },
+        },
+      },
+    },
+    async (request) => {
+      const cards = listCards(db, request.query.projectId);
+      // K5 (ui-spike-decisions): the card list shows lifecycle AND the
+      // latest outcome — attach each card's most recent attempt
+      // (one indexed query per card; boards are small by design).
+      return {
+        cards: cards.map((card) => {
+          const attempts = listAttempts(db, card.id);
+          return {
+            ...card,
+            latestAttempt: attempts.length > 0 ? attempts[attempts.length - 1]! : null,
+          };
+        }),
+      };
+    },
+  );
+
+  // --- POST /api/v1/projects/:id/cards: create a card --------------------
+  server.post<{ Body: { title: string; details?: string }; Params: { id: string } }>(
+    '/api/v1/projects/:id/cards',
+    {
+      preHandler: guard,
+      schema: {
+        body: {
+          type: 'object' as const,
+          required: ['title'] as const,
+          additionalProperties: false,
+          properties: {
+            title: { type: 'string', minLength: 1, maxLength: MAX_TITLE_LENGTH },
+            details: { type: 'string', maxLength: MAX_DETAILS_LENGTH },
+          },
+        },
+      },
+    },
+    async (request, reply: FastifyReply) => {
+      assertCsrf(request);
+      const key = idempotencyKeyHeader(request) ?? '';
+      const actor = actorFor(request);
+      const projectId = parseIdParam(request.params.id);
+      const body = request.body;
+      const outcome = runIdempotent(
+        db,
+        {
+          key,
+          resourceType: 'card.create',
+          intent: { projectId, title: body.title, details: body.details ?? '' },
+          apply: () =>
+            createCard(
+              db,
+              { projectId, title: body.title, details: body.details },
+              { actor, now: opts.now },
+            ),
+        },
+        { now: opts.now },
+      );
+      return reply
+        .code(outcome.duplicate ? 200 : 201)
+        .send({ card: outcome.result, duplicate: outcome.duplicate });
+    },
+  );
+
+  // --- GET /api/v1/cards/:id: card + attempt history ---------------------
+  server.get<IdParams>('/api/v1/cards/:id', { preHandler: guard }, async (request) => {
+    const id = parseIdParam(request.params.id);
+    const card = getCard(db, id);
+    if (card === undefined) {
+      throw cardNotFoundError(id);
+    }
+    return { card, attempts: listAttempts(db, id) };
+  });
+
+  // --- PATCH /api/v1/cards/:id: update (expected revision) ---------------
+  server.patch<{ Body: CardUpdateBody; Params: { id: string } }>(
+    '/api/v1/cards/:id',
+    {
+      preHandler: guard,
+      schema: {
+        body: {
+          type: 'object' as const,
+          required: ['expectedRevision'] as const,
+          additionalProperties: false,
+          properties: {
+            title: { type: 'string', minLength: 1, maxLength: MAX_TITLE_LENGTH },
+            details: { type: 'string', maxLength: MAX_DETAILS_LENGTH },
+            status: { type: 'string', enum: [...CARD_STATUSES] },
+            expectedRevision: { type: 'integer', minimum: 1 },
+          },
+        },
+      },
+    },
+    async (request, reply: FastifyReply) => {
+      assertCsrf(request);
+      const key = idempotencyKeyHeader(request) ?? '';
+      const actor = actorFor(request);
+      const cardId = parseIdParam(request.params.id);
+      const body = request.body;
+      const outcome = runIdempotent(
+        db,
+        {
+          key,
+          resourceType: 'card.update',
+          intent: {
+            cardId,
+            title: body.title ?? null,
+            details: body.details ?? null,
+            status: body.status ?? null,
+            expectedRevision: body.expectedRevision,
+          },
+          apply: () =>
+            updateCard(
+              db,
+              cardId,
+              {
+                title: body.title,
+                details: body.details,
+                status: body.status as CardStatus | undefined,
+                expectedRevision: body.expectedRevision,
+              },
+              { actor, now: opts.now },
+            ),
+        },
+        { now: opts.now },
+      );
+      return reply.code(200).send({ card: outcome.result, duplicate: outcome.duplicate });
+    },
+  );
+
+  // --- POST /api/v1/cards/:id/attempts: start an attempt -----------------
+  server.post<IdParams>(
+    '/api/v1/cards/:id/attempts',
+    { preHandler: guard },
+    async (request, reply: FastifyReply) => {
+      assertCsrf(request);
+      const key = idempotencyKeyHeader(request) ?? '';
+      const actor = actorFor(request);
+      const cardId = parseIdParam(request.params.id);
+      const outcome = runIdempotent(
+        db,
+        {
+          key,
+          resourceType: 'attempt.start',
+          intent: { cardId },
+          apply: () => startAttempt(db, cardId, { actor, now: opts.now }),
+        },
+        { now: opts.now },
+      );
+      return reply
+        .code(outcome.duplicate ? 200 : 201)
+        .send({ attempt: outcome.result, duplicate: outcome.duplicate });
+    },
+  );
+
+  // --- POST /api/v1/attempts/:id/finish: finish an attempt ---------------
+  server.post<{ Body: { status: string; resultSummary?: string }; Params: { id: string } }>(
+    '/api/v1/attempts/:id/finish',
+    {
+      preHandler: guard,
+      schema: {
+        body: {
+          type: 'object' as const,
+          required: ['status'] as const,
+          additionalProperties: false,
+          properties: {
+            status: { type: 'string', enum: [...ATTEMPT_FINISH_STATUSES] },
+            resultSummary: { type: 'string', maxLength: MAX_RESULT_SUMMARY_LENGTH },
+          },
+        },
+      },
+    },
+    async (request, reply: FastifyReply) => {
+      assertCsrf(request);
+      const key = idempotencyKeyHeader(request) ?? '';
+      const actor = actorFor(request);
+      const attemptId = parseIdParam(request.params.id);
+      const body = request.body;
+      const outcome = runIdempotent(
+        db,
+        {
+          key,
+          resourceType: 'attempt.finish',
+          intent: { attemptId, status: body.status, resultSummary: body.resultSummary ?? null },
+          apply: () =>
+            finishAttempt(
+              db,
+              attemptId,
+              {
+                status: body.status as AttemptFinishStatus,
+                resultSummary: body.resultSummary,
+              },
+              { actor, now: opts.now },
+            ),
+        },
+        { now: opts.now },
+      );
+      return reply.code(200).send({ attempt: outcome.result, duplicate: outcome.duplicate });
+    },
+  );
+
+  // --- GET /api/v1/events: cursor polling --------------------------------
+  server.get<{ Querystring: { after?: number; limit?: number } }>(
+    '/api/v1/events',
+    {
+      preHandler: guard,
+      schema: {
+        querystring: {
+          type: 'object' as const,
+          additionalProperties: false,
+          properties: {
+            after: { type: 'integer', minimum: 0 },
+            limit: { type: 'integer', minimum: 1, maximum: MAX_EVENT_LIMIT },
+          },
+        },
+      },
+    },
+    async (request) => {
+      return readEvents(db, {
+        afterSeq: request.query.after ?? 0,
+        limit: request.query.limit,
+      });
+    },
+  );
+}

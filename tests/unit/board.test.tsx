@@ -1,0 +1,1387 @@
+/**
+ * Board component tests (F2): the real board view under jsdom —
+ * registration, project picker + strategy strip, default-area card list
+ * with K5 marks, card screen (K11) with lifecycle + attempt controls,
+ * K2 busy states, K4 same-key retry, K8 error strip + polling status,
+ * and the K3 stale-response guard.
+ *
+ * @vitest-environment jsdom
+ */
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { act, createElement, StrictMode } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { Board } from '../../src/client/Board.js';
+import { registerProject } from '../../src/client/board-api.js';
+import type {
+  AttemptRecord,
+  CardRecord,
+  CardWithLatest,
+  EventPage,
+  ProjectDetail,
+  ProjectRecord,
+} from '../../src/client/board-api.js';
+
+// Pass-through mock: every board-api function keeps its REAL
+// implementation except registerProject, which the toErrorInfo fallback
+// tests override to force NON-BoardApiError throws (those defensive
+// branches are unreachable through the typed API otherwise).
+vi.mock('../../src/client/board-api.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/client/board-api.js')>();
+  return { ...actual, registerProject: vi.fn(actual.registerProject) };
+});
+
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+let root: Root | undefined;
+let container: HTMLDivElement;
+
+// --- fixtures ---------------------------------------------------------------
+
+const projectA: ProjectRecord = {
+  id: 1,
+  alias: 'Alpha',
+  rootPath: 'D:/DEV/alpha',
+  gitDetected: true,
+  registeredAt: '2026-06-01T12:00:00.000Z',
+  revision: 1,
+};
+const projectB: ProjectRecord = {
+  id: 2,
+  alias: 'Beta',
+  rootPath: 'D:/DEV/beta',
+  gitDetected: false,
+  registeredAt: '2026-06-01T12:00:00.000Z',
+  revision: 1,
+};
+
+const detailA: ProjectDetail = {
+  project: projectA,
+  exclusions: {
+    static: [{ component: '.git', reason: 'Version-control metadata' }],
+    privateData: { component: 'D:/app/data', reason: 'Application private data directory' },
+  },
+  capabilities: [{ id: 'tool.git', category: 'tool', status: 'supported', detail: 'git ok' }],
+};
+
+function card(partial: Partial<CardWithLatest> & Pick<CardRecord, 'id' | 'title'>): CardWithLatest {
+  return {
+    projectId: 1,
+    area: 'default',
+    details: '',
+    status: 'open',
+    revision: 1,
+    createdAt: '2026-06-01T12:00:00.000Z',
+    updatedAt: '2026-06-01T12:00:00.000Z',
+    latestAttempt: null,
+    ...partial,
+  } as CardWithLatest;
+}
+
+const runningAttempt: AttemptRecord = {
+  id: 20,
+  cardId: 11,
+  status: 'running',
+  startedAt: '2026-06-01T12:00:00.000Z',
+};
+
+// --- scripted fetch router ----------------------------------------------------
+
+interface RouterState {
+  projects: ProjectRecord[];
+  cardsByProject: Record<number, CardWithLatest[]>;
+  detailByProject: Record<number, ProjectDetail>;
+  cardById: Record<number, { card: CardRecord; attempts: AttemptRecord[] }>;
+  /** Project ids whose card list stays pending until resolved (K3 tests). */
+  deferCardListsFor?: number;
+  /** Card ids whose card detail stays pending until resolved (K3 tests). */
+  deferCardDetailsFor?: number;
+  /** Per-URL failure status overrides (500 envelope with a typed code). */
+  failures?: Record<string, number>;
+  /** Successive /events poll responses; the LAST page repeats. */
+  eventPages?: EventPage[];
+}
+
+let state: RouterState;
+let calls: Array<{ url: string; init: RequestInit | undefined }>;
+let pendingCardResolvers: Array<(cards: CardWithLatest[]) => void> = [];
+let pendingCardDetailResolvers: Array<
+  (detail: { card: CardRecord; attempts: AttemptRecord[] }) => void
+> = [];
+
+function ok(payload: unknown, status = 200): Response {
+  return { ok: status < 400, status, json: async () => payload } as Response;
+}
+
+function envelope(status: number, payload: Record<string, unknown>): Response {
+  return ok({ code: 'x', message: 'x', correlationId: 'x', retryable: false, ...payload }, status);
+}
+
+function routeFetch(): (input: unknown, init?: RequestInit) => Promise<Response> {
+  return async (input: unknown, init?: RequestInit): Promise<Response> => {
+    const url = String(input);
+    calls.push({ url, init });
+
+    // Per-URL failure override (typed 500 envelope).
+    const failureStatus = state.failures?.[url.split('?')[0] ?? url];
+    if (failureStatus !== undefined) {
+      return envelope(failureStatus, {
+        code: 'internal_error',
+        message: 'simulated server failure',
+        correlationId: 'corr-fail-1',
+        retryable: false,
+      });
+    }
+
+    if (url.startsWith('/api/v1/projects') && !url.match(/\/projects\/\d+/)) {
+      // GET list or POST register.
+      if (init?.method === 'POST') {
+        const body = JSON.parse(String(init.body ?? '{}')) as { path: string; alias: string };
+        const registered: ProjectRecord = {
+          id: 100 + state.projects.length,
+          alias: body.alias,
+          rootPath: body.path,
+          gitDetected: false,
+          registeredAt: '2026-06-02T12:00:00.000Z',
+          revision: 1,
+        };
+        state = {
+          ...state,
+          projects: [...state.projects, registered],
+          detailByProject: {
+            ...state.detailByProject,
+            [registered.id]: {
+              project: registered,
+              exclusions: detailA.exclusions,
+              capabilities: detailA.capabilities,
+            },
+          },
+          cardsByProject: { ...state.cardsByProject, [registered.id]: [] },
+        };
+        return ok({ project: registered, duplicate: false }, 201);
+      }
+      return ok({ projects: state.projects });
+    }
+
+    const detailMatch = url.match(/^\/api\/v1\/projects\/(\d+)$/);
+    if (detailMatch !== null) {
+      const id = Number(detailMatch[1]);
+      const detail = state.detailByProject[id];
+      return detail === undefined
+        ? envelope(404, { code: 'not_found', message: 'Project not found' })
+        : ok(detail);
+    }
+
+    if (url.startsWith('/api/v1/cards?') || url === '/api/v1/cards') {
+      const match = url.match(/projectId=(\d+)/);
+      const projectId = match === null ? 0 : Number(match[1]);
+      const cards = state.cardsByProject[projectId] ?? [];
+      if (state.deferCardListsFor === projectId) {
+        return new Promise<Response>((resolve) => {
+          pendingCardResolvers.push((resolved) => resolve(ok({ cards: resolved })));
+        });
+      }
+      return ok({ cards });
+    }
+
+    const cardDetailMatch = url.match(/^\/api\/v1\/cards\/(\d+)$/);
+    if (cardDetailMatch !== null) {
+      const id = Number(cardDetailMatch[1]);
+      if (state.deferCardDetailsFor === id) {
+        return new Promise<Response>((resolve) => {
+          pendingCardDetailResolvers.push((resolved) => resolve(ok(resolved)));
+        });
+      }
+      const detail = state.cardById[id];
+      return detail === undefined
+        ? envelope(404, { code: 'not_found', message: 'Card not found' })
+        : ok(detail);
+    }
+
+    if (url.match(/^\/api\/v1\/projects\/(\d+)\/cards$/)) {
+      return ok({ card: card({ id: 50, title: 'Created' }), duplicate: false }, 201);
+    }
+
+    if (url.match(/^\/api\/v1\/cards\/(\d+)\/attempts$/)) {
+      return ok({ attempt: { ...runningAttempt, id: 60 }, duplicate: false }, 201);
+    }
+
+    if (url.match(/^\/api\/v1\/attempts\/(\d+)\/finish$/)) {
+      return ok({ attempt: { ...runningAttempt, id: 60, status: 'succeeded' }, duplicate: false });
+    }
+
+    if (url.startsWith('/api/v1/events')) {
+      const pages = state.eventPages;
+      if (pages === undefined || pages.length === 0) {
+        return ok({ events: [], nextCursor: 0 });
+      }
+      // Consume pages in order; the LAST page repeats (poll loop).
+      const page = pages.length > 1 ? pages.shift()! : pages[0]!;
+      return ok(page);
+    }
+
+    return ok({});
+  };
+}
+
+function resetState(): void {
+  state = {
+    projects: [],
+    cardsByProject: {},
+    detailByProject: {},
+    cardById: {},
+  };
+  calls = [];
+  pendingCardResolvers = [];
+  pendingCardDetailResolvers = [];
+  vi.stubGlobal('fetch', routeFetch());
+}
+
+// --- render + interaction helpers ---------------------------------------------
+
+function renderBoard(options: { strict?: boolean } = {}): void {
+  root = createRoot(container);
+  act(() => {
+    root?.render(
+      options.strict ? createElement(StrictMode, null, createElement(Board)) : createElement(Board),
+    );
+  });
+}
+
+async function flush(): Promise<void> {
+  await act(async () => {
+    await Promise.resolve();
+  });
+}
+
+/** Flush several microtask rounds (chained fetches: load -> select -> detail+cards). */
+async function settle(rounds = 5): Promise<void> {
+  for (let index = 0; index < rounds; index += 1) {
+    await flush();
+  }
+}
+
+function byTestId(testId: string): HTMLElement | null {
+  return container.querySelector(`[data-testid="${testId}"]`);
+}
+
+function text(testId: string): string {
+  return byTestId(testId)?.textContent ?? '';
+}
+
+function click(testId: string): void {
+  const element = byTestId(testId);
+  expect(element, `element ${testId} not found`).toBeTruthy();
+  act(() => {
+    element?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+  });
+}
+
+function setInput(testId: string, value: string): void {
+  const element = byTestId(testId) as HTMLInputElement | HTMLTextAreaElement | null;
+  expect(element, `input ${testId} not found`).toBeTruthy();
+  const proto =
+    element instanceof HTMLTextAreaElement
+      ? window.HTMLTextAreaElement.prototype
+      : window.HTMLInputElement.prototype;
+  const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+  act(() => {
+    setter?.call(element, value);
+    element?.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+}
+
+function setSelect(testId: string, value: string): void {
+  const element = byTestId(testId) as HTMLSelectElement | null;
+  expect(element, `select ${testId} not found`).toBeTruthy();
+  act(() => {
+    if (element !== null) {
+      element.value = value;
+    }
+    element?.dispatchEvent(new Event('change', { bubbles: true }));
+  });
+}
+
+beforeEach(() => {
+  container = document.createElement('div');
+  document.body.appendChild(container);
+  resetState();
+});
+
+afterEach(() => {
+  act(() => {
+    root?.unmount();
+  });
+  root = undefined;
+  container.remove();
+  vi.unstubAllGlobals();
+});
+
+// --- tests ---------------------------------------------------------------------
+
+describe('empty state + registration', () => {
+  it('shows the registration panel when no project exists and registers via the API', async () => {
+    renderBoard();
+    await settle();
+    expect(byTestId('registration-panel')).not.toBeNull();
+
+    // Disabled until both fields are filled.
+    const registerButton = byTestId('register-button') as HTMLButtonElement;
+    expect(registerButton.disabled).toBe(true);
+    setInput('reg-path', 'D:/DEV/new-project');
+    setInput('reg-alias', 'New Project');
+    expect((byTestId('register-button') as HTMLButtonElement).disabled).toBe(false);
+
+    click('register-button');
+    await settle();
+
+    // The POST carried path+alias, the CSRF header and an idempotency key.
+    const post = calls.find(
+      (call) => call.url === '/api/v1/projects' && call.init?.method === 'POST',
+    );
+    expect(post).toBeDefined();
+    expect(JSON.parse(String(post?.init?.body))).toEqual({
+      path: 'D:/DEV/new-project',
+      alias: 'New Project',
+    });
+    const headers = post?.init?.headers as Record<string, string>;
+    expect(headers['x-csrf-token']).toBeDefined();
+    expect(headers['idempotency-key']).toBeTruthy();
+
+    // After registration the board shows the project (picker + strip).
+    expect(byTestId('registration-panel')).toBeNull();
+    expect(text('project-root')).toBe('D:/DEV/new-project');
+  });
+
+  it('shows the error strip when registration fails (K8)', async () => {
+    vi.stubGlobal('fetch', (async (input: unknown, init?: RequestInit): Promise<Response> => {
+      calls.push({ url: String(input), init });
+      if (String(input).startsWith('/api/v1/projects') && init?.method === 'POST') {
+        return envelope(409, {
+          code: 'conflict',
+          message: 'This directory is already registered as a project.',
+          correlationId: 'corr-abc-123',
+          retryable: false,
+        });
+      }
+      return routeFetch()(input, init);
+    }) as unknown as typeof fetch);
+    renderBoard();
+    await settle();
+    setInput('reg-path', 'D:/DEV/x');
+    setInput('reg-alias', 'X');
+    click('register-button');
+    await settle();
+
+    const strip = byTestId('error-strip');
+    expect(strip).not.toBeNull();
+    expect(text('error-strip')).toContain('already registered');
+    expect(text('error-strip')).toContain('conflict');
+    // The strip shows the truncated correlation id (first 8 chars).
+    expect(text('error-strip')).toContain('corr-abc');
+    // A failed mutation offers the same-key retry (K4).
+    expect(byTestId('retry-mutation')).not.toBeNull();
+  });
+});
+
+describe('Add project action (F2 review finding 1)', () => {
+  beforeEach(() => {
+    state = {
+      projects: [projectA],
+      cardsByProject: { 1: [] },
+      detailByProject: { 1: detailA },
+      cardById: {},
+    };
+  });
+
+  it('registers a second project without dropping to the API', async () => {
+    renderBoard();
+    await settle();
+    // The form is hidden once a project exists; the action reveals it.
+    expect(byTestId('registration-panel')).toBeNull();
+    expect(byTestId('add-project-button')).not.toBeNull();
+    click('add-project-button');
+    expect(byTestId('registration-panel')).not.toBeNull();
+    expect(byTestId('add-project-button')).toBeNull();
+
+    setInput('reg-path', 'D:/DEV/beta-dir');
+    setInput('reg-alias', 'Beta Dir');
+    click('register-button');
+    await settle();
+
+    // The POST carried the new workspace; the picker now has two
+    // projects and the freshly registered one is selected.
+    const post = calls.find(
+      (call) => call.url === '/api/v1/projects' && call.init?.method === 'POST',
+    );
+    expect(post).toBeDefined();
+    expect(JSON.parse(String(post?.init?.body))).toEqual({
+      path: 'D:/DEV/beta-dir',
+      alias: 'Beta Dir',
+    });
+    const select = byTestId('project-select') as HTMLSelectElement;
+    expect(select.options).toHaveLength(2);
+    expect(select.value).toBe('101');
+    expect(text('project-root')).toBe('D:/DEV/beta-dir');
+  });
+
+  it('closes the form again on Cancel', async () => {
+    renderBoard();
+    await settle();
+    click('add-project-button');
+    expect(byTestId('registration-panel')).not.toBeNull();
+    click('cancel-register-button');
+    expect(byTestId('registration-panel')).toBeNull();
+    expect(byTestId('add-project-button')).not.toBeNull();
+  });
+});
+
+describe('project picker + strategy strip', () => {
+  beforeEach(() => {
+    state = {
+      projects: [projectA, projectB],
+      cardsByProject: { 1: [], 2: [] },
+      detailByProject: {
+        1: detailA,
+        2: {
+          project: projectB,
+          exclusions: detailA.exclusions,
+          capabilities: detailA.capabilities,
+        },
+      },
+      cardById: {},
+    };
+  });
+
+  it('defaults to the first project and switches on selection', async () => {
+    renderBoard();
+    await settle();
+    expect(text('project-root')).toBe('D:/DEV/alpha');
+
+    setSelect('project-select', '2');
+    await settle();
+    expect(text('project-root')).toBe('D:/DEV/beta');
+    expect(calls.some((call) => call.url === '/api/v1/cards?projectId=2')).toBe(true);
+  });
+
+  it('shows the Git strategy, exclusions and capabilities (K5/spec)', async () => {
+    renderBoard();
+    await settle();
+    expect(text('git-badge')).toBe('Git repository');
+    expect(text('exclusions')).toContain('.git');
+    expect(text('capabilities')).toContain('tool.git: supported');
+
+    setSelect('project-select', '2');
+    await settle();
+    expect(text('git-badge')).toBe('Not a Git repository');
+  });
+
+  it('hides controls of the previous project while the new one loads (F2 review finding 2)', async () => {
+    state = {
+      projects: [projectA, projectB],
+      cardsByProject: {
+        1: [card({ id: 10, title: 'Alpha Card' })],
+        2: [card({ id: 30, projectId: 2, title: 'Beta Card' })],
+      },
+      detailByProject: {
+        1: detailA,
+        2: {
+          project: projectB,
+          exclusions: detailA.exclusions,
+          capabilities: detailA.capabilities,
+        },
+      },
+      cardById: {},
+      deferCardListsFor: 2,
+    };
+    renderBoard();
+    await settle();
+    expect(byTestId('card-10')).not.toBeNull();
+
+    setSelect('project-select', '2');
+    await flush();
+    // Project 2's card list is pending: NO stale controls from project 1
+    // stay usable while the new record loads (or fails to load).
+    expect(byTestId('card-10')).toBeNull();
+    expect(byTestId('card-30')).toBeNull();
+    expect(byTestId('project-strip')).toBeNull();
+    expect(byTestId('project-loading')).not.toBeNull();
+
+    // Resolve project 2's deferred card list.
+    const resolvers = pendingCardResolvers;
+    pendingCardResolvers = [];
+    for (const resolve of resolvers) {
+      resolve([card({ id: 30, projectId: 2, title: 'Beta Card' })]);
+    }
+    await settle();
+    expect(byTestId('card-30')).not.toBeNull();
+    expect(byTestId('project-loading')).toBeNull();
+  });
+});
+
+describe('default area card list', () => {
+  beforeEach(() => {
+    state = {
+      projects: [projectA],
+      cardsByProject: {
+        1: [
+          card({ id: 10, title: 'Card Ten' }),
+          card({
+            id: 11,
+            title: 'Card Eleven',
+            status: 'in_progress',
+            latestAttempt: runningAttempt,
+          }),
+          card({
+            id: 12,
+            title: 'Card Twelve',
+            status: 'done',
+            latestAttempt: {
+              id: 21,
+              cardId: 12,
+              status: 'failed',
+              startedAt: '2026-06-01T10:00:00.000Z',
+              finishedAt: '2026-06-01T11:00:00.000Z',
+              resultSummary: 'tests red',
+            },
+          }),
+        ],
+      },
+      detailByProject: { 1: detailA },
+      cardById: {},
+    };
+  });
+
+  it('renders cards as buttons with lifecycle + latest-outcome marks (K5/K6)', async () => {
+    renderBoard();
+    await settle();
+    expect(byTestId('card-10')).not.toBeNull();
+    expect(text('card-status-10')).toBe('Open');
+    expect(text('card-outcome-10')).toBe('No attempts yet');
+    expect(text('card-status-11')).toBe('In progress');
+    expect(text('card-outcome-11')).toBe('Attempt running');
+    expect(text('card-status-12')).toBe('Done');
+    expect(text('card-outcome-12')).toContain('failed');
+    expect(text('card-outcome-12')).toContain('tests red');
+    // K6: semantic buttons.
+    expect(byTestId('card-10')?.tagName).toBe('BUTTON');
+  });
+
+  it('shows the empty hint when the area has no cards', async () => {
+    state.cardsByProject = { 1: [] };
+    renderBoard();
+    await settle();
+    expect(text('no-cards')).toContain('No cards yet');
+  });
+
+  it('creates a card from the form', async () => {
+    renderBoard();
+    await settle();
+    const createButton = byTestId('create-card-button') as HTMLButtonElement;
+    expect(createButton.disabled).toBe(true);
+    setInput('new-title', 'Fresh card');
+    setInput('new-details', 'Some details');
+    expect((byTestId('create-card-button') as HTMLButtonElement).disabled).toBe(false);
+    click('create-card-button');
+    await settle();
+
+    const post = calls.find(
+      (call) => call.url === '/api/v1/projects/1/cards' && call.init?.method === 'POST',
+    );
+    expect(post).toBeDefined();
+    expect(JSON.parse(String(post?.init?.body))).toEqual({
+      title: 'Fresh card',
+      details: 'Some details',
+    });
+    expect((post?.init?.headers as Record<string, string>)['idempotency-key']).toBeTruthy();
+  });
+});
+
+describe('card screen (K11)', () => {
+  beforeEach(() => {
+    state = {
+      projects: [projectA],
+      cardsByProject: {
+        1: [
+          card({ id: 10, title: 'Card Ten' }),
+          card({
+            id: 11,
+            title: 'Card Eleven',
+            status: 'in_progress',
+            latestAttempt: runningAttempt,
+          }),
+        ],
+      },
+      detailByProject: { 1: detailA },
+      cardById: {
+        10: {
+          card: { ...card({ id: 10, title: 'Card Ten' }) },
+          attempts: [],
+        },
+        11: {
+          card: { ...card({ id: 11, title: 'Card Eleven', status: 'in_progress' }) },
+          attempts: [runningAttempt],
+        },
+      },
+    };
+  });
+
+  it('navigates board -> card -> back with explicit navigation', async () => {
+    renderBoard();
+    await settle();
+    click('card-11');
+    await settle();
+    expect(byTestId('card-detail')).not.toBeNull();
+    expect(text('card-detail-title')).toBe('Card Eleven');
+    expect(text('card-detail-status')).toBe('In progress');
+    expect(calls.some((call) => call.url === '/api/v1/cards/11')).toBe(true);
+
+    click('back-to-board');
+    await settle();
+    expect(byTestId('card-detail')).toBeNull();
+    expect(byTestId('default-area')).not.toBeNull();
+  });
+
+  it('offers exactly the allowed lifecycle transitions per status', async () => {
+    renderBoard();
+    await settle();
+    // open -> only in_progress.
+    click('card-10');
+    await settle();
+    expect(byTestId('move-in_progress')).not.toBeNull();
+    expect(byTestId('move-done')).toBeNull();
+    click('back-to-board');
+    await settle();
+    // in_progress -> done + open.
+    click('card-11');
+    await settle();
+    expect(byTestId('move-done')).not.toBeNull();
+    expect(byTestId('move-open')).not.toBeNull();
+
+    // Moving sends the expected revision (K contract).
+    click('move-done');
+    await settle();
+    const patch = calls.find(
+      (call) => call.url === '/api/v1/cards/11' && call.init?.method === 'PATCH',
+    );
+    expect(patch).toBeDefined();
+    expect(JSON.parse(String(patch?.init?.body))).toEqual({
+      status: 'done',
+      expectedRevision: 1,
+    });
+  });
+
+  it('marks done cards as terminal', async () => {
+    state.cardById[12] = {
+      card: { ...card({ id: 12, title: 'Done card', status: 'done' }) },
+      attempts: [],
+    };
+    state.cardsByProject[1] = [card({ id: 12, title: 'Done card', status: 'done' })];
+    renderBoard();
+    await settle();
+    click('card-12');
+    await settle();
+    expect(byTestId('move-done')).toBeNull();
+    expect(byTestId('move-open')).toBeNull();
+    expect(container.textContent).toContain('This card is done.');
+  });
+
+  it('renders attempt history and the attempt controls', async () => {
+    renderBoard();
+    await settle();
+    click('card-11');
+    await settle();
+    expect(byTestId('attempt-20')).not.toBeNull();
+    expect(text('attempt-20')).toContain('running');
+    // A running attempt exposes the finish controls.
+    expect(byTestId('finish-controls')).not.toBeNull();
+    expect(byTestId('finish-succeeded-20')).not.toBeNull();
+    expect(byTestId('finish-failed-20')).not.toBeNull();
+
+    setInput('finish-summary', 'all green');
+    click('finish-succeeded-20');
+    await settle();
+    const finish = calls.find(
+      (call) => call.url === '/api/v1/attempts/20/finish' && call.init?.method === 'POST',
+    );
+    expect(finish).toBeDefined();
+    expect(JSON.parse(String(finish?.init?.body))).toEqual({
+      status: 'succeeded',
+      resultSummary: 'all green',
+    });
+  });
+
+  it('starts an attempt from the card screen', async () => {
+    renderBoard();
+    await settle();
+    click('card-10');
+    await settle();
+    expect(text('no-attempts')).toContain('No attempts yet');
+    click('start-attempt');
+    await settle();
+    const start = calls.find(
+      (call) => call.url === '/api/v1/cards/10/attempts' && call.init?.method === 'POST',
+    );
+    expect(start).toBeDefined();
+    expect((start?.init?.headers as Record<string, string>)['idempotency-key']).toBeTruthy();
+  });
+});
+
+describe('mutation busy state (K2) and same-key retry (K4)', () => {
+  beforeEach(() => {
+    state = {
+      projects: [projectA],
+      cardsByProject: { 1: [card({ id: 10, title: 'Card Ten' })] },
+      detailByProject: { 1: detailA },
+      cardById: { 10: { card: { ...card({ id: 10, title: 'Card Ten' }) }, attempts: [] } },
+    };
+  });
+
+  it('disables actions while a mutation is in flight', async () => {
+    let resolvePost: ((response: Response) => void) | undefined;
+    vi.stubGlobal('fetch', (async (input: unknown, init?: RequestInit): Promise<Response> => {
+      calls.push({ url: String(input), init });
+      if (String(input) === '/api/v1/cards/10' && init?.method === 'PATCH') {
+        return new Promise<Response>((resolve) => {
+          resolvePost = resolve;
+        });
+      }
+      return routeFetch()(input, init);
+    }) as unknown as typeof fetch);
+    renderBoard();
+    await settle();
+    click('card-10');
+    await settle();
+    click('move-in_progress');
+    await flush();
+
+    const moveButton = byTestId('move-in_progress') as HTMLButtonElement;
+    expect(moveButton.disabled).toBe(true);
+    expect(moveButton.textContent).toContain('Working');
+
+    resolvePost?.(
+      ok({
+        card: card({ id: 10, title: 'Card Ten', status: 'in_progress', revision: 2 }),
+        duplicate: false,
+      }),
+    );
+    await settle();
+    expect((byTestId('move-in_progress') as HTMLButtonElement | null)?.disabled ?? false).toBe(
+      false,
+    );
+  });
+
+  it('retries a failed mutation with the SAME idempotency key and recovers', async () => {
+    let failNextPatch = true;
+    const keys: Array<string | undefined> = [];
+    vi.stubGlobal('fetch', (async (input: unknown, init?: RequestInit): Promise<Response> => {
+      calls.push({ url: String(input), init });
+      const headers = init?.headers as Record<string, string> | undefined;
+      if (String(input) === '/api/v1/cards/10' && init?.method === 'PATCH') {
+        keys.push(headers?.['idempotency-key']);
+        if (failNextPatch) {
+          failNextPatch = false;
+          return envelope(503, {
+            code: 'transient_failure',
+            message: 'simulated transient failure',
+            correlationId: 'corr-xyz-789',
+            retryable: true,
+          });
+        }
+        return ok({
+          card: card({ id: 10, title: 'Card Ten', status: 'in_progress', revision: 2 }),
+          duplicate: true,
+        });
+      }
+      return routeFetch()(input, init);
+    }) as unknown as typeof fetch);
+    renderBoard();
+    await settle();
+    click('card-10');
+    await settle();
+    click('move-in_progress');
+    await settle();
+
+    // K8: the error strip shows the typed envelope.
+    expect(text('error-strip')).toContain('simulated transient failure');
+    expect(text('error-strip')).toContain('transient_failure');
+    expect(text('error-strip')).toContain('corr-xyz');
+    expect(text('error-strip')).toContain('retryable');
+
+    // K4: retry re-sends the SAME key; the duplicate replay recovers.
+    click('retry-mutation');
+    await settle();
+    expect(keys).toHaveLength(2);
+    expect(keys[1]).toBe(keys[0]);
+    expect(byTestId('error-strip')).toBeNull();
+  });
+});
+
+describe('polling status indicator (K8)', () => {
+  it('shows Live after a successful poll and Reconnecting after a failure', async () => {
+    let eventsFail = true;
+    vi.stubGlobal('fetch', (async (input: unknown, init?: RequestInit): Promise<Response> => {
+      calls.push({ url: String(input), init });
+      if (String(input).startsWith('/api/v1/events')) {
+        if (eventsFail) {
+          throw new Error('network down');
+        }
+        return ok({ events: [], nextCursor: 0 });
+      }
+      return routeFetch()(input, init);
+    }) as unknown as typeof fetch);
+    renderBoard();
+    await settle();
+    // The mount-time poll failed -> disconnected indicator.
+    expect(text('polling-status')).toBe('Reconnecting…');
+    eventsFail = false;
+    // The visibilitychange reschedule polls immediately (schedule(0));
+    // the timer callback is a MACROTASK — wait it out, then flush.
+    act(() => {
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    });
+    await settle();
+    expect(text('polling-status')).toBe('Live');
+  });
+});
+
+describe('stale-response guard (K3)', () => {
+  it('discards a slow project-1 card list when the user switched to project 2', async () => {
+    state = {
+      projects: [projectA, projectB],
+      cardsByProject: {
+        1: [card({ id: 10, title: 'Stale Alpha Card' })],
+        2: [card({ id: 30, projectId: 2, title: 'Fresh Beta Card' })],
+      },
+      detailByProject: {
+        1: detailA,
+        2: {
+          project: projectB,
+          exclusions: detailA.exclusions,
+          capabilities: detailA.capabilities,
+        },
+      },
+      cardById: {},
+      deferCardListsFor: 1,
+    };
+    renderBoard();
+    await flush();
+    // Project 1's detail loaded but its card list is still pending.
+    // Switch to project 2 while the stale request is in flight.
+    setSelect('project-select', '2');
+    await settle();
+    expect(text('project-root')).toBe('D:/DEV/beta');
+    expect(byTestId('card-30')).not.toBeNull();
+
+    // Now the stale project-1 response lands — it must be discarded.
+    const resolvers = pendingCardResolvers;
+    pendingCardResolvers = [];
+    for (const resolve of resolvers) {
+      resolve([card({ id: 10, title: 'Stale Alpha Card' })]);
+    }
+    await settle();
+    expect(byTestId('card-30')).not.toBeNull();
+    expect(byTestId('card-10')).toBeNull();
+  });
+
+  it('discards a stale loadProjects result (StrictMode double mount)', async () => {
+    // StrictMode double-invokes effects in development: two loadProjects
+    // calls overlap and the FIRST result must be discarded (K3 guard).
+    state = {
+      projects: [projectA],
+      cardsByProject: { 1: [] },
+      detailByProject: { 1: detailA },
+      cardById: {},
+    };
+    renderBoard({ strict: true });
+    await settle();
+    // The board rendered from the surviving (second) load — no crash,
+    // no duplicate state corruption.
+    expect(byTestId('board')).not.toBeNull();
+    expect(text('project-root')).toBe('D:/DEV/alpha');
+  });
+});
+
+describe('load-error paths (K8)', () => {
+  it('shows the strip when the project detail fails to load', async () => {
+    state = {
+      projects: [projectA],
+      cardsByProject: { 1: [] },
+      detailByProject: { 1: detailA },
+      cardById: {},
+      failures: { '/api/v1/projects/1': 500 },
+    };
+    renderBoard();
+    await settle();
+    expect(text('error-strip')).toContain('simulated server failure');
+    expect(text('error-strip')).toContain('internal_error');
+  });
+
+  it('shows the strip when the card detail fails to load', async () => {
+    state = {
+      projects: [projectA],
+      cardsByProject: { 1: [card({ id: 10, title: 'Card Ten' })] },
+      detailByProject: { 1: detailA },
+      cardById: {},
+      failures: { '/api/v1/cards/10': 500 },
+    };
+    renderBoard();
+    await settle();
+    click('card-10');
+    await settle();
+    expect(text('error-strip')).toContain('simulated server failure');
+  });
+});
+
+describe('event-driven refresh (A7)', () => {
+  const eventPage: EventPage = {
+    events: [
+      {
+        seq: 1,
+        eventId: 'evt-1',
+        type: 'card.created',
+        version: 1,
+        occurredAt: '2026-06-01T12:00:00.000Z',
+        actor: 'tester',
+        payload: { cardId: 99 },
+      },
+    ],
+    nextCursor: 1,
+  };
+
+  it('refetches the board view when an event arrives', async () => {
+    state = {
+      projects: [projectA],
+      cardsByProject: { 1: [] },
+      detailByProject: { 1: detailA },
+      cardById: {},
+      eventPages: [eventPage],
+    };
+    renderBoard();
+    await settle();
+    const cardsCallsBefore = calls.filter((call) => call.url.startsWith('/api/v1/cards?')).length;
+    // Visibility reschedule -> immediate poll -> event -> refresh refetch.
+    act(() => {
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    });
+    await settle();
+    const cardsCallsAfter = calls.filter((call) => call.url.startsWith('/api/v1/cards?')).length;
+    expect(cardsCallsAfter).toBeGreaterThan(cardsCallsBefore);
+  });
+
+  it('reloads the project list on a project.registered event (F2 review finding 3)', async () => {
+    // A registration from ANOTHER tab/host must become visible without
+    // a manual reload: the event handler refetches the project list.
+    state = {
+      projects: [projectA],
+      cardsByProject: { 1: [] },
+      detailByProject: { 1: detailA },
+      cardById: {},
+      eventPages: [
+        {
+          events: [
+            {
+              seq: 1,
+              eventId: 'evt-reg',
+              type: 'project.registered',
+              version: 1,
+              occurredAt: '2026-06-01T12:00:00.000Z',
+              actor: 'other-tab',
+              payload: { projectId: 2 },
+            },
+          ],
+          nextCursor: 1,
+        },
+      ],
+    };
+    renderBoard();
+    await settle();
+    expect((byTestId('project-select') as HTMLSelectElement).options).toHaveLength(1);
+
+    // Another tab registers project B; the poll delivers its event and
+    // the handler reloads the list.
+    state.projects = [projectA, projectB];
+    act(() => {
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    });
+    await settle();
+    expect((byTestId('project-select') as HTMLSelectElement).options).toHaveLength(2);
+  });
+
+  it('keeps rendering when the board refresh fails (the poller holds the cursor)', async () => {
+    state = {
+      projects: [projectA],
+      cardsByProject: { 1: [card({ id: 10, title: 'Card Ten' })] },
+      detailByProject: { 1: detailA },
+      cardById: {},
+    };
+    renderBoard();
+    await settle();
+    expect(byTestId('card-10')).not.toBeNull();
+
+    // The refresh's detail fetch fails: the STRICT refresh propagates to
+    // the poller, which holds the cursor and re-delivers the same events;
+    // the last rendered state stays (F2 review finding 3).
+    state.failures = { '/api/v1/projects/1': 500 };
+    state.eventPages = [eventPage];
+    act(() => {
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    });
+    await settle();
+    expect(byTestId('card-10')).not.toBeNull();
+  });
+
+  it('keeps the card screen when the card refresh fails (the poller holds the cursor)', async () => {
+    state = {
+      projects: [projectA],
+      cardsByProject: { 1: [card({ id: 10, title: 'Card Ten' })] },
+      detailByProject: { 1: detailA },
+      cardById: { 10: { card: { ...card({ id: 10, title: 'Card Ten' }) }, attempts: [] } },
+    };
+    renderBoard();
+    await settle();
+    click('card-10');
+    await settle();
+    expect(byTestId('card-detail')).not.toBeNull();
+
+    // The refresh's card fetch fails: the strict refresh propagates to
+    // the poller (cursor held, same events re-delivered); the card
+    // screen keeps its last rendered state.
+    state.failures = { '/api/v1/cards/10': 500 };
+    state.eventPages = [eventPage];
+    act(() => {
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    });
+    await settle();
+    expect(byTestId('card-detail')).not.toBeNull();
+    expect(text('card-detail-title')).toBe('Card Ten');
+  });
+
+  it('discards a card-view refresh made stale by a project switch (K3)', async () => {
+    state = {
+      projects: [projectA, projectB],
+      cardsByProject: {
+        1: [card({ id: 10, title: 'Alpha Card' })],
+        2: [card({ id: 30, projectId: 2, title: 'Beta Card' })],
+      },
+      detailByProject: {
+        1: detailA,
+        2: {
+          project: projectB,
+          exclusions: detailA.exclusions,
+          capabilities: detailA.capabilities,
+        },
+      },
+      cardById: { 10: { card: { ...card({ id: 10, title: 'Alpha Card' }) }, attempts: [] } },
+      deferCardDetailsFor: 10,
+      eventPages: [eventPage],
+    };
+    renderBoard();
+    await settle();
+    click('card-10');
+    await settle();
+    // Event -> onEvents -> refresh (card branch) -> getCard(10) pending.
+    act(() => {
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    });
+    await settle();
+
+    // Switch project mid-refresh (the picker is visible on the card
+    // screen too); the pending card refreshes become stale.
+    setSelect('project-select', '2');
+    await settle();
+    expect(text('project-root')).toBe('D:/DEV/beta');
+
+    const resolvers = pendingCardDetailResolvers;
+    pendingCardDetailResolvers = [];
+    for (const resolve of resolvers) {
+      resolve({ card: { ...card({ id: 10, title: 'Stale Alpha' }) }, attempts: [] });
+    }
+    await settle();
+    // Project 2's board still renders; the stale card screen did not return.
+    expect(text('project-root')).toBe('D:/DEV/beta');
+    expect(byTestId('card-detail')).toBeNull();
+  });
+});
+
+describe('card screen variants', () => {
+  it('renders the no-details placeholder and a finished attempt without summary', async () => {
+    state = {
+      projects: [projectA],
+      cardsByProject: { 1: [card({ id: 10, title: 'No Details Card' })] },
+      detailByProject: { 1: detailA },
+      cardById: {
+        10: {
+          card: { ...card({ id: 10, title: 'No Details Card', details: '' }) },
+          attempts: [
+            {
+              id: 20,
+              cardId: 10,
+              status: 'succeeded',
+              startedAt: '2026-06-01T10:00:00.000Z',
+              finishedAt: '2026-06-01T11:00:00.000Z',
+              // no resultSummary
+            },
+          ],
+        },
+      },
+    };
+    renderBoard();
+    await settle();
+    click('card-10');
+    await settle();
+    expect(text('card-detail-details')).toBe('(no details)');
+    // Finished attempt renders its finish time; no summary suffix.
+    const attemptText = text('attempt-20');
+    expect(attemptText).toContain('finished 2026-06-01T11:00:00.000Z');
+    expect(attemptText).not.toContain(' — ');
+  });
+
+  it('finishes an attempt with an empty summary (no resultSummary sent)', async () => {
+    state = {
+      projects: [projectA],
+      cardsByProject: {
+        1: [
+          card({
+            id: 11,
+            title: 'Card Eleven',
+            status: 'in_progress',
+            latestAttempt: runningAttempt,
+          }),
+        ],
+      },
+      detailByProject: { 1: detailA },
+      cardById: {
+        11: {
+          card: { ...card({ id: 11, title: 'Card Eleven', status: 'in_progress' }) },
+          attempts: [runningAttempt],
+        },
+      },
+    };
+    renderBoard();
+    await settle();
+    click('card-11');
+    await settle();
+    click('finish-succeeded-20');
+    await settle();
+    const finish = calls.find(
+      (call) => call.url === '/api/v1/attempts/20/finish' && call.init?.method === 'POST',
+    );
+    expect(finish).toBeDefined();
+    // Empty summary -> the field is omitted entirely.
+    expect(JSON.parse(String(finish?.init?.body))).toEqual({ status: 'succeeded' });
+  });
+
+  it('marks the failed outcome on a running card list entry', async () => {
+    state = {
+      projects: [projectA],
+      cardsByProject: {
+        1: [
+          card({
+            id: 12,
+            title: 'Card Twelve',
+            latestAttempt: {
+              id: 22,
+              cardId: 12,
+              status: 'failed',
+              startedAt: '2026-06-01T10:00:00.000Z',
+              finishedAt: '2026-06-01T10:30:00.000Z',
+              // no resultSummary — terminal status, no suffix
+            },
+          }),
+        ],
+      },
+      detailByProject: { 1: detailA },
+      cardById: {},
+    };
+    renderBoard();
+    await settle();
+    const outcome = text('card-outcome-12');
+    expect(outcome).toBe('Latest: failed');
+    expect(outcome).not.toContain(' — ');
+  });
+
+  it('renders non-empty details, an attempt summary, and marks an attempt failed', async () => {
+    state = {
+      projects: [projectA],
+      cardsByProject: { 1: [card({ id: 13, title: 'Card Thirteen' })] },
+      detailByProject: { 1: detailA },
+      cardById: {
+        13: {
+          card: { ...card({ id: 13, title: 'Card Thirteen', details: 'Detailed description' }) },
+          attempts: [
+            {
+              id: 23,
+              cardId: 13,
+              status: 'running',
+              startedAt: '2026-06-01T10:00:00.000Z',
+            },
+            {
+              id: 24,
+              cardId: 13,
+              status: 'succeeded',
+              startedAt: '2026-06-01T09:00:00.000Z',
+              finishedAt: '2026-06-01T09:30:00.000Z',
+              resultSummary: 'All good',
+            },
+          ],
+        },
+      },
+    };
+    renderBoard();
+    await settle();
+    click('card-13');
+    await settle();
+    // Non-empty details render verbatim (no placeholder).
+    expect(text('card-detail-details')).toBe('Detailed description');
+    // A finished attempt with a summary renders the summary suffix.
+    expect(text('attempt-24')).toContain(' — All good');
+    // The OTHER finish button (Mark failed) posts the failed status.
+    click('finish-failed-23');
+    await settle();
+    const finish = calls.find(
+      (call) => call.url === '/api/v1/attempts/23/finish' && call.init?.method === 'POST',
+    );
+    expect(finish).toBeDefined();
+    expect(JSON.parse(String(finish?.init?.body))).toEqual({ status: 'failed' });
+  });
+});
+
+describe('retry failure + busy label (K2/K4)', () => {
+  it('keeps the retry button and same key when the retry fails again', async () => {
+    state = {
+      projects: [projectA],
+      cardsByProject: { 1: [card({ id: 10, title: 'Card Ten' })] },
+      detailByProject: { 1: detailA },
+      cardById: { 10: { card: { ...card({ id: 10, title: 'Card Ten' }) }, attempts: [] } },
+    };
+    let patchAttempts = 0;
+    const keys: Array<string | undefined> = [];
+    vi.stubGlobal('fetch', (async (input: unknown, init?: RequestInit): Promise<Response> => {
+      calls.push({ url: String(input), init });
+      if (String(input) === '/api/v1/cards/10' && init?.method === 'PATCH') {
+        patchAttempts += 1;
+        keys.push((init?.headers as Record<string, string> | undefined)?.['idempotency-key']);
+        return envelope(503, {
+          code: 'transient_failure',
+          message: `failure ${String(patchAttempts)}`,
+          correlationId: 'corr-again',
+          retryable: true,
+        });
+      }
+      return routeFetch()(input, init);
+    }) as unknown as typeof fetch);
+    renderBoard();
+    await settle();
+    click('card-10');
+    await settle();
+    click('move-in_progress');
+    await settle();
+    expect(text('error-strip')).toContain('failure 1');
+
+    // Retry fails again: same key, strip updates, retry button persists.
+    click('retry-mutation');
+    await settle();
+    expect(keys).toHaveLength(2);
+    expect(keys[1]).toBe(keys[0]);
+    expect(text('error-strip')).toContain('failure 2');
+    expect(byTestId('retry-mutation')).not.toBeNull();
+  });
+
+  it('shows the busy label while a retry is in flight (K2)', async () => {
+    state = {
+      projects: [projectA],
+      cardsByProject: { 1: [card({ id: 10, title: 'Card Ten' })] },
+      detailByProject: { 1: detailA },
+      cardById: { 10: { card: { ...card({ id: 10, title: 'Card Ten' }) }, attempts: [] } },
+    };
+    let resolveRetry: ((response: Response) => void) | undefined;
+    let failFirst = true;
+    vi.stubGlobal('fetch', (async (input: unknown, init?: RequestInit): Promise<Response> => {
+      calls.push({ url: String(input), init });
+      if (String(input) === '/api/v1/cards/10' && init?.method === 'PATCH') {
+        if (failFirst) {
+          failFirst = false;
+          return envelope(503, {
+            code: 'transient_failure',
+            message: 'first failure',
+            correlationId: 'corr-busy',
+            retryable: true,
+          });
+        }
+        return new Promise<Response>((resolve) => {
+          resolveRetry = resolve;
+        });
+      }
+      return routeFetch()(input, init);
+    }) as unknown as typeof fetch);
+    renderBoard();
+    await settle();
+    click('card-10');
+    await settle();
+    click('move-in_progress');
+    await settle();
+    click('retry-mutation');
+    await flush();
+    // The retry button shows its busy label while the retry is in flight.
+    const retryButton = byTestId('retry-mutation') as HTMLButtonElement | null;
+    expect(retryButton).not.toBeNull();
+    expect(retryButton?.disabled).toBe(true);
+    expect(retryButton?.textContent).toContain('Retrying');
+    resolveRetry?.(ok({ card: card({ id: 10, title: 'Card Ten', revision: 2 }), duplicate: true }));
+    await settle();
+  });
+});
+
+// The toErrorInfo fallback tests force NON-BoardApiError throws through a
+// pass-through mock of registerProject (defensive branches are otherwise
+// unreachable — every API path produces typed errors).
+describe('toErrorInfo fallback (mock-driven)', () => {
+  it('labels a plain Error throw as unexpected with its message', async () => {
+    state = { projects: [], cardsByProject: {}, detailByProject: {}, cardById: {} };
+    renderBoard();
+    await settle();
+    vi.mocked(registerProject).mockImplementationOnce(() => {
+      throw new Error('plain failure');
+    });
+    setInput('reg-path', 'D:/DEV/x');
+    setInput('reg-alias', 'X');
+    click('register-button');
+    await settle();
+    expect(text('error-strip')).toContain('plain failure');
+    expect(text('error-strip')).toContain('unexpected');
+  });
+
+  it('labels a non-Error throw as "Unexpected error"', async () => {
+    state = { projects: [], cardsByProject: {}, detailByProject: {}, cardById: {} };
+    renderBoard();
+    await settle();
+    vi.mocked(registerProject).mockImplementationOnce(() => {
+      // biome-ignore lint: deliberately rejecting with a non-Error
+      throw 'string failure';
+    });
+    setInput('reg-path', 'D:/DEV/x');
+    setInput('reg-alias', 'X');
+    click('register-button');
+    await settle();
+    expect(text('error-strip')).toContain('Unexpected error');
+    expect(text('error-strip')).toContain('unexpected');
+  });
+});

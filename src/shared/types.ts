@@ -36,8 +36,10 @@ export interface PaginatedResponse<T> {
   hasMore: boolean;
 }
 
-// Placeholder types for F0 bootstrap - will be expanded in F1-F6
+// Domain id types. F0 placeholders, expanded with F2's board schema:
+// projects/cards use INTEGER PRIMARY KEYs (see the board migrations);
+// runs arrive with F3 (id space undecided — kept as a string alias).
 export type SessionToken = string;
-export type ProjectId = string;
-export type CardId = string;
+export type ProjectId = number;
+export type CardId = number;
 export type RunId = string;

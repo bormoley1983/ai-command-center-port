@@ -1,10 +1,12 @@
 /**
- * Basic same-origin E2E smoke (F0 UI spike evidence, F1 sign-in gate).
+ * Basic same-origin E2E smoke (F0 origin evidence, F1 sign-in gate,
+ * F2 board content).
  *
  * Verifies the delivered client shell loads from the API origin and
  * reaches the API same-origin (status indicator flips to online). The
  * shell's API status only renders inside the signed-in shell (F1), so
- * the smoke signs in first; the full account story lives in auth.spec.ts.
+ * the smoke signs in first; the full account story lives in auth.spec.ts
+ * and the board story in F2.5's M0-02 evidence.
  */
 import { test, expect } from '@playwright/test';
 import { signIn } from './helpers.js';

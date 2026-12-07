@@ -13,11 +13,13 @@
  *
  * The F0 API status polling moved into SignedInShell: the login and
  * first-run views do no background work ("do no work on navigation
- * GETs" applies client-side too). Board, card views and the workspace
- * registration arrive with F2 (docs/ui-spike-decisions.md).
+ * GETs" applies client-side too). The F2 board (projects, default
+ * area, cards, card history, event polling) renders inside the
+ * signed-in shell (docs/ui-spike-decisions.md).
  */
 import { useCallback, useEffect, useState, type JSX } from 'react';
 import { fetchSessionStatus } from './auth.js';
+import { setUnauthorizedHandler } from './board-api.js';
 import { LoginForm } from './LoginForm.js';
 import { SignedInShell } from './SignedInShell.js';
 
@@ -80,6 +82,19 @@ export function App(): JSX.Element {
 
   useEffect(() => {
     void refresh();
+  }, [refresh]);
+
+  // F2 review finding 7: an expired or revoked session surfaces as a 401
+  // from ANY board request — re-probe the session (which falls back to
+  // the login view) instead of leaving the signed-in board open under a
+  // "Reconnecting" indicator.
+  useEffect(() => {
+    setUnauthorizedHandler(() => {
+      void refresh();
+    });
+    return (): void => {
+      setUnauthorizedHandler(null);
+    };
   }, [refresh]);
 
   return (
