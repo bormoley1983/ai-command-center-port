@@ -1,0 +1,444 @@
+/**
+ * F3.2 provider probe + deterministic fake + usage unit tests.
+ *
+ * The fake is a REAL loopback HTTP server, so these are end-to-end at
+ * the transport level while staying deterministic. M0-03's fake
+ * scenarios are covered directly: unavailable, wrong key, bad schema,
+ * missing capabilities, local-only eligibility, usage reported /
+ * missing / invalid.
+ */
+import { afterAll, afterEach, describe, expect, it } from 'vitest';
+import { startLitellmFake, type LitellmFake } from '../../src/server/provider/fake.js';
+import { probeProvider, PROBE_CHECK_IDS } from '../../src/server/provider/probe.js';
+import { parseInvocationUsage, type UsageParseResult } from '../../src/server/provider/usage.js';
+import { LITELLM_KEY_ENV_NAME } from '../../src/server/provider/settings.js';
+import {
+  providerNotConfiguredError,
+  localOnlyDenialError,
+} from '../../src/server/provider/errors.js';
+import type { ProviderSettings } from '../../src/server/provider/settings.js';
+import type { ProbeCheck, ProbeReport, ProbeRoleGate } from '../../src/server/provider/probe.js';
+
+const liveFakes: LitellmFake[] = [];
+
+async function fake(options: Parameters<typeof startLitellmFake>[0] = {}): Promise<LitellmFake> {
+  const instance = await startLitellmFake(options);
+  liveFakes.push(instance);
+  return instance;
+}
+
+afterAll(async () => {
+  for (const instance of liveFakes) {
+    await instance.close();
+  }
+});
+
+afterEach(() => {
+  delete process.env[LITELLM_KEY_ENV_NAME];
+});
+
+function settings(endpoint: string, overrides: Partial<ProviderSettings> = {}): ProviderSettings {
+  return {
+    endpoint,
+    defaultModel: 'fake-local',
+    models: [{ alias: 'fake-local', classification: 'local', operatorConfirmedLocal: true }],
+    roleOverrides: {},
+    reviewerAlternatives: [],
+    revision: 1,
+    updatedAt: '2026-12-06T00:00:00.000Z',
+    ...overrides,
+  };
+}
+
+function checkOf(report: ProbeReport, id: string): ProbeCheck | undefined {
+  return report.checks.find((check) => check.id === id);
+}
+
+function gateOf(report: ProbeReport, role: string): ProbeRoleGate | undefined {
+  return report.roles.find((gate) => gate.role === role);
+}
+
+describe('deterministic fake + probe: happy path', () => {
+  it('probes every check supported and permits every role', async () => {
+    const endpoint = await fake();
+    const report = await probeProvider(settings(endpoint.url));
+
+    expect(report.endpoint).toBe(endpoint.url);
+    expect(report.checks.map((check) => check.id)).toEqual([...PROBE_CHECK_IDS]);
+    for (const check of report.checks) {
+      expect(check.status, check.id).toBe('supported');
+    }
+    expect(report.allRolesPermitted).toBe(true);
+    expect(report.roles).toHaveLength(3);
+    for (const gate of report.roles) {
+      expect(gate.permitted).toBe(true);
+      expect(gate.aliasAvailable).toBe(true);
+      expect(gate.localOnlyAllowed).toBe(true);
+      expect(gate.denialReason).toBeUndefined();
+    }
+    // The probe made the discovery + two capability requests.
+    expect(endpoint.requests()).toHaveLength(3);
+  });
+
+  it('stamps probedAt from the injected clock', async () => {
+    const endpoint = await fake();
+    const report = await probeProvider(settings(endpoint.url), {
+      now: () => new Date('2026-12-06T12:34:56.000Z'),
+    });
+    expect(report.probedAt).toBe('2026-12-06T12:34:56.000Z');
+  });
+});
+
+describe('M0-03 fake scenarios', () => {
+  it('unavailable: a closed endpoint fails reachability (fail closed)', async () => {
+    const endpoint = await fake();
+    const url = endpoint.url;
+    await endpoint.close();
+
+    const report = await probeProvider(settings(url));
+    expect(report.checks).toHaveLength(5);
+    expect(checkOf(report, 'reachability')?.status).toBe('unproven');
+    expect(checkOf(report, 'reachability')?.detail).toContain('unreachable');
+    for (const id of PROBE_CHECK_IDS) {
+      if (id !== 'reachability') {
+        expect(checkOf(report, id)?.status, id).toBe('unproven');
+      }
+    }
+    expect(report.allRolesPermitted).toBe(false);
+    for (const gate of report.roles) {
+      expect(gate.permitted).toBe(false);
+    }
+  });
+
+  it('wrong key: authentication fails and stays actionable', async () => {
+    const expected = ['correct', '-', 'k', 'e', 'y'].join('');
+    const endpoint = await fake({ requireApiKey: expected });
+
+    const wrong = await probeProvider(settings(endpoint.url), {
+      apiKey: ['wrong', '-', 'key'].join(''),
+    });
+    expect(checkOf(wrong, 'reachability')?.status).toBe('supported');
+    const auth = checkOf(wrong, 'authentication');
+    expect(auth?.status).toBe('unproven');
+    expect(auth?.detail).toContain('authentication failed');
+    expect(auth?.detail).toContain('401');
+    expect(wrong.allRolesPermitted).toBe(false);
+
+    const right = await probeProvider(settings(endpoint.url), { apiKey: expected });
+    expect(checkOf(right, 'authentication')?.status).toBe('supported');
+    expect(right.allRolesPermitted).toBe(true);
+  });
+
+  it('bad schema: an invalid models body fails schema validation', async () => {
+    const endpoint = await fake({ badSchema: true });
+    const report = await probeProvider(settings(endpoint.url));
+
+    expect(checkOf(report, 'reachability')?.status).toBe('supported');
+    expect(checkOf(report, 'authentication')?.status).toBe('supported');
+    const availability = checkOf(report, 'model-availability');
+    expect(availability?.status).toBe('unproven');
+    expect(availability?.detail).toContain('schema validation');
+    expect(report.allRolesPermitted).toBe(false);
+  });
+
+  it('missing capabilities: tool-calling/JSON-mode are rejected by the endpoint', async () => {
+    const endpoint = await fake({ missingCapabilities: true });
+    const report = await probeProvider(settings(endpoint.url));
+
+    expect(checkOf(report, 'reachability')?.status).toBe('supported');
+    expect(checkOf(report, 'model-availability')?.status).toBe('supported');
+    expect(checkOf(report, 'tool-calling')?.status).toBe('unsupported');
+    expect(checkOf(report, 'structured-output')?.status).toBe('unsupported');
+    expect(report.allRolesPermitted).toBe(false);
+    const gate = gateOf(report, 'coordinator');
+    expect(gate?.permitted).toBe(false);
+    expect(gate?.denialReason).toContain('provider check');
+  });
+
+  it('default model not offered: availability fails and roles deny on the alias', async () => {
+    const endpoint = await fake({ models: ['some-other-model'] });
+    const report = await probeProvider(settings(endpoint.url));
+
+    const availability = checkOf(report, 'model-availability');
+    expect(availability?.status).toBe('unsupported');
+    expect(availability?.detail).toContain('not offered');
+    expect(checkOf(report, 'tool-calling')?.status).toBe('unproven');
+    const gate = gateOf(report, 'coordinator');
+    expect(gate?.permitted).toBe(false);
+    expect(gate?.denialReason).toContain('not offered by the endpoint');
+  });
+
+  it('timeout: a slow endpoint fails reachability within the probe budget', async () => {
+    const endpoint = await fake({ latencyMs: 500 });
+    const report = await probeProvider(settings(endpoint.url), { timeoutMs: 50 });
+    const reachability = checkOf(report, 'reachability');
+    expect(reachability?.status).toBe('unproven');
+    expect(reachability?.detail).toContain('timed out');
+  });
+});
+
+describe('role gates + local-only eligibility', () => {
+  it('marks a cloud reviewer route: permitted normally, denied for local-only', async () => {
+    const endpoint = await fake({ models: ['fake-local', 'cloud-fallback'] });
+    const report = await probeProvider(
+      settings(endpoint.url, {
+        models: [
+          { alias: 'fake-local', classification: 'local', operatorConfirmedLocal: true },
+          { alias: 'cloud-fallback', classification: 'cloud', operatorConfirmedLocal: false },
+        ],
+        roleOverrides: { reviewer: 'cloud-fallback' },
+      }),
+    );
+
+    const coordinator = gateOf(report, 'coordinator');
+    expect(coordinator?.localOnlyAllowed).toBe(true);
+    expect(coordinator?.permitted).toBe(true);
+
+    const reviewer = gateOf(report, 'reviewer');
+    expect(reviewer?.alias).toBe('cloud-fallback');
+    expect(reviewer?.classification).toBe('cloud');
+    expect(reviewer?.localOnlyAllowed).toBe(false);
+    // A non-local-only task may still use the reviewer route...
+    expect(reviewer?.permitted).toBe(true);
+    // ...but the report makes the local-only denial actionable.
+    expect(reviewer?.denialReason).toBeUndefined();
+  });
+
+  it('fails closed when stored settings disagree with the consistency rules', async () => {
+    const endpoint = await fake();
+    const report = await probeProvider(settings(endpoint.url, { defaultModel: 'ghost' }));
+    const gate = gateOf(report, 'coordinator');
+    expect(gate?.alias).toBe('unknown');
+    expect(gate?.permitted).toBe(false);
+    expect(gate?.denialReason).toContain('not a configured alias');
+    // The endpoint checks themselves still ran (the endpoint is fine).
+    expect(checkOf(report, 'reachability')?.status).toBe('supported');
+  });
+
+  it('never leaks the credential into the report', async () => {
+    const expected = ['s', 'e', 'c', 'r', 'e', 't', '-', 'v', 'a', 'l'].join('');
+    const endpoint = await fake({ requireApiKey: expected });
+    const report = await probeProvider(settings(endpoint.url), { apiKey: expected });
+    expect(JSON.stringify(report)).not.toContain(expected);
+  });
+});
+
+describe('probe transport failures (stubbed fetch)', () => {
+  function stubFetch(response: Response | (() => Promise<Response>)): typeof fetch {
+    return (async () =>
+      typeof response === 'function' ? await response() : response) as typeof fetch;
+  }
+
+  it('maps a 500 to an unproven reachability failure', async () => {
+    const report = await probeProvider(settings('https://example.invalid'), {
+      fetchImpl: stubFetch(new Response('boom', { status: 500 })),
+    });
+    expect(checkOf(report, 'reachability')?.status).toBe('unproven');
+    expect(checkOf(report, 'reachability')?.detail).toContain('500');
+  });
+
+  it('maps an unparseable models body to a schema failure', async () => {
+    const report = await probeProvider(settings('https://example.invalid'), {
+      fetchImpl: stubFetch(
+        new Response('not json', {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        }),
+      ),
+    });
+    expect(checkOf(report, 'model-availability')?.detail).toContain('not valid JSON');
+  });
+
+  it('maps capability-request failures onto their checks', async () => {
+    // models OK, then the capability requests fail in different ways.
+    const responses = [
+      new Response(JSON.stringify({ data: [{ id: 'fake-local' }] }), { status: 200 }),
+      new Response('boom', { status: 503 }),
+      new Response(JSON.stringify({ choices: 'nope' }), { status: 200 }),
+    ];
+    let index = 0;
+    const report = await probeProvider(settings('https://example.invalid'), {
+      fetchImpl: (async (): Promise<Response> => {
+        const next = responses[Math.min(index, responses.length - 1)]!;
+        index += 1;
+        return next;
+      }) as unknown as typeof fetch,
+    });
+    expect(checkOf(report, 'tool-calling')?.status).toBe('unproven');
+    expect(checkOf(report, 'tool-calling')?.detail).toContain('503');
+    expect(checkOf(report, 'structured-output')?.status).toBe('unproven');
+    expect(checkOf(report, 'structured-output')?.detail).toContain('schema validation');
+    expect(report.allRolesPermitted).toBe(false);
+  });
+});
+
+describe('parseInvocationUsage', () => {
+  it('treats a missing usage object as "not provided"', () => {
+    expect(parseInvocationUsage(undefined)).toEqual({ ok: true, usage: null });
+    expect(parseInvocationUsage(null)).toEqual({ ok: true, usage: null });
+  });
+
+  it('normalizes a valid usage object', () => {
+    const result = parseInvocationUsage({
+      prompt_tokens: 10,
+      completion_tokens: 5,
+      total_tokens: 15,
+      cost: 0.002,
+      currency: 'USD',
+      extra_provider_field: 'ignored',
+    });
+    expect(result).toEqual({
+      ok: true,
+      usage: {
+        promptTokens: 10,
+        completionTokens: 5,
+        totalTokens: 15,
+        cost: 0.002,
+        currency: 'USD',
+      },
+    });
+  });
+
+  it('accepts a partial usage object (no total/cost/currency)', () => {
+    const result = parseInvocationUsage({ prompt_tokens: 3, completion_tokens: 2 });
+    expect(result).toEqual({
+      ok: true,
+      usage: {
+        promptTokens: 3,
+        completionTokens: 2,
+        totalTokens: null,
+        cost: null,
+        currency: null,
+      },
+    });
+  });
+
+  it('refuses invalid numbers, currency and inconsistent totals', () => {
+    expect(parseInvocationUsage({ prompt_tokens: -1, completion_tokens: 1 }).ok).toBe(false);
+    expect(parseInvocationUsage({ prompt_tokens: 1.5, completion_tokens: 1 }).ok).toBe(false);
+    expect(parseInvocationUsage({ prompt_tokens: 1, completion_tokens: 1, cost: -0.5 }).ok).toBe(
+      false,
+    );
+    expect(
+      parseInvocationUsage({
+        prompt_tokens: 1,
+        completion_tokens: 1,
+        cost: Number.POSITIVE_INFINITY,
+      }).ok,
+    ).toBe(false);
+    const badCurrency = parseInvocationUsage({
+      prompt_tokens: 1,
+      completion_tokens: 1,
+      currency: 'DOLLARS',
+    });
+    expect(badCurrency.ok).toBe(false);
+    const badTotal = parseInvocationUsage({
+      prompt_tokens: 1,
+      completion_tokens: 1,
+      total_tokens: 99,
+    });
+    expect(badTotal.ok).toBe(false);
+    if (!badTotal.ok) {
+      expect(badTotal.reason).toContain('does not match');
+    }
+  });
+});
+
+describe('fake usage scenarios feed the parser (M0-03 usage evidence)', () => {
+  async function usageFromFake(
+    mode: 'reported' | 'missing' | 'invalid-cost' | 'invalid-currency',
+  ): Promise<UsageParseResult> {
+    const endpoint = await fake({ usageMode: mode });
+    const response = await fetch(`${endpoint.url}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'fake-local', messages: [{ role: 'user', content: 'hi' }] }),
+    });
+    expect(response.status).toBe(200);
+    const body = (await response.json()) as { usage?: unknown };
+    return parseInvocationUsage(body.usage);
+  }
+
+  it('reported / missing / invalid-cost / invalid-currency', async () => {
+    expect(await usageFromFake('reported')).toMatchObject({
+      ok: true,
+      usage: { promptTokens: 10, completionTokens: 5, totalTokens: 15 },
+    });
+    expect(await usageFromFake('missing')).toEqual({ ok: true, usage: null });
+    expect((await usageFromFake('invalid-cost')).ok).toBe(false);
+    expect((await usageFromFake('invalid-currency')).ok).toBe(false);
+  });
+});
+
+describe('fake request handling', () => {
+  it('rejects a malformed body and unknown routes', async () => {
+    const endpoint = await fake();
+    const malformed = await fetch(`${endpoint.url}/v1/models`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: 'not-json',
+    });
+    // A POST to /v1/models is an unknown route — but the body is read
+    // first; invalid JSON answers 400 before routing.
+    expect(malformed.status).toBe(400);
+
+    const unknown = await fetch(`${endpoint.url}/v1/nope`);
+    expect(unknown.status).toBe(404);
+    expect(((await unknown.json()) as { error: { message: string } }).error.message).toContain(
+      'no route',
+    );
+  });
+
+  it('records authorization headers for assertions', async () => {
+    const expected = ['r', 'e', 'c', '-', 'k', 'e', 'y'].join('');
+    const endpoint = await fake({ requireApiKey: expected });
+    const ok = await fetch(`${endpoint.url}/v1/models`, {
+      headers: { authorization: `Bearer ${expected}` },
+    });
+    expect(ok.status).toBe(200);
+    const denied = await fetch(`${endpoint.url}/v1/models`, {
+      headers: { authorization: 'Bearer wrong' },
+    });
+    expect(denied.status).toBe(401);
+    const recorded = endpoint.requests();
+    expect(recorded).toHaveLength(2);
+    expect(recorded[0]?.authorization).toBe(`Bearer ${expected}`);
+    expect(recorded[1]?.authorization).toBe('Bearer wrong');
+  });
+
+  it('honors responseText, a zero latency and the default model fallback', async () => {
+    const endpoint = await fake({ latencyMs: 0, responseText: 'custom-ok' });
+    const response = await fetch(`${endpoint.url}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ messages: [{ role: 'user', content: 'hi' }] }),
+    });
+    expect(response.status).toBe(200);
+    const body = (await response.json()) as {
+      model: string;
+      choices: Array<{ message: { content: string } }>;
+    };
+    expect(body.choices[0]?.message.content).toBe('custom-ok');
+    // No model field in the request: the fake falls back to its first
+    // served alias.
+    expect(body.model).toBe('fake-local');
+  });
+
+  it('close is idempotent', async () => {
+    const endpoint = await fake();
+    await endpoint.close();
+    await endpoint.close();
+  });
+});
+
+describe('provider error factories (F3.2 additions)', () => {
+  it('providerNotConfiguredError is a typed 409', () => {
+    const error = providerNotConfiguredError();
+    expect(error.statusCode).toBe(409);
+    expect(error.message).toContain('not configured');
+  });
+
+  it('localOnlyDenialError stays a typed 403', () => {
+    expect(localOnlyDenialError('a', 'b').statusCode).toBe(403);
+  });
+});

@@ -20,8 +20,11 @@
  * (`hasApiKey`), and error messages carry the validation reason, never
  * the credential (spec: "keep credentials out of ... visible errors").
  *
- * The probe route (reachability/auth/capability against the endpoint)
- * lands with F3.2 together with the deterministic HTTP fake.
+ * The probe route (POST /api/v1/provider/probe) runs the F3.2 capability
+ * probe against the stored settings: reachability, authentication,
+ * model availability and structured-output/tool-call capability, with
+ * per-role gates (including local-only eligibility). It is CSRF-gated
+ * but stateless — no idempotency key (repeated probes are harmless).
  */
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type { AppDatabase } from '../db/database.js';
@@ -41,7 +44,12 @@ import {
   MAX_MODELS,
   MAX_REVIEWER_ALTERNATIVES,
 } from '../provider/settings.js';
-import { invalidEndpointError, invalidSettingsError } from '../provider/errors.js';
+import { probeProvider } from '../provider/probe.js';
+import {
+  invalidEndpointError,
+  invalidSettingsError,
+  providerNotConfiguredError,
+} from '../provider/errors.js';
 
 export interface ProviderRoutesOptions {
   db: AppDatabase;
@@ -51,6 +59,8 @@ export interface ProviderRoutesOptions {
   now?: () => Date;
   /** Injectable endpoint validation deps (tests control localhost DNS). */
   endpointDeps?: import('../provider/settings.js').EndpointDeps;
+  /** Injectable probe deps (tests inject fetch/timeout/clock). */
+  probeDeps?: import('../provider/probe.js').ProbeDeps;
 }
 
 interface SettingsPutBody {
@@ -191,6 +201,31 @@ export async function providerRoutes(
         { now: opts.now },
       );
       return reply.code(200).send({ settings: outcome.result, duplicate: outcome.duplicate });
+    },
+  );
+
+  // --- POST /api/v1/provider/probe: capability probe (stateless) --------
+  // CSRF-gated like every state-touching POST (a cross-site request must
+  // not be able to force outbound calls), but WITHOUT an idempotency
+  // key: the probe writes no state and repeated probes are harmless, so
+  // there is nothing for a key to bind (documented deviation from the
+  // mutation contract's key requirement).
+  server.post(
+    '/api/v1/provider/probe',
+    { preHandler: guard },
+    async (_request, reply: FastifyReply) => {
+      if (!verifyCsrfToken(csrfHeader(_request), _request.cookies[CSRF_COOKIE_NAME])) {
+        throw csrfFailedError();
+      }
+      const settings = loadProviderSettings(db);
+      if (settings === null) {
+        throw providerNotConfiguredError();
+      }
+      const report = await probeProvider(settings, {
+        ...(opts.now === undefined ? {} : { now: opts.now }),
+        ...(opts.probeDeps ?? {}),
+      });
+      return reply.code(200).send(report);
     },
   );
 }

@@ -62,3 +62,15 @@ export function localOnlyDenialError(alias: string, classification: string): Pro
     `Local-only routing denied: alias "${alias}" is classified "${classification}" and local-only tasks require an operator-confirmed local alias.`,
   );
 }
+
+/**
+ * The probe/role-call surface needs stored settings; none exist yet
+ * (typed 409 — a state precondition, same vocabulary as the stale
+ * revision conflicts).
+ */
+export function providerNotConfiguredError(): ProviderError {
+  return new ProviderError(
+    409,
+    'Provider settings are not configured. Save an endpoint configuration first.',
+  );
+}
