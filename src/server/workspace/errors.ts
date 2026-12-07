@@ -124,3 +124,29 @@ export function invalidOperationError(reason: string): WorkspaceError {
 export function operationNotFoundError(operationId: string): WorkspaceError {
   return new WorkspaceError(404, `Operation ${operationId} not found.`);
 }
+
+/**
+ * The live tree changed during capture (after the bounded retries):
+ * "If source files change during capture, retry or fail; do not mix
+ * snapshots" — the failure is typed so no partial snapshot is ever
+ * recorded.
+ */
+export function snapshotUnstableError(attempts: number): WorkspaceError {
+  return new WorkspaceError(
+    409,
+    `Source files changed during capture (${String(attempts)} attempts); no snapshot was recorded — snapshots never mix live states.`,
+  );
+}
+
+/**
+ * The materialized tree does not match the snapshot (content drift
+ * between capture and materialization, or a materialization failure):
+ * the tree is NOT exposed to the worker ("Verify the resulting tree
+ * before exposing it to the worker").
+ */
+export function snapshotVerifyError(relPath: string, reason: string): WorkspaceError {
+  return new WorkspaceError(
+    409,
+    `Materialized tree verification failed for ${relPath}: ${reason}.`,
+  );
+}
