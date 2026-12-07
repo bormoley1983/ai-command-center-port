@@ -269,3 +269,215 @@ button:disabled {
     align-items: flex-start;
   }
 }
+
+/* --- Runs panel (F3.5: approval & replan UI) --------------------------- */
+
+section[aria-label='Runs'] {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  border-top: 1px solid #ddd;
+  padding-top: 0.6rem;
+}
+
+.runs-load-error {
+  border: 1px solid #c90;
+  border-radius: 6px;
+  padding: 0.4rem 0.6rem;
+  background: #fff6e6;
+  margin: 0;
+}
+
+.run-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+}
+
+.run-button {
+  display: flex;
+  gap: 0.6rem;
+  align-items: center;
+  flex-wrap: wrap;
+  width: 100%;
+  text-align: left;
+  font: inherit;
+  padding: 0.45rem 0.6rem;
+  border: 1px solid #bbb;
+  border-radius: 6px;
+  background: #fff;
+  cursor: pointer;
+}
+
+.run-button:hover {
+  border-color: #666;
+}
+
+.run-button.run-selected {
+  border-color: #28c;
+  box-shadow: 0 0 0 1px #28c;
+}
+
+.run-id {
+  font-weight: 600;
+}
+
+.run-goal {
+  color: #555;
+  font-size: 0.85rem;
+}
+
+.badge.run-state {
+  border-color: #888;
+}
+
+.badge.run-state-executing,
+.badge.run-state-planning,
+.badge.run-state-reviewing,
+.badge.run-state-applying {
+  border-color: #28c;
+  color: #28c;
+}
+
+.badge.run-state-awaiting_plan_approval,
+.badge.run-state-awaiting_answer,
+.badge.run-state-awaiting_command_approval,
+.badge.run-state-awaiting_acceptance,
+.badge.run-state-paused,
+.badge.run-state-conflicted,
+.badge.run-state-recovery_required {
+  border-color: #c90;
+  color: #a60;
+}
+
+.badge.run-state-accepted {
+  border-color: #4a7;
+  color: #2a5;
+}
+
+.badge.run-state-failed,
+.badge.run-state-rejected {
+  border-color: #c33;
+  color: #c33;
+}
+
+.badge.frozen {
+  border-color: #4a7;
+  color: #2a5;
+  margin-left: 0.5rem;
+}
+
+.new-run-form {
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+  max-width: 28rem;
+}
+
+.new-run-form label {
+  font-weight: 600;
+}
+
+.new-run-form input,
+.question-controls input {
+  font: inherit;
+  padding: 0.35rem 0.5rem;
+  border: 1px solid #999;
+  border-radius: 4px;
+}
+
+.run-detail {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  border: 1px solid #ddd;
+  border-radius: 6px;
+  padding: 0.6rem 0.8rem;
+}
+
+.run-resume-reason {
+  margin: 0;
+  font-size: 0.85rem;
+  color: #a60;
+}
+
+.run-provider-failure {
+  border: 1px solid #c33;
+  border-radius: 6px;
+  padding: 0.4rem 0.6rem;
+  background: #fee;
+  margin: 0;
+}
+
+.plan-revision {
+  border: 1px solid #eee;
+  border-radius: 6px;
+  padding: 0.5rem 0.7rem;
+  background: #fafafa;
+}
+
+.plan-revision h5 {
+  margin: 0 0 0.3rem;
+}
+
+.plan-goal {
+  margin: 0 0 0.4rem;
+  font-weight: 600;
+}
+
+.plan-steps {
+  margin: 0;
+  padding-left: 1.2rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+}
+
+.plan-step-kind {
+  font-weight: 600;
+  text-transform: uppercase;
+  font-size: 0.78rem;
+  color: #555;
+}
+
+.plan-commands {
+  margin: 0.4rem 0 0;
+  font-size: 0.85rem;
+  color: #555;
+}
+
+.run-controls {
+  display: flex;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+  align-items: center;
+}
+
+.run-local-only {
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+  font-size: 0.85rem;
+}
+
+.decision-controls,
+.question-controls {
+  display: flex;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+  align-items: center;
+}
+
+.question-controls {
+  flex-direction: column;
+  align-items: flex-start;
+  max-width: 28rem;
+}
+
+.open-question {
+  margin: 0;
+  font-weight: 600;
+}

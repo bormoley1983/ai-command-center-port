@@ -1,0 +1,251 @@
+/**
+ * Client-side runs API (F3.5).
+ *
+ * Typed fetch wrappers around the /api/v1 runs endpoints
+ * (src/server/routes/runs.ts), following the board-api.ts contract:
+ *
+ * - reads return parsed payloads and THROW BoardApiError on failure
+ *   (components catch -> error strip, K8);
+ * - mutations send the double-submit CSRF header and an idempotency key
+ *   (K4: the CALLER owns the key so a retry re-sends the SAME key);
+ * - network-level failures become BoardApiError with retryable=true and
+ *   the UNREACHABLE message, so busy states never stick.
+ *
+ * Redaction-hazard note: the header object is built with bracket
+ * assignment for 'idempotency-key' (board-api.ts incident) — do not
+ * "simplify" it.
+ */
+import { BoardApiError } from './board-api.js';
+import { readCsrfToken, UNREACHABLE_MESSAGE } from './auth.js';
+
+/** Mirrors the server run lifecycle vocabulary (runs/lifecycle.ts). */
+export type RunState =
+  | 'draft'
+  | 'planning'
+  | 'awaiting_plan_approval'
+  | 'executing'
+  | 'reviewing'
+  | 'awaiting_acceptance'
+  | 'applying'
+  | 'accepted'
+  | 'awaiting_command_approval'
+  | 'awaiting_answer'
+  | 'paused'
+  | 'conflicted'
+  | 'recovery_required'
+  | 'failed'
+  | 'cancelled'
+  | 'rejected';
+
+export interface RunRecord {
+  id: number;
+  cardId: number;
+  projectId: number;
+  goal: string;
+  state: RunState;
+  stateVersion: number;
+  resumeState: RunState | null;
+  resumeReason: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+/** One plan step (the U3-adapted WritePlan entry; server shape). */
+export interface RunPlanStep {
+  kind: string;
+  changes: Array<{ operation: string; path: string; destination?: string | null }>;
+  dependencies: string[];
+  checkResources: string[];
+  checkFiles: string[];
+  checks: string;
+  reason: string;
+}
+
+export interface RunPlanCommand {
+  id: string;
+  executable: string;
+  arguments: string[];
+  workingDirectory: string;
+  purpose?: string;
+}
+
+export interface PlanRevisionRecord {
+  id: number;
+  runId: number;
+  revision: number;
+  schemaVersion: number;
+  goal: string;
+  steps: RunPlanStep[];
+  roleAssignments: { coordinator: string; worker: string; reviewer: string };
+  readScope: string[];
+  commands: RunPlanCommand[];
+  createdAt: string;
+  frozen: boolean;
+  frozenAt: string | null;
+}
+
+export interface RunQuestionRecord {
+  id: number;
+  runId: number;
+  planRevisionId: number;
+  question: string;
+  askedAt: string;
+  answeredAt: string | null;
+  answer: string | null;
+  state: 'open' | 'answered' | 'superseded';
+}
+
+export interface RunDecisionRecord {
+  id: string;
+  runId: number;
+  actor: string;
+  kind: string;
+  decision: string;
+  targetPlanRevision: number | null;
+  targetDigest: string | null;
+  expectedRunVersion: number;
+  reason: string | null;
+  createdAt: string;
+  outcome: string;
+  executable: string | null;
+  arguments: string[] | null;
+  workingDirectory: string | null;
+  effectivePolicy: string | null;
+}
+
+export interface RunDetail {
+  run: RunRecord;
+  planRevisions: PlanRevisionRecord[];
+  questions: RunQuestionRecord[];
+  decisions: RunDecisionRecord[];
+}
+
+/** The planner flow outcome (provider failures are outcomes, not throws). */
+export interface PlanOutcome {
+  outcome: 'plan-submitted' | 'provider-failed';
+  run: RunRecord;
+  planRevision?: PlanRevisionRecord;
+  providerFailure?: string;
+  roleCall?: { role: string; alias: string; usageStatus: string };
+  duplicate: boolean;
+}
+
+export interface DecisionInput {
+  kind: 'plan' | 'command' | 'acceptance';
+  decision: string;
+  expectedRunVersion: number;
+  targetPlanRevision?: number;
+  targetDigest?: string;
+  reason?: string;
+}
+
+export interface DecisionOutcome {
+  decision: RunDecisionRecord;
+  run: RunRecord;
+  transition: { from: RunState; to: RunState } | null;
+  duplicate: boolean;
+}
+
+async function readError(response: Response): Promise<BoardApiError> {
+  let body: { code?: string; message?: string; correlationId?: string; retryable?: boolean } = {};
+  try {
+    body = (await response.json()) as typeof body;
+  } catch {
+    // Non-JSON error body: keep the status-derived code.
+  }
+  return new BoardApiError(
+    response.status,
+    body.code ?? `http_${String(response.status)}`,
+    body.message ?? `API returned ${String(response.status)}`,
+    body.correlationId,
+    body.retryable ?? false,
+  );
+}
+
+async function request<T>(url: string, init: RequestInit): Promise<T> {
+  let response: Response;
+  try {
+    response = await fetch(url, { cache: 'no-store', credentials: 'same-origin', ...init });
+  } catch {
+    throw new BoardApiError(0, 'unreachable', UNREACHABLE_MESSAGE, undefined, true);
+  }
+  if (!response.ok) {
+    throw await readError(response);
+  }
+  return (await response.json()) as T;
+}
+
+/** Mutation request: CSRF header + caller-owned idempotency key (bracket
+ * assignment — redaction hazard noted above). */
+async function mutate<T>(url: string, key: string, body: unknown): Promise<T> {
+  const headers: Record<string, string> = {
+    'content-type': 'application/json',
+    'x-csrf-token': readCsrfToken() ?? '',
+  };
+  headers['idempotency-key'] = key;
+  return request<T>(url, { method: 'POST', headers, body: JSON.stringify(body) });
+}
+
+// --- Reads ----------------------------------------------------------------
+
+export function listRuns(cardId: number): Promise<{ runs: RunRecord[] }> {
+  return request(`/api/v1/runs?cardId=${String(cardId)}`, { method: 'GET' });
+}
+
+export function getRun(runId: number): Promise<RunDetail> {
+  return request(`/api/v1/runs/${String(runId)}`, { method: 'GET' });
+}
+
+// --- Mutations (caller owns the idempotency key) ----------------------------
+
+export function createRun(
+  key: string,
+  input: { cardId: number; projectId: number; goal: string },
+): Promise<{ run: RunRecord; duplicate: boolean }> {
+  return mutate('/api/v1/runs', key, input);
+}
+
+export function planRun(
+  key: string,
+  runId: number,
+  input: { expectedStateVersion: number; localOnly?: boolean },
+): Promise<PlanOutcome> {
+  return mutate(`/api/v1/runs/${String(runId)}/plan`, key, input);
+}
+
+export function decide(key: string, runId: number, input: DecisionInput): Promise<DecisionOutcome> {
+  return mutate(`/api/v1/runs/${String(runId)}/decisions`, key, input);
+}
+
+export function askQuestion(
+  key: string,
+  runId: number,
+  input: { planRevisionId: number; question: string; expectedStateVersion: number },
+): Promise<{ question: RunQuestionRecord; run: RunRecord; duplicate: boolean }> {
+  return mutate(`/api/v1/runs/${String(runId)}/questions`, key, input);
+}
+
+export function answerQuestion(
+  key: string,
+  runId: number,
+  questionId: number,
+  input: { answer: string; expectedStateVersion: number },
+): Promise<{ question: RunQuestionRecord; run: RunRecord; duplicate: boolean }> {
+  return mutate(`/api/v1/runs/${String(runId)}/questions/${String(questionId)}/answer`, key, input);
+}
+
+export function cancelRun(
+  key: string,
+  runId: number,
+  input: { expectedStateVersion: number; reason?: string },
+): Promise<{ run: RunRecord; duplicate: boolean }> {
+  return mutate(`/api/v1/runs/${String(runId)}/cancel`, key, input);
+}
+
+export function resumeRun(
+  key: string,
+  runId: number,
+  input: { expectedStateVersion: number },
+): Promise<{ run: RunRecord; duplicate: boolean }> {
+  return mutate(`/api/v1/runs/${String(runId)}/resume`, key, input);
+}

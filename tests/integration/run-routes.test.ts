@@ -278,6 +278,63 @@ describe('guards', () => {
   });
 });
 
+describe('GET /api/v1/runs?cardId=', () => {
+  it('lists a card runs (retry history) and requires the cardId query', async () => {
+    await makeAccount();
+    const server = await buildServer();
+    const jar = await signIn(server);
+
+    // Two runs on the same card: the retry history, in id order.
+    const first = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs',
+      payload: { cardId, projectId, goal: 'first' },
+      headers: mutationHeaders(jar, randomUUID()),
+    });
+    const second = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs',
+      payload: { cardId, projectId, goal: 'retry' },
+      headers: mutationHeaders(jar, randomUUID()),
+    });
+    const list = await server.inject({
+      method: 'GET',
+      url: `/api/v1/runs?cardId=${String(cardId)}`,
+      headers: headersWith(jar),
+    });
+    expect(list.statusCode).toBe(200);
+    const body = list.json() as { runs: Array<{ id: number; goal: string }> };
+    expect(body.runs.map((run) => run.id)).toEqual([
+      (first.json() as { run: { id: number } }).run.id,
+      (second.json() as { run: { id: number } }).run.id,
+    ]);
+    expect(body.runs.map((run) => run.goal)).toEqual(['first', 'retry']);
+
+    // List semantics: an unknown card yields an empty list.
+    const empty = await server.inject({
+      method: 'GET',
+      url: '/api/v1/runs?cardId=999',
+      headers: headersWith(jar),
+    });
+    expect(empty.statusCode).toBe(200);
+    expect((empty.json() as { runs: unknown[] }).runs).toEqual([]);
+
+    // The query is required (schema 400); anonymous 401.
+    const missing = await server.inject({
+      method: 'GET',
+      url: '/api/v1/runs',
+      headers: headersWith(jar),
+    });
+    expect(missing.statusCode).toBe(400);
+    const anonymous = await server.inject({
+      method: 'GET',
+      url: `/api/v1/runs?cardId=${String(cardId)}`,
+    });
+    expect(anonymous.statusCode).toBe(401);
+    await server.close();
+  });
+});
+
 describe('POST /api/v1/runs', () => {
   it('creates a draft run; replays identically; conflicts on reuse', async () => {
     await makeAccount();

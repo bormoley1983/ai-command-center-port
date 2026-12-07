@@ -20,7 +20,7 @@
  */
 import { test, expect } from '@playwright/test';
 import { randomUUID } from 'node:crypto';
-import { signIn } from './helpers.js';
+import { ensureProjectWithPrefix, signIn } from './helpers.js';
 import {
   createGitProject,
   createNonGitProject,
@@ -47,30 +47,16 @@ test.afterEach(() => {
 });
 
 /**
- * Ensures a project is selected: registers the Git fixture through the
- * form when the board is empty (fresh database / first attempt), else
- * selects the existing project (retry / later tests in this file).
- * Returns the SELECTED project's alias (retry-safe: the retry path
- * discovers it from the picker instead of assuming a registration).
+ * Ensures the Git fixture project is registered AND selected (F2
+ * review finding 1 kept the registration form reachable on a populated
+ * board). Returns the SELECTED project's alias (retry-safe via the
+ * shared prefix-based helper — index-0 selection is NOT deterministic
+ * when parallel spec files register different fixtures).
  */
 async function ensureGitProjectSelected(page: import('@playwright/test').Page): Promise<string> {
-  const panel = page.getByTestId('registration-panel');
-  const picker = page.getByTestId('project-select');
-  if (await panel.isVisible()) {
-    const alias = `e2e-git-${randomUUID().slice(0, 8)}`;
-    await page.getByTestId('reg-path').fill(gitProject.path);
-    await page.getByTestId('reg-alias').fill(alias);
-    await page.getByTestId('register-button').click();
-    await expect(picker).toBeVisible({ timeout: 15_000 });
-  } else {
-    await expect(picker).toBeVisible({ timeout: 15_000 });
-    await picker.selectOption({ index: 0 });
-  }
+  const alias = await ensureProjectWithPrefix(page, 'e2e-git-', gitProject.path);
   await expect(page.getByTestId('project-strip')).toBeVisible({ timeout: 15_000 });
-  // The selected project's alias (picker option label).
-  const selectedId = await picker.inputValue();
-  const option = picker.locator(`option[value="${selectedId}"]`);
-  return ((await option.textContent()) ?? '').trim();
+  return alias;
 }
 
 test('registers a Git fixture AND a non-Git directory through the UI (F2 review finding 1)', async ({

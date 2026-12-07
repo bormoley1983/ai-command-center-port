@@ -1,0 +1,1074 @@
+/**
+ * Runs panel component tests (F3.5): the approval & replan UI under
+ * jsdom — run list + creation, planner flow (submitted / provider-
+ * failed), plan display, approve/reject/reject-terminate decisions,
+ * blocked questions, cancel/resume, terminal states, the K2/K3/K4/K8
+ * contracts and the A7 event-driven refresh. Also covers the runs-api
+ * wrappers directly (the ask endpoint has no panel control yet —
+ * questions arrive from the server side).
+ *
+ * @vitest-environment jsdom
+ */
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { act, createElement } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { Board } from '../../src/client/Board.js';
+import { UNREACHABLE_MESSAGE } from '../../src/client/auth.js';
+import {
+  answerQuestion,
+  askQuestion,
+  cancelRun,
+  createRun,
+  decide,
+  getRun,
+  listRuns,
+  planRun,
+  resumeRun,
+} from '../../src/client/runs-api.js';
+import type {
+  PlanRevisionRecord,
+  RunDetail,
+  RunQuestionRecord,
+  RunRecord,
+} from '../../src/client/runs-api.js';
+import type {
+  CardRecord,
+  CardWithLatest,
+  ProjectDetail,
+  ProjectRecord,
+} from '../../src/client/board-api.js';
+
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+let root: Root | undefined;
+let container: HTMLDivElement;
+
+// --- fixtures ---------------------------------------------------------------
+
+const projectA: ProjectRecord = {
+  id: 1,
+  alias: 'Alpha',
+  rootPath: 'D:/DEV/alpha',
+  gitDetected: true,
+  registeredAt: '2026-06-01T12:00:00.000Z',
+  revision: 1,
+};
+
+const detailA: ProjectDetail = {
+  project: projectA,
+  exclusions: {
+    static: [{ component: '.git', reason: 'Version-control metadata' }],
+    privateData: { component: 'D:/app/data', reason: 'Application private data directory' },
+  },
+  capabilities: [{ id: 'tool.git', category: 'tool', status: 'supported', detail: 'git ok' }],
+};
+
+function card(partial: Partial<CardWithLatest> & Pick<CardRecord, 'id' | 'title'>): CardWithLatest {
+  return {
+    projectId: 1,
+    area: 'default',
+    details: '',
+    status: 'open',
+    revision: 1,
+    createdAt: '2026-06-01T12:00:00.000Z',
+    updatedAt: '2026-06-01T12:00:00.000Z',
+    latestAttempt: null,
+    ...partial,
+  } as CardWithLatest;
+}
+
+function run(partial: Partial<RunRecord> & Pick<RunRecord, 'id'>): RunRecord {
+  return {
+    cardId: 10,
+    projectId: 1,
+    goal: 'Implement the feature',
+    state: 'draft',
+    stateVersion: 1,
+    resumeState: null,
+    resumeReason: null,
+    createdAt: '2026-06-01T12:00:00.000Z',
+    updatedAt: '2026-06-01T12:00:00.000Z',
+    ...partial,
+  };
+}
+
+function planRevision(partial: Partial<PlanRevisionRecord> = {}): PlanRevisionRecord {
+  return {
+    id: 100,
+    runId: 1,
+    revision: 1,
+    schemaVersion: 1,
+    goal: 'Implement the feature',
+    steps: [
+      {
+        kind: 'files',
+        changes: [{ operation: 'create', path: 'src/feature.ts' }],
+        dependencies: [],
+        checkResources: [],
+        checkFiles: [],
+        checks: '',
+        reason: 'implements the feature',
+      },
+    ],
+    roleAssignments: { coordinator: 'local', worker: 'local', reviewer: 'reviewer-alt' },
+    readScope: ['src/'],
+    commands: [],
+    createdAt: '2026-06-01T12:00:00.000Z',
+    frozen: false,
+    frozenAt: null,
+    ...partial,
+  };
+}
+
+// --- stateful runs router ----------------------------------------------------
+
+interface RouterState {
+  runsByCard: Record<number, number[]>;
+  runById: Record<number, RunDetail>;
+  /** 'submitted' | 'failed' — the scripted planner outcome. */
+  planOutcome: 'submitted' | 'failed';
+  /** Per-URL failure status overrides (typed envelopes). */
+  failures?: Record<string, number>;
+  /** URLs returning a NON-JSON error body (readError fallback). */
+  nonJsonFailures?: Record<string, number>;
+  /** Card ids whose run list stays pending until resolved (K3 tests). */
+  deferRunsFor?: number;
+  /** Successive /events poll responses; the LAST page repeats. */
+  eventPages?: Array<{ events: unknown[]; nextCursor: number }>;
+  /** Decision POSTs stay pending until resolved (K2 tests). */
+  deferDecisionFor?: number;
+}
+
+let state: RouterState;
+let calls: Array<{ url: string; init: RequestInit | undefined }>;
+let pendingRunResolvers: Array<(runs: RunRecord[]) => void> = [];
+let pendingDecisionResolvers: Array<() => void> = [];
+let nextRunId = 50;
+
+function ok(payload: unknown, status = 200): Response {
+  return { ok: status < 400, status, json: async () => payload } as Response;
+}
+
+function envelope(status: number, payload: Record<string, unknown>): Response {
+  return ok({ code: 'x', message: 'x', correlationId: 'x', retryable: false, ...payload }, status);
+}
+
+function bumpRun(runId: number, patch: Partial<RunRecord>): RunRecord {
+  const detail = state.runById[runId]!;
+  const updated: RunRecord = {
+    ...detail.run,
+    ...patch,
+    stateVersion: detail.run.stateVersion + 1,
+    updatedAt: '2026-06-02T12:00:00.000Z',
+  };
+  state.runById[runId] = { ...detail, run: updated };
+  return updated;
+}
+
+function routeFetch(): (input: unknown, init?: RequestInit) => Promise<Response> {
+  return async (input: unknown, init?: RequestInit): Promise<Response> => {
+    const url = String(input);
+    calls.push({ url, init });
+
+    const base = url.split('?')[0] ?? url;
+    const failureStatus = state.failures?.[base];
+    if (failureStatus !== undefined) {
+      return envelope(failureStatus, {
+        code: 'internal_error',
+        message: 'simulated server failure',
+        correlationId: 'corr-fail-1',
+        retryable: false,
+      });
+    }
+    const nonJsonStatus = state.nonJsonFailures?.[base];
+    if (nonJsonStatus !== undefined) {
+      return {
+        ok: false,
+        status: nonJsonStatus,
+        json: async () => {
+          throw new Error('not json');
+        },
+      } as unknown as Response;
+    }
+
+    // Run list (GET /api/v1/runs?cardId=N).
+    const listMatch = url.match(/^\/api\/v1\/runs\?cardId=(\d+)$/);
+    if (listMatch !== null) {
+      const cardId = Number(listMatch[1]);
+      if (state.deferRunsFor === cardId) {
+        return new Promise<Response>((resolve) => {
+          pendingRunResolvers.push((resolved) => resolve(ok({ runs: resolved })));
+        });
+      }
+      const ids = state.runsByCard[cardId] ?? [];
+      return ok({ runs: ids.map((id) => state.runById[id]!.run) });
+    }
+
+    // Run create (POST /api/v1/runs).
+    if (url === '/api/v1/runs' && init?.method === 'POST') {
+      const body = JSON.parse(String(init.body ?? '{}')) as { cardId: number; goal: string };
+      const id = nextRunId++;
+      const created = run({ id, cardId: body.cardId, goal: body.goal });
+      state.runById[id] = { run: created, planRevisions: [], questions: [], decisions: [] };
+      state.runsByCard[body.cardId] = [...(state.runsByCard[body.cardId] ?? []), id];
+      return ok({ run: created, duplicate: false }, 201);
+    }
+
+    // Run detail (GET /api/v1/runs/:id).
+    const detailMatch = url.match(/^\/api\/v1\/runs\/(\d+)$/);
+    if (detailMatch !== null) {
+      const id = Number(detailMatch[1]);
+      const detail = state.runById[id];
+      return detail === undefined
+        ? envelope(404, { code: 'not_found', message: 'Run not found' })
+        : ok(detail);
+    }
+
+    // Planner flow (POST /api/v1/runs/:id/plan).
+    const planMatch = url.match(/^\/api\/v1\/runs\/(\d+)\/plan$/);
+    if (planMatch !== null && init?.method === 'POST') {
+      const id = Number(planMatch[1]);
+      const detail = state.runById[id]!;
+      if (state.planOutcome === 'failed') {
+        const failed = bumpRun(id, { state: 'failed' });
+        return ok({
+          outcome: 'provider-failed',
+          run: failed,
+          providerFailure: 'endpoint authentication failed (HTTP 401)',
+          duplicate: false,
+        });
+      }
+      const revision = planRevision({
+        id: 100 + detail.planRevisions.length,
+        runId: id,
+        revision: detail.planRevisions.length + 1,
+      });
+      const awaiting = bumpRun(id, { state: 'awaiting_plan_approval' });
+      state.runById[id] = {
+        ...state.runById[id],
+        planRevisions: [...detail.planRevisions, revision],
+      };
+      return ok({
+        outcome: 'plan-submitted',
+        run: awaiting,
+        planRevision: revision,
+        roleCall: { role: 'coordinator', alias: 'local', usageStatus: 'recorded' },
+        duplicate: false,
+      });
+    }
+
+    // Decisions (POST /api/v1/runs/:id/decisions).
+    const decisionMatch = url.match(/^\/api\/v1\/runs\/(\d+)\/decisions$/);
+    if (decisionMatch !== null && init?.method === 'POST') {
+      const id = Number(decisionMatch[1]);
+      if (state.deferDecisionFor === id) {
+        return new Promise<Response>((resolve) => {
+          pendingDecisionResolvers.push(() =>
+            resolve(
+              ok({
+                decision: {
+                  id: 'dec-1',
+                  runId: id,
+                  kind: 'plan',
+                  decision: 'approve',
+                  outcome: 'recorded',
+                },
+                run: state.runById[id]!.run,
+                transition: { from: 'awaiting_plan_approval', to: 'executing' },
+                duplicate: false,
+              }),
+            ),
+          );
+        });
+      }
+      const body = JSON.parse(String(init.body ?? '{}')) as {
+        kind: string;
+        decision: string;
+        expectedRunVersion: number;
+        targetPlanRevision?: number;
+      };
+      const detail = state.runById[id]!;
+      const decisionRecord = {
+        id: `dec-${String(nextRunId++)}`,
+        runId: id,
+        actor: 'owner',
+        kind: body.kind,
+        decision: body.decision,
+        targetPlanRevision: body.targetPlanRevision ?? null,
+        targetDigest: null,
+        expectedRunVersion: body.expectedRunVersion,
+        reason: null,
+        createdAt: '2026-06-02T12:00:00.000Z',
+        outcome: 'recorded',
+        executable: null,
+        arguments: null,
+        workingDirectory: null,
+        effectivePolicy: null,
+      };
+      let updated = detail.run;
+      let planRevisions = detail.planRevisions;
+      if (body.kind === 'plan' && body.decision === 'approve') {
+        planRevisions = planRevisions.map((revision) =>
+          revision.revision === body.targetPlanRevision
+            ? { ...revision, frozen: true, frozenAt: '2026-06-02T12:00:00.000Z' }
+            : revision,
+        );
+        updated = bumpRun(id, { state: 'executing' });
+      } else if (body.kind === 'plan' && body.decision === 'reject') {
+        updated = bumpRun(id, { state: 'planning' });
+      } else if (body.kind === 'plan' && body.decision === 'reject-terminate') {
+        updated = bumpRun(id, { state: 'rejected' });
+      }
+      state.runById[id] = {
+        ...state.runById[id],
+        planRevisions,
+        decisions: [...detail.decisions, decisionRecord],
+        run: updated,
+      };
+      return ok({
+        decision: decisionRecord,
+        run: updated,
+        transition: { from: detail.run.state, to: updated.state },
+        duplicate: false,
+      });
+    }
+
+    // Questions (POST .../questions + .../questions/:qid/answer).
+    const questionMatch = url.match(/^\/api\/v1\/runs\/(\d+)\/questions$/);
+    if (questionMatch !== null && init?.method === 'POST') {
+      const id = Number(questionMatch[1]);
+      const detail = state.runById[id]!;
+      const question: RunQuestionRecord = {
+        id: 200 + detail.questions.length,
+        runId: id,
+        planRevisionId: detail.planRevisions[0]?.id ?? 1,
+        question: 'Which database?',
+        askedAt: '2026-06-02T12:00:00.000Z',
+        answeredAt: null,
+        answer: null,
+        state: 'open',
+      };
+      const awaiting = bumpRun(id, { state: 'awaiting_answer' });
+      state.runById[id] = { ...detail, questions: [...detail.questions, question], run: awaiting };
+      return ok({ question, run: awaiting, duplicate: false }, 201);
+    }
+    const answerMatch = url.match(/^\/api\/v1\/runs\/(\d+)\/questions\/(\d+)\/answer$/);
+    if (answerMatch !== null && init?.method === 'POST') {
+      const id = Number(answerMatch[1]);
+      const questionId = Number(answerMatch[2]);
+      const detail = state.runById[id]!;
+      const questions = detail.questions.map((question) =>
+        question.id === questionId
+          ? {
+              ...question,
+              state: 'answered' as const,
+              answer: 'SQLite',
+              answeredAt: '2026-06-02T12:00:00.000Z',
+            }
+          : question,
+      );
+      const executing = bumpRun(id, { state: 'executing' });
+      state.runById[id] = { ...detail, questions, run: executing };
+      return ok({
+        question: questions.find((q) => q.id === questionId)!,
+        run: executing,
+        duplicate: false,
+      });
+    }
+
+    // Cancel / resume.
+    const cancelMatch = url.match(/^\/api\/v1\/runs\/(\d+)\/cancel$/);
+    if (cancelMatch !== null && init?.method === 'POST') {
+      const id = Number(cancelMatch[1]);
+      const cancelled = bumpRun(id, { state: 'cancelled' });
+      return ok({ run: cancelled, duplicate: false });
+    }
+    const resumeMatch = url.match(/^\/api\/v1\/runs\/(\d+)\/resume$/);
+    if (resumeMatch !== null && init?.method === 'POST') {
+      const id = Number(resumeMatch[1]);
+      const detail = state.runById[id]!;
+      const resumed = bumpRun(id, {
+        state: detail.run.resumeState ?? 'executing',
+        resumeState: null,
+        resumeReason: null,
+      });
+      return ok({ run: resumed, duplicate: false });
+    }
+
+    // Board endpoints (the panel lives on the card screen).
+    if (url === '/api/v1/projects') {
+      return ok({ projects: [projectA] });
+    }
+    const projectDetailMatch = url.match(/^\/api\/v1\/projects\/(\d+)$/);
+    if (projectDetailMatch !== null) {
+      return ok(detailA);
+    }
+    if (url.startsWith('/api/v1/cards?') || url === '/api/v1/cards') {
+      return ok({
+        cards: [card({ id: 10, title: 'Card Ten' }), card({ id: 11, title: 'Card Eleven' })],
+      });
+    }
+    const cardDetailMatch = url.match(/^\/api\/v1\/cards\/(\d+)$/);
+    if (cardDetailMatch !== null) {
+      const id = Number(cardDetailMatch[1]);
+      return ok({
+        card: card({ id, title: id === 10 ? 'Card Ten' : 'Card Eleven' }),
+        attempts: [],
+      });
+    }
+    if (url.startsWith('/api/v1/events')) {
+      const pages = state.eventPages;
+      if (pages === undefined || pages.length === 0) {
+        return ok({ events: [], nextCursor: 0 });
+      }
+      const page = pages.length > 1 ? pages.shift()! : pages[0]!;
+      return ok(page);
+    }
+
+    return ok({});
+  };
+}
+
+function resetState(): void {
+  state = {
+    runsByCard: {},
+    runById: {},
+    planOutcome: 'submitted',
+  };
+  calls = [];
+  pendingRunResolvers = [];
+  pendingDecisionResolvers = [];
+  nextRunId = 50;
+  vi.stubGlobal('fetch', routeFetch());
+}
+
+/** Seed a run (list + detail) for a card. */
+function seedRun(cardId: number, runRecord: RunRecord, detail: Partial<RunDetail> = {}): void {
+  state.runsByCard[cardId] = [...(state.runsByCard[cardId] ?? []), runRecord.id];
+  state.runById[runRecord.id] = {
+    run: runRecord,
+    planRevisions: [],
+    questions: [],
+    decisions: [],
+    ...detail,
+  };
+}
+
+// --- render + interaction helpers ---------------------------------------------
+
+function renderBoard(): void {
+  root = createRoot(container);
+  act(() => {
+    root?.render(createElement(Board));
+  });
+}
+
+async function flush(): Promise<void> {
+  await act(async () => {
+    await Promise.resolve();
+  });
+}
+
+async function settle(rounds = 6): Promise<void> {
+  for (let index = 0; index < rounds; index += 1) {
+    await flush();
+  }
+}
+
+function byTestId(testId: string): HTMLElement | null {
+  return container.querySelector(`[data-testid="${testId}"]`);
+}
+
+function text(testId: string): string {
+  return byTestId(testId)?.textContent ?? '';
+}
+
+function click(testId: string): void {
+  const element = byTestId(testId);
+  expect(element, `element ${testId} not found`).toBeTruthy();
+  act(() => {
+    element?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+  });
+}
+
+function setInput(testId: string, value: string): void {
+  const element = byTestId(testId) as HTMLInputElement | null;
+  expect(element, `input ${testId} not found`).toBeTruthy();
+  const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')?.set;
+  act(() => {
+    setter?.call(element, value);
+    element?.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+}
+
+function setCheckbox(testId: string): void {
+  const element = byTestId(testId) as HTMLInputElement | null;
+  expect(element, `checkbox ${testId} not found`).toBeTruthy();
+  // A native click toggles the checkbox AND fires React's onChange.
+  act(() => {
+    element?.click();
+  });
+}
+
+/** Open the card screen for a seeded card. */
+async function openCard(cardId: number): Promise<void> {
+  renderBoard();
+  await settle();
+  click(`card-${String(cardId)}`);
+  await settle();
+}
+
+beforeEach(() => {
+  container = document.createElement('div');
+  document.body.appendChild(container);
+  resetState();
+});
+
+afterEach(() => {
+  act(() => {
+    root?.unmount();
+  });
+  root = undefined;
+  container.remove();
+  vi.unstubAllGlobals();
+});
+
+// --- tests ---------------------------------------------------------------------
+
+describe('runs panel — list + creation', () => {
+  it('shows the empty state and creates a run from the card screen', async () => {
+    await openCard(10);
+    expect(byTestId('runs-panel')).not.toBeNull();
+    expect(text('no-runs')).toContain('No runs yet');
+    expect(text('runs-loading')).toBe('');
+
+    const createButton = byTestId('create-run-button') as HTMLButtonElement;
+    expect(createButton.disabled).toBe(true);
+    setInput('new-run-goal', 'Ship the feature');
+    expect((byTestId('create-run-button') as HTMLButtonElement).disabled).toBe(false);
+    click('create-run-button');
+    await settle();
+
+    const post = calls.find((call) => call.url === '/api/v1/runs' && call.init?.method === 'POST');
+    expect(post).toBeDefined();
+    expect(JSON.parse(String(post?.init?.body))).toEqual({
+      cardId: 10,
+      projectId: 1,
+      goal: 'Ship the feature',
+    });
+    expect((post?.init?.headers as Record<string, string>)['idempotency-key']).toBeTruthy();
+
+    // The run appears (auto-selected) with draft controls.
+    expect(byTestId('run-50')).not.toBeNull();
+    expect(text('run-state-50')).toBe('Draft');
+    expect(byTestId('run-detail')).not.toBeNull();
+    expect(text('run-detail-state')).toBe('Draft');
+    expect(byTestId('start-planning')).not.toBeNull();
+    expect(byTestId('cancel-run')).not.toBeNull();
+  });
+
+  it('switches the detail when another run is selected (render gate)', async () => {
+    seedRun(10, run({ id: 50, goal: 'First goal' }));
+    seedRun(10, run({ id: 51, goal: 'Second goal' }));
+    await openCard(10);
+    // Auto-select picks the LATEST run (51).
+    expect(text('run-detail-state')).toBe('Draft');
+    expect(byTestId('run-51')?.className).toContain('run-selected');
+    click('run-50');
+    await settle();
+    expect(byTestId('run-detail')).not.toBeNull();
+    expect(byTestId('run-50')?.className).toContain('run-selected');
+    // The detail shows run 50's goal (the list gate + detail gate hold).
+    expect(container.textContent).toContain('First goal');
+  });
+
+  it('shows the inline load error when the runs list fails', async () => {
+    state.failures = { '/api/v1/runs': 500 };
+    await openCard(10);
+    expect(byTestId('runs-load-error')).not.toBeNull();
+    expect(text('runs-load-error')).toContain('simulated server failure');
+  });
+
+  it('shows the unreachable message when the network fails', async () => {
+    vi.stubGlobal('fetch', (async (input: unknown, init?: RequestInit): Promise<Response> => {
+      calls.push({ url: String(input), init });
+      if (String(input).startsWith('/api/v1/runs?')) {
+        throw new Error('network down');
+      }
+      return routeFetch()(input, init);
+    }) as unknown as typeof fetch);
+    await openCard(10);
+    expect(text('runs-load-error')).toContain(UNREACHABLE_MESSAGE);
+  });
+
+  it('falls back to the status code for a non-JSON error body', async () => {
+    state.nonJsonFailures = { '/api/v1/runs': 502 };
+    await openCard(10);
+    expect(text('runs-load-error')).toContain('API returned 502');
+  });
+});
+
+describe('runs panel — planner flow', () => {
+  it('runs the planner flow and shows the plan with decision controls', async () => {
+    await openCard(10);
+    setInput('new-run-goal', 'Ship the feature');
+    click('create-run-button');
+    await settle();
+    click('start-planning');
+    await settle();
+
+    const planCall = calls.find(
+      (call) => call.url === '/api/v1/runs/50/plan' && call.init?.method === 'POST',
+    );
+    expect(planCall).toBeDefined();
+    expect(JSON.parse(String(planCall?.init?.body))).toEqual({ expectedStateVersion: 1 });
+
+    expect(text('run-detail-state')).toBe('Awaiting plan approval');
+    expect(byTestId('plan-revision')).not.toBeNull();
+    expect(text('plan-step-0')).toContain('files');
+    expect(text('plan-step-0')).toContain('src/feature.ts');
+    expect(byTestId('approve-plan')).not.toBeNull();
+    expect(byTestId('reject-plan')).not.toBeNull();
+    expect(byTestId('reject-terminate-plan')).not.toBeNull();
+  });
+
+  it('sends the local-only flag when the checkbox is checked', async () => {
+    await openCard(10);
+    setInput('new-run-goal', 'Ship the feature');
+    click('create-run-button');
+    await settle();
+    setCheckbox('run-local-only');
+    click('start-planning');
+    await settle();
+    const planCall = calls.find(
+      (call) => call.url === '/api/v1/runs/50/plan' && call.init?.method === 'POST',
+    );
+    expect(JSON.parse(String(planCall?.init?.body))).toEqual({
+      expectedStateVersion: 1,
+      localOnly: true,
+    });
+  });
+
+  it('reports a provider failure inline (an outcome, not a throw)', async () => {
+    state.planOutcome = 'failed';
+    await openCard(10);
+    setInput('new-run-goal', 'Ship the feature');
+    click('create-run-button');
+    await settle();
+    click('start-planning');
+    await settle();
+
+    expect(text('run-detail-state')).toBe('Failed');
+    expect(byTestId('run-provider-failure')).not.toBeNull();
+    expect(text('run-provider-failure')).toContain('endpoint authentication failed (HTTP 401)');
+    // Terminal: no cancel, terminal hint shown.
+    expect(byTestId('cancel-run')).toBeNull();
+    expect(text('run-terminal')).toContain('failed');
+  });
+
+  it('offers the Replan control for a run in the planning state', async () => {
+    seedRun(10, run({ id: 50, state: 'planning', stateVersion: 2 }));
+    await openCard(10);
+    const replanButton = byTestId('start-planning');
+    expect(replanButton).not.toBeNull();
+    expect(replanButton?.textContent).toBe('Replan');
+    click('start-planning');
+    await settle();
+    const planCall = calls.find(
+      (call) => call.url === '/api/v1/runs/50/plan' && call.init?.method === 'POST',
+    );
+    expect(JSON.parse(String(planCall?.init?.body))).toEqual({ expectedStateVersion: 2 });
+  });
+
+  it('renders no decision controls when awaiting approval without a revision', async () => {
+    seedRun(10, run({ id: 50, state: 'awaiting_plan_approval', stateVersion: 3 }));
+    await openCard(10);
+    expect(byTestId('approve-plan')).toBeNull();
+    expect(byTestId('plan-revision')).toBeNull();
+  });
+});
+
+describe('runs panel — decisions', () => {
+  /** Drive a seeded run to awaiting_plan_approval with revision 1. */
+  async function seedAwaitingApproval(): Promise<void> {
+    seedRun(10, run({ id: 50, state: 'awaiting_plan_approval', stateVersion: 3 }), {
+      planRevisions: [planRevision()],
+    });
+    await openCard(10);
+  }
+
+  it('approve freezes the revision and moves the run to executing', async () => {
+    await seedAwaitingApproval();
+    click('approve-plan');
+    await settle();
+
+    const decisionCall = calls.find(
+      (call) => call.url === '/api/v1/runs/50/decisions' && call.init?.method === 'POST',
+    );
+    expect(decisionCall).toBeDefined();
+    expect(JSON.parse(String(decisionCall?.init?.body))).toEqual({
+      kind: 'plan',
+      decision: 'approve',
+      expectedRunVersion: 3,
+      targetPlanRevision: 1,
+    });
+
+    expect(text('run-detail-state')).toBe('Executing');
+    expect(byTestId('plan-frozen')).not.toBeNull();
+    expect(text('plan-frozen')).toContain('frozen');
+    // Decision controls are gone; cancel remains.
+    expect(byTestId('approve-plan')).toBeNull();
+    expect(byTestId('cancel-run')).not.toBeNull();
+  });
+
+  it('reject returns to planning; a new revision can then be approved', async () => {
+    await seedAwaitingApproval();
+    click('reject-plan');
+    await settle();
+
+    const rejectCall = calls.find(
+      (call) =>
+        call.url === '/api/v1/runs/50/decisions' &&
+        call.init?.method === 'POST' &&
+        JSON.parse(String(call.init.body)).decision === 'reject',
+    );
+    expect(rejectCall).toBeDefined();
+    expect(text('run-detail-state')).toBe('Planning');
+
+    // Replan: the panel sends the UPDATED expected version.
+    click('start-planning');
+    await settle();
+    const replanCall = calls.find(
+      (call) => call.url === '/api/v1/runs/50/plan' && call.init?.method === 'POST',
+    );
+    expect(JSON.parse(String(replanCall?.init?.body))).toEqual({ expectedStateVersion: 4 });
+
+    // Revision 2 now; approve it.
+    expect(text('plan-revision')).toContain('Plan revision 2');
+    click('approve-plan');
+    await settle();
+    expect(text('run-detail-state')).toBe('Executing');
+    const approveCall = calls.find(
+      (call) =>
+        call.url === '/api/v1/runs/50/decisions' &&
+        call.init?.method === 'POST' &&
+        JSON.parse(String(call.init.body)).decision === 'approve',
+    );
+    expect(JSON.parse(String(approveCall?.init?.body))).toMatchObject({ targetPlanRevision: 2 });
+  });
+
+  it('reject-terminate rejects the run (terminal)', async () => {
+    await seedAwaitingApproval();
+    click('reject-terminate-plan');
+    await settle();
+    expect(text('run-detail-state')).toBe('Rejected');
+    expect(byTestId('cancel-run')).toBeNull();
+    expect(text('run-terminal')).toContain('rejected');
+  });
+
+  it('renders commands + reason-less steps in the plan display', async () => {
+    seedRun(10, run({ id: 50, state: 'awaiting_plan_approval', stateVersion: 3 }), {
+      planRevisions: [
+        planRevision({
+          steps: [
+            {
+              kind: 'read',
+              changes: [],
+              dependencies: [],
+              checkResources: [],
+              checkFiles: [],
+              checks: '',
+              reason: '',
+            },
+          ],
+          commands: [
+            { id: 'cmd-1', executable: 'npm', arguments: ['test'], workingDirectory: '.' },
+          ],
+        }),
+      ],
+    });
+    await openCard(10);
+    expect(text('plan-step-0')).toContain('read');
+    expect(text('plan-step-0')).not.toContain(' — ');
+    expect(byTestId('plan-commands')).not.toBeNull();
+    expect(text('plan-commands')).toContain('npm');
+  });
+
+  it('surfaces decision errors in the strip and retries the SAME key (K4/K8)', async () => {
+    await seedAwaitingApproval();
+    let failFirst = true;
+    const keys: Array<string | undefined> = [];
+    vi.stubGlobal('fetch', (async (input: unknown, init?: RequestInit): Promise<Response> => {
+      calls.push({ url: String(input), init });
+      if (String(input) === '/api/v1/runs/50/decisions' && init?.method === 'POST') {
+        keys.push((init?.headers as Record<string, string> | undefined)?.['idempotency-key']);
+        if (failFirst) {
+          failFirst = false;
+          return envelope(503, {
+            code: 'transient_failure',
+            message: 'simulated transient failure',
+            correlationId: 'corr-runs-1',
+            retryable: true,
+          });
+        }
+      }
+      return routeFetch()(input, init);
+    }) as unknown as typeof fetch);
+    click('approve-plan');
+    await settle();
+
+    expect(text('error-strip')).toContain('simulated transient failure');
+    expect(text('error-strip')).toContain('transient_failure');
+    click('retry-mutation');
+    await settle();
+    expect(keys).toHaveLength(2);
+    expect(keys[1]).toBe(keys[0]);
+    expect(text('run-detail-state')).toBe('Executing');
+    expect(byTestId('error-strip')).toBeNull();
+  });
+
+  it('disables decision controls while a mutation is in flight (K2)', async () => {
+    await seedAwaitingApproval();
+    state.deferDecisionFor = 50;
+    click('approve-plan');
+    await flush();
+    const approveButton = byTestId('approve-plan') as HTMLButtonElement | null;
+    expect(approveButton).not.toBeNull();
+    expect(approveButton?.disabled).toBe(true);
+    expect(approveButton?.textContent).toContain('Working');
+    // Resolve the deferred decision.
+    const resolvers = pendingDecisionResolvers;
+    pendingDecisionResolvers = [];
+    await act(async () => {
+      for (const resolve of resolvers) {
+        resolve();
+      }
+      await Promise.resolve();
+    });
+    await settle();
+    expect((byTestId('approve-plan') as HTMLButtonElement | null)?.disabled ?? false).toBe(false);
+  });
+});
+
+describe('runs panel — questions, cancel, resume', () => {
+  it('answers a blocking question (once-only flow)', async () => {
+    seedRun(10, run({ id: 50, state: 'awaiting_answer', stateVersion: 5 }), {
+      questions: [
+        {
+          id: 200,
+          runId: 50,
+          planRevisionId: 100,
+          question: 'Which database should I use?',
+          askedAt: '2026-06-01T12:00:00.000Z',
+          answeredAt: null,
+          answer: null,
+          state: 'open',
+        },
+      ],
+    });
+    await openCard(10);
+    expect(byTestId('question-controls')).not.toBeNull();
+    expect(text('open-question')).toBe('Which database should I use?');
+
+    const answerButton = byTestId('answer-question') as HTMLButtonElement;
+    expect(answerButton.disabled).toBe(true);
+    setInput('run-answer', 'SQLite');
+    expect((byTestId('answer-question') as HTMLButtonElement).disabled).toBe(false);
+    click('answer-question');
+    await settle();
+
+    const answerCall = calls.find(
+      (call) => call.url === '/api/v1/runs/50/questions/200/answer' && call.init?.method === 'POST',
+    );
+    expect(answerCall).toBeDefined();
+    expect(JSON.parse(String(answerCall?.init?.body))).toEqual({
+      answer: 'SQLite',
+      expectedStateVersion: 5,
+    });
+    expect(text('run-detail-state')).toBe('Executing');
+    expect(byTestId('question-controls')).toBeNull();
+  });
+
+  it('renders no question controls when awaiting_answer has no open question', async () => {
+    seedRun(10, run({ id: 50, state: 'awaiting_answer', stateVersion: 5 }));
+    await openCard(10);
+    expect(byTestId('question-controls')).toBeNull();
+    expect(byTestId('cancel-run')).not.toBeNull();
+  });
+
+  it('cancels a run (terminal)', async () => {
+    seedRun(10, run({ id: 50, state: 'executing', stateVersion: 4 }));
+    await openCard(10);
+    click('cancel-run');
+    await settle();
+    const cancelCall = calls.find(
+      (call) => call.url === '/api/v1/runs/50/cancel' && call.init?.method === 'POST',
+    );
+    expect(cancelCall).toBeDefined();
+    expect(JSON.parse(String(cancelCall?.init?.body))).toEqual({ expectedStateVersion: 4 });
+    expect(text('run-detail-state')).toBe('Cancelled');
+    expect(byTestId('cancel-run')).toBeNull();
+    expect(text('run-terminal')).toContain('cancelled');
+  });
+
+  it('resumes a paused run to its recorded resume state', async () => {
+    seedRun(
+      10,
+      run({
+        id: 50,
+        state: 'paused',
+        stateVersion: 6,
+        resumeState: 'executing',
+        resumeReason: 'sustained tool activity checkpoint',
+      }),
+    );
+    await openCard(10);
+    expect(byTestId('run-resume-reason')).not.toBeNull();
+    expect(text('run-resume-reason')).toContain('sustained tool activity checkpoint');
+    click('resume-run');
+    await settle();
+    const resumeCall = calls.find(
+      (call) => call.url === '/api/v1/runs/50/resume' && call.init?.method === 'POST',
+    );
+    expect(resumeCall).toBeDefined();
+    expect(text('run-detail-state')).toBe('Executing');
+    expect(byTestId('resume-run')).toBeNull();
+  });
+
+  it('hides the resume reason line for a paused run without one', async () => {
+    seedRun(10, run({ id: 50, state: 'paused', stateVersion: 6 }));
+    await openCard(10);
+    expect(byTestId('run-resume-reason')).toBeNull();
+    expect(byTestId('resume-run')).not.toBeNull();
+  });
+});
+
+describe('runs panel — event-driven refresh (A7) + stale guards (K3)', () => {
+  const eventPage = {
+    events: [
+      {
+        seq: 1,
+        eventId: 'evt-1',
+        type: 'run.transitioned',
+        version: 1,
+        occurredAt: '2026-06-01T12:00:00.000Z',
+        actor: 'owner',
+        payload: { runId: 50 },
+      },
+    ],
+    nextCursor: 1,
+  };
+
+  it('refetches the run detail when an event arrives', async () => {
+    seedRun(10, run({ id: 50, state: 'executing', stateVersion: 4 }));
+    state.eventPages = [eventPage];
+    await openCard(10);
+    const detailCallsBefore = calls.filter((call) => call.url === '/api/v1/runs/50').length;
+    act(() => {
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    });
+    await settle();
+    const detailCallsAfter = calls.filter((call) => call.url === '/api/v1/runs/50').length;
+    expect(detailCallsAfter).toBeGreaterThan(detailCallsBefore);
+  });
+
+  it('discards a stale run list when a newer load superseded it (K3)', async () => {
+    seedRun(10, run({ id: 50, goal: 'Card ten run' }));
+    state.deferRunsFor = 10;
+    state.eventPages = [eventPage];
+    renderBoard();
+    await settle();
+    // Open card 10: its run list load (#1, generation 1) is deferred.
+    click('card-10');
+    await flush();
+    // An event-driven refresh bumps the tick -> a SECOND list load
+    // (#2, generation 2) starts while #1 is still pending.
+    act(() => {
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    });
+    await settle();
+    expect(pendingRunResolvers).toHaveLength(2);
+    // The STALE load (#1) lands first: it must be discarded.
+    const staleResolve = pendingRunResolvers.shift();
+    await act(async () => {
+      staleResolve?.([run({ id: 52, cardId: 10, goal: 'Stale run' })]);
+      await Promise.resolve();
+    });
+    await settle();
+    expect(pendingRunResolvers).toHaveLength(1);
+    expect(byTestId('run-52')).toBeNull();
+    // The current load (#2) lands: its (empty) list applies.
+    const currentResolve = pendingRunResolvers.shift();
+    await act(async () => {
+      currentResolve?.([]);
+      await Promise.resolve();
+    });
+    await settle();
+    expect(pendingRunResolvers).toHaveLength(0);
+    expect(byTestId('run-52')).toBeNull();
+    expect(byTestId('no-runs')).not.toBeNull();
+  });
+});
+
+describe('runs-api wrappers (direct — endpoints without a panel control yet)', () => {
+  let apiCalls: Array<{ url: string; init: RequestInit | undefined }>;
+
+  beforeEach(() => {
+    apiCalls = [];
+    vi.stubGlobal('fetch', (async (input: unknown, init?: RequestInit): Promise<Response> => {
+      apiCalls.push({ url: String(input), init });
+      return ok({ runs: [], question: { id: 1 }, run: run({ id: 1 }), duplicate: false });
+    }) as unknown as typeof fetch);
+  });
+
+  it('askQuestion posts to the run questions endpoint with the idempotency key', async () => {
+    await askQuestion('ask-key-1', 7, {
+      planRevisionId: 3,
+      question: 'Which one?',
+      expectedStateVersion: 2,
+    });
+    const call = apiCalls[0]!;
+    expect(call.url).toBe('/api/v1/runs/7/questions');
+    expect(call.init?.method).toBe('POST');
+    expect(JSON.parse(String(call.init?.body))).toEqual({
+      planRevisionId: 3,
+      question: 'Which one?',
+      expectedStateVersion: 2,
+    });
+    const headers = call.init?.headers as Record<string, string>;
+    expect(headers['idempotency-key']).toBe('ask-key-1');
+    expect(headers['x-csrf-token']).toBeDefined();
+  });
+
+  it('the remaining wrappers hit their endpoints', async () => {
+    await listRuns(7);
+    await getRun(7);
+    await createRun('k1', { cardId: 7, projectId: 1, goal: 'g' });
+    await planRun('k2', 7, { expectedStateVersion: 1 });
+    await decide('k3', 7, { kind: 'plan', decision: 'approve', expectedRunVersion: 1 });
+    await answerQuestion('k4', 7, 9, { answer: 'a', expectedStateVersion: 2 });
+    await cancelRun('k5', 7, { expectedStateVersion: 3 });
+    await resumeRun('k6', 7, { expectedStateVersion: 4 });
+    const urls = apiCalls.map((call) => call.url);
+    expect(urls).toEqual([
+      '/api/v1/runs?cardId=7',
+      '/api/v1/runs/7',
+      '/api/v1/runs',
+      '/api/v1/runs/7/plan',
+      '/api/v1/runs/7/decisions',
+      '/api/v1/runs/7/questions/9/answer',
+      '/api/v1/runs/7/cancel',
+      '/api/v1/runs/7/resume',
+    ]);
+    // Every mutation carried its caller-owned key.
+    for (const call of apiCalls.slice(2)) {
+      expect((call.init?.headers as Record<string, string>)['idempotency-key']).toBeTruthy();
+    }
+  });
+});

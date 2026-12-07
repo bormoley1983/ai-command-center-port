@@ -57,6 +57,7 @@ import {
   type ProjectRecord,
 } from './board-api.js';
 import { useEventPolling, type PollingStatus } from './board-polling.js';
+import { RunsPanel } from './RunsPanel.js';
 import './board.css';
 
 /** The card lifecycle transitions mirrored from the server
@@ -128,6 +129,10 @@ export function Board(): JSX.Element {
   const [loadError, setLoadError] = useState<ErrorInfo | null>(null);
   const [mutation, setMutation] = useState<MutationState>(IDLE_MUTATION);
   const [pollingStatus, setPollingStatus] = useState<PollingStatus>('connected');
+  // F3.5: bumped on every event-driven refresh — the runs panel refetches
+  // runs + the selected run's detail (A7: the server stays the source
+  // of truth; the panel never mutates state optimistically).
+  const [runsTick, setRunsTick] = useState(0);
 
   // Registration form state.
   const [regPath, setRegPath] = useState('');
@@ -250,6 +255,7 @@ export function Board(): JSX.Element {
         return;
       }
       setCardDetail(detailPage);
+      setRunsTick((tick) => tick + 1);
       return;
     }
     if (current.selectedProjectId !== null) {
@@ -264,6 +270,7 @@ export function Board(): JSX.Element {
       }
       setDetail(projectDetail);
       setCards(cardPage.cards);
+      setRunsTick((tick) => tick + 1);
     }
   }, []);
 
@@ -781,6 +788,17 @@ export function Board(): JSX.Element {
                   </div>
                 )}
               </section>
+
+              {/* F3.5: the runs panel (approval & replan UI) lives on the
+                  card screen — runs belong to their card (identities stay
+                  separate; the panel owns its own load/generation state). */}
+              <RunsPanel
+                cardId={cardDetail.card.id}
+                projectId={cardDetail.card.projectId}
+                busy={mutation.busy}
+                onSubmit={submitMutation}
+                refreshTick={runsTick}
+              />
             </section>
           )}
         </>

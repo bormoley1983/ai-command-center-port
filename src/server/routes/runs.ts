@@ -41,6 +41,7 @@ import {
   listDecisions,
   listPlanRevisions,
   listQuestions,
+  listRunsForCard,
   transitionRun,
   type DecisionKind,
 } from '../runs/store.js';
@@ -190,6 +191,30 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
       return reply
         .code(outcome.duplicate ? 200 : 201)
         .send({ run: outcome.result, duplicate: outcome.duplicate });
+    },
+  );
+
+  // --- GET /api/v1/runs?cardId=: runs of one card (retry history) --------
+  // List semantics: an unknown card yields an empty list (the card
+  // screen only opens existing cards; the board's card-list route uses
+  // the same shape).
+  server.get<{ Querystring: { cardId: number } }>(
+    '/api/v1/runs',
+    {
+      preHandler: guard,
+      schema: {
+        querystring: {
+          type: 'object' as const,
+          required: ['cardId'] as const,
+          additionalProperties: false,
+          properties: {
+            cardId: { type: 'integer', minimum: 1 },
+          },
+        },
+      },
+    },
+    async (request) => {
+      return { runs: listRunsForCard(db, request.query.cardId) };
     },
   );
 
