@@ -26,6 +26,10 @@ Exclude only test/fixture files, generated or vendored code, declarations, and b
 
 At the end of every separately completed implementation or documentation task, arrange a review by a reviewer independent of its author, after changes and appropriate checks are complete. The reviewer examines the requirements, diff, tests and coverage where applicable, source provenance, security and concurrency consequences; provide findings with file references and severity, or explicitly report no findings and remaining risks. Resolve actionable findings and rerun affected checks; have the reviewer verify fixes before marking the task complete. A separate agent or a human reviewer may perform this review when available and authorized. If no independent reviewer is available, record the task as awaiting review and report the limitation; never label a self-review as independent. Do not spawn or delegate unless authorized by the active session instructions.
 
+## Development documentation and records
+
+Put new development-process documentation and durable task records in `docs/dev/`. Once a task is fully complete, move its completed job logs to `docs/dev/done/` and update links and references. Keep active F4-related documents in their current locations until F4 is complete, then organize the remaining development-process documentation under `docs/dev/`. Keep specifications, accepted decisions, acceptance evidence and review records tracked, including any open evidence; do not broadly Git-ignore `docs/dev/`. Use `.agent-work/` for temporary machine-local logs and coordination as described below.
+
 ## Local agent workspace and parallel work
 
 Use `.agent-work/` for machine-local development logs, session summaries, temporary coordination and review notes. This directory is Git-ignored and is not a substitute for committed specifications, tests, decisions or the product's user-facing project progress log. Never store secrets, access tokens, private keys, personal data or unsanitized conversations there. Logs and summaries must contain only the minimum task context necessary and should be cleaned up when no longer useful.
