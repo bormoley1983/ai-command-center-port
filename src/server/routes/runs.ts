@@ -1,0 +1,647 @@
+/**
+ * Run routes (F3): the versioned JSON surface for runs, plan
+ * revisions, blocked questions and decisions.
+ *
+ * Contract (technical specification, routes): "Expose versioned JSON
+ * routes under /api/v1 for sessions, projects/cards, provider
+ * settings/probe, attempts, plan/command/question decisions,
+ * cancel/resume, ... Mutations carry an idempotency key and an expected
+ * revision. A duplicate key with identical intent returns the original
+ * result, and conflicting reuse or stale approval returns a typed 409."
+ *
+ * Guards (F1/F2 machinery, reused):
+ * - every route runs behind `requireSession` (typed 401 without a
+ *   valid session cookie);
+ * - every MUTATION is CSRF-gated (double-submit) and requires an
+ *   `idempotency-key` header; the actor recorded on events/decisions
+ *   is the session username;
+ * - every mutation carries an expected state/run version; stale values
+ *   are typed 409s ("approvals for old revisions do not start extra
+ *   work", M0-03).
+ *
+ * The plan mutation is ASYNC (a provider role call cannot run inside
+ * the writer transaction) — it uses the ledger's claim-then-apply
+ * variant (`runIdempotentAsync`); every other mutation is synchronous
+ * (`runIdempotent`).
+ */
+import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
+import type { AppDatabase } from '../db/database.js';
+import { CSRF_COOKIE_NAME, CSRF_HEADER_NAME, verifyCsrfToken } from '../auth/csrf.js';
+import { authenticationRequiredError, csrfFailedError } from '../auth/errors.js';
+import { loadCredentialByAccountId } from '../auth/account-store.js';
+import { SESSION_COOKIE_NAME, verifySession, type SessionDeps } from '../auth/sessions.js';
+import { requireSession } from './auth.js';
+import { runIdempotent, runIdempotentAsync } from '../board/idempotency.js';
+import { readEvents } from '../board/events.js';
+import { invalidIdError } from '../board/errors.js';
+import {
+  DECISION_KINDS,
+  createRun,
+  getRun,
+  listDecisions,
+  listPlanRevisions,
+  listQuestions,
+  transitionRun,
+  type DecisionKind,
+} from '../runs/store.js';
+import { answerRunQuestion, applyDecision, askRunQuestion, planRun } from '../runs/planner.js';
+import { invalidRunInputError, runNotFoundError } from '../runs/errors.js';
+import { loadProviderSettings, evaluateLocalOnlyRoute } from '../provider/settings.js';
+import { localOnlyDenialError, providerNotConfiguredError } from '../provider/errors.js';
+import type { RoleCallDeps } from '../provider/client.js';
+
+/** Body bounds (generous; the plan schema validates the semantics). */
+const MAX_GOAL_LENGTH = 2000;
+const MAX_QUESTION_LENGTH = 4000;
+const MAX_REASON_LENGTH = 2000;
+const MAX_DECISION_LENGTH = 100;
+const MAX_DIGEST_LENGTH = 200;
+const MAX_EXECUTABLE_LENGTH = 500;
+const MAX_ARGUMENT_LENGTH = 1000;
+const MAX_ARGUMENTS = 64;
+const MAX_WORKING_DIRECTORY_LENGTH = 500;
+const MAX_POLICY_LENGTH = 200;
+/** Query integer bound for the event cursor page size. */
+const MAX_EVENT_LIMIT = 1000;
+
+export interface RunRoutesOptions {
+  db: AppDatabase;
+  /** Injectable session clock (tests). */
+  sessionDeps?: SessionDeps;
+  /** Injectable mutation clock (tests). */
+  now?: () => Date;
+  /** Injectable provider-call deps (tests: fetchImpl/timeoutMs/apiKey). */
+  providerDeps?: RoleCallDeps;
+}
+
+interface IdParams {
+  Params: { id: string };
+}
+
+interface DecisionBody {
+  kind: string;
+  decision: string;
+  expectedRunVersion: number;
+  targetPlanRevision?: number;
+  targetDigest?: string;
+  reason?: string;
+  grant?: {
+    executable: string;
+    arguments: string[];
+    workingDirectory: string;
+    effectivePolicy: string;
+  };
+}
+
+/** The `x-csrf-token` header as a string (arrays/missing -> undefined). */
+function csrfHeader(request: FastifyRequest): string | undefined {
+  const value = request.headers[CSRF_HEADER_NAME];
+  return typeof value === 'string' ? value : undefined;
+}
+
+/** The `idempotency-key` header as a string (arrays/missing -> undefined). */
+function idempotencyKeyHeader(request: FastifyRequest): string | undefined {
+  const value = request.headers['idempotency-key'];
+  return typeof value === 'string' ? value : undefined;
+}
+
+/**
+ * Parse a positive-integer route id. Malformed ids never reach SQLite
+ * (typed 400 instead of a binding surprise).
+ */
+function parseIdParam(raw: string): number {
+  const id = Number(raw);
+  if (!Number.isSafeInteger(id) || id <= 0) {
+    throw invalidIdError(raw);
+  }
+  return id;
+}
+
+export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions): Promise<void> {
+  const { db } = opts;
+  const sessionDeps: SessionDeps = opts.sessionDeps ?? {};
+  const guard = requireSession(db, sessionDeps);
+
+  /**
+   * The acting user: the session record behind the (already admitted)
+   * cookie, re-read for the event/decision actor (board pattern).
+   */
+  function actorFor(request: FastifyRequest): string {
+    const token = request.cookies[SESSION_COOKIE_NAME];
+    if (token === undefined) {
+      throw authenticationRequiredError();
+    }
+    const verification = verifySession(db, token, sessionDeps);
+    if (!verification.valid) {
+      throw authenticationRequiredError();
+    }
+    const cred = loadCredentialByAccountId(db, verification.session.accountId);
+    if (cred === undefined) {
+      throw authenticationRequiredError();
+    }
+    return cred.username;
+  }
+
+  /** CSRF gate for one mutation (throws the typed 403). */
+  function assertCsrf(request: FastifyRequest): void {
+    if (!verifyCsrfToken(csrfHeader(request), request.cookies[CSRF_COOKIE_NAME])) {
+      throw csrfFailedError();
+    }
+  }
+
+  // --- POST /api/v1/runs: create a run for a card --------------------------
+  server.post<{ Body: { cardId: number; projectId: number; goal: string } }>(
+    '/api/v1/runs',
+    {
+      preHandler: guard,
+      schema: {
+        body: {
+          type: 'object' as const,
+          required: ['cardId', 'projectId', 'goal'] as const,
+          additionalProperties: false,
+          properties: {
+            cardId: { type: 'integer', minimum: 1 },
+            projectId: { type: 'integer', minimum: 1 },
+            goal: { type: 'string', minLength: 1, maxLength: MAX_GOAL_LENGTH },
+          },
+        },
+      },
+    },
+    async (request, reply: FastifyReply) => {
+      assertCsrf(request);
+      const key = idempotencyKeyHeader(request);
+      const actor = actorFor(request);
+      const body = request.body;
+      const outcome = runIdempotent(
+        db,
+        {
+          key,
+          resourceType: 'run.create',
+          intent: { cardId: body.cardId, projectId: body.projectId, goal: body.goal },
+          apply: () =>
+            createRun(
+              db,
+              { cardId: body.cardId, projectId: body.projectId, goal: body.goal },
+              { actor, now: opts.now },
+            ),
+        },
+        { now: opts.now },
+      );
+      return reply
+        .code(outcome.duplicate ? 200 : 201)
+        .send({ run: outcome.result, duplicate: outcome.duplicate });
+    },
+  );
+
+  // --- GET /api/v1/runs/:id: run detail (plan + questions + decisions) ----
+  server.get<IdParams>('/api/v1/runs/:id', { preHandler: guard }, async (request) => {
+    const id = parseIdParam(request.params.id);
+    const run = getRun(db, id);
+    if (run === undefined) {
+      throw runNotFoundError(id);
+    }
+    return {
+      run,
+      planRevisions: listPlanRevisions(db, id),
+      questions: listQuestions(db, id),
+      decisions: listDecisions(db, id),
+    };
+  });
+
+  // --- GET /api/v1/runs/:id/events: the per-run event stream --------------
+  server.get<{ Querystring: { after?: number; limit?: number }; Params: { id: string } }>(
+    '/api/v1/runs/:id/events',
+    {
+      preHandler: guard,
+      schema: {
+        querystring: {
+          type: 'object' as const,
+          additionalProperties: false,
+          properties: {
+            after: { type: 'integer', minimum: 0 },
+            limit: { type: 'integer', minimum: 1, maximum: MAX_EVENT_LIMIT },
+          },
+        },
+      },
+    },
+    async (request) => {
+      const id = parseIdParam(request.params.id);
+      const run = getRun(db, id);
+      if (run === undefined) {
+        throw runNotFoundError(id);
+      }
+      return readEvents(db, {
+        runId: id,
+        afterSeq: request.query.after ?? 0,
+        limit: request.query.limit,
+      });
+    },
+  );
+
+  // --- POST /api/v1/runs/:id/plan: run the planner flow --------------------
+  // ASYNC mutation: the coordinator role call runs OUTSIDE the writer
+  // transaction, so the ledger uses the claim-then-apply variant. The
+  // local-only policy is checked BEFORE any state change (a denial must
+  // not consume the run).
+  server.post<{
+    Body: { expectedStateVersion: number; localOnly?: boolean };
+    Params: { id: string };
+  }>(
+    '/api/v1/runs/:id/plan',
+    {
+      preHandler: guard,
+      schema: {
+        body: {
+          type: 'object' as const,
+          required: ['expectedStateVersion'] as const,
+          additionalProperties: false,
+          properties: {
+            expectedStateVersion: { type: 'integer', minimum: 0 },
+            localOnly: { type: 'boolean' },
+          },
+        },
+      },
+    },
+    async (request, reply: FastifyReply) => {
+      assertCsrf(request);
+      const key = idempotencyKeyHeader(request);
+      const actor = actorFor(request);
+      const runId = parseIdParam(request.params.id);
+      // Resource check first: an unknown run 404s regardless of the
+      // provider configuration state.
+      const existing = getRun(db, runId);
+      if (existing === undefined) {
+        throw runNotFoundError(runId);
+      }
+      const settings = loadProviderSettings(db);
+      if (settings === null) {
+        throw providerNotConfiguredError();
+      }
+      const body = request.body;
+      if (body.localOnly === true) {
+        const evaluation = evaluateLocalOnlyRoute(settings, 'coordinator');
+        if (!evaluation.allowed) {
+          throw localOnlyDenialError(evaluation.alias, evaluation.classification);
+        }
+      }
+      const outcome = await runIdempotentAsync(
+        db,
+        {
+          key,
+          resourceType: 'run.plan',
+          intent: {
+            runId,
+            expectedStateVersion: body.expectedStateVersion,
+            localOnly: body.localOnly ?? null,
+          },
+          apply: () =>
+            planRun(
+              db,
+              settings,
+              {
+                runId,
+                expectedStateVersion: body.expectedStateVersion,
+                ...(body.localOnly === undefined ? {} : { localOnly: body.localOnly }),
+              },
+              { actor, now: opts.now, ...opts.providerDeps },
+            ),
+        },
+        { now: opts.now },
+      );
+      return reply.code(200).send({ ...outcome.result, duplicate: outcome.duplicate });
+    },
+  );
+
+  // --- POST /api/v1/runs/:id/decisions: plan/command/acceptance decisions --
+  server.post<{ Body: DecisionBody; Params: { id: string } }>(
+    '/api/v1/runs/:id/decisions',
+    {
+      preHandler: guard,
+      schema: {
+        body: {
+          type: 'object' as const,
+          required: ['kind', 'decision', 'expectedRunVersion'] as const,
+          additionalProperties: false,
+          properties: {
+            kind: { type: 'string', enum: [...DECISION_KINDS] },
+            decision: { type: 'string', minLength: 1, maxLength: MAX_DECISION_LENGTH },
+            expectedRunVersion: { type: 'integer', minimum: 0 },
+            targetPlanRevision: { type: 'integer', minimum: 1 },
+            targetDigest: { type: 'string', maxLength: MAX_DIGEST_LENGTH },
+            reason: { type: 'string', maxLength: MAX_REASON_LENGTH },
+            grant: {
+              type: 'object',
+              additionalProperties: false,
+              required: ['executable', 'arguments', 'workingDirectory', 'effectivePolicy'] as const,
+              properties: {
+                executable: { type: 'string', minLength: 1, maxLength: MAX_EXECUTABLE_LENGTH },
+                arguments: {
+                  type: 'array',
+                  maxItems: MAX_ARGUMENTS,
+                  items: { type: 'string', minLength: 1, maxLength: MAX_ARGUMENT_LENGTH },
+                },
+                workingDirectory: {
+                  type: 'string',
+                  minLength: 1,
+                  maxLength: MAX_WORKING_DIRECTORY_LENGTH,
+                },
+                effectivePolicy: { type: 'string', minLength: 1, maxLength: MAX_POLICY_LENGTH },
+              },
+            },
+          },
+        },
+      },
+    },
+    async (request, reply: FastifyReply) => {
+      assertCsrf(request);
+      const key = idempotencyKeyHeader(request);
+      const actor = actorFor(request);
+      const runId = parseIdParam(request.params.id);
+      const body = request.body;
+      const outcome = runIdempotent(
+        db,
+        {
+          key,
+          resourceType: 'run.decision',
+          intent: {
+            runId,
+            kind: body.kind,
+            decision: body.decision,
+            expectedRunVersion: body.expectedRunVersion,
+            targetPlanRevision: body.targetPlanRevision ?? null,
+            targetDigest: body.targetDigest ?? null,
+            reason: body.reason ?? null,
+            grant:
+              body.grant === undefined
+                ? null
+                : {
+                    executable: body.grant.executable,
+                    arguments: body.grant.arguments,
+                    workingDirectory: body.grant.workingDirectory,
+                    effectivePolicy: body.grant.effectivePolicy,
+                  },
+          },
+          apply: () =>
+            applyDecision(
+              db,
+              {
+                runId,
+                kind: body.kind as DecisionKind,
+                decision: body.decision,
+                expectedRunVersion: body.expectedRunVersion,
+                ...(body.targetPlanRevision === undefined
+                  ? {}
+                  : { targetPlanRevision: body.targetPlanRevision }),
+                ...(body.targetDigest === undefined ? {} : { targetDigest: body.targetDigest }),
+                ...(body.reason === undefined ? {} : { reason: body.reason }),
+                ...(body.grant === undefined
+                  ? {}
+                  : {
+                      grant: {
+                        executable: body.grant.executable,
+                        arguments: [...body.grant.arguments],
+                        workingDirectory: body.grant.workingDirectory,
+                        effectivePolicy: body.grant.effectivePolicy,
+                      },
+                    }),
+              },
+              { actor, now: opts.now },
+            ),
+        },
+        { now: opts.now },
+      );
+      return reply.code(200).send({
+        decision: outcome.result.decision,
+        run: outcome.result.run,
+        transition: outcome.result.transition,
+        duplicate: outcome.duplicate,
+      });
+    },
+  );
+
+  // --- POST /api/v1/runs/:id/questions: ask a blocking question ------------
+  server.post<{
+    Body: { planRevisionId: number; question: string; expectedStateVersion: number };
+    Params: { id: string };
+  }>(
+    '/api/v1/runs/:id/questions',
+    {
+      preHandler: guard,
+      schema: {
+        body: {
+          type: 'object' as const,
+          required: ['planRevisionId', 'question', 'expectedStateVersion'] as const,
+          additionalProperties: false,
+          properties: {
+            planRevisionId: { type: 'integer', minimum: 1 },
+            question: { type: 'string', minLength: 1, maxLength: MAX_QUESTION_LENGTH },
+            expectedStateVersion: { type: 'integer', minimum: 0 },
+          },
+        },
+      },
+    },
+    async (request, reply: FastifyReply) => {
+      assertCsrf(request);
+      const key = idempotencyKeyHeader(request);
+      const actor = actorFor(request);
+      const runId = parseIdParam(request.params.id);
+      const body = request.body;
+      const outcome = runIdempotent(
+        db,
+        {
+          key,
+          resourceType: 'run.question.ask',
+          intent: {
+            runId,
+            planRevisionId: body.planRevisionId,
+            question: body.question,
+            expectedStateVersion: body.expectedStateVersion,
+          },
+          apply: () =>
+            askRunQuestion(
+              db,
+              {
+                runId,
+                planRevisionId: body.planRevisionId,
+                question: body.question,
+                expectedStateVersion: body.expectedStateVersion,
+              },
+              { actor, now: opts.now },
+            ),
+        },
+        { now: opts.now },
+      );
+      return reply.code(outcome.duplicate ? 200 : 201).send({
+        question: outcome.result.question,
+        run: outcome.result.run,
+        duplicate: outcome.duplicate,
+      });
+    },
+  );
+
+  // --- POST /api/v1/runs/:id/questions/:questionId/answer ------------------
+  server.post<{
+    Body: { answer: string; expectedStateVersion: number };
+    Params: { id: string; questionId: string };
+  }>(
+    '/api/v1/runs/:id/questions/:questionId/answer',
+    {
+      preHandler: guard,
+      schema: {
+        body: {
+          type: 'object' as const,
+          required: ['answer', 'expectedStateVersion'] as const,
+          additionalProperties: false,
+          properties: {
+            answer: { type: 'string', minLength: 1, maxLength: MAX_QUESTION_LENGTH },
+            expectedStateVersion: { type: 'integer', minimum: 0 },
+          },
+        },
+      },
+    },
+    async (request, reply: FastifyReply) => {
+      assertCsrf(request);
+      const key = idempotencyKeyHeader(request);
+      const actor = actorFor(request);
+      const runId = parseIdParam(request.params.id);
+      const questionId = parseIdParam(request.params.questionId);
+      const body = request.body;
+      const outcome = runIdempotent(
+        db,
+        {
+          key,
+          resourceType: 'run.question.answer',
+          intent: {
+            runId,
+            questionId,
+            answer: body.answer,
+            expectedStateVersion: body.expectedStateVersion,
+          },
+          apply: () =>
+            answerRunQuestion(
+              db,
+              {
+                runId,
+                questionId,
+                answer: body.answer,
+                expectedStateVersion: body.expectedStateVersion,
+              },
+              { actor, now: opts.now },
+            ),
+        },
+        { now: opts.now },
+      );
+      return reply.code(200).send({
+        question: outcome.result.question,
+        run: outcome.result.run,
+        duplicate: outcome.duplicate,
+      });
+    },
+  );
+
+  // --- POST /api/v1/runs/:id/cancel ----------------------------------------
+  server.post<{ Body: { expectedStateVersion: number; reason?: string }; Params: { id: string } }>(
+    '/api/v1/runs/:id/cancel',
+    {
+      preHandler: guard,
+      schema: {
+        body: {
+          type: 'object' as const,
+          required: ['expectedStateVersion'] as const,
+          additionalProperties: false,
+          properties: {
+            expectedStateVersion: { type: 'integer', minimum: 0 },
+            reason: { type: 'string', maxLength: MAX_REASON_LENGTH },
+          },
+        },
+      },
+    },
+    async (request, reply: FastifyReply) => {
+      assertCsrf(request);
+      const key = idempotencyKeyHeader(request);
+      const actor = actorFor(request);
+      const runId = parseIdParam(request.params.id);
+      const body = request.body;
+      const outcome = runIdempotent(
+        db,
+        {
+          key,
+          resourceType: 'run.cancel',
+          intent: {
+            runId,
+            expectedStateVersion: body.expectedStateVersion,
+            reason: body.reason ?? null,
+          },
+          apply: () =>
+            transitionRun(
+              db,
+              runId,
+              {
+                to: 'cancelled',
+                expectedStateVersion: body.expectedStateVersion,
+                ...(body.reason === undefined ? {} : { reason: body.reason }),
+              },
+              { actor, now: opts.now },
+            ),
+        },
+        { now: opts.now },
+      );
+      return reply.code(200).send({ run: outcome.result, duplicate: outcome.duplicate });
+    },
+  );
+
+  // --- POST /api/v1/runs/:id/resume ----------------------------------------
+  // Resumes a PAUSED run to its recorded resume state (the lifecycle
+  // table resolves the dynamic paused edge).
+  server.post<{ Body: { expectedStateVersion: number }; Params: { id: string } }>(
+    '/api/v1/runs/:id/resume',
+    {
+      preHandler: guard,
+      schema: {
+        body: {
+          type: 'object' as const,
+          required: ['expectedStateVersion'] as const,
+          additionalProperties: false,
+          properties: {
+            expectedStateVersion: { type: 'integer', minimum: 0 },
+          },
+        },
+      },
+    },
+    async (request, reply: FastifyReply) => {
+      assertCsrf(request);
+      const key = idempotencyKeyHeader(request);
+      const actor = actorFor(request);
+      const runId = parseIdParam(request.params.id);
+      const body = request.body;
+      const outcome = runIdempotent(
+        db,
+        {
+          key,
+          resourceType: 'run.resume',
+          intent: { runId, expectedStateVersion: body.expectedStateVersion },
+          apply: () => {
+            const run = getRun(db, runId);
+            if (run === undefined) {
+              throw runNotFoundError(runId);
+            }
+            if (run.state !== 'paused') {
+              throw invalidRunInputError('only a paused run can be resumed');
+            }
+            if (run.resumeState === null) {
+              throw invalidRunInputError('the paused run has no recorded resume state');
+            }
+            return transitionRun(
+              db,
+              runId,
+              { to: run.resumeState, expectedStateVersion: body.expectedStateVersion },
+              { actor, now: opts.now },
+            );
+          },
+        },
+        { now: opts.now },
+      );
+      return reply.code(200).send({ run: outcome.result, duplicate: outcome.duplicate });
+    },
+  );
+}

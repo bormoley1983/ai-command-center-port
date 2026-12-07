@@ -74,3 +74,23 @@ export function providerNotConfiguredError(): ProviderError {
     'Provider settings are not configured. Save an endpoint configuration first.',
   );
 }
+
+/**
+ * A role call failed at the transport level (unreachable, timed out,
+ * upstream auth failure, HTTP error, malformed or schema-invalid
+ * response). Typed 502: provider failure, recorded separately from
+ * worker/reviewer findings, never surfaced as content. The F0 envelope
+ * maps 5xx to a generic retryable message (no internals leak).
+ */
+export function providerCallError(reason: string): ProviderError {
+  return new ProviderError(502, `Provider call failed: ${reason}`);
+}
+
+/**
+ * A role call payload (or the provider's response) exceeds a bound
+ * (spec: "Bound individual tool requests and payload sizes"). Typed
+ * 400 — a caller/input problem, not a provider outage.
+ */
+export function providerPayloadError(reason: string): ProviderError {
+  return new ProviderError(400, `Provider payload bound exceeded: ${reason}`);
+}

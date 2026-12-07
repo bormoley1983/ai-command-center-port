@@ -29,7 +29,11 @@
 import { createHash } from 'node:crypto';
 import type { AppDatabase } from '../db/database.js';
 import { withWriteTransaction } from '../db/transaction.js';
-import { idempotencyConflictError, invalidIdempotencyKeyError } from './errors.js';
+import {
+  idempotencyConflictError,
+  idempotencyInProgressError,
+  invalidIdempotencyKeyError,
+} from './errors.js';
 
 /** Idempotency keys are bounded (the spike schema used 128; keep it). */
 export const MAX_IDEMPOTENCY_KEY_LENGTH = 128;
@@ -59,8 +63,12 @@ export function intentHash(intent: unknown): string {
 }
 
 export interface RunIdempotentInput<T> {
-  /** Client-supplied idempotency key (bounded, non-empty). */
-  key: string;
+  /**
+   * Client-supplied idempotency key (non-empty, bounded). Missing
+   * (undefined) keys are refused by the same validation as empty ones
+   * (typed 400) — routes pass the header value through unchanged.
+   */
+  key: string | undefined;
   /** What resource kind this mutation targets (ledger metadata). */
   resourceType: string;
   /** The mutation intent — canonicalized + hashed to bind the key. */
@@ -145,4 +153,115 @@ export function runIdempotent<T>(
       );
     return { result, duplicate: false };
   });
+}
+
+/**
+ * Sentinel for a claimed-but-unfinished async mutation. It can never
+ * collide with a stored result: results are JSON documents (always
+ * starting with '{' or '['), the sentinel is a bare word.
+ */
+const PENDING_SENTINEL = '__idempotency_pending__';
+
+export interface RunIdempotentAsyncInput<T> {
+  /**
+   * Client-supplied idempotency key (non-empty, bounded). Missing
+   * (undefined) keys are refused by the same validation as empty ones
+   * (typed 400).
+   */
+  key: string | undefined;
+  /** What resource kind this mutation targets (ledger metadata). */
+  resourceType: string;
+  /** The mutation intent — canonicalized + hashed to bind the key. */
+  intent: unknown;
+  /**
+   * The mutation. May await I/O (e.g. a provider role call) and
+   * therefore CANNOT run inside the writer transaction. It is invoked
+   * AT MOST ONCE per key:
+   * - Phase 1 (transaction): claim the key with a pending placeholder
+   *   (the writer lock serializes claims — exactly one caller claims);
+   *   an existing completed row replays the original result, a pending
+   *   row is in progress (typed 409), an intent mismatch is a typed 409.
+   * - Phase 2: `apply` runs OUTSIDE the transaction; on failure the
+   *   claim is released (a failed attempt never applied — a retry may
+   *   apply).
+   * - Phase 3 (transaction): the placeholder becomes the stored result.
+   */
+  apply: () => Promise<T>;
+}
+
+/**
+ * Async-capable variant of `runIdempotent` for mutations whose apply
+ * performs I/O between the ledger write and the result (the F3 plan
+ * flow: a provider role call cannot run inside the SQLite writer
+ * transaction). Same contract as the sync variant: identical intent +
+ * key replays the original result; conflicting reuse or an in-flight
+ * claim is a typed 409; a failed apply records nothing.
+ */
+export async function runIdempotentAsync<T>(
+  app: AppDatabase,
+  input: RunIdempotentAsyncInput<T>,
+  deps: RunIdempotentDeps = {},
+): Promise<IdempotencyOutcome<T>> {
+  const key = input.key;
+  if (typeof key !== 'string' || key.trim() === '' || key.length > MAX_IDEMPOTENCY_KEY_LENGTH) {
+    throw invalidIdempotencyKeyError();
+  }
+  const hash = intentHash(input.intent);
+
+  // Phase 1: claim the key (or replay / conflict / in-progress).
+  const claim = withWriteTransaction(app, () => {
+    const existing = app
+      .statement<LedgerRow>(
+        'SELECT intent_hash AS intentHash, result FROM idempotency_keys WHERE key = ?',
+      )
+      .get(key);
+    if (existing !== undefined) {
+      if (existing.intentHash !== hash) {
+        throw idempotencyConflictError();
+      }
+      if (existing.result === PENDING_SENTINEL) {
+        throw idempotencyInProgressError();
+      }
+      return { claimed: false as const, result: JSON.parse(existing.result) as T };
+    }
+    app
+      .statement(
+        `INSERT INTO idempotency_keys (key, intent_hash, resource_type, result, created_at)
+         VALUES (?, ?, ?, ?, ?)`,
+      )
+      .run(
+        key,
+        hash,
+        input.resourceType,
+        PENDING_SENTINEL,
+        (deps.now?.() ?? new Date()).toISOString(),
+      );
+    return { claimed: true as const };
+  });
+  if (!claim.claimed) {
+    return { result: claim.result, duplicate: true };
+  }
+
+  // Phase 2: apply OUTSIDE the transaction (I/O allowed).
+  let result: T;
+  try {
+    result = await input.apply();
+  } catch (error) {
+    // A failed attempt never applied: release the claim so a retry with
+    // the same key + intent may apply.
+    withWriteTransaction(app, () => {
+      app
+        .statement('DELETE FROM idempotency_keys WHERE key = ? AND result = ?')
+        .run(key, PENDING_SENTINEL);
+    });
+    throw error;
+  }
+
+  // Phase 3: the placeholder becomes the stored result.
+  withWriteTransaction(app, () => {
+    app
+      .statement('UPDATE idempotency_keys SET result = ? WHERE key = ? AND result = ?')
+      .run(JSON.stringify(result), key, PENDING_SENTINEL);
+  });
+  return { result, duplicate: false };
 }
