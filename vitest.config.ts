@@ -22,8 +22,18 @@ export default defineConfig({
     // Playwright specs live in tests/e2e (main suite) and tests/e2e-dev
     // (dev-mode check, playwright.dev.config.ts); they run under
     // `npm run test:e2e` / `npm run test:e2e:dev` — keep them out of the
-    // vitest run.
-    exclude: ['tests/e2e/**', 'tests/e2e-dev/**', 'node_modules/**', 'dist/**'],
+    // vitest run. The node_modules pattern must match at ANY depth
+    // (`**/`): a root-level-only pattern leaks nested node_modules (e.g.
+    // an agent-work directory's own project dependencies) into test
+    // discovery. `.agent-work/` is the gitignored agent workdir — it is
+    // never project code.
+    exclude: [
+      'tests/e2e/**',
+      'tests/e2e-dev/**',
+      '**/node_modules/**',
+      '**/dist/**',
+      '.agent-work/**',
+    ],
     coverage: {
       provider: 'v8',
       reporter: ['text', 'json', 'json-summary', 'html', 'lcov'],
