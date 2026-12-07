@@ -219,6 +219,16 @@ function routeFetch(): (input: unknown, init?: RequestInit) => Promise<Response>
       return ok(page);
     }
 
+    // F3.5 runs endpoints: these board tests predate the runs panel, so
+    // the panel's loads resolve to an empty list (its "No runs yet"
+    // state) — the card screen must keep rendering without runs data.
+    if (url.startsWith('/api/v1/runs?')) {
+      return ok({ runs: [] });
+    }
+    if (url.match(/^\/api\/v1\/runs\/\d+$/)) {
+      return envelope(404, { code: 'not_found', message: 'Run not found' });
+    }
+
     return ok({});
   };
 }

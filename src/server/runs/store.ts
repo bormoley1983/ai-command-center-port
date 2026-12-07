@@ -1,0 +1,964 @@
+/**
+ * Run store (F3 durable run state).
+ *
+ * Technical specification: "Keep card and run identities separate so
+ * retries preserve prior outcomes"; "Write state and events together";
+ * "Record the resume state and reason for each blocker"; the Plan
+ * revision / Decision / Event record contracts ("Run and provider
+ * contracts"). This module is the only database surface for runs,
+ * plan revisions, blocked questions and decisions:
+ *
+ * - createRun / transitionRun / savePlanRevision / freezePlanRevision /
+ *   addQuestion / answerQuestion / recordDecision write their row AND
+ *   their event in ONE transaction (the F2 card-store pattern).
+ * - transitionRun enforces the lifecycle transition table
+ *   (runs/lifecycle.ts) AND the expected state version (typed 409 on
+ *   stale — "approvals for old revisions do not start extra work",
+ *   M0-03). Entering `paused` requires the resume state; leaving a
+ *   blocker clears the recorded resume fields (the columns mirror the
+ *   CURRENT blocker; the events keep the history).
+ * - recordDecision checks the expected RUN version before recording
+ *   (spec: "Decision ... expected run version"), binds command grants
+ *   (executable, arguments, working directory identity, effective
+ *   policy) and records the decision with an explicit outcome.
+ * - Plan revisions are numbered per run (max+1), pinned to
+ *   PLAN_SCHEMA_VERSION (U3 explicit versioning) and FREEZABLE: an
+ *   approved revision is frozen and never edited (the store offers no
+ *   edit path at all — a new revision supersedes).
+ * - Events are run-scoped (`events.run_id`, migration v6); board
+ *   events keep run_id NULL and the global seq remains the cursor
+ *   basis for both streams.
+ *
+ * Idempotency is layered ON TOP by the route/service layer
+ * (runIdempotent) — the store itself is the plain mutation, the same
+ * split as the F2 board store.
+ */
+import { randomUUID } from 'node:crypto';
+import type { AppDatabase } from '../db/database.js';
+import { withWriteTransaction } from '../db/transaction.js';
+import { appendEvent } from '../board/events.js';
+import { cardNotFoundError, projectNotFoundError } from '../board/errors.js';
+import {
+  PLAN_SCHEMA_VERSION,
+  type PlannedCommand,
+  type PlanRevisionInput,
+  type WritePlanStep,
+} from './plan-schema.js';
+import { canRunTransition, isBlockerRunState, isRunState, type RunState } from './lifecycle.js';
+import {
+  invalidDecisionError,
+  invalidRunInputError,
+  invalidRunStateError,
+  missingResumeStateError,
+  invalidRunTransitionError,
+  planRevisionConflictError,
+  planRevisionNotFoundError,
+  questionNotFoundError,
+  questionStateConflictError,
+  runNotFoundError,
+  staleRunVersionError,
+} from './errors.js';
+
+// ---------------------------------------------------------------------------
+// Records
+// ---------------------------------------------------------------------------
+
+export interface RunRecord {
+  id: number;
+  cardId: number;
+  projectId: number;
+  goal: string;
+  state: RunState;
+  stateVersion: number;
+  resumeState: RunState | null;
+  resumeReason: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface PlanRevisionRecord {
+  id: number;
+  runId: number;
+  revision: number;
+  schemaVersion: number;
+  goal: string;
+  steps: WritePlanStep[];
+  roleAssignments: PlanRevisionInput['roleAssignments'];
+  readScope: string[];
+  commands: PlannedCommand[];
+  createdAt: string;
+  frozen: boolean;
+  frozenAt: string | null;
+}
+
+export const QUESTION_STATES = ['open', 'answered', 'superseded'] as const;
+export type QuestionState = (typeof QUESTION_STATES)[number];
+
+export interface QuestionRecord {
+  id: number;
+  runId: number;
+  planRevisionId: number;
+  question: string;
+  askedAt: string;
+  answeredAt: string | null;
+  answer: string | null;
+  state: QuestionState;
+}
+
+export const DECISION_KINDS = ['plan', 'command', 'question', 'acceptance'] as const;
+export type DecisionKind = (typeof DECISION_KINDS)[number];
+
+export const DECISION_OUTCOMES = ['recorded', 'denied', 'expired', 'superseded'] as const;
+export type DecisionOutcome = (typeof DECISION_OUTCOMES)[number];
+
+export interface DecisionRecord {
+  id: string;
+  runId: number;
+  actor: string;
+  kind: DecisionKind;
+  decision: string;
+  targetPlanRevision: number | null;
+  targetDigest: string | null;
+  expectedRunVersion: number;
+  reason: string | null;
+  createdAt: string;
+  outcome: DecisionOutcome;
+  /** Command-grant bindings (spec: grants bind executable, arguments, working directory identity and effective policy). */
+  executable: string | null;
+  arguments: string[] | null;
+  workingDirectory: string | null;
+  effectivePolicy: string | null;
+}
+
+export interface RunDeps {
+  /** Who performs the mutation (recorded on the event / decision). */
+  actor: string;
+  now?: () => Date;
+}
+
+// ---------------------------------------------------------------------------
+// Rows
+// ---------------------------------------------------------------------------
+
+interface RunRow {
+  id: number;
+  cardId: number;
+  projectId: number;
+  goal: string;
+  state: string;
+  stateVersion: number;
+  resumeState: string | null;
+  resumeReason: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+const RUN_SELECT = `
+  SELECT id, card_id AS cardId, project_id AS projectId, goal, state,
+         state_version AS stateVersion, resume_state AS resumeState,
+         resume_reason AS resumeReason, created_at AS createdAt,
+         updated_at AS updatedAt
+  FROM runs
+`;
+
+interface PlanRevisionRow {
+  id: number;
+  runId: number;
+  revision: number;
+  schemaVersion: number;
+  goal: string;
+  stepsJson: string;
+  roleAssignmentsJson: string;
+  readScopeJson: string;
+  commandsJson: string;
+  createdAt: string;
+  frozen: number;
+  frozenAt: string | null;
+}
+
+const PLAN_REVISION_SELECT = `
+  SELECT id, run_id AS runId, revision, schema_version AS schemaVersion,
+         goal, steps_json AS stepsJson,
+         role_assignments_json AS roleAssignmentsJson,
+         read_scope_json AS readScopeJson, commands_json AS commandsJson,
+         created_at AS createdAt, frozen, frozen_at AS frozenAt
+  FROM plan_revisions
+`;
+
+interface QuestionRow {
+  id: number;
+  runId: number;
+  planRevisionId: number;
+  question: string;
+  askedAt: string;
+  answeredAt: string | null;
+  answer: string | null;
+  state: string;
+}
+
+const QUESTION_SELECT = `
+  SELECT id, run_id AS runId, plan_revision_id AS planRevisionId,
+         question, asked_at AS askedAt, answered_at AS answeredAt,
+         answer, state
+  FROM run_questions
+`;
+
+interface DecisionRow {
+  id: string;
+  runId: number;
+  actor: string;
+  kind: string;
+  decision: string;
+  targetPlanRevision: number | null;
+  targetDigest: string | null;
+  expectedRunVersion: number;
+  reason: string | null;
+  createdAt: string;
+  outcome: string;
+  executable: string | null;
+  argumentsJson: string | null;
+  workingDirectory: string | null;
+  effectivePolicy: string | null;
+}
+
+const DECISION_SELECT = `
+  SELECT id, run_id AS runId, actor, kind, decision,
+         target_plan_revision AS targetPlanRevision,
+         target_digest AS targetDigest,
+         expected_run_version AS expectedRunVersion, reason,
+         created_at AS createdAt, outcome, executable,
+         arguments_json AS argumentsJson,
+         working_directory AS workingDirectory,
+         effective_policy AS effectivePolicy
+  FROM run_decisions
+`;
+
+function rowToRun(row: RunRow): RunRecord {
+  return {
+    id: row.id,
+    cardId: row.cardId,
+    projectId: row.projectId,
+    goal: row.goal,
+    state: row.state as RunState,
+    stateVersion: row.stateVersion,
+    resumeState: row.resumeState === null ? null : (row.resumeState as RunState),
+    resumeReason: row.resumeReason,
+    createdAt: row.createdAt,
+    updatedAt: row.updatedAt,
+  };
+}
+
+function rowToPlanRevision(row: PlanRevisionRow): PlanRevisionRecord {
+  return {
+    id: row.id,
+    runId: row.runId,
+    revision: row.revision,
+    schemaVersion: row.schemaVersion,
+    goal: row.goal,
+    steps: JSON.parse(row.stepsJson) as WritePlanStep[],
+    roleAssignments: JSON.parse(row.roleAssignmentsJson) as PlanRevisionInput['roleAssignments'],
+    readScope: JSON.parse(row.readScopeJson) as string[],
+    commands: JSON.parse(row.commandsJson) as PlannedCommand[],
+    createdAt: row.createdAt,
+    frozen: row.frozen === 1,
+    frozenAt: row.frozenAt,
+  };
+}
+
+function rowToQuestion(row: QuestionRow): QuestionRecord {
+  return {
+    id: row.id,
+    runId: row.runId,
+    planRevisionId: row.planRevisionId,
+    question: row.question,
+    askedAt: row.askedAt,
+    answeredAt: row.answeredAt,
+    answer: row.answer,
+    state: row.state as QuestionState,
+  };
+}
+
+function rowToDecision(row: DecisionRow): DecisionRecord {
+  return {
+    id: row.id,
+    runId: row.runId,
+    actor: row.actor,
+    kind: row.kind as DecisionKind,
+    decision: row.decision,
+    targetPlanRevision: row.targetPlanRevision,
+    targetDigest: row.targetDigest,
+    expectedRunVersion: row.expectedRunVersion,
+    reason: row.reason,
+    createdAt: row.createdAt,
+    outcome: row.outcome as DecisionOutcome,
+    executable: row.executable,
+    arguments: row.argumentsJson === null ? null : (JSON.parse(row.argumentsJson) as string[]),
+    workingDirectory: row.workingDirectory,
+    effectivePolicy: row.effectivePolicy,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Runs
+// ---------------------------------------------------------------------------
+
+export interface CreateRunInput {
+  cardId: number;
+  projectId: number;
+  goal: string;
+}
+
+/**
+ * Create a run for a card in an existing project (state 'draft').
+ * The run row and its `run.created` event are written in one
+ * transaction. Throws RunError/BoardError (400 empty goal, 404 unknown
+ * card/project).
+ */
+export function createRun(app: AppDatabase, input: CreateRunInput, deps: RunDeps): RunRecord {
+  const goal = input.goal.trim();
+  if (goal === '') {
+    throw invalidRunInputError('goal must not be empty');
+  }
+  const now = (deps.now?.() ?? new Date()).toISOString();
+
+  return withWriteTransaction(app, () => {
+    const card = app
+      .statement<{ id: number }>('SELECT id FROM cards WHERE id = ?')
+      .get(input.cardId);
+    if (card === undefined) {
+      throw cardNotFoundError(input.cardId);
+    }
+    const project = app
+      .statement<{ id: number }>('SELECT id FROM projects WHERE id = ?')
+      .get(input.projectId);
+    if (project === undefined) {
+      throw projectNotFoundError(input.projectId);
+    }
+    const result = app
+      .statement(
+        `INSERT INTO runs (card_id, project_id, goal, state, state_version, created_at, updated_at)
+         VALUES (?, ?, ?, 'draft', 1, ?, ?)`,
+      )
+      .run(input.cardId, input.projectId, goal, now, now);
+    const runId = Number(result.lastInsertRowid);
+    appendEvent(
+      app,
+      {
+        type: 'run.created',
+        actor: deps.actor,
+        runId,
+        payload: {
+          runId,
+          cardId: input.cardId,
+          projectId: input.projectId,
+          goal,
+          state: 'draft',
+        },
+      },
+      { now: deps.now },
+    );
+    return {
+      id: runId,
+      cardId: input.cardId,
+      projectId: input.projectId,
+      goal,
+      state: 'draft' as const,
+      stateVersion: 1,
+      resumeState: null,
+      resumeReason: null,
+      createdAt: now,
+      updatedAt: now,
+    };
+  });
+}
+
+/** One run by id, or undefined. */
+export function getRun(app: AppDatabase, runId: number): RunRecord | undefined {
+  const row = app.statement<RunRow>(`${RUN_SELECT} WHERE id = ?`).get(runId);
+  return row === undefined ? undefined : rowToRun(row);
+}
+
+/** All runs of a card (retry history — "retries preserve prior outcomes"). */
+export function listRunsForCard(app: AppDatabase, cardId: number): RunRecord[] {
+  const rows = app.statement<RunRow>(`${RUN_SELECT} WHERE card_id = ? ORDER BY id`).all(cardId);
+  return rows.map(rowToRun);
+}
+
+/**
+ * The reason a run entered `failed` (F3 review P3, gap 12): the reason
+ * recorded on the run's `run.transitioned` event for the `failed`
+ * transition — the provider failure message. It is PERSISTED with the
+ * event, so reopening a failed run recovers the actionable reason
+ * (it must not live only in component state, which a reselect or a
+ * remount would drop). `failed` is terminal, so at most one such event
+ * exists; the scan is defensive. Returns null when the run never
+ * failed (or the event carried no reason).
+ */
+export function getRunFailureReason(app: AppDatabase, runId: number): string | null {
+  const rows = app
+    .statement<{ payload: string }>(
+      `SELECT payload FROM events WHERE run_id = ? AND type = 'run.transitioned' ORDER BY seq`,
+    )
+    .all(runId);
+  for (const row of rows) {
+    const payload = JSON.parse(row.payload) as { to?: unknown; reason?: unknown };
+    if (payload.to === 'failed' && typeof payload.reason === 'string') {
+      return payload.reason;
+    }
+  }
+  return null;
+}
+
+export interface TransitionRunInput {
+  to: RunState;
+  /** The state version the caller read; a mismatch is a typed 409. */
+  expectedStateVersion: number;
+  /** Required when entering `paused` (and allowed for blockers). */
+  resumeState?: RunState;
+  resumeReason?: string;
+  /** Recorded on the event (trigger/decision reference). */
+  reason?: string;
+}
+
+/**
+ * Transition a run's lifecycle state: enforce the transition table
+ * (runs/lifecycle.ts), the expected state version (typed 409), the
+ * paused resume-state requirement, bump the version and write the
+ * `run.transitioned` event — all in one transaction.
+ */
+export function transitionRun(
+  app: AppDatabase,
+  runId: number,
+  input: TransitionRunInput,
+  deps: RunDeps,
+): RunRecord {
+  if (!isRunState(input.to)) {
+    throw invalidRunStateError(input.to);
+  }
+  if (input.to === 'paused' && input.resumeState === undefined) {
+    throw missingResumeStateError('paused');
+  }
+  if (input.resumeState !== undefined && !isRunState(input.resumeState)) {
+    throw invalidRunInputError(`unknown resume state: ${input.resumeState}`);
+  }
+  const now = (deps.now?.() ?? new Date()).toISOString();
+
+  return withWriteTransaction(app, () => {
+    const row = app.statement<RunRow>(`${RUN_SELECT} WHERE id = ?`).get(runId);
+    if (row === undefined) {
+      throw runNotFoundError(runId);
+    }
+    if (input.expectedStateVersion !== row.stateVersion) {
+      throw staleRunVersionError(input.expectedStateVersion, row.stateVersion);
+    }
+    const from = row.state as RunState;
+    const context = { resumeState: row.resumeState as RunState | null };
+    if (!canRunTransition(from, input.to, context)) {
+      throw invalidRunTransitionError(from, input.to);
+    }
+    const nextVersion = row.stateVersion + 1;
+    // The resume columns mirror the CURRENT blocker: entering a blocker
+    // records them, leaving one clears them (events keep the history).
+    const enteringBlocker = isBlockerRunState(input.to);
+    const nextResumeState = enteringBlocker
+      ? (input.resumeState ?? (from === 'paused' ? context.resumeState : null))
+      : null;
+    const nextResumeReason = enteringBlocker ? (input.resumeReason ?? null) : null;
+
+    const updated = app
+      .statement(
+        `UPDATE runs
+         SET state = ?, state_version = ?, resume_state = ?, resume_reason = ?, updated_at = ?
+         WHERE id = ? AND state_version = ?`,
+      )
+      .run(input.to, nextVersion, nextResumeState, nextResumeReason, now, runId, row.stateVersion);
+    if (Number(updated.changes) !== 1) {
+      // Re-check failed under the write lock — a logic bug; fail loudly.
+      throw staleRunVersionError(input.expectedStateVersion, row.stateVersion);
+    }
+
+    appendEvent(
+      app,
+      {
+        type: 'run.transitioned',
+        actor: deps.actor,
+        runId,
+        payload: {
+          runId,
+          from,
+          to: input.to,
+          stateVersion: nextVersion,
+          ...(input.reason === undefined ? {} : { reason: input.reason }),
+          ...(nextResumeState === null ? {} : { resumeState: nextResumeState }),
+          ...(nextResumeReason === null ? {} : { resumeReason: nextResumeReason }),
+        },
+      },
+      { now: deps.now },
+    );
+
+    return {
+      ...rowToRun(row),
+      state: input.to,
+      stateVersion: nextVersion,
+      resumeState: nextResumeState,
+      resumeReason: nextResumeReason,
+      updatedAt: now,
+    };
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Plan revisions
+// ---------------------------------------------------------------------------
+
+export interface SavePlanRevisionInput {
+  runId: number;
+  plan: PlanRevisionInput;
+}
+
+/**
+ * Persist a new plan revision for a run (numbered max+1, pinned to
+ * PLAN_SCHEMA_VERSION, unfrozen). The revision row and its
+ * `plan.revision-submitted` event are written in one transaction.
+ * Frozen revisions are never edited — a new revision supersedes
+ * ("Freeze an approved revision").
+ */
+export function savePlanRevision(
+  app: AppDatabase,
+  input: SavePlanRevisionInput,
+  deps: RunDeps,
+): PlanRevisionRecord {
+  const now = (deps.now?.() ?? new Date()).toISOString();
+
+  return withWriteTransaction(app, () => {
+    const run = app.statement<{ id: number }>('SELECT id FROM runs WHERE id = ?').get(input.runId);
+    if (run === undefined) {
+      throw runNotFoundError(input.runId);
+    }
+    const nextRow = app
+      .statement<{ maxRevision: number | null }>(
+        'SELECT MAX(revision) AS maxRevision FROM plan_revisions WHERE run_id = ?',
+      )
+      .get(input.runId);
+    const revision = (nextRow?.maxRevision ?? 0) + 1;
+    const result = app
+      .statement(
+        `INSERT INTO plan_revisions
+           (run_id, revision, schema_version, goal, steps_json,
+            role_assignments_json, read_scope_json, commands_json, created_at, frozen)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0)`,
+      )
+      .run(
+        input.runId,
+        revision,
+        PLAN_SCHEMA_VERSION,
+        input.plan.goal,
+        JSON.stringify(input.plan.steps),
+        JSON.stringify(input.plan.roleAssignments),
+        JSON.stringify(input.plan.readScope),
+        JSON.stringify(input.plan.commands),
+        now,
+      );
+    const revisionId = Number(result.lastInsertRowid);
+    appendEvent(
+      app,
+      {
+        type: 'plan.revision-submitted',
+        actor: deps.actor,
+        runId: input.runId,
+        payload: {
+          runId: input.runId,
+          revision,
+          schemaVersion: PLAN_SCHEMA_VERSION,
+          goal: input.plan.goal,
+          stepCount: input.plan.steps.length,
+          commandCount: input.plan.commands.length,
+        },
+      },
+      { now: deps.now },
+    );
+    return {
+      id: revisionId,
+      runId: input.runId,
+      revision,
+      schemaVersion: PLAN_SCHEMA_VERSION,
+      goal: input.plan.goal,
+      steps: input.plan.steps,
+      roleAssignments: input.plan.roleAssignments,
+      readScope: input.plan.readScope,
+      commands: input.plan.commands,
+      createdAt: now,
+      frozen: false,
+      frozenAt: null,
+    };
+  });
+}
+
+/** One plan revision (run + revision), or undefined. */
+export function getPlanRevision(
+  app: AppDatabase,
+  runId: number,
+  revision: number,
+): PlanRevisionRecord | undefined {
+  const row = app
+    .statement<PlanRevisionRow>(`${PLAN_REVISION_SELECT} WHERE run_id = ? AND revision = ?`)
+    .get(runId, revision);
+  return row === undefined ? undefined : rowToPlanRevision(row);
+}
+
+/** All plan revisions of a run, in revision order. */
+export function listPlanRevisions(app: AppDatabase, runId: number): PlanRevisionRecord[] {
+  const rows = app
+    .statement<PlanRevisionRow>(`${PLAN_REVISION_SELECT} WHERE run_id = ? ORDER BY revision`)
+    .all(runId);
+  return rows.map(rowToPlanRevision);
+}
+
+/**
+ * Freeze an approved revision (idempotent: re-freezing keeps the
+ * original frozen_at and writes no second event). The freeze and its
+ * `plan.revision-frozen` event are written in one transaction.
+ */
+export function freezePlanRevision(
+  app: AppDatabase,
+  runId: number,
+  revision: number,
+  deps: RunDeps,
+): PlanRevisionRecord {
+  const now = (deps.now?.() ?? new Date()).toISOString();
+
+  return withWriteTransaction(app, () => {
+    const row = app
+      .statement<PlanRevisionRow>(`${PLAN_REVISION_SELECT} WHERE run_id = ? AND revision = ?`)
+      .get(runId, revision);
+    if (row === undefined) {
+      throw planRevisionNotFoundError(runId, revision);
+    }
+    if (row.frozen === 1) {
+      return rowToPlanRevision(row);
+    }
+    app
+      .statement('UPDATE plan_revisions SET frozen = 1, frozen_at = ? WHERE id = ?')
+      .run(now, row.id);
+    appendEvent(
+      app,
+      {
+        type: 'plan.revision-frozen',
+        actor: deps.actor,
+        runId,
+        payload: { runId, revision, frozenAt: now },
+      },
+      { now: deps.now },
+    );
+    return { ...rowToPlanRevision(row), frozen: true, frozenAt: now };
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Blocked questions
+// ---------------------------------------------------------------------------
+
+export interface AddQuestionInput {
+  runId: number;
+  planRevisionId: number;
+  question: string;
+}
+
+/**
+ * Ask a blocking question against a plan revision of the run. The
+ * question row and its `question.asked` event are written in one
+ * transaction.
+ */
+export function addQuestion(
+  app: AppDatabase,
+  input: AddQuestionInput,
+  deps: RunDeps,
+): QuestionRecord {
+  const question = input.question.trim();
+  if (question === '') {
+    throw invalidRunInputError('question must not be empty');
+  }
+  const now = (deps.now?.() ?? new Date()).toISOString();
+
+  return withWriteTransaction(app, () => {
+    const run = app.statement<{ id: number }>('SELECT id FROM runs WHERE id = ?').get(input.runId);
+    if (run === undefined) {
+      throw runNotFoundError(input.runId);
+    }
+    const revision = app
+      .statement<{ id: number; run_id: number }>(
+        'SELECT id, run_id FROM plan_revisions WHERE id = ?',
+      )
+      .get(input.planRevisionId);
+    if (revision?.run_id !== input.runId) {
+      throw planRevisionConflictError(
+        `Plan revision ${String(input.planRevisionId)} does not belong to run ${String(input.runId)}.`,
+      );
+    }
+    const result = app
+      .statement(
+        `INSERT INTO run_questions (run_id, plan_revision_id, question, asked_at, state)
+         VALUES (?, ?, ?, ?, 'open')`,
+      )
+      .run(input.runId, input.planRevisionId, question, now);
+    const questionId = Number(result.lastInsertRowid);
+    appendEvent(
+      app,
+      {
+        type: 'question.asked',
+        actor: deps.actor,
+        runId: input.runId,
+        payload: { runId: input.runId, questionId, planRevisionId: input.planRevisionId },
+      },
+      { now: deps.now },
+    );
+    return {
+      id: questionId,
+      runId: input.runId,
+      planRevisionId: input.planRevisionId,
+      question,
+      askedAt: now,
+      answeredAt: null,
+      answer: null,
+      state: 'open' as const,
+    };
+  });
+}
+
+/**
+ * Answer an open question (once-only: an answered question conflicts
+ * with a second answer — typed 409). The answer and its
+ * `question.answered` event are written in one transaction.
+ */
+export function answerQuestion(
+  app: AppDatabase,
+  questionId: number,
+  input: { answer: string },
+  deps: RunDeps,
+): QuestionRecord {
+  const answer = input.answer.trim();
+  if (answer === '') {
+    throw invalidRunInputError('answer must not be empty');
+  }
+  const now = (deps.now?.() ?? new Date()).toISOString();
+
+  return withWriteTransaction(app, () => {
+    const row = app.statement<QuestionRow>(`${QUESTION_SELECT} WHERE id = ?`).get(questionId);
+    if (row === undefined) {
+      throw questionNotFoundError(questionId);
+    }
+    if (row.state !== 'open') {
+      throw questionStateConflictError(
+        `Question ${String(questionId)} is already ${row.state}; answering again is not allowed.`,
+      );
+    }
+    app
+      .statement(
+        "UPDATE run_questions SET answered_at = ?, answer = ?, state = 'answered' WHERE id = ?",
+      )
+      .run(now, answer, questionId);
+    appendEvent(
+      app,
+      {
+        type: 'question.answered',
+        actor: deps.actor,
+        runId: row.runId,
+        payload: { runId: row.runId, questionId },
+      },
+      { now: deps.now },
+    );
+    return { ...rowToQuestion(row), answeredAt: now, answer, state: 'answered' as const };
+  });
+}
+
+/** All questions of a run, in ask order. */
+export function listQuestions(app: AppDatabase, runId: number): QuestionRecord[] {
+  const rows = app
+    .statement<QuestionRow>(`${QUESTION_SELECT} WHERE run_id = ? ORDER BY id`)
+    .all(runId);
+  return rows.map(rowToQuestion);
+}
+
+// ---------------------------------------------------------------------------
+// Decisions
+// ---------------------------------------------------------------------------
+
+export interface CommandGrantBindings {
+  executable: string;
+  arguments: string[];
+  /** Working directory identity (relative to the project root at F3). */
+  workingDirectory: string;
+  effectivePolicy: string;
+}
+
+export interface RecordDecisionInput {
+  runId: number;
+  kind: DecisionKind;
+  /** Vocabulary owned by the caller per kind (approve/reject/grant/deny/answer/accept...). */
+  decision: string;
+  /** The run's state version the decision was made against (typed 409 on stale). */
+  expectedRunVersion: number;
+  targetPlanRevision?: number;
+  targetDigest?: string;
+  reason?: string;
+  /** Required (and validated) for command grants. */
+  grant?: CommandGrantBindings;
+}
+
+/**
+ * Record a decision (spec Decision record). The expected RUN version
+ * is checked BEFORE recording — stale decisions are refused, never
+ * applied ("approvals for old revisions do not start extra work",
+ * M0-03). Command grants must bind executable, arguments, working
+ * directory identity and effective policy. The decision row and its
+ * `decision.recorded` event are written in one transaction.
+ */
+export function recordDecision(
+  app: AppDatabase,
+  input: RecordDecisionInput,
+  deps: RunDeps,
+): DecisionRecord {
+  if (input.decision.trim() === '') {
+    throw invalidDecisionError('decision must not be empty');
+  }
+  if (input.kind === 'command' && input.decision === 'grant') {
+    const grant = input.grant;
+    if (
+      grant === undefined ||
+      grant.executable.trim() === '' ||
+      grant.workingDirectory.trim() === '' ||
+      grant.effectivePolicy.trim() === ''
+    ) {
+      throw invalidDecisionError(
+        'command grants must bind executable, arguments, working directory identity and effective policy',
+      );
+    }
+  }
+  const now = (deps.now?.() ?? new Date()).toISOString();
+
+  return withWriteTransaction(app, () => {
+    const run = app.statement<RunRow>(`${RUN_SELECT} WHERE id = ?`).get(input.runId);
+    if (run === undefined) {
+      throw runNotFoundError(input.runId);
+    }
+    if (input.expectedRunVersion !== run.stateVersion) {
+      throw staleRunVersionError(input.expectedRunVersion, run.stateVersion);
+    }
+    if (input.targetPlanRevision !== undefined) {
+      const revision = app
+        .statement<{ run_id: number }>(
+          'SELECT run_id FROM plan_revisions WHERE run_id = ? AND revision = ?',
+        )
+        .get(input.runId, input.targetPlanRevision);
+      if (revision === undefined) {
+        throw invalidDecisionError(
+          `target plan revision ${String(input.targetPlanRevision)} does not belong to run ${String(input.runId)}`,
+        );
+      }
+    }
+    const decisionId = randomUUID();
+    app
+      .statement(
+        `INSERT INTO run_decisions
+           (id, run_id, actor, kind, decision, target_plan_revision, target_digest,
+            expected_run_version, reason, created_at, outcome,
+            executable, arguments_json, working_directory, effective_policy)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'recorded', ?, ?, ?, ?)`,
+      )
+      .run(
+        decisionId,
+        input.runId,
+        deps.actor,
+        input.kind,
+        input.decision,
+        input.targetPlanRevision ?? null,
+        input.targetDigest ?? null,
+        input.expectedRunVersion,
+        input.reason ?? null,
+        now,
+        input.grant?.executable ?? null,
+        input.grant === undefined ? null : JSON.stringify(input.grant.arguments),
+        input.grant?.workingDirectory ?? null,
+        input.grant?.effectivePolicy ?? null,
+      );
+    appendEvent(
+      app,
+      {
+        type: 'decision.recorded',
+        actor: deps.actor,
+        runId: input.runId,
+        payload: {
+          runId: input.runId,
+          decisionId,
+          kind: input.kind,
+          decision: input.decision,
+          expectedRunVersion: input.expectedRunVersion,
+          ...(input.targetPlanRevision === undefined
+            ? {}
+            : { targetPlanRevision: input.targetPlanRevision }),
+        },
+      },
+      { now: deps.now },
+    );
+    return {
+      id: decisionId,
+      runId: input.runId,
+      actor: deps.actor,
+      kind: input.kind,
+      decision: input.decision,
+      targetPlanRevision: input.targetPlanRevision ?? null,
+      targetDigest: input.targetDigest ?? null,
+      expectedRunVersion: input.expectedRunVersion,
+      reason: input.reason ?? null,
+      createdAt: now,
+      outcome: 'recorded' as const,
+      executable: input.grant?.executable ?? null,
+      arguments: input.grant === undefined ? null : [...input.grant.arguments],
+      workingDirectory: input.grant?.workingDirectory ?? null,
+      effectivePolicy: input.grant?.effectivePolicy ?? null,
+    };
+  });
+}
+
+/** All decisions of a run, in record order. */
+export function listDecisions(app: AppDatabase, runId: number): DecisionRecord[] {
+  const rows = app
+    .statement<DecisionRow>(`${DECISION_SELECT} WHERE run_id = ? ORDER BY created_at, id`)
+    .all(runId);
+  return rows.map(rowToDecision);
+}
+
+/**
+ * Supersede a decision (explicit outcome — spec: "Denial, expiry and
+ * supersession are explicit outcomes"). Only `recorded` decisions can
+ * be superseded; the update and its event share one transaction.
+ */
+export function supersedeDecision(
+  app: AppDatabase,
+  decisionId: string,
+  deps: RunDeps,
+): DecisionRecord {
+  return withWriteTransaction(app, () => {
+    const row = app.statement<DecisionRow>(`${DECISION_SELECT} WHERE id = ?`).get(decisionId);
+    if (row === undefined) {
+      throw invalidDecisionError(`decision ${decisionId} not found`);
+    }
+    if (row.outcome !== 'recorded') {
+      throw invalidDecisionError(
+        `decision ${decisionId} outcome is ${row.outcome}; only recorded decisions can be superseded`,
+      );
+    }
+    app.statement("UPDATE run_decisions SET outcome = 'superseded' WHERE id = ?").run(decisionId);
+    appendEvent(
+      app,
+      {
+        type: 'decision.recorded',
+        actor: deps.actor,
+        runId: row.runId,
+        payload: { runId: row.runId, decisionId, superseded: true },
+      },
+      { now: deps.now },
+    );
+    return { ...rowToDecision(row), outcome: 'superseded' as const };
+  });
+}

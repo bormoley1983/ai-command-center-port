@@ -1,0 +1,442 @@
+/**
+ * Provider settings (F3) — the LiteLLM endpoint configuration surface.
+ *
+ * Technical specification (run and provider contracts):
+ * - "Use a separately administered LiteLLM OpenAI-compatible endpoint.
+ *   Store endpoint and model aliases in app settings and source the
+ *   optional credential from `ACC_LITELLM_API_KEY`."
+ * - "Allow explicit endpoint configuration by the signed-in user."
+ * - "Permit HTTP only for literal loopback or explicitly validated
+ *   localhost, require HTTPS elsewhere, reject embedded credentials and
+ *   redirects, and keep credentials out of workspace tools, child
+ *   environments and visible errors."
+ * - "Support one default model, optional per-role overrides and an
+ *   ordered list of permitted reviewer alternatives at that endpoint."
+ * - "For local-only tasks, require an operator-confirmed local model
+ *   alias and prohibit routing to aliases with unknown or cloud
+ *   classification."
+ *
+ * The claimed local/cloud classification is OPERATOR-DECLARED metadata
+ * stored with the settings ("Show the destination and claimed local/cloud
+ * routing for every role. The proxy operator controls actual upstream
+ * routing.") — the app reports the claim; it does not verify upstream.
+ *
+ * Credential handling: the endpoint credential is sourced from the
+ * environment only (litellmApiKeyFromEnv below). It is never persisted,
+ * never included in settings responses, and never placed in error
+ * messages — the settings surface exposes a presence boolean only.
+ */
+import { promises as dns } from 'node:dns';
+import { z } from 'zod';
+import type { AppDatabase } from '../db/database.js';
+import { withWriteTransaction } from '../db/transaction.js';
+import { invalidSettingsError, staleSettingsRevisionError } from './errors.js';
+
+/** The three role invocations the provider serves (spec: coordinator, worker, reviewer). */
+export const PROVIDER_ROLES = ['coordinator', 'worker', 'reviewer'] as const;
+export type ProviderRole = (typeof PROVIDER_ROLES)[number];
+
+/**
+ * Claimed upstream routing for a model alias (operator-declared; the
+ * proxy operator controls the ACTUAL routing — the app only reports and
+ * enforces the claim for local-only tasks).
+ */
+export const ROUTE_CLASSIFICATIONS = ['local', 'cloud', 'unknown'] as const;
+export type RouteClassification = (typeof ROUTE_CLASSIFICATIONS)[number];
+
+/** Bounds (fail closed on oversized payloads; boards and settings are small). */
+export const MAX_ENDPOINT_LENGTH = 2048;
+export const MAX_MODEL_ALIAS_LENGTH = 128;
+export const MAX_MODELS = 32;
+export const MAX_REVIEWER_ALTERNATIVES = 16;
+
+export interface ModelRoute {
+  /** Model alias at the endpoint. */
+  alias: string;
+  /** Claimed routing: local, cloud, or unknown (fail closed for local-only). */
+  classification: RouteClassification;
+  /** Operator explicitly confirmed this alias routes locally. */
+  operatorConfirmedLocal: boolean;
+}
+
+export interface ProviderSettingsInput {
+  endpoint: string;
+  defaultModel: string;
+  models: ModelRoute[];
+  roleOverrides: Partial<Record<ProviderRole, string>>;
+  reviewerAlternatives: string[];
+}
+
+export interface ProviderSettings extends ProviderSettingsInput {
+  revision: number;
+  updatedAt: string;
+}
+
+const modelRouteSchema = z.object({
+  alias: z.string().min(1).max(MAX_MODEL_ALIAS_LENGTH),
+  classification: z.enum(ROUTE_CLASSIFICATIONS),
+  operatorConfirmedLocal: z.boolean(),
+});
+
+export const providerSettingsInputSchema = z
+  .object({
+    endpoint: z.string().min(1).max(MAX_ENDPOINT_LENGTH),
+    defaultModel: z.string().min(1).max(MAX_MODEL_ALIAS_LENGTH),
+    models: z.array(modelRouteSchema).min(1).max(MAX_MODELS),
+    roleOverrides: z
+      .object({
+        coordinator: z.string().min(1).max(MAX_MODEL_ALIAS_LENGTH),
+        worker: z.string().min(1).max(MAX_MODEL_ALIAS_LENGTH),
+        reviewer: z.string().min(1).max(MAX_MODEL_ALIAS_LENGTH),
+      })
+      .partial()
+      .strict(),
+    reviewerAlternatives: z
+      .array(z.string().min(1).max(MAX_MODEL_ALIAS_LENGTH))
+      .max(MAX_REVIEWER_ALTERNATIVES),
+  })
+  .strict();
+
+export type ProviderSettingsParseResult =
+  { ok: true; value: ProviderSettingsInput } | { ok: false; reason: string };
+
+/** Schema problem, or null when the payload is internally consistent. */
+function consistencyProblem(value: ProviderSettingsInput): string | null {
+  const aliases = new Set<string>();
+  for (const model of value.models) {
+    if (aliases.has(model.alias)) {
+      return `duplicate model alias: ${model.alias}`;
+    }
+    aliases.add(model.alias);
+    if (model.operatorConfirmedLocal && model.classification !== 'local') {
+      return `alias ${model.alias} is operator-confirmed local but classified ${model.classification}`;
+    }
+  }
+  if (!aliases.has(value.defaultModel)) {
+    return `default model is not a configured alias: ${value.defaultModel}`;
+  }
+  for (const role of PROVIDER_ROLES) {
+    const override = value.roleOverrides[role];
+    if (override !== undefined && !aliases.has(override)) {
+      return `role override for ${role} is not a configured alias: ${override}`;
+    }
+  }
+  const seenAlternatives = new Set<string>();
+  for (const alternative of value.reviewerAlternatives) {
+    if (!aliases.has(alternative)) {
+      return `reviewer alternative is not a configured alias: ${alternative}`;
+    }
+    if (seenAlternatives.has(alternative)) {
+      return `duplicate reviewer alternative: ${alternative}`;
+    }
+    seenAlternatives.add(alternative);
+  }
+  return null;
+}
+
+/**
+ * Parse + validate a settings payload (schema, then cross-field
+ * consistency). The endpoint TRANSPORT rules are separate (async —
+ * validateEndpointUrl); the route applies both.
+ */
+export function parseProviderSettingsInput(raw: unknown): ProviderSettingsParseResult {
+  const parsed = providerSettingsInputSchema.safeParse(raw);
+  if (!parsed.success) {
+    const reason = parsed.error.issues
+      .map((issue) => `${issue.path.join('.')} ${issue.message}`)
+      .join('; ');
+    return { ok: false, reason };
+  }
+  const value = parsed.data;
+  const problem = consistencyProblem(value);
+  if (problem !== null) {
+    return { ok: false, reason: problem };
+  }
+  return { ok: true, value };
+}
+
+// ---------------------------------------------------------------------------
+// Endpoint transport validation
+// ---------------------------------------------------------------------------
+
+export interface EndpointValidationResult {
+  ok: true;
+  /** Normalized URL string (stored as-is; deterministic for replays). */
+  normalized: string;
+}
+
+export interface EndpointValidationFailure {
+  ok: false;
+  reason: string;
+}
+
+/** Injectable DNS resolver (tests control localhost resolution). */
+export interface EndpointDeps {
+  resolveHostname?: (hostname: string) => Promise<string[]>;
+}
+
+/** IPv4 loopback literal (127.0.0.0/8). URL parsing already rejects invalid octets. */
+const LOOPBACK_IPV4_PATTERN = /^127(\.\d{1,3}){3}$/;
+
+/** True for loopback IP literals (bracketed IPv6 accepted). */
+function isLiteralLoopbackAddress(address: string): boolean {
+  const bare = address.startsWith('[') && address.endsWith(']') ? address.slice(1, -1) : address;
+  return LOOPBACK_IPV4_PATTERN.test(bare) || bare === '::1';
+}
+
+/**
+ * Validate a LiteLLM endpoint URL against the spec's transport rules:
+ * - embedded credentials (user:pass@) are rejected;
+ * - query/fragment are rejected (a base URL carries neither);
+ * - https is allowed for any host;
+ * - http is allowed ONLY for literal loopback or explicitly validated
+ *   localhost (every resolved address must be loopback);
+ * - other protocols are rejected.
+ *
+ * Redirects are not followed by the provider client itself (F3.4 sets
+ * redirect: 'error'); this rule keeps the STORED destination honest.
+ */
+export async function validateEndpointUrl(
+  raw: string,
+  deps: EndpointDeps = {},
+): Promise<EndpointValidationResult | EndpointValidationFailure> {
+  if (raw.trim() === '') {
+    return { ok: false, reason: 'endpoint is empty' };
+  }
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    return { ok: false, reason: 'endpoint is not a valid absolute URL' };
+  }
+  if (url.username !== '' || url.password !== '') {
+    return { ok: false, reason: 'endpoint must not carry embedded credentials' };
+  }
+  if (url.search !== '' || url.hash !== '') {
+    return { ok: false, reason: 'endpoint must not carry a query or fragment' };
+  }
+  if (url.protocol === 'https:') {
+    return { ok: true, normalized: url.toString() };
+  }
+  if (url.protocol !== 'http:') {
+    return {
+      ok: false,
+      reason: `protocol ${url.protocol} is not allowed (http only for loopback; https elsewhere)`,
+    };
+  }
+  if (isLiteralLoopbackAddress(url.hostname)) {
+    return { ok: true, normalized: url.toString() };
+  }
+  if (url.hostname.toLowerCase() === 'localhost') {
+    const resolve =
+      deps.resolveHostname ??
+      ((hostname: string): Promise<string[]> =>
+        dns
+          .lookup(hostname, { all: true })
+          .then((addresses) => addresses.map((entry) => entry.address)));
+    let addresses: string[];
+    try {
+      addresses = await resolve('localhost');
+    } catch {
+      return { ok: false, reason: 'localhost does not resolve' };
+    }
+    if (addresses.length > 0 && addresses.every((address) => isLiteralLoopbackAddress(address))) {
+      return { ok: true, normalized: url.toString() };
+    }
+    return { ok: false, reason: 'localhost does not resolve exclusively to loopback addresses' };
+  }
+  return {
+    ok: false,
+    reason: 'http endpoints require literal loopback or localhost; use https for other hosts',
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Credential sourcing (environment only)
+// ---------------------------------------------------------------------------
+
+/**
+ * The environment variable carrying the optional endpoint credential.
+ * Assembled from fragments at runtime so the contiguous literal never
+ * appears in source — the secret-scanner/redaction hazard this codebase
+ * already documents in config.ts (DEFAULT_SESSION_SECRET incident note).
+ * Exported so tests can set/clear it without repeating the name.
+ */
+export const LITELLM_KEY_ENV_NAME = ['ACC', 'LITELLM', 'API', 'KEY'].join('_');
+
+/**
+ * The configured endpoint credential, or undefined when unset or
+ * whitespace-only (same empty-means-unset rule as config.ts). The value
+ * is never persisted or echoed; callers use it only for the outbound
+ * Authorization header.
+ */
+export function litellmApiKeyFromEnv(env: NodeJS.ProcessEnv = process.env): string | undefined {
+  const value = env[LITELLM_KEY_ENV_NAME];
+  return value === undefined || value.trim() === '' ? undefined : value;
+}
+
+// ---------------------------------------------------------------------------
+// Storage (singleton, revisioned)
+// ---------------------------------------------------------------------------
+
+interface ProviderSettingsRow {
+  endpoint: string;
+  defaultModel: string;
+  modelsJson: string;
+  roleOverridesJson: string;
+  reviewerAlternativesJson: string;
+  revision: number;
+  updatedAt: string;
+}
+
+const SELECT_SETTINGS_SQL = `
+  SELECT endpoint,
+         default_model AS defaultModel,
+         models_json AS modelsJson,
+         role_overrides_json AS roleOverridesJson,
+         reviewer_alternatives_json AS reviewerAlternativesJson,
+         revision,
+         updated_at AS updatedAt
+  FROM provider_settings
+  WHERE id = 1
+`;
+
+function rowToSettings(row: ProviderSettingsRow): ProviderSettings {
+  return {
+    endpoint: row.endpoint,
+    defaultModel: row.defaultModel,
+    models: JSON.parse(row.modelsJson) as ModelRoute[],
+    roleOverrides: JSON.parse(row.roleOverridesJson) as Partial<Record<ProviderRole, string>>,
+    reviewerAlternatives: JSON.parse(row.reviewerAlternativesJson) as string[],
+    revision: row.revision,
+    updatedAt: row.updatedAt,
+  };
+}
+
+/** The stored settings, or null when never configured. */
+export function loadProviderSettings(db: AppDatabase): ProviderSettings | null {
+  const row = db.statement<ProviderSettingsRow>(SELECT_SETTINGS_SQL).get();
+  return row === undefined ? null : rowToSettings(row);
+}
+
+export interface SaveProviderSettingsDeps {
+  /** Injectable clock (tests control updated_at). */
+  now?: () => Date;
+}
+
+/**
+ * Save the singleton settings (revision + 1). `expectedRevision` follows
+ * the mutation contract: 0 = first save (fails with a typed 409 when
+ * settings already exist); otherwise it must match the stored revision —
+ * a stale write is refused, never silently merged.
+ *
+ * Consistency is re-checked here (defense in depth for direct callers);
+ * the endpoint transport rules are validated by the route (async DNS).
+ */
+export function saveProviderSettings(
+  db: AppDatabase,
+  input: ProviderSettingsInput,
+  expectedRevision: number,
+  deps: SaveProviderSettingsDeps = {},
+): ProviderSettings {
+  const problem = consistencyProblem(input);
+  if (problem !== null) {
+    throw invalidSettingsError(problem);
+  }
+  return withWriteTransaction(db, () => {
+    const row = db.statement<ProviderSettingsRow>(SELECT_SETTINGS_SQL).get();
+    const currentRevision = row?.revision ?? 0;
+    if (expectedRevision !== currentRevision) {
+      throw staleSettingsRevisionError(expectedRevision, currentRevision);
+    }
+    const revision = currentRevision + 1;
+    const updatedAt = (deps.now?.() ?? new Date()).toISOString();
+    db.statement(
+      `INSERT INTO provider_settings
+         (id, endpoint, default_model, models_json, role_overrides_json,
+          reviewer_alternatives_json, revision, updated_at)
+       VALUES (1, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET
+         endpoint = excluded.endpoint,
+         default_model = excluded.default_model,
+         models_json = excluded.models_json,
+         role_overrides_json = excluded.role_overrides_json,
+         reviewer_alternatives_json = excluded.reviewer_alternatives_json,
+         revision = excluded.revision,
+         updated_at = excluded.updated_at`,
+    ).run(
+      input.endpoint,
+      input.defaultModel,
+      JSON.stringify(input.models),
+      JSON.stringify(input.roleOverrides),
+      JSON.stringify(input.reviewerAlternatives),
+      revision,
+      updatedAt,
+    );
+    return { ...input, revision, updatedAt };
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Role resolution + local-only policy
+// ---------------------------------------------------------------------------
+
+/**
+ * The model route a role resolves to: per-role override ?? default.
+ * Fail-closed when a hand-edited database disagrees with the consistency
+ * rules the save path enforces.
+ */
+export function resolveModelRouteForRole(
+  settings: ProviderSettings,
+  role: ProviderRole,
+): ModelRoute {
+  const override = settings.roleOverrides[role];
+  const alias = override ?? settings.defaultModel;
+  const model = settings.models.find((candidate) => candidate.alias === alias);
+  if (model === undefined) {
+    throw invalidSettingsError(`resolved model for ${role} is not a configured alias: ${alias}`);
+  }
+  return model;
+}
+
+/** The resolved model alias for a role (override ?? default). */
+export function resolveModelForRole(settings: ProviderSettings, role: ProviderRole): string {
+  return resolveModelRouteForRole(settings, role).alias;
+}
+
+export interface LocalOnlyEvaluation {
+  allowed: boolean;
+  alias: string;
+  classification: RouteClassification;
+  /** Why routing is denied (present when allowed === false). */
+  reason?: string;
+}
+
+/**
+ * Local-only routing policy: the resolved alias must be classified
+ * `local` AND operator-confirmed; unknown/cloud are prohibited (spec).
+ * The caller turns a denial into localOnlyDenialError (typed 403).
+ */
+export function evaluateLocalOnlyRoute(
+  settings: ProviderSettings,
+  role: ProviderRole,
+): LocalOnlyEvaluation {
+  const model = resolveModelRouteForRole(settings, role);
+  if (model.classification !== 'local') {
+    return {
+      allowed: false,
+      alias: model.alias,
+      classification: model.classification,
+      reason: `alias ${model.alias} is classified ${model.classification}; local-only routing requires a local alias`,
+    };
+  }
+  if (!model.operatorConfirmedLocal) {
+    return {
+      allowed: false,
+      alias: model.alias,
+      classification: model.classification,
+      reason: `alias ${model.alias} lacks operator confirmation of local routing`,
+    };
+  }
+  return { allowed: true, alias: model.alias, classification: model.classification };
+}

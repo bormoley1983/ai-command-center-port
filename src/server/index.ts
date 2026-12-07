@@ -13,6 +13,8 @@ import { runMigrations } from './db/migrations.js';
 import { allMigrations } from './db/migrations-baseline.js';
 import { authRoutes } from './routes/auth.js';
 import { boardRoutes } from './routes/board.js';
+import { providerRoutes } from './routes/provider.js';
+import { runRoutes } from './routes/runs.js';
 import { LoginRateLimiter } from './auth/rate-limit.js';
 import type { SessionDeps } from './auth/sessions.js';
 import { registerStaticAssets, resolveClientDir } from './static-assets.js';
@@ -165,6 +167,17 @@ export async function createServer(options: CreateServerOptions = {}): Promise<F
     // F2 board API: every route is session-guarded, so the board shares
     // the auth database (and is absent when there is no account store).
     await server.register(boardRoutes, {
+      db: authDb,
+      sessionDeps: options.sessionDeps,
+    });
+    // F3 provider settings: same session-guarded shape as the board.
+    await server.register(providerRoutes, {
+      db: authDb,
+      sessionDeps: options.sessionDeps,
+    });
+    // F3 runs: the run lifecycle surface (plan/decisions/questions/
+    // cancel/resume) — same session-guarded shape.
+    await server.register(runRoutes, {
       db: authDb,
       sessionDeps: options.sessionDeps,
     });

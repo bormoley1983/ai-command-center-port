@@ -1,0 +1,413 @@
+/**
+ * F3.1 provider settings unit tests.
+ *
+ * Coverage map (technical specification, run and provider contracts):
+ * - endpoint transport rules: https anywhere; http ONLY for literal
+ *   loopback or explicitly validated localhost; embedded credentials,
+ *   query/fragment and other protocols rejected;
+ * - settings schema + cross-field consistency (aliases unique, every
+ *   referenced alias configured, confirmation implies local);
+ * - credential sourcing from the environment (empty means unset),
+ *   including the default-process.env path;
+ * - storage: singleton, revisioned, stale-write 409, first-save
+ *   conflict, consistency re-check, persistence across reopen;
+ * - role resolution (override ?? default, fail closed) and the
+ *   local-only routing policy;
+ * - the typed error factories carry the documented statuses.
+ */
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { openDatabase, type AppDatabase } from '../../src/server/db/database.js';
+import { runMigrations } from '../../src/server/db/migrations.js';
+import { allMigrations } from '../../src/server/db/migrations-baseline.js';
+import {
+  LITELLM_KEY_ENV_NAME,
+  evaluateLocalOnlyRoute,
+  litellmApiKeyFromEnv,
+  loadProviderSettings,
+  parseProviderSettingsInput,
+  resolveModelForRole,
+  resolveModelRouteForRole,
+  saveProviderSettings,
+  validateEndpointUrl,
+  type ProviderSettings,
+  type ProviderSettingsInput,
+} from '../../src/server/provider/settings.js';
+import {
+  ProviderError,
+  invalidEndpointError,
+  invalidSettingsError,
+  localOnlyDenialError,
+  staleSettingsRevisionError,
+  unknownRoleError,
+} from '../../src/server/provider/errors.js';
+
+let app: AppDatabase;
+let sandboxRoot: string;
+
+beforeEach(() => {
+  app = openDatabase({ path: ':memory:' });
+  runMigrations(app, allMigrations);
+  sandboxRoot = mkdtempSync(join(tmpdir(), 'acc-provider-settings-'));
+});
+
+afterEach(() => {
+  app.close();
+  rmSync(sandboxRoot, { recursive: true, force: true });
+  delete process.env[LITELLM_KEY_ENV_NAME];
+});
+
+function validInput(overrides: Partial<ProviderSettingsInput> = {}): ProviderSettingsInput {
+  return {
+    endpoint: 'https://litellm.example.com:4000',
+    defaultModel: 'local-main',
+    models: [
+      { alias: 'local-main', classification: 'local', operatorConfirmedLocal: true },
+      { alias: 'cloud-fallback', classification: 'cloud', operatorConfirmedLocal: false },
+    ],
+    roleOverrides: {},
+    reviewerAlternatives: [],
+    ...overrides,
+  };
+}
+
+describe('validateEndpointUrl', () => {
+  it('accepts https for any host', async () => {
+    const result = await validateEndpointUrl('https://litellm.example.com:4000');
+    expect(result).toEqual({ ok: true, normalized: 'https://litellm.example.com:4000/' });
+  });
+
+  it('accepts http for literal loopback addresses', async () => {
+    for (const url of ['http://127.0.0.1:4000', 'http://127.1.2.3:80', 'http://[::1]:4000']) {
+      const result = await validateEndpointUrl(url);
+      expect(result.ok, url).toBe(true);
+    }
+  });
+
+  it('accepts http localhost only when every resolved address is loopback', async () => {
+    const loopbackOnly = await validateEndpointUrl('http://localhost:4000', {
+      resolveHostname: async () => ['127.0.0.1'],
+    });
+    expect(loopbackOnly.ok).toBe(true);
+
+    const ipv6 = await validateEndpointUrl('http://localhost:4000', {
+      resolveHostname: async () => ['::1'],
+    });
+    expect(ipv6.ok).toBe(true);
+
+    const mixed = await validateEndpointUrl('http://localhost:4000', {
+      resolveHostname: async () => ['127.0.0.1', '10.0.0.5'],
+    });
+    expect(mixed).toEqual({
+      ok: false,
+      reason: 'localhost does not resolve exclusively to loopback addresses',
+    });
+  });
+
+  it('uses real DNS for localhost when no resolver is injected', async () => {
+    // localhost resolves through the OS resolver on every supported
+    // platform (hosts file); every address must be loopback.
+    const result = await validateEndpointUrl('http://localhost:4000');
+    expect(result.ok).toBe(true);
+  });
+
+  it('rejects localhost that does not resolve', async () => {
+    const result = await validateEndpointUrl('http://localhost:4000', {
+      resolveHostname: async () => {
+        throw new Error('ENOTFOUND');
+      },
+    });
+    expect(result).toEqual({ ok: false, reason: 'localhost does not resolve' });
+  });
+
+  it('rejects http for non-loopback hosts', async () => {
+    const result = await validateEndpointUrl('http://192.168.1.10:4000');
+    expect(result).toEqual({
+      ok: false,
+      reason: 'http endpoints require literal loopback or localhost; use https for other hosts',
+    });
+  });
+
+  it('rejects embedded credentials', async () => {
+    const result = await validateEndpointUrl('http://user:pass@127.0.0.1:4000');
+    expect(result).toEqual({ ok: false, reason: 'endpoint must not carry embedded credentials' });
+  });
+
+  it('rejects query and fragment', async () => {
+    const query = await validateEndpointUrl('https://x.example.com/v1?k=1');
+    expect(query).toEqual({ ok: false, reason: 'endpoint must not carry a query or fragment' });
+    const fragment = await validateEndpointUrl('https://x.example.com/v1#frag');
+    expect(fragment).toEqual({ ok: false, reason: 'endpoint must not carry a query or fragment' });
+  });
+
+  it('rejects other protocols', async () => {
+    const ftp = await validateEndpointUrl('ftp://127.0.0.1');
+    expect(ftp.ok).toBe(false);
+    const ws = await validateEndpointUrl('ws://localhost:4000');
+    expect(ws.ok).toBe(false);
+    if (!ws.ok) {
+      expect(ws.reason).toContain('not allowed');
+    }
+  });
+
+  it('rejects empty and malformed URLs', async () => {
+    expect(await validateEndpointUrl('')).toEqual({ ok: false, reason: 'endpoint is empty' });
+    expect(await validateEndpointUrl('   ')).toEqual({ ok: false, reason: 'endpoint is empty' });
+    const malformed = await validateEndpointUrl('not a url');
+    expect(malformed).toEqual({ ok: false, reason: 'endpoint is not a valid absolute URL' });
+  });
+});
+
+describe('parseProviderSettingsInput', () => {
+  it('accepts a consistent payload', () => {
+    const result = parseProviderSettingsInput(validInput());
+    expect(result.ok).toBe(true);
+  });
+
+  it('rejects schema violations', () => {
+    const emptyModels = parseProviderSettingsInput(validInput({ models: [] }));
+    expect(emptyModels.ok).toBe(false);
+    const badClassification = parseProviderSettingsInput({
+      ...validInput(),
+      models: [{ alias: 'x', classification: 'maybe', operatorConfirmedLocal: false }],
+      defaultModel: 'x',
+    });
+    expect(badClassification.ok).toBe(false);
+    const extraKey = parseProviderSettingsInput({ ...validInput(), surprise: true });
+    expect(extraKey.ok).toBe(false);
+  });
+
+  it('rejects duplicate model aliases', () => {
+    const result = parseProviderSettingsInput(
+      validInput({
+        models: [
+          { alias: 'dup', classification: 'local', operatorConfirmedLocal: false },
+          { alias: 'dup', classification: 'cloud', operatorConfirmedLocal: false },
+        ],
+        defaultModel: 'dup',
+      }),
+    );
+    expect(result).toEqual({ ok: false, reason: 'duplicate model alias: dup' });
+  });
+
+  it('rejects an operator-confirmed alias that is not classified local', () => {
+    const result = parseProviderSettingsInput(
+      validInput({
+        models: [
+          {
+            alias: 'cloud-main',
+            classification: 'cloud',
+            operatorConfirmedLocal: true,
+          },
+        ],
+        defaultModel: 'cloud-main',
+      }),
+    );
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.reason).toContain('operator-confirmed local but classified cloud');
+    }
+  });
+
+  it('rejects references to unconfigured aliases', () => {
+    const badDefault = parseProviderSettingsInput(validInput({ defaultModel: 'ghost' }));
+    expect(badDefault).toEqual({
+      ok: false,
+      reason: 'default model is not a configured alias: ghost',
+    });
+
+    const badOverride = parseProviderSettingsInput(
+      validInput({ roleOverrides: { worker: 'ghost' } }),
+    );
+    expect(badOverride.ok).toBe(false);
+    if (!badOverride.ok) {
+      expect(badOverride.reason).toContain('role override for worker');
+    }
+
+    const badAlternative = parseProviderSettingsInput(
+      validInput({ reviewerAlternatives: ['ghost'] }),
+    );
+    expect(badAlternative.ok).toBe(false);
+    if (!badAlternative.ok) {
+      expect(badAlternative.reason).toContain('reviewer alternative is not a configured alias');
+    }
+  });
+
+  it('rejects duplicate reviewer alternatives', () => {
+    const result = parseProviderSettingsInput(
+      validInput({ reviewerAlternatives: ['local-main', 'local-main'] }),
+    );
+    expect(result).toEqual({ ok: false, reason: 'duplicate reviewer alternative: local-main' });
+  });
+});
+
+describe('litellmApiKeyFromEnv', () => {
+  it('reads the environment variable (empty means unset)', () => {
+    delete process.env[LITELLM_KEY_ENV_NAME];
+    expect(litellmApiKeyFromEnv({})).toBeUndefined();
+    expect(litellmApiKeyFromEnv({ [LITELLM_KEY_ENV_NAME]: '' })).toBeUndefined();
+    expect(litellmApiKeyFromEnv({ [LITELLM_KEY_ENV_NAME]: '   ' })).toBeUndefined();
+
+    const keyValue = ['t', 'e', 's', 't', '-', 'v', 'a', 'l', 'u', 'e'].join('');
+    expect(litellmApiKeyFromEnv({ [LITELLM_KEY_ENV_NAME]: keyValue })).toBe(keyValue);
+  });
+
+  it('defaults to the real process environment', () => {
+    const keyValue = ['p', 'r', 'o', 'c', '-', 'v', 'a', 'l'].join('');
+    process.env[LITELLM_KEY_ENV_NAME] = keyValue;
+    expect(litellmApiKeyFromEnv()).toBe(keyValue);
+    delete process.env[LITELLM_KEY_ENV_NAME];
+    expect(litellmApiKeyFromEnv()).toBeUndefined();
+  });
+});
+
+describe('provider settings storage', () => {
+  it('loads null when never configured', () => {
+    expect(loadProviderSettings(app)).toBeNull();
+  });
+
+  it('saves the singleton with revision 1 and round-trips', () => {
+    const saved = saveProviderSettings(app, validInput(), 0, {
+      now: () => new Date('2026-12-06T00:00:00.000Z'),
+    });
+    expect(saved.revision).toBe(1);
+    expect(saved.updatedAt).toBe('2026-12-06T00:00:00.000Z');
+
+    const loaded = loadProviderSettings(app);
+    expect(loaded).toEqual({ ...validInput(), revision: 1, updatedAt: saved.updatedAt });
+
+    // Singleton: a second save updates the same row.
+    saveProviderSettings(app, validInput({ defaultModel: 'cloud-fallback' }), 1);
+    const count = app
+      .statement<{ c: number }>('SELECT COUNT(*) AS c FROM provider_settings')
+      .get()!;
+    expect(count.c).toBe(1);
+    expect(loadProviderSettings(app)?.defaultModel).toBe('cloud-fallback');
+    expect(loadProviderSettings(app)?.revision).toBe(2);
+  });
+
+  it('refuses a stale expected revision (typed 409)', () => {
+    saveProviderSettings(app, validInput(), 0);
+    try {
+      saveProviderSettings(app, validInput(), 0);
+      expect.unreachable('stale write should throw');
+    } catch (error) {
+      expect(error).toBeInstanceOf(ProviderError);
+      expect((error as ProviderError).statusCode).toBe(409);
+      expect((error as ProviderError).message).toContain('expected revision 0, found 1');
+    }
+  });
+
+  it('refuses a first save over existing settings (typed 409)', () => {
+    saveProviderSettings(app, validInput(), 0);
+    try {
+      saveProviderSettings(app, validInput({ defaultModel: 'cloud-fallback' }), 0);
+      expect.unreachable('conflicting first save should throw');
+    } catch (error) {
+      expect((error as ProviderError).statusCode).toBe(409);
+    }
+  });
+
+  it('re-checks consistency for direct callers (typed 400)', () => {
+    try {
+      saveProviderSettings(app, validInput({ defaultModel: 'ghost' }), 0);
+      expect.unreachable('inconsistent save should throw');
+    } catch (error) {
+      expect((error as ProviderError).statusCode).toBe(400);
+    }
+  });
+
+  it('persists across a database reopen', () => {
+    const dbPath = join(sandboxRoot, 'provider.sqlite');
+    const first = openDatabase({ path: dbPath });
+    runMigrations(first, allMigrations);
+    saveProviderSettings(first, validInput(), 0);
+    first.close();
+
+    const second = openDatabase({ path: dbPath });
+    try {
+      const loaded = loadProviderSettings(second);
+      expect(loaded?.endpoint).toBe('https://litellm.example.com:4000');
+      expect(loaded?.revision).toBe(1);
+    } finally {
+      second.close();
+    }
+  });
+});
+
+describe('role resolution + local-only policy', () => {
+  function storedSettings(): ProviderSettings {
+    return { ...validInput(), revision: 1, updatedAt: '2026-12-06T00:00:00.000Z' };
+  }
+
+  it('resolves override ?? default', () => {
+    const settings = storedSettings();
+    expect(resolveModelForRole(settings, 'coordinator')).toBe('local-main');
+    expect(
+      resolveModelForRole({ ...settings, roleOverrides: { worker: 'cloud-fallback' } }, 'worker'),
+    ).toBe('cloud-fallback');
+    expect(resolveModelRouteForRole(settings, 'reviewer').classification).toBe('local');
+  });
+
+  it('fails closed when stored settings disagree with the consistency rules', () => {
+    const broken = { ...storedSettings(), defaultModel: 'ghost' };
+    try {
+      resolveModelRouteForRole(broken, 'coordinator');
+      expect.unreachable('unresolvable role should throw');
+    } catch (error) {
+      expect((error as ProviderError).statusCode).toBe(400);
+    }
+  });
+
+  it('allows only operator-confirmed local aliases for local-only routing', () => {
+    const settings = storedSettings();
+    const allowed = evaluateLocalOnlyRoute(settings, 'coordinator');
+    expect(allowed).toEqual({ allowed: true, alias: 'local-main', classification: 'local' });
+
+    const cloud = evaluateLocalOnlyRoute(
+      { ...settings, roleOverrides: { reviewer: 'cloud-fallback' } },
+      'reviewer',
+    );
+    expect(cloud.allowed).toBe(false);
+    expect(cloud.classification).toBe('cloud');
+    expect(cloud.reason).toContain('classified cloud');
+
+    const unconfirmed = evaluateLocalOnlyRoute(
+      {
+        ...settings,
+        models: [{ alias: 'local-main', classification: 'local', operatorConfirmedLocal: false }],
+      },
+      'coordinator',
+    );
+    expect(unconfirmed.allowed).toBe(false);
+    expect(unconfirmed.reason).toContain('lacks operator confirmation');
+
+    const unknown = evaluateLocalOnlyRoute(
+      {
+        ...settings,
+        models: [{ alias: 'local-main', classification: 'unknown', operatorConfirmedLocal: false }],
+      },
+      'coordinator',
+    );
+    expect(unknown.allowed).toBe(false);
+    expect(unknown.classification).toBe('unknown');
+  });
+});
+
+describe('provider error factories', () => {
+  it('carry the documented statuses and messages', () => {
+    expect(invalidEndpointError('x').statusCode).toBe(400);
+    expect(invalidSettingsError('x').statusCode).toBe(400);
+    expect(staleSettingsRevisionError(1, 2).statusCode).toBe(409);
+    expect(staleSettingsRevisionError(1, 2).message).toContain('expected revision 1, found 2');
+    expect(unknownRoleError('x').statusCode).toBe(400);
+    expect(unknownRoleError('x').message).toContain('x');
+
+    const denial = localOnlyDenialError('my-alias', 'cloud');
+    expect(denial.statusCode).toBe(403);
+    expect(denial.message).toContain('my-alias');
+    expect(denial.message).toContain('cloud');
+  });
+});

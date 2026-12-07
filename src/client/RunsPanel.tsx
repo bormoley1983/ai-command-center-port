@@ -1,0 +1,539 @@
+/**
+ * Runs panel (F3.5) — the approval & replan UI on the card screen.
+ *
+ * The run lifecycle surface (src/server/routes/runs.ts): run list per
+ * card (retry history), run detail (state + version), plan revisions
+ * (the U3-adapted WritePlan steps), and the decision controls:
+ *
+ * - draft: "Start planning" (planner flow; optional local-only flag —
+ *   the server denies local-only planning BEFORE any state change);
+ * - awaiting_plan_approval: Approve / Reject / Reject & terminate
+ *   (targeting the LATEST plan revision, expected run version carried);
+ * - awaiting_answer: the open question + answer field (once-only);
+ * - paused: Resume (to the recorded resume state);
+ * - every non-terminal state: Cancel.
+ *
+ * Interaction contracts (the board's K/A patterns):
+ * - K6: every control is a semantic <button>; inputs are labelled;
+ * - K2: controls are disabled while a mutation is in flight (busy prop);
+ * - K4: mutations go through the board's submitMutation (caller-owned
+ *   idempotency key, same-key retry on failure);
+ * - K8: mutation errors surface in the board's error strip; panel LOAD
+ *   errors render inline (the strip belongs to the board/card screens);
+ * - K3: async results render only for the current request generation
+ *   (card switches / refresh ticks mid-flight discard stale responses);
+ * - A7: the board bumps `refreshTick` on every event-driven refresh;
+ *   the panel refetches runs + the selected run's detail (server stays
+ *   the source of truth — no optimistic state).
+ *
+ * Provider failures are OUTCOMES, not throws: the planner route returns
+ * 200 {outcome: 'provider-failed'} with the reason — the panel shows it
+ * inline under the failed run ("Report provider failure separately from
+ * a worker or reviewer finding").
+ */
+import { useCallback, useEffect, useRef, useState, type JSX } from 'react';
+import {
+  answerQuestion,
+  cancelRun,
+  createRun,
+  decide,
+  getRun,
+  listRuns,
+  planRun,
+  resumeRun,
+  type PlanRevisionRecord,
+  type RunDetail,
+  type RunRecord,
+  type RunState,
+} from './runs-api.js';
+
+/** Mirrors the server terminal states (runs/lifecycle.ts TERMINAL_RUN_STATES). */
+const TERMINAL_STATES: readonly RunState[] = ['accepted', 'failed', 'cancelled', 'rejected'];
+
+const STATE_LABELS: Readonly<Record<RunState, string>> = {
+  draft: 'Draft',
+  planning: 'Planning',
+  awaiting_plan_approval: 'Awaiting plan approval',
+  executing: 'Executing',
+  reviewing: 'Reviewing',
+  awaiting_acceptance: 'Awaiting acceptance',
+  applying: 'Applying',
+  accepted: 'Accepted',
+  awaiting_command_approval: 'Awaiting command approval',
+  awaiting_answer: 'Awaiting answer',
+  paused: 'Paused',
+  conflicted: 'Conflicted',
+  recovery_required: 'Recovery required',
+  failed: 'Failed',
+  cancelled: 'Cancelled',
+  rejected: 'Rejected',
+};
+
+function stateLabel(state: RunState): string {
+  // STATE_LABELS is a total Record over RunState (TS enforces
+  // completeness — no runtime fallback branch to leave uncovered).
+  return STATE_LABELS[state];
+}
+
+/** The latest plan revision (highest revision number), if any. */
+function latestRevision(detail: RunDetail): PlanRevisionRecord | null {
+  if (detail.planRevisions.length === 0) {
+    return null;
+  }
+  return detail.planRevisions.reduce((best, current) =>
+    current.revision > best.revision ? current : best,
+  );
+}
+
+export interface RunsPanelProps {
+  cardId: number;
+  projectId: number;
+  /** A board mutation is in flight (K2). */
+  busy: boolean;
+  /** The board's mutation runner (K4 idempotency + K8 error strip). */
+  onSubmit: (label: string, run: (key: string) => Promise<void>) => Promise<void>;
+  /** Bumped by the board on every event-driven refresh (A7). */
+  refreshTick: number;
+}
+
+export function RunsPanel(props: RunsPanelProps): JSX.Element {
+  const { cardId, projectId, busy, onSubmit, refreshTick } = props;
+  const [runs, setRuns] = useState<RunRecord[] | null>(null);
+  const [selectedRunId, setSelectedRunId] = useState<number | null>(null);
+  const [detail, setDetail] = useState<RunDetail | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [newGoal, setNewGoal] = useState('');
+  const [localOnly, setLocalOnly] = useState(false);
+  const [answerText, setAnswerText] = useState('');
+
+  // K3: request generation — stale responses are discarded. The runs
+  // list and the run detail get SEPARATE counters: a detail load must
+  // not invalidate an in-flight list load (they interleave on every
+  // refresh tick).
+  const runsGenRef = useRef(0);
+  const detailGenRef = useRef(0);
+
+  const loadRuns = useCallback(async (): Promise<void> => {
+    const gen = ++runsGenRef.current;
+    try {
+      const { runs: list } = await listRuns(cardId);
+      if (runsGenRef.current !== gen) {
+        return;
+      }
+      setRuns(list);
+      // Auto-select the latest run once (retry history: newest last).
+      setSelectedRunId((current) => {
+        if (current !== null && list.some((run) => run.id === current)) {
+          return current;
+        }
+        return list.length > 0 ? list[list.length - 1]!.id : null;
+      });
+      setLoadError(null);
+    } catch (error) {
+      if (runsGenRef.current === gen) {
+        setLoadError(error instanceof Error ? error.message : 'Failed to load runs');
+      }
+    }
+  }, [cardId]);
+
+  // Load runs on card mount + every event-driven refresh tick (the
+  // loadRuns identity changes with cardId, so a card switch refetches).
+  useEffect(() => {
+    void loadRuns();
+  }, [loadRuns, refreshTick]);
+
+  const loadDetail = useCallback(async (runId: number): Promise<void> => {
+    const gen = ++detailGenRef.current;
+    try {
+      const runDetail = await getRun(runId);
+      if (detailGenRef.current !== gen) {
+        return;
+      }
+      setDetail(runDetail);
+      setLoadError(null);
+    } catch (error) {
+      if (detailGenRef.current === gen) {
+        setLoadError(error instanceof Error ? error.message : 'Failed to load the run');
+      }
+    }
+  }, []);
+
+  // Card switch: reset the selection/state (the list effect above
+  // refetches via the loadRuns identity change).
+  useEffect(() => {
+    setSelectedRunId(null);
+    setDetail(null);
+    setAnswerText('');
+  }, [cardId]);
+
+  useEffect(() => {
+    if (selectedRunId === null) {
+      return;
+    }
+    void loadDetail(selectedRunId);
+  }, [selectedRunId, refreshTick, loadDetail]);
+
+  // --- mutations -----------------------------------------------------------
+
+  const handleCreateRun = async (): Promise<void> => {
+    const goal = newGoal.trim();
+    if (goal === '') {
+      return;
+    }
+    await onSubmit('create run', (key) =>
+      createRun(key, { cardId, projectId, goal }).then(async (result) => {
+        setNewGoal('');
+        setSelectedRunId(result.run.id);
+        await loadRuns();
+      }),
+    );
+  };
+
+  const handlePlan = async (run: RunRecord): Promise<void> => {
+    await onSubmit('plan run', (key) =>
+      planRun(key, run.id, {
+        expectedStateVersion: run.stateVersion,
+        ...(localOnly ? { localOnly: true } : {}),
+      }).then(async () => {
+        // The provider-failure reason is persisted server-side (on the
+        // run's failed-transition event) and surfaces through the
+        // refetched detail — it is NOT held in component state (F3
+        // review P3, gap 12), so reopening a failed run recovers it.
+        await loadDetail(run.id);
+      }),
+    );
+  };
+
+  const handleDecision = async (run: RunRecord, decision: string): Promise<void> => {
+    const revision = detail === null ? null : latestRevision(detail);
+    if (revision === null) {
+      return;
+    }
+    await onSubmit(`decision ${decision}`, (key) =>
+      decide(key, run.id, {
+        kind: 'plan',
+        decision,
+        expectedRunVersion: run.stateVersion,
+        targetPlanRevision: revision.revision,
+      }).then(async () => {
+        await loadDetail(run.id);
+      }),
+    );
+  };
+
+  const handleAnswer = async (run: RunRecord, questionId: number): Promise<void> => {
+    const answer = answerText.trim();
+    if (answer === '') {
+      return;
+    }
+    await onSubmit('answer question', (key) =>
+      answerQuestion(key, run.id, questionId, {
+        answer,
+        expectedStateVersion: run.stateVersion,
+      }).then(async () => {
+        setAnswerText('');
+        await loadDetail(run.id);
+      }),
+    );
+  };
+
+  const handleCancel = async (run: RunRecord): Promise<void> => {
+    await onSubmit('cancel run', (key) =>
+      cancelRun(key, run.id, { expectedStateVersion: run.stateVersion }).then(async () => {
+        await loadDetail(run.id);
+      }),
+    );
+  };
+
+  const handleResume = async (run: RunRecord): Promise<void> => {
+    await onSubmit('resume run', (key) =>
+      resumeRun(key, run.id, { expectedStateVersion: run.stateVersion }).then(async () => {
+        await loadDetail(run.id);
+      }),
+    );
+  };
+
+  // --- render ----------------------------------------------------------------
+
+  const run = detail?.run ?? null;
+  // F2 review finding 2 pattern: controls render only when the loaded
+  // detail matches the current selection.
+  const detailMatches = run !== null && selectedRunId !== null && run.id === selectedRunId;
+  const revision = detailMatches && detail !== null ? latestRevision(detail) : null;
+  const openQuestion =
+    detailMatches && detail !== null
+      ? (detail.questions.find((question) => question.state === 'open') ?? null)
+      : null;
+  // F3 review P3 (gap 12): the failed-run reason comes from the SERVER
+  // detail (persisted on the failed-transition event), not component
+  // state — so reopening a failed run recovers the actionable reason.
+  const failureReason = detailMatches && detail !== null ? detail.failureReason : null;
+
+  return (
+    <section aria-label="Runs" data-testid="runs-panel">
+      <h4>Runs</h4>
+
+      {loadError !== null && (
+        <p className="runs-load-error" role="alert" data-testid="runs-load-error">
+          {loadError}
+        </p>
+      )}
+
+      {runs === null && loadError === null && (
+        <p data-testid="runs-loading" aria-live="polite">
+          Loading runs…
+        </p>
+      )}
+
+      {runs !== null && runs.length === 0 && (
+        <p className="empty-hint" data-testid="no-runs">
+          No runs yet — create the first one below.
+        </p>
+      )}
+
+      {runs !== null && runs.length > 0 && (
+        <ul className="run-list">
+          {runs.map((item) => (
+            <li key={item.id}>
+              <button
+                type="button"
+                className={item.id === selectedRunId ? 'run-button run-selected' : 'run-button'}
+                onClick={() => {
+                  setSelectedRunId(item.id);
+                  setAnswerText('');
+                }}
+                data-testid={`run-${item.id}`}
+              >
+                <span className="run-id">Run {String(item.id)}</span>
+                <span
+                  className={`badge run-state run-state-${item.state}`}
+                  data-testid={`run-state-${item.id}`}
+                >
+                  {stateLabel(item.state)}
+                </span>
+                <span className="run-goal">{item.goal}</span>
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
+
+      {/* New run form (goal input; the card supplies ids). */}
+      <div className="new-run-form">
+        <label htmlFor="new-run-goal">Goal</label>
+        <input
+          id="new-run-goal"
+          type="text"
+          value={newGoal}
+          onChange={(event) => setNewGoal(event.target.value)}
+          data-testid="new-run-goal"
+          placeholder="What should this run achieve?"
+        />
+        <button
+          type="button"
+          disabled={busy || newGoal.trim() === ''}
+          onClick={() => void handleCreateRun()}
+          data-testid="create-run-button"
+        >
+          {busy ? 'Creating…' : 'Create run'}
+        </button>
+      </div>
+
+      {detailMatches && run !== null && (
+        <div className="run-detail" data-testid="run-detail">
+          <p>
+            <span
+              className={`badge run-state run-state-${run.state}`}
+              data-testid="run-detail-state"
+            >
+              {stateLabel(run.state)}
+            </span>{' '}
+            version {String(run.stateVersion)} — {run.goal}
+          </p>
+          {run.state === 'paused' && run.resumeReason !== null && (
+            <p className="run-resume-reason" data-testid="run-resume-reason">
+              Paused: {run.resumeReason} (resume to {run.resumeState ?? 'unknown'})
+            </p>
+          )}
+
+          {failureReason !== null && run.state === 'failed' && (
+            <p className="run-provider-failure" role="alert" data-testid="run-provider-failure">
+              {failureReason}
+            </p>
+          )}
+
+          {/* Plan revisions (latest first). */}
+          {revision !== null && (
+            <div className="plan-revision" data-testid="plan-revision">
+              <h5>
+                Plan revision {String(revision.revision)}
+                {revision.frozen && (
+                  <span className="badge frozen" data-testid="plan-frozen">
+                    frozen (approved)
+                  </span>
+                )}
+              </h5>
+              <p className="plan-goal">{revision.goal}</p>
+              {/* F3 review P2 (gap 11): the approval screen shows the
+                  FULL plan — role assignments and read scope are part of
+                  what the operator approves, not just paths/executables. */}
+              <p className="plan-roles" data-testid="plan-roles">
+                Roles: coordinator {revision.roleAssignments.coordinator}, worker{' '}
+                {revision.roleAssignments.worker}, reviewer {revision.roleAssignments.reviewer}
+              </p>
+              {revision.readScope.length > 0 && (
+                <p className="plan-read-scope" data-testid="plan-read-scope">
+                  Read scope: {revision.readScope.join(', ')}
+                </p>
+              )}
+              <ul className="plan-steps">
+                {revision.steps.map((step, index) => (
+                  <li key={String(index)} data-testid={`plan-step-${String(index)}`}>
+                    <span className="plan-step-kind">{step.kind}</span>{' '}
+                    {step.changes
+                      .map((change) =>
+                        // F3 review P2 (gap 11): a move's destination is
+                        // part of the change being approved — show
+                        // source → destination, not just the source path.
+                        change.operation === 'move' && typeof change.destination === 'string'
+                          ? `${change.path} → ${change.destination}`
+                          : change.path,
+                      )
+                      .join(', ')}
+                    {step.reason === '' ? '' : ` — ${step.reason}`}
+                  </li>
+                ))}
+              </ul>
+              {revision.commands.length > 0 && (
+                <p className="plan-commands" data-testid="plan-commands">
+                  Commands:{' '}
+                  {revision.commands
+                    .map((command) =>
+                      // F3 review P2 (gap 11): the command's ARGUMENTS are
+                      // part of what is being approved — show them, not
+                      // just the executable name.
+                      command.arguments.length > 0
+                        ? `${command.executable} ${command.arguments.join(' ')}`
+                        : command.executable,
+                    )
+                    .join(', ')}{' '}
+                  (each needs a fresh approval at execution)
+                </p>
+              )}
+            </div>
+          )}
+
+          {/* State-specific controls. */}
+          <div className="run-controls">
+            {(run.state === 'draft' || run.state === 'planning') && (
+              <>
+                <label htmlFor="run-local-only" className="run-local-only">
+                  <input
+                    id="run-local-only"
+                    type="checkbox"
+                    checked={localOnly}
+                    onChange={(event) => setLocalOnly(event.target.checked)}
+                    data-testid="run-local-only"
+                  />{' '}
+                  Local only (operator-confirmed local model required)
+                </label>
+                {/* draft -> first plan; planning -> REPLAN (the rejection
+                    flow returns the run to `planning`; the same endpoint
+                    re-runs the planner from there). */}
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void handlePlan(run)}
+                  data-testid="start-planning"
+                >
+                  {busy ? 'Planning…' : run.state === 'draft' ? 'Start planning' : 'Replan'}
+                </button>
+              </>
+            )}
+
+            {run.state === 'awaiting_plan_approval' && revision !== null && (
+              <div className="decision-controls">
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void handleDecision(run, 'approve')}
+                  data-testid="approve-plan"
+                >
+                  {busy ? 'Working…' : 'Approve plan'}
+                </button>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void handleDecision(run, 'reject')}
+                  data-testid="reject-plan"
+                >
+                  {busy ? 'Working…' : 'Reject (replan)'}
+                </button>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void handleDecision(run, 'reject-terminate')}
+                  data-testid="reject-terminate-plan"
+                >
+                  {busy ? 'Working…' : 'Reject & terminate'}
+                </button>
+              </div>
+            )}
+
+            {run.state === 'awaiting_answer' && openQuestion !== null && (
+              <div className="question-controls" data-testid="question-controls">
+                <p className="open-question" data-testid="open-question">
+                  {openQuestion.question}
+                </p>
+                <label htmlFor="run-answer">Answer</label>
+                <input
+                  id="run-answer"
+                  type="text"
+                  value={answerText}
+                  onChange={(event) => setAnswerText(event.target.value)}
+                  data-testid="run-answer"
+                />
+                <button
+                  type="button"
+                  disabled={busy || answerText.trim() === ''}
+                  onClick={() => void handleAnswer(run, openQuestion.id)}
+                  data-testid="answer-question"
+                >
+                  {busy ? 'Working…' : 'Answer'}
+                </button>
+              </div>
+            )}
+
+            {run.state === 'paused' && (
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void handleResume(run)}
+                data-testid="resume-run"
+              >
+                {busy ? 'Working…' : 'Resume'}
+              </button>
+            )}
+
+            {!TERMINAL_STATES.includes(run.state) && (
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void handleCancel(run)}
+                data-testid="cancel-run"
+              >
+                {busy ? 'Working…' : 'Cancel run'}
+              </button>
+            )}
+
+            {TERMINAL_STATES.includes(run.state) && (
+              <span className="empty-hint" data-testid="run-terminal">
+                This run is {stateLabel(run.state).toLowerCase()} — retries start a new run.
+              </span>
+            )}
+          </div>
+        </div>
+      )}
+    </section>
+  );
+}

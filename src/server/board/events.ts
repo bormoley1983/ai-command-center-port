@@ -36,6 +36,14 @@ export const EVENT_TYPES: Readonly<Record<string, number>> = Object.freeze({
   'card.updated': 1,
   'attempt.started': 1,
   'attempt.finished': 1,
+  // F3 run lifecycle (runs/plan/questions/decisions).
+  'run.created': 1,
+  'run.transitioned': 1,
+  'plan.revision-submitted': 1,
+  'plan.revision-frozen': 1,
+  'question.asked': 1,
+  'question.answered': 1,
+  'decision.recorded': 1,
 });
 
 export type EventType = keyof typeof EVENT_TYPES;
@@ -48,6 +56,8 @@ export interface EventRecord {
   occurredAt: string;
   actor: string;
   causationId?: string;
+  /** Set for run-scoped events (F3 `GET /runs/{id}/events`). */
+  runId?: number;
   payload: Record<string, unknown>;
 }
 
@@ -59,13 +69,14 @@ interface EventRow {
   occurredAt: string;
   actor: string;
   causationId: string | null;
+  runId: number | null;
   payload: string;
 }
 
 const EVENT_SELECT = `
   SELECT seq, event_id AS eventId, type, version,
          occurred_at AS occurredAt, actor,
-         causation_id AS causationId, payload
+         causation_id AS causationId, run_id AS runId, payload
   FROM events
 `;
 
@@ -75,6 +86,8 @@ export interface AppendEventInput {
   payload: Record<string, unknown>;
   /** Id of the event that caused this one (causal chain). */
   causationId?: string;
+  /** Scope the event to a run (F3 per-run sequence; board events omit it). */
+  runId?: number;
 }
 
 export interface AppendEventDeps {
@@ -107,8 +120,8 @@ export function appendEvent(
   const eventId = randomUUID();
   app
     .statement(
-      `INSERT INTO events (event_id, type, version, occurred_at, actor, causation_id, payload)
-       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO events (event_id, type, version, occurred_at, actor, causation_id, run_id, payload)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
     )
     .run(
       eventId,
@@ -117,6 +130,7 @@ export function appendEvent(
       occurredAt,
       input.actor,
       input.causationId ?? null,
+      input.runId ?? null,
       JSON.stringify(input.payload),
     );
   // The AUTOINCREMENT primary key IS the cursor; read it back so the
@@ -130,6 +144,7 @@ export function appendEvent(
     occurredAt,
     actor: input.actor,
     ...(input.causationId === undefined ? {} : { causationId: input.causationId }),
+    ...(input.runId === undefined ? {} : { runId: input.runId }),
     payload: input.payload,
   };
 }
@@ -139,6 +154,8 @@ export interface ReadEventsOptions {
   afterSeq?: number;
   /** Page size (default 100, capped at 1000). */
   limit?: number;
+  /** Scope to one run (F3 `GET /runs/{id}/events`); the global seq remains the cursor. */
+  runId?: number;
 }
 
 export interface EventPage {
@@ -156,6 +173,7 @@ function parseEventRow(row: EventRow): EventRecord {
     occurredAt: row.occurredAt,
     actor: row.actor,
     ...(row.causationId === null ? {} : { causationId: row.causationId }),
+    ...(row.runId === null ? {} : { runId: row.runId }),
     payload: JSON.parse(row.payload) as Record<string, unknown>,
   };
 }
@@ -163,14 +181,22 @@ function parseEventRow(row: EventRow): EventRecord {
 /**
  * Read the event stream by cursor, ordered by seq. The next cursor is the
  * last returned seq (or the requested cursor when the page is empty), so
- * a reconnecting client resumes exactly where it left off.
+ * a reconnecting client resumes exactly where it left off. With `runId`
+ * the stream is scoped to one run (the per-run sequence for
+ * `GET /runs/{id}/events`); the global seq remains the cursor basis.
  */
 export function readEvents(app: AppDatabase, options: ReadEventsOptions = {}): EventPage {
   const afterSeq = options.afterSeq ?? 0;
   const limit = Math.min(Math.max(1, options.limit ?? 100), 1000);
-  const rows = app
-    .statement<EventRow>(`${EVENT_SELECT} WHERE seq > ? ORDER BY seq LIMIT ?`)
-    .all(afterSeq, limit);
+  const where = options.runId === undefined ? '' : 'WHERE run_id = ? AND ';
+  const rows =
+    options.runId === undefined
+      ? app
+          .statement<EventRow>(`${EVENT_SELECT} WHERE seq > ? ORDER BY seq LIMIT ?`)
+          .all(afterSeq, limit)
+      : app
+          .statement<EventRow>(`${EVENT_SELECT} ${where}seq > ? ORDER BY seq LIMIT ?`)
+          .all(options.runId, afterSeq, limit);
   const events = rows.map(parseEventRow);
   const nextCursor = events.length > 0 ? events[events.length - 1]!.seq : afterSeq;
   return { events, nextCursor };

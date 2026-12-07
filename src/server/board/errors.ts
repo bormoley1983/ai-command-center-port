@@ -86,6 +86,19 @@ export function invalidIdempotencyKeyError(): BoardError {
   );
 }
 
+/**
+ * A request with the same idempotency key is still applying (the async
+ * ledger's claim phase — F3's plan flow awaits a provider call outside
+ * the writer transaction). Typed 409 — retry later; the in-flight
+ * request owns the key until it completes or fails.
+ */
+export function idempotencyInProgressError(): BoardError {
+  return new BoardError(
+    409,
+    'A request with this idempotency key is still in progress. Retry later.',
+  );
+}
+
 /** The attempt is not in a state that allows this mutation. */
 export function attemptNotRunningError(attemptId: number): BoardError {
   return new BoardError(
