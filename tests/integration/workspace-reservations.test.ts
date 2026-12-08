@@ -23,6 +23,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { spawnSync } from 'node:child_process';
 import { openDatabase, type AppDatabase } from '../../src/server/db/database.js';
 import { runMigrations } from '../../src/server/db/migrations.js';
 import { allMigrations } from '../../src/server/db/migrations-baseline.js';
@@ -32,6 +33,7 @@ import {
   acquireReservation,
   acquireResources,
   getReservation,
+  isProcessAlive,
   listHeldReservations,
   listResources,
   reconcileStaleReservations,
@@ -58,6 +60,11 @@ let cardId: number;
 let secondProjectId: number;
 
 const DEPS = { now: (): Date => new Date('2026-12-07T12:00:00.000Z'), actor: 'owner' };
+
+// F4 review #9: a token standing in for a DEAD predecessor process. The
+// liveness predicate is injected wherever a genuinely dead owner is
+// needed (a real dead PID cannot be guaranteed on every platform).
+const DEAD_OWNER_PID = 424242;
 
 function insertProject(alias: string): number {
   return Number(
@@ -140,6 +147,9 @@ describe('project reservations', () => {
     expect(reservation.acquiredAt).toBe('2026-12-07T12:00:00.000Z');
     expect(reservation.releasedAt).toBeNull();
     expect(reservation.releaseReason).toBeNull();
+    // F4 review #9: ownership evidence — the acquiring process is the
+    // recorded owner (production default; tests may inject a token).
+    expect(reservation.ownerPid).toBe(process.pid);
     expect(listHeldReservations(app)).toHaveLength(1);
   });
 
@@ -335,19 +345,28 @@ describe('startup reconciliation', () => {
     const runB = newRun(projectId, insertCard(projectId));
     const earlier = acquireReservation(app, { projectId, runId: runB }, DEPS);
     releaseReservation(app, earlier.id, 'terminal', DEPS);
-    // The held owner.
+    // The held owner — a DEAD predecessor (F4 review #9: only owners
+    // that are provably dead are orphans; the liveness predicate is
+    // injected because a genuinely dead PID cannot be guaranteed).
     const runA = newRun(projectId, cardId);
-    const held = acquireReservation(app, { projectId, runId: runA }, DEPS);
+    const held = acquireReservation(
+      app,
+      { projectId, runId: runA },
+      { now: DEPS.now, pid: DEAD_OWNER_PID },
+    );
     acquireResources(app, { reservationId: held.id, names: ['db'] }, DEPS);
 
-    const result = reconcileStaleReservations(app);
+    const result = reconcileStaleReservations(app, { isProcessAlive: () => false });
     expect(result).toEqual({ reservations: 1, resources: 1 });
     expect(getReservation(app, held.id).state).toBe('stale');
     expect(getReservation(app, held.id).releaseReason).toBe('startup reconciliation');
     expect(getReservation(app, earlier.id).state).toBe('released');
     expect(listResources(app, held.id)[0]!.state).toBe('stale');
     // Idempotent.
-    expect(reconcileStaleReservations(app)).toEqual({ reservations: 0, resources: 0 });
+    expect(reconcileStaleReservations(app, { isProcessAlive: () => false })).toEqual({
+      reservations: 0,
+      resources: 0,
+    });
     // A stale owner no longer blocks a new acquisition.
     const runC = newRun(projectId, insertCard(projectId));
     expect(acquireReservation(app, { projectId, runId: runC }, DEPS).state).toBe('held');
@@ -378,16 +397,26 @@ describe('startup reconciliation', () => {
         { cardId: card, projectId: project, goal: 'feature' },
         DEPS,
       ).id;
-      const reservation = acquireReservation(first, { projectId: project, runId }, DEPS);
+      // F4 review #9: the predecessor process is DEAD (that is what a
+      // restart means) — recorded as the owner; the restarted side
+      // injects the liveness verdict.
+      const reservation = acquireReservation(
+        first,
+        { projectId: project, runId },
+        { now: DEPS.now, pid: DEAD_OWNER_PID },
+      );
       acquireResources(first, { reservationId: reservation.id, names: ['db'] }, DEPS);
       first.close();
 
       // "Restart": a fresh connection sees the durable held owner — and
-      // the startup reconciliation marks it stale.
+      // the startup reconciliation marks it stale (its owner is dead).
       const second = openDatabase({ path: dbPath });
       try {
         expect(getReservation(second, reservation.id).state).toBe('held');
-        expect(reconcileStaleReservations(second)).toEqual({ reservations: 1, resources: 1 });
+        expect(reconcileStaleReservations(second, { isProcessAlive: () => false })).toEqual({
+          reservations: 1,
+          resources: 1,
+        });
         expect(getReservation(second, reservation.id).state).toBe('stale');
       } finally {
         second.close();
@@ -395,6 +424,45 @@ describe('startup reconciliation', () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  it("leaves a LIVE owner's hold untouched — a second server must not invalidate it (F4 review #9)", () => {
+    const runId = newRun(projectId, cardId);
+    // The reservation is held by the CURRENT process (the production
+    // default owner identity — alive).
+    const held = acquireReservation(app, { projectId, runId }, { now: DEPS.now });
+    acquireResources(app, { reservationId: held.id, names: ['db'] }, DEPS);
+    // A second server boots against the same database: startup
+    // reconciliation runs with the REAL liveness check. The owner (this
+    // process) is alive, so the hold must survive — the old
+    // reconcile-everything behavior invalidated it.
+    const result = reconcileStaleReservations(app);
+    expect(result).toEqual({ reservations: 0, resources: 0 });
+    expect(getReservation(app, held.id).state).toBe('held');
+    expect(listResources(app, held.id)[0]!.state).toBe('held');
+    // The live hold still serializes writes: another run conflicts.
+    const runB = newRun(projectId, insertCard(projectId));
+    expectStatus(() => acquireReservation(app, { projectId, runId: runB }, DEPS), 409);
+  });
+
+  it('leaves a NULL-owner (pre-v9) reservation held even when every owner looks dead', () => {
+    const runId = newRun(projectId, cardId);
+    const held = acquireReservation(app, { projectId, runId }, DEPS);
+    // Simulate a pre-v9 row: the owner identity is unknown. Conservative
+    // direction: never invalidate what cannot be proven orphaned.
+    app.statement('UPDATE reservations SET owner_pid = NULL WHERE id = ?').run(held.id);
+    const result = reconcileStaleReservations(app, { isProcessAlive: () => false });
+    expect(result).toEqual({ reservations: 0, resources: 0 });
+    expect(getReservation(app, held.id).state).toBe('held');
+  });
+
+  it('isProcessAlive: the current process is alive; an exited child is dead', () => {
+    expect(isProcessAlive(process.pid)).toBe(true);
+    // A child that has already exited: its pid is (for the duration of
+    // the test) free — the real check reports it dead.
+    const child = spawnSync(process.execPath, ['-e', ''], { stdio: 'ignore' });
+    expect(child.pid).toBeGreaterThan(0);
+    expect(isProcessAlive(child.pid!)).toBe(false);
   });
 });
 
@@ -518,6 +586,32 @@ describe('durable operations', () => {
         'string "kind"',
       );
     }
+  });
+
+  it('refuses a reservation held by ANOTHER run of the same project (F4 review #9)', () => {
+    const runA = newRun(projectId, cardId);
+    const reservation = acquireReservation(app, { projectId, runId: runA }, DEPS);
+    // Run B (SAME project) records an operation binding run A's
+    // reservation: the project matches but the RUN does not. The old
+    // project-only check accepted it (misassigned ownership).
+    const runB = newRun(projectId, insertCard(projectId));
+    expectStatus(
+      () =>
+        recordOperationIntent(
+          app,
+          { kind: 'file_write', runId: runB, projectId, reservationId: reservation.id },
+          DEPS,
+        ),
+      400,
+      'belongs to run',
+    );
+    // The owning run's own operation is accepted.
+    const op = recordOperationIntent(
+      app,
+      { kind: 'file_write', runId: runA, projectId, reservationId: reservation.id },
+      DEPS,
+    );
+    expect(op.reservationId).toBe(reservation.id);
   });
 
   it('walks intent -> started -> completed with markers and evidence', () => {

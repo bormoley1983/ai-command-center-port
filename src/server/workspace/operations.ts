@@ -166,8 +166,10 @@ function requireOperation(app: AppDatabase, operationId: string): OperationRow {
 /**
  * Record the operation INTENT (persisted BEFORE any mutation). The run
  * must exist (typed 404) and belong to the project; an optional
- * reservation must exist, be held, and belong to the project; an
- * optional plan revision must exist and belong to the run.
+ * reservation must exist, be held, and belong to the project AND the
+ * run (F4 review #9 — project-only matching would let an operation bind
+ * a reservation held by another run of the same project); an optional
+ * plan revision must exist and belong to the run.
  */
 export function recordOperationIntent(
   app: AppDatabase,
@@ -199,8 +201,8 @@ export function recordOperationIntent(
     }
     if (input.reservationId !== undefined) {
       const reservation = app
-        .statement<{ state: string; project_id: number }>(
-          'SELECT state, project_id FROM reservations WHERE id = ?',
+        .statement<{ state: string; project_id: number; run_id: number }>(
+          'SELECT state, project_id, run_id FROM reservations WHERE id = ?',
         )
         .get(input.reservationId);
       if (reservation === undefined) {
@@ -214,6 +216,14 @@ export function recordOperationIntent(
       if (reservation.project_id !== input.projectId) {
         throw invalidOperationError(
           `reservation ${String(input.reservationId)} belongs to another project`,
+        );
+      }
+      // F4 review #9 (P2): the reservation must belong to THIS RUN too —
+      // project-only matching let an operation bind a reservation held
+      // by another run of the same project (misassigned ownership).
+      if (reservation.run_id !== input.runId) {
+        throw invalidOperationError(
+          `reservation ${String(input.reservationId)} belongs to run ${String(reservation.run_id)}, not run ${String(input.runId)}`,
         );
       }
     }

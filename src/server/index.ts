@@ -160,8 +160,11 @@ export async function createServer(options: CreateServerOptions = {}): Promise<F
 
   if (authDb !== null) {
     // F4.1: reconcile stale workspace reservation owners at startup —
-    // after a restart every held owner is dead (spec: "release on
-    // terminal state and reconcile stale owners at startup"). The
+    // held reservations whose owner process is provably dead become
+    // stale (spec: "release on terminal state and reconcile stale
+    // owners at startup"). F4 review #9: reconciliation is owner-aware
+    // (reservations record owner_pid), so a second server sharing the
+    // database never invalidates the first server's live holds. The
     // run-level recovery decisions are F6's; this only reconciles the
     // workspace ownership records. Operation-level reconciliation
     // (interrupted operations/locks) is F6.

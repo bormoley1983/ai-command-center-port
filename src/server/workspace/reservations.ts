@@ -19,9 +19,12 @@
  *   M0 project-wide write reservation. Child file and shared-resource
  *   reservations are nested under it."). Releasing a reservation
  *   cascades to its held resources.
- * - `reconcileStaleReservations` is the STARTUP hook: after a restart
- *   every held owner is dead, so held reservations (and their held
- *   resources) become `stale` for reconciliation. The associated RUN
+ * - `reconcileStaleReservations` is the STARTUP hook: held reservations
+ *   whose OWNER PROCESS is provably dead become `stale` (together with
+ *   their held resources) for reconciliation. F4 review #9: reservations
+ *   record their owner (migration v9 `owner_pid`), so a SECOND server
+ *   sharing the database never invalidates the first server's live
+ *   holds — alive or unknown owners are left held. The associated RUN
  *   recovery (resume/pause decisions) is F6's — this module only
  *   reconciles the workspace ownership records.
  * - All writes run in a write transaction (state + consistency
@@ -51,6 +54,14 @@ export interface ReservationRecord {
   acquiredAt: string;
   releasedAt: string | null;
   releaseReason: string | null;
+  /**
+   * Owning process identity (migration v9 `owner_pid`) — the F4 review
+   * #9 ownership evidence. Production records `process.pid`; startup
+   * reconciliation uses it to tell an orphan (owner dead) from a live
+   * hold (owner alive). NULL = unknown owner (left held, never
+   * invalidated).
+   */
+  ownerPid: number | null;
 }
 
 export interface ResourceHoldRecord {
@@ -67,6 +78,18 @@ export interface ResourceHoldRecord {
 export interface ReservationDeps {
   /** Injectable clock (tests). */
   now?: () => Date;
+  /**
+   * Owning-process identity recorded on the reservation (default
+   * `process.pid`). Tests inject a token to control the liveness
+   * reconciliation sees (F4 review #9).
+   */
+  pid?: number;
+  /**
+   * Liveness predicate used by startup reconciliation (default: real
+   * PID liveness). A held reservation is reconciled ONLY when its owner
+   * is provably dead, so a second server never invalidates a live hold.
+   */
+  isProcessAlive?: (pid: number) => boolean;
 }
 
 interface ReservationRow {
@@ -78,6 +101,7 @@ interface ReservationRow {
   acquired_at: string;
   released_at: string | null;
   release_reason: string | null;
+  owner_pid: number | null;
 }
 
 interface ResourceRow {
@@ -101,6 +125,7 @@ function toReservation(row: ReservationRow): ReservationRecord {
     acquiredAt: row.acquired_at,
     releasedAt: row.released_at,
     releaseReason: row.release_reason,
+    ownerPid: row.owner_pid,
   };
 }
 
@@ -118,7 +143,7 @@ function toResource(row: ResourceRow): ResourceHoldRecord {
 }
 
 const RESERVATION_COLUMNS =
-  'id, project_id, run_id, root_path, state, acquired_at, released_at, release_reason';
+  'id, project_id, run_id, root_path, state, acquired_at, released_at, release_reason, owner_pid';
 const RESOURCE_COLUMNS =
   'id, name, project_id, reservation_id, run_id, state, acquired_at, released_at';
 
@@ -170,13 +195,14 @@ export function acquireReservation(
       throw reservationConflictError(input.runId, existing.run_id);
     }
 
+    const ownerPid = deps.pid ?? process.pid;
     const id = Number(
       app
         .statement(
-          `INSERT INTO reservations (project_id, run_id, root_path, state, acquired_at)
-           VALUES (?, ?, ?, 'held', ?)`,
+          `INSERT INTO reservations (project_id, run_id, root_path, state, acquired_at, owner_pid)
+           VALUES (?, ?, ?, 'held', ?, ?)`,
         )
-        .run(input.projectId, input.runId, project.root_path, now).lastInsertRowid,
+        .run(input.projectId, input.runId, project.root_path, now, ownerPid).lastInsertRowid,
     );
     return {
       id,
@@ -187,6 +213,7 @@ export function acquireReservation(
       acquiredAt: now,
       releasedAt: null,
       releaseReason: null,
+      ownerPid,
     };
   });
 }
@@ -365,30 +392,80 @@ export interface ReconcileResult {
 }
 
 /**
- * Startup reconciliation ("reconcile stale owners at startup"): after
- * a restart every held owner is dead, so held reservations — and their
- * held resources — become `stale` for reconciliation (the run-level
- * recovery decisions are F6). Idempotent: released/stale records are
- * untouched. Returns the reconciled counts.
+ * Real process-liveness check (signal 0): ESRCH means no such process
+ * (dead); EPERM means the process EXISTS but is not ours to signal
+ * (alive); any other error is indeterminate — treated as ALIVE, the
+ * conservative direction (never invalidate a hold whose owner cannot be
+ * proven dead). The database is a local file, so every owner is on this
+ * machine and PID liveness is meaningful. Exported for tests.
  */
-export function reconcileStaleReservations(app: AppDatabase): ReconcileResult {
+export function isProcessAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code !== 'ESRCH';
+  }
+}
+
+/**
+ * Startup reconciliation ("reconcile stale owners at startup"): held
+ * reservations whose OWNER PROCESS IS DEAD become `stale` — together
+ * with their held resources — for reconciliation (the run-level recovery
+ * decisions are F6's; this module only reconciles the workspace
+ * ownership records).
+ *
+ * F4 review #9 (P2): the previous version marked EVERY held reservation
+ * stale — correct for a single-process restart, but a SECOND server
+ * booting against a database the first server still uses would
+ * invalidate the first server's LIVE holds. Reservations now record
+ * their owner (migration v9 `owner_pid`), so startup can tell orphans
+ * from live holds:
+ * - owner provably dead -> stale (the original orphan-cleanup intent);
+ * - owner alive -> LEFT HELD (the second-server scenario);
+ * - owner NULL (unknown — e.g. a pre-v9 row) -> LEFT HELD (conservative:
+ *   never invalidate what cannot be proven orphaned).
+ *
+ * The liveness check is injectable (tests); production uses real PID
+ * liveness. Idempotent: released/stale records are untouched. Returns
+ * the reconciled counts.
+ */
+export function reconcileStaleReservations(
+  app: AppDatabase,
+  deps: ReservationDeps = {},
+): ReconcileResult {
+  const alive = deps.isProcessAlive ?? isProcessAlive;
   return withWriteTransaction(app, () => {
-    const reservations = Number(
-      app
-        .statement(
-          `UPDATE reservations SET state = 'stale', release_reason = 'startup reconciliation'
-       WHERE state = 'held'`,
-        )
-        .run().changes,
-    );
-    const resources = Number(
-      app
-        .statement(
-          `UPDATE verification_resources SET state = 'stale'
-       WHERE state = 'held'`,
-        )
-        .run().changes,
-    );
+    const held = app
+      .statement<{ id: number; owner_pid: number | null }>(
+        `SELECT id, owner_pid FROM reservations WHERE state = 'held'`,
+      )
+      .all();
+    // Orphans only: a KNOWN owner that is provably dead. Alive or
+    // unknown (NULL) owners keep their hold.
+    const orphanIds = held
+      .filter((row) => row.owner_pid !== null && !alive(row.owner_pid))
+      .map((row) => row.id);
+    let reservations = 0;
+    let resources = 0;
+    for (const id of orphanIds) {
+      reservations += Number(
+        app
+          .statement(
+            `UPDATE reservations SET state = 'stale', release_reason = 'startup reconciliation'
+             WHERE id = ? AND state = 'held'`,
+          )
+          .run(id).changes,
+      );
+      resources += Number(
+        app
+          .statement(
+            `UPDATE verification_resources SET state = 'stale'
+             WHERE reservation_id = ? AND state = 'held'`,
+          )
+          .run(id).changes,
+      );
+    }
     return { reservations, resources };
   });
 }

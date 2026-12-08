@@ -15,6 +15,7 @@ import { authMigration } from './migrations-auth.js';
 import { boardProjectsMigration, boardStateMigration } from './migrations-board.js';
 import { providerSettingsMigration } from './migrations-provider.js';
 import { proposalsMigration } from './migrations-proposals.js';
+import { reservationOwnerMigration } from './migrations-reservation-owner.js';
 import { runsMigration } from './migrations-runs.js';
 import { workspaceMigration } from './migrations-workspace.js';
 
@@ -43,4 +44,5 @@ export const allMigrations: readonly Migration[] = [
   runsMigration,
   workspaceMigration,
   proposalsMigration,
+  reservationOwnerMigration,
 ];
