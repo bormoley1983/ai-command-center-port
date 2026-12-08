@@ -1,6 +1,18 @@
 # AI Command Center Port
 
-A cross-platform port of [AI Command Center](https://github.com/nvlab-pro/ai-command-center), a local-first board for coordinating coding agents. This repository is the implementation home for Windows, Linux, and macOS support and a local-model integration. The F0 bootstrap is complete: a working server skeleton (loopback-only Fastify service with Host/Origin validation), a SQLite persistence layer, capability probes, a same-origin client shell and a three-platform CI pipeline. Board and account features arrive with F1+ per the [development plan](docs/first-deliverable-pack/development-plan.md).
+A cross-platform port of [AI Command Center](https://github.com/nvlab-pro/ai-command-center), a local-first board for coordinating coding agents. This repository is the implementation home for Windows, Linux, and macOS support and a local-model integration. The current implementation includes a local account, a board, and LiteLLM-backed planning. Execution and later milestones are still in progress; see the [backlog](docs/backlog.md).
+
+## Run the app
+
+Install the pinned Node.js and npm versions, then from the repository root run:
+
+```sh
+npm ci
+npm run account:setup
+npm run launch
+```
+
+Open http://127.0.0.1:3000 and sign in. On Windows PowerShell, use `npm.cmd` in place of `npm` if script execution is disabled. For configuration, provider setup, troubleshooting, and the experimental Docker Compose flow, see the [user guide](docs/running.md).
 
 ## Start here
 
@@ -20,4 +32,4 @@ The original project remains independently usable. Preserve attribution and appl
 
 ## Development status
 
-The agreed direction is a Node.js/TypeScript service with a browser UI and a separately managed LiteLLM endpoint. See the [product specification](docs/specification.md) for MVP scope and the [M0 decision record](docs/decisions/0002-first-deliverable.md) for first-deliverable choices and validation gates. F0 (bootstrap) is implemented and validated — see the [F0 implementation summary](docs/f0-bootstrap-summary.md); F1–F6 are pending.
+The agreed direction is a Node.js/TypeScript service with a browser UI and a separately managed LiteLLM endpoint. See the [product specification](docs/specification.md) for MVP scope and the [M0 decision record](docs/decisions/0002-first-deliverable.md) for first-deliverable choices and validation gates. F0?F3 have implementation evidence; outstanding validation and later milestones remain in the [backlog](docs/backlog.md).

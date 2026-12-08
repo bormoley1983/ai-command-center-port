@@ -1,6 +1,6 @@
 # AI Command Center Port - Development Setup
 
-This document describes how to set up the development environment for AI Command Center Port.
+This document describes the development environment. For first-run, account, runtime and LiteLLM configuration, see the [user guide](docs/running.md).
 
 ## Prerequisites
 
@@ -179,22 +179,18 @@ ai-command-center-port/
 └── .github/workflows/       # CI (3-platform matrix)
 ```
 
-Domain layers (services, board views, account handling) arrive with F1+;
-this tree lists what exists today.
+This abbreviated tree highlights the bootstrap components; the repository also includes account, board and provider modules.
 
 ## Database
 
 The application uses SQLite (built-in `node:sqlite`, see ADR 0003) for local
 data storage.
 
-### Status in F0
+### Runtime storage
 
-- The persistence layer (`src/server/db/`) and the migration runner are
-  implemented and validated by the test suite (WAL, crash recovery,
-  concurrent migrations, backup/restore via `VACUUM INTO`).
-- The running F0 server does not open the database yet — wiring arrives
-  with F1 (local account) together with the first domain migrations.
-- Configured location: `./data/dev.sqlite` (`DB_PATH` overrides it).
+The server opens and migrates the configured database at startup. The account
+commands use the same `DB_PATH`; the default is `./data/dev.sqlite`. See the
+[user guide](docs/running.md) before changing the path.
 
 ### Database Commands
 
