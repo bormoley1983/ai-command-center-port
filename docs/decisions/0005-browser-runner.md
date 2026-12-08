@@ -75,7 +75,7 @@ matrix is already funded by the three-OS requirement.
 - Three browser projects multiply E2E runtime; mitigated with CI workers=1
   and retries=2 (flakes retry once per engine).
 - Vitest and Playwright runners coexist; developers must remember
-  `test` vs `test:e2e` split (documented in DEVELOPMENT.md).
+  `test` vs `test:e2e` split (documented in docs/dev/development.md).
 
 ## References
 

@@ -35,7 +35,7 @@ Proposed logical responsibilities: HTTP UI/API and authentication; workspace and
 
 The app connects to one separately managed LiteLLM endpoint and offers selectable models. Codex and Claude use existing CLI authentication. Initially use environment variables or a separately managed secret mechanism for LiteLLM credentials; never store secrets in the project log, ordinary settings, URL, or diagnostic output. A settings UI backed by OS credential storage is later work.
 
-Initially install with Node.js and Git plus repository setup commands. Publish straightforward installable packages and a launcher before the first public release. Develop on Windows first while adding macOS and Linux CI from the outset. Pin supported Node and CLI versions after the first compatibility spike; do not invent support guarantees before testing.
+Initially install with Node.js and Git plus repository setup commands. An optional experimental local Docker Compose flow may package the currently implemented app; its network and persistence boundary is defined in [ADR 0006](decisions/0006-local-compose.md), with verification tracked in the backlog. Publish straightforward installable packages and a launcher before the first public release. Develop on Windows first while adding macOS and Linux CI from the outset. Pin supported Node and CLI versions after the first compatibility spike; do not invent support guarantees before testing.
 
 ## 4. Board and task lifecycle
 

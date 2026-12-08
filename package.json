@@ -28,7 +28,9 @@
     "account:reset": "tsx --env-file-if-exists=.env src/server/cli/host-auth.ts reset",
     "format": "prettier --write \"{src,tests,scripts}/**/*.{ts,tsx,mjs,mts,json,css}\"",
     "format:check": "prettier --check \"{src,tests,scripts}/**/*.{ts,tsx,mjs,mts,json,css}\"",
-    "prepare": "husky"
+    "prepare": "husky",
+    "launch": "npm run build && npm start",
+    "test:container": "node tests/containers/verify.mjs"
   },
   "dependencies": {
     "@fastify/cookie": "11.1.5",

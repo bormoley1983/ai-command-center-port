@@ -2,6 +2,18 @@
 
 A cross-platform port of [AI Command Center](https://github.com/nvlab-pro/ai-command-center), a local-first board for coordinating coding agents. This repository is the implementation home for Windows, Linux, and macOS support and a local-model integration. The merged application includes local accounts, project and board management, and a LiteLLM planner. Workspace execution is in progress; see the [development status](docs/dev/status.md).
 
+## Run the app
+
+Install the pinned Node.js and npm versions, then from the repository root run:
+
+```sh
+npm ci
+npm run account:setup
+npm run launch
+```
+
+Open http://127.0.0.1:3000 and sign in. On Windows PowerShell, use `npm.cmd` in place of `npm` if script execution is disabled. For configuration, provider setup, troubleshooting, and the experimental Docker Compose flow, see the [user guide](docs/running.md).
+
 ## Start here
 
 1. [Source and provenance](docs/source-reference.md) identifies the original project, reviewed revision, and documentation snapshot.
