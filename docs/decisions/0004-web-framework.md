@@ -157,7 +157,7 @@ cookies; 12h idle / 24h absolute expiry.
 
 1. ~~Implement basic Fastify server in F0~~ Done
 2. ~~Add security validation tests~~ Done (F0 review-fix pass; CSRF/session tests come with F1)
-3. ~~Document loopback binding requirements~~ Done (config guards, this ADR, DEVELOPMENT.md)
+3. ~~Document loopback binding requirements~~ Done (config guards, this ADR, docs/dev/development.md)
 4. Create session management module — F1
 5. ~~Update this ADR with final configuration~~ Done (this revision)
 

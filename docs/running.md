@@ -4,13 +4,13 @@ The app runs on your computer and listens only on loopback. The current release 
 
 ## First run
 
-1. Install the Node.js version in `.nvmrc` and npm 11.20.0. Check `node --version` and `npm --version`; installation is strict about the npm version. See [development setup](../DEVELOPMENT.md) for installation links. In PowerShell, use `npm.cmd` instead of `npm` throughout if the execution policy blocks `npm.ps1`.
+1. Install the Node.js version in `.nvmrc` and npm 11.20.0. Check `node --version` and `npm --version`; installation is strict about the npm version. See [development setup](dev/development.md) for installation links. In PowerShell, use `npm.cmd` instead of `npm` throughout if the execution policy blocks `npm.ps1`.
 2. Open a terminal in the repository root and run `npm ci`.
 3. Optionally copy `.env.example` to `.env` and edit it before setting up the account. For example, use `Copy-Item .env.example .env` in PowerShell or `cp .env.example .env` in a Unix shell. The defaults work without a file. Keep `.env` private and never commit it.
 4. Run `npm run account:setup` in an interactive terminal. Follow the prompts; password entry is hidden. This creates the account in the configured database. Use `npm run account:reset` to change its password later; this invalidates existing sessions without deleting project data. Both commands must use the same `DB_PATH` and configuration as the server.
 5. Run `npm run launch`. This builds the server and client, then starts the server. Open http://127.0.0.1:3000, or the address matching your configured host and port, and sign in. Keep the terminal open; press Ctrl+C to stop.
 
-For subsequent starts, `npm start` runs the last build. Run `npm run launch` again after code changes to rebuild first. For development with server reload, use `npm run build` once and `npm run dev`; the built client must be rebuilt after client changes. Alternatively run `npm run dev` and `npm run dev:client` in separate terminals and open http://localhost:5173 for client hot reload. See [development setup](../DEVELOPMENT.md) for tests and other commands.
+For subsequent starts, `npm start` runs the last build. Run `npm run launch` again after code changes to rebuild first. For development with server reload, use `npm run build` once and `npm run dev`; the built client must be rebuilt after client changes. Alternatively run `npm run dev` and `npm run dev:client` in separate terminals and open http://localhost:5173 for client hot reload. See [development setup](dev/development.md) for tests and other commands.
 
 ## Runtime settings
 
@@ -27,7 +27,7 @@ For subsequent starts, `npm start` runs the last build. Run `npm run launch` aga
 | `ACC_LITELLM_API_KEY` | unset | Optional credential for the separately managed LiteLLM endpoint. Set it privately in the server environment or `.env`; never put it in the endpoint URL or provider settings. |
 | `ACC_CLIENT_DIR` | automatic | Optional path to verified built client assets; normally leave unset. |
 
-The app is local-only even with `NODE_ENV=production`. Protect your database, `.env`, and backups; they contain local application data. See [development setup](../DEVELOPMENT.md#database) for SQLite troubleshooting.
+The app is local-only even with `NODE_ENV=production`. Protect your database, `.env`, and backups; they contain local application data. See [development setup](dev/development.md#database) for SQLite troubleshooting.
 
 ## Configure LiteLLM
 

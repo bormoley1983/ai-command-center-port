@@ -1,7 +1,7 @@
 # F0 Bootstrap - Implementation Summary
 
 > Historical document — the single F0 acceptance record is
-> [f0-acceptance-checklist.md](f0-acceptance-checklist.md). The status
+> [f0-acceptance-checklist.md](../../f0-acceptance-checklist.md). The status
 > below was accurate at its revision (commit 7101629 + the first
 > review-fix pass); the second-review fix pass (items 1–14) is recorded
 > in the checklist and the progress log.
@@ -173,13 +173,13 @@ login/logout, rate limiting, CSRF token validation. Branch from
 
 ## References
 
-- [Development Plan](first-deliverable-pack/development-plan.md)
-- [Technical Specification](first-deliverable-pack/technical-specification.md)
-- [ADR 0003: SQLite Driver](decisions/0003-sqlite-driver.md)
-- [ADR 0004: Web Framework](decisions/0004-web-framework.md)
-- [ADR 0005: Browser Runner](decisions/0005-browser-runner.md)
-- [Capability Matrix](f0-capability-matrix.md)
-- [Backlog](backlog.md)
+- [Development Plan](../../first-deliverable-pack/development-plan.md)
+- [Technical Specification](../../first-deliverable-pack/technical-specification.md)
+- [ADR 0003: SQLite Driver](../../decisions/0003-sqlite-driver.md)
+- [ADR 0004: Web Framework](../../decisions/0004-web-framework.md)
+- [ADR 0005: Browser Runner](../../decisions/0005-browser-runner.md)
+- [Capability Matrix](../../f0-capability-matrix.md)
+- [Backlog](../../backlog.md)
 - [F0 Validation Results](f0-validation-results.md)
 - [F0 Progress Log](f0-bootstrap-progress.md)
 - [F0 Completion Report](f0-completion-report.md)

@@ -1,6 +1,6 @@
 # AI Command Center Port - Development Setup
 
-This document describes the development environment. For first-run, account, runtime and LiteLLM configuration, see the [user guide](docs/running.md).
+This document describes the development environment. For first-run, account, runtime and LiteLLM configuration, see the [user guide](../running.md).
 
 ## Prerequisites
 
@@ -179,7 +179,7 @@ ai-command-center-port/
 └── .github/workflows/       # CI (3-platform matrix)
 ```
 
-This abbreviated tree highlights the bootstrap components; the repository also includes account, board and provider modules.
+The tree above is a partial guide to the bootstrap layout; account, board and provider layers were added in F1-F3. See [development status](status.md) for current milestone status.
 
 ## Database
 
@@ -190,7 +190,7 @@ data storage.
 
 The server opens and migrates the configured database at startup. The account
 commands use the same `DB_PATH`; the default is `./data/dev.sqlite`. See the
-[user guide](docs/running.md) before changing the path.
+[user guide](../running.md) before changing the path.
 
 ### Database Commands
 
@@ -265,9 +265,9 @@ sqlite3 ./data/dev.sqlite "PRAGMA integrity_check;"
 
 ## Getting Help
 
-- Check [documentation](docs/) for specifications
-- Review [backlog](docs/backlog.md) for planned work
-- See [AGENTS.md](AGENTS.md) for contribution guidelines
+- Check [documentation](..) for specifications
+- Review [backlog](../backlog.md) for planned work
+- See [AGENTS.md](../../AGENTS.md) for contribution guidelines
 - Open an issue for bugs or questions
 
 ## Development Notes
@@ -301,7 +301,7 @@ smoke:dist`) and production dependency audit (`npm audit --omit=dev`)
 
 ## Resources
 
-- [Product Specification](docs/specification.md)
-- [First Deliverable Pack](docs/first-deliverable-pack/README.md)
-- [Architecture Decisions](docs/decisions/)
-- [Contributing Guidelines](AGENTS.md)
+- [Product Specification](../specification.md)
+- [First Deliverable Pack](../first-deliverable-pack/README.md)
+- [Architecture Decisions](../decisions)
+- [Contributing Guidelines](../../AGENTS.md)

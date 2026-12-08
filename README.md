@@ -1,6 +1,6 @@
 # AI Command Center Port
 
-A cross-platform port of [AI Command Center](https://github.com/nvlab-pro/ai-command-center), a local-first board for coordinating coding agents. This repository is the implementation home for Windows, Linux, and macOS support and a local-model integration. The current implementation includes a local account, a board, and LiteLLM-backed planning. Execution and later milestones are still in progress; see the [backlog](docs/backlog.md).
+A cross-platform port of [AI Command Center](https://github.com/nvlab-pro/ai-command-center), a local-first board for coordinating coding agents. This repository is the implementation home for Windows, Linux, and macOS support and a local-model integration. The merged application includes local accounts, project and board management, and a LiteLLM planner. Workspace execution is in progress; see the [development status](docs/dev/status.md).
 
 ## Run the app
 
@@ -22,7 +22,7 @@ Open http://127.0.0.1:3000 and sign in. On Windows PowerShell, use `npm.cmd` in 
 4. [Compatibility and verification](docs/compatibility.md) specifies the contract tests and security requirements.
 5. [Architecture decisions](docs/decisions/0001-project-direction.md) records what is proposed and what remains undecided.
 6. [Reference documentation](docs/reference/README.md) contains the source review, diagrams, data flows and port analysis.
-7. [Development setup](DEVELOPMENT.md) covers the reproducible local environment, scripts and quality gates.
+7. [Development setup](docs/dev/development.md) covers the reproducible local environment, scripts and quality gates.
 
 The reference documentation describes source revision `91cad1c8f82579df35cc81f33a08ed49f6217dbd`; it is a snapshot, not an assertion that the current source has not changed. The port recommendations and estimates are proposals, not implemented behavior. In a conflict, the compatibility and security requirements in this repository govern new implementation work.
 
@@ -32,4 +32,4 @@ The original project remains independently usable. Preserve attribution and appl
 
 ## Development status
 
-The agreed direction is a Node.js/TypeScript service with a browser UI and a separately managed LiteLLM endpoint. See the [product specification](docs/specification.md) for MVP scope and the [M0 decision record](docs/decisions/0002-first-deliverable.md) for first-deliverable choices and validation gates. F0?F3 have implementation evidence; outstanding validation and later milestones remain in the [backlog](docs/backlog.md).
+The agreed direction is a Node.js/TypeScript service with a browser UI and a separately managed LiteLLM endpoint. F0-F3 have been implemented and merged; F4 is in progress on a separate branch. Acceptance evidence remains open for F0 and F3. See the [development status](docs/dev/status.md), [product specification](docs/specification.md), and [backlog](docs/backlog.md).
