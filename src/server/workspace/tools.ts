@@ -50,7 +50,16 @@
  * workspace, never the live project root) and the guard for it.
  */
 import { createHash } from 'node:crypto';
-import { lstatSync, readdirSync, readFileSync } from 'node:fs';
+import {
+  closeSync,
+  fstatSync,
+  lstatSync,
+  openSync,
+  readSync,
+  readdirSync,
+  statSync,
+  type Stats,
+} from 'node:fs';
 import { join } from 'node:path';
 import type { AppDatabase } from '../db/database.js';
 import { getRun, listPlanRevisions, type PlanRevisionRecord } from '../runs/store.js';
@@ -174,6 +183,147 @@ function resolveOrThrow(
   return result;
 }
 
+/**
+ * The single EFFECTIVE revision (F4 review #5, P2): the latest
+ * revision when it is APPROVED (frozen); otherwise the latest frozen
+ * revision. Reads enforce its readScope; writes are authorized by its
+ * changes ONLY — never by an older frozen revision (a superseded
+ * approval no longer authorizes writes), and reads never use an
+ * unfrozen draft's scope. No frozen revision -> typed plan error.
+ */
+function effectiveRevision(revisions: readonly PlanRevisionRecord[]): PlanRevisionRecord {
+  const latest = revisions[revisions.length - 1]!;
+  if (latest.frozen) {
+    return latest;
+  }
+  const frozen = revisions.filter((revision) => revision.frozen);
+  if (frozen.length === 0) {
+    throw toolPlanError('no approved (frozen) plan revision; tools require an approved scope');
+  }
+  return frozen[frozen.length - 1]!;
+}
+
+/**
+ * Verify an opened file handle against the guard's verified identity
+ * facts (F4 review #4, P1): the guard established the target's
+ * identity (realpath walk + lstat) and returned its dev/ino; the
+ * caller opens the pathname and must prove the OPENED inode is the
+ * verified inode before reading through the handle. A mismatch means
+ * the path was replaced between verification and access — a typed
+ * identity-security refusal (fail closed). Missing identity facts are
+ * likewise refused: handle-verified access is the protection, and
+ * without it the operation cannot be trusted.
+ */
+function verifyHandleIdentity(resolved: ResolvedToolPath, stats: Stats): void {
+  if (resolved.dev === undefined || resolved.ino === undefined) {
+    throw pathRefusalError(
+      'identity-race',
+      `verified identity facts are unavailable for ${resolved.relPath} — handle-verified access is unavailable; failing closed`,
+    );
+  }
+  if (stats.dev !== resolved.dev || stats.ino !== resolved.ino) {
+    throw pathRefusalError(
+      'identity-race',
+      `the opened file is not the verified file (inode changed between verification and access): ${resolved.relPath}`,
+    );
+  }
+}
+
+/**
+ * Read a file THROUGH ITS HANDLE (F4 review #4, P1): open once, verify
+ * the handle's identity against the guard's facts, then read
+ * exclusively through the file descriptor — the pathname is never
+ * reopened (a concurrent replacement cannot swap the target between
+ * verification and access). The actual byte count is bound-checked
+ * (the file may have grown between the guard's lstat and the open).
+ */
+function readVerifiedFile(resolved: ResolvedToolPath, maxBytes: number): Buffer {
+  const fd = openSync(resolved.absPath, 'r');
+  try {
+    const stats = fstatSync(fd);
+    verifyHandleIdentity(resolved, stats);
+    if (stats.size > maxBytes) {
+      throw toolBoundError(
+        `file is ${String(stats.size)} bytes, above the bound of ${String(maxBytes)} bytes`,
+      );
+    }
+    const buffer = Buffer.alloc(stats.size);
+    let offset = 0;
+    while (offset < stats.size) {
+      const bytesRead = readSync(fd, buffer, offset, stats.size - offset, offset);
+      if (bytesRead === 0) {
+        break;
+      }
+      offset += bytesRead;
+    }
+    return buffer.subarray(0, offset);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/** Directory identity for the listing bracket (undefined: vanished). */
+function directoryIdentityOrNull(dirAbs: string): { dev: number; ino: number } | undefined {
+  try {
+    const stats = statSync(dirAbs);
+    return { dev: stats.dev, ino: stats.ino };
+  } catch {
+    return undefined;
+  }
+}
+
+/** True for a Node ENOENT error (the file vanished mid-operation). */
+function isEnoent(error: unknown): boolean {
+  return (
+    typeof error === 'object' &&
+    error !== null &&
+    'code' in error &&
+    (error as { code?: unknown }).code === 'ENOENT'
+  );
+}
+
+/**
+ * Verify a directory listing's identity bracket (F4 review #4, P1):
+ * Node offers no handle-relative readdir (openat), so the equivalent
+ * verified protection is identity bracketing — the directory's dev/ino
+ * is captured before AND after the readdir; a change between the two
+ * means the listing spans two different directories (fail closed).
+ * For guard-resolved directories the BEFORE identity is also compared
+ * against the guard's verified facts (the check-then-access window).
+ * A vanished directory (no identity to bracket) keeps the existing
+ * best-effort empty-listing semantics — it leaks nothing.
+ */
+function verifyDirectoryBracket(
+  dirAbs: string,
+  guardFacts: { dev?: number; ino?: number } | undefined,
+  before: { dev: number; ino: number } | undefined,
+  after: { dev: number; ino: number } | undefined,
+): void {
+  if (
+    guardFacts !== undefined &&
+    before !== undefined &&
+    (guardFacts.dev === undefined ||
+      guardFacts.ino === undefined ||
+      guardFacts.dev !== before.dev ||
+      guardFacts.ino !== before.ino)
+  ) {
+    throw pathRefusalError(
+      'identity-race',
+      `the directory changed between verification and listing: ${dirAbs}`,
+    );
+  }
+  if (
+    before !== undefined &&
+    after !== undefined &&
+    (before.dev !== after.dev || before.ino !== after.ino)
+  ) {
+    throw pathRefusalError(
+      'identity-race',
+      `the directory changed during the listing (identity bracket mismatch): ${dirAbs}`,
+    );
+  }
+}
+
 interface DispatchState {
   run: { projectId: number };
   revisions: PlanRevisionRecord[];
@@ -206,10 +356,15 @@ function dispatch(ctx: ToolDispatchContext, action: ToolAction, role: ToolRole):
 }
 
 /**
- * Validate a WRITE against the approved plan: an APPROVED (frozen)
- * revision must contain the exact operation + path (moves: path AND
- * destination). Returns the authorizing revision. New scopes are
- * refused — never granted (the approval flow is F4.6/F4.7).
+ * Validate a WRITE against the approved plan: the EFFECTIVE (latest
+ * frozen) revision must contain the exact operation + path (moves:
+ * path AND destination). Returns the authorizing revision. New scopes
+ * are refused — never granted (the approval flow is F4.6/F4.7).
+ *
+ * F4 review #5 (P2): the effective revision is the SOLE authorizer —
+ * scanning ALL frozen revisions let a write authorized by a SUPERSEDED
+ * (older) frozen revision through; a superseded approval no longer
+ * authorizes writes.
  */
 function requireApprovedChange(
   ctx: ToolDispatchContext,
@@ -218,20 +373,12 @@ function requireApprovedChange(
   relPath: string,
   moveTo: string | undefined,
 ): PlanRevisionRecord {
-  const frozen = revisions.filter((revision) => revision.frozen);
-  if (frozen.length === 0) {
-    throw toolPlanError(
-      `run ${String(ctx.runId)} has no approved (frozen) plan revision; writes require approval`,
-    );
-  }
+  const revision = effectiveRevision(revisions);
   const target = foldFor(ctx.guard, relPath);
   const destination = moveTo === undefined ? undefined : foldFor(ctx.guard, moveTo);
-  for (const revision of frozen) {
-    for (const step of revision.steps) {
-      for (const change of step.changes) {
-        if (!matchesChange(ctx.guard, change, operation, target, destination)) {
-          continue;
-        }
+  for (const step of revision.steps) {
+    for (const change of step.changes) {
+      if (matchesChange(ctx.guard, change, operation, target, destination)) {
         return revision;
       }
     }
@@ -282,15 +429,18 @@ export interface ReadResult {
 /**
  * Read a file (worker/coordinator/reviewer). Bounded: files above
  * maxReadBytes are REFUSED (never silently truncated — a partial file
- * would mislead an editor). Scope: within the plan's readScope.
+ * would mislead an editor). Scope: within the EFFECTIVE revision's
+ * readScope (F4 review #5 — an unfrozen draft never governs reads).
+ * The content is read THROUGH THE HANDLE verified against the guard's
+ * identity facts (F4 review #4 — the pathname is never reopened).
  */
 export function readFileTool(
   ctx: ToolDispatchContext,
   input: { role: ToolRole; relPath: string },
 ): ReadResult {
   const { revisions } = dispatch(ctx, 'read', input.role);
-  const latest = revisions[revisions.length - 1]!;
-  if (!isWithinScope(ctx.guard, input.relPath, latest.readScope)) {
+  const revision = effectiveRevision(revisions);
+  if (!isWithinScope(ctx.guard, input.relPath, revision.readScope)) {
     throw toolScopeError(input.relPath, 'read scope');
   }
   const resolved = resolveOrThrow(ctx, input.relPath, { mustExist: true });
@@ -303,7 +453,7 @@ export function readFileTool(
       `file is ${String(resolved.size)} bytes, above the read bound of ${String(bounds.maxReadBytes)} bytes`,
     );
   }
-  const content = readFileSync(resolved.absPath);
+  const content = readVerifiedFile(resolved, bounds.maxReadBytes);
   const digest = createHash('sha256').update(content).digest('hex');
   return {
     relPath: resolved.relPath,
@@ -326,23 +476,27 @@ export interface ListResult {
 
 /**
  * List a directory (all roles). `relPath` omitted/empty lists the
- * workspace root. Scope-checked (readScope); excluded components are
- * skipped; listings above maxListEntries are refused with the count.
+ * workspace root. Scope-checked (the EFFECTIVE revision's readScope —
+ * F4 review #5); EVERY returned entry is scope-filtered (the root
+ * listing no longer bypasses the filter); excluded components are
+ * skipped; the readdir is identity-bracketed (F4 review #4); listings
+ * above maxListEntries are refused with the count.
  */
 export function listDirTool(
   ctx: ToolDispatchContext,
   input: { role: ToolRole; relPath?: string },
 ): ListResult {
   const { revisions } = dispatch(ctx, 'list', input.role);
-  const latest = revisions[revisions.length - 1]!;
+  const revision = effectiveRevision(revisions);
   const relPath = input.relPath ?? '';
   const isRoot = relPath === '' || relPath === '.';
-  if (!isRoot && !isWithinScope(ctx.guard, relPath, latest.readScope)) {
+  if (!isRoot && !isWithinScope(ctx.guard, relPath, revision.readScope)) {
     throw toolScopeError(relPath, 'read scope');
   }
 
   let dirAbs: string;
   let dirRel: string;
+  let dirFacts: { dev?: number; ino?: number } | undefined;
   if (isRoot) {
     dirAbs = ctx.guard.root;
     dirRel = '';
@@ -353,15 +507,24 @@ export function listDirTool(
     }
     dirAbs = resolved.absPath;
     dirRel = resolved.relPath;
+    dirFacts = { dev: resolved.dev, ino: resolved.ino };
   }
 
   const bounds = boundsOf(ctx);
-  let names: string[];
-  try {
-    names = readdirSync(dirAbs);
-  } catch {
-    names = [];
+  // F4 review #4 (P1): identity bracket around the readdir. A vanished
+  // directory keeps the best-effort empty-listing semantics (it leaks
+  // nothing); a directory that CHANGED fails closed.
+  const before = directoryIdentityOrNull(dirAbs);
+  let names: string[] = [];
+  if (before !== undefined) {
+    try {
+      names = readdirSync(dirAbs);
+    } catch {
+      names = [];
+    }
   }
+  const after = directoryIdentityOrNull(dirAbs);
+  verifyDirectoryBracket(dirAbs, dirFacts, before, after);
   if (names.length > bounds.maxListEntries) {
     throw toolBoundError(
       `directory has ${String(names.length)} entries, above the list bound of ${String(bounds.maxListEntries)}`,
@@ -371,6 +534,11 @@ export function listDirTool(
   for (const name of names) {
     const entryRel = dirRel === '' ? name : `${dirRel}/${name}`;
     if (isExcluded(entryRel, ctx.guard.exclusionRules)) {
+      continue;
+    }
+    // F4 review #5 (P2): scope-filter EVERY returned entry — the root
+    // listing no longer bypasses the scope filter.
+    if (!isWithinScope(ctx.guard, entryRel, revision.readScope)) {
       continue;
     }
     try {
@@ -451,10 +619,11 @@ export function searchTool(
   input: { role: ToolRole; pattern: string; relPath?: string },
 ): SearchResult {
   const { revisions } = dispatch(ctx, 'search', input.role);
-  const latest = revisions[revisions.length - 1]!;
+  // F4 review #5 (P2): the EFFECTIVE revision's readScope.
+  const revision = effectiveRevision(revisions);
   const startRel = input.relPath ?? '';
   const isRoot = startRel === '' || startRel === '.';
-  if (!isRoot && !isWithinScope(ctx.guard, startRel, latest.readScope)) {
+  if (!isRoot && !isWithinScope(ctx.guard, startRel, revision.readScope)) {
     throw toolScopeError(startRel, 'read scope');
   }
 
@@ -473,12 +642,20 @@ export function searchTool(
   while (stack.length > 0 && matches.length <= bounds.maxSearchResults) {
     const relDir = stack.pop()!;
     const absDir = relDir === '' ? ctx.guard.root : join(ctx.guard.root, relDir);
-    let names: string[];
-    try {
-      names = readdirSync(absDir);
-    } catch {
-      continue;
+    // F4 review #4 (P1): identity bracket around the readdir (Node
+    // offers no handle-relative readdir — the bracket is the verified
+    // equivalent; a directory that changed fails closed). A vanished
+    // directory keeps the best-effort skip semantics.
+    const before = directoryIdentityOrNull(absDir);
+    let names: string[] = [];
+    if (before !== undefined) {
+      try {
+        names = readdirSync(absDir);
+      } catch {
+        names = [];
+      }
     }
+    verifyDirectoryBracket(absDir, undefined, before, directoryIdentityOrNull(absDir));
     for (const name of names) {
       const entryRel = relDir === '' ? name : `${relDir}/${name}`;
       if (isExcluded(entryRel, ctx.guard.exclusionRules)) {
@@ -499,7 +676,7 @@ export function searchTool(
             : 'other';
       if (matchesPattern(input.pattern, name, ctx.guard.caseSensitive)) {
         // Scope filter (defense in depth): only readScope members.
-        if (isWithinScope(ctx.guard, entryRel, latest.readScope)) {
+        if (isWithinScope(ctx.guard, entryRel, revision.readScope)) {
           matches.push({ relPath: entryRel, kind });
           if (matches.length > bounds.maxSearchResults) {
             throw toolBoundError(
@@ -510,7 +687,7 @@ export function searchTool(
       }
       // Descend only into IN-SCOPE directories (prefix property: an
       // out-of-scope directory cannot contain an in-scope entry).
-      if (stats.isDirectory() && isWithinScope(ctx.guard, entryRel, latest.readScope)) {
+      if (stats.isDirectory() && isWithinScope(ctx.guard, entryRel, revision.readScope)) {
         stack.push(entryRel);
       }
     }
@@ -564,13 +741,20 @@ function beforeIdentity(
   };
   // The content digest is computed only within the write bound (hashing
   // an unbounded file is not a tool operation); the size still proxies
-  // identity above the bound (documented).
+  // identity above the bound (documented). The digest reads THROUGH
+  // THE HANDLE verified against the guard's identity facts (F4 review
+  // #4, P1 — the pathname is never reopened).
   if ((resolved.size ?? 0) <= bounds.maxWriteBytes) {
     try {
-      const content = readFileSync(resolved.absPath);
+      const content = readVerifiedFile(resolved, bounds.maxWriteBytes);
       identity.digest = createHash('sha256').update(content).digest('hex');
-    } catch {
-      // A vanished file mid-proposal: the size/mode facts stand.
+    } catch (error) {
+      // A VANISHED file mid-proposal: the size/mode facts stand. An
+      // identity-race refusal is NOT a vanished file — it propagates
+      // (the proposal must not record an unverified before-identity).
+      if (!isEnoent(error)) {
+        throw error;
+      }
     }
   }
   return identity;

@@ -67,7 +67,8 @@ export type PathRefusalReason =
   | 'symlink'
   | 'reparse-point'
   | 'hard-link'
-  | 'special-file';
+  | 'special-file'
+  | 'identity-race';
 
 export interface PathGuard {
   /** Canonical (realpath-resolved) workspace root. */
@@ -100,6 +101,19 @@ export interface ResolvedToolPath {
   mode?: number;
   /** Size in bytes (files). */
   size?: number;
+  /**
+   * Device + inode identity of the verified target (existing files and
+   * directories). Callers MUST verify an opened handle against these
+   * facts before reading through it (F4 review #4, P1): the guard
+   * establishes identity facts at resolve time; the caller must not
+   * merely REOPEN the pathname afterwards — a concurrent replacement
+   * could swap the target between verification and access. Handle-
+   * relative access (open once, verify the fd's identity, operate
+   * through the fd) is the protection; where it is unavailable the
+   * operation fails closed.
+   */
+  dev?: number;
+  ino?: number;
 }
 
 export interface PathRefusal {
@@ -357,6 +371,9 @@ export function resolveToolPath(
   }
 
   const facts = stats.isFile() ? statSync(finalCandidate) : stats;
+  // Identity facts for handle-verified access (F4 review #4, P1): the
+  // caller verifies an opened handle against these before reading
+  // through it — never reopen the pathname after verification.
   return {
     ok: true,
     absPath: realFinal,
@@ -365,6 +382,7 @@ export function resolveToolPath(
     isFile: stats.isFile(),
     isDirectory: stats.isDirectory(),
     ...(stats.isFile() ? { nlink: stats.nlink, size: facts.size } : {}),
+    ...(stats.isFile() || stats.isDirectory() ? { dev: stats.dev, ino: stats.ino } : {}),
     mode: stats.mode,
   };
 }

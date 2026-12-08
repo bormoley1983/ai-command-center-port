@@ -20,7 +20,15 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createHash } from 'node:crypto';
-import { linkSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  linkSync,
+  mkdirSync,
+  mkdtempSync,
+  realpathSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { openDatabase, type AppDatabase } from '../../src/server/db/database.js';
@@ -33,7 +41,7 @@ import {
   type PlanRevisionRecord,
 } from '../../src/server/runs/store.js';
 import type { PlanRevisionInput } from '../../src/server/runs/plan-schema.js';
-import { createPathGuard } from '../../src/server/workspace/path-guard.js';
+import { createPathGuard, resolveToolPath } from '../../src/server/workspace/path-guard.js';
 import {
   listDirTool,
   proposeWriteTool,
@@ -66,6 +74,15 @@ const toolsFsMock = vi.hoisted(() => ({
   symlinkSuffixes: new Set<string>(),
   specialSuffixes: new Set<string>(),
   execModeSuffixes: new Set<string>(),
+  // F4 review #4 (P1): TOCTOU simulation fixtures — replace the target
+  // with a NEW inode at the SAME path at the first matching call (once
+  // per suffix), so the handle-verified access cross-checks a STALE
+  // guard fact against a REPLACED target (the concurrent-replacement
+  // race, deterministic on any host).
+  swapFileOnOpen: new Set<string>(),
+  swapDirOnReaddir: new Set<string>(),
+  swapDirOnLstat: new Set<string>(),
+  swappedSuffixes: new Set<string>(),
 }));
 
 vi.mock('node:fs', async (importOriginal) => {
@@ -81,17 +98,36 @@ vi.mock('node:fs', async (importOriginal) => {
   };
   const enoent = (): Error =>
     Object.assign(new Error('ENOENT: no such file or directory'), { code: 'ENOENT' });
-  const fileStats = (mode: number): object => ({
-    isSymbolicLink: (): boolean => false,
-    isDirectory: (): boolean => false,
-    isFile: (): boolean => true,
-    nlink: 1,
-    mode,
-    size: 10,
-  });
+  // F4 review #4 (P1): TOCTOU simulation — replace the target with a
+  // NEW inode at the SAME path at the first matching call (once per
+  // fixture), so the handle-verified access cross-checks a STALE guard
+  // fact against a REPLACED target (the concurrent-replacement race,
+  // deterministic on any host).
+  const swapFileOnce = (target: unknown, suffixes: Iterable<string>): void => {
+    const text = String(target).replaceAll('\\', '/');
+    for (const suffix of suffixes) {
+      const key = `file:${suffix}`;
+      if (text.endsWith(suffix) && !toolsFsMock.swappedSuffixes.has(key)) {
+        toolsFsMock.swappedSuffixes.add(key);
+        actual.renameSync(text, `${text}.swapped-aside`);
+        actual.writeFileSync(text, 'SWAPPED');
+      }
+    }
+  };
+  const swapDirOnce = (target: unknown, suffixes: Iterable<string>, key: string): void => {
+    const text = String(target).replaceAll('\\', '/');
+    for (const suffix of suffixes) {
+      if (text.endsWith(suffix) && !toolsFsMock.swappedSuffixes.has(key)) {
+        toolsFsMock.swappedSuffixes.add(key);
+        actual.renameSync(text, `${text}-swapped-aside`);
+        actual.mkdirSync(text);
+      }
+    }
+  };
   return {
     ...actual,
     readdirSync: ((target: unknown, options?: unknown) => {
+      swapDirOnce(target, toolsFsMock.swapDirOnReaddir, 'readdir');
       if (endsWithAny(target, toolsFsMock.throwReaddir)) {
         throw enoent();
       }
@@ -118,9 +154,25 @@ vi.mock('node:fs', async (importOriginal) => {
         };
       }
       if (endsWithAny(target, toolsFsMock.execModeSuffixes)) {
-        return fileStats(0o100755);
+        // The exec-bit fixture keeps the REAL identity facts (dev/ino):
+        // the handle-verified read (F4 review #4) cross-checks the
+        // guard's lstat facts against the opened handle's fstat — a
+        // fake identity would fail the check. Only the mode is faked.
+        const real = actual.lstatSync(target as string);
+        return {
+          isSymbolicLink: real.isSymbolicLink.bind(real),
+          isDirectory: real.isDirectory.bind(real),
+          isFile: real.isFile.bind(real),
+          nlink: real.nlink,
+          mode: 0o100755,
+          size: real.size,
+          dev: real.dev,
+          ino: real.ino,
+        };
       }
-      return (actual.lstatSync as (...args: unknown[]) => unknown)(target, options);
+      const lstatResult = (actual.lstatSync as (...args: unknown[]) => unknown)(target, options);
+      swapDirOnce(target, toolsFsMock.swapDirOnLstat, 'lstat');
+      return lstatResult;
     }) as typeof actual.lstatSync,
     readFileSync: ((target: unknown, options?: unknown) => {
       if (endsWithAny(target, toolsFsMock.throwRead)) {
@@ -128,6 +180,15 @@ vi.mock('node:fs', async (importOriginal) => {
       }
       return (actual.readFileSync as (...args: unknown[]) => unknown)(target, options);
     }) as typeof actual.readFileSync,
+    // The tool reads go THROUGH A HANDLE (F4 review #4): openSync is
+    // the read entry point the throwRead fixture must intercept.
+    openSync: ((target: unknown, flags?: unknown, mode?: unknown) => {
+      swapFileOnce(target, toolsFsMock.swapFileOnOpen);
+      if (endsWithAny(target, toolsFsMock.throwRead)) {
+        throw enoent();
+      }
+      return (actual.openSync as (...args: unknown[]) => unknown)(target, flags, mode);
+    }) as typeof actual.openSync,
   };
 });
 
@@ -226,6 +287,10 @@ beforeEach(() => {
   toolsFsMock.symlinkSuffixes.clear();
   toolsFsMock.specialSuffixes.clear();
   toolsFsMock.execModeSuffixes.clear();
+  toolsFsMock.swapFileOnOpen.clear();
+  toolsFsMock.swapDirOnReaddir.clear();
+  toolsFsMock.swapDirOnLstat.clear();
+  toolsFsMock.swappedSuffixes.clear();
   projectId = Number(
     app
       .statement(
@@ -251,7 +316,7 @@ afterEach(() => {
 
 describe('readFileTool', () => {
   it('reads an in-scope file for every role', () => {
-    seedPlan();
+    seedPlan({ frozen: true });
     for (const role of ['worker', 'coordinator', 'reviewer'] as ToolRole[]) {
       const result = readFileTool(makeCtx(), { role, relPath: 'src/main.txt' });
       expect(result.content).toBe('main content');
@@ -262,7 +327,7 @@ describe('readFileTool', () => {
   });
 
   it('refuses reads outside the read scope (403)', () => {
-    seedPlan(); // readScope ['src', 'data']
+    seedPlan({ frozen: true }); // readScope ['src', 'data']
     expectStatus(
       () => readFileTool(makeCtx(), { role: 'worker', relPath: 'README.md' }),
       403,
@@ -271,7 +336,7 @@ describe('readFileTool', () => {
   });
 
   it('refuses reading a directory and over-bound files', () => {
-    seedPlan();
+    seedPlan({ frozen: true });
     expectStatus(
       () => readFileTool(makeCtx(), { role: 'worker', relPath: 'src' }),
       400,
@@ -301,7 +366,7 @@ describe('readFileTool', () => {
   });
 
   it('maps guard refusals to typed errors (shape 400 / identity 403)', () => {
-    seedPlan();
+    seedPlan({ frozen: true });
     // Scope is checked BEFORE the guard (no fs access to out-of-scope
     // paths — no existence/identity leak), so the guard's shape refusal
     // surfaces for an IN-SCOPE-prefix traversal: 'src/../escape.txt'
@@ -329,18 +394,21 @@ describe('readFileTool', () => {
 });
 
 describe('listDirTool', () => {
-  it('lists the workspace root (excluded components skipped)', () => {
-    seedPlan();
+  it('lists the workspace root (excluded + out-of-scope entries skipped)', () => {
+    seedPlan({ frozen: true });
     const result = listDirTool(makeCtx(), { role: 'worker' });
     const names = result.entries.map((entry) => entry.name).sort();
-    expect(names).toEqual(['README.md', 'data', 'src']);
+    // F4 review #5 (P2): EVERY returned entry is scope-filtered — the
+    // root listing no longer bypasses the filter (README.md sits
+    // outside readScope ['src', 'data']).
+    expect(names).toEqual(['data', 'src']);
     expect(names).not.toContain('node_modules');
+    expect(names).not.toContain('README.md');
     expect(result.entries.find((entry) => entry.name === 'src')?.kind).toBe('directory');
-    expect(result.entries.find((entry) => entry.name === 'README.md')?.kind).toBe('file');
   });
 
   it('lists an in-scope subdirectory and refuses out-of-scope paths', () => {
-    seedPlan();
+    seedPlan({ frozen: true });
     const result = listDirTool(makeCtx(), { role: 'worker', relPath: 'src/util' });
     expect(result.entries.map((entry) => entry.name)).toEqual(['helper.txt']);
     expectStatus(
@@ -356,7 +424,7 @@ describe('listDirTool', () => {
   });
 
   it('enforces the list bound', () => {
-    seedPlan();
+    seedPlan({ frozen: true });
     expectStatus(
       () => listDirTool(makeCtx({ bounds: { maxListEntries: 2 } }), { role: 'worker' }),
       400,
@@ -367,7 +435,7 @@ describe('listDirTool', () => {
 
 describe('searchTool', () => {
   it('matches substrings and globs, confined to the read scope', () => {
-    seedPlan(); // readScope ['src', 'data']
+    seedPlan({ frozen: true }); // readScope ['src', 'data']
     const substring = searchTool(makeCtx(), { role: 'worker', pattern: 'main' });
     expect(substring.matches.map((match) => match.relPath)).toEqual(['src/main.txt']);
 
@@ -385,7 +453,7 @@ describe('searchTool', () => {
   });
 
   it('searches from an in-scope root and refuses a file root', () => {
-    seedPlan();
+    seedPlan({ frozen: true });
     const scoped = searchTool(makeCtx(), { role: 'worker', pattern: 'helper', relPath: 'src' });
     expect(scoped.matches.map((match) => match.relPath)).toEqual(['src/util/helper.txt']);
     expectStatus(
@@ -401,7 +469,7 @@ describe('searchTool', () => {
   });
 
   it('enforces the search bound', () => {
-    seedPlan();
+    seedPlan({ frozen: true });
     expectStatus(
       () =>
         searchTool(makeCtx({ bounds: { maxSearchResults: 1 } }), {
@@ -798,7 +866,7 @@ describe('proposeWriteTool — roles, approval, scope', () => {
 
 describe('tools — mock-driven branch coverage', () => {
   it('honors a case-sensitive guard (fold + pattern matching stay exact)', () => {
-    seedPlan();
+    seedPlan({ frozen: true });
     const ctx: ToolDispatchContext = {
       ...makeCtx(),
       guard: createPathGuard(workspaceRoot, { caseSensitive: true }),
@@ -814,7 +882,7 @@ describe('tools — mock-driven branch coverage', () => {
   });
 
   it('refuses reads when the read scope contains an empty entry', () => {
-    seedPlan({ plan: basePlan({ readScope: [''] }) });
+    seedPlan({ frozen: true, plan: basePlan({ readScope: [''] }) });
     expectStatus(
       () => readFileTool(makeCtx(), { role: 'worker', relPath: 'src/main.txt' }),
       403,
@@ -823,7 +891,7 @@ describe('tools — mock-driven branch coverage', () => {
   });
 
   it('anchors glob patterns (leading literal + trailing literal)', () => {
-    seedPlan();
+    seedPlan({ frozen: true });
     writeFileSync(join(workspaceRoot, 'src/xmain.txt'), 'x');
     writeFileSync(join(workspaceRoot, 'src/mainx.txt'), 'x');
     writeFileSync(join(workspaceRoot, 'src/xxmain'), 'x');
@@ -842,7 +910,7 @@ describe('tools — mock-driven branch coverage', () => {
   });
 
   it('lists a directory whose readdir fails as empty (defensive catch)', () => {
-    seedPlan();
+    seedPlan({ frozen: true });
     mkdirSync(join(workspaceRoot, 'src/unreadable-dir'), { recursive: true });
     toolsFsMock.throwReaddir.add('unreadable-dir');
     const result = listDirTool(makeCtx(), { role: 'worker', relPath: 'src/unreadable-dir' });
@@ -850,7 +918,7 @@ describe('tools — mock-driven branch coverage', () => {
   });
 
   it('skips entries whose lstat fails (defensive catch) and reports link/other kinds', () => {
-    seedPlan();
+    seedPlan({ frozen: true });
     writeFileSync(join(workspaceRoot, 'src/vanished-entry.txt'), 'x');
     writeFileSync(join(workspaceRoot, 'src/link-entry.txt'), 'x');
     writeFileSync(join(workspaceRoot, 'src/special-entry.txt'), 'x');
@@ -873,7 +941,7 @@ describe('tools — mock-driven branch coverage', () => {
   });
 
   it('search survives a readdir failure in the walk (defensive catch)', () => {
-    seedPlan();
+    seedPlan({ frozen: true });
     mkdirSync(join(workspaceRoot, 'src/unreadable-search'), { recursive: true });
     toolsFsMock.throwReaddir.add('unreadable-search');
     // The walk starts at the root and reaches the unreadable dir: it
@@ -949,5 +1017,192 @@ describe('tools — mock-driven branch coverage', () => {
     ) as { size: number; digest?: string };
     expect(identity.size).toBe('main content'.length);
     expect(identity.digest).toBeUndefined();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// F4 review round — finding #4 (P1) + #5 (P2)
+// ---------------------------------------------------------------------------
+
+describe('handle-verified file access (F4 review #4)', () => {
+  it('the guard carries identity facts matching the live inode', () => {
+    const guard = createPathGuard(workspaceRoot);
+    const resolved = resolveToolPath(guard, 'src/main.txt', { mustExist: true });
+    expect(resolved.ok).toBe(true);
+    if (!resolved.ok) {
+      return;
+    }
+    const live = statSync(resolved.absPath);
+    expect(resolved.dev).toBe(live.dev);
+    expect(resolved.ino).toBe(live.ino);
+  });
+
+  it('refuses a read when the file is REPLACED between verification and open', () => {
+    seedPlan({ frozen: true });
+    toolsFsMock.swapFileOnOpen.add('src/main.txt');
+    // The guard verifies the ORIGINAL file; the mock replaces it with a
+    // NEW inode (a fresh file) at the same path at open time — the
+    // handle identity cross-check must catch the replacement (403,
+    // fail closed).
+    expectStatus(
+      () => readFileTool(makeCtx(), { role: 'worker', relPath: 'src/main.txt' }),
+      403,
+      'identity-race',
+    );
+  });
+
+  it('propagates the identity race from a before-identity read (not swallowed)', () => {
+    // propose-write edit: the before-identity digest reads through the
+    // handle; a REPLACEMENT must propagate (only a VANISHED file —
+    // ENOENT — keeps the size/mode facts).
+    const revision = savePlanRevision(
+      app,
+      {
+        runId,
+        plan: basePlan({
+          steps: [
+            {
+              kind: 'files',
+              changes: [{ operation: 'edit', path: 'src/main.txt' }],
+              dependencies: [],
+              checkResources: [],
+              checkFiles: [],
+              checks: '',
+              reason: 'test',
+            },
+          ],
+        }),
+      },
+      DEPS,
+    );
+    freezePlanRevision(app, runId, revision.revision, DEPS);
+    toolsFsMock.swapFileOnOpen.add('src/main.txt');
+    expectStatus(
+      () =>
+        proposeWriteTool(makeCtx(), {
+          role: 'worker',
+          operation: 'edit',
+          relPath: 'src/main.txt',
+          content: 'x',
+        }),
+      403,
+      'identity-race',
+    );
+  });
+
+  it('fails closed when the directory is REPLACED during the listing', () => {
+    seedPlan({ frozen: true });
+    toolsFsMock.swapDirOnReaddir.add('src');
+    expectStatus(
+      () => listDirTool(makeCtx(), { role: 'worker', relPath: 'src' }),
+      403,
+      'identity-race',
+    );
+  });
+
+  it('fails closed when the directory changes between verification and listing', () => {
+    seedPlan({ frozen: true });
+    toolsFsMock.swapDirOnLstat.add('src');
+    expectStatus(
+      () => listDirTool(makeCtx(), { role: 'worker', relPath: 'src' }),
+      403,
+      'identity-race',
+    );
+  });
+});
+
+describe('single effective revision (F4 review #5)', () => {
+  it('reads use the latest FROZEN revision scope, never an unfrozen draft', () => {
+    seedPlan({ frozen: true }); // readScope ['src', 'data']
+    // A newer UNFROZEN draft with a different scope must NOT govern
+    // reads: the effective revision is the latest FROZEN one.
+    savePlanRevision(app, { runId, plan: basePlan({ readScope: ['other'] }) }, DEPS);
+    const result = readFileTool(makeCtx(), { role: 'worker', relPath: 'src/main.txt' });
+    expect(result.content).toBe('main content');
+    mkdirSync(join(workspaceRoot, 'other'));
+    writeFileSync(join(workspaceRoot, 'other/x.txt'), 'x');
+    expectStatus(
+      () => readFileTool(makeCtx(), { role: 'worker', relPath: 'other/x.txt' }),
+      403,
+      'read scope',
+    );
+  });
+
+  it('a superseded frozen revision no longer authorizes writes', () => {
+    // Revision 1 (frozen) authorizes editing src/old.txt.
+    const rev1 = savePlanRevision(
+      app,
+      {
+        runId,
+        plan: basePlan({
+          steps: [
+            {
+              kind: 'files',
+              changes: [{ operation: 'edit', path: 'src/old.txt' }],
+              dependencies: [],
+              checkResources: [],
+              checkFiles: [],
+              checks: '',
+              reason: 'r1',
+            },
+          ],
+        }),
+      },
+      DEPS,
+    );
+    freezePlanRevision(app, runId, rev1.revision, DEPS);
+    writeFileSync(join(workspaceRoot, 'src/old.txt'), 'old');
+    // Revision 2 (frozen) supersedes it: authorizes src/new.txt only.
+    const rev2 = savePlanRevision(
+      app,
+      {
+        runId,
+        plan: basePlan({
+          steps: [
+            {
+              kind: 'files',
+              changes: [{ operation: 'edit', path: 'src/new.txt' }],
+              dependencies: [],
+              checkResources: [],
+              checkFiles: [],
+              checks: '',
+              reason: 'r2',
+            },
+          ],
+        }),
+      },
+      DEPS,
+    );
+    freezePlanRevision(app, runId, rev2.revision, DEPS);
+    writeFileSync(join(workspaceRoot, 'src/new.txt'), 'new');
+    // The write authorized by the SUPERSEDED revision 1 is refused...
+    expectStatus(
+      () =>
+        proposeWriteTool(makeCtx(), {
+          role: 'worker',
+          operation: 'edit',
+          relPath: 'src/old.txt',
+          content: 'x',
+        }),
+      403,
+      'plan operations',
+    );
+    // ...while the effective (latest frozen) revision's write is allowed.
+    const result = proposeWriteTool(makeCtx(), {
+      role: 'worker',
+      operation: 'edit',
+      relPath: 'src/new.txt',
+      content: 'x',
+    });
+    expect(result.authorization.revision).toBe(rev2.revision);
+  });
+
+  it('refuses reads when no frozen revision exists (draft-only plan)', () => {
+    seedPlan(); // unfrozen draft only
+    expectStatus(
+      () => readFileTool(makeCtx(), { role: 'worker', relPath: 'src/main.txt' }),
+      409,
+      'approved',
+    );
   });
 });
