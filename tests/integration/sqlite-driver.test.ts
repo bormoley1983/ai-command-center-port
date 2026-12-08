@@ -146,8 +146,9 @@ describe('migration runner', () => {
     // Registry = baseline (v1) + auth (v2, F1) + board-projects (v3, F2)
     // + board-state (v4, F2) + provider-settings (v5, F3) + runs (v6, F3)
     // + workspace (v7, F4) + proposals (v8, F4.5) + reservation-owner
-    // (v9, F4 review #9). Order and identity:
-    expect(result.applied).toHaveLength(9);
+    // (v9, F4 review #9) + grant-claims (v10, F4 review #2).
+    // Order and identity:
+    expect(result.applied).toHaveLength(10);
     expect(result.applied[0]!.version).toBe(1);
     expect(result.applied[0]!.name).toBe('baseline');
     expect(result.applied[1]!.version).toBe(2);
@@ -166,14 +167,16 @@ describe('migration runner', () => {
     expect(result.applied[7]!.name).toBe('proposals');
     expect(result.applied[8]!.version).toBe(9);
     expect(result.applied[8]!.name).toBe('reservation-owner');
-    expect(appliedMigrations(app)).toHaveLength(9);
+    expect(result.applied[9]!.version).toBe(10);
+    expect(result.applied[9]!.name).toBe('grant-claims');
+    expect(appliedMigrations(app)).toHaveLength(10);
     // Baseline side effect visible; the latest migration keeps the marker
-    // truthful (bumps it to '9') so it never disagrees with
+    // truthful (bumps it to '10') so it never disagrees with
     // schema_migrations.
     const meta = app
       .statement<{ value: string }>("SELECT value FROM app_meta WHERE key = 'schema_version'")
       .get()!;
-    expect(meta.value).toBe('9');
+    expect(meta.value).toBe('10');
   });
 
   it('is idempotent: re-running skips applied migrations', () => {
@@ -181,7 +184,7 @@ describe('migration runner', () => {
     runMigrations(app, allMigrations);
     const second = runMigrations(app, allMigrations);
     expect(second.applied).toHaveLength(0);
-    expect(second.skipped).toBe(9);
+    expect(second.skipped).toBe(10);
   });
 
   it('rolls back a failing migration completely and reports identity', () => {
@@ -320,8 +323,10 @@ describe('backup and restore', () => {
     expect(after.map((r) => r.body)).toEqual(['before backup']);
     // Migrations table survived too (registry = baseline + auth +
     // board-projects + board-state + provider-settings + runs + workspace
-    // + proposals + reservation-owner).
-    expect(appliedMigrations(restored).map((r) => r.version)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9]);
+    // + proposals + reservation-owner + grant-claims).
+    expect(appliedMigrations(restored).map((r) => r.version)).toEqual([
+      1, 2, 3, 4, 5, 6, 7, 8, 9, 10,
+    ]);
   });
 
   it('backup reflects only committed data (concurrent open writer transaction)', () => {

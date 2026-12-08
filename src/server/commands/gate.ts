@@ -67,7 +67,10 @@
  *   state it for the approval display.
  */
 import { createHash, randomUUID } from 'node:crypto';
+import { accessSync, constants, statSync } from 'node:fs';
+import { join, resolve } from 'node:path';
 import type { AppDatabase } from '../db/database.js';
+import { withWriteTransaction } from '../db/transaction.js';
 import type { CapabilityReport } from '../capabilities/index.js';
 import {
   getRun,
@@ -76,6 +79,7 @@ import {
   recordDecision,
   type DecisionRecord,
 } from '../runs/store.js';
+import { isTerminalRunState } from '../runs/lifecycle.js';
 import type { PlannedCommand } from '../runs/plan-schema.js';
 import { runNotFoundError } from '../runs/errors.js';
 import type { PathGuard } from '../workspace/path-guard.js';
@@ -84,6 +88,7 @@ import {
   markOperationCompleted,
   markOperationFailed,
   markOperationStarted,
+  recordOperationChildIdentity,
   recordOperationIntent,
   type OperationRecord,
 } from '../workspace/operations.js';
@@ -94,6 +99,8 @@ import {
   commandPayloadMismatchError,
   commandRiskAcknowledgmentError,
 } from './errors.js';
+import { claimCommandGrant } from './grant-claims.js';
+import type { ContainmentAdapter } from './containment.js';
 import { runCommandProcess, type CommandProcessResult } from './process.js';
 
 // ---------------------------------------------------------------------------
@@ -114,6 +121,14 @@ export interface CommandGateContext {
   serviceInstance: string;
   /** Capability report (orchestration runs the probes once per session). */
   capabilities: CapabilityReport;
+  /**
+   * The OS-backed containment adapter for contained mode (F4 review
+   * #1, P1). Production supplies `getContainmentAdapter()` — undefined
+   * in this milestone, so contained mode FAILS CLOSED. Tests inject a
+   * verified test double to exercise the contained wiring. An adapter
+   * counts only while `verified` is true (a live-verified fact).
+   */
+  containmentAdapter?: ContainmentAdapter;
 }
 
 /** Capabilities contained mode requires (tree kill included). */
@@ -134,14 +149,25 @@ export interface ContainmentStatus {
 }
 
 export function containmentStatus(
-  ctx: Pick<CommandGateContext, 'capabilities'>,
+  ctx: Pick<CommandGateContext, 'capabilities' | 'containmentAdapter'>,
   mode: 'contained' | 'unrestricted',
 ): ContainmentStatus {
   const required = mode === 'contained' ? CONTAINED_CAPABILITIES : UNRESTRICTED_CAPABILITIES;
-  const capabilities = required.map((id) => {
+  const capabilities: Array<{ id: string; status: string }> = required.map((id) => {
     const found = ctx.capabilities.results.find((result) => result.id === id);
     return { id, status: found?.status ?? 'unproven' };
   });
+  // F4 review #1 (P1): contained mode ALSO requires a verified
+  // OS-backed containment adapter — spawn/termination/tree-kill
+  // capabilities do NOT restrict what a child can access before
+  // termination. Reported as a synthetic capability entry so the
+  // requirement set is complete in the UI and the refusal reason.
+  if (mode === 'contained') {
+    capabilities.push({
+      id: 'process.containment',
+      status: ctx.containmentAdapter?.verified === true ? 'supported' : 'unsupported',
+    });
+  }
   const missing = capabilities.filter((entry) => entry.status !== 'supported');
   return {
     mode,
@@ -152,6 +178,79 @@ export function containmentStatus(
         : `required capabilities not supported: ${missing.map((entry) => `${entry.id}=${entry.status}`).join(', ')}`,
     capabilities,
   };
+}
+
+// ---------------------------------------------------------------------------
+// Executable resolution (BEFORE approval — F4 review #2, P1)
+// ---------------------------------------------------------------------------
+
+/**
+ * Resolve the command's executable to an ABSOLUTE path BEFORE approval:
+ * the grant binds the RESOLVED executable — the gate never compares the
+ * string that spawn would resolve later (PATH could point somewhere
+ * else by launch time; the display shows what will actually run).
+ *
+ * - Absolute paths and separator-bearing relative paths resolve against
+ *   the command's working directory.
+ * - A bare name is searched on PATH (+ PATHEXT extensions on Windows).
+ * - The candidate must be a REGULAR FILE the OS reports as executable
+ *   (POSIX X_OK; Windows has no exec bit — regular-file existence is
+ *   what is verifiable there, and a non-executable still fails at
+ *   spawn, recorded as a failed operation).
+ * - Nothing resolves -> typed 409 (an unresolvable executable is never
+ *   approved; the pre-approval display refuses too).
+ */
+export function resolveCommandExecutable(executable: string, workingDirectory: string): string {
+  const trimmed = executable.trim();
+  if (trimmed === '') {
+    throw commandApprovalRequiredError('command executable must not be empty');
+  }
+  const candidates: string[] = [];
+  const isAbsolute = /^[a-zA-Z]:[\\/]/.test(trimmed) || trimmed.startsWith('/');
+  const hasSeparator = trimmed.includes('/') || trimmed.includes('\\');
+  if (isAbsolute || hasSeparator) {
+    candidates.push(resolve(workingDirectory, trimmed));
+  } else {
+    const pathVariable = process.env.PATH ?? process.env.Path ?? '';
+    const separator = process.platform === 'win32' ? ';' : ':';
+    const extensions =
+      process.platform === 'win32'
+        ? [
+            '',
+            ...(process.env.PATHEXT ?? '.EXE;.CMD;.BAT;.COM')
+              .split(';')
+              .filter((entry) => entry !== ''),
+          ]
+        : [''];
+    for (const dir of pathVariable.split(separator).filter((entry) => entry !== '')) {
+      for (const extension of extensions) {
+        candidates.push(join(dir, trimmed + extension));
+      }
+    }
+  }
+  for (const candidate of candidates) {
+    try {
+      const stats = statSync(candidate);
+      if (!stats.isFile()) {
+        continue;
+      }
+      if (process.platform !== 'win32') {
+        // POSIX: the execute bit is the verifiable identity of an
+        // executable. Windows has NO exec bit — CreateProcess's own
+        // rules govern executability there (and a non-executable still
+        // fails at spawn, recorded as a failed operation); an X_OK
+        // probe would wrongly reject legitimate .cmd/.bat/.exe targets.
+        accessSync(candidate, constants.X_OK);
+      }
+      return resolve(candidate);
+    } catch {
+      continue;
+    }
+  }
+  throw commandApprovalRequiredError(
+    `command executable cannot be resolved to a regular executable file: ${executable} ` +
+      `(searched the working directory ${workingDirectory} and PATH) — an unresolvable executable is never approved`,
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -250,7 +349,10 @@ function resolveWorkingDirectory(ctx: CommandGateContext, planned: string): stri
 
 export interface ResolvedCommandDisplay {
   commandId: string;
+  /** The RESOLVED absolute executable path (what will actually run). */
   executable: string;
+  /** The planned executable string (audit: what the plan carried). */
+  plannedExecutable: string;
   arguments: string[];
   /** Resolved canonical working directory (inside the workspace). */
   workingDirectory: string;
@@ -266,8 +368,10 @@ export interface ResolvedCommandDisplay {
 /**
  * Resolve the display payload shown BEFORE approval (spec: "Before
  * approval, show the resolved executable, arguments, working
- * directory, containment capability and access effects"). Consumed by
- * the F4.7 command UI.
+ * directory, containment capability and access effects"). The
+ * executable is RESOLVED here (F4 review #2): the user approves the
+ * exact resolved payload the grant will bind. Consumed by the F4.7
+ * command UI.
  */
 export function resolveCommandDisplay(
   ctx: CommandGateContext,
@@ -285,19 +389,21 @@ export function resolveCommandDisplay(
     );
   }
   const workingDirectory = resolveWorkingDirectory(ctx, found.command.workingDirectory);
+  const executable = resolveCommandExecutable(found.command.executable, workingDirectory);
   const status = containmentStatus(ctx, mode);
   const accessEffects = [
-    `executes ${found.command.executable} with ${String(found.command.arguments.length)} argument(s)`,
+    `executes ${executable} with ${String(found.command.arguments.length)} argument(s)`,
     `working directory: ${workingDirectory} (inside the run workspace)`,
     'inherits NO credentials (minimal allow-listed environment; provider keys and secrets never reach the child)',
     'output bounded (64 KiB per stream; overflow terminates the process tree)',
     mode === 'contained'
-      ? 'process tree terminated on timeout/overflow (verified group kill required — fails closed otherwise)'
+      ? 'OS-backed containment adapter REQUIRED (verified isolation; contained mode fails closed without one) + process tree terminated on timeout/overflow'
       : 'UNRESTRICTED: no workspace containment — explicit opt-in + separate approval + persisted risk acknowledgment; tree-kill NOT guaranteed',
   ];
   return {
     commandId,
-    executable: found.command.executable,
+    executable,
+    plannedExecutable: found.command.executable,
     arguments: [...found.command.arguments],
     workingDirectory,
     plannedWorkingDirectory: found.command.workingDirectory,
@@ -329,19 +435,29 @@ export interface CommandExecutionResult {
 
 /**
  * Execute an approved command through the full gate:
- * run + frozen command -> payload resolution -> fresh exact-payload
- * grant -> containment fail-closed -> (unrestricted: opt-in +
- * persisted acknowledgment) -> durable operation (intent + owner
- * evidence BEFORE launch) -> adapter launch -> completed/failed.
+ * run + frozen command -> (terminal-state refusal) -> payload
+ * resolution (executable resolved BEFORE approval) -> fresh exact-
+ * payload grant with NO later denial -> containment fail-closed
+ * (verified OS-backed adapter required for contained mode) ->
+ * (unrestricted: opt-in + persisted acknowledgment) -> atomic durable
+ * operation (intent + SINGLE-USE grant claim) -> owner evidence ->
+ * adapter launch -> completed/failed.
  */
 export async function executeApprovedCommand(
   ctx: CommandGateContext,
   input: ExecuteCommandInput,
 ): Promise<CommandExecutionResult> {
-  // 1. RUN + frozen planned command.
+  // 1. RUN + frozen planned command. A TERMINAL run (accepted/failed/
+  //    cancelled/rejected) never launches: retries start NEW runs
+  //    (F4 review #2 — the grant must require the current run state).
   const run = getRun(ctx.app, ctx.runId);
   if (run === undefined) {
     throw runNotFoundError(ctx.runId);
+  }
+  if (isTerminalRunState(run.state)) {
+    throw commandApprovalRequiredError(
+      `run ${String(ctx.runId)} is ${run.state} (terminal); commands cannot execute on a terminal run`,
+    );
   }
   const found = findPlannedCommand(ctx, input.commandId);
   if (found === undefined) {
@@ -351,19 +467,23 @@ export async function executeApprovedCommand(
   }
   const command = found.command;
 
-  // 2. Resolve the payload (exact identity basis).
+  // 2. Resolve the payload — the executable is resolved to an absolute
+  //    path BEFORE approval (F4 review #2): the grant binds the RESOLVED
+  //    executable, never the string spawn would resolve later.
   const mode: 'contained' | 'unrestricted' =
     input.unrestricted === true ? 'unrestricted' : 'contained';
   const workingDirectory = resolveWorkingDirectory(ctx, command.workingDirectory);
+  const executable = resolveCommandExecutable(command.executable, workingDirectory);
   const payload: CommandPayload = {
-    executable: command.executable,
+    executable,
     arguments: [...command.arguments],
     workingDirectory,
     effectivePolicy: mode,
   };
 
   // 3. FRESH EXPLICIT APPROVAL — a recorded, non-superseded grant
-  //    binding the EXACT payload (plan inclusion is not approval).
+  //    binding the EXACT resolved payload (plan inclusion is not
+  //    approval), with NO later denial (F4 review #2).
   const decisions = listDecisions(ctx.app, ctx.runId);
   const grants = decisions.filter(
     (decision) =>
@@ -376,18 +496,61 @@ export async function executeApprovedCommand(
     if (grants.length > 0) {
       throw commandPayloadMismatchError(
         `the recorded command grant(s) do not bind the exact resolved payload ` +
-          `(${command.executable} ${command.arguments.join(' ')} @ ${workingDirectory}, ${mode}) — ` +
+          `(${executable} ${command.arguments.join(' ')} @ ${workingDirectory}, ${mode}) — ` +
           'a grant for different executable/arguments/working directory/policy never authorizes this command',
       );
     }
     throw commandApprovalRequiredError(
-      `command '${command.executable} ${command.arguments.join(' ')}' requires a fresh explicit ` +
+      `command '${executable} ${command.arguments.join(' ')}' requires a fresh explicit ` +
         'approval (grant) bound to its exact payload — plan inclusion is not approval',
     );
   }
-  const grant = matching[matching.length - 1]!;
+  // A LATER denial invalidates the grant: a 'deny' decision recorded
+  // AFTER the grant — bound to this payload, or unbound (a recorded
+  // generic "no" to command execution; conservative direction) — means
+  // the approval is no longer fresh. A re-grant AFTER the denial is
+  // valid (the denial is not later than it). "Later" is INSERTION
+  // order (rowid), never created_at/id order: timestamps tie under
+  // fixed clocks and millisecond collisions, and the UUID primary key
+  // orders randomly (same rule as the operations log).
+  const laterDenialCount = (grantId: string): number =>
+    ctx.app
+      .statement<{ n: number }>(
+        `SELECT COUNT(*) AS n FROM run_decisions
+          WHERE run_id = ? AND kind = 'command' AND decision = 'deny' AND outcome = 'recorded'
+            AND rowid > (SELECT rowid FROM run_decisions WHERE id = ?)
+            AND (executable IS NULL OR (executable = ? AND arguments_json = ? AND working_directory = ? AND effective_policy = ?))`,
+      )
+      .get(
+        ctx.runId,
+        grantId,
+        payload.executable,
+        JSON.stringify(payload.arguments),
+        payload.workingDirectory,
+        payload.effectivePolicy,
+      )!.n;
+  const valid = matching.filter((grant) => laterDenialCount(grant.id) === 0);
+  if (valid.length === 0) {
+    throw commandApprovalRequiredError(
+      `the recorded command grant(s) for this exact payload are invalidated by a later ` +
+        'denial — record a fresh explicit approval (a re-grant after the denial is valid)',
+    );
+  }
+  // Pick the LATEST valid grant by INSERTION order (rowid): the
+  // listDecisions order ties under equal created_at (fixed clocks /
+  // millisecond collisions) and the UUID primary key orders randomly.
+  const placeholders = valid.map(() => '?').join(',');
+  const latestRow = ctx.app
+    .statement<{ id: string }>(
+      `SELECT id FROM run_decisions WHERE id IN (${placeholders}) ORDER BY rowid DESC LIMIT 1`,
+    )
+    .get(...valid.map((grant) => grant.id));
+  const grant =
+    valid.find((candidate) => candidate.id === latestRow?.id) ?? valid[valid.length - 1]!;
 
-  // 4. CONTAINMENT FAILS CLOSED.
+  // 4. CONTAINMENT FAILS CLOSED (F4 review #1: contained mode requires
+  //    a VERIFIED OS-backed containment adapter — the process
+  //    capabilities alone do not restrict what a child can access).
   const status = containmentStatus(ctx, mode);
   if (!status.available) {
     throw commandContainmentUnavailableError(
@@ -435,24 +598,44 @@ export async function executeApprovedCommand(
     }
   }
 
-  // 6. DURABLE OPERATION — intent + owner evidence BEFORE launch.
+  // 6. DURABLE OPERATION — intent + SINGLE-USE GRANT CLAIM, ATOMICALLY
+  //    (F4 review #2, P1): the claim is a PRIMARY-KEY insert into
+  //    command_grant_claims (migration v10) bound to the current run,
+  //    the approved (frozen) revision and the RESOLVED payload digest.
+  //    A second launch with the same grant raises a typed 409 INSIDE
+  //    this transaction — the refused claim rolls the intent back with
+  //    it (no orphaned operation, no consumed grant without a launch).
   const launchToken = randomUUID();
-  const operation = recordOperationIntent(
-    ctx.app,
-    {
-      kind: 'command',
-      runId: ctx.runId,
-      projectId: run.projectId,
-      planRevisionId: found.revisionId,
-      authorizedInputIdentity: {
-        kind: 'command_grant',
-        decisionId: grant.id,
-        payloadDigest: payloadDigest(payload),
-        containment: mode,
+  const operation = withWriteTransaction(ctx.app, () => {
+    const recorded = recordOperationIntent(
+      ctx.app,
+      {
+        kind: 'command',
+        runId: ctx.runId,
+        projectId: run.projectId,
+        planRevisionId: found.revisionId,
+        authorizedInputIdentity: {
+          kind: 'command_grant',
+          decisionId: grant.id,
+          payloadDigest: payloadDigest(payload),
+          containment: mode,
+        },
       },
-    },
-    { now: ctx.now },
-  );
+      { now: ctx.now },
+    );
+    claimCommandGrant(
+      ctx.app,
+      {
+        decisionId: grant.id,
+        operationId: recorded.id,
+        runId: ctx.runId,
+        planRevisionId: found.revisionId,
+        payloadDigest: payloadDigest(payload),
+      },
+      { now: ctx.now },
+    );
+    return recorded;
+  });
   markOperationStarted(
     ctx.app,
     operation.id,
@@ -467,7 +650,9 @@ export async function executeApprovedCommand(
     { now: ctx.now },
   );
 
-  // 7. LAUNCH (the adapter registers ownership at spawn).
+  // 7. LAUNCH (the adapter registers ownership at spawn; the durable
+  //    child identity is persisted BEFORE the child is released —
+  //    F4 review #3, P1: a failed persist fails the launch CLOSED).
   let processResult: CommandProcessResult;
   try {
     processResult = await runCommandProcess(
@@ -477,6 +662,16 @@ export async function executeApprovedCommand(
         cwd: workingDirectory,
         ownershipId: operation.id,
         serviceInstance: ctx.serviceInstance,
+        mode,
+        containmentAdapter: ctx.containmentAdapter,
+        onChildSpawned: (child) => {
+          recordOperationChildIdentity(ctx.app, operation.id, {
+            pid: child.pid ?? -1,
+            serviceInstance: ctx.serviceInstance,
+            launchToken,
+            verifiedAt: ctx.now().toISOString(),
+          });
+        },
       },
       { now: ctx.now },
     );

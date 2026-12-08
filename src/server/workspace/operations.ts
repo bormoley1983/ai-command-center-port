@@ -327,6 +327,68 @@ export function markOperationCompleted(
   });
 }
 
+export interface ChildIdentityInput {
+  /** The child's process id (verified: the spawn handle is ours). */
+  pid: number;
+  /** The server instance identity (ownership evidence). */
+  serviceInstance: string;
+  /** The launch token the started record carries. */
+  launchToken: string;
+  /** When the child identity was verified/persisted (ISO). */
+  verifiedAt: string;
+}
+
+/**
+ * Record the VERIFIED CHILD identity on a started operation (F4 review
+ * #3, P1): the pre-launch record identifies the SERVICE; this merges
+ * the child's durable identity (pid + service instance + launch token
+ * + verification time) into `owner_evidence`. The gate calls it between
+ * spawn and release — a failed record fails the launch CLOSED (the
+ * child never runs unrecorded). Requires status 'started' (the owner
+ * evidence written by markOperationStarted); illegal transitions are
+ * typed 400s.
+ */
+export function recordOperationChildIdentity(
+  app: AppDatabase,
+  operationId: string,
+  input: ChildIdentityInput,
+): OperationRecord {
+  return withWriteTransaction(app, () => {
+    const row = requireOperation(app, operationId);
+    if (row.status !== 'started') {
+      throw invalidOperationError(
+        `operation ${operationId} is ${row.status}; child identity records on a started operation`,
+      );
+    }
+    // Merge onto the existing owner evidence (the service identity the
+    // gate wrote at start). A missing/invalid base is refused loudly —
+    // the started record must carry the service evidence.
+    let owner: Record<string, unknown> = {};
+    if (row.owner_evidence !== null) {
+      const parsed = JSON.parse(row.owner_evidence) as unknown;
+      if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+        throw invalidOperationError(
+          `operation ${operationId} owner_evidence is not an identity document`,
+        );
+      }
+      owner = parsed as Record<string, unknown>;
+    }
+    const merged = {
+      ...owner,
+      child: {
+        pid: input.pid,
+        serviceInstance: input.serviceInstance,
+        launchToken: input.launchToken,
+        verifiedAt: input.verifiedAt,
+      },
+    };
+    app
+      .statement('UPDATE operations SET owner_evidence = ? WHERE id = ?')
+      .run(validateIdentity(merged, 'owner_evidence'), operationId);
+    return toOperation(requireOperation(app, operationId));
+  });
+}
+
 /**
  * Mark the operation FAILED (intent|started -> failed) with the output
  * and/or reconciliation status ("A running or uncertain child, patch,

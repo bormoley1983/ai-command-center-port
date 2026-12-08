@@ -49,6 +49,7 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { getContainmentAdapter } from '../commands/containment.js';
 
 export type CapabilityCategory = 'filesystem' | 'process' | 'tool';
 
@@ -993,6 +994,37 @@ export async function probeGroupTermination(
   });
 }
 
+/**
+ * OS-backed containment availability (F4 review #1, P1): contained
+ * command execution requires a VERIFIED containment adapter (spawn +
+ * termination capabilities alone do not restrict what a child can
+ * access). No verified adapter ships in this milestone — the probe
+ * reports `unsupported` on every platform and contained mode stays
+ * disabled (fail closed) until an adapter lands with a live proof.
+ */
+export function probeContainment(): CapabilityResult {
+  const id = 'process.containment';
+  const adapter = getContainmentAdapter();
+  return adapter?.verified === true
+    ? {
+        id,
+        category: 'process',
+        status: 'supported',
+        detail: `verified OS-backed containment adapter: ${adapter.id} — ${adapter.description}`,
+        facts: { containmentAdapterVerified: true },
+      }
+    : {
+        id,
+        category: 'process',
+        status: 'unsupported',
+        detail:
+          'no verified OS-backed containment adapter for this platform; contained command ' +
+          'execution stays disabled until one is verified (tree-kill capability alone does ' +
+          'not restrict child access)',
+        facts: { containmentAdapterVerified: false },
+      };
+}
+
 /** Git availability for worktree/merge-file features (F2/F4). */
 export function probeGit(): CapabilityResult {
   const id = 'tool.git';
@@ -1039,6 +1071,7 @@ export const allProbes: readonly CapabilityProbe[] = [
   probeOrdinaryTermination,
   probeDetachedTermination,
   probeGroupTermination,
+  probeContainment,
   probeGit,
 ];
 
@@ -1066,6 +1099,7 @@ export async function runCapabilityProbes(
     (): Promise<CapabilityResult> => probeOrdinaryTermination(),
     (): Promise<CapabilityResult> => probeDetachedTermination(),
     (): Promise<CapabilityResult> => probeGroupTermination(),
+    probeContainment,
     probeGit,
   ];
   const results: CapabilityResult[] = [];

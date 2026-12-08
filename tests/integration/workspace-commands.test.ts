@@ -29,9 +29,18 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { EventEmitter } from 'node:events';
 import { randomUUID } from 'node:crypto';
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { spawn } from 'node:child_process';
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { openDatabase, type AppDatabase } from '../../src/server/db/database.js';
 import { runMigrations } from '../../src/server/db/migrations.js';
 import { allMigrations } from '../../src/server/db/migrations-baseline.js';
@@ -41,16 +50,25 @@ import {
   recordDecision,
   savePlanRevision,
   supersedeDecision,
+  transitionRun,
 } from '../../src/server/runs/store.js';
 import type { PlanRevisionInput } from '../../src/server/runs/plan-schema.js';
 import type { CapabilityReport, CapabilityResult } from '../../src/server/capabilities/index.js';
+import type { ContainmentAdapter } from '../../src/server/commands/containment.js';
+import { getClaim, listClaims } from '../../src/server/commands/grant-claims.js';
 import { createPathGuard } from '../../src/server/workspace/path-guard.js';
-import { getOperation, listOperations } from '../../src/server/workspace/operations.js';
+import {
+  getOperation,
+  listOperations,
+  recordOperationChildIdentity,
+  recordOperationIntent,
+} from '../../src/server/workspace/operations.js';
 import {
   containmentStatus,
   executeApprovedCommand,
   payloadDigest,
   resolveCommandDisplay,
+  resolveCommandExecutable,
   type CommandGateContext,
 } from '../../src/server/commands/gate.js';
 import {
@@ -153,10 +171,31 @@ async function expectStatusAsync(
 
 const PROCESS_CAPS = ['process.spawn', 'process.termination', 'process.group-termination'];
 
+/**
+ * A test-double containment adapter (F4 review #1): it exercises the
+ * contained-launch WIRING (gate -> adapter seam -> process adapter).
+ * It is NOT a containment claim — the real product ships no verified
+ * OS-backed adapter, so contained mode fails closed in production
+ * (getContainmentAdapter() -> undefined).
+ */
+const FAKE_ADAPTER: ContainmentAdapter = {
+  id: 'test-fake-containment',
+  verified: true,
+  description: 'test double (wiring only; not a containment claim)',
+  // The imported spawn is the conditionally-mocked module spawn: fake
+  // mode returns the fake child; real mode spawns for real.
+  launch: (request) =>
+    spawn(request.executable, [...request.args], {
+      cwd: request.cwd,
+      env: request.env,
+      windowsHide: true,
+    }),
+};
+
 /** A fake capability report (tests inject support sets; the real probes
  *  are exercised by tests/unit/capabilities.test.ts). */
 function fakeCapabilities(supportedIds: readonly string[] = PROCESS_CAPS): CapabilityReport {
-  const ids = [...PROCESS_CAPS, 'fs.canonical-identity'];
+  const ids = [...PROCESS_CAPS, 'process.containment', 'fs.canonical-identity'];
   const results: CapabilityResult[] = ids.map((id) => ({
     id,
     category: id.startsWith('process') ? 'process' : 'filesystem',
@@ -177,6 +216,8 @@ function makeCtx(
     capabilities?: CapabilityReport;
     root?: string;
     runId?: number;
+    /** Override the containment adapter (default: the verified test double). */
+    containmentAdapter?: ContainmentAdapter;
   } = {},
 ): CommandGateContext {
   const root = overrides.root ?? workspaceRoot;
@@ -189,6 +230,11 @@ function makeCtx(
     now: DEPS.now,
     serviceInstance: 'test-instance',
     capabilities: overrides.capabilities ?? fakeCapabilities(),
+    // F4 review #1: contained mode requires a VERIFIED adapter. The
+    // default test double stands in for one; production supplies none
+    // (contained mode fails closed there).
+    containmentAdapter:
+      'containmentAdapter' in overrides ? overrides.containmentAdapter : FAKE_ADAPTER,
   };
 }
 
@@ -318,7 +364,10 @@ describe('resolveCommandDisplay — the pre-approval payload', () => {
     const effects = display.accessEffects.join('\n');
     expect(effects).toContain('inherits NO credentials');
     expect(effects).toContain('output bounded');
-    expect(effects).toContain('group kill');
+    // F4 review #1: contained mode now requires a VERIFIED OS-backed
+    // containment adapter (tree-kill alone never enabled it).
+    expect(effects).toContain('containment adapter REQUIRED');
+    expect(effects).toContain('process tree terminated');
   });
 
   it('reports unavailable containment when the tree-kill capability is missing', () => {
@@ -413,10 +462,19 @@ describe('executeApprovedCommand — fresh explicit approval (M0-04)', () => {
       kind: string;
       serviceInstance: string;
       launchToken: string;
+      child?: { pid: number; serviceInstance: string; launchToken: string; verifiedAt: string };
     };
     expect(owner.kind).toBe('service_instance');
     expect(owner.serviceInstance).toBe('test-instance');
     expect(owner.launchToken).toMatch(/^[0-9a-f-]{36}$/);
+    // F4 review #3 (P1): the VERIFIED CHILD identity is persisted on
+    // the operation (merged into the owner evidence between spawn and
+    // release) — a running child always has a durable identity.
+    expect(owner.child).toBeDefined();
+    expect(typeof owner.child?.pid).toBe('number');
+    expect(owner.child?.serviceInstance).toBe('test-instance');
+    expect(owner.child?.launchToken).toBe(owner.launchToken);
+    expect(new Date(owner.child?.verifiedAt ?? '').toISOString()).toBe(owner.child?.verifiedAt);
     const output = JSON.parse(operation.output ?? '{}') as {
       exitCode: number;
       containment: string;
@@ -472,10 +530,10 @@ describe('executeApprovedCommand — fresh explicit approval (M0-04)', () => {
     expect(listOperations(app, { runId })).toHaveLength(0);
   });
 
-  it('records a FAILED operation when the launch itself fails', async () => {
-    // A planned command whose executable does not exist: the grant is
-    // exact and the capabilities are fine, but the spawn fails (ENOENT)
-    // -> a typed 500 + a FAILED durable operation (no silent loss).
+  it('refuses an unresolvable executable BEFORE approval (F4 review #2)', async () => {
+    // F4 review #2 (P1): the executable is resolved BEFORE approval —
+    // a missing executable is a 409 precondition refusal (never a
+    // launch that fails), and NO operation is recorded.
     const missing = join(sandboxRoot, 'definitely-not-a-binary-xyz');
     runId = createRun(app, { cardId, projectId, goal: 'feature-2' }, DEPS).id;
     const revision = savePlanRevision(
@@ -502,12 +560,39 @@ describe('executeApprovedCommand — fresh explicit approval (M0-04)', () => {
 
     await expectStatusAsync(
       () => executeApprovedCommand(makeCtx(), { commandId: CMD_A }),
-      500,
-      'command launch failed',
+      409,
+      'cannot be resolved',
     );
-    const operations = listOperations(app, { runId });
-    expect(operations).toHaveLength(1);
-    expect(operations[0]!.status).toBe('failed');
+    expect(listOperations(app, { runId })).toHaveLength(0);
+  });
+
+  it('records a FAILED operation when the launch itself fails', async () => {
+    // A launch failure AFTER approval (the child errors at spawn):
+    // a typed 500 + a FAILED durable operation (no silent loss). The
+    // fake child emits 'error' deterministically (real pipe/spawn
+    // timing is racy).
+    cmdMockState.useFake = true;
+    const child = makeFakeChild();
+    cmdMockState.fakeChild = child;
+    try {
+      seedPlan([{ id: CMD_A }]);
+      seedGrant(CMD_A_DEF);
+      const pending = executeApprovedCommand(makeCtx(), { commandId: CMD_A });
+      // The operation is recorded (started) synchronously before the
+      // gate's first await; now fail the child.
+      const started = listOperations(app, { runId, status: 'started' });
+      expect(started).toHaveLength(1);
+      child.emit('error', new Error('spawn boom'));
+      await expectStatusAsync(() => pending, 500, 'command launch failed');
+      const operations = listOperations(app, { runId });
+      expect(operations).toHaveLength(1);
+      expect(operations[0]!.status).toBe('failed');
+      const output = JSON.parse(operations[0]!.output ?? '{}') as { error?: string };
+      expect(output.error).toContain('spawn boom');
+    } finally {
+      cmdMockState.useFake = false;
+      cmdMockState.fakeChild = undefined;
+    }
   });
 });
 
@@ -728,10 +813,16 @@ describe('payload digest + containment status', () => {
   });
 
   it('containmentStatus reports the required set per mode', () => {
-    const ctx = { capabilities: fakeCapabilities(['process.spawn', 'process.termination']) };
+    const ctx = {
+      capabilities: fakeCapabilities(['process.spawn', 'process.termination']),
+      containmentAdapter: FAKE_ADAPTER,
+    };
     const contained = containmentStatus(ctx, 'contained');
     expect(contained.available).toBe(false);
-    expect(contained.capabilities).toHaveLength(3);
+    // The three process capabilities PLUS the synthetic containment
+    // adapter entry (F4 review #1).
+    expect(contained.capabilities).toHaveLength(4);
+    expect(contained.capabilities.map((entry) => entry.id)).toContain('process.containment');
     const unrestricted = containmentStatus(ctx, 'unrestricted');
     expect(unrestricted.available).toBe(true);
     expect(unrestricted.capabilities).toHaveLength(2);
@@ -760,11 +851,16 @@ describe('payload digest + containment status', () => {
       ],
       isSupported: (id: string): boolean => id === 'process.spawn' || id === 'process.termination',
     };
+    // No containment adapter in the context either (F4 review #1):
+    // contained mode fails closed on BOTH counts.
     const status = containmentStatus({ capabilities: report }, 'contained');
     expect(status.available).toBe(false);
     expect(
       status.capabilities.find((entry) => entry.id === 'process.group-termination')?.status,
     ).toBe('unproven');
+    expect(status.capabilities.find((entry) => entry.id === 'process.containment')?.status).toBe(
+      'unsupported',
+    );
   });
 });
 
@@ -846,7 +942,7 @@ describe('gate — remaining refusal + reconciliation paths', () => {
     expect(effects).toContain('tree-kill NOT guaranteed');
   });
 
-  it('persists the risk acknowledgment ONCE (second unrestricted run reuses it)', async () => {
+  it('consumes the grant per launch (single-use) while the risk acknowledgment persists once', async () => {
     seedPlan([{ id: CMD_A }]);
     seedGrant(CMD_A_DEF, 'unrestricted');
     const acknowledgment = 'I understand the risks';
@@ -855,12 +951,30 @@ describe('gate — remaining refusal + reconciliation paths', () => {
       unrestricted: true,
       riskAcknowledgment: acknowledgment,
     });
+    expect(first.process.exitCode).toBe(0);
+    // F4 review #2 (P1): the SAME grant cannot authorize a second
+    // launch — the single-use claim (migration v10) refuses it, and
+    // the refused claim leaves NO orphaned operation behind.
+    await expectStatusAsync(
+      () =>
+        executeApprovedCommand(makeCtx(), {
+          commandId: CMD_A,
+          unrestricted: true,
+          riskAcknowledgment: acknowledgment,
+        }),
+      409,
+      'SINGLE-USE',
+    );
+    expect(listOperations(app, { runId, status: 'intent' })).toHaveLength(0);
+    expect(listOperations(app, { runId })).toHaveLength(1);
+    // A FRESH grant authorizes the second launch; the risk
+    // acknowledgment is persisted exactly ONCE (reused, not duplicated).
+    seedGrant(CMD_A_DEF, 'unrestricted');
     const second = await executeApprovedCommand(makeCtx(), {
       commandId: CMD_A,
       unrestricted: true,
       riskAcknowledgment: acknowledgment,
     });
-    expect(first.process.exitCode).toBe(0);
     expect(second.process.exitCode).toBe(0);
     // Exactly ONE acknowledgment record (the second run reused it).
     const rows = app
@@ -869,10 +983,11 @@ describe('gate — remaining refusal + reconciliation paths', () => {
       )
       .get() as { n: number };
     expect(rows.n).toBe(1);
-    // Two distinct command operations were recorded.
+    // Two distinct command operations + two claims (one per grant).
     expect(
       listOperations(app, { runId }).filter((operation) => operation.kind === 'command'),
     ).toHaveLength(2);
+    expect(listClaims(app)).toHaveLength(2);
   });
 
   it('records a TERMINATED operation when the command is killed mid-run', async () => {
@@ -990,7 +1105,7 @@ describe('adapter — tree kill + stderr + chunked overflow', () => {
     try {
       const pending = runCommandProcess(
         {
-          executable: 'ignored-in-fake-mode',
+          executable: process.execPath,
           args: [],
           cwd: workspaceRoot,
           maxOutputBytes: 100,
@@ -1020,7 +1135,7 @@ describe('adapter — tree kill + stderr + chunked overflow', () => {
     try {
       const pending = runCommandProcess(
         {
-          executable: 'ignored-in-fake-mode',
+          executable: process.execPath,
           args: [],
           cwd: workspaceRoot,
           maxOutputBytes: 100,
@@ -1056,5 +1171,287 @@ describe('adapter — tree kill + stderr + chunked overflow', () => {
     expect(result.exitCode).toBe(0);
     // The ownership record carries a real ISO timestamp (default clock).
     expect(new Date(result.ownership.launchedAt).toISOString()).toBe(result.ownership.launchedAt);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// F4 review round — findings #1, #2, #3 (P1)
+// ---------------------------------------------------------------------------
+
+describe('command grants are single-use and bound (F4 review #2)', () => {
+  it('refuses a second launch with the same grant (single-use claim)', async () => {
+    seedPlan([{ id: CMD_A }]);
+    seedGrant(CMD_A_DEF);
+    const first = await executeApprovedCommand(makeCtx(), { commandId: CMD_A });
+    expect(first.process.exitCode).toBe(0);
+    // The SAME grant cannot authorize a second launch: the claim is a
+    // PRIMARY-KEY insert (migration v10) — atomic at the database level.
+    await expectStatusAsync(
+      () => executeApprovedCommand(makeCtx(), { commandId: CMD_A }),
+      409,
+      'SINGLE-USE',
+    );
+    // The refused claim left NO orphaned operation (atomic intent+claim).
+    expect(listOperations(app, { runId })).toHaveLength(1);
+    expect(listClaims(app)).toHaveLength(1);
+  });
+
+  it('binds the claim to the run, approved revision, resolved payload and operation', async () => {
+    seedPlan([{ id: CMD_A }]);
+    seedGrant(CMD_A_DEF);
+    const result = await executeApprovedCommand(makeCtx(), { commandId: CMD_A });
+    const claims = listClaims(app);
+    expect(claims).toHaveLength(1);
+    const claim = claims[0]!;
+    expect(claim.runId).toBe(runId);
+    expect(claim.operationId).toBe(result.operation.id);
+    expect(claim.payloadDigest).toBe(
+      payloadDigest({
+        executable: resolveCommandExecutable(process.execPath, canonicalRoot),
+        arguments: CMD_A_DEF.args,
+        workingDirectory: canonicalRoot,
+        effectivePolicy: 'contained',
+      }),
+    );
+    const frozen = app
+      .statement<{ id: number }>('SELECT id FROM plan_revisions WHERE frozen = 1')
+      .get()!;
+    expect(claim.planRevisionId).toBe(frozen.id);
+    expect(getClaim(app, claim.decisionId)).toBeDefined();
+  });
+
+  it('invalidates the grant on a later denial; a re-grant after it is valid', async () => {
+    seedPlan([{ id: CMD_A }]);
+    seedGrant(CMD_A_DEF);
+    // A later UNBOUND denial — a recorded "no" to command execution.
+    recordDecision(
+      app,
+      { runId, kind: 'command', decision: 'deny', expectedRunVersion: 1, reason: 'stop' },
+      DEPS,
+    );
+    await expectStatusAsync(
+      () => executeApprovedCommand(makeCtx(), { commandId: CMD_A }),
+      409,
+      'later',
+    );
+    // A re-grant AFTER the denial is fresh and valid.
+    seedGrant(CMD_A_DEF);
+    const result = await executeApprovedCommand(makeCtx(), { commandId: CMD_A });
+    expect(result.process.exitCode).toBe(0);
+  });
+
+  it('refuses a payload-bound later denial', async () => {
+    seedPlan([{ id: CMD_A }]);
+    seedGrant(CMD_A_DEF);
+    // A denial bound to the SAME payload invalidates the grant.
+    recordDecision(
+      app,
+      {
+        runId,
+        kind: 'command',
+        decision: 'deny',
+        expectedRunVersion: 1,
+        reason: 'no',
+        grant: {
+          executable: process.execPath,
+          arguments: CMD_A_DEF.args,
+          workingDirectory: canonicalRoot,
+          effectivePolicy: 'contained',
+        },
+      },
+      DEPS,
+    );
+    await expectStatusAsync(
+      () => executeApprovedCommand(makeCtx(), { commandId: CMD_A }),
+      409,
+      'later',
+    );
+  });
+
+  it('refuses execution on a terminal run', async () => {
+    seedPlan([{ id: CMD_A }]);
+    seedGrant(CMD_A_DEF);
+    transitionRun(app, runId, { to: 'cancelled', expectedStateVersion: 1 }, DEPS);
+    await expectStatusAsync(
+      () => executeApprovedCommand(makeCtx(), { commandId: CMD_A }),
+      409,
+      'terminal',
+    );
+    expect(listOperations(app, { runId })).toHaveLength(0);
+  });
+});
+
+describe('executable resolution before approval (F4 review #2)', () => {
+  it('resolves an absolute executable to itself', () => {
+    expect(resolveCommandExecutable(process.execPath, workspaceRoot)).toBe(
+      resolve(process.execPath),
+    );
+  });
+
+  it('resolves a separator-bearing relative path against the working directory', () => {
+    writeFileSync(join(workspaceRoot, 'rel-tool'), 'x');
+    if (process.platform !== 'win32') {
+      chmodSync(join(workspaceRoot, 'rel-tool'), 0o755);
+    }
+    // A separator-bearing relative path resolves against the working
+    // directory (a bare name would search PATH instead — matching how
+    // spawn resolves the executable).
+    expect(resolveCommandExecutable('./rel-tool', workspaceRoot)).toBe(
+      resolve(join(workspaceRoot, 'rel-tool')),
+    );
+  });
+
+  it('resolves a bare name on PATH', () => {
+    const binDir = mkdtempSync(join(tmpdir(), 'acc-bin-'));
+    const name = 'acc-fixture-cmd';
+    const fileName = process.platform === 'win32' ? `${name}.cmd` : name;
+    const filePath = join(binDir, fileName);
+    writeFileSync(filePath, process.platform === 'win32' ? '@exit 0\r\n' : '#!/bin/sh\nexit 0\n');
+    if (process.platform !== 'win32') {
+      chmodSync(filePath, 0o755);
+    }
+    const originalPath = process.env.PATH;
+    try {
+      process.env.PATH = `${binDir}${process.platform === 'win32' ? ';' : ':'}${originalPath ?? ''}`;
+      const resolved = resolveCommandExecutable(name, workspaceRoot);
+      const expected = resolve(filePath);
+      // Windows: the filesystem is case-insensitive — the resolver may
+      // return the PATHEXT-extension casing (.CMD vs the .cmd written).
+      const normalize = (value: string): string =>
+        process.platform === 'win32' ? value.toLowerCase() : value;
+      expect(normalize(resolved)).toBe(normalize(expected));
+    } finally {
+      if (originalPath !== undefined) {
+        process.env.PATH = originalPath;
+      }
+      rmSync(binDir, { recursive: true, force: true });
+    }
+  });
+
+  it('refuses an unresolvable or empty executable (409)', () => {
+    expectStatus(
+      () => resolveCommandExecutable('definitely-not-a-binary-xyz', workspaceRoot),
+      409,
+      'cannot be resolved',
+    );
+    expectStatus(() => resolveCommandExecutable('', workspaceRoot), 409, 'must not be empty');
+  });
+
+  it('display shows the resolved executable + the planned string', () => {
+    seedPlan([{ id: CMD_A }]);
+    const display = resolveCommandDisplay(makeCtx(), CMD_A);
+    expect(display.executable).toBe(resolve(process.execPath));
+    expect(display.plannedExecutable).toBe(process.execPath);
+  });
+});
+
+describe('containment adapter fails closed (F4 review #1)', () => {
+  it('refuses contained execution without a containment adapter', async () => {
+    seedPlan([{ id: CMD_A }]);
+    seedGrant(CMD_A_DEF);
+    await expectStatusAsync(
+      () =>
+        executeApprovedCommand(makeCtx({ containmentAdapter: undefined }), { commandId: CMD_A }),
+      409,
+      'unavailable on this platform',
+    );
+    expect(listOperations(app, { runId })).toHaveLength(0);
+  });
+
+  it('refuses contained execution with an UNVERIFIED adapter', async () => {
+    seedPlan([{ id: CMD_A }]);
+    seedGrant(CMD_A_DEF);
+    const unverified: ContainmentAdapter = { ...FAKE_ADAPTER, verified: false };
+    await expectStatusAsync(
+      () =>
+        executeApprovedCommand(makeCtx({ containmentAdapter: unverified }), { commandId: CMD_A }),
+      409,
+      'unavailable on this platform',
+    );
+  });
+
+  it('the process adapter refuses a contained launch without a verified adapter', async () => {
+    await expect(
+      runCommandProcess(
+        {
+          executable: process.execPath,
+          args: ['-e', 'process.exit(0)'],
+          cwd: workspaceRoot,
+          ownershipId: randomUUID(),
+          serviceInstance: 'test-instance',
+          mode: 'contained',
+        },
+        DEPS,
+      ),
+    ).rejects.toThrow(/VERIFIED OS-backed containment adapter/);
+  });
+});
+
+describe('launch barrier + durable child identity (F4 review #3)', () => {
+  it.skipIf(process.platform === 'win32')(
+    'holds the child stopped until the durable identity is persisted (POSIX)',
+    async () => {
+      const marker = join(sandboxRoot, 'child-ran.txt');
+      const script = `require('node:fs').writeFileSync(${JSON.stringify(marker)}, 'ran')`;
+      let markerDuringPersist = true;
+      const result = await runCommandProcess(
+        {
+          executable: process.execPath,
+          args: ['-e', script],
+          cwd: workspaceRoot,
+          ownershipId: randomUUID(),
+          serviceInstance: 'test-instance',
+          onChildSpawned: async () => {
+            // The child is STOPPED (barrier) while the identity persists.
+            await new Promise((resolveSleep) => setTimeout(resolveSleep, 200));
+            markerDuringPersist = existsSync(marker);
+          },
+        },
+        DEPS,
+      );
+      expect(result.exitCode).toBe(0);
+      // The child had NOT executed during the persist window...
+      expect(markerDuringPersist).toBe(false);
+      // ...and ran after the release.
+      expect(existsSync(marker)).toBe(true);
+    },
+    20_000,
+  );
+
+  it('fails closed when the child identity persist fails', async () => {
+    const operationId = randomUUID();
+    await expect(
+      runCommandProcess(
+        {
+          executable: process.execPath,
+          args: ['-e', 'setTimeout(() => {}, 30000)'],
+          cwd: workspaceRoot,
+          ownershipId: operationId,
+          serviceInstance: 'test-instance',
+          onChildSpawned: (): never => {
+            throw new Error('persist refused');
+          },
+        },
+        DEPS,
+      ),
+    ).rejects.toThrow('persist refused');
+    // The ownership entry is released (the child tree was killed).
+    expect(getOwnership(operationId)).toBeUndefined();
+  });
+
+  it('recordOperationChildIdentity requires a started operation', () => {
+    const operation = recordOperationIntent(app, {
+      kind: 'command',
+      runId,
+      projectId,
+    });
+    expect(() =>
+      recordOperationChildIdentity(app, operation.id, {
+        pid: 4242,
+        serviceInstance: 'test-instance',
+        launchToken: 'token',
+        verifiedAt: '2026-12-08T00:00:00.000Z',
+      }),
+    ).toThrow(/started operation/);
   });
 });

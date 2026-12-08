@@ -13,6 +13,7 @@
 import type { Migration } from './migrations.js';
 import { authMigration } from './migrations-auth.js';
 import { boardProjectsMigration, boardStateMigration } from './migrations-board.js';
+import { grantClaimsMigration } from './migrations-grant-claims.js';
 import { providerSettingsMigration } from './migrations-provider.js';
 import { proposalsMigration } from './migrations-proposals.js';
 import { reservationOwnerMigration } from './migrations-reservation-owner.js';
@@ -45,4 +46,5 @@ export const allMigrations: readonly Migration[] = [
   workspaceMigration,
   proposalsMigration,
   reservationOwnerMigration,
+  grantClaimsMigration,
 ];

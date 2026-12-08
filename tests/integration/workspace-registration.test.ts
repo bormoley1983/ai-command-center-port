@@ -81,12 +81,12 @@ describe('migration v3', () => {
       .get()!;
     expect(record.name).toBe('board-projects');
     // The marker tracks the LATEST applied migration (v4 board-state
-    // through v9 reservation-owner follow v3 in the registry), never
+    // through v10 grant-claims follow v3 in the registry), never
     // disagreeing with schema_migrations.
     const marker = app
       .statement<{ value: string }>("SELECT value FROM app_meta WHERE key = 'schema_version'")
       .get()!;
-    expect(marker.value).toBe('9');
+    expect(marker.value).toBe('10');
     // The projects table is queryable.
     expect(app.statement<{ c: number }>('SELECT COUNT(*) AS c FROM projects').get()!.c).toBe(0);
   });

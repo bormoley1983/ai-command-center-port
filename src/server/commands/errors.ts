@@ -51,6 +51,17 @@ export function commandRiskAcknowledgmentError(reason: string): WorkspaceError {
   return new WorkspaceError(403, reason);
 }
 
+/**
+ * The grant was already claimed by a previous launch (F4 review #2,
+ * P1): a command grant authorizes EXACTLY ONE launch — "fresh,
+ * explicit approval" per command. The claim is atomic at the database
+ * level (migration v10 `command_grant_claims`, PRIMARY KEY
+ * decision_id). Record a fresh explicit approval for another launch.
+ */
+export function commandGrantConsumedError(reason: string): WorkspaceError {
+  return new WorkspaceError(409, reason);
+}
+
 /** The process adapter failed (spawn/communication) — infrastructure. */
 export function commandExecutionError(reason: string): WorkspaceError {
   return new WorkspaceError(500, reason);
