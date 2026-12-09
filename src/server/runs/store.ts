@@ -128,6 +128,11 @@ export interface DecisionRecord {
   arguments: string[] | null;
   workingDirectory: string | null;
   effectivePolicy: string | null;
+  /**
+   * The planned command a command grant binds (F4 review #2, P1) —
+   * null for decisions that are not command grants.
+   */
+  commandId: string | null;
 }
 
 export interface RunDeps {
@@ -219,6 +224,7 @@ interface DecisionRow {
   argumentsJson: string | null;
   workingDirectory: string | null;
   effectivePolicy: string | null;
+  commandId: string | null;
 }
 
 const DECISION_SELECT = `
@@ -229,7 +235,8 @@ const DECISION_SELECT = `
          created_at AS createdAt, outcome, executable,
          arguments_json AS argumentsJson,
          working_directory AS workingDirectory,
-         effective_policy AS effectivePolicy
+         effective_policy AS effectivePolicy,
+         command_id AS commandId
   FROM run_decisions
 `;
 
@@ -295,6 +302,7 @@ function rowToDecision(row: DecisionRow): DecisionRecord {
     arguments: row.argumentsJson === null ? null : (JSON.parse(row.argumentsJson) as string[]),
     workingDirectory: row.workingDirectory,
     effectivePolicy: row.effectivePolicy,
+    commandId: row.commandId,
   };
 }
 
@@ -784,6 +792,14 @@ export function listQuestions(app: AppDatabase, runId: number): QuestionRecord[]
 // ---------------------------------------------------------------------------
 
 export interface CommandGrantBindings {
+  /**
+   * The planned command the grant authorizes (F4 review #2, P1): a
+   * grant binds the EXACT planned command, not just the payload fields
+   * — a grant recorded for one command never authorizes a different
+   * command, even with identical executable/arguments/working
+   * directory/policy.
+   */
+  commandId: string;
   executable: string;
   arguments: string[];
   /** Working directory identity (relative to the project root at F3). */
@@ -825,12 +841,23 @@ export function recordDecision(
     const grant = input.grant;
     if (
       grant === undefined ||
+      grant.commandId.trim() === '' ||
       grant.executable.trim() === '' ||
       grant.workingDirectory.trim() === '' ||
       grant.effectivePolicy.trim() === ''
     ) {
       throw invalidDecisionError(
-        'command grants must bind executable, arguments, working directory identity and effective policy',
+        'command grants must bind the planned command (commandId), executable, arguments, ' +
+          'working directory identity and effective policy',
+      );
+    }
+    // F4 review #2 (P1): a grant must also bind the APPROVED plan
+    // revision it authorizes — a grant recorded against an older
+    // revision is stale and never authorizes a launch on a newer
+    // approved revision.
+    if (input.targetPlanRevision === undefined) {
+      throw invalidDecisionError(
+        'command grants must bind the approved plan revision they authorize (targetPlanRevision)',
       );
     }
   }
@@ -862,8 +889,8 @@ export function recordDecision(
         `INSERT INTO run_decisions
            (id, run_id, actor, kind, decision, target_plan_revision, target_digest,
             expected_run_version, reason, created_at, outcome,
-            executable, arguments_json, working_directory, effective_policy)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'recorded', ?, ?, ?, ?)`,
+            executable, arguments_json, working_directory, effective_policy, command_id)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'recorded', ?, ?, ?, ?, ?)`,
       )
       .run(
         decisionId,
@@ -880,6 +907,7 @@ export function recordDecision(
         input.grant === undefined ? null : JSON.stringify(input.grant.arguments),
         input.grant?.workingDirectory ?? null,
         input.grant?.effectivePolicy ?? null,
+        input.grant?.commandId ?? null,
       );
     appendEvent(
       app,
@@ -916,6 +944,7 @@ export function recordDecision(
       arguments: input.grant === undefined ? null : [...input.grant.arguments],
       workingDirectory: input.grant?.workingDirectory ?? null,
       effectivePolicy: input.grant?.effectivePolicy ?? null,
+      commandId: input.grant?.commandId ?? null,
     };
   });
 }

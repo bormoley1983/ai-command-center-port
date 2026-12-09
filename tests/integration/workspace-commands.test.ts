@@ -47,6 +47,7 @@ import { allMigrations } from '../../src/server/db/migrations-baseline.js';
 import {
   createRun,
   freezePlanRevision,
+  listPlanRevisions,
   recordDecision,
   savePlanRevision,
   supersedeDecision,
@@ -54,8 +55,11 @@ import {
 } from '../../src/server/runs/store.js';
 import type { PlanRevisionInput } from '../../src/server/runs/plan-schema.js';
 import type { CapabilityReport, CapabilityResult } from '../../src/server/capabilities/index.js';
-import type { ContainmentAdapter } from '../../src/server/commands/containment.js';
-import { getClaim, listClaims } from '../../src/server/commands/grant-claims.js';
+import type {
+  ContainmentAdapter,
+  SuspendedStartAdapter,
+} from '../../src/server/commands/containment.js';
+import { claimCommandGrant, getClaim, listClaims } from '../../src/server/commands/grant-claims.js';
 import { createPathGuard } from '../../src/server/workspace/path-guard.js';
 import {
   getOperation,
@@ -77,6 +81,7 @@ import {
   killChildTree,
   minimalCommandEnv,
   registerOwnership,
+  releaseBarrier,
   runCommandProcess,
   terminateCommand,
 } from '../../src/server/commands/process.js';
@@ -90,10 +95,9 @@ let cardId: number;
 let runId: number;
 let canonicalRoot: string;
 
-const DEPS = { now: (): Date => new Date('2026-12-07T12:00:00.000Z'), actor: 'owner' };
-
 const CMD_A = randomUUID();
 const CMD_B = randomUUID();
+const CMD_C = randomUUID();
 
 // Conditional node:child_process mock: drives the adapter's late-chunk
 // early-return branches deterministically (real pipe chunk timing is
@@ -192,6 +196,38 @@ const FAKE_ADAPTER: ContainmentAdapter = {
     }),
 };
 
+/**
+ * Test double for the suspended-start adapter (F4 review #3): stands in
+ * for the platform's suspended-spawn primitive (Windows launch requires
+ * a VERIFIED adapter — fail closed otherwise). `launchSuspended` uses
+ * the conditionally-mocked module spawn (fake mode -> fake child; real
+ * mode -> real spawn); `release()` is a no-op here — the governance
+ * flow (persist-then-release) is what these tests exercise, not the OS
+ * suspension itself.
+ */
+const FAKE_SUSPENDED_ADAPTER: SuspendedStartAdapter = {
+  id: 'test-fake-suspended-start',
+  verified: true,
+  description: 'test double (wiring only; not a suspension claim)',
+  launchSuspended: (request) => ({
+    child: spawn(request.executable, [...request.args], {
+      cwd: request.cwd,
+      env: request.env,
+      windowsHide: true,
+    }),
+    release: (): void => {},
+  }),
+};
+
+// Declared AFTER the adapter test doubles (TDZ): the process deps carry
+// the suspended-start double so the Windows launch branch (which
+// requires a verified adapter) is exercisable on every platform.
+const DEPS = {
+  now: (): Date => new Date('2026-12-07T12:00:00.000Z'),
+  actor: 'owner',
+  suspendedStartAdapter: FAKE_SUSPENDED_ADAPTER,
+};
+
 /** A fake capability report (tests inject support sets; the real probes
  *  are exercised by tests/unit/capabilities.test.ts). */
 function fakeCapabilities(supportedIds: readonly string[] = PROCESS_CAPS): CapabilityReport {
@@ -218,6 +254,8 @@ function makeCtx(
     runId?: number;
     /** Override the containment adapter (default: the verified test double). */
     containmentAdapter?: ContainmentAdapter;
+    /** Override the suspended-start adapter (default: the verified test double). */
+    suspendedStartAdapter?: SuspendedStartAdapter;
   } = {},
 ): CommandGateContext {
   const root = overrides.root ?? workspaceRoot;
@@ -235,6 +273,13 @@ function makeCtx(
     // (contained mode fails closed there).
     containmentAdapter:
       'containmentAdapter' in overrides ? overrides.containmentAdapter : FAKE_ADAPTER,
+    // F4 review #3: Windows launch requires a VERIFIED suspended-start
+    // adapter; production supplies none (Windows launch fails closed
+    // there). The default test double stands in for one.
+    suspendedStartAdapter:
+      'suspendedStartAdapter' in overrides
+        ? overrides.suspendedStartAdapter
+        : FAKE_SUSPENDED_ADAPTER,
   };
 }
 
@@ -288,7 +333,23 @@ function seedPlan(commands: Array<{ id: string; args?: string[]; wd?: string }> 
 function seedGrant(
   command: { executable: string; args: string[]; wd: string },
   policy: 'contained' | 'unrestricted' = 'contained',
+  commandId: string = CMD_A,
 ): string {
+  // F4 review #2 (P1): the grant binds the CURRENT approved revision
+  // and the planned command it authorizes — not just the payload
+  // fields. (Every gate test seeds the plan first, so the frozen
+  // revision exists at grant time.)
+  const revisions = listPlanRevisions(app, runId);
+  let currentRevision: number | undefined;
+  for (let index = revisions.length - 1; index >= 0; index -= 1) {
+    if (revisions[index]!.frozen) {
+      currentRevision = revisions[index]!.revision;
+      break;
+    }
+  }
+  if (currentRevision === undefined) {
+    throw new Error('seedGrant: no frozen plan revision to bind');
+  }
   const decision = recordDecision(
     app,
     {
@@ -297,7 +358,9 @@ function seedGrant(
       decision: 'grant',
       expectedRunVersion: 1,
       reason: 'explicit approval',
+      targetPlanRevision: currentRevision,
       grant: {
+        commandId,
         executable: command.executable,
         arguments: command.args,
         workingDirectory: command.wd === '.' ? canonicalRoot : join(canonicalRoot, command.wd),
@@ -387,10 +450,14 @@ describe('resolveCommandDisplay — the pre-approval payload', () => {
   });
 
   it('refuses unknown commands and commands outside frozen revisions', () => {
-    expectStatus(() => resolveCommandDisplay(makeCtx(), randomUUID()), 409, 'not in any approved');
+    expectStatus(
+      () => resolveCommandDisplay(makeCtx(), randomUUID()),
+      409,
+      'not in the CURRENT approved',
+    );
     // An UNFROZEN revision does not approve anything.
     savePlanRevision(app, { runId, plan: basePlan([{ id: CMD_A }]) }, DEPS);
-    expectStatus(() => resolveCommandDisplay(makeCtx(), CMD_A), 409, 'not in any approved');
+    expectStatus(() => resolveCommandDisplay(makeCtx(), CMD_A), 409, 'not in the CURRENT approved');
   });
 });
 
@@ -573,6 +640,9 @@ describe('executeApprovedCommand — fresh explicit approval (M0-04)', () => {
     // timing is racy).
     cmdMockState.useFake = true;
     const child = makeFakeChild();
+    // A child that never fully started carries NO pid: the child
+    // identity record falls back to -1 (the ?? fallback side).
+    (child as unknown as { pid: number | undefined }).pid = undefined;
     cmdMockState.fakeChild = child;
     try {
       seedPlan([{ id: CMD_A }]);
@@ -909,7 +979,7 @@ describe('gate — remaining refusal + reconciliation paths', () => {
     await expectStatusAsync(
       () => executeApprovedCommand(makeCtx(), { commandId: randomUUID() }),
       409,
-      'not in any approved',
+      'not in the CURRENT approved',
     );
   });
 
@@ -1032,12 +1102,46 @@ describe('adapter — tree kill + stderr + chunked overflow', () => {
     expect(handleKills).toBe(1);
   });
 
+  it('killChildTree uses taskkill on Windows (platform parity)', () => {
+    // Coverage parity (F4 review): the Windows branch must execute on
+    // every platform, not only on Windows. spawnSync('taskkill') on a
+    // non-Windows host records an ENOENT result (no throw); the handle
+    // kill remains the verified fallback.
+    let handleKills = 0;
+    const fake = {
+      pid: 999_999,
+      kill: (): boolean => {
+        handleKills += 1;
+        return true;
+      },
+    };
+    withPlatformSync('win32', () => {
+      killChildTree(fake as never);
+    });
+    expect(handleKills).toBe(1);
+  });
+
   it('minimalCommandEnv uses the POSIX allow-list on POSIX platforms', () => {
     process.env.MYAPP_PARENT_ONLY = 'parent-value';
     try {
       const env = withPlatformSync('linux', () => minimalCommandEnv());
       expect(env.MYAPP_PARENT_ONLY).toBeUndefined();
       expect(env.LC_ALL).toBe('C');
+    } finally {
+      delete process.env.MYAPP_PARENT_ONLY;
+    }
+  });
+
+  it('minimalCommandEnv uses the Windows allow-list on Windows platforms', () => {
+    // Coverage parity (F4 review): the Windows branch must execute on
+    // every platform. The allow-list carries the system32-root
+    // variables when present; ambient parent variables never leak.
+    process.env.MYAPP_PARENT_ONLY = 'parent-value';
+    try {
+      const env = withPlatformSync('win32', () => minimalCommandEnv());
+      expect(env.MYAPP_PARENT_ONLY).toBeUndefined();
+      expect(env.LC_ALL).toBe('C');
+      expect(typeof env.PATH).toBe('string');
     } finally {
       delete process.env.MYAPP_PARENT_ONLY;
     }
@@ -1160,14 +1264,19 @@ describe('adapter — tree kill + stderr + chunked overflow', () => {
 
   it('defaults the clock when no deps are injected', async () => {
     // The deps.now fallback side (no injected clock): a real run
-    // without deps still completes.
-    const result = await runCommandProcess({
-      executable: process.execPath,
-      args: ['-e', 'process.exit(0)'],
-      cwd: workspaceRoot,
-      ownershipId: randomUUID(),
-      serviceInstance: 'test-instance',
-    });
+    // without a clock still completes. The suspended-start adapter is
+    // required on Windows (F4 review #3 — launch fails closed without
+    // it), so it is injected; the CLOCK is what stays un-injected.
+    const result = await runCommandProcess(
+      {
+        executable: process.execPath,
+        args: ['-e', 'process.exit(0)'],
+        cwd: workspaceRoot,
+        ownershipId: randomUUID(),
+        serviceInstance: 'test-instance',
+      },
+      { suspendedStartAdapter: FAKE_SUSPENDED_ADAPTER },
+    );
     expect(result.exitCode).toBe(0);
     // The ownership record carries a real ISO timestamp (default clock).
     expect(new Date(result.ownership.launchedAt).toISOString()).toBe(result.ownership.launchedAt);
@@ -1253,6 +1362,7 @@ describe('command grants are single-use and bound (F4 review #2)', () => {
         expectedRunVersion: 1,
         reason: 'no',
         grant: {
+          commandId: CMD_A,
           executable: process.execPath,
           arguments: CMD_A_DEF.args,
           workingDirectory: canonicalRoot,
@@ -1278,6 +1388,122 @@ describe('command grants are single-use and bound (F4 review #2)', () => {
       'terminal',
     );
     expect(listOperations(app, { runId })).toHaveLength(0);
+  });
+});
+
+describe('grant command + revision binding (F4 review #2, P1)', () => {
+  it('a grant recorded against an older revision never authorizes (revision binding)', async () => {
+    // Revision 1 approved; the grant binds it...
+    seedPlan([{ id: CMD_A }]);
+    seedGrant(CMD_A_DEF);
+    // ...then a NEWER revision is approved (supersedes the plan; the
+    // command is still planned). The grant (bound to revision 1) is
+    // stale: the launch on the CURRENT approved revision is refused.
+    seedPlan([{ id: CMD_A }]);
+    await expectStatusAsync(
+      () => executeApprovedCommand(makeCtx(), { commandId: CMD_A }),
+      409,
+      'do not bind the exact resolved payload',
+    );
+  });
+
+  it('a grant for one command never authorizes a DIFFERENT command with the SAME payload (command binding)', async () => {
+    // CMD_C carries the SAME resolved payload as CMD_A (identical
+    // executable/arguments/working directory/policy) — payload matching
+    // alone cannot tell them apart; the command binding can.
+    seedPlan([{ id: CMD_A }, { id: CMD_C }]);
+    seedGrant(CMD_A_DEF); // binds CMD_A (the default binding)
+    await expectStatusAsync(
+      () => executeApprovedCommand(makeCtx(), { commandId: CMD_C }),
+      409,
+      'do not bind the exact resolved payload',
+    );
+  });
+
+  it('a command that exists only in an OLDER frozen revision is not executable', async () => {
+    // Revision 1 planned CMD_A; revision 2 (the CURRENT approved
+    // revision) does NOT — the older revision is superseded.
+    seedPlan([{ id: CMD_A }]);
+    seedPlan([]);
+    await expectStatusAsync(
+      () => executeApprovedCommand(makeCtx(), { commandId: CMD_A }),
+      409,
+      'not in the CURRENT approved',
+    );
+  });
+
+  it('the claim recheck refuses a grant superseded by a later denial INSIDE the transaction', () => {
+    seedPlan([{ id: CMD_A }]);
+    const grantId = seedGrant(CMD_A_DEF);
+    // A later UNBOUND denial (a recorded "no" — conservative).
+    recordDecision(
+      app,
+      { runId, kind: 'command', decision: 'deny', expectedRunVersion: 1, reason: 'stop' },
+      DEPS,
+    );
+    // A DIRECT claim (bypassing the gate's pre-transaction lookup) is
+    // refused by the IN-TRANSACTION recheck — the lookup is a hint,
+    // the claim is the enforcement.
+    expect(() =>
+      claimCommandGrant(app, {
+        decisionId: grantId,
+        operationId: randomUUID(),
+        runId,
+        planRevisionId: 1,
+        targetPlanRevision: 1,
+        commandId: CMD_A,
+        executable: CMD_A_DEF.executable,
+        arguments: CMD_A_DEF.args,
+        workingDirectory: canonicalRoot,
+        effectivePolicy: 'contained',
+        payloadDigest: 'digest',
+      }),
+    ).toThrow(/later denial/);
+    // Nothing was claimed.
+    expect(getClaim(app, grantId)).toBeUndefined();
+  });
+
+  it('the claim recheck refuses a claim bound to a DIFFERENT command', () => {
+    seedPlan([{ id: CMD_A }]);
+    const grantId = seedGrant(CMD_A_DEF); // binds CMD_A
+    expect(() =>
+      claimCommandGrant(app, {
+        decisionId: grantId,
+        operationId: randomUUID(),
+        runId,
+        planRevisionId: 1,
+        targetPlanRevision: 1,
+        commandId: CMD_C, // WRONG command
+        executable: CMD_A_DEF.executable,
+        arguments: CMD_A_DEF.args,
+        workingDirectory: canonicalRoot,
+        effectivePolicy: 'contained',
+        payloadDigest: 'digest',
+      }),
+    ).toThrow(/not a valid recorded grant/);
+    expect(getClaim(app, grantId)).toBeUndefined();
+  });
+
+  it('the claim recheck refuses a claim on a TERMINAL run', () => {
+    seedPlan([{ id: CMD_A }]);
+    const grantId = seedGrant(CMD_A_DEF);
+    transitionRun(app, runId, { to: 'cancelled', expectedStateVersion: 1 }, DEPS);
+    expect(() =>
+      claimCommandGrant(app, {
+        decisionId: grantId,
+        operationId: randomUUID(),
+        runId,
+        planRevisionId: 1,
+        targetPlanRevision: 1,
+        commandId: CMD_A,
+        executable: CMD_A_DEF.executable,
+        arguments: CMD_A_DEF.args,
+        workingDirectory: canonicalRoot,
+        effectivePolicy: 'contained',
+        payloadDigest: 'digest',
+      }),
+    ).toThrow(/not in an executable state/);
+    expect(getClaim(app, grantId)).toBeUndefined();
   });
 });
 
@@ -1402,7 +1628,8 @@ describe('launch barrier + durable child identity (F4 review #3)', () => {
           ownershipId: randomUUID(),
           serviceInstance: 'test-instance',
           onChildSpawned: async () => {
-            // The child is STOPPED (barrier) while the identity persists.
+            // The child is BLOCKED on the barrier pipe (it cannot have
+            // exec'ed) while the identity persists.
             await new Promise((resolveSleep) => setTimeout(resolveSleep, 200));
             markerDuringPersist = existsSync(marker);
           },
@@ -1417,6 +1644,47 @@ describe('launch barrier + durable child identity (F4 review #3)', () => {
     },
     20_000,
   );
+
+  it('fails closed on Windows without a verified suspended-start adapter (F4 review #3)', async () => {
+    // Windows has NO suspended-spawn primitive: launch is UNAVAILABLE
+    // (fail closed) until a verified adapter exists — a direct spawn
+    // would start the command before the durable identity is recorded.
+    // The platform stub holds across the synchronous launch decision
+    // (the adapter check runs before the first await).
+    const promise = withPlatformSync('win32', () =>
+      runCommandProcess(
+        {
+          executable: process.execPath,
+          args: ['-e', 'process.exit(0)'],
+          cwd: workspaceRoot,
+          ownershipId: randomUUID(),
+          serviceInstance: 'test-instance',
+        },
+        { now: DEPS.now }, // NO suspended-start adapter
+      ),
+    );
+    await expect(promise).rejects.toThrow(/suspended-start adapter/);
+  });
+
+  it('Windows launch uses the verified suspended-start adapter (F4 review #3)', async () => {
+    const marker = join(sandboxRoot, 'adapter-child-ran.txt');
+    const script = `require('node:fs').writeFileSync(${JSON.stringify(marker)}, 'ran')`;
+    const promise = withPlatformSync('win32', () =>
+      runCommandProcess(
+        {
+          executable: process.execPath,
+          args: ['-e', script],
+          cwd: workspaceRoot,
+          ownershipId: randomUUID(),
+          serviceInstance: 'test-instance',
+        },
+        { now: DEPS.now, suspendedStartAdapter: FAKE_SUSPENDED_ADAPTER },
+      ),
+    );
+    const result = await promise;
+    expect(result.exitCode).toBe(0);
+    expect(existsSync(marker)).toBe(true);
+  });
 
   it('fails closed when the child identity persist fails', async () => {
     const operationId = randomUUID();
@@ -1437,6 +1705,96 @@ describe('launch barrier + durable child identity (F4 review #3)', () => {
     ).rejects.toThrow('persist refused');
     // The ownership entry is released (the child tree was killed).
     expect(getOwnership(operationId)).toBeUndefined();
+  });
+
+  it('releaseBarrier guards: missing stdio / missing pipe / dead pipe (parity)', () => {
+    // Direct guard testing (exported): every releaseBarrier guard runs
+    // on EVERY platform (the POSIX path itself is platform-gated).
+    // No stdio at all (fake children).
+    expect(() => releaseBarrier({} as never)).not.toThrow();
+    // stdio present but fd 3 missing / not a pipe / not writable.
+    expect(() => releaseBarrier({ stdio: [null, null, null, null] } as never)).not.toThrow();
+    expect(() => releaseBarrier({ stdio: [null, null, null, {}] } as never)).not.toThrow();
+    // A dead pipe: the write throws (EPIPE) — swallowed (the exit path
+    // owns a dead child).
+    const deadPipe = {
+      on: (): void => {},
+      write: (): boolean => {
+        throw new Error('write EPIPE');
+      },
+      end: (): void => {},
+    };
+    expect(() => releaseBarrier({ stdio: [null, null, null, deadPipe] } as never)).not.toThrow();
+  });
+
+  it('POSIX pipe-barrier path runs under the platform stub (parity)', async () => {
+    // Coverage parity (F4 review): the POSIX barrier branch (spawn via
+    // the barrier wrapper + the GO release) must execute on EVERY
+    // platform. Fake mode: the mocked spawn returns a fake child
+    // carrying a barrier-pipe double; the release writes GO to it. The
+    // fake carries NO real pid — the ownership record falls back to -1.
+    cmdMockState.useFake = true;
+    const writes: string[] = [];
+    const barrierPipe = {
+      writable: true,
+      on: (): void => {},
+      write: (chunk: string): boolean => {
+        writes.push(chunk);
+        return true;
+      },
+      end: (): void => {},
+    };
+    const child = makeFakeChild();
+    (child as unknown as { pid: number | undefined }).pid = undefined;
+    (child as unknown as { stdio: unknown[] }).stdio = [
+      null,
+      new EventEmitter(),
+      new EventEmitter(),
+      barrierPipe,
+    ];
+    cmdMockState.fakeChild = child;
+    try {
+      const promise = withPlatformSync('linux', () =>
+        runCommandProcess(
+          {
+            executable: process.execPath,
+            args: ['-e', 'process.exit(0)'],
+            cwd: workspaceRoot,
+            ownershipId: randomUUID(),
+            serviceInstance: 'test-instance',
+          },
+          DEPS,
+        ),
+      );
+      // Let the barrier IIFE run (the release writes GO), then settle.
+      await new Promise((resolveSleep) => setTimeout(resolveSleep, 50));
+      expect(writes).toContain('go\n');
+      child.emit('exit', 0, null);
+      const result = await promise;
+      expect(result.exitCode).toBe(0);
+      expect(result.ownership.pid).toBe(-1);
+    } finally {
+      cmdMockState.useFake = false;
+      cmdMockState.fakeChild = undefined;
+    }
+  });
+
+  it('rejects a missing executable before spawn (ENOENT contract)', async () => {
+    // The pre-spawn existence check keeps the direct-spawn contract: a
+    // missing executable rejects (never a silent exit 127).
+    const missing = join(sandboxRoot, 'definitely-not-a-binary-xyz');
+    await expect(
+      runCommandProcess(
+        {
+          executable: missing,
+          args: [],
+          cwd: workspaceRoot,
+          ownershipId: randomUUID(),
+          serviceInstance: 'test-instance',
+        },
+        DEPS,
+      ),
+    ).rejects.toThrow(/cannot start/);
   });
 
   it('recordOperationChildIdentity requires a started operation', () => {

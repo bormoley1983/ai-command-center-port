@@ -203,6 +203,9 @@ describe('applyDecision — command blocker resolution (F4 execution surface)', 
   it('grant resolves awaiting_command_approval -> executing', () => {
     const runId = newRun();
     drive(runId, 'planning', 'awaiting_plan_approval', 'executing', 'awaiting_command_approval');
+    // F4 review #2 (P1): command grants bind the approved revision +
+    // the planned command — seed a plan revision for the binding.
+    savePlanRevision(app, { runId, plan: validPlan() }, DEPS);
     const outcome = applyDecision(
       app,
       {
@@ -210,7 +213,9 @@ describe('applyDecision — command blocker resolution (F4 execution surface)', 
         kind: 'command',
         decision: 'grant',
         expectedRunVersion: 5,
+        targetPlanRevision: 1,
         grant: {
+          commandId: 'cmd-1',
           executable: 'npm',
           arguments: ['test'],
           workingDirectory: '.',

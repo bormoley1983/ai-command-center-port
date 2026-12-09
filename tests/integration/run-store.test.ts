@@ -546,6 +546,9 @@ describe('decisions', () => {
 
   it('binds command grants and validates them', () => {
     const run = createRun(app, { cardId, projectId, goal: 'feature' }, { actor: ACTOR });
+    // F4 review #2 (P1): command grants bind the APPROVED revision —
+    // the run needs a plan revision for the binding to belong to.
+    savePlanRevision(app, { runId: run.id, plan: validPlan() }, { actor: ACTOR });
 
     // A command grant without the full bindings is refused (400).
     expectRunError(
@@ -556,7 +559,7 @@ describe('decisions', () => {
           { actor: ACTOR },
         ),
       400,
-      'must bind executable',
+      'must bind the planned command',
     );
     expectRunError(
       () =>
@@ -567,7 +570,9 @@ describe('decisions', () => {
             kind: 'command',
             decision: 'grant',
             expectedRunVersion: 1,
+            targetPlanRevision: 1,
             grant: {
+              commandId: 'cmd-1',
               executable: 'npm',
               arguments: ['test'],
               workingDirectory: '',
@@ -586,7 +591,9 @@ describe('decisions', () => {
         kind: 'command',
         decision: 'grant',
         expectedRunVersion: 1,
+        targetPlanRevision: 1,
         grant: {
+          commandId: 'cmd-1',
           executable: 'npm',
           arguments: ['test'],
           workingDirectory: '.',
@@ -598,6 +605,9 @@ describe('decisions', () => {
     expect(grant.executable).toBe('npm');
     expect(grant.arguments).toEqual(['test']);
     expect(grant.workingDirectory).toBe('.');
+    // F4 review #2: the grant carries the command + revision bindings.
+    expect(grant.commandId).toBe('cmd-1');
+    expect(grant.targetPlanRevision).toBe(1);
     expect(grant.effectivePolicy).toBe('contained');
   });
 

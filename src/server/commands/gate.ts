@@ -100,7 +100,7 @@ import {
   commandRiskAcknowledgmentError,
 } from './errors.js';
 import { claimCommandGrant } from './grant-claims.js';
-import type { ContainmentAdapter } from './containment.js';
+import type { ContainmentAdapter, SuspendedStartAdapter } from './containment.js';
 import { runCommandProcess, type CommandProcessResult } from './process.js';
 
 // ---------------------------------------------------------------------------
@@ -129,6 +129,14 @@ export interface CommandGateContext {
    * counts only while `verified` is true (a live-verified fact).
    */
   containmentAdapter?: ContainmentAdapter;
+  /**
+   * The suspended-start adapter for the launch barrier (F4 review #3,
+   * P1). Windows launch requires a VERIFIED adapter — production
+   * supplies `getSuspendedStartAdapter()` (undefined in this milestone,
+   * so Windows launch FAILS CLOSED). Tests inject a verified test
+   * double to exercise the launch wiring.
+   */
+  suspendedStartAdapter?: SuspendedStartAdapter;
 }
 
 /** Capabilities contained mode requires (tree kill included). */
@@ -295,23 +303,36 @@ function grantMatchesPayload(decision: DecisionRecord, payload: CommandPayload):
   return decision.effectivePolicy === payload.effectivePolicy;
 }
 
-/** Find the command in the run's frozen revisions (latest first). */
+/**
+ * Find the command in the run's CURRENT approved (frozen) plan revision
+ * (F4 review #2, P1): only the LATEST frozen revision governs — a
+ * command that exists only in an OLDER frozen revision (superseded by a
+ * newer approved plan) is NOT executable. Returns the revision's row id
+ * AND its revision number (the number is what command grants bind via
+ * `targetPlanRevision`).
+ */
 function findPlannedCommand(
   ctx: CommandGateContext,
   commandId: string,
-): { command: PlannedCommand; revisionId: number } | undefined {
+): { command: PlannedCommand; revisionId: number; revisionNumber: number } | undefined {
   const revisions = listPlanRevisions(ctx.app, ctx.runId);
+  // Latest frozen revision (the current approved plan).
+  let current: (typeof revisions)[number] | undefined;
   for (let index = revisions.length - 1; index >= 0; index -= 1) {
     const revision = revisions[index]!;
-    if (!revision.frozen) {
-      continue;
-    }
-    const command = revision.commands.find((entry) => entry.id === commandId);
-    if (command !== undefined) {
-      return { command, revisionId: revision.id };
+    if (revision.frozen) {
+      current = revision;
+      break;
     }
   }
-  return undefined;
+  if (current === undefined) {
+    return undefined;
+  }
+  const command = current.commands.find((entry) => entry.id === commandId);
+  if (command === undefined) {
+    return undefined;
+  }
+  return { command, revisionId: current.id, revisionNumber: current.revision };
 }
 
 /**
@@ -385,7 +406,8 @@ export function resolveCommandDisplay(
   const found = findPlannedCommand(ctx, commandId);
   if (found === undefined) {
     throw commandApprovalRequiredError(
-      `command '${commandId}' is not in any approved (frozen) plan revision of run ${String(ctx.runId)}`,
+      `command '${commandId}' is not in the CURRENT approved (frozen) plan revision of run ` +
+        `${String(ctx.runId)} — a command in an older, superseded revision is not executable`,
     );
   }
   const workingDirectory = resolveWorkingDirectory(ctx, found.command.workingDirectory);
@@ -462,7 +484,8 @@ export async function executeApprovedCommand(
   const found = findPlannedCommand(ctx, input.commandId);
   if (found === undefined) {
     throw commandApprovalRequiredError(
-      `command '${input.commandId}' is not in any approved (frozen) plan revision of run ${String(ctx.runId)}`,
+      `command '${input.commandId}' is not in the CURRENT approved (frozen) plan revision of run ` +
+        `${String(ctx.runId)} — a command in an older, superseded revision is not executable`,
     );
   }
   const command = found.command;
@@ -482,7 +505,8 @@ export async function executeApprovedCommand(
   };
 
   // 3. FRESH EXPLICIT APPROVAL — a recorded, non-superseded grant
-  //    binding the EXACT resolved payload (plan inclusion is not
+  //    binding the EXACT resolved payload AND the current planned
+  //    command AND the current approved revision (plan inclusion is not
   //    approval), with NO later denial (F4 review #2).
   const decisions = listDecisions(ctx.app, ctx.runId);
   const grants = decisions.filter(
@@ -491,7 +515,17 @@ export async function executeApprovedCommand(
       decision.decision === 'grant' &&
       decision.outcome === 'recorded',
   );
-  const matching = grants.filter((decision) => grantMatchesPayload(decision, payload));
+  // F4 review #2 (P1): the grant must bind the CURRENT planned command
+  // and the CURRENT approved revision — a grant recorded for a
+  // different command, or against an older (superseded) revision,
+  // never authorizes this launch. Legacy grants without the bindings
+  // (command_id NULL) fail closed.
+  const matching = grants.filter(
+    (decision) =>
+      decision.commandId === input.commandId &&
+      decision.targetPlanRevision === found.revisionNumber &&
+      grantMatchesPayload(decision, payload),
+  );
   if (matching.length === 0) {
     if (grants.length > 0) {
       throw commandPayloadMismatchError(
@@ -572,12 +606,15 @@ export async function executeApprovedCommand(
         decision.kind === 'command' &&
         decision.decision === 'accept-risk' &&
         decision.outcome === 'recorded' &&
+        decision.commandId === input.commandId &&
+        decision.targetPlanRevision === found.revisionNumber &&
         grantMatchesPayload(decision, payload) &&
         decision.reason === acknowledgment,
     );
     if (existing === undefined) {
       // Persist the acknowledgment (auditable decision record bound to
-      // the exact payload) BEFORE the launch.
+      // the exact payload + command + approved revision) BEFORE the
+      // launch.
       recordDecision(
         ctx.app,
         {
@@ -586,7 +623,9 @@ export async function executeApprovedCommand(
           decision: 'accept-risk',
           expectedRunVersion: run.stateVersion,
           reason: acknowledgment,
+          targetPlanRevision: found.revisionNumber,
           grant: {
+            commandId: input.commandId,
             executable: payload.executable,
             arguments: payload.arguments,
             workingDirectory: payload.workingDirectory,
@@ -630,6 +669,15 @@ export async function executeApprovedCommand(
         operationId: recorded.id,
         runId: ctx.runId,
         planRevisionId: found.revisionId,
+        // F4 review #2 (P1): the claim rechecks the binding + validity
+        // INSIDE its transaction (command, revision, later denials,
+        // run state) — the lookup above is a hint, this is enforcement.
+        targetPlanRevision: found.revisionNumber,
+        commandId: input.commandId,
+        executable: payload.executable,
+        arguments: payload.arguments,
+        workingDirectory: payload.workingDirectory,
+        effectivePolicy: payload.effectivePolicy,
         payloadDigest: payloadDigest(payload),
       },
       { now: ctx.now },
@@ -673,7 +721,7 @@ export async function executeApprovedCommand(
           });
         },
       },
-      { now: ctx.now },
+      { now: ctx.now, suspendedStartAdapter: ctx.suspendedStartAdapter },
     );
   } catch (error) {
     markOperationFailed(

@@ -88,6 +88,9 @@ interface DecisionBody {
   targetDigest?: string;
   reason?: string;
   grant?: {
+    // F4 review #2 (P1): a grant binds the EXACT planned command it
+    // authorizes (not just the payload fields).
+    commandId: string;
     executable: string;
     arguments: string[];
     workingDirectory: string;
@@ -362,8 +365,17 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
             grant: {
               type: 'object',
               additionalProperties: false,
-              required: ['executable', 'arguments', 'workingDirectory', 'effectivePolicy'] as const,
+              required: [
+                'commandId',
+                'executable',
+                'arguments',
+                'workingDirectory',
+                'effectivePolicy',
+              ] as const,
               properties: {
+                // F4 review #2 (P1): a grant binds the EXACT planned
+                // command it authorizes (not just the payload fields).
+                commandId: { type: 'string', minLength: 1, maxLength: 200 },
                 executable: { type: 'string', minLength: 1, maxLength: MAX_EXECUTABLE_LENGTH },
                 arguments: {
                   type: 'array',
@@ -405,6 +417,7 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
               body.grant === undefined
                 ? null
                 : {
+                    commandId: body.grant.commandId,
                     executable: body.grant.executable,
                     arguments: body.grant.arguments,
                     workingDirectory: body.grant.workingDirectory,
@@ -428,6 +441,7 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
                   ? {}
                   : {
                       grant: {
+                        commandId: body.grant.commandId,
                         executable: body.grant.executable,
                         arguments: [...body.grant.arguments],
                         workingDirectory: body.grant.workingDirectory,

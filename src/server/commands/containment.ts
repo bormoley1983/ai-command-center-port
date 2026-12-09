@@ -79,3 +79,55 @@ export function getContainmentAdapter(
   // Contained mode fails closed until one lands with its live proof.
   return undefined;
 }
+
+// ---------------------------------------------------------------------------
+// Suspended-start adapter (F4 review #3, P1 — Windows launch barrier)
+// ---------------------------------------------------------------------------
+
+/**
+ * A SUSPENDED-START adapter: spawns a child that CANNOT EXECUTE until
+ * released. This is the ownership-barrier primitive the launch gate
+ * requires where the platform has no inherent suspended-spawn path.
+ *
+ * Why it exists (F4 review #3): on POSIX the pipe barrier holds the
+ * wrapper blocked before exec until the durable child identity is
+ * persisted — deterministic, no signal timing. Windows has NO
+ * suspended-spawn primitive in Node: a direct spawn starts the command
+ * BEFORE the identity is recorded, and restart reconciliation cannot
+ * prevent that early execution. So Windows command launch is UNAVAILABLE
+ * (fails closed) until a verified suspended-start adapter exists
+ * (e.g. a CREATE_SUSPENDED-based launcher). `verified` is a live-verified
+ * fact, never a construction-time claim.
+ */
+export interface SuspendedStartAdapter {
+  /** Stable adapter identity (e.g. 'windows-create-suspended'). */
+  readonly id: string;
+  /** True only when the suspension is verified on this host. */
+  readonly verified: boolean;
+  /** Human-readable description (safe to show in the UI). */
+  readonly description: string;
+  /**
+   * Spawn the child SUSPENDED (it must not execute anything before
+   * `release()` is called). The returned handle feeds the same
+   * governance as any other spawn (ownership, bounded output,
+   * deadline).
+   */
+  launchSuspended(request: ContainedLaunchRequest): {
+    child: ChildProcess;
+    /** Let the suspended child run (called AFTER the durable identity persist). */
+    release(): void;
+  };
+}
+
+/**
+ * The verified suspended-start adapter for a platform, or undefined.
+ * This milestone ships NO adapter: Windows command launch fails closed
+ * until one lands with a live proof of suspension.
+ */
+export function getSuspendedStartAdapter(
+  _platform: NodeJS.Platform = process.platform,
+): SuspendedStartAdapter | undefined {
+  // No suspended-start adapter is implemented or verified yet.
+  // Windows launch fails closed until one lands with its live proof.
+  return undefined;
+}

@@ -18,10 +18,17 @@
  *
  * - OWNERSHIP: the adapter registers the child handle in an in-memory
  *   registry keyed by the durable operation id BEFORE the child is
- *   released (POSIX: the stop barrier holds the child stopped until the
- *   gate's durable child-identity persist succeeds — F4 review #3, P1:
- *   a failed persist kills the child and rejects; a child never runs
- *   unrecorded). Termination goes through the held HANDLE — a handle
+ *   released. The launch barrier is platform-honest (F4 review #3, P1):
+ *   POSIX launches use a DETERMINISTIC pipe barrier — the wrapper shell
+ *   blocks on `read` until the gate's durable child-identity persist
+ *   succeeds (a failed persist kills the child and rejects; if the
+ *   parent dies first the wrapper exits 97 WITHOUT exec'ing the target
+ *   — a child never runs unrecorded). Windows has no suspended-spawn
+ *   primitive: Windows launch is UNAVAILABLE (fails closed) until a
+ *   verified suspended-start adapter exists — a direct spawn would
+ *   start the command before the identity is recorded, and restart
+ *   reconciliation cannot prevent that early execution.
+ *   Termination goes through the held HANDLE — a handle
  *   cannot be reused by another process, so ownership is verified by
  *   construction (raw pid kills are never performed: pid reuse after a
  *   crash would kill an innocent process). The durable operation record
@@ -49,8 +56,13 @@
  */
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { statSync } from 'node:fs';
-import type { ContainmentAdapter } from './containment.js';
-import { commandContainmentUnavailableError } from './errors.js';
+import {
+  getContainmentAdapter,
+  getSuspendedStartAdapter,
+  type ContainmentAdapter,
+  type SuspendedStartAdapter,
+} from './containment.js';
+import { commandContainmentUnavailableError, commandLaunchUnavailableError } from './errors.js';
 
 // ---------------------------------------------------------------------------
 // Minimal environment
@@ -287,36 +299,56 @@ export interface CommandProcessInput {
 }
 
 /**
- * The POSIX launch barrier (F4 review #3, P1): the wrapper shell stops
- * ITSELF (kill -STOP $$) BEFORE exec'ing the target, so the child
- * exists (pid known) but has executed NOTHING while the parent
- * persists the durable child identity; the parent then releases it
- * (SIGCONT to the process group — the detached shell is the group
- * leader and exec preserves the pgid). A failed identity persist kills
- * the stopped child (fail closed). Windows has no suspended-spawn
- * primitive in Node: the identity persist there is the synchronous
- * block immediately after spawn (documented residual window; the F6
- * reconciliation and the containment adapter close it fully).
+ * The POSIX launch barrier (F4 review #3, P1): a DETERMINISTIC pipe
+ * barrier. The wrapper shell blocks on `read` from fd 3 (a pipe whose
+ * write end the parent holds) BEFORE exec'ing the target, so the child
+ * exists (pid known) but has executed NOTHING while the parent persists
+ * the durable child identity; after the persist succeeds the parent
+ * writes GO to the pipe and the wrapper execs.
+ *
+ * Why not SIGSTOP/SIGCONT (the first barrier attempt): signal timing is
+ * a race — a SIGCONT that arrives before the wrapper's self-stop lets
+ * the wrapper stop AFTERWARD and hang until the deadline (observed as
+ * 5s test timeouts on Linux). The pipe barrier has no timing
+ * assumption: the wrapper CANNOT proceed past `read` until the parent
+ * writes. If the parent dies before writing, the pipe's write end
+ * closes, `read` sees EOF, and the wrapper exits 97 WITHOUT exec'ing
+ * the target — fail closed.
+ *
+ * Windows has no suspended-spawn primitive in Node: Windows launch
+ * requires a VERIFIED suspended-start adapter (commandLaunchUnavailable
+ * Error — fail closed); a direct spawn starts the command BEFORE the
+ * identity is recorded and restart reconciliation cannot prevent that
+ * early execution.
  */
-const POSIX_BARRIER_SCRIPT = 'kill -STOP $$; exec "$0" "$@"';
+const POSIX_BARRIER_SCRIPT = 'read -r go <&3 || exit 97; exec "$0" "$@"';
 
 /**
- * Release a barrier-stopped child (SIGCONT to its process group).
- * Guard: NEVER signal pid <= 0 — pid 0 would signal the CALLER's
- * process group (fake/test children carry pid 0).
+ * Release a pipe-barrier child: write GO to the barrier pipe (fd 3) so
+ * the wrapper execs the target, then close the write end. Fake/test
+ * children carry no barrier pipe (stdio[3] undefined) — nothing to
+ * release. Exported for direct guard testing (the platform parity of
+ * this path is exercised on every platform).
  */
-function releaseBarrier(child: ChildProcess): void {
-  const pid = child.pid;
-  if (pid === undefined || pid <= 0) {
+export function releaseBarrier(child: ChildProcess): void {
+  const stdio = child.stdio;
+  if (!stdio) {
+    return; // fake/test children carry no stdio array
+  }
+  const barrier = stdio[3] as NodeJS.WritableStream | undefined | null;
+  if (!barrier || typeof barrier.write !== 'function') {
     return;
   }
-  if (process.platform === 'win32') {
-    return; // no barrier on Windows (no suspended-spawn primitive)
-  }
+  // The child may have died before the release (killed on overflow/
+  // timeout, or crashed): the pipe write then EPIPEs. An 'error'
+  // listener keeps that from becoming an unhandled exception (a dead
+  // child has nothing left to release — the exit path owns it).
+  barrier.on('error', () => {});
   try {
-    process.kill(-pid, 'SIGCONT');
+    barrier.write('go\n');
+    barrier.end();
   } catch {
-    // Already dead (or killed): nothing to release.
+    // Already dead (or the pipe closed): nothing to release.
   }
 }
 
@@ -335,6 +367,13 @@ export interface CommandProcessResult {
 
 export interface ProcessDeps {
   now?: () => Date;
+  /**
+   * Suspended-start adapter seam (F4 review #3, P1): Windows launch
+   * requires a VERIFIED adapter (fail closed otherwise). Production
+   * leaves this undefined (no adapter exists yet -> Windows launch is
+   * unavailable); tests inject a fake to exercise the governance flow.
+   */
+  suspendedStartAdapter?: SuspendedStartAdapter;
 }
 
 const DEFAULT_TIMEOUT_MS = 120_000;
@@ -351,12 +390,14 @@ const DEFAULT_MAX_OUTPUT_BYTES = 64 * 1024;
  * contained launch (the spawn/termination/tree-kill capabilities do
  * not restrict what the child can ACCESS).
  *
- * F4 review #3 (P1): POSIX launches use the stop barrier — the child
- * is stopped until the caller's durable child-identity persist
- * (onChildSpawned) succeeds; a failed persist kills the child and
- * rejects (fail closed — a child never runs unrecorded). Windows
- * persists the identity in the synchronous block immediately after
- * spawn (documented residual window).
+ * F4 review #3 (P1): POSIX launches use the deterministic pipe barrier
+ * — the wrapper blocks on `read` until the caller's durable
+ * child-identity persist (onChildSpawned) succeeds; a failed persist
+ * kills the child and rejects, and a dead parent leaves the wrapper at
+ * exit 97 (fail closed — a child never runs unrecorded). Windows
+ * launch is UNAVAILABLE (fails closed) until a verified suspended-start
+ * adapter exists (no suspended-spawn primitive; early execution cannot
+ * be reconciled away after the fact).
  */
 export async function runCommandProcess(
   input: CommandProcessInput,
@@ -370,8 +411,10 @@ export async function runCommandProcess(
 
   // F4 review #1 (P1): contained launches are adapter-only.
   let child: ChildProcess;
+  /** Release the launch barrier AFTER the durable identity persist. */
+  let releaseFn: (child: ChildProcess) => void = () => {};
   if (mode === 'contained') {
-    const adapter = input.containmentAdapter;
+    const adapter = input.containmentAdapter ?? getContainmentAdapter();
     if (adapter?.verified !== true || typeof adapter.launch !== 'function') {
       throw commandContainmentUnavailableError(
         'contained execution requires a VERIFIED OS-backed containment adapter — ' +
@@ -384,6 +427,8 @@ export async function runCommandProcess(
       cwd: input.cwd,
       env,
     });
+    // The containment adapter owns its launch protocol (including any
+    // barrier); the governance persist below still gates release.
   } else {
     // Pre-spawn existence check: the barrier shell would turn a missing
     // executable into exit 127 (an exec failure); this keeps the
@@ -397,27 +442,44 @@ export async function runCommandProcess(
         `cannot start ${input.executable}: ${error instanceof Error ? error.message : String(error)}`,
       );
     }
-    const useBarrier = process.platform !== 'win32';
-    child = useBarrier
-      ? spawn('/bin/sh', ['-c', POSIX_BARRIER_SCRIPT, input.executable, ...input.args], {
-          cwd: input.cwd,
-          env,
-          // POSIX: detached = own process group (group leader) so both
-          // the barrier release (SIGCONT to the group) and the tree
-          // kill are well-defined.
-          detached: true,
-          stdio: ['ignore', 'pipe', 'pipe'],
-          windowsHide: true,
-        })
-      : // Windows: no suspended-spawn primitive — direct spawn + the
-        // synchronous identity-persist block (documented residual window).
-        spawn(input.executable, [...input.args], {
-          cwd: input.cwd,
-          env,
-          detached: false,
-          stdio: ['ignore', 'pipe', 'pipe'],
-          windowsHide: true,
-        });
+    if (process.platform === 'win32') {
+      // F4 review #3 (P1): Windows has NO suspended-spawn primitive in
+      // Node — a direct spawn starts the command BEFORE the durable
+      // child identity is recorded, and restart reconciliation cannot
+      // prevent that early execution. Windows launch is UNAVAILABLE
+      // until a verified suspended-start adapter exists (fail closed;
+      // the orchestration surfaces a pause).
+      const adapter = deps.suspendedStartAdapter ?? getSuspendedStartAdapter();
+      if (adapter?.verified !== true || typeof adapter.launchSuspended !== 'function') {
+        throw commandLaunchUnavailableError(
+          'Windows command launch requires a VERIFIED suspended-start adapter — ' +
+            'none is available; launch fails closed (F4 review #3)',
+        );
+      }
+      const launched = adapter.launchSuspended({
+        executable: input.executable,
+        args: input.args,
+        cwd: input.cwd,
+        env,
+      });
+      child = launched.child;
+      releaseFn = (): void => launched.release();
+    } else {
+      // POSIX: deterministic pipe barrier — the wrapper blocks on
+      // `read` (fd 3) until the parent writes GO after the durable
+      // identity persist. Parent dies first -> EOF -> exit 97 without
+      // exec'ing the target (fail closed).
+      child = spawn('/bin/sh', ['-c', POSIX_BARRIER_SCRIPT, input.executable, ...input.args], {
+        cwd: input.cwd,
+        env,
+        // POSIX: detached = own process group (group leader) so the
+        // tree kill is well-defined.
+        detached: true,
+        stdio: ['ignore', 'pipe', 'pipe', 'pipe'],
+        windowsHide: true,
+      });
+      releaseFn = (c: ChildProcess): void => releaseBarrier(c);
+    }
   }
 
   // Ownership registration: immediately after spawn, BEFORE the release
@@ -522,9 +584,9 @@ export async function runCommandProcess(
     // Launch barrier (F4 review #3, P1): the durable child identity is
     // persisted BEFORE the child is allowed to run. A failed caller
     // seam fails CLOSED: the child tree is killed and the promise
-    // rejects — a child never runs unrecorded. (On POSIX the child is
-    // STOPPED until this point; on Windows the window is the
-    // synchronous persist block immediately after spawn.)
+    // rejects — a child never runs unrecorded. (On POSIX the wrapper is
+    // BLOCKED on the barrier pipe until GO is written; Windows launch
+    // is adapter-gated before spawn — see commandLaunchUnavailableError.)
     void (async (): Promise<void> => {
       try {
         await input.onChildSpawned?.(child);
@@ -541,8 +603,14 @@ export async function runCommandProcess(
         reject(error instanceof Error ? error : new Error(String(error)));
         return;
       }
-      // RELEASE: the durable identity exists — let the child run.
-      releaseBarrier(child);
+      // RELEASE: the durable identity exists — let the child run. A
+      // release failure after a successful persist is non-fatal (the
+      // child may already be gone); the deadline/exit path owns settle.
+      try {
+        releaseFn(child);
+      } catch {
+        // Swallowed deliberately: see above.
+      }
     })();
   });
 }

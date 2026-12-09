@@ -43,6 +43,19 @@ export function commandContainmentUnavailableError(reason: string): WorkspaceErr
 }
 
 /**
+ * Command launch is UNAVAILABLE on this platform/host (F4 review #3,
+ * P1): the launch barrier requires a verified suspended-start adapter
+ * where the platform has no inherent suspended-spawn path (Windows).
+ * Restart reconciliation cannot prevent early execution, so launch
+ * fails closed until the adapter is verified — the orchestration
+ * surfaces a pause (same semantics as the containment-unavailable
+ * error).
+ */
+export function commandLaunchUnavailableError(reason: string): WorkspaceError {
+  return new WorkspaceError(409, reason);
+}
+
+/**
  * Unrestricted execution requires a persisted risk acknowledgment
  * ("Unrestricted execution requires explicit opt-in, separate command
  * approval, persisted risk acknowledgment, and observed side effects").
