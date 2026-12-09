@@ -1,0 +1,281 @@
+/**
+ * Command approval/execution orchestration (F4.6a, M0-04).
+ *
+ * The F4.4 command gate (gate.ts) is complete and self-contained; this
+ * module supplies the orchestration around it that was missing:
+ *
+ * - `ensureRunWorkspace` provisions the run's MATERIALIZED workspace
+ *   (capture -> materialize -> record, F4.2) once per run and tracks it
+ *   through the snapshot operation. The gate executes commands HERE —
+ *   "Commands execute in the proposal workspace" (technical spec).
+ * - `buildCommandGateContext` assembles the CommandGateContext (workspace
+ *   + guard + capability probes + OS adapters). Production adapters come
+ *   from getContainmentAdapter()/getSuspendedStartAdapter() — both
+ *   undefined in this milestone, so contained mode and Windows launch
+ *   FAIL CLOSED (F4 review #1/#3, P1). Tests inject verified doubles.
+ * - `requestCommandApproval` is the command-request trigger: validates
+ *   the command against the CURRENT frozen plan, resolves the pre-approval
+ *   display (executable/arguments/cwd/containment/access effects), and
+ *   transitions executing -> awaiting_command_approval.
+ * - `executeRunCommand` is the post-grant execution: builds the gate
+ *   context and calls executeApprovedCommand, which enforces the fresh
+ *   exact-payload grant, the single-use claim, containment fail-closed,
+ *   and the durable operation.
+ *
+ * The grant/deny DECISION recording and the awaiting_command_approval
+ * blocker resolution live in applyDecision (runs/planner.ts) + the
+ * decisions route — unchanged here.
+ */
+import { existsSync } from 'node:fs';
+import { join } from 'node:path';
+import type { AppDatabase } from '../db/database.js';
+import { getProject } from '../workspace/registration.js';
+import { projectNotFoundError } from '../board/errors.js';
+import { captureBaseline, materializeBaseline, recordSnapshot } from '../workspace/snapshot.js';
+import { listOperations } from '../workspace/operations.js';
+import { createPathGuard } from '../workspace/path-guard.js';
+import { getRun, transitionRun, type RunRecord } from '../runs/store.js';
+import { runNotFoundError } from '../runs/errors.js';
+import { runCapabilityProbes, type CapabilityReport } from '../capabilities/index.js';
+import { getContainmentAdapter, getSuspendedStartAdapter } from './containment.js';
+import type { ContainmentAdapter, SuspendedStartAdapter } from './containment.js';
+import {
+  resolveCommandDisplay,
+  executeApprovedCommand,
+  type CommandGateContext,
+  type CommandExecutionResult,
+  type ResolvedCommandDisplay,
+} from './gate.js';
+
+export interface CommandOrchestrationDeps {
+  /** Base directory under which per-run workspaces are materialized. */
+  workspaceRoot: string;
+  /** Who performs the mutation (recorded on events/decisions). */
+  actor: string;
+  /** Injectable clock (tests). */
+  now?: () => Date;
+  /** Server instance identity (ownership evidence). */
+  serviceInstance?: string;
+  /**
+   * Injected capability report (tests, or a session-level cache). When
+   * omitted, the platform probes run once per process and are cached.
+   */
+  capabilities?: CapabilityReport;
+  /** Injected containment adapter (tests); default getContainmentAdapter(). */
+  containmentAdapter?: ContainmentAdapter;
+  /** Injected suspended-start adapter (tests); default getSuspendedStartAdapter(). */
+  suspendedStartAdapter?: SuspendedStartAdapter;
+}
+
+export interface RunWorkspace {
+  /** The materialized workspace root — commands execute here. */
+  root: string;
+  mode: 'worktree' | 'copy';
+  /** The snapshot operation that recorded this workspace. */
+  operationId: string;
+}
+
+/**
+ * Once-per-session capability cache ("orchestration runs the probes once
+ * per session" — CommandGateContext.capabilities). The filesystem probes
+ * are volume-scoped; the first workspace's root seeds the cache.
+ */
+let sessionCapabilities: CapabilityReport | undefined;
+
+async function getSessionCapabilities(probeDir: string): Promise<CapabilityReport> {
+  sessionCapabilities ??= await runCapabilityProbes({ probeDir });
+  return sessionCapabilities;
+}
+
+/** Default clock when none is injected (explicit return type for lint). */
+function defaultNow(): Date {
+  return new Date();
+}
+
+/** Test hook: clear the once-per-session capability cache. */
+export function resetCommandOrchestrationCache(): void {
+  sessionCapabilities = undefined;
+}
+
+/**
+ * Test hook: pre-seed the once-per-session capability cache so a test can
+ * exercise the cached path of `getSessionCapabilities` WITHOUT running the
+ * real platform probes (the probes themselves are covered by the
+ * capabilities suite). Pass `undefined` to force the probe path.
+ */
+export function seedCommandOrchestrationCapabilities(report: CapabilityReport | undefined): void {
+  sessionCapabilities = report;
+}
+
+/**
+ * Locate the run's existing materialized workspace: the latest recorded
+ * snapshot operation's output path (recordSnapshot stores
+ * { mode, path, ... }). Returns undefined when the run has no snapshot
+ * operation or none carries a usable path.
+ */
+function findRunWorkspace(app: AppDatabase, runId: number): RunWorkspace | undefined {
+  const snapshots = listOperations(app, { runId }).filter(
+    (operation) => operation.kind === 'snapshot',
+  );
+  for (let index = snapshots.length - 1; index >= 0; index -= 1) {
+    const operation = snapshots[index]!;
+    if (operation.output === null) {
+      continue;
+    }
+    try {
+      const output = JSON.parse(operation.output) as { path?: unknown; mode?: unknown };
+      if (typeof output.path === 'string') {
+        return {
+          root: output.path,
+          mode: output.mode === 'worktree' ? 'worktree' : 'copy',
+          operationId: operation.id,
+        };
+      }
+    } catch {
+      // A malformed output is not a usable workspace; keep looking.
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Provision the run's materialized workspace ONCE (capture the project
+ * baseline -> materialize a private detached worktree, or a reported
+ * private copy -> record it as a durable snapshot operation). An existing
+ * intact workspace is reused (the snapshot operation tracks its path); a
+ * workspace whose directory vanished (cleanup) is re-provisioned.
+ */
+export function ensureRunWorkspace(
+  app: AppDatabase,
+  runId: number,
+  deps: CommandOrchestrationDeps,
+): RunWorkspace {
+  const run = getRun(app, runId);
+  if (run === undefined) {
+    throw runNotFoundError(runId);
+  }
+  const project = getProject(app, run.projectId);
+  if (project === undefined) {
+    throw projectNotFoundError(run.projectId);
+  }
+  const existing = findRunWorkspace(app, runId);
+  if (existing !== undefined && existsSync(existing.root)) {
+    return existing;
+  }
+  const captured = captureBaseline(
+    project.rootPath,
+    deps.now === undefined ? {} : { now: deps.now },
+  );
+  const targetDir = join(deps.workspaceRoot, `run-${String(runId)}`);
+  const materialized = materializeBaseline(project.rootPath, captured.entries, {
+    targetDir,
+    gitDetected: project.gitDetected,
+  });
+  const operation = recordSnapshot(
+    app,
+    {
+      runId,
+      projectId: run.projectId,
+      entries: captured.entries,
+      capturedAt: captured.capturedAt,
+      mode: materialized.mode,
+      path: materialized.path,
+      ...(materialized.gitReason !== undefined ? { gitReason: materialized.gitReason } : {}),
+    },
+    deps.now === undefined ? {} : { now: deps.now },
+  );
+  return { root: materialized.path, mode: materialized.mode, operationId: operation.id };
+}
+
+/**
+ * Assemble the CommandGateContext for a run: the materialized workspace
+ * (provisioned on demand) + its path guard + the platform capability
+ * report + the OS adapters (fail-closed when unverified/absent).
+ */
+export async function buildCommandGateContext(
+  app: AppDatabase,
+  runId: number,
+  deps: CommandOrchestrationDeps,
+): Promise<CommandGateContext> {
+  const run = getRun(app, runId);
+  if (run === undefined) {
+    throw runNotFoundError(runId);
+  }
+  const workspace = ensureRunWorkspace(app, runId, deps);
+  const capabilities = deps.capabilities ?? (await getSessionCapabilities(workspace.root));
+  return {
+    app,
+    root: workspace.root,
+    guard: createPathGuard(workspace.root),
+    runId,
+    actor: deps.actor,
+    now: deps.now ?? defaultNow,
+    serviceInstance: deps.serviceInstance ?? `service-${String(process.pid)}`,
+    capabilities,
+    containmentAdapter: deps.containmentAdapter ?? getContainmentAdapter(),
+    suspendedStartAdapter: deps.suspendedStartAdapter ?? getSuspendedStartAdapter(),
+  };
+}
+
+export interface CommandApprovalRequest {
+  /** The pre-approval display the UI shows (resolved payload + containment). */
+  display: ResolvedCommandDisplay;
+  /** The run AFTER the awaiting_command_approval transition. */
+  run: RunRecord;
+}
+
+/**
+ * Command-request trigger: validate the command against the CURRENT
+ * frozen plan + resolve the pre-approval display (the executable is
+ * resolved BEFORE approval — F4 review #2), then transition
+ * executing -> awaiting_command_approval. Typed refusals (unknown
+ * command, unresolvable executable, bad working directory) are raised
+ * BEFORE any state change; the transition table refuses any source state
+ * other than `executing`, and the expected-version check refuses stale
+ * requests.
+ */
+export async function requestCommandApproval(
+  app: AppDatabase,
+  runId: number,
+  commandId: string,
+  input: { expectedStateVersion: number },
+  deps: CommandOrchestrationDeps,
+): Promise<CommandApprovalRequest> {
+  const ctx = await buildCommandGateContext(app, runId, deps);
+  const display = resolveCommandDisplay(ctx, commandId, 'contained');
+  const run = transitionRun(
+    app,
+    runId,
+    {
+      to: 'awaiting_command_approval',
+      expectedStateVersion: input.expectedStateVersion,
+      reason: `command approval requested: ${commandId}`,
+    },
+    { actor: deps.actor, ...(deps.now === undefined ? {} : { now: deps.now }) },
+  );
+  return { display, run };
+}
+
+/**
+ * Post-grant execution: build the gate context and run the command
+ * through executeApprovedCommand. The gate enforces the fresh exact-
+ * payload grant (recorded via the decisions route), the single-use
+ * claim, containment fail-closed, and the durable operation — a command
+ * without a valid grant is refused here (typed 409), never launched.
+ */
+export async function executeRunCommand(
+  app: AppDatabase,
+  runId: number,
+  commandId: string,
+  input: { unrestricted?: boolean; riskAcknowledgment?: string } = {},
+  deps: CommandOrchestrationDeps,
+): Promise<CommandExecutionResult> {
+  const ctx = await buildCommandGateContext(app, runId, deps);
+  return executeApprovedCommand(ctx, {
+    commandId,
+    ...(input.unrestricted !== undefined ? { unrestricted: input.unrestricted } : {}),
+    ...(input.riskAcknowledgment !== undefined
+      ? { riskAcknowledgment: input.riskAcknowledgment }
+      : {}),
+  });
+}

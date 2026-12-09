@@ -1,0 +1,550 @@
+/**
+ * F4.6a command approval/execution orchestration integration tests.
+ *
+ * The command gate (gate.ts) is exercised exhaustively by
+ * workspace-commands.test.ts; these tests cover the ORCHESTRATION layer
+ * around it (commands/orchestration.ts):
+ * - ensureRunWorkspace: provisions the run's materialized workspace once
+ *   (capture -> materialize -> record), reuses it, re-provisions when it
+ *   vanishes.
+ * - buildCommandGateContext: assembles the gate context (workspace +
+ *   guard + injected capabilities + adapters).
+ * - requestCommandApproval: the command-request trigger — resolves the
+ *   pre-approval display + transitions executing ->
+ *   awaiting_command_approval; refuses unknown commands, non-executing
+ *   runs, and stale versions.
+ * - executeRunCommand: the post-grant execution — runs the benign
+ *   command through the gate in the materialized workspace; refuses
+ *   without a grant; FAILS CLOSED without a verified containment adapter
+ *   (the production default — getContainmentAdapter() -> undefined).
+ */
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { randomUUID } from 'node:crypto';
+import { spawn } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { openDatabase, type AppDatabase } from '../../src/server/db/database.js';
+import { runMigrations } from '../../src/server/db/migrations.js';
+import { allMigrations } from '../../src/server/db/migrations-baseline.js';
+import {
+  createRun,
+  freezePlanRevision,
+  getRun,
+  listPlanRevisions,
+  recordDecision,
+  savePlanRevision,
+  transitionRun,
+} from '../../src/server/runs/store.js';
+import type { PlanRevisionInput } from '../../src/server/runs/plan-schema.js';
+import type { CapabilityReport, CapabilityResult } from '../../src/server/capabilities/index.js';
+import type {
+  ContainmentAdapter,
+  SuspendedStartAdapter,
+} from '../../src/server/commands/containment.js';
+import { getOperation, listOperations } from '../../src/server/workspace/operations.js';
+import type { WorkspaceError } from '../../src/server/workspace/errors.js';
+import {
+  ensureRunWorkspace,
+  buildCommandGateContext,
+  requestCommandApproval,
+  executeRunCommand,
+  resetCommandOrchestrationCache,
+  seedCommandOrchestrationCapabilities,
+  type CommandOrchestrationDeps,
+} from '../../src/server/commands/orchestration.js';
+
+let app: AppDatabase;
+let sandboxRoot: string;
+let projectRoot: string;
+let workspaceBase: string;
+let projectId: number;
+let cardId: number;
+let runId: number;
+
+const CMD_A = randomUUID();
+
+const PROCESS_CAPS = ['process.spawn', 'process.termination', 'process.group-termination'];
+
+/** Test-double containment adapter (wiring only; not a containment claim). */
+const FAKE_ADAPTER: ContainmentAdapter = {
+  id: 'test-fake-containment',
+  verified: true,
+  description: 'test double (wiring only; not a containment claim)',
+  launch: (request) =>
+    spawn(request.executable, [...request.args], {
+      cwd: request.cwd,
+      env: request.env,
+      windowsHide: true,
+    }),
+};
+
+const FAKE_SUSPENDED_ADAPTER: SuspendedStartAdapter = {
+  id: 'test-fake-suspended-start',
+  verified: true,
+  description: 'test double (wiring only; not a suspension claim)',
+  launchSuspended: (request) => ({
+    child: spawn(request.executable, [...request.args], {
+      cwd: request.cwd,
+      env: request.env,
+      windowsHide: true,
+    }),
+    release: (): void => {},
+  }),
+};
+
+const DEPS = {
+  now: (): Date => new Date('2026-12-07T12:00:00.000Z'),
+  actor: 'owner',
+  suspendedStartAdapter: FAKE_SUSPENDED_ADAPTER,
+};
+
+function fakeCapabilities(supportedIds: readonly string[] = PROCESS_CAPS): CapabilityReport {
+  const ids = [...PROCESS_CAPS, 'process.containment', 'fs.canonical-identity'];
+  const results: CapabilityResult[] = ids.map((id) => ({
+    id,
+    category: id.startsWith('process') ? 'process' : 'filesystem',
+    status: supportedIds.includes(id) ? ('supported' as const) : ('unproven' as const),
+    detail: 'test fake',
+  }));
+  return {
+    platform: process.platform,
+    arch: process.arch,
+    probedAt: '2026-12-07T12:00:00.000Z',
+    results,
+    isSupported: (id: string): boolean => supportedIds.includes(id),
+  };
+}
+
+function makeOrchDeps(overrides: Partial<CommandOrchestrationDeps> = {}): CommandOrchestrationDeps {
+  return {
+    workspaceRoot: workspaceBase,
+    actor: 'owner',
+    now: DEPS.now,
+    serviceInstance: 'test-instance',
+    ...overrides,
+  };
+}
+
+/** Deps with a verified adapter double + injected capabilities (execution works). */
+function workingDeps(): CommandOrchestrationDeps {
+  return makeOrchDeps({
+    capabilities: fakeCapabilities(),
+    containmentAdapter: FAKE_ADAPTER,
+    suspendedStartAdapter: FAKE_SUSPENDED_ADAPTER,
+  });
+}
+
+async function expectStatusAsync(
+  fn: () => Promise<unknown>,
+  statusCode: number,
+  part?: string,
+): Promise<void> {
+  try {
+    await fn();
+    expect.unreachable('expected a throw');
+  } catch (error) {
+    expect((error as WorkspaceError).statusCode).toBe(statusCode);
+    if (part !== undefined) {
+      expect((error as Error).message).toContain(part);
+    }
+  }
+}
+
+function basePlan(
+  commands: Array<{ id: string; args?: string[]; wd?: string }> = [],
+): PlanRevisionInput {
+  return {
+    goal: 'feature',
+    steps: [
+      {
+        kind: 'files',
+        changes: [{ operation: 'create', path: 'src/new.txt' }],
+        dependencies: [],
+        checkResources: [],
+        checkFiles: [],
+        checks: '',
+        reason: 'test',
+      },
+    ],
+    roleAssignments: { coordinator: 'local', worker: 'local', reviewer: 'local' },
+    readScope: ['src'],
+    commands: commands.map((entry) => ({
+      id: entry.id,
+      executable: process.execPath,
+      arguments: entry.args ?? ['-e', 'process.exit(0)'],
+      workingDirectory: entry.wd ?? '.',
+      purpose: 'test command',
+    })),
+  };
+}
+
+function seedPlan(commands: Array<{ id: string; args?: string[]; wd?: string }> = []): void {
+  const revision = savePlanRevision(app, { runId, plan: basePlan(commands) }, DEPS);
+  freezePlanRevision(app, runId, revision.revision, DEPS);
+}
+
+const CMD_A_DEF = { executable: process.execPath, args: ['-e', 'process.exit(0)'], wd: '.' };
+
+/**
+ * Record an exact-payload grant bound to the MATERIALIZED workspace's
+ * canonical root (the gate resolves wd '.' there, so the grant must bind
+ * that exact identity).
+ */
+function seedGrant(
+  command: { executable: string; args: string[]; wd: string },
+  canonicalWorkspace: string,
+  policy: 'contained' | 'unrestricted' = 'contained',
+  commandId: string = CMD_A,
+): string {
+  const revisions = listPlanRevisions(app, runId);
+  let currentRevision: number | undefined;
+  for (let index = revisions.length - 1; index >= 0; index -= 1) {
+    if (revisions[index]!.frozen) {
+      currentRevision = revisions[index]!.revision;
+      break;
+    }
+  }
+  if (currentRevision === undefined) {
+    throw new Error('seedGrant: no frozen plan revision to bind');
+  }
+  const decision = recordDecision(
+    app,
+    {
+      runId,
+      kind: 'command',
+      decision: 'grant',
+      expectedRunVersion: getRun(app, runId)!.stateVersion,
+      reason: 'explicit approval',
+      targetPlanRevision: currentRevision,
+      grant: {
+        commandId,
+        executable: command.executable,
+        arguments: command.args,
+        workingDirectory:
+          command.wd === '.' ? canonicalWorkspace : join(canonicalWorkspace, command.wd),
+        effectivePolicy: policy,
+      },
+    },
+    DEPS,
+  );
+  return decision.id;
+}
+
+/** Drive the run draft -> planning -> awaiting_plan_approval -> executing. */
+function driveToExecuting(): number {
+  let version = getRun(app, runId)!.stateVersion;
+  version = transitionRun(
+    app,
+    runId,
+    { to: 'planning', expectedStateVersion: version },
+    DEPS,
+  ).stateVersion;
+  version = transitionRun(
+    app,
+    runId,
+    { to: 'awaiting_plan_approval', expectedStateVersion: version },
+    DEPS,
+  ).stateVersion;
+  version = transitionRun(
+    app,
+    runId,
+    { to: 'executing', expectedStateVersion: version },
+    DEPS,
+  ).stateVersion;
+  return version;
+}
+
+beforeEach(() => {
+  app = openDatabase({ path: ':memory:' });
+  runMigrations(app, allMigrations);
+  sandboxRoot = realpathSync(mkdtempSync(join(tmpdir(), 'acc-orch-')));
+  projectRoot = join(sandboxRoot, 'project');
+  workspaceBase = join(sandboxRoot, 'workspaces');
+  mkdirSync(join(projectRoot, 'src'), { recursive: true });
+  writeFileSync(join(projectRoot, 'file.txt'), 'content');
+  writeFileSync(join(projectRoot, 'src', 'new.txt'), 'draft');
+  resetCommandOrchestrationCache();
+  projectId = Number(
+    app
+      .statement(
+        "INSERT INTO projects (alias, root_path, git_detected, registered_at, revision) VALUES ('fixture', ?, 0, '2026-12-06T00:00:00.000Z', 1)",
+      )
+      .run(projectRoot).lastInsertRowid,
+  );
+  cardId = Number(
+    app
+      .statement(
+        "INSERT INTO cards (project_id, area, title, details, status, revision, created_at, updated_at) VALUES (?, 'default', 'feature', '', 'open', 1, '2026-12-06T00:00:00.000Z', '2026-12-06T00:00:00.000Z')",
+      )
+      .run(projectId).lastInsertRowid,
+  );
+  runId = createRun(app, { cardId, projectId, goal: 'feature' }, DEPS).id;
+});
+
+afterEach(() => {
+  app.close();
+  rmSync(sandboxRoot, { recursive: true, force: true });
+});
+
+describe('ensureRunWorkspace — the run materialized workspace', () => {
+  it('provisions a private workspace copy + records the snapshot operation', () => {
+    const ws = ensureRunWorkspace(app, runId, makeOrchDeps());
+    expect(existsSync(ws.root)).toBe(true);
+    // The materialized copy carries the project's captured files.
+    expect(existsSync(join(ws.root, 'file.txt'))).toBe(true);
+    expect(existsSync(join(ws.root, 'src', 'new.txt'))).toBe(true);
+    // git_detected = 0 -> a reported private copy (no worktree).
+    expect(ws.mode).toBe('copy');
+    const operation = getOperation(app, ws.operationId);
+    expect(operation.kind).toBe('snapshot');
+    expect(operation.status).toBe('completed');
+  });
+
+  it('reuses the existing workspace (provisioned once per run)', () => {
+    const first = ensureRunWorkspace(app, runId, makeOrchDeps());
+    const second = ensureRunWorkspace(app, runId, makeOrchDeps());
+    expect(second.root).toBe(first.root);
+    expect(second.operationId).toBe(first.operationId);
+    const snapshots = listOperations(app, { runId }).filter((op) => op.kind === 'snapshot');
+    expect(snapshots).toHaveLength(1);
+  });
+
+  it('re-provisions when the workspace directory vanished (cleanup)', () => {
+    const first = ensureRunWorkspace(app, runId, makeOrchDeps());
+    rmSync(first.root, { recursive: true, force: true });
+    const second = ensureRunWorkspace(app, runId, makeOrchDeps());
+    expect(existsSync(second.root)).toBe(true);
+    // A second snapshot operation recorded the re-provisioning.
+    const snapshots = listOperations(app, { runId }).filter((op) => op.kind === 'snapshot');
+    expect(snapshots).toHaveLength(2);
+  });
+
+  it('refuses an unknown run (404)', () => {
+    expect(() => ensureRunWorkspace(app, 999, makeOrchDeps())).toThrowError(
+      expect.objectContaining({ statusCode: 404 }),
+    );
+  });
+
+  it('skips snapshot operations with null or malformed output when locating the workspace', () => {
+    // Defensive branches (data-layer simulation): a snapshot operation
+    // whose output is NULL or unparseable must be SKIPPED by the workspace
+    // lookup (never trusted as a path), forcing a clean re-provision.
+    const deps = makeOrchDeps();
+    const first = ensureRunWorkspace(app, runId, deps);
+    // Malformed JSON -> the catch branch skips it + re-provisions.
+    app
+      .statement('UPDATE operations SET output_json = ? WHERE id = ?')
+      .run('{not-json', first.operationId);
+    const second = ensureRunWorkspace(app, runId, deps);
+    expect(second.operationId).not.toBe(first.operationId);
+    expect(existsSync(second.root)).toBe(true);
+    // NULL output -> the null-output continue branch skips it too (the
+    // lookup walks newest-first: the NULL row, then the malformed row).
+    app.statement('UPDATE operations SET output_json = NULL WHERE id = ?').run(second.operationId);
+    const third = ensureRunWorkspace(app, runId, deps);
+    expect(third.operationId).not.toBe(second.operationId);
+    expect(existsSync(third.root)).toBe(true);
+  });
+});
+
+describe('buildCommandGateContext', () => {
+  it('assembles the gate context from the workspace + injected capabilities/adapters', async () => {
+    const deps = workingDeps();
+    const ctx = await buildCommandGateContext(app, runId, deps);
+    expect(ctx.runId).toBe(runId);
+    expect(existsSync(ctx.root)).toBe(true);
+    expect(ctx.capabilities.isSupported('process.group-termination')).toBe(true);
+    expect(ctx.containmentAdapter?.id).toBe('test-fake-containment');
+    expect(ctx.suspendedStartAdapter?.id).toBe('test-fake-suspended-start');
+  });
+
+  it('refuses an unknown run (404)', async () => {
+    await expectStatusAsync(() => buildCommandGateContext(app, 999, workingDeps()), 404);
+  });
+
+  it('defaults the clock + service instance when they are not injected', async () => {
+    // No `now` / `serviceInstance`: defaultNow + the service-instance
+    // fallback run (and ensureRunWorkspace takes its no-clock path).
+    const deps = workingDeps();
+    delete (deps as { now?: () => Date }).now;
+    delete (deps as { serviceInstance?: string }).serviceInstance;
+    const ctx = await buildCommandGateContext(app, runId, deps);
+    expect(ctx.now).toBeTypeOf('function');
+    expect(ctx.now()).toBeInstanceOf(Date);
+    expect(ctx.serviceInstance).toMatch(/^service-\d+$/);
+  });
+
+  it('resolves capabilities from the session cache when none are injected', async () => {
+    // Seed the once-per-session cache; buildCommandGateContext WITHOUT an
+    // injected report takes the getSessionCapabilities cached path (no
+    // real probes).
+    seedCommandOrchestrationCapabilities(fakeCapabilities());
+    const deps = makeOrchDeps({
+      containmentAdapter: FAKE_ADAPTER,
+      suspendedStartAdapter: FAKE_SUSPENDED_ADAPTER,
+    });
+    const ctx = await buildCommandGateContext(app, runId, deps);
+    expect(ctx.capabilities.isSupported('process.group-termination')).toBe(true);
+    // The cached report is reused on the next call.
+    const ctx2 = await buildCommandGateContext(app, runId, deps);
+    expect(ctx2.capabilities).toBe(ctx.capabilities);
+  });
+});
+
+describe('requestCommandApproval — the command-request trigger', () => {
+  it('resolves the pre-approval display + transitions executing -> awaiting_command_approval', async () => {
+    seedPlan([{ id: CMD_A }]);
+    driveToExecuting();
+    const version = getRun(app, runId)!.stateVersion;
+    const { display, run } = await requestCommandApproval(
+      app,
+      runId,
+      CMD_A,
+      { expectedStateVersion: version },
+      makeOrchDeps({ capabilities: fakeCapabilities() }),
+    );
+    expect(run.state).toBe('awaiting_command_approval');
+    expect(display.commandId).toBe(CMD_A);
+    expect(display.executable).toBe(resolve(process.execPath));
+    expect(display.arguments).toEqual(['-e', 'process.exit(0)']);
+    expect(display.purpose).toBe('test command');
+    // The display resolves the working directory inside the workspace.
+    expect(display.plannedWorkingDirectory).toBe('.');
+  });
+
+  it('refuses a command not in the CURRENT approved revision (409)', async () => {
+    seedPlan([{ id: CMD_A }]);
+    driveToExecuting();
+    const version = getRun(app, runId)!.stateVersion;
+    await expectStatusAsync(
+      () =>
+        requestCommandApproval(
+          app,
+          runId,
+          randomUUID(),
+          { expectedStateVersion: version },
+          makeOrchDeps({ capabilities: fakeCapabilities() }),
+        ),
+      409,
+      'not in the CURRENT approved',
+    );
+  });
+
+  it('refuses a run that is not executing (the transition edge refuses)', async () => {
+    seedPlan([{ id: CMD_A }]);
+    // The run stays in draft: draft -> awaiting_command_approval is not
+    // a valid lifecycle edge (an invalid transition is a 400).
+    const version = getRun(app, runId)!.stateVersion;
+    await expectStatusAsync(
+      () =>
+        requestCommandApproval(
+          app,
+          runId,
+          CMD_A,
+          { expectedStateVersion: version },
+          makeOrchDeps({ capabilities: fakeCapabilities() }),
+        ),
+      400,
+    );
+    expect(getRun(app, runId)!.state).toBe('draft');
+  });
+
+  it('refuses a stale expected state version (409)', async () => {
+    seedPlan([{ id: CMD_A }]);
+    driveToExecuting();
+    await expectStatusAsync(
+      () =>
+        requestCommandApproval(
+          app,
+          runId,
+          CMD_A,
+          { expectedStateVersion: 1 },
+          makeOrchDeps({ capabilities: fakeCapabilities() }),
+        ),
+      409,
+    );
+  });
+
+  it('requests approval without an injected clock (the transition takes its no-clock path)', async () => {
+    seedPlan([{ id: CMD_A }]);
+    driveToExecuting();
+    const version = getRun(app, runId)!.stateVersion;
+    const deps = makeOrchDeps({ capabilities: fakeCapabilities() });
+    delete (deps as { now?: () => Date }).now;
+    const { run } = await requestCommandApproval(
+      app,
+      runId,
+      CMD_A,
+      { expectedStateVersion: version },
+      deps,
+    );
+    expect(run.state).toBe('awaiting_command_approval');
+  });
+});
+
+describe('executeRunCommand — the post-grant execution', () => {
+  it('executes the approved command in the materialized workspace + records the operation', async () => {
+    seedPlan([{ id: CMD_A }]);
+    const deps = workingDeps();
+    const ws = ensureRunWorkspace(app, runId, deps);
+    seedGrant(CMD_A_DEF, realpathSync(ws.root));
+    const result = await executeRunCommand(app, runId, CMD_A, {}, deps);
+    expect(result.process.exitCode).toBe(0);
+    expect(result.containment).toBe('contained');
+    const operation = getOperation(app, result.operation.id);
+    expect(operation.kind).toBe('command');
+    expect(operation.status).toBe('completed');
+  });
+
+  it('refuses execution without a grant (plan inclusion is not approval)', async () => {
+    seedPlan([{ id: CMD_A }]);
+    await expectStatusAsync(() => executeRunCommand(app, runId, CMD_A, {}, workingDeps()), 409);
+  });
+
+  it('FAILS CLOSED without a verified containment adapter (the production default)', async () => {
+    seedPlan([{ id: CMD_A }]);
+    const deps = makeOrchDeps({ capabilities: fakeCapabilities() });
+    const ws = ensureRunWorkspace(app, runId, deps);
+    seedGrant(CMD_A_DEF, realpathSync(ws.root));
+    // No containment adapter injected: getContainmentAdapter() -> undefined
+    // (no verified adapter ships in this milestone) -> contained mode is
+    // UNAVAILABLE; the command is refused BEFORE launch.
+    await expectStatusAsync(
+      () => executeRunCommand(app, runId, CMD_A, {}, deps),
+      409,
+      'unavailable',
+    );
+    expect(listOperations(app, { runId }).filter((op) => op.kind === 'command')).toHaveLength(0);
+  });
+
+  it('refuses an unknown run (404)', async () => {
+    await expectStatusAsync(() => executeRunCommand(app, 999, CMD_A, {}, workingDeps()), 404);
+  });
+
+  it('executes the unrestricted path (opt-in + separate grant + acknowledgment)', async () => {
+    seedPlan([{ id: CMD_A }]);
+    // Unrestricted works WITHOUT the tree-kill capability (spawn +
+    // termination only) — the escape hatch where containment is
+    // unavailable (M0-04).
+    const deps = makeOrchDeps({
+      capabilities: fakeCapabilities(['process.spawn', 'process.termination']),
+      containmentAdapter: FAKE_ADAPTER,
+      suspendedStartAdapter: FAKE_SUSPENDED_ADAPTER,
+    });
+    const ws = ensureRunWorkspace(app, runId, deps);
+    seedGrant(CMD_A_DEF, realpathSync(ws.root), 'unrestricted');
+    const result = await executeRunCommand(
+      app,
+      runId,
+      CMD_A,
+      {
+        unrestricted: true,
+        riskAcknowledgment: 'I understand unrestricted execution has no workspace containment',
+      },
+      deps,
+    );
+    expect(result.containment).toBe('unrestricted');
+    expect(result.process.exitCode).toBe(0);
+  });
+});

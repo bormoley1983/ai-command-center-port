@@ -311,7 +311,7 @@ function grantMatchesPayload(decision: DecisionRecord, payload: CommandPayload):
  * AND its revision number (the number is what command grants bind via
  * `targetPlanRevision`).
  */
-function findPlannedCommand(
+export function findPlannedCommand(
   ctx: CommandGateContext,
   commandId: string,
 ): { command: PlannedCommand; revisionId: number; revisionNumber: number } | undefined {
