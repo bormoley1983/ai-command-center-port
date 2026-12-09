@@ -147,3 +147,48 @@ loop proper; step 4 is the UI.
 - Whether `Execute` is a separate user action or automatic post-grant (recommend explicit
   user action for the governed surface; the worker may auto-execute only under a grant it
   recorded).
+
+## Gap 2 implementation detail (pending-command display)
+
+**Problem (verified):** nothing records _which_ command triggered `awaiting_command_approval`.
+`command_id` exists on `run_decisions` (the grant binding, v11) and the approval/execute routes
+take `commandId` in the path, but the run record has no pending-command field — so `RunDetail`
+(`getRun`) cannot expose the resolved display + `containmentStatus` the UI needs.
+
+**Why option (b) (derive-on-read) alone fails:** the UI must know _which_ command is pending to
+fetch/derive its display — circular unless the run records it.
+
+**Approach — record the pending command (option a):**
+
+1. **Migration** — new `src/server/db/migrations-command-approvals.ts`, **version 12** (current
+   latest is v11 grant-binding), registered in `migrations.ts`. Follow
+   `migrations-grant-binding.ts`: a `Migration` = `{version, name, sql[]}` ending with an
+   `app_meta.schema_version` bump (the runner checksums each version).
+   - `CREATE TABLE command_approvals` — a dedicated table, NOT a `runs` column: a run can have
+     several command approvals over its life and we want the display snapshotted at request
+     time. Columns: `run_id`, `command_id`, `status` (`pending|granted|denied|superseded`),
+     `display_json` (a `ResolvedCommandDisplay` snapshot incl. `containmentStatus`),
+     `requested_at`, `resolved_at`.
+   - `UPDATE app_meta SET value = '12' WHERE key = 'schema_version'`.
+2. **Store** (`src/server/runs/store.ts`): `recordCommandApproval(app, runId, commandId,
+display)` (insert a `pending` row), `getActiveCommandApproval(app, runId)` (read the pending
+   row), and resolve the row's status on grant/deny in the decision path.
+3. **Orchestration** (`src/server/commands/orchestration.ts`): `requestCommandApproval`
+   persists the display via `recordCommandApproval` when it transitions to
+   `awaiting_command_approval`.
+4. **Run detail**: `getRun` (`src/server/routes/runs.ts`) + client `RunDetail`
+   (`src/client/runs-api.ts`) include `pendingCommand` (commandId + display + containmentStatus)
+   when the state is `awaiting_command_approval`.
+5. **Tests (same commit — schema/store/route are coverage-gated):** migration (schema_version
+   12), store (record/read/resolve), route (`RunDetail` exposes the pending display),
+   orchestration (display persisted on request).
+
+**Worker-loop coupling (Gap 3):** _which_ command is pending is decided by the worker loop (it
+walks the plan's commands in order and calls the approval route with that commandId). The
+approval route already receives `commandId` in the path, so recording is straightforward; the
+_ordering_ logic belongs to the worker loop. Gap 2 can be built independently (the approval
+route is the entry point), but end-to-end exercise needs the worker to drive it.
+
+**Build-order update:** Gap 1 is **DONE** (`e631667`). Next: Gap 2 (this section), then the
+worker-loop command step (Gap 3), then the `CommandApprovals` UI — which consumes Gap 2's
+`RunDetail.pendingCommand` exposure + Gap 1's `decide(grant)`.
