@@ -974,6 +974,10 @@ export function proposeWriteTool(
       kind: kindByOperation[input.operation],
       runId: ctx.runId,
       projectId: run.projectId,
+      // F4 review #9 (P2): bind the intent to the APPROVED revision that
+      // authorized it — proposal assembly collects ONLY the intents
+      // authorized by the proposal's plan revision (no revision mixing).
+      planRevisionId: authorizationRevision.id,
       authorizedInputIdentity,
     },
     { now: ctx.now },

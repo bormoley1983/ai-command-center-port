@@ -44,6 +44,7 @@ import {
   proposedContentDir,
 } from '../../src/server/workspace/content-store.js';
 import {
+  markOperationCompleted,
   markOperationStarted,
   recordOperationIntent,
   recordOperationPaths,
@@ -387,6 +388,25 @@ describe('assembleProposal', () => {
     });
   });
 
+  it('analysis-only proposals with DIFFERENT outcomes get DIFFERENT digests (F4 review #11)', () => {
+    seedPlan();
+    // Two distinct analysis-only outcomes in the SAME run: the old
+    // proposal digest covered the file identities only, so both collapsed
+    // onto one digest. The review binding now includes the canonical
+    // analysis result + the proposal identity, so they differ.
+    const first = assembleProposal(
+      app,
+      { runId, analysisResult: { outcome: 'analysis-only', summary: 'no changes needed' } },
+      DEPS,
+    );
+    const second = assembleProposal(
+      app,
+      { runId, analysisResult: { outcome: 'analysis-only', summary: 'a different outcome' } },
+      DEPS,
+    );
+    expect(second.proposalDigest).not.toBe(first.proposalDigest);
+  });
+
   it('consumed operations are never re-recorded in another proposal', () => {
     seedPlan([
       { operation: 'create', path: 'src/a.ts' },
@@ -476,7 +496,7 @@ describe('assembleProposal', () => {
   });
 
   it('refuses an unknown snapshot operation and digests legacy NULL identities', () => {
-    seedPlan();
+    const revisionId = seedPlan();
     expectStatus(
       () => assembleProposal(app, { runId, snapshotOperationId: 'no-such-snapshot' }, DEPS),
       400,
@@ -486,12 +506,56 @@ describe('assembleProposal', () => {
     // (recorded before the after-identity extension existed). The
     // canonical digest treats a NULL identity as a null entry. The
     // invariant break is simulated at the DATA layer — the tool path
-    // always records identities now.
-    const legacyOp = recordOperationIntent(app, { kind: 'file_create', runId, projectId }, DEPS);
+    // always records identities now. (F4 review #9: the operation is
+    // bound to the proposal's revision so revision-consistent assembly
+    // still collects it; the NULL PATH identities are what is digested.)
+    const legacyOp = recordOperationIntent(
+      app,
+      { kind: 'file_create', runId, projectId, planRevisionId: revisionId },
+      DEPS,
+    );
     recordOperationPaths(app, legacyOp.id, [{ relPath: 'src/legacy.ts' }]);
     const legacy = assembleProposal(app, { runId }, DEPS);
     expect(listProposalOperations(app, legacy.id)).toHaveLength(1);
     expect(legacy.proposalDigest).toMatch(/^[0-9a-f]{64}$/);
+  });
+
+  it('does not mix intents authorized by a SUPERSEDED revision (F4 review #9)', () => {
+    const rev1 = seedPlan([{ operation: 'create', path: 'src/a.ts' }]);
+    // An intent authorized by revision 1...
+    proposeWriteTool(makeToolCtx(), {
+      role: 'worker',
+      operation: 'create',
+      relPath: 'src/a.ts',
+      content: 'A',
+    });
+    // ...then a NEW approved (frozen) revision supersedes it.
+    const rev2 = savePlanRevision(
+      app,
+      { runId, plan: basePlan([{ operation: 'create', path: 'src/b.ts' }]) },
+      DEPS,
+    );
+    freezePlanRevision(app, runId, rev2.revision, DEPS);
+    expect(rev2.id).not.toBe(rev1);
+    // Assembly against the latest (rev2) EXCLUDES the rev1-authorized
+    // intent — no revision mixing. Empty patch -> refuses without an
+    // analysis result.
+    expectStatus(() => assembleProposal(app, { runId }, DEPS), 400, 'empty patch');
+  });
+
+  it('refuses a snapshot operation from another run (F4 review #9)', () => {
+    seedPlan();
+    const otherRun = createRun(app, { cardId, projectId, goal: 'other' }, DEPS).id;
+    const foreignSnapshot = recordOperationIntent(
+      app,
+      { kind: 'snapshot', runId: otherRun, projectId },
+      DEPS,
+    );
+    expectStatus(
+      () => assembleProposal(app, { runId, snapshotOperationId: foreignSnapshot.id }, DEPS),
+      400,
+      'belongs to run',
+    );
   });
 
   it('filters the proposal list by status and returns all when unfiltered', () => {
@@ -646,6 +710,9 @@ describe('observed checks (recorded execution, linked by ID)', () => {
     // The recorded execution: a command operation (F4.4 gate shape).
     const commandOp = recordOperationIntent(app, { kind: 'command', runId, projectId }, DEPS);
     markOperationStarted(app, commandOp.id, { ownerEvidence: { kind: 'service_instance' } }, DEPS);
+    // F4 review #10: the execution record must be COMPLETED before a
+    // recorded_execution check can cite it as evidence.
+    markOperationCompleted(app, commandOp.id, { output: { exitCode: 0 } }, DEPS);
     const check = recordCheck(
       app,
       {
@@ -715,10 +782,53 @@ describe('observed checks (recorded execution, linked by ID)', () => {
 
   it('records a check on the default clock (deps omitted)', () => {
     const proposalId = seedProposal();
+    // F4 review #10: a recorded_execution check cites a COMPLETED operation.
+    const commandOp = recordOperationIntent(app, { kind: 'command', runId, projectId }, DEPS);
+    markOperationStarted(app, commandOp.id, {}, DEPS);
+    markOperationCompleted(app, commandOp.id, {}, DEPS);
     // No deps: the wall clock defaults for created_at.
-    const check = recordCheck(app, { proposalId, checkKind: 'test', observedStatus: 'passed' });
+    const check = recordCheck(app, {
+      proposalId,
+      checkKind: 'test',
+      operationId: commandOp.id,
+      observedStatus: 'passed',
+    });
     expect(check.source).toBe('recorded_execution');
     expect(new Date(check.createdAt).getTime()).not.toBeNaN();
+  });
+
+  it('refuses recorded_execution without a COMPLETED execution record (F4 review #10)', () => {
+    const proposalId = seedProposal();
+    // No operation id: a recorded_execution check must cite the execution
+    // it observed — a passing check is never persisted without evidence.
+    expectStatus(
+      () =>
+        recordCheck(
+          app,
+          { proposalId, checkKind: 'command_execution', observedStatus: 'passed' },
+          DEPS,
+        ),
+      400,
+      'operation id',
+    );
+    // A STARTED (not yet completed) operation is not execution evidence.
+    const startedOp = recordOperationIntent(app, { kind: 'command', runId, projectId }, DEPS);
+    markOperationStarted(app, startedOp.id, {}, DEPS);
+    expectStatus(
+      () =>
+        recordCheck(
+          app,
+          {
+            proposalId,
+            checkKind: 'command_execution',
+            operationId: startedOp.id,
+            observedStatus: 'passed',
+          },
+          DEPS,
+        ),
+      400,
+      'COMPLETED',
+    );
   });
 });
 
@@ -732,9 +842,18 @@ describe('reviews (bound to the proposal digest)', () => {
       content: 'x',
     });
     const proposalId = assembleProposal(app, { runId }, DEPS).id;
+    // F4 review #10: the check cites a COMPLETED execution record.
+    const commandOp = recordOperationIntent(app, { kind: 'command', runId, projectId }, DEPS);
+    markOperationStarted(app, commandOp.id, {}, DEPS);
+    markOperationCompleted(app, commandOp.id, {}, DEPS);
     const check = recordCheck(
       app,
-      { proposalId, checkKind: 'command_execution', observedStatus: 'passed' },
+      {
+        proposalId,
+        checkKind: 'command_execution',
+        operationId: commandOp.id,
+        observedStatus: 'passed',
+      },
       DEPS,
     );
     return { proposalId, checkId: check.id };
@@ -815,23 +934,6 @@ describe('reviews (bound to the proposal digest)', () => {
       400,
       'outcome must be one of',
     );
-    // Empty findings.
-    expectStatus(
-      () =>
-        recordReview(
-          app,
-          {
-            proposalId,
-            reviewerModel: 'm',
-            outcome: 'approved',
-            findings: [],
-            observedCheckIds: [],
-          },
-          DEPS,
-        ),
-      400,
-      'non-empty array',
-    );
     // Finding missing severity.
     expectStatus(
       () =>
@@ -886,6 +988,28 @@ describe('reviews (bound to the proposal digest)', () => {
       400,
       'reviewer_model',
     );
+  });
+
+  it('records a CLEAN approval with an empty findings list (F4 review #12)', () => {
+    const { proposalId } = seedProposalWithCheck();
+    // An approved outcome with ZERO findings is a clean approval — the
+    // old store rejected it (400 'non-empty array'); an empty findings
+    // list is now valid (each finding PRESENT still needs severity +
+    // message).
+    const review = recordReview(
+      app,
+      {
+        proposalId,
+        reviewerModel: 'reviewer-model',
+        outcome: 'approved',
+        findings: [],
+        observedCheckIds: [],
+      },
+      DEPS,
+    );
+    expect(review.outcome).toBe('approved');
+    expect(JSON.parse(review.findings)).toEqual([]);
+    expect(listReviews(app, proposalId)).toHaveLength(1);
   });
 
   it('requires observedCheckIds to be an array and records on the default clock', () => {

@@ -303,6 +303,33 @@ function canonicalDigest(rows: Array<{ relPath: string; identity: string | null 
   return createHash('sha256').update(canonical).digest('hex');
 }
 
+/**
+ * F4 review #11 (P2): the REVIEW-BINDING digest — the canonical sha256
+ * over {runId, planRevisionId, ordered proposed identities, canonical
+ * analysis result}. The proposal digest previously covered the file
+ * identities ONLY, so two distinct analysis-only outcomes in the same
+ * run collapsed onto one digest; including the analysis result + the
+ * proposal identity (run + plan revision) makes the review binding
+ * distinguish them.
+ */
+function reviewBindingDigest(
+  runId: number,
+  planRevisionId: number,
+  rows: Array<{ relPath: string; identity: string | null }>,
+  analysisResult: string | null,
+): string {
+  const canonical = JSON.stringify({
+    runId,
+    planRevisionId,
+    operations: rows.map((row) => ({
+      relPath: row.relPath,
+      identity: row.identity === null ? null : JSON.parse(row.identity),
+    })),
+    analysisResult: analysisResult === null ? null : JSON.parse(analysisResult),
+  });
+  return createHash('sha256').update(canonical).digest('hex');
+}
+
 // ---------------------------------------------------------------------------
 // Assembly
 // ---------------------------------------------------------------------------
@@ -363,7 +390,9 @@ export function assembleProposal(
     // Snapshot linkage (optional): must be a snapshot operation.
     if (input.snapshotOperationId !== undefined) {
       const operation = app
-        .statement<{ kind: string }>('SELECT kind FROM operations WHERE id = ?')
+        .statement<{ kind: string; run_id: number; project_id: number }>(
+          'SELECT kind, run_id, project_id FROM operations WHERE id = ?',
+        )
         .get(input.snapshotOperationId);
       if (operation === undefined) {
         throw invalidProposalError(`snapshot operation ${input.snapshotOperationId} not found`);
@@ -373,12 +402,24 @@ export function assembleProposal(
           `snapshot_operation_id must reference a snapshot operation (got kind '${operation.kind}')`,
         );
       }
+      // F4 review #9 (P2): the snapshot must belong to THIS run + project
+      // — linkage previously checked only the operation kind, so a
+      // snapshot operation from another run/project could be linked.
+      if (operation.run_id !== input.runId || operation.project_id !== run.projectId) {
+        throw invalidProposalError(
+          `snapshot operation ${input.snapshotOperationId} belongs to run ${String(operation.run_id)}/project ${String(operation.project_id)}, not run ${String(input.runId)}/project ${String(run.projectId)}`,
+        );
+      }
     }
 
     // Collect the run's INTENT file operations not yet consumed by a
     // proposal (a fix cycle assembles a NEW proposal from NEW intents).
+    // F4 review #9 (P2): ONLY the intents authorized by THIS proposal's
+    // plan revision — a fix cycle never mixes in intents a different
+    // (older/superseded) revision authorized.
     const operations = listOperations(app, { runId: input.runId, status: 'intent' }).filter(
-      (operation) => FILE_OPERATION_KINDS.has(operation.kind),
+      (operation) =>
+        FILE_OPERATION_KINDS.has(operation.kind) && operation.planRevisionId === planRevisionId,
     );
     const entries: Array<{
       operationId: string;
@@ -421,8 +462,14 @@ export function assembleProposal(
     const baseDigest = canonicalDigest(
       entries.map((entry) => ({ relPath: entry.relPath, identity: entry.baseIdentity })),
     );
-    const proposalDigest = canonicalDigest(
+    // F4 review #11 (P2): the review binding (proposal digest) covers the
+    // canonical analysis result + the proposal identity (run + plan
+    // revision) IN ADDITION to the ordered proposed identities.
+    const proposalDigest = reviewBindingDigest(
+      input.runId,
+      planRevisionId,
       entries.map((entry) => ({ relPath: entry.relPath, identity: entry.proposedIdentity })),
+      analysisResult,
     );
 
     const id = randomUUID();
@@ -614,6 +661,11 @@ export function recordCheck(
     if (input.observedStatus.trim() === '') {
       throw invalidProposalError('observed_status must be non-empty');
     }
+    // F4 review #10 (P2): a check claiming RECORDED EXECUTION requires an
+    // actual execution record — a COMPLETED operation bound to the
+    // proposal's run. A passing check must never be persisted as recorded
+    // execution with a null operation id.
+    const source = input.source ?? 'recorded_execution';
     if (input.operationId !== undefined) {
       const operation = getOperation(app, input.operationId); // typed 404
       if (operation.runId !== proposal.run_id) {
@@ -621,6 +673,15 @@ export function recordCheck(
           `operation ${input.operationId} belongs to run ${String(operation.runId)}, not the proposal's run ${String(proposal.run_id)}`,
         );
       }
+      if (source === 'recorded_execution' && operation.status !== 'completed') {
+        throw invalidProposalError(
+          `a recorded_execution check requires a COMPLETED execution record; operation ${input.operationId} is ${operation.status}`,
+        );
+      }
+    } else if (source === 'recorded_execution') {
+      throw invalidProposalError(
+        'a recorded_execution check requires an operation id linking the recorded execution it observed (evidence is linked by ID)',
+      );
     }
     const detail =
       input.observedDetail === undefined ? null : JSON.stringify(input.observedDetail as object);
@@ -636,7 +697,7 @@ export function recordCheck(
         input.operationId ?? null,
         input.observedStatus,
         detail,
-        input.source ?? 'recorded_execution',
+        source,
         now,
       );
     const row = app
@@ -696,8 +757,14 @@ export function recordReview(
         `review outcome must be one of approved|changes_requested|rejected (got '${input.outcome}')`,
       );
     }
-    if (!Array.isArray(input.findings) || input.findings.length === 0) {
-      throw invalidProposalError('findings must be a non-empty array (severity + message each)');
+    // F4 review #12 (P3): an EMPTY findings list is a CLEAN approval
+    // (outcome 'approved' with zero findings) — only a non-array is
+    // invalid. Each finding that IS present still carries a non-empty
+    // severity + message (validated below).
+    if (!Array.isArray(input.findings)) {
+      throw invalidProposalError(
+        'findings must be an array (each finding carries a non-empty severity and message; an empty array records a clean approval)',
+      );
     }
     for (const [index, finding] of input.findings.entries()) {
       if (
