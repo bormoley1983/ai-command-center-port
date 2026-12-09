@@ -20,9 +20,11 @@ import {
   cancelRun,
   createRun,
   decide,
+  executeCommand,
   getRun,
   listRuns,
   planRun,
+  requestCommandApproval,
   resumeRun,
 } from '../../src/client/runs-api.js';
 import type {
@@ -1159,5 +1161,33 @@ describe('runs-api wrappers (direct — endpoints without a panel control yet)',
     for (const call of apiCalls.slice(2)) {
       expect((call.init?.headers as Record<string, string>)['idempotency-key']).toBeTruthy();
     }
+  });
+
+  it('requestCommandApproval posts to the command approval endpoint', async () => {
+    await requestCommandApproval('appr-key-1', 7, 'cmd-uuid-1', { expectedStateVersion: 2 });
+    const call = apiCalls[0]!;
+    expect(call.url).toBe('/api/v1/runs/7/commands/cmd-uuid-1/approval');
+    expect(call.init?.method).toBe('POST');
+    expect(JSON.parse(String(call.init?.body))).toEqual({ expectedStateVersion: 2 });
+    const headers = call.init?.headers as Record<string, string>;
+    expect(headers['idempotency-key']).toBe('appr-key-1');
+    expect(headers['x-csrf-token']).toBeDefined();
+  });
+
+  it('executeCommand posts to the command execute endpoint with the opt-in fields', async () => {
+    await executeCommand('exec-key-1', 7, 'cmd-uuid-1', {
+      unrestricted: true,
+      riskAcknowledgment: 'I understand unrestricted execution has no workspace containment',
+    });
+    const call = apiCalls[0]!;
+    expect(call.url).toBe('/api/v1/runs/7/commands/cmd-uuid-1/execute');
+    expect(call.init?.method).toBe('POST');
+    expect(JSON.parse(String(call.init?.body))).toEqual({
+      unrestricted: true,
+      riskAcknowledgment: 'I understand unrestricted execution has no workspace containment',
+    });
+    const headers = call.init?.headers as Record<string, string>;
+    expect(headers['idempotency-key']).toBe('exec-key-1');
+    expect(headers['x-csrf-token']).toBeDefined();
   });
 });

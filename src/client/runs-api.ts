@@ -255,3 +255,95 @@ export function resumeRun(
 ): Promise<{ run: RunRecord; duplicate: boolean }> {
   return mutate(`/api/v1/runs/${String(runId)}/resume`, key, input);
 }
+
+// --- Command approval & execution (F4.6d) ---------------------------------
+
+/** Containment availability for a command (server: gate.ts ContainmentStatus). */
+export interface ContainmentStatus {
+  mode: 'contained' | 'unrestricted';
+  available: boolean;
+  reason: string | null;
+  capabilities: Array<{ id: string; status: string }>;
+}
+
+/** The resolved pre-approval command display (server: gate.ts). */
+export interface ResolvedCommandDisplay {
+  commandId: string;
+  /** The RESOLVED absolute executable path (what will actually run). */
+  executable: string;
+  /** The planned executable string (audit: what the plan carried). */
+  plannedExecutable: string;
+  arguments: string[];
+  /** Resolved canonical working directory (inside the workspace). */
+  workingDirectory: string;
+  /** The planned (project-relative) working directory. */
+  plannedWorkingDirectory: string;
+  purpose: string | null;
+  containment: 'contained' | 'unrestricted';
+  /** Human-readable access effects for the approval screen. */
+  accessEffects: string[];
+  containmentStatus: ContainmentStatus;
+}
+
+/** The command-request trigger response (server route: display + run + duplicate). */
+export interface CommandApprovalRequest {
+  display: ResolvedCommandDisplay;
+  run: RunRecord;
+  duplicate: boolean;
+}
+
+/** The governed process outcome (server: process.ts CommandProcessResult). */
+export interface CommandProcessResult {
+  exitCode: number | null;
+  signal: string | null;
+  stdout: string;
+  stderr: string;
+  stdoutTruncated: boolean;
+  stderrTruncated: boolean;
+  timedOut: boolean;
+  killed: boolean;
+  ownership: string;
+}
+
+/** Client-side operation summary (a subset of the server OperationRecord). */
+export interface CommandOperation {
+  id: string;
+  kind: string;
+  status: string;
+}
+
+/** The post-grant execution result (server: gate.ts CommandExecutionResult). */
+export interface CommandExecutionResult {
+  operation: CommandOperation;
+  process: CommandProcessResult;
+  containment: 'contained' | 'unrestricted';
+  authorization: { decisionId: string; effectivePolicy: string };
+  duplicate: boolean;
+}
+
+/**
+ * Request command approval: resolves the pre-approval display + moves the
+ * executing run to awaiting_command_approval (server: F4.6a orchestration).
+ */
+export function requestCommandApproval(
+  key: string,
+  runId: number,
+  commandId: string,
+  input: { expectedStateVersion: number },
+): Promise<CommandApprovalRequest> {
+  return mutate(`/api/v1/runs/${String(runId)}/commands/${commandId}/approval`, key, input);
+}
+
+/**
+ * Execute an approved command through the gate (server: F4.6d route).
+ * Contained mode fails closed without a verified containment adapter; the
+ * unrestricted path requires an explicit opt-in + risk acknowledgment.
+ */
+export function executeCommand(
+  key: string,
+  runId: number,
+  commandId: string,
+  input: { unrestricted?: boolean; riskAcknowledgment?: string },
+): Promise<CommandExecutionResult> {
+  return mutate(`/api/v1/runs/${String(runId)}/commands/${commandId}/execute`, key, input);
+}
