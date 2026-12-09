@@ -58,6 +58,7 @@ import {
   readSync,
   readdirSync,
   statSync,
+  type Dirent,
   type Stats,
 } from 'node:fs';
 import { join } from 'node:path';
@@ -324,6 +325,104 @@ function verifyDirectoryBracket(
   }
 }
 
+/**
+ * Classify a directory entry's type. With `withFileTypes` the type comes
+ * from the readdir result itself (a Dirent anchored to the enumeration —
+ * F4 review #4, P1); otherwise (and as a fallback when the platform
+ * reports DT_UNKNOWN) it is resolved via lstat.
+ */
+function entryKind(dirent: Dirent | undefined, stats: Stats): ListEntry['kind'] {
+  if (dirent !== undefined) {
+    if (dirent.isSymbolicLink()) {
+      return 'link';
+    }
+    if (dirent.isDirectory()) {
+      return 'directory';
+    }
+    if (dirent.isFile()) {
+      return 'file';
+    }
+    // DT_UNKNOWN (or an unclassified entry): fall back to the lstat facts.
+  }
+  return stats.isSymbolicLink()
+    ? 'link'
+    : stats.isDirectory()
+      ? 'directory'
+      : stats.isFile()
+        ? 'file'
+        : 'other';
+}
+
+/**
+ * Enumerate a directory with its identity bracket spanning the WHOLE
+ * enumeration + metadata collection (F4 review #4, P1): the directory's
+ * dev/ino is captured before AND after the readdir + per-entry metadata
+ * pass, so a directory replaced at any point in the operation fails
+ * closed. Entry TYPES come from the readdir result (`withFileTypes` —
+ * anchored to the enumeration, not a post-hoc pathname re-lookup). Node
+ * offers no handle-relative readdir (openat) or per-entry size, so the
+ * size of regular files is a best-effort lstat INSIDE the bracket
+ * (informational; it is never a security decision). A vanished directory
+ * (no identity to bracket) keeps the best-effort empty-listing semantics
+ * — it leaks nothing.
+ */
+function listDirectoryBracketed(
+  ctx: ToolDispatchContext,
+  dirAbs: string,
+  guardFacts: { dev?: number; ino?: number } | undefined,
+  dirRel: string,
+  readScope: readonly string[],
+  scopeFilter: boolean,
+  maxListEntries: number,
+): ListEntry[] {
+  const before = directoryIdentityOrNull(dirAbs);
+  let dirents: Dirent[] | undefined;
+  if (before !== undefined) {
+    try {
+      dirents = readdirSync(dirAbs, { withFileTypes: true });
+    } catch {
+      dirents = undefined;
+    }
+  }
+  const names: string[] = (dirents ?? []).map((dirent) => dirent.name);
+  if (names.length > maxListEntries) {
+    throw toolBoundError(
+      `directory has ${String(names.length)} entries, above the list bound of ${String(maxListEntries)}`,
+    );
+  }
+  const entries: ListEntry[] = [];
+  for (const name of names) {
+    const entryRel = dirRel === '' ? name : `${dirRel}/${name}`;
+    if (
+      isExcluded(entryRel, ctx.guard.exclusionRules, { caseSensitive: ctx.guard.caseSensitive })
+    ) {
+      continue;
+    }
+    // F4 review #5 (P2): scope-filter EVERY returned entry — the root
+    // listing no longer bypasses the scope filter.
+    if (scopeFilter && !isWithinScope(ctx.guard, entryRel, readScope)) {
+      continue;
+    }
+    try {
+      const dirent = dirents?.find((candidate) => candidate.name === name);
+      const stats = lstatSync(join(dirAbs, name));
+      entries.push({
+        name,
+        kind: entryKind(dirent, stats),
+        ...(stats.isFile() ? { size: stats.size } : {}),
+      });
+    } catch {
+      // A vanished entry mid-listing: skip it (the listing reflects a
+      // moment in time; bounded and best-effort by design).
+      continue;
+    }
+  }
+  // The bracket's AFTER identity spans the metadata collection too — a
+  // directory replaced during enumeration OR metadata fails closed.
+  verifyDirectoryBracket(dirAbs, guardFacts, before, directoryIdentityOrNull(dirAbs));
+  return entries;
+}
+
 interface DispatchState {
   run: { projectId: number };
   revisions: PlanRevisionRecord[];
@@ -511,57 +610,21 @@ export function listDirTool(
   }
 
   const bounds = boundsOf(ctx);
-  // F4 review #4 (P1): identity bracket around the readdir. A vanished
-  // directory keeps the best-effort empty-listing semantics (it leaks
-  // nothing); a directory that CHANGED fails closed.
-  const before = directoryIdentityOrNull(dirAbs);
-  let names: string[] = [];
-  if (before !== undefined) {
-    try {
-      names = readdirSync(dirAbs);
-    } catch {
-      names = [];
-    }
-  }
-  const after = directoryIdentityOrNull(dirAbs);
-  verifyDirectoryBracket(dirAbs, dirFacts, before, after);
-  if (names.length > bounds.maxListEntries) {
-    throw toolBoundError(
-      `directory has ${String(names.length)} entries, above the list bound of ${String(bounds.maxListEntries)}`,
-    );
-  }
-  const entries: ListEntry[] = [];
-  for (const name of names) {
-    const entryRel = dirRel === '' ? name : `${dirRel}/${name}`;
-    if (
-      isExcluded(entryRel, ctx.guard.exclusionRules, { caseSensitive: ctx.guard.caseSensitive })
-    ) {
-      continue;
-    }
-    // F4 review #5 (P2): scope-filter EVERY returned entry — the root
-    // listing no longer bypasses the scope filter.
-    if (!isWithinScope(ctx.guard, entryRel, revision.readScope)) {
-      continue;
-    }
-    try {
-      const stats = lstatSync(join(dirAbs, name));
-      entries.push({
-        name,
-        kind: stats.isSymbolicLink()
-          ? 'link'
-          : stats.isDirectory()
-            ? 'directory'
-            : stats.isFile()
-              ? 'file'
-              : 'other',
-        ...(stats.isFile() ? { size: stats.size } : {}),
-      });
-    } catch {
-      // A vanished entry mid-listing: skip it (the listing reflects a
-      // moment in time; bounded and best-effort by design).
-      continue;
-    }
-  }
+  // F4 review #4 (P1): the identity bracket spans the WHOLE enumeration
+  // + metadata collection (a directory replaced at any point fails
+  // closed); entry TYPES come from the readdir result itself
+  // (`withFileTypes` — anchored to the enumeration, not a post-hoc
+  // pathname re-lookup). A vanished directory keeps the best-effort
+  // empty-listing semantics (it leaks nothing).
+  const entries = listDirectoryBracketed(
+    ctx,
+    dirAbs,
+    dirFacts,
+    dirRel,
+    revision.readScope,
+    true,
+    bounds.maxListEntries,
+  );
   return { relPath: dirRel, entries };
 }
 
@@ -644,21 +707,23 @@ export function searchTool(
   while (stack.length > 0 && matches.length <= bounds.maxSearchResults) {
     const relDir = stack.pop()!;
     const absDir = relDir === '' ? ctx.guard.root : join(ctx.guard.root, relDir);
-    // F4 review #4 (P1): identity bracket around the readdir (Node
-    // offers no handle-relative readdir — the bracket is the verified
-    // equivalent; a directory that changed fails closed). A vanished
-    // directory keeps the best-effort skip semantics.
+    // F4 review #4 (P1): the identity bracket spans the WHOLE enumeration
+    // + metadata collection; entry TYPES come from the readdir result
+    // (withFileTypes — anchored to the enumeration, not a post-hoc
+    // pathname re-lookup). Node offers no handle-relative readdir — the
+    // bracket is the verified equivalent; a directory that changed fails
+    // closed. A vanished directory keeps the best-effort skip semantics.
     const before = directoryIdentityOrNull(absDir);
-    let names: string[] = [];
+    let dirents: Dirent[] | undefined;
     if (before !== undefined) {
       try {
-        names = readdirSync(absDir);
+        dirents = readdirSync(absDir, { withFileTypes: true });
       } catch {
-        names = [];
+        dirents = undefined;
       }
     }
-    verifyDirectoryBracket(absDir, undefined, before, directoryIdentityOrNull(absDir));
-    for (const name of names) {
+    for (const dirent of dirents ?? []) {
+      const name = dirent.name;
       const entryRel = relDir === '' ? name : `${relDir}/${name}`;
       if (
         isExcluded(entryRel, ctx.guard.exclusionRules, { caseSensitive: ctx.guard.caseSensitive })
@@ -671,13 +736,7 @@ export function searchTool(
       } catch {
         continue;
       }
-      const kind: SearchMatch['kind'] = stats.isSymbolicLink()
-        ? 'link'
-        : stats.isDirectory()
-          ? 'directory'
-          : stats.isFile()
-            ? 'file'
-            : 'other';
+      const kind: SearchMatch['kind'] = entryKind(dirent, stats);
       if (matchesPattern(input.pattern, name, ctx.guard.caseSensitive)) {
         // Scope filter (defense in depth): only readScope members.
         if (isWithinScope(ctx.guard, entryRel, revision.readScope)) {
@@ -690,11 +749,15 @@ export function searchTool(
         }
       }
       // Descend only into IN-SCOPE directories (prefix property: an
-      // out-of-scope directory cannot contain an in-scope entry).
-      if (stats.isDirectory() && isWithinScope(ctx.guard, entryRel, revision.readScope)) {
+      // out-of-scope directory cannot contain an in-scope entry). The
+      // anchored kind (readdir type, lstat fallback) drives descent.
+      if (kind === 'directory' && isWithinScope(ctx.guard, entryRel, revision.readScope)) {
         stack.push(entryRel);
       }
     }
+    // The bracket's AFTER identity spans the metadata collection + descent
+    // decisions too — a directory replaced during the walk fails closed.
+    verifyDirectoryBracket(absDir, undefined, before, directoryIdentityOrNull(absDir));
   }
   return { pattern: input.pattern, matches };
 }

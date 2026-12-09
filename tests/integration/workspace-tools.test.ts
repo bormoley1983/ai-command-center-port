@@ -28,6 +28,7 @@ import {
   rmSync,
   statSync,
   writeFileSync,
+  type Dirent,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -82,11 +83,18 @@ const toolsFsMock = vi.hoisted(() => ({
   swapFileOnOpen: new Set<string>(),
   swapDirOnReaddir: new Set<string>(),
   swapDirOnLstat: new Set<string>(),
+  // F4 review #4 (P1): replace the directory CONTAINING an entry when
+  // that entry's lstat runs — a directory swapped DURING the listing's
+  // metadata collection (the identity bracket now spans it, so this must
+  // fail closed; the old bracket — checked before the entry loop — missed
+  // exactly this window).
+  swapDirOnEntryLstat: new Set<string>(),
   swappedSuffixes: new Set<string>(),
 }));
 
 vi.mock('node:fs', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:fs')>();
+  const { dirname } = await import('node:path');
   const endsWithAny = (path: unknown, suffixes: Iterable<string>): boolean => {
     const text = String(path).replaceAll('\\', '/');
     for (const suffix of suffixes) {
@@ -124,6 +132,22 @@ vi.mock('node:fs', async (importOriginal) => {
       }
     }
   };
+  // F4 review #4 (P1): with `withFileTypes` the entry TYPE comes from
+  // the readdir result (a Dirent). The symlink/special kind fixtures must
+  // drive THAT path, so a matching entry's Dirent is replaced with a fake
+  // carrying the mocked type (the real Dirent is opaque — its type
+  // methods cannot be patched in place).
+  const fakeDirent = (name: string, kind: 'link' | 'other'): Dirent =>
+    ({
+      name,
+      isSymbolicLink: (): boolean => kind === 'link',
+      isDirectory: (): boolean => false,
+      isFile: (): boolean => false,
+      isBlockDevice: (): boolean => false,
+      isCharacterDevice: (): boolean => false,
+      isFIFO: (): boolean => false,
+      isSocket: (): boolean => false,
+    }) as unknown as Dirent;
   return {
     ...actual,
     readdirSync: ((target: unknown, options?: unknown) => {
@@ -131,7 +155,22 @@ vi.mock('node:fs', async (importOriginal) => {
       if (endsWithAny(target, toolsFsMock.throwReaddir)) {
         throw enoent();
       }
-      return (actual.readdirSync as (...args: unknown[]) => unknown)(target, options);
+      const result = (actual.readdirSync as (...args: unknown[]) => unknown)(target, options);
+      const opts = options as { withFileTypes?: boolean } | undefined;
+      if (opts?.withFileTypes === true && Array.isArray(result)) {
+        const text = String(target).replaceAll('\\', '/');
+        return (result as Dirent[]).map((dirent) => {
+          const entryText = `${text}/${dirent.name}`;
+          if (endsWithAny(entryText, toolsFsMock.symlinkSuffixes)) {
+            return fakeDirent(dirent.name, 'link');
+          }
+          if (endsWithAny(entryText, toolsFsMock.specialSuffixes)) {
+            return fakeDirent(dirent.name, 'other');
+          }
+          return dirent;
+        });
+      }
+      return result;
     }) as typeof actual.readdirSync,
     lstatSync: ((target: unknown, options?: unknown) => {
       if (endsWithAny(target, toolsFsMock.throwLstat)) {
@@ -169,6 +208,20 @@ vi.mock('node:fs', async (importOriginal) => {
           dev: real.dev,
           ino: real.ino,
         };
+      }
+      // F4 review #4 (P1): replace the directory CONTAINING the entry
+      // when an entry's lstat runs — a directory swapped DURING the
+      // listing's metadata collection (the identity bracket now spans
+      // enumeration + metadata, so this must fail closed).
+      const entryText = String(target).replaceAll('\\', '/');
+      for (const suffix of toolsFsMock.swapDirOnEntryLstat) {
+        const key = `entry:${suffix}`;
+        if (entryText.endsWith(suffix) && !toolsFsMock.swappedSuffixes.has(key)) {
+          toolsFsMock.swappedSuffixes.add(key);
+          const dir = dirname(entryText);
+          actual.renameSync(dir, `${dir}-swapped-aside`);
+          actual.mkdirSync(dir);
+        }
       }
       const lstatResult = (actual.lstatSync as (...args: unknown[]) => unknown)(target, options);
       swapDirOnce(target, toolsFsMock.swapDirOnLstat, 'lstat');
@@ -290,6 +343,7 @@ beforeEach(() => {
   toolsFsMock.swapFileOnOpen.clear();
   toolsFsMock.swapDirOnReaddir.clear();
   toolsFsMock.swapDirOnLstat.clear();
+  toolsFsMock.swapDirOnEntryLstat.clear();
   toolsFsMock.swappedSuffixes.clear();
   projectId = Number(
     app
@@ -1105,6 +1159,31 @@ describe('handle-verified file access (F4 review #4)', () => {
     toolsFsMock.swapDirOnLstat.add('src');
     expectStatus(
       () => listDirTool(makeCtx(), { role: 'worker', relPath: 'src' }),
+      403,
+      'identity-race',
+    );
+  });
+
+  it('fails closed when the directory is REPLACED during metadata collection (F4 review #4)', () => {
+    seedPlan({ frozen: true });
+    // The directory is replaced while the listing's per-entry metadata
+    // pass runs (an entry's lstat triggers the swap). The identity
+    // bracket now SPANS enumeration + metadata collection, so this must
+    // fail closed — the old bracket (checked before the entry loop) let
+    // a swap in exactly this window slip through.
+    toolsFsMock.swapDirOnEntryLstat.add('main.txt');
+    expectStatus(
+      () => listDirTool(makeCtx(), { role: 'worker', relPath: 'src' }),
+      403,
+      'identity-race',
+    );
+  });
+
+  it('fails closed when the search walk directory is replaced during metadata collection', () => {
+    seedPlan({ frozen: true });
+    toolsFsMock.swapDirOnEntryLstat.add('main.txt');
+    expectStatus(
+      () => searchTool(makeCtx(), { role: 'worker', pattern: 'main' }),
       403,
       'identity-race',
     );
