@@ -1190,4 +1190,37 @@ describe('runs-api wrappers (direct — endpoints without a panel control yet)',
     expect(headers['idempotency-key']).toBe('exec-key-1');
     expect(headers['x-csrf-token']).toBeDefined();
   });
+
+  it('decide forwards command-grant bindings in the decision body', async () => {
+    await decide('grant-key-1', 7, {
+      kind: 'command',
+      decision: 'grant',
+      expectedRunVersion: 4,
+      grant: {
+        commandId: 'cmd-uuid-1',
+        executable: '/workspace/run-7/bin/tool',
+        arguments: ['--flag', 'value'],
+        workingDirectory: 'workspace',
+        effectivePolicy: 'contained',
+      },
+    });
+    const call = apiCalls[0]!;
+    expect(call.url).toBe('/api/v1/runs/7/decisions');
+    expect(call.init?.method).toBe('POST');
+    expect(JSON.parse(String(call.init?.body))).toEqual({
+      kind: 'command',
+      decision: 'grant',
+      expectedRunVersion: 4,
+      grant: {
+        commandId: 'cmd-uuid-1',
+        executable: '/workspace/run-7/bin/tool',
+        arguments: ['--flag', 'value'],
+        workingDirectory: 'workspace',
+        effectivePolicy: 'contained',
+      },
+    });
+    const headers = call.init?.headers as Record<string, string>;
+    expect(headers['idempotency-key']).toBe('grant-key-1');
+    expect(headers['x-csrf-token']).toBeDefined();
+  });
 });

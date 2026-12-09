@@ -136,6 +136,20 @@ export interface PlanOutcome {
   duplicate: boolean;
 }
 
+/**
+ * Command-grant bindings (mirrors the server's `CommandGrantBindings`):
+ * a grant binds the EXACT planned command it authorizes — the gate
+ * re-validates these bindings against the payload at execute time, so a
+ * grant recorded for one command never authorizes a different one.
+ */
+export interface CommandGrantBindings {
+  commandId: string;
+  executable: string;
+  arguments: string[];
+  workingDirectory: string;
+  effectivePolicy: string;
+}
+
 export interface DecisionInput {
   kind: 'plan' | 'command' | 'acceptance';
   decision: string;
@@ -143,6 +157,8 @@ export interface DecisionInput {
   targetPlanRevision?: number;
   targetDigest?: string;
   reason?: string;
+  /** Required for a command `grant`; binds the grant to the exact command. */
+  grant?: CommandGrantBindings;
 }
 
 export interface DecisionOutcome {
