@@ -24,6 +24,8 @@
  * variant (`runIdempotentAsync`); every other mutation is synchronous
  * (`runIdempotent`).
  */
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type { AppDatabase } from '../db/database.js';
 import { CSRF_COOKIE_NAME, CSRF_HEADER_NAME, verifyCsrfToken } from '../auth/csrf.js';
@@ -51,6 +53,7 @@ import { invalidRunInputError, runNotFoundError } from '../runs/errors.js';
 import { loadProviderSettings, evaluateLocalOnlyRoute } from '../provider/settings.js';
 import { localOnlyDenialError, providerNotConfiguredError } from '../provider/errors.js';
 import type { RoleCallDeps } from '../provider/client.js';
+import { requestCommandApproval, executeRunCommand } from '../commands/orchestration.js';
 
 /** Body bounds (generous; the plan schema validates the semantics). */
 const MAX_GOAL_LENGTH = 2000;
@@ -74,6 +77,11 @@ export interface RunRoutesOptions {
   now?: () => Date;
   /** Injectable provider-call deps (tests: fetchImpl/timeoutMs/apiKey). */
   providerDeps?: RoleCallDeps;
+  /** Base directory under which per-run command workspaces are
+   *  materialized (F4.6a command execution). Defaults to a
+   *  re-materializable temp directory; a configured source is future
+   *  work. */
+  workspaceRoot?: string;
 }
 
 interface IdParams {
@@ -120,6 +128,14 @@ function parseIdParam(raw: string): number {
     throw invalidIdError(raw);
   }
   return id;
+}
+
+/** Fallback run-workspace base when none is configured: a
+ *  re-materializable temp directory (a configured source is future
+ *  work). Run workspaces are rebuilt from the project baseline, so a
+ *  lost base is recoverable. */
+function defaultRunWorkspaceRoot(): string {
+  return join(tmpdir(), 'acc-run-workspaces');
 }
 
 export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions): Promise<void> {
@@ -686,6 +702,136 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
         { now: opts.now },
       );
       return reply.code(200).send({ run: outcome.result, duplicate: outcome.duplicate });
+    },
+  );
+
+  // --- POST /api/v1/runs/:id/commands/:commandId/approval ------------------
+  // F4.6a command-request trigger: resolve the pre-approval display for a
+  // planned command + move the executing run to awaiting_command_approval.
+  // ASYNC (the gate context may run capability probes outside the writer
+  // transaction), so the ledger uses the claim-then-apply variant.
+  server.post<{
+    Body: { expectedStateVersion: number };
+    Params: { id: string; commandId: string };
+  }>(
+    '/api/v1/runs/:id/commands/:commandId/approval',
+    {
+      preHandler: guard,
+      schema: {
+        body: {
+          type: 'object' as const,
+          required: ['expectedStateVersion'] as const,
+          additionalProperties: false,
+          properties: {
+            expectedStateVersion: { type: 'integer', minimum: 0 },
+          },
+        },
+      },
+    },
+    async (request, reply: FastifyReply) => {
+      assertCsrf(request);
+      const key = idempotencyKeyHeader(request);
+      const actor = actorFor(request);
+      const runId = parseIdParam(request.params.id);
+      const commandId = request.params.commandId;
+      // Resource check first: an unknown run 404s before anything else.
+      const existing = getRun(db, runId);
+      if (existing === undefined) {
+        throw runNotFoundError(runId);
+      }
+      const body = request.body;
+      const outcome = await runIdempotentAsync(
+        db,
+        {
+          key,
+          resourceType: 'run.command.approval',
+          intent: { runId, commandId, expectedStateVersion: body.expectedStateVersion },
+          apply: () =>
+            requestCommandApproval(
+              db,
+              runId,
+              commandId,
+              { expectedStateVersion: body.expectedStateVersion },
+              {
+                workspaceRoot: opts.workspaceRoot ?? defaultRunWorkspaceRoot(),
+                actor,
+                now: opts.now,
+              },
+            ),
+        },
+        { now: opts.now },
+      );
+      return reply.code(200).send({ ...outcome.result, duplicate: outcome.duplicate });
+    },
+  );
+
+  // --- POST /api/v1/runs/:id/commands/:commandId/execute -------------------
+  // F4.6a post-grant execution: run an approved command through the gate in
+  // the run's materialized workspace. ASYNC (a process launch cannot run
+  // inside the writer transaction). Contained mode FAILS CLOSED without a
+  // verified containment adapter (the production default this milestone);
+  // unrestricted execution requires an explicit opt-in + acknowledgment.
+  server.post<{
+    Body: { unrestricted?: boolean; riskAcknowledgment?: string };
+    Params: { id: string; commandId: string };
+  }>(
+    '/api/v1/runs/:id/commands/:commandId/execute',
+    {
+      preHandler: guard,
+      schema: {
+        body: {
+          type: 'object' as const,
+          additionalProperties: false,
+          properties: {
+            unrestricted: { type: 'boolean' },
+            riskAcknowledgment: { type: 'string', minLength: 1, maxLength: MAX_REASON_LENGTH },
+          },
+        },
+      },
+    },
+    async (request, reply: FastifyReply) => {
+      assertCsrf(request);
+      const key = idempotencyKeyHeader(request);
+      const actor = actorFor(request);
+      const runId = parseIdParam(request.params.id);
+      const commandId = request.params.commandId;
+      const existing = getRun(db, runId);
+      if (existing === undefined) {
+        throw runNotFoundError(runId);
+      }
+      const body = request.body;
+      const outcome = await runIdempotentAsync(
+        db,
+        {
+          key,
+          resourceType: 'run.command.execute',
+          intent: {
+            runId,
+            commandId,
+            unrestricted: body.unrestricted ?? null,
+            riskAcknowledgment: body.riskAcknowledgment ?? null,
+          },
+          apply: () =>
+            executeRunCommand(
+              db,
+              runId,
+              commandId,
+              {
+                ...(body.unrestricted === undefined ? {} : { unrestricted: body.unrestricted }),
+                ...(body.riskAcknowledgment === undefined
+                  ? {}
+                  : { riskAcknowledgment: body.riskAcknowledgment }),
+              },
+              {
+                workspaceRoot: opts.workspaceRoot ?? defaultRunWorkspaceRoot(),
+                actor,
+                now: opts.now,
+              },
+            ),
+        },
+        { now: opts.now },
+      );
+      return reply.code(200).send({ ...outcome.result, duplicate: outcome.duplicate });
     },
   );
 }
