@@ -63,10 +63,34 @@ export function exclusionsForProject(privateDataDirDisplay: string): ProjectExcl
  * True when a relative path (forward slashes) contains an excluded
  * component at any depth. Used by the board presentation and, later, by
  * the F4 eligibility checks.
+ *
+ * F4 review P2 (gap 7): the VOLUME'S CASE RULES apply to the protected
+ * names — on a case-insensitive volume `.GIT`/`Node_Modules` are the
+ * same entries as their lowercase forms and must match too; on a
+ * case-sensitive volume the exact (lowercase) rules stand. Default: the
+ * platform default (case-insensitive on Windows); callers pass the
+ * probed volume rules.
  */
-export function isExcluded(relativePath: string, rules: readonly ExclusionRule[]): boolean {
+export function isExcluded(
+  relativePath: string,
+  rules: readonly ExclusionRule[],
+  caseRules: CaseRules = {},
+): boolean {
+  const caseSensitive = caseRules.caseSensitive ?? platformCaseSensitive();
+  const fold = (value: string): string => (caseSensitive ? value : value.toLowerCase());
   const parts = relativePath.replace(/\\/g, '/').split('/');
-  return parts.some((part) => rules.some((rule) => rule.component === part));
+  return parts.some((part) => rules.some((rule) => fold(rule.component) === fold(part)));
+}
+
+/** The volume's case-sensitivity rules for name matching. */
+export interface CaseRules {
+  /** True when the filesystem distinguishes case (POSIX default). */
+  caseSensitive?: boolean;
+}
+
+/** The platform's case-sensitivity default (case-insensitive on Windows). */
+function platformCaseSensitive(): boolean {
+  return process.platform !== 'win32';
 }
 
 /**
@@ -87,9 +111,10 @@ export function isExcluded(relativePath: string, rules: readonly ExclusionRule[]
  * - registry/credential config: .npmrc, .netrc, _netrc, .pypirc,
  *   .git-credentials, .htpasswd, credentials, credentials.json
  */
-export function isCredentialPath(relativePath: string): boolean {
+export function isCredentialPath(relativePath: string, caseRules: CaseRules = {}): boolean {
+  const caseSensitive = caseRules.caseSensitive ?? platformCaseSensitive();
   const parts = relativePath.replace(/\\/g, '/').split('/');
-  return parts.some(isCredentialComponent);
+  return parts.some((name) => isCredentialComponent(name, caseSensitive));
 }
 
 const CREDENTIAL_EXACT = new Set([
@@ -103,19 +128,25 @@ const CREDENTIAL_EXACT = new Set([
   'credentials.json',
 ]);
 
-function isCredentialComponent(name: string): boolean {
+function isCredentialComponent(name: string, caseSensitive: boolean): boolean {
+  // F4 review P2 (gap 7): apply the VOLUME'S CASE RULES to the
+  // credential names — on a case-insensitive volume `.ENV`/`.Env.Local`/
+  // `CREDENTIALS`/`.NPMRC` are the same files as their lowercase forms
+  // and must be excluded too; on a case-sensitive volume the exact
+  // (lowercase) rules stand.
+  const folded = caseSensitive ? name : name.toLowerCase();
   // Dotenv files: .env and any .env.<suffix> variant.
-  if (name === '.env' || name.startsWith('.env.')) {
+  if (folded === '.env' || folded.startsWith('.env.')) {
     return true;
   }
-  if (CREDENTIAL_EXACT.has(name)) {
+  if (CREDENTIAL_EXACT.has(folded)) {
     return true;
   }
-  // Private key / secret material by extension.
+  // Private key / secret material by extension (already case-insensitive).
   if (/\.(pem|key|p12|pfx|p8)$/i.test(name)) {
     return true;
   }
-  // Conventional SSH private key names.
+  // Conventional SSH private key names (already case-insensitive).
   if (/^id_(rsa|ed25519|ecdsa|dsa)(-sk)?$/i.test(name)) {
     return true;
   }

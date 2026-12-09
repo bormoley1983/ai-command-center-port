@@ -22,12 +22,123 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createHash } from 'node:crypto';
+
+/**
+ * F4 review P2 (gap 6): TOCTOU fixture for the re-verification pass —
+ * replace an already-visited EMPTY directory with a regular file
+ * DURING the path-set recheck (the second readdir of the root), so the
+ * capture walk saw a directory but the re-verification pass sees a
+ * file at the same path. The old digest-only re-verification returned
+ * on attempt 1 still recording the directory; the full-identity pass
+ * must catch the type swap and retry.
+ */
+const snapshotFsMock = vi.hoisted(() => ({
+  /**
+   * The path-set recheck interception: when the SECOND readdir of the
+   * root happens (the recheck), run `mutate` ONCE — the capture walk
+   * saw the old tree state, the re-verification pass will see the new
+   * one (deterministic TOCTOU, no timing dependence).
+   */
+  swap: null as null | { root: string; mutate: (rootPath: string) => void },
+  rootReaddirCount: 0,
+  swapDone: false,
+  /**
+   * F4 review P2 (gap 6): fake lstat facts for platform-unreachable
+   * states (the executable bit never sets via chmod on Windows). The
+   * fake is derived from the REAL stats with only the field under test
+   * overridden; `afterSwap` gates it to the re-verification pass.
+   */
+  lstatOverride: null as null | { suffix: string; afterSwap: boolean; mode?: number },
+  /**
+   * F4 review P2 (gap 6): force lstatSync/readFileSync to THROW for a
+   * suffix (the re-verification pass's vanished/unreadable catches —
+   * entries vanishing or becoming unreadable mid-capture cannot be
+   * scheduled against the real fs). `afterSwap` gates to the
+   * re-verification pass; `times` bounds the throws.
+   */
+  lstatThrow: null as null | { suffix: string; afterSwap: boolean; times: number },
+  readThrow: null as null | { suffix: string; afterSwap: boolean; times: number },
+}));
+
+vi.mock('node:fs', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs')>();
+  return {
+    ...actual,
+    readdirSync: ((target: unknown, options?: unknown) => {
+      const fixture = snapshotFsMock.swap;
+      if (fixture !== null && String(target) === fixture.root) {
+        snapshotFsMock.rootReaddirCount += 1;
+        if (snapshotFsMock.rootReaddirCount === 2 && !snapshotFsMock.swapDone) {
+          snapshotFsMock.swapDone = true;
+          // The path-set recheck is running: mutate the tree (the
+          // capture walk already saw the old state).
+          fixture.mutate(fixture.root);
+        }
+      }
+      return (actual.readdirSync as (...args: unknown[]) => unknown)(target, options);
+    }) as typeof actual.readdirSync,
+    lstatSync: ((target: unknown, options?: unknown) => {
+      const thrower = snapshotFsMock.lstatThrow;
+      if (
+        thrower !== null &&
+        String(target).endsWith(thrower.suffix) &&
+        (!thrower.afterSwap || snapshotFsMock.swapDone) &&
+        thrower.times > 0
+      ) {
+        thrower.times -= 1;
+        const error = new Error(`ENOENT: no such file or directory, lstat '${String(target)}'`);
+        (error as NodeJS.ErrnoException).code = 'ENOENT';
+        throw error;
+      }
+      const override = snapshotFsMock.lstatOverride;
+      const active =
+        override !== null &&
+        String(target).endsWith(override.suffix) &&
+        (!override.afterSwap || snapshotFsMock.swapDone);
+      if (!active) {
+        return (actual.lstatSync as (...args: unknown[]) => unknown)(target, options);
+      }
+      const stats = (actual.lstatSync as (...a: unknown[]) => import('node:fs').Stats)(
+        target,
+        options as never,
+      );
+      if (override?.mode === undefined) {
+        return stats;
+      }
+      // Derived from the REAL stats; only the field under test differs.
+      return {
+        isFile: (): boolean => stats.isFile(),
+        isDirectory: (): boolean => stats.isDirectory(),
+        isSymbolicLink: (): boolean => stats.isSymbolicLink(),
+        size: stats.size,
+        mode: override.mode,
+        mtimeMs: stats.mtimeMs,
+      };
+    }) as typeof actual.lstatSync,
+    readFileSync: ((target: unknown, options?: unknown) => {
+      const thrower = snapshotFsMock.readThrow;
+      if (
+        thrower !== null &&
+        String(target).endsWith(thrower.suffix) &&
+        (!thrower.afterSwap || snapshotFsMock.swapDone) &&
+        thrower.times > 0
+      ) {
+        thrower.times -= 1;
+        const error = new Error(`EACCES: permission denied, open '${String(target)}'`);
+        (error as NodeJS.ErrnoException).code = 'EACCES';
+        throw error;
+      }
+      return (actual.readFileSync as (...args: unknown[]) => unknown)(target, options);
+    }) as typeof actual.readFileSync,
+  };
+});
 import {
   existsSync,
   lstatSync,
   mkdirSync,
   readFileSync,
   rmSync,
+  statSync,
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
@@ -42,6 +153,7 @@ import {
   compareSnapshotToLive,
   getSnapshot,
   materializeBaseline,
+  minimalGitEnv,
   recordSnapshot,
   type SnapshotEntry,
 } from '../../src/server/workspace/snapshot.js';
@@ -70,6 +182,21 @@ let cardId: number;
 let runId: number;
 
 const DEPS = { now: (): Date => new Date('2026-12-07T12:00:00.000Z'), actor: 'owner' };
+
+/**
+ * Synchronous platform stub for platform-parity tests (the platform
+ * branch under test is chosen SYNCHRONOUSLY; async flows that re-check
+ * the platform across an await need the host's real branch).
+ */
+function withPlatformSync<T>(platform: NodeJS.Platform, fn: () => T): T {
+  const original = process.platform;
+  try {
+    Object.defineProperty(process, 'platform', { value: platform, configurable: true });
+    return fn();
+  } finally {
+    Object.defineProperty(process, 'platform', { value: original, configurable: true });
+  }
+}
 
 // Conditional child_process mock: the git-AVAILABILITY PROBE
 // (`git --version`) can be made to fail deterministically so the
@@ -123,6 +250,12 @@ beforeEach(() => {
   runMigrations(app, allMigrations);
   sandbox = createSandbox('acc-snapshot-');
   cpMockState.probeFails = false;
+  snapshotFsMock.swap = null;
+  snapshotFsMock.rootReaddirCount = 0;
+  snapshotFsMock.swapDone = false;
+  snapshotFsMock.lstatOverride = null;
+  snapshotFsMock.lstatThrow = null;
+  snapshotFsMock.readThrow = null;
   projectId = Number(
     app
       .statement(
@@ -320,13 +453,207 @@ describe('captureBaseline — eligible live files', () => {
           maxAttempts: 2,
           onBeforeHash: (relPath) => {
             if (relPath === 'README.md') {
-              writeFileSync(join(fixture.path, 'README.md'), `unstable ${Math.random()}`);
+              // DETERMINISTIC instability: grow the file by a fixed
+              // delta on EVERY call, so the stat-hash-stat size drift
+              // ALWAYS fires. A same-size rewrite can slip past the
+              // size comparison, and on Windows the file-time clock
+              // granularity (~15ms) can make mtimeMs equal too — a
+              // probabilistic forcing mechanism (e.g. random content
+              // of varying length) would let an attempt settle and
+              // the capture return a consistent snapshot instead of
+              // failing with the typed 409.
+              const abs = join(fixture.path, 'README.md');
+              writeFileSync(abs, 'x'.repeat(statSync(abs).size + 64));
             }
           },
         }),
       409,
       'never mix',
     );
+  });
+
+  it('re-verifies the COMPLETE identity: a directory replaced by a file mid-capture retries (F4 review P2, gap 6)', () => {
+    const fixture = createNonGitProject(sandbox);
+    mkdirSync(join(fixture.path, 'emptydir'));
+    // The swap fires during the path-set recheck (the second readdir of
+    // the root): the capture walk saw an EMPTY DIRECTORY, the
+    // re-verification pass sees a regular file at the same path. The
+    // old digest-only pass re-hashed regular files only and returned on
+    // attempt 1 still recording the directory; the full-identity pass
+    // must catch the type swap and retry.
+    snapshotFsMock.swap = {
+      root: fixture.path,
+      mutate: (rootPath) => {
+        rmSync(join(rootPath, 'emptydir'), { recursive: true, force: true });
+        writeFileSync(join(rootPath, 'emptydir'), 'now-a-file');
+      },
+    };
+    const result = captureBaseline(fixture.path);
+    expect(result.attempts).toBe(2);
+    expect(entryFor(result.entries, 'emptydir')?.identity.kind).toBe('file');
+  });
+
+  it('re-verifies the COMPLETE identity: a FILE replaced by a directory mid-capture retries (F4 review P2, gap 6)', () => {
+    const fixture = createNonGitProject(sandbox);
+    // 'README.md' is captured as a file; during the recheck it becomes
+    // a directory — the re-verification pass must see the type change
+    // (the old pass compared digests of regular files only).
+    snapshotFsMock.swap = {
+      root: fixture.path,
+      mutate: (rootPath) => {
+        rmSync(join(rootPath, 'README.md'), { recursive: true, force: true });
+        mkdirSync(join(rootPath, 'README.md'));
+      },
+    };
+    const result = captureBaseline(fixture.path);
+    expect(result.attempts).toBe(2);
+    expect(entryFor(result.entries, 'README.md')?.identity.kind).toBe('directory');
+  });
+
+  it('re-verifies the COMPLETE identity: a vanished entry retries via the path-set recheck (F4 review P2, gap 6)', () => {
+    const fixture = createNonGitProject(sandbox);
+    snapshotFsMock.swap = {
+      root: fixture.path,
+      mutate: (rootPath) => {
+        rmSync(join(rootPath, 'README.md'), { force: true });
+      },
+    };
+    // The entry is gone by the path-set recheck (the captured set and
+    // the settled set disagree): the capture retries; the second pass
+    // records the tree WITHOUT the vanished file.
+    const result = captureBaseline(fixture.path);
+    expect(result.attempts).toBe(2);
+    expect(entryFor(result.entries, 'README.md')).toBeUndefined();
+  });
+
+  it('re-verifies the COMPLETE identity: a size change retries (F4 review P2, gap 6)', () => {
+    const fixture = createNonGitProject(sandbox);
+    snapshotFsMock.swap = {
+      root: fixture.path,
+      mutate: (rootPath) => {
+        writeFileSync(join(rootPath, 'README.md'), 'grown content beyond the original size');
+      },
+    };
+    const result = captureBaseline(fixture.path);
+    expect(result.attempts).toBe(2);
+  });
+
+  it('re-verifies the COMPLETE identity: a same-size content change retries via the digest (F4 review P2, gap 6)', () => {
+    const fixture = createNonGitProject(sandbox);
+    const originalLength = readFileSync(join(fixture.path, 'README.md')).length;
+    // Same LENGTH, different content: the size check passes, the
+    // digest check must catch it.
+    snapshotFsMock.swap = {
+      root: fixture.path,
+      mutate: (rootPath) => {
+        writeFileSync(join(rootPath, 'README.md'), 'X'.repeat(originalLength));
+      },
+    };
+    const result = captureBaseline(fixture.path);
+    expect(result.attempts).toBe(2);
+    const readme = entryFor(result.entries, 'README.md');
+    expect(readme?.identity.digest).toBe(
+      createHash('sha256').update('X'.repeat(originalLength)).digest('hex'),
+    );
+  });
+
+  it('re-verifies the COMPLETE identity: an executable-bit change retries (F4 review P2, gap 6, faked mode)', () => {
+    const fixture = createNonGitProject(sandbox);
+    // The executable bit never sets via chmod on Windows — the fake
+    // lstat facts carry it (derived from the real stats; only the mode
+    // is overridden), gated to the re-verification pass.
+    snapshotFsMock.lstatOverride = { suffix: 'README.md', afterSwap: true, mode: 0o755 };
+    snapshotFsMock.swap = { root: fixture.path, mutate: () => {} }; // trigger point only
+    const result = captureBaseline(fixture.path);
+    expect(result.attempts).toBe(2);
+    // The second pass recorded the CURRENT (executable) state.
+    expect(entryFor(result.entries, 'README.md')?.identity.executable).toBe(true);
+  });
+
+  it('threads the volume case rules through capture (F4 review P2, gap 7)', () => {
+    // An explicit-case-rules capture exercises the case-rules
+    // construction branch (the platform default covers the other side).
+    const fixture = createNonGitProject(sandbox);
+    const result = captureBaseline(fixture.path, { caseSensitive: true });
+    expect(result.entries.length).toBeGreaterThan(0);
+  });
+
+  it('excludes credential paths from expected-path markers (F4 review P2, gap 7)', () => {
+    // Credential expected paths are excluded from eligibility entirely
+    // — no absent marker either way (case-folded on an insensitive
+    // volume: `.ENV` === `.env`).
+    const fixture = createNonGitProject(sandbox);
+    const result = captureBaseline(fixture.path, {
+      expectedPaths: ['.env', '.ENV', 'src/missing.ts'],
+      caseSensitive: false,
+    });
+    expect(entryFor(result.entries, '.env')).toBeUndefined();
+    expect(entryFor(result.entries, '.ENV')).toBeUndefined();
+    // A non-credential absent expected path still gets its marker.
+    expect(entryFor(result.entries, 'src/missing.ts')?.identity.kind).toBe('absent');
+  });
+
+  it('re-verifies the COMPLETE identity: an entry that vanishes at re-verification retries (F4 review P2, gap 6)', () => {
+    const fixture = createNonGitProject(sandbox);
+    // The entry is GONE by the re-verification pass (lstat throws):
+    // the capture retries. (The real-fs vanish test above covers the
+    // path-set recheck; this covers the re-verification lstat catch.)
+    // times:2 — the FIRST active lstat is walkPathSet's (the path-set
+    // recheck lstats every path; the throw there is absorbed — the
+    // path stays in the settled set); the SECOND is the re-verification
+    // pass's, which must see the entry as gone.
+    snapshotFsMock.lstatThrow = { suffix: 'README.md', afterSwap: true, times: 2 };
+    snapshotFsMock.swap = { root: fixture.path, mutate: () => {} }; // trigger point only
+    const result = captureBaseline(fixture.path);
+    expect(result.attempts).toBe(2);
+  });
+
+  it('re-verifies the COMPLETE identity: an unreadable entry at re-verification retries (F4 review P2, gap 6)', () => {
+    const fixture = createNonGitProject(sandbox);
+    // The file becomes UNREADABLE by the re-verification pass (the
+    // digest read throws): the capture retries.
+    snapshotFsMock.readThrow = { suffix: 'README.md', afterSwap: true, times: 1 };
+    snapshotFsMock.swap = { root: fixture.path, mutate: () => {} }; // trigger point only
+    const result = captureBaseline(fixture.path);
+    expect(result.attempts).toBe(2);
+  });
+
+  it('re-verifies LINK entries: a link replaced by a file retries (F4 review P2, gap 6)', () => {
+    if (process.platform === 'win32') {
+      // Symlinks need privileges on Windows; the link re-verification
+      // is covered by the POSIX run (the CI matrix covers both).
+      return;
+    }
+    const fixture = createNonGitProject(sandbox);
+    symlinkSync('src/main.txt', join(fixture.path, 'link.txt'));
+    snapshotFsMock.swap = {
+      root: fixture.path,
+      mutate: (rootPath) => {
+        rmSync(join(rootPath, 'link.txt'), { force: true });
+        writeFileSync(join(rootPath, 'link.txt'), 'now-a-file');
+      },
+    };
+    const result = captureBaseline(fixture.path);
+    expect(result.attempts).toBe(2);
+    expect(entryFor(result.entries, 'link.txt')?.identity.kind).toBe('file');
+  });
+
+  it('re-verifies LINK entries: a changed link target retries (F4 review P2, gap 6)', () => {
+    if (process.platform === 'win32') {
+      return;
+    }
+    const fixture = createNonGitProject(sandbox);
+    symlinkSync('src/main.txt', join(fixture.path, 'link.txt'));
+    snapshotFsMock.swap = {
+      root: fixture.path,
+      mutate: (rootPath) => {
+        rmSync(join(rootPath, 'link.txt'), { force: true });
+        symlinkSync('README.md', join(rootPath, 'link.txt')); // DIFFERENT target
+      },
+    };
+    const result = captureBaseline(fixture.path);
+    expect(result.attempts).toBe(2);
+    expect(entryFor(result.entries, 'link.txt')?.identity.target).toBe('README.md');
   });
 });
 
@@ -487,6 +814,81 @@ describe('materializeBaseline — reported private copy', () => {
       409,
       'verification failed',
     );
+  });
+
+  it('verification checks the COMPLETE identity: a size mismatch fails (F4 review P2, gap 6)', () => {
+    const fixture = createNonGitProject(sandbox);
+    const captured = captureBaseline(fixture.path);
+    // A TAMPERED snapshot identity (wrong size): the materialized
+    // content is fine, but verification must reject the mismatch —
+    // the bytes-only check would have passed it.
+    const entries = captured.entries.map((entry) =>
+      entry.relPath === 'README.md'
+        ? { ...entry, identity: { ...entry.identity, size: (entry.identity.size ?? 0) + 1 } }
+        : entry,
+    );
+    const targetDir = join(sandbox.root, 'materialized');
+    expectStatus(
+      () => materializeBaseline(fixture.path, entries, { targetDir, gitDetected: false }),
+      409,
+      'size mismatch',
+    );
+  });
+
+  it('verification checks the COMPLETE identity: an executable-metadata mismatch fails (F4 review P2, gap 6)', () => {
+    const fixture = createNonGitProject(sandbox);
+    const captured = captureBaseline(fixture.path);
+    // A TAMPERED snapshot identity (claims executable): the materialized
+    // file is NOT executable (the fixture never sets the bit; the copy
+    // does not invent it) — verification must reject the metadata
+    // mismatch (the bytes-only check would have passed it).
+    const entries = captured.entries.map((entry) =>
+      entry.relPath === 'README.md'
+        ? { ...entry, identity: { ...entry.identity, executable: true } }
+        : entry,
+    );
+    const targetDir = join(sandbox.root, 'materialized');
+    expectStatus(
+      () => materializeBaseline(fixture.path, entries, { targetDir, gitDetected: false }),
+      409,
+      'executable metadata mismatch',
+    );
+  });
+
+  it('verification skips "other" entries (recorded as-is, not verifiable by content) (F4 review P2, gap 6)', () => {
+    const fixture = createNonGitProject(sandbox);
+    const captured = captureBaseline(fixture.path);
+    // An "other" entry (a FIFO/socket/device — never hashable): both
+    // materialization and verification skip it; the tree verifies.
+    const entries: SnapshotEntry[] = [
+      ...captured.entries,
+      { relPath: 'some/socket', identity: { kind: 'other' } },
+    ];
+    const targetDir = join(sandbox.root, 'materialized');
+    const result = materializeBaseline(fixture.path, entries, { targetDir, gitDetected: false });
+    expect(result.verified).toBe(true);
+    expect(existsSync(join(targetDir, 'some', 'socket'))).toBe(false);
+  });
+
+  it('minimalGitEnv uses the Windows allow-list on Windows platforms (parity)', () => {
+    // Coverage parity (F4 review): the win32 arm of the allow-list (and
+    // the NUL null-device) must execute on EVERY platform. Caller
+    // GIT_*/ambient variables never leak into the credential-free
+    // identity.
+    process.env.MYAPP_PARENT_ONLY = 'parent-value';
+    process.env.GIT_AUTHOR_NAME = 'caller-name';
+    try {
+      const env = withPlatformSync('win32', () => minimalGitEnv());
+      expect(env.MYAPP_PARENT_ONLY).toBeUndefined();
+      expect(env.GIT_AUTHOR_NAME).toBe('AI Command Center');
+      expect(typeof env.PATH).toBe('string');
+      // The null device is NUL on Windows (the branch under test).
+      expect(env.GIT_CONFIG_GLOBAL).toBe('NUL');
+      expect(env.GIT_CONFIG_SYSTEM).toBe('NUL');
+    } finally {
+      delete process.env.MYAPP_PARENT_ONLY;
+      delete process.env.GIT_AUTHOR_NAME;
+    }
   });
 
   it('materializes symlink entries as symlinks (POSIX)', () => {

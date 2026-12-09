@@ -244,7 +244,7 @@ export function resolveToolPath(
 
   // --- protected components (exclusion policy) --------------------------
   const normalizedRel = parts.join('/');
-  if (isExcluded(normalizedRel, guard.exclusionRules)) {
+  if (isExcluded(normalizedRel, guard.exclusionRules, { caseSensitive: guard.caseSensitive })) {
     return refusal('protected-path', `path contains an excluded (protected) component: ${relPath}`);
   }
 

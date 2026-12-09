@@ -533,7 +533,9 @@ export function listDirTool(
   const entries: ListEntry[] = [];
   for (const name of names) {
     const entryRel = dirRel === '' ? name : `${dirRel}/${name}`;
-    if (isExcluded(entryRel, ctx.guard.exclusionRules)) {
+    if (
+      isExcluded(entryRel, ctx.guard.exclusionRules, { caseSensitive: ctx.guard.caseSensitive })
+    ) {
       continue;
     }
     // F4 review #5 (P2): scope-filter EVERY returned entry — the root
@@ -658,7 +660,9 @@ export function searchTool(
     verifyDirectoryBracket(absDir, undefined, before, directoryIdentityOrNull(absDir));
     for (const name of names) {
       const entryRel = relDir === '' ? name : `${relDir}/${name}`;
-      if (isExcluded(entryRel, ctx.guard.exclusionRules)) {
+      if (
+        isExcluded(entryRel, ctx.guard.exclusionRules, { caseSensitive: ctx.guard.caseSensitive })
+      ) {
         continue;
       }
       let stats;

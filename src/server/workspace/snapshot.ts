@@ -84,6 +84,7 @@ import {
   DEFAULT_EXCLUSIONS,
   isCredentialPath,
   isExcluded,
+  type CaseRules,
   type ExclusionRule,
 } from './exclusions.js';
 import {
@@ -144,6 +145,14 @@ export interface CaptureDeps {
   expectedPaths?: readonly string[];
   /** Exclusion rules (default: the F2 static policy + private data dir). */
   exclusionRules?: readonly ExclusionRule[];
+  /**
+   * The volume's case-sensitivity rules for exclusion + credential
+   * matching (F4 review P2, gap 7): on a case-insensitive volume the
+   * protected/credential names fold case (`.ENV` === `.env`). Default:
+   * the platform default (case-insensitive on Windows); orchestration
+   * passes the probed volume rules.
+   */
+  caseSensitive?: boolean;
   /** Injectable clock. */
   now?: () => Date;
   /**
@@ -181,6 +190,7 @@ interface WalkOutcome {
 function captureOnce(
   root: string,
   rules: readonly ExclusionRule[],
+  caseRules: CaseRules,
   hooks: {
     onEntryCaptured?: (relPath: string) => void;
     onBeforeHash?: (relPath: string) => void;
@@ -203,7 +213,7 @@ function captureOnce(
     }
     for (const name of names) {
       const relPath = relDir === '' ? name : `${relDir}/${name}`;
-      if (isExcluded(relPath, rules) || isCredentialPath(relPath)) {
+      if (isExcluded(relPath, rules, caseRules) || isCredentialPath(relPath, caseRules)) {
         continue;
       }
       const absPath = join(root, relPath);
@@ -228,13 +238,23 @@ function captureOnce(
         entries.push({ relPath, identity: { kind: 'directory' } });
         stack.push(relPath);
       } else if (stats.isFile()) {
-        // Race policy: stat-hash-stat. A size/mtime drift across the
-        // hash marks the capture unstable (the whole capture retries).
+        // Race policy: stat-hash-stat. A size/mtime/kind/exec drift
+        // across the hash marks the capture unstable (the whole
+        // capture retries). F4 review P2 (gap 6): the comparison
+        // covers the COMPLETE supported file identity — kind and
+        // executable bit included (a file swapped for a directory or
+        // a chmod mid-window is drift too).
         const before = statSync(absPath);
         hooks.onBeforeHash?.(relPath);
         const { digest, size } = hashFile(absPath);
         const after = statSync(absPath);
-        if (before.size !== after.size || before.mtimeMs !== after.mtimeMs) {
+        if (
+          before.size !== after.size ||
+          before.mtimeMs !== after.mtimeMs ||
+          !before.isFile() ||
+          !after.isFile() ||
+          (before.mode & 0o111) !== (after.mode & 0o111)
+        ) {
           unstable = true;
         }
         entries.push({
@@ -257,7 +277,11 @@ function captureOnce(
 }
 
 /** Path-set recheck: a cheap second walk collecting only relPaths. */
-function walkPathSet(root: string, rules: readonly ExclusionRule[]): Set<string> {
+function walkPathSet(
+  root: string,
+  rules: readonly ExclusionRule[],
+  caseRules: CaseRules,
+): Set<string> {
   const paths = new Set<string>();
   const stack: string[] = [''];
   while (stack.length > 0) {
@@ -271,7 +295,7 @@ function walkPathSet(root: string, rules: readonly ExclusionRule[]): Set<string>
     }
     for (const name of names) {
       const relPath = relDir === '' ? name : `${relDir}/${name}`;
-      if (isExcluded(relPath, rules) || isCredentialPath(relPath)) {
+      if (isExcluded(relPath, rules, caseRules) || isCredentialPath(relPath, caseRules)) {
         continue;
       }
       paths.add(relPath);
@@ -302,9 +326,14 @@ export function captureBaseline(root: string, deps: CaptureDeps = {}): CaptureRe
   // direction (registration.ts), so app-private artifacts cannot exist
   // under a registered project root.
   const rules = deps.exclusionRules ?? DEFAULT_EXCLUSIONS;
+  // F4 review P2 (gap 7): the volume's case rules for exclusion +
+  // credential matching (default: the platform default — case-
+  // insensitive on Windows, where `.ENV` === `.env`).
+  const caseRules: CaseRules =
+    deps.caseSensitive !== undefined ? { caseSensitive: deps.caseSensitive } : {};
 
   for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
-    const { entries, unstable } = captureOnce(root, rules, {
+    const { entries, unstable } = captureOnce(root, rules, caseRules, {
       ...(deps.onEntryCaptured !== undefined ? { onEntryCaptured: deps.onEntryCaptured } : {}),
       ...(deps.onBeforeHash !== undefined ? { onBeforeHash: deps.onBeforeHash } : {}),
     });
@@ -313,29 +342,64 @@ export function captureBaseline(root: string, deps: CaptureDeps = {}): CaptureRe
     }
     // Path-set stability: the tree must not have gained/lost entries
     // during the hashing pass (a cheap second walk, paths only).
-    const settled = walkPathSet(root, rules);
+    const settled = walkPathSet(root, rules, caseRules);
     const captured = new Set(entries.map((entry) => entry.relPath));
     const mixed =
       settled.size !== captured.size || [...settled].some((path) => !captured.has(path));
     if (mixed) {
       continue;
     }
-    // F4 review P2 (gap 4): the per-file stat-hash-stat only catches a
-    // change to the file BEING hashed. A file edited after its own hash
-    // window (while a LATER file is captured) keeps a stale digest that
-    // the path-set recheck (names only) cannot see. Re-hash every
-    // captured file and compare digests: any drift means the capture
-    // mixed two live states -> retry the WHOLE capture ("do not mix
-    // snapshots").
+    // F4 review P2 (gap 4 + gap 6): the per-file stat-hash-stat only
+    // catches a change to the file BEING hashed, and the original
+    // re-verification pass re-hashed REGULAR FILES ONLY — a directory
+    // replaced by a file (or a file by a directory) at an already-
+    // visited path keeps the same NAME (the path-set recheck cannot
+    // see it) and a different KIND; the old pass recorded the stale
+    // kind. Re-verify the COMPLETE supported identity of every
+    // captured entry: kind, size, executable bit and digest (files),
+    // kind (directories), link target (links). Any drift means the
+    // capture mixed two live states -> retry the WHOLE capture ("do
+    // not mix snapshots").
     const drifted = entries.some((entry) => {
-      if (entry.identity.kind !== 'file') {
-        return false;
-      }
+      const absPath = join(root, entry.relPath);
+      let stats;
       try {
-        return hashFile(join(root, entry.relPath)).digest !== entry.identity.digest;
+        stats = lstatSync(absPath);
       } catch {
-        return true; // vanished/unreadable since the hash: unstable
+        return true; // vanished since the hash: unstable
       }
+      const identity = entry.identity;
+      if (identity.kind === 'file') {
+        if (!stats.isFile()) {
+          return true; // type changed (file -> directory/link/other)
+        }
+        if (stats.size !== identity.size) {
+          return true; // size changed
+        }
+        if (((stats.mode & 0o111) !== 0) !== (identity.executable ?? false)) {
+          return true; // executable bit changed
+        }
+        try {
+          return hashFile(absPath).digest !== identity.digest;
+        } catch {
+          return true; // unreadable since the hash: unstable
+        }
+      }
+      if (identity.kind === 'directory') {
+        return !stats.isDirectory();
+      }
+      if (identity.kind === 'link') {
+        if (!stats.isSymbolicLink()) {
+          return true;
+        }
+        try {
+          return readlinkSync(absPath) !== (identity.target ?? '');
+        } catch {
+          return true;
+        }
+      }
+      // 'other': must still be neither file, directory, nor link.
+      return stats.isFile() || stats.isDirectory() || stats.isSymbolicLink();
     });
     if (drifted) {
       continue;
@@ -346,7 +410,7 @@ export function captureBaseline(root: string, deps: CaptureDeps = {}): CaptureRe
       const normalized = expected.replace(/\\/g, '/');
       // Credential paths are excluded from eligibility entirely — no
       // marker either way (they are never captured, never materialized).
-      if (isCredentialPath(normalized)) {
+      if (isCredentialPath(normalized, caseRules)) {
         continue;
       }
       if (!captured.has(normalized)) {
@@ -387,8 +451,11 @@ export interface MaterializeResult {
  * gpgsign from the user's config), deterministic C-locale output, and
  * a deterministic credential-free identity. Caller GIT_* environment
  * and credential variables NEVER reach these operations.
+ *
+ * Exported for direct platform-parity testing (the win32 allow-list
+ * arm must execute on every platform, not only on Windows).
  */
-function minimalGitEnv(): NodeJS.ProcessEnv {
+export function minimalGitEnv(): NodeJS.ProcessEnv {
   const allow = new Set(
     process.platform === 'win32'
       ? [
@@ -556,9 +623,20 @@ function verifyMaterialized(targetDir: string, entries: SnapshotEntry[]): void {
       if (!stats.isFile()) {
         throw snapshotVerifyError(entry.relPath, 'expected a file');
       }
+      // F4 review P2 (gap 6): verify the COMPLETE supported identity —
+      // content digest AND size AND executable metadata (the old check
+      // verified bytes only; a materialized file with the wrong exec
+      // bit or size passed).
       const { digest } = hashFile(abs);
       if (digest !== identity.digest) {
         throw snapshotVerifyError(entry.relPath, 'content digest mismatch');
+      }
+      if (identity.size !== undefined && stats.size !== identity.size) {
+        throw snapshotVerifyError(entry.relPath, 'size mismatch');
+      }
+      const executableNow = (stats.mode & 0o111) !== 0;
+      if (executableNow !== (identity.executable ?? false)) {
+        throw snapshotVerifyError(entry.relPath, 'executable metadata mismatch');
       }
     } else if (identity.kind === 'directory') {
       if (!stats.isDirectory()) {
@@ -825,11 +903,16 @@ export function compareSnapshotToLive(
   app: AppDatabase,
   operationId: string,
   root: string,
-  deps: { now?: () => Date; exclusionRules?: readonly ExclusionRule[] } = {},
+  deps: {
+    now?: () => Date;
+    exclusionRules?: readonly ExclusionRule[];
+    caseSensitive?: boolean;
+  } = {},
 ): SnapshotComparison {
   const snapshot = getSnapshot(app, operationId);
   const live = captureBaseline(root, {
     ...(deps.exclusionRules !== undefined ? { exclusionRules: deps.exclusionRules } : {}),
+    ...(deps.caseSensitive !== undefined ? { caseSensitive: deps.caseSensitive } : {}),
     ...(deps.now !== undefined ? { now: deps.now } : {}),
   });
   const liveByPath = new Map(live.entries.map((entry) => [entry.relPath, entry.identity]));

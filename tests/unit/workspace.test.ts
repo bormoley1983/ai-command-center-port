@@ -15,6 +15,7 @@ import { canonicalizePath, pathsEqual, pathsOverlap } from '../../src/server/wor
 import {
   DEFAULT_EXCLUSIONS,
   exclusionsForProject,
+  isCredentialPath,
   isExcluded,
 } from '../../src/server/workspace/exclusions.js';
 import {
@@ -165,6 +166,47 @@ describe('exclusion policy', () => {
     expect(exclusions.static).toEqual(DEFAULT_EXCLUSIONS);
     expect(exclusions.privateData.component).toBe('/var/acc/data');
     expect(exclusions.privateData.reason).toBe('Application private data directory');
+  });
+
+  it('folds case on case-insensitive volumes (F4 review P2, gap 7)', () => {
+    // On a case-insensitive volume `.GIT`/`Node_Modules` ARE the same
+    // entries as their lowercase forms — protected names fold case.
+    expect(isExcluded('.GIT/config', DEFAULT_EXCLUSIONS, { caseSensitive: false })).toBe(true);
+    expect(
+      isExcluded('src/Node_Modules/pkg.js', DEFAULT_EXCLUSIONS, { caseSensitive: false }),
+    ).toBe(true);
+    // Credential names fold case too: dotenv variants, exact names.
+    expect(isCredentialPath('.ENV', { caseSensitive: false })).toBe(true);
+    expect(isCredentialPath('config/.Env.Local', { caseSensitive: false })).toBe(true);
+    expect(isCredentialPath('.NPMRC', { caseSensitive: false })).toBe(true);
+    expect(isCredentialPath('CREDENTIALS', { caseSensitive: false })).toBe(true);
+    expect(isCredentialPath('creds/credentials.JSON', { caseSensitive: false })).toBe(true);
+  });
+
+  it('keeps exact matching on case-sensitive volumes', () => {
+    // On a case-sensitive volume `.GIT` is a DIFFERENT entry — the
+    // exact (lowercase) rules stand.
+    expect(isExcluded('.GIT/config', DEFAULT_EXCLUSIONS, { caseSensitive: true })).toBe(false);
+    expect(isExcluded('.git/config', DEFAULT_EXCLUSIONS, { caseSensitive: true })).toBe(true);
+    expect(isCredentialPath('.ENV', { caseSensitive: true })).toBe(false);
+    expect(isCredentialPath('.env', { caseSensitive: true })).toBe(true);
+    // Extension/SSH-name rules carry /i by nature: case-insensitive on
+    // BOTH volume rules.
+    expect(isCredentialPath('keys/server.PEM', { caseSensitive: true })).toBe(true);
+    expect(isCredentialPath('keys/ID_RSA', { caseSensitive: true })).toBe(true);
+  });
+
+  it('defaults to the platform volume rules', () => {
+    // No explicit rules: the platform default applies (case-
+    // insensitive on Windows, case-sensitive elsewhere).
+    withPlatform('win32', () => {
+      expect(isExcluded('.GIT/config', DEFAULT_EXCLUSIONS)).toBe(true);
+      expect(isCredentialPath('.ENV')).toBe(true);
+    });
+    withPlatform('linux', () => {
+      expect(isExcluded('.GIT/config', DEFAULT_EXCLUSIONS)).toBe(false);
+      expect(isCredentialPath('.ENV')).toBe(false);
+    });
   });
 });
 
