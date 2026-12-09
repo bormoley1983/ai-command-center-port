@@ -107,6 +107,25 @@ export function reservationConflictError(runId: number, holderRunId: number): Wo
   );
 }
 
+/**
+ * F4 review #8 (P2): the run's held reservation is owned by a DIFFERENT
+ * (live or unknown) service instance. Idempotent re-acquisition is only
+ * for the SAME verified instance (the recorded `owner_pid`); an
+ * ownership transfer requires the explicit reconciliation step
+ * (reconcileReservationOwnership). Typed 409.
+ */
+export function reservationOwnershipError(
+  reservationId: number,
+  ownerId: number | null,
+  requesterPid: number,
+): WorkspaceError {
+  const owner = ownerId === null ? 'an unknown (pre-v9) owner' : `process ${String(ownerId)}`;
+  return new WorkspaceError(
+    409,
+    `Reservation ${String(reservationId)} for this run is owned by ${owner}; process ${String(requesterPid)} cannot re-acquire it — ownership transfer requires explicit reconciliation (reconcileReservationOwnership).`,
+  );
+}
+
 /** A named verification resource is held by another reservation. */
 export function resourceConflictError(name: string, holderReservationId: number): WorkspaceError {
   return new WorkspaceError(

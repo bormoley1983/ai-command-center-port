@@ -38,6 +38,7 @@ import {
   invalidReservationError,
   reservationConflictError,
   reservationNotFoundError,
+  reservationOwnershipError,
   resourceConflictError,
 } from './errors.js';
 
@@ -188,9 +189,19 @@ export function acquireReservation(
       .get(input.projectId);
     if (existing !== undefined) {
       if (existing.run_id === input.runId) {
-        // Idempotent re-acquire by the SAME run: return the existing
-        // reservation (retries preserve prior outcomes).
-        return toReservation(existing);
+        // F4 review #8 (P2): idempotent re-acquisition is ONLY for the
+        // SAME verified service instance (the recorded owner_pid). A
+        // DIFFERENT live instance — or an unknown pre-v9 owner —
+        // re-acquiring the same run's hold is an OWNERSHIP TRANSFER:
+        // refuse it. The old behavior silently handed the hold to any
+        // caller presenting the same run id, so a second service could
+        // reuse a live reservation. The explicit reconciliation step
+        // (reconcileReservationOwnership) is the only transfer path.
+        const requesterPid = deps.pid ?? process.pid;
+        if (existing.owner_pid === requesterPid) {
+          return toReservation(existing);
+        }
+        throw reservationOwnershipError(existing.id, existing.owner_pid, requesterPid);
       }
       throw reservationConflictError(input.runId, existing.run_id);
     }
@@ -273,6 +284,43 @@ export function releaseReservation(
         )
         .run(now, reservationId);
     }
+    const updated = app
+      .statement<ReservationRow>(`SELECT ${RESERVATION_COLUMNS} FROM reservations WHERE id = ?`)
+      .get(reservationId);
+    return toReservation(updated!);
+  });
+}
+
+/**
+ * F4 review #8 (P2): the EXPLICIT ownership-transfer (reconciliation)
+ * step. A held reservation is owned by the verified service instance
+ * that acquired it (`owner_pid`); a DIFFERENT instance re-acquiring the
+ * same run's hold is REFUSED by acquireReservation. This is the
+ * deliberate, audited handoff: the reservation must be HELD, and
+ * ownership moves to the new owner process. (A DEAD owner's hold is a
+ * different case — startup reconciliation marks it stale and a fresh
+ * acquisition creates a new reservation; this is for a live handoff.)
+ */
+export function reconcileReservationOwnership(
+  app: AppDatabase,
+  reservationId: number,
+  input: { newOwnerPid: number },
+): ReservationRecord {
+  return withWriteTransaction(app, () => {
+    const row = app
+      .statement<ReservationRow>(`SELECT ${RESERVATION_COLUMNS} FROM reservations WHERE id = ?`)
+      .get(reservationId);
+    if (row === undefined) {
+      throw reservationNotFoundError(reservationId);
+    }
+    if (row.state !== 'held') {
+      throw invalidReservationError(
+        `reservation ${String(reservationId)} is ${row.state}; ownership reconciles a HELD reservation`,
+      );
+    }
+    app
+      .statement('UPDATE reservations SET owner_pid = ? WHERE id = ?')
+      .run(input.newOwnerPid, reservationId);
     const updated = app
       .statement<ReservationRow>(`SELECT ${RESERVATION_COLUMNS} FROM reservations WHERE id = ?`)
       .get(reservationId);

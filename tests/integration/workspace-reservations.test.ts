@@ -36,6 +36,7 @@ import {
   isProcessAlive,
   listHeldReservations,
   listResources,
+  reconcileReservationOwnership,
   reconcileStaleReservations,
   releaseReservation,
   releaseResources,
@@ -190,6 +191,48 @@ describe('project reservations', () => {
     expect(again.id).toBe(first.id);
     expect(again.acquiredAt).toBe(first.acquiredAt);
     expect(listHeldReservations(app)).toHaveLength(1);
+  });
+
+  it('refuses re-acquisition by a DIFFERENT service instance for the same run (F4 review #8)', () => {
+    const runId = newRun(projectId, cardId);
+    // Service instance A (pid 111) acquires the run's hold.
+    const held = acquireReservation(app, { projectId, runId }, { now: DEPS.now, pid: 111 });
+    expect(held.ownerPid).toBe(111);
+    // Service instance B (pid 222) re-acquiring the SAME run: REFUSED —
+    // a second service must not silently reuse a live reservation; the
+    // ownership transfer requires the explicit reconciliation step.
+    expectStatus(
+      () => acquireReservation(app, { projectId, runId }, { now: DEPS.now, pid: 222 }),
+      409,
+      'explicit reconciliation',
+    );
+    // The SAME instance (A) re-acquiring: idempotent (retries preserved).
+    const again = acquireReservation(app, { projectId, runId }, { now: DEPS.now, pid: 111 });
+    expect(again.id).toBe(held.id);
+    expect(listHeldReservations(app)).toHaveLength(1);
+  });
+
+  it('reconcileReservationOwnership: the explicit transfer step moves ownership (F4 review #8)', () => {
+    const runId = newRun(projectId, cardId);
+    const held = acquireReservation(app, { projectId, runId }, { now: DEPS.now, pid: 111 });
+    // The deliberate handoff: ownership moves to the new owner process.
+    const transferred = reconcileReservationOwnership(app, held.id, { newOwnerPid: 222 });
+    expect(transferred.ownerPid).toBe(222);
+    // Now instance B (222) re-acquires idempotently; A (111) is refused.
+    expect(acquireReservation(app, { projectId, runId }, { now: DEPS.now, pid: 222 }).id).toBe(
+      held.id,
+    );
+    expectStatus(
+      () => acquireReservation(app, { projectId, runId }, { now: DEPS.now, pid: 111 }),
+      409,
+    );
+    // Reconciling a RELEASED reservation is refused (400).
+    releaseReservation(app, held.id, 'terminal', DEPS);
+    expectStatus(
+      () => reconcileReservationOwnership(app, held.id, { newOwnerPid: 333 }),
+      400,
+      'HELD',
+    );
   });
 
   it('releases (idempotently) and 404s unknown reservations', () => {
