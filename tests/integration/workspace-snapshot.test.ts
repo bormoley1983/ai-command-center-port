@@ -483,7 +483,7 @@ describe('captureBaseline — eligible live files', () => {
     // must catch the type swap and retry.
     snapshotFsMock.swap = {
       root: fixture.path,
-      mutate: (rootPath) => {
+      mutate: (rootPath): void => {
         rmSync(join(rootPath, 'emptydir'), { recursive: true, force: true });
         writeFileSync(join(rootPath, 'emptydir'), 'now-a-file');
       },
@@ -500,7 +500,7 @@ describe('captureBaseline — eligible live files', () => {
     // (the old pass compared digests of regular files only).
     snapshotFsMock.swap = {
       root: fixture.path,
-      mutate: (rootPath) => {
+      mutate: (rootPath): void => {
         rmSync(join(rootPath, 'README.md'), { recursive: true, force: true });
         mkdirSync(join(rootPath, 'README.md'));
       },
@@ -514,7 +514,7 @@ describe('captureBaseline — eligible live files', () => {
     const fixture = createNonGitProject(sandbox);
     snapshotFsMock.swap = {
       root: fixture.path,
-      mutate: (rootPath) => {
+      mutate: (rootPath): void => {
         rmSync(join(rootPath, 'README.md'), { force: true });
       },
     };
@@ -530,7 +530,7 @@ describe('captureBaseline — eligible live files', () => {
     const fixture = createNonGitProject(sandbox);
     snapshotFsMock.swap = {
       root: fixture.path,
-      mutate: (rootPath) => {
+      mutate: (rootPath): void => {
         writeFileSync(join(rootPath, 'README.md'), 'grown content beyond the original size');
       },
     };
@@ -545,7 +545,7 @@ describe('captureBaseline — eligible live files', () => {
     // digest check must catch it.
     snapshotFsMock.swap = {
       root: fixture.path,
-      mutate: (rootPath) => {
+      mutate: (rootPath): void => {
         writeFileSync(join(rootPath, 'README.md'), 'X'.repeat(originalLength));
       },
     };
@@ -563,7 +563,7 @@ describe('captureBaseline — eligible live files', () => {
     // lstat facts carry it (derived from the real stats; only the mode
     // is overridden), gated to the re-verification pass.
     snapshotFsMock.lstatOverride = { suffix: 'README.md', afterSwap: true, mode: 0o755 };
-    snapshotFsMock.swap = { root: fixture.path, mutate: () => {} }; // trigger point only
+    snapshotFsMock.swap = { root: fixture.path, mutate: (): void => {} }; // trigger point only
     const result = captureBaseline(fixture.path);
     expect(result.attempts).toBe(2);
     // The second pass recorded the CURRENT (executable) state.
@@ -603,7 +603,7 @@ describe('captureBaseline — eligible live files', () => {
     // path stays in the settled set); the SECOND is the re-verification
     // pass's, which must see the entry as gone.
     snapshotFsMock.lstatThrow = { suffix: 'README.md', afterSwap: true, times: 2 };
-    snapshotFsMock.swap = { root: fixture.path, mutate: () => {} }; // trigger point only
+    snapshotFsMock.swap = { root: fixture.path, mutate: (): void => {} }; // trigger point only
     const result = captureBaseline(fixture.path);
     expect(result.attempts).toBe(2);
   });
@@ -613,7 +613,7 @@ describe('captureBaseline — eligible live files', () => {
     // The file becomes UNREADABLE by the re-verification pass (the
     // digest read throws): the capture retries.
     snapshotFsMock.readThrow = { suffix: 'README.md', afterSwap: true, times: 1 };
-    snapshotFsMock.swap = { root: fixture.path, mutate: () => {} }; // trigger point only
+    snapshotFsMock.swap = { root: fixture.path, mutate: (): void => {} }; // trigger point only
     const result = captureBaseline(fixture.path);
     expect(result.attempts).toBe(2);
   });
@@ -628,7 +628,7 @@ describe('captureBaseline — eligible live files', () => {
     symlinkSync('src/main.txt', join(fixture.path, 'link.txt'));
     snapshotFsMock.swap = {
       root: fixture.path,
-      mutate: (rootPath) => {
+      mutate: (rootPath): void => {
         rmSync(join(rootPath, 'link.txt'), { force: true });
         writeFileSync(join(rootPath, 'link.txt'), 'now-a-file');
       },
@@ -646,7 +646,7 @@ describe('captureBaseline — eligible live files', () => {
     symlinkSync('src/main.txt', join(fixture.path, 'link.txt'));
     snapshotFsMock.swap = {
       root: fixture.path,
-      mutate: (rootPath) => {
+      mutate: (rootPath): void => {
         rmSync(join(rootPath, 'link.txt'), { force: true });
         symlinkSync('README.md', join(rootPath, 'link.txt')); // DIFFERENT target
       },
