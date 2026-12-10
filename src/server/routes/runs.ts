@@ -54,7 +54,11 @@ import { invalidRunInputError, runNotFoundError } from '../runs/errors.js';
 import { loadProviderSettings, evaluateLocalOnlyRoute } from '../provider/settings.js';
 import { localOnlyDenialError, providerNotConfiguredError } from '../provider/errors.js';
 import type { RoleCallDeps } from '../provider/client.js';
-import { requestCommandApproval, executeRunCommand } from '../commands/orchestration.js';
+import {
+  requestCommandApproval,
+  requestNextCommandApproval,
+  executeRunCommand,
+} from '../commands/orchestration.js';
 
 /** Body bounds (generous; the plan schema validates the semantics). */
 const MAX_GOAL_LENGTH = 2000;
@@ -766,6 +770,51 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
                 now: opts.now,
               },
             ),
+        },
+        { now: opts.now },
+      );
+      return reply.code(200).send({ ...outcome.result, duplicate: outcome.duplicate });
+    },
+  );
+
+  // --- POST /api/v1/runs/:id/worker/commands/approval ----------------------
+  // F4.6b worker trigger — the on-demand driver for the worker loop's
+  // command step. Advances the run by requesting approval for the NEXT
+  // unresolved command in the approved plan (requestNextCommandApproval):
+  // the trigger that moves an executing run into awaiting_command_approval
+  // and produces the pending display the CommandApprovals UI consumes.
+  // ASYNC (the gate context may run capability probes outside the writer
+  // transaction), so the ledger uses the claim-then-apply variant. Only
+  // valid while the run is `executing`; when every planned command is
+  // resolved (or there are none) nothing is requested (`requested: false`)
+  // and the caller advances the run (e.g. assembles the proposal,
+  // executing -> reviewing). No body: the step reads the current state and
+  // picks the next command itself.
+  server.post<{ Params: { id: string } }>(
+    '/api/v1/runs/:id/worker/commands/approval',
+    { preHandler: guard },
+    async (request, reply: FastifyReply) => {
+      assertCsrf(request);
+      const key = idempotencyKeyHeader(request);
+      const actor = actorFor(request);
+      const runId = parseIdParam(request.params.id);
+      // Resource check first: an unknown run 404s before anything else.
+      const existing = getRun(db, runId);
+      if (existing === undefined) {
+        throw runNotFoundError(runId);
+      }
+      const outcome = await runIdempotentAsync(
+        db,
+        {
+          key,
+          resourceType: 'run.worker.command-approval',
+          intent: { runId },
+          apply: () =>
+            requestNextCommandApproval(db, runId, {
+              workspaceRoot: opts.workspaceRoot ?? defaultRunWorkspaceRoot(),
+              actor,
+              now: opts.now,
+            }),
         },
         { now: opts.now },
       );

@@ -7,6 +7,10 @@
  *
  * - the approval trigger route resolves the pre-approval display +
  *   moves the executing run to awaiting_command_approval;
+ * - the F4.6b worker trigger route (POST /runs/:id/worker/commands/
+ *   approval) advances the run by requesting approval for the NEXT
+ *   unresolved command — the on-demand driver for the worker loop's
+ *   command step;
  * - resource-check-first: an unknown run 404s before anything else;
  * - the execute route refuses without a grant (plan inclusion is not
  *   approval) and FAILS CLOSED without a verified containment adapter
@@ -124,11 +128,14 @@ function basePlan(): PlanRevisionInput {
   };
 }
 
-/** Create a run, seed a frozen plan with CMD, drive it to executing. */
-function setupExecutingRun(): number {
+/** Create a run, seed a frozen plan with CMD, drive it to executing.
+ *  Pass `commands` to override the plan's commands (e.g. `[]` for a
+ *  command-less plan). */
+function setupExecutingRun(commands?: PlanRevisionInput['commands']): number {
   const runId = createRun(app, { cardId, projectId, goal: 'feature' }, DEPS).id;
   // Re-seed the plan against THIS run.
-  const revision = savePlanRevision(app, { runId, plan: basePlan() }, DEPS);
+  const plan: PlanRevisionInput = commands === undefined ? basePlan() : { ...basePlan(), commands };
+  const revision = savePlanRevision(app, { runId, plan }, DEPS);
   freezePlanRevision(app, runId, revision.revision, DEPS);
   let version = getRun(app, runId)!.stateVersion;
   version = transitionRun(
@@ -240,6 +247,12 @@ describe('guards', () => {
       headers: { 'idempotency-key': randomUUID() },
     });
     expect(anonymousExecute.statusCode).toBe(401);
+    const anonymousWorker = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/worker/commands/approval',
+      headers: { 'idempotency-key': randomUUID() },
+    });
+    expect(anonymousWorker.statusCode).toBe(401);
     await server.close();
   });
 });
@@ -298,6 +311,108 @@ describe('POST /api/v1/runs/:id/commands/:commandId/approval', () => {
       headers: mutationHeaders(jar, randomUUID()),
     });
     expect(res.statusCode).toBe(409);
+    await server.close();
+  });
+});
+
+describe('POST /api/v1/runs/:id/worker/commands/approval (F4.6b worker trigger)', () => {
+  it('requests approval for the next unresolved command + moves the run to awaiting_command_approval', async () => {
+    await makeAccount();
+    const runId = setupExecutingRun();
+    const server = await buildServer();
+    const jar = await signIn(server);
+    const res = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/worker/commands/approval`,
+      headers: mutationHeaders(jar, randomUUID()),
+    });
+    expect(res.statusCode).toBe(200);
+    const body = res.json() as {
+      requested: boolean;
+      commandId?: string;
+      approval?: { display: { commandId: string }; run: { state: string } };
+      duplicate: boolean;
+    };
+    expect(body.duplicate).toBe(false);
+    expect(body.requested).toBe(true);
+    expect(body.commandId).toBe(CMD);
+    expect(body.approval?.display.commandId).toBe(CMD);
+    expect(body.approval?.run.state).toBe('awaiting_command_approval');
+    // The run actually moved + the pending display is the UI's source.
+    expect(getRun(app, runId)!.state).toBe('awaiting_command_approval');
+    await server.close();
+  });
+
+  it('requests nothing (run stays executing) when the plan carries no commands', async () => {
+    await makeAccount();
+    const runId = setupExecutingRun([]);
+    const server = await buildServer();
+    const jar = await signIn(server);
+    const res = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/worker/commands/approval`,
+      headers: mutationHeaders(jar, randomUUID()),
+    });
+    expect(res.statusCode).toBe(200);
+    const body = res.json() as { requested: boolean; duplicate: boolean };
+    expect(body.requested).toBe(false);
+    expect(body.duplicate).toBe(false);
+    expect(getRun(app, runId)!.state).toBe('executing');
+    await server.close();
+  });
+
+  it('404s an unknown run (resource check first)', async () => {
+    await makeAccount();
+    const server = await buildServer();
+    const jar = await signIn(server);
+    const res = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/999/worker/commands/approval',
+      headers: mutationHeaders(jar, randomUUID()),
+    });
+    expect(res.statusCode).toBe(404);
+    await server.close();
+  });
+
+  it('refuses a run that is not executing (400)', async () => {
+    await makeAccount();
+    // A fresh run is in draft — the worker command step needs executing.
+    const runId = createRun(app, { cardId, projectId, goal: 'feature' }, DEPS).id;
+    const server = await buildServer();
+    const jar = await signIn(server);
+    const res = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/worker/commands/approval`,
+      headers: mutationHeaders(jar, randomUUID()),
+    });
+    expect(res.statusCode).toBe(400);
+    await server.close();
+  });
+
+  it('a retry with the same idempotency key returns the original result (duplicate)', async () => {
+    await makeAccount();
+    const runId = setupExecutingRun();
+    const server = await buildServer();
+    const jar = await signIn(server);
+    const key = randomUUID();
+    const first = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/worker/commands/approval`,
+      headers: mutationHeaders(jar, key),
+    });
+    expect(first.statusCode).toBe(200);
+    // The run is now awaiting; a retry with the SAME key must return the
+    // original result (duplicate), never re-run the step against the moved
+    // run.
+    const second = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/worker/commands/approval`,
+      headers: mutationHeaders(jar, key),
+    });
+    expect(second.statusCode).toBe(200);
+    const body = second.json() as { requested: boolean; commandId?: string; duplicate: boolean };
+    expect(body.duplicate).toBe(true);
+    expect(body.commandId).toBe(CMD);
     await server.close();
   });
 });
