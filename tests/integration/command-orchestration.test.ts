@@ -856,6 +856,11 @@ describe('acceptRunProposal — the worker acceptance step (analysis-only)', () 
     expect(result.run.state).toBe('accepted');
     expect(result.proposal.proposalDigest).toBe(digest);
     expect(getRun(app, runId)!.state).toBe('accepted');
+    // F4 review finding #5: the proposal's OWN status transitions to
+    // `accepted` alongside the run — an accepted run must not leave a
+    // `proposed` proposal in its durable history / detail API.
+    expect(result.proposal.status).toBe('accepted');
+    expect(getProposal(app, result.proposal.id).status).toBe('accepted');
   });
 
   it('refuses a stale/mismatched proposal digest (409) + leaves the run awaiting_acceptance', () => {

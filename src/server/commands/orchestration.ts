@@ -577,10 +577,14 @@ export function recordRunReview(
       resumeState = 'awaiting_plan_approval';
     } else {
       // changes_requested: the review happened (the proposal is under
-      // review), then the cycle budget is consumed. AT the cap the data
-      // layer would refuse changes_requested — this is the orchestration's
-      // pause option for that refusal (resume -> plan revision); below the
-      // cap the run returns to executing (the fix cycle).
+      // review), then the cycle budget is consumed. REVIEW_CYCLE_LIMIT (4)
+      // is the total number of changes_requested transitions the run may
+      // make: the data layer's transitionProposal refuses changes_requested
+      // once consumed >= LIMIT, so FOUR fix cycles execute and the request
+      // AFTER the cap pauses here. The pre-check mirrors that refusal —
+      // both run inside one transaction, so the budget cannot move between
+      // them — converting the would-be 409 into the pause. Below the cap
+      // the run returns to executing (the fix cycle).
       transitionProposal(app, proposal.id, { to: 'under_review' }, proposalDeps);
       if (reviewLimitReached(app, proposal.id)) {
         to = 'paused';
@@ -680,6 +684,14 @@ export function acceptRunProposal(
         `run ${String(runId)}'s proposal carries ${String(operations.length)} file operation(s); patch application is not implemented yet — only analysis-only proposals can be accepted at this stage`,
       );
     }
+    // Transition the proposal to `accepted` alongside the run (F4
+    // review finding #5): an accepted run must not leave a `proposed`
+    // (or `under_review`) proposal in its durable history / detail API.
+    // Both source states allow `accepted` in the proposal status
+    // vocabulary, so the transition is valid; transitionProposal
+    // re-validates (fail closed) if the state is somehow unexpected.
+    const proposalDeps = deps.now === undefined ? {} : { now: deps.now };
+    const acceptedProposal = transitionProposal(app, proposal.id, { to: 'accepted' }, proposalDeps);
     const transitioned = transitionRun(
       app,
       runId,
@@ -690,6 +702,6 @@ export function acceptRunProposal(
       },
       { actor: deps.actor, ...(deps.now === undefined ? {} : { now: deps.now }) },
     );
-    return { run: transitioned, proposal };
+    return { run: transitioned, proposal: acceptedProposal };
   });
 }
