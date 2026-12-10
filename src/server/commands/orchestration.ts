@@ -35,6 +35,7 @@ import { projectNotFoundError } from '../board/errors.js';
 import { captureBaseline, materializeBaseline, recordSnapshot } from '../workspace/snapshot.js';
 import { listOperations } from '../workspace/operations.js';
 import { createPathGuard } from '../workspace/path-guard.js';
+import { assembleProposal, type ProposalRecord } from '../proposals/store.js';
 import {
   getRun,
   listCommandApprovals,
@@ -375,5 +376,77 @@ export async function executeRunCommand(
     ...(input.riskAcknowledgment !== undefined
       ? { riskAcknowledgment: input.riskAcknowledgment }
       : {}),
+  });
+}
+
+export interface ProposalSubmissionDeps {
+  /** Who performs the mutation (recorded on the transition event). */
+  actor: string;
+  /** Injectable clock (tests). */
+  now?: () => Date;
+}
+
+export interface ProposalSubmissionResult {
+  /** The assembled proposal (status 'proposed'). */
+  proposal: ProposalRecord;
+  /** The run AFTER the executing -> reviewing transition. */
+  run: RunRecord;
+}
+
+/**
+ * The worker loop's proposal-submission step (F4.6b): the "worker
+ * finished" transition. Assembles the run's proposal from its latest
+ * APPROVED (frozen) plan revision and moves the run executing ->
+ * reviewing — the lifecycle edge labelled "proposal submitted / worker
+ * finished". This is the first orchestrator on top of the proposals data
+ * layer (assembleProposal previously had no caller outside its own store
+ * + tests).
+ *
+ * Atomic: the proposal assembly AND the run transition share ONE
+ * transaction (withWriteTransaction nests), so a run never sits in
+ * reviewing without its proposal and a failed transition leaves no
+ * orphaned proposal behind.
+ *
+ * Only valid while the run is `executing`. `analysisResult` is REQUIRED
+ * for an analysis-only run (an empty patch records the outcome without
+ * entering file application) — assembleProposal enforces that; a run
+ * with authorized file-operation intents needs none.
+ *
+ * Ordering (commands resolved BEFORE the proposal) is the worker
+ * driver's concern, not enforced here: this step only assembles +
+ * advances. Proposal APPLICATION still happens later at `applying` —
+ * containment/execution semantics are unchanged.
+ */
+export function submitRunProposal(
+  app: AppDatabase,
+  runId: number,
+  input: { analysisResult?: unknown } = {},
+  deps: ProposalSubmissionDeps,
+): ProposalSubmissionResult {
+  return withWriteTransaction(app, () => {
+    const run = getRun(app, runId);
+    if (run === undefined) {
+      throw runNotFoundError(runId);
+    }
+    if (run.state !== 'executing') {
+      throw invalidRunInputError(
+        `the worker proposal step requires the run to be in executing (got ${run.state})`,
+      );
+    }
+    const proposal = assembleProposal(
+      app,
+      {
+        runId,
+        ...(input.analysisResult === undefined ? {} : { analysisResult: input.analysisResult }),
+      },
+      deps.now === undefined ? {} : { now: deps.now },
+    );
+    const transitioned = transitionRun(
+      app,
+      runId,
+      { to: 'reviewing', expectedStateVersion: run.stateVersion, reason: 'proposal submitted' },
+      { actor: deps.actor, ...(deps.now === undefined ? {} : { now: deps.now }) },
+    );
+    return { proposal, run: transitioned };
   });
 }

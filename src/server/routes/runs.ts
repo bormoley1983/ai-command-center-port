@@ -57,6 +57,7 @@ import type { RoleCallDeps } from '../provider/client.js';
 import {
   requestCommandApproval,
   requestNextCommandApproval,
+  submitRunProposal,
   executeRunCommand,
 } from '../commands/orchestration.js';
 
@@ -815,6 +816,60 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
               actor,
               now: opts.now,
             }),
+        },
+        { now: opts.now },
+      );
+      return reply.code(200).send({ ...outcome.result, duplicate: outcome.duplicate });
+    },
+  );
+
+  // --- POST /api/v1/runs/:id/worker/proposal -------------------------------
+  // F4.6b worker proposal-submission step — the "worker finished"
+  // transition. Assembles the run's proposal from its latest approved
+  // (frozen) plan + moves the run executing -> reviewing. SYNCHRONOUS
+  // (pure DB work — no capability probes or process launch), so the
+  // ledger uses the synchronous variant. The analysisResult is REQUIRED
+  // for an analysis-only run (an empty patch records the outcome without
+  // entering file application); a run with file-operation intents needs
+  // none.
+  server.post<{ Body: { analysisResult?: Record<string, unknown> }; Params: { id: string } }>(
+    '/api/v1/runs/:id/worker/proposal',
+    {
+      preHandler: guard,
+      schema: {
+        body: {
+          type: 'object' as const,
+          additionalProperties: false,
+          properties: {
+            analysisResult: { type: 'object', additionalProperties: true },
+          },
+        },
+      },
+    },
+    async (request, reply: FastifyReply) => {
+      assertCsrf(request);
+      const key = idempotencyKeyHeader(request);
+      const actor = actorFor(request);
+      const runId = parseIdParam(request.params.id);
+      // Resource check first: an unknown run 404s before anything else.
+      const existing = getRun(db, runId);
+      if (existing === undefined) {
+        throw runNotFoundError(runId);
+      }
+      const body = request.body;
+      const outcome = runIdempotent(
+        db,
+        {
+          key,
+          resourceType: 'run.worker.proposal',
+          intent: { runId, analysisResult: body.analysisResult ?? null },
+          apply: () =>
+            submitRunProposal(
+              db,
+              runId,
+              body.analysisResult === undefined ? {} : { analysisResult: body.analysisResult },
+              { actor, now: opts.now },
+            ),
         },
         { now: opts.now },
       );

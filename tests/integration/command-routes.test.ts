@@ -253,6 +253,13 @@ describe('guards', () => {
       headers: { 'idempotency-key': randomUUID() },
     });
     expect(anonymousWorker.statusCode).toBe(401);
+    const anonymousProposal = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/worker/proposal',
+      payload: { analysisResult: { x: 1 } },
+      headers: { 'idempotency-key': randomUUID() },
+    });
+    expect(anonymousProposal.statusCode).toBe(401);
     await server.close();
   });
 });
@@ -413,6 +420,115 @@ describe('POST /api/v1/runs/:id/worker/commands/approval (F4.6b worker trigger)'
     const body = second.json() as { requested: boolean; commandId?: string; duplicate: boolean };
     expect(body.duplicate).toBe(true);
     expect(body.commandId).toBe(CMD);
+    await server.close();
+  });
+});
+
+describe('POST /api/v1/runs/:id/worker/proposal (F4.6b worker proposal step)', () => {
+  it('assembles the proposal + moves the executing run to reviewing', async () => {
+    await makeAccount();
+    const runId = setupExecutingRun();
+    const server = await buildServer();
+    const jar = await signIn(server);
+    const res = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/worker/proposal`,
+      payload: { analysisResult: { summary: 'analysis only', findings: [] } },
+      headers: mutationHeaders(jar, randomUUID()),
+    });
+    expect(res.statusCode).toBe(200);
+    const body = res.json() as {
+      proposal: { status: string; runId: number };
+      run: { state: string };
+      duplicate: boolean;
+    };
+    expect(body.duplicate).toBe(false);
+    expect(body.proposal.status).toBe('proposed');
+    expect(body.proposal.runId).toBe(runId);
+    expect(body.run.state).toBe('reviewing');
+    // The run actually moved (the "worker finished" edge).
+    expect(getRun(app, runId)!.state).toBe('reviewing');
+    await server.close();
+  });
+
+  it('refuses an analysis-only run with no analysisResult (empty patch, 400) + leaves the run executing', async () => {
+    await makeAccount();
+    const runId = setupExecutingRun();
+    const server = await buildServer();
+    const jar = await signIn(server);
+    const res = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/worker/proposal`,
+      payload: {},
+      headers: mutationHeaders(jar, randomUUID()),
+    });
+    expect(res.statusCode).toBe(400);
+    // Atomic: the refusal rolled back — the run never moved to reviewing.
+    expect(getRun(app, runId)!.state).toBe('executing');
+    await server.close();
+  });
+
+  it('404s an unknown run (resource check first)', async () => {
+    await makeAccount();
+    const server = await buildServer();
+    const jar = await signIn(server);
+    const res = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/999/worker/proposal',
+      payload: { analysisResult: { x: 1 } },
+      headers: mutationHeaders(jar, randomUUID()),
+    });
+    expect(res.statusCode).toBe(404);
+    await server.close();
+  });
+
+  it('refuses a run that is not executing (400)', async () => {
+    await makeAccount();
+    // A fresh run is in draft — the proposal step needs executing.
+    const runId = createRun(app, { cardId, projectId, goal: 'feature' }, DEPS).id;
+    const server = await buildServer();
+    const jar = await signIn(server);
+    const res = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/worker/proposal`,
+      payload: { analysisResult: { x: 1 } },
+      headers: mutationHeaders(jar, randomUUID()),
+    });
+    expect(res.statusCode).toBe(400);
+    await server.close();
+  });
+
+  it('a retry with the same idempotency key returns the original result (duplicate)', async () => {
+    await makeAccount();
+    const runId = setupExecutingRun();
+    const server = await buildServer();
+    const jar = await signIn(server);
+    const key = randomUUID();
+    const payload = { analysisResult: { summary: 'analysis only' } };
+    const first = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/worker/proposal`,
+      payload,
+      headers: mutationHeaders(jar, key),
+    });
+    expect(first.statusCode).toBe(200);
+    // The run is now reviewing; a retry with the SAME key must return the
+    // original result (duplicate), never re-run the step against the moved
+    // run.
+    const second = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/worker/proposal`,
+      payload,
+      headers: mutationHeaders(jar, key),
+    });
+    expect(second.statusCode).toBe(200);
+    const body = second.json() as {
+      proposal: { status: string };
+      run: { state: string };
+      duplicate: boolean;
+    };
+    expect(body.duplicate).toBe(true);
+    expect(body.run.state).toBe('reviewing');
     await server.close();
   });
 });

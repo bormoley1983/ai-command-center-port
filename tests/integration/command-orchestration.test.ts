@@ -54,6 +54,7 @@ import {
   buildCommandGateContext,
   requestCommandApproval,
   requestNextCommandApproval,
+  submitRunProposal,
   executeRunCommand,
   resetCommandOrchestrationCache,
   seedCommandOrchestrationCapabilities,
@@ -617,6 +618,32 @@ describe('requestNextCommandApproval — the worker command step (Gap 3)', () =>
       () =>
         requestNextCommandApproval(app, 999, makeOrchDeps({ capabilities: fakeCapabilities() })),
       404,
+    );
+  });
+});
+
+describe('submitRunProposal — the worker proposal step', () => {
+  it('assembles the proposal + moves the executing run to reviewing', () => {
+    seedPlan([{ id: CMD_A }]);
+    driveToExecuting();
+    const result = submitRunProposal(
+      app,
+      runId,
+      { analysisResult: { summary: 'analysis only' } },
+      { actor: 'worker', now: DEPS.now },
+    );
+    expect(result.proposal.status).toBe('proposed');
+    expect(result.proposal.runId).toBe(runId);
+    expect(result.run.state).toBe('reviewing');
+    // The run actually moved (the "worker finished" edge).
+    expect(getRun(app, runId)!.state).toBe('reviewing');
+  });
+
+  it('refuses an unknown run (404) — the internal guard, called standalone', () => {
+    // The route resource-checks first, so this internal guard is only
+    // reachable when the step is called directly (as a worker loop would).
+    expect(() => submitRunProposal(app, 999, {}, { actor: 'worker' })).toThrowError(
+      expect.objectContaining({ statusCode: 404 }),
     );
   });
 });
