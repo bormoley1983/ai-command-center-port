@@ -875,6 +875,109 @@ describe('runs panel — command approvals (F4.7a)', () => {
   });
 });
 
+describe('runs panel — post-grant execute surface (F4)', () => {
+  /** Seed an EXECUTING run whose detail carries granted-but-unclaimed commands. */
+  async function seedExecutingWithPending(approvals: CommandApprovalRecord[]): Promise<void> {
+    seedRun(10, run({ id: 50, state: 'executing', stateVersion: 4 }), {
+      pendingExecution: approvals,
+    });
+    await openCard(10);
+  }
+
+  const granted = (display?: ResolvedCommandDisplay): CommandApprovalRecord =>
+    commandApproval({
+      status: 'granted',
+      resolvedAt: '2026-06-02T12:05:00.000Z',
+      ...(display === undefined ? {} : { display }),
+    });
+
+  it('renders the granted command display + Execute posts to the execute route (K4)', async () => {
+    await seedExecutingWithPending([granted()]);
+    expect(text('pending-execution-heading')).toContain('Granted');
+    expect(text('pending-execution-executable')).toContain(
+      '/workspace/run-1/node_modules/.bin/tool',
+    );
+    expect(text('pending-execution-arguments')).toBe('--flag value');
+    expect(text('pending-execution-working-directory')).toContain('/workspace/run-1');
+    expect(text('pending-execution-purpose')).toBe('Run the test suite');
+    // Fail closed (M0-04): containment unavailable -> the refusal state shows.
+    expect(byTestId('pending-execution-containment-unavailable')).not.toBeNull();
+    expect(text('pending-execution-containment-reason')).toContain(
+      'no verified containment adapter',
+    );
+
+    click('execute-command-cmd-1');
+    await settle();
+    const execCall = calls.find(
+      (call) =>
+        call.url === '/api/v1/runs/50/commands/cmd-1/execute' && call.init?.method === 'POST',
+    );
+    expect(execCall).toBeDefined();
+    expect(JSON.parse(String(execCall?.init?.body))).toEqual({});
+    expect((execCall?.init?.headers as Record<string, string>)['idempotency-key']).toBeTruthy();
+  });
+
+  it('renders empty/sparse fields + available containment (no alert)', async () => {
+    await seedExecutingWithPending([
+      granted(
+        resolvedDisplay({
+          purpose: null,
+          arguments: [],
+          containmentStatus: {
+            mode: 'contained',
+            available: true,
+            reason: null,
+            capabilities: [{ id: 'process.containment', status: 'supported' }],
+          },
+        }),
+      ),
+    ]);
+    expect(text('pending-execution-arguments')).toBe('(none)');
+    expect(byTestId('pending-execution-purpose')).toBeNull();
+    // Containment available -> no pause alert.
+    expect(byTestId('pending-execution-containment-unavailable')).toBeNull();
+  });
+
+  it('surfaces the containment alert without a reason', async () => {
+    await seedExecutingWithPending([
+      granted(
+        resolvedDisplay({
+          containmentStatus: {
+            mode: 'contained',
+            available: false,
+            reason: null,
+            capabilities: [],
+          },
+        }),
+      ),
+    ]);
+    expect(byTestId('pending-execution-containment-unavailable')).not.toBeNull();
+    expect(byTestId('pending-execution-containment-reason')).toBeNull();
+  });
+
+  it('does not render while the run is not executing (the approval card shows instead)', async () => {
+    // The follow-up-control rule: in awaiting_command_approval the
+    // CommandApprovals card is what renders; the execute surface is gated
+    // on `executing` and must stay hidden even if pendingExecution were
+    // present (the server omits it in this state anyway).
+    seedRun(10, run({ id: 50, state: 'awaiting_command_approval', stateVersion: 4 }), {
+      pendingCommand: commandApproval(),
+      pendingExecution: [granted()],
+    });
+    await openCard(10);
+    expect(byTestId('command-approvals')).not.toBeNull();
+    expect(byTestId('pending-execution')).toBeNull();
+  });
+
+  it('does not render when executing with no granted commands', async () => {
+    seedRun(10, run({ id: 50, state: 'executing', stateVersion: 4 }), {
+      pendingExecution: [],
+    });
+    await openCard(10);
+    expect(byTestId('pending-execution')).toBeNull();
+  });
+});
+
 describe('runs panel — decisions', () => {
   /** Drive a seeded run to awaiting_plan_approval with revision 1. */
   async function seedAwaitingApproval(): Promise<void> {

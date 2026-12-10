@@ -33,11 +33,13 @@
  */
 import { useCallback, useEffect, useRef, useState, type JSX } from 'react';
 import { CommandApprovals } from './CommandApprovals.js';
+import { PendingExecution } from './PendingExecution.js';
 import {
   answerQuestion,
   cancelRun,
   createRun,
   decide,
+  executeCommand,
   getRun,
   listRuns,
   planRun,
@@ -301,6 +303,23 @@ export function RunsPanel(props: RunsPanelProps): JSX.Element {
     );
   };
 
+  /**
+   * Execute = run a GRANTED command through the gate (F4 post-grant
+   * Execute surface). The gate re-verifies the exact-payload grant + the
+   * single-use claim + containment fail-closed at execute time, so a
+   * stale or later-denied grant is refused (409) and surfaces through the
+   * board's error strip (K8). Contained mode fails closed without a
+   * verified containment adapter (M0-04) — the honest refusal IS the
+   * feedback; this control never bypasses the gate.
+   */
+  const handleExecuteCommand = async (run: RunRecord, commandId: string): Promise<void> => {
+    await onSubmit('execute command', (key) =>
+      executeCommand(key, run.id, commandId, {}).then(async () => {
+        await loadDetail(run.id);
+      }),
+    );
+  };
+
   // --- render ----------------------------------------------------------------
 
   const run = detail?.run ?? null;
@@ -482,6 +501,23 @@ export function RunsPanel(props: RunsPanelProps): JSX.Element {
               onDeny={() => void handleCommandDeny(run)}
             />
           )}
+
+          {/* Pending execution (F4 post-grant Execute surface): the
+              granted-but-not-executed commands + an Execute control each,
+              while the run is `executing` (the server exposes
+              pendingExecution only in this state). A SEPARATE surface from
+              CommandApprovals by design — the grant that enabled execution
+              moves the run out of `awaiting_command_approval` and unmounts
+              the approval card (the follow-up-control rule). */}
+          {run.state === 'executing' &&
+            detail?.pendingExecution !== undefined &&
+            detail.pendingExecution.length > 0 && (
+              <PendingExecution
+                commands={detail.pendingExecution}
+                busy={busy}
+                onExecute={(commandId) => void handleExecuteCommand(run, commandId)}
+              />
+            )}
 
           {/* State-specific controls. */}
           <div className="run-controls">

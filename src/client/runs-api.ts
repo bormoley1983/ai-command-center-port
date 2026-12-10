@@ -133,6 +133,15 @@ export interface RunDetail {
    * risk.
    */
   pendingCommand?: CommandApprovalRecord;
+  /**
+   * The GRANTED-but-not-yet-executed commands (F4 post-grant Execute
+   * surface): command approvals resolved to `granted` whose single-use
+   * grant claim is unconsumed. Present ONLY while the run is `executing`
+   * (the server omits it otherwise); the PendingExecution UI renders an
+   * Execute control per command. The gate stays authoritative at execute
+   * time — this list is a UI affordance, not a re-verification.
+   */
+  pendingExecution?: CommandApprovalRecord[];
 }
 
 /** The planner flow outcome (provider failures are outcomes, not throws). */
