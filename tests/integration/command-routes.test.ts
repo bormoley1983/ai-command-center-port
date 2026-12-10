@@ -45,10 +45,13 @@ import {
   createRun,
   freezePlanRevision,
   getRun,
+  recordCommandApproval,
+  resolveCommandApproval,
   savePlanRevision,
   transitionRun,
 } from '../../src/server/runs/store.js';
 import type { PlanRevisionInput } from '../../src/server/runs/plan-schema.js';
+import type { ResolvedCommandDisplay } from '../../src/server/commands/gate.js';
 import { resetCommandOrchestrationCache } from '../../src/server/commands/orchestration.js';
 
 const FLOOR = { n: CALIBRATION_LADDER[0]!, r: SCRYPT_R, p: SCRYPT_P };
@@ -152,6 +155,27 @@ function setupExecutingRun(commands?: PlanRevisionInput['commands']): number {
   ).stateVersion;
   transitionRun(app, runId, { to: 'executing', expectedStateVersion: version }, DEPS);
   return runId;
+}
+
+/**
+ * A minimal well-formed resolved display. recordCommandApproval persists
+ * it, and the post-grant Execute read rides it along to the UI — but the
+ * read's filtering never inspects its CONTENT, so the values are
+ * placeholders (the gate resolves the real display at execute time).
+ */
+function displayFor(commandId: string): ResolvedCommandDisplay {
+  return {
+    commandId,
+    executable: process.execPath,
+    plannedExecutable: process.execPath,
+    arguments: [],
+    workingDirectory: '.',
+    plannedWorkingDirectory: '.',
+    purpose: null,
+    containment: 'contained',
+    accessEffects: [],
+    containmentStatus: { mode: 'contained', available: false, reason: 'test', capabilities: [] },
+  };
 }
 
 async function makeAccount(): Promise<void> {
@@ -947,6 +971,59 @@ describe('GET /api/v1/runs/:id — pending command display (F4.7a Gap 2)', () =>
     const body = detail.json() as { run: { state: string }; pendingCommand?: unknown };
     expect(body.run.state).toBe('executing');
     expect(body.pendingCommand).toBeUndefined();
+    await server.close();
+  });
+});
+
+describe('GET /api/v1/runs/:id — granted pending-execution commands (F4 post-grant Execute surface)', () => {
+  it('exposes granted-but-unclaimed commands while the run is executing', async () => {
+    await makeAccount();
+    const runId = setupExecutingRun();
+    // Grant CMD at the data layer — the decision path leaves the approval
+    // `granted` and the run `executing`; no claim exists yet, so the
+    // command is granted-but-not-executed (Execute-able).
+    recordCommandApproval(app, { runId, commandId: CMD, display: displayFor(CMD) }, DEPS);
+    resolveCommandApproval(app, runId, 'granted', DEPS);
+    const server = await buildServer();
+    const jar = await signIn(server);
+    const detail = await server.inject({
+      method: 'GET',
+      url: `/api/v1/runs/${String(runId)}`,
+      headers: headersWith(jar),
+    });
+    expect(detail.statusCode).toBe(200);
+    const body = detail.json() as {
+      run: { state: string };
+      pendingExecution?: Array<{
+        commandId: string;
+        status: string;
+        display: { commandId: string };
+      }>;
+    };
+    expect(body.run.state).toBe('executing');
+    expect(body.pendingExecution).toBeDefined();
+    expect(body.pendingExecution!.map((approval) => approval.commandId)).toEqual([CMD]);
+    expect(body.pendingExecution![0]!.status).toBe('granted');
+    expect(body.pendingExecution![0]!.display.commandId).toBe(CMD);
+    await server.close();
+  });
+
+  it('omits pendingExecution when the run is not executing', async () => {
+    await makeAccount();
+    // A fresh run is in draft (not executing) — the field is state-gated,
+    // mirroring pendingCommand's awaiting_command_approval gate.
+    const runId = createRun(app, { cardId, projectId, goal: 'feature' }, DEPS).id;
+    const server = await buildServer();
+    const jar = await signIn(server);
+    const detail = await server.inject({
+      method: 'GET',
+      url: `/api/v1/runs/${String(runId)}`,
+      headers: headersWith(jar),
+    });
+    expect(detail.statusCode).toBe(200);
+    const body = detail.json() as { run: { state: string }; pendingExecution?: unknown };
+    expect(body.run.state).toBe('draft');
+    expect(body.pendingExecution).toBeUndefined();
     await server.close();
   });
 });

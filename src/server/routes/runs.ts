@@ -43,6 +43,7 @@ import {
   getRun,
   getRunFailureReason,
   listDecisions,
+  listPendingExecutionCommands,
   listPlanRevisions,
   listQuestions,
   listRunsForCard,
@@ -269,6 +270,15 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
       // re-trigger risk. Undefined (omitted) otherwise.
       pendingCommand:
         run.state === 'awaiting_command_approval' ? getActiveCommandApproval(db, id) : undefined,
+      // F4 post-grant Execute surface: the commands that are GRANTED but
+      // NOT YET EXECUTED (their single-use grant claim is unconsumed),
+      // exposed ONLY while the run is `executing` — the state the
+      // PendingExecution surface renders in. The GATE stays authoritative
+      // at execute time (exact-payload grant, current revision,
+      // single-use claim, containment fail-closed); this is the UI's list
+      // of Execute-able commands. Undefined (omitted) otherwise.
+      pendingExecution:
+        run.state === 'executing' ? listPendingExecutionCommands(db, id) : undefined,
     };
   });
 

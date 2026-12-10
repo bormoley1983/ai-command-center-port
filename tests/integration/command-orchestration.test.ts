@@ -33,6 +33,7 @@ import {
   getActiveCommandApproval,
   getRun,
   listCommandApprovals,
+  listPendingExecutionCommands,
   listPlanRevisions,
   recordCommandApproval,
   recordDecision,
@@ -871,6 +872,88 @@ describe('listCommandApprovals — the worker read', () => {
 
   it('returns an empty list when the run has no command approvals', () => {
     expect(listCommandApprovals(app, runId)).toEqual([]);
+  });
+});
+
+describe('listPendingExecutionCommands — the post-grant Execute read', () => {
+  /**
+   * Grant a command at the DATA layer exactly as the decision path does:
+   * the approval resolves to `granted` AND a command grant decision is
+   * recorded. Returns the grant decision id — the thing execution
+   * single-use claims. No workspace is needed: the read only joins the
+   * decision to its claim, it never verifies the payload (the gate does
+   * that at execute time).
+   */
+  function grantAtDataLayer(commandId: string): string {
+    recordCommandApproval(app, { runId, commandId, display: displayFor(commandId) }, DEPS);
+    resolveCommandApproval(app, runId, 'granted', DEPS);
+    const frozen = listPlanRevisions(app, runId).find((revision) => revision.frozen)!;
+    const decision = recordDecision(
+      app,
+      {
+        runId,
+        kind: 'command',
+        decision: 'grant',
+        expectedRunVersion: getRun(app, runId)!.stateVersion,
+        reason: 'explicit approval',
+        targetPlanRevision: frozen.revision,
+        grant: {
+          commandId,
+          executable: process.execPath,
+          arguments: [],
+          workingDirectory: '.',
+          effectivePolicy: 'contained',
+        },
+      },
+      DEPS,
+    );
+    return decision.id;
+  }
+
+  /** Seed the single-use claim execution creates for a grant decision. */
+  function claimGrant(decisionId: string): void {
+    app
+      .statement(
+        'INSERT INTO command_grant_claims (decision_id, operation_id, run_id, plan_revision_id, payload_digest, claimed_at) VALUES (?, ?, ?, ?, ?, ?)',
+      )
+      .run(decisionId, randomUUID(), runId, 1, 'payload-digest', '2026-12-07T12:00:00.000Z');
+  }
+
+  it('returns granted-but-unclaimed commands in insertion (plan) order', () => {
+    const CMD_B = randomUUID();
+    seedPlan([{ id: CMD_A }, { id: CMD_B }]);
+    driveToExecuting();
+    grantAtDataLayer(CMD_A);
+    grantAtDataLayer(CMD_B);
+    const pending = listPendingExecutionCommands(app, runId);
+    expect(pending.map((approval) => approval.commandId)).toEqual([CMD_A, CMD_B]);
+    expect(pending.every((approval) => approval.status === 'granted')).toBe(true);
+    // The resolved display rides along (the Execute surface renders it).
+    expect(pending[0]!.display.commandId).toBe(CMD_A);
+  });
+
+  it('excludes a command whose grant is claimed (executed)', () => {
+    seedPlan([{ id: CMD_A }]);
+    driveToExecuting();
+    const decisionId = grantAtDataLayer(CMD_A);
+    claimGrant(decisionId);
+    expect(listPendingExecutionCommands(app, runId)).toEqual([]);
+  });
+
+  it('excludes commands that are not granted (pending is not executable)', () => {
+    const CMD_B = randomUUID();
+    seedPlan([{ id: CMD_A }, { id: CMD_B }]);
+    driveToExecuting();
+    grantAtDataLayer(CMD_A);
+    // CMD_B recorded but left PENDING (never resolved) — not executable.
+    recordCommandApproval(app, { runId, commandId: CMD_B, display: displayFor(CMD_B) }, DEPS);
+    expect(listPendingExecutionCommands(app, runId).map((a) => a.commandId)).toEqual([CMD_A]);
+  });
+
+  it('returns an empty list when nothing is granted', () => {
+    seedPlan([{ id: CMD_A }]);
+    driveToExecuting();
+    expect(listPendingExecutionCommands(app, runId)).toEqual([]);
   });
 });
 

@@ -1167,3 +1167,47 @@ export function resolveCommandApproval(
     return rowToCommandApproval({ ...row, status, resolvedAt: now });
   });
 }
+
+/**
+ * The run's GRANTED-but-NOT-YET-EXECUTED commands (F4 post-grant Execute
+ * surface): command approvals resolved to `granted` whose grant has NOT
+ * yet been single-use claimed. Execution claims the grant in the SAME
+ * transaction as the operation intent (`command_grant_claims`, PRIMARY
+ * KEY decision_id), so a claimed grant IS an executed command — the
+ * NOT EXISTS below excludes exactly those, joining the command's grant
+ * decision (run_decisions.kind='command' / decision='grant', bound to
+ * this command_id) to its claim.
+ *
+ * Returned in insertion order (`id` is the INTEGER PRIMARY KEY = rowid,
+ * never a UUID ordering); for the on-demand worker loop that is plan
+ * order, because approvals are requested walking the frozen plan in
+ * order.
+ *
+ * This read is the UI's list of Execute-able commands; the GATE remains
+ * authoritative at execute time (exact-payload grant binding, the current
+ * frozen revision, later-denial invalidation, the single-use claim and
+ * containment fail-closed). This list deliberately does NOT re-verify
+ * any of those: a stale or later-denied grant still appears here and is
+ * refused (typed 409) by the gate when the operator actually executes it.
+ */
+export function listPendingExecutionCommands(
+  app: AppDatabase,
+  runId: number,
+): CommandApprovalRecord[] {
+  const rows = app
+    .statement<CommandApprovalRow>(
+      `${COMMAND_APPROVAL_SELECT} WHERE run_id = ? AND status = 'granted'
+         AND NOT EXISTS (
+           SELECT 1
+             FROM run_decisions d
+             JOIN command_grant_claims c ON c.decision_id = d.id
+            WHERE d.run_id = command_approvals.run_id
+              AND d.kind = 'command'
+              AND d.decision = 'grant'
+              AND d.command_id = command_approvals.command_id
+         )
+       ORDER BY id`,
+    )
+    .all(runId);
+  return rows.map(rowToCommandApproval);
+}
