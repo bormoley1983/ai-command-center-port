@@ -55,6 +55,7 @@ import {
   requestCommandApproval,
   requestNextCommandApproval,
   submitRunProposal,
+  recordRunReview,
   executeRunCommand,
   resetCommandOrchestrationCache,
   seedCommandOrchestrationCapabilities,
@@ -645,6 +646,105 @@ describe('submitRunProposal — the worker proposal step', () => {
     expect(() => submitRunProposal(app, 999, {}, { actor: 'worker' })).toThrowError(
       expect.objectContaining({ statusCode: 404 }),
     );
+  });
+});
+
+describe('recordRunReview — the worker review step', () => {
+  /** Drive a run to `reviewing` with a proposal (analysis-only). */
+  function driveToReviewing(): void {
+    seedPlan([{ id: CMD_A }]);
+    driveToExecuting();
+    submitRunProposal(
+      app,
+      runId,
+      { analysisResult: { summary: 'done' } },
+      {
+        actor: 'owner',
+        now: DEPS.now,
+      },
+    );
+    expect(getRun(app, runId)!.state).toBe('reviewing');
+  }
+
+  it('approved records the review + moves the run to awaiting_acceptance', () => {
+    driveToReviewing();
+    const result = recordRunReview(
+      app,
+      runId,
+      {
+        reviewerModel: 'reviewer',
+        reviewerInvocationId: 'invocation-1',
+        outcome: 'approved',
+        findings: [],
+        observedCheckIds: [],
+        limitations: { note: 'static review only' },
+        suggestedCorrections: [{ path: 'src/feature.ts', suggestion: 'rename' }],
+      },
+      { actor: 'owner', now: DEPS.now },
+    );
+    expect(result.review.outcome).toBe('approved');
+    // The optional fields flow through to the recorded review.
+    expect(result.review.reviewerInvocationId).toBe('invocation-1');
+    expect(result.proposal.runId).toBe(runId);
+    expect(result.run.state).toBe('awaiting_acceptance');
+    expect(getRun(app, runId)!.state).toBe('awaiting_acceptance');
+  });
+
+  it('changes_requested records the review + sends the run back to executing (fix cycle)', () => {
+    driveToReviewing();
+    const result = recordRunReview(
+      app,
+      runId,
+      {
+        reviewerModel: 'reviewer',
+        outcome: 'changes_requested',
+        findings: [{ severity: 'warning', message: 'naming could improve' }],
+        observedCheckIds: [],
+      },
+      { actor: 'owner', now: DEPS.now },
+    );
+    expect(result.review.outcome).toBe('changes_requested');
+    expect(result.run.state).toBe('executing');
+    expect(getRun(app, runId)!.state).toBe('executing');
+  });
+
+  it('refuses the rejected outcome (no clean run edge yet — 400) + leaves the run reviewing', () => {
+    driveToReviewing();
+    expect(() =>
+      recordRunReview(
+        app,
+        runId,
+        { reviewerModel: 'reviewer', outcome: 'rejected', findings: [], observedCheckIds: [] },
+        { actor: 'owner' },
+      ),
+    ).toThrowError(expect.objectContaining({ statusCode: 400 }));
+    // Atomic refusal: the run never moved.
+    expect(getRun(app, runId)!.state).toBe('reviewing');
+  });
+
+  it('refuses a run that is not reviewing (400)', () => {
+    seedPlan([{ id: CMD_A }]);
+    driveToExecuting();
+    // Executing (no proposal submitted) — the review step needs reviewing.
+    expect(() =>
+      recordRunReview(
+        app,
+        runId,
+        { reviewerModel: 'reviewer', outcome: 'approved', findings: [], observedCheckIds: [] },
+        { actor: 'owner' },
+      ),
+    ).toThrowError(expect.objectContaining({ statusCode: 400 }));
+  });
+
+  it('refuses an unknown run (404)', () => {
+    expect(() =>
+      recordRunReview(
+        app,
+        999,
+        { reviewerModel: 'reviewer', outcome: 'approved', findings: [], observedCheckIds: [] },
+        { actor: 'owner' },
+      ),
+    ).toThrowError(expect.objectContaining({ statusCode: 404 }));
   });
 });
 

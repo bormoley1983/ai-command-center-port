@@ -260,6 +260,13 @@ describe('guards', () => {
       headers: { 'idempotency-key': randomUUID() },
     });
     expect(anonymousProposal.statusCode).toBe(401);
+    const anonymousReview = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/review',
+      payload: { reviewerModel: 'r', outcome: 'approved', findings: [], observedCheckIds: [] },
+      headers: { 'idempotency-key': randomUUID() },
+    });
+    expect(anonymousReview.statusCode).toBe(401);
     await server.close();
   });
 });
@@ -529,6 +536,167 @@ describe('POST /api/v1/runs/:id/worker/proposal (F4.6b worker proposal step)', (
     };
     expect(body.duplicate).toBe(true);
     expect(body.run.state).toBe('reviewing');
+    await server.close();
+  });
+});
+
+describe('POST /api/v1/runs/:id/review (F4.6b worker review step)', () => {
+  /** Drive an executing run to `reviewing` via the proposal route. */
+  async function toReviewing(server: FastifyInstance, jar: Jar, runId: number): Promise<void> {
+    const res = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/worker/proposal`,
+      payload: { analysisResult: { summary: 'done' } },
+      headers: mutationHeaders(jar, randomUUID()),
+    });
+    expect(res.statusCode).toBe(200);
+  }
+
+  it('approved records the review + moves the run to awaiting_acceptance', async () => {
+    await makeAccount();
+    const runId = setupExecutingRun();
+    const server = await buildServer();
+    const jar = await signIn(server);
+    await toReviewing(server, jar, runId);
+    const res = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/review`,
+      payload: {
+        reviewerModel: 'reviewer',
+        outcome: 'approved',
+        findings: [],
+        observedCheckIds: [],
+      },
+      headers: mutationHeaders(jar, randomUUID()),
+    });
+    expect(res.statusCode).toBe(200);
+    const body = res.json() as {
+      review: { outcome: string };
+      run: { state: string };
+      duplicate: boolean;
+    };
+    expect(body.duplicate).toBe(false);
+    expect(body.review.outcome).toBe('approved');
+    expect(body.run.state).toBe('awaiting_acceptance');
+    expect(getRun(app, runId)!.state).toBe('awaiting_acceptance');
+    await server.close();
+  });
+
+  it('changes_requested sends the run back to executing (fix cycle)', async () => {
+    await makeAccount();
+    const runId = setupExecutingRun();
+    const server = await buildServer();
+    const jar = await signIn(server);
+    await toReviewing(server, jar, runId);
+    const res = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/review`,
+      payload: {
+        reviewerModel: 'reviewer',
+        outcome: 'changes_requested',
+        findings: [{ severity: 'warning', message: 'naming' }],
+        observedCheckIds: [],
+      },
+      headers: mutationHeaders(jar, randomUUID()),
+    });
+    expect(res.statusCode).toBe(200);
+    const body = res.json() as { run: { state: string } };
+    expect(body.run.state).toBe('executing');
+    await server.close();
+  });
+
+  it('refuses the rejected outcome (400)', async () => {
+    await makeAccount();
+    const runId = setupExecutingRun();
+    const server = await buildServer();
+    const jar = await signIn(server);
+    await toReviewing(server, jar, runId);
+    const res = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/review`,
+      payload: {
+        reviewerModel: 'reviewer',
+        outcome: 'rejected',
+        findings: [],
+        observedCheckIds: [],
+      },
+      headers: mutationHeaders(jar, randomUUID()),
+    });
+    expect(res.statusCode).toBe(400);
+    await server.close();
+  });
+
+  it('404s an unknown run (resource check first)', async () => {
+    await makeAccount();
+    const server = await buildServer();
+    const jar = await signIn(server);
+    const res = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/999/review',
+      payload: {
+        reviewerModel: 'reviewer',
+        outcome: 'approved',
+        findings: [],
+        observedCheckIds: [],
+      },
+      headers: mutationHeaders(jar, randomUUID()),
+    });
+    expect(res.statusCode).toBe(404);
+    await server.close();
+  });
+
+  it('refuses a run that is not reviewing (400)', async () => {
+    await makeAccount();
+    const runId = setupExecutingRun(); // executing, not reviewing
+    const server = await buildServer();
+    const jar = await signIn(server);
+    const res = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/review`,
+      payload: {
+        reviewerModel: 'reviewer',
+        outcome: 'approved',
+        findings: [],
+        observedCheckIds: [],
+      },
+      headers: mutationHeaders(jar, randomUUID()),
+    });
+    expect(res.statusCode).toBe(400);
+    await server.close();
+  });
+
+  it('a retry with the same idempotency key returns the original result (duplicate)', async () => {
+    await makeAccount();
+    const runId = setupExecutingRun();
+    const server = await buildServer();
+    const jar = await signIn(server);
+    await toReviewing(server, jar, runId);
+    const key = randomUUID();
+    const payload = {
+      reviewerModel: 'reviewer',
+      outcome: 'approved',
+      findings: [],
+      observedCheckIds: [],
+    };
+    const first = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/review`,
+      payload,
+      headers: mutationHeaders(jar, key),
+    });
+    expect(first.statusCode).toBe(200);
+    // The run is now awaiting_acceptance; a retry with the SAME key must
+    // return the original result (duplicate), never re-run the step.
+    const second = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/review`,
+      payload,
+      headers: mutationHeaders(jar, key),
+    });
+    expect(second.statusCode).toBe(200);
+    const body = second.json() as { run: { state: string }; duplicate: boolean };
+    expect(body.duplicate).toBe(true);
+    expect(body.run.state).toBe('awaiting_acceptance');
     await server.close();
   });
 });

@@ -58,6 +58,7 @@ import {
   requestCommandApproval,
   requestNextCommandApproval,
   submitRunProposal,
+  recordRunReview,
   executeRunCommand,
 } from '../commands/orchestration.js';
 
@@ -868,6 +869,93 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
               db,
               runId,
               body.analysisResult === undefined ? {} : { analysisResult: body.analysisResult },
+              { actor, now: opts.now },
+            ),
+        },
+        { now: opts.now },
+      );
+      return reply.code(200).send({ ...outcome.result, duplicate: outcome.duplicate });
+    },
+  );
+
+  // --- POST /api/v1/runs/:id/review ----------------------------------------
+  // F4.6b worker review step — the "review completed" transition. Records a
+  // review on the run's latest proposal (recordReview) + advances the run on
+  // the lifecycle's `reviewing` edges: approved -> awaiting_acceptance,
+  // changes_requested -> executing (the fix cycle). `rejected` is refused
+  // (typed 400 — the rejection/pause flow is a follow-up). SYNCHRONOUS (pure
+  // DB work), so the ledger uses the synchronous variant. The proposal's own
+  // status + the review-cycle budget are a documented follow-up.
+  server.post<{
+    Body: {
+      reviewerModel: string;
+      reviewerInvocationId?: string;
+      outcome: 'approved' | 'changes_requested' | 'rejected';
+      findings: Array<{ severity: string; message: string; evidenceRef?: string }>;
+      observedCheckIds: number[];
+    };
+    Params: { id: string };
+  }>(
+    '/api/v1/runs/:id/review',
+    {
+      preHandler: guard,
+      schema: {
+        body: {
+          type: 'object' as const,
+          additionalProperties: false,
+          required: ['reviewerModel', 'outcome', 'findings', 'observedCheckIds'],
+          properties: {
+            reviewerModel: { type: 'string', minLength: 1 },
+            reviewerInvocationId: { type: 'string' },
+            outcome: { type: 'string', enum: ['approved', 'changes_requested', 'rejected'] },
+            findings: {
+              type: 'array',
+              items: {
+                type: 'object',
+                additionalProperties: false,
+                required: ['severity', 'message'],
+                properties: {
+                  severity: { type: 'string', minLength: 1 },
+                  message: { type: 'string', minLength: 1 },
+                  evidenceRef: { type: 'string' },
+                },
+              },
+            },
+            observedCheckIds: { type: 'array', items: { type: 'integer' } },
+          },
+        },
+      },
+    },
+    async (request, reply: FastifyReply) => {
+      assertCsrf(request);
+      const key = idempotencyKeyHeader(request);
+      const actor = actorFor(request);
+      const runId = parseIdParam(request.params.id);
+      // Resource check first: an unknown run 404s before anything else.
+      const existing = getRun(db, runId);
+      if (existing === undefined) {
+        throw runNotFoundError(runId);
+      }
+      const body = request.body;
+      const outcome = runIdempotent(
+        db,
+        {
+          key,
+          resourceType: 'run.review',
+          intent: { runId, outcome: body.outcome, reviewerModel: body.reviewerModel },
+          apply: () =>
+            recordRunReview(
+              db,
+              runId,
+              {
+                reviewerModel: body.reviewerModel,
+                ...(body.reviewerInvocationId === undefined
+                  ? {}
+                  : { reviewerInvocationId: body.reviewerInvocationId }),
+                outcome: body.outcome,
+                findings: body.findings,
+                observedCheckIds: body.observedCheckIds,
+              },
               { actor, now: opts.now },
             ),
         },

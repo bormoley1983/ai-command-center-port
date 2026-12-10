@@ -35,7 +35,15 @@ import { projectNotFoundError } from '../board/errors.js';
 import { captureBaseline, materializeBaseline, recordSnapshot } from '../workspace/snapshot.js';
 import { listOperations } from '../workspace/operations.js';
 import { createPathGuard } from '../workspace/path-guard.js';
-import { assembleProposal, type ProposalRecord } from '../proposals/store.js';
+import {
+  assembleProposal,
+  listProposals,
+  recordReview,
+  type ProposalRecord,
+  type ReviewOutcome,
+  type ReviewRecord,
+} from '../proposals/store.js';
+import type { RunState } from '../runs/lifecycle.js';
 import {
   getRun,
   listCommandApprovals,
@@ -448,5 +456,114 @@ export function submitRunProposal(
       { actor: deps.actor, ...(deps.now === undefined ? {} : { now: deps.now }) },
     );
     return { proposal, run: transitioned };
+  });
+}
+
+export interface RunReviewInput {
+  /** The reviewing model/agent identity (non-empty). */
+  reviewerModel: string;
+  /** Optional invocation ID (ties the review to a specific worker run). */
+  reviewerInvocationId?: string;
+  /** approved | changes_requested | rejected. */
+  outcome: ReviewOutcome;
+  /** Findings (each: non-empty severity + message; empty = clean approval). */
+  findings: Array<{ severity: string; message: string; evidenceRef?: string }>;
+  /** Check IDs the reviewer observed (must belong to the proposal). */
+  observedCheckIds: number[];
+  /** Optional reviewer limitations. */
+  limitations?: unknown;
+  /** Optional suggested corrections. */
+  suggestedCorrections?: unknown;
+}
+
+export interface RunReviewResult {
+  /** The recorded review. */
+  review: ReviewRecord;
+  /** The run AFTER the review transition. */
+  run: RunRecord;
+  /** The proposal that was reviewed. */
+  proposal: ProposalRecord;
+}
+
+/**
+ * Review outcome -> the run's next state (the lifecycle's `reviewing`
+ * edges). `rejected` has NO clean edge — `paused` requires a resumeState
+ * the review does not know, and the lifecycle scopes paused to "review
+ * cycle cap / reviewer down" — so it is REFUSED here (typed 400), never
+ * guessed; the rejection/pause flow is a design follow-up.
+ */
+const REVIEW_OUTCOME_TO_RUN_STATE: Partial<Record<ReviewOutcome, RunState>> = {
+  approved: 'awaiting_acceptance',
+  changes_requested: 'executing',
+};
+
+/**
+ * The worker loop's review step: a run in `reviewing` gets its latest
+ * proposal reviewed (recordReview) + the run advances on the lifecycle's
+ * `reviewing` edges — approved -> awaiting_acceptance ("review completed
+ * with no actionable findings"), changes_requested -> executing (the fix
+ * cycle). The first orchestrator over the proposals review surface
+ * (recordReview previously had no run-transition caller).
+ *
+ * Atomic: the review record + the run transition share one transaction.
+ *
+ * Scope (this increment): the proposal's OWN status (transitionProposal)
+ * and the review-cycle budget are NOT touched here — recording the review
+ * + advancing the run IS the lifecycle edge; proposal-status / cycle
+ * enforcement is a documented follow-up.
+ */
+export function recordRunReview(
+  app: AppDatabase,
+  runId: number,
+  input: RunReviewInput,
+  deps: ProposalSubmissionDeps,
+): RunReviewResult {
+  return withWriteTransaction(app, () => {
+    const run = getRun(app, runId);
+    if (run === undefined) {
+      throw runNotFoundError(runId);
+    }
+    if (run.state !== 'reviewing') {
+      throw invalidRunInputError(
+        `the review step requires the run to be in reviewing (got ${run.state})`,
+      );
+    }
+    const to = REVIEW_OUTCOME_TO_RUN_STATE[input.outcome];
+    if (to === undefined) {
+      throw invalidRunInputError(
+        `review outcome '${input.outcome}' has no run transition yet (the rejection/pause flow is a follow-up); approved/changes_requested are supported`,
+      );
+    }
+    // The run's latest proposal is the artifact under review.
+    const proposals = listProposals(app, { runId });
+    const proposal = proposals[proposals.length - 1];
+    if (proposal === undefined) {
+      throw invalidRunInputError(`run ${String(runId)} is reviewing but has no proposal to review`);
+    }
+    const review = recordReview(
+      app,
+      {
+        proposalId: proposal.id,
+        reviewerModel: input.reviewerModel,
+        ...(input.reviewerInvocationId === undefined
+          ? {}
+          : { reviewerInvocationId: input.reviewerInvocationId }),
+        outcome: input.outcome,
+        findings: input.findings,
+        observedCheckIds: input.observedCheckIds,
+        ...(input.limitations === undefined ? {} : { limitations: input.limitations }),
+        ...(input.suggestedCorrections === undefined
+          ? {}
+          : { suggestedCorrections: input.suggestedCorrections }),
+      },
+      deps.now === undefined ? {} : { now: deps.now },
+    );
+    const transitioned = transitionRun(
+      app,
+      runId,
+      { to, expectedStateVersion: run.stateVersion, reason: `review ${input.outcome}` },
+      { actor: deps.actor, ...(deps.now === undefined ? {} : { now: deps.now }) },
+    );
+    return { review, run: transitioned, proposal };
   });
 }
