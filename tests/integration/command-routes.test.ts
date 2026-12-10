@@ -636,7 +636,7 @@ describe('POST /api/v1/runs/:id/review (F4.6b worker review step)', () => {
     await server.close();
   });
 
-  it('refuses the rejected outcome (400)', async () => {
+  it('rejected pauses the run (resume -> plan revision) instead of refusing', async () => {
     await makeAccount();
     const runId = setupExecutingRun();
     const server = await buildServer();
@@ -653,7 +653,20 @@ describe('POST /api/v1/runs/:id/review (F4.6b worker review step)', () => {
       },
       headers: mutationHeaders(jar, randomUUID()),
     });
-    expect(res.statusCode).toBe(400);
+    expect(res.statusCode).toBe(200);
+    const body = res.json() as {
+      review: { outcome: string };
+      run: { state: string; resumeState: string | null };
+      duplicate: boolean;
+    };
+    expect(body.duplicate).toBe(false);
+    expect(body.review.outcome).toBe('rejected');
+    // The fail-closed pause: the run moves to paused on the EXISTING
+    // reviewing -> paused edge with the recorded resume target (the resume
+    // route transitions there); no new terminal lifecycle edge is guessed.
+    expect(body.run.state).toBe('paused');
+    expect(body.run.resumeState).toBe('awaiting_plan_approval');
+    expect(getRun(app, runId)!.state).toBe('paused');
     await server.close();
   });
 

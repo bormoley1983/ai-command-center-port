@@ -68,6 +68,7 @@ import {
   seedCommandOrchestrationCapabilities,
   type CommandOrchestrationDeps,
 } from '../../src/server/commands/orchestration.js';
+import { getProposal } from '../../src/server/proposals/store.js';
 
 let app: AppDatabase;
 let sandboxRoot: string;
@@ -715,18 +716,83 @@ describe('recordRunReview — the worker review step', () => {
     expect(getRun(app, runId)!.state).toBe('executing');
   });
 
-  it('refuses the rejected outcome (no clean run edge yet — 400) + leaves the run reviewing', () => {
+  it('rejected marks the proposal rejected + PAUSES the run (resume -> plan revision)', () => {
     driveToReviewing();
-    expect(() =>
-      recordRunReview(
+    const result = recordRunReview(
+      app,
+      runId,
+      { reviewerModel: 'reviewer', outcome: 'rejected', findings: [], observedCheckIds: [] },
+      { actor: 'owner', now: DEPS.now },
+    );
+    expect(result.review.outcome).toBe('rejected');
+    // The fail-closed pause: the run moves to paused on the EXISTING
+    // reviewing -> paused edge with the recorded resume target (the resume
+    // route transitions to it); no new terminal lifecycle edge is guessed.
+    expect(result.run.state).toBe('paused');
+    expect(result.run.resumeState).toBe('awaiting_plan_approval');
+    expect(getRun(app, runId)!.state).toBe('paused');
+    expect(getRun(app, runId)!.resumeState).toBe('awaiting_plan_approval');
+    // The proposal itself is marked rejected.
+    const proposal = getProposal(app, result.proposal.id);
+    expect(proposal.status).toBe('rejected');
+  });
+
+  it('changes_requested AT the cycle cap pauses the run instead of looping', () => {
+    seedPlan([{ id: CMD_A }]);
+    driveToExecuting();
+    // The review step reviews the run's LATEST proposal (listProposals
+    // orders by created_at, then id), so each fix-cycle proposal needs a
+    // DISTINCT created_at — an incrementing clock keeps them ordered the
+    // way real time would (a frozen clock would make "latest" ambiguous).
+    let tick = 0;
+    const nextNow = (): Date => new Date(Date.parse('2026-12-07T12:00:00.000Z') + tick++ * 60_000);
+    // Consume the full budget (REVIEW_CYCLE_LIMIT = 4) with four fix
+    // cycles: each assembles a proposal, reviews it changes_requested (the
+    // proposal -> changes_requested transition consumes one budget unit),
+    // and the run returns to executing for the next proposal.
+    for (let cycle = 0; cycle < 4; cycle += 1) {
+      submitRunProposal(
         app,
         runId,
-        { reviewerModel: 'reviewer', outcome: 'rejected', findings: [], observedCheckIds: [] },
-        { actor: 'owner' },
-      ),
-    ).toThrowError(expect.objectContaining({ statusCode: 400 }));
-    // Atomic refusal: the run never moved.
-    expect(getRun(app, runId)!.state).toBe('reviewing');
+        { analysisResult: { summary: `done ${String(cycle)}` } },
+        { actor: 'owner', now: nextNow },
+      );
+      const review = recordRunReview(
+        app,
+        runId,
+        {
+          reviewerModel: 'reviewer',
+          outcome: 'changes_requested',
+          findings: [],
+          observedCheckIds: [],
+        },
+        { actor: 'owner', now: nextNow },
+      );
+      expect(review.run.state).toBe('executing');
+    }
+    // The budget is exhausted; the FIFTH changes_requested must PAUSE, not
+    // loop (the data layer would refuse changes_requested at the cap — the
+    // orchestration's pause option for that refusal).
+    submitRunProposal(
+      app,
+      runId,
+      { analysisResult: { summary: 'done 4' } },
+      { actor: 'owner', now: nextNow },
+    );
+    const result = recordRunReview(
+      app,
+      runId,
+      {
+        reviewerModel: 'reviewer',
+        outcome: 'changes_requested',
+        findings: [],
+        observedCheckIds: [],
+      },
+      { actor: 'owner', now: nextNow },
+    );
+    expect(result.run.state).toBe('paused');
+    expect(result.run.resumeState).toBe('awaiting_plan_approval');
+    expect(getRun(app, runId)!.state).toBe('paused');
   });
 
   it('refuses a run that is not reviewing (400)', () => {

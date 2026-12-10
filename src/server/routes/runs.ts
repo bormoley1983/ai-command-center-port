@@ -948,10 +948,12 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
   // F4.6b worker review step — the "review completed" transition. Records a
   // review on the run's latest proposal (recordReview) + advances the run on
   // the lifecycle's `reviewing` edges: approved -> awaiting_acceptance,
-  // changes_requested -> executing (the fix cycle). `rejected` is refused
-  // (typed 400 — the rejection/pause flow is a follow-up). SYNCHRONOUS (pure
-  // DB work), so the ledger uses the synchronous variant. The proposal's own
-  // status + the review-cycle budget are a documented follow-up.
+  // changes_requested -> executing (the fix cycle, consuming one unit of the
+  // review-cycle budget). A `rejected` outcome AND cycle-cap exhaustion PAUSE
+  // the run on the EXISTING `reviewing -> paused` edge (fail closed — a human
+  // resumes into plan revision; no new terminal lifecycle edge is guessed).
+  // SYNCHRONOUS (pure DB work), so the ledger uses the synchronous variant.
+  // The proposal's own status is transitioned alongside (transitionProposal).
   server.post<{
     Body: {
       reviewerModel: string;

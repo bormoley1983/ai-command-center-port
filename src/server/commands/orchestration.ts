@@ -40,6 +40,9 @@ import {
   listProposalOperations,
   listProposals,
   recordReview,
+  reviewLimitReached,
+  transitionProposal,
+  REVIEW_CYCLE_LIMIT,
   type ProposalRecord,
   type ReviewOutcome,
   type ReviewRecord,
@@ -488,31 +491,31 @@ export interface RunReviewResult {
 }
 
 /**
- * Review outcome -> the run's next state (the lifecycle's `reviewing`
- * edges). `rejected` has NO clean edge — `paused` requires a resumeState
- * the review does not know, and the lifecycle scopes paused to "review
- * cycle cap / reviewer down" — so it is REFUSED here (typed 400), never
- * guessed; the rejection/pause flow is a design follow-up.
- */
-const REVIEW_OUTCOME_TO_RUN_STATE: Partial<Record<ReviewOutcome, RunState>> = {
-  approved: 'awaiting_acceptance',
-  changes_requested: 'executing',
-};
-
-/**
  * The worker loop's review step: a run in `reviewing` gets its latest
  * proposal reviewed (recordReview) + the run advances on the lifecycle's
- * `reviewing` edges — approved -> awaiting_acceptance ("review completed
- * with no actionable findings"), changes_requested -> executing (the fix
- * cycle). The first orchestrator over the proposals review surface
- * (recordReview previously had no run-transition caller).
+ * `reviewing` edges. The proposal's OWN status is transitioned alongside
+ * (transitionProposal), and the review-cycle budget is consumed here:
  *
- * Atomic: the review record + the run transition share one transaction.
+ * - approved -> the run advances to awaiting_acceptance (the proposal is
+ *   left as-is; acceptance is a separate step).
+ * - changes_requested -> the proposal moves under_review -> changes_requested
+ *   (CONSUMING one unit of the run's cycle budget). Below the cap the run
+ *   returns to executing (the fix cycle); AT the cap (REVIEW_CYCLE_LIMIT)
+ *   the run PAUSES instead of looping.
+ * - rejected -> the proposal is marked rejected + the run PAUSES.
  *
- * Scope (this increment): the proposal's OWN status (transitionProposal)
- * and the review-cycle budget are NOT touched here — recording the review
- * + advancing the run IS the lifecycle edge; proposal-status / cycle
- * enforcement is a documented follow-up.
+ * The pause is the fail-closed, conservative resolution of the
+ * rejection/pause flow: BOTH the `rejected` outcome and cycle-cap
+ * exhaustion use the EXISTING `reviewing -> paused` lifecycle edge with
+ * resumeState=awaiting_plan_approval — a human resumes into plan revision
+ * via the resume route (which transitions to the RECORDED resume state).
+ * No lifecycle-table change is needed (`reviewing -> paused` already
+ * exists for "review-cycle cap / reviewer outage"); the terminal `rejected`
+ * run state stays reachable only from the plan-approval / acceptance edges
+ * (the orchestrator does not guess a new terminal `reviewing` edge).
+ *
+ * Atomic: the review record + the proposal transitions + the run
+ * transition share one transaction.
  */
 export function recordRunReview(
   app: AppDatabase,
@@ -528,12 +531,6 @@ export function recordRunReview(
     if (run.state !== 'reviewing') {
       throw invalidRunInputError(
         `the review step requires the run to be in reviewing (got ${run.state})`,
-      );
-    }
-    const to = REVIEW_OUTCOME_TO_RUN_STATE[input.outcome];
-    if (to === undefined) {
-      throw invalidRunInputError(
-        `review outcome '${input.outcome}' has no run transition yet (the rejection/pause flow is a follow-up); approved/changes_requested are supported`,
       );
     }
     // The run's latest proposal is the artifact under review.
@@ -560,10 +557,50 @@ export function recordRunReview(
       },
       deps.now === undefined ? {} : { now: deps.now },
     );
+    const proposalDeps = deps.now === undefined ? {} : { now: deps.now };
+    // Outcome -> the run's next state (+ the proposal's own status + the
+    // cycle budget). A `paused` outcome carries the recorded resume target.
+    let to: RunState;
+    let reason: string;
+    let resumeState: RunState | undefined;
+    if (input.outcome === 'approved') {
+      to = 'awaiting_acceptance';
+      reason = 'review approved';
+    } else if (input.outcome === 'rejected') {
+      // The reviewer rejected the proposal outright: mark the proposal
+      // rejected + PAUSE the run for human intervention (fail closed —
+      // never auto-continue, never guess a terminal `reviewing -> rejected`
+      // edge). Resume goes to plan revision.
+      transitionProposal(app, proposal.id, { to: 'rejected' }, proposalDeps);
+      to = 'paused';
+      reason = 'review rejected — paused for human intervention';
+      resumeState = 'awaiting_plan_approval';
+    } else {
+      // changes_requested: the review happened (the proposal is under
+      // review), then the cycle budget is consumed. AT the cap the data
+      // layer would refuse changes_requested — this is the orchestration's
+      // pause option for that refusal (resume -> plan revision); below the
+      // cap the run returns to executing (the fix cycle).
+      transitionProposal(app, proposal.id, { to: 'under_review' }, proposalDeps);
+      if (reviewLimitReached(app, proposal.id)) {
+        to = 'paused';
+        reason = `review-cycle budget exhausted (${String(REVIEW_CYCLE_LIMIT)} fix cycles) — paused for human intervention`;
+        resumeState = 'awaiting_plan_approval';
+      } else {
+        transitionProposal(app, proposal.id, { to: 'changes_requested' }, proposalDeps);
+        to = 'executing';
+        reason = 'review changes_requested (fix cycle)';
+      }
+    }
     const transitioned = transitionRun(
       app,
       runId,
-      { to, expectedStateVersion: run.stateVersion, reason: `review ${input.outcome}` },
+      {
+        to,
+        expectedStateVersion: run.stateVersion,
+        reason,
+        ...(resumeState === undefined ? {} : { resumeState }),
+      },
       { actor: deps.actor, ...(deps.now === undefined ? {} : { now: deps.now }) },
     );
     return { review, run: transitioned, proposal };
