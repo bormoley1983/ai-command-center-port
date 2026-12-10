@@ -63,6 +63,14 @@ import {
   acceptRunProposal,
   executeRunCommand,
 } from '../commands/orchestration.js';
+import {
+  getProposal,
+  listChecks,
+  listProposalOperations,
+  listProposals,
+  listReviews,
+} from '../proposals/store.js';
+import { proposalNotFoundError } from '../proposals/errors.js';
 
 /** Body bounds (generous; the plan schema validates the semantics). */
 const MAX_GOAL_LENGTH = 2000;
@@ -309,6 +317,53 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
         afterSeq: request.query.after ?? 0,
         limit: request.query.limit,
       });
+    },
+  );
+
+  // --- GET /api/v1/runs/:id/proposals: the run's proposals (F4 read side) --
+  // The READ side of the worker loop's ledger: the immutable proposals
+  // assembled for this run (the worker/proposal + review + acceptance
+  // routes are the WRITE side). Assembly order (created_at, id). An
+  // unknown run 404s (resource check first); a run with no proposals
+  // yields an empty list (the same list semantics as the runs-by-card
+  // route — the screen only opens existing runs).
+  server.get<IdParams>('/api/v1/runs/:id/proposals', { preHandler: guard }, async (request) => {
+    const id = parseIdParam(request.params.id);
+    const run = getRun(db, id);
+    if (run === undefined) {
+      throw runNotFoundError(id);
+    }
+    return { proposals: listProposals(db, { runId: id }) };
+  });
+
+  // --- GET /api/v1/runs/:id/proposals/:proposalId: proposal detail ----------
+  // The full proposal aggregate: the immutable proposal record + its
+  // ordered operations + its reviews + its observed checks (evidence
+  // linked by ID). Resource check first (unknown run 404), then the
+  // proposal (unknown 404), then OWNERSHIP — a proposal belonging to a
+  // DIFFERENT run 404s here too (it is "not found" under this run; the
+  // route never leaks another run's proposal existence). The proposal ID
+  // is a UUID string (not an integer), so no parseIdParam.
+  server.get<{ Params: { id: string; proposalId: string } }>(
+    '/api/v1/runs/:id/proposals/:proposalId',
+    { preHandler: guard },
+    async (request) => {
+      const id = parseIdParam(request.params.id);
+      const run = getRun(db, id);
+      if (run === undefined) {
+        throw runNotFoundError(id);
+      }
+      const proposalId = request.params.proposalId;
+      const proposal = getProposal(db, proposalId);
+      if (proposal.runId !== id) {
+        throw proposalNotFoundError(proposalId);
+      }
+      return {
+        proposal,
+        operations: listProposalOperations(db, proposalId),
+        reviews: listReviews(db, proposalId),
+        checks: listChecks(db, proposalId),
+      };
     },
   );
 

@@ -1027,3 +1027,151 @@ describe('GET /api/v1/runs/:id — granted pending-execution commands (F4 post-g
     await server.close();
   });
 });
+
+describe('GET /api/v1/runs/:id/proposals (F4 read side — the worker ledger)', () => {
+  /** Assemble a proposal for an executing run via the worker route; return its id. */
+  async function assembleViaWorker(
+    server: FastifyInstance,
+    jar: Jar,
+    runId: number,
+  ): Promise<string> {
+    const res = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/worker/proposal`,
+      payload: { analysisResult: { summary: 'done' } },
+      headers: mutationHeaders(jar, randomUUID()),
+    });
+    expect(res.statusCode).toBe(200);
+    const body = res.json() as { proposal: { id: string } };
+    return body.proposal.id;
+  }
+
+  it('lists an empty proposal list for a run with no proposals', async () => {
+    await makeAccount();
+    const runId = setupExecutingRun();
+    const server = await buildServer();
+    const jar = await signIn(server);
+    const res = await server.inject({
+      method: 'GET',
+      url: `/api/v1/runs/${String(runId)}/proposals`,
+      headers: headersWith(jar),
+    });
+    expect(res.statusCode).toBe(200);
+    const body = res.json() as { proposals: unknown[] };
+    expect(body.proposals).toEqual([]);
+    await server.close();
+  });
+
+  it('lists the run assembled proposal', async () => {
+    await makeAccount();
+    const runId = setupExecutingRun();
+    const server = await buildServer();
+    const jar = await signIn(server);
+    const proposalId = await assembleViaWorker(server, jar, runId);
+    const res = await server.inject({
+      method: 'GET',
+      url: `/api/v1/runs/${String(runId)}/proposals`,
+      headers: headersWith(jar),
+    });
+    expect(res.statusCode).toBe(200);
+    const body = res.json() as { proposals: Array<{ id: string; runId: number; status: string }> };
+    expect(body.proposals).toHaveLength(1);
+    expect(body.proposals[0]!.id).toBe(proposalId);
+    expect(body.proposals[0]!.runId).toBe(runId);
+    expect(body.proposals[0]!.status).toBe('proposed');
+    await server.close();
+  });
+
+  it('returns the proposal aggregate (operations + reviews + checks)', async () => {
+    await makeAccount();
+    const runId = setupExecutingRun();
+    const server = await buildServer();
+    const jar = await signIn(server);
+    const proposalId = await assembleViaWorker(server, jar, runId);
+    const res = await server.inject({
+      method: 'GET',
+      url: `/api/v1/runs/${String(runId)}/proposals/${proposalId}`,
+      headers: headersWith(jar),
+    });
+    expect(res.statusCode).toBe(200);
+    const body = res.json() as {
+      proposal: { id: string; runId: number; status: string; proposalDigest: string };
+      operations: unknown[];
+      reviews: unknown[];
+      checks: unknown[];
+    };
+    expect(body.proposal.id).toBe(proposalId);
+    expect(body.proposal.runId).toBe(runId);
+    // Analysis-only assembly: no file-operation intents were recorded, so
+    // the ordered operation list is empty (the analysis result carries the
+    // outcome); no reviews/checks recorded yet.
+    expect(body.operations).toEqual([]);
+    expect(body.reviews).toEqual([]);
+    expect(body.checks).toEqual([]);
+    await server.close();
+  });
+
+  it('404s an unknown run (resource check first) on both routes', async () => {
+    await makeAccount();
+    const server = await buildServer();
+    const jar = await signIn(server);
+    const list = await server.inject({
+      method: 'GET',
+      url: '/api/v1/runs/999/proposals',
+      headers: headersWith(jar),
+    });
+    expect(list.statusCode).toBe(404);
+    const detail = await server.inject({
+      method: 'GET',
+      url: '/api/v1/runs/999/proposals/any-id',
+      headers: headersWith(jar),
+    });
+    expect(detail.statusCode).toBe(404);
+    await server.close();
+  });
+
+  it('404s an unknown proposal', async () => {
+    await makeAccount();
+    const runId = setupExecutingRun();
+    const server = await buildServer();
+    const jar = await signIn(server);
+    const res = await server.inject({
+      method: 'GET',
+      url: `/api/v1/runs/${String(runId)}/proposals/${randomUUID()}`,
+      headers: headersWith(jar),
+    });
+    expect(res.statusCode).toBe(404);
+    await server.close();
+  });
+
+  it('404s a proposal belonging to a different run (ownership — no existence leakage)', async () => {
+    await makeAccount();
+    const runA = setupExecutingRun();
+    const runB = setupExecutingRun();
+    const server = await buildServer();
+    const jar = await signIn(server);
+    const proposalId = await assembleViaWorker(server, jar, runA);
+    // The proposal belongs to runA; fetching it under runB must 404 —
+    // the route never leaks another run's proposal existence.
+    const res = await server.inject({
+      method: 'GET',
+      url: `/api/v1/runs/${String(runB)}/proposals/${proposalId}`,
+      headers: headersWith(jar),
+    });
+    expect(res.statusCode).toBe(404);
+    await server.close();
+  });
+
+  it('the proposal reads are session-guarded', async () => {
+    await makeAccount();
+    const server = await buildServer();
+    const anonymousList = await server.inject({ method: 'GET', url: '/api/v1/runs/1/proposals' });
+    expect(anonymousList.statusCode).toBe(401);
+    const anonymousDetail = await server.inject({
+      method: 'GET',
+      url: '/api/v1/runs/1/proposals/x',
+    });
+    expect(anonymousDetail.statusCode).toBe(401);
+    await server.close();
+  });
+});
