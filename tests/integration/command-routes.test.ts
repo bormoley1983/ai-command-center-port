@@ -331,4 +331,84 @@ describe('POST /api/v1/runs/:id/commands/:commandId/execute', () => {
     expect(res.statusCode).toBe(409);
     await server.close();
   });
+
+  it('the unrestricted opt-in + risk acknowledgment still require a fresh grant (409 without one)', async () => {
+    await makeAccount();
+    const runId = setupExecutingRun();
+    const server = await buildServer();
+    const jar = await signIn(server);
+    // The route forwards the unrestricted opt-in + the persisted risk
+    // acknowledgment to the orchestration, but the gate STILL requires a
+    // fresh explicit grant before any launch — without one the request is
+    // refused (409), never executed. (Opt-in is not approval.)
+    const res = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/commands/${CMD}/execute`,
+      payload: {
+        unrestricted: true,
+        riskAcknowledgment: 'I understand unrestricted execution has no workspace containment',
+      },
+      headers: mutationHeaders(jar, randomUUID()),
+    });
+    expect(res.statusCode).toBe(409);
+    await server.close();
+  });
+});
+
+describe('GET /api/v1/runs/:id — pending command display (F4.7a Gap 2)', () => {
+  it('exposes the pending command while the run awaits command approval', async () => {
+    await makeAccount();
+    const runId = setupExecutingRun();
+    const server = await buildServer();
+    const jar = await signIn(server);
+    const version = getRun(app, runId)!.stateVersion;
+    // Request approval: records the pending display + transitions the run.
+    const approval = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/commands/${CMD}/approval`,
+      payload: { expectedStateVersion: version },
+      headers: mutationHeaders(jar, randomUUID()),
+    });
+    expect(approval.statusCode).toBe(200);
+    // The run detail now carries the pending command (the UI's display
+    // source — no extra call, no re-trigger risk).
+    const detail = await server.inject({
+      method: 'GET',
+      url: `/api/v1/runs/${String(runId)}`,
+      headers: headersWith(jar),
+    });
+    expect(detail.statusCode).toBe(200);
+    const body = detail.json() as {
+      run: { state: string };
+      pendingCommand?: {
+        commandId: string;
+        status: string;
+        display: { commandId: string; executable: string };
+      };
+    };
+    expect(body.run.state).toBe('awaiting_command_approval');
+    expect(body.pendingCommand).toBeDefined();
+    expect(body.pendingCommand!.commandId).toBe(CMD);
+    expect(body.pendingCommand!.status).toBe('pending');
+    expect(body.pendingCommand!.display.commandId).toBe(CMD);
+    expect(body.pendingCommand!.display.executable).toBe(process.execPath);
+    await server.close();
+  });
+
+  it('omits the pending command when the run is not awaiting command approval', async () => {
+    await makeAccount();
+    const runId = setupExecutingRun();
+    const server = await buildServer();
+    const jar = await signIn(server);
+    const detail = await server.inject({
+      method: 'GET',
+      url: `/api/v1/runs/${String(runId)}`,
+      headers: headersWith(jar),
+    });
+    expect(detail.statusCode).toBe(200);
+    const body = detail.json() as { run: { state: string }; pendingCommand?: unknown };
+    expect(body.run.state).toBe('executing');
+    expect(body.pendingCommand).toBeUndefined();
+    await server.close();
+  });
 });

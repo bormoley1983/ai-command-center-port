@@ -39,6 +39,7 @@ import { invalidIdError } from '../board/errors.js';
 import {
   DECISION_KINDS,
   createRun,
+  getActiveCommandApproval,
   getRun,
   getRunFailureReason,
   listDecisions,
@@ -254,6 +255,13 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
       // transition event, so reopening a failed run recovers the
       // actionable provider error (not component state alone).
       failureReason: getRunFailureReason(db, id),
+      // F4.7a Gap 2: the pending command display (resolved executable /
+      // arguments / working directory + the containmentStatus probed at
+      // request time), exposed ONLY while the run awaits command
+      // approval — the UI renders it with no extra call and no
+      // re-trigger risk. Undefined (omitted) otherwise.
+      pendingCommand:
+        run.state === 'awaiting_command_approval' ? getActiveCommandApproval(db, id) : undefined,
     };
   });
 

@@ -124,6 +124,15 @@ export interface RunDetail {
    * actionable provider error. Null when the run never failed.
    */
   failureReason: string | null;
+  /**
+   * The pending command display (F4.7a Gap 2): the resolved executable /
+   * arguments / working directory + the containmentStatus probed at
+   * request time. Present ONLY while the run is in
+   * `awaiting_command_approval` (the server omits it otherwise); the
+   * CommandApprovals UI renders it with no extra call and no re-trigger
+   * risk.
+   */
+  pendingCommand?: CommandApprovalRecord;
 }
 
 /** The planner flow outcome (provider failures are outcomes, not throws). */
@@ -299,6 +308,23 @@ export interface ResolvedCommandDisplay {
   /** Human-readable access effects for the approval screen. */
   accessEffects: string[];
   containmentStatus: ContainmentStatus;
+}
+
+/**
+ * The pending command-approval record (server: store.ts
+ * CommandApprovalRecord, migration v12). The run detail exposes this
+ * while the run awaits command approval; `display` is the snapshot the
+ * operator approved — NOT a re-resolution — so what is shown is what was
+ * resolved at request time.
+ */
+export interface CommandApprovalRecord {
+  id: number;
+  runId: number;
+  commandId: string;
+  status: 'pending' | 'granted' | 'denied' | 'superseded';
+  display: ResolvedCommandDisplay;
+  requestedAt: string;
+  resolvedAt: string | null;
 }
 
 /** The command-request trigger response (server route: display + run + duplicate). */

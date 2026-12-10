@@ -30,6 +30,7 @@ import { allMigrations } from '../../src/server/db/migrations-baseline.js';
 import {
   createRun,
   freezePlanRevision,
+  getActiveCommandApproval,
   getRun,
   listPlanRevisions,
   recordDecision,
@@ -480,6 +481,30 @@ describe('requestCommandApproval — the command-request trigger', () => {
       deps,
     );
     expect(run.state).toBe('awaiting_command_approval');
+  });
+
+  it('persists the pending command display as the UI display source (Gap 2)', async () => {
+    seedPlan([{ id: CMD_A }]);
+    driveToExecuting();
+    const version = getRun(app, runId)!.stateVersion;
+    await requestCommandApproval(
+      app,
+      runId,
+      CMD_A,
+      { expectedStateVersion: version },
+      makeOrchDeps({ capabilities: fakeCapabilities() }),
+    );
+    // The resolved display + containmentStatus are PERSISTED: the run
+    // detail exposes them with no extra call and no re-trigger risk, and
+    // what the operator approves is the snapshot resolved at request time.
+    const pending = getActiveCommandApproval(app, runId);
+    expect(pending).toBeDefined();
+    expect(pending!.commandId).toBe(CMD_A);
+    expect(pending!.status).toBe('pending');
+    expect(pending!.display.executable).toBe(resolve(process.execPath));
+    expect(pending!.display.containmentStatus.mode).toBe('contained');
+    expect(pending!.requestedAt).toBe('2026-12-07T12:00:00.000Z');
+    expect(pending!.resolvedAt).toBeNull();
   });
 });
 

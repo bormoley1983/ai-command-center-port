@@ -67,7 +67,7 @@ function insertSession(accountId: number, generation: number, nowIso: string): v
 describe('auth migration (version 2)', () => {
   it('creates the accounts/credentials/sessions schema on a fresh install', () => {
     const result = runMigrations(app, allMigrations);
-    expect(result.applied.map((m) => m.version)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+    expect(result.applied.map((m) => m.version)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
 
     expect(tableColumns('accounts')).toEqual(['id', 'username', 'created_at']);
     expect(tableColumns('credentials')).toEqual([
@@ -99,12 +99,11 @@ describe('auth migration (version 2)', () => {
     expect(indexes).toContain('idx_sessions_account');
 
     // The app_meta marker stays truthful (bumped by the latest applied
-    // migration — F4 review #2's grant-binding migration lands version
-    // 11).
+    // migration — F4.7a's command-approvals migration lands version 12).
     const meta = app
       .statement<{ value: string }>("SELECT value FROM app_meta WHERE key = 'schema_version'")
       .get()!;
-    expect(meta.value).toBe('11');
+    expect(meta.value).toBe('12');
   });
 
   it('upgrades a version-1 database cleanly, preserving existing data', () => {
@@ -120,9 +119,10 @@ describe('auth migration (version 2)', () => {
     // F1 (auth), F2 (board-projects, board-state), F3
     // (provider-settings, runs), F4 (workspace), F4.5 (proposals),
     // F4 review #9 (reservation-owner), F4 review #2 (grant-claims)
-    // and F4 review #2 (grant-binding) migrations are all pending on
-    // a version-1 database and apply in version order.
-    expect(result.applied).toHaveLength(10);
+    // F4 review #2 (grant-binding) and F4.7a (command-approvals)
+    // migrations are all pending on a version-1 database and apply
+    // in version order.
+    expect(result.applied).toHaveLength(11);
     expect(result.applied[0]!.version).toBe(2);
     expect(result.applied[1]!.version).toBe(3);
     expect(result.applied[2]!.version).toBe(4);
@@ -133,6 +133,7 @@ describe('auth migration (version 2)', () => {
     expect(result.applied[7]!.version).toBe(9);
     expect(result.applied[8]!.version).toBe(10);
     expect(result.applied[9]!.version).toBe(11);
+    expect(result.applied[10]!.version).toBe(12);
     expect(result.skipped).toBe(1);
 
     // Existing data survived; the marker was bumped, not reset.
@@ -143,7 +144,7 @@ describe('auth migration (version 2)', () => {
     const meta = app
       .statement<{ value: string }>("SELECT value FROM app_meta WHERE key = 'schema_version'")
       .get()!;
-    expect(meta.value).toBe('11');
+    expect(meta.value).toBe('12');
 
     // The new tables are usable on the upgraded database.
     const accountId = insertAccount('owner');

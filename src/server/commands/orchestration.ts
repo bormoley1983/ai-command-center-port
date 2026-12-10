@@ -29,12 +29,13 @@
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import type { AppDatabase } from '../db/database.js';
+import { withWriteTransaction } from '../db/transaction.js';
 import { getProject } from '../workspace/registration.js';
 import { projectNotFoundError } from '../board/errors.js';
 import { captureBaseline, materializeBaseline, recordSnapshot } from '../workspace/snapshot.js';
 import { listOperations } from '../workspace/operations.js';
 import { createPathGuard } from '../workspace/path-guard.js';
-import { getRun, transitionRun, type RunRecord } from '../runs/store.js';
+import { getRun, recordCommandApproval, transitionRun, type RunRecord } from '../runs/store.js';
 import { runNotFoundError } from '../runs/errors.js';
 import { runCapabilityProbes, type CapabilityReport } from '../capabilities/index.js';
 import { getContainmentAdapter, getSuspendedStartAdapter } from './containment.js';
@@ -243,16 +244,25 @@ export async function requestCommandApproval(
 ): Promise<CommandApprovalRequest> {
   const ctx = await buildCommandGateContext(app, runId, deps);
   const display = resolveCommandDisplay(ctx, commandId, 'contained');
-  const run = transitionRun(
-    app,
-    runId,
-    {
-      to: 'awaiting_command_approval',
-      expectedStateVersion: input.expectedStateVersion,
-      reason: `command approval requested: ${commandId}`,
-    },
-    { actor: deps.actor, ...(deps.now === undefined ? {} : { now: deps.now }) },
-  );
+  const runDeps = { actor: deps.actor, ...(deps.now === undefined ? {} : { now: deps.now }) };
+  // The transition AND the pending-approval record share ONE transaction:
+  // the run never sits in awaiting_command_approval without the display the
+  // UI needs (Gap 2), and a stale/illegal transition leaves no record
+  // behind (all-or-nothing).
+  const run = withWriteTransaction(app, () => {
+    const transitioned = transitionRun(
+      app,
+      runId,
+      {
+        to: 'awaiting_command_approval',
+        expectedStateVersion: input.expectedStateVersion,
+        reason: `command approval requested: ${commandId}`,
+      },
+      runDeps,
+    );
+    recordCommandApproval(app, { runId, commandId, display }, runDeps);
+    return transitioned;
+  });
   return { display, run };
 }
 

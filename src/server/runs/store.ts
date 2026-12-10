@@ -38,6 +38,7 @@ import type { AppDatabase } from '../db/database.js';
 import { withWriteTransaction } from '../db/transaction.js';
 import { appendEvent } from '../board/events.js';
 import { cardNotFoundError, projectNotFoundError } from '../board/errors.js';
+import type { ResolvedCommandDisplay } from '../commands/gate.js';
 import {
   PLAN_SCHEMA_VERSION,
   type PlannedCommand,
@@ -989,5 +990,166 @@ export function supersedeDecision(
       { now: deps.now },
     );
     return { ...rowToDecision(row), outcome: 'superseded' as const };
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Command approvals (F4.7a Gap 2 — the pending command display)
+// ---------------------------------------------------------------------------
+
+/**
+ * The command-approval status vocabulary (mirrors the migration v12 CHECK
+ * constraint). `pending` is the initial status; the others are explicit
+ * resolutions (spec: "Denial, expiry and supersession are explicit
+ * outcomes").
+ */
+export const COMMAND_APPROVAL_STATUSES = ['pending', 'granted', 'denied', 'superseded'] as const;
+export type CommandApprovalStatus = (typeof COMMAND_APPROVAL_STATUSES)[number];
+/** Every status except the initial `pending` (a resolution). */
+export type CommandApprovalResolution = Exclude<CommandApprovalStatus, 'pending'>;
+
+export interface CommandApprovalRecord {
+  id: number;
+  runId: number;
+  /** The planned command awaiting approval. */
+  commandId: string;
+  status: CommandApprovalStatus;
+  /**
+   * The RESOLVED display snapshotted at request time (executable /
+   * arguments / working directory / purpose / containment + the
+   * containmentStatus probed then). The UI renders THIS — not a
+   * re-resolution — so what the operator approves is what was resolved.
+   */
+  display: ResolvedCommandDisplay;
+  requestedAt: string;
+  /** Set when the approval leaves `pending`; NULL while pending. */
+  resolvedAt: string | null;
+}
+
+interface CommandApprovalRow {
+  id: number;
+  runId: number;
+  commandId: string;
+  status: string;
+  displayJson: string;
+  requestedAt: string;
+  resolvedAt: string | null;
+}
+
+const COMMAND_APPROVAL_SELECT = `
+  SELECT id, run_id AS runId, command_id AS commandId, status,
+         display_json AS displayJson,
+         requested_at AS requestedAt, resolved_at AS resolvedAt
+  FROM command_approvals
+`;
+
+const ACTIVE_COMMAND_APPROVAL_SELECT = `${COMMAND_APPROVAL_SELECT} WHERE run_id = ? AND status = 'pending' ORDER BY id DESC LIMIT 1`;
+
+function rowToCommandApproval(row: CommandApprovalRow): CommandApprovalRecord {
+  return {
+    id: row.id,
+    runId: row.runId,
+    commandId: row.commandId,
+    // The migration v12 CHECK constraint keeps the vocabulary closed.
+    status: row.status as CommandApprovalStatus,
+    display: JSON.parse(row.displayJson) as ResolvedCommandDisplay,
+    requestedAt: row.requestedAt,
+    resolvedAt: row.resolvedAt,
+  };
+}
+
+export interface RecordCommandApprovalInput {
+  runId: number;
+  commandId: string;
+  display: ResolvedCommandDisplay;
+}
+
+/**
+ * Record a PENDING command approval (F4.7a Gap 2): persist the resolved
+ * display at request time so the run detail can show WHICH command is
+ * awaiting approval and WHAT the operator must see to decide it. A run
+ * waits for at most ONE command at a time (the lifecycle's
+ * `awaiting_command_approval` is a single blocker state): an existing
+ * pending approval is superseded in the SAME transaction — the same
+ * store-enforced invariant pattern as the reservations' single held
+ * reservation per project. No event is written (the command-approval
+ * vocabulary is not part of the event stream; the row IS the record, and
+ * the run transition already carries its event).
+ */
+export function recordCommandApproval(
+  app: AppDatabase,
+  input: RecordCommandApprovalInput,
+  deps: RunDeps,
+): CommandApprovalRecord {
+  if (input.commandId.trim() === '') {
+    throw invalidRunInputError('command approval requires a commandId');
+  }
+  const now = (deps.now?.() ?? new Date()).toISOString();
+  return withWriteTransaction(app, () => {
+    const runExists = app
+      .statement<{ id: number }>('SELECT id FROM runs WHERE id = ?')
+      .get(input.runId);
+    if (runExists === undefined) {
+      throw runNotFoundError(input.runId);
+    }
+    // Single-pending invariant: supersede any existing pending approval.
+    app
+      .statement(
+        "UPDATE command_approvals SET status = 'superseded', resolved_at = ? " +
+          "WHERE run_id = ? AND status = 'pending'",
+      )
+      .run(now, input.runId);
+    const result = app
+      .statement(
+        `INSERT INTO command_approvals
+           (run_id, command_id, status, display_json, requested_at, resolved_at)
+         VALUES (?, ?, 'pending', ?, ?, NULL)`,
+      )
+      .run(input.runId, input.commandId, JSON.stringify(input.display), now);
+    const row = app
+      .statement<CommandApprovalRow>(`${COMMAND_APPROVAL_SELECT} WHERE id = ?`)
+      .get(Number(result.lastInsertRowid))!;
+    return rowToCommandApproval(row);
+  });
+}
+
+/**
+ * The run's PENDING command approval (at most one — the single-pending
+ * invariant), or undefined when none is pending. This is the read the run
+ * detail exposes as `pendingCommand` while the run is in
+ * `awaiting_command_approval`.
+ */
+export function getActiveCommandApproval(
+  app: AppDatabase,
+  runId: number,
+): CommandApprovalRecord | undefined {
+  const row = app.statement<CommandApprovalRow>(ACTIVE_COMMAND_APPROVAL_SELECT).get(runId);
+  return row === undefined ? undefined : rowToCommandApproval(row);
+}
+
+/**
+ * Resolve the run's pending command approval to an explicit outcome
+ * (granted / denied / superseded), stamping `resolved_at`. Returns the
+ * resolved record, or undefined when no approval is pending (a command
+ * decision recorded without a prior approval request resolves nothing —
+ * best-effort, never an error). Called from the decision path
+ * (planner.applyDecision) so the approval record tracks the decision.
+ */
+export function resolveCommandApproval(
+  app: AppDatabase,
+  runId: number,
+  status: CommandApprovalResolution,
+  deps: RunDeps,
+): CommandApprovalRecord | undefined {
+  const now = (deps.now?.() ?? new Date()).toISOString();
+  return withWriteTransaction(app, () => {
+    const row = app.statement<CommandApprovalRow>(ACTIVE_COMMAND_APPROVAL_SELECT).get(runId);
+    if (row === undefined) {
+      return undefined;
+    }
+    app
+      .statement('UPDATE command_approvals SET status = ?, resolved_at = ? WHERE id = ?')
+      .run(status, now, row.id);
+    return rowToCommandApproval({ ...row, status, resolvedAt: now });
   });
 }
