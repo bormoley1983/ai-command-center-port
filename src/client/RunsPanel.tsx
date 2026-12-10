@@ -32,6 +32,7 @@
  * a worker or reviewer finding").
  */
 import { useCallback, useEffect, useRef, useState, type JSX } from 'react';
+import { CommandApprovals } from './CommandApprovals.js';
 import {
   answerQuestion,
   cancelRun,
@@ -253,6 +254,53 @@ export function RunsPanel(props: RunsPanelProps): JSX.Element {
     );
   };
 
+  // --- command approvals (F4.7a) --------------------------------------------
+
+  /**
+   * Approve = grant the pending command. The grant binds the EXACT
+   * displayed payload (resolved executable / arguments / working directory
+   * / effective policy) PLUS the approved plan revision, so the gate
+   * re-verifies the binding at execute time (M0-04: plan inclusion alone
+   * never authorizes a launch).
+   */
+  const handleCommandApprove = async (run: RunRecord): Promise<void> => {
+    const pending = detail?.pendingCommand;
+    const revision = detail === null ? null : latestRevision(detail);
+    if (pending === undefined || revision === null) {
+      return;
+    }
+    await onSubmit('approve command', (key) =>
+      decide(key, run.id, {
+        kind: 'command',
+        decision: 'grant',
+        expectedRunVersion: run.stateVersion,
+        targetPlanRevision: revision.revision,
+        grant: {
+          commandId: pending.commandId,
+          executable: pending.display.executable,
+          arguments: pending.display.arguments,
+          workingDirectory: pending.display.workingDirectory,
+          effectivePolicy: pending.display.containment,
+        },
+      }).then(async () => {
+        await loadDetail(run.id);
+      }),
+    );
+  };
+
+  /** Deny = an explicit denial; the run resumes without the command. */
+  const handleCommandDeny = async (run: RunRecord): Promise<void> => {
+    await onSubmit('deny command', (key) =>
+      decide(key, run.id, {
+        kind: 'command',
+        decision: 'deny',
+        expectedRunVersion: run.stateVersion,
+      }).then(async () => {
+        await loadDetail(run.id);
+      }),
+    );
+  };
+
   // --- render ----------------------------------------------------------------
 
   const run = detail?.run ?? null;
@@ -421,6 +469,18 @@ export function RunsPanel(props: RunsPanelProps): JSX.Element {
                 </p>
               )}
             </div>
+          )}
+
+          {/* Command approvals (F4.7a): the resolved pending-command
+              display + Approve/Deny, while the run awaits command approval
+              (the server exposes pendingCommand only in this state). */}
+          {run.state === 'awaiting_command_approval' && detail?.pendingCommand !== undefined && (
+            <CommandApprovals
+              pendingCommand={detail.pendingCommand}
+              busy={busy}
+              onApprove={() => void handleCommandApprove(run)}
+              onDeny={() => void handleCommandDeny(run)}
+            />
           )}
 
           {/* State-specific controls. */}

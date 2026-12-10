@@ -28,7 +28,9 @@ import {
   resumeRun,
 } from '../../src/client/runs-api.js';
 import type {
+  CommandApprovalRecord,
   PlanRevisionRecord,
+  ResolvedCommandDisplay,
   RunDetail,
   RunQuestionRecord,
   RunRecord,
@@ -118,6 +120,42 @@ function planRevision(partial: Partial<PlanRevisionRecord> = {}): PlanRevisionRe
     createdAt: '2026-06-01T12:00:00.000Z',
     frozen: false,
     frozenAt: null,
+    ...partial,
+  };
+}
+
+/** A resolved command display snapshot (the shape requestCommandApproval persists). */
+function resolvedDisplay(partial: Partial<ResolvedCommandDisplay> = {}): ResolvedCommandDisplay {
+  return {
+    commandId: 'cmd-1',
+    executable: '/workspace/run-1/node_modules/.bin/tool',
+    plannedExecutable: 'tool',
+    arguments: ['--flag', 'value'],
+    workingDirectory: '/workspace/run-1',
+    plannedWorkingDirectory: '.',
+    purpose: 'Run the test suite',
+    containment: 'contained',
+    accessEffects: ['Writes inside the run workspace'],
+    containmentStatus: {
+      mode: 'contained',
+      available: false,
+      reason: 'no verified containment adapter on this platform',
+      capabilities: [{ id: 'process.containment', status: 'unsupported' }],
+    },
+    ...partial,
+  };
+}
+
+/** A pending command-approval record for the run-detail `pendingCommand`. */
+function commandApproval(partial: Partial<CommandApprovalRecord> = {}): CommandApprovalRecord {
+  return {
+    id: 1,
+    runId: 50,
+    commandId: 'cmd-1',
+    status: 'pending',
+    display: resolvedDisplay(),
+    requestedAt: '2026-06-02T12:00:00.000Z',
+    resolvedAt: null,
     ...partial,
   };
 }
@@ -322,6 +360,7 @@ function routeFetch(): (input: unknown, init?: RequestInit) => Promise<Response>
       };
       let updated = detail.run;
       let planRevisions = detail.planRevisions;
+      let pendingCommand = detail.pendingCommand;
       if (body.kind === 'plan' && body.decision === 'approve') {
         planRevisions = planRevisions.map((revision) =>
           revision.revision === body.targetPlanRevision
@@ -333,12 +372,18 @@ function routeFetch(): (input: unknown, init?: RequestInit) => Promise<Response>
         updated = bumpRun(id, { state: 'planning' });
       } else if (body.kind === 'plan' && body.decision === 'reject-terminate') {
         updated = bumpRun(id, { state: 'rejected' });
+      } else if (body.kind === 'command') {
+        // grant OR deny both resolve the command-approval blocker back to
+        // executing; the pending approval is resolved (cleared).
+        updated = bumpRun(id, { state: 'executing' });
+        pendingCommand = undefined;
       }
       state.runById[id] = {
         ...state.runById[id],
         planRevisions,
         decisions: [...detail.decisions, decisionRecord],
         run: updated,
+        pendingCommand,
       };
       return ok({
         decision: decisionRecord,
@@ -726,6 +771,107 @@ describe('runs panel — planner flow', () => {
     await openCard(10);
     expect(byTestId('approve-plan')).toBeNull();
     expect(byTestId('plan-revision')).toBeNull();
+  });
+});
+
+describe('runs panel — command approvals (F4.7a)', () => {
+  /** Seed a run awaiting command approval with a pending display snapshot. */
+  async function seedAwaitingCommand(approval?: CommandApprovalRecord): Promise<void> {
+    seedRun(10, run({ id: 50, state: 'awaiting_command_approval', stateVersion: 4 }), {
+      planRevisions: [planRevision({ frozen: true, frozenAt: '2026-06-01T12:00:00.000Z' })],
+      pendingCommand: approval ?? commandApproval(),
+    });
+    await openCard(10);
+  }
+
+  it('renders the resolved command display + the containment-unavailable alert (M0-04)', async () => {
+    await seedAwaitingCommand();
+    expect(text('command-approval-heading')).toContain('Command approval');
+    expect(text('command-id')).toBe('cmd-1');
+    expect(text('command-executable')).toContain('/workspace/run-1/node_modules/.bin/tool');
+    expect(text('command-arguments')).toBe('--flag value');
+    expect(text('command-working-directory')).toContain('/workspace/run-1');
+    expect(text('command-purpose')).toBe('Run the test suite');
+    expect(text('command-access-effects')).toContain('Writes inside the run workspace');
+    // Fail closed: containment unavailable -> the pause state is surfaced.
+    expect(byTestId('command-containment-unavailable')).not.toBeNull();
+    expect(text('command-containment-reason')).toContain('no verified containment adapter');
+  });
+
+  it('renders empty/sparse fields + available containment (no alert) + planned divergence', async () => {
+    await seedAwaitingCommand(
+      commandApproval({
+        display: resolvedDisplay({
+          purpose: null,
+          arguments: [],
+          accessEffects: [],
+          containmentStatus: {
+            mode: 'contained',
+            available: true,
+            reason: null,
+            capabilities: [{ id: 'process.containment', status: 'supported' }],
+          },
+        }),
+      }),
+    );
+    expect(text('command-arguments')).toBe('(none)');
+    expect(byTestId('command-purpose')).toBeNull();
+    expect(byTestId('command-access-effects')).toBeNull();
+    // Containment available -> no pause alert.
+    expect(byTestId('command-containment-unavailable')).toBeNull();
+    // The resolved executable / wd differ from the planned ones -> shown.
+    expect(text('command-planned-executable')).toContain('planned: tool');
+    expect(text('command-planned-wd')).toContain('planned: .');
+  });
+
+  it('Approve sends a command grant bound to the EXACT displayed payload', async () => {
+    await seedAwaitingCommand();
+    click('approve-command');
+    await settle();
+    const decisionCall = calls.find(
+      (call) =>
+        call.url === '/api/v1/runs/50/decisions' &&
+        call.init?.method === 'POST' &&
+        JSON.parse(String(call.init.body)).kind === 'command',
+    );
+    expect(decisionCall).toBeDefined();
+    expect(JSON.parse(String(decisionCall?.init?.body))).toEqual({
+      kind: 'command',
+      decision: 'grant',
+      expectedRunVersion: 4,
+      targetPlanRevision: 1,
+      grant: {
+        commandId: 'cmd-1',
+        executable: '/workspace/run-1/node_modules/.bin/tool',
+        arguments: ['--flag', 'value'],
+        workingDirectory: '/workspace/run-1',
+        effectivePolicy: 'contained',
+      },
+    });
+    // The grant resolves the blocker -> executing + the approval surface
+    // unmounts (the pending command is gone).
+    expect(text('run-detail-state')).toBe('Executing');
+    expect(byTestId('command-approvals')).toBeNull();
+  });
+
+  it('Deny resumes the run without the command', async () => {
+    await seedAwaitingCommand();
+    click('deny-command');
+    await settle();
+    const decisionCall = calls.find(
+      (call) =>
+        call.url === '/api/v1/runs/50/decisions' &&
+        call.init?.method === 'POST' &&
+        JSON.parse(String(call.init.body)).decision === 'deny',
+    );
+    expect(decisionCall).toBeDefined();
+    expect(JSON.parse(String(decisionCall?.init?.body))).toEqual({
+      kind: 'command',
+      decision: 'deny',
+      expectedRunVersion: 4,
+    });
+    expect(text('run-detail-state')).toBe('Executing');
+    expect(byTestId('command-approvals')).toBeNull();
   });
 });
 
