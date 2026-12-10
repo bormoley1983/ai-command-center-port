@@ -1,7 +1,8 @@
 # F4 worker-loop command flow — design proposal
 
-**Status:** design (not implemented). Guides **F4.6b/c** (worker/review loop) and the
-**F4.7a `CommandApprovals`** UI. Grounded in the code at PR #14 HEAD `9dbf3a6`.
+**Status:** implemented — the command-approval → grant → execute flow this document designs is
+built (`CommandApprovals` + `PendingExecution` + the worker-loop routes); original design rationale
+retained. Grounded in the code at PR #14 HEAD `9dbf3a6`.
 
 ## Purpose
 
@@ -117,12 +118,42 @@ refuses; the run stays blocked until containment is available or the command is 
 - Renders when `run.state === 'awaiting_command_approval'`.
 - Shows: resolved executable + arguments + workingDirectory + purpose; `containmentStatus`
   (with the unavailable/pause state); access effects.
-- Controls: **Approve** (grant — sends `grant` bindings built from the displayed payload),
-  **Deny**, and **Execute** (post-grant; disabled until granted). Unrestricted execution is a
-  separate, explicitly acknowledged opt-in (server `riskAcknowledgment`).
+- Controls: **Approve** (grant — sends `grant` bindings built from the displayed payload) and
+  **Deny**. Execution is **NOT** a control here: a grant resolves this pending approval and moves
+  the run `awaiting_command_approval → executing`, so this component unmounts the moment a grant
+  lands — an Execute button inside it could never be clicked. Execution is a separate post-grant
+  surface (see `PendingExecution` below). Unrestricted execution is a separate, explicitly
+  acknowledged opt-in (server `riskAcknowledgment`).
 - Follows RunsPanel contracts: mutations via the board's `onSubmit` (K4 caller-owned
   idempotency key, K8 error strip), `busy` disable (K2), semantic buttons (K6), `data-testid`.
 - **Lands WITH its jsdom tests** (client `.tsx` is coverage-gated at 90%).
+
+## Post-grant Execute surface (`PendingExecution`, F4)
+
+Execution lives in a **separate component** from `CommandApprovals`, because the two surfaces own
+different run states and a grant transitions between them:
+
+- `CommandApprovals` renders in `awaiting_command_approval` (Approve/Deny a pending command).
+- A grant resolves the approval and moves the run `awaiting_command_approval → executing`, so
+  `CommandApprovals` unmounts. The granted command is now **granted-but-not-yet-executed**.
+- `PendingExecution` (`src/client/PendingExecution.tsx`) renders in `executing` while the run
+  detail's `pendingExecution` list is non-empty — one **Execute** control per command, showing the
+  resolved display snapshot the operator approved.
+
+**Server side:** `RunDetail.pendingExecution` (present only while `executing`) lists the run's
+command approvals resolved to `granted` whose single-use grant claim is **unconsumed**
+(`listPendingExecutionCommands` in `runs/store.ts`; `command_approvals` ⋈ `run_decisions` ⋈
+`command_grant_claims`, in plan order). The **gate stays authoritative at execute time** (exact-
+payload grant binding, current frozen revision, single-use claim, containment fail-closed) —
+`pendingExecution` is the UI's list of Execute-able commands, **not** a re-verification of those;
+a stale or later-denied grant still appears in the list and is refused (typed 409) by the gate when
+Execute is pressed.
+
+Each Execute is an **explicit user action** through the board's `onSubmit` (K4 caller-owned
+idempotency key, K8 error strip) calling the existing `executeCommand()` wrapper — the worker never
+auto-executes from this surface. Fail closed (M0-04): a command whose `containmentStatus.available
+=== false` surfaces the containment-unavailable alert; the execute path refuses server-side in that
+state (the control stays enabled — the gate's refusal is the honest feedback).
 
 ## Sequencing (recommended build order)
 
@@ -144,9 +175,11 @@ loop proper; step 4 is the UI.
 - Gap 2 option (a) vs (b) — recommend (a).
 - Where the pending display is stored (run record column vs a command-approvals table) —
   decide with the worker-loop schema work.
-- Whether `Execute` is a separate user action or automatic post-grant (recommend explicit
-  user action for the governed surface; the worker may auto-execute only under a grant it
-  recorded).
+- ~~Whether `Execute` is a separate user action or automatic post-grant.~~ **RESOLVED: explicit
+  user action** for the governed surface — the `PendingExecution` component (see above) renders an
+  Execute control per granted-but-unclaimed command while the run is `executing`; the worker does
+  not auto-execute from it. (The alternative — "the worker may auto-execute only under a grant it
+  recorded" — remains a possible future worker capability, out of scope here.)
 
 ## Gap 2 implementation detail (pending-command display)
 
