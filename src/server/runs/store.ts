@@ -1128,6 +1128,20 @@ export function getActiveCommandApproval(
 }
 
 /**
+ * EVERY command approval recorded for a run, across all statuses, ordered
+ * by insertion (`id` is the INTEGER PRIMARY KEY = rowid, so this is a
+ * stable insertion order — never a UUID ordering). The worker loop uses
+ * this to decide which planned commands are already RESOLVED
+ * (granted/denied) and which still need a fresh approval.
+ */
+export function listCommandApprovals(app: AppDatabase, runId: number): CommandApprovalRecord[] {
+  const rows = app
+    .statement<CommandApprovalRow>(`${COMMAND_APPROVAL_SELECT} WHERE run_id = ? ORDER BY id`)
+    .all(runId);
+  return rows.map(rowToCommandApproval);
+}
+
+/**
  * Resolve the run's pending command approval to an explicit outcome
  * (granted / denied / superseded), stamping `resolved_at`. Returns the
  * resolved record, or undefined when no approval is pending (a command

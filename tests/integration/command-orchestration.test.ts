@@ -32,11 +32,15 @@ import {
   freezePlanRevision,
   getActiveCommandApproval,
   getRun,
+  listCommandApprovals,
   listPlanRevisions,
+  recordCommandApproval,
   recordDecision,
+  resolveCommandApproval,
   savePlanRevision,
   transitionRun,
 } from '../../src/server/runs/store.js';
+import type { ResolvedCommandDisplay } from '../../src/server/commands/gate.js';
 import type { PlanRevisionInput } from '../../src/server/runs/plan-schema.js';
 import type { CapabilityReport, CapabilityResult } from '../../src/server/capabilities/index.js';
 import type {
@@ -49,6 +53,7 @@ import {
   ensureRunWorkspace,
   buildCommandGateContext,
   requestCommandApproval,
+  requestNextCommandApproval,
   executeRunCommand,
   resetCommandOrchestrationCache,
   seedCommandOrchestrationCapabilities,
@@ -186,6 +191,27 @@ function seedPlan(commands: Array<{ id: string; args?: string[]; wd?: string }> 
 }
 
 const CMD_A_DEF = { executable: process.execPath, args: ['-e', 'process.exit(0)'], wd: '.' };
+
+/**
+ * A minimal resolved display. The worker's skip logic only reads
+ * commandId + status, so the display CONTENT is irrelevant here — but
+ * recordCommandApproval persists it, so it must be a well-formed
+ * ResolvedCommandDisplay.
+ */
+function displayFor(commandId: string): ResolvedCommandDisplay {
+  return {
+    commandId,
+    executable: process.execPath,
+    plannedExecutable: process.execPath,
+    arguments: [],
+    workingDirectory: '.',
+    plannedWorkingDirectory: '.',
+    purpose: null,
+    containment: 'contained',
+    accessEffects: [],
+    containmentStatus: { mode: 'contained', available: false, reason: 'test', capabilities: [] },
+  };
+}
 
 /**
  * Record an exact-payload grant bound to the MATERIALIZED workspace's
@@ -505,6 +531,116 @@ describe('requestCommandApproval — the command-request trigger', () => {
     expect(pending!.display.containmentStatus.mode).toBe('contained');
     expect(pending!.requestedAt).toBe('2026-12-07T12:00:00.000Z');
     expect(pending!.resolvedAt).toBeNull();
+  });
+});
+
+describe('requestNextCommandApproval — the worker command step (Gap 3)', () => {
+  it('requests approval for the first unresolved command in plan order', async () => {
+    const CMD_B = randomUUID();
+    seedPlan([{ id: CMD_A }, { id: CMD_B }]);
+    driveToExecuting();
+    const result = await requestNextCommandApproval(
+      app,
+      runId,
+      makeOrchDeps({ capabilities: fakeCapabilities() }),
+    );
+    expect(result.requested).toBe(true);
+    expect(result.commandId).toBe(CMD_A);
+    expect(result.approval).toBeDefined();
+    expect(result.approval?.display.commandId).toBe(CMD_A);
+    // The run moved to awaiting_command_approval + the pending display
+    // (the CommandApprovals UI's source) is persisted.
+    expect(getRun(app, runId)!.state).toBe('awaiting_command_approval');
+    const pending = getActiveCommandApproval(app, runId);
+    expect(pending?.commandId).toBe(CMD_A);
+    expect(pending?.status).toBe('pending');
+  });
+
+  it('requests nothing when the approved plan carries no commands', async () => {
+    seedPlan([]);
+    driveToExecuting();
+    const result = await requestNextCommandApproval(
+      app,
+      runId,
+      makeOrchDeps({ capabilities: fakeCapabilities() }),
+    );
+    expect(result).toEqual({ requested: false });
+    // The run is untouched (still executing).
+    expect(getRun(app, runId)!.state).toBe('executing');
+  });
+
+  it('skips commands that are already resolved (granted OR denied) and requests the next', async () => {
+    const CMD_B = randomUUID();
+    const CMD_C = randomUUID();
+    seedPlan([{ id: CMD_A }, { id: CMD_B }, { id: CMD_C }]);
+    driveToExecuting();
+    // CMD_A granted + CMD_B denied — both resolved, exactly as real
+    // decisions leave them when they return the run to executing. The
+    // worker skips both + requests the next unresolved command.
+    recordCommandApproval(app, { runId, commandId: CMD_A, display: displayFor(CMD_A) }, DEPS);
+    resolveCommandApproval(app, runId, 'granted', DEPS);
+    recordCommandApproval(app, { runId, commandId: CMD_B, display: displayFor(CMD_B) }, DEPS);
+    resolveCommandApproval(app, runId, 'denied', DEPS);
+    const result = await requestNextCommandApproval(
+      app,
+      runId,
+      makeOrchDeps({ capabilities: fakeCapabilities() }),
+    );
+    expect(result.requested).toBe(true);
+    expect(result.commandId).toBe(CMD_C);
+  });
+
+  it('refuses a run with no approved (frozen) plan revision (400)', async () => {
+    // Executing, but no plan was ever saved/frozen.
+    driveToExecuting();
+    await expectStatusAsync(
+      () =>
+        requestNextCommandApproval(app, runId, makeOrchDeps({ capabilities: fakeCapabilities() })),
+      400,
+      'no approved (frozen) plan revision',
+    );
+  });
+
+  it('refuses a run that is not executing (400)', async () => {
+    seedPlan([{ id: CMD_A }]);
+    // The run is still in draft.
+    await expectStatusAsync(
+      () =>
+        requestNextCommandApproval(app, runId, makeOrchDeps({ capabilities: fakeCapabilities() })),
+      400,
+      'requires the run to be in executing',
+    );
+  });
+
+  it('refuses an unknown run (404)', async () => {
+    await expectStatusAsync(
+      () =>
+        requestNextCommandApproval(app, 999, makeOrchDeps({ capabilities: fakeCapabilities() })),
+      404,
+    );
+  });
+});
+
+describe('listCommandApprovals — the worker read', () => {
+  it('lists a run command approvals across statuses, in insertion order', async () => {
+    seedPlan([{ id: CMD_A }]);
+    driveToExecuting();
+    await requestCommandApproval(
+      app,
+      runId,
+      CMD_A,
+      { expectedStateVersion: getRun(app, runId)!.stateVersion },
+      makeOrchDeps({ capabilities: fakeCapabilities() }),
+    );
+    resolveCommandApproval(app, runId, 'granted', DEPS);
+    const approvals = listCommandApprovals(app, runId);
+    expect(approvals).toHaveLength(1);
+    expect(approvals[0]!.commandId).toBe(CMD_A);
+    expect(approvals[0]!.status).toBe('granted');
+  });
+
+  it('returns an empty list when the run has no command approvals', () => {
+    expect(listCommandApprovals(app, runId)).toEqual([]);
   });
 });
 

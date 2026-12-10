@@ -35,8 +35,15 @@ import { projectNotFoundError } from '../board/errors.js';
 import { captureBaseline, materializeBaseline, recordSnapshot } from '../workspace/snapshot.js';
 import { listOperations } from '../workspace/operations.js';
 import { createPathGuard } from '../workspace/path-guard.js';
-import { getRun, recordCommandApproval, transitionRun, type RunRecord } from '../runs/store.js';
-import { runNotFoundError } from '../runs/errors.js';
+import {
+  getRun,
+  listCommandApprovals,
+  listPlanRevisions,
+  recordCommandApproval,
+  transitionRun,
+  type RunRecord,
+} from '../runs/store.js';
+import { invalidRunInputError, runNotFoundError } from '../runs/errors.js';
 import { runCapabilityProbes, type CapabilityReport } from '../capabilities/index.js';
 import { getContainmentAdapter, getSuspendedStartAdapter } from './containment.js';
 import type { ContainmentAdapter, SuspendedStartAdapter } from './containment.js';
@@ -264,6 +271,87 @@ export async function requestCommandApproval(
     return transitioned;
   });
   return { display, run };
+}
+
+export interface NextCommandApprovalResult {
+  /** True when an approval was requested for a planned command. */
+  requested: boolean;
+  /** The commandId that was requested (present when requested === true). */
+  commandId?: string;
+  /** The approval request (display + post-transition run), when requested. */
+  approval?: CommandApprovalRequest;
+}
+
+/**
+ * The worker loop's command step (Gap 3 / F4.6b): walk the run's APPROVED
+ * (frozen) plan commands IN ORDER and request approval for the first one
+ * that is not yet resolved (granted/denied). This is the trigger that moves
+ * a run from `executing` into `awaiting_command_approval` — producing the
+ * pending display the CommandApprovals UI consumes (Gap 2) — and nothing
+ * called `requestCommandApproval` before this module.
+ *
+ * Only meaningful while the run is `executing`: every other state has no
+ * command step to take (a pending approval lives in
+ * `awaiting_command_approval`; a finished plan is in `reviewing`+). When
+ * every planned command is already resolved — or the plan carries none —
+ * nothing is requested (`requested: false`); the caller then advances the
+ * run (e.g. assembles the proposal, `executing -> reviewing`).
+ *
+ * The request goes through `requestCommandApproval`, so the display +
+ * containmentStatus are resolved + persisted exactly as the approval route
+ * does (fail closed, M0-04). Execution stays a separate concern (the
+ * post-grant surface / worker), so a granted command is skipped here and
+ * never re-requested.
+ */
+export async function requestNextCommandApproval(
+  app: AppDatabase,
+  runId: number,
+  deps: CommandOrchestrationDeps,
+): Promise<NextCommandApprovalResult> {
+  const run = getRun(app, runId);
+  if (run === undefined) {
+    throw runNotFoundError(runId);
+  }
+  if (run.state !== 'executing') {
+    throw invalidRunInputError(
+      `the worker command step requires the run to be in executing (got ${run.state})`,
+    );
+  }
+  // The latest frozen revision is the current approved plan (the same walk
+  // the gate's findPlannedCommand uses).
+  const revisions = listPlanRevisions(app, runId);
+  let current: (typeof revisions)[number] | undefined;
+  for (let index = revisions.length - 1; index >= 0; index -= 1) {
+    const revision = revisions[index]!;
+    if (revision.frozen) {
+      current = revision;
+      break;
+    }
+  }
+  if (current === undefined) {
+    throw invalidRunInputError(
+      `run ${String(runId)} has no approved (frozen) plan revision; commands cannot be requested`,
+    );
+  }
+  // Commands already resolved (granted/denied) are skipped; the first
+  // unresolved command in plan order is the next to request.
+  const resolved = new Set(
+    listCommandApprovals(app, runId)
+      .filter((approval) => approval.status === 'granted' || approval.status === 'denied')
+      .map((approval) => approval.commandId),
+  );
+  const next = current.commands.find((command) => !resolved.has(command.id));
+  if (next === undefined) {
+    return { requested: false };
+  }
+  const approval = await requestCommandApproval(
+    app,
+    runId,
+    next.id,
+    { expectedStateVersion: run.stateVersion },
+    deps,
+  );
+  return { requested: true, commandId: next.id, approval };
 }
 
 /**
