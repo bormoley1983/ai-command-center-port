@@ -37,12 +37,14 @@ import { listOperations } from '../workspace/operations.js';
 import { createPathGuard } from '../workspace/path-guard.js';
 import {
   assembleProposal,
+  listProposalOperations,
   listProposals,
   recordReview,
   type ProposalRecord,
   type ReviewOutcome,
   type ReviewRecord,
 } from '../proposals/store.js';
+import { invalidProposalError, proposalConflictError } from '../proposals/errors.js';
 import type { RunState } from '../runs/lifecycle.js';
 import {
   getRun,
@@ -565,5 +567,92 @@ export function recordRunReview(
       { actor: deps.actor, ...(deps.now === undefined ? {} : { now: deps.now }) },
     );
     return { review, run: transitioned, proposal };
+  });
+}
+
+export interface RunAcceptanceInput {
+  /**
+   * The proposal digest the user is accepting — binds acceptance to the
+   * exact proposal they reviewed (lifecycle: "acceptance bound to the
+   * proposal digest"). A mismatch means the proposal changed since review
+   * (or the wrong digest was supplied) and is refused, never guessed.
+   */
+  proposalDigest: string;
+}
+
+export interface RunAcceptanceResult {
+  /** The run AFTER the awaiting_acceptance -> accepted transition. */
+  run: RunRecord;
+  /** The proposal that was accepted. */
+  proposal: ProposalRecord;
+}
+
+/**
+ * The worker lifecycle's acceptance step — the ANALYSIS-ONLY path. A run
+ * in `awaiting_acceptance` whose proposal carries NO file operations is
+ * accepted straight to the terminal `accepted` state (lifecycle:
+ * "analysis-only acceptance (no file application)"). Acceptance is bound
+ * to the proposal digest, so a stale/changed proposal is refused.
+ *
+ * This is deliberately the SAFE half of the acceptance/application
+ * stretch: it performs NO file I/O. The patch path
+ * (`awaiting_acceptance -> applying -> accepted` — apply the proposal's
+ * file operations to the project, verify, roll back on failure) is a
+ * separate, larger build; a proposal that DOES carry file operations is
+ * refused here (fail closed) rather than accepted with its patch
+ * unapplied.
+ *
+ * Atomic: the digest check + the run transition share one transaction.
+ */
+export function acceptRunProposal(
+  app: AppDatabase,
+  runId: number,
+  input: RunAcceptanceInput,
+  deps: ProposalSubmissionDeps,
+): RunAcceptanceResult {
+  return withWriteTransaction(app, () => {
+    const run = getRun(app, runId);
+    if (run === undefined) {
+      throw runNotFoundError(runId);
+    }
+    if (run.state !== 'awaiting_acceptance') {
+      throw invalidRunInputError(
+        `the acceptance step requires the run to be in awaiting_acceptance (got ${run.state})`,
+      );
+    }
+    // The run's latest proposal is the artifact being accepted.
+    const proposals = listProposals(app, { runId });
+    const proposal = proposals[proposals.length - 1];
+    if (proposal === undefined) {
+      throw invalidRunInputError(
+        `run ${String(runId)} is awaiting_acceptance but has no proposal to accept`,
+      );
+    }
+    // Bind acceptance to the exact proposal digest the user reviewed.
+    if (input.proposalDigest !== proposal.proposalDigest) {
+      throw proposalConflictError(
+        `acceptance is bound to proposal digest ${input.proposalDigest}, but the run's current proposal digest is ${proposal.proposalDigest} — re-review the current proposal`,
+      );
+    }
+    // Analysis-only: the proposal must carry NO file operations. The patch
+    // path (applying file operations to the project) is a separate build;
+    // failing closed here keeps an unapplied patch from being "accepted".
+    const operations = listProposalOperations(app, proposal.id);
+    if (operations.length > 0) {
+      throw invalidProposalError(
+        `run ${String(runId)}'s proposal carries ${String(operations.length)} file operation(s); patch application is not implemented yet — only analysis-only proposals can be accepted at this stage`,
+      );
+    }
+    const transitioned = transitionRun(
+      app,
+      runId,
+      {
+        to: 'accepted',
+        expectedStateVersion: run.stateVersion,
+        reason: 'analysis-only acceptance (no file application)',
+      },
+      { actor: deps.actor, ...(deps.now === undefined ? {} : { now: deps.now }) },
+    );
+    return { run: transitioned, proposal };
   });
 }

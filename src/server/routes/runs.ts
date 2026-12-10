@@ -59,6 +59,7 @@ import {
   requestNextCommandApproval,
   submitRunProposal,
   recordRunReview,
+  acceptRunProposal,
   executeRunCommand,
 } from '../commands/orchestration.js';
 
@@ -956,6 +957,61 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
                 findings: body.findings,
                 observedCheckIds: body.observedCheckIds,
               },
+              { actor, now: opts.now },
+            ),
+        },
+        { now: opts.now },
+      );
+      return reply.code(200).send({ ...outcome.result, duplicate: outcome.duplicate });
+    },
+  );
+
+  // --- POST /api/v1/runs/:id/acceptance ------------------------------------
+  // F4.6b worker acceptance step — the ANALYSIS-ONLY path. A run in
+  // awaiting_acceptance whose proposal carries NO file operations is
+  // accepted to the terminal `accepted` state (lifecycle: "analysis-only
+  // acceptance (no file application)"). Acceptance is bound to the
+  // proposal digest (a stale/changed proposal is refused, 409). A proposal
+  // that DOES carry file operations is refused (fail closed, 400 — patch
+  // application is a separate, larger build). SYNCHRONOUS (pure DB work),
+  // so the ledger uses the synchronous variant.
+  server.post<{ Body: { proposalDigest: string }; Params: { id: string } }>(
+    '/api/v1/runs/:id/acceptance',
+    {
+      preHandler: guard,
+      schema: {
+        body: {
+          type: 'object' as const,
+          additionalProperties: false,
+          required: ['proposalDigest'],
+          properties: {
+            proposalDigest: { type: 'string', minLength: 1 },
+          },
+        },
+      },
+    },
+    async (request, reply: FastifyReply) => {
+      assertCsrf(request);
+      const key = idempotencyKeyHeader(request);
+      const actor = actorFor(request);
+      const runId = parseIdParam(request.params.id);
+      // Resource check first: an unknown run 404s before anything else.
+      const existing = getRun(db, runId);
+      if (existing === undefined) {
+        throw runNotFoundError(runId);
+      }
+      const body = request.body;
+      const outcome = runIdempotent(
+        db,
+        {
+          key,
+          resourceType: 'run.acceptance',
+          intent: { runId, proposalDigest: body.proposalDigest },
+          apply: () =>
+            acceptRunProposal(
+              db,
+              runId,
+              { proposalDigest: body.proposalDigest },
               { actor, now: opts.now },
             ),
         },

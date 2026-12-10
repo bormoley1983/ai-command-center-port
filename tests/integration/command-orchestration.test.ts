@@ -47,7 +47,12 @@ import type {
   ContainmentAdapter,
   SuspendedStartAdapter,
 } from '../../src/server/commands/containment.js';
-import { getOperation, listOperations } from '../../src/server/workspace/operations.js';
+import {
+  getOperation,
+  listOperations,
+  recordOperationIntent,
+  recordOperationPaths,
+} from '../../src/server/workspace/operations.js';
 import type { WorkspaceError } from '../../src/server/workspace/errors.js';
 import {
   ensureRunWorkspace,
@@ -56,6 +61,7 @@ import {
   requestNextCommandApproval,
   submitRunProposal,
   recordRunReview,
+  acceptRunProposal,
   executeRunCommand,
   resetCommandOrchestrationCache,
   seedCommandOrchestrationCapabilities,
@@ -744,6 +750,103 @@ describe('recordRunReview — the worker review step', () => {
         { reviewerModel: 'reviewer', outcome: 'approved', findings: [], observedCheckIds: [] },
         { actor: 'owner' },
       ),
+    ).toThrowError(expect.objectContaining({ statusCode: 404 }));
+  });
+});
+
+describe('acceptRunProposal — the worker acceptance step (analysis-only)', () => {
+  /** Drive a run to `awaiting_acceptance` (analysis-only) + return the proposal digest. */
+  function driveToAccepting(): string {
+    seedPlan([{ id: CMD_A }]);
+    driveToExecuting();
+    submitRunProposal(
+      app,
+      runId,
+      { analysisResult: { summary: 'done' } },
+      { actor: 'owner', now: DEPS.now },
+    );
+    const review = recordRunReview(
+      app,
+      runId,
+      { reviewerModel: 'reviewer', outcome: 'approved', findings: [], observedCheckIds: [] },
+      { actor: 'owner', now: DEPS.now },
+    );
+    expect(review.run.state).toBe('awaiting_acceptance');
+    return review.proposal.proposalDigest;
+  }
+
+  it('analysis-only acceptance moves the run to accepted', () => {
+    const digest = driveToAccepting();
+    const result = acceptRunProposal(
+      app,
+      runId,
+      { proposalDigest: digest },
+      {
+        actor: 'owner',
+        now: DEPS.now,
+      },
+    );
+    expect(result.run.state).toBe('accepted');
+    expect(result.proposal.proposalDigest).toBe(digest);
+    expect(getRun(app, runId)!.state).toBe('accepted');
+  });
+
+  it('refuses a stale/mismatched proposal digest (409) + leaves the run awaiting_acceptance', () => {
+    driveToAccepting();
+    expect(() =>
+      acceptRunProposal(app, runId, { proposalDigest: 'stale-digest' }, { actor: 'owner' }),
+    ).toThrowError(expect.objectContaining({ statusCode: 409 }));
+    // Atomic refusal: the run never moved.
+    expect(getRun(app, runId)!.state).toBe('awaiting_acceptance');
+  });
+
+  it('refuses a run that is not awaiting_acceptance (400)', () => {
+    seedPlan([{ id: CMD_A }]);
+    driveToExecuting();
+    // Executing (no proposal/review) — the acceptance step needs awaiting_acceptance.
+    expect(() =>
+      acceptRunProposal(app, runId, { proposalDigest: 'any' }, { actor: 'owner' }),
+    ).toThrowError(expect.objectContaining({ statusCode: 400 }));
+  });
+
+  it('refuses a proposal that carries file operations (patch application not implemented — 400)', () => {
+    seedPlan([{ id: CMD_A }]);
+    driveToExecuting();
+    // Record a file-operation intent so the assembled proposal carries an
+    // operation — the patch path, which acceptance refuses until patch
+    // application exists (fail closed: never accept an unapplied patch).
+    const frozen = listPlanRevisions(app, runId).find((revision) => revision.frozen)!;
+    const intent = recordOperationIntent(app, {
+      kind: 'file_create',
+      runId,
+      projectId,
+      planRevisionId: frozen.id,
+    });
+    recordOperationPaths(app, intent.id, [{ relPath: 'src/feature.ts' }]);
+    // The proposal now carries the operation (no analysisResult needed).
+    submitRunProposal(app, runId, {}, { actor: 'owner', now: DEPS.now });
+    const review = recordRunReview(
+      app,
+      runId,
+      { reviewerModel: 'reviewer', outcome: 'approved', findings: [], observedCheckIds: [] },
+      { actor: 'owner', now: DEPS.now },
+    );
+    expect(review.run.state).toBe('awaiting_acceptance');
+    expect(() =>
+      acceptRunProposal(
+        app,
+        runId,
+        { proposalDigest: review.proposal.proposalDigest },
+        { actor: 'owner' },
+      ),
+    ).toThrowError(expect.objectContaining({ statusCode: 400 }));
+    // Atomic refusal: the run never moved.
+    expect(getRun(app, runId)!.state).toBe('awaiting_acceptance');
+  });
+
+  it('refuses an unknown run (404)', () => {
+    expect(() =>
+      acceptRunProposal(app, 999, { proposalDigest: 'any' }, { actor: 'owner' }),
     ).toThrowError(expect.objectContaining({ statusCode: 404 }));
   });
 });

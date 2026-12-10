@@ -267,6 +267,13 @@ describe('guards', () => {
       headers: { 'idempotency-key': randomUUID() },
     });
     expect(anonymousReview.statusCode).toBe(401);
+    const anonymousAcceptance = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/acceptance',
+      payload: { proposalDigest: 'any' },
+      headers: { 'idempotency-key': randomUUID() },
+    });
+    expect(anonymousAcceptance.statusCode).toBe(401);
     await server.close();
   });
 });
@@ -697,6 +704,138 @@ describe('POST /api/v1/runs/:id/review (F4.6b worker review step)', () => {
     const body = second.json() as { run: { state: string }; duplicate: boolean };
     expect(body.duplicate).toBe(true);
     expect(body.run.state).toBe('awaiting_acceptance');
+    await server.close();
+  });
+});
+
+describe('POST /api/v1/runs/:id/acceptance (F4.6b worker acceptance step)', () => {
+  /** Drive an executing run to `awaiting_acceptance` (proposal + review approved); return the proposal digest. */
+  async function toAccepting(server: FastifyInstance, jar: Jar, runId: number): Promise<string> {
+    const proposalRes = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/worker/proposal`,
+      payload: { analysisResult: { summary: 'done' } },
+      headers: mutationHeaders(jar, randomUUID()),
+    });
+    expect(proposalRes.statusCode).toBe(200);
+    const reviewRes = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/review`,
+      payload: {
+        reviewerModel: 'reviewer',
+        outcome: 'approved',
+        findings: [],
+        observedCheckIds: [],
+      },
+      headers: mutationHeaders(jar, randomUUID()),
+    });
+    expect(reviewRes.statusCode).toBe(200);
+    const reviewBody = reviewRes.json() as {
+      proposal: { proposalDigest: string };
+      run: { state: string };
+    };
+    expect(reviewBody.run.state).toBe('awaiting_acceptance');
+    return reviewBody.proposal.proposalDigest;
+  }
+
+  it('analysis-only acceptance moves the run to accepted', async () => {
+    await makeAccount();
+    const runId = setupExecutingRun();
+    const server = await buildServer();
+    const jar = await signIn(server);
+    const digest = await toAccepting(server, jar, runId);
+    const res = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/acceptance`,
+      payload: { proposalDigest: digest },
+      headers: mutationHeaders(jar, randomUUID()),
+    });
+    expect(res.statusCode).toBe(200);
+    const body = res.json() as {
+      run: { state: string };
+      proposal: { proposalDigest: string };
+      duplicate: boolean;
+    };
+    expect(body.duplicate).toBe(false);
+    expect(body.run.state).toBe('accepted');
+    expect(body.proposal.proposalDigest).toBe(digest);
+    expect(getRun(app, runId)!.state).toBe('accepted');
+    await server.close();
+  });
+
+  it('refuses a stale/mismatched proposal digest (409)', async () => {
+    await makeAccount();
+    const runId = setupExecutingRun();
+    const server = await buildServer();
+    const jar = await signIn(server);
+    await toAccepting(server, jar, runId);
+    const res = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/acceptance`,
+      payload: { proposalDigest: 'stale-digest' },
+      headers: mutationHeaders(jar, randomUUID()),
+    });
+    expect(res.statusCode).toBe(409);
+    expect(getRun(app, runId)!.state).toBe('awaiting_acceptance');
+    await server.close();
+  });
+
+  it('404s an unknown run (resource check first)', async () => {
+    await makeAccount();
+    const server = await buildServer();
+    const jar = await signIn(server);
+    const res = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/999/acceptance',
+      payload: { proposalDigest: 'any' },
+      headers: mutationHeaders(jar, randomUUID()),
+    });
+    expect(res.statusCode).toBe(404);
+    await server.close();
+  });
+
+  it('refuses a run that is not awaiting_acceptance (400)', async () => {
+    await makeAccount();
+    const runId = setupExecutingRun(); // executing, not awaiting_acceptance
+    const server = await buildServer();
+    const jar = await signIn(server);
+    const res = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/acceptance`,
+      payload: { proposalDigest: 'any' },
+      headers: mutationHeaders(jar, randomUUID()),
+    });
+    expect(res.statusCode).toBe(400);
+    await server.close();
+  });
+
+  it('a retry with the same idempotency key returns the original result (duplicate)', async () => {
+    await makeAccount();
+    const runId = setupExecutingRun();
+    const server = await buildServer();
+    const jar = await signIn(server);
+    const digest = await toAccepting(server, jar, runId);
+    const key = randomUUID();
+    const payload = { proposalDigest: digest };
+    const first = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/acceptance`,
+      payload,
+      headers: mutationHeaders(jar, key),
+    });
+    expect(first.statusCode).toBe(200);
+    // The run is now accepted; a retry with the SAME key must return the
+    // original result (duplicate), never re-run the step.
+    const second = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/acceptance`,
+      payload,
+      headers: mutationHeaders(jar, key),
+    });
+    expect(second.statusCode).toBe(200);
+    const body = second.json() as { run: { state: string }; duplicate: boolean };
+    expect(body.duplicate).toBe(true);
+    expect(body.run.state).toBe('accepted');
     await server.close();
   });
 });
