@@ -28,7 +28,7 @@ At the end of every separately completed implementation or documentation task, a
 
 ## Development documentation and records
 
-Put new development-process documentation and durable task records in `docs/dev/`. Once a task is fully complete, move its completed job logs to `docs/dev/done/` and update links and references. Keep active F4-related documents in their current locations until F4 is complete, then organize the remaining development-process documentation under `docs/dev/`. Keep specifications, accepted decisions, acceptance evidence and review records tracked, including any open evidence; do not broadly Git-ignore `docs/dev/`. Use `.agent-work/` for temporary machine-local logs and coordination as described below.
+Put new development-process documentation and durable task records in `docs/dev/`. Once a task is fully complete, move its completed job logs to the Git-ignored `docs/dev/done/` directory and update links and references as appropriate. Keep active F4-related documents in their current locations until F4 is complete, then organize the remaining development-process documentation under `docs/dev/`. Keep specifications, accepted decisions, acceptance evidence and review records tracked outside that directory, including any open evidence; do not broadly Git-ignore `docs/dev/`. Existing tracked files in `docs/dev/done/` remain tracked until separately removed. Use `.agent-work/` for temporary machine-local logs and coordination as described below.
 
 ## Local agent workspace and parallel work
 

@@ -13,4 +13,5 @@ data/*.sqlite-wal
 *.tsbuildinfo
 .eslintcache
 .agent-work/
+docs/dev/done/
 .env.container
