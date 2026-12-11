@@ -52,9 +52,11 @@ import type { RunState } from '../runs/lifecycle.js';
 import {
   getRun,
   listCommandApprovals,
+  listIncompleteRevisionCommands,
   listPlanRevisions,
   recordCommandApproval,
   transitionRun,
+  type PlanRevisionRecord,
   type RunRecord,
 } from '../runs/store.js';
 import { invalidRunInputError, runNotFoundError } from '../runs/errors.js';
@@ -247,6 +249,24 @@ export interface CommandApprovalRequest {
 }
 
 /**
+ * The run's CURRENT approved (frozen) plan revision — the latest frozen
+ * revision in revision order — or undefined when the run has none. This
+ * is the plan the command walk + the proposal gate operate against; both
+ * bind to its `revision` NUMBER so approvals/decisions are revision-
+ * scoped (F4 review finding #4).
+ */
+function currentFrozenRevision(app: AppDatabase, runId: number): PlanRevisionRecord | undefined {
+  const revisions = listPlanRevisions(app, runId);
+  for (let index = revisions.length - 1; index >= 0; index -= 1) {
+    const revision = revisions[index]!;
+    if (revision.frozen) {
+      return revision;
+    }
+  }
+  return undefined;
+}
+
+/**
  * Command-request trigger: validate the command against the CURRENT
  * frozen plan + resolve the pre-approval display (the executable is
  * resolved BEFORE approval — F4 review #2), then transition
@@ -281,7 +301,22 @@ export async function requestCommandApproval(
       },
       runDeps,
     );
-    recordCommandApproval(app, { runId, commandId, display }, runDeps);
+    // Bind the approval to the CURRENT frozen revision (F4 review finding
+    // #4, migration v13): a revised plan that reuses this command id gets
+    // a FRESH approval instead of inheriting an older revision's decision.
+    // Undefined only when the run has no frozen revision (the transition
+    // above already requires a valid command against the current plan).
+    const current = currentFrozenRevision(app, runId);
+    recordCommandApproval(
+      app,
+      {
+        runId,
+        commandId,
+        display,
+        ...(current === undefined ? {} : { targetPlanRevision: current.revision }),
+      },
+      runDeps,
+    );
     return transitioned;
   });
   return { display, run };
@@ -333,25 +368,25 @@ export async function requestNextCommandApproval(
   }
   // The latest frozen revision is the current approved plan (the same walk
   // the gate's findPlannedCommand uses).
-  const revisions = listPlanRevisions(app, runId);
-  let current: (typeof revisions)[number] | undefined;
-  for (let index = revisions.length - 1; index >= 0; index -= 1) {
-    const revision = revisions[index]!;
-    if (revision.frozen) {
-      current = revision;
-      break;
-    }
-  }
+  const current = currentFrozenRevision(app, runId);
   if (current === undefined) {
     throw invalidRunInputError(
       `run ${String(runId)} has no approved (frozen) plan revision; commands cannot be requested`,
     );
   }
-  // Commands already resolved (granted/denied) are skipped; the first
-  // unresolved command in plan order is the next to request.
+  // Commands already resolved (granted/denied) FOR THIS REVISION are
+  // skipped; the first unresolved command in plan order is the next to
+  // request. Revision-scoped (F4 review finding #4): a revised plan that
+  // reuses a command id is never suppressed by an older revision's
+  // decision — approvals are bound to the revision they were requested
+  // for (command_approvals.target_plan_revision, migration v13).
   const resolved = new Set(
     listCommandApprovals(app, runId)
-      .filter((approval) => approval.status === 'granted' || approval.status === 'denied')
+      .filter(
+        (approval) =>
+          (approval.status === 'granted' || approval.status === 'denied') &&
+          approval.targetPlanRevision === current.revision,
+      )
       .map((approval) => approval.commandId),
   );
   const next = current.commands.find((command) => !resolved.has(command.id));
@@ -425,10 +460,13 @@ export interface ProposalSubmissionResult {
  * entering file application) — assembleProposal enforces that; a run
  * with authorized file-operation intents needs none.
  *
- * Ordering (commands resolved BEFORE the proposal) is the worker
- * driver's concern, not enforced here: this step only assembles +
- * advances. Proposal APPLICATION still happens later at `applying` —
- * containment/execution semantics are unchanged.
+ * The command completion condition IS enforced here (F4 review finding
+ * #2, P1): every command of the current frozen revision must be denied or
+ * executed with its outcome recorded before a proposal may be assembled —
+ * a grant alone is insufficient, closing the plan-approval -> proposal ->
+ * review -> acceptance bypass that skipped the planned commands. Proposal
+ * APPLICATION still happens later at `applying` — containment/execution
+ * semantics are unchanged.
  */
 export function submitRunProposal(
   app: AppDatabase,
@@ -445,6 +483,31 @@ export function submitRunProposal(
       throw invalidRunInputError(
         `the worker proposal step requires the run to be in executing (got ${run.state})`,
       );
+    }
+    // F4 review finding #2 (P1): the SERVER enforces the command
+    // completion condition before the worker may assemble a proposal.
+    // Every command of the CURRENT frozen revision must be denied or
+    // executed with its outcome recorded — a grant alone is insufficient
+    // (a pending/unapproved command blocks too). This closes the bypass
+    // where a caller went plan-approval -> proposal -> review ->
+    // acceptance, skipping the planned commands. Revision-scoped (via
+    // listIncompleteRevisionCommands), so a revised plan's commands
+    // cannot be satisfied by an older revision's denial/execution.
+    const current = currentFrozenRevision(app, runId);
+    if (current !== undefined && current.commands.length > 0) {
+      const incomplete = listIncompleteRevisionCommands(
+        app,
+        runId,
+        current.revision,
+        current.commands.map((command) => command.id),
+      );
+      if (incomplete.length > 0) {
+        throw invalidRunInputError(
+          `run ${String(runId)} cannot submit its proposal: ${String(incomplete.length)} planned command(s) ` +
+            `are not denied or executed with a recorded outcome (${incomplete.join(', ')}); ` +
+            'resolve every command of the current plan revision first — a grant alone is insufficient',
+        );
+      }
     }
     const proposal = assembleProposal(
       app,

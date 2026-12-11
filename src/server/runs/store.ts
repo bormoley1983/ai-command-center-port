@@ -1024,6 +1024,14 @@ export interface CommandApprovalRecord {
   requestedAt: string;
   /** Set when the approval leaves `pending`; NULL while pending. */
   resolvedAt: string | null;
+  /**
+   * The plan revision NUMBER (run_plan_revisions.revision) this approval
+   * was requested for (migration v13, F4 review finding #4). The worker
+   * loop scopes its "already resolved" set to the CURRENT frozen revision
+   * so a revised plan that reuses a command id is never suppressed by an
+   * older revision's decision. NULL only for rows recorded before v13.
+   */
+  targetPlanRevision: number | null;
 }
 
 interface CommandApprovalRow {
@@ -1034,12 +1042,14 @@ interface CommandApprovalRow {
   displayJson: string;
   requestedAt: string;
   resolvedAt: string | null;
+  targetPlanRevision: number | null;
 }
 
 const COMMAND_APPROVAL_SELECT = `
   SELECT id, run_id AS runId, command_id AS commandId, status,
          display_json AS displayJson,
-         requested_at AS requestedAt, resolved_at AS resolvedAt
+         requested_at AS requestedAt, resolved_at AS resolvedAt,
+         target_plan_revision AS targetPlanRevision
   FROM command_approvals
 `;
 
@@ -1055,6 +1065,7 @@ function rowToCommandApproval(row: CommandApprovalRow): CommandApprovalRecord {
     display: JSON.parse(row.displayJson) as ResolvedCommandDisplay,
     requestedAt: row.requestedAt,
     resolvedAt: row.resolvedAt,
+    targetPlanRevision: row.targetPlanRevision,
   };
 }
 
@@ -1062,6 +1073,15 @@ export interface RecordCommandApprovalInput {
   runId: number;
   commandId: string;
   display: ResolvedCommandDisplay;
+  /**
+   * The plan revision NUMBER this approval is requested for (migration
+   * v13). The worker loop passes the CURRENT frozen revision so the
+   * approval is revision-scoped; a revised plan that reuses the command
+   * id gets a FRESH approval instead of inheriting an older revision's
+   * decision (F4 review finding #4). Optional for backwards compatibility
+   * with pre-v13 callers; NULL means "not revision-scoped".
+   */
+  targetPlanRevision?: number;
 }
 
 /**
@@ -1102,10 +1122,17 @@ export function recordCommandApproval(
     const result = app
       .statement(
         `INSERT INTO command_approvals
-           (run_id, command_id, status, display_json, requested_at, resolved_at)
-         VALUES (?, ?, 'pending', ?, ?, NULL)`,
+           (run_id, command_id, status, display_json, requested_at, resolved_at,
+            target_plan_revision)
+         VALUES (?, ?, 'pending', ?, ?, NULL, ?)`,
       )
-      .run(input.runId, input.commandId, JSON.stringify(input.display), now);
+      .run(
+        input.runId,
+        input.commandId,
+        JSON.stringify(input.display),
+        now,
+        input.targetPlanRevision ?? null,
+      );
     const row = app
       .statement<CommandApprovalRow>(`${COMMAND_APPROVAL_SELECT} WHERE id = ?`)
       .get(Number(result.lastInsertRowid))!;
@@ -1210,4 +1237,69 @@ export function listPendingExecutionCommands(
     )
     .all(runId);
   return rows.map(rowToCommandApproval);
+}
+
+/**
+ * The planned commands of a frozen revision that are NOT yet "complete"
+ * for the proposal gate (F4 review finding #2, P1): a command is
+ * complete ONLY when it is DENIED (an approval scoped to THIS revision
+ * resolved to 'denied') or EXECUTED with its outcome recorded (its grant
+ * was single-use claimed AND the authorized operation reached a terminal
+ * 'completed'/'failed' state). A GRANT ALONE is insufficient — the worker
+ * may not assemble a proposal while any planned command is still
+ * granted-but-unexecuted, pending, or unapproved.
+ *
+ * Returns the candidate command ids (in the GIVEN order) that fail the
+ * condition. `revisionNumber` is the frozen revision's NUMBER
+ * (run_plan_revisions.revision) — the same value command approvals and
+ * grant decisions are bound to (command_approvals.target_plan_revision,
+ * migration v13; run_decisions.target_plan_revision). Revision-scoping
+ * means a revised plan that reuses a command id is never satisfied by an
+ * older revision's denial or execution.
+ *
+ * "Executed" reads the durable audit trail, not a convention: the grant
+ * claim (command_grant_claims, PRIMARY KEY decision_id) is created in the
+ * SAME transaction as the operation intent, and the claim rechecks the
+ * decision's command_id + target_plan_revision — so a claimed grant is
+ * always bound to this revision and command. The operation status must be
+ * 'completed' or 'failed' (the recorded outcomes); 'intent'/'started'
+ * (not finished) and 'reconciled' (stale-operation reconciliation, not a
+ * recorded execution outcome) do NOT count.
+ */
+export function listIncompleteRevisionCommands(
+  app: AppDatabase,
+  runId: number,
+  revisionNumber: number,
+  candidateCommandIds: readonly string[],
+): string[] {
+  if (candidateCommandIds.length === 0) {
+    return [];
+  }
+  const denied = new Set(
+    app
+      .statement<{ command_id: string }>(
+        `SELECT command_id FROM command_approvals
+          WHERE run_id = ? AND status = 'denied' AND target_plan_revision = ?`,
+      )
+      .all(runId, revisionNumber)
+      .map((row) => row.command_id),
+  );
+  const executed = new Set(
+    app
+      .statement<{ command_id: string }>(
+        `SELECT DISTINCT d.command_id
+           FROM command_grant_claims c
+           JOIN run_decisions d ON d.id = c.decision_id
+           JOIN operations o ON o.id = c.operation_id
+          WHERE c.run_id = ?
+            AND d.kind = 'command'
+            AND d.decision = 'grant'
+            AND d.target_plan_revision = ?
+            AND d.command_id IS NOT NULL
+            AND o.status IN ('completed', 'failed')`,
+      )
+      .all(runId, revisionNumber)
+      .map((row) => row.command_id),
+  );
+  return candidateCommandIds.filter((id) => !denied.has(id) && !executed.has(id));
 }

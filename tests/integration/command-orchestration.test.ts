@@ -587,9 +587,24 @@ describe('requestNextCommandApproval — the worker command step (Gap 3)', () =>
     // CMD_A granted + CMD_B denied — both resolved, exactly as real
     // decisions leave them when they return the run to executing. The
     // worker skips both + requests the next unresolved command.
-    recordCommandApproval(app, { runId, commandId: CMD_A, display: displayFor(CMD_A) }, DEPS);
+    // Approvals are revision-scoped (F4 review finding #4): they bind to
+    // the CURRENT frozen revision (as requestCommandApproval does), so the
+    // walk recognizes them as resolved for THIS plan — and a revised plan
+    // reusing the same ids would NOT inherit these decisions.
+    const currentRevision = listPlanRevisions(app, runId).find(
+      (revision) => revision.frozen,
+    )!.revision;
+    recordCommandApproval(
+      app,
+      { runId, commandId: CMD_A, display: displayFor(CMD_A), targetPlanRevision: currentRevision },
+      DEPS,
+    );
     resolveCommandApproval(app, runId, 'granted', DEPS);
-    recordCommandApproval(app, { runId, commandId: CMD_B, display: displayFor(CMD_B) }, DEPS);
+    recordCommandApproval(
+      app,
+      { runId, commandId: CMD_B, display: displayFor(CMD_B), targetPlanRevision: currentRevision },
+      DEPS,
+    );
     resolveCommandApproval(app, runId, 'denied', DEPS);
     const result = await requestNextCommandApproval(
       app,
@@ -598,6 +613,36 @@ describe('requestNextCommandApproval — the worker command step (Gap 3)', () =>
     );
     expect(result.requested).toBe(true);
     expect(result.commandId).toBe(CMD_C);
+  });
+
+  it('re-requests a command a REVISED plan reuses, even when an older revision resolved the same id (finding #4)', async () => {
+    // Revision 1: CMD_A resolved (granted) FOR revision 1.
+    seedPlan([{ id: CMD_A }]);
+    driveToExecuting();
+    const rev1 = listPlanRevisions(app, runId).find((revision) => revision.frozen)!;
+    recordCommandApproval(
+      app,
+      { runId, commandId: CMD_A, display: displayFor(CMD_A), targetPlanRevision: rev1.revision },
+      DEPS,
+    );
+    resolveCommandApproval(app, runId, 'granted', DEPS);
+    // Revision 2: a revised plan REUSING CMD_A's id (fresh, unresolved).
+    const rev2 = savePlanRevision(app, { runId, plan: basePlan([{ id: CMD_A }]) }, DEPS);
+    freezePlanRevision(app, runId, rev2.revision, DEPS);
+    // The walk must NOT skip CMD_A: revision 1's decision is scoped to
+    // revision 1 (command_approvals.target_plan_revision) and does not
+    // suppress revision 2's command — the worker requests it afresh.
+    const result = await requestNextCommandApproval(
+      app,
+      runId,
+      makeOrchDeps({ capabilities: fakeCapabilities() }),
+    );
+    expect(result.requested).toBe(true);
+    expect(result.commandId).toBe(CMD_A);
+    // The fresh approval is bound to the CURRENT revision (2).
+    const pending = getActiveCommandApproval(app, runId);
+    expect(pending?.commandId).toBe(CMD_A);
+    expect(pending?.targetPlanRevision).toBe(rev2.revision);
   });
 
   it('refuses a run with no approved (frozen) plan revision (400)', async () => {
@@ -633,7 +678,9 @@ describe('requestNextCommandApproval — the worker command step (Gap 3)', () =>
 
 describe('submitRunProposal — the worker proposal step', () => {
   it('assembles the proposal + moves the executing run to reviewing', () => {
-    seedPlan([{ id: CMD_A }]);
+    // Command-less plan: this test exercises the proposal step itself; the
+    // command-completion gate (finding #2) has its own tests below.
+    seedPlan();
     driveToExecuting();
     const result = submitRunProposal(
       app,
@@ -655,12 +702,150 @@ describe('submitRunProposal — the worker proposal step', () => {
       expect.objectContaining({ statusCode: 404 }),
     );
   });
+
+  // F4 review finding #2 (P1): the SERVER enforces the command completion
+  // condition before the worker may assemble a proposal. Every command of
+  // the current frozen revision must be DENIED or EXECUTED with its outcome
+  // recorded — a GRANT ALONE is insufficient (and a pending/unapproved
+  // command blocks too). These tests close the bypass where a caller went
+  // plan-approval -> proposal -> review -> acceptance, skipping commands.
+  it('refuses when a planned command is GRANTED but NOT executed (a grant alone is insufficient)', () => {
+    seedPlan([{ id: CMD_A }]);
+    driveToExecuting();
+    const currentRevision = listPlanRevisions(app, runId).find(
+      (revision) => revision.frozen,
+    )!.revision;
+    recordCommandApproval(
+      app,
+      { runId, commandId: CMD_A, display: displayFor(CMD_A), targetPlanRevision: currentRevision },
+      DEPS,
+    );
+    resolveCommandApproval(app, runId, 'granted', DEPS);
+    // The grant was resolved but the command was NEVER executed (no claim,
+    // no operation) — incomplete. The refusal is atomic: the run never moved.
+    expect(() =>
+      submitRunProposal(
+        app,
+        runId,
+        { analysisResult: { summary: 'done' } },
+        { actor: 'owner', now: DEPS.now },
+      ),
+    ).toThrowError(
+      expect.objectContaining({
+        statusCode: 400,
+        message: expect.stringContaining('not denied or executed'),
+      }),
+    );
+    expect(getRun(app, runId)!.state).toBe('executing');
+  });
+
+  it('refuses when a planned command is still PENDING / never approved', () => {
+    seedPlan([{ id: CMD_A }]);
+    driveToExecuting();
+    // CMD_A recorded but left PENDING (never resolved) — incomplete.
+    const currentRevision = listPlanRevisions(app, runId).find(
+      (revision) => revision.frozen,
+    )!.revision;
+    recordCommandApproval(
+      app,
+      { runId, commandId: CMD_A, display: displayFor(CMD_A), targetPlanRevision: currentRevision },
+      DEPS,
+    );
+    expect(() =>
+      submitRunProposal(
+        app,
+        runId,
+        { analysisResult: { summary: 'done' } },
+        { actor: 'owner', now: DEPS.now },
+      ),
+    ).toThrowError(
+      expect.objectContaining({
+        statusCode: 400,
+        message: expect.stringContaining('not denied or executed'),
+      }),
+    );
+    expect(getRun(app, runId)!.state).toBe('executing');
+  });
+
+  it('succeeds once every planned command is DENIED (a complete outcome)', () => {
+    seedPlan([{ id: CMD_A }]);
+    driveToExecuting();
+    const currentRevision = listPlanRevisions(app, runId).find(
+      (revision) => revision.frozen,
+    )!.revision;
+    recordCommandApproval(
+      app,
+      { runId, commandId: CMD_A, display: displayFor(CMD_A), targetPlanRevision: currentRevision },
+      DEPS,
+    );
+    resolveCommandApproval(app, runId, 'denied', DEPS);
+    const result = submitRunProposal(
+      app,
+      runId,
+      { analysisResult: { summary: 'done' } },
+      { actor: 'owner', now: DEPS.now },
+    );
+    expect(result.run.state).toBe('reviewing');
+    expect(getRun(app, runId)!.state).toBe('reviewing');
+  });
+
+  it('succeeds once every planned command is EXECUTED with its outcome recorded', async () => {
+    seedPlan([{ id: CMD_A }]);
+    driveToExecuting();
+    // Execute CMD_A through the gate (verified adapter double): the grant is
+    // single-use claimed + the command operation reaches 'completed' — the
+    // durable "executed with outcome recorded" evidence the gate reads.
+    const deps = workingDeps();
+    const ws = ensureRunWorkspace(app, runId, deps);
+    seedGrant(CMD_A_DEF, realpathSync(ws.root));
+    await executeRunCommand(app, runId, CMD_A, {}, deps);
+    const result = submitRunProposal(
+      app,
+      runId,
+      { analysisResult: { summary: 'done' } },
+      { actor: 'owner', now: DEPS.now },
+    );
+    expect(result.run.state).toBe('reviewing');
+    expect(getRun(app, runId)!.state).toBe('reviewing');
+  });
+
+  it('refuses when a command was executed in an OLDER revision but the CURRENT revision reuses the id (finding #4)', async () => {
+    seedPlan([{ id: CMD_A }]);
+    driveToExecuting();
+    // Execute CMD_A for revision 1 (real execution: the grant is claimed +
+    // the command operation reaches 'completed', bound to revision 1).
+    const deps = workingDeps();
+    const ws = ensureRunWorkspace(app, runId, deps);
+    seedGrant(CMD_A_DEF, realpathSync(ws.root));
+    await executeRunCommand(app, runId, CMD_A, {}, deps);
+    // Revision 2: a revised plan REUSING CMD_A's id.
+    const rev2 = savePlanRevision(app, { runId, plan: basePlan([{ id: CMD_A }]) }, DEPS);
+    freezePlanRevision(app, runId, rev2.revision, DEPS);
+    // Revision 1's execution is scoped to revision 1 — it must NOT satisfy
+    // revision 2's gate (the revised command is fresh). Atomic refusal.
+    expect(() =>
+      submitRunProposal(
+        app,
+        runId,
+        { analysisResult: { summary: 'done' } },
+        { actor: 'owner', now: DEPS.now },
+      ),
+    ).toThrowError(
+      expect.objectContaining({
+        statusCode: 400,
+        message: expect.stringContaining('not denied or executed'),
+      }),
+    );
+    expect(getRun(app, runId)!.state).toBe('executing');
+  });
 });
 
 describe('recordRunReview — the worker review step', () => {
   /** Drive a run to `reviewing` with a proposal (analysis-only). */
   function driveToReviewing(): void {
-    seedPlan([{ id: CMD_A }]);
+    // Command-less plan: the review step is what this tests; the
+    // command-completion gate (finding #2) has its own tests.
+    seedPlan();
     driveToExecuting();
     submitRunProposal(
       app,
@@ -738,7 +923,9 @@ describe('recordRunReview — the worker review step', () => {
   });
 
   it('changes_requested AT the cycle cap pauses the run instead of looping', () => {
-    seedPlan([{ id: CMD_A }]);
+    // Command-less plan: the review-cycle budget is what this tests; the
+    // command-completion gate (finding #2) has its own tests.
+    seedPlan();
     driveToExecuting();
     // The review step reviews the run's LATEST proposal (listProposals
     // orders by created_at, then id), so each fix-cycle proposal needs a
@@ -824,7 +1011,9 @@ describe('recordRunReview — the worker review step', () => {
 describe('acceptRunProposal — the worker acceptance step (analysis-only)', () => {
   /** Drive a run to `awaiting_acceptance` (analysis-only) + return the proposal digest. */
   function driveToAccepting(): string {
-    seedPlan([{ id: CMD_A }]);
+    // Command-less plan: the acceptance step is what this tests; the
+    // command-completion gate (finding #2) has its own tests.
+    seedPlan();
     driveToExecuting();
     submitRunProposal(
       app,
@@ -882,7 +1071,9 @@ describe('acceptRunProposal — the worker acceptance step (analysis-only)', () 
   });
 
   it('refuses a proposal that carries file operations (patch application not implemented — 400)', () => {
-    seedPlan([{ id: CMD_A }]);
+    // Command-less plan: the file-operation refusal is what this tests; the
+    // command-completion gate (finding #2) has its own tests.
+    seedPlan();
     driveToExecuting();
     // Record a file-operation intent so the assembled proposal carries an
     // operation — the patch path, which acceptance refuses until patch

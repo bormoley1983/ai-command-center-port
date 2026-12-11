@@ -465,7 +465,9 @@ describe('POST /api/v1/runs/:id/worker/commands/approval (F4.6b worker trigger)'
 describe('POST /api/v1/runs/:id/worker/proposal (F4.6b worker proposal step)', () => {
   it('assembles the proposal + moves the executing run to reviewing', async () => {
     await makeAccount();
-    const runId = setupExecutingRun();
+    // Command-less plan: the proposal step is what this tests; the
+    // command-completion gate (finding #2) has its own route tests below.
+    const runId = setupExecutingRun([]);
     const server = await buildServer();
     const jar = await signIn(server);
     const res = await server.inject({
@@ -491,7 +493,9 @@ describe('POST /api/v1/runs/:id/worker/proposal (F4.6b worker proposal step)', (
 
   it('refuses an analysis-only run with no analysisResult (empty patch, 400) + leaves the run executing', async () => {
     await makeAccount();
-    const runId = setupExecutingRun();
+    // Command-less plan so the 400 is for the RIGHT reason (the missing
+    // analysisResult), not the command-completion gate (finding #2).
+    const runId = setupExecutingRun([]);
     const server = await buildServer();
     const jar = await signIn(server);
     const res = await server.inject({
@@ -538,7 +542,7 @@ describe('POST /api/v1/runs/:id/worker/proposal (F4.6b worker proposal step)', (
 
   it('a retry with the same idempotency key returns the original result (duplicate)', async () => {
     await makeAccount();
-    const runId = setupExecutingRun();
+    const runId = setupExecutingRun([]);
     const server = await buildServer();
     const jar = await signIn(server);
     const key = randomUUID();
@@ -585,7 +589,7 @@ describe('POST /api/v1/runs/:id/review (F4.6b worker review step)', () => {
 
   it('approved records the review + moves the run to awaiting_acceptance', async () => {
     await makeAccount();
-    const runId = setupExecutingRun();
+    const runId = setupExecutingRun([]);
     const server = await buildServer();
     const jar = await signIn(server);
     await toReviewing(server, jar, runId);
@@ -615,7 +619,7 @@ describe('POST /api/v1/runs/:id/review (F4.6b worker review step)', () => {
 
   it('changes_requested sends the run back to executing (fix cycle)', async () => {
     await makeAccount();
-    const runId = setupExecutingRun();
+    const runId = setupExecutingRun([]);
     const server = await buildServer();
     const jar = await signIn(server);
     await toReviewing(server, jar, runId);
@@ -638,7 +642,7 @@ describe('POST /api/v1/runs/:id/review (F4.6b worker review step)', () => {
 
   it('rejected pauses the run (resume -> plan revision) instead of refusing', async () => {
     await makeAccount();
-    const runId = setupExecutingRun();
+    const runId = setupExecutingRun([]);
     const server = await buildServer();
     const jar = await signIn(server);
     await toReviewing(server, jar, runId);
@@ -711,7 +715,7 @@ describe('POST /api/v1/runs/:id/review (F4.6b worker review step)', () => {
 
   it('a retry with the same idempotency key returns the original result (duplicate)', async () => {
     await makeAccount();
-    const runId = setupExecutingRun();
+    const runId = setupExecutingRun([]);
     const server = await buildServer();
     const jar = await signIn(server);
     await toReviewing(server, jar, runId);
@@ -777,7 +781,7 @@ describe('POST /api/v1/runs/:id/acceptance (F4.6b worker acceptance step)', () =
 
   it('analysis-only acceptance moves the run to accepted', async () => {
     await makeAccount();
-    const runId = setupExecutingRun();
+    const runId = setupExecutingRun([]);
     const server = await buildServer();
     const jar = await signIn(server);
     const digest = await toAccepting(server, jar, runId);
@@ -802,7 +806,7 @@ describe('POST /api/v1/runs/:id/acceptance (F4.6b worker acceptance step)', () =
 
   it('refuses a stale/mismatched proposal digest (409)', async () => {
     await makeAccount();
-    const runId = setupExecutingRun();
+    const runId = setupExecutingRun([]);
     const server = await buildServer();
     const jar = await signIn(server);
     await toAccepting(server, jar, runId);
@@ -848,7 +852,7 @@ describe('POST /api/v1/runs/:id/acceptance (F4.6b worker acceptance step)', () =
 
   it('a retry with the same idempotency key returns the original result (duplicate)', async () => {
     await makeAccount();
-    const runId = setupExecutingRun();
+    const runId = setupExecutingRun([]);
     const server = await buildServer();
     const jar = await signIn(server);
     const digest = await toAccepting(server, jar, runId);
@@ -1077,7 +1081,7 @@ describe('GET /api/v1/runs/:id/proposals (F4 read side — the worker ledger)', 
 
   it('lists the run assembled proposal', async () => {
     await makeAccount();
-    const runId = setupExecutingRun();
+    const runId = setupExecutingRun([]);
     const server = await buildServer();
     const jar = await signIn(server);
     const proposalId = await assembleViaWorker(server, jar, runId);
@@ -1097,7 +1101,7 @@ describe('GET /api/v1/runs/:id/proposals (F4 read side — the worker ledger)', 
 
   it('returns the proposal aggregate (operations + reviews + checks)', async () => {
     await makeAccount();
-    const runId = setupExecutingRun();
+    const runId = setupExecutingRun([]);
     const server = await buildServer();
     const jar = await signIn(server);
     const proposalId = await assembleViaWorker(server, jar, runId);
@@ -1159,8 +1163,8 @@ describe('GET /api/v1/runs/:id/proposals (F4 read side — the worker ledger)', 
 
   it('404s a proposal belonging to a different run (ownership — no existence leakage)', async () => {
     await makeAccount();
-    const runA = setupExecutingRun();
-    const runB = setupExecutingRun();
+    const runA = setupExecutingRun([]);
+    const runB = setupExecutingRun([]);
     const server = await buildServer();
     const jar = await signIn(server);
     const proposalId = await assembleViaWorker(server, jar, runA);
