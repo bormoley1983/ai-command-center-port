@@ -29,7 +29,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { EventEmitter } from 'node:events';
 import { randomUUID } from 'node:crypto';
-import { spawn } from 'node:child_process';
+import { spawn, type ChildProcess } from 'node:child_process';
 import {
   chmodSync,
   existsSync,
@@ -407,7 +407,14 @@ beforeEach(() => {
 afterEach(() => {
   app.close();
   clearOwnershipRegistry();
-  rmSync(sandboxRoot, { recursive: true, force: true });
+  // Bounded retry (repo pattern: crash-recovery.test.ts, e2e global
+  // teardown): on Windows a DYING child still holds its CWD handle
+  // (inside this sandbox) for a short, load-dependent window after the
+  // tree kill, and the plain rmSync then fails with EPERM (observed
+  // under full-suite coverage load). The retry rides out the handle
+  // release; a genuinely locked sandbox still fails loudly after the
+  // bounded budget.
+  rmSync(sandboxRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
   delete process.env.MYAPP_PARENT_ONLY;
 });
 
@@ -1688,6 +1695,7 @@ describe('launch barrier + durable child identity (F4 review #3)', () => {
 
   it('fails closed when the child identity persist fails', async () => {
     const operationId = randomUUID();
+    let spawned: ChildProcess | undefined;
     await expect(
       runCommandProcess(
         {
@@ -1696,13 +1704,32 @@ describe('launch barrier + durable child identity (F4 review #3)', () => {
           cwd: workspaceRoot,
           ownershipId: operationId,
           serviceInstance: 'test-instance',
-          onChildSpawned: (): never => {
+          onChildSpawned: (child): never => {
+            spawned = child;
             throw new Error('persist refused');
           },
         },
         DEPS,
       ),
     ).rejects.toThrow('persist refused');
+    // The fail-closed contract is that the child TREE WAS KILLED — wait
+    // for the actual exit instead of only the kill request: on Windows a
+    // dying child holds its CWD handle (workspaceRoot, inside the
+    // sandbox) for a short load-dependent window, and the afterEach
+    // cleanup raced it (EPERM). exitCode/signalCode cover the already-
+    // reaped case (the exit event may have fired before this listener
+    // attached).
+    if (spawned?.exitCode === null && spawned?.signalCode === null) {
+      await new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(() => {
+          reject(new Error('the killed child did not exit within 10s'));
+        }, 10_000);
+        spawned?.once('exit', () => {
+          clearTimeout(timer);
+          resolve();
+        });
+      });
+    }
     // The ownership entry is released (the child tree was killed).
     expect(getOwnership(operationId)).toBeUndefined();
   });
