@@ -162,14 +162,19 @@ patch effects."_
   a defect. Tests inject verified adapter doubles. The unrestricted path (opt-in +
   acknowledgment + separate grant) is the supported escape hatch where containment is
   unavailable.
-- **The command UI (F4.7a) is not yet built.** The gate, orchestration and routes it
-  would call are delivered and covered; the client component (with its jsdom tests, since
-  client code is coverage-gated) is the open item.
-- **The worker / review loop (F4.6b/c) is the agreed follow-on.** Proposals, observed
-  checks and the acceptance decision (`awaiting_acceptance → applying`, already served by
-  the decisions route) are delivered; the loop that produces proposals and verifies the
-  `applying → accepted` application is not yet built, so the proposal/review/check DETAIL
-  routes are deferred with it (they would expose data the loop creates).
+- **The command UI (F4.7a) is BUILT** — `CommandApprovals` (approve/deny the pending command
+  with the resolved display + containment status) and `PendingExecution` (the post-grant Execute
+  control) are wired into `RunsPanel` with jsdom component tests. The one UI gap is recovery
+  INITIATION (below): the UI surfaces the approvals + Execute control but has no control that
+  calls the worker command step to re-request a failed command.
+- **The worker / review loop (F4.6b/c) is BUILT** — `requestNextCommandApproval`,
+  `submitRunProposal`, `recordRunReview` and `acceptRunProposal` are implemented + served by the
+  worker routes (`POST /runs/:id/worker/commands/approval`, `.../worker/proposal`,
+  `POST /runs/:id/review`, `POST /runs/:id/acceptance`), and the proposal/review/check DETAIL
+  routes (`GET /runs/:id/proposals`, `.../:proposalId`) expose the data the loop creates. The
+  loop's acceptance is ANALYSIS-ONLY (`awaiting_acceptance → accepted` when the proposal carries
+  no file operations); the `applying → accepted` application of file operations through the
+  journal is F6, not F4.
 - **Run-workspace base directory** defaults to a re-materializable temp directory
   (`RunRoutesOptions.workspaceRoot`, fallback `tmpdir/acc-run-workspaces`); a configured
   persistent source is future work. Workspaces are rebuilt from the project baseline, so
@@ -186,13 +191,34 @@ patch effects."_
   invocation and proving independence from the worker — is F5; that requirement is
   recorded as an explicit F5 acceptance criterion in `docs/backlog.md` (P4). F5 ownership
   does not remove this current limitation.
+- **Recovery from a failed/interrupted command is worker-driver-initiated, not UI-initiated
+  (F4 disposition, Codex round 5).** When a command's execution fails or is interrupted, the
+  server CAN drive recovery: the worker command step (`POST /api/v1/runs/:id/worker/commands/approval`
+  → `requestNextCommandApproval`) re-requests a fresh approval for the command (its grant was
+  claimed by a non-observed operation, so it is not "resolved"), and the runtime UI then surfaces
+  the fresh approval (`CommandApprovals`) and, once granted, the Execute control
+  (`PendingExecution`). But the CLIENT never calls the worker approval endpoint — the worker loop
+  is provider-driven (an external worker driver initiates each step), and the UI is the
+  operator-control surface (approve/deny/execute), so the UI itself offers no button to initiate
+  recovery. This is a deliberate scope disposition, not a defect: F4's worker loop is the
+  provider-driven deliverable and the runtime command UI is the operator surface; UI-initiated
+  recovery initiation was not an F4 requirement. If a future milestone wants the operator to
+  trigger recovery (or the whole worker step) from the UI, it needs a client worker-trigger call +
+  a RunsPanel control + an end-to-end test — tracked as a candidate follow-on, not F4 scope.
 
 ## Open items (tracked in `docs/backlog.md`)
 
-- F4.7a — the explicit command UI (approve/decline/execute + the containment pause
-  display), landing with its jsdom component tests.
-- F4.6b/c — the worker / review loop (proposal production, observed checks, `applying →
-accepted` application verification) + the proposal/review/check detail routes.
+The F4 command UI (F4.7a) and the worker / review loop (F4.6b/c) + the
+proposal/review/check DETAIL routes are BUILT (see Known limits above) — no F4
+open items remain. What stays open OUTSIDE F4:
+
+- UI-initiated recovery — a candidate follow-on recorded as a limitation above (a
+  client worker-trigger call + a RunsPanel control + an end-to-end test), if a future
+  milestone wants the operator to trigger the worker step from the UI rather than an
+  external worker driver.
+- F6 — patch application through the journal (`applying → accepted`); F4's acceptance
+  is analysis-only (`awaiting_acceptance → accepted` when no file operations ride the
+  proposal).
 
 ## Reproduce
 
