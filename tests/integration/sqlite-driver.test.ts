@@ -148,9 +148,10 @@ describe('migration runner', () => {
     // + workspace (v7, F4) + proposals (v8, F4.5) + reservation-owner
     // (v9, F4 review #9) + grant-claims (v10, F4 review #2) +
     // grant-binding (v11, F4 review #2) + command-approvals (v12, F4.7a)
-    // + command-approval-revision (v13, F4 review remediation).
+    // + command-approval-revision (v13, F4 review remediation)
+    // + command-approval-granted-decision (v14, F4 Codex remediation).
     // Order and identity:
-    expect(result.applied).toHaveLength(13);
+    expect(result.applied).toHaveLength(14);
     expect(result.applied[0]!.version).toBe(1);
     expect(result.applied[0]!.name).toBe('baseline');
     expect(result.applied[1]!.version).toBe(2);
@@ -177,14 +178,16 @@ describe('migration runner', () => {
     expect(result.applied[11]!.name).toBe('command-approvals');
     expect(result.applied[12]!.version).toBe(13);
     expect(result.applied[12]!.name).toBe('command-approval-revision');
-    expect(appliedMigrations(app)).toHaveLength(13);
+    expect(result.applied[13]!.version).toBe(14);
+    expect(result.applied[13]!.name).toBe('command-approval-granted-decision');
+    expect(appliedMigrations(app)).toHaveLength(14);
     // Baseline side effect visible; the latest migration keeps the marker
-    // truthful (bumps it to '13') so it never disagrees with
+    // truthful (bumps it to '14') so it never disagrees with
     // schema_migrations.
     const meta = app
       .statement<{ value: string }>("SELECT value FROM app_meta WHERE key = 'schema_version'")
       .get()!;
-    expect(meta.value).toBe('13');
+    expect(meta.value).toBe('14');
   });
 
   it('is idempotent: re-running skips applied migrations', () => {
@@ -192,7 +195,7 @@ describe('migration runner', () => {
     runMigrations(app, allMigrations);
     const second = runMigrations(app, allMigrations);
     expect(second.applied).toHaveLength(0);
-    expect(second.skipped).toBe(13);
+    expect(second.skipped).toBe(14);
   });
 
   it('rolls back a failing migration completely and reports identity', () => {
@@ -332,9 +335,10 @@ describe('backup and restore', () => {
     // Migrations table survived too (registry = baseline + auth +
     // board-projects + board-state + provider-settings + runs + workspace
     // + proposals + reservation-owner + grant-claims + grant-binding +
-    // command-approvals + command-approval-revision).
+    // command-approvals + command-approval-revision +
+    // command-approval-granted-decision).
     expect(appliedMigrations(restored).map((r) => r.version)).toEqual([
-      1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13,
+      1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14,
     ]);
   });
 

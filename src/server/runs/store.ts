@@ -1032,6 +1032,15 @@ export interface CommandApprovalRecord {
    * older revision's decision. NULL only for rows recorded before v13.
    */
   targetPlanRevision: number | null;
+  /**
+   * The SPECIFIC grant decision (run_decisions.id, a UUID) that resolved
+   * this approval to 'granted' (migration v14, Codex P2). The pending-
+   * execution exclusion matches the single-use claim to THIS decision only,
+   * so a stale claim on an earlier FAILED grant in the same revision can
+   * never hide this (fresh) approval's Execute control. NULL for
+   * pending/denied/superseded approvals and rows recorded before v14.
+   */
+  grantedDecisionId: string | null;
 }
 
 interface CommandApprovalRow {
@@ -1043,13 +1052,15 @@ interface CommandApprovalRow {
   requestedAt: string;
   resolvedAt: string | null;
   targetPlanRevision: number | null;
+  grantedDecisionId: string | null;
 }
 
 const COMMAND_APPROVAL_SELECT = `
   SELECT id, run_id AS runId, command_id AS commandId, status,
          display_json AS displayJson,
          requested_at AS requestedAt, resolved_at AS resolvedAt,
-         target_plan_revision AS targetPlanRevision
+         target_plan_revision AS targetPlanRevision,
+         granted_decision_id AS grantedDecisionId
   FROM command_approvals
 `;
 
@@ -1066,6 +1077,7 @@ function rowToCommandApproval(row: CommandApprovalRow): CommandApprovalRecord {
     requestedAt: row.requestedAt,
     resolvedAt: row.resolvedAt,
     targetPlanRevision: row.targetPlanRevision,
+    grantedDecisionId: row.grantedDecisionId,
   };
 }
 
@@ -1175,12 +1187,20 @@ export function listCommandApprovals(app: AppDatabase, runId: number): CommandAp
  * decision recorded without a prior approval request resolves nothing —
  * best-effort, never an error). Called from the decision path
  * (planner.applyDecision) so the approval record tracks the decision.
+ *
+ * `grantedDecisionId` (migration v14, Codex P2) is the SPECIFIC grant
+ * decision (run_decisions.id) that resolved the approval — the decision
+ * path passes it so the pending-execution exclusion can match the single-
+ * use claim to THIS grant. A stale claim on an earlier FAILED grant in the
+ * same revision then cannot hide this (fresh) approval's Execute control.
+ * Omit it (e.g. a denial, or a pre-v14 caller) and the column stays NULL.
  */
 export function resolveCommandApproval(
   app: AppDatabase,
   runId: number,
   status: CommandApprovalResolution,
   deps: RunDeps,
+  grantedDecisionId?: string,
 ): CommandApprovalRecord | undefined {
   const now = (deps.now?.() ?? new Date()).toISOString();
   return withWriteTransaction(app, () => {
@@ -1189,9 +1209,16 @@ export function resolveCommandApproval(
       return undefined;
     }
     app
-      .statement('UPDATE command_approvals SET status = ?, resolved_at = ? WHERE id = ?')
-      .run(status, now, row.id);
-    return rowToCommandApproval({ ...row, status, resolvedAt: now });
+      .statement(
+        'UPDATE command_approvals SET status = ?, resolved_at = ?, granted_decision_id = ? WHERE id = ?',
+      )
+      .run(status, now, grantedDecisionId ?? null, row.id);
+    return rowToCommandApproval({
+      ...row,
+      status,
+      resolvedAt: now,
+      grantedDecisionId: grantedDecisionId ?? null,
+    });
   });
 }
 
@@ -1201,12 +1228,21 @@ export function resolveCommandApproval(
  * yet been single-use claimed. Execution claims the grant in the SAME
  * transaction as the operation intent (`command_grant_claims`, PRIMARY
  * KEY decision_id), so a claimed grant IS an executed command — the
- * NOT EXISTS below excludes exactly those, joining the command's grant
- * decision (run_decisions.kind='command' / decision='grant', bound to
- * this command_id AND this plan revision) to its claim. Revision-scoped
- * (Codex P2): the claimed grant decision must match the approval's
- * target_plan_revision, so a PRIOR revision's execution of a reused
- * command id never hides the CURRENT revision's Execute control.
+ * NOT EXISTS below excludes exactly those.
+ *
+ * The exclusion matches the claim to the approval's OWN grant decision
+ * (`command_approvals.granted_decision_id`, migration v14) — NOT merely
+ * "any claimed grant for this command id + revision". That distinction is
+ * the Codex P2 fix: after a launch failure or interruption the single-use
+ * claim REMAINS, so if the command was approved AGAIN in the SAME revision,
+ * a command-id+revision match would let that stale claim hide the fresh
+ * approval's Execute control (and the proposal gate would then block the
+ * run with no way to recover through execution). Matching the specific
+ * granting decision means a stale claim on an earlier failed grant can
+ * never suppress a fresh grant's Execute control. (Revision scoping is
+ * preserved transitively: each approval's grant decision is bound to the
+ * revision it was granted for, and a revised plan reusing a command id
+ * gets a fresh approval + a fresh granting decision.)
  *
  * Returned in insertion order (`id` is the INTEGER PRIMARY KEY = rowid,
  * never a UUID ordering); for the on-demand worker loop that is plan
@@ -1229,13 +1265,8 @@ export function listPendingExecutionCommands(
       `${COMMAND_APPROVAL_SELECT} WHERE run_id = ? AND status = 'granted'
          AND NOT EXISTS (
            SELECT 1
-             FROM run_decisions d
-             JOIN command_grant_claims c ON c.decision_id = d.id
-            WHERE d.run_id = command_approvals.run_id
-              AND d.kind = 'command'
-              AND d.decision = 'grant'
-              AND d.command_id = command_approvals.command_id
-              AND d.target_plan_revision = command_approvals.target_plan_revision
+             FROM command_grant_claims c
+            WHERE c.decision_id = command_approvals.granted_decision_id
          )
        ORDER BY id`,
     )

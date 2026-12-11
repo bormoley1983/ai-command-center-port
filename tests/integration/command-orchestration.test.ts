@@ -1159,7 +1159,6 @@ describe('listPendingExecutionCommands — the post-grant Execute read', () => {
       { runId, commandId, display: displayFor(commandId), targetPlanRevision: frozen.revision },
       DEPS,
     );
-    resolveCommandApproval(app, runId, 'granted', DEPS);
     const decision = recordDecision(
       app,
       {
@@ -1179,6 +1178,12 @@ describe('listPendingExecutionCommands — the post-grant Execute read', () => {
       },
       DEPS,
     );
+    // v14 (Codex P2): link the approval to THIS specific grant decision,
+    // exactly as applyDecision does, so the pending-execution exclusion
+    // matches the single-use claim to this grant — not to any claim on this
+    // command id + revision (a stale claim on an earlier failed grant must
+    // not hide this fresh grant's Execute control).
+    resolveCommandApproval(app, runId, 'granted', DEPS, decision.id);
     return decision.id;
   }
 
@@ -1258,6 +1263,51 @@ describe('listPendingExecutionCommands — the post-grant Execute read', () => {
     expect(pending.map((approval) => approval.commandId)).toEqual([CMD_A]);
     // The Execute-able approval is rev2's (bound to the current revision).
     expect(pending[0]!.targetPlanRevision).toBe(rev2.revision);
+  });
+
+  it("a FAILED execution in the SAME revision does not hide a FRESH approval's Execute control — recovery through execution (Codex P2)", () => {
+    // Revision 1: CMD_A granted + an execution attempt that FAILED AT LAUNCH.
+    // The single-use claim REMAINS (execution claimed it), but the operation
+    // never recorded a natural exit — the attempt is not a clean resolution.
+    seedPlan([{ id: CMD_A }]);
+    driveToExecuting();
+    const rev1 = listPlanRevisions(app, runId).find((revision) => revision.frozen)!;
+    const failedDecision = grantAtDataLayer(CMD_A);
+    const failedOp = recordOperationIntent(app, {
+      kind: 'command',
+      runId,
+      projectId,
+      planRevisionId: rev1.id,
+    });
+    app
+      .statement('UPDATE operations SET status = ?, reconciliation_status = ? WHERE id = ?')
+      .run('failed', 'failed', failedOp.id);
+    app
+      .statement(
+        'INSERT INTO command_grant_claims (decision_id, operation_id, run_id, plan_revision_id, payload_digest, claimed_at) VALUES (?, ?, ?, ?, ?, ?)',
+      )
+      .run(
+        failedDecision,
+        failedOp.id,
+        runId,
+        rev1.id,
+        'payload-digest',
+        '2026-12-07T12:00:00.000Z',
+      );
+    // The failed attempt's approval is granted + claimed -> NOT Execute-able.
+    expect(listPendingExecutionCommands(app, runId)).toEqual([]);
+    // The command is approved AGAIN in the SAME revision (a fresh grant).
+    const freshDecision = grantAtDataLayer(CMD_A);
+    // The stale claim (on the FAILED grant) must NOT hide the fresh approval's
+    // Execute control — recovery through execution stays possible. This is
+    // the Codex P2 fix: the exclusion matches the fresh grant's OWN decision.
+    const pending = listPendingExecutionCommands(app, runId);
+    expect(pending.map((approval) => approval.commandId)).toEqual([CMD_A]);
+    expect(pending[0]!.grantedDecisionId).toBe(freshDecision);
+    // Recovery through execution: once the fresh grant is single-use claimed,
+    // the Execute control clears.
+    claimGrant(freshDecision);
+    expect(listPendingExecutionCommands(app, runId)).toEqual([]);
   });
 });
 
