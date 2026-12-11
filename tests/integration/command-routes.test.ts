@@ -947,10 +947,160 @@ describe('POST /api/v1/runs/:id/review/cancel (F5-1 invocation cancellation)', (
     expect(res.statusCode).toBe(200);
     const body = res.json() as { invocation: { status: string }; duplicate: boolean };
     expect(body.duplicate).toBe(false);
-    expect(body.invocation.status).toBe('cancelled');
+    // Round 3 (P1): the cancellation REQUEST is recorded ('cancelling' —
+    // NON-terminal). A stuck invocation's remote outcome is unconfirmed —
+    // the documented, explicitly authorized recovery decision (abandon)
+    // terminalizes it; the cancel itself never does.
+    expect(body.invocation.status).toBe('cancelling');
     expect(getActiveReviewerInvocation(app, runId)).toBeUndefined();
     // The run state is NOT changed by the cancellation.
     expect(getRun(app, runId)!.state).toBe('reviewing');
+    await server.close();
+  });
+
+  it('abandon: the documented recovery decision terminalizes a cancelling invocation (round 3, P1)', async () => {
+    await makeAccount();
+    const runId = setupExecutingRun([]);
+    const server = await buildServer();
+    const jar = await signIn(server);
+    const proposalRes = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/worker/proposal`,
+      payload: { analysisResult: { summary: 'done' } },
+      headers: mutationHeaders(jar, randomUUID()),
+    });
+    expect(proposalRes.statusCode).toBe(200);
+    const proposal = getProposal(
+      app,
+      (proposalRes.json() as { proposal: { id: string } }).proposal.id,
+    );
+    claimReviewerInvocation(
+      app,
+      {
+        runId,
+        proposalId: proposal.id,
+        proposalDigest: proposal.proposalDigest,
+        planRevisionId: proposal.planRevisionId,
+        role: 'reviewer',
+        routeAlias: 'fake-local',
+        routeModel: 'fake-model',
+        routeClassification: 'local',
+        operatorConfirmedLocal: true,
+        settingsRevision: 0,
+        serviceInstance: 'stuck-instance',
+      },
+      DEPS,
+    );
+    // The cancellation request first ('cancelling' — non-terminal).
+    const cancelRes = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/review/cancel`,
+      headers: mutationHeaders(jar, randomUUID()),
+    });
+    expect(cancelRes.statusCode).toBe(200);
+    expect((cancelRes.json() as { invocation: { status: string } }).invocation.status).toBe(
+      'cancelling',
+    );
+    // The DOCUMENTED, explicitly authorized recovery decision terminalizes.
+    const abandonRes = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/review/abandon`,
+      payload: { reason: 'operator accepted the remote uncertainty; re-review is safe' },
+      headers: mutationHeaders(jar, randomUUID()),
+    });
+    expect(abandonRes.statusCode).toBe(200);
+    const abandonBody = abandonRes.json() as {
+      invocation: { status: string; failureReason: string | null };
+    };
+    expect(abandonBody.invocation.status).toBe('abandoned');
+    expect(abandonBody.invocation.failureReason).toContain('operator accepted');
+    // The run state is NOT changed by the decision.
+    expect(getRun(app, runId)!.state).toBe('reviewing');
+    await server.close();
+  });
+
+  it('abandon: refuses when there is no uncertain invocation (409)', async () => {
+    await makeAccount();
+    const runId = setupExecutingRun([]);
+    const server = await buildServer();
+    const jar = await signIn(server);
+    await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/worker/proposal`,
+      payload: { analysisResult: { summary: 'done' } },
+      headers: mutationHeaders(jar, randomUUID()),
+    });
+    const res = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/review/abandon`,
+      payload: { reason: 'nothing to decide' },
+      headers: mutationHeaders(jar, randomUUID()),
+    });
+    expect(res.statusCode).toBe(409);
+    await server.close();
+  });
+
+  it('abandon: strict body — unknown fields and missing reason are refused (400)', async () => {
+    await makeAccount();
+    const runId = setupExecutingRun([]);
+    const server = await buildServer();
+    const jar = await signIn(server);
+    const unknownRes = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/review/abandon`,
+      payload: { reason: 'ok', extra: 1 },
+      headers: mutationHeaders(jar, randomUUID()),
+    });
+    expect(unknownRes.statusCode).toBe(400);
+    const missingRes = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/review/abandon`,
+      payload: {},
+      headers: mutationHeaders(jar, randomUUID()),
+    });
+    expect(missingRes.statusCode).toBe(400);
+    await server.close();
+  });
+
+  it('abandon: is session-guarded', async () => {
+    await makeAccount();
+    const server = await buildServer();
+    const anonymous = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/review/abandon',
+      payload: { reason: 'x' },
+      headers: { 'idempotency-key': randomUUID() },
+    });
+    expect(anonymous.statusCode).toBe(401);
+    await server.close();
+  });
+
+  it('abandon: 404s an unknown run (resource check first)', async () => {
+    await makeAccount();
+    const server = await buildServer();
+    const jar = await signIn(server);
+    const res = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/999/review/abandon',
+      payload: { reason: 'nothing to decide' },
+      headers: mutationHeaders(jar, randomUUID()),
+    });
+    expect(res.statusCode).toBe(404);
+    await server.close();
+  });
+
+  it('abandon: refuses a non-object body (400)', async () => {
+    await makeAccount();
+    const runId = setupExecutingRun([]);
+    const server = await buildServer();
+    const jar = await signIn(server);
+    const res = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/review/abandon`,
+      payload: ['not', 'an', 'object'],
+      headers: mutationHeaders(jar, randomUUID()),
+    });
+    expect(res.statusCode).toBe(400);
     await server.close();
   });
 

@@ -54,6 +54,7 @@ import { saveProviderSettings } from '../../src/server/provider/settings.js';
 import { startLitellmFake, type LitellmFake } from '../../src/server/provider/fake.js';
 import { LITELLM_KEY_ENV_NAME } from '../../src/server/provider/settings.js';
 import {
+  abandonUncertainReviewerReview,
   cancelActiveReviewerReview,
   dispatchReviewerReview,
 } from '../../src/server/review/dispatch.js';
@@ -63,6 +64,7 @@ import {
   getActiveReviewerInvocation,
   getReviewerInvocation,
   listReviewerInvocations,
+  markUncertainReviewerInvocation,
   requestReviewerCancellation,
   type ReviewerInvocationRecord,
 } from '../../src/server/review/invocations.js';
@@ -235,14 +237,14 @@ async function waitForClaim(targetRunId: number): Promise<ReviewerInvocationReco
 function gatedFetch(passThrough: typeof fetch): {
   fetchImpl: typeof fetch;
   entered: Promise<void>;
-  release: (outcome?: { error?: Error }) => void;
+  release: (outcome?: { error?: Error; validResponse?: boolean }) => void;
 } {
   let markEntered!: () => void;
   const entered = new Promise<void>((resolve) => {
     markEntered = resolve;
   });
-  let markReleased!: (outcome: { error?: Error }) => void;
-  const released = new Promise<{ error?: Error }>((resolve) => {
+  let markReleased!: (outcome: { error?: Error; validResponse?: boolean }) => void;
+  const released = new Promise<{ error?: Error; validResponse?: boolean }>((resolve) => {
     markReleased = resolve;
   });
   const fetchImpl = (async (
@@ -253,6 +255,13 @@ function gatedFetch(passThrough: typeof fetch): {
     const outcome = await released;
     if (outcome.error !== undefined) {
       throw outcome.error;
+    }
+    if (outcome.validResponse === true) {
+      // Round 3 (P1): deliver a VALID response despite a local abort (the
+      // caller signal is stripped) — the remote SETTLED and the response is
+      // observed: the independent support the cancellation barrier requires
+      // before it may terminalize.
+      return passThrough(input, { ...init, signal: undefined });
     }
     return passThrough(input, init);
   }) as typeof fetch;
@@ -346,7 +355,13 @@ function seedPatchProposal(paths: PatchPathFixture[]): {
     }
     return {
       relPath: fixture.relPath,
-      ...(fixture.beforeIdentity === undefined ? {} : { beforeIdentity: fixture.beforeIdentity }),
+      // Production shape (round 3, P2): proposeWriteTool records a base
+      // identity for EVERY path row (create/move-destination -> the
+      // recorded-absent evidence). An omitted fixture base defaults to
+      // that shape — incomplete identity combinations fail closed, and
+      // explicit NULL-base cases seed the column directly via SQL.
+      beforeIdentity:
+        fixture.beforeIdentity === undefined ? { kind: 'absent' } : fixture.beforeIdentity,
       ...(afterIdentity === undefined ? {} : { afterIdentity }),
     };
   });
@@ -664,13 +679,16 @@ describe('dispatchReviewerReview — mid-call races and transport failures', () 
     expect(result.invocation.operatorConfirmedLocal).toBe(true);
   });
 
-  it('records a provider failure when the role call transport fails after the probe passed', async () => {
+  it('records DURABLE UNCERTAINTY when the role call transport fails after the probe passed (round 3, P1)', async () => {
     const fake = await makeFake(reviewerResponse());
     saveLocalSettings(fake.url);
     seedReviewingRun();
 
     // The probe uses the real transport (passes); the role call's
-    // transport fails — a provider failure, never a finding.
+    // transport fails WITHOUT an observed response — a local settlement is
+    // never remote confirmation: the invocation is recorded UNCERTAIN
+    // (non-terminal), never a finding, and the barrier holds until a
+    // documented recovery decision.
     const result = await dispatchReviewerReview(
       app,
       runId,
@@ -685,13 +703,27 @@ describe('dispatchReviewerReview — mid-call races and transport failures', () 
       },
     );
 
-    expect(result.status).toBe('failed');
-    expect(result.invocation.failureCode).toBe('provider_error');
+    expect(result.status).toBe('not-applied');
+    expect(result.applied).toBe(false);
+    expect(result.failureCode).toBe('provider_settlement_uncertain');
+    expect(result.invocation.status).toBe('uncertain');
     expect(result.invocation.failureReason).toContain('transport down');
     expect(getRun(app, runId)?.state).toBe('reviewing');
     expect(
       listProposals(app, { runId }).every((proposal) => listReviews(app, proposal.id).length === 0),
     ).toBe(true);
+    // Automatic redispatch is BLOCKED while the outcome is uncertain; the
+    // documented recovery decision terminalizes and releases the barrier.
+    await expectStatus(() => dispatchReviewerReview(app, runId, {}, DEPS), 409);
+    const abandoned = abandonUncertainReviewerReview(
+      app,
+      runId,
+      { reason: 'transport failure: operator accepted the remote uncertainty' },
+      DEPS,
+    );
+    expect(abandoned.status).toBe('abandoned');
+    const retry = await dispatchReviewerReview(app, runId, {}, DEPS);
+    expect(retry.status).toBe('completed');
   });
 
   it('a run that leaves reviewing during the call is never advanced (stale completion)', async () => {
@@ -801,14 +833,31 @@ describe('dispatchReviewerReview — context bounds and module-level guards', ()
     const revision = savePlanRevision(app, { runId: run.id, plan: basePlan() }, DEPS);
     freezePlanRevision(app, run.id, revision.revision, DEPS);
     // A patch proposal (file operations, NO analysisResult) — the only
-    // shape assembleProposal allows without an analysis result.
+    // shape assembleProposal allows without an analysis result. The path
+    // row carries the COMPLETE recorded identities (the production shape —
+    // round 3, P2: incomplete identity combinations fail closed).
     const intent = recordOperationIntent(app, {
       kind: 'file_create',
       runId: run.id,
       projectId,
       planRevisionId: revision.id,
     });
-    recordOperationPaths(app, intent.id, [{ relPath: 'src/feature.ts' }]);
+    const stored = storeProposedContent(app, 'export const feature = 1;\n', {
+      privateDataDir: privateDir(),
+    });
+    recordOperationPaths(app, intent.id, [
+      {
+        relPath: 'src/feature.ts',
+        beforeIdentity: { kind: 'absent' },
+        afterIdentity: {
+          kind: 'file',
+          digest: stored.digest,
+          size: stored.size,
+          mode: 0o644,
+          executable: false,
+        },
+      },
+    ]);
     run = transitionRun(
       app,
       run.id,
@@ -825,7 +874,15 @@ describe('dispatchReviewerReview — context bounds and module-level guards', ()
     runId = run.id;
     expect(listProposals(app, { runId })[0]!.analysisResult).toBeNull();
 
-    const result = await dispatchReviewerReview(app, runId, {}, DEPS);
+    const result = await dispatchReviewerReview(
+      app,
+      runId,
+      {},
+      {
+        ...DEPS,
+        privateDataDir: privateDir(),
+      },
+    );
 
     expect(result.status).toBe('completed');
     expect(result.applied).toBe(true);
@@ -867,7 +924,7 @@ describe('dispatchReviewerReview — context bounds and module-level guards', ()
     expect(listReviewerInvocations(app, { runId })).toHaveLength(0);
   });
 
-  it('records a non-Error transport throw as a provider failure (String coercion)', async () => {
+  it('records a non-Error transport throw as DURABLE UNCERTAINTY (String coercion)', async () => {
     const fake = await makeFake(reviewerResponse());
     saveLocalSettings(fake.url);
     seedReviewingRun();
@@ -886,8 +943,12 @@ describe('dispatchReviewerReview — context bounds and module-level guards', ()
       },
     );
 
-    expect(result.status).toBe('failed');
-    expect(result.invocation.failureCode).toBe('provider_error');
+    // Round 3 (P1): the transport settled locally WITHOUT an observed
+    // response — durable uncertainty; the non-Error throw is coerced into
+    // the recorded reason (String coercion, never a crash).
+    expect(result.status).toBe('not-applied');
+    expect(result.invocation.status).toBe('uncertain');
+    expect(result.failureCode).toBe('provider_settlement_uncertain');
     expect(result.invocation.failureReason).toContain('bare string failure');
     expect(getRun(app, runId)?.state).toBe('reviewing');
   });
@@ -966,20 +1027,31 @@ describe('cancellation — late responses never advance state (G2)', () => {
     saveLocalSettings(fake.url);
     seedReviewingRun();
 
-    const dispatchPromise = dispatchReviewerReview(app, runId, {}, DEPS);
-    // Wait for the claim to land, then cancel like an operator.
-    let active = getActiveReviewerInvocation(app, runId);
-    for (let attempt = 0; attempt < 50 && active === undefined; attempt += 1) {
-      await new Promise((resolve) => setTimeout(resolve, 20));
-      active = getActiveReviewerInvocation(app, runId);
-    }
-    expect(active).toBeDefined();
+    // The ROLE call is gated (the probe uses the real transport): the
+    // cancellation deterministically lands DURING the role call.
+    const gate = gatedFetch(fetch);
+    const dispatchPromise = dispatchReviewerReview(
+      app,
+      runId,
+      {},
+      { ...DEPS, providerDeps: { fetchImpl: gate.fetchImpl } },
+    );
+    await gate.entered;
+    // Round 3 (P1): the cancellation REQUEST is recorded ('cancelling' —
+    // non-terminal); the in-flight request is aborted, but the local abort
+    // is NOT remote confirmation.
     const cancelled = cancelActiveReviewerReview(app, runId, DEPS);
-    expect(cancelled.status).toBe('cancelled');
+    expect(cancelled.status).toBe('cancelling');
+
+    // A VALID late completion arrives after the cancellation (the caller
+    // signal is stripped — the response is OBSERVED: independent support
+    // that the remote settled).
+    gate.release({ validResponse: true });
 
     const result = await dispatchPromise;
-    // The late response is recorded as NOT applied; the invocation is
-    // never revived; no review; the run does not advance.
+    // The late completion is recorded as NOT applied; the invocation
+    // terminalizes 'cancelled' (the response WAS observed); it is never
+    // revived; no review; the run does not advance.
     expect(result.applied).toBe(false);
     expect(getActiveReviewerInvocation(app, runId)).toBeUndefined();
     expect(listReviewerInvocations(app, { runId })[0]!.status).toBe('cancelled');
@@ -988,6 +1060,7 @@ describe('cancellation — late responses never advance state (G2)', () => {
       listProposals(app, { runId }).every((proposal) => listReviews(app, proposal.id).length === 0),
     ).toBe(true);
     const events = readEvents(app, { runId }).events;
+    expect(events.map((event) => event.type)).toContain('review.invocation.cancelling');
     expect(events.map((event) => event.type)).toContain('review.invocation.cancelled');
     expect(events.map((event) => event.type)).not.toContain('review.recorded');
   });
@@ -1093,9 +1166,22 @@ describe('restart — conservative handling (plan F5-1 restart rule)', () => {
     expect(getRun(app, reopenedRun.id)?.state).toBe('reviewing');
     const proposals = listProposals(app, { runId: reopenedRun.id });
     expect(listReviews(app, proposals[0]!.id)).toHaveLength(0);
-    // The operator recovers via cancel, then a fresh dispatch is possible.
+    // Round 3 (P1): the operator's cancel RECORDS the request ('cancelling'
+    // — non-terminal; the remote outcome is unconfirmed — a process-local
+    // lookup is never proof of external termination). The documented,
+    // explicitly authorized recovery decision terminalizes; then a fresh
+    // dispatch is possible.
     const cancelled = cancelActiveReviewerReview(app, reopenedRun.id, DEPS);
-    expect(cancelled.status).toBe('cancelled');
+    expect(cancelled.status).toBe('cancelling');
+    expect(listReviews(app, proposals[0]!.id)).toHaveLength(0);
+    expect(getActiveReviewerInvocation(app, reopenedRun.id)).toBeUndefined();
+    const abandoned = abandonUncertainReviewerReview(
+      app,
+      reopenedRun.id,
+      { reason: 'restart orphan: operator accepted the remote uncertainty' },
+      DEPS,
+    );
+    expect(abandoned.status).toBe('abandoned');
     expect(listReviews(app, proposals[0]!.id)).toHaveLength(0);
     expect(getActiveReviewerInvocation(app, reopenedRun.id)).toBeUndefined();
   });
@@ -1443,10 +1529,14 @@ describe('P1-1 — digest-verified proposal content reaches the reviewer', () =>
     expect(listReviews(app, candidate.proposalId)[0]!.verified).toBe(true);
   });
 
-  it('marks a path without a recorded proposed identity as unspecified (no content claim)', async () => {
+  it('fails closed on an operation row with no recorded proposed identity (round 3, P2): no role call, no verified review', async () => {
     const fake = await makeFake(reviewerResponse());
     saveLocalSettings(fake.url);
-    seedPatchProposal([{ relPath: 'src/no-identity.ts' }]);
+    // A legacy/incomplete record: the proposed identity column is NULL.
+    // The round-2 'unspecified' delivery is GONE — an incomplete identity
+    // combination fails closed: the reviewer is never called and no review
+    // is recorded (the actual change cannot be verified).
+    const candidate = seedPatchProposal([{ relPath: 'src/no-identity.ts' }]);
 
     const result = await dispatchReviewerReview(
       app,
@@ -1458,14 +1548,12 @@ describe('P1-1 — digest-verified proposal content reaches the reviewer', () =>
       },
     );
 
-    expect(result.status).toBe('completed');
-    const bodies = reviewerCallBodies(fake);
-    expect(bodies).toHaveLength(1);
-    const messages = JSON.parse(bodies[0]!) as Array<{ role: string; content: string }>;
-    const context = JSON.parse(messages[messages.length - 1]!.content) as {
-      operations: Array<{ relPath: string; changeKind: string }>;
-    };
-    expect(context.operations[0]!.changeKind).toBe('unspecified');
+    expect(result.status).toBe('failed');
+    expect(result.invocation.failureCode).toBe('proposal_content_tampered');
+    expect(result.invocation.failureReason).toContain('proposed identity is not recorded');
+    expect(reviewerCallBodies(fake)).toHaveLength(0);
+    expect(listReviews(app, candidate.proposalId)).toHaveLength(0);
+    expect(getRun(app, runId)?.state).toBe('reviewing');
   });
 });
 
@@ -1477,8 +1565,11 @@ describe('P1-2 — boundary rechecks: cancellation during probe/transport never 
 
     const dispatchPromise = dispatchReviewerReview(app, runId, {}, DEPS);
     await waitForClaim(runId);
+    // Round 3 (P1): the cancellation REQUEST is recorded ('cancelling' —
+    // non-terminal); the flow terminalizes it at its post-probe recheck
+    // (PRE-transmission: nothing was sent).
     const cancelled = cancelActiveReviewerReview(app, runId, DEPS);
-    expect(cancelled.status).toBe('cancelled');
+    expect(cancelled.status).toBe('cancelling');
 
     const result = await dispatchPromise;
     expect(result.status).toBe('not-applied');
@@ -1536,7 +1627,7 @@ describe('P1-2 — boundary rechecks: cancellation during probe/transport never 
     expect(reviewerCallBodies(fake)).toHaveLength(0);
   });
 
-  it('provider error after cancellation: not-applied, the invocation stays cancelled', async () => {
+  it('provider transport error after cancellation: not-applied, the invocation is UNCERTAIN (barrier held until a recovery decision)', async () => {
     const fake = await makeFake(reviewerResponse());
     saveLocalSettings(fake.url);
     seedReviewingRun();
@@ -1549,17 +1640,37 @@ describe('P1-2 — boundary rechecks: cancellation during probe/transport never 
       { ...DEPS, providerDeps: { fetchImpl: gate.fetchImpl } },
     );
     await gate.entered;
+    const inFlight = getActiveReviewerInvocation(app, runId)!;
     cancelActiveReviewerReview(app, runId, DEPS);
-    gate.release({ error: new Error('late provider failure') });
+    // The transport FAILS (no response observed) — round 3 (P1): a local
+    // settlement is never remote confirmation.
+    gate.release({ error: new Error('late provider transport failure') });
 
     const result = await dispatchPromise;
     expect(result.status).toBe('not-applied');
     expect(result.failureCode).toBe('cancelled_during_call');
-    expect(listReviewerInvocations(app, { runId })[0]!.status).toBe('cancelled');
+    // The invocation is UNCERTAIN (NON-terminal): the barrier HOLDS — the
+    // remote provider may still be processing the request it received.
+    expect(getReviewerInvocation(app, inFlight.id).status).toBe('uncertain');
     expect(getRun(app, runId)?.state).toBe('reviewing');
     expect(listProposals(app, { runId }).every((p) => listReviews(app, p.id).length === 0)).toBe(
       true,
     );
+    // Automatic redispatch is BLOCKED while the outcome is uncertain.
+    await expectStatus(() => dispatchReviewerReview(app, runId, {}, DEPS), 409);
+    // The documented, explicitly authorized recovery decision terminalizes
+    // the invocation and releases the barrier.
+    const abandoned = abandonUncertainReviewerReview(
+      app,
+      runId,
+      { reason: 'operator accepted the remote uncertainty; re-review is safe' },
+      DEPS,
+    );
+    expect(abandoned.status).toBe('abandoned');
+    expect(abandoned.failureReason).toContain('operator accepted');
+    const retry = await dispatchReviewerReview(app, runId, {}, DEPS);
+    expect(retry.status).toBe('completed');
+    expect(retry.run?.state).toBe('awaiting_acceptance');
   });
 
   it('run leaves reviewing during the probe: the invocation fails as stale WITHOUT sending', async () => {
@@ -1590,17 +1701,55 @@ describe('P1-2 — boundary rechecks: cancellation during probe/transport never 
     expect(getRun(app, runId)?.state).toBe('paused');
   });
 
-  it('concurrent redispatch after cancel-during-probe: the old flow never sends', async () => {
+  it('concurrent redispatch after cancel-during-probe: the old flow never sends; the barrier holds until it settles', async () => {
     const fake = await makeFake(reviewerResponse(), { latencyMs: 600 });
     saveLocalSettings(fake.url);
     seedReviewingRun();
 
     const dispatchPromise = dispatchReviewerReview(app, runId, {}, DEPS);
     const oldInvocation = await waitForClaim(runId);
+    // Round 3 (P1): the cancel RECORDS the request ('cancelling' —
+    // non-terminal). The old flow is still in its probe (PRE-transmission);
+    // it will settle the invocation terminal at its post-probe recheck.
     cancelActiveReviewerReview(app, runId, DEPS);
-    // A replacement dispatch claims while the old flow is still in its probe.
+    // A replacement dispatch is REFUSED while the old invocation's outcome
+    // is unresolved (the barrier holds — no overlapping flows).
     const proposal = listProposals(app, { runId })[0]!;
-    claimReviewerInvocation(
+    await expectStatus(
+      () =>
+        claimReviewerInvocation(
+          app,
+          {
+            runId,
+            proposalId: proposal.id,
+            proposalDigest: proposal.proposalDigest,
+            planRevisionId: proposal.planRevisionId,
+            role: 'reviewer',
+            routeAlias: 'fake-local',
+            routeModel: 'fake-model',
+            routeClassification: 'local',
+            operatorConfirmedLocal: true,
+            settingsRevision: 1,
+            serviceInstance: 'replacement',
+          },
+          DEPS,
+        ),
+      409,
+      'unresolved',
+    );
+
+    const result = await dispatchPromise;
+    expect(result.status).toBe('not-applied');
+    // The old invocation settled TERMINAL 'cancelled' at its post-probe
+    // recheck (PRE-transmission — nothing was sent); that lapse (not the
+    // replacement) is the cause: cancelled_during_call.
+    expect(result.failureCode).toBe('cancelled_during_call');
+    expect(reviewerCallBodies(fake)).toHaveLength(0);
+    expect(
+      listReviewerInvocations(app, { runId }).find((row) => row.id === oldInvocation.id)?.status,
+    ).toBe('cancelled');
+    // The barrier released: the replacement claim now succeeds.
+    const replacement = claimReviewerInvocation(
       app,
       {
         runId,
@@ -1617,22 +1766,8 @@ describe('P1-2 — boundary rechecks: cancellation during probe/transport never 
       },
       DEPS,
     );
-
-    const result = await dispatchPromise;
-    expect(result.status).toBe('not-applied');
-    // The old invocation was CANCELLED — that lapse (not the replacement
-    // claim) is the cause, so the honest code is cancelled_during_call.
-    // The decisive guarantees: nothing was sent and the replacement is
-    // untouched and still active.
-    expect(result.failureCode).toBe('cancelled_during_call');
-    expect(reviewerCallBodies(fake)).toHaveLength(0);
-    expect(getActiveReviewerInvocation(app, runId)?.id).not.toBe(oldInvocation.id);
-    // Assert on the OLD invocation by identity — with the suite's fixed
-    // clock both invocations share dispatched_at, so list order is
-    // UUID-tiebroken and [0] is not deterministic.
-    expect(
-      listReviewerInvocations(app, { runId }).find((row) => row.id === oldInvocation.id)?.status,
-    ).toBe('cancelled');
+    expect(replacement.status).toBe('dispatched');
+    expect(replacement.id).not.toBe(oldInvocation.id);
   });
 });
 
@@ -2237,9 +2372,11 @@ describe('P1-2/P1-3 edge cases — probe throws, post-probe cancellation, settin
     );
     await gate.entered;
     cancelActiveReviewerReview(app, runId, DEPS);
-    // A VALID late response arrives after the cancellation — the finalize
-    // must see the lapsed claim and apply nothing.
-    gate.release();
+    // A VALID late response arrives after the cancellation (the caller
+    // signal is stripped — the response is OBSERVED: independent support
+    // that the remote settled). The finalize must see the lapsed claim and
+    // apply nothing; the invocation terminalizes 'cancelled'.
+    gate.release({ validResponse: true });
 
     const result = await dispatchPromise;
     expect(result.status).toBe('not-applied');
@@ -2842,8 +2979,10 @@ describe('P1-B round 2 — durable single-flight cancellation barrier', () => {
     // may still be active (the durable single-flight barrier).
     await expectStatus(() => dispatchReviewerReview(app, runId, {}, DEPS), 409);
 
-    // A VALID late response arrives after the cancellation.
-    gate.release();
+    // A VALID late response arrives after the cancellation (the caller
+    // signal is stripped — the response is OBSERVED: independent support
+    // that the remote settled).
+    gate.release({ validResponse: true });
     const result = await dispatchPromise;
     expect(result.status).toBe('not-applied');
     expect(result.applied).toBe(false);
@@ -2859,7 +2998,7 @@ describe('P1-B round 2 — durable single-flight cancellation barrier', () => {
     expect(retry.run?.state).toBe('awaiting_acceptance');
   });
 
-  it('a late provider ERROR after cancel settles the barrier cleanly (no terminal conflict)', async () => {
+  it('a late provider TRANSPORT error after cancel records UNCERTAINTY (barrier held; recovery decision required)', async () => {
     const fake = await makeFake(reviewerResponse());
     saveLocalSettings(fake.url);
     seedReviewingRun();
@@ -2874,17 +3013,36 @@ describe('P1-B round 2 — durable single-flight cancellation barrier', () => {
     await gate.entered;
     const inFlight = getActiveReviewerInvocation(app, runId)!;
     cancelActiveReviewerReview(app, runId, DEPS);
-    gate.release({ error: new Error('provider failed after cancellation') });
+    // The transport fails WITHOUT a response — round 3 (P1): the local
+    // settlement (abort) is NOT remote confirmation.
+    gate.release({ error: new Error('provider transport failed after cancellation') });
 
     const result = await dispatchPromise;
-    expect(result.status).toBe('not-applied');
+    expect(result.status).not.toBe('completed');
     expect(result.applied).toBe(false);
-    expect(result.failureCode).toBe('cancelled_during_call');
-    expect(getReviewerInvocation(app, inFlight.id).status).toBe('cancelled');
+    // UNCERTAIN (NON-terminal): the single-active barrier HOLDS — no
+    // second external call may start while the first outcome is uncertain.
+    expect(getReviewerInvocation(app, inFlight.id).status).toBe('uncertain');
     expect(getRun(app, runId)?.state).toBe('reviewing');
     expect(listProposals(app, { runId }).every((p) => listReviews(app, p.id).length === 0)).toBe(
       true,
     );
+    const events = readEvents(app, { runId }).events.map((event) => event.type);
+    expect(events).toContain('review.invocation.cancelling');
+    expect(events).toContain('review.invocation.uncertain');
+    // The documented recovery decision terminalizes and releases.
+    const abandoned = abandonUncertainReviewerReview(
+      app,
+      runId,
+      { reason: 'round-3 barrier test: uncertainty accepted' },
+      DEPS,
+    );
+    expect(abandoned.status).toBe('abandoned');
+    expect(readEvents(app, { runId }).events.map((event) => event.type)).toContain(
+      'review.invocation.abandoned',
+    );
+    const retry = await dispatchReviewerReview(app, runId, {}, DEPS);
+    expect(retry.status).toBe('completed');
   });
 
   it('a second cancel while a cancellation is settling conflicts (no double cancellation)', async () => {
@@ -2909,7 +3067,7 @@ describe('P1-B round 2 — durable single-flight cancellation barrier', () => {
     expect(result.status).toBe('not-applied');
   });
 
-  it('a cancelling invocation survives restart; the barrier blocks claims; cancel confirms terminal; redispatch works', async () => {
+  it('a cancelling invocation survives restart; the barrier blocks claims; only the documented recovery decision releases it', async () => {
     const dbPath = join(sandboxRoot, 'cancelling-restart.sqlite');
     const first = openDatabase({ path: dbPath });
     let invocationId = '';
@@ -3022,11 +3180,22 @@ describe('P1-B round 2 — durable single-flight cancellation barrier', () => {
         ),
       409,
     );
-    // Cancel confirms the terminal state (no live call can outlive the
-    // restart) and releases the barrier.
-    const cancelled = cancelActiveReviewerReview(app, reopenedRun.id, DEPS);
-    expect(cancelled.status).toBe('cancelled');
-    expect(getReviewerInvocation(app, invocationId).status).toBe('cancelled');
+    // Round 3 (P1): a second cancel does NOT terminalize — the cancellation
+    // request stands and the remote outcome is unconfirmed (a process-local
+    // Map lookup is NOT proof of external termination, including after a
+    // restart).
+    await expectStatus(() => cancelActiveReviewerReview(app, reopenedRun.id, DEPS), 409);
+    expect(getReviewerInvocation(app, invocationId).status).toBe('cancelling');
+    // The DOCUMENTED, explicitly authorized recovery decision terminalizes
+    // the invocation and releases the barrier.
+    const abandoned = abandonUncertainReviewerReview(
+      app,
+      reopenedRun.id,
+      { reason: 'restart orphan: operator accepted the remote uncertainty' },
+      DEPS,
+    );
+    expect(abandoned.status).toBe('abandoned');
+    expect(getReviewerInvocation(app, invocationId).status).toBe('abandoned');
     // A fresh claim now succeeds.
     const reclaimed = claimReviewerInvocation(
       app,
@@ -3048,17 +3217,18 @@ describe('P1-B round 2 — durable single-flight cancellation barrier', () => {
     expect(reclaimed.status).toBe('dispatched');
   });
 
-  it('the single-active index covers BOTH non-terminal statuses (migration v16)', () => {
+  it('the single-active index covers ALL non-terminal statuses (migration v17)', () => {
     const rowIndex = app
       .statement<{ sql: string }>(
         "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'uq_reviewer_invocation_active'",
       )
       .get();
     expect(rowIndex).toBeDefined();
-    expect(rowIndex!.sql).toContain("status IN ('dispatched', 'cancelling')");
+    expect(rowIndex!.sql).toContain("status IN ('dispatched', 'cancelling', 'uncertain')");
 
-    // Functional proof: a 'cancelling' row blocks a second claim for the
-    // same run at the DATABASE level (not just the store pre-check).
+    // Functional proof: BOTH 'cancelling' AND 'uncertain' rows block a
+    // second claim for the same run at the DATABASE level (not just the
+    // store pre-check).
     const candidate = seedReviewingRun();
     const claimed = claimReviewerInvocation(
       app,
@@ -3079,8 +3249,7 @@ describe('P1-B round 2 — durable single-flight cancellation barrier', () => {
     );
     requestReviewerCancellation(app, claimed.id, DEPS);
     expect(getReviewerInvocation(app, claimed.id).status).toBe('cancelling');
-    // Bypass the store pre-check: the UNIQUE index itself must refuse.
-    expect(() =>
+    const bypassInsert = (id: string, status: string): void => {
       app
         .statement(
           `INSERT INTO reviewer_invocations
@@ -3088,10 +3257,10 @@ describe('P1-B round 2 — durable single-flight cancellation barrier', () => {
               route_model, route_classification, operator_confirmed_local, settings_revision,
               probe_evidence, status, failure_code, failure_reason, result, dispatched_at,
               terminal_at, service_instance)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 'dispatched', NULL, NULL, NULL, ?, NULL, ?)`,
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, NULL, NULL, NULL, ?, NULL, ?)`,
         )
         .run(
-          'bypass-claim',
+          id,
           runId,
           candidate.proposalId,
           candidate.proposalDigest,
@@ -3102,9 +3271,456 @@ describe('P1-B round 2 — durable single-flight cancellation barrier', () => {
           'local',
           1,
           1,
+          status,
           '2026-12-07T12:00:00.000Z',
           'bypass',
-        ),
-    ).toThrow(/UNIQUE/);
+        );
+    };
+    // Bypass the store pre-check: the UNIQUE index itself must refuse.
+    expect(() => bypassInsert('bypass-claim', 'dispatched')).toThrow(/UNIQUE/);
+    // 'cancelling' -> 'uncertain' (durable uncertainty): the barrier still
+    // holds at the database level.
+    markUncertainReviewerInvocation(
+      app,
+      claimed.id,
+      { localSettlementReason: 'local_abort: test' },
+      DEPS,
+    );
+    expect(getReviewerInvocation(app, claimed.id).status).toBe('uncertain');
+    expect(() => bypassInsert('bypass-claim-2', 'dispatched')).toThrow(/UNIQUE/);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// F5-1 review round 3 (REVIEW_FAILED, request e06c94ae): P1 — the review's
+// cancellation barrier must NOT equate LOCAL request termination with REMOTE
+// provider termination: a local abort/timeout (or a process-local Map
+// lookup) is never proof of external settlement; the barrier holds until an
+// OBSERVED response terminalizes it or the documented, explicitly authorized
+// recovery decision (abandon) does. P2 — incomplete operation identity
+// combinations fail closed (a create requires recorded absent evidence; a
+// change requires its recorded base).
+// ---------------------------------------------------------------------------
+
+describe('P1 round 3 — remote-vs-local settlement and the durable barrier', () => {
+  it('a provider that CONTINUES processing after the client disconnects: no second external call while uncertain', async () => {
+    const fake = await makeFake(reviewerResponse());
+    saveLocalSettings(fake.url);
+    seedReviewingRun();
+
+    let receivedRequests = 0;
+    let remoteWorkDone = false;
+    // A fetch that RECEIVES the request (counts it) and then waits for the
+    // caller's abort; the "provider" KEEPS WORKING afterwards — the remote
+    // outcome is independent of the local settlement.
+    const continuingFetch: typeof fetch = (async (
+      _input: Parameters<typeof fetch>[0],
+      init: Parameters<typeof fetch>[1],
+    ) => {
+      receivedRequests += 1;
+      await new Promise<void>((resolve) => {
+        const signal = init?.signal;
+        if (signal?.aborted === true) {
+          resolve();
+          return;
+        }
+        signal?.addEventListener('abort', () => resolve(), { once: true });
+      });
+      // The client disconnected — the provider keeps processing.
+      setTimeout(() => {
+        remoteWorkDone = true;
+      }, 50);
+      throw new Error('client disconnected');
+    }) as unknown as typeof fetch;
+
+    const dispatchPromise = dispatchReviewerReview(
+      app,
+      runId,
+      {},
+      { ...DEPS, providerDeps: { fetchImpl: continuingFetch } },
+    );
+    // Wait until the request actually reached the "provider".
+    for (let attempt = 0; attempt < 200 && receivedRequests === 0; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    expect(receivedRequests).toBe(1);
+
+    const cancelled = cancelActiveReviewerReview(app, runId, DEPS);
+    expect(cancelled.status).toBe('cancelling');
+    const result = await dispatchPromise;
+    expect(result.status).toBe('not-applied');
+    const invocation = listReviewerInvocations(app, { runId })[0]!;
+    expect(result.invocation.status).toBe('uncertain');
+    expect(getReviewerInvocation(app, invocation.id).status).toBe('uncertain');
+
+    // The remote work COMPLETED after the local settlement — but the remote
+    // settlement was NEVER observed: the invocation stays uncertain.
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    expect(remoteWorkDone).toBe(true);
+    expect(getReviewerInvocation(app, invocation.id).status).toBe('uncertain');
+
+    // No second external call can start while the outcome is uncertain:
+    // the redispatch is refused BEFORE any request reaches the provider.
+    await expectStatus(() => dispatchReviewerReview(app, runId, {}, DEPS), 409);
+    expect(receivedRequests).toBe(1);
+
+    // The documented recovery decision releases the barrier (and makes no
+    // provider call of its own).
+    const abandoned = abandonUncertainReviewerReview(
+      app,
+      runId,
+      { reason: 'provider continued after disconnect; operator accepted the uncertainty' },
+      DEPS,
+    );
+    expect(abandoned.status).toBe('abandoned');
+    expect(receivedRequests).toBe(1);
+  });
+
+  it('a LOCAL timeout is not remote confirmation: uncertain + the barrier holds', async () => {
+    const fake = await makeFake(reviewerResponse());
+    saveLocalSettings(fake.url);
+    seedReviewingRun();
+
+    // A fetch that hangs until the timeout signal fires — a real fetch
+    // rejects with a TimeoutError (no response observed).
+    const timeoutFetch: typeof fetch = (async (
+      _input: Parameters<typeof fetch>[0],
+      init: Parameters<typeof fetch>[1],
+    ) => {
+      await new Promise<void>((_, reject) => {
+        const fail = (): void => {
+          const error = new Error('The operation was aborted due to timeout');
+          error.name = 'TimeoutError';
+          reject(error);
+        };
+        const signal = init?.signal;
+        if (signal?.aborted === true) {
+          fail();
+          return;
+        }
+        signal?.addEventListener('abort', fail, { once: true });
+      });
+      throw new Error('unreachable');
+    }) as unknown as typeof fetch;
+
+    const result = await dispatchReviewerReview(
+      app,
+      runId,
+      {},
+      { ...DEPS, providerDeps: { fetchImpl: timeoutFetch, timeoutMs: 30 } },
+    );
+
+    expect(result.status).toBe('not-applied');
+    expect(result.failureCode).toBe('provider_settlement_uncertain');
+    const invocation = listReviewerInvocations(app, { runId })[0]!;
+    expect(getReviewerInvocation(app, invocation.id).status).toBe('uncertain');
+    expect(getReviewerInvocation(app, invocation.id).failureReason).toContain('local_timeout');
+    // The barrier holds: redispatch is refused while uncertain.
+    await expectStatus(() => dispatchReviewerReview(app, runId, {}, DEPS), 409);
+    const abandoned = abandonUncertainReviewerReview(
+      app,
+      runId,
+      { reason: 'timeout: operator accepted the remote uncertainty' },
+      DEPS,
+    );
+    expect(abandoned.status).toBe('abandoned');
+  });
+
+  it('a cancel from a DIFFERENT service process records the request; only an observed response terminalizes', async () => {
+    const dbPath = join(sandboxRoot, 'cross-process.sqlite');
+    const dbA = openDatabase({ path: dbPath });
+    const fake = await makeFake(reviewerResponse());
+    let runIdA = 0;
+    try {
+      runMigrations(dbA, allMigrations);
+      saveProviderSettings(
+        dbA,
+        {
+          endpoint: fake.url,
+          defaultModel: 'fake-local',
+          models: [{ alias: 'fake-local', classification: 'local', operatorConfirmedLocal: true }],
+          roleOverrides: {},
+          reviewerAlternatives: [],
+        },
+        0,
+        DEPS,
+      );
+      const projId = Number(
+        dbA
+          .statement(
+            "INSERT INTO projects (alias, root_path, git_detected, registered_at, revision) VALUES ('fixture', ?, 0, '2026-12-06T00:00:00.000Z', 1)",
+          )
+          .run(join(sandboxRoot, 'workspace')).lastInsertRowid,
+      );
+      const localCardId = Number(
+        dbA
+          .statement(
+            "INSERT INTO cards (project_id, area, title, details, status, revision, created_at, updated_at) VALUES (?, 'default', 'feature', '', 'open', 1, '2026-12-06T00:00:00.000Z', '2026-12-06T00:00:00.000Z')",
+          )
+          .run(projId).lastInsertRowid,
+      );
+      let run = createRun(dbA, { cardId: localCardId, projectId: projId, goal: 'feature' }, DEPS);
+      run = transitionRun(
+        dbA,
+        run.id,
+        { to: 'planning', expectedStateVersion: run.stateVersion },
+        DEPS,
+      );
+      const revision = savePlanRevision(dbA, { runId: run.id, plan: basePlan() }, DEPS);
+      freezePlanRevision(dbA, run.id, revision.revision, DEPS);
+      run = transitionRun(
+        dbA,
+        run.id,
+        { to: 'awaiting_plan_approval', expectedStateVersion: run.stateVersion },
+        DEPS,
+      );
+      run = transitionRun(
+        dbA,
+        run.id,
+        { to: 'executing', expectedStateVersion: run.stateVersion },
+        DEPS,
+      );
+      submitRunProposal(dbA, run.id, { analysisResult: { summary: 'x' } }, DEPS);
+      runIdA = run.id;
+
+      // Process A dispatches with a gated role call (the probe uses the
+      // real transport against the fake).
+      const gate = gatedFetch(fetch);
+      const dispatchPromise = dispatchReviewerReview(
+        dbA,
+        runIdA,
+        {},
+        { ...DEPS, providerDeps: { fetchImpl: gate.fetchImpl }, serviceInstance: 'process-a' },
+      );
+      await gate.entered;
+
+      // Process B: a SECOND connection — its controller Map is EMPTY. Its
+      // cancel RECORDS the request; it cannot abort A's call and must NOT
+      // infer external termination from its own (empty) Map.
+      const dbB = openDatabase({ path: dbPath });
+      try {
+        const cancelled = cancelActiveReviewerReview(dbB, runIdA, DEPS);
+        expect(cancelled.status).toBe('cancelling');
+        const invocation = listReviewerInvocations(dbA, { runId: runIdA })[0]!;
+        expect(getReviewerInvocation(dbA, invocation.id).status).toBe('cancelling');
+        // A redispatch attempt (from B) is refused while A's call is
+        // unsettled — the database barrier spans processes.
+        await expectStatus(() => dispatchReviewerReview(dbB, runIdA, {}, DEPS), 409);
+      } finally {
+        dbB.close();
+      }
+
+      // A's call completes with an OBSERVED response — the independent
+      // support that terminalizes the cancellation (never A's or B's local
+      // Map state).
+      gate.release({ validResponse: true });
+      const result = await dispatchPromise;
+      expect(result.status).toBe('not-applied');
+      expect(result.applied).toBe(false);
+      const invocation = listReviewerInvocations(dbA, { runId: runIdA })[0]!;
+      expect(getReviewerInvocation(dbA, invocation.id).status).toBe('cancelled');
+      expect(getRun(dbA, runIdA)?.state).toBe('reviewing');
+    } finally {
+      dbA.close();
+    }
+  });
+
+  it('fails closed on an edit row whose base identity is missing (round 3, P2)', async () => {
+    const fake = await makeFake(reviewerResponse());
+    saveLocalSettings(fake.url);
+    const candidate = seedPatchProposal([{ relPath: 'src/x.ts', content: 'new content' }]);
+    // Null out the base column (a legacy/incomplete record): the edit's
+    // base evidence is missing — fail closed. A create is accepted ONLY
+    // with recorded absent evidence; a change cannot be verified without
+    // its recorded base.
+    seedOperationIdentity(candidate.proposalId, 'src/x.ts', 'base_identity', null);
+
+    const result = await dispatchReviewerReview(
+      app,
+      runId,
+      {},
+      {
+        ...DEPS,
+        privateDataDir: privateDir(),
+      },
+    );
+
+    expect(result.status).toBe('failed');
+    expect(result.invocation.failureCode).toBe('proposal_content_tampered');
+    expect(result.invocation.failureReason).toContain('base identity is missing');
+    expect(reviewerCallBodies(fake)).toHaveLength(0);
+    expect(listReviews(app, candidate.proposalId)).toHaveLength(0);
+    expect(getRun(app, runId)?.state).toBe('reviewing');
+  });
+});
+
+describe('P1 round 3 coverage — the remaining fail-closed edges', () => {
+  it('fails closed when a move destination object is missing (moved content unreadable)', async () => {
+    const fake = await makeFake(reviewerResponse());
+    saveLocalSettings(fake.url);
+    // The source row's base is stored; the DESTINATION row's proposed
+    // digest points at an object that was never stored — the moved content
+    // cannot be verified: fail closed (never identities alone).
+    const sourceBase = storeProposedContent(app, 'moved content', { privateDataDir: privateDir() });
+    const missingDigest = sha256Hex('never stored moved bytes');
+    seedPatchProposal([
+      {
+        relPath: 'src/a.ts',
+        beforeIdentity: {
+          kind: 'file',
+          size: sourceBase.size,
+          mode: 0o644,
+          executable: false,
+          digest: sourceBase.digest,
+        },
+        afterIdentity: { kind: 'absent' },
+      },
+      {
+        relPath: 'src/b.ts',
+        beforeIdentity: { kind: 'absent', moveTo: 'src/a.ts' },
+        afterIdentity: {
+          kind: 'file',
+          digest: missingDigest,
+          size: 10,
+          mode: 0o644,
+          executable: false,
+          moveTo: 'src/a.ts',
+        },
+      },
+    ]);
+
+    const result = await dispatchReviewerReview(
+      app,
+      runId,
+      {},
+      {
+        ...DEPS,
+        privateDataDir: privateDir(),
+      },
+    );
+
+    expect(result.status).toBe('failed');
+    expect(result.invocation.failureCode).toBe('proposal_content_unavailable');
+    expect(result.invocation.failureReason).toContain('src/b.ts');
+    expect(reviewerCallBodies(fake)).toHaveLength(0);
+    expect(getRun(app, runId)?.state).toBe('reviewing');
+  });
+
+  it('fails closed when a SECOND base pushes the total over the delivery bound (base charge)', async () => {
+    const fake = await makeFake(reviewerResponse());
+    saveLocalSettings(fake.url);
+    // Each base is within the per-object bound, but the running total
+    // (two bases + contents) exceeds the delivery bound: the base charge
+    // fails closed before any content is transmitted.
+    const bigBase = 'B'.repeat(120 * 1024);
+    const baseStored = storeProposedContent(app, bigBase, { privateDataDir: privateDir() });
+    seedPatchProposal([
+      {
+        relPath: 'src/one.ts',
+        beforeIdentity: {
+          kind: 'file',
+          size: baseStored.size,
+          mode: 0o644,
+          executable: false,
+          digest: baseStored.digest,
+        },
+        content: 'small',
+      },
+      {
+        relPath: 'src/two.ts',
+        beforeIdentity: {
+          kind: 'file',
+          size: baseStored.size,
+          mode: 0o644,
+          executable: false,
+          digest: baseStored.digest,
+        },
+        content: 'small',
+      },
+    ]);
+
+    const result = await dispatchReviewerReview(
+      app,
+      runId,
+      {},
+      {
+        ...DEPS,
+        privateDataDir: privateDir(),
+      },
+    );
+
+    expect(result.status).toBe('failed');
+    expect(result.invocation.failureCode).toBe('proposal_content_too_large');
+    expect(result.invocation.failureReason).toContain('delivery bound');
+    expect(reviewerCallBodies(fake)).toHaveLength(0);
+    expect(getRun(app, runId)?.state).toBe('reviewing');
+  });
+
+  it('an externally-recorded uncertainty stops the in-flight flow (not-applied, stays uncertain)', async () => {
+    const fake = await makeFake(reviewerResponse());
+    saveLocalSettings(fake.url);
+    seedReviewingRun();
+
+    const gate = gatedFetch(fetch);
+    const dispatchPromise = dispatchReviewerReview(
+      app,
+      runId,
+      {},
+      { ...DEPS, providerDeps: { fetchImpl: gate.fetchImpl } },
+    );
+    await gate.entered;
+    const inFlight = getActiveReviewerInvocation(app, runId)!;
+    // Defense in depth: the invocation is recorded UNCERTAIN while the call
+    // is in flight (e.g. by a recovery path); the flow's stop points must
+    // honor it — the late outcome is not applied and the state is not
+    // rewritten.
+    markUncertainReviewerInvocation(
+      app,
+      inFlight.id,
+      { localSettlementReason: 'external recovery marker' },
+      DEPS,
+    );
+    gate.release({ error: new Error('late transport failure') });
+
+    const result = await dispatchPromise;
+    expect(result.status).toBe('not-applied');
+    expect(result.applied).toBe(false);
+    expect(result.failureCode).toBe('cancelled_during_call');
+    expect(getReviewerInvocation(app, inFlight.id).status).toBe('uncertain');
+    expect(getRun(app, runId)?.state).toBe('reviewing');
+    expect(listProposals(app, { runId }).every((p) => listReviews(app, p.id).length === 0)).toBe(
+      true,
+    );
+  });
+
+  it('records a TERMINAL provider failure when the role call observes an HTTP error response (remote settled)', async () => {
+    const fake = await makeFake(reviewerResponse());
+    saveLocalSettings(fake.url);
+    seedReviewingRun();
+
+    // The role call receives an HTTP 500 RESPONSE — the remote settled (the
+    // request completed at the protocol level): a terminal provider failure,
+    // never durable uncertainty and never a finding.
+    const failingFetch: typeof fetch = (async () =>
+      new Response('upstream boom', { status: 500 })) as unknown as typeof fetch;
+    const result = await dispatchReviewerReview(
+      app,
+      runId,
+      {},
+      { ...DEPS, providerDeps: { fetchImpl: failingFetch } },
+    );
+
+    expect(result.status).toBe('failed');
+    expect(result.applied).toBe(false);
+    expect(result.invocation.status).toBe('failed');
+    expect(result.failureCode).toBe('provider_error');
+    expect(result.invocation.failureReason).toContain('HTTP 500');
+    expect(getRun(app, runId)?.state).toBe('reviewing');
+    expect(listProposals(app, { runId }).every((p) => listReviews(app, p.id).length === 0)).toBe(
+      true,
+    );
+    // The run stays usable: a fresh dispatch is allowed (safe re-review).
+    const retry = await dispatchReviewerReview(app, runId, {}, DEPS);
+    expect(retry.status).toBe('completed');
   });
 });

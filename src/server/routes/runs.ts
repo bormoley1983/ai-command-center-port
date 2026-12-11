@@ -62,7 +62,11 @@ import {
   acceptRunProposal,
   executeRunCommand,
 } from '../commands/orchestration.js';
-import { dispatchReviewerReview, cancelActiveReviewerReview } from '../review/dispatch.js';
+import {
+  dispatchReviewerReview,
+  cancelActiveReviewerReview,
+  abandonUncertainReviewerReview,
+} from '../review/dispatch.js';
 import { getActiveReviewerInvocation } from '../review/invocations.js';
 import type { ProbeDeps } from '../provider/probe.js';
 import {
@@ -1048,12 +1052,15 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
   );
 
   // --- POST /api/v1/runs/:id/review/cancel ---------------------------------
-  // F5-1: cancel the run's active reviewer invocation (operator recovery:
-  // a stuck 'dispatched' invocation after a restart with an uncertain
-  // outcome, or an explicit user cancellation). The run state is NOT
-  // changed; a late provider response can never revive the cancelled
-  // invocation or advance the run (the finalize re-checks the invocation
-  // status). SYNCHRONOUS (pure DB work).
+  // F5-1: cancel the run's active reviewer invocation (operator recovery or
+  // explicit user cancellation). Round 3 (P1): the cancellation REQUEST
+  // never terminalizes an invocation whose remote settlement is unobserved —
+  // 'dispatched' -> 'cancelling' (the single-active barrier holds; a live
+  // in-flight request is aborted when this process owns it); 'cancelling' /
+  // 'uncertain' -> conflict (the request stands — wait for the owning flow
+  // to settle it or take the documented recovery decision below). The run
+  // state is NOT changed; a late provider response can never revive a
+  // terminal invocation or advance the run. SYNCHRONOUS (pure DB work).
   server.post<{ Params: { id: string } }>(
     '/api/v1/runs/:id/review/cancel',
     { preHandler: guard },
@@ -1077,6 +1084,82 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
               actor,
               ...(opts.now === undefined ? {} : { now: opts.now }),
             }),
+        },
+        { now: opts.now },
+      );
+      return reply.code(200).send({ invocation: outcome.result, duplicate: outcome.duplicate });
+    },
+  );
+
+  // --- POST /api/v1/runs/:id/review/abandon --------------------------------
+  // F5-1 review round 3 (P1): the documented, explicitly authorized recovery
+  // decision for an uncertain reviewer invocation. The operator EXPLICITLY
+  // accepts that the provider may have completed the request, that the
+  // outcome is NEVER applied, and that a fresh invocation may be dispatched.
+  // The decision is DOCUMENTED: the reason is persisted on the invocation
+  // and recorded in the abandoned event with the actor. A run without an
+  // uncertain/cancelling invocation is refused (409 — there is nothing to
+  // decide). SYNCHRONOUS (pure DB work). Strict body: { reason: string }.
+  server.post<{ Body: { reason: string }; Params: { id: string } }>(
+    '/api/v1/runs/:id/review/abandon',
+    {
+      // Strict body contract enforced EXPLICITLY (the same fastify/Node
+      // stripping hazard as the dispatch route: unknown fields must be
+      // refused, not stripped).
+      preValidation: async (request) => {
+        await guard(request);
+        const body = request.body as unknown;
+        if (
+          body !== undefined &&
+          body !== null &&
+          typeof body === 'object' &&
+          !Array.isArray(body)
+        ) {
+          const unknownKeys = Object.keys(body as Record<string, unknown>).filter(
+            (key) => key !== 'reason',
+          );
+          if (unknownKeys.length > 0) {
+            throw invalidRunInputError(
+              `unsupported abandon request body: unknown field(s) ${unknownKeys.join(', ')} — ` +
+                'the abandonment decision takes exactly one documented field (body: { reason: string })',
+            );
+          }
+        }
+      },
+      preHandler: guard,
+      schema: {
+        body: {
+          type: 'object' as const,
+          additionalProperties: false,
+          required: ['reason'],
+          properties: {
+            reason: { type: 'string', minLength: 1, maxLength: 2000 },
+          },
+        },
+      },
+    },
+    async (request, reply: FastifyReply) => {
+      assertCsrf(request);
+      const key = idempotencyKeyHeader(request);
+      const actor = actorFor(request);
+      const runId = parseIdParam(request.params.id);
+      const existing = getRun(db, runId);
+      if (existing === undefined) {
+        throw runNotFoundError(runId);
+      }
+      const outcome = runIdempotent(
+        db,
+        {
+          key,
+          resourceType: 'run.review.abandon',
+          intent: { runId, reason: request.body.reason },
+          apply: () =>
+            abandonUncertainReviewerReview(
+              db,
+              runId,
+              { reason: request.body.reason },
+              { actor, ...(opts.now === undefined ? {} : { now: opts.now }) },
+            ),
         },
         { now: opts.now },
       );

@@ -86,7 +86,7 @@ import {
   type ProviderSettings,
 } from '../provider/settings.js';
 import { localOnlyDenialError, providerNotConfiguredError } from '../provider/errors.js';
-import { callRole, type RoleCallDeps } from '../provider/client.js';
+import { callRole, roleCallFailureKind, type RoleCallDeps } from '../provider/client.js';
 import {
   probeProvider,
   type ProbeDeps,
@@ -96,19 +96,21 @@ import {
 import { proposedContentDir } from '../workspace/content-store.js';
 import {
   claimReviewerInvocationWithEvent,
+  abandonUncertainReviewerInvocation,
   cancelReviewerInvocation,
   completeReviewerInvocation,
   failReviewerInvocation,
   getActiveReviewerInvocation,
   getNonTerminalReviewerInvocation,
   getReviewerInvocation,
+  markUncertainReviewerInvocation,
   requestReviewerCancellation,
   recordVerifiedReview,
   type ReviewerInvocationDeps,
   type ReviewerInvocationRecord,
   type ReviewerInvocationStatus,
 } from './invocations.js';
-import { reviewerInvocationConflictError } from './errors.js';
+import { reviewerInvocationConflictError, reviewerUncertainError } from './errors.js';
 import { parseReviewerResponse } from './response.js';
 
 export interface ReviewDispatchDeps extends ReviewerInvocationDeps {
@@ -133,8 +135,12 @@ export interface ReviewDispatchInput {
 
 export interface ReviewDispatchResult {
   /** 'completed' = applied; 'failed' = recorded failure (gate/provider/output);
-   *  'not-applied' = a late response after cancellation/state change (never
-   *  advances the run; never revives the invocation). */
+   *  'not-applied' = nothing was applied — a late response after
+   *  cancellation/state change, or a LOCAL settlement recorded as durable
+   *  uncertainty (round 3, P1: the invocation may be NON-terminal — the
+   *  single-active barrier holds until the remote outcome is confirmed or a
+   *  documented, explicitly authorized recovery decision terminalizes it).
+   *  Never advances the run; never revives the invocation. */
   status: 'completed' | 'failed' | 'not-applied';
   /** True only when the review was recorded and the run advanced. */
   applied: boolean;
@@ -414,6 +420,30 @@ function buildReviewerContext(
         reason: `${label}: the recorded proposed identity is not a JSON object`,
       };
     }
+    // Round 3 (P2): an operation row WITHOUT a recorded identity is an
+    // incomplete identity combination — the actual change cannot be
+    // verified. Fail closed with an actionable typed failure: a missing
+    // proposed identity is never 'unspecified'-delivered and a missing base
+    // is never silently treated as a create (a create is accepted ONLY when
+    // the recorded base evidence establishes the base was absent).
+    if (proposed === null) {
+      return {
+        ok: false,
+        code: 'proposal_content_tampered',
+        reason:
+          `${label}: the proposed identity is not recorded — the proposal's intended content ` +
+          'cannot be verified (fail closed; re-record the proposal with complete operation identities)',
+      };
+    }
+    if (base === null || base === undefined) {
+      return {
+        ok: false,
+        code: 'proposal_content_tampered',
+        reason:
+          `${label}: the recorded base identity is missing — the operation is an incomplete ` +
+          'identity combination (fail closed; re-record the proposal with complete operation identities)',
+      };
+    }
     const entry: Record<string, unknown> = {
       ordinal: operation.ordinal,
       relPath: operation.relPath,
@@ -428,54 +458,45 @@ function buildReviewerContext(
     // write bound) fails closed: a verified approval is never issued
     // without base evidence.
     let baseText: string | undefined;
-    if (base !== null && base !== undefined) {
-      if (base.kind === 'absent') {
-        // No base bytes (a create target / move-destination marker).
-      } else if (base.kind !== 'file') {
+    if (base.kind === 'absent') {
+      // No base bytes (a create target / move-destination marker): the
+      // recorded absent evidence is what establishes the change type.
+    } else if (base.kind !== 'file') {
+      return {
+        ok: false,
+        code: 'proposal_content_tampered',
+        reason: `${label}: unrecognized base identity kind ${JSON.stringify(base.kind)}`,
+      };
+    } else {
+      if (typeof base.digest !== 'string' || !SHA256_HEX.test(base.digest)) {
         return {
           ok: false,
           code: 'proposal_content_tampered',
-          reason: `${label}: unrecognized base identity kind ${JSON.stringify(base.kind)}`,
+          reason:
+            `${label}: the recorded base file identity carries no valid sha256 content digest — ` +
+            'the base cannot be verified (re-record the proposal to refresh the review baseline)',
         };
-      } else {
-        if (typeof base.digest !== 'string' || !SHA256_HEX.test(base.digest)) {
-          return {
-            ok: false,
-            code: 'proposal_content_tampered',
-            reason:
-              `${label}: the recorded base file identity carries no valid sha256 content digest — ` +
-              'the base cannot be verified (re-record the proposal to refresh the review baseline)',
-          };
-        }
-        const baseRead = readVerifiedContentObject(
-          app,
-          privateDataDir,
-          base.digest,
-          typeof base.size === 'number' ? base.size : undefined,
-          `${label} (base)`,
-        );
-        if (!baseRead.ok) {
-          return baseRead;
-        }
-        baseText = baseRead.text;
-        entry.baseContent = baseText;
-        entry.baseContentDigest = base.digest;
-        entry.baseContentSize = baseRead.byteLength;
-        const baseOver = chargeContent(baseRead.byteLength, `${label} base`);
-        if (baseOver !== undefined) {
-          return { ok: false, code: 'proposal_content_too_large', reason: baseOver };
-        }
+      }
+      const baseRead = readVerifiedContentObject(
+        app,
+        privateDataDir,
+        base.digest,
+        typeof base.size === 'number' ? base.size : undefined,
+        `${label} (base)`,
+      );
+      if (!baseRead.ok) {
+        return baseRead;
+      }
+      baseText = baseRead.text;
+      entry.baseContent = baseText;
+      entry.baseContentDigest = base.digest;
+      entry.baseContentSize = baseRead.byteLength;
+      const baseOver = chargeContent(baseRead.byteLength, `${label} base`);
+      if (baseOver !== undefined) {
+        return { ok: false, code: 'proposal_content_too_large', reason: baseOver };
       }
     }
 
-    if (proposed === null) {
-      // No proposed identity recorded: there is no proposed content claim
-      // to deliver — the reviewer sees the gap explicitly (never silence).
-      entry.changeKind = 'unspecified';
-      entry.contentOmittedReason = 'no proposed identity recorded — no content claim to deliver';
-      operationEntries.push(entry);
-      continue;
-    }
     if (typeof proposed.moveTo === 'string' && proposed.moveTo !== '') {
       // A move destination: the content is unchanged — but the review must
       // INSPECT it: deliver the verified unchanged content (the source
@@ -562,7 +583,11 @@ function buildReviewerContext(
     if (proposedOver !== undefined) {
       return { ok: false, code: 'proposal_content_too_large', reason: proposedOver };
     }
-    entry.changeKind = base === null || base.kind === 'absent' ? 'create' : 'change';
+    // Round 3 (P2): a create is accepted ONLY when the recorded base
+    // evidence establishes the base was absent (a null/missing base is
+    // rejected above); a file base is a change (its base side was delivered
+    // and verified above).
+    entry.changeKind = base.kind === 'absent' ? 'create' : 'change';
     entry.proposedContent = read.text;
     entry.proposedContentDigest = proposed.digest;
     entry.proposedContentSize = read.byteLength;
@@ -595,12 +620,13 @@ function buildReviewerContext(
 }
 
 /**
- * P1-2 + P1-B (round 2): the invocation is no longer the run's ACTIVE
- * claim. Returns undefined while the claim is still active. A
- * 'cancelling' invocation is NON-terminal — the caller settles it TERMINAL
- * (the cancellation is confirmed once the external call has settled; the
- * single-active barrier releases). Any other lapsed state is terminal and
- * is NEVER rewritten.
+ * P1-2 + round 3 (P1): the invocation is no longer the run's ACTIVE claim.
+ * Returns undefined while the claim is still active. 'cancelling' /
+ * 'uncertain' are NON-terminal — the caller's settlement phase decides
+ * whether a requested cancellation terminalizes (nothing was sent, or a late
+ * response WAS observed) or records DURABLE uncertainty (the local call
+ * settled without an observed response — the remote provider may still be
+ * processing). Any other lapsed state is terminal and is NEVER rewritten.
  */
 function lapsedClaim(
   app: AppDatabase,
@@ -611,9 +637,6 @@ function lapsedClaim(
       terminalStatus: ReviewerInvocationStatus;
       code: 'cancelled_during_call' | 'replaced_during_call';
       reason: string;
-      /** The invocation is 'cancelling' — settle it TERMINAL at this stop
-       *  point (P1-B round 2). */
-      settling: boolean;
     }
   | undefined {
   const active = getActiveReviewerInvocation(app, runId);
@@ -626,9 +649,15 @@ function lapsedClaim(
       terminalStatus: 'cancelling',
       code: 'cancelled_during_call',
       reason:
-        'the invocation cancellation was requested during the call — the late response is not applied; ' +
-        'settling the cancellation (the external call has settled)',
-      settling: true,
+        'the invocation cancellation was requested during the call — the remote outcome is not confirmed',
+    };
+  }
+  if (record.status === 'uncertain') {
+    return {
+      terminalStatus: 'uncertain',
+      code: 'cancelled_during_call',
+      reason:
+        'the invocation is uncertain (the local call settled without an observed response) — the late outcome is not applied',
     };
   }
   const cancelled = record.status === 'cancelled';
@@ -638,16 +667,24 @@ function lapsedClaim(
     reason: cancelled
       ? 'the invocation was cancelled during the call — the late response is not applied'
       : 'the invocation was replaced during the call — the late response is not applied',
-    settling: false,
   };
 }
 
 /**
- * Resolve a lapsed claim at a stop point: a 'cancelling' invocation is
- * settled TERMINAL here (the operator-requested cancellation is confirmed
- * once the external call has settled — the barrier releases; the cancelled
- * event is written atomically by the store primitive). Any other terminal
- * status is returned untouched — never rewritten.
+ * Resolve a lapsed claim at a stop point. The caller declares the flow's
+ * phase (round 3, P1 — a LOCAL settlement is never remote confirmation):
+ * - 'pre-transmission': nothing was sent (probe-phase/during-build stops) —
+ *   a requested cancellation terminalizes 'cancelled' safely (no remote
+ *   outcome exists to confirm).
+ * - 'in-flight': the local call settled WITHOUT an observed response
+ *   (abort/timeout/network) — the remote provider may still be processing;
+ *   the invocation is marked UNCERTAIN (non-terminal) and the single-active
+ *   barrier HOLDS until independently supported settlement or a documented,
+ *   explicitly authorized recovery decision.
+ * - 'response-observed': a late HTTP response WAS observed — independent
+ *   support that the remote settled; the cancellation terminalizes
+ *   'cancelled' (the late result is never applied).
+ * Any other terminal status is returned untouched — never rewritten.
  */
 function settleLapsed(
   app: AppDatabase,
@@ -656,11 +693,35 @@ function settleLapsed(
     terminalStatus: ReviewerInvocationStatus;
     code: string;
     reason: string;
-    settling: boolean;
   },
   failDeps: ReviewerInvocationDeps,
+  phase:
+    | { kind: 'pre-transmission' }
+    | { kind: 'in-flight'; localSettlementReason: string }
+    | { kind: 'response-observed' },
 ): ReviewDispatchResult {
-  if (lapsed.settling) {
+  if (lapsed.terminalStatus === 'cancelling') {
+    if (phase.kind === 'in-flight') {
+      const marked = markUncertainReviewerInvocation(
+        app,
+        invocation.id,
+        { localSettlementReason: phase.localSettlementReason },
+        failDeps,
+      );
+      return {
+        status: 'not-applied',
+        applied: false,
+        invocation: marked,
+        failureCode: 'cancelled_during_call',
+        failureReason:
+          `${lapsed.reason} The local call settled without an observed response ` +
+          `(${phase.localSettlementReason}); the invocation is UNCERTAIN — the single-active barrier holds ` +
+          'until the remote outcome is confirmed or a documented, explicitly authorized recovery decision ' +
+          '(review abandon) terminalizes it.',
+      };
+    }
+    // pre-transmission (nothing sent) or response-observed (remote settled):
+    // terminal 'cancelled' is supported.
     const settled = cancelReviewerInvocation(app, invocation.id, failDeps);
     return notAppliedResult(
       { ...invocation, status: settled.status },
@@ -880,11 +941,12 @@ export async function dispatchReviewerReview(
     const reason = error instanceof Error ? error.message : String(error);
     // P1-2: the invocation may have lapsed during the probe — a terminal
     // invocation is NEVER rewritten; report not-applied instead of
-    // conflicting with the terminal state. P1-B (round 2): a 'cancelling'
-    // invocation settles TERMINAL here.
+    // conflicting with the terminal state. Round 3 (P1): the flow is
+    // PRE-TRANSMISSION (the probe carries no proposal data) — a requested
+    // cancellation terminalizes 'cancelled' safely here.
     const lapsed = lapsedClaim(app, runId, invocation.id);
     if (lapsed !== undefined) {
-      return settleLapsed(app, invocation, lapsed, failDeps);
+      return settleLapsed(app, invocation, lapsed, failDeps, { kind: 'pre-transmission' });
     }
     const failed = failReviewerInvocation(
       app,
@@ -904,10 +966,11 @@ export async function dispatchReviewerReview(
   // P1-2: recheck the claim at the async boundary — a cancellation during
   // the probe must stop the flow BEFORE any proposal data is transmitted
   // (and a replacement dispatch must never overlap the old flow).
-  // P1-B (round 2): a 'cancelling' invocation settles TERMINAL here.
+  // Round 3 (P1): PRE-TRANSMISSION — a requested cancellation terminalizes
+  // 'cancelled' safely (nothing was sent).
   const lapsed = lapsedClaim(app, runId, invocation.id);
   if (lapsed !== undefined) {
-    return settleLapsed(app, invocation, lapsed, failDeps);
+    return settleLapsed(app, invocation, lapsed, failDeps, { kind: 'pre-transmission' });
   }
   // P1-2: the run must still be reviewing to transmit at all. The claim is
   // still active here — record the stale failure, do NOT send.
@@ -1014,22 +1077,25 @@ export async function dispatchReviewerReview(
   // surface). Provider errors are recorded failures, never findings.
   // P1-2: the catch rechecks the claim first — a late provider error on
   // a lapsed invocation is not-applied, never a terminal-state conflict.
-  // P1-B (round 2): the cancellation handle is registered BEFORE the
+  // Round 3 (P1): the cancellation handle is registered BEFORE the
   // final pre-transmission recheck — a cancel landing between
   // registration and transmission aborts before any request leaves; a
-  // cancel landing before registration makes the invocation terminal and
-  // the recheck stops the flow. While the call is outstanding the
-  // single-active barrier holds ('cancelling') until it settles.
+  // cancel landing before registration makes the invocation 'cancelling'
+  // and the recheck stops the flow with nothing transmitted. While the
+  // call is outstanding the single-active barrier holds; a LOCAL
+  // settlement WITHOUT an observed response (abort/timeout/network) is
+  // NEVER treated as remote confirmation — the invocation is recorded
+  // UNCERTAIN (non-terminal) and the barrier holds.
   const controller = new AbortController();
   activeReviewerCallControllers.set(invocation.id, controller);
   let content: string;
   try {
     // The LAST point before the request leaves the service: recheck the
     // claim (a cancellation requested during content building stops the
-    // flow with nothing transmitted).
+    // flow with nothing transmitted — PRE-TRANSMISSION).
     const preTransmit = lapsedClaim(app, runId, invocation.id);
     if (preTransmit !== undefined) {
-      return settleLapsed(app, invocation, preTransmit, failDeps);
+      return settleLapsed(app, invocation, preTransmit, failDeps, { kind: 'pre-transmission' });
     }
     const call = await callRole(
       transmission.settings,
@@ -1047,10 +1113,48 @@ export async function dispatchReviewerReview(
     content = call.content;
   } catch (error) {
     const reason = error instanceof Error ? error.message : String(error);
+    const failureKind = roleCallFailureKind(error);
     const lapsedAfterCall = lapsedClaim(app, runId, invocation.id);
     if (lapsedAfterCall !== undefined) {
-      return settleLapsed(app, invocation, lapsedAfterCall, failDeps);
+      // The LOCAL call settled WITHOUT an observed HTTP response (a
+      // transport failure; a cancellation may or may not have been
+      // requested): durable uncertainty — a local abort/timeout is never
+      // remote confirmation (round 3, P1).
+      return settleLapsed(app, invocation, lapsedAfterCall, failDeps, {
+        kind: 'in-flight',
+        localSettlementReason: `${failureKind ?? 'request_failed'}: ${reason}`,
+      });
     }
+    if (failureKind !== undefined) {
+      // No cancellation was requested, but the LOCAL call settled without
+      // an observed response (abort/timeout/network): the remote provider
+      // may still be processing the request it received. A terminal
+      // failure would release the single-active slot and allow a
+      // replacement call to overlap an uncertain remote invocation —
+      // record DURABLE UNCERTAINTY instead (non-terminal; the barrier
+      // holds until independently supported settlement or a documented,
+      // explicitly authorized recovery decision). Round 3 (P1).
+      const marked = markUncertainReviewerInvocation(
+        app,
+        invocation.id,
+        { localSettlementReason: `${failureKind}: ${reason}` },
+        failDeps,
+      );
+      return {
+        status: 'not-applied',
+        applied: false,
+        invocation: marked,
+        failureCode: 'provider_settlement_uncertain',
+        failureReason:
+          `the role call settled locally without an observed response (${failureKind}: ${reason}) — ` +
+          'the remote provider may still be processing; the invocation is UNCERTAIN and the single-active ' +
+          'barrier holds until the remote outcome is confirmed or a documented, explicitly authorized ' +
+          'recovery decision (review abandon) terminalizes it',
+      };
+    }
+    // No failure kind: an HTTP response WAS observed (auth/HTTP/parse
+    // failures) — the remote settled; record the terminal provider
+    // failure (unchanged behavior).
     const failed = failReviewerInvocation(
       app,
       invocation.id,
@@ -1074,11 +1178,13 @@ export async function dispatchReviewerReview(
   return withWriteTransaction(app, () => {
     // P1-2: the claim may have lapsed during the call (cancelled or
     // replaced) — record nothing, advance nothing; the invocation stays
-    // terminal and is never rewritten. P1-B (round 2): a 'cancelling'
-    // invocation settles TERMINAL here (the external call has settled).
+    // terminal and is never rewritten. Round 3 (P1): callRole SUCCEEDED —
+    // a late HTTP response WAS observed (independent support that the
+    // remote settled); a 'cancelling' invocation terminalizes 'cancelled'
+    // here and the late result is never applied.
     const lapsed = lapsedClaim(app, runId, invocation.id);
     if (lapsed !== undefined) {
-      return settleLapsed(app, invocation, lapsed, failDeps);
+      return settleLapsed(app, invocation, lapsed, failDeps, { kind: 'response-observed' });
     }
     const liveRun = getRun(app, runId);
     if (liveRun?.state !== 'reviewing') {
@@ -1297,25 +1403,25 @@ export async function dispatchReviewerReview(
 }
 
 /**
- * Cancel the run's reviewer invocation — operator recovery (a stuck
- * 'dispatched' invocation after a restart with an uncertain outcome) or an
- * explicit user cancellation. The run state is NOT changed; a late provider
- * response can never revive the cancelled invocation or advance the run.
+ * Cancel the run's reviewer invocation (operator recovery or explicit
+ * user cancellation). The run state is NOT changed; a late provider
+ * response can never revive a terminal invocation or advance the run.
  *
- * P1-B (round 2) — the durable single-flight barrier:
- * - 'dispatched' WITH a registered in-flight call: the invocation moves to
- *   'cancelling' (NON-terminal — the single-active slot is HELD) and the
- *   in-flight request is aborted. The dispatch settles the invocation
- *   TERMINAL ('cancelled') when the call completes; a replacement dispatch
- *   is refused (409) until then — the previous external call can never
- *   overlap with a new one.
- * - 'dispatched' WITHOUT a registered call (restart orphan / already-settled
- *   flow): cancelled immediately (no call can outlive the process that
- *   issued it) — the existing recovery behavior.
- * - 'cancelling': with an in-flight call registered, the cancellation is
- *   already settling (conflict — no double cancellation); without one
- *   (restart orphan), the terminal state is CONFIRMED here and the barrier
- *   releases.
+ * Round 3 (P1) — the cancellation REQUEST never terminalizes an invocation
+ * whose remote settlement is unobserved:
+ * - 'dispatched': the cancellation is REQUESTED ('cancelling' — NON-
+ *   terminal; the single-active barrier holds) and the in-flight request is
+ *   aborted when THIS process owns a live call. Process-local controller
+ *   absence is NOT proof that no external call exists (another process may
+ *   own the call; a restarted owner leaves the remote outcome unknown) —
+ *   the invocation is never terminalized here.
+ * - 'cancelling'/'uncertain': the request stands and the remote outcome is
+ *   unconfirmed — conflict (no second cancellation). Wait for the owning
+ *   flow to settle it (a late HTTP response observed -> terminal) or take
+ *   the documented, explicitly authorized recovery decision
+ *   (`abandonUncertainReviewerReview`).
+ * A LOCAL abort/timeout is never evidence of remote termination; the slot
+ * frees only when remote uncertainty ends.
  */
 export function cancelActiveReviewerReview(
   app: AppDatabase,
@@ -1333,32 +1439,59 @@ export function cancelActiveReviewerReview(
         `run ${String(runId)} has no active reviewer invocation to cancel`,
       );
     }
-    if (blocking.status === 'cancelling') {
-      if (activeReviewerCallControllers.has(blocking.id)) {
-        throw reviewerInvocationConflictError(
-          `the cancellation of reviewer invocation ${blocking.id} is already settling — ` +
-            'the in-flight call will complete on its own and the barrier releases when it does; ' +
-            'wait for the cancellation to complete (no second cancellation)',
-        );
-      }
-      // No in-flight call in this process: CONFIRM the terminal state
-      // (restart orphan / already-settled flow) and release the barrier.
-      return cancelReviewerInvocation(app, blocking.id, deps);
+    if (blocking.status !== 'dispatched') {
+      throw reviewerInvocationConflictError(
+        `the cancellation of reviewer invocation ${blocking.id} is already requested (status ${blocking.status}) — ` +
+          'the remote outcome is unconfirmed; wait for the owning flow to settle it (a late response observed ' +
+          'terminalizes it) or take the documented, explicitly authorized recovery decision (review abandon) — ' +
+          'no second cancellation',
+      );
     }
-    // 'dispatched':
+    // 'dispatched': REQUEST the cancellation (NON-terminal — the barrier
+    // holds until the remote outcome is confirmed). Abort the in-flight
+    // request when this process owns a live call; the owning flow settles
+    // the invocation when the call completes (observed response ->
+    // terminal; local abort/timeout -> durable uncertainty).
     const controller = activeReviewerCallControllers.get(blocking.id);
-    if (controller === undefined) {
-      // No in-flight call registered: cancel immediately (the existing
-      // recovery behavior). The flow's pre-transmission recheck stops any
-      // in-progress dispatch with nothing transmitted.
-      return cancelReviewerInvocation(app, blocking.id, deps);
-    }
-    // A live external call is outstanding: REQUEST the cancellation
-    // ('cancelling' — the barrier holds) and abort the in-flight request.
-    // The dispatch settles the invocation TERMINAL when the call completes.
     const requested = requestReviewerCancellation(app, blocking.id, deps);
-    controller.abort();
+    controller?.abort();
     return requested;
+  });
+}
+
+/**
+ * The documented, explicitly authorized recovery decision for an uncertain
+ * reviewer invocation (F5-1 review round 3, P1): terminalize the run's
+ * 'cancelling'/'uncertain' invocation — the operator EXPLICITLY accepts
+ * that the provider may have completed the request, that the outcome is
+ * NEVER applied, and that a fresh invocation may be dispatched. The
+ * decision is documented (the reason is persisted on the invocation and
+ * recorded in the abandoned event with the actor). A run without an
+ * uncertain/cancelling invocation is refused (there is nothing to decide).
+ */
+export function abandonUncertainReviewerReview(
+  app: AppDatabase,
+  runId: number,
+  input: { reason: string },
+  deps: ReviewerInvocationDeps,
+): ReviewerInvocationRecord {
+  return withWriteTransaction(app, () => {
+    const run = getRun(app, runId);
+    if (run === undefined) {
+      throw runNotFoundError(runId);
+    }
+    const blocking = getNonTerminalReviewerInvocation(app, runId);
+    if (
+      blocking === undefined ||
+      (blocking.status !== 'cancelling' && blocking.status !== 'uncertain')
+    ) {
+      throw reviewerUncertainError(
+        `run ${String(runId)} has no uncertain reviewer invocation to abandon — the abandonment ` +
+          'decision applies only to invocations whose remote outcome is uncertain (cancelling or ' +
+          'uncertain); a dispatched claim is waited on or cancelled, and terminal invocations are final',
+      );
+    }
+    return abandonUncertainReviewerInvocation(app, blocking.id, { reason: input.reason }, deps);
   });
 }
 

@@ -98,9 +98,32 @@ export interface RoleCallDeps {
    * the timeout signal — when it aborts, the request aborts (fail closed as
    * a provider failure). The verified review dispatch uses it to abort an
    * in-flight reviewer call when the operator cancels; the single-active
-   * barrier holds until the call settles.
+   * barrier holds until the remote outcome is confirmed.
    */
   signal?: AbortSignal;
+}
+
+/**
+ * The kind of a role-call TRANSPORT failure (F5-1 review round 3, P1). A
+ * fetch rejection (any kind) means NO HTTP response was observed — the
+ * remote provider may still be processing the request it received:
+ * - 'local_abort': the caller signal aborted the request (operator
+ *   cancellation);
+ * - 'local_timeout': the call budget elapsed;
+ * - 'request_failed': any other fetch rejection (network/DNS/etc.).
+ * These are LOCAL settlements and are NEVER evidence of remote settlement —
+ * the dispatch records durable uncertainty instead of a terminal failure.
+ * Errors thrown AFTER a response was observed (auth/HTTP/parse) carry no
+ * kind: the remote settled (the request completed at the protocol level).
+ */
+export type RoleCallFailureKind = 'local_abort' | 'local_timeout' | 'request_failed';
+
+const roleCallFailureKinds = new WeakMap<object, RoleCallFailureKind>();
+
+/** The transport-failure kind attached by `callRole` (undefined for errors
+ *  thrown after an observed response, and for non-callRole errors). */
+export function roleCallFailureKind(error: unknown): RoleCallFailureKind | undefined {
+  return typeof error === 'object' && error !== null ? roleCallFailureKinds.get(error) : undefined;
 }
 
 const completionSchema = z.object({
@@ -208,13 +231,24 @@ export async function callRole(
       body: serialized,
     });
   } catch (error) {
-    const timedOut = error instanceof Error && error.name === 'TimeoutError';
-    const message = error instanceof Error ? error.message : String(error);
-    throw providerCallError(
-      timedOut
+    // Round 3 (P1): classify the LOCAL settlement. A fetch rejection (any
+    // kind) means no response was observed — the remote provider may still
+    // be processing. The kind is attached for the caller (the dispatch
+    // records durable uncertainty instead of treating a local abort/timeout
+    // as remote confirmation).
+    const kind: RoleCallFailureKind =
+      deps.signal?.aborted === true
+        ? 'local_abort'
+        : error instanceof Error && error.name === 'TimeoutError'
+          ? 'local_timeout'
+          : 'request_failed';
+    const thrown = providerCallError(
+      kind === 'local_timeout'
         ? 'endpoint timed out (no response within the call budget)'
-        : `endpoint unreachable: ${message}`,
+        : `endpoint unreachable: ${error instanceof Error ? error.message : String(error)}`,
     );
+    roleCallFailureKinds.set(thrown, kind);
+    throw thrown;
   }
 
   if (response.status === 401 || response.status === 403) {

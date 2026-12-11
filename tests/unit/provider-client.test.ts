@@ -11,7 +11,7 @@
  */
 import { afterEach, describe, expect, it } from 'vitest';
 import { startLitellmFake, type LitellmFake } from '../../src/server/provider/fake.js';
-import { callRole } from '../../src/server/provider/client.js';
+import { callRole, roleCallFailureKind } from '../../src/server/provider/client.js';
 import { LITELLM_KEY_ENV_NAME, type ProviderSettings } from '../../src/server/provider/settings.js';
 import type { ProviderError } from '../../src/server/provider/errors.js';
 
@@ -437,5 +437,76 @@ describe('callRole cancellation signal (F5-1 review round 2, P1-B)', () => {
     const endpoint = await fake();
     const result = await callRole(settings(endpoint.url), 'worker', { messages: MESSAGES });
     expect(result.content).toBe('fake-ok');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// F5-1 review round 3 (REVIEW_FAILED, request e06c94ae, P1): the
+// transport-failure classification. A fetch rejection (any kind) means NO
+// response was observed — the remote provider may still be processing; the
+// kind distinguishes a LOCAL abort/timeout from other fetch failures. Errors
+// thrown AFTER an observed response (auth/HTTP/parse) carry NO kind: the
+// remote settled.
+// ---------------------------------------------------------------------------
+
+describe('roleCallFailureKind (F5-1 review round 3, P1)', () => {
+  it('classifies a caller-signal abort as local_abort', async () => {
+    const controller = new AbortController();
+    const endpoint = await fake({ latencyMs: 50 });
+    const promise = callRole(
+      settings(endpoint.url),
+      'worker',
+      { messages: MESSAGES },
+      { signal: controller.signal },
+    );
+    controller.abort();
+    const error = await expectCallError(promise, 502, 'endpoint unreachable');
+    expect(roleCallFailureKind(error)).toBe('local_abort');
+  });
+
+  it('classifies a local timeout as local_timeout', async () => {
+    const endpoint = await fake({ latencyMs: 500 });
+    const error = await expectCallError(
+      callRole(settings(endpoint.url), 'worker', { messages: MESSAGES }, { timeoutMs: 20 }),
+      502,
+      'timed out',
+    );
+    expect(roleCallFailureKind(error)).toBe('local_timeout');
+  });
+
+  it('classifies other fetch failures as request_failed', async () => {
+    // Connection refused: a fetch rejection with no response — the kind is
+    // request_failed (the dispatch records durable uncertainty; a local
+    // settlement is never remote confirmation).
+    const error = await expectCallError(
+      callRole(settings('http://127.0.0.1:1'), 'worker', { messages: MESSAGES }),
+      502,
+      'endpoint unreachable',
+    );
+    expect(roleCallFailureKind(error)).toBe('request_failed');
+  });
+
+  it('errors thrown after an OBSERVED response carry NO kind (the remote settled)', async () => {
+    // A 500 response: the request completed at the protocol level — the
+    // remote settled; the failure is terminal, never uncertain.
+    const error = await expectCallError(
+      callRole(
+        settings('https://example.invalid'),
+        'coordinator',
+        { messages: MESSAGES },
+        {
+          fetchImpl: (async () => new Response('boom', { status: 500 })) as unknown as typeof fetch,
+        },
+      ),
+      502,
+      'HTTP 500',
+    );
+    expect(roleCallFailureKind(error)).toBeUndefined();
+  });
+
+  it('a non-callRole error carries no kind', () => {
+    expect(roleCallFailureKind(new Error('unrelated'))).toBeUndefined();
+    expect(roleCallFailureKind('string')).toBeUndefined();
+    expect(roleCallFailureKind(undefined)).toBeUndefined();
   });
 });

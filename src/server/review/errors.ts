@@ -15,6 +15,19 @@ export function reviewerInvocationConflictError(reason: string): WorkspaceError 
 }
 
 /**
+ * The durable-uncertainty refusal (F5-1 review round 3, P1): an invocation
+ * whose LOCAL settlement does not establish that the REMOTE provider stopped
+ * processing (local abort/timeout, or an owner process that no longer exists)
+ * holds the single-active barrier. Automatic redispatch is blocked until
+ * independently supported provider completion/cancellation or a documented,
+ * explicitly authorized recovery decision (`abandonUncertainReviewerReview`).
+ * The message stays actionable.
+ */
+export function reviewerUncertainError(reason: string): WorkspaceError {
+  return new WorkspaceError(409, reason);
+}
+
+/**
  * The acceptance-gate refusal: an ordinary acceptance requires a VERIFIED
  * review whose outcome is `approved`, bound to the current proposal digest
  * (ADR 0007 outcome-aware gate). The message stays actionable: re-review
