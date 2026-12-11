@@ -1,6 +1,10 @@
 # F5-1 — Verified read-only reviewer: task record
 
-Status: implemented, gates pending final confirmation (see Gate evidence below).
+Status: implemented; all gates green at commit `42339450a84e98c73517e1c021c55b5a6fc34eda`
+(typecheck, lint, test 67 files / 1311 passed | 1 skipped, build, coverage — all 90
+production modules ≥90%, chromium E2E 13 passed, `git diff --check` clean).
+REVIEW_REQUEST emitted (flow request `30b622e8`); awaiting independent review.
+Session continuity: [f5-session-handoff.md](f5-session-handoff.md).
 Branch: `feat/f5-0-baseline-contracts` (same branch/MR as F5-0 — PR #19 carries the
 accumulated F5-0 + F5-1 scope per the operator directive; see Delivery shape).
 Plan: `docs/first-deliverable-pack/f5-development-plan.md` (approved commit `d5289f8`),
@@ -17,7 +21,7 @@ cycle + outage configuration). Inventory: `docs/dev/f5-0-baseline-inventory.md`
   snapshot; lifecycle `dispatched|completed|failed|cancelled`; typed failure code/
   reason; validated result), the **partial unique single-active index**
   (`uq_reviewer_invocation_active ON reviewer_invocations(run_id) WHERE status =
-  'dispatched'`), and the nullable `reviews.verified_invocation_id`. Registry append
+'dispatched'`), and the nullable `reviews.verified_invocation_id`. Registry append
   only — applied migrations never edited (runner checksums enforce).
 - **F5-1b** — Structured versioned bounded response contract
   (`src/server/review/response.ts`): schema version literal 1; outcome enum
