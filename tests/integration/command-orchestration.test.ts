@@ -324,7 +324,11 @@ beforeEach(() => {
 
 afterEach(() => {
   app.close();
-  rmSync(sandboxRoot, { recursive: true, force: true });
+  // Bounded retry (repo pattern: workspace-commands.test.ts,
+  // crash-recovery.test.ts): real children execute with their CWD
+  // inside this sandbox; on Windows a dying child holds its CWD handle
+  // briefly after exit and the plain rmSync then fails with EPERM.
+  rmSync(sandboxRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
 });
 
 describe('ensureRunWorkspace — the run materialized workspace', () => {

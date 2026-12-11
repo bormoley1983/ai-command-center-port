@@ -39,7 +39,37 @@ test('shows a generic error for a wrong sign-in value and stays signed out', asy
 
   await page.getByTestId('login-username').fill(readE2eAccount().username);
   await page.getByTestId('login-password').fill('definitely-not-the-value');
-  await page.getByTestId('login-submit').click();
+
+  // The per-account login limiter counts in-flight RESERVATIONS toward
+  // its cap (bounding concurrent credential hashing), so a burst of
+  // parallel workers' successful sign-ins can answer ANY login attempt
+  // for the account with 429 "Too many sign-in attempts" — correct
+  // product behavior (the signIn helper waits it out the same way), but
+  // it would mask the negative assertion below. Tolerate it with a
+  // bounded wait-and-resubmit keyed on the ACTUAL response (the DOM
+  // error keeps its previous text while a resubmission is in flight, so
+  // text polling would race). A 429 is refused BEFORE verification and
+  // records no failure; the terminal wrong-password attempt records
+  // exactly one (any later successful sign-in clears the account
+  // window).
+  const MAX_ATTEMPTS = 6;
+  for (let attempt = 0; ; attempt += 1) {
+    const responsePromise = page.waitForResponse(
+      (response) =>
+        response.url().includes('/api/v1/session') && response.request().method() === 'POST',
+    );
+    await page.getByTestId('login-submit').click();
+    const response = await responsePromise;
+    if (response.status() !== 429) {
+      break; // terminal response — the contract assertions below judge it
+    }
+    if (attempt >= MAX_ATTEMPTS) {
+      throw new Error(`sign-in stayed rate-limited (429) after ${MAX_ATTEMPTS + 1} attempts`);
+    }
+    // Wait out the limiter window (the form keeps its values), then
+    // resubmit with the SAME credential.
+    await page.waitForTimeout(3_000);
+  }
 
   const error = page.getByTestId('login-error');
   await expect(error).toBeVisible({ timeout: 15_000 });
