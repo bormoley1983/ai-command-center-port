@@ -23,7 +23,8 @@
  * - auth/CSRF/idempotency are route-level (command-routes tests).
  */
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
+import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { openDatabase, type AppDatabase } from '../../src/server/db/database.js';
@@ -40,6 +41,7 @@ import type { PlanRevisionInput } from '../../src/server/runs/plan-schema.js';
 import { submitRunProposal } from '../../src/server/commands/orchestration.js';
 import { listProposals, recordCheck } from '../../src/server/proposals/store.js';
 import { recordOperationIntent, recordOperationPaths } from '../../src/server/workspace/operations.js';
+import { storeProposedContent } from '../../src/server/workspace/content-store.js';
 import { listReviews } from '../../src/server/proposals/store.js';
 import { readEvents } from '../../src/server/board/events.js';
 import { saveProviderSettings } from '../../src/server/provider/settings.js';
@@ -54,6 +56,7 @@ import {
   failReviewerInvocation,
   getActiveReviewerInvocation,
   listReviewerInvocations,
+  type ReviewerInvocationRecord,
 } from '../../src/server/review/invocations.js';
 import { REVIEW_RESPONSE_SCHEMA_VERSION } from '../../src/server/review/response.js';
 import type { WorkspaceError } from '../../src/server/workspace/errors.js';
@@ -174,6 +177,181 @@ function expectStatus(
         expect((error as Error).message).toContain(part);
       }
     });
+}
+
+/** The private data directory used by the content fixtures in this suite. */
+function privateDir(): string {
+  return join(sandboxRoot, 'private-data');
+}
+
+/**
+ * The REVIEWER role-call payloads captured by the fake (the probe's
+ * capability requests never carry the reviewer system prompt, so they
+ * are excluded — a nonempty list proves proposal data was transmitted).
+ */
+function reviewerCallBodies(fake: LitellmFake): string[] {
+  return fake
+    .requests()
+    .filter((request) => request.url.includes('/chat/completions'))
+    .map((request) => {
+      const body = request.body as { messages?: Array<{ role: string; content: string }> };
+      const messages = JSON.stringify(body.messages ?? []);
+      return messages.includes('READ-ONLY reviewer') ? messages : undefined;
+    })
+    .filter((entry): entry is string => entry !== undefined);
+}
+
+/** Bounded wait for the run's dispatched invocation to land. */
+async function waitForClaim(targetRunId: number): Promise<ReviewerInvocationRecord> {
+  let active = getActiveReviewerInvocation(app, targetRunId);
+  for (let attempt = 0; attempt < 100 && active === undefined; attempt += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    active = getActiveReviewerInvocation(app, targetRunId);
+  }
+  expect(active).toBeDefined();
+  return active!;
+}
+
+/**
+ * A fetch gate: the test controls EXACTLY when the wrapped call proceeds
+ * (or fails), making mid-flight races deterministic.
+ */
+function gatedFetch(passThrough: typeof fetch): {
+  fetchImpl: typeof fetch;
+  entered: Promise<void>;
+  release: (outcome?: { error?: Error }) => void;
+} {
+  let markEntered!: () => void;
+  const entered = new Promise<void>((resolve) => {
+    markEntered = resolve;
+  });
+  let markReleased!: (outcome: { error?: Error }) => void;
+  const released = new Promise<{ error?: Error }>((resolve) => {
+    markReleased = resolve;
+  });
+  const fetchImpl = (async (
+    input: Parameters<typeof fetch>[0],
+    init?: Parameters<typeof fetch>[1],
+  ): Promise<Response> => {
+    markEntered();
+    const outcome = await released;
+    if (outcome.error !== undefined) {
+      throw outcome.error;
+    }
+    return passThrough(input, init);
+  }) as typeof fetch;
+  return { fetchImpl, entered, release: (outcome) => markReleased(outcome ?? {}) };
+}
+
+/** A probe fetch stub routing capability responses by the request's model alias. */
+function perAliasProbeFetch(
+  models: string[],
+  capabilityFor: (model: string) => 'supported' | 'rejected',
+): typeof fetch {
+  return (async (input: unknown, init?: unknown): Promise<Response> => {
+    const url = String(input);
+    if (url.endsWith('/v1/models')) {
+      return new Response(JSON.stringify({ data: models.map((id) => ({ id })) }), {
+        status: 200,
+      });
+    }
+    const raw = (init as { body?: string } | undefined)?.body;
+    const parsed = (raw === undefined ? {} : JSON.parse(raw)) as Record<string, unknown>;
+    const wantsJson =
+      (parsed.response_format as { type?: string } | undefined)?.type === 'json_object';
+    if (capabilityFor(String(parsed.model)) === 'rejected') {
+      return new Response(
+        JSON.stringify({ error: { message: 'this model does not support tool calling or JSON mode' } }),
+        { status: 400 },
+      );
+    }
+    const content = wantsJson ? '{"ok":true}' : 'ok';
+    return new Response(JSON.stringify({ choices: [{ message: { role: 'assistant', content } }] }), {
+      status: 200,
+    });
+  }) as unknown as typeof fetch;
+}
+
+interface PatchPathFixture {
+  relPath: string;
+  beforeIdentity?: unknown;
+  /** The intended after identity object (omitted -> no proposed identity). */
+  afterIdentity?: unknown;
+  /** Content stored content-addressed in the private content store. */
+  content?: string | Buffer;
+}
+
+/**
+ * A run in `reviewing` carrying a PATCH proposal assembled from the given
+ * path fixtures (create/edit paths store their content in the private
+ * content store so the dispatch can deliver digest-verified bytes).
+ */
+function seedPatchProposal(
+  paths: PatchPathFixture[],
+): { proposalId: string; proposalDigest: string } {
+  let run = createRun(app, { cardId, projectId, goal: 'feature' }, DEPS);
+  run = transitionRun(app, run.id, { to: 'planning', expectedStateVersion: run.stateVersion }, DEPS);
+  const revision = savePlanRevision(app, { runId: run.id, plan: basePlan() }, DEPS);
+  freezePlanRevision(app, run.id, revision.revision, DEPS);
+  // The intent is recorded against the FROZEN revision while the run is in
+  // planning (the existing patch-proposal fixture convention) — assembly
+  // collects intents authorized by THIS proposal's revision.
+  const intent = recordOperationIntent(app, {
+    kind: 'file_create',
+    runId: run.id,
+    projectId,
+    planRevisionId: revision.id,
+  });
+  const pathRows = paths.map((fixture) => {
+    let afterIdentity = fixture.afterIdentity;
+    if (fixture.content !== undefined) {
+      const stored = storeProposedContent(app, fixture.content, { privateDataDir: privateDir() });
+      afterIdentity = {
+        kind: 'file',
+        digest: stored.digest,
+        size: stored.size,
+        mode: 0o644,
+        executable: false,
+        ...(typeof afterIdentity === 'object' && afterIdentity !== null
+          ? (afterIdentity as Record<string, unknown>)
+          : {}),
+      };
+    }
+    return {
+      relPath: fixture.relPath,
+      ...(fixture.beforeIdentity === undefined ? {} : { beforeIdentity: fixture.beforeIdentity }),
+      ...(afterIdentity === undefined ? {} : { afterIdentity }),
+    };
+  });
+  recordOperationPaths(app, intent.id, pathRows);
+  run = transitionRun(
+    app,
+    run.id,
+    { to: 'awaiting_plan_approval', expectedStateVersion: run.stateVersion },
+    DEPS,
+  );
+  run = transitionRun(app, run.id, { to: 'executing', expectedStateVersion: run.stateVersion }, DEPS);
+  const proposal = submitRunProposal(app, run.id, {}, DEPS).proposal;
+  runId = run.id;
+  return { proposalId: proposal.id, proposalDigest: proposal.proposalDigest };
+}
+
+/** Parse an invocation's persisted probe-evidence snapshot. */
+function evidenceOf(invocation: ReviewerInvocationRecord): Record<string, unknown> {
+  expect(invocation.probeEvidence).toBeTruthy();
+  return JSON.parse(invocation.probeEvidence!) as Record<string, unknown>;
+}
+
+/** Seed a proposal_operation identity column directly (corrupt-record fixtures). */
+function seedOperationIdentity(
+  proposalId: string,
+  relPath: string,
+  column: 'base_identity' | 'proposed_identity',
+  value: string | null,
+): void {
+  app
+    .statement(`UPDATE proposal_operations SET ${column} = ? WHERE proposal_id = ? AND rel_path = ?`)
+    .run(value, proposalId, relPath);
 }
 
 beforeEach(() => {
@@ -859,5 +1037,1064 @@ describe('events — proposal.assembled + check.recorded at creation (G7)', () =
     expect(payload.checkId).toBe(check.id);
     expect(payload.proposalId).toBe(proposal.id);
     expect(payload.runId).toBe(runId);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// F5-1 review round 1 remediation (REVIEW_FAILED, request 811705e9).
+// P1-1: the reviewer role call must receive the digest-verified proposed
+// content (not only file identities); P1-2: every async boundary rechecks
+// the active claim + run state before proposal data is transmitted; P1-3:
+// settings/policy are revalidated immediately before transmission and
+// before applying a result; P2-4: the persisted capability evidence is the
+// reviewer ALIAS's own probe results; P2-5: a stale candidate can never
+// advance the run.
+// ---------------------------------------------------------------------------
+
+describe('P1-1 — digest-verified proposal content reaches the reviewer', () => {
+  it('delivers the actual proposed content (create + change) in the role call', async () => {
+    const fake = await makeFake(reviewerResponse());
+    saveLocalSettings(fake.url);
+    const created = 'export const feature = 1;\n';
+    const edited = 'export const existing = 2;\n';
+    const candidate = seedPatchProposal([
+      { relPath: 'src/new.ts', content: created },
+      {
+        relPath: 'src/existing.ts',
+        beforeIdentity: { kind: 'file', size: 10, mode: 0o644, executable: false },
+        content: edited,
+      },
+    ]);
+
+    const result = await dispatchReviewerReview(app, runId, {}, {
+      ...DEPS,
+      privateDataDir: privateDir(),
+      serviceInstance: 'test-instance',
+    });
+
+    expect(result.status).toBe('completed');
+    const bodies = reviewerCallBodies(fake);
+    expect(bodies).toHaveLength(1);
+    const messages = JSON.parse(bodies[0]!) as Array<{ role: string; content: string }>;
+    const context = JSON.parse(messages[messages.length - 1]!.content) as {
+      proposalContentNote?: string;
+      operations: Array<{
+        relPath: string;
+        changeKind: string;
+        proposedContent?: string;
+        proposedContentDigest?: string;
+        proposedContentSize?: number;
+      }>;
+    };
+    expect(context.proposalContentNote).toBeTruthy();
+    expect(context.operations).toHaveLength(2);
+    const createEntry = context.operations.find((entry) => entry.relPath === 'src/new.ts')!;
+    expect(createEntry.changeKind).toBe('create');
+    expect(createEntry.proposedContent).toBe(created);
+    expect(createEntry.proposedContentDigest).toBe(createHash('sha256').update(created).digest('hex'));
+    expect(createEntry.proposedContentSize).toBe(Buffer.byteLength(created, 'utf8'));
+    const changeEntry = context.operations.find((entry) => entry.relPath === 'src/existing.ts')!;
+    expect(changeEntry.changeKind).toBe('change');
+    expect(changeEntry.proposedContent).toBe(edited);
+    expect(changeEntry.proposedContentDigest).toBe(
+      createHash('sha256').update(edited).digest('hex'),
+    );
+    expect(listReviews(app, candidate.proposalId)[0]!.verified).toBe(true);
+  });
+
+  it('fails closed when the stored content object is missing (proposal_content_unavailable)', async () => {
+    const fake = await makeFake(reviewerResponse());
+    saveLocalSettings(fake.url);
+    seedPatchProposal([
+      {
+        relPath: 'src/gone.ts',
+        afterIdentity: { kind: 'file', digest: createHash('sha256').update('x').digest('hex'), size: 1 },
+      },
+    ]);
+
+    const result = await dispatchReviewerReview(app, runId, {}, {
+      ...DEPS,
+      privateDataDir: privateDir(),
+    });
+
+    expect(result.status).toBe('failed');
+    expect(result.invocation.failureCode).toBe('proposal_content_unavailable');
+    expect(getRun(app, runId)?.state).toBe('reviewing');
+    expect(listProposals(app, { runId }).every((p) => listReviews(app, p.id).length === 0)).toBe(true);
+    expect(reviewerCallBodies(fake)).toHaveLength(0);
+  });
+
+  it('fails closed on tampered content bytes (proposal_content_tampered)', async () => {
+    const fake = await makeFake(reviewerResponse());
+    saveLocalSettings(fake.url);
+    const stored = storeProposedContent(app, 'original bytes', { privateDataDir: privateDir() });
+    // Overwrite the content-addressed object with DIFFERENT bytes under
+    // the same name — the digest no longer matches the stored content.
+    writeFileSync(stored.path, 'tampered bytes!!');
+    seedPatchProposal([
+      {
+        relPath: 'src/tampered.ts',
+        afterIdentity: { kind: 'file', digest: stored.digest, size: stored.size },
+      },
+    ]);
+
+    const result = await dispatchReviewerReview(app, runId, {}, {
+      ...DEPS,
+      privateDataDir: privateDir(),
+    });
+
+    expect(result.status).toBe('failed');
+    expect(result.invocation.failureCode).toBe('proposal_content_tampered');
+    expect(getRun(app, runId)?.state).toBe('reviewing');
+    expect(reviewerCallBodies(fake)).toHaveLength(0);
+  });
+
+  it('fails closed on content that is not valid UTF-8 (proposal_content_tampered)', async () => {
+    const fake = await makeFake(reviewerResponse());
+    saveLocalSettings(fake.url);
+    const binary = Buffer.from([0xff, 0xfe, 0x00, 0x41, 0x80]);
+    const stored = storeProposedContent(app, binary, { privateDataDir: privateDir() });
+    seedPatchProposal([
+      {
+        relPath: 'src/binary.ts',
+        afterIdentity: { kind: 'file', digest: stored.digest, size: stored.size },
+      },
+    ]);
+
+    const result = await dispatchReviewerReview(app, runId, {}, {
+      ...DEPS,
+      privateDataDir: privateDir(),
+    });
+
+    expect(result.status).toBe('failed');
+    expect(result.invocation.failureCode).toBe('proposal_content_tampered');
+    expect(result.invocation.failureReason).toContain('UTF-8');
+    expect(reviewerCallBodies(fake)).toHaveLength(0);
+  });
+
+  it('fails closed when the content exceeds the delivery bound (proposal_content_too_large)', async () => {
+    const fake = await makeFake(reviewerResponse());
+    saveLocalSettings(fake.url);
+    const oversized = 'x'.repeat(192 * 1024 + 1024);
+    seedPatchProposal([{ relPath: 'src/big.ts', content: oversized }]);
+
+    const result = await dispatchReviewerReview(app, runId, {}, {
+      ...DEPS,
+      privateDataDir: privateDir(),
+    });
+
+    expect(result.status).toBe('failed');
+    expect(result.invocation.failureCode).toBe('proposal_content_too_large');
+    expect(result.invocation.failureReason).toContain('src/big.ts');
+    expect(getRun(app, runId)?.state).toBe('reviewing');
+    expect(reviewerCallBodies(fake)).toHaveLength(0);
+  });
+
+  it('fails closed when the private data directory is unavailable for file identities', async () => {
+    const fake = await makeFake(reviewerResponse());
+    saveLocalSettings(fake.url);
+    seedPatchProposal([
+      {
+        relPath: 'src/no-dir.ts',
+        afterIdentity: { kind: 'file', digest: createHash('sha256').update('x').digest('hex'), size: 1 },
+      },
+    ]);
+
+    // NO privateDataDir dep + the in-memory database -> the content store
+    // fails closed; the dispatch records the failure instead of sending.
+    const result = await dispatchReviewerReview(app, runId, {}, { ...DEPS });
+
+    expect(result.status).toBe('failed');
+    expect(result.invocation.failureCode).toBe('proposal_content_unavailable');
+    expect(reviewerCallBodies(fake)).toHaveLength(0);
+  });
+
+  it('delivers move rows as content-unchanged (no stored bytes required)', async () => {
+    const fake = await makeFake(reviewerResponse());
+    saveLocalSettings(fake.url);
+    const sourceDigest = createHash('sha256').update('moved content').digest('hex');
+    const candidate = seedPatchProposal([
+      {
+        relPath: 'src/a.ts',
+        beforeIdentity: { kind: 'file', size: 13, mode: 0o644, executable: false },
+        afterIdentity: { kind: 'absent' },
+      },
+      {
+        relPath: 'src/b.ts',
+        beforeIdentity: { kind: 'absent', moveTo: 'src/a.ts' },
+        afterIdentity: {
+          kind: 'file',
+          digest: sourceDigest,
+          size: 13,
+          mode: 0o644,
+          executable: false,
+          moveTo: 'src/a.ts',
+        },
+      },
+    ]);
+
+    const result = await dispatchReviewerReview(app, runId, {}, {
+      ...DEPS,
+      privateDataDir: privateDir(),
+    });
+
+    expect(result.status).toBe('completed');
+    const bodies = reviewerCallBodies(fake);
+    expect(bodies).toHaveLength(1);
+    const messages = JSON.parse(bodies[0]!) as Array<{ role: string; content: string }>;
+    const context = JSON.parse(messages[messages.length - 1]!.content) as {
+      operations: Array<{ relPath: string; changeKind: string; proposedContent?: string }>;
+    };
+    const source = context.operations.find((entry) => entry.relPath === 'src/a.ts')!;
+    const destination = context.operations.find((entry) => entry.relPath === 'src/b.ts')!;
+    expect(source.changeKind).toBe('move-source');
+    expect(destination.changeKind).toBe('move');
+    expect(destination.proposedContent).toBeUndefined();
+    expect(listReviews(app, candidate.proposalId)[0]!.verified).toBe(true);
+  });
+
+  it('marks a path without a recorded proposed identity as unspecified (no content claim)', async () => {
+    const fake = await makeFake(reviewerResponse());
+    saveLocalSettings(fake.url);
+    seedPatchProposal([{ relPath: 'src/no-identity.ts' }]);
+
+    const result = await dispatchReviewerReview(app, runId, {}, {
+      ...DEPS,
+      privateDataDir: privateDir(),
+    });
+
+    expect(result.status).toBe('completed');
+    const bodies = reviewerCallBodies(fake);
+    expect(bodies).toHaveLength(1);
+    const messages = JSON.parse(bodies[0]!) as Array<{ role: string; content: string }>;
+    const context = JSON.parse(messages[messages.length - 1]!.content) as {
+      operations: Array<{ relPath: string; changeKind: string }>;
+    };
+    expect(context.operations[0]!.changeKind).toBe('unspecified');
+  });
+});
+
+describe('P1-2 — boundary rechecks: cancellation during probe/transport never sends', () => {
+  it('cancel during the capability probe: the proposal is never sent; the index frees for redispatch', async () => {
+    const fake = await makeFake(reviewerResponse(), { latencyMs: 600 });
+    saveLocalSettings(fake.url);
+    seedReviewingRun();
+
+    const dispatchPromise = dispatchReviewerReview(app, runId, {}, DEPS);
+    await waitForClaim(runId);
+    const cancelled = cancelActiveReviewerReview(app, runId, DEPS);
+    expect(cancelled.status).toBe('cancelled');
+
+    const result = await dispatchPromise;
+    expect(result.status).toBe('not-applied');
+    expect(result.failureCode).toBe('cancelled_during_call');
+    expect(listReviewerInvocations(app, { runId })[0]!.status).toBe('cancelled');
+    // The proposal data was NEVER transmitted (the probe finished after
+    // the cancellation; the pre-send recheck stopped the flow).
+    expect(reviewerCallBodies(fake)).toHaveLength(0);
+    expect(getRun(app, runId)?.state).toBe('reviewing');
+    // The single-active index is released: a fresh claim succeeds.
+    const proposal = listProposals(app, { runId })[0]!;
+    const reclaimed = claimReviewerInvocation(
+      app,
+      {
+        runId,
+        proposalId: proposal.id,
+        proposalDigest: proposal.proposalDigest,
+        planRevisionId: proposal.planRevisionId,
+        role: 'reviewer',
+        routeAlias: 'fake-local',
+        routeModel: 'fake-model',
+        routeClassification: 'local',
+        operatorConfirmedLocal: true,
+        settingsRevision: 1,
+        serviceInstance: 'redispatch',
+      },
+      DEPS,
+    );
+    expect(reclaimed.status).toBe('dispatched');
+  });
+
+  it('cancellation during a FAILING probe: clean cancellation, no terminal-transition conflict', async () => {
+    const fake = await makeFake(reviewerResponse());
+    saveLocalSettings(fake.url);
+    seedReviewingRun();
+
+    const gate = gatedFetch(fetch);
+    const dispatchPromise = dispatchReviewerReview(
+      app,
+      runId,
+      {},
+      { ...DEPS, probeDeps: { fetchImpl: gate.fetchImpl } },
+    );
+    await gate.entered;
+    cancelActiveReviewerReview(app, runId, DEPS);
+    gate.release({ error: new Error('probe transport failed after cancellation') });
+
+    // The OLD code recorded a failure on the already-terminal invocation
+    // (a conflict). The fix rechecks the claim first: not-applied, and the
+    // invocation STAYS cancelled (never revived, never rewritten).
+    const result = await dispatchPromise;
+    expect(result.status).toBe('not-applied');
+    expect(result.failureCode).toBe('cancelled_during_call');
+    expect(listReviewerInvocations(app, { runId })[0]!.status).toBe('cancelled');
+    expect(reviewerCallBodies(fake)).toHaveLength(0);
+  });
+
+  it('provider error after cancellation: not-applied, the invocation stays cancelled', async () => {
+    const fake = await makeFake(reviewerResponse());
+    saveLocalSettings(fake.url);
+    seedReviewingRun();
+
+    const gate = gatedFetch(fetch);
+    const dispatchPromise = dispatchReviewerReview(
+      app,
+      runId,
+      {},
+      { ...DEPS, providerDeps: { fetchImpl: gate.fetchImpl } },
+    );
+    await gate.entered;
+    cancelActiveReviewerReview(app, runId, DEPS);
+    gate.release({ error: new Error('late provider failure') });
+
+    const result = await dispatchPromise;
+    expect(result.status).toBe('not-applied');
+    expect(result.failureCode).toBe('cancelled_during_call');
+    expect(listReviewerInvocations(app, { runId })[0]!.status).toBe('cancelled');
+    expect(getRun(app, runId)?.state).toBe('reviewing');
+    expect(listProposals(app, { runId }).every((p) => listReviews(app, p.id).length === 0)).toBe(true);
+  });
+
+  it('run leaves reviewing during the probe: the invocation fails as stale WITHOUT sending', async () => {
+    const fake = await makeFake(reviewerResponse(), { latencyMs: 600 });
+    saveLocalSettings(fake.url);
+    seedReviewingRun();
+
+    const dispatchPromise = dispatchReviewerReview(app, runId, {}, DEPS);
+    await waitForClaim(runId);
+    const live = getRun(app, runId)!;
+    transitionRun(
+      app,
+      runId,
+      { to: 'paused', expectedStateVersion: live.stateVersion, reason: 'operator pause', resumeState: 'awaiting_plan_approval' },
+      DEPS,
+    );
+
+    const result = await dispatchPromise;
+    expect(result.status).toBe('failed');
+    expect(result.failureCode).toBe('stale');
+    expect(result.applied).toBe(false);
+    expect(reviewerCallBodies(fake)).toHaveLength(0);
+    expect(getRun(app, runId)?.state).toBe('paused');
+  });
+
+  it('concurrent redispatch after cancel-during-probe: the old flow never sends', async () => {
+    const fake = await makeFake(reviewerResponse(), { latencyMs: 600 });
+    saveLocalSettings(fake.url);
+    seedReviewingRun();
+
+    const dispatchPromise = dispatchReviewerReview(app, runId, {}, DEPS);
+    const oldInvocation = await waitForClaim(runId);
+    cancelActiveReviewerReview(app, runId, DEPS);
+    // A replacement dispatch claims while the old flow is still in its probe.
+    const proposal = listProposals(app, { runId })[0]!;
+    claimReviewerInvocation(
+      app,
+      {
+        runId,
+        proposalId: proposal.id,
+        proposalDigest: proposal.proposalDigest,
+        planRevisionId: proposal.planRevisionId,
+        role: 'reviewer',
+        routeAlias: 'fake-local',
+        routeModel: 'fake-model',
+        routeClassification: 'local',
+        operatorConfirmedLocal: true,
+        settingsRevision: 1,
+        serviceInstance: 'replacement',
+      },
+      DEPS,
+    );
+
+    const result = await dispatchPromise;
+    expect(result.status).toBe('not-applied');
+    // The old invocation was CANCELLED — that lapse (not the replacement
+    // claim) is the cause, so the honest code is cancelled_during_call.
+    // The decisive guarantees: nothing was sent and the replacement is
+    // untouched and still active.
+    expect(result.failureCode).toBe('cancelled_during_call');
+    expect(reviewerCallBodies(fake)).toHaveLength(0);
+    expect(getActiveReviewerInvocation(app, runId)?.id).not.toBe(oldInvocation.id);
+    // Assert on the OLD invocation by identity — with the suite's fixed
+    // clock both invocations share dispatched_at, so list order is
+    // UUID-tiebroken and [0] is not deterministic.
+    expect(
+      listReviewerInvocations(app, { runId }).find((row) => row.id === oldInvocation.id)?.status,
+    ).toBe('cancelled');
+  });
+});
+
+describe('P1-3 — settings/policy revalidation across async boundaries', () => {
+  it('settings revision change during the probe: fail closed before sending (settings_drifted)', async () => {
+    const fake = await makeFake(reviewerResponse(), { latencyMs: 600 });
+    saveLocalSettings(fake.url);
+    seedReviewingRun();
+
+    const dispatchPromise = dispatchReviewerReview(app, runId, {}, DEPS);
+    await waitForClaim(runId);
+    // The operator changes the settings WHILE the probe is in flight
+    // (revision 1 -> 2).
+    saveProviderSettings(
+      app,
+      {
+        endpoint: fake.url,
+        defaultModel: 'fake-local',
+        models: [{ alias: 'fake-local', classification: 'local', operatorConfirmedLocal: true }],
+        roleOverrides: {},
+        reviewerAlternatives: ['fake-local'],
+      },
+      1,
+      DEPS,
+    );
+
+    const result = await dispatchPromise;
+    expect(result.status).toBe('failed');
+    expect(result.invocation.failureCode).toBe('settings_drifted');
+    expect(reviewerCallBodies(fake)).toHaveLength(0);
+    expect(getRun(app, runId)?.state).toBe('reviewing');
+    expect(listProposals(app, { runId }).every((p) => listReviews(app, p.id).length === 0)).toBe(true);
+  });
+
+  it('local-only confirmation revoked during the probe (hand-edited settings, same revision): policy_revoked', async () => {
+    const fake = await makeFake(reviewerResponse(), { latencyMs: 600 });
+    saveLocalSettings(fake.url);
+    seedReviewingRun();
+
+    const dispatchPromise = dispatchReviewerReview(app, runId, { localOnly: true }, DEPS);
+    await waitForClaim(runId);
+    // Hand-edited drift: the SAME revision, but the alias is no longer
+    // operator-confirmed local.
+    app
+      .statement('UPDATE provider_settings SET models_json = ? WHERE id = 1')
+      .run(JSON.stringify([{ alias: 'fake-local', classification: 'cloud', operatorConfirmedLocal: false }]));
+
+    const result = await dispatchPromise;
+    expect(result.status).toBe('failed');
+    expect(result.invocation.failureCode).toBe('policy_revoked');
+    expect(reviewerCallBodies(fake)).toHaveLength(0);
+    expect(getRun(app, runId)?.state).toBe('reviewing');
+  });
+
+  it('settings drift during the role call: finalize revalidates before applying (settings_drifted)', async () => {
+    const fake = await makeFake(reviewerResponse());
+    saveLocalSettings(fake.url);
+    seedReviewingRun();
+
+    const gate = gatedFetch(fetch);
+    const dispatchPromise = dispatchReviewerReview(
+      app,
+      runId,
+      {},
+      { ...DEPS, providerDeps: { fetchImpl: gate.fetchImpl } },
+    );
+    await gate.entered;
+    saveProviderSettings(
+      app,
+      {
+        endpoint: fake.url,
+        defaultModel: 'fake-local',
+        models: [{ alias: 'fake-local', classification: 'local', operatorConfirmedLocal: true }],
+        roleOverrides: {},
+        reviewerAlternatives: ['fake-local'],
+      },
+      1,
+      DEPS,
+    );
+    gate.release();
+
+    const result = await dispatchPromise;
+    expect(result.status).toBe('failed');
+    expect(result.invocation.failureCode).toBe('settings_drifted');
+    expect(result.applied).toBe(false);
+    expect(getRun(app, runId)?.state).toBe('reviewing');
+    expect(listProposals(app, { runId }).every((p) => listReviews(app, p.id).length === 0)).toBe(true);
+  });
+});
+
+describe('P2-5 — a stale candidate can never advance the run', () => {
+  it('a new candidate assembled during the in-flight call blocks the stale completion (stale_candidate)', async () => {
+    const fake = await makeFake(reviewerResponse());
+    saveLocalSettings(fake.url);
+    const first = seedReviewingRun();
+
+    const gate = gatedFetch(fetch);
+    const dispatchPromise = dispatchReviewerReview(
+      app,
+      runId,
+      {},
+      { ...DEPS, providerDeps: { fetchImpl: gate.fetchImpl } },
+    );
+    await gate.entered;
+    // While the first invocation is in flight, the run cycles back to
+    // `reviewing` with a NEW candidate proposal (pause -> resume -> a new
+    // worker proposal). The original invocation is never cancelled, so it
+    // stays dispatched and its finalize must recheck the CURRENT candidate.
+    const live = getRun(app, runId)!;
+    transitionRun(
+      app,
+      runId,
+      { to: 'paused', expectedStateVersion: live.stateVersion, reason: 'operator pause', resumeState: 'executing' },
+      DEPS,
+    );
+    const resumed = getRun(app, runId)!;
+    transitionRun(app, runId, { to: 'executing', expectedStateVersion: resumed.stateVersion }, DEPS);
+    // A LATER clock keeps created_at ordering deterministic (the suite's
+    // fixed DEPS clock would tie-break on UUID ids — a test artifact;
+    // dispatch and finalize share the same query order in production).
+    const second = submitRunProposal(
+      app,
+      runId,
+      { analysisResult: { summary: 'second' } },
+      { actor: 'owner', now: (): Date => new Date('2026-12-07T13:00:00.000Z') },
+    ).proposal;
+    expect(getRun(app, runId)?.state).toBe('reviewing');
+    gate.release();
+
+    const result = await dispatchPromise;
+    expect(result.status).toBe('failed');
+    expect(result.failureCode).toBe('stale_candidate');
+    expect(result.applied).toBe(false);
+    // The run stays reviewing; the OLD candidate got no verified review
+    // and the run did NOT advance to awaiting_acceptance.
+    expect(getRun(app, runId)?.state).toBe('reviewing');
+    expect(listReviews(app, first.proposalId)).toHaveLength(0);
+    expect(listReviews(app, second.id)).toHaveLength(0);
+    const events = readEvents(app, { runId }).events;
+    const failed = events.find((event) => event.type === 'review.invocation.failed');
+    expect(failed).toBeDefined();
+    expect((failed!.payload as { code: string }).code).toBe('stale_candidate');
+  });
+
+  it('an UNCHANGED candidate still completes (distinguishes stale from unchanged)', async () => {
+    const fake = await makeFake(reviewerResponse());
+    saveLocalSettings(fake.url);
+    seedReviewingRun();
+
+    const gate = gatedFetch(fetch);
+    const dispatchPromise = dispatchReviewerReview(
+      app,
+      runId,
+      {},
+      { ...DEPS, providerDeps: { fetchImpl: gate.fetchImpl } },
+    );
+    await gate.entered;
+    // No new candidate: the in-flight invocation completes normally.
+    gate.release();
+
+    const result = await dispatchPromise;
+    expect(result.status).toBe('completed');
+    expect(result.applied).toBe(true);
+    expect(result.run?.state).toBe('awaiting_acceptance');
+  });
+});
+
+describe('P2-4 — persisted capability evidence is the reviewer ALIAS evidence', () => {
+  function saveOverrideSettings(endpoint: string): void {
+    saveProviderSettings(
+      app,
+      {
+        endpoint,
+        defaultModel: 'fake-local',
+        models: [
+          { alias: 'fake-local', classification: 'local', operatorConfirmedLocal: true },
+          { alias: 'fake-reviewer', classification: 'local', operatorConfirmedLocal: true },
+        ],
+        roleOverrides: { reviewer: 'fake-reviewer' },
+        reviewerAlternatives: [],
+      },
+      0,
+      DEPS,
+    );
+  }
+
+  it('records the reviewer alias capability evidence on a DENIAL (not the default headline)', async () => {
+    // The probe is stubbed (per-alias); no endpoint is ever called — the
+    // denial happens before any transmission.
+    saveOverrideSettings('http://127.0.0.1:1');
+    seedReviewingRun();
+
+    const result = await dispatchReviewerReview(
+      app,
+      runId,
+      {},
+      {
+        ...DEPS,
+        // The DEFAULT model is capable; the reviewer OVERRIDE is not.
+        probeDeps: {
+          fetchImpl: perAliasProbeFetch(['fake-local', 'fake-reviewer'], (model) =>
+            model === 'fake-reviewer' ? 'rejected' : 'supported',
+          ),
+        },
+      },
+    );
+
+    expect(result.status).toBe('failed');
+    expect(result.invocation.failureCode).toBe('capability_denied');
+    const evidence = evidenceOf(result.invocation) as {
+      roleAlias: string;
+      aliasAvailable: boolean;
+      permitted: boolean;
+      capabilityEvidence: { toolCalling: { status: string }; structuredOutput: { status: string } };
+      defaultModelChecks: Array<{ id: string; status: string }>;
+    };
+    expect(evidence.roleAlias).toBe('fake-reviewer');
+    expect(evidence.aliasAvailable).toBe(true);
+    expect(evidence.permitted).toBe(false);
+    // The evidence is the REVIEWER ALIAS's own results — not the default
+    // model's headline (which says supported here).
+    expect(evidence.capabilityEvidence.toolCalling.status).toBe('unsupported');
+    expect(evidence.capabilityEvidence.structuredOutput.status).toBe('unsupported');
+    const headlineTool = evidence.defaultModelChecks.find((check) => check.id === 'tool-calling');
+    expect(headlineTool?.status).toBe('supported');
+  });
+
+  it('persists the alias evidence when the override is permitted over a failing default', async () => {
+    const fake = await makeFake(reviewerResponse());
+    saveOverrideSettings(fake.url);
+    seedReviewingRun();
+
+    const result = await dispatchReviewerReview(
+      app,
+      runId,
+      {},
+      {
+        ...DEPS,
+        // The DEFAULT model fails; the reviewer override is capable — the
+        // reviewer role is permitted and the evidence proves it from the
+        // OVERRIDE's own probe.
+        probeDeps: {
+          fetchImpl: perAliasProbeFetch(['fake-local', 'fake-reviewer'], (model) =>
+            model === 'fake-local' ? 'rejected' : 'supported',
+          ),
+        },
+      },
+    );
+
+    expect(result.status).toBe('completed');
+    const evidence = evidenceOf(result.invocation) as {
+      roleAlias: string;
+      permitted: boolean;
+      capabilityEvidence: { toolCalling: { status: string }; structuredOutput: { status: string } };
+      defaultModelChecks: Array<{ id: string; status: string }>;
+    };
+    expect(evidence.roleAlias).toBe('fake-reviewer');
+    expect(evidence.permitted).toBe(true);
+    expect(evidence.capabilityEvidence.toolCalling.status).toBe('supported');
+    expect(evidence.capabilityEvidence.structuredOutput.status).toBe('supported');
+    const headlineTool = evidence.defaultModelChecks.find((check) => check.id === 'tool-calling');
+    expect(headlineTool?.status).toBe('unsupported');
+    // The role call really went to the endpoint and the review is verified.
+    expect(reviewerCallBodies(fake)).toHaveLength(1);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Coverage completeness for the remediation paths (same findings — the
+// fail-closed edges a reviewer must see proven): corrupt identity records,
+// digest/size/kind validation, pure deletions, recorded checks, probe
+// throws, post-probe cancellation, settings removal/route drift.
+// ---------------------------------------------------------------------------
+
+describe('P1-1 edge cases — corrupt identities, validation edges, recorded checks', () => {
+  it('fails closed on a corrupt recorded proposed identity (not JSON)', async () => {
+    const fake = await makeFake(reviewerResponse());
+    saveLocalSettings(fake.url);
+    const candidate = seedPatchProposal([{ relPath: 'src/x.ts', content: 'hello' }]);
+    seedOperationIdentity(candidate.proposalId, 'src/x.ts', 'proposed_identity', 'not-json{');
+
+    const result = await dispatchReviewerReview(app, runId, {}, {
+      ...DEPS,
+      privateDataDir: privateDir(),
+    });
+
+    expect(result.status).toBe('failed');
+    expect(result.invocation.failureCode).toBe('proposal_content_tampered');
+    expect(result.invocation.failureReason).toContain('not a JSON object');
+    expect(reviewerCallBodies(fake)).toHaveLength(0);
+  });
+
+  it('fails closed on a corrupt recorded base identity (not an object)', async () => {
+    const fake = await makeFake(reviewerResponse());
+    saveLocalSettings(fake.url);
+    const candidate = seedPatchProposal([
+      {
+        relPath: 'src/x.ts',
+        beforeIdentity: { kind: 'file', size: 10, mode: 0o644, executable: false },
+        content: 'hello',
+      },
+    ]);
+    seedOperationIdentity(candidate.proposalId, 'src/x.ts', 'base_identity', '[1,2]');
+
+    const result = await dispatchReviewerReview(app, runId, {}, {
+      ...DEPS,
+      privateDataDir: privateDir(),
+    });
+
+    expect(result.status).toBe('failed');
+    expect(result.invocation.failureCode).toBe('proposal_content_tampered');
+    expect(result.invocation.failureReason).toContain('base identity is not a JSON object');
+    expect(reviewerCallBodies(fake)).toHaveLength(0);
+  });
+
+  it('fails closed on an unrecognized proposed identity kind', async () => {
+    const fake = await makeFake(reviewerResponse());
+    saveLocalSettings(fake.url);
+    const candidate = seedPatchProposal([{ relPath: 'src/x.ts', content: 'hello' }]);
+    seedOperationIdentity(
+      candidate.proposalId,
+      'src/x.ts',
+      'proposed_identity',
+      JSON.stringify({ kind: 'symlink', target: 'elsewhere' }),
+    );
+
+    const result = await dispatchReviewerReview(app, runId, {}, {
+      ...DEPS,
+      privateDataDir: privateDir(),
+    });
+
+    expect(result.status).toBe('failed');
+    expect(result.invocation.failureCode).toBe('proposal_content_tampered');
+    expect(result.invocation.failureReason).toContain('unrecognized proposed identity kind');
+    expect(reviewerCallBodies(fake)).toHaveLength(0);
+  });
+
+  it('fails closed on a file identity without a valid content digest', async () => {
+    const fake = await makeFake(reviewerResponse());
+    saveLocalSettings(fake.url);
+    const candidate = seedPatchProposal([{ relPath: 'src/x.ts', content: 'hello' }]);
+    seedOperationIdentity(
+      candidate.proposalId,
+      'src/x.ts',
+      'proposed_identity',
+      JSON.stringify({ kind: 'file', size: 5 }),
+    );
+
+    const result = await dispatchReviewerReview(app, runId, {}, {
+      ...DEPS,
+      privateDataDir: privateDir(),
+    });
+
+    expect(result.status).toBe('failed');
+    expect(result.invocation.failureCode).toBe('proposal_content_tampered');
+    expect(result.invocation.failureReason).toContain('no valid sha256 content digest');
+    expect(reviewerCallBodies(fake)).toHaveLength(0);
+  });
+
+  it('fails closed when the stored size does not match the recorded identity size', async () => {
+    const fake = await makeFake(reviewerResponse());
+    saveLocalSettings(fake.url);
+    const stored = storeProposedContent(app, 'hello', { privateDataDir: privateDir() });
+    const candidate = seedPatchProposal([{ relPath: 'src/x.ts' }]);
+    seedOperationIdentity(
+      candidate.proposalId,
+      'src/x.ts',
+      'proposed_identity',
+      JSON.stringify({ kind: 'file', digest: stored.digest, size: stored.size + 100 }),
+    );
+
+    const result = await dispatchReviewerReview(app, runId, {}, {
+      ...DEPS,
+      privateDataDir: privateDir(),
+    });
+
+    expect(result.status).toBe('failed');
+    expect(result.invocation.failureCode).toBe('proposal_content_tampered');
+    expect(result.invocation.failureReason).toContain('does not match the proposed identity size');
+    expect(reviewerCallBodies(fake)).toHaveLength(0);
+  });
+
+  it('delivers a pure deletion without content (the absent state is the change)', async () => {
+    const fake = await makeFake(reviewerResponse());
+    saveLocalSettings(fake.url);
+    const candidate = seedPatchProposal([
+      {
+        relPath: 'src/gone.ts',
+        beforeIdentity: { kind: 'file', size: 42, mode: 0o644, executable: false },
+        afterIdentity: { kind: 'absent' },
+      },
+    ]);
+
+    const result = await dispatchReviewerReview(app, runId, {}, {
+      ...DEPS,
+      privateDataDir: privateDir(),
+    });
+
+    expect(result.status).toBe('completed');
+    const bodies = reviewerCallBodies(fake);
+    expect(bodies).toHaveLength(1);
+    const messages = JSON.parse(bodies[0]!) as Array<{ role: string; content: string }>;
+    const context = JSON.parse(messages[messages.length - 1]!.content) as {
+      operations: Array<{ relPath: string; changeKind: string; proposedContent?: string }>;
+    };
+    expect(context.operations[0]!.changeKind).toBe('delete');
+    expect(context.operations[0]!.proposedContent).toBeUndefined();
+    expect(listReviews(app, candidate.proposalId)[0]!.verified).toBe(true);
+  });
+
+  it('delivers recorded checks into the reviewer context (evidence linked by ID)', async () => {
+    const fake = await makeFake(reviewerResponse());
+    saveLocalSettings(fake.url);
+    const candidate = seedPatchProposal([{ relPath: 'src/x.ts', content: 'hello' }]);
+    recordCheck(
+      app,
+      {
+        proposalId: candidate.proposalId,
+        checkKind: 'test',
+        observedStatus: 'passed',
+        observedDetail: { command: 'npm run test', exitCode: 0 },
+        source: 'fixture',
+      },
+      DEPS,
+    );
+    recordCheck(
+      app,
+      { proposalId: candidate.proposalId, checkKind: 'lint', observedStatus: 'passed', source: 'fixture' },
+      DEPS,
+    );
+
+    const result = await dispatchReviewerReview(app, runId, {}, {
+      ...DEPS,
+      privateDataDir: privateDir(),
+    });
+
+    expect(result.status).toBe('completed');
+    const bodies = reviewerCallBodies(fake);
+    expect(bodies).toHaveLength(1);
+    const messages = JSON.parse(bodies[0]!) as Array<{ role: string; content: string }>;
+    const context = JSON.parse(messages[messages.length - 1]!.content) as {
+      recordedChecks: Array<{
+        id: number;
+        checkKind: string;
+        observedStatus: string;
+        observedDetail: unknown;
+        source: string;
+      }>;
+    };
+    expect(context.recordedChecks).toHaveLength(2);
+    const withDetail = context.recordedChecks.find((check) => check.checkKind === 'test')!;
+    const withoutDetail = context.recordedChecks.find((check) => check.checkKind === 'lint')!;
+    expect(withDetail.observedDetail).toEqual({ command: 'npm run test', exitCode: 0 });
+    expect(withoutDetail.observedDetail).toBeNull();
+  });
+});
+
+describe('P1-2/P1-3 edge cases — probe throws, post-probe cancellation, settings drift', () => {
+  it('a throwing probe clock records a probe_error failure (no capability claim invented)', async () => {
+    const fake = await makeFake(reviewerResponse());
+    saveLocalSettings(fake.url);
+    seedReviewingRun();
+
+    const result = await dispatchReviewerReview(
+      app,
+      runId,
+      {},
+      {
+        ...DEPS,
+        probeDeps: {
+          now: (): Date => {
+            throw new Error('clock failure');
+          },
+        },
+      },
+    );
+
+    expect(result.status).toBe('failed');
+    expect(result.invocation.failureCode).toBe('probe_error');
+    expect(result.invocation.failureReason).toContain('clock failure');
+    expect(getRun(app, runId)?.state).toBe('reviewing');
+    expect(reviewerCallBodies(fake)).toHaveLength(0);
+  });
+
+  it('a probe failure during a cancelled invocation is not-applied (no terminal conflict)', async () => {
+    const fake = await makeFake(reviewerResponse());
+    saveLocalSettings(fake.url);
+    seedReviewingRun();
+
+    const gate = gatedFetch(fetch);
+    const dispatchPromise = dispatchReviewerReview(
+      app,
+      runId,
+      {},
+      {
+        ...DEPS,
+        probeDeps: {
+          fetchImpl: gate.fetchImpl,
+          now: (): Date => {
+            throw new Error('clock failure');
+          },
+        },
+      },
+    );
+    await gate.entered;
+    cancelActiveReviewerReview(app, runId, DEPS);
+    gate.release();
+
+    const result = await dispatchPromise;
+    expect(result.status).toBe('not-applied');
+    expect(result.failureCode).toBe('cancelled_during_call');
+    expect(listReviewerInvocations(app, { runId })[0]!.status).toBe('cancelled');
+  });
+
+  it('cancellation during the ROLE call (after the probe): the late success is not applied', async () => {
+    const fake = await makeFake(reviewerResponse());
+    saveLocalSettings(fake.url);
+    seedReviewingRun();
+
+    const gate = gatedFetch(fetch);
+    const dispatchPromise = dispatchReviewerReview(
+      app,
+      runId,
+      {},
+      { ...DEPS, providerDeps: { fetchImpl: gate.fetchImpl } },
+    );
+    await gate.entered;
+    cancelActiveReviewerReview(app, runId, DEPS);
+    // A VALID late response arrives after the cancellation — the finalize
+    // must see the lapsed claim and apply nothing.
+    gate.release();
+
+    const result = await dispatchPromise;
+    expect(result.status).toBe('not-applied');
+    expect(result.applied).toBe(false);
+    expect(result.failureCode).toBe('cancelled_during_call');
+    expect(listReviewerInvocations(app, { runId })[0]!.status).toBe('cancelled');
+    expect(getRun(app, runId)?.state).toBe('reviewing');
+    expect(listProposals(app, { runId }).every((p) => listReviews(app, p.id).length === 0)).toBe(true);
+  });
+
+  it('a run that leaves reviewing during the ROLE call: finalize records stale (no advance)', async () => {
+    const fake = await makeFake(reviewerResponse());
+    saveLocalSettings(fake.url);
+    seedReviewingRun();
+
+    const gate = gatedFetch(fetch);
+    const dispatchPromise = dispatchReviewerReview(
+      app,
+      runId,
+      {},
+      { ...DEPS, providerDeps: { fetchImpl: gate.fetchImpl } },
+    );
+    await gate.entered;
+    const live = getRun(app, runId)!;
+    transitionRun(
+      app,
+      runId,
+      { to: 'paused', expectedStateVersion: live.stateVersion, reason: 'operator pause', resumeState: 'awaiting_plan_approval' },
+      DEPS,
+    );
+    // A VALID late response arrives after the run left `reviewing`.
+    gate.release();
+
+    const result = await dispatchPromise;
+    expect(result.status).toBe('failed');
+    expect(result.failureCode).toBe('stale');
+    expect(result.applied).toBe(false);
+    expect(getRun(app, runId)?.state).toBe('paused');
+    expect(listProposals(app, { runId }).every((p) => listReviews(app, p.id).length === 0)).toBe(true);
+  });
+
+  it('settings removed during the invocation: fail closed before sending (settings_drifted)', async () => {
+    const fake = await makeFake(reviewerResponse(), { latencyMs: 600 });
+    saveLocalSettings(fake.url);
+    seedReviewingRun();
+
+    const dispatchPromise = dispatchReviewerReview(app, runId, {}, DEPS);
+    await waitForClaim(runId);
+    app.statement('DELETE FROM provider_settings').run();
+
+    const result = await dispatchPromise;
+    expect(result.status).toBe('failed');
+    expect(result.invocation.failureCode).toBe('settings_drifted');
+    expect(result.invocation.failureReason).toContain('removed');
+    expect(reviewerCallBodies(fake)).toHaveLength(0);
+    expect(getRun(app, runId)?.state).toBe('reviewing');
+  });
+
+  it('reviewer route changed at the same revision (hand-edited): fail closed (settings_drifted)', async () => {
+    const fake = await makeFake(reviewerResponse(), { latencyMs: 600 });
+    saveLocalSettings(fake.url);
+    // A second configured alias so the hand-edited override resolves.
+    app
+      .statement('UPDATE provider_settings SET models_json = ? WHERE id = 1')
+      .run(
+        JSON.stringify([
+          { alias: 'fake-local', classification: 'local', operatorConfirmedLocal: true },
+          { alias: 'fake-other', classification: 'local', operatorConfirmedLocal: true },
+        ]),
+      );
+    seedReviewingRun();
+
+    const dispatchPromise = dispatchReviewerReview(app, runId, {}, DEPS);
+    await waitForClaim(runId);
+    // Hand-edited drift: the SAME revision, but the reviewer override now
+    // resolves to a DIFFERENT alias than the claimed route.
+    app
+      .statement("UPDATE provider_settings SET role_overrides_json = ? WHERE id = 1")
+      .run(JSON.stringify({ reviewer: 'fake-other' }));
+
+    const result = await dispatchPromise;
+    expect(result.status).toBe('failed');
+    expect(result.invocation.failureCode).toBe('settings_drifted');
+    expect(result.invocation.failureReason).toContain('route changed');
+    expect(reviewerCallBodies(fake)).toHaveLength(0);
+    expect(getRun(app, runId)?.state).toBe('reviewing');
+  });
+
+  it('reviewer route no longer resolves (hand-edited): fail closed (settings_drifted)', async () => {
+    const fake = await makeFake(reviewerResponse(), { latencyMs: 600 });
+    saveLocalSettings(fake.url);
+    seedReviewingRun();
+
+    const dispatchPromise = dispatchReviewerReview(app, runId, {}, DEPS);
+    await waitForClaim(runId);
+    // Hand-edited drift: the override points at an alias that is no
+    // longer configured — route resolution must fail closed.
+    app
+      .statement("UPDATE provider_settings SET role_overrides_json = ? WHERE id = 1")
+      .run(JSON.stringify({ reviewer: 'ghost' }));
+
+    const result = await dispatchPromise;
+    expect(result.status).toBe('failed');
+    expect(result.invocation.failureCode).toBe('settings_drifted');
+    expect(result.invocation.failureReason).toContain('no longer resolves');
+    expect(reviewerCallBodies(fake)).toHaveLength(0);
+  });
+
+  it('local-only policy revoked during the ROLE call: finalize refuses to apply (policy_revoked)', async () => {
+    const fake = await makeFake(reviewerResponse());
+    saveLocalSettings(fake.url);
+    seedReviewingRun();
+
+    const gate = gatedFetch(fetch);
+    const dispatchPromise = dispatchReviewerReview(
+      app,
+      runId,
+      { localOnly: true },
+      { ...DEPS, providerDeps: { fetchImpl: gate.fetchImpl } },
+    );
+    await gate.entered;
+    // Hand-edited drift at the SAME revision: the alias loses its local
+    // confirmation while the role call is in flight.
+    app
+      .statement('UPDATE provider_settings SET models_json = ? WHERE id = 1')
+      .run(JSON.stringify([{ alias: 'fake-local', classification: 'local', operatorConfirmedLocal: false }]));
+    gate.release();
+
+    const result = await dispatchPromise;
+    expect(result.status).toBe('failed');
+    expect(result.failureCode).toBe('policy_revoked');
+    expect(result.applied).toBe(false);
+    expect(getRun(app, runId)?.state).toBe('reviewing');
+    expect(listProposals(app, { runId }).every((p) => listReviews(app, p.id).length === 0)).toBe(true);
   });
 });

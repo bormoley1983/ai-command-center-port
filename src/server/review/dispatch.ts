@@ -24,16 +24,27 @@
  *    is evidence only of what it exercises; every response is validated
  *    independently below.
  * 4. Call the role transport with role 'reviewer' + JSON mode; the
- *    reviewer context is READ-ONLY (proposal identities + recorded
- *    checks); the system prompt states the response contract; the
- *    reviewer has no write/command tool and the response schema has no
- *    action surface (tool-boundary enforcement is structural, never
+ *    reviewer context is READ-ONLY and includes the DIGEST-VERIFIED
+ *    proposed content (F5-1 review P1-1 — identities alone are never
+ *    sufficient: a verified review must reflect content the reviewer
+ *    actually received); the system prompt states the response contract;
+ *    the reviewer has no write/command tool and the response schema has
+ *    no action surface (tool-boundary enforcement is structural, never
  *    inferred from the probe).
- * 5. FINALIZE in ONE transaction (G2): re-verify the invocation is still
+ * 5. Revalidate the claim + run state at the async boundary BEFORE any
+ *    transmission (F5-1 review P1-2 — a cancellation during the probe
+ *    must stop the flow before proposal data leaves the service), and
+ *    revalidate the settings revision + route + local-only policy
+ *    immediately before transmission (P1-3 — external probe time may
+ *    outlive the settings the dispatch started under).
+ * 6. FINALIZE in ONE transaction (G2): re-verify the invocation is still
  *    dispatched (a late response never revives a cancelled invocation and
- *    never advances a run that left `reviewing`), validate the response
- *    as untrusted output, enforce observed-check ownership, then apply
- *    the OUTCOME-AWARE routing (ADR 0007):
+ *    never advances a run that left `reviewing`), re-verify the bound
+ *    candidate is STILL the run's current candidate (P2-5 — a new
+ *    candidate assembled during the call blocks the stale completion),
+ *    revalidate the settings/policy before applying (P1-3), validate the
+ *    response as untrusted output, enforce observed-check ownership, then
+ *    apply the OUTCOME-AWARE routing (ADR 0007):
  *    - approved -> verified review + run awaiting_acceptance;
  *    - changes_requested -> verified review + the existing fix-cycle
  *      transition (or the cap pause);
@@ -45,6 +56,9 @@
  * FAILURES (never findings); unverified claims stay distinct from
  * observed checks (reviewer text never authors a check).
  */
+import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import type { AppDatabase } from '../db/database.js';
 import { withWriteTransaction } from '../db/transaction.js';
 import { appendEvent } from '../board/events.js';
@@ -68,7 +82,8 @@ import {
 } from '../provider/settings.js';
 import { localOnlyDenialError, providerNotConfiguredError } from '../provider/errors.js';
 import { callRole, type RoleCallDeps } from '../provider/client.js';
-import { probeProvider, type ProbeDeps, type ProbeReport } from '../provider/probe.js';
+import { probeProvider, type ProbeDeps, type ProbeReport, type ProbeRoleGate } from '../provider/probe.js';
+import { proposedContentDir } from '../workspace/content-store.js';
 import {
   claimReviewerInvocationWithEvent,
   cancelReviewerInvocation,
@@ -79,6 +94,7 @@ import {
   recordVerifiedReview,
   type ReviewerInvocationDeps,
   type ReviewerInvocationRecord,
+  type ReviewerInvocationStatus,
 } from './invocations.js';
 import { parseReviewerResponse } from './response.js';
 
@@ -89,6 +105,12 @@ export interface ReviewDispatchDeps extends ReviewerInvocationDeps {
   probeDeps?: ProbeDeps;
   /** Server instance identity (ownership evidence). */
   serviceInstance?: string;
+  /**
+   * Private data directory override for the proposed-content store
+   * (F5-1 review P1-1). Production derives it from the database
+   * (content-store's fail-closed rule); tests isolate a temp dir.
+   */
+  privateDataDir?: string;
 }
 
 export interface ReviewDispatchInput {
@@ -137,38 +159,407 @@ function reviewerSystemPrompt(): string {
   ].join('\n');
 }
 
+/**
+ * F5-1 review P1-1: the TOTAL proposed content delivered to the reviewer
+ * (utf8 bytes across all operations). The role-call transport caps the
+ * request body at 256 KiB; the content bound keeps identities, checks and
+ * the contract inside it with headroom. Above the bound the invocation
+ * fails closed — the reviewer is never given truncated content, and a
+ * truncated review could never be 'verified' honestly.
+ */
+export const REVIEW_PROPOSAL_CONTENT_LIMIT_BYTES = 192 * 1024;
+
+/** The note embedded in every content-bearing reviewer context. */
+const PROPOSAL_CONTENT_NOTE =
+  'operations[].proposedContent is the exact proposed bytes the application step would write, ' +
+  'digest-verified (sha256) against operations[].proposedIdentity at dispatch time and strictly ' +
+  'bounded. move/move-source rows carry no content (the content is unchanged by definition). ' +
+  'Base content is NOT held in the private content store — baseIdentity is the recorded ' +
+  'before-metadata (content digest where computed within the write bound). Any failure to ' +
+  'deliver verified content fails the invocation closed: a verified review always reflects ' +
+  'content the reviewer actually received.';
+
+interface IdentityDoc {
+  kind?: unknown;
+  digest?: unknown;
+  size?: unknown;
+  moveTo?: unknown;
+}
+
+/** Parse a recorded identity JSON document: 'corrupt' | null | object. */
+function parseIdentityDoc(raw: string | null): IdentityDoc | 'corrupt' | null {
+  if (raw === null) {
+    return null;
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return 'corrupt';
+  }
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+    return 'corrupt';
+  }
+  return parsed as IdentityDoc;
+}
+
+const SHA256_HEX = /^[0-9a-f]{64}$/;
+
+/** The typed content-delivery failure (P1-1 fail-closed outcomes). */
+type ContentDeliveryFailure = {
+  code:
+    | 'proposal_content_unavailable'
+    | 'proposal_content_tampered'
+    | 'proposal_content_too_large';
+  reason: string;
+};
+
+/**
+ * Build the reviewer context INCLUDING the digest-verified proposed
+ * content (F5-1 review P1-1). A missing/unreadable content object, a
+ * digest or size mismatch, non-UTF-8 bytes, an unavailable private
+ * content store, a corrupt identity record or an over-bound total are
+ * typed failures — the caller records the invocation failed and NOTHING
+ * is transmitted. Identities alone are never sufficient: a verified
+ * review must reflect content the reviewer actually received.
+ */
 function buildReviewerContext(
+  app: AppDatabase,
   run: RunRecord,
   proposal: ProposalRecord,
   checks: ReturnType<typeof listChecks>,
   operations: ReturnType<typeof listProposalOperations>,
-): string {
+  privateDataDir: string | undefined,
+): { ok: true; context: string } | ({ ok: false } & ContentDeliveryFailure) {
   const analysis =
     proposal.analysisResult === null ? null : (JSON.parse(proposal.analysisResult) as unknown);
-  return JSON.stringify({
-    run: { id: run.id, state: run.state, goal: run.goal },
-    proposal: {
-      id: proposal.id,
-      proposalDigest: proposal.proposalDigest,
-      baseDigest: proposal.baseDigest,
-      planRevisionId: proposal.planRevisionId,
-      status: proposal.status,
-      analysisResult: analysis,
-    },
-    operations: operations.map((operation) => ({
+
+  // The move destinations: an 'absent' row whose path is a move source
+  // is classified as a move SOURCE (the content continues at the
+  // destination), never as a plain deletion.
+  const moveSourcePaths = new Set<string>();
+  for (const operation of operations) {
+    const proposed = parseIdentityDoc(operation.proposedIdentity);
+    if (proposed !== null && proposed !== 'corrupt' && typeof proposed.moveTo === 'string') {
+      moveSourcePaths.add(proposed.moveTo);
+    }
+  }
+
+  let contentTotalBytes = 0;
+  const operationEntries: Array<Record<string, unknown>> = [];
+  for (const operation of operations) {
+    const base = parseIdentityDoc(operation.baseIdentity);
+    if (base === 'corrupt') {
+      return {
+        ok: false,
+        code: 'proposal_content_tampered',
+        reason: `operation ${String(operation.ordinal)} (${operation.relPath}): the recorded base identity is not a JSON object`,
+      };
+    }
+    const proposed = parseIdentityDoc(operation.proposedIdentity);
+    if (proposed === 'corrupt') {
+      return {
+        ok: false,
+        code: 'proposal_content_tampered',
+        reason: `operation ${String(operation.ordinal)} (${operation.relPath}): the recorded proposed identity is not a JSON object`,
+      };
+    }
+    const entry: Record<string, unknown> = {
       ordinal: operation.ordinal,
       relPath: operation.relPath,
-      baseIdentity: operation.baseIdentity === null ? null : JSON.parse(operation.baseIdentity),
-      proposedIdentity:
-        operation.proposedIdentity === null ? null : JSON.parse(operation.proposedIdentity),
-    })),
-    recordedChecks: checks.map((check) => ({
-      id: check.id,
-      checkKind: check.checkKind,
-      observedStatus: check.observedStatus,
-      observedDetail: check.observedDetail === null ? null : JSON.parse(check.observedDetail),
-      source: check.source,
-    })),
+      baseIdentity: base,
+      proposedIdentity: proposed,
+    };
+    if (proposed === null) {
+      // No proposed identity recorded: there is no content claim to
+      // deliver — the reviewer sees the gap explicitly (never silence).
+      entry.changeKind = 'unspecified';
+      entry.contentOmittedReason = 'no proposed identity recorded — no content claim to deliver';
+      operationEntries.push(entry);
+      continue;
+    }
+    if (typeof proposed.moveTo === 'string' && proposed.moveTo !== '') {
+      // A move destination: the content is unchanged by definition (the
+      // source identity is reused; no bytes are stored for moves).
+      entry.changeKind = 'move';
+      entry.contentOmittedReason =
+        'move: the content is unchanged by definition (the source identity is reused); no content bytes are stored for moves';
+      operationEntries.push(entry);
+      continue;
+    }
+    if (proposed.kind === 'absent') {
+      const isMoveSource = moveSourcePaths.has(operation.relPath);
+      entry.changeKind = isMoveSource ? 'move-source' : 'delete';
+      entry.contentOmittedReason = isMoveSource
+        ? 'move source: the content continues at the move destination path'
+        : 'the proposed state is absent — there is no proposed content to deliver';
+      operationEntries.push(entry);
+      continue;
+    }
+    if (proposed.kind !== 'file') {
+      return {
+        ok: false,
+        code: 'proposal_content_tampered',
+        reason: `operation ${String(operation.ordinal)} (${operation.relPath}): unrecognized proposed identity kind ${JSON.stringify(proposed.kind)}`,
+      };
+    }
+    if (typeof proposed.digest !== 'string' || !SHA256_HEX.test(proposed.digest)) {
+      return {
+        ok: false,
+        code: 'proposal_content_tampered',
+        reason: `operation ${String(operation.ordinal)} (${operation.relPath}): the proposed file identity carries no valid sha256 content digest`,
+      };
+    }
+    // Read the stored bytes and verify them against the recorded identity
+    // BEFORE they reach the reviewer (private storage is the source of
+    // truth for the exact bytes F6 would apply).
+    const digest = proposed.digest;
+    let bytes: Buffer;
+    try {
+      const dir = proposedContentDir(app, privateDataDir === undefined ? {} : { privateDataDir });
+      bytes = readFileSync(join(dir, digest));
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      return {
+        ok: false,
+        code: 'proposal_content_unavailable',
+        reason: `operation ${String(operation.ordinal)} (${operation.relPath}): the stored proposed content could not be read (digest ${digest}): ${detail}`,
+      };
+    }
+    const actualDigest = createHash('sha256').update(bytes).digest('hex');
+    if (actualDigest !== digest) {
+      return {
+        ok: false,
+        code: 'proposal_content_tampered',
+        reason: `operation ${String(operation.ordinal)} (${operation.relPath}): the stored content does not match the proposed identity digest (expected ${digest}, found ${actualDigest})`,
+      };
+    }
+    if (typeof proposed.size === 'number' && proposed.size !== bytes.byteLength) {
+      return {
+        ok: false,
+        code: 'proposal_content_tampered',
+        reason: `operation ${String(operation.ordinal)} (${operation.relPath}): the stored content size ${String(bytes.byteLength)} does not match the proposed identity size ${String(proposed.size)}`,
+      };
+    }
+    const text = bytes.toString('utf8');
+    if (!Buffer.from(text, 'utf8').equals(bytes)) {
+      return {
+        ok: false,
+        code: 'proposal_content_tampered',
+        reason: `operation ${String(operation.ordinal)} (${operation.relPath}): the stored content is not valid UTF-8 text`,
+      };
+    }
+    contentTotalBytes += bytes.byteLength;
+    if (contentTotalBytes > REVIEW_PROPOSAL_CONTENT_LIMIT_BYTES) {
+      return {
+        ok: false,
+        code: 'proposal_content_too_large',
+        reason:
+          `the proposed content exceeds the ${String(REVIEW_PROPOSAL_CONTENT_LIMIT_BYTES)}-byte delivery bound ` +
+          `(operation ${String(operation.ordinal)}: ${operation.relPath}, ${String(bytes.byteLength)} bytes; ` +
+          `running total ${String(contentTotalBytes)}) — split the proposal so the reviewer receives the complete, bounded content`,
+      };
+    }
+    entry.changeKind = base === null || base.kind === 'absent' ? 'create' : 'change';
+    entry.proposedContent = text;
+    entry.proposedContentDigest = digest;
+    entry.proposedContentSize = bytes.byteLength;
+    operationEntries.push(entry);
+  }
+
+  return {
+    ok: true,
+    context: JSON.stringify({
+      run: { id: run.id, state: run.state, goal: run.goal },
+      proposal: {
+        id: proposal.id,
+        proposalDigest: proposal.proposalDigest,
+        baseDigest: proposal.baseDigest,
+        planRevisionId: proposal.planRevisionId,
+        status: proposal.status,
+        analysisResult: analysis,
+      },
+      proposalContentNote: PROPOSAL_CONTENT_NOTE,
+      operations: operationEntries,
+      recordedChecks: checks.map((check) => ({
+        id: check.id,
+        checkKind: check.checkKind,
+        observedStatus: check.observedStatus,
+        observedDetail: check.observedDetail === null ? null : JSON.parse(check.observedDetail),
+        source: check.source,
+      })),
+    }),
+  };
+}
+
+/**
+ * P1-2: the invocation is no longer the run's ACTIVE claim (it was
+ * cancelled or replaced during an await). In this state the dispatch must
+ * NEVER transmit proposal data and NEVER rewrite terminal state — the
+ * result is 'not-applied' with the terminal status the store already
+ * recorded. Returns undefined while the claim is still active.
+ */
+function lapsedClaim(
+  app: AppDatabase,
+  runId: number,
+  invocationId: string,
+):
+  | {
+      terminalStatus: ReviewerInvocationStatus;
+      code: 'cancelled_during_call' | 'replaced_during_call';
+      reason: string;
+    }
+  | undefined {
+  const active = getActiveReviewerInvocation(app, runId);
+  if (active?.id === invocationId) {
+    return undefined;
+  }
+  const terminal = getReviewerInvocation(app, invocationId);
+  const cancelled = terminal.status === 'cancelled';
+  return {
+    terminalStatus: terminal.status,
+    code: cancelled ? 'cancelled_during_call' : 'replaced_during_call',
+    reason: cancelled
+      ? 'the invocation was cancelled during the call — the late response is not applied'
+      : 'the invocation was replaced during the call — the late response is not applied',
+  };
+}
+
+/** The not-applied result shape shared by every post-terminal stop point. */
+function notAppliedResult(
+  invocation: ReviewerInvocationRecord,
+  lapsed: { terminalStatus: ReviewerInvocationStatus; code: string; reason: string },
+): ReviewDispatchResult {
+  return {
+    status: 'not-applied',
+    applied: false,
+    invocation: { ...invocation, status: lapsed.terminalStatus },
+    failureCode: lapsed.code,
+    failureReason: lapsed.reason,
+  };
+}
+
+/** The settings/policy revalidation outcome (P1-3). */
+type SettingsRevalidation =
+  | { ok: true; settings: ProviderSettings }
+  | { ok: false; code: 'settings_drifted' | 'policy_revoked'; reason: string };
+
+/**
+ * P1-3: revalidate the AUTHORITATIVE settings against the invocation's
+ * claim — immediately before transmission AND before applying a result.
+ * The settings revision must be unchanged, the reviewer route must still
+ * resolve to the claimed alias, and a local-only task must still be
+ * allowed by the CURRENT policy. A save-path change bumps the revision;
+ * hand-edited drift (same revision) is caught by the route/policy
+ * re-resolution. Fail closed on any drift — never transmit or apply on
+ * settings that changed under the invocation.
+ */
+function revalidateSettingsForDispatch(
+  app: AppDatabase,
+  invocation: ReviewerInvocationRecord,
+  localOnly: boolean,
+): SettingsRevalidation {
+  const fresh = loadProviderSettings(app);
+  if (fresh === null) {
+    return {
+      ok: false,
+      code: 'settings_drifted',
+      reason: 'the provider settings were removed during the invocation — nothing is applied on stale settings',
+    };
+  }
+  if (fresh.revision !== invocation.settingsRevision) {
+    return {
+      ok: false,
+      code: 'settings_drifted',
+      reason:
+        `the provider settings changed during the invocation ` +
+        `(revision ${String(invocation.settingsRevision)} -> ${String(fresh.revision)}) — ` +
+        'nothing is transmitted or applied on stale settings',
+    };
+  }
+  let freshRoute;
+  try {
+    freshRoute = resolveModelRouteForRole(fresh, 'reviewer');
+  } catch (error) {
+    return {
+      ok: false,
+      code: 'settings_drifted',
+      reason: `the reviewer route no longer resolves under the current settings (hand-edited drift): ${error instanceof Error ? error.message : String(error)}`,
+    };
+  }
+  if (freshRoute.alias !== invocation.routeAlias) {
+    return {
+      ok: false,
+      code: 'settings_drifted',
+      reason: `the reviewer route changed during the invocation (alias ${invocation.routeAlias} -> ${freshRoute.alias}) — nothing is transmitted or applied on stale settings`,
+    };
+  }
+  if (localOnly === true) {
+    const evaluation = evaluateLocalOnlyRoute(fresh, 'reviewer');
+    if (!evaluation.allowed) {
+      return {
+        ok: false,
+        code: 'policy_revoked',
+        reason: `the local-only policy no longer allows the reviewer route: ${evaluation.reason ?? 'denied'}`,
+      };
+    }
+  }
+  return { ok: true, settings: fresh };
+}
+
+/**
+ * The auditable probe-evidence snapshot persisted with the invocation's
+ * terminal state (completion OR recorded denial). P2-4: the capability
+ * evidence is the REVIEWER ALIAS's own probe results — the report's
+ * headline checks reflect the DEFAULT model and are recorded separately,
+ * clearly labelled, never as the reviewer's capability. The fixed
+ * PROVIDER_ROLES vocabulary always carries a reviewer gate; a report
+ * without one is corruption and fails closed with synthetic denial
+ * evidence (the evidence is never empty).
+ */
+function buildProbeEvidence(
+  report: ProbeReport,
+  settingsRevision: number,
+  roleGate: ProbeRoleGate | undefined,
+): string {
+  const gate: ProbeRoleGate =
+    roleGate ??
+    ({
+      role: 'reviewer',
+      alias: 'unknown',
+      classification: 'unknown',
+      aliasAvailable: false,
+      localOnlyAllowed: false,
+      permitted: false,
+      denialReason: 'the probe report carried no reviewer role gate',
+    } satisfies ProbeRoleGate);
+  return JSON.stringify({
+    probedAt: report.probedAt,
+    endpoint: report.endpoint,
+    settingsRevision,
+    roleAlias: gate.alias,
+    classification: gate.classification,
+    aliasAvailable: gate.aliasAvailable,
+    localOnlyAllowed: gate.localOnlyAllowed,
+    permitted: gate.permitted,
+    ...(gate.denialReason === undefined ? {} : { denialReason: gate.denialReason }),
+    ...(gate.aliasCapabilities === undefined
+      ? {}
+      : {
+          capabilityEvidence: {
+            toolCalling: {
+              id: gate.aliasCapabilities.toolCalling.id,
+              status: gate.aliasCapabilities.toolCalling.status,
+              detail: gate.aliasCapabilities.toolCalling.detail,
+            },
+            structuredOutput: {
+              id: gate.aliasCapabilities.structuredOutput.id,
+              status: gate.aliasCapabilities.structuredOutput.status,
+              detail: gate.aliasCapabilities.structuredOutput.detail,
+            },
+          },
+        }),
+    defaultModelChecks: report.checks.map((check) => ({ id: check.id, status: check.status })),
   });
 }
 
@@ -241,6 +632,13 @@ export async function dispatchReviewerReview(
     report = await probeProvider(settings, deps.probeDeps ?? {});
   } catch (error) {
     const reason = error instanceof Error ? error.message : String(error);
+    // P1-2: the invocation may have lapsed during the probe — a terminal
+    // invocation is NEVER rewritten; report not-applied instead of
+    // conflicting with the terminal state.
+    const lapsed = lapsedClaim(app, runId, invocation.id);
+    if (lapsed !== undefined) {
+      return notAppliedResult(invocation, lapsed);
+    }
     const failed = failReviewerInvocation(
       app,
       invocation.id,
@@ -255,7 +653,44 @@ export async function dispatchReviewerReview(
       failureReason: failed.failureReason,
     };
   }
+
+  // P1-2: recheck the claim at the async boundary — a cancellation during
+  // the probe must stop the flow BEFORE any proposal data is transmitted
+  // (and a replacement dispatch must never overlap the old flow).
+  const lapsed = lapsedClaim(app, runId, invocation.id);
+  if (lapsed !== undefined) {
+    return notAppliedResult(invocation, lapsed);
+  }
+  // P1-2: the run must still be reviewing to transmit at all. The claim is
+  // still active here — record the stale failure, do NOT send.
+  const preSendRun = getRun(app, runId);
+  if (preSendRun?.state !== 'reviewing') {
+    const failed = failReviewerInvocation(
+      app,
+      invocation.id,
+      {
+        code: 'stale',
+        reason: `the run left reviewing during the invocation (state: ${preSendRun?.state ?? 'unknown'}) — no proposal data was transmitted`,
+      },
+      failDeps,
+    );
+    return {
+      status: 'failed',
+      applied: false,
+      invocation: failed,
+      failureCode: 'stale',
+      failureReason: failed.failureReason,
+    };
+  }
+
   const roleGate = report.roles.find((gate) => gate.role === 'reviewer');
+  // Auditable probe-evidence snapshot (persisted with the terminal state —
+  // completion OR recorded denial). P2-4: the capability evidence is the
+  // REVIEWER ALIAS's own probe results (roleGate.aliasCapabilities); the
+  // report's headline checks reflect the DEFAULT model and are recorded
+  // separately, clearly labelled — they never substantiate the reviewer's
+  // capability on an override.
+  const probeEvidence = buildProbeEvidence(report, settings.revision, roleGate);
   if (!roleGate?.permitted) {
     const infrastructureFailed = report.checks.some(
       (check) => INFRASTRUCTURE_CHECK_IDS.has(check.id) && check.status !== 'supported',
@@ -263,7 +698,13 @@ export async function dispatchReviewerReview(
     const code = infrastructureFailed ? 'provider_error' : 'capability_denied';
     const reason =
       roleGate?.denialReason ?? 'the reviewer role gate did not resolve to a permitted route';
-    const failed = failReviewerInvocation(app, invocation.id, { code, reason }, failDeps);
+    // The denial is RECORDED with its own auditable evidence (P2-4).
+    const failed = failReviewerInvocation(
+      app,
+      invocation.id,
+      { code, reason, probeEvidence },
+      failDeps,
+    );
     return {
       status: 'failed',
       applied: false,
@@ -272,36 +713,68 @@ export async function dispatchReviewerReview(
       failureReason: failed.failureReason,
     };
   }
-  // Auditable probe-evidence snapshot (persisted with the terminal state).
-  const probeEvidence = JSON.stringify({
-    probedAt: report.probedAt,
-    endpoint: report.endpoint,
-    roleAlias: roleGate.alias,
-    classification: roleGate.classification,
-    localOnlyAllowed: roleGate.localOnlyAllowed,
-    checks: report.checks.map((check) => ({ id: check.id, status: check.status })),
-  });
+
+  // P1-3: revalidate the AUTHORITATIVE settings immediately before
+  // transmission — the probe awaited external time; settings/policy drift
+  // during the wait must stop the transmission (fail closed, recorded).
+  const transmission = revalidateSettingsForDispatch(app, invocation, input.localOnly === true);
+  if (!transmission.ok) {
+    const failed = failReviewerInvocation(
+      app,
+      invocation.id,
+      { code: transmission.code, reason: transmission.reason, probeEvidence },
+      failDeps,
+    );
+    return {
+      status: 'failed',
+      applied: false,
+      invocation: failed,
+      failureCode: transmission.code,
+      failureReason: failed.failureReason,
+    };
+  }
+
+  // P1-1: build the reviewer context WITH the digest-verified proposed
+  // content. Any delivery problem fails the invocation closed — the
+  // reviewer is never sent identities alone, and nothing partial is sent.
+  const built = buildReviewerContext(
+    app,
+    run,
+    candidate,
+    listChecks(app, candidate.id),
+    listProposalOperations(app, candidate.id),
+    deps.privateDataDir,
+  );
+  if (!built.ok) {
+    const failed = failReviewerInvocation(
+      app,
+      invocation.id,
+      { code: built.code, reason: built.reason },
+      failDeps,
+    );
+    return {
+      status: 'failed',
+      applied: false,
+      invocation: failed,
+      failureCode: built.code,
+      failureReason: failed.failureReason,
+    };
+  }
 
   // --- Phase 4: the role call (READ-ONLY context; JSON mode; the
   // reviewer has no tools and the response schema has no action
   // surface). Provider errors are recorded failures, never findings.
+  // P1-2: the catch rechecks the claim first — a late provider error on
+  // a lapsed invocation is not-applied, never a terminal-state conflict.
   let content: string;
   try {
     const call = await callRole(
-      settings,
+      transmission.settings,
       'reviewer',
       {
         messages: [
           { role: 'system', content: reviewerSystemPrompt() },
-          {
-            role: 'user',
-            content: buildReviewerContext(
-              run,
-              candidate,
-              listChecks(app, candidate.id),
-              listProposalOperations(app, candidate.id),
-            ),
-          },
+          { role: 'user', content: built.context },
         ],
         jsonMode: true,
         ...(input.localOnly === true ? { localOnly: true } : {}),
@@ -311,6 +784,10 @@ export async function dispatchReviewerReview(
     content = call.content;
   } catch (error) {
     const reason = error instanceof Error ? error.message : String(error);
+    const lapsedAfterCall = lapsedClaim(app, runId, invocation.id);
+    if (lapsedAfterCall !== undefined) {
+      return notAppliedResult(invocation, lapsedAfterCall);
+    }
     const failed = failReviewerInvocation(
       app,
       invocation.id,
@@ -330,24 +807,12 @@ export async function dispatchReviewerReview(
   // cancellation or a state change is NEVER applied and NEVER revives
   // the invocation.
   return withWriteTransaction(app, () => {
-    const current = getActiveReviewerInvocation(app, runId);
-    if (current?.id !== invocation.id) {
-      // Cancelled (or replaced) during the call: record nothing, advance
-      // nothing. The invocation stays terminal (cancelled).
-      // The invocation always exists here (there is no deletion path),
-      // so read it through the typed getter — its terminal status decides
-      // the failure code.
-      const terminal = getReviewerInvocation(app, invocation.id);
-      const cancelled = terminal.status === 'cancelled';
-      return {
-        status: 'not-applied' as const,
-        applied: false,
-        invocation: { ...invocation, status: terminal.status },
-        failureCode: cancelled ? 'cancelled_during_call' : 'replaced_during_call',
-        failureReason: cancelled
-          ? 'the invocation was cancelled during the call — the late response is not applied'
-          : 'the invocation was replaced during the call — the late response is not applied',
-      };
+    // P1-2: the claim may have lapsed during the call (cancelled or
+    // replaced) — record nothing, advance nothing; the invocation stays
+    // terminal and is never rewritten.
+    const lapsed = lapsedClaim(app, runId, invocation.id);
+    if (lapsed !== undefined) {
+      return notAppliedResult(invocation, lapsed);
     }
     const liveRun = getRun(app, runId);
     if (liveRun?.state !== 'reviewing') {
@@ -367,6 +832,58 @@ export async function dispatchReviewerReview(
         applied: false,
         invocation: failed,
         failureCode: 'stale',
+        failureReason: failed.failureReason,
+      };
+    }
+    // P2-5: the bound candidate must STILL be the run's CURRENT candidate
+    // (identity + digest + plan revision). A new proposal assembled during
+    // the call blocks the stale completion — the invocation fails WITHOUT
+    // advancing the run (the acceptance query's latest-proposal gate is
+    // not a substitute for preventing the stale transition here).
+    const currentProposals = listProposals(app, { runId });
+    const currentCandidate = currentProposals[currentProposals.length - 1];
+    if (
+      currentCandidate?.id !== invocation.proposalId ||
+      currentCandidate?.proposalDigest !== invocation.proposalDigest ||
+      currentCandidate?.planRevisionId !== invocation.planRevisionId
+    ) {
+      const failed = failReviewerInvocation(
+        app,
+        invocation.id,
+        {
+          code: 'stale_candidate',
+          reason:
+            `the run's current candidate proposal changed during the invocation ` +
+            `(bound: ${invocation.proposalId}@${invocation.proposalDigest.slice(0, 12)}; ` +
+            `current: ${currentCandidate === undefined ? 'none' : `${currentCandidate.id}@${currentCandidate.proposalDigest.slice(0, 12)}`}) — ` +
+            'the late response is not applied',
+        },
+        failDeps,
+      );
+      return {
+        status: 'failed' as const,
+        applied: false,
+        invocation: failed,
+        failureCode: 'stale_candidate',
+        failureReason: failed.failureReason,
+      };
+    }
+    // P1-3: revalidate the settings/policy BEFORE applying the result —
+    // the role call awaited external time; drift during the call must not
+    // confer acceptance on stale settings.
+    const applyGate = revalidateSettingsForDispatch(app, invocation, input.localOnly === true);
+    if (!applyGate.ok) {
+      const failed = failReviewerInvocation(
+        app,
+        invocation.id,
+        { code: applyGate.code, reason: applyGate.reason },
+        failDeps,
+      );
+      return {
+        status: 'failed' as const,
+        applied: false,
+        invocation: failed,
+        failureCode: applyGate.code,
         failureReason: failed.failureReason,
       };
     }

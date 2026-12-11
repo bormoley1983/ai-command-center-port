@@ -347,6 +347,83 @@ describe('structured-output + role-override probing (F3 review P2)', () => {
     expect(reviewer?.denialReason).toContain('provider check');
     expect(report.allRolesPermitted).toBe(false);
   });
+
+  it('exposes the ALIAS-OWN capability evidence on each role gate (F5-1 review P2-4)', async () => {
+    // The persisted evidence behind a role decision must be the role
+    // ALIAS's own probe results — the report's headline checks reflect
+    // the DEFAULT model and never substantiate an override.
+    const report = await probeProvider(
+      settings('https://example.invalid', {
+        models: [
+          { alias: 'fake-local', classification: 'local', operatorConfirmedLocal: true },
+          { alias: 'weak-model', classification: 'local', operatorConfirmedLocal: true },
+        ],
+        roleOverrides: { reviewer: 'weak-model' },
+      }),
+      {
+        fetchImpl: routedFetch(['fake-local', 'weak-model'], (model, wantsJson) =>
+          model === 'weak-model' && wantsJson
+            ? completion('plain text from the weak model')
+            : completion(wantsJson ? '{"ok":true}' : 'ok'),
+        ),
+      },
+    );
+    // The default-model gates carry the DEFAULT alias's own results...
+    const coordinator = gateOf(report, 'coordinator');
+    expect(coordinator?.aliasCapabilities?.toolCalling.status).toBe('supported');
+    expect(coordinator?.aliasCapabilities?.structuredOutput.status).toBe('supported');
+    // ...the reviewer gate carries the OVERRIDE alias's own results —
+    // structured-output unsupported (it ignores JSON mode), which is
+    // exactly why the gate denies.
+    const reviewer = gateOf(report, 'reviewer');
+    expect(reviewer?.aliasCapabilities?.toolCalling.status).toBe('supported');
+    expect(reviewer?.aliasCapabilities?.structuredOutput.status).toBe('unsupported');
+    expect(reviewer?.aliasCapabilities?.structuredOutput.detail).toContain('plain text');
+  });
+
+  it('the headline checks stay the DEFAULT model even when an override is permitted', async () => {
+    // Mirror scenario: the DEFAULT model fails the capability probes but
+    // the reviewer override is capable — the reviewer gate permits on its
+    // OWN evidence while the headline checks report the default's failure.
+    const report = await probeProvider(
+      settings('https://example.invalid', {
+        models: [
+          { alias: 'fake-local', classification: 'local', operatorConfirmedLocal: true },
+          { alias: 'strong-reviewer', classification: 'local', operatorConfirmedLocal: true },
+        ],
+        roleOverrides: { reviewer: 'strong-reviewer' },
+      }),
+      {
+        fetchImpl: routedFetch(['fake-local', 'strong-reviewer'], (model, wantsJson) =>
+          model === 'fake-local'
+            ? completion('plain text from the weak default')
+            : completion(wantsJson ? '{"ok":true}' : 'ok'),
+        ),
+      },
+    );
+    // Headline capability checks = the DEFAULT model: its tool probe
+    // passes but its JSON-mode probe fails (plain text) — the headline
+    // never claims the override's capabilities.
+    expect(checkOf(report, 'tool-calling')?.status).toBe('supported');
+    expect(checkOf(report, 'structured-output')?.status).toBe('unsupported');
+    // The reviewer gate is permitted on the OVERRIDE's own evidence...
+    const reviewer = gateOf(report, 'reviewer');
+    expect(reviewer?.permitted).toBe(true);
+    expect(reviewer?.aliasCapabilities?.toolCalling.status).toBe('supported');
+    expect(reviewer?.aliasCapabilities?.structuredOutput.status).toBe('supported');
+    // ...and the default-model roles deny on their own.
+    expect(gateOf(report, 'coordinator')?.permitted).toBe(false);
+  });
+
+  it('aliasCapabilities is absent when capabilities were not probed', async () => {
+    // The models stage fails: no capability results exist for ANY alias.
+    const report = await probeProvider(settings('https://example.invalid'), {
+      fetchImpl: routedFetch([], () => completion('never reached')),
+    });
+    for (const gate of report.roles) {
+      expect(gate.aliasCapabilities).toBeUndefined();
+    }
+  });
 });
 
 describe('parseInvocationUsage', () => {

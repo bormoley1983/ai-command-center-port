@@ -314,11 +314,14 @@ export function completeReviewerInvocation(
 
 /** Fail an invocation with a typed code + reason (recorded denial /
  *  provider error / invalid output). Only from 'dispatched'; the failed
- *  event (with the causation link) is written atomically here. */
+ *  event (with the causation link) is written atomically here. When
+ *  `probeEvidence` is provided it is persisted WITH the failure — a
+ *  recorded capability denial carries its own auditable evidence
+ *  (F5-1 review P2-4). */
 export function failReviewerInvocation(
   app: AppDatabase,
   invocationId: string,
-  input: { code: string; reason: string },
+  input: { code: string; reason: string; probeEvidence?: string },
   deps: ReviewerInvocationDeps,
 ): ReviewerInvocationRecord {
   return withWriteTransaction(app, () => {
@@ -331,9 +334,9 @@ export function failReviewerInvocation(
     const now = (deps.now?.() ?? new Date()).toISOString();
     app
       .statement(
-        'UPDATE reviewer_invocations SET status = ?, failure_code = ?, failure_reason = ?, terminal_at = ? WHERE id = ?',
+        'UPDATE reviewer_invocations SET status = ?, failure_code = ?, failure_reason = ?, probe_evidence = COALESCE(?, probe_evidence), terminal_at = ? WHERE id = ?',
       )
-      .run('failed', input.code, input.reason, now, invocationId);
+      .run('failed', input.code, input.reason, input.probeEvidence ?? null, now, invocationId);
     appendEvent(
       app,
       {

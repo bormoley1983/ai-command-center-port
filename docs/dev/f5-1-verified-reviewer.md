@@ -1,9 +1,11 @@
 # F5-1 — Verified read-only reviewer: task record
 
-Status: implemented; all gates green at commit `42339450a84e98c73517e1c021c55b5a6fc34eda`
-(typecheck, lint, test 67 files / 1311 passed | 1 skipped, build, coverage — all 90
-production modules ≥90%, chromium E2E 13 passed, `git diff --check` clean).
-REVIEW_REQUEST emitted (flow request `30b622e8`); awaiting independent review.
+Status: review round 1 REMEDIATED — the reviewer's independent review
+(REVIEW_FAILED, request `811705e9`, at `d1bb366`) returned five implementation
+findings; all five are fixed with acceptance-derived regression tests (see
+"Review round 1 — remediation" below) and re-review is requested for the
+remediated head. Original implementation gates were green at
+`42339450a84e98c73517e1c021c55b5a6fc34eda`.
 Session continuity: [f5-session-handoff.md](f5-session-handoff.md).
 Branch: `feat/f5-0-baseline-contracts` (same branch/MR as F5-0 — PR #19 carries the
 accumulated F5-0 + F5-1 scope per the operator directive; see Delivery shape).
@@ -192,6 +194,127 @@ cycle + outage configuration). Inventory: `docs/dev/f5-0-baseline-inventory.md`
    256 KiB body cap fails closed (a provider-error invocation failure) rather
    than truncating what the reviewer sees. Pathological proposal sizes surface
    as recorded failures, not silent information loss.
+
+## Review round 1 — remediation (REVIEW_FAILED, request `811705e9`, at `d1bb366`)
+
+The reviewer's independent review of the delta `8870357..d1bb366` returned
+REVIEW_FAILED with five implementation findings plus QA gate results. All five
+findings are remediated below with acceptance-derived regression tests (TDD: the
+new tests were confirmed RED at the pre-fix head first). The QA gate failures
+were environment-specific and are diagnosed under "QA gate failures".
+
+### Findings and dispositions
+
+1. **P1 — Reviewer cannot inspect patch content** (the context carried
+   `analysisResult`, paths and base/proposed IDENTITY metadata only; the stored
+   proposed bytes were never delivered). **Fixed (P1-1):** the dispatch reads the
+   stored proposed content from the private content store, verifies it — sha256
+   against the recorded proposed identity, the recorded size, strict UTF-8 — and
+   delivers it per operation in the reviewer context with `changeKind`
+   (`create | change | delete | move | move-source | unspecified`),
+   `proposedContent`, `proposedContentDigest`, `proposedContentSize`. Delivery
+   problems fail the invocation closed with typed, actionable failures — the
+   reviewer is NEVER sent identities alone and nothing partial is ever sent:
+   - `proposal_content_unavailable` — the stored object is missing/unreadable or
+     the private content store is unavailable;
+   - `proposal_content_tampered` — digest or size mismatch, non-UTF-8 bytes, a
+     corrupt identity record, an unrecognized identity kind, or a file identity
+     without a valid sha256 digest;
+   - `proposal_content_too_large` — the total proposed content exceeds
+     `REVIEW_PROPOSAL_CONTENT_LIMIT_BYTES` (192 KiB; the role-call transport caps
+     at 256 KiB — the bound keeps identities/checks/contract inside it).
+   Moves carry no content (the content is unchanged by definition; the source
+   digest is never stored for moves); an 'absent' row whose path is a move source
+   is classified `move-source`; a path without a recorded proposed identity is
+   delivered as `unspecified` with an explicit reason (never silence).
+   **Base-content treatment (recorded decision):** base bytes are NOT held in the
+   private content store (F4.5 stores PROPOSED content content-addressed; base
+   identities are the recorded before-metadata — content digest where computed
+   within the write bound). The reviewer receives the exact digest-verified
+   proposed bytes plus the base identity and change kind, and the context carries
+   an explicit `proposalContentNote` stating this. A verified review therefore
+   always reflects content the reviewer actually received.
+2. **P1 — Cancellation during capability probing still sends review data and
+   permits overlapping external calls** (the probe await was followed directly by
+   the role call; probe/provider errors after cancellation called
+   `failReviewerInvocation` on a terminal record — a conflict). **Fixed (P1-2):**
+   every asynchronous boundary rechecks the active claim and the run state before
+   proposal data can be transmitted: after the probe, in the probe-error catch,
+   in the provider-error catch, and in finalize. A lapsed claim (cancelled or
+   replaced) yields `not-applied` (`cancelled_during_call` /
+   `replaced_during_call`) and NEVER rewrites terminal state. A run that left
+   `reviewing` during the probe fails the invocation `stale` WITHOUT
+   transmitting. Proposal data leaves the service only while the claim is active
+   and the run is `reviewing`; a cancelled flow can never overlap a replacement
+   dispatch with a transmission.
+3. **P1 — Policy/settings can change while the fresh probe runs** (the role call
+   used the settings captured at dispatch; finalize checked only the run state;
+   the acceptance query revalidates nothing). **Fixed (P1-3):**
+   `revalidateSettingsForDispatch` runs immediately BEFORE transmission and again
+   in finalize BEFORE applying the result: the settings revision must be
+   unchanged, the reviewer route must still resolve to the claimed alias, and a
+   local-only task must still be allowed by the CURRENT policy — hand-edited
+   same-revision drift is caught by the route/policy re-resolution. Fail-closed
+   recorded outcomes: `settings_drifted` (settings removed / revision changed /
+   route changed or unresolvable) and `policy_revoked`. The role call itself uses
+   the REVALIDATED settings. (Disposition: the acceptance query is NOT extended
+   to revalidate CURRENT settings — the verification chain binds the settings
+   revision at claim and revalidates at finalize, so a verified review records
+   the settings under which it was performed; later settings drift does not
+   retroactively invalidate a review that was validly performed. Recorded for
+   the reviewer's judgment.)
+4. **P2 — Persisted capability evidence is not the reviewer's per-alias
+   evidence** (the snapshot stored the report's headline checks — the DEFAULT
+   model's results — alongside the role alias). **Fixed (P2-4):**
+   `ProbeRoleGate.aliasCapabilities` exposes the role ALIAS's own probe results
+   (additive; the gate logic is unchanged — the existing both-capabilities rule
+   is retained as-is, per the approved G5 condition). The persisted
+   `probeEvidence` now carries `roleAlias`, `aliasAvailable`, `permitted`,
+   `classification`, `localOnlyAllowed`, `settingsRevision`, `endpoint`,
+   `probedAt`, `capabilityEvidence` (the alias's own tool-calling /
+   structured-output statuses + details) and `defaultModelChecks` — the headline
+   checks (default model) are recorded SEPARATELY, clearly labelled, never as the
+   reviewer's capability. Denials are now recorded WITH their evidence snapshot
+   (`failReviewerInvocation` persists `probeEvidence`).
+5. **P2 — A stale candidate can advance the run** (finalize rechecked only the
+   invocation and the run state; `recordVerifiedReview` compares against the
+   ORIGINAL proposal, not the run's current candidate). **Fixed (P2-5):** finalize
+   re-checks — atomically, inside the finalize transaction — that the bound
+   candidate is STILL the run's current candidate (id + digest + plan revision).
+   A new proposal assembled during the in-flight call (pause -> resume -> new
+   worker proposal, the original invocation never cancelled) fails the
+   invocation `stale_candidate` WITHOUT advancing the run. The acceptance
+   query's latest-proposal gate remains a second layer, not a substitute.
+
+### New failure-code vocabulary (recorded on the invocation)
+
+`proposal_content_unavailable`, `proposal_content_tampered`,
+`proposal_content_too_large`, `settings_drifted`, `policy_revoked`,
+`stale_candidate` — in addition to the existing `probe_error`, `provider_error`,
+`capability_denied`, `invalid_output`, `invalid_evidence`, `stale`.
+`cancelled_during_call` / `replaced_during_call` remain the not-applied codes
+(they never rewrite terminal state).
+
+### QA gate failures at `d1bb366` (reviewer run) — diagnosed, environment-specific
+
+The reviewer's isolated checkout failed `tests/unit/capabilities.test.ts:533`
+and `:571` (process-group probes reported `unsupported` where `supported` /
+`unproven` was expected) and its chromium e2e run did not finish (>1 min,
+interrupted). Both signatures match the reviewer's SANDBOX environment: the
+round-3 review already required a permission to "rerun the test suite outside
+the sandbox to verify Windows process-tree termination, which reported
+unsupported inside the sandbox" — the same process-group operations. In the
+developer worktree (normal Windows environment) the FULL suite — including
+these two tests — passes at the remediated head, and the F5-1 diff does not
+touch process-group code. The re-review request carries this diagnosis; the
+gates must still be re-verified by the reviewer (outside the sandbox) for a
+REVIEW_PASSED.
+
+### Gate evidence (remediated head)
+
+Recorded per review round in the re-review request (the gates re-run per round):
+typecheck, lint, test, build, test:coverage and chromium e2e at the exact
+remediated SHA, plus `git diff --check`.
 
 ## Test evidence (TDD)
 
