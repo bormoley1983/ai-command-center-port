@@ -72,6 +72,15 @@ export interface ProbeRoleGate {
   permitted: boolean;
   /** Why the role is not permitted (absent when permitted). */
   denialReason?: string;
+  /**
+   * The role ALIAS's OWN capability probe results (F5-1 review P2-4).
+   * The report's headline `checks` reflect the DEFAULT model; a role
+   * override is gated on ITS OWN alias's probes — the persisted evidence
+   * behind a role decision must be this alias's results, never the
+   * default model's headline. Absent when capabilities were not probed
+   * (e.g. the models stage failed or the alias failed resolution).
+   */
+  aliasCapabilities?: { toolCalling: ProbeCheck; structuredOutput: ProbeCheck };
 }
 
 export interface ProbeReport {
@@ -506,6 +515,14 @@ export async function probeProvider(
       localOnlyAllowed,
       permitted,
       ...(denialReason === undefined ? {} : { denialReason }),
+      ...(aliasCaps === undefined
+        ? {}
+        : {
+            aliasCapabilities: {
+              toolCalling: aliasCaps.toolCalling,
+              structuredOutput: aliasCaps.structuredOutput,
+            },
+          }),
     };
   });
 
