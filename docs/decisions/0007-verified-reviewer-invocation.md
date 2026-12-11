@@ -50,13 +50,24 @@ invocation, and every acceptance transition is conditioned on such a record.
   approved plan revision and the proposal digest recorded at dispatch.
   Completion re-verifies proposal identity and digest before any state
   advances; a stale result cannot advance the run.
-- **Acceptance gate.** An acceptance transition (the analysis-only acceptance
-  route and the acceptance decision) requires a verified review of the
-  current proposal digest. Without it the transition is refused with a typed
-  conflict and an actionable outcome (re-review or pause). Explicit
-  acceptance of an unresolved outcome under the cycle-cap policy is a user
-  decision bound to the digest with persisted consent; it does not confer
-  verified-review provenance and does not satisfy this gate by itself.
+- **Acceptance gate (outcome-aware).** An ordinary acceptance transition (the
+  analysis-only acceptance route and the acceptance decision) requires a
+  VERIFIED review whose outcome is `approved`, bound to the current proposal
+  digest. A verified review with any other outcome does NOT satisfy the gate:
+  a verified `changes_requested` review authorizes only a fix cycle (the run
+  returns to `executing` for a new proposal) or, once the cycle budget is
+  exhausted, the cap pause — never acceptance; a verified `rejected` review
+  NEVER authorizes acceptance by any ordinary or cycle-cap path (the proposal
+  is marked rejected and the run pauses for human intervention — plan
+  revision or a new attempt, not acceptance). Without a verified approved
+  review the transition is refused with a typed conflict and an actionable
+  outcome (re-review or pause). The single exception is the cycle-cap policy
+  path (ADR 0008): an explicit USER decision to accept an UNRESOLVED outcome
+  — available only at the cap, only for a verified `changes_requested` review
+  whose findings remain unresolved — recorded with digest-bound persisted
+  consent. That decision is not a review: it does not satisfy this gate, does
+  not confer verified-review provenance, and cannot be substituted by, or
+  taken in place of, an approved review.
 - **Legacy and in-flight records.** Existing review rows keep their data and
   remain visibly unverified (no invocation link). No migration may mark an
   existing record verified, backfill invocation data or delete history. Runs
