@@ -1,0 +1,77 @@
+# 0007. Verified reviewer invocation and review provenance
+
+Status: accepted as the F5-1 contract; implementation pending (F5-1).
+
+The F4 worker loop records reviews through `POST /api/v1/runs/:id/review`,
+which accepts a caller-supplied reviewer model, an optional caller-supplied
+invocation id, outcome, findings and observed check ids, and advances the run
+on approval. It verifies nothing: any authenticated session can submit an
+unverified "approved" review and reach acceptance
+([backlog P4](../backlog.md), [F4 evidence Known limits](../f4-workspace-evidence.md)).
+The technical specification requires that each finished proposal receives its
+own read-only review, that a separate reviewer can use the same model, and
+that evidence comes from recorded execution linked by ID. F5 must verify the
+reviewer invocation and its independence from the worker before a review can
+advance a run toward acceptance.
+
+Decision: reviews become verifiable only through a service-owned reviewer
+invocation, and every acceptance transition is conditioned on such a record.
+
+- **Service-owned invocation.** A new durable record (table from migration v15
+  onward; append-only registry rule) stores, per reviewer invocation: a
+  service-generated identity, the run, the approved plan revision, the
+  immutable proposal digest it was dispatched for, the resolved model route
+  (alias, classification, operator confirmation), the dispatch and terminal
+  times, the terminal status (dispatched/completed/failed/cancelled) and the
+  service instance identity. The caller never supplies invocation identity,
+  model, route or outcome; the dispatch is made by the service through the
+  existing role-call transport with role `reviewer`, using the configured
+  per-role route and the ordered permitted reviewer alternatives.
+- **One active invocation per role.** At most one non-terminal reviewer
+  invocation per run is allowed; a second dispatch while one is active is a
+  typed conflict. Cancellation (user request or outage handling) terminates
+  the invocation and prevents a late response from advancing state.
+- **Read-only enforcement at boundaries.** The reviewer invocation receives
+  read-only access to the proposal/diff and the recorded checks. Role
+  restrictions are enforced at dispatch and at tool boundaries (the reviewer
+  has no write or command tool), not only in prompts. Provider content, file
+  content and evidence references are treated as untrusted.
+- **Structured, versioned, bounded response.** The reviewer response is
+  validated as untrusted output at the dispatch boundary: a schema version;
+  outcome (approved | changes_requested | rejected); findings with a severity
+  enum, bounded message and bounded evidence references; observed check
+  references that must match recorded check IDs of the proposal; bounded
+  limitations and suggested corrections. Malformed output, unknown or
+  mismatched check IDs and results for a stale proposal digest are rejected;
+  a provider error is recorded as an invocation failure, never as a finding.
+  Observed checks (server-recorded, linked by ID) remain distinct from
+  reviewer claims (reviewer text).
+- **Binding.** A review record links its invocation; the invocation binds run,
+  approved plan revision and the proposal digest recorded at dispatch.
+  Completion re-verifies proposal identity and digest before any state
+  advances; a stale result cannot advance the run.
+- **Acceptance gate.** An acceptance transition (the analysis-only acceptance
+  route and the acceptance decision) requires a verified review of the
+  current proposal digest. Without it the transition is refused with a typed
+  conflict and an actionable outcome (re-review or pause). Explicit
+  acceptance of an unresolved outcome under the cycle-cap policy is a user
+  decision bound to the digest with persisted consent; it does not confer
+  verified-review provenance and does not satisfy this gate by itself.
+- **Legacy and in-flight records.** Existing review rows keep their data and
+  remain visibly unverified (no invocation link). No migration may mark an
+  existing record verified, backfill invocation data or delete history. Runs
+  in flight whose only reviews are unverified cannot advance to acceptance;
+  the safe transition is re-review under the new mechanism or an actionable
+  pause.
+- **Restart.** An uncertain external invocation is never assumed completed
+  and never blindly replayed: on restart, a non-terminal invocation with
+  uncertain effects pauses with its evidence (the F4 fail-closed pattern)
+  rather than advancing the run.
+
+Consequences: the F4 worker review endpoint's open, caller-supplied form
+cannot remain a live path to acceptance after F5-1; it is constrained to the
+verified mechanism (or removed in favor of service-dispatched invocation
+completion). Existing functionality stays usable: unverified history remains
+readable, runs pause instead of accepting on unverified reviews. This ADR
+settles the contract only; F5-1 implements it with acceptance-derived tests,
+and F5-2/F5-3 build on it (cycle decisions, outage retries).
