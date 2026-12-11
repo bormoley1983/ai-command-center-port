@@ -1365,9 +1365,10 @@ export function listIncompleteRevisionCommands(
  *
  * A command is returned when ALL of these hold for the revision:
  *   - it has a granted approval whose grant (granted_decision_id) was
- *     single-use claimed by an operation that is NOT a natural, observed
- *     completion (a launch failure 'failed' or an interruption 'terminated'
- *     / not-yet-finished);
+ *     single-use claimed by an operation that is DEFINITIVELY FINISHED but
+ *     NOT a natural, observed completion — a launch failure ('failed'), an
+ *     interruption ('completed' + reconciliation_status 'terminated'/NULL),
+ *     or a reconciliation ('reconciled');
  *   - it has NO granted approval whose grant is unclaimed (awaiting
  *     execution) or cleanly executed (a fresh grant supersedes the failed
  *     attempt — nothing to re-request);
@@ -1377,6 +1378,22 @@ export function listIncompleteRevisionCommands(
  * gate refuses a proposal while a command is incomplete, and this read lets
  * the worker drive the recovery (fresh approval → clean execution) instead
  * of dead-locking. Revision-scoped, like the other command reads.
+ *
+ * Two Codex round-4 corrections to the "finished but not observed" test:
+ *   - P1 (concurrency): a LIVE operation ('intent' / 'started' — the command
+ *     is still running or about to) must NOT trigger reapproval. Treating it
+ *     as finished would let a concurrent worker request a fresh grant while
+ *     the original command is still running, allowing a SECOND execution
+ *     before the first outcome is known. Only DEFINITIVELY FINISHED
+ *     operations ('completed' / 'failed' / 'reconciled') are eligible.
+ *   - P2 (SQL NULL): `NOT (status='completed' AND reconciliation_status=
+ *     'observed')` evaluates to NULL — not TRUE — when status='completed'
+ *     and reconciliation_status IS NULL, so the row was NOT selected for
+ *     reapproval even though the gate (which requires ='observed') still
+ *     calls it incomplete: a dead-lock. The test is now written NULL-safe
+ *     (`status <> 'completed' OR reconciliation_status IS NOT 'observed'`),
+ *     so a completed operation with no recorded reconciliation is selected
+ *     for reapproval exactly like the gate treats it.
  */
 export function listReapprovalRequiredCommandIds(
   app: AppDatabase,
@@ -1390,14 +1407,26 @@ export function listReapprovalRequiredCommandIds(
         WHERE ca.run_id = ?
           AND ca.target_plan_revision = ?
           AND ca.status = 'granted'
-          -- This approval's grant was claimed by a NON-observed operation
-          -- (launch failure / interruption), so the attempt did not complete.
+          -- This approval's grant was claimed by an operation that is
+          -- DEFINITIVELY FINISHED but NOT a natural, observed completion.
+          -- Two guards, both required (Codex round 4):
+          --   P1: the operation must NOT be live ('intent'/'started' — still
+          --       running); a concurrent reapproval of a live command would
+          --       allow a second execution before its outcome is known.
+          --   P2: the "not observed" test is NULL-safe — a 'completed'
+          --       operation with reconciliation_status NULL must be selected
+          --       (the old NOT(... AND ...='observed') yielded NULL there,
+          --       skipping the row while the gate still blocked on it).
           AND EXISTS (
                 SELECT 1
                   FROM command_grant_claims c
                   JOIN operations o ON o.id = c.operation_id
                  WHERE c.decision_id = ca.granted_decision_id
-                   AND NOT (o.status = 'completed' AND o.reconciliation_status = 'observed')
+                   AND o.status NOT IN ('intent', 'started')
+                   AND (
+                         o.status <> 'completed'
+                         OR o.reconciliation_status IS NOT 'observed'
+                       )
               )
           -- ... and the command has NO fresh granted approval that is
           -- unclaimed (awaiting execution) or cleanly executed.

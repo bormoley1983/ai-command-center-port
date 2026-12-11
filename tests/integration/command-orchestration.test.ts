@@ -36,6 +36,7 @@ import {
   listIncompleteRevisionCommands,
   listPendingExecutionCommands,
   listPlanRevisions,
+  listReapprovalRequiredCommandIds,
   recordCommandApproval,
   recordDecision,
   resolveCommandApproval,
@@ -803,6 +804,202 @@ describe('requestNextCommandApproval — the worker command step (Gap 3)', () =>
 
     // The proposal gate now PASSES (the command is executed with a recorded
     // outcome): the worker submits the proposal.
+    const proposalResult = submitRunProposal(
+      app,
+      runId,
+      { analysisResult: { summary: 'done' } },
+      { actor: 'owner', now: DEPS.now },
+    );
+    expect(proposalResult.run.state).toBe('reviewing');
+    expect(getRun(app, runId)!.state).toBe('reviewing');
+  });
+
+  it('does NOT re-approve a command whose execution is still LIVE (started/intent) — a concurrent worker request must not start a second execution (Codex P1 round 4)', async () => {
+    // CMD_A is granted + its execution is LIVE: the operation is 'started'
+    // (the command is still running) + the grant is single-use claimed. A
+    // concurrent worker request must NOT re-approve it — that would allow a
+    // SECOND execution before the first outcome is known. Only DEFINITIVELY
+    // FINISHED attempts (completed/failed/reconciled) trigger reapproval.
+    seedPlan([{ id: CMD_A }]);
+    driveToExecuting();
+    const frozen = listPlanRevisions(app, runId).find((revision) => revision.frozen)!;
+    recordCommandApproval(
+      app,
+      { runId, commandId: CMD_A, display: displayFor(CMD_A), targetPlanRevision: frozen.revision },
+      DEPS,
+    );
+    const liveDecision = recordDecision(
+      app,
+      {
+        runId,
+        kind: 'command',
+        decision: 'grant',
+        expectedRunVersion: getRun(app, runId)!.stateVersion,
+        reason: 'explicit approval',
+        targetPlanRevision: frozen.revision,
+        grant: {
+          commandId: CMD_A,
+          executable: process.execPath,
+          arguments: [],
+          workingDirectory: '.',
+          effectivePolicy: 'contained',
+        },
+      },
+      DEPS,
+    );
+    resolveCommandApproval(app, runId, 'granted', DEPS, liveDecision.id);
+    // The execution is LIVE: the operation is 'started' (not finished) + the
+    // grant is single-use claimed.
+    const liveOp = recordOperationIntent(app, {
+      kind: 'command',
+      runId,
+      projectId,
+      planRevisionId: frozen.id,
+    });
+    app
+      .statement('UPDATE operations SET status = ?, started_at = ? WHERE id = ?')
+      .run('started', '2026-12-07T12:00:00.000Z', liveOp.id);
+    app
+      .statement(
+        'INSERT INTO command_grant_claims (decision_id, operation_id, run_id, plan_revision_id, payload_digest, claimed_at) VALUES (?, ?, ?, ?, ?, ?)',
+      )
+      .run(
+        liveDecision.id,
+        liveOp.id,
+        runId,
+        frozen.id,
+        'payload-digest',
+        '2026-12-07T12:00:00.000Z',
+      );
+
+    // The live operation is NOT re-approvable (Codex P1 round 4): a live
+    // (intent/started) command must not get a second execution while its
+    // outcome is unknown. (Contrast: a finished failed attempt IS
+    // re-approvable — the round-3 recovery test.)
+    expect(listReapprovalRequiredCommandIds(app, runId, frozen.revision)).toEqual([]);
+    // The worker walk does not re-request the live command either — the
+    // concurrent worker request is a no-op for this command.
+    const result = await requestNextCommandApproval(
+      app,
+      runId,
+      makeOrchDeps({ capabilities: fakeCapabilities() }),
+    );
+    expect(result).toEqual({ requested: false });
+    expect(getRun(app, runId)!.state).toBe('executing');
+  });
+
+  it('re-approves a command whose operation COMPLETED but recorded NO reconciliation status, and recovers it through the worker (Codex P2 round 4, SQL NULL)', async () => {
+    // A completed operation with reconciliation_status NULL: the old
+    // NOT(status='completed' AND reconciliation_status='observed') evaluated
+    // to SQL NULL (not TRUE), so the row was NOT selected for reapproval —
+    // while the proposal gate (which requires ='observed') still called it
+    // incomplete: a dead-lock. The NULL-safe test now selects it, and the
+    // worker recovers it through the normal flow.
+    seedPlan([{ id: CMD_A }]);
+    driveToExecuting();
+    const deps = workingDeps();
+    const ws = ensureRunWorkspace(app, runId, deps);
+    const canonicalWorkspace = realpathSync(ws.root);
+    const frozen = listPlanRevisions(app, runId).find((revision) => revision.frozen)!;
+    await requestCommandApproval(
+      app,
+      runId,
+      CMD_A,
+      { expectedStateVersion: getRun(app, runId)!.stateVersion },
+      deps,
+    );
+    applyDecision(
+      app,
+      {
+        runId,
+        kind: 'command',
+        decision: 'grant',
+        expectedRunVersion: getRun(app, runId)!.stateVersion,
+        reason: 'explicit approval',
+        targetPlanRevision: frozen.revision,
+        grant: {
+          commandId: CMD_A,
+          executable: CMD_A_DEF.executable,
+          arguments: CMD_A_DEF.args,
+          workingDirectory: canonicalWorkspace,
+          effectivePolicy: 'contained',
+        },
+      },
+      DEPS,
+    );
+    expect(getRun(app, runId)!.state).toBe('executing');
+    const stuckDecisionId = listCommandApprovals(app, runId).find(
+      (approval) => approval.status === 'granted',
+    )!.grantedDecisionId!;
+    // The operation COMPLETED but recorded NO reconciliation status (NULL):
+    // the gate treats it as incomplete (not 'observed'), and the NULL-safe
+    // reapproval read now selects it (the old test yielded SQL NULL here).
+    const completedOp = recordOperationIntent(app, {
+      kind: 'command',
+      runId,
+      projectId,
+      planRevisionId: frozen.id,
+    });
+    app
+      .statement('UPDATE operations SET status = ?, reconciliation_status = NULL WHERE id = ?')
+      .run('completed', completedOp.id);
+    app
+      .statement(
+        'INSERT INTO command_grant_claims (decision_id, operation_id, run_id, plan_revision_id, payload_digest, claimed_at) VALUES (?, ?, ?, ?, ?, ?)',
+      )
+      .run(
+        stuckDecisionId,
+        completedOp.id,
+        runId,
+        frozen.id,
+        'payload-digest',
+        '2026-12-07T12:00:00.000Z',
+      );
+
+    // The proposal gate still blocks (completed+NULL is not an observed
+    // completion) — but the worker can now recover it.
+    expect(() =>
+      submitRunProposal(
+        app,
+        runId,
+        { analysisResult: { summary: 'done' } },
+        { actor: 'owner', now: DEPS.now },
+      ),
+    ).toThrowError(expect.objectContaining({ statusCode: 400 }));
+
+    // THE FIX: the worker walk RE-REQUESTS CMD_A (the NULL-safe test selects
+    // the completed+NULL operation as "finished but not observed").
+    const result = await requestNextCommandApproval(app, runId, deps);
+    expect(result.requested).toBe(true);
+    expect(result.commandId).toBe(CMD_A);
+    expect(getRun(app, runId)!.state).toBe('awaiting_command_approval');
+
+    // Grant the fresh approval through the decision path + clean execution.
+    applyDecision(
+      app,
+      {
+        runId,
+        kind: 'command',
+        decision: 'grant',
+        expectedRunVersion: getRun(app, runId)!.stateVersion,
+        reason: 'explicit approval (recovery)',
+        targetPlanRevision: frozen.revision,
+        grant: {
+          commandId: CMD_A,
+          executable: CMD_A_DEF.executable,
+          arguments: CMD_A_DEF.args,
+          workingDirectory: canonicalWorkspace,
+          effectivePolicy: 'contained',
+        },
+      },
+      DEPS,
+    );
+    expect(getRun(app, runId)!.state).toBe('executing');
+    const execResult = await executeRunCommand(app, runId, CMD_A, {}, deps);
+    expect(execResult.process.exitCode).toBe(0);
+    expect(getOperation(app, execResult.operation.id).status).toBe('completed');
+
+    // The proposal gate now PASSES.
     const proposalResult = submitRunProposal(
       app,
       runId,
