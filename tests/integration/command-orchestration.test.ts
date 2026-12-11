@@ -64,7 +64,6 @@ import {
   requestCommandApproval,
   requestNextCommandApproval,
   submitRunProposal,
-  recordRunReview,
   acceptRunProposal,
   executeRunCommand,
   resetCommandOrchestrationCache,
@@ -72,6 +71,11 @@ import {
   type CommandOrchestrationDeps,
 } from '../../src/server/commands/orchestration.js';
 import { getProposal } from '../../src/server/proposals/store.js';
+import {
+  claimReviewerInvocation,
+  completeReviewerInvocation,
+  recordVerifiedReview,
+} from '../../src/server/review/invocations.js';
 
 let app: AppDatabase;
 let sandboxRoot: string;
@@ -1179,195 +1183,76 @@ describe('submitRunProposal — the worker proposal step', () => {
   });
 });
 
-describe('recordRunReview — the worker review step', () => {
-  /** Drive a run to `reviewing` with a proposal (analysis-only). */
-  function driveToReviewing(): void {
-    // Command-less plan: the review step is what this tests; the
-    // command-completion gate (finding #2) has its own tests.
-    seedPlan();
-    driveToExecuting();
-    submitRunProposal(
+describe('acceptRunProposal — the worker acceptance step (analysis-only)', () => {
+  /** F5-1: build the VERIFIED approved-review chain at the store level —
+   *  exactly what the service-owned dispatch module produces (claim ->
+   *  complete -> record with the link) — then apply the approved run
+   *  transition. awaiting_acceptance is only reachable through a verified
+   *  approved review now (ADR 0007 outcome-aware gate). */
+  function verifiedApprovedReview(proposalId: string): void {
+    const proposal = getProposal(app, proposalId);
+    const invocation = claimReviewerInvocation(
       app,
-      runId,
-      { analysisResult: { summary: 'done' } },
       {
-        actor: 'owner',
-        now: DEPS.now,
+        runId,
+        proposalId,
+        proposalDigest: proposal.proposalDigest,
+        planRevisionId: proposal.planRevisionId,
+        role: 'reviewer',
+        routeAlias: 'fake-local',
+        routeModel: 'fake-model',
+        routeClassification: 'local',
+        operatorConfirmedLocal: true,
+        settingsRevision: 0,
+        serviceInstance: 'test-instance',
       },
+      DEPS,
     );
-    expect(getRun(app, runId)!.state).toBe('reviewing');
-  }
-
-  it('approved records the review + moves the run to awaiting_acceptance', () => {
-    driveToReviewing();
-    const result = recordRunReview(
+    completeReviewerInvocation(
       app,
-      runId,
+      invocation.id,
+      { result: JSON.stringify({ outcome: 'approved' }) },
+      DEPS,
+    );
+    recordVerifiedReview(
+      app,
       {
-        reviewerModel: 'reviewer',
-        reviewerInvocationId: 'invocation-1',
+        proposalId,
+        invocationId: invocation.id,
         outcome: 'approved',
         findings: [],
         observedCheckIds: [],
-        limitations: { note: 'static review only' },
-        suggestedCorrections: [{ path: 'src/feature.ts', suggestion: 'rename' }],
       },
-      { actor: 'owner', now: DEPS.now },
+      DEPS,
     );
-    expect(result.review.outcome).toBe('approved');
-    // The optional fields flow through to the recorded review.
-    expect(result.review.reviewerInvocationId).toBe('invocation-1');
-    expect(result.proposal.runId).toBe(runId);
-    expect(result.run.state).toBe('awaiting_acceptance');
-    expect(getRun(app, runId)!.state).toBe('awaiting_acceptance');
-  });
-
-  it('changes_requested records the review + sends the run back to executing (fix cycle)', () => {
-    driveToReviewing();
-    const result = recordRunReview(
+    const run = getRun(app, runId)!;
+    transitionRun(
       app,
       runId,
       {
-        reviewerModel: 'reviewer',
-        outcome: 'changes_requested',
-        findings: [{ severity: 'warning', message: 'naming could improve' }],
-        observedCheckIds: [],
+        to: 'awaiting_acceptance',
+        expectedStateVersion: run.stateVersion,
+        reason: 'verified review approved',
       },
-      { actor: 'owner', now: DEPS.now },
+      DEPS,
     );
-    expect(result.review.outcome).toBe('changes_requested');
-    expect(result.run.state).toBe('executing');
-    expect(getRun(app, runId)!.state).toBe('executing');
-  });
+  }
 
-  it('rejected marks the proposal rejected + PAUSES the run (resume -> plan revision)', () => {
-    driveToReviewing();
-    const result = recordRunReview(
-      app,
-      runId,
-      { reviewerModel: 'reviewer', outcome: 'rejected', findings: [], observedCheckIds: [] },
-      { actor: 'owner', now: DEPS.now },
-    );
-    expect(result.review.outcome).toBe('rejected');
-    // The fail-closed pause: the run moves to paused on the EXISTING
-    // reviewing -> paused edge with the recorded resume target (the resume
-    // route transitions to it); no new terminal lifecycle edge is guessed.
-    expect(result.run.state).toBe('paused');
-    expect(result.run.resumeState).toBe('awaiting_plan_approval');
-    expect(getRun(app, runId)!.state).toBe('paused');
-    expect(getRun(app, runId)!.resumeState).toBe('awaiting_plan_approval');
-    // The proposal itself is marked rejected.
-    const proposal = getProposal(app, result.proposal.id);
-    expect(proposal.status).toBe('rejected');
-  });
-
-  it('changes_requested AT the cycle cap pauses the run instead of looping', () => {
-    // Command-less plan: the review-cycle budget is what this tests; the
-    // command-completion gate (finding #2) has its own tests.
-    seedPlan();
-    driveToExecuting();
-    // The review step reviews the run's LATEST proposal (listProposals
-    // orders by created_at, then id), so each fix-cycle proposal needs a
-    // DISTINCT created_at — an incrementing clock keeps them ordered the
-    // way real time would (a frozen clock would make "latest" ambiguous).
-    let tick = 0;
-    const nextNow = (): Date => new Date(Date.parse('2026-12-07T12:00:00.000Z') + tick++ * 60_000);
-    // Consume the full budget (REVIEW_CYCLE_LIMIT = 4) with four fix
-    // cycles: each assembles a proposal, reviews it changes_requested (the
-    // proposal -> changes_requested transition consumes one budget unit),
-    // and the run returns to executing for the next proposal.
-    for (let cycle = 0; cycle < 4; cycle += 1) {
-      submitRunProposal(
-        app,
-        runId,
-        { analysisResult: { summary: `done ${String(cycle)}` } },
-        { actor: 'owner', now: nextNow },
-      );
-      const review = recordRunReview(
-        app,
-        runId,
-        {
-          reviewerModel: 'reviewer',
-          outcome: 'changes_requested',
-          findings: [],
-          observedCheckIds: [],
-        },
-        { actor: 'owner', now: nextNow },
-      );
-      expect(review.run.state).toBe('executing');
-    }
-    // The budget is exhausted; the FIFTH changes_requested must PAUSE, not
-    // loop (the data layer would refuse changes_requested at the cap — the
-    // orchestration's pause option for that refusal).
-    submitRunProposal(
-      app,
-      runId,
-      { analysisResult: { summary: 'done 4' } },
-      { actor: 'owner', now: nextNow },
-    );
-    const result = recordRunReview(
-      app,
-      runId,
-      {
-        reviewerModel: 'reviewer',
-        outcome: 'changes_requested',
-        findings: [],
-        observedCheckIds: [],
-      },
-      { actor: 'owner', now: nextNow },
-    );
-    expect(result.run.state).toBe('paused');
-    expect(result.run.resumeState).toBe('awaiting_plan_approval');
-    expect(getRun(app, runId)!.state).toBe('paused');
-  });
-
-  it('refuses a run that is not reviewing (400)', () => {
-    seedPlan([{ id: CMD_A }]);
-    driveToExecuting();
-    // Executing (no proposal submitted) — the review step needs reviewing.
-    expect(() =>
-      recordRunReview(
-        app,
-        runId,
-        { reviewerModel: 'reviewer', outcome: 'approved', findings: [], observedCheckIds: [] },
-        { actor: 'owner' },
-      ),
-    ).toThrowError(expect.objectContaining({ statusCode: 400 }));
-  });
-
-  it('refuses an unknown run (404)', () => {
-    expect(() =>
-      recordRunReview(
-        app,
-        999,
-        { reviewerModel: 'reviewer', outcome: 'approved', findings: [], observedCheckIds: [] },
-        { actor: 'owner' },
-      ),
-    ).toThrowError(expect.objectContaining({ statusCode: 404 }));
-  });
-});
-
-describe('acceptRunProposal — the worker acceptance step (analysis-only)', () => {
   /** Drive a run to `awaiting_acceptance` (analysis-only) + return the proposal digest. */
   function driveToAccepting(): string {
     // Command-less plan: the acceptance step is what this tests; the
     // command-completion gate (finding #2) has its own tests.
     seedPlan();
     driveToExecuting();
-    submitRunProposal(
+    const proposal = submitRunProposal(
       app,
       runId,
       { analysisResult: { summary: 'done' } },
       { actor: 'owner', now: DEPS.now },
-    );
-    const review = recordRunReview(
-      app,
-      runId,
-      { reviewerModel: 'reviewer', outcome: 'approved', findings: [], observedCheckIds: [] },
-      { actor: 'owner', now: DEPS.now },
-    );
-    expect(review.run.state).toBe('awaiting_acceptance');
-    return review.proposal.proposalDigest;
+    ).proposal;
+    verifiedApprovedReview(proposal.id);
+    expect(getRun(app, runId)!.state).toBe('awaiting_acceptance');
+    return proposal.proposalDigest;
   }
 
   it('analysis-only acceptance moves the run to accepted', () => {
@@ -1426,19 +1311,14 @@ describe('acceptRunProposal — the worker acceptance step (analysis-only)', () 
     });
     recordOperationPaths(app, intent.id, [{ relPath: 'src/feature.ts' }]);
     // The proposal now carries the operation (no analysisResult needed).
-    submitRunProposal(app, runId, {}, { actor: 'owner', now: DEPS.now });
-    const review = recordRunReview(
-      app,
-      runId,
-      { reviewerModel: 'reviewer', outcome: 'approved', findings: [], observedCheckIds: [] },
-      { actor: 'owner', now: DEPS.now },
-    );
-    expect(review.run.state).toBe('awaiting_acceptance');
+    const proposal = submitRunProposal(app, runId, {}, { actor: 'owner', now: DEPS.now }).proposal;
+    verifiedApprovedReview(proposal.id);
+    expect(getRun(app, runId)!.state).toBe('awaiting_acceptance');
     expect(() =>
       acceptRunProposal(
         app,
         runId,
-        { proposalDigest: review.proposal.proposalDigest },
+        { proposalDigest: proposal.proposalDigest },
         { actor: 'owner' },
       ),
     ).toThrowError(expect.objectContaining({ statusCode: 400 }));

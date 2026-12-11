@@ -22,6 +22,7 @@ import type { ProviderError } from '../../src/server/provider/errors.js';
 import {
   addQuestion,
   createRun,
+  freezePlanRevision,
   getActiveCommandApproval,
   getPlanRevision,
   getRun,
@@ -30,6 +31,12 @@ import {
   transitionRun,
   type RunRecord,
 } from '../../src/server/runs/store.js';
+import { assembleProposal } from '../../src/server/proposals/store.js';
+import {
+  claimReviewerInvocation,
+  completeReviewerInvocation,
+  recordVerifiedReview,
+} from '../../src/server/review/invocations.js';
 import type { ResolvedCommandDisplay } from '../../src/server/commands/gate.js';
 import {
   answerRunQuestion,
@@ -153,8 +160,69 @@ function expectStatus(fn: () => unknown, statusCode: number): void {
 }
 
 describe('applyDecision — acceptance transitions (F5 orchestration surface)', () => {
+  /** F5-1: the acceptance decision is gated — it needs a proposal, and
+   *  `accept` requires the targetDigest + a VERIFIED approved review.
+   *  Build the frozen plan, the analysis-only proposal and the verified
+   *  chain at the store level (exactly what the dispatch module
+   *  produces). None of these steps transitions the run, so the drive
+   *  version counts below stay unchanged. */
+  function seedAcceptanceFixture(runId: number): { proposalDigest: string } {
+    const revision = savePlanRevision(
+      app,
+      {
+        runId,
+        plan: {
+          goal: 'feature',
+          steps: [],
+          roleAssignments: { coordinator: 'local', worker: 'local', reviewer: 'local' },
+          readScope: [],
+          commands: [],
+        },
+      },
+      DEPS,
+    );
+    freezePlanRevision(app, runId, revision.revision, DEPS);
+    const proposal = assembleProposal(app, { runId, analysisResult: { summary: 'done' } }, DEPS);
+    const invocation = claimReviewerInvocation(
+      app,
+      {
+        runId,
+        proposalId: proposal.id,
+        proposalDigest: proposal.proposalDigest,
+        planRevisionId: revision.id,
+        role: 'reviewer',
+        routeAlias: 'fake-local',
+        routeModel: 'fake-model',
+        routeClassification: 'local',
+        operatorConfirmedLocal: true,
+        settingsRevision: 0,
+        serviceInstance: 'test-instance',
+      },
+      DEPS,
+    );
+    completeReviewerInvocation(
+      app,
+      invocation.id,
+      { result: JSON.stringify({ outcome: 'approved' }) },
+      DEPS,
+    );
+    recordVerifiedReview(
+      app,
+      {
+        proposalId: proposal.id,
+        invocationId: invocation.id,
+        outcome: 'approved',
+        findings: [],
+        observedCheckIds: [],
+      },
+      DEPS,
+    );
+    return { proposalDigest: proposal.proposalDigest };
+  }
+
   it('accept moves awaiting_acceptance -> applying', () => {
     const runId = newRun();
+    const { proposalDigest } = seedAcceptanceFixture(runId);
     drive(
       runId,
       'planning',
@@ -165,7 +233,13 @@ describe('applyDecision — acceptance transitions (F5 orchestration surface)', 
     );
     const outcome = applyDecision(
       app,
-      { runId, kind: 'acceptance', decision: 'accept', expectedRunVersion: 6 },
+      {
+        runId,
+        kind: 'acceptance',
+        decision: 'accept',
+        expectedRunVersion: 6,
+        targetDigest: proposalDigest,
+      },
       DEPS,
     );
     expect(outcome.run.state).toBe('applying');
@@ -174,6 +248,7 @@ describe('applyDecision — acceptance transitions (F5 orchestration surface)', 
 
   it('reject moves awaiting_acceptance -> executing (new attempt)', () => {
     const runId = newRun();
+    seedAcceptanceFixture(runId);
     drive(
       runId,
       'planning',
