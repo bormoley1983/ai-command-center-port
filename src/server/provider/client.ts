@@ -104,19 +104,28 @@ export interface RoleCallDeps {
 }
 
 /**
- * The kind of a role-call TRANSPORT failure (F5-1 review round 3, P1). A
- * fetch rejection (any kind) means NO HTTP response was observed — the
- * remote provider may still be processing the request it received:
+ * The kind of a role-call TRANSPORT failure (F5-1 review round 3, P1 +
+ * round 4, P1). These are LOCAL settlements and are NEVER evidence of
+ * remote settlement — the dispatch records durable uncertainty instead of
+ * a terminal failure:
  * - 'local_abort': the caller signal aborted the request (operator
- *   cancellation);
- * - 'local_timeout': the call budget elapsed;
- * - 'request_failed': any other fetch rejection (network/DNS/etc.).
- * These are LOCAL settlements and are NEVER evidence of remote settlement —
- * the dispatch records durable uncertainty instead of a terminal failure.
- * Errors thrown AFTER a response was observed (auth/HTTP/parse) carry no
- * kind: the remote settled (the request completed at the protocol level).
+ *   cancellation) before any response was observed;
+ * - 'local_timeout': the call budget elapsed before any response was
+ *   observed;
+ * - 'request_failed': any other fetch rejection (network/DNS/etc.) — no
+ *   response was observed;
+ * - 'response_incomplete': response HEADERS were observed but the body
+ *   was NOT fully consumed (the body read failed — network/abort/timeout
+ *   — or a declared-oversize body was refused BEFORE consumption). fetch
+ *   resolves on response headers, not body completion: the provider may
+ *   still be processing/generating the response, so the outcome is
+ *   unconfirmed (round 4, P1 — header receipt is NOT remote settlement).
+ * Errors thrown AFTER a fully observed response (auth/HTTP status/parse/
+ * schema/post-read size) carry NO kind: the remote settled (the request
+ * completed at the protocol level) — terminal failures.
  */
-export type RoleCallFailureKind = 'local_abort' | 'local_timeout' | 'request_failed';
+export type RoleCallFailureKind =
+  'local_abort' | 'local_timeout' | 'request_failed' | 'response_incomplete';
 
 const roleCallFailureKinds = new WeakMap<object, RoleCallFailureKind>();
 
@@ -142,14 +151,23 @@ export function isProviderRole(value: string): value is ProviderRole {
   return (PROVIDER_ROLES as readonly string[]).includes(value);
 }
 
-/** Read a response body with a hard size bound (fail closed). */
+/** Read a response body with a hard size bound (fail closed).
+ *  Round 4 (P1): a DECLARED-oversize body is refused BEFORE consumption —
+ *  the provider may still be generating it (header receipt is NOT remote
+ *  settlement): the error is marked 'response_incomplete' so the dispatch
+ *  records durable uncertainty. A body that was FULLY read but exceeds the
+ *  bound is a completed observation (settled -> terminal, no kind). */
 async function readBounded(response: Response, maxBytes: number): Promise<string> {
   const declared = response.headers.get('content-length');
   if (declared !== null && Number(declared) > maxBytes) {
-    throw providerPayloadError(`response exceeds the ${String(maxBytes)}-byte bound`);
+    const error = providerPayloadError(`response exceeds the ${String(maxBytes)}-byte bound`);
+    // The body was never consumed — the remote may still be generating it.
+    roleCallFailureKinds.set(error, 'response_incomplete');
+    throw error;
   }
   const text = await response.text();
   if (text.length > maxBytes) {
+    // Fully read (settled) — a terminal observation, no kind.
     throw providerPayloadError(`response exceeds the ${String(maxBytes)}-byte bound`);
   }
   return text;
@@ -265,9 +283,19 @@ export async function callRole(
     text = await readBounded(response, MAX_ROLE_CALL_RESPONSE_BYTES);
   } catch (error) {
     if (error instanceof Error && error.name === 'ProviderError') {
+      // Declared-oversize (marked 'response_incomplete' — the body was
+      // never consumed) or fully-read-oversize (settled — no kind):
+      // rethrow unchanged.
       throw error;
     }
-    throw providerCallError('completion response could not be read');
+    // Round 4 (P1): the body read FAILED (network/abort/timeout during
+    // consumption). fetch resolved on response HEADERS — the body was NOT
+    // fully observed, so the remote may still be processing/generating the
+    // response. Mark the outcome incomplete (the dispatch records durable
+    // uncertainty) instead of an unclassified terminal error.
+    const thrown = providerCallError('completion response could not be read');
+    roleCallFailureKinds.set(thrown, 'response_incomplete');
+    throw thrown;
   }
 
   let parsedBody: unknown;

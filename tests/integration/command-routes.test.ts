@@ -58,11 +58,14 @@ import { saveProviderSettings } from '../../src/server/provider/settings.js';
 import { REVIEW_RESPONSE_SCHEMA_VERSION } from '../../src/server/review/response.js';
 import { getProposal, listProposals } from '../../src/server/proposals/store.js';
 import {
+  cancelReviewerInvocation,
   claimReviewerInvocation,
   completeReviewerInvocation,
   getActiveReviewerInvocation,
   listReviewerInvocations,
+  markUncertainReviewerInvocation,
   recordVerifiedReview,
+  requestReviewerCancellation,
 } from '../../src/server/review/invocations.js';
 
 const FLOOR = { n: CALIBRATION_LADDER[0]!, r: SCRYPT_R, p: SCRYPT_P };
@@ -998,14 +1001,18 @@ describe('POST /api/v1/runs/:id/review/cancel (F5-1 invocation cancellation)', (
       headers: mutationHeaders(jar, randomUUID()),
     });
     expect(cancelRes.statusCode).toBe(200);
-    expect((cancelRes.json() as { invocation: { status: string } }).invocation.status).toBe(
-      'cancelling',
-    );
+    const cancelBody = cancelRes.json() as { invocation: { id: string; status: string } };
+    expect(cancelBody.invocation.status).toBe('cancelling');
     // The DOCUMENTED, explicitly authorized recovery decision terminalizes.
+    // Round 4 (P2): the decision is BOUND to the invocation the operator
+    // reviewed (invocationId required).
     const abandonRes = await server.inject({
       method: 'POST',
       url: `/api/v1/runs/${String(runId)}/review/abandon`,
-      payload: { reason: 'operator accepted the remote uncertainty; re-review is safe' },
+      payload: {
+        reason: 'operator accepted the remote uncertainty; re-review is safe',
+        invocationId: cancelBody.invocation.id,
+      },
       headers: mutationHeaders(jar, randomUUID()),
     });
     expect(abandonRes.statusCode).toBe(200);
@@ -1033,7 +1040,7 @@ describe('POST /api/v1/runs/:id/review/cancel (F5-1 invocation cancellation)', (
     const res = await server.inject({
       method: 'POST',
       url: `/api/v1/runs/${String(runId)}/review/abandon`,
-      payload: { reason: 'nothing to decide' },
+      payload: { reason: 'nothing to decide', invocationId: randomUUID() },
       headers: mutationHeaders(jar, randomUUID()),
     });
     expect(res.statusCode).toBe(409);
@@ -1082,7 +1089,7 @@ describe('POST /api/v1/runs/:id/review/cancel (F5-1 invocation cancellation)', (
     const res = await server.inject({
       method: 'POST',
       url: '/api/v1/runs/999/review/abandon',
-      payload: { reason: 'nothing to decide' },
+      payload: { reason: 'nothing to decide', invocationId: randomUUID() },
       headers: mutationHeaders(jar, randomUUID()),
     });
     expect(res.statusCode).toBe(404);
@@ -1101,6 +1108,221 @@ describe('POST /api/v1/runs/:id/review/cancel (F5-1 invocation cancellation)', (
       headers: mutationHeaders(jar, randomUUID()),
     });
     expect(res.statusCode).toBe(400);
+    await server.close();
+  });
+
+  it('abandon: a stale decision (the reviewed invocation settled; a NEW one is uncertain) is refused — the new invocation is NOT abandoned (round 4, P2)', async () => {
+    await makeAccount();
+    const runId = setupExecutingRun([]);
+    const server = await buildServer();
+    const jar = await signIn(server);
+    const proposalRes = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/worker/proposal`,
+      payload: { analysisResult: { summary: 'done' } },
+      headers: mutationHeaders(jar, randomUUID()),
+    });
+    expect(proposalRes.statusCode).toBe(200);
+    const proposal = getProposal(
+      app,
+      (proposalRes.json() as { proposal: { id: string } }).proposal.id,
+    );
+    const claim = (serviceInstance: string): string =>
+      claimReviewerInvocation(
+        app,
+        {
+          runId,
+          proposalId: proposal.id,
+          proposalDigest: proposal.proposalDigest,
+          planRevisionId: proposal.planRevisionId,
+          role: 'reviewer',
+          routeAlias: 'fake-local',
+          routeModel: 'fake-model',
+          routeClassification: 'local',
+          operatorConfirmedLocal: true,
+          settingsRevision: 0,
+          serviceInstance,
+        },
+        DEPS,
+      ).id;
+
+    // Invocation A: the operator requested cancellation ('cancelling'),
+    // THEN it settled (observed response -> 'cancelled') after the operator
+    // prepared a decision against it; invocation B then becomes uncertain.
+    const invocationA = claim('instance-a');
+    requestReviewerCancellation(app, invocationA, DEPS);
+    cancelReviewerInvocation(app, invocationA, DEPS);
+    expect(getActiveReviewerInvocation(app, runId)).toBeUndefined();
+    const invocationB = claim('instance-b');
+    markUncertainReviewerInvocation(
+      app,
+      invocationB,
+      { localSettlementReason: 'local_timeout: test' },
+      DEPS,
+    );
+
+    // The STALE decision (targeting A) is REFUSED — B is NOT abandoned.
+    const staleRes = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/review/abandon`,
+      payload: {
+        reason: 'decision prepared against A before it settled',
+        invocationId: invocationA,
+      },
+      headers: mutationHeaders(jar, randomUUID()),
+    });
+    expect(staleRes.statusCode).toBe(409);
+    expect(
+      listReviewerInvocations(app, { runId }).find((row) => row.id === invocationB)?.status,
+    ).toBe('uncertain');
+
+    // The decision BOUND to B (the current barrier holder) succeeds.
+    const boundRes = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/review/abandon`,
+      payload: {
+        reason: 'decision bound to the current uncertain invocation',
+        invocationId: invocationB,
+      },
+      headers: mutationHeaders(jar, randomUUID()),
+    });
+    expect(boundRes.statusCode).toBe(200);
+    expect(
+      (boundRes.json() as { invocation: { id: string; status: string } }).invocation.status,
+    ).toBe('abandoned');
+    expect(getActiveReviewerInvocation(app, runId)).toBeUndefined();
+    await server.close();
+  });
+
+  it('abandon: a duplicate key with a CHANGED intent (different invocationId) conflicts (409) — never a silent replay against a different invocation (round 4, P2)', async () => {
+    await makeAccount();
+    const runId = setupExecutingRun([]);
+    const server = await buildServer();
+    const jar = await signIn(server);
+    const proposalRes = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/worker/proposal`,
+      payload: { analysisResult: { summary: 'done' } },
+      headers: mutationHeaders(jar, randomUUID()),
+    });
+    expect(proposalRes.statusCode).toBe(200);
+    const proposal = getProposal(
+      app,
+      (proposalRes.json() as { proposal: { id: string } }).proposal.id,
+    );
+    const invocationA = claimReviewerInvocation(
+      app,
+      {
+        runId,
+        proposalId: proposal.id,
+        proposalDigest: proposal.proposalDigest,
+        planRevisionId: proposal.planRevisionId,
+        role: 'reviewer',
+        routeAlias: 'fake-local',
+        routeModel: 'fake-model',
+        routeClassification: 'local',
+        operatorConfirmedLocal: true,
+        settingsRevision: 0,
+        serviceInstance: 'instance-a',
+      },
+      DEPS,
+    ).id;
+    requestReviewerCancellation(app, invocationA, DEPS);
+
+    const key = randomUUID();
+    const first = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/review/abandon`,
+      payload: { reason: 'first decision', invocationId: invocationA },
+      headers: mutationHeaders(jar, key),
+    });
+    expect(first.statusCode).toBe(200);
+    // Same key, DIFFERENT invocationId: the intent changed — a conflict,
+    // never a replay against a different invocation.
+    const changed = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/review/abandon`,
+      payload: { reason: 'first decision', invocationId: randomUUID() },
+      headers: mutationHeaders(jar, key),
+    });
+    expect(changed.statusCode).toBe(409);
+    // Same key, SAME intent: the original result replays (duplicate).
+    const replay = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/review/abandon`,
+      payload: { reason: 'first decision', invocationId: invocationA },
+      headers: mutationHeaders(jar, key),
+    });
+    expect(replay.statusCode).toBe(200);
+    expect((replay.json() as { duplicate: boolean }).duplicate).toBe(true);
+    await server.close();
+  });
+
+  it('the run detail exposes the cancelling/uncertain invocation — the recovery target stays visible after cancellation/uncertainty/restart (round 4, P2)', async () => {
+    await makeAccount();
+    const runId = setupExecutingRun([]);
+    const server = await buildServer();
+    const jar = await signIn(server);
+    const proposalRes = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/worker/proposal`,
+      payload: { analysisResult: { summary: 'done' } },
+      headers: mutationHeaders(jar, randomUUID()),
+    });
+    expect(proposalRes.statusCode).toBe(200);
+    const proposal = getProposal(
+      app,
+      (proposalRes.json() as { proposal: { id: string } }).proposal.id,
+    );
+    const invocation = claimReviewerInvocation(
+      app,
+      {
+        runId,
+        proposalId: proposal.id,
+        proposalDigest: proposal.proposalDigest,
+        planRevisionId: proposal.planRevisionId,
+        role: 'reviewer',
+        routeAlias: 'fake-local',
+        routeModel: 'fake-model',
+        routeClassification: 'local',
+        operatorConfirmedLocal: true,
+        settingsRevision: 0,
+        serviceInstance: 'test-instance',
+      },
+      DEPS,
+    );
+    // Cancellation requested: the recovery target ('cancelling') stays
+    // visible in the run detail (a dispatched-only view made it vanish).
+    requestReviewerCancellation(app, invocation.id, DEPS);
+    const cancelling = await server.inject({
+      method: 'GET',
+      url: `/api/v1/runs/${String(runId)}`,
+      headers: headersWith(jar),
+    });
+    expect(cancelling.statusCode).toBe(200);
+    const cancellingBody = cancelling.json() as {
+      reviewerInvocation?: { id: string; status: string };
+    };
+    expect(cancellingBody.reviewerInvocation?.id).toBe(invocation.id);
+    expect(cancellingBody.reviewerInvocation?.status).toBe('cancelling');
+    // Durable uncertainty: the target stays visible as 'uncertain'.
+    markUncertainReviewerInvocation(
+      app,
+      invocation.id,
+      { localSettlementReason: 'local_abort: test' },
+      DEPS,
+    );
+    const uncertain = await server.inject({
+      method: 'GET',
+      url: `/api/v1/runs/${String(runId)}`,
+      headers: headersWith(jar),
+    });
+    expect(uncertain.statusCode).toBe(200);
+    const uncertainBody = uncertain.json() as {
+      reviewerInvocation?: { id: string; status: string };
+    };
+    expect(uncertainBody.reviewerInvocation?.id).toBe(invocation.id);
+    expect(uncertainBody.reviewerInvocation?.status).toBe('uncertain');
     await server.close();
   });
 

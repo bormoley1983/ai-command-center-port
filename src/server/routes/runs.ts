@@ -67,7 +67,7 @@ import {
   cancelActiveReviewerReview,
   abandonUncertainReviewerReview,
 } from '../review/dispatch.js';
-import { getActiveReviewerInvocation } from '../review/invocations.js';
+import { getNonTerminalReviewerInvocation } from '../review/invocations.js';
 import type { ProbeDeps } from '../provider/probe.js';
 import {
   getProposal,
@@ -295,12 +295,16 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
       // of Execute-able commands. Undefined (omitted) otherwise.
       pendingExecution:
         run.state === 'executing' ? listPendingExecutionCommands(db, id) : undefined,
-      // F5-1 (G4): the ACTIVE service-owned reviewer invocation (when the
-      // run is reviewing) — additive; omitted otherwise. The reviews'
-      // own verified state travels with the proposal-detail route (each
-      // review carries verified + verifiedInvocationId).
+      // F5-1 (G4) + round 4 (P2): the run's BARRIER-HOLDING service-owned
+      // reviewer invocation (when the run is reviewing) — 'dispatched',
+      // 'cancelling' OR 'uncertain' (the recovery target stays visible to
+      // the operator after a cancellation/uncertainty/restart; a
+      // dispatched-only view made the recovery target disappear). Additive;
+      // omitted otherwise. The reviews' own verified state travels with the
+      // proposal-detail route (each review carries verified +
+      // verifiedInvocationId).
       reviewerInvocation:
-        run.state === 'reviewing' ? getActiveReviewerInvocation(db, id) : undefined,
+        run.state === 'reviewing' ? getNonTerminalReviewerInvocation(db, id) : undefined,
     };
   });
 
@@ -1092,15 +1096,21 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
   );
 
   // --- POST /api/v1/runs/:id/review/abandon --------------------------------
-  // F5-1 review round 3 (P1): the documented, explicitly authorized recovery
-  // decision for an uncertain reviewer invocation. The operator EXPLICITLY
-  // accepts that the provider may have completed the request, that the
-  // outcome is NEVER applied, and that a fresh invocation may be dispatched.
+  // F5-1 review round 3 (P1) + round 4 (P2): the documented, explicitly
+  // authorized recovery decision for an uncertain reviewer invocation. The
+  // operator EXPLICITLY accepts that the provider may have completed the
+  // request, that the outcome is NEVER applied, and that a fresh invocation
+  // may be dispatched. Round 4 (P2): the decision is BOUND to the
+  // invocation the operator reviewed (`invocationId` is required and must
+  // be the run's CURRENT barrier holder — a stale decision is refused, so a
+  // new uncertain invocation is never abandoned without specific
+  // authorization for IT; the binding is part of the idempotency intent).
   // The decision is DOCUMENTED: the reason is persisted on the invocation
   // and recorded in the abandoned event with the actor. A run without an
   // uncertain/cancelling invocation is refused (409 — there is nothing to
-  // decide). SYNCHRONOUS (pure DB work). Strict body: { reason: string }.
-  server.post<{ Body: { reason: string }; Params: { id: string } }>(
+  // decide). SYNCHRONOUS (pure DB work). Strict body:
+  // { reason: string, invocationId: string }.
+  server.post<{ Body: { reason: string; invocationId: string }; Params: { id: string } }>(
     '/api/v1/runs/:id/review/abandon',
     {
       // Strict body contract enforced EXPLICITLY (the same fastify/Node
@@ -1116,12 +1126,13 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
           !Array.isArray(body)
         ) {
           const unknownKeys = Object.keys(body as Record<string, unknown>).filter(
-            (key) => key !== 'reason',
+            (key) => key !== 'reason' && key !== 'invocationId',
           );
           if (unknownKeys.length > 0) {
             throw invalidRunInputError(
               `unsupported abandon request body: unknown field(s) ${unknownKeys.join(', ')} — ` +
-                'the abandonment decision takes exactly one documented field (body: { reason: string })',
+                'the abandonment decision takes exactly two documented fields ' +
+                '(body: { reason: string, invocationId: string })',
             );
           }
         }
@@ -1131,9 +1142,10 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
         body: {
           type: 'object' as const,
           additionalProperties: false,
-          required: ['reason'],
+          required: ['reason', 'invocationId'],
           properties: {
             reason: { type: 'string', minLength: 1, maxLength: 2000 },
+            invocationId: { type: 'string', minLength: 1, maxLength: 200 },
           },
         },
       },
@@ -1152,12 +1164,15 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
         {
           key,
           resourceType: 'run.review.abandon',
-          intent: { runId, reason: request.body.reason },
+          // Round 4 (P2): the invocation binding is part of the intent —
+          // a duplicate key with a changed target is a conflict, never a
+          // silent replay against a different invocation.
+          intent: { runId, invocationId: request.body.invocationId, reason: request.body.reason },
           apply: () =>
             abandonUncertainReviewerReview(
               db,
               runId,
-              { reason: request.body.reason },
+              { reason: request.body.reason, invocationId: request.body.invocationId },
               { actor, ...(opts.now === undefined ? {} : { now: opts.now }) },
             ),
         },

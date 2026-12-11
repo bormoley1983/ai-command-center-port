@@ -510,3 +510,93 @@ describe('roleCallFailureKind (F5-1 review round 3, P1)', () => {
     expect(roleCallFailureKind(undefined)).toBeUndefined();
   });
 });
+
+// ---------------------------------------------------------------------------
+// F5-1 review round 4 (REVIEW_FAILED, request 29b2df75, P1): an INTERRUPTED
+// response BODY is never remote settlement. fetch resolves on response
+// headers, not body completion: a body that fails mid-read (network/abort/
+// timeout) or a declared-oversize body refused BEFORE consumption is
+// 'response_incomplete' (the dispatch records durable uncertainty). A
+// COMPLETELY observed terminal error response carries NO kind (the remote
+// settled — terminal failure).
+// ---------------------------------------------------------------------------
+
+describe('roleCallFailureKind — incomplete response bodies (F5-1 review round 4, P1)', () => {
+  it('classifies a DECLARED-oversize body (refused before consumption) as response_incomplete', async () => {
+    const error = await expectCallError(
+      callRole(
+        settings('https://example.invalid'),
+        'coordinator',
+        { messages: MESSAGES },
+        {
+          fetchImpl: (async () =>
+            new Response('{"partial":', {
+              status: 200,
+              headers: { 'content-length': String(5 * 1024 * 1024) },
+            })) as unknown as typeof fetch,
+        },
+      ),
+      400,
+      'exceeds the',
+    );
+    expect(roleCallFailureKind(error)).toBe('response_incomplete');
+  });
+
+  it('classifies a failed body read (headers observed, body never completed) as response_incomplete', async () => {
+    const error = await expectCallError(
+      callRole(
+        settings('https://example.invalid'),
+        'coordinator',
+        { messages: MESSAGES },
+        {
+          fetchImpl: (async () =>
+            ({
+              status: 200,
+              ok: true,
+              headers: new Headers({ 'content-type': 'application/json' }),
+              text: async () => {
+                throw new Error('body read failed');
+              },
+            }) as unknown as Response) as unknown as typeof fetch,
+        },
+      ),
+      502,
+      'could not be read',
+    );
+    expect(roleCallFailureKind(error)).toBe('response_incomplete');
+  });
+
+  it('a COMPLETELY observed terminal error response carries NO kind (the remote settled)', async () => {
+    const error = await expectCallError(
+      callRole(
+        settings('https://example.invalid'),
+        'coordinator',
+        { messages: MESSAGES },
+        {
+          fetchImpl: (async () =>
+            new Response('upstream boom', { status: 500 })) as unknown as typeof fetch,
+        },
+      ),
+      502,
+      'HTTP 500',
+    );
+    expect(roleCallFailureKind(error)).toBeUndefined();
+  });
+
+  it('an auth failure (observed response) carries NO kind (the remote settled)', async () => {
+    const error = await expectCallError(
+      callRole(
+        settings('https://example.invalid'),
+        'coordinator',
+        { messages: MESSAGES },
+        {
+          fetchImpl: (async () =>
+            new Response('denied', { status: 401 })) as unknown as typeof fetch,
+        },
+      ),
+      502,
+      'authentication failed',
+    );
+    expect(roleCallFailureKind(error)).toBeUndefined();
+  });
+});

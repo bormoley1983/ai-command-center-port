@@ -1146,7 +1146,7 @@ export async function dispatchReviewerReview(
         invocation: marked,
         failureCode: 'provider_settlement_uncertain',
         failureReason:
-          `the role call settled locally without an observed response (${failureKind}: ${reason}) — ` +
+          `the role call settled locally without a FULLY observed response (${failureKind}: ${reason}) — ` +
           'the remote provider may still be processing; the invocation is UNCERTAIN and the single-active ' +
           'barrier holds until the remote outcome is confirmed or a documented, explicitly authorized ' +
           'recovery decision (review abandon) terminalizes it',
@@ -1461,18 +1461,25 @@ export function cancelActiveReviewerReview(
 
 /**
  * The documented, explicitly authorized recovery decision for an uncertain
- * reviewer invocation (F5-1 review round 3, P1): terminalize the run's
- * 'cancelling'/'uncertain' invocation — the operator EXPLICITLY accepts
- * that the provider may have completed the request, that the outcome is
- * NEVER applied, and that a fresh invocation may be dispatched. The
- * decision is documented (the reason is persisted on the invocation and
- * recorded in the abandoned event with the actor). A run without an
- * uncertain/cancelling invocation is refused (there is nothing to decide).
+ * reviewer invocation (F5-1 review round 3, P1 + round 4, P2): terminalize
+ * the run's 'cancelling'/'uncertain' invocation — the operator EXPLICITLY
+ * accepts that the provider may have completed the request, that the outcome
+ * is NEVER applied, and that a fresh invocation may be dispatched.
+ *
+ * Round 4 (P2): the decision is BOUND to the invocation the operator
+ * reviewed — `input.invocationId` must be the run's CURRENT barrier holder
+ * (compared atomically in this transaction). A stale decision (the reviewed
+ * invocation settled and a NEW invocation became uncertain before the
+ * decision arrived) is REFUSED — a new invocation is never abandoned without
+ * specific authorization for IT. The decision is documented (the reason is
+ * persisted on the invocation and recorded in the abandoned event with the
+ * actor). A run without an uncertain/cancelling invocation is refused (there
+ * is nothing to decide).
  */
 export function abandonUncertainReviewerReview(
   app: AppDatabase,
   runId: number,
-  input: { reason: string },
+  input: { reason: string; invocationId: string },
   deps: ReviewerInvocationDeps,
 ): ReviewerInvocationRecord {
   return withWriteTransaction(app, () => {
@@ -1489,6 +1496,19 @@ export function abandonUncertainReviewerReview(
         `run ${String(runId)} has no uncertain reviewer invocation to abandon — the abandonment ` +
           'decision applies only to invocations whose remote outcome is uncertain (cancelling or ' +
           'uncertain); a dispatched claim is waited on or cancelled, and terminal invocations are final',
+      );
+    }
+    // Round 4 (P2): the decision is bound to the invocation the operator
+    // reviewed. If the current barrier holder is a DIFFERENT invocation
+    // (the reviewed one settled; a new one became uncertain), the decision
+    // is STALE — refuse rather than abandon an invocation the operator
+    // never authorized.
+    if (blocking.id !== input.invocationId) {
+      throw reviewerInvocationConflictError(
+        `the abandonment decision targets invocation ${input.invocationId}, but the run's current ` +
+          `barrier holder is ${blocking.id} (status ${blocking.status}) — the invocation you reviewed ` +
+          'is no longer current; re-review the current state before deciding (a stale decision is ' +
+          'never applied to a different invocation)',
       );
     }
     return abandonUncertainReviewerInvocation(app, blocking.id, { reason: input.reason }, deps);
