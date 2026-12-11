@@ -1,18 +1,20 @@
 # M1 implementation task specifications
 
+For the current cross-step sequence, incremental deliverables and refreshed baseline, use the [detailed delivery plan](../detailed-delivery-plan.md). The baseline paragraph below is historical; revalidate each M0 seam before implementation.
+
 Baseline: [develop at 7880cac](https://github.com/bormoley1983/ai-command-center-port/commit/7880cac13e4c9a669cadfb9e3898dede845b1ca5), which merged [PR #6](https://github.com/bormoley1983/ai-command-center-port/pull/6). This set expands the [M1 delivery plan](../development-plan.md) and [technical specification](../technical-specification.md). F0 is on its implementation branch at this baseline. F1–F6 remain implementation prerequisites by task. These are proposed implementation contracts awaiting independent review. Verify each named seam against merged code before using it. Record changes to these contracts in the owning task and update dependent fixtures.
 
-| Work item | Checkpoint | Spec and immediate dependency |
-| --- | --- | --- |
-| M1-0 | Preparation | [Contracts and fixtures](m1-0-contracts.md) starts now. Start repo implementation on merged prerequisites. |
-| M1-1a | M1a | [Shared CLI provider contract](m1-1a-provider-contract.md) depends on the M0 auth, routing, events and supervised process surfaces. |
-| M1-1b | M1a | [Codex adapter](m1-1b-codex.md) depends on M1-1a. |
-| M1-1c | M1a | [Claude adapter](m1-1c-claude.md) depends on M1-1a. It can proceed independently of M1-1b. |
-| M1-2 | M1a | [Git clone onboarding](m1-2-clone.md) depends on M0 auth, project registration and recoverable process operations. |
-| M1-3 | M1a | [Multi-area board](m1-3-board.md) depends on M0 auth and board storage. Wire live run projections as F3–F5 land. |
-| M1-4 | M1b | [Team execution](m1-4-team-execution.md) depends on F4–F6 and the required portions of S1/S2/S5. It uses LiteLLM with the M0 bounded file tools. |
-| M1-5 | M1b | [Combined review and apply](m1-5-team-integration.md) depends on M1-4 and the M0 review and apply pipeline. |
-| M1-6 | Both | [Release verification](m1-6-release-evidence.md) runs separately at M1a and M1b. Both checkpoints require M0 acceptance. |
+| Work item | Checkpoint  | Spec and immediate dependency                                                                                                                    |
+| --------- | ----------- | ------------------------------------------------------------------------------------------------------------------------------------------------ |
+| M1-0      | Preparation | [Contracts and fixtures](m1-0-contracts.md) starts now. Start repo implementation on merged prerequisites.                                       |
+| M1-1a     | M1a         | [Shared CLI provider contract](m1-1a-provider-contract.md) depends on the M0 auth, routing, events and supervised process surfaces.              |
+| M1-1b     | M1a         | [Codex adapter](m1-1b-codex.md) depends on M1-1a.                                                                                                |
+| M1-1c     | M1a         | [Claude adapter](m1-1c-claude.md) depends on M1-1a. It can proceed independently of M1-1b.                                                       |
+| M1-2      | M1a         | [Git clone onboarding](m1-2-clone.md) depends on M0 auth, project registration and recoverable process operations.                               |
+| M1-3      | M1a         | [Multi-area board](m1-3-board.md) depends on M0 auth and board storage. Wire live run projections as F3–F5 land.                                 |
+| M1-4      | M1b         | [Team execution](m1-4-team-execution.md) depends on F4–F6 and the required portions of S1/S2/S5. It uses LiteLLM with the M0 bounded file tools. |
+| M1-5      | M1b         | [Combined review and apply](m1-5-team-integration.md) depends on M1-4 and the M0 review and apply pipeline.                                      |
+| M1-6      | Both        | [Release verification](m1-6-release-evidence.md) runs separately at M1a and M1b. Both checkpoints require M0 acceptance.                         |
 
 M1-0's deliverables — the seam matrix, fixture inventory, decision records and the readiness/gating map — live in [m1-0/](../m1-0/) and are updated as M0 seams land (verify each named seam against merged code before use).
 
