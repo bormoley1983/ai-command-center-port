@@ -7,6 +7,7 @@ Baseline: port `develop` at [624b831](https://github.com/bormoley1983/ai-command
 | [Technical specification](technical-specification.md)  | User flows, API and storage contracts, state machine, approval and recovery rules, defaults |
 | [Development and validation plan](development-plan.md) | Sequenced implementation work, acceptance tests and release evidence                        |
 | [F5 development plan](f5-development-plan.md)          | Review and reporting deliverables, dependencies, acceptance tests and F6 handoff            |
+| [F6 development plan](f6-development-plan.md)          | Integration, recovery and M0 release deliverables and verification                          |
 | [Develop and source review](review.md)                 | Findings against the merged branch and upstream decisions to carry forward                  |
 
 The [first-deliverable scope](../first-deliverable-spec.md) and [owner Q&A](../first-deliverable-qa.md) establish the user outcome. The [M0 decision record](../decisions/0002-first-deliverable.md) applies ADR 0001 and identifies the choices and validation gates. This pack awaits independent review under [project guidance](../../AGENTS.md). Runtime, coverage and platform support remain to be demonstrated.
