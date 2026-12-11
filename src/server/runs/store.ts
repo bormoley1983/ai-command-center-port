@@ -38,6 +38,7 @@ import type { AppDatabase } from '../db/database.js';
 import { withWriteTransaction } from '../db/transaction.js';
 import { appendEvent } from '../board/events.js';
 import { cardNotFoundError, projectNotFoundError } from '../board/errors.js';
+import type { ResolvedCommandDisplay } from '../commands/gate.js';
 import {
   PLAN_SCHEMA_VERSION,
   type PlannedCommand,
@@ -128,6 +129,11 @@ export interface DecisionRecord {
   arguments: string[] | null;
   workingDirectory: string | null;
   effectivePolicy: string | null;
+  /**
+   * The planned command a command grant binds (F4 review #2, P1) —
+   * null for decisions that are not command grants.
+   */
+  commandId: string | null;
 }
 
 export interface RunDeps {
@@ -219,6 +225,7 @@ interface DecisionRow {
   argumentsJson: string | null;
   workingDirectory: string | null;
   effectivePolicy: string | null;
+  commandId: string | null;
 }
 
 const DECISION_SELECT = `
@@ -229,7 +236,8 @@ const DECISION_SELECT = `
          created_at AS createdAt, outcome, executable,
          arguments_json AS argumentsJson,
          working_directory AS workingDirectory,
-         effective_policy AS effectivePolicy
+         effective_policy AS effectivePolicy,
+         command_id AS commandId
   FROM run_decisions
 `;
 
@@ -295,6 +303,7 @@ function rowToDecision(row: DecisionRow): DecisionRecord {
     arguments: row.argumentsJson === null ? null : (JSON.parse(row.argumentsJson) as string[]),
     workingDirectory: row.workingDirectory,
     effectivePolicy: row.effectivePolicy,
+    commandId: row.commandId,
   };
 }
 
@@ -784,6 +793,14 @@ export function listQuestions(app: AppDatabase, runId: number): QuestionRecord[]
 // ---------------------------------------------------------------------------
 
 export interface CommandGrantBindings {
+  /**
+   * The planned command the grant authorizes (F4 review #2, P1): a
+   * grant binds the EXACT planned command, not just the payload fields
+   * — a grant recorded for one command never authorizes a different
+   * command, even with identical executable/arguments/working
+   * directory/policy.
+   */
+  commandId: string;
   executable: string;
   arguments: string[];
   /** Working directory identity (relative to the project root at F3). */
@@ -825,12 +842,23 @@ export function recordDecision(
     const grant = input.grant;
     if (
       grant === undefined ||
+      grant.commandId.trim() === '' ||
       grant.executable.trim() === '' ||
       grant.workingDirectory.trim() === '' ||
       grant.effectivePolicy.trim() === ''
     ) {
       throw invalidDecisionError(
-        'command grants must bind executable, arguments, working directory identity and effective policy',
+        'command grants must bind the planned command (commandId), executable, arguments, ' +
+          'working directory identity and effective policy',
+      );
+    }
+    // F4 review #2 (P1): a grant must also bind the APPROVED plan
+    // revision it authorizes — a grant recorded against an older
+    // revision is stale and never authorizes a launch on a newer
+    // approved revision.
+    if (input.targetPlanRevision === undefined) {
+      throw invalidDecisionError(
+        'command grants must bind the approved plan revision they authorize (targetPlanRevision)',
       );
     }
   }
@@ -862,8 +890,8 @@ export function recordDecision(
         `INSERT INTO run_decisions
            (id, run_id, actor, kind, decision, target_plan_revision, target_digest,
             expected_run_version, reason, created_at, outcome,
-            executable, arguments_json, working_directory, effective_policy)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'recorded', ?, ?, ?, ?)`,
+            executable, arguments_json, working_directory, effective_policy, command_id)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'recorded', ?, ?, ?, ?, ?)`,
       )
       .run(
         decisionId,
@@ -880,6 +908,7 @@ export function recordDecision(
         input.grant === undefined ? null : JSON.stringify(input.grant.arguments),
         input.grant?.workingDirectory ?? null,
         input.grant?.effectivePolicy ?? null,
+        input.grant?.commandId ?? null,
       );
     appendEvent(
       app,
@@ -916,6 +945,7 @@ export function recordDecision(
       arguments: input.grant === undefined ? null : [...input.grant.arguments],
       workingDirectory: input.grant?.workingDirectory ?? null,
       effectivePolicy: input.grant?.effectivePolicy ?? null,
+      commandId: input.grant?.commandId ?? null,
     };
   });
 }
@@ -961,4 +991,478 @@ export function supersedeDecision(
     );
     return { ...rowToDecision(row), outcome: 'superseded' as const };
   });
+}
+
+// ---------------------------------------------------------------------------
+// Command approvals (F4.7a Gap 2 — the pending command display)
+// ---------------------------------------------------------------------------
+
+/**
+ * The command-approval status vocabulary (mirrors the migration v12 CHECK
+ * constraint). `pending` is the initial status; the others are explicit
+ * resolutions (spec: "Denial, expiry and supersession are explicit
+ * outcomes").
+ */
+export const COMMAND_APPROVAL_STATUSES = ['pending', 'granted', 'denied', 'superseded'] as const;
+export type CommandApprovalStatus = (typeof COMMAND_APPROVAL_STATUSES)[number];
+/** Every status except the initial `pending` (a resolution). */
+export type CommandApprovalResolution = Exclude<CommandApprovalStatus, 'pending'>;
+
+export interface CommandApprovalRecord {
+  id: number;
+  runId: number;
+  /** The planned command awaiting approval. */
+  commandId: string;
+  status: CommandApprovalStatus;
+  /**
+   * The RESOLVED display snapshotted at request time (executable /
+   * arguments / working directory / purpose / containment + the
+   * containmentStatus probed then). The UI renders THIS — not a
+   * re-resolution — so what the operator approves is what was resolved.
+   */
+  display: ResolvedCommandDisplay;
+  requestedAt: string;
+  /** Set when the approval leaves `pending`; NULL while pending. */
+  resolvedAt: string | null;
+  /**
+   * The plan revision NUMBER (run_plan_revisions.revision) this approval
+   * was requested for (migration v13, F4 review finding #4). The worker
+   * loop scopes its "already resolved" set to the CURRENT frozen revision
+   * so a revised plan that reuses a command id is never suppressed by an
+   * older revision's decision. NULL only for rows recorded before v13.
+   */
+  targetPlanRevision: number | null;
+  /**
+   * The SPECIFIC grant decision (run_decisions.id, a UUID) that resolved
+   * this approval to 'granted' (migration v14, Codex P2). The pending-
+   * execution exclusion matches the single-use claim to THIS decision only,
+   * so a stale claim on an earlier FAILED grant in the same revision can
+   * never hide this (fresh) approval's Execute control. NULL for
+   * pending/denied/superseded approvals and rows recorded before v14.
+   */
+  grantedDecisionId: string | null;
+}
+
+interface CommandApprovalRow {
+  id: number;
+  runId: number;
+  commandId: string;
+  status: string;
+  displayJson: string;
+  requestedAt: string;
+  resolvedAt: string | null;
+  targetPlanRevision: number | null;
+  grantedDecisionId: string | null;
+}
+
+const COMMAND_APPROVAL_SELECT = `
+  SELECT id, run_id AS runId, command_id AS commandId, status,
+         display_json AS displayJson,
+         requested_at AS requestedAt, resolved_at AS resolvedAt,
+         target_plan_revision AS targetPlanRevision,
+         granted_decision_id AS grantedDecisionId
+  FROM command_approvals
+`;
+
+const ACTIVE_COMMAND_APPROVAL_SELECT = `${COMMAND_APPROVAL_SELECT} WHERE run_id = ? AND status = 'pending' ORDER BY id DESC LIMIT 1`;
+
+function rowToCommandApproval(row: CommandApprovalRow): CommandApprovalRecord {
+  return {
+    id: row.id,
+    runId: row.runId,
+    commandId: row.commandId,
+    // The migration v12 CHECK constraint keeps the vocabulary closed.
+    status: row.status as CommandApprovalStatus,
+    display: JSON.parse(row.displayJson) as ResolvedCommandDisplay,
+    requestedAt: row.requestedAt,
+    resolvedAt: row.resolvedAt,
+    targetPlanRevision: row.targetPlanRevision,
+    grantedDecisionId: row.grantedDecisionId,
+  };
+}
+
+export interface RecordCommandApprovalInput {
+  runId: number;
+  commandId: string;
+  display: ResolvedCommandDisplay;
+  /**
+   * The plan revision NUMBER this approval is requested for (migration
+   * v13). The worker loop passes the CURRENT frozen revision so the
+   * approval is revision-scoped; a revised plan that reuses the command
+   * id gets a FRESH approval instead of inheriting an older revision's
+   * decision (F4 review finding #4). Optional for backwards compatibility
+   * with pre-v13 callers; NULL means "not revision-scoped".
+   */
+  targetPlanRevision?: number;
+}
+
+/**
+ * Record a PENDING command approval (F4.7a Gap 2): persist the resolved
+ * display at request time so the run detail can show WHICH command is
+ * awaiting approval and WHAT the operator must see to decide it. A run
+ * waits for at most ONE command at a time (the lifecycle's
+ * `awaiting_command_approval` is a single blocker state): an existing
+ * pending approval is superseded in the SAME transaction — the same
+ * store-enforced invariant pattern as the reservations' single held
+ * reservation per project. No event is written (the command-approval
+ * vocabulary is not part of the event stream; the row IS the record, and
+ * the run transition already carries its event).
+ */
+export function recordCommandApproval(
+  app: AppDatabase,
+  input: RecordCommandApprovalInput,
+  deps: RunDeps,
+): CommandApprovalRecord {
+  if (input.commandId.trim() === '') {
+    throw invalidRunInputError('command approval requires a commandId');
+  }
+  const now = (deps.now?.() ?? new Date()).toISOString();
+  return withWriteTransaction(app, () => {
+    const runExists = app
+      .statement<{ id: number }>('SELECT id FROM runs WHERE id = ?')
+      .get(input.runId);
+    if (runExists === undefined) {
+      throw runNotFoundError(input.runId);
+    }
+    // Single-pending invariant: supersede any existing pending approval.
+    app
+      .statement(
+        "UPDATE command_approvals SET status = 'superseded', resolved_at = ? " +
+          "WHERE run_id = ? AND status = 'pending'",
+      )
+      .run(now, input.runId);
+    const result = app
+      .statement(
+        `INSERT INTO command_approvals
+           (run_id, command_id, status, display_json, requested_at, resolved_at,
+            target_plan_revision)
+         VALUES (?, ?, 'pending', ?, ?, NULL, ?)`,
+      )
+      .run(
+        input.runId,
+        input.commandId,
+        JSON.stringify(input.display),
+        now,
+        input.targetPlanRevision ?? null,
+      );
+    const row = app
+      .statement<CommandApprovalRow>(`${COMMAND_APPROVAL_SELECT} WHERE id = ?`)
+      .get(Number(result.lastInsertRowid))!;
+    return rowToCommandApproval(row);
+  });
+}
+
+/**
+ * The run's PENDING command approval (at most one — the single-pending
+ * invariant), or undefined when none is pending. This is the read the run
+ * detail exposes as `pendingCommand` while the run is in
+ * `awaiting_command_approval`.
+ */
+export function getActiveCommandApproval(
+  app: AppDatabase,
+  runId: number,
+): CommandApprovalRecord | undefined {
+  const row = app.statement<CommandApprovalRow>(ACTIVE_COMMAND_APPROVAL_SELECT).get(runId);
+  return row === undefined ? undefined : rowToCommandApproval(row);
+}
+
+/**
+ * EVERY command approval recorded for a run, across all statuses, ordered
+ * by insertion (`id` is the INTEGER PRIMARY KEY = rowid, so this is a
+ * stable insertion order — never a UUID ordering). The worker loop uses
+ * this to decide which planned commands are already RESOLVED
+ * (granted/denied) and which still need a fresh approval.
+ */
+export function listCommandApprovals(app: AppDatabase, runId: number): CommandApprovalRecord[] {
+  const rows = app
+    .statement<CommandApprovalRow>(`${COMMAND_APPROVAL_SELECT} WHERE run_id = ? ORDER BY id`)
+    .all(runId);
+  return rows.map(rowToCommandApproval);
+}
+
+/**
+ * Resolve the run's pending command approval to an explicit outcome
+ * (granted / denied / superseded), stamping `resolved_at`. Returns the
+ * resolved record, or undefined when no approval is pending (a command
+ * decision recorded without a prior approval request resolves nothing —
+ * best-effort, never an error). Called from the decision path
+ * (planner.applyDecision) so the approval record tracks the decision.
+ *
+ * `grantedDecisionId` (migration v14, Codex P2) is the SPECIFIC grant
+ * decision (run_decisions.id) that resolved the approval — the decision
+ * path passes it so the pending-execution exclusion can match the single-
+ * use claim to THIS grant. A stale claim on an earlier FAILED grant in the
+ * same revision then cannot hide this (fresh) approval's Execute control.
+ * Omit it (e.g. a denial, or a pre-v14 caller) and the column stays NULL.
+ */
+export function resolveCommandApproval(
+  app: AppDatabase,
+  runId: number,
+  status: CommandApprovalResolution,
+  deps: RunDeps,
+  grantedDecisionId?: string,
+): CommandApprovalRecord | undefined {
+  const now = (deps.now?.() ?? new Date()).toISOString();
+  return withWriteTransaction(app, () => {
+    const row = app.statement<CommandApprovalRow>(ACTIVE_COMMAND_APPROVAL_SELECT).get(runId);
+    if (row === undefined) {
+      return undefined;
+    }
+    app
+      .statement(
+        'UPDATE command_approvals SET status = ?, resolved_at = ?, granted_decision_id = ? WHERE id = ?',
+      )
+      .run(status, now, grantedDecisionId ?? null, row.id);
+    return rowToCommandApproval({
+      ...row,
+      status,
+      resolvedAt: now,
+      grantedDecisionId: grantedDecisionId ?? null,
+    });
+  });
+}
+
+/**
+ * The run's GRANTED-but-NOT-YET-EXECUTED commands (F4 post-grant Execute
+ * surface): command approvals resolved to `granted` whose grant has NOT
+ * yet been single-use claimed. Execution claims the grant in the SAME
+ * transaction as the operation intent (`command_grant_claims`, PRIMARY
+ * KEY decision_id), so a claimed grant IS an executed command — the
+ * NOT EXISTS below excludes exactly those.
+ *
+ * The exclusion matches the claim to the approval's OWN grant decision
+ * (`command_approvals.granted_decision_id`, migration v14) — NOT merely
+ * "any claimed grant for this command id + revision". That distinction is
+ * the Codex P2 fix: after a launch failure or interruption the single-use
+ * claim REMAINS, so if the command was approved AGAIN in the SAME revision,
+ * a command-id+revision match would let that stale claim hide the fresh
+ * approval's Execute control (and the proposal gate would then block the
+ * run with no way to recover through execution). Matching the specific
+ * granting decision means a stale claim on an earlier failed grant can
+ * never suppress a fresh grant's Execute control. (Revision scoping is
+ * preserved transitively: each approval's grant decision is bound to the
+ * revision it was granted for, and a revised plan reusing a command id
+ * gets a fresh approval + a fresh granting decision.)
+ *
+ * Returned in insertion order (`id` is the INTEGER PRIMARY KEY = rowid,
+ * never a UUID ordering); for the on-demand worker loop that is plan
+ * order, because approvals are requested walking the frozen plan in
+ * order.
+ *
+ * This read is the UI's list of Execute-able commands; the GATE remains
+ * authoritative at execute time (exact-payload grant binding, the current
+ * frozen revision, later-denial invalidation, the single-use claim and
+ * containment fail-closed). This list deliberately does NOT re-verify
+ * any of those: a stale or later-denied grant still appears here and is
+ * refused (typed 409) by the gate when the operator actually executes it.
+ */
+export function listPendingExecutionCommands(
+  app: AppDatabase,
+  runId: number,
+): CommandApprovalRecord[] {
+  const rows = app
+    .statement<CommandApprovalRow>(
+      `${COMMAND_APPROVAL_SELECT} WHERE run_id = ? AND status = 'granted'
+         AND NOT EXISTS (
+           SELECT 1
+             FROM command_grant_claims c
+            WHERE c.decision_id = command_approvals.granted_decision_id
+         )
+       ORDER BY id`,
+    )
+    .all(runId);
+  return rows.map(rowToCommandApproval);
+}
+
+/**
+ * The planned commands of a frozen revision that are NOT yet "complete"
+ * for the proposal gate (F4 review finding #2, P1): a command is
+ * complete ONLY when it is DENIED (an approval scoped to THIS revision
+ * resolved to 'denied') or EXECUTED with an explicit, non-interrupted
+ * recorded resolution (its grant was single-use claimed AND the authorized
+ * operation ran to a natural exit — 'completed' + 'observed'). A GRANT
+ * ALONE is insufficient — the worker may not assemble a proposal while any
+ * planned command is still granted-but-unexecuted, pending, or unapproved.
+ *
+ * Returns the candidate command ids (in the GIVEN order) that fail the
+ * condition. `revisionNumber` is the frozen revision's NUMBER
+ * (run_plan_revisions.revision) — the same value command approvals and
+ * grant decisions are bound to (command_approvals.target_plan_revision,
+ * migration v13; run_decisions.target_plan_revision). Revision-scoping
+ * means a revised plan that reuses a command id is never satisfied by an
+ * older revision's denial or execution.
+ *
+ * "Executed" reads the durable audit trail, not a convention: the grant
+ * claim (command_grant_claims, PRIMARY KEY decision_id) is created in the
+ * SAME transaction as the operation intent, and the claim rechecks the
+ * decision's command_id + target_plan_revision — so a claimed grant is
+ * always bound to this revision and command. The operation must record an
+ * EXPLICIT, NON-INTERRUPTED resolution (Codex P1): status='completed' AND
+ * reconciliation_status='observed' — the command RAN and exited naturally,
+ * so its outcome (exit code, output) is a definitive recorded result. This
+ * deliberately EXCLUDES: a LAUNCH FAILURE (status='failed' — the gate's
+ * launch error handler records it when the adapter/spawn throws; the command
+ * NEVER RAN) and a TIMEOUT / KILL / OVERFLOW (reconciliation_status=
+ * 'terminated' — the process was terminated, not a natural exit; an
+ * interruption, not a resolution). Such commands stay INCOMPLETE — the
+ * worker cannot advance past them until they are explicitly resolved (a
+ * fresh approval + a clean execution, or a denial). 'intent'/'started'
+ * (not finished) and 'reconciled' (stale-operation reconciliation) likewise
+ * do not count.
+ */
+export function listIncompleteRevisionCommands(
+  app: AppDatabase,
+  runId: number,
+  revisionNumber: number,
+  candidateCommandIds: readonly string[],
+): string[] {
+  if (candidateCommandIds.length === 0) {
+    return [];
+  }
+  const denied = new Set(
+    app
+      .statement<{ command_id: string }>(
+        `SELECT command_id FROM command_approvals
+          WHERE run_id = ? AND status = 'denied' AND target_plan_revision = ?`,
+      )
+      .all(runId, revisionNumber)
+      .map((row) => row.command_id),
+  );
+  const executed = new Set(
+    app
+      .statement<{ command_id: string }>(
+        `SELECT DISTINCT d.command_id
+           FROM command_grant_claims c
+           JOIN run_decisions d ON d.id = c.decision_id
+           JOIN operations o ON o.id = c.operation_id
+          WHERE c.run_id = ?
+            AND d.kind = 'command'
+            AND d.decision = 'grant'
+            AND d.target_plan_revision = ?
+            AND d.command_id IS NOT NULL
+            AND o.status = 'completed'
+            AND o.reconciliation_status = 'observed'`,
+      )
+      .all(runId, revisionNumber)
+      .map((row) => row.command_id),
+  );
+  return candidateCommandIds.filter((id) => !denied.has(id) && !executed.has(id));
+}
+
+/**
+ * The planned commands of a frozen revision that need a FRESH command
+ * approval because their previous execution attempt FAILED or was
+ * INTERRUPTED (F4 Codex review P2, round 3).
+ *
+ * The worker walk (requestNextCommandApproval) treats a command as already
+ * handled once it has a granted/denied approval for the revision — but a
+ * grant that was single-use claimed by a launch failure or an interruption
+ * (a non-observed operation) is NOT a completed execution: the Execute
+ * control is gone (the claim consumed it) and the proposal gate still
+ * blocks. Without this read the command is stuck — no Execute control, the
+ * walk skips it, and the gate refuses the proposal — so the worker must
+ * re-request a fresh approval for it.
+ *
+ * A command is returned when ALL of these hold for the revision:
+ *   - it has a granted approval whose grant (granted_decision_id) was
+ *     single-use claimed by an operation that is DEFINITIVELY FINISHED but
+ *     NOT a natural, observed completion — a launch failure ('failed'), an
+ *     interruption ('completed' + reconciliation_status 'terminated'/NULL),
+ *     or a reconciliation ('reconciled');
+ *   - it has NO granted approval whose grant is unclaimed (awaiting
+ *     execution) or cleanly executed (a fresh grant supersedes the failed
+ *     attempt — nothing to re-request);
+ *   - it has NO denied approval (a denial is a definitive resolution).
+ *
+ * This is the complement of the proposal gate's "complete" condition: the
+ * gate refuses a proposal while a command is incomplete, and this read lets
+ * the worker drive the recovery (fresh approval → clean execution) instead
+ * of dead-locking. Revision-scoped, like the other command reads.
+ *
+ * Two Codex round-4 corrections to the "finished but not observed" test:
+ *   - P1 (concurrency): a LIVE operation ('intent' / 'started' — the command
+ *     is still running or about to) must NOT trigger reapproval. Treating it
+ *     as finished would let a concurrent worker request a fresh grant while
+ *     the original command is still running, allowing a SECOND execution
+ *     before the first outcome is known. Only DEFINITIVELY FINISHED
+ *     operations ('completed' / 'failed' / 'reconciled') are eligible.
+ *   - P2 (SQL NULL): `NOT (status='completed' AND reconciliation_status=
+ *     'observed')` evaluates to NULL — not TRUE — when status='completed'
+ *     and reconciliation_status IS NULL, so the row was NOT selected for
+ *     reapproval even though the gate (which requires ='observed') still
+ *     calls it incomplete: a dead-lock. The test is now written NULL-safe
+ *     (`status <> 'completed' OR reconciliation_status IS NOT 'observed'`),
+ *     so a completed operation with no recorded reconciliation is selected
+ *     for reapproval exactly like the gate treats it.
+ */
+export function listReapprovalRequiredCommandIds(
+  app: AppDatabase,
+  runId: number,
+  revisionNumber: number,
+): string[] {
+  const rows = app
+    .statement<{ command_id: string }>(
+      `SELECT DISTINCT ca.command_id
+         FROM command_approvals ca
+        WHERE ca.run_id = ?
+          AND ca.target_plan_revision = ?
+          AND ca.status = 'granted'
+          -- This approval's grant was claimed by an operation that is
+          -- DEFINITIVELY FINISHED but NOT a natural, observed completion.
+          -- Two guards, both required (Codex round 4):
+          --   P1: the operation must NOT be live ('intent'/'started' — still
+          --       running); a concurrent reapproval of a live command would
+          --       allow a second execution before its outcome is known.
+          --   P2: the "not observed" test is NULL-safe — a 'completed'
+          --       operation with reconciliation_status NULL must be selected
+          --       (the old NOT(... AND ...='observed') yielded NULL there,
+          --       skipping the row while the gate still blocked on it).
+          AND EXISTS (
+                SELECT 1
+                  FROM command_grant_claims c
+                  JOIN operations o ON o.id = c.operation_id
+                 WHERE c.decision_id = ca.granted_decision_id
+                   AND o.status NOT IN ('intent', 'started')
+                   AND (
+                         o.status <> 'completed'
+                         OR o.reconciliation_status IS NOT 'observed'
+                       )
+              )
+          -- ... and the command has NO fresh granted approval that is
+          -- unclaimed (awaiting execution) or cleanly executed.
+          AND NOT EXISTS (
+                SELECT 1
+                  FROM command_approvals ca2
+                 WHERE ca2.run_id = ca.run_id
+                   AND ca2.target_plan_revision = ca.target_plan_revision
+                   AND ca2.command_id = ca.command_id
+                   AND ca2.status = 'granted'
+                   AND (
+                         ca2.granted_decision_id IS NULL
+                         OR NOT EXISTS (
+                              SELECT 1 FROM command_grant_claims c2
+                               WHERE c2.decision_id = ca2.granted_decision_id
+                            )
+                         OR EXISTS (
+                              SELECT 1
+                                FROM command_grant_claims c3
+                                JOIN operations o3 ON o3.id = c3.operation_id
+                               WHERE c3.decision_id = ca2.granted_decision_id
+                                 AND o3.status = 'completed'
+                                 AND o3.reconciliation_status = 'observed'
+                            )
+                       )
+              )
+          -- ... and the command has not been definitively DENIED.
+          AND NOT EXISTS (
+                SELECT 1
+                  FROM command_approvals ca3
+                 WHERE ca3.run_id = ca.run_id
+                   AND ca3.target_plan_revision = ca.target_plan_revision
+                   AND ca3.command_id = ca.command_id
+                   AND ca3.status = 'denied'
+              )`,
+    )
+    .all(runId, revisionNumber);
+  return rows.map((row) => row.command_id);
 }

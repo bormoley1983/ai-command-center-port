@@ -1142,7 +1142,11 @@ describe('POST /api/v1/runs/:id/decisions', () => {
         kind: 'command',
         decision: 'grant',
         expectedRunVersion: 3,
+        // F4 review #2 (P1): command grants bind the approved revision
+        // + the planned command (not just the payload fields).
+        targetPlanRevision: 1,
         grant: {
+          commandId: 'cmd-1',
           executable: 'npm',
           arguments: ['test'],
           workingDirectory: '.',

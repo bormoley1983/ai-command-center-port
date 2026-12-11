@@ -49,6 +49,7 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { getContainmentAdapter } from '../commands/containment.js';
 
 export type CapabilityCategory = 'filesystem' | 'process' | 'tool';
 
@@ -552,12 +553,17 @@ export function probeProcessSpawn(): CapabilityResult {
  * - `process.detached-termination` — detached child (every platform,
  *   including Windows; the previous revision used a non-detached child
  *   there and therefore could not prove detached termination).
+ * - `process.group-termination`   — process-GROUP kill (F4.4): a
+ *   detached child AND its grandchild must both die from one group
+ *   kill (POSIX kill(-pid) / Windows taskkill /T) before contained
+ *   command execution is enabled.
  *
- * Both verify WHY the child exited: it must have died from the probe's
- * kill (a spontaneous exit is `unproven`, never success). Full
- * process-group semantics (killing the whole tree) are NOT claimed by
- * either probe; F4 must probe and prove group kill separately before
- * enabling contained command execution.
+ * The termination probes verify WHY the child exited: it must have died
+ * from the probe's kill (a spontaneous exit is `unproven`, never
+ * success). Full process-group semantics (killing the whole tree) are
+ * NOT claimed by the termination probes — that proof lives in
+ * `process.group-termination` (F4.4), which contained command
+ * execution requires before it runs anything.
  *
  * Cleanup is guaranteed on every resolve path: timers are cleared, and a
  * child that survives a refused kill is terminated by a bounded, unref'd
@@ -762,6 +768,263 @@ export function probeDetachedTermination(
   return runTerminationProbe('process.detached-termination', true, options);
 }
 
+/**
+ * Process-GROUP termination (F4.4): contained command execution must be
+ * able to kill the WHOLE process tree a command spawns — the termination
+ * probes above explicitly defer group kill to F4 ("F4 must probe and
+ * prove group kill separately before enabling contained command
+ * execution").
+ *
+ * The probe spawns a detached child (its own process group on POSIX)
+ * that spawns a grandchild sleeper, then kills the GROUP and verifies
+ * BOTH pids die:
+ * - POSIX: the child is launched detached (setsid — group leader) and
+ *   killed via kill(-pid, SIGKILL) (group kill);
+ * - Windows: taskkill /F /T /PID (tree kill by pid).
+ *
+ * Fail-closed: a refused kill is `unsupported`; survivors after the
+ * verification window are `unproven`; contained command execution stays
+ * disabled unless this probe reports `supported`. PID-reuse within the
+ * verification window can only cause a conservative `unproven`.
+ *
+ * Timing and the kill/deadness implementations are injectable so tests
+ * exercise the refused-kill and survivor branches without waiting.
+ */
+export interface GroupTerminationProbeOptions {
+  /** Overall probe deadline (default 15000ms). */
+  timeoutMs?: number;
+  /** Verification window after the group kill (default 5000ms). */
+  verifyWindowMs?: number;
+  /** Receives the spawned child (tests assert cleanup/reaping). */
+  onChild?: (child: ChildProcess) => void;
+  /** Group-kill implementation override (tests simulate a refusal). */
+  killImpl?: (pid: number) => boolean;
+  /** Deadness check override (tests simulate survivors). */
+  isDeadImpl?: (pid: number) => boolean;
+}
+
+const GROUP_PROBE_GRANDCHILD_SCRIPT = 'setTimeout(() => {}, 60000)';
+const GROUP_PROBE_CHILD_SCRIPT = [
+  "const { spawn } = require('node:child_process');",
+  `const grand = spawn(process.execPath, ['-e', ${JSON.stringify(GROUP_PROBE_GRANDCHILD_SCRIPT)}], { stdio: 'ignore' });`,
+  "process.stdout.write(JSON.stringify({ child: process.pid, grand: grand.pid }) + '\\n');",
+  'setTimeout(() => {}, 60000);',
+].join('\n');
+
+export async function probeGroupTermination(
+  options: GroupTerminationProbeOptions = {},
+): Promise<CapabilityResult> {
+  const id = 'process.group-termination';
+  const { timeoutMs = 15_000, verifyWindowMs = 5_000, onChild, killImpl, isDeadImpl } = options;
+
+  return new Promise<CapabilityResult>((resolve) => {
+    let settled = false;
+    let child: ChildProcess | undefined;
+    let pids: { child: number; grand: number } | undefined;
+    let exited = false;
+    let stdout = '';
+    let deadline: ReturnType<typeof setTimeout> | undefined;
+    let poll: ReturnType<typeof setInterval> | undefined;
+
+    const groupKill = (pid: number): boolean => {
+      if (killImpl !== undefined) {
+        return killImpl(pid);
+      }
+      if (process.platform === 'win32') {
+        try {
+          const result = spawnSync('taskkill', ['/F', '/T', '/PID', String(pid)], {
+            timeout: 10_000,
+            stdio: 'ignore',
+          });
+          return result.status === 0;
+        } catch {
+          // taskkill unavailable: refuse (fail closed).
+          return false;
+        }
+      }
+      try {
+        // The child was launched detached (group leader): kill(-pid)
+        // kills the whole group. If the child were NOT the leader, no
+        // group with that pgid exists -> ESRCH -> caught -> refusal.
+        process.kill(-pid, 'SIGKILL');
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    const isDead = (pid: number): boolean => {
+      if (isDeadImpl !== undefined) {
+        return isDeadImpl(pid);
+      }
+      try {
+        process.kill(pid, 0);
+        return false;
+      } catch (err) {
+        return (err as NodeJS.ErrnoException).code === 'ESRCH';
+      }
+    };
+
+    const done = (result: CapabilityResult): void => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      if (deadline !== undefined) {
+        clearTimeout(deadline);
+      }
+      if (poll !== undefined) {
+        clearInterval(poll);
+      }
+      // Safety net: EVERY resolve path reaps a surviving child (a
+      // refused kill or a survivor must never leave a live probe
+      // process behind). Killing an already-dead child is a harmless
+      // caught ESRCH.
+      if (child !== undefined && !exited) {
+        try {
+          child.kill('SIGKILL');
+        } catch {
+          // Already dead: fine.
+        }
+      }
+      resolve(result);
+    };
+
+    const startVerification = (): void => {
+      if (pids === undefined || settled) {
+        return;
+      }
+      const targets = pids;
+      const killOk = groupKill(targets.child);
+      if (!killOk) {
+        done({
+          id,
+          category: 'process',
+          status: 'unsupported',
+          detail: 'process-group kill was refused; contained command execution stays disabled',
+          facts: { launchedDetached: true, killRefused: true },
+        });
+        return;
+      }
+      const startedAt = Date.now();
+      poll = setInterval(() => {
+        if (isDead(targets.child) && isDead(targets.grand)) {
+          done({
+            id,
+            category: 'process',
+            status: 'supported',
+            detail:
+              `child AND grandchild terminated by the process-group kill ` +
+              `(verified: both pids dead after ${String(Date.now() - startedAt)}ms)`,
+            facts: { launchedDetached: true, groupKilled: true, bothDead: true },
+          });
+        } else if (Date.now() - startedAt > verifyWindowMs) {
+          done({
+            id,
+            category: 'process',
+            status: 'unproven',
+            detail: 'processes survived the group kill; contained command execution stays disabled',
+          });
+        }
+      }, 100);
+    };
+
+    try {
+      child = spawn(process.execPath, ['-e', GROUP_PROBE_CHILD_SCRIPT], {
+        // POSIX: detached = own process group (group leader) so the
+        // group kill is well-defined. Windows: taskkill /T kills the
+        // tree by pid (no group semantics needed).
+        detached: process.platform !== 'win32',
+        stdio: ['ignore', 'pipe', 'ignore'],
+      });
+      onChild?.(child);
+      child.stdout?.on('data', (chunk: Buffer) => {
+        stdout += chunk.toString();
+        const newline = stdout.indexOf('\n');
+        if (newline < 0 || pids !== undefined || settled) {
+          return;
+        }
+        try {
+          const parsed = JSON.parse(stdout.slice(0, newline)) as {
+            child?: number;
+            grand?: number;
+          };
+          if (typeof parsed.child === 'number' && typeof parsed.grand === 'number') {
+            pids = { child: parsed.child, grand: parsed.grand };
+            startVerification();
+          }
+        } catch {
+          done({
+            id,
+            category: 'process',
+            status: 'unproven',
+            detail: 'child did not report its process ids; result unreliable',
+          });
+        }
+      });
+      child.on('error', (err) => {
+        done({
+          id,
+          category: 'process',
+          status: 'unproven',
+          detail: `spawn failed: ${String(err)}`,
+        });
+      });
+      child.on('exit', () => {
+        // Track death for the safety net; a child that exits before
+        // reporting its pids simply never triggers verification (the
+        // deadline resolves it as unproven).
+        exited = true;
+      });
+      deadline = setTimeout(() => {
+        done({
+          id,
+          category: 'process',
+          status: 'unproven',
+          detail: 'group termination probe timed out; contained command execution stays disabled',
+        });
+      }, timeoutMs);
+    } catch (err) {
+      done({
+        id,
+        category: 'process',
+        status: 'unproven',
+        detail: `group termination probe failed: ${String(err)}`,
+      });
+    }
+  });
+}
+
+/**
+ * OS-backed containment availability (F4 review #1, P1): contained
+ * command execution requires a VERIFIED containment adapter (spawn +
+ * termination capabilities alone do not restrict what a child can
+ * access). No verified adapter ships in this milestone — the probe
+ * reports `unsupported` on every platform and contained mode stays
+ * disabled (fail closed) until an adapter lands with a live proof.
+ */
+export function probeContainment(): CapabilityResult {
+  const id = 'process.containment';
+  const adapter = getContainmentAdapter();
+  return adapter?.verified === true
+    ? {
+        id,
+        category: 'process',
+        status: 'supported',
+        detail: `verified OS-backed containment adapter: ${adapter.id} — ${adapter.description}`,
+        facts: { containmentAdapterVerified: true },
+      }
+    : {
+        id,
+        category: 'process',
+        status: 'unsupported',
+        detail:
+          'no verified OS-backed containment adapter for this platform; contained command ' +
+          'execution stays disabled until one is verified (tree-kill capability alone does ' +
+          'not restrict child access)',
+        facts: { containmentAdapterVerified: false },
+      };
+}
+
 /** Git availability for worktree/merge-file features (F2/F4). */
 export function probeGit(): CapabilityResult {
   const id = 'tool.git';
@@ -807,6 +1070,8 @@ export const allProbes: readonly CapabilityProbe[] = [
   probeProcessSpawn,
   probeOrdinaryTermination,
   probeDetachedTermination,
+  probeGroupTermination,
+  probeContainment,
   probeGit,
 ];
 
@@ -833,6 +1098,8 @@ export async function runCapabilityProbes(
     probeProcessSpawn,
     (): Promise<CapabilityResult> => probeOrdinaryTermination(),
     (): Promise<CapabilityResult> => probeDetachedTermination(),
+    (): Promise<CapabilityResult> => probeGroupTermination(),
+    probeContainment,
     probeGit,
   ];
   const results: CapabilityResult[] = [];

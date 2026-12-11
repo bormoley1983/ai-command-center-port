@@ -17,6 +17,7 @@ import { providerRoutes } from './routes/provider.js';
 import { runRoutes } from './routes/runs.js';
 import { LoginRateLimiter } from './auth/rate-limit.js';
 import type { SessionDeps } from './auth/sessions.js';
+import { reconcileStaleReservations } from './workspace/reservations.js';
 import { registerStaticAssets, resolveClientDir } from './static-assets.js';
 import { logger, loggerOptions } from './logger.js';
 import { isLoopbackHostname, parseHostHeader, explicitBindAddress } from './loopback.js';
@@ -158,6 +159,19 @@ export async function createServer(options: CreateServerOptions = {}): Promise<F
   });
 
   if (authDb !== null) {
+    // F4.1: reconcile stale workspace reservation owners at startup —
+    // held reservations whose owner process is provably dead become
+    // stale (spec: "release on terminal state and reconcile stale
+    // owners at startup"). F4 review #9: reconciliation is owner-aware
+    // (reservations record owner_pid), so a second server sharing the
+    // database never invalidates the first server's live holds. The
+    // run-level recovery decisions are F6's; this only reconciles the
+    // workspace ownership records. Operation-level reconciliation
+    // (interrupted operations/locks) is F6.
+    const reconciled = reconcileStaleReservations(authDb);
+    if (reconciled.reservations > 0 || reconciled.resources > 0) {
+      server.log.info(reconciled, 'Reconciled stale workspace reservation owners at startup');
+    }
     await server.register(authRoutes, {
       db: authDb,
       rateLimiter: options.rateLimiter ?? new LoginRateLimiter(),

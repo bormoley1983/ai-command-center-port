@@ -63,8 +63,92 @@ export function exclusionsForProject(privateDataDirDisplay: string): ProjectExcl
  * True when a relative path (forward slashes) contains an excluded
  * component at any depth. Used by the board presentation and, later, by
  * the F4 eligibility checks.
+ *
+ * F4 review P2 (gap 7): the VOLUME'S CASE RULES apply to the protected
+ * names — on a case-insensitive volume `.GIT`/`Node_Modules` are the
+ * same entries as their lowercase forms and must match too; on a
+ * case-sensitive volume the exact (lowercase) rules stand. Default: the
+ * platform default (case-insensitive on Windows); callers pass the
+ * probed volume rules.
  */
-export function isExcluded(relativePath: string, rules: readonly ExclusionRule[]): boolean {
+export function isExcluded(
+  relativePath: string,
+  rules: readonly ExclusionRule[],
+  caseRules: CaseRules = {},
+): boolean {
+  const caseSensitive = caseRules.caseSensitive ?? platformCaseSensitive();
+  const fold = (value: string): string => (caseSensitive ? value : value.toLowerCase());
   const parts = relativePath.replace(/\\/g, '/').split('/');
-  return parts.some((part) => rules.some((rule) => rule.component === part));
+  return parts.some((part) => rules.some((rule) => fold(rule.component) === fold(part)));
+}
+
+/** The volume's case-sensitivity rules for name matching. */
+export interface CaseRules {
+  /** True when the filesystem distinguishes case (POSIX default). */
+  caseSensitive?: boolean;
+}
+
+/** The platform's case-sensitivity default (case-insensitive on Windows). */
+function platformCaseSensitive(): boolean {
+  return process.platform !== 'win32';
+}
+
+/**
+ * Credential file exclusion (F4 eligibility rule — the spec's "avoid
+ * copying control directories, credentials, generated caches, and
+ * app-private artifacts"). The module header defers credentials here:
+ * they are ENFORCEMENT (snapshot eligibility), deliberately NOT part of
+ * the board's presented static list.
+ *
+ * Credential files are matched by FILENAME at ANY depth (a secret-bearing
+ * file carries its secrets wherever it sits), not by directory component.
+ * The patterns are deliberately conservative — a false exclusion costs
+ * the worker one file in a baseline snapshot, while a miss copies a
+ * secret into the private workspace:
+ * - dotenv files: `.env` and `.env.<suffix>` (.env.local, .env.production)
+ * - private key / secret material: *.pem, *.key, *.p12, *.pfx, *.p8
+ * - SSH private keys: id_rsa, id_ed25519, id_ecdsa, id_dsa (+ -sk variants)
+ * - registry/credential config: .npmrc, .netrc, _netrc, .pypirc,
+ *   .git-credentials, .htpasswd, credentials, credentials.json
+ */
+export function isCredentialPath(relativePath: string, caseRules: CaseRules = {}): boolean {
+  const caseSensitive = caseRules.caseSensitive ?? platformCaseSensitive();
+  const parts = relativePath.replace(/\\/g, '/').split('/');
+  return parts.some((name) => isCredentialComponent(name, caseSensitive));
+}
+
+const CREDENTIAL_EXACT = new Set([
+  '.npmrc',
+  '.netrc',
+  '_netrc',
+  '.pypirc',
+  '.git-credentials',
+  '.htpasswd',
+  'credentials',
+  'credentials.json',
+]);
+
+function isCredentialComponent(name: string, caseSensitive: boolean): boolean {
+  // F4 review P2 (gap 7): apply the VOLUME'S CASE RULES to the
+  // credential names — on a case-insensitive volume `.ENV`/`.Env.Local`/
+  // `CREDENTIALS`/`.NPMRC` are the same files as their lowercase forms
+  // and must be excluded too; on a case-sensitive volume the exact
+  // (lowercase) rules stand.
+  const folded = caseSensitive ? name : name.toLowerCase();
+  // Dotenv files: .env and any .env.<suffix> variant.
+  if (folded === '.env' || folded.startsWith('.env.')) {
+    return true;
+  }
+  if (CREDENTIAL_EXACT.has(folded)) {
+    return true;
+  }
+  // Private key / secret material by extension (already case-insensitive).
+  if (/\.(pem|key|p12|pfx|p8)$/i.test(name)) {
+    return true;
+  }
+  // Conventional SSH private key names (already case-insensitive).
+  if (/^id_(rsa|ed25519|ecdsa|dsa)(-sk)?$/i.test(name)) {
+    return true;
+  }
+  return false;
 }

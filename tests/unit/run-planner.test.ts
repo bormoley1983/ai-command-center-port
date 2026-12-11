@@ -22,12 +22,15 @@ import type { ProviderError } from '../../src/server/provider/errors.js';
 import {
   addQuestion,
   createRun,
+  getActiveCommandApproval,
   getPlanRevision,
   getRun,
+  recordCommandApproval,
   savePlanRevision,
   transitionRun,
   type RunRecord,
 } from '../../src/server/runs/store.js';
+import type { ResolvedCommandDisplay } from '../../src/server/commands/gate.js';
 import {
   answerRunQuestion,
   applyDecision,
@@ -103,6 +106,27 @@ function coordinatorSettings(endpoint: string): ProviderSettings {
     reviewerAlternatives: [],
     revision: 1,
     updatedAt: '2026-12-06T00:00:00.000Z',
+  };
+}
+
+/** A resolved command display snapshot (the shape requestCommandApproval persists). */
+function commandApprovalDisplay(commandId: string): ResolvedCommandDisplay {
+  return {
+    commandId,
+    executable: '/workspace/run-1/bin/tool',
+    plannedExecutable: 'tool',
+    arguments: ['--flag', 'value'],
+    workingDirectory: '/workspace/run-1',
+    plannedWorkingDirectory: '.',
+    purpose: 'test command',
+    containment: 'contained',
+    accessEffects: ['executes /workspace/run-1/bin/tool with 2 argument(s)'],
+    containmentStatus: {
+      mode: 'contained',
+      available: false,
+      reason: 'required capabilities not supported: process.containment=unsupported',
+      capabilities: [{ id: 'process.containment', status: 'unsupported' }],
+    },
   };
 }
 
@@ -203,6 +227,9 @@ describe('applyDecision — command blocker resolution (F4 execution surface)', 
   it('grant resolves awaiting_command_approval -> executing', () => {
     const runId = newRun();
     drive(runId, 'planning', 'awaiting_plan_approval', 'executing', 'awaiting_command_approval');
+    // F4 review #2 (P1): command grants bind the approved revision +
+    // the planned command — seed a plan revision for the binding.
+    savePlanRevision(app, { runId, plan: validPlan() }, DEPS);
     const outcome = applyDecision(
       app,
       {
@@ -210,7 +237,9 @@ describe('applyDecision — command blocker resolution (F4 execution surface)', 
         kind: 'command',
         decision: 'grant',
         expectedRunVersion: 5,
+        targetPlanRevision: 1,
         grant: {
+          commandId: 'cmd-1',
           executable: 'npm',
           arguments: ['test'],
           workingDirectory: '.',
@@ -233,6 +262,45 @@ describe('applyDecision — command blocker resolution (F4 execution surface)', 
     );
     expect(outcome.run.state).toBe('executing');
     expect(outcome.transition).toEqual({ from: 'awaiting_command_approval', to: 'executing' });
+  });
+
+  it('resolves the pending command approval when the decision applies (Gap 2)', () => {
+    const runId = newRun();
+    drive(runId, 'planning', 'awaiting_plan_approval', 'executing', 'awaiting_command_approval');
+    // The pending approval (as requestCommandApproval would record it).
+    recordCommandApproval(
+      app,
+      { runId, commandId: 'cmd-1', display: commandApprovalDisplay('cmd-1') },
+      DEPS,
+    );
+    savePlanRevision(app, { runId, plan: validPlan() }, DEPS);
+    const outcome = applyDecision(
+      app,
+      {
+        runId,
+        kind: 'command',
+        decision: 'grant',
+        expectedRunVersion: 5,
+        targetPlanRevision: 1,
+        grant: {
+          commandId: 'cmd-1',
+          executable: 'npm',
+          arguments: ['test'],
+          workingDirectory: '.',
+          effectivePolicy: 'contained',
+        },
+      },
+      DEPS,
+    );
+    expect(outcome.run.state).toBe('executing');
+    // The decision path resolved the pending approval (granted) — it is
+    // no longer pending, so the run detail stops showing it.
+    expect(getActiveCommandApproval(app, runId)).toBeUndefined();
+    const statuses = app
+      .statement<{ status: string }>('SELECT status FROM command_approvals WHERE run_id = ?')
+      .all(runId)
+      .map((row) => row.status);
+    expect(statuses).toEqual(['granted']);
   });
 
   it('refuses an unknown command decision value (400)', () => {

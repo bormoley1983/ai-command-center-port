@@ -13,8 +13,16 @@
 import type { Migration } from './migrations.js';
 import { authMigration } from './migrations-auth.js';
 import { boardProjectsMigration, boardStateMigration } from './migrations-board.js';
+import { commandApprovalGrantedDecisionMigration } from './migrations-command-approval-granted-decision.js';
+import { commandApprovalRevisionMigration } from './migrations-command-approval-revision.js';
+import { commandApprovalsMigration } from './migrations-command-approvals.js';
+import { grantBindingMigration } from './migrations-grant-binding.js';
+import { grantClaimsMigration } from './migrations-grant-claims.js';
 import { providerSettingsMigration } from './migrations-provider.js';
+import { proposalsMigration } from './migrations-proposals.js';
+import { reservationOwnerMigration } from './migrations-reservation-owner.js';
 import { runsMigration } from './migrations-runs.js';
+import { workspaceMigration } from './migrations-workspace.js';
 
 export const baselineMigration: Migration = {
   version: 1,
@@ -39,4 +47,12 @@ export const allMigrations: readonly Migration[] = [
   boardStateMigration,
   providerSettingsMigration,
   runsMigration,
+  workspaceMigration,
+  proposalsMigration,
+  reservationOwnerMigration,
+  grantClaimsMigration,
+  grantBindingMigration,
+  commandApprovalsMigration,
+  commandApprovalRevisionMigration,
+  commandApprovalGrantedDecisionMigration,
 ];

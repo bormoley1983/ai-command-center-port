@@ -38,6 +38,7 @@ import {
   getRun,
   listPlanRevisions,
   recordDecision,
+  resolveCommandApproval,
   savePlanRevision,
   transitionRun,
   type CommandGrantBindings,
@@ -407,6 +408,24 @@ export function applyDecision(
       if (input.decision !== 'grant' && input.decision !== 'deny') {
         throw invalidDecisionError(`command decisions accept grant|deny, got "${input.decision}"`);
       }
+      // Gap 2 (F4.7a): the decision path resolves the pending command
+      // approval — granted/denied mirrors the decision outcome on the
+      // approval record (best-effort: resolves nothing when no approval
+      // is pending, e.g. a proactive grant recorded outside the blocked
+      // flow). Inside this transaction, so the decision, the approval
+      // resolution and the transition are all-or-nothing.
+      // v14 (Codex P2): a GRANT links the approval to THIS specific grant
+      // decision (granted_decision_id) so the pending-execution exclusion
+      // matches the single-use claim to this grant — a stale claim on an
+      // earlier failed grant in the same revision can no longer hide this
+      // fresh approval's Execute control.
+      resolveCommandApproval(
+        app,
+        input.runId,
+        input.decision === 'grant' ? 'granted' : 'denied',
+        deps,
+        input.decision === 'grant' ? decision.id : undefined,
+      );
       if (runBefore.state === 'awaiting_command_approval') {
         transition = { from: runBefore.state, to: 'executing' };
         run = transitionRun(

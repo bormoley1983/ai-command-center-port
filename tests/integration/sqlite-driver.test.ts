@@ -144,9 +144,14 @@ describe('migration runner', () => {
     app = openDatabase({ path: dbPath });
     const result = runMigrations(app, allMigrations);
     // Registry = baseline (v1) + auth (v2, F1) + board-projects (v3, F2)
-    // + board-state (v4, F2) + provider-settings (v5, F3) + runs (v6, F3).
+    // + board-state (v4, F2) + provider-settings (v5, F3) + runs (v6, F3)
+    // + workspace (v7, F4) + proposals (v8, F4.5) + reservation-owner
+    // (v9, F4 review #9) + grant-claims (v10, F4 review #2) +
+    // grant-binding (v11, F4 review #2) + command-approvals (v12, F4.7a)
+    // + command-approval-revision (v13, F4 review remediation)
+    // + command-approval-granted-decision (v14, F4 Codex remediation).
     // Order and identity:
-    expect(result.applied).toHaveLength(6);
+    expect(result.applied).toHaveLength(14);
     expect(result.applied[0]!.version).toBe(1);
     expect(result.applied[0]!.name).toBe('baseline');
     expect(result.applied[1]!.version).toBe(2);
@@ -159,14 +164,30 @@ describe('migration runner', () => {
     expect(result.applied[4]!.name).toBe('provider-settings');
     expect(result.applied[5]!.version).toBe(6);
     expect(result.applied[5]!.name).toBe('runs');
-    expect(appliedMigrations(app)).toHaveLength(6);
+    expect(result.applied[6]!.version).toBe(7);
+    expect(result.applied[6]!.name).toBe('workspace');
+    expect(result.applied[7]!.version).toBe(8);
+    expect(result.applied[7]!.name).toBe('proposals');
+    expect(result.applied[8]!.version).toBe(9);
+    expect(result.applied[8]!.name).toBe('reservation-owner');
+    expect(result.applied[9]!.version).toBe(10);
+    expect(result.applied[9]!.name).toBe('grant-claims');
+    expect(result.applied[10]!.version).toBe(11);
+    expect(result.applied[10]!.name).toBe('grant-binding');
+    expect(result.applied[11]!.version).toBe(12);
+    expect(result.applied[11]!.name).toBe('command-approvals');
+    expect(result.applied[12]!.version).toBe(13);
+    expect(result.applied[12]!.name).toBe('command-approval-revision');
+    expect(result.applied[13]!.version).toBe(14);
+    expect(result.applied[13]!.name).toBe('command-approval-granted-decision');
+    expect(appliedMigrations(app)).toHaveLength(14);
     // Baseline side effect visible; the latest migration keeps the marker
-    // truthful (bumps it to '6') so it never disagrees with
+    // truthful (bumps it to '14') so it never disagrees with
     // schema_migrations.
     const meta = app
       .statement<{ value: string }>("SELECT value FROM app_meta WHERE key = 'schema_version'")
       .get()!;
-    expect(meta.value).toBe('6');
+    expect(meta.value).toBe('14');
   });
 
   it('is idempotent: re-running skips applied migrations', () => {
@@ -174,7 +195,7 @@ describe('migration runner', () => {
     runMigrations(app, allMigrations);
     const second = runMigrations(app, allMigrations);
     expect(second.applied).toHaveLength(0);
-    expect(second.skipped).toBe(6);
+    expect(second.skipped).toBe(14);
   });
 
   it('rolls back a failing migration completely and reports identity', () => {
@@ -312,8 +333,13 @@ describe('backup and restore', () => {
     const after = restored.statement<{ body: string }>('SELECT body FROM notes').all();
     expect(after.map((r) => r.body)).toEqual(['before backup']);
     // Migrations table survived too (registry = baseline + auth +
-    // board-projects + board-state + provider-settings + runs).
-    expect(appliedMigrations(restored).map((r) => r.version)).toEqual([1, 2, 3, 4, 5, 6]);
+    // board-projects + board-state + provider-settings + runs + workspace
+    // + proposals + reservation-owner + grant-claims + grant-binding +
+    // command-approvals + command-approval-revision +
+    // command-approval-granted-decision).
+    expect(appliedMigrations(restored).map((r) => r.version)).toEqual([
+      1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14,
+    ]);
   });
 
   it('backup reflects only committed data (concurrent open writer transaction)', () => {

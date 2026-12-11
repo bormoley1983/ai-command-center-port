@@ -124,6 +124,24 @@ export interface RunDetail {
    * actionable provider error. Null when the run never failed.
    */
   failureReason: string | null;
+  /**
+   * The pending command display (F4.7a Gap 2): the resolved executable /
+   * arguments / working directory + the containmentStatus probed at
+   * request time. Present ONLY while the run is in
+   * `awaiting_command_approval` (the server omits it otherwise); the
+   * CommandApprovals UI renders it with no extra call and no re-trigger
+   * risk.
+   */
+  pendingCommand?: CommandApprovalRecord;
+  /**
+   * The GRANTED-but-not-yet-executed commands (F4 post-grant Execute
+   * surface): command approvals resolved to `granted` whose single-use
+   * grant claim is unconsumed. Present ONLY while the run is `executing`
+   * (the server omits it otherwise); the PendingExecution UI renders an
+   * Execute control per command. The gate stays authoritative at execute
+   * time — this list is a UI affordance, not a re-verification.
+   */
+  pendingExecution?: CommandApprovalRecord[];
 }
 
 /** The planner flow outcome (provider failures are outcomes, not throws). */
@@ -136,6 +154,20 @@ export interface PlanOutcome {
   duplicate: boolean;
 }
 
+/**
+ * Command-grant bindings (mirrors the server's `CommandGrantBindings`):
+ * a grant binds the EXACT planned command it authorizes — the gate
+ * re-validates these bindings against the payload at execute time, so a
+ * grant recorded for one command never authorizes a different one.
+ */
+export interface CommandGrantBindings {
+  commandId: string;
+  executable: string;
+  arguments: string[];
+  workingDirectory: string;
+  effectivePolicy: string;
+}
+
 export interface DecisionInput {
   kind: 'plan' | 'command' | 'acceptance';
   decision: string;
@@ -143,6 +175,8 @@ export interface DecisionInput {
   targetPlanRevision?: number;
   targetDigest?: string;
   reason?: string;
+  /** Required for a command `grant`; binds the grant to the exact command. */
+  grant?: CommandGrantBindings;
 }
 
 export interface DecisionOutcome {
@@ -254,4 +288,113 @@ export function resumeRun(
   input: { expectedStateVersion: number },
 ): Promise<{ run: RunRecord; duplicate: boolean }> {
   return mutate(`/api/v1/runs/${String(runId)}/resume`, key, input);
+}
+
+// --- Command approval & execution (F4.6d) ---------------------------------
+
+/** Containment availability for a command (server: gate.ts ContainmentStatus). */
+export interface ContainmentStatus {
+  mode: 'contained' | 'unrestricted';
+  available: boolean;
+  reason: string | null;
+  capabilities: Array<{ id: string; status: string }>;
+}
+
+/** The resolved pre-approval command display (server: gate.ts). */
+export interface ResolvedCommandDisplay {
+  commandId: string;
+  /** The RESOLVED absolute executable path (what will actually run). */
+  executable: string;
+  /** The planned executable string (audit: what the plan carried). */
+  plannedExecutable: string;
+  arguments: string[];
+  /** Resolved canonical working directory (inside the workspace). */
+  workingDirectory: string;
+  /** The planned (project-relative) working directory. */
+  plannedWorkingDirectory: string;
+  purpose: string | null;
+  containment: 'contained' | 'unrestricted';
+  /** Human-readable access effects for the approval screen. */
+  accessEffects: string[];
+  containmentStatus: ContainmentStatus;
+}
+
+/**
+ * The pending command-approval record (server: store.ts
+ * CommandApprovalRecord, migration v12). The run detail exposes this
+ * while the run awaits command approval; `display` is the snapshot the
+ * operator approved — NOT a re-resolution — so what is shown is what was
+ * resolved at request time.
+ */
+export interface CommandApprovalRecord {
+  id: number;
+  runId: number;
+  commandId: string;
+  status: 'pending' | 'granted' | 'denied' | 'superseded';
+  display: ResolvedCommandDisplay;
+  requestedAt: string;
+  resolvedAt: string | null;
+}
+
+/** The command-request trigger response (server route: display + run + duplicate). */
+export interface CommandApprovalRequest {
+  display: ResolvedCommandDisplay;
+  run: RunRecord;
+  duplicate: boolean;
+}
+
+/** The governed process outcome (server: process.ts CommandProcessResult). */
+export interface CommandProcessResult {
+  exitCode: number | null;
+  signal: string | null;
+  stdout: string;
+  stderr: string;
+  stdoutTruncated: boolean;
+  stderrTruncated: boolean;
+  timedOut: boolean;
+  killed: boolean;
+  ownership: string;
+}
+
+/** Client-side operation summary (a subset of the server OperationRecord). */
+export interface CommandOperation {
+  id: string;
+  kind: string;
+  status: string;
+}
+
+/** The post-grant execution result (server: gate.ts CommandExecutionResult). */
+export interface CommandExecutionResult {
+  operation: CommandOperation;
+  process: CommandProcessResult;
+  containment: 'contained' | 'unrestricted';
+  authorization: { decisionId: string; effectivePolicy: string };
+  duplicate: boolean;
+}
+
+/**
+ * Request command approval: resolves the pre-approval display + moves the
+ * executing run to awaiting_command_approval (server: F4.6a orchestration).
+ */
+export function requestCommandApproval(
+  key: string,
+  runId: number,
+  commandId: string,
+  input: { expectedStateVersion: number },
+): Promise<CommandApprovalRequest> {
+  return mutate(`/api/v1/runs/${String(runId)}/commands/${commandId}/approval`, key, input);
+}
+
+/**
+ * Execute an approved command through the gate (server: F4.6d route).
+ * Contained mode fails closed without a verified containment adapter; the
+ * unrestricted path requires an explicit opt-in + risk acknowledgment.
+ */
+export function executeCommand(
+  key: string,
+  runId: number,
+  commandId: string,
+  input: { unrestricted?: boolean; riskAcknowledgment?: string },
+): Promise<CommandExecutionResult> {
+  return mutate(`/api/v1/runs/${String(runId)}/commands/${commandId}/execute`, key, input);
 }

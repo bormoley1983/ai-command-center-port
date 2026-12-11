@@ -1,0 +1,556 @@
+/**
+ * Durable operations (F4.1).
+ *
+ * Technical specification ("Run and provider contracts" record table):
+ * "Durable operation: Operation ID and kind, authorized input identity,
+ * intent/start/completion markers, owner evidence, and output or
+ * reconciliation status. Application also records per-path before/after
+ * identities."
+ *
+ * Contract:
+ * - The INTENT marker is persisted BEFORE any mutation ("Persist
+ *   application intent and the expected before/after identities per
+ *   path before mutating" — spec: Integration and restart). Status
+ *   walks intent -> started -> completed | failed; illegal transitions
+ *   are typed 400s.
+ * - `authorized_input_identity` binds the operation to the approved
+ *   input it acts under (the approved plan revision digest or a
+ *   command-grant digest — F4.4/F4.5 supply the digests).
+ * - `owner_evidence` records process/service identity evidence;
+ *   termination requires verified ownership (F4.4's process adapter
+ *   writes it).
+ * - Per-path rows (`operation_paths`) carry the project-root-RELATIVE
+ *   path, before/after identity documents (JSON — the F4.2 snapshot
+ *   identity format) and the per-path state (pending | applied |
+ *   restored | unchanged | uncertain — the spec's "verified applied,
+ *   restored, unchanged and uncertain paths").
+ * - Operation-level STARTUP reconciliation is F6 ("Reconcile
+ *   interrupted operations and locks on startup"); this module provides
+ *   the durable record the reconciliation reads.
+ * - Identities are validated as JSON objects with a string `kind`
+ *   (the F4.2 format extends them; the store refuses malformed
+ *   documents rather than storing them).
+ */
+import { randomUUID } from 'node:crypto';
+import type { AppDatabase } from '../db/database.js';
+import { withWriteTransaction } from '../db/transaction.js';
+import { getRun } from '../runs/store.js';
+import { runNotFoundError } from '../runs/errors.js';
+import { invalidOperationError, operationNotFoundError } from './errors.js';
+
+/** Operation lifecycle (migration v7 `operations.status`). */
+export type OperationStatus = 'intent' | 'started' | 'completed' | 'failed' | 'reconciled';
+
+/** Per-path lifecycle (migration v7 `operation_paths.state`). */
+export type OperationPathState = 'pending' | 'applied' | 'restored' | 'unchanged' | 'uncertain';
+
+export interface OperationRecord {
+  id: string;
+  kind: string;
+  runId: number;
+  projectId: number;
+  reservationId: number | null;
+  planRevisionId: number | null;
+  status: OperationStatus;
+  authorizedInputIdentity: string | null;
+  intentAt: string;
+  startedAt: string | null;
+  completedAt: string | null;
+  ownerEvidence: string | null;
+  output: string | null;
+  reconciliationStatus: string | null;
+}
+
+export interface OperationPathRecord {
+  id: number;
+  operationId: string;
+  relPath: string;
+  beforeIdentity: string | null;
+  afterIdentity: string | null;
+  state: OperationPathState;
+}
+
+export interface OperationDeps {
+  /** Injectable clock (tests). */
+  now?: () => Date;
+}
+
+interface OperationRow {
+  id: string;
+  kind: string;
+  run_id: number;
+  project_id: number;
+  reservation_id: number | null;
+  plan_revision_id: number | null;
+  status: string;
+  authorized_input_identity: string | null;
+  intent_at: string;
+  started_at: string | null;
+  completed_at: string | null;
+  owner_evidence: string | null;
+  output_json: string | null;
+  reconciliation_status: string | null;
+}
+
+interface OperationPathRow {
+  id: number;
+  operation_id: string;
+  rel_path: string;
+  before_identity: string | null;
+  after_identity: string | null;
+  state: string;
+}
+
+const OPERATION_COLUMNS = `id, kind, run_id, project_id, reservation_id, plan_revision_id,
+  status, authorized_input_identity, intent_at, started_at, completed_at,
+  owner_evidence, output_json, reconciliation_status`;
+const PATH_COLUMNS = 'id, operation_id, rel_path, before_identity, after_identity, state';
+
+function toOperation(row: OperationRow): OperationRecord {
+  return {
+    id: row.id,
+    kind: row.kind,
+    runId: row.run_id,
+    projectId: row.project_id,
+    reservationId: row.reservation_id,
+    planRevisionId: row.plan_revision_id,
+    status: row.status as OperationStatus,
+    authorizedInputIdentity: row.authorized_input_identity,
+    intentAt: row.intent_at,
+    startedAt: row.started_at,
+    completedAt: row.completed_at,
+    ownerEvidence: row.owner_evidence,
+    output: row.output_json,
+    reconciliationStatus: row.reconciliation_status,
+  };
+}
+
+function toPath(row: OperationPathRow): OperationPathRecord {
+  return {
+    id: row.id,
+    operationId: row.operation_id,
+    relPath: row.rel_path,
+    beforeIdentity: row.before_identity,
+    afterIdentity: row.after_identity,
+    state: row.state as OperationPathState,
+  };
+}
+
+/**
+ * Validate an identity document: a JSON object with a string `kind`
+ * (extra fields allowed — the F4.2 snapshot identity format extends
+ * them). Malformed documents are refused (400), never stored.
+ */
+function validateIdentity(value: unknown, label: string): string {
+  if (
+    typeof value !== 'object' ||
+    value === null ||
+    Array.isArray(value) ||
+    typeof (value as { kind?: unknown }).kind !== 'string'
+  ) {
+    throw invalidOperationError(`${label} must be a JSON object with a string "kind"`);
+  }
+  return JSON.stringify(value);
+}
+
+function requireOperation(app: AppDatabase, operationId: string): OperationRow {
+  const row = app
+    .statement<OperationRow>(`SELECT ${OPERATION_COLUMNS} FROM operations WHERE id = ?`)
+    .get(operationId);
+  if (row === undefined) {
+    throw operationNotFoundError(operationId);
+  }
+  return row;
+}
+
+/**
+ * Record the operation INTENT (persisted BEFORE any mutation). The run
+ * must exist (typed 404) and belong to the project; an optional
+ * reservation must exist, be held, and belong to the project AND the
+ * run (F4 review #9 — project-only matching would let an operation bind
+ * a reservation held by another run of the same project); an optional
+ * plan revision must exist and belong to the run.
+ */
+export function recordOperationIntent(
+  app: AppDatabase,
+  input: {
+    kind: string;
+    runId: number;
+    projectId: number;
+    reservationId?: number;
+    planRevisionId?: number;
+    authorizedInputIdentity?: unknown;
+  },
+  deps: OperationDeps = {},
+): OperationRecord {
+  const now = (deps.now?.() ?? new Date()).toISOString();
+  const id = randomUUID();
+  const authorized =
+    input.authorizedInputIdentity === undefined
+      ? null
+      : validateIdentity(input.authorizedInputIdentity, 'authorized_input_identity');
+  return withWriteTransaction(app, () => {
+    const run = getRun(app, input.runId);
+    if (run === undefined) {
+      throw runNotFoundError(input.runId);
+    }
+    if (run.projectId !== input.projectId) {
+      throw invalidOperationError(
+        `run ${String(input.runId)} belongs to project ${String(run.projectId)}, not ${String(input.projectId)}`,
+      );
+    }
+    if (input.reservationId !== undefined) {
+      const reservation = app
+        .statement<{ state: string; project_id: number; run_id: number }>(
+          'SELECT state, project_id, run_id FROM reservations WHERE id = ?',
+        )
+        .get(input.reservationId);
+      if (reservation === undefined) {
+        throw invalidOperationError(`reservation ${String(input.reservationId)} not found`);
+      }
+      if (reservation.state !== 'held') {
+        throw invalidOperationError(
+          `reservation ${String(input.reservationId)} is ${reservation.state}; operations require a held reservation`,
+        );
+      }
+      if (reservation.project_id !== input.projectId) {
+        throw invalidOperationError(
+          `reservation ${String(input.reservationId)} belongs to another project`,
+        );
+      }
+      // F4 review #9 (P2): the reservation must belong to THIS RUN too —
+      // project-only matching let an operation bind a reservation held
+      // by another run of the same project (misassigned ownership).
+      if (reservation.run_id !== input.runId) {
+        throw invalidOperationError(
+          `reservation ${String(input.reservationId)} belongs to run ${String(reservation.run_id)}, not run ${String(input.runId)}`,
+        );
+      }
+    }
+    if (input.planRevisionId !== undefined) {
+      const revision = app
+        .statement<{ run_id: number }>('SELECT run_id FROM plan_revisions WHERE id = ?')
+        .get(input.planRevisionId);
+      // Optional chain: an unknown revision (undefined) never matches
+      // the run id — same refusal, one expression (lint contract).
+      if (revision?.run_id !== input.runId) {
+        throw invalidOperationError(
+          `plan revision ${String(input.planRevisionId)} does not belong to run ${String(input.runId)}`,
+        );
+      }
+    }
+    app
+      .statement(
+        `INSERT INTO operations
+           (id, kind, run_id, project_id, reservation_id, plan_revision_id, status,
+            authorized_input_identity, intent_at)
+         VALUES (?, ?, ?, ?, ?, ?, 'intent', ?, ?)`,
+      )
+      .run(
+        id,
+        input.kind,
+        input.runId,
+        input.projectId,
+        input.reservationId ?? null,
+        input.planRevisionId ?? null,
+        authorized,
+        now,
+      );
+    return toOperation(requireOperation(app, id));
+  });
+}
+
+/** Load an operation (typed 404 when missing). */
+export function getOperation(app: AppDatabase, operationId: string): OperationRecord {
+  return toOperation(requireOperation(app, operationId));
+}
+
+/**
+ * Mark the operation STARTED (intent -> started). `ownerEvidence`
+ * records the process/service identity evidence (F4.4's adapter writes
+ * it; termination requires verified ownership). Illegal transitions
+ * are typed 400s.
+ */
+export function markOperationStarted(
+  app: AppDatabase,
+  operationId: string,
+  input: { ownerEvidence?: unknown },
+  deps: OperationDeps = {},
+): OperationRecord {
+  const now = (deps.now?.() ?? new Date()).toISOString();
+  const owner =
+    input.ownerEvidence === undefined
+      ? null
+      : validateIdentity(input.ownerEvidence, 'owner_evidence');
+  return withWriteTransaction(app, () => {
+    const row = requireOperation(app, operationId);
+    if (row.status !== 'intent') {
+      throw invalidOperationError(
+        `operation ${operationId} is ${row.status}; only an intent operation can start`,
+      );
+    }
+    app
+      .statement(
+        `UPDATE operations SET status = 'started', started_at = ?, owner_evidence = ? WHERE id = ?`,
+      )
+      .run(now, owner, operationId);
+    return toOperation(requireOperation(app, operationId));
+  });
+}
+
+/**
+ * Mark the operation COMPLETED (started -> completed) with the output
+ * and/or reconciliation status. Illegal transitions are typed 400s.
+ */
+export function markOperationCompleted(
+  app: AppDatabase,
+  operationId: string,
+  input: { output?: unknown; reconciliationStatus?: string },
+  deps: OperationDeps = {},
+): OperationRecord {
+  const now = (deps.now?.() ?? new Date()).toISOString();
+  const output = input.output === undefined ? null : JSON.stringify(input.output as object);
+  return withWriteTransaction(app, () => {
+    const row = requireOperation(app, operationId);
+    if (row.status !== 'started') {
+      throw invalidOperationError(
+        `operation ${operationId} is ${row.status}; only a started operation can complete`,
+      );
+    }
+    app
+      .statement(
+        `UPDATE operations SET status = 'completed', completed_at = ?, output_json = ?, reconciliation_status = ?
+         WHERE id = ?`,
+      )
+      .run(now, output, input.reconciliationStatus ?? null, operationId);
+    return toOperation(requireOperation(app, operationId));
+  });
+}
+
+export interface ChildIdentityInput {
+  /** The child's process id (verified: the spawn handle is ours). */
+  pid: number;
+  /** The server instance identity (ownership evidence). */
+  serviceInstance: string;
+  /** The launch token the started record carries. */
+  launchToken: string;
+  /** When the child identity was verified/persisted (ISO). */
+  verifiedAt: string;
+}
+
+/**
+ * Record the VERIFIED CHILD identity on a started operation (F4 review
+ * #3, P1): the pre-launch record identifies the SERVICE; this merges
+ * the child's durable identity (pid + service instance + launch token
+ * + verification time) into `owner_evidence`. The gate calls it between
+ * spawn and release — a failed record fails the launch CLOSED (the
+ * child never runs unrecorded). Requires status 'started' (the owner
+ * evidence written by markOperationStarted); illegal transitions are
+ * typed 400s.
+ */
+export function recordOperationChildIdentity(
+  app: AppDatabase,
+  operationId: string,
+  input: ChildIdentityInput,
+): OperationRecord {
+  return withWriteTransaction(app, () => {
+    const row = requireOperation(app, operationId);
+    if (row.status !== 'started') {
+      throw invalidOperationError(
+        `operation ${operationId} is ${row.status}; child identity records on a started operation`,
+      );
+    }
+    // Merge onto the existing owner evidence (the service identity the
+    // gate wrote at start). A missing/invalid base is refused loudly —
+    // the started record must carry the service evidence.
+    let owner: Record<string, unknown> = {};
+    if (row.owner_evidence !== null) {
+      const parsed = JSON.parse(row.owner_evidence) as unknown;
+      if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+        throw invalidOperationError(
+          `operation ${operationId} owner_evidence is not an identity document`,
+        );
+      }
+      owner = parsed as Record<string, unknown>;
+    }
+    const merged = {
+      ...owner,
+      child: {
+        pid: input.pid,
+        serviceInstance: input.serviceInstance,
+        launchToken: input.launchToken,
+        verifiedAt: input.verifiedAt,
+      },
+    };
+    app
+      .statement('UPDATE operations SET owner_evidence = ? WHERE id = ?')
+      .run(validateIdentity(merged, 'owner_evidence'), operationId);
+    return toOperation(requireOperation(app, operationId));
+  });
+}
+
+/**
+ * Mark the operation FAILED (intent|started -> failed) with the output
+ * and/or reconciliation status ("A running or uncertain child, patch,
+ * external request or approval pauses with its evidence"). Illegal
+ * transitions are typed 400s.
+ */
+export function markOperationFailed(
+  app: AppDatabase,
+  operationId: string,
+  input: { output?: unknown; reconciliationStatus?: string },
+  deps: OperationDeps = {},
+): OperationRecord {
+  const now = (deps.now?.() ?? new Date()).toISOString();
+  const output = input.output === undefined ? null : JSON.stringify(input.output as object);
+  return withWriteTransaction(app, () => {
+    const row = requireOperation(app, operationId);
+    if (row.status !== 'intent' && row.status !== 'started') {
+      throw invalidOperationError(
+        `operation ${operationId} is ${row.status}; only an intent or started operation can fail`,
+      );
+    }
+    app
+      .statement(
+        `UPDATE operations SET status = 'failed', completed_at = ?, output_json = ?, reconciliation_status = ?
+         WHERE id = ?`,
+      )
+      .run(now, output, input.reconciliationStatus ?? null, operationId);
+    return toOperation(requireOperation(app, operationId));
+  });
+}
+
+/**
+ * Record per-path identities for an operation (the expected
+ * preimage/postimage identities, persisted BEFORE mutating — spec:
+ * "Persist application intent and the expected before/after identities
+ * per path before mutating"). `afterIdentity` is the INTENDED
+ * postimage recorded at intent time (F4.3b/F4.5); F6 overwrites it
+ * with the OBSERVED postimage at application time (a mismatch is the
+ * F6 conflict signal). Duplicate rel_paths within one operation
+ * conflict (typed 400).
+ */
+export function recordOperationPaths(
+  app: AppDatabase,
+  operationId: string,
+  paths: Array<{ relPath: string; beforeIdentity?: unknown; afterIdentity?: unknown }>,
+): OperationPathRecord[] {
+  return withWriteTransaction(app, () => {
+    requireOperation(app, operationId);
+    for (const entry of paths) {
+      if (entry.relPath.trim() === '') {
+        throw invalidOperationError('operation paths must be non-empty');
+      }
+      const existing = app
+        .statement('SELECT 1 AS one FROM operation_paths WHERE operation_id = ? AND rel_path = ?')
+        .get(operationId, entry.relPath);
+      if (existing !== undefined) {
+        // Duplicate rel_paths within one operation conflict (the UNIQUE
+        // constraint would surface as a raw SQLite error otherwise).
+        throw invalidOperationError(
+          `operation ${operationId} already records path ${entry.relPath}`,
+        );
+      }
+      const before =
+        entry.beforeIdentity === undefined
+          ? null
+          : validateIdentity(entry.beforeIdentity, 'before_identity');
+      const after =
+        entry.afterIdentity === undefined
+          ? null
+          : validateIdentity(entry.afterIdentity, 'after_identity');
+      app
+        .statement(
+          `INSERT INTO operation_paths (operation_id, rel_path, before_identity, after_identity, state)
+           VALUES (?, ?, ?, ?, 'pending')`,
+        )
+        .run(operationId, entry.relPath, before, after);
+    }
+    return listOperationPaths(app, operationId);
+  });
+}
+
+/**
+ * Update a path's identities/state (the observed postimage + the
+ * per-path outcome: applied | restored | unchanged | uncertain).
+ */
+export function updateOperationPath(
+  app: AppDatabase,
+  operationId: string,
+  relPath: string,
+  input: {
+    beforeIdentity?: unknown;
+    afterIdentity?: unknown;
+    state?: OperationPathState;
+  },
+): OperationPathRecord {
+  return withWriteTransaction(app, () => {
+    const row = app
+      .statement<OperationPathRow>(
+        `SELECT ${PATH_COLUMNS} FROM operation_paths
+         WHERE operation_id = ? AND rel_path = ?`,
+      )
+      .get(operationId, relPath);
+    if (row === undefined) {
+      throw invalidOperationError(`operation ${operationId} has no recorded path ${relPath}`);
+    }
+    const before =
+      input.beforeIdentity === undefined
+        ? row.before_identity
+        : validateIdentity(input.beforeIdentity, 'before_identity');
+    const after =
+      input.afterIdentity === undefined
+        ? row.after_identity
+        : validateIdentity(input.afterIdentity, 'after_identity');
+    const state = input.state ?? (row.state as OperationPathState);
+    app
+      .statement(
+        `UPDATE operation_paths SET before_identity = ?, after_identity = ?, state = ?
+         WHERE operation_id = ? AND rel_path = ?`,
+      )
+      .run(before, after, state, operationId, relPath);
+    const updated = app
+      .statement<OperationPathRow>(
+        `SELECT ${PATH_COLUMNS} FROM operation_paths
+         WHERE operation_id = ? AND rel_path = ?`,
+      )
+      .get(operationId, relPath);
+    return toPath(updated!);
+  });
+}
+
+/** List an operation's paths (insertion order). */
+export function listOperationPaths(app: AppDatabase, operationId: string): OperationPathRecord[] {
+  return app
+    .statement<OperationPathRow>(
+      `SELECT ${PATH_COLUMNS} FROM operation_paths WHERE operation_id = ? ORDER BY id`,
+    )
+    .all(operationId)
+    .map(toPath);
+}
+
+/** List operations (optionally filtered by run and/or status).
+ *  Ordered by INSERTION (rowid) — the append-only log order: `id` is a
+ *  random UUID (lexicographic order would be meaningless), and
+ *  `intent_at` ties under an injected fixed clock. Proposal assembly
+ *  depends on this order (the worker's proposal sequence). */
+export function listOperations(
+  app: AppDatabase,
+  filter: { runId?: number; status?: OperationStatus } = {},
+): OperationRecord[] {
+  const clauses: string[] = [];
+  const params: Array<string | number> = [];
+  if (filter.runId !== undefined) {
+    clauses.push('run_id = ?');
+    params.push(filter.runId);
+  }
+  if (filter.status !== undefined) {
+    clauses.push('status = ?');
+    params.push(filter.status);
+  }
+  const where = clauses.length > 0 ? ` WHERE ${clauses.join(' AND ')}` : '';
+  return app
+    .statement<OperationRow>(`SELECT ${OPERATION_COLUMNS} FROM operations${where} ORDER BY rowid`)
+    .all(...params)
+    .map(toOperation);
+}

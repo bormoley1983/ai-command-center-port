@@ -34,17 +34,21 @@ import {
   answerQuestion,
   createRun,
   freezePlanRevision,
+  getActiveCommandApproval,
   getPlanRevision,
   getRun,
   listDecisions,
   listPlanRevisions,
   listQuestions,
   listRunsForCard,
+  recordCommandApproval,
   recordDecision,
+  resolveCommandApproval,
   savePlanRevision,
   supersedeDecision,
   transitionRun,
 } from '../../src/server/runs/store.js';
+import type { ResolvedCommandDisplay } from '../../src/server/commands/gate.js';
 import type { PlanRevisionInput } from '../../src/server/runs/plan-schema.js';
 
 let app: AppDatabase;
@@ -136,6 +140,32 @@ function eventCount(type: string, runId?: number): number {
     )
     .get(...(runId === undefined ? [type] : [type, runId]))!;
   return row.c;
+}
+
+/**
+ * A resolved command display snapshot for the command-approval store
+ * tests (the shape `requestCommandApproval` persists). `containmentStatus`
+ * models the FAIL-CLOSED production default (no verified containment
+ * adapter -> unavailable).
+ */
+function commandApprovalDisplay(commandId: string): ResolvedCommandDisplay {
+  return {
+    commandId,
+    executable: '/workspace/run-1/bin/tool',
+    plannedExecutable: 'tool',
+    arguments: ['--flag', 'value'],
+    workingDirectory: '/workspace/run-1',
+    plannedWorkingDirectory: '.',
+    purpose: 'test command',
+    containment: 'contained',
+    accessEffects: ['executes /workspace/run-1/bin/tool with 2 argument(s)'],
+    containmentStatus: {
+      mode: 'contained',
+      available: false,
+      reason: 'required capabilities not supported: process.containment=unsupported',
+      capabilities: [{ id: 'process.containment', status: 'unsupported' }],
+    },
+  };
 }
 
 describe('createRun', () => {
@@ -546,6 +576,9 @@ describe('decisions', () => {
 
   it('binds command grants and validates them', () => {
     const run = createRun(app, { cardId, projectId, goal: 'feature' }, { actor: ACTOR });
+    // F4 review #2 (P1): command grants bind the APPROVED revision —
+    // the run needs a plan revision for the binding to belong to.
+    savePlanRevision(app, { runId: run.id, plan: validPlan() }, { actor: ACTOR });
 
     // A command grant without the full bindings is refused (400).
     expectRunError(
@@ -556,7 +589,7 @@ describe('decisions', () => {
           { actor: ACTOR },
         ),
       400,
-      'must bind executable',
+      'must bind the planned command',
     );
     expectRunError(
       () =>
@@ -567,7 +600,9 @@ describe('decisions', () => {
             kind: 'command',
             decision: 'grant',
             expectedRunVersion: 1,
+            targetPlanRevision: 1,
             grant: {
+              commandId: 'cmd-1',
               executable: 'npm',
               arguments: ['test'],
               workingDirectory: '',
@@ -586,7 +621,9 @@ describe('decisions', () => {
         kind: 'command',
         decision: 'grant',
         expectedRunVersion: 1,
+        targetPlanRevision: 1,
         grant: {
+          commandId: 'cmd-1',
           executable: 'npm',
           arguments: ['test'],
           workingDirectory: '.',
@@ -598,6 +635,9 @@ describe('decisions', () => {
     expect(grant.executable).toBe('npm');
     expect(grant.arguments).toEqual(['test']);
     expect(grant.workingDirectory).toBe('.');
+    // F4 review #2: the grant carries the command + revision bindings.
+    expect(grant.commandId).toBe('cmd-1');
+    expect(grant.targetPlanRevision).toBe(1);
     expect(grant.effectivePolicy).toBe('contained');
   });
 
@@ -647,6 +687,112 @@ describe('decisions', () => {
         ),
       400,
     );
+  });
+});
+
+describe('command approvals (F4.7a Gap 2)', () => {
+  it('records a pending approval with the resolved display snapshot', () => {
+    const run = createRun(app, { cardId, projectId, goal: 'feature' }, { actor: ACTOR });
+    const recorded = recordCommandApproval(
+      app,
+      { runId: run.id, commandId: 'cmd-1', display: commandApprovalDisplay('cmd-1') },
+      { actor: ACTOR, now: CLOCK },
+    );
+    expect(recorded.id).toBeGreaterThan(0);
+    expect(recorded.runId).toBe(run.id);
+    expect(recorded.commandId).toBe('cmd-1');
+    expect(recorded.status).toBe('pending');
+    expect(recorded.display.executable).toBe('/workspace/run-1/bin/tool');
+    expect(recorded.display.containmentStatus.available).toBe(false);
+    expect(recorded.requestedAt).toBe('2026-12-06T00:00:00.000Z');
+    expect(recorded.resolvedAt).toBeNull();
+    // No event is written — the row IS the record (the run transition
+    // carries the event); the decision stream stays untouched.
+    expect(eventCount('decision.recorded', run.id)).toBe(0);
+  });
+
+  it('reads back the active pending approval (undefined when none)', () => {
+    const run = createRun(app, { cardId, projectId, goal: 'feature' }, { actor: ACTOR });
+    expect(getActiveCommandApproval(app, run.id)).toBeUndefined();
+    recordCommandApproval(
+      app,
+      { runId: run.id, commandId: 'cmd-1', display: commandApprovalDisplay('cmd-1') },
+      { actor: ACTOR, now: CLOCK },
+    );
+    const active = getActiveCommandApproval(app, run.id);
+    expect(active?.commandId).toBe('cmd-1');
+    expect(active?.status).toBe('pending');
+  });
+
+  it('supersedes a prior pending approval (single-pending invariant)', () => {
+    const run = createRun(app, { cardId, projectId, goal: 'feature' }, { actor: ACTOR });
+    recordCommandApproval(
+      app,
+      { runId: run.id, commandId: 'cmd-1', display: commandApprovalDisplay('cmd-1') },
+      { actor: ACTOR, now: CLOCK },
+    );
+    const second = recordCommandApproval(
+      app,
+      { runId: run.id, commandId: 'cmd-2', display: commandApprovalDisplay('cmd-2') },
+      { actor: ACTOR, now: CLOCK },
+    );
+    expect(second.commandId).toBe('cmd-2');
+    // Only the second approval is pending; the first was superseded.
+    expect(getActiveCommandApproval(app, run.id)?.id).toBe(second.id);
+    const statuses = app
+      .statement<{ status: string }>(
+        'SELECT status FROM command_approvals WHERE run_id = ? ORDER BY id',
+      )
+      .all(run.id)
+      .map((row) => row.status);
+    expect(statuses).toEqual(['superseded', 'pending']);
+  });
+
+  it('resolves the pending approval to an explicit outcome', () => {
+    const run = createRun(app, { cardId, projectId, goal: 'feature' }, { actor: ACTOR });
+    recordCommandApproval(
+      app,
+      { runId: run.id, commandId: 'cmd-1', display: commandApprovalDisplay('cmd-1') },
+      { actor: ACTOR, now: CLOCK },
+    );
+    const granted = resolveCommandApproval(app, run.id, 'granted', { actor: ACTOR, now: CLOCK });
+    expect(granted?.status).toBe('granted');
+    expect(granted?.resolvedAt).toBe('2026-12-06T00:00:00.000Z');
+    // A resolved approval is no longer pending.
+    expect(getActiveCommandApproval(app, run.id)).toBeUndefined();
+    // Resolving with nothing pending is a no-op (undefined), never an error.
+    expect(resolveCommandApproval(app, run.id, 'denied', { actor: ACTOR })).toBeUndefined();
+  });
+
+  it('validates the commandId + run and takes the default clock', () => {
+    const run = createRun(app, { cardId, projectId, goal: 'feature' }, { actor: ACTOR });
+    expectRunError(
+      () =>
+        recordCommandApproval(
+          app,
+          { runId: run.id, commandId: '   ', display: commandApprovalDisplay('x') },
+          { actor: ACTOR },
+        ),
+      400,
+      'requires a commandId',
+    );
+    expectRunError(
+      () =>
+        recordCommandApproval(
+          app,
+          { runId: 999, commandId: 'cmd-1', display: commandApprovalDisplay('cmd-1') },
+          { actor: ACTOR },
+        ),
+      404,
+    );
+    // No clock injected: the default-clock path runs.
+    const recorded = recordCommandApproval(
+      app,
+      { runId: run.id, commandId: 'cmd-1', display: commandApprovalDisplay('cmd-1') },
+      { actor: ACTOR },
+    );
+    expect(recorded.status).toBe('pending');
+    expect(recorded.requestedAt).toMatch(/^\d{4}-\d{2}-\d{2}T/);
   });
 });
 
