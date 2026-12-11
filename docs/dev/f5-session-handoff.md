@@ -1,4 +1,4 @@
-# F5 session handoff — developer role (verified 2026-12-11, updated post-review-round-3)
+# F5 session handoff — developer role (verified 2026-12-11, updated post-review-round-4)
 
 Authoritative artifact for a fresh F5 developer session. State below was verified
 with commands on 2026-12-11 (not from memory); re-verify with git before acting —
@@ -6,19 +6,20 @@ this file can go stale relative to disk.
 
 ## Confirmed next task
 
-**F5-1 review round 3 is REMEDIATED; an independent re-review (REVIEW_REQUEST) of
-the exact remediated head is pending with the reviewer (t14).** Round 3
-(request `e06c94ae`, at `01b78d4`) came back REVIEW_FAILED with the reviewer's
-own QA fully green outside the sandbox — P1-A (base content) dispositioned
-materially improved; two findings remained: P1 (the cancellation barrier
-equated LOCAL request termination with REMOTE provider termination) and P2
-(incomplete operation identity combinations could still reach a verified
-review). Both are fixed with acceptance-derived regression tests (see
-`docs/dev/f5-1-verified-reviewer.md`, "Review round 3 — remediation").
+**F5-1 review round 4 is REMEDIATED; an independent re-review (REVIEW_REQUEST) of
+the exact remediated head is pending with the reviewer (t14).** Round 4
+(request `29b2df75`, at `5da0c5d`) came back REVIEW_FAILED with the reviewer's
+own QA fully green outside the sandbox — the round-3 P2 (incomplete
+identities) was confirmed ADDRESSED; two recovery-boundary findings remained:
+P1 (an interrupted response BODY could release the single-active barrier while
+remote work was still active) and P2 (the abandon decision was not bound to
+the invocation the operator reviewed). Both are fixed with acceptance-derived
+regression tests (see `docs/dev/f5-1-verified-reviewer.md`, "Review round 4 —
+remediation").
 
 What the next session does, in order:
 
-1. **Consume the round-3 re-review event** (mailbox, request id in
+1. **Consume the round-4 re-review event** (mailbox, request id in
    `developer-review-journal.jsonl`): REVIEW_FAILED → remediate per the
    findings, rerun the affected gates, push, request a new review of the new
    exact SHA. REVIEW_PASSED (with QA evidence) → F5-1 is approved for its SHA;
@@ -37,25 +38,25 @@ What the next session does, in order:
    (`developer-review-journal.jsonl`) and the reviewer's live state before any
    new send; never resend an uncertain delivery.
 
-## Verified state (2026-12-11, post-round-3 remediation)
+## Verified state (2026-12-11, post-round-4 remediation)
 
 - Worktree: `D:\DEV\ai-command-center-port-f5`, branch
-  `feat/f5-0-baseline-contracts`. HEAD is the round-3 remediation commit
+  `feat/f5-0-baseline-contracts`. HEAD is the round-4 remediation commit
   (code + regression tests + task-documentation updates); check
   `git rev-parse HEAD` / `git log` for the exact current head. HEAD ==
   `origin/feat/f5-0-baseline-contracts` after the push, working tree clean.
-- 8 commits ahead of `origin/develop` (`7160737`): `1a9d35b` (F5-0 inventory +
+- 9 commits ahead of `origin/develop` (`7160737`): `1a9d35b` (F5-0 inventory +
   ADR cross-refs), `735c508` (review round 1 P1 — outcome-aware gate docs),
   `8870357` (review round 2 — Windows cleanup race + E2E rate-limit isolation),
   `4233945` (F5-1 implementation), `d1bb366` (session handoff + status docs),
   `a36d617` (round-1 remediation), `01b78d4` (round-2 remediation),
-  + the round-3 remediation commit. PR #19 = the accumulated F5-0 + F5-1 MR
-  per the operator's same-branch directive.
+  `5da0c5d` (round-3 remediation), + the round-4 remediation commit. PR #19 =
+  the accumulated F5-0 + F5-1 MR per the operator's same-branch directive.
 - `origin/develop` = `7160737`; approved plan commit `d5289f8` is an ancestor;
   plan file `docs/first-deliverable-pack/f5-development-plan.md` identical at
   both refs.
-- Gates green at the round-3 remediated head: typecheck; lint
-  (`--max-warnings 0`); test — 67 files, **1396 passed | 1 skipped** (the skip
+- Gates green at the round-4 remediated head: typecheck; lint
+  (`--max-warnings 0`); test — 67 files, **1406 passed | 1 skipped** (the skip
   is the POSIX-only launch-barrier test, `it.skipIf(win32)`, by design); build;
   coverage — **all 92 production modules ≥ 90%** lines+branches; e2e — 39
   passed (chromium + webkit + firefox); format clean; `git diff --check` clean.
@@ -142,6 +143,19 @@ What the next session does, in order:
   operation identity combinations fail closed in `buildReviewerContext`
   (missing proposed/base identity -> typed tampered failure; create requires
   recorded absent base evidence).
+- **Review round 4 remediation (do not rebuild):** header-vs-body-completion
+  distinction — `response_incomplete` transport-failure kind
+  (`src/server/provider/client.ts`: a body that failed mid-read or a
+  declared-oversize body refused BEFORE consumption is a LOCAL settlement;
+  errors after a FULLY observed response carry no kind); the dispatch routes
+  it through the durable-uncertainty path; the abandon decision is BOUND to
+  the reviewed invocation — `abandonUncertainReviewerReview` requires
+  `invocationId` + atomic compare with the current barrier holder
+  (`src/server/review/dispatch.ts`); the abandon route body is
+  `{ reason, invocationId }` with the binding in the idempotency intent
+  (`src/server/routes/runs.ts`); the run detail exposes the BARRIER-HOLDING
+  invocation ('dispatched'/'cancelling'/'uncertain') via
+  `getNonTerminalReviewerInvocation` (the recovery target stays visible).
 
 ## Gaps and their resolutions (do not reopen without cause)
 
@@ -221,8 +235,10 @@ maxRetries: 10, retryDelay: 200 })` (a dying child briefly holds its CWD
   findings), round-1 remediation re-review (0075b427 REVIEW_REQUEST @ a36d617 →
   REVIEW_FAILED, P1-A/P1-B), round-2 remediation re-review (e06c94ae
   REVIEW_REQUEST @ 01b78d4 → REVIEW_FAILED, P1 remote-vs-local settlement /
-  P2 incomplete identities), round-3 remediation re-review (pending at the
-  round-3 head).
+  P2 incomplete identities), round-3 remediation re-review (29b2df75
+  REVIEW_REQUEST @ 5da0c5d → REVIEW_FAILED, P1 interrupted response body /
+  P2 unbound abandon decision), round-4 remediation re-review (pending at
+  the round-4 head).
 
 ## User working style
 

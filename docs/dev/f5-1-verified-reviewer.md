@@ -481,6 +481,75 @@ files, 1396 passed | 1 skipped; build PASS; coverage 92/92 production
 modules ≥90% lines AND branches; chromium/webkit/firefox e2e 39 passed;
 format clean; `git diff --check` clean.
 
+## Review round 4 — remediation (request `29b2df75`, commit `5da0c5d`)
+
+The reviewer's round-4 independent QA was fully green outside the sandbox —
+all six gates PASS at `5da0c5d` — and the round-3 P2 (incomplete identities)
+was dispositioned ADDRESSED (fail-closed confirmed; absent base explicit;
+the `uncertain` state + v17 index confirmed; P1-A base-content and
+bounded-read remediation remains in place; no new client-controlled approval
+path). Two blocking findings remained, both at the RECOVERY boundary; both
+are remediated below with acceptance-derived regression tests (RED confirmed
+first).
+
+**P1 — an interrupted response BODY could release the barrier while remote
+work was still active** (fetch resolves on response HEADERS, not body
+completion: a provider that flushes 200 headers then delays/disconnects the
+body — or declares an oversized body refused before consumption — produced
+an unclassified error read as proof of remote settlement; a terminal failure
+then released the unique-index slot and a replacement call could overlap the
+still-running provider):
+
+- `callRole` now distinguishes receipt of headers from a FULLY completed
+  response: a new transport-failure kind `response_incomplete` marks a body
+  that failed mid-read (network/abort/timeout during consumption) or a
+  declared-oversize body refused BEFORE consumption — both are LOCAL
+  settlements with the remote outcome unconfirmed.
+- The dispatch routes `response_incomplete` through the existing durable-
+  uncertainty path (the barrier holds; no second provider call starts until
+  verified settlement or an explicit recovery decision). Errors thrown AFTER
+  a fully observed response (auth/HTTP status/parse/schema/post-read size)
+  carry NO kind — the remote settled (terminal failure, separately
+  testable).
+- Tests: a REAL HTTP provider that flushes 200 headers and then delays the
+  body — a timeout DURING the body read and a declared-oversize body both
+  record durable uncertainty; the provider receives exactly ONE request and
+  is still processing; an immediate redispatch is refused BEFORE any request
+  reaches the provider; the documented recovery decision releases the
+  barrier. A completely observed terminal error response (503) stays a
+  TERMINAL provider failure (never uncertainty) with a safe re-review path.
+  Client-level classification tests: declared-oversize + failed body read ->
+  `response_incomplete`; observed auth/HTTP error -> no kind.
+
+**P2 — the explicit abandonment decision was not bound to the invocation
+the operator reviewed** (a stale decision prepared against invocation A could
+abandon a NEW uncertain invocation B that became the barrier holder after A
+settled; and `getActiveReviewerInvocation` (dispatched-only) made the
+recovery target disappear from run detail after cancellation/uncertainty/
+restart):
+
+- `abandonUncertainReviewerReview` now REQUIRES `invocationId` and compares
+  it atomically (same transaction) with the run's CURRENT barrier holder — a
+  stale decision (reviewed invocation settled; a different one holds the
+  barrier) is REFUSED (typed 409), never applied to a different invocation.
+- The abandon route's body is `{ reason, invocationId }` (both required;
+  strict-body enforced); the invocation binding is part of the idempotency
+  intent — a duplicate key with a changed target is a conflict, never a
+  silent replay.
+- The run detail now exposes the BARRIER-HOLDING invocation ('dispatched',
+  'cancelling' OR 'uncertain') — the recovery target stays visible after
+  cancellation/uncertainty/restart.
+- Tests: a delayed A decision against B (A settles, B uncertain -> the stale
+  A decision is refused, B is NOT abandoned; the B-bound decision succeeds);
+  a duplicate key with a changed invocationId conflicts (409) while the same
+  intent replays (duplicate); the run detail surfaces the 'cancelling' and
+  'uncertain' recovery target.
+
+Round-4 gates at the remediated head: typecheck PASS; lint PASS; test 67
+files, 1406 passed | 1 skipped; build PASS; coverage 92/92 production
+modules ≥90% lines AND branches; chromium/webkit/firefox e2e 39 passed;
+format clean; `git diff --check` clean.
+
 ## Gate evidence
 
 - typecheck / lint / test / build / coverage / e2e: see the REVIEW_REQUEST event

@@ -25,6 +25,7 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
+import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { openDatabase, type AppDatabase } from '../../src/server/db/database.js';
@@ -718,7 +719,10 @@ describe('dispatchReviewerReview — mid-call races and transport failures', () 
     const abandoned = abandonUncertainReviewerReview(
       app,
       runId,
-      { reason: 'transport failure: operator accepted the remote uncertainty' },
+      {
+        reason: 'transport failure: operator accepted the remote uncertainty',
+        invocationId: result.invocation.id,
+      },
       DEPS,
     );
     expect(abandoned.status).toBe('abandoned');
@@ -1178,7 +1182,10 @@ describe('restart — conservative handling (plan F5-1 restart rule)', () => {
     const abandoned = abandonUncertainReviewerReview(
       app,
       reopenedRun.id,
-      { reason: 'restart orphan: operator accepted the remote uncertainty' },
+      {
+        reason: 'restart orphan: operator accepted the remote uncertainty',
+        invocationId: cancelled.id,
+      },
       DEPS,
     );
     expect(abandoned.status).toBe('abandoned');
@@ -1663,7 +1670,10 @@ describe('P1-2 — boundary rechecks: cancellation during probe/transport never 
     const abandoned = abandonUncertainReviewerReview(
       app,
       runId,
-      { reason: 'operator accepted the remote uncertainty; re-review is safe' },
+      {
+        reason: 'operator accepted the remote uncertainty; re-review is safe',
+        invocationId: inFlight.id,
+      },
       DEPS,
     );
     expect(abandoned.status).toBe('abandoned');
@@ -3034,7 +3044,7 @@ describe('P1-B round 2 — durable single-flight cancellation barrier', () => {
     const abandoned = abandonUncertainReviewerReview(
       app,
       runId,
-      { reason: 'round-3 barrier test: uncertainty accepted' },
+      { reason: 'round-3 barrier test: uncertainty accepted', invocationId: inFlight.id },
       DEPS,
     );
     expect(abandoned.status).toBe('abandoned');
@@ -3191,7 +3201,7 @@ describe('P1-B round 2 — durable single-flight cancellation barrier', () => {
     const abandoned = abandonUncertainReviewerReview(
       app,
       reopenedRun.id,
-      { reason: 'restart orphan: operator accepted the remote uncertainty' },
+      { reason: 'restart orphan: operator accepted the remote uncertainty', invocationId },
       DEPS,
     );
     expect(abandoned.status).toBe('abandoned');
@@ -3369,7 +3379,10 @@ describe('P1 round 3 — remote-vs-local settlement and the durable barrier', ()
     const abandoned = abandonUncertainReviewerReview(
       app,
       runId,
-      { reason: 'provider continued after disconnect; operator accepted the uncertainty' },
+      {
+        reason: 'provider continued after disconnect; operator accepted the uncertainty',
+        invocationId: invocation.id,
+      },
       DEPS,
     );
     expect(abandoned.status).toBe('abandoned');
@@ -3420,7 +3433,7 @@ describe('P1 round 3 — remote-vs-local settlement and the durable barrier', ()
     const abandoned = abandonUncertainReviewerReview(
       app,
       runId,
-      { reason: 'timeout: operator accepted the remote uncertainty' },
+      { reason: 'timeout: operator accepted the remote uncertainty', invocationId: invocation.id },
       DEPS,
     );
     expect(abandoned.status).toBe('abandoned');
@@ -3720,6 +3733,201 @@ describe('P1 round 3 coverage — the remaining fail-closed edges', () => {
       true,
     );
     // The run stays usable: a fresh dispatch is allowed (safe re-review).
+    const retry = await dispatchReviewerReview(app, runId, {}, DEPS);
+    expect(retry.status).toBe('completed');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// F5-1 review round 4 (REVIEW_FAILED, request 29b2df75, P1): an INTERRUPTED
+// response BODY must never release the single-active barrier. fetch resolves
+// on response HEADERS, not body completion: a provider that flushes 200
+// headers and then delays/disconnects the body (or declares an oversized
+// body refused before consumption) has NOT proved remote settlement. The
+// outcome is recorded as DURABLE UNCERTAINTY ('response_incomplete') and the
+// barrier holds until verified settlement or an explicit recovery decision.
+// ---------------------------------------------------------------------------
+
+/**
+ * A REAL HTTP provider that flushes 200 response headers and then DELAYS the
+ * body indefinitely: the client's fetch resolves on headers, but the body
+ * never completes — the remote may still be processing/generating. Counts
+ * requests and tracks whether the handler is still active.
+ */
+async function startDelayedBodyProvider(options: { declaredOversize?: boolean } = {}): Promise<{
+  url: string;
+  requestCount: () => number;
+  stillProcessing: () => boolean;
+  close: () => Promise<void>;
+}> {
+  let requests = 0;
+  let processing = false;
+  const server = createServer((req, res) => {
+    requests += 1;
+    req.on('data', () => {});
+    req.on('end', () => {
+      processing = true;
+      if (options.declaredOversize === true) {
+        // Declare an oversized body, then flush headers + a partial chunk
+        // and never complete (the client refuses BEFORE consuming).
+        res.writeHead(200, {
+          'content-type': 'application/json',
+          'content-length': String(5 * 1024 * 1024),
+        });
+        res.flushHeaders();
+        res.write('{"partial":');
+        return;
+      }
+      // Flush 200 headers — the client's fetch resolves here; the body
+      // never completes (the remote keeps "processing").
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.flushHeaders();
+    });
+  });
+  await new Promise<void>((resolve): void => {
+    server.listen(0, '127.0.0.1', resolve);
+  });
+  const address = server.address() as { port: number };
+  return {
+    url: `http://127.0.0.1:${String(address.port)}`,
+    requestCount: () => requests,
+    stillProcessing: () => processing,
+    close: async (): Promise<void> => {
+      server.closeAllConnections();
+      await new Promise<void>((resolve, reject) => {
+        server.close((error) => (error === undefined ? resolve() : reject(error)));
+      });
+    },
+  };
+}
+
+describe('P1 round 4 — an interrupted response body never releases the barrier', () => {
+  it('a timeout DURING the body read (headers flushed, body delayed) is DURABLE UNCERTAINTY — no second provider call while unsettled', async () => {
+    const delayed = await startDelayedBodyProvider();
+    try {
+      const fake = await makeFake(reviewerResponse());
+      saveLocalSettings(fake.url); // the probe stays on the healthy fake
+      seedReviewingRun();
+
+      // The ROLE call is redirected to the delayed provider. The timeout
+      // elapses DURING the body read — headers were observed, the body
+      // never completed.
+      const result = await dispatchReviewerReview(
+        app,
+        runId,
+        {},
+        {
+          ...DEPS,
+          privateDataDir: privateDir(),
+          providerDeps: {
+            timeoutMs: 80,
+            fetchImpl: (async (
+              _url: Parameters<typeof fetch>[0],
+              init: Parameters<typeof fetch>[1],
+            ): Promise<Response> =>
+              fetch(`${delayed.url}/v1/chat/completions`, init)) as unknown as typeof fetch,
+          },
+        },
+      );
+
+      expect(result.status).toBe('not-applied');
+      expect(result.failureCode).toBe('provider_settlement_uncertain');
+      const invocation = listReviewerInvocations(app, { runId })[0]!;
+      expect(getReviewerInvocation(app, invocation.id).status).toBe('uncertain');
+      expect(getReviewerInvocation(app, invocation.id).failureReason).toContain(
+        'response_incomplete',
+      );
+      // The provider received exactly ONE request and is STILL processing
+      // (the body never completed) — the remote settlement is unobserved.
+      expect(delayed.requestCount()).toBe(1);
+      expect(delayed.stillProcessing()).toBe(true);
+      // No second provider call can start while the outcome is uncertain.
+      await expectStatus(() => dispatchReviewerReview(app, runId, {}, DEPS), 409);
+      expect(delayed.requestCount()).toBe(1);
+      // The documented recovery decision releases the barrier (and makes no
+      // provider call of its own).
+      const abandoned = abandonUncertainReviewerReview(
+        app,
+        runId,
+        {
+          reason: 'interrupted body: operator accepted the uncertainty',
+          invocationId: invocation.id,
+        },
+        DEPS,
+      );
+      expect(abandoned.status).toBe('abandoned');
+      expect(delayed.requestCount()).toBe(1);
+    } finally {
+      await delayed.close();
+    }
+  });
+
+  it('a DECLARED-oversize body (refused BEFORE consumption) is DURABLE UNCERTAINTY — the provider may still be generating it', async () => {
+    const delayed = await startDelayedBodyProvider({ declaredOversize: true });
+    try {
+      const fake = await makeFake(reviewerResponse());
+      saveLocalSettings(fake.url);
+      seedReviewingRun();
+
+      const result = await dispatchReviewerReview(
+        app,
+        runId,
+        {},
+        {
+          ...DEPS,
+          privateDataDir: privateDir(),
+          providerDeps: {
+            timeoutMs: 500,
+            fetchImpl: (async (
+              _url: Parameters<typeof fetch>[0],
+              init: Parameters<typeof fetch>[1],
+            ): Promise<Response> =>
+              fetch(`${delayed.url}/v1/chat/completions`, init)) as unknown as typeof fetch,
+          },
+        },
+      );
+
+      expect(result.status).toBe('not-applied');
+      expect(result.failureCode).toBe('provider_settlement_uncertain');
+      const invocation = listReviewerInvocations(app, { runId })[0]!;
+      expect(getReviewerInvocation(app, invocation.id).status).toBe('uncertain');
+      expect(getReviewerInvocation(app, invocation.id).failureReason).toContain(
+        'response_incomplete',
+      );
+      // The provider received exactly ONE request; the oversized body was
+      // refused before consumption — the remote may still be generating it.
+      expect(delayed.requestCount()).toBe(1);
+      expect(delayed.stillProcessing()).toBe(true);
+      // No second provider call while the outcome is uncertain.
+      await expectStatus(() => dispatchReviewerReview(app, runId, {}, DEPS), 409);
+      expect(delayed.requestCount()).toBe(1);
+    } finally {
+      await delayed.close();
+    }
+  });
+
+  it('a COMPLETELY observed terminal error response stays a TERMINAL provider failure (never uncertainty) — separately testable (round 4, P1)', async () => {
+    const fake = await makeFake(reviewerResponse());
+    saveLocalSettings(fake.url);
+    seedReviewingRun();
+
+    // A 503 with a COMPLETE body: the request completed at the protocol
+    // level — the remote settled. Terminal provider failure, no barrier
+    // hold, safe re-review path.
+    const failingFetch: typeof fetch = (async () =>
+      new Response('service unavailable', { status: 503 })) as unknown as typeof fetch;
+    const result = await dispatchReviewerReview(
+      app,
+      runId,
+      {},
+      { ...DEPS, providerDeps: { fetchImpl: failingFetch } },
+    );
+
+    expect(result.status).toBe('failed');
+    expect(result.invocation.status).toBe('failed');
+    expect(result.failureCode).toBe('provider_error');
+    expect(result.invocation.failureReason).toContain('HTTP 503');
+    // The run stays usable: a fresh dispatch is allowed immediately.
     const retry = await dispatchReviewerReview(app, runId, {}, DEPS);
     expect(retry.status).toBe('completed');
   });
