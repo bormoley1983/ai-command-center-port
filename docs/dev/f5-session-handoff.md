@@ -1,4 +1,4 @@
-# F5 session handoff — developer role (verified 2026-12-11, updated post-review-round-2)
+# F5 session handoff — developer role (verified 2026-12-11, updated post-review-round-3)
 
 Authoritative artifact for a fresh F5 developer session. State below was verified
 with commands on 2026-12-11 (not from memory); re-verify with git before acting —
@@ -6,19 +6,19 @@ this file can go stale relative to disk.
 
 ## Confirmed next task
 
-**F5-1 review round 2 is REMEDIATED; an independent re-review (REVIEW_REQUEST) of
-the exact remediated head is pending with the reviewer (t14).** Round 2
-(request `0075b427`, at `a36d617`) came back REVIEW_FAILED with the reviewer's
-own QA fully green outside the sandbox — two remaining implementation findings:
-P1-A (the review could not inspect the actual change for edits/deletes/moves)
-and P1-B (cancel during an in-flight role call released the single-active slot
-while the external call was outstanding). Both are fixed with
-acceptance-derived regression tests (see `docs/dev/f5-1-verified-reviewer.md`,
-"Review round 2 — remediation").
+**F5-1 review round 3 is REMEDIATED; an independent re-review (REVIEW_REQUEST) of
+the exact remediated head is pending with the reviewer (t14).** Round 3
+(request `e06c94ae`, at `01b78d4`) came back REVIEW_FAILED with the reviewer's
+own QA fully green outside the sandbox — P1-A (base content) dispositioned
+materially improved; two findings remained: P1 (the cancellation barrier
+equated LOCAL request termination with REMOTE provider termination) and P2
+(incomplete operation identity combinations could still reach a verified
+review). Both are fixed with acceptance-derived regression tests (see
+`docs/dev/f5-1-verified-reviewer.md`, "Review round 3 — remediation").
 
 What the next session does, in order:
 
-1. **Consume the round-2 re-review event** (mailbox, request id in
+1. **Consume the round-3 re-review event** (mailbox, request id in
    `developer-review-journal.jsonl`): REVIEW_FAILED → remediate per the
    findings, rerun the affected gates, push, request a new review of the new
    exact SHA. REVIEW_PASSED (with QA evidence) → F5-1 is approved for its SHA;
@@ -37,26 +37,27 @@ What the next session does, in order:
    (`developer-review-journal.jsonl`) and the reviewer's live state before any
    new send; never resend an uncertain delivery.
 
-## Verified state (2026-12-11, post-round-2 remediation)
+## Verified state (2026-12-11, post-round-3 remediation)
 
 - Worktree: `D:\DEV\ai-command-center-port-f5`, branch
-  `feat/f5-0-baseline-contracts`. HEAD is the round-2 remediation commit
+  `feat/f5-0-baseline-contracts`. HEAD is the round-3 remediation commit
   (code + regression tests + task-documentation updates); check
   `git rev-parse HEAD` / `git log` for the exact current head. HEAD ==
   `origin/feat/f5-0-baseline-contracts` after the push, working tree clean.
-- 7 commits ahead of `origin/develop` (`7160737`): `1a9d35b` (F5-0 inventory +
+- 8 commits ahead of `origin/develop` (`7160737`): `1a9d35b` (F5-0 inventory +
   ADR cross-refs), `735c508` (review round 1 P1 — outcome-aware gate docs),
   `8870357` (review round 2 — Windows cleanup race + E2E rate-limit isolation),
   `4233945` (F5-1 implementation), `d1bb366` (session handoff + status docs),
-  `a36d617` (round-1 remediation), + the round-2 remediation commit. PR #19 =
-  the accumulated F5-0 + F5-1 MR per the operator's same-branch directive.
+  `a36d617` (round-1 remediation), `01b78d4` (round-2 remediation),
+  + the round-3 remediation commit. PR #19 = the accumulated F5-0 + F5-1 MR
+  per the operator's same-branch directive.
 - `origin/develop` = `7160737`; approved plan commit `d5289f8` is an ancestor;
   plan file `docs/first-deliverable-pack/f5-development-plan.md` identical at
   both refs.
-- Gates green at the round-2 remediated head: typecheck; lint
-  (`--max-warnings 0`); test — 67 files, **1368 passed | 1 skipped** (the skip
+- Gates green at the round-3 remediated head: typecheck; lint
+  (`--max-warnings 0`); test — 67 files, **1396 passed | 1 skipped** (the skip
   is the POSIX-only launch-barrier test, `it.skipIf(win32)`, by design); build;
-  coverage — **all 91 production modules ≥ 90%** lines+branches; e2e — 39
+  coverage — **all 92 production modules ≥ 90%** lines+branches; e2e — 39
   passed (chromium + webkit + firefox); format clean; `git diff --check` clean.
 - Main checkout `D:\DEV\ai-command-center-port` sits on a docs branch —
   do not touch it; all F5 work happens in the `-f5` worktree.
@@ -119,17 +120,28 @@ What the next session does, in order:
   (`baseContent` for edits/deletes/moves, digest-verified, fail closed
   without base evidence); BOUNDED content reads (`readVerifiedContentObject`
   — refuse above the 192 KiB bound before reading, handle-capped read,
-  digest/size/UTF-8 verified); durable single-flight cancellation barrier —
-  `cancelling` status + `requestReviewerCancellation` + extended
-  `cancelReviewerInvocation` + `getNonTerminalReviewerInvocation`
-  (`src/server/review/invocations.ts`), v16 index over
-  `status IN ('dispatched','cancelling')`
-  (`src/server/db/migrations-reviewer-cancellation.ts`), per-invocation
-  AbortController registered before the final pre-transmission recheck +
-  `RoleCallDeps.signal` composed via `AbortSignal.any`
-  (`src/server/review/dispatch.ts`, `src/server/provider/client.ts`),
-  `settleLapsed` terminal settlement at every stop point, `review.invocation
-  .cancelling` event (`src/server/board/events.ts`).
+  digest/size/UTF-8 verified); per-invocation AbortController registered
+  before the final pre-transmission recheck + `RoleCallDeps.signal` composed
+  via `AbortSignal.any` (`src/server/review/dispatch.ts`,
+  `src/server/provider/client.ts`).
+- **Review round 3 remediation (do not rebuild):** durable uncertainty model
+  — `uncertain` non-terminal status + `requestReviewerCancellation`
+  (idempotent from 'cancelling') + `markUncertainReviewerInvocation` +
+  `abandonUncertainReviewerInvocation` + `getNonTerminalReviewerInvocation`
+  (`src/server/review/invocations.ts`); v17 index over
+  `status IN ('dispatched','cancelling','uncertain')`
+  (`src/server/db/migrations-reviewer-uncertain.ts`);
+  `roleCallFailureKind` transport-failure classification
+  (`src/server/provider/client.ts`); phase-aware `settleLapsed`
+  (pre-transmission / in-flight / response-observed) +
+  `cancelActiveReviewerReview` (never terminalizes unobserved settlement) +
+  `abandonUncertainReviewerReview` (`src/server/review/dispatch.ts`);
+  `POST /api/v1/runs/:id/review/abandon` strict-body route
+  (`src/server/routes/runs.ts`); events `review.invocation.cancelling` /
+  `.uncertain` / `.abandoned` (`src/server/board/events.ts`); incomplete
+  operation identity combinations fail closed in `buildReviewerContext`
+  (missing proposed/base identity -> typed tampered failure; create requires
+  recorded absent base evidence).
 
 ## Gaps and their resolutions (do not reopen without cause)
 
@@ -145,9 +157,10 @@ What the next session does, in order:
   events; F5-1 does not fabricate history. F5-4 owns the reconciliation/backfill
   decision (task record, G7 section).
 - **Single-active index constraint**: the v15 partial-unique index covered
-  `status='dispatched'`; round 2 added the non-terminal `cancelling` status,
-  so v16 REPLACED the index to cover `status IN ('dispatched', 'cancelling')`
-  (applied migrations are immutable — the extension is a new version). If a
+  `status='dispatched'`; round 2 added the non-terminal `cancelling` status
+  (v16 extended the index); round 3 added the non-terminal `uncertain` status
+  (v17 extended the index to `status IN ('dispatched','cancelling','uncertain')`;
+  applied migrations are immutable — the extension is a new version). If a
   FUTURE milestone adds another non-terminal status, that migration MUST
   extend/replace the index again (constraint documented in the migration
   headers).
@@ -206,8 +219,10 @@ maxRetries: 10, retryDelay: 200 })` (a dying child briefly holds its CWD
   implementation (13ed28ed → continued as 30b622e8 REVIEW_REQUEST @ 4233945),
   F5-1 round 1 (811705e9 REVIEW_REQUEST @ d1bb366 → REVIEW_FAILED, five
   findings), round-1 remediation re-review (0075b427 REVIEW_REQUEST @ a36d617 →
-  REVIEW_FAILED, P1-A/P1-B), round-2 remediation re-review (pending at the
-  round-2 head).
+  REVIEW_FAILED, P1-A/P1-B), round-2 remediation re-review (e06c94ae
+  REVIEW_REQUEST @ 01b78d4 → REVIEW_FAILED, P1 remote-vs-local settlement /
+  P2 incomplete identities), round-3 remediation re-review (pending at the
+  round-3 head).
 
 ## User working style
 

@@ -37,13 +37,17 @@ import {
 import { reviewerInvocationConflictError, reviewerInvocationNotFoundError } from './errors.js';
 
 /** The invocation lifecycle. NON-terminal statuses: 'dispatched' (the flow
- *  owns the claim) and 'cancelling' (the operator requested cancellation;
- *  the in-flight external call must settle before the slot frees — F5-1
- *  review round 2, P1-B; the v16 single-active index covers BOTH). Every
- *  other status is TERMINAL — a terminal invocation is final; a late
- *  response NEVER revives a cancelled one. */
+ *  owns the claim), 'cancelling' (a cancellation was requested; the remote
+ *  outcome is not yet confirmed) and 'uncertain' (the LOCAL call settled —
+ *  abort/timeout/network — WITHOUT an observed HTTP response, so the remote
+ *  provider may still be processing; the barrier holds until independently
+ *  supported provider completion/cancellation or a documented, explicitly
+ *  authorized recovery decision — F5-1 review round 3, P1; the v17
+ *  single-active index covers ALL THREE). Every other status is TERMINAL —
+ *  a terminal invocation is final; a late response NEVER revives a cancelled
+ *  one and never advances the run. */
 export type ReviewerInvocationStatus =
-  'dispatched' | 'cancelling' | 'completed' | 'failed' | 'cancelled';
+  'dispatched' | 'cancelling' | 'uncertain' | 'completed' | 'failed' | 'cancelled' | 'abandoned';
 
 export interface ReviewerInvocationRecord {
   id: string;
@@ -201,16 +205,19 @@ function claimInternal(
           'one active invocation per role: wait for it, cancel it, or re-dispatch after it completes',
       );
     }
-    // P1-B (round 2): a 'cancelling' invocation is NON-terminal — the
-    // in-flight external call may still be active, so the single-active
-    // barrier holds the slot until the call settles (the v16 unique index
-    // enforces this at the database level; this pre-check makes the
-    // refusal actionable).
+    // Round 3 (P1): a NON-terminal invocation ('cancelling' or 'uncertain')
+    // holds the single-active barrier — a LOCAL abort/timeout does not
+    // establish that the REMOTE provider stopped processing, so the slot
+    // frees only when remote uncertainty ends (a late response observed ->
+    // terminal settlement, or a documented authorized abandonment decision).
+    // The v17 unique index enforces this at the database level; this
+    // pre-check makes the refusal actionable.
     const settling = getNonTerminalReviewerInvocation(app, input.runId);
     if (settling !== undefined) {
       throw reviewerInvocationConflictError(
-        `run ${String(input.runId)} has a reviewer invocation whose cancellation is settling (${settling.id}) — ` +
-          'the single-active barrier holds until the previous external call settles; wait for the cancellation to complete',
+        `run ${String(input.runId)} has a reviewer invocation whose remote outcome is unresolved (${settling.id}, status ${settling.status}) — ` +
+          'the single-active barrier holds until the previous external call is confirmed settled or a documented, explicitly authorized ' +
+          'recovery decision (review abandon) terminalizes it',
       );
     }
     const now = (deps.now?.() ?? new Date()).toISOString();
@@ -374,14 +381,18 @@ export function failReviewerInvocation(
   });
 }
 
-/** Cancel an invocation to its TERMINAL state (operator recovery for a
- *  stuck 'dispatched' invocation — e.g. after a restart with an uncertain
- *  outcome — or the settlement of a requested cancellation: 'cancelling'
- *  -> 'cancelled' once the in-flight external call can no longer be active,
- *  or a restart-orphan confirmation). Only from 'dispatched' or
- *  'cancelling'; the cancelled event is written atomically here. A late
- *  provider response can never revive the cancelled invocation (complete/
- *  fail refuse). P1-B (round 2): the barrier releases exactly here. */
+/** Cancel an invocation to its TERMINAL 'cancelled' state. Valid FROM:
+ *  - 'dispatched' — the PRE-TRANSMISSION case (nothing was sent: a
+ *    probe-phase cancellation or an operator cancel before the role call);
+ *  - 'cancelling' — a late HTTP response WAS observed: independent support
+ *    that the remote provider settled (the late result is never applied and
+ *    never advances the run).
+ *  Round 3 (P1): a cancel REQUESTED while a role call may be outstanding
+ *  never terminalizes by itself — it uses `requestReviewerCancellation`
+ *  ('cancelling'), and the invocation terminalizes only on an observed
+ *  response or via the documented, explicitly authorized recovery decision
+ *  (`abandonUncertainReviewerInvocation`). Terminal invocations are final;
+ *  a late provider response can never revive one (complete/fail refuse). */
 export function cancelReviewerInvocation(
   app: AppDatabase,
   invocationId: string,
@@ -433,10 +444,13 @@ export function getActiveReviewerInvocation(
 
 /**
  * The run's invocation holding the single-active barrier — 'dispatched'
- * (the flow owns the claim) OR 'cancelling' (the cancellation is settling;
- * the in-flight external call may still be active). Undefined when the run
- * has no barrier-holding invocation. P1-B (round 2): the durable
- * single-flight barrier query.
+ * (the flow owns the claim), 'cancelling' (a cancellation was requested;
+ * the remote outcome is unconfirmed) or 'uncertain' (the local call settled
+ * without an observed response; the remote provider may still be
+ * processing). Undefined when the run has no barrier-holding invocation.
+ * F5-1 review round 3 (P1): the durable single-flight barrier query — the
+ * slot frees ONLY when remote uncertainty ends (a late response observed,
+ * a terminal settlement, or a documented authorized recovery decision).
  */
 export function getNonTerminalReviewerInvocation(
   app: AppDatabase,
@@ -445,7 +459,7 @@ export function getNonTerminalReviewerInvocation(
   const row = app
     .statement<InvocationRow>(
       `SELECT ${INVOCATION_COLUMNS} FROM reviewer_invocations
-       WHERE run_id = ? AND status IN ('dispatched', 'cancelling')
+       WHERE run_id = ? AND status IN ('dispatched', 'cancelling', 'uncertain')
        ORDER BY dispatched_at, id LIMIT 1`,
     )
     .get(runId);
@@ -453,14 +467,18 @@ export function getNonTerminalReviewerInvocation(
 }
 
 /**
- * Request cancellation of a 'dispatched' invocation (operator recovery /
- * explicit cancellation) WITHOUT making it terminal: the invocation moves
- * to 'cancelling' (NON-terminal — the single-active barrier holds until
- * the in-flight external call settles). The caller (the dispatch) aborts
- * the in-flight request and settles the invocation TERMINAL ('cancelled')
- * when the call completes; a restart orphan is confirmed terminal by a
- * subsequent cancel. Only from 'dispatched'; the cancelling event is
- * written atomically with the transition. P1-B (round 2).
+ * Request cancellation of an invocation WITHOUT making it terminal: the
+ * invocation moves to 'cancelling' (NON-terminal — the single-active barrier
+ * holds until the remote outcome is confirmed). F5-1 review round 3 (P1):
+ * a LOCAL abort/timeout does NOT establish that the REMOTE provider stopped
+ * processing, so a requested cancellation never terminalizes by itself. The
+ * owning dispatch flow settles the invocation only when a late HTTP response
+ * IS observed (independent support of remote settlement -> 'cancelled'), or
+ * records 'uncertain' when the local call settled without one; an operator
+ * recovery decision (`abandonUncertainReviewerInvocation`) terminalizes an
+ * invocation whose owner can no longer settle it. Idempotent re-request:
+ * allowed from 'cancelling' (the request stands; no double transition).
+ * The cancelling event is written atomically with the transition.
  */
 export function requestReviewerCancellation(
   app: AppDatabase,
@@ -469,11 +487,16 @@ export function requestReviewerCancellation(
 ): ReviewerInvocationRecord {
   return withWriteTransaction(app, () => {
     const row = requireInvocation(app, invocationId);
-    if (row.status !== 'dispatched') {
+    if (row.status !== 'dispatched' && row.status !== 'cancelling') {
       throw reviewerInvocationConflictError(
         `reviewer invocation ${invocationId} is ${row.status}, not dispatched — ` +
           'a cancellation may only be requested from the active claim',
       );
+    }
+    if (row.status === 'cancelling') {
+      // The cancellation request already stands — idempotent, no event
+      // duplication (the barrier holds either way).
+      return toInvocation(row);
     }
     app
       .statement('UPDATE reviewer_invocations SET status = ? WHERE id = ?')
@@ -486,6 +509,119 @@ export function requestReviewerCancellation(
         runId: row.run_id,
         causationId: dispatchedEventId(app, invocationId),
         payload: { invocationId, runId: row.run_id, proposalId: row.proposal_id },
+      },
+      deps.now === undefined ? {} : { now: deps.now },
+    );
+    return toInvocation(requireInvocation(app, invocationId));
+  });
+}
+
+/**
+ * Record DURABLE UNCERTAINTY (F5-1 review round 3, P1): the owning flow's
+ * LOCAL call settled (abort/timeout/network failure) WITHOUT an observed
+ * HTTP response — the remote provider may still be processing the request it
+ * received. The invocation moves to 'uncertain' (NON-terminal; from
+ * 'cancelling' after a requested cancellation, or from 'dispatched' when the
+ * local call failed on its own): the single-active barrier HOLDS, automatic
+ * redispatch is blocked, and the late outcome (if any) can never advance the
+ * run. Terminalization requires independently supported provider
+ * completion/cancellation (a late response -> terminal settlement) or the
+ * documented, explicitly authorized recovery decision
+ * (`abandonUncertainReviewerInvocation`). The uncertain event records the
+ * LOCAL settlement reason — it is never presented as remote confirmation.
+ */
+export function markUncertainReviewerInvocation(
+  app: AppDatabase,
+  invocationId: string,
+  input: { localSettlementReason: string },
+  deps: ReviewerInvocationDeps,
+): ReviewerInvocationRecord {
+  return withWriteTransaction(app, () => {
+    const row = requireInvocation(app, invocationId);
+    if (row.status !== 'cancelling' && row.status !== 'dispatched') {
+      throw reviewerInvocationConflictError(
+        `reviewer invocation ${invocationId} is ${row.status}, not dispatched/cancelling — ` +
+          'durable uncertainty is recorded when the local call settles without an observed response',
+      );
+    }
+    app
+      .statement(
+        'UPDATE reviewer_invocations SET status = ?, failure_code = ?, failure_reason = ? WHERE id = ?',
+      )
+      .run('uncertain', 'provider_settlement_uncertain', input.localSettlementReason, invocationId);
+    appendEvent(
+      app,
+      {
+        type: 'review.invocation.uncertain',
+        actor: deps.actor,
+        runId: row.run_id,
+        causationId: dispatchedEventId(app, invocationId),
+        payload: {
+          invocationId,
+          runId: row.run_id,
+          proposalId: row.proposal_id,
+          localSettlementReason: input.localSettlementReason,
+        },
+      },
+      deps.now === undefined ? {} : { now: deps.now },
+    );
+    return toInvocation(requireInvocation(app, invocationId));
+  });
+}
+
+/**
+ * The documented, explicitly authorized recovery decision (F5-1 review
+ * round 3, P1): terminalize an invocation whose remote outcome is uncertain
+ * ('cancelling' or 'uncertain') — the operator EXPLICITLY accepts that the
+ * provider may have completed the request, that the outcome is NEVER applied,
+ * and that a fresh invocation may be dispatched. The decision is DOCUMENTED:
+ * a non-empty reason (bounded) is persisted on the invocation and recorded
+ * in the abandoned event (actor + reason). Terminal invocations are final;
+ * the abandoned invocation can never advance the run (the acceptance gate
+ * requires a COMPLETED invocation with a verified review).
+ */
+export function abandonUncertainReviewerInvocation(
+  app: AppDatabase,
+  invocationId: string,
+  input: { reason: string },
+  deps: ReviewerInvocationDeps,
+): ReviewerInvocationRecord {
+  const reason = input.reason.trim();
+  if (reason === '') {
+    throw reviewerInvocationConflictError(
+      'an abandonment decision requires a documented reason (the operator explicitly accepts the remote uncertainty)',
+    );
+  }
+  if (reason.length > 2000) {
+    throw reviewerInvocationConflictError('the abandonment reason exceeds 2000 characters');
+  }
+  return withWriteTransaction(app, () => {
+    const row = requireInvocation(app, invocationId);
+    if (row.status !== 'cancelling' && row.status !== 'uncertain') {
+      throw reviewerInvocationConflictError(
+        `reviewer invocation ${invocationId} is ${row.status}, not a non-terminal uncertain/cancelling invocation — ` +
+          'an abandonment decision applies only to invocations whose remote outcome is uncertain',
+      );
+    }
+    const now = (deps.now?.() ?? new Date()).toISOString();
+    app
+      .statement(
+        'UPDATE reviewer_invocations SET status = ?, failure_code = ?, failure_reason = ?, terminal_at = ? WHERE id = ?',
+      )
+      .run('abandoned', 'abandoned_by_decision', reason, now, invocationId);
+    appendEvent(
+      app,
+      {
+        type: 'review.invocation.abandoned',
+        actor: deps.actor,
+        runId: row.run_id,
+        causationId: dispatchedEventId(app, invocationId),
+        payload: {
+          invocationId,
+          runId: row.run_id,
+          proposalId: row.proposal_id,
+          reason,
+        },
       },
       deps.now === undefined ? {} : { now: deps.now },
     );

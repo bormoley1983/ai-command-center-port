@@ -42,18 +42,23 @@ import {
   recordReview,
 } from '../../src/server/proposals/store.js';
 import {
+  abandonUncertainReviewerInvocation,
   cancelReviewerInvocation,
   claimReviewerInvocation,
   completeReviewerInvocation,
   failReviewerInvocation,
   findVerifiedApprovedReview,
   getActiveReviewerInvocation,
+  getNonTerminalReviewerInvocation,
   getReviewerInvocation,
   listReviewerInvocations,
+  markUncertainReviewerInvocation,
   recordVerifiedReview,
+  requestReviewerCancellation,
   type ClaimReviewerInvocationInput,
   type ReviewerInvocationRecord,
 } from '../../src/server/review/invocations.js';
+import { readEvents } from '../../src/server/board/events.js';
 import type { WorkspaceError } from '../../src/server/workspace/errors.js';
 
 let app: AppDatabase;
@@ -635,5 +640,156 @@ describe('queries', () => {
     const proposals = listProposals(app, { runId });
     expect(proposals).toHaveLength(1);
     expect(proposals[0]!.id).toBe(candidate.proposalId);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// F5-1 review round 3 (REVIEW_FAILED, request e06c94ae, P1): the durable
+// single-flight uncertainty barrier. A LOCAL settlement (abort/timeout/
+// network) is NEVER remote confirmation: 'cancelling' requests never
+// terminalize by themselves; durable uncertainty ('uncertain') holds the
+// single-active barrier until an observed response terminalizes it or the
+// documented, explicitly authorized recovery decision (abandon) does.
+// ---------------------------------------------------------------------------
+
+describe('durable uncertainty + the recovery decision (round 3, P1)', () => {
+  it('requestReviewerCancellation: dispatched -> cancelling (non-terminal, event recorded)', () => {
+    const candidate = seedReviewCandidate();
+    const claimed = claimReviewerInvocation(app, claimInput(candidate), DEPS);
+    const cancelling = requestReviewerCancellation(app, claimed.id, DEPS);
+    expect(cancelling.status).toBe('cancelling');
+    // The barrier query sees the invocation (the slot is held).
+    expect(getNonTerminalReviewerInvocation(app, runId)?.id).toBe(claimed.id);
+    expect(getActiveReviewerInvocation(app, runId)).toBeUndefined();
+    const events = readEvents(app, { runId }).events.map((event) => event.type);
+    expect(events).toContain('review.invocation.cancelling');
+  });
+
+  it('requestReviewerCancellation: idempotent from cancelling (no duplicate event)', () => {
+    const candidate = seedReviewCandidate();
+    const claimed = claimReviewerInvocation(app, claimInput(candidate), DEPS);
+    requestReviewerCancellation(app, claimed.id, DEPS);
+    const again = requestReviewerCancellation(app, claimed.id, DEPS);
+    expect(again.status).toBe('cancelling');
+    const cancellingEvents = readEvents(app, { runId }).events.filter(
+      (event) => event.type === 'review.invocation.cancelling',
+    );
+    expect(cancellingEvents).toHaveLength(1);
+  });
+
+  it('requestReviewerCancellation: refuses terminal invocations', () => {
+    const candidate = seedReviewCandidate();
+    const claimed = claimReviewerInvocation(app, claimInput(candidate), DEPS);
+    completeReviewerInvocation(app, claimed.id, { result: '{}' }, DEPS);
+    expectStatus(() => requestReviewerCancellation(app, claimed.id, DEPS), 409, 'not dispatched');
+  });
+
+  it('markUncertain: from dispatched or cancelling -> uncertain (event + reason recorded)', () => {
+    const candidate = seedReviewCandidate();
+    const claimed = claimReviewerInvocation(app, claimInput(candidate), DEPS);
+    const marked = markUncertainReviewerInvocation(
+      app,
+      claimed.id,
+      { localSettlementReason: 'local_abort: transport failure' },
+      DEPS,
+    );
+    expect(marked.status).toBe('uncertain');
+    expect(marked.failureCode).toBe('provider_settlement_uncertain');
+    expect(marked.failureReason).toBe('local_abort: transport failure');
+    // The barrier still holds (uncertain is non-terminal).
+    expect(getNonTerminalReviewerInvocation(app, runId)?.id).toBe(claimed.id);
+    const events = readEvents(app, { runId }).events.map((event) => event.type);
+    expect(events).toContain('review.invocation.uncertain');
+    // A second claim is refused while uncertain.
+    expectStatus(
+      () => claimReviewerInvocation(app, claimInput(candidate), DEPS),
+      409,
+      'unresolved',
+    );
+  });
+
+  it('markUncertain: refuses terminal/wrong states', () => {
+    const candidate = seedReviewCandidate();
+    const claimed = claimReviewerInvocation(app, claimInput(candidate), DEPS);
+    cancelReviewerInvocation(app, claimed.id, DEPS);
+    expectStatus(
+      () => markUncertainReviewerInvocation(app, claimed.id, { localSettlementReason: 'x' }, DEPS),
+      409,
+    );
+  });
+
+  it('abandon: requires a DOCUMENTED reason (empty or oversized refused)', () => {
+    const candidate = seedReviewCandidate();
+    const claimed = claimReviewerInvocation(app, claimInput(candidate), DEPS);
+    requestReviewerCancellation(app, claimed.id, DEPS);
+    expectStatus(
+      () => abandonUncertainReviewerInvocation(app, claimed.id, { reason: '   ' }, DEPS),
+      409,
+      'documented reason',
+    );
+    expectStatus(
+      () => abandonUncertainReviewerInvocation(app, claimed.id, { reason: 'x'.repeat(2001) }, DEPS),
+      409,
+      '2000',
+    );
+  });
+
+  it('abandon: cancelling/uncertain -> abandoned (TERMINAL; decision documented)', () => {
+    const candidate = seedReviewCandidate();
+    const claimed = claimReviewerInvocation(app, claimInput(candidate), DEPS);
+    requestReviewerCancellation(app, claimed.id, DEPS);
+    const abandoned = abandonUncertainReviewerInvocation(
+      app,
+      claimed.id,
+      { reason: 'operator accepted the remote uncertainty; re-review is safe' },
+      DEPS,
+    );
+    expect(abandoned.status).toBe('abandoned');
+    expect(abandoned.failureCode).toBe('abandoned_by_decision');
+    expect(abandoned.failureReason).toContain('operator accepted');
+    expect(abandoned.terminalAt).toBeTruthy();
+    // The barrier released: a fresh claim succeeds.
+    expect(getNonTerminalReviewerInvocation(app, runId)).toBeUndefined();
+    const fresh = claimReviewerInvocation(app, claimInput(candidate), DEPS);
+    expect(fresh.status).toBe('dispatched');
+    const events = readEvents(app, { runId }).events.map((event) => event.type);
+    expect(events).toContain('review.invocation.abandoned');
+  });
+
+  it('abandon: refuses dispatched (waited on or cancelled) and terminal invocations', () => {
+    const candidate = seedReviewCandidate();
+    const dispatched = claimReviewerInvocation(app, claimInput(candidate), DEPS);
+    // A 'dispatched' claim is waited on or cancelled — NOT abandoned.
+    expectStatus(
+      () =>
+        abandonUncertainReviewerInvocation(app, dispatched.id, { reason: 'not uncertain' }, DEPS),
+      409,
+      'uncertain',
+    );
+    requestReviewerCancellation(app, dispatched.id, DEPS);
+    abandonUncertainReviewerInvocation(app, dispatched.id, { reason: 'decided' }, DEPS);
+    // Terminal invocations are final — no second decision.
+    expectStatus(
+      () => abandonUncertainReviewerInvocation(app, dispatched.id, { reason: 'again' }, DEPS),
+      409,
+    );
+  });
+
+  it('cancelReviewerInvocation: terminal settlement from dispatched OR cancelling (observed response)', () => {
+    const candidate = seedReviewCandidate();
+    const claimed = claimReviewerInvocation(app, claimInput(candidate), DEPS);
+    // Pre-transmission cancellation (nothing was sent): terminal directly.
+    const cancelled = cancelReviewerInvocation(app, claimed.id, DEPS);
+    expect(cancelled.status).toBe('cancelled');
+    expect(getNonTerminalReviewerInvocation(app, runId)).toBeUndefined();
+
+    // Requested cancellation + observed response: the settlement path used
+    // by the dispatch when a late response IS observed.
+    const candidate2 = seedReviewCandidate();
+    const claimed2 = claimReviewerInvocation(app, claimInput(candidate2), DEPS);
+    requestReviewerCancellation(app, claimed2.id, DEPS);
+    const settled = cancelReviewerInvocation(app, claimed2.id, DEPS);
+    expect(settled.status).toBe('cancelled');
+    expect(getNonTerminalReviewerInvocation(app, runId)).toBeUndefined();
   });
 });

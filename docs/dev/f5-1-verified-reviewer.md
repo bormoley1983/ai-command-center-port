@@ -405,6 +405,82 @@ files, 1368 passed | 1 skipped; build PASS; coverage 91/91 production
 modules ≥90% lines AND branches; chromium/webkit/firefox e2e 39 passed;
 format clean.
 
+## Review round 3 — remediation (request `e06c94ae`, commit `01b78d4`)
+
+The reviewer's round-3 independent QA was fully green outside the sandbox —
+all six gates PASS at `01b78d4` — and P1-A was dispositioned as MATERIALLY
+IMPROVED (valid edit/delete/move records deliver both sides, digest-verified,
+with bounded reads). Two blocking findings remained; both are remediated
+below with acceptance-derived regression tests (RED confirmed first).
+
+**P1 — the cancellation barrier equated LOCAL request termination with REMOTE
+provider termination** (a local abort/timeout does not prove the remote
+provider stopped processing; a process-local controller map is not proof of
+ownership or external termination, across processes or after a restart):
+
+- Durable uncertainty model: a NEW non-terminal status `uncertain` +
+  migration v17 (`reviewer-uncertain`) extending the partial-unique
+  single-active index to `status IN ('dispatched', 'cancelling', 'uncertain')`
+  — the barrier holds at the database level until remote uncertainty ends.
+- `callRole` classifies transport failures (`roleCallFailureKind`:
+  `local_abort` / `local_timeout` / `request_failed`) — a fetch rejection
+  (any kind) means NO response was observed. Errors thrown after an observed
+  response (auth/HTTP/parse) carry NO kind: the remote settled.
+- The dispatch is now phase-aware: PRE-transmission stops (probe-phase /
+  during-build) terminalize a requested cancellation safely (nothing was
+  sent); an IN-FLIGHT local settlement without an observed response records
+  DURABLE UNCERTAINTY (`markUncertainReviewerInvocation` — non-terminal,
+  barrier holds); a RESPONSE-OBSERVED late settlement terminalizes
+  'cancelled' (the late result is never applied).
+- The cancel REQUEST never terminalizes an invocation whose remote settlement
+  is unobserved: 'dispatched' -> 'cancelling' (+ abort of a live local call);
+  'cancelling'/'uncertain' -> conflict (no second cancellation). A process-
+  local Map lookup is never proof of external termination — including across
+  service processes and after a restart.
+- The documented, explicitly authorized recovery decision:
+  `abandonUncertainReviewerInvocation` (+ `POST /api/v1/runs/:id/review/
+  abandon`, strict body `{ reason }`) — the operator explicitly accepts that
+  the provider may have completed the request, that the outcome is NEVER
+  applied, and that a fresh invocation may be dispatched; the decision is
+  persisted (reason + actor) and recorded (`review.invocation.abandoned`).
+  A dispatched claim is waited on or cancelled — never abandoned.
+- Events: `review.invocation.cancelling` / `.uncertain` / `.abandoned` (+
+  existing `.cancelled`).
+- Tests: a fake provider that CONTINUES processing after the client
+  disconnects (no second external call while uncertain — the redispatch is
+  refused BEFORE any request reaches the provider; the remote's later
+  completion never changes the uncertain state); a LOCAL timeout (uncertain +
+  barrier holds); a cancel from a DIFFERENT service process (the request is
+  recorded; only the owning flow's observed response terminalizes; the
+  database barrier spans processes); an externally-recorded uncertainty
+  stops the in-flight flow; a TERMINAL provider failure when an HTTP error
+  response IS observed (remote settled — never uncertainty); store-level
+  barrier tests (request/idempotence/mark/abandon/cancel transitions,
+  reason bounds, event chain, single-active refusal in every non-terminal
+  state); transport failure-kind classification (abort/timeout/network/
+  observed-response/non-callRole).
+
+**P2 — missing proposal identities could still produce a verified review
+without complete change evidence** (a null proposed identity was delivered
+as 'unspecified'; a null base was silently classified as a create):
+
+- Incomplete operation identity combinations now FAIL CLOSED with an
+  actionable typed failure: a missing proposed identity is never delivered
+  (the reviewer is never called; no review is recorded); a missing base is
+  never silently treated as a create — a create is accepted ONLY when the
+  recorded base evidence establishes the base was absent
+  (`{ kind: 'absent' }`).
+- The test fixtures now carry the PRODUCTION record shape (proposeWriteTool
+  records a base identity for every path row).
+- Tests: the unspecified-path test now asserts no role call + no verified
+  review; an edit row whose base identity is missing fails closed; the
+  legacy/incomplete-proposal cases fail closed.
+
+Round-3 gates at the remediated head: typecheck PASS; lint PASS; test 67
+files, 1396 passed | 1 skipped; build PASS; coverage 92/92 production
+modules ≥90% lines AND branches; chromium/webkit/firefox e2e 39 passed;
+format clean; `git diff --check` clean.
+
 ## Gate evidence
 
 - typecheck / lint / test / build / coverage / e2e: see the REVIEW_REQUEST event

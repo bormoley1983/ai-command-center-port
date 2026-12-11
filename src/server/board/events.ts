@@ -54,9 +54,11 @@ export const EVENT_TYPES: Readonly<Record<string, number>> = Object.freeze({
   'review.recorded': 1,
   'review.invocation.dispatched': 1,
   'review.invocation.cancelling': 1,
+  'review.invocation.uncertain': 1,
   'review.invocation.completed': 1,
   'review.invocation.failed': 1,
   'review.invocation.cancelled': 1,
+  'review.invocation.abandoned': 1,
 });
 
 export type EventType = keyof typeof EVENT_TYPES;
