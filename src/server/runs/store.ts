@@ -1348,3 +1348,92 @@ export function listIncompleteRevisionCommands(
   );
   return candidateCommandIds.filter((id) => !denied.has(id) && !executed.has(id));
 }
+
+/**
+ * The planned commands of a frozen revision that need a FRESH command
+ * approval because their previous execution attempt FAILED or was
+ * INTERRUPTED (F4 Codex review P2, round 3).
+ *
+ * The worker walk (requestNextCommandApproval) treats a command as already
+ * handled once it has a granted/denied approval for the revision — but a
+ * grant that was single-use claimed by a launch failure or an interruption
+ * (a non-observed operation) is NOT a completed execution: the Execute
+ * control is gone (the claim consumed it) and the proposal gate still
+ * blocks. Without this read the command is stuck — no Execute control, the
+ * walk skips it, and the gate refuses the proposal — so the worker must
+ * re-request a fresh approval for it.
+ *
+ * A command is returned when ALL of these hold for the revision:
+ *   - it has a granted approval whose grant (granted_decision_id) was
+ *     single-use claimed by an operation that is NOT a natural, observed
+ *     completion (a launch failure 'failed' or an interruption 'terminated'
+ *     / not-yet-finished);
+ *   - it has NO granted approval whose grant is unclaimed (awaiting
+ *     execution) or cleanly executed (a fresh grant supersedes the failed
+ *     attempt — nothing to re-request);
+ *   - it has NO denied approval (a denial is a definitive resolution).
+ *
+ * This is the complement of the proposal gate's "complete" condition: the
+ * gate refuses a proposal while a command is incomplete, and this read lets
+ * the worker drive the recovery (fresh approval → clean execution) instead
+ * of dead-locking. Revision-scoped, like the other command reads.
+ */
+export function listReapprovalRequiredCommandIds(
+  app: AppDatabase,
+  runId: number,
+  revisionNumber: number,
+): string[] {
+  const rows = app
+    .statement<{ command_id: string }>(
+      `SELECT DISTINCT ca.command_id
+         FROM command_approvals ca
+        WHERE ca.run_id = ?
+          AND ca.target_plan_revision = ?
+          AND ca.status = 'granted'
+          -- This approval's grant was claimed by a NON-observed operation
+          -- (launch failure / interruption), so the attempt did not complete.
+          AND EXISTS (
+                SELECT 1
+                  FROM command_grant_claims c
+                  JOIN operations o ON o.id = c.operation_id
+                 WHERE c.decision_id = ca.granted_decision_id
+                   AND NOT (o.status = 'completed' AND o.reconciliation_status = 'observed')
+              )
+          -- ... and the command has NO fresh granted approval that is
+          -- unclaimed (awaiting execution) or cleanly executed.
+          AND NOT EXISTS (
+                SELECT 1
+                  FROM command_approvals ca2
+                 WHERE ca2.run_id = ca.run_id
+                   AND ca2.target_plan_revision = ca.target_plan_revision
+                   AND ca2.command_id = ca.command_id
+                   AND ca2.status = 'granted'
+                   AND (
+                         ca2.granted_decision_id IS NULL
+                         OR NOT EXISTS (
+                              SELECT 1 FROM command_grant_claims c2
+                               WHERE c2.decision_id = ca2.granted_decision_id
+                            )
+                         OR EXISTS (
+                              SELECT 1
+                                FROM command_grant_claims c3
+                                JOIN operations o3 ON o3.id = c3.operation_id
+                               WHERE c3.decision_id = ca2.granted_decision_id
+                                 AND o3.status = 'completed'
+                                 AND o3.reconciliation_status = 'observed'
+                            )
+                       )
+              )
+          -- ... and the command has not been definitively DENIED.
+          AND NOT EXISTS (
+                SELECT 1
+                  FROM command_approvals ca3
+                 WHERE ca3.run_id = ca.run_id
+                   AND ca3.target_plan_revision = ca.target_plan_revision
+                   AND ca3.command_id = ca.command_id
+                   AND ca3.status = 'denied'
+              )`,
+    )
+    .all(runId, revisionNumber);
+  return rows.map((row) => row.command_id);
+}

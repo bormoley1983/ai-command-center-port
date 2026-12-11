@@ -42,6 +42,7 @@ import {
   savePlanRevision,
   transitionRun,
 } from '../../src/server/runs/store.js';
+import { applyDecision } from '../../src/server/runs/planner.js';
 import type { ResolvedCommandDisplay } from '../../src/server/commands/gate.js';
 import type { PlanRevisionInput } from '../../src/server/runs/plan-schema.js';
 import type { CapabilityReport, CapabilityResult } from '../../src/server/capabilities/index.js';
@@ -674,6 +675,142 @@ describe('requestNextCommandApproval — the worker command step (Gap 3)', () =>
         requestNextCommandApproval(app, 999, makeOrchDeps({ capabilities: fakeCapabilities() })),
       404,
     );
+  });
+
+  it('recovers a FAILED command through the worker flow: re-approval -> clean execution -> proposal submission (Codex P2 round 3)', async () => {
+    // The normal worker flow: request CMD_A's approval, the operator grants
+    // it, and the execution attempt FAILS AT LAUNCH — the grant is
+    // single-use claimed by a failed operation (the command never ran). The
+    // launch failure itself is seeded at the data layer (a real spawn
+    // failure is not reproducible on demand); the claim + failed operation
+    // are exactly what the gate durably records.
+    seedPlan([{ id: CMD_A }]);
+    driveToExecuting();
+    const deps = workingDeps();
+    const ws = ensureRunWorkspace(app, runId, deps);
+    const canonicalWorkspace = realpathSync(ws.root);
+    const frozen = listPlanRevisions(app, runId).find((revision) => revision.frozen)!;
+    await requestCommandApproval(
+      app,
+      runId,
+      CMD_A,
+      { expectedStateVersion: getRun(app, runId)!.stateVersion },
+      deps,
+    );
+    applyDecision(
+      app,
+      {
+        runId,
+        kind: 'command',
+        decision: 'grant',
+        expectedRunVersion: getRun(app, runId)!.stateVersion,
+        reason: 'explicit approval',
+        targetPlanRevision: frozen.revision,
+        grant: {
+          commandId: CMD_A,
+          executable: CMD_A_DEF.executable,
+          arguments: CMD_A_DEF.args,
+          workingDirectory: canonicalWorkspace,
+          effectivePolicy: 'contained',
+        },
+      },
+      DEPS,
+    );
+    expect(getRun(app, runId)!.state).toBe('executing');
+    const failedDecisionId = listCommandApprovals(app, runId).find(
+      (approval) => approval.status === 'granted',
+    )!.grantedDecisionId!;
+    // The execution's single-use claim is consumed by a LAUNCH FAILURE: the
+    // operation records 'failed' (the command NEVER RAN), so the attempt is
+    // not a completion.
+    const failedOp = recordOperationIntent(app, {
+      kind: 'command',
+      runId,
+      projectId,
+      planRevisionId: frozen.id,
+    });
+    app
+      .statement('UPDATE operations SET status = ?, reconciliation_status = ? WHERE id = ?')
+      .run('failed', 'failed', failedOp.id);
+    app
+      .statement(
+        'INSERT INTO command_grant_claims (decision_id, operation_id, run_id, plan_revision_id, payload_digest, claimed_at) VALUES (?, ?, ?, ?, ?, ?)',
+      )
+      .run(
+        failedDecisionId,
+        failedOp.id,
+        runId,
+        frozen.id,
+        'payload-digest',
+        '2026-12-07T12:00:00.000Z',
+      );
+
+    // The dead-lock Codex found: the Execute control is gone (the claim
+    // consumed it) AND the proposal gate blocks — and before the fix the
+    // walk would also skip the command (a granted approval = "resolved").
+    expect(listPendingExecutionCommands(app, runId)).toEqual([]);
+    expect(() =>
+      submitRunProposal(
+        app,
+        runId,
+        { analysisResult: { summary: 'done' } },
+        { actor: 'owner', now: DEPS.now },
+      ),
+    ).toThrowError(expect.objectContaining({ statusCode: 400 }));
+
+    // THE FIX: the worker walk RE-REQUESTS CMD_A through the normal worker
+    // flow — a failed/interrupted attempt is not a completion, so the command
+    // is not "resolved". This is the recovery path that was unreachable.
+    const result = await requestNextCommandApproval(app, runId, deps);
+    expect(result.requested).toBe(true);
+    expect(result.commandId).toBe(CMD_A);
+    expect(getRun(app, runId)!.state).toBe('awaiting_command_approval');
+    const freshApproval = getActiveCommandApproval(app, runId);
+    expect(freshApproval?.commandId).toBe(CMD_A);
+    expect(freshApproval?.status).toBe('pending');
+
+    // The operator grants the FRESH approval through the decision path (the
+    // production flow: recordDecision + resolveCommandApproval linked to the
+    // grant decision + awaiting_command_approval -> executing).
+    applyDecision(
+      app,
+      {
+        runId,
+        kind: 'command',
+        decision: 'grant',
+        expectedRunVersion: getRun(app, runId)!.stateVersion,
+        reason: 'explicit approval (recovery)',
+        targetPlanRevision: frozen.revision,
+        grant: {
+          commandId: CMD_A,
+          executable: CMD_A_DEF.executable,
+          arguments: CMD_A_DEF.args,
+          workingDirectory: canonicalWorkspace,
+          effectivePolicy: 'contained',
+        },
+      },
+      DEPS,
+    );
+    expect(getRun(app, runId)!.state).toBe('executing');
+
+    // Clean execution through the gate (the real workspace + the verified
+    // adapter double): the fresh grant is single-use claimed + the command
+    // operation reaches 'completed' + 'observed' — the durable "executed
+    // with a recorded outcome" evidence.
+    const execResult = await executeRunCommand(app, runId, CMD_A, {}, deps);
+    expect(execResult.process.exitCode).toBe(0);
+    expect(getOperation(app, execResult.operation.id).status).toBe('completed');
+
+    // The proposal gate now PASSES (the command is executed with a recorded
+    // outcome): the worker submits the proposal.
+    const proposalResult = submitRunProposal(
+      app,
+      runId,
+      { analysisResult: { summary: 'done' } },
+      { actor: 'owner', now: DEPS.now },
+    );
+    expect(proposalResult.run.state).toBe('reviewing');
+    expect(getRun(app, runId)!.state).toBe('reviewing');
   });
 });
 

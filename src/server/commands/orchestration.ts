@@ -54,6 +54,7 @@ import {
   listCommandApprovals,
   listIncompleteRevisionCommands,
   listPlanRevisions,
+  listReapprovalRequiredCommandIds,
   recordCommandApproval,
   transitionRun,
   type PlanRevisionRecord,
@@ -349,8 +350,11 @@ export interface NextCommandApprovalResult {
  * The request goes through `requestCommandApproval`, so the display +
  * containmentStatus are resolved + persisted exactly as the approval route
  * does (fail closed, M0-04). Execution stays a separate concern (the
- * post-grant surface / worker), so a granted command is skipped here and
- * never re-requested.
+ * post-grant surface / worker). A granted command is normally skipped, but a
+ * grant that was single-use claimed by a FAILED or INTERRUPTED attempt is
+ * NOT a completed execution (Codex P2 round 3) — the walk re-requests a
+ * fresh approval for it so the recovery path (fresh approval -> clean
+ * execution, or a denial) stays reachable instead of dead-locking.
  */
 export async function requestNextCommandApproval(
   app: AppDatabase,
@@ -389,7 +393,22 @@ export async function requestNextCommandApproval(
       )
       .map((approval) => approval.commandId),
   );
-  const next = current.commands.find((command) => !resolved.has(command.id));
+  // Codex P2 (round 3): a grant that was single-use claimed by a FAILED or
+  // INTERRUPTED attempt is NOT a completed execution — the Execute control
+  // is gone (the claim consumed it) and the proposal gate still blocks, so
+  // the command would dead-lock (no Execute control, the walk skips it, the
+  // gate refuses the proposal). Re-request a FRESH approval for it so the
+  // recovery path (fresh approval -> clean execution, or a denial) is
+  // reachable through the normal worker flow. The store read excludes a
+  // command that already has a fresh unclaimed/clean grant or a denial, so
+  // this never re-requests a command that is already awaiting execution or
+  // definitively resolved.
+  const reapprovalRequired = new Set(
+    listReapprovalRequiredCommandIds(app, runId, current.revision),
+  );
+  const next = current.commands.find(
+    (command) => !resolved.has(command.id) || reapprovalRequired.has(command.id),
+  );
   if (next === undefined) {
     return { requested: false };
   }
