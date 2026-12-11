@@ -33,6 +33,7 @@ import {
   getActiveCommandApproval,
   getRun,
   listCommandApprovals,
+  listIncompleteRevisionCommands,
   listPendingExecutionCommands,
   listPlanRevisions,
   recordCommandApproval,
@@ -1147,9 +1148,18 @@ describe('listPendingExecutionCommands — the post-grant Execute read', () => {
    * that at execute time).
    */
   function grantAtDataLayer(commandId: string): string {
-    recordCommandApproval(app, { runId, commandId, display: displayFor(commandId) }, DEPS);
+    // The approval is bound to the CURRENT (LATEST) frozen revision — exactly
+    // as requestCommandApproval does in production — so the revision-scoped
+    // pending-execution read matches it to the grant decision. (listPlanRevisions
+    // is ascending; the LAST frozen entry is the current plan.)
+    const frozenRevisions = listPlanRevisions(app, runId).filter((revision) => revision.frozen);
+    const frozen = frozenRevisions[frozenRevisions.length - 1]!;
+    recordCommandApproval(
+      app,
+      { runId, commandId, display: displayFor(commandId), targetPlanRevision: frozen.revision },
+      DEPS,
+    );
     resolveCommandApproval(app, runId, 'granted', DEPS);
-    const frozen = listPlanRevisions(app, runId).find((revision) => revision.frozen)!;
     const decision = recordDecision(
       app,
       {
@@ -1216,6 +1226,154 @@ describe('listPendingExecutionCommands — the post-grant Execute read', () => {
     seedPlan([{ id: CMD_A }]);
     driveToExecuting();
     expect(listPendingExecutionCommands(app, runId)).toEqual([]);
+  });
+
+  it("keeps a REVISED plan's granted command Execute-able when an OLDER revision executed the same id (Codex P2)", () => {
+    // Revision 1: CMD_A granted + EXECUTED (claim + completed operation).
+    seedPlan([{ id: CMD_A }]);
+    driveToExecuting();
+    const rev1 = listPlanRevisions(app, runId).find((revision) => revision.frozen)!;
+    const rev1Decision = grantAtDataLayer(CMD_A);
+    const rev1Op = recordOperationIntent(app, {
+      kind: 'command',
+      runId,
+      projectId,
+      planRevisionId: rev1.id,
+    });
+    app
+      .statement('UPDATE operations SET status = ?, reconciliation_status = ? WHERE id = ?')
+      .run('completed', 'observed', rev1Op.id);
+    app
+      .statement(
+        'INSERT INTO command_grant_claims (decision_id, operation_id, run_id, plan_revision_id, payload_digest, claimed_at) VALUES (?, ?, ?, ?, ?, ?)',
+      )
+      .run(rev1Decision, rev1Op.id, runId, rev1.id, 'payload-digest', '2026-12-07T12:00:00.000Z');
+    // Revision 2: a revised plan REUSING CMD_A's id, granted FRESH (unclaimed).
+    const rev2 = savePlanRevision(app, { runId, plan: basePlan([{ id: CMD_A }]) }, DEPS);
+    freezePlanRevision(app, runId, rev2.revision, DEPS);
+    grantAtDataLayer(CMD_A);
+    // rev1's claim is scoped to rev1 — it must NOT hide rev2's Execute
+    // control. rev2's CMD_A is granted + unclaimed for rev2 -> Execute-able.
+    const pending = listPendingExecutionCommands(app, runId);
+    expect(pending.map((approval) => approval.commandId)).toEqual([CMD_A]);
+    // The Execute-able approval is rev2's (bound to the current revision).
+    expect(pending[0]!.targetPlanRevision).toBe(rev2.revision);
+  });
+});
+
+describe('listIncompleteRevisionCommands — the completion gate (Codex P1: explicit recorded resolution)', () => {
+  /**
+   * Seed the durable evidence a claimed execution leaves (grant decision +
+   * single-use claim + command operation) with a SPECIFIC terminal operation
+   * outcome, then report which candidate commands the completion gate still
+   * considers incomplete. Mirrors what executeRunCommand durably records, but
+   * each test pins the operation's status / reconciliation_status so the
+   * explicit-resolution rule is exercised directly (a real launch failure /
+   * timeout / kill is not reproducible on demand).
+   */
+  function completionGateVerdict(
+    commandId: string,
+    operation: { status: string; reconciliationStatus: string | null; output?: unknown },
+  ): string[] {
+    const frozen = listPlanRevisions(app, runId).find((revision) => revision.frozen)!;
+    const decision = recordDecision(
+      app,
+      {
+        runId,
+        kind: 'command',
+        decision: 'grant',
+        expectedRunVersion: getRun(app, runId)!.stateVersion,
+        reason: 'explicit approval',
+        targetPlanRevision: frozen.revision,
+        grant: {
+          commandId,
+          executable: process.execPath,
+          arguments: [],
+          workingDirectory: '.',
+          effectivePolicy: 'contained',
+        },
+      },
+      DEPS,
+    );
+    const intent = recordOperationIntent(app, {
+      kind: 'command',
+      runId,
+      projectId,
+      planRevisionId: frozen.id,
+    });
+    app
+      .statement(
+        'UPDATE operations SET status = ?, reconciliation_status = ?, output_json = ?, completed_at = ? WHERE id = ?',
+      )
+      .run(
+        operation.status,
+        operation.reconciliationStatus,
+        operation.output === undefined ? null : JSON.stringify(operation.output),
+        '2026-12-07T12:00:00.000Z',
+        intent.id,
+      );
+    app
+      .statement(
+        'INSERT INTO command_grant_claims (decision_id, operation_id, run_id, plan_revision_id, payload_digest, claimed_at) VALUES (?, ?, ?, ?, ?, ?)',
+      )
+      .run(decision.id, intent.id, runId, frozen.id, 'payload-digest', '2026-12-07T12:00:00.000Z');
+    return listIncompleteRevisionCommands(app, runId, frozen.revision, [commandId]);
+  }
+
+  it('counts a CLEAN natural-exit execution as complete', () => {
+    seedPlan([{ id: CMD_A }]);
+    driveToExecuting();
+    expect(
+      completionGateVerdict(CMD_A, {
+        status: 'completed',
+        reconciliationStatus: 'observed',
+        output: { exitCode: 0, timedOut: false, killed: false },
+      }),
+    ).toEqual([]);
+  });
+
+  it('does NOT count a LAUNCH FAILURE — the command never ran (Codex P1)', () => {
+    seedPlan([{ id: CMD_A }]);
+    driveToExecuting();
+    expect(
+      completionGateVerdict(CMD_A, {
+        status: 'failed',
+        reconciliationStatus: 'failed',
+        output: { error: 'spawn ENOENT' },
+      }),
+    ).toEqual([CMD_A]);
+  });
+
+  it('does NOT count a TIMEOUT — interrupted, not a natural exit (Codex P1)', () => {
+    seedPlan([{ id: CMD_A }]);
+    driveToExecuting();
+    expect(
+      completionGateVerdict(CMD_A, {
+        status: 'completed',
+        reconciliationStatus: 'terminated',
+        output: { exitCode: null, timedOut: true, killed: true },
+      }),
+    ).toEqual([CMD_A]);
+  });
+
+  it('does NOT count a TERMINATION/KILL — interrupted, not a natural exit (Codex P1)', () => {
+    seedPlan([{ id: CMD_A }]);
+    driveToExecuting();
+    expect(
+      completionGateVerdict(CMD_A, {
+        status: 'completed',
+        reconciliationStatus: 'terminated',
+        output: { exitCode: null, timedOut: false, killed: true },
+      }),
+    ).toEqual([CMD_A]);
+  });
+
+  it('does NOT count an execution with NO recorded reconciliation outcome (Codex P1)', () => {
+    seedPlan([{ id: CMD_A }]);
+    driveToExecuting();
+    expect(
+      completionGateVerdict(CMD_A, { status: 'completed', reconciliationStatus: null }),
+    ).toEqual([CMD_A]);
   });
 });
 

@@ -1203,7 +1203,10 @@ export function resolveCommandApproval(
  * KEY decision_id), so a claimed grant IS an executed command — the
  * NOT EXISTS below excludes exactly those, joining the command's grant
  * decision (run_decisions.kind='command' / decision='grant', bound to
- * this command_id) to its claim.
+ * this command_id AND this plan revision) to its claim. Revision-scoped
+ * (Codex P2): the claimed grant decision must match the approval's
+ * target_plan_revision, so a PRIOR revision's execution of a reused
+ * command id never hides the CURRENT revision's Execute control.
  *
  * Returned in insertion order (`id` is the INTEGER PRIMARY KEY = rowid,
  * never a UUID ordering); for the on-demand worker loop that is plan
@@ -1232,6 +1235,7 @@ export function listPendingExecutionCommands(
               AND d.kind = 'command'
               AND d.decision = 'grant'
               AND d.command_id = command_approvals.command_id
+              AND d.target_plan_revision = command_approvals.target_plan_revision
          )
        ORDER BY id`,
     )
@@ -1243,11 +1247,11 @@ export function listPendingExecutionCommands(
  * The planned commands of a frozen revision that are NOT yet "complete"
  * for the proposal gate (F4 review finding #2, P1): a command is
  * complete ONLY when it is DENIED (an approval scoped to THIS revision
- * resolved to 'denied') or EXECUTED with its outcome recorded (its grant
- * was single-use claimed AND the authorized operation reached a terminal
- * 'completed'/'failed' state). A GRANT ALONE is insufficient — the worker
- * may not assemble a proposal while any planned command is still
- * granted-but-unexecuted, pending, or unapproved.
+ * resolved to 'denied') or EXECUTED with an explicit, non-interrupted
+ * recorded resolution (its grant was single-use claimed AND the authorized
+ * operation ran to a natural exit — 'completed' + 'observed'). A GRANT
+ * ALONE is insufficient — the worker may not assemble a proposal while any
+ * planned command is still granted-but-unexecuted, pending, or unapproved.
  *
  * Returns the candidate command ids (in the GIVEN order) that fail the
  * condition. `revisionNumber` is the frozen revision's NUMBER
@@ -1261,10 +1265,19 @@ export function listPendingExecutionCommands(
  * claim (command_grant_claims, PRIMARY KEY decision_id) is created in the
  * SAME transaction as the operation intent, and the claim rechecks the
  * decision's command_id + target_plan_revision — so a claimed grant is
- * always bound to this revision and command. The operation status must be
- * 'completed' or 'failed' (the recorded outcomes); 'intent'/'started'
- * (not finished) and 'reconciled' (stale-operation reconciliation, not a
- * recorded execution outcome) do NOT count.
+ * always bound to this revision and command. The operation must record an
+ * EXPLICIT, NON-INTERRUPTED resolution (Codex P1): status='completed' AND
+ * reconciliation_status='observed' — the command RAN and exited naturally,
+ * so its outcome (exit code, output) is a definitive recorded result. This
+ * deliberately EXCLUDES: a LAUNCH FAILURE (status='failed' — the gate's
+ * launch error handler records it when the adapter/spawn throws; the command
+ * NEVER RAN) and a TIMEOUT / KILL / OVERFLOW (reconciliation_status=
+ * 'terminated' — the process was terminated, not a natural exit; an
+ * interruption, not a resolution). Such commands stay INCOMPLETE — the
+ * worker cannot advance past them until they are explicitly resolved (a
+ * fresh approval + a clean execution, or a denial). 'intent'/'started'
+ * (not finished) and 'reconciled' (stale-operation reconciliation) likewise
+ * do not count.
  */
 export function listIncompleteRevisionCommands(
   app: AppDatabase,
@@ -1296,7 +1309,8 @@ export function listIncompleteRevisionCommands(
             AND d.decision = 'grant'
             AND d.target_plan_revision = ?
             AND d.command_id IS NOT NULL
-            AND o.status IN ('completed', 'failed')`,
+            AND o.status = 'completed'
+            AND o.reconciliation_status = 'observed'`,
       )
       .all(runId, revisionNumber)
       .map((row) => row.command_id),

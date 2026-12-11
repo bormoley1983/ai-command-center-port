@@ -175,6 +175,17 @@ patch effects."_
   persistent source is future work. Workspaces are rebuilt from the project baseline, so
   a lost base is recoverable.
 - **Benign commands only** in the OS process fixtures, per M0-04.
+- **The review step accepts UNVERIFIED, caller-supplied reviews (F4.6b).** The worker
+  loop's review endpoint (`POST /api/v1/runs/:id/review` → `recordRunReview`) records the
+  reviewer name, outcome and findings supplied by the caller and advances the run on
+  approval. It does NOT verify a reviewer invocation or the reviewer's INDEPENDENCE from
+  the worker, so an authenticated caller can submit an unverified "approved" review and
+  reach acceptance. This endpoint is the F4 worker-loop review-cycle mechanism, NOT the
+  independent review, and must not be treated as fulfilling the independent-review
+  requirement. The verified, independent reviewer — binding each review to a reviewer
+  invocation and proving independence from the worker — is F5; that requirement is
+  recorded as an explicit F5 acceptance criterion in `docs/backlog.md` (P4). F5 ownership
+  does not remove this current limitation.
 
 ## Open items (tracked in `docs/backlog.md`)
 
