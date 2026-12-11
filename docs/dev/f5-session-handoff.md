@@ -1,4 +1,4 @@
-# F5 session handoff — developer role (verified 2026-12-11, updated post-review-round-1)
+# F5 session handoff — developer role (verified 2026-12-11, updated post-review-round-2)
 
 Authoritative artifact for a fresh F5 developer session. State below was verified
 with commands on 2026-12-11 (not from memory); re-verify with git before acting —
@@ -6,53 +6,58 @@ this file can go stale relative to disk.
 
 ## Confirmed next task
 
-**F5-1 review round 1 is REMEDIATED; an independent re-review (REVIEW_REQUEST) of
-the remediated head has been requested with the reviewer (t14).** The reviewer's
-round-1 REVIEW_FAILED (request `811705e9`, at `d1bb366`) returned five
-implementation findings — all fixed with acceptance-derived regression tests
-(see `docs/dev/f5-1-verified-reviewer.md`, "Review round 1 — remediation").
+**F5-1 review round 2 is REMEDIATED; an independent re-review (REVIEW_REQUEST) of
+the exact remediated head is pending with the reviewer (t14).** Round 2
+(request `0075b427`, at `a36d617`) came back REVIEW_FAILED with the reviewer's
+own QA fully green outside the sandbox — two remaining implementation findings:
+P1-A (the review could not inspect the actual change for edits/deletes/moves)
+and P1-B (cancel during an in-flight role call released the single-active slot
+while the external call was outstanding). Both are fixed with
+acceptance-derived regression tests (see `docs/dev/f5-1-verified-reviewer.md`,
+"Review round 2 — remediation").
 
 What the next session does, in order:
 
-1. **If a reviewer event arrives for the re-review request:** REVIEW_FAILED →
-   remediate per the findings, rerun the affected gates, push, and request a new
-   review of the new exact SHA. REVIEW_PASSED (with QA evidence) → F5-1 is
-   approved for its SHA; the merge of PR #19 is the human operator's action —
-   never merge yourself.
+1. **Consume the round-2 re-review event** (mailbox, request id in
+   `developer-review-journal.jsonl`): REVIEW_FAILED → remediate per the
+   findings, rerun the affected gates, push, request a new review of the new
+   exact SHA. REVIEW_PASSED (with QA evidence) → F5-1 is approved for its SHA;
+   the merge of PR #19 is the human operator's action — never merge yourself.
 2. **After F5-1 approval:** continue the remaining approved F5 scope (F5-2 …
    F5-6) as commits on THIS branch/MR per the operator's standing same-branch
-   directive for the full F5 assignment (the plan's separate-branch expectation
-   is overridden per-request by the operator; state the deviation in events).
-   F5-7 (integration/evidence) follows; its "F5-1–F5-6 merged" prerequisite is
-   adapted to the same-branch delivery — surface the conflict explicitly if it
-   materializes. The FINAL head (including task-documentation updates) must
-   receive independent review and QA before the whole assignment is reported
-   ready for human approval.
+   directive for the full F5 assignment (no intermediate merge between
+   subtasks; the plan's merge dependency applies to the F5-7 integration
+   stage). F5-2 scope: ADR 0008 (ordinary/extended cycles, three persisted
+   cap-pause decisions bound to the proposal digest, durable run-level
+   counters) + the outage retry/fallback rules the plan assigns there.
+   F5-7 (integration/evidence) follows. The FINAL head (including task-
+   documentation updates) must receive independent review and QA before the
+   whole assignment is reported ready for human approval.
 3. **If no reviewer event arrives:** reconstruct from the mailbox journal
    (`developer-review-journal.jsonl`) and the reviewer's live state before any
    new send; never resend an uncertain delivery.
 
-## Verified state (2026-12-11, post-remediation)
+## Verified state (2026-12-11, post-round-2 remediation)
 
 - Worktree: `D:\DEV\ai-command-center-port-f5`, branch
-  `feat/f5-0-baseline-contracts`. HEAD is the review-round-1 remediation commit
+  `feat/f5-0-baseline-contracts`. HEAD is the round-2 remediation commit
   (code + regression tests + task-documentation updates); check
   `git rev-parse HEAD` / `git log` for the exact current head. HEAD ==
   `origin/feat/f5-0-baseline-contracts` after the push, working tree clean.
-- 6 commits ahead of `origin/develop` (`7160737`): `1a9d35b` (F5-0 inventory +
+- 7 commits ahead of `origin/develop` (`7160737`): `1a9d35b` (F5-0 inventory +
   ADR cross-refs), `735c508` (review round 1 P1 — outcome-aware gate docs),
   `8870357` (review round 2 — Windows cleanup race + E2E rate-limit isolation),
   `4233945` (F5-1 implementation), `d1bb366` (session handoff + status docs),
-  + the remediation commit. PR #19 = the accumulated F5-0 + F5-1 MR per the
-  operator's same-branch directive.
+  `a36d617` (round-1 remediation), + the round-2 remediation commit. PR #19 =
+  the accumulated F5-0 + F5-1 MR per the operator's same-branch directive.
 - `origin/develop` = `7160737`; approved plan commit `d5289f8` is an ancestor;
   plan file `docs/first-deliverable-pack/f5-development-plan.md` identical at
   both refs.
-- Gates green at the remediated head: typecheck; lint (`--max-warnings 0`);
-  test — 67 files, **1349 passed | 1 skipped** (the skip is the POSIX-only
-  launch-barrier test, `it.skipIf(win32)`, by design); build; coverage —
-  **all 90 production modules ≥ 90%** lines+branches; chromium E2E — 13
-  passed; `git diff --check` clean.
+- Gates green at the round-2 remediated head: typecheck; lint
+  (`--max-warnings 0`); test — 67 files, **1368 passed | 1 skipped** (the skip
+  is the POSIX-only launch-barrier test, `it.skipIf(win32)`, by design); build;
+  coverage — **all 91 production modules ≥ 90%** lines+branches; e2e — 39
+  passed (chromium + webkit + firefox); format clean; `git diff --check` clean.
 - Main checkout `D:\DEV\ai-command-center-port` sits on a docs branch —
   do not touch it; all F5 work happens in the `-f5` worktree.
 
@@ -107,6 +112,24 @@ What the next session does, in order:
   gate logic unchanged); `failReviewerInvocation` persists `probeEvidence`
   (`src/server/review/invocations.ts`); finalize current-candidate recheck
   (`stale_candidate`).
+- **Review round 2 remediation (do not rebuild):** base content snapshots —
+  `beforeIdentity` stores the base bytes content-addressed at intent time
+  (`src/server/workspace/tools.ts` `beforeIdentity`; create has no base;
+  store failures propagate); both-sides delivery in `buildReviewerContext`
+  (`baseContent` for edits/deletes/moves, digest-verified, fail closed
+  without base evidence); BOUNDED content reads (`readVerifiedContentObject`
+  — refuse above the 192 KiB bound before reading, handle-capped read,
+  digest/size/UTF-8 verified); durable single-flight cancellation barrier —
+  `cancelling` status + `requestReviewerCancellation` + extended
+  `cancelReviewerInvocation` + `getNonTerminalReviewerInvocation`
+  (`src/server/review/invocations.ts`), v16 index over
+  `status IN ('dispatched','cancelling')`
+  (`src/server/db/migrations-reviewer-cancellation.ts`), per-invocation
+  AbortController registered before the final pre-transmission recheck +
+  `RoleCallDeps.signal` composed via `AbortSignal.any`
+  (`src/server/review/dispatch.ts`, `src/server/provider/client.ts`),
+  `settleLapsed` terminal settlement at every stop point, `review.invocation
+  .cancelling` event (`src/server/board/events.ts`).
 
 ## Gaps and their resolutions (do not reopen without cause)
 
@@ -121,10 +144,13 @@ What the next session does, in order:
 - **Pre-F5-1 event gap**: proposals/checks/reviews recorded before F5-1 have no
   events; F5-1 does not fabricate history. F5-4 owns the reconciliation/backfill
   decision (task record, G7 section).
-- **Single-active index constraint**: the v15 partial-unique index covers
-  `status='dispatched'` (the only non-terminal status). If F5-3 adds another
-  non-terminal status, that migration MUST extend the index (constraint
-  documented in the migration file header).
+- **Single-active index constraint**: the v15 partial-unique index covered
+  `status='dispatched'`; round 2 added the non-terminal `cancelling` status,
+  so v16 REPLACED the index to cover `status IN ('dispatched', 'cancelling')`
+  (applied migrations are immutable — the extension is a new version). If a
+  FUTURE milestone adds another non-terminal status, that migration MUST
+  extend/replace the index again (constraint documented in the migration
+  headers).
 - **F5-0 G8 pipe fix** (unescaped `|` in the inventory table): applied in the
   F5-1 range as dispositioned.
 
@@ -177,7 +203,11 @@ maxRetries: 10, retryDelay: 200 })` (a dying child briefly holds its CWD
   other mailboxes. Event history this flow: F5-0 (f0921aa3, d1459b76, 9848827a,
   d8410210 JOB_DONE), F5-1 inventory (7dd78827 QUESTION → 18400ac8 reviewer
   ANSWER), gap resolution (0e84f649), merge-gate BLOCKED (9a18b209),
-  implementation (13ed28ed → continued as 30b622e8 REVIEW_REQUEST @ 4233945).
+  implementation (13ed28ed → continued as 30b622e8 REVIEW_REQUEST @ 4233945),
+  F5-1 round 1 (811705e9 REVIEW_REQUEST @ d1bb366 → REVIEW_FAILED, five
+  findings), round-1 remediation re-review (0075b427 REVIEW_REQUEST @ a36d617 →
+  REVIEW_FAILED, P1-A/P1-B), round-2 remediation re-review (pending at the
+  round-2 head).
 
 ## User working style
 

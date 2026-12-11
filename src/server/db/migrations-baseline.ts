@@ -22,6 +22,7 @@ import { providerSettingsMigration } from './migrations-provider.js';
 import { proposalsMigration } from './migrations-proposals.js';
 import { reservationOwnerMigration } from './migrations-reservation-owner.js';
 import { reviewerInvocationsMigration } from './migrations-reviewer-invocations.js';
+import { reviewerCancellationMigration } from './migrations-reviewer-cancellation.js';
 import { runsMigration } from './migrations-runs.js';
 import { workspaceMigration } from './migrations-workspace.js';
 
@@ -57,4 +58,5 @@ export const allMigrations: readonly Migration[] = [
   commandApprovalRevisionMigration,
   commandApprovalGrantedDecisionMigration,
   reviewerInvocationsMigration,
+  reviewerCancellationMigration,
 ];

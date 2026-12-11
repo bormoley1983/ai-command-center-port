@@ -575,7 +575,8 @@ describe('claim identity-bundle mismatches (G1)', () => {
   it('refuses a claim whose claimed digest does not match the proposal (409)', () => {
     const candidate = seedReviewCandidate();
     expectStatus(
-      () => claimReviewerInvocation(app, claimInput(candidate, { proposalDigest: randomUUID() }), DEPS),
+      () =>
+        claimReviewerInvocation(app, claimInput(candidate, { proposalDigest: randomUUID() }), DEPS),
       409,
       'digest mismatch',
     );

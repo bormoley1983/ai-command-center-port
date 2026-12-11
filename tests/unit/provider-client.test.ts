@@ -391,3 +391,51 @@ describe('callRole response shaping', () => {
     expect(result.usageStatus).toBe('missing');
   });
 });
+
+// ---------------------------------------------------------------------------
+// F5-1 review round 2 (P1-B): the caller cancellation signal. The verified
+// review dispatch registers a per-invocation AbortController and aborts it
+// when the operator cancels an in-flight role call — the transport must
+// honor the signal (fail closed as a provider failure; the dispatch records
+// the not-applied outcome and settles the cancellation barrier).
+// ---------------------------------------------------------------------------
+
+describe('callRole cancellation signal (F5-1 review round 2, P1-B)', () => {
+  it('aborts the request when the caller signal aborts mid-flight (typed provider failure)', async () => {
+    const controller = new AbortController();
+    const endpoint = await fake({ latencyMs: 200 });
+    const promise = callRole(
+      settings(endpoint.url),
+      'worker',
+      { messages: MESSAGES },
+      { signal: controller.signal },
+    );
+    // Abort while the request is in flight (the cancellation barrier).
+    controller.abort();
+    await expectCallError(promise, 502, 'endpoint unreachable');
+  });
+
+  it('an already-aborted signal fails before any HTTP request leaves', async () => {
+    const controller = new AbortController();
+    controller.abort();
+    const endpoint = await fake();
+    await expectCallError(
+      callRole(
+        settings(endpoint.url),
+        'worker',
+        { messages: MESSAGES },
+        { signal: controller.signal },
+      ),
+      502,
+      'endpoint unreachable',
+    );
+    // No request reached the endpoint.
+    expect(endpoint.requests()).toHaveLength(0);
+  });
+
+  it('a normal call is unaffected when no signal is provided', async () => {
+    const endpoint = await fake();
+    const result = await callRole(settings(endpoint.url), 'worker', { messages: MESSAGES });
+    expect(result.content).toBe('fake-ok');
+  });
+});

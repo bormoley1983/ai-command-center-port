@@ -93,6 +93,14 @@ export interface RoleCallDeps {
   timeoutMs?: number;
   /** fetch implementation override (tests). */
   fetchImpl?: typeof fetch;
+  /**
+   * Caller cancellation signal (F5-1 review round 2, P1-B): composed with
+   * the timeout signal — when it aborts, the request aborts (fail closed as
+   * a provider failure). The verified review dispatch uses it to abort an
+   * in-flight reviewer call when the operator cancels; the single-active
+   * barrier holds until the call settles.
+   */
+  signal?: AbortSignal;
 }
 
 const completionSchema = z.object({
@@ -191,7 +199,12 @@ export async function callRole(
         ...(apiKey === undefined ? {} : { authorization: `Bearer ${apiKey}` }),
       },
       redirect: 'error',
-      signal: AbortSignal.timeout(timeoutMs),
+      // P1-B (round 2): the caller cancellation signal composes with the
+      // timeout — an operator cancellation aborts the in-flight request.
+      signal:
+        deps.signal === undefined
+          ? AbortSignal.timeout(timeoutMs)
+          : AbortSignal.any([deps.signal, AbortSignal.timeout(timeoutMs)]),
       body: serialized,
     });
   } catch (error) {

@@ -332,7 +332,78 @@ remediated SHA, plus `git diff --check`.
   auth/CSRF/idempotency boundaries, acceptance gate at the route layer),
   `command-orchestration.test.ts` (recordRunReview block replaced by the
   verified-chain helper), `run-planner.test.ts` (acceptance decision fixtures),
-  four migration-assertion files (v15 registry/markers).
+  migration-assertion files (registry/markers — v15, extended for v16).
+
+## Review round 2 — remediation (request `0075b427`, commit `a36d617`)
+
+The reviewer's round-2 independent QA was fully green outside the sandbox —
+all six gates PASS at `a36d617` (typecheck, lint, test 1349 passed | 1
+skipped, build, coverage 90 modules ≥90% global 98%/95%, chromium e2e 13
+passed 28.1s, diff-check clean) — confirming the round-1 QA gate failures
+were sandbox-environment-specific. Two blocking findings remained; both are
+remediated below with acceptance-derived regression tests (RED confirmed
+first, then green).
+
+**P1-A — the review still cannot inspect the actual change for edits,
+deletes and moves** (base content excluded; only the new side delivered):
+
+- `proposeWriteTool` now stores the BASE bytes content-addressed at intent
+  time (`beforeIdentity` — same private store, content-addressed dedup;
+  create has no base; a store failure propagates, never swallowed).
+- The dispatch delivers BOTH sides for edits (`baseContent` +
+  `proposedContent`, each digest-verified), the removed content for
+  deletions (a deletion row without verifiable base evidence fails closed),
+  and the unchanged verified content for moves (source + destination
+  rows). A file base without a verifiable digest (e.g. above the write
+  bound) fails closed — a verified approval is never issued without base
+  evidence. Pre-round-2 proposals (no base snapshot) fail closed with an
+  actionable reason (re-record the proposal).
+- Hardening (reviewer advisory): content objects are read through a
+  BOUNDED handle path — the object is refused above the 192 KiB delivery
+  bound BEFORE any bytes are read (the stated bound now limits memory
+  use), digest/size/strict-UTF-8 verified before use.
+- Tests: real propose-write → assemble → dispatch chain delivers distinct
+  old/new sensitive content; delete delivers the removed content; move
+  delivers the unchanged content + move-source context; base-storage tests
+  (edit/delete/move store the base bytes; create stores none); missing
+  base, tampered base, base without digest, unrecognized base kind,
+  deletion without base, move destination without digest, total and move
+  pair over the delivery bound — all fail closed with the typed code.
+
+**P1-B — cancel during an in-flight role call released the single-active
+slot while the external call was still outstanding** (a replacement could
+overlap an uncertain call):
+
+- New non-terminal status `cancelling` + migration v16 (`reviewer-
+  cancellation`): the partial-unique single-active index now covers
+  `status IN ('dispatched', 'cancelling')` — the barrier holds at the
+  database level until the previous external call settles.
+- The dispatch registers a per-invocation AbortController BEFORE the
+  final pre-transmission recheck; `callRole` composes the caller signal
+  with its timeout (`AbortSignal.any`) — an operator cancellation aborts
+  the in-flight request. The invocation settles TERMINAL (`cancelled`)
+  when the call completes (late response/error never applied, no terminal
+  conflict); the barrier releases exactly then.
+- Cancel semantics: in-flight call → `cancelling` + abort (replacement
+  dispatch refused 409 until settled); no live call (restart orphan) →
+  immediate/confirmed terminal cancel; `cancelling` + live call →
+  conflict (no double cancellation); `cancelling` orphan after restart →
+  confirmed terminal (the call cannot outlive the process).
+- Events: `review.invocation.cancelling` (new type) + `cancelled` on
+  settlement.
+- Tests: cancel during in-flight role call holds the slot (redispatch
+  refused 409), late valid response and late error both settle terminal
+  without conflict, fresh dispatch succeeds after; second cancel
+  conflicts; `cancelling` survives restart (file-backed DB), blocks
+  claims, cancel confirms terminal, redispatch works; the v16 index
+  predicate + database-level refusal (bypassing the store pre-check);
+  transport aborts (mid-flight + already-aborted signal, no request
+  leaves; normal call unaffected).
+
+Round-2 gates at the remediated head: typecheck PASS; lint PASS; test 67
+files, 1368 passed | 1 skipped; build PASS; coverage 91/91 production
+modules ≥90% lines AND branches; chromium/webkit/firefox e2e 39 passed;
+format clean.
 
 ## Gate evidence
 

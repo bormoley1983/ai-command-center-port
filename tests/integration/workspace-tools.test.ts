@@ -24,6 +24,8 @@ import {
   linkSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
+  readFileSync,
   realpathSync,
   rmSync,
   statSync,
@@ -666,6 +668,81 @@ describe('proposeWriteTool — roles, approval, scope', () => {
       relPath: 'data/records.csv',
     });
     expect(del.operation.kind).toBe('file_delete');
+  });
+
+  it('stores the BASE content snapshot at intent time (F5-1 review round 2, P1-A)', () => {
+    seedPlan({ frozen: true });
+    // The verified review path delivers the recorded before-bytes — the
+    // base snapshot must be stored content-addressed at intent time for
+    // edit/delete/move (create has no base).
+    const edit = proposeWriteTool(makeCtx(), {
+      role: 'worker',
+      operation: 'edit',
+      relPath: 'src/main.txt',
+      content: 'updated',
+    });
+    const editBaseDigest = (
+      JSON.parse(listOperationPaths(app, edit.operation.id)[0]!.beforeIdentity ?? '{}') as {
+        digest: string;
+      }
+    ).digest;
+    expect(editBaseDigest).toBe(sha256('main content'));
+    expect(readFileSync(join(privateDir, 'proposal-content', editBaseDigest), 'utf8')).toBe(
+      'main content',
+    );
+
+    const del = proposeWriteTool(makeCtx(), {
+      role: 'worker',
+      operation: 'delete',
+      relPath: 'data/records.csv',
+    });
+    const delBaseDigest = (
+      JSON.parse(listOperationPaths(app, del.operation.id)[0]!.beforeIdentity ?? '{}') as {
+        digest: string;
+      }
+    ).digest;
+    expect(delBaseDigest).toBe(sha256('a,b,c'));
+    expect(readFileSync(join(privateDir, 'proposal-content', delBaseDigest), 'utf8')).toBe('a,b,c');
+
+    const move = proposeWriteTool(makeCtx(), {
+      role: 'worker',
+      operation: 'move',
+      relPath: 'src/util/helper.txt',
+      moveTo: 'src/helper.txt',
+    });
+    const moveSourceDigest = (
+      JSON.parse(listOperationPaths(app, move.operation.id)[0]!.beforeIdentity ?? '{}') as {
+        digest: string;
+      }
+    ).digest;
+    expect(moveSourceDigest).toBe(sha256('helper content'));
+    expect(readFileSync(join(privateDir, 'proposal-content', moveSourceDigest), 'utf8')).toBe(
+      'helper content',
+    );
+    // The move destination reuses the source identity facts (the content
+    // is unchanged — the same content-addressed object backs it).
+    const destAfter = JSON.parse(
+      listOperationPaths(app, move.operation.id)[1]!.afterIdentity ?? '{}',
+    ) as { digest?: string; moveTo?: string };
+    expect(destAfter.digest).toBe(moveSourceDigest);
+    expect(destAfter.moveTo).toBe('src/util/helper.txt');
+  });
+
+  it('records no base snapshot for a create (the target is absent)', () => {
+    seedPlan({ frozen: true });
+    const created = proposeWriteTool(makeCtx(), {
+      role: 'worker',
+      operation: 'create',
+      relPath: 'src/new-feature.ts',
+      content: 'brand new',
+    });
+    expect(
+      JSON.parse(listOperationPaths(app, created.operation.id)[0]!.beforeIdentity ?? '{}'),
+    ).toEqual({
+      kind: 'absent',
+    });
+    // Only the proposed object exists in the private store.
+    expect(readdirSync(join(privateDir, 'proposal-content'))).toEqual([sha256('brand new')]);
   });
 
   it('enforces action state (create/edit/delete/move preconditions)', () => {

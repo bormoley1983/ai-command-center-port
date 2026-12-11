@@ -36,10 +36,14 @@ import {
 } from '../proposals/store.js';
 import { reviewerInvocationConflictError, reviewerInvocationNotFoundError } from './errors.js';
 
-/** The invocation lifecycle. 'dispatched' is the ONLY non-terminal status
- *  (v15 index constraint: a future non-terminal status MUST extend the
- *  single-active index — see the migration comment). */
-export type ReviewerInvocationStatus = 'dispatched' | 'completed' | 'failed' | 'cancelled';
+/** The invocation lifecycle. NON-terminal statuses: 'dispatched' (the flow
+ *  owns the claim) and 'cancelling' (the operator requested cancellation;
+ *  the in-flight external call must settle before the slot frees — F5-1
+ *  review round 2, P1-B; the v16 single-active index covers BOTH). Every
+ *  other status is TERMINAL — a terminal invocation is final; a late
+ *  response NEVER revives a cancelled one. */
+export type ReviewerInvocationStatus =
+  'dispatched' | 'cancelling' | 'completed' | 'failed' | 'cancelled';
 
 export interface ReviewerInvocationRecord {
   id: string;
@@ -195,6 +199,18 @@ function claimInternal(
       throw reviewerInvocationConflictError(
         `run ${String(input.runId)} already has an active reviewer invocation (${active.id}) — ` +
           'one active invocation per role: wait for it, cancel it, or re-dispatch after it completes',
+      );
+    }
+    // P1-B (round 2): a 'cancelling' invocation is NON-terminal — the
+    // in-flight external call may still be active, so the single-active
+    // barrier holds the slot until the call settles (the v16 unique index
+    // enforces this at the database level; this pre-check makes the
+    // refusal actionable).
+    const settling = getNonTerminalReviewerInvocation(app, input.runId);
+    if (settling !== undefined) {
+      throw reviewerInvocationConflictError(
+        `run ${String(input.runId)} has a reviewer invocation whose cancellation is settling (${settling.id}) — ` +
+          'the single-active barrier holds until the previous external call settles; wait for the cancellation to complete',
       );
     }
     const now = (deps.now?.() ?? new Date()).toISOString();
@@ -358,10 +374,14 @@ export function failReviewerInvocation(
   });
 }
 
-/** Cancel an invocation (operator recovery for a stuck 'dispatched'
- *  invocation — e.g. after a restart with an uncertain outcome). Only
- *  from 'dispatched'; the cancelled event is written atomically here. A
- *  late provider response can never revive it (complete/fail refuse). */
+/** Cancel an invocation to its TERMINAL state (operator recovery for a
+ *  stuck 'dispatched' invocation — e.g. after a restart with an uncertain
+ *  outcome — or the settlement of a requested cancellation: 'cancelling'
+ *  -> 'cancelled' once the in-flight external call can no longer be active,
+ *  or a restart-orphan confirmation). Only from 'dispatched' or
+ *  'cancelling'; the cancelled event is written atomically here. A late
+ *  provider response can never revive the cancelled invocation (complete/
+ *  fail refuse). P1-B (round 2): the barrier releases exactly here. */
 export function cancelReviewerInvocation(
   app: AppDatabase,
   invocationId: string,
@@ -369,7 +389,7 @@ export function cancelReviewerInvocation(
 ): ReviewerInvocationRecord {
   return withWriteTransaction(app, () => {
     const row = requireInvocation(app, invocationId);
-    if (row.status !== 'dispatched') {
+    if (row.status !== 'dispatched' && row.status !== 'cancelling') {
       throw reviewerInvocationConflictError(
         `reviewer invocation ${invocationId} is ${row.status}, not dispatched — terminal invocations are final`,
       );
@@ -409,6 +429,68 @@ export function getActiveReviewerInvocation(
     )
     .get(runId);
   return row === undefined ? undefined : toInvocation(row);
+}
+
+/**
+ * The run's invocation holding the single-active barrier — 'dispatched'
+ * (the flow owns the claim) OR 'cancelling' (the cancellation is settling;
+ * the in-flight external call may still be active). Undefined when the run
+ * has no barrier-holding invocation. P1-B (round 2): the durable
+ * single-flight barrier query.
+ */
+export function getNonTerminalReviewerInvocation(
+  app: AppDatabase,
+  runId: number,
+): ReviewerInvocationRecord | undefined {
+  const row = app
+    .statement<InvocationRow>(
+      `SELECT ${INVOCATION_COLUMNS} FROM reviewer_invocations
+       WHERE run_id = ? AND status IN ('dispatched', 'cancelling')
+       ORDER BY dispatched_at, id LIMIT 1`,
+    )
+    .get(runId);
+  return row === undefined ? undefined : toInvocation(row);
+}
+
+/**
+ * Request cancellation of a 'dispatched' invocation (operator recovery /
+ * explicit cancellation) WITHOUT making it terminal: the invocation moves
+ * to 'cancelling' (NON-terminal — the single-active barrier holds until
+ * the in-flight external call settles). The caller (the dispatch) aborts
+ * the in-flight request and settles the invocation TERMINAL ('cancelled')
+ * when the call completes; a restart orphan is confirmed terminal by a
+ * subsequent cancel. Only from 'dispatched'; the cancelling event is
+ * written atomically with the transition. P1-B (round 2).
+ */
+export function requestReviewerCancellation(
+  app: AppDatabase,
+  invocationId: string,
+  deps: ReviewerInvocationDeps,
+): ReviewerInvocationRecord {
+  return withWriteTransaction(app, () => {
+    const row = requireInvocation(app, invocationId);
+    if (row.status !== 'dispatched') {
+      throw reviewerInvocationConflictError(
+        `reviewer invocation ${invocationId} is ${row.status}, not dispatched — ` +
+          'a cancellation may only be requested from the active claim',
+      );
+    }
+    app
+      .statement('UPDATE reviewer_invocations SET status = ? WHERE id = ?')
+      .run('cancelling', invocationId);
+    appendEvent(
+      app,
+      {
+        type: 'review.invocation.cancelling',
+        actor: deps.actor,
+        runId: row.run_id,
+        causationId: dispatchedEventId(app, invocationId),
+        payload: { invocationId, runId: row.run_id, proposalId: row.proposal_id },
+      },
+      deps.now === undefined ? {} : { now: deps.now },
+    );
+    return toInvocation(requireInvocation(app, invocationId));
+  });
 }
 
 /** List invocations (optionally filtered by run and/or proposal). */
