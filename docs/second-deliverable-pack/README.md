@@ -4,6 +4,7 @@ Planning draft based on [develop at 994a769](https://github.com/bormoley1983/ai-
 
 - [Technical specification](technical-specification.md) defines the M1 outcome, provider contract, clone workflow, board behavior, team scheduling and integration.
 - [Development and validation plan](development-plan.md) maps work to A1–A5, identifies what can start while M0 is in progress, and defines the release evidence.
+- [Detailed delivery plan](detailed-delivery-plan.md) sequences reviewable increments and acceptance evidence for every M1 step.
 - [Alignment review and pack roadmap](alignment-and-roadmap.md) records decisions from the F0 and upstream review and sequences delivery through M3.
 
 The [implementation task specifications](tasks/README.md) define detailed contracts, dependencies, acceptance cases and handoffs for each work item.
