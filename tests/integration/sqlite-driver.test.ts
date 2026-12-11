@@ -150,9 +150,10 @@ describe('migration runner', () => {
     // grant-binding (v11, F4 review #2) + command-approvals (v12, F4.7a)
     // + command-approval-revision (v13, F4 review remediation)
     // + command-approval-granted-decision (v14, F4 Codex remediation)
-    // + reviewer-invocations (v15, F5-1).
+    // + reviewer-invocations (v15, F5-1)
+    // + reviewer-cancellation (v16, F5-1 review round 2).
     // Order and identity:
-    expect(result.applied).toHaveLength(15);
+    expect(result.applied).toHaveLength(16);
     expect(result.applied[0]!.version).toBe(1);
     expect(result.applied[0]!.name).toBe('baseline');
     expect(result.applied[1]!.version).toBe(2);
@@ -183,14 +184,16 @@ describe('migration runner', () => {
     expect(result.applied[13]!.name).toBe('command-approval-granted-decision');
     expect(result.applied[14]!.version).toBe(15);
     expect(result.applied[14]!.name).toBe('reviewer-invocations');
-    expect(appliedMigrations(app)).toHaveLength(15);
+    expect(result.applied[15]!.version).toBe(16);
+    expect(result.applied[15]!.name).toBe('reviewer-cancellation');
+    expect(appliedMigrations(app)).toHaveLength(16);
     // Baseline side effect visible; the latest migration keeps the marker
-    // truthful (bumps it to '15') so it never disagrees with
+    // truthful (bumps it to '16') so it never disagrees with
     // schema_migrations.
     const meta = app
       .statement<{ value: string }>("SELECT value FROM app_meta WHERE key = 'schema_version'")
       .get()!;
-    expect(meta.value).toBe('15');
+    expect(meta.value).toBe('16');
   });
 
   it('is idempotent: re-running skips applied migrations', () => {
@@ -198,7 +201,7 @@ describe('migration runner', () => {
     runMigrations(app, allMigrations);
     const second = runMigrations(app, allMigrations);
     expect(second.applied).toHaveLength(0);
-    expect(second.skipped).toBe(15);
+    expect(second.skipped).toBe(16);
   });
 
   it('rolls back a failing migration completely and reports identity', () => {
@@ -339,9 +342,10 @@ describe('backup and restore', () => {
     // board-projects + board-state + provider-settings + runs + workspace
     // + proposals + reservation-owner + grant-claims + grant-binding +
     // command-approvals + command-approval-revision +
-    // command-approval-granted-decision + reviewer-invocations).
+    // command-approval-granted-decision + reviewer-invocations +
+    // reviewer-cancellation).
     expect(appliedMigrations(restored).map((r) => r.version)).toEqual([
-      1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+      1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
     ]);
   });
 

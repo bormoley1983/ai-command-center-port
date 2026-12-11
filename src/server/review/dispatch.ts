@@ -24,19 +24,24 @@
  *    is evidence only of what it exercises; every response is validated
  *    independently below.
  * 4. Call the role transport with role 'reviewer' + JSON mode; the
- *    reviewer context is READ-ONLY and includes the DIGEST-VERIFIED
- *    proposed content (F5-1 review P1-1 — identities alone are never
- *    sufficient: a verified review must reflect content the reviewer
- *    actually received); the system prompt states the response contract;
- *    the reviewer has no write/command tool and the response schema has
- *    no action surface (tool-boundary enforcement is structural, never
- *    inferred from the probe).
+ *    reviewer context is READ-ONLY and includes the digest-verified
+ *    BASE and PROPOSED content (F5-1 review P1-1 + round-2 P1-A:
+ *    identities alone are never sufficient — the reviewer inspects the
+ *    ACTUAL change, both sides digest-verified; any failure to obtain or
+ *    verify the complete change evidence fails closed); the system prompt
+ *    states the response contract; the reviewer has no write/command tool
+ *    and the response schema has no action surface (tool-boundary
+ *    enforcement is structural, never inferred from the probe).
  * 5. Revalidate the claim + run state at the async boundary BEFORE any
  *    transmission (F5-1 review P1-2 — a cancellation during the probe
  *    must stop the flow before proposal data leaves the service), and
  *    revalidate the settings revision + route + local-only policy
  *    immediately before transmission (P1-3 — external probe time may
- *    outlive the settings the dispatch started under).
+ *    outlive the settings the dispatch started under). A cancellation
+ *    landing while the role call is outstanding moves the invocation to
+ *    'cancelling' (round-2 P1-B): the single-active barrier holds until
+ *    the external call settles, so no replacement dispatch can overlap
+ *    an uncertain in-flight call.
  * 6. FINALIZE in ONE transaction (G2): re-verify the invocation is still
  *    dispatched (a late response never revives a cancelled invocation and
  *    never advances a run that left `reviewing`), re-verify the bound
@@ -57,7 +62,7 @@
  * observed checks (reviewer text never authors a check).
  */
 import { createHash } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { closeSync, fstatSync, openSync, readSync } from 'node:fs';
 import { join } from 'node:path';
 import type { AppDatabase } from '../db/database.js';
 import { withWriteTransaction } from '../db/transaction.js';
@@ -82,7 +87,12 @@ import {
 } from '../provider/settings.js';
 import { localOnlyDenialError, providerNotConfiguredError } from '../provider/errors.js';
 import { callRole, type RoleCallDeps } from '../provider/client.js';
-import { probeProvider, type ProbeDeps, type ProbeReport, type ProbeRoleGate } from '../provider/probe.js';
+import {
+  probeProvider,
+  type ProbeDeps,
+  type ProbeReport,
+  type ProbeRoleGate,
+} from '../provider/probe.js';
 import { proposedContentDir } from '../workspace/content-store.js';
 import {
   claimReviewerInvocationWithEvent,
@@ -90,12 +100,15 @@ import {
   completeReviewerInvocation,
   failReviewerInvocation,
   getActiveReviewerInvocation,
+  getNonTerminalReviewerInvocation,
   getReviewerInvocation,
+  requestReviewerCancellation,
   recordVerifiedReview,
   type ReviewerInvocationDeps,
   type ReviewerInvocationRecord,
   type ReviewerInvocationStatus,
 } from './invocations.js';
+import { reviewerInvocationConflictError } from './errors.js';
 import { parseReviewerResponse } from './response.js';
 
 export interface ReviewDispatchDeps extends ReviewerInvocationDeps {
@@ -137,6 +150,18 @@ export interface ReviewDispatchResult {
  *  (not a capability denial): reachability/auth/model-availability. */
 const INFRASTRUCTURE_CHECK_IDS = new Set(['reachability', 'authentication', 'model-availability']);
 
+/**
+ * P1-B (round 2): the in-flight reviewer call handles, keyed by invocation
+ * id. A cancel landing while a role call is outstanding aborts the request
+ * AND moves the invocation to 'cancelling' (NON-terminal — the
+ * single-active barrier holds until the call settles). Registration happens
+ * BEFORE the final pre-transmission recheck and removal in the call's
+ * finally, so a cancel can never strand the barrier: it either finds the
+ * handle (abort + 'cancelling') or the flow stops at the recheck (the
+ * invocation is already terminal — nothing is sent).
+ */
+const activeReviewerCallControllers = new Map<string, AbortController>();
+
 function reviewerSystemPrompt(): string {
   return [
     'You are the READ-ONLY reviewer for a coding-agent proposal in a local-first board application.',
@@ -171,13 +196,14 @@ export const REVIEW_PROPOSAL_CONTENT_LIMIT_BYTES = 192 * 1024;
 
 /** The note embedded in every content-bearing reviewer context. */
 const PROPOSAL_CONTENT_NOTE =
-  'operations[].proposedContent is the exact proposed bytes the application step would write, ' +
-  'digest-verified (sha256) against operations[].proposedIdentity at dispatch time and strictly ' +
-  'bounded. move/move-source rows carry no content (the content is unchanged by definition). ' +
-  'Base content is NOT held in the private content store — baseIdentity is the recorded ' +
-  'before-metadata (content digest where computed within the write bound). Any failure to ' +
-  'deliver verified content fails the invocation closed: a verified review always reflects ' +
-  'content the reviewer actually received.';
+  'operations[].proposedContent is the exact proposed bytes the application step would write; ' +
+  'operations[].baseContent is the exact recorded BASE bytes (snapshot recorded at intent time) — ' +
+  'both sides are digest-verified (sha256) against their identities at dispatch time and strictly ' +
+  'bounded. For edits BOTH sides are delivered (the actual change); for deletions the base side is ' +
+  'the removed content; a move delivers the unchanged verified content on the destination row. ' +
+  'Any failure to obtain or verify the complete change evidence (missing object, digest/size ' +
+  'mismatch, non-UTF-8 bytes, base above the delivery bound) fails the invocation closed: a ' +
+  'verified review always reflects the actual change the reviewer received — never identities alone.';
 
 interface IdentityDoc {
   kind?: unknown;
@@ -207,12 +233,123 @@ const SHA256_HEX = /^[0-9a-f]{64}$/;
 
 /** The typed content-delivery failure (P1-1 fail-closed outcomes). */
 type ContentDeliveryFailure = {
-  code:
-    | 'proposal_content_unavailable'
-    | 'proposal_content_tampered'
-    | 'proposal_content_too_large';
+  code: 'proposal_content_unavailable' | 'proposal_content_tampered' | 'proposal_content_too_large';
   reason: string;
 };
+
+/**
+ * A BOUNDED, digest-verified read of a content object (P1-1 hardening +
+ * P1-A round 2): the object is REFUSED above the delivery bound BEFORE any
+ * bytes are read (a corrupt or oversized object is never loaded in full —
+ * the stated bound limits memory use), the read goes through a handle
+ * capped at the bound, and the bytes are verified against the recorded
+ * digest/size and strict UTF-8 BEFORE use. Every failure is a typed
+ * fail-closed outcome — the caller never transmits unverified content.
+ */
+function readVerifiedContentObject(
+  app: AppDatabase,
+  privateDataDir: string | undefined,
+  digest: string,
+  expectedSize: number | undefined,
+  label: string,
+): { ok: true; text: string; byteLength: number } | ({ ok: false } & ContentDeliveryFailure) {
+  let dir: string;
+  try {
+    dir = proposedContentDir(app, privateDataDir === undefined ? {} : { privateDataDir });
+  } catch (error) {
+    return {
+      ok: false,
+      code: 'proposal_content_unavailable',
+      reason: `${label}: the private content store is unavailable (${error instanceof Error ? error.message : String(error)}) — the change cannot be verified`,
+    };
+  }
+  // The digest is a validated sha256 hex string (SHA256_HEX, checked by the
+  // caller) — never an untrusted path component.
+  const path = join(dir, digest);
+  let handle: number | undefined;
+  try {
+    handle = openSync(path, 'r');
+    const stats = fstatSync(handle);
+    if (stats.size > REVIEW_PROPOSAL_CONTENT_LIMIT_BYTES) {
+      return {
+        ok: false,
+        code: 'proposal_content_too_large',
+        reason:
+          `${label}: the stored content object exceeds the ${String(REVIEW_PROPOSAL_CONTENT_LIMIT_BYTES)}-byte ` +
+          `delivery bound (${String(stats.size)} bytes) — it was refused BEFORE reading`,
+      };
+    }
+    const bytes = Buffer.alloc(stats.size);
+    let offset = 0;
+    while (offset < stats.size) {
+      const bytesRead = readSync(handle, bytes, offset, stats.size - offset, offset);
+      if (bytesRead === 0) {
+        break;
+      }
+      offset += bytesRead;
+    }
+    if (offset !== stats.size) {
+      return {
+        ok: false,
+        code: 'proposal_content_unavailable',
+        reason: `${label}: the stored content object could not be read completely (digest ${digest})`,
+      };
+    }
+    const actualDigest = createHash('sha256').update(bytes).digest('hex');
+    if (actualDigest !== digest) {
+      return {
+        ok: false,
+        code: 'proposal_content_tampered',
+        reason: `${label}: the stored content does not match the recorded identity digest (expected ${digest}, found ${actualDigest})`,
+      };
+    }
+    if (expectedSize !== undefined && expectedSize !== bytes.byteLength) {
+      return {
+        ok: false,
+        code: 'proposal_content_tampered',
+        reason: `${label}: the stored content size ${String(bytes.byteLength)} does not match the recorded identity size ${String(expectedSize)}`,
+      };
+    }
+    const text = bytes.toString('utf8');
+    if (!Buffer.from(text, 'utf8').equals(bytes)) {
+      return {
+        ok: false,
+        code: 'proposal_content_tampered',
+        reason: `${label}: the stored content is not valid UTF-8 text`,
+      };
+    }
+    return { ok: true, text, byteLength: bytes.byteLength };
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
+    if (isEnoent(error)) {
+      return {
+        ok: false,
+        code: 'proposal_content_unavailable',
+        reason:
+          `${label}: no content object is stored at digest ${digest} — the recorded change ` +
+          'evidence cannot be obtained; re-record the proposal to refresh the review baseline',
+      };
+    }
+    return {
+      ok: false,
+      code: 'proposal_content_unavailable',
+      reason: `${label}: the stored content could not be read (digest ${digest}): ${detail}`,
+    };
+  } finally {
+    if (handle !== undefined) {
+      closeSync(handle);
+    }
+  }
+}
+
+function isEnoent(error: unknown): boolean {
+  return (
+    typeof error === 'object' &&
+    error !== null &&
+    'code' in error &&
+    (error as { code?: unknown }).code === 'ENOENT'
+  );
+}
 
 /**
  * Build the reviewer context INCLUDING the digest-verified proposed
@@ -246,14 +383,27 @@ function buildReviewerContext(
   }
 
   let contentTotalBytes = 0;
+  /** Charge the running content total against the delivery bound. */
+  const chargeContent = (byteLength: number, label: string): string | undefined => {
+    contentTotalBytes += byteLength;
+    if (contentTotalBytes > REVIEW_PROPOSAL_CONTENT_LIMIT_BYTES) {
+      return (
+        `the change content exceeds the ${String(REVIEW_PROPOSAL_CONTENT_LIMIT_BYTES)}-byte delivery bound ` +
+        `(${label}: ${String(byteLength)} bytes; running total ${String(contentTotalBytes)}) — ` +
+        'split the proposal so the reviewer receives the complete, bounded change'
+      );
+    }
+    return undefined;
+  };
   const operationEntries: Array<Record<string, unknown>> = [];
   for (const operation of operations) {
+    const label = `operation ${String(operation.ordinal)} (${operation.relPath})`;
     const base = parseIdentityDoc(operation.baseIdentity);
     if (base === 'corrupt') {
       return {
         ok: false,
         code: 'proposal_content_tampered',
-        reason: `operation ${String(operation.ordinal)} (${operation.relPath}): the recorded base identity is not a JSON object`,
+        reason: `${label}: the recorded base identity is not a JSON object`,
       };
     }
     const proposed = parseIdentityDoc(operation.proposedIdentity);
@@ -261,7 +411,7 @@ function buildReviewerContext(
       return {
         ok: false,
         code: 'proposal_content_tampered',
-        reason: `operation ${String(operation.ordinal)} (${operation.relPath}): the recorded proposed identity is not a JSON object`,
+        reason: `${label}: the recorded proposed identity is not a JSON object`,
       };
     }
     const entry: Record<string, unknown> = {
@@ -270,29 +420,114 @@ function buildReviewerContext(
       baseIdentity: base,
       proposedIdentity: proposed,
     };
+
+    // --- BASE side (P1-A round 2): a recorded file base is ALWAYS
+    // delivered digest-verified — the reviewer must inspect the actual
+    // base (what an edit changes, what a delete removes, what a move
+    // carries). A file base without a verifiable digest (e.g. above the
+    // write bound) fails closed: a verified approval is never issued
+    // without base evidence.
+    let baseText: string | undefined;
+    if (base !== null && base !== undefined) {
+      if (base.kind === 'absent') {
+        // No base bytes (a create target / move-destination marker).
+      } else if (base.kind !== 'file') {
+        return {
+          ok: false,
+          code: 'proposal_content_tampered',
+          reason: `${label}: unrecognized base identity kind ${JSON.stringify(base.kind)}`,
+        };
+      } else {
+        if (typeof base.digest !== 'string' || !SHA256_HEX.test(base.digest)) {
+          return {
+            ok: false,
+            code: 'proposal_content_tampered',
+            reason:
+              `${label}: the recorded base file identity carries no valid sha256 content digest — ` +
+              'the base cannot be verified (re-record the proposal to refresh the review baseline)',
+          };
+        }
+        const baseRead = readVerifiedContentObject(
+          app,
+          privateDataDir,
+          base.digest,
+          typeof base.size === 'number' ? base.size : undefined,
+          `${label} (base)`,
+        );
+        if (!baseRead.ok) {
+          return baseRead;
+        }
+        baseText = baseRead.text;
+        entry.baseContent = baseText;
+        entry.baseContentDigest = base.digest;
+        entry.baseContentSize = baseRead.byteLength;
+        const baseOver = chargeContent(baseRead.byteLength, `${label} base`);
+        if (baseOver !== undefined) {
+          return { ok: false, code: 'proposal_content_too_large', reason: baseOver };
+        }
+      }
+    }
+
     if (proposed === null) {
-      // No proposed identity recorded: there is no content claim to
-      // deliver — the reviewer sees the gap explicitly (never silence).
+      // No proposed identity recorded: there is no proposed content claim
+      // to deliver — the reviewer sees the gap explicitly (never silence).
       entry.changeKind = 'unspecified';
       entry.contentOmittedReason = 'no proposed identity recorded — no content claim to deliver';
       operationEntries.push(entry);
       continue;
     }
     if (typeof proposed.moveTo === 'string' && proposed.moveTo !== '') {
-      // A move destination: the content is unchanged by definition (the
-      // source identity is reused; no bytes are stored for moves).
+      // A move destination: the content is unchanged — but the review must
+      // INSPECT it: deliver the verified unchanged content (the source
+      // bytes snapshotted at intent time). Never identities alone.
+      if (typeof proposed.digest !== 'string' || !SHA256_HEX.test(proposed.digest)) {
+        return {
+          ok: false,
+          code: 'proposal_content_tampered',
+          reason: `${label}: the move destination identity carries no valid sha256 content digest — the moved content cannot be verified`,
+        };
+      }
+      const moved = readVerifiedContentObject(
+        app,
+        privateDataDir,
+        proposed.digest,
+        typeof proposed.size === 'number' ? proposed.size : undefined,
+        `${label} (moved content)`,
+      );
+      if (!moved.ok) {
+        return moved;
+      }
+      const movedOver = chargeContent(moved.byteLength, `${label} moved content`);
+      if (movedOver !== undefined) {
+        return { ok: false, code: 'proposal_content_too_large', reason: movedOver };
+      }
       entry.changeKind = 'move';
-      entry.contentOmittedReason =
-        'move: the content is unchanged by definition (the source identity is reused); no content bytes are stored for moves';
+      entry.proposedContent = moved.text;
+      entry.proposedContentDigest = proposed.digest;
+      entry.proposedContentSize = moved.byteLength;
       operationEntries.push(entry);
       continue;
     }
     if (proposed.kind === 'absent') {
       const isMoveSource = moveSourcePaths.has(operation.relPath);
       entry.changeKind = isMoveSource ? 'move-source' : 'delete';
-      entry.contentOmittedReason = isMoveSource
-        ? 'move source: the content continues at the move destination path'
-        : 'the proposed state is absent — there is no proposed content to deliver';
+      if (!isMoveSource) {
+        // A deletion's actual change IS the removed content: the base side
+        // (verified above) must have been delivered — a deletion row
+        // without verifiable base evidence fails closed.
+        if (baseText === undefined) {
+          return {
+            ok: false,
+            code: 'proposal_content_tampered',
+            reason:
+              `${label}: the deletion row records no verifiable base file identity — ` +
+              'the removed content cannot be inspected (fail closed; re-record the proposal)',
+          };
+        }
+      } else {
+        entry.contentOmittedReason =
+          'move source: the content continues at the move destination path (the verified content is delivered on the destination row)';
+      }
       operationEntries.push(entry);
       continue;
     }
@@ -300,70 +535,37 @@ function buildReviewerContext(
       return {
         ok: false,
         code: 'proposal_content_tampered',
-        reason: `operation ${String(operation.ordinal)} (${operation.relPath}): unrecognized proposed identity kind ${JSON.stringify(proposed.kind)}`,
+        reason: `${label}: unrecognized proposed identity kind ${JSON.stringify(proposed.kind)}`,
       };
     }
     if (typeof proposed.digest !== 'string' || !SHA256_HEX.test(proposed.digest)) {
       return {
         ok: false,
         code: 'proposal_content_tampered',
-        reason: `operation ${String(operation.ordinal)} (${operation.relPath}): the proposed file identity carries no valid sha256 content digest`,
+        reason: `${label}: the proposed file identity carries no valid sha256 content digest`,
       };
     }
-    // Read the stored bytes and verify them against the recorded identity
-    // BEFORE they reach the reviewer (private storage is the source of
-    // truth for the exact bytes F6 would apply).
-    const digest = proposed.digest;
-    let bytes: Buffer;
-    try {
-      const dir = proposedContentDir(app, privateDataDir === undefined ? {} : { privateDataDir });
-      bytes = readFileSync(join(dir, digest));
-    } catch (error) {
-      const detail = error instanceof Error ? error.message : String(error);
-      return {
-        ok: false,
-        code: 'proposal_content_unavailable',
-        reason: `operation ${String(operation.ordinal)} (${operation.relPath}): the stored proposed content could not be read (digest ${digest}): ${detail}`,
-      };
+    // Read the proposed bytes and verify them against the recorded
+    // identity BEFORE they reach the reviewer (private storage is the
+    // source of truth for the exact bytes F6 would apply).
+    const read = readVerifiedContentObject(
+      app,
+      privateDataDir,
+      proposed.digest,
+      typeof proposed.size === 'number' ? proposed.size : undefined,
+      `${label} (proposed content)`,
+    );
+    if (!read.ok) {
+      return read;
     }
-    const actualDigest = createHash('sha256').update(bytes).digest('hex');
-    if (actualDigest !== digest) {
-      return {
-        ok: false,
-        code: 'proposal_content_tampered',
-        reason: `operation ${String(operation.ordinal)} (${operation.relPath}): the stored content does not match the proposed identity digest (expected ${digest}, found ${actualDigest})`,
-      };
-    }
-    if (typeof proposed.size === 'number' && proposed.size !== bytes.byteLength) {
-      return {
-        ok: false,
-        code: 'proposal_content_tampered',
-        reason: `operation ${String(operation.ordinal)} (${operation.relPath}): the stored content size ${String(bytes.byteLength)} does not match the proposed identity size ${String(proposed.size)}`,
-      };
-    }
-    const text = bytes.toString('utf8');
-    if (!Buffer.from(text, 'utf8').equals(bytes)) {
-      return {
-        ok: false,
-        code: 'proposal_content_tampered',
-        reason: `operation ${String(operation.ordinal)} (${operation.relPath}): the stored content is not valid UTF-8 text`,
-      };
-    }
-    contentTotalBytes += bytes.byteLength;
-    if (contentTotalBytes > REVIEW_PROPOSAL_CONTENT_LIMIT_BYTES) {
-      return {
-        ok: false,
-        code: 'proposal_content_too_large',
-        reason:
-          `the proposed content exceeds the ${String(REVIEW_PROPOSAL_CONTENT_LIMIT_BYTES)}-byte delivery bound ` +
-          `(operation ${String(operation.ordinal)}: ${operation.relPath}, ${String(bytes.byteLength)} bytes; ` +
-          `running total ${String(contentTotalBytes)}) — split the proposal so the reviewer receives the complete, bounded content`,
-      };
+    const proposedOver = chargeContent(read.byteLength, `${label} proposed content`);
+    if (proposedOver !== undefined) {
+      return { ok: false, code: 'proposal_content_too_large', reason: proposedOver };
     }
     entry.changeKind = base === null || base.kind === 'absent' ? 'create' : 'change';
-    entry.proposedContent = text;
-    entry.proposedContentDigest = digest;
-    entry.proposedContentSize = bytes.byteLength;
+    entry.proposedContent = read.text;
+    entry.proposedContentDigest = proposed.digest;
+    entry.proposedContentSize = read.byteLength;
     operationEntries.push(entry);
   }
 
@@ -393,11 +595,12 @@ function buildReviewerContext(
 }
 
 /**
- * P1-2: the invocation is no longer the run's ACTIVE claim (it was
- * cancelled or replaced during an await). In this state the dispatch must
- * NEVER transmit proposal data and NEVER rewrite terminal state — the
- * result is 'not-applied' with the terminal status the store already
- * recorded. Returns undefined while the claim is still active.
+ * P1-2 + P1-B (round 2): the invocation is no longer the run's ACTIVE
+ * claim. Returns undefined while the claim is still active. A
+ * 'cancelling' invocation is NON-terminal — the caller settles it TERMINAL
+ * (the cancellation is confirmed once the external call has settled; the
+ * single-active barrier releases). Any other lapsed state is terminal and
+ * is NEVER rewritten.
  */
 function lapsedClaim(
   app: AppDatabase,
@@ -408,21 +611,63 @@ function lapsedClaim(
       terminalStatus: ReviewerInvocationStatus;
       code: 'cancelled_during_call' | 'replaced_during_call';
       reason: string;
+      /** The invocation is 'cancelling' — settle it TERMINAL at this stop
+       *  point (P1-B round 2). */
+      settling: boolean;
     }
   | undefined {
   const active = getActiveReviewerInvocation(app, runId);
   if (active?.id === invocationId) {
     return undefined;
   }
-  const terminal = getReviewerInvocation(app, invocationId);
-  const cancelled = terminal.status === 'cancelled';
+  const record = getReviewerInvocation(app, invocationId);
+  if (record.status === 'cancelling') {
+    return {
+      terminalStatus: 'cancelling',
+      code: 'cancelled_during_call',
+      reason:
+        'the invocation cancellation was requested during the call — the late response is not applied; ' +
+        'settling the cancellation (the external call has settled)',
+      settling: true,
+    };
+  }
+  const cancelled = record.status === 'cancelled';
   return {
-    terminalStatus: terminal.status,
+    terminalStatus: record.status,
     code: cancelled ? 'cancelled_during_call' : 'replaced_during_call',
     reason: cancelled
       ? 'the invocation was cancelled during the call — the late response is not applied'
       : 'the invocation was replaced during the call — the late response is not applied',
+    settling: false,
   };
+}
+
+/**
+ * Resolve a lapsed claim at a stop point: a 'cancelling' invocation is
+ * settled TERMINAL here (the operator-requested cancellation is confirmed
+ * once the external call has settled — the barrier releases; the cancelled
+ * event is written atomically by the store primitive). Any other terminal
+ * status is returned untouched — never rewritten.
+ */
+function settleLapsed(
+  app: AppDatabase,
+  invocation: ReviewerInvocationRecord,
+  lapsed: {
+    terminalStatus: ReviewerInvocationStatus;
+    code: string;
+    reason: string;
+    settling: boolean;
+  },
+  failDeps: ReviewerInvocationDeps,
+): ReviewDispatchResult {
+  if (lapsed.settling) {
+    const settled = cancelReviewerInvocation(app, invocation.id, failDeps);
+    return notAppliedResult(
+      { ...invocation, status: settled.status },
+      { ...lapsed, terminalStatus: settled.status },
+    );
+  }
+  return notAppliedResult(invocation, lapsed);
 }
 
 /** The not-applied result shape shared by every post-terminal stop point. */
@@ -464,7 +709,8 @@ function revalidateSettingsForDispatch(
     return {
       ok: false,
       code: 'settings_drifted',
-      reason: 'the provider settings were removed during the invocation — nothing is applied on stale settings',
+      reason:
+        'the provider settings were removed during the invocation — nothing is applied on stale settings',
     };
   }
   if (fresh.revision !== invocation.settingsRevision) {
@@ -634,10 +880,11 @@ export async function dispatchReviewerReview(
     const reason = error instanceof Error ? error.message : String(error);
     // P1-2: the invocation may have lapsed during the probe — a terminal
     // invocation is NEVER rewritten; report not-applied instead of
-    // conflicting with the terminal state.
+    // conflicting with the terminal state. P1-B (round 2): a 'cancelling'
+    // invocation settles TERMINAL here.
     const lapsed = lapsedClaim(app, runId, invocation.id);
     if (lapsed !== undefined) {
-      return notAppliedResult(invocation, lapsed);
+      return settleLapsed(app, invocation, lapsed, failDeps);
     }
     const failed = failReviewerInvocation(
       app,
@@ -657,9 +904,10 @@ export async function dispatchReviewerReview(
   // P1-2: recheck the claim at the async boundary — a cancellation during
   // the probe must stop the flow BEFORE any proposal data is transmitted
   // (and a replacement dispatch must never overlap the old flow).
+  // P1-B (round 2): a 'cancelling' invocation settles TERMINAL here.
   const lapsed = lapsedClaim(app, runId, invocation.id);
   if (lapsed !== undefined) {
-    return notAppliedResult(invocation, lapsed);
+    return settleLapsed(app, invocation, lapsed, failDeps);
   }
   // P1-2: the run must still be reviewing to transmit at all. The claim is
   // still active here — record the stale failure, do NOT send.
@@ -766,8 +1014,23 @@ export async function dispatchReviewerReview(
   // surface). Provider errors are recorded failures, never findings.
   // P1-2: the catch rechecks the claim first — a late provider error on
   // a lapsed invocation is not-applied, never a terminal-state conflict.
+  // P1-B (round 2): the cancellation handle is registered BEFORE the
+  // final pre-transmission recheck — a cancel landing between
+  // registration and transmission aborts before any request leaves; a
+  // cancel landing before registration makes the invocation terminal and
+  // the recheck stops the flow. While the call is outstanding the
+  // single-active barrier holds ('cancelling') until it settles.
+  const controller = new AbortController();
+  activeReviewerCallControllers.set(invocation.id, controller);
   let content: string;
   try {
+    // The LAST point before the request leaves the service: recheck the
+    // claim (a cancellation requested during content building stops the
+    // flow with nothing transmitted).
+    const preTransmit = lapsedClaim(app, runId, invocation.id);
+    if (preTransmit !== undefined) {
+      return settleLapsed(app, invocation, preTransmit, failDeps);
+    }
     const call = await callRole(
       transmission.settings,
       'reviewer',
@@ -779,14 +1042,14 @@ export async function dispatchReviewerReview(
         jsonMode: true,
         ...(input.localOnly === true ? { localOnly: true } : {}),
       },
-      deps.providerDeps ?? {},
+      { ...(deps.providerDeps ?? {}), signal: controller.signal },
     );
     content = call.content;
   } catch (error) {
     const reason = error instanceof Error ? error.message : String(error);
     const lapsedAfterCall = lapsedClaim(app, runId, invocation.id);
     if (lapsedAfterCall !== undefined) {
-      return notAppliedResult(invocation, lapsedAfterCall);
+      return settleLapsed(app, invocation, lapsedAfterCall, failDeps);
     }
     const failed = failReviewerInvocation(
       app,
@@ -801,6 +1064,8 @@ export async function dispatchReviewerReview(
       failureCode: 'provider_error',
       failureReason: failed.failureReason,
     };
+  } finally {
+    activeReviewerCallControllers.delete(invocation.id);
   }
 
   // --- Phase 5: atomic finalize (G2). A late response after
@@ -809,10 +1074,11 @@ export async function dispatchReviewerReview(
   return withWriteTransaction(app, () => {
     // P1-2: the claim may have lapsed during the call (cancelled or
     // replaced) — record nothing, advance nothing; the invocation stays
-    // terminal and is never rewritten.
+    // terminal and is never rewritten. P1-B (round 2): a 'cancelling'
+    // invocation settles TERMINAL here (the external call has settled).
     const lapsed = lapsedClaim(app, runId, invocation.id);
     if (lapsed !== undefined) {
-      return notAppliedResult(invocation, lapsed);
+      return settleLapsed(app, invocation, lapsed, failDeps);
     }
     const liveRun = getRun(app, runId);
     if (liveRun?.state !== 'reviewing') {
@@ -1031,12 +1297,25 @@ export async function dispatchReviewerReview(
 }
 
 /**
- * Cancel the run's active reviewer invocation (operator recovery: a
- * stuck 'dispatched' invocation after a restart with an uncertain
- * outcome, or an explicit user cancellation). The run state is NOT
- * changed; a late provider response can never revive the cancelled
- * invocation or advance the run (the finalize re-checks the invocation
- * status).
+ * Cancel the run's reviewer invocation — operator recovery (a stuck
+ * 'dispatched' invocation after a restart with an uncertain outcome) or an
+ * explicit user cancellation. The run state is NOT changed; a late provider
+ * response can never revive the cancelled invocation or advance the run.
+ *
+ * P1-B (round 2) — the durable single-flight barrier:
+ * - 'dispatched' WITH a registered in-flight call: the invocation moves to
+ *   'cancelling' (NON-terminal — the single-active slot is HELD) and the
+ *   in-flight request is aborted. The dispatch settles the invocation
+ *   TERMINAL ('cancelled') when the call completes; a replacement dispatch
+ *   is refused (409) until then — the previous external call can never
+ *   overlap with a new one.
+ * - 'dispatched' WITHOUT a registered call (restart orphan / already-settled
+ *   flow): cancelled immediately (no call can outlive the process that
+ *   issued it) — the existing recovery behavior.
+ * - 'cancelling': with an in-flight call registered, the cancellation is
+ *   already settling (conflict — no double cancellation); without one
+ *   (restart orphan), the terminal state is CONFIRMED here and the barrier
+ *   releases.
  */
 export function cancelActiveReviewerReview(
   app: AppDatabase,
@@ -1048,13 +1327,38 @@ export function cancelActiveReviewerReview(
     if (run === undefined) {
       throw runNotFoundError(runId);
     }
-    const active = getActiveReviewerInvocation(app, runId);
-    if (active === undefined) {
+    const blocking = getNonTerminalReviewerInvocation(app, runId);
+    if (blocking === undefined) {
       throw invalidRunInputError(
         `run ${String(runId)} has no active reviewer invocation to cancel`,
       );
     }
-    return cancelReviewerInvocation(app, active.id, deps);
+    if (blocking.status === 'cancelling') {
+      if (activeReviewerCallControllers.has(blocking.id)) {
+        throw reviewerInvocationConflictError(
+          `the cancellation of reviewer invocation ${blocking.id} is already settling — ` +
+            'the in-flight call will complete on its own and the barrier releases when it does; ' +
+            'wait for the cancellation to complete (no second cancellation)',
+        );
+      }
+      // No in-flight call in this process: CONFIRM the terminal state
+      // (restart orphan / already-settled flow) and release the barrier.
+      return cancelReviewerInvocation(app, blocking.id, deps);
+    }
+    // 'dispatched':
+    const controller = activeReviewerCallControllers.get(blocking.id);
+    if (controller === undefined) {
+      // No in-flight call registered: cancel immediately (the existing
+      // recovery behavior). The flow's pre-transmission recheck stops any
+      // in-progress dispatch with nothing transmitted.
+      return cancelReviewerInvocation(app, blocking.id, deps);
+    }
+    // A live external call is outstanding: REQUEST the cancellation
+    // ('cancelling' — the barrier holds) and abort the in-flight request.
+    // The dispatch settles the invocation TERMINAL when the call completes.
+    const requested = requestReviewerCancellation(app, blocking.id, deps);
+    controller.abort();
+    return requested;
   });
 }
 

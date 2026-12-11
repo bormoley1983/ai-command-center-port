@@ -23,7 +23,7 @@
  * - auth/CSRF/idempotency are route-level (command-routes tests).
  */
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -40,8 +40,14 @@ import {
 import type { PlanRevisionInput } from '../../src/server/runs/plan-schema.js';
 import { submitRunProposal } from '../../src/server/commands/orchestration.js';
 import { listProposals, recordCheck } from '../../src/server/proposals/store.js';
-import { recordOperationIntent, recordOperationPaths } from '../../src/server/workspace/operations.js';
+import {
+  listOperationPaths,
+  recordOperationIntent,
+  recordOperationPaths,
+} from '../../src/server/workspace/operations.js';
 import { storeProposedContent } from '../../src/server/workspace/content-store.js';
+import { proposeWriteTool, type ToolDispatchContext } from '../../src/server/workspace/tools.js';
+import { createPathGuard } from '../../src/server/workspace/path-guard.js';
 import { listReviews } from '../../src/server/proposals/store.js';
 import { readEvents } from '../../src/server/board/events.js';
 import { saveProviderSettings } from '../../src/server/provider/settings.js';
@@ -55,7 +61,9 @@ import {
   claimReviewerInvocation,
   failReviewerInvocation,
   getActiveReviewerInvocation,
+  getReviewerInvocation,
   listReviewerInvocations,
+  requestReviewerCancellation,
   type ReviewerInvocationRecord,
 } from '../../src/server/review/invocations.js';
 import { REVIEW_RESPONSE_SCHEMA_VERSION } from '../../src/server/review/response.js';
@@ -131,7 +139,11 @@ function saveLocalSettings(endpoint: string, classification: 'local' | 'cloud' =
 }
 
 /** A run moved to `reviewing` with an assembled analysis-only proposal. */
-function seedReviewingRun(): { proposalId: string; proposalDigest: string } {
+function seedReviewingRun(): {
+  proposalId: string;
+  proposalDigest: string;
+  planRevisionId: number;
+} {
   let run = createRun(app, { cardId, projectId, goal: 'feature' }, DEPS);
   run = transitionRun(
     app,
@@ -160,7 +172,11 @@ function seedReviewingRun(): { proposalId: string; proposalDigest: string } {
     DEPS,
   ).proposal;
   runId = run.id;
-  return { proposalId: proposal.id, proposalDigest: proposal.proposalDigest };
+  return {
+    proposalId: proposal.id,
+    proposalDigest: proposal.proposalDigest,
+    planRevisionId: revision.id,
+  };
 }
 
 function expectStatus(
@@ -261,14 +277,19 @@ function perAliasProbeFetch(
       (parsed.response_format as { type?: string } | undefined)?.type === 'json_object';
     if (capabilityFor(String(parsed.model)) === 'rejected') {
       return new Response(
-        JSON.stringify({ error: { message: 'this model does not support tool calling or JSON mode' } }),
+        JSON.stringify({
+          error: { message: 'this model does not support tool calling or JSON mode' },
+        }),
         { status: 400 },
       );
     }
     const content = wantsJson ? '{"ok":true}' : 'ok';
-    return new Response(JSON.stringify({ choices: [{ message: { role: 'assistant', content } }] }), {
-      status: 200,
-    });
+    return new Response(
+      JSON.stringify({ choices: [{ message: { role: 'assistant', content } }] }),
+      {
+        status: 200,
+      },
+    );
   }) as unknown as typeof fetch;
 }
 
@@ -286,11 +307,17 @@ interface PatchPathFixture {
  * path fixtures (create/edit paths store their content in the private
  * content store so the dispatch can deliver digest-verified bytes).
  */
-function seedPatchProposal(
-  paths: PatchPathFixture[],
-): { proposalId: string; proposalDigest: string } {
+function seedPatchProposal(paths: PatchPathFixture[]): {
+  proposalId: string;
+  proposalDigest: string;
+} {
   let run = createRun(app, { cardId, projectId, goal: 'feature' }, DEPS);
-  run = transitionRun(app, run.id, { to: 'planning', expectedStateVersion: run.stateVersion }, DEPS);
+  run = transitionRun(
+    app,
+    run.id,
+    { to: 'planning', expectedStateVersion: run.stateVersion },
+    DEPS,
+  );
   const revision = savePlanRevision(app, { runId: run.id, plan: basePlan() }, DEPS);
   freezePlanRevision(app, run.id, revision.revision, DEPS);
   // The intent is recorded against the FROZEN revision while the run is in
@@ -330,7 +357,12 @@ function seedPatchProposal(
     { to: 'awaiting_plan_approval', expectedStateVersion: run.stateVersion },
     DEPS,
   );
-  run = transitionRun(app, run.id, { to: 'executing', expectedStateVersion: run.stateVersion }, DEPS);
+  run = transitionRun(
+    app,
+    run.id,
+    { to: 'executing', expectedStateVersion: run.stateVersion },
+    DEPS,
+  );
   const proposal = submitRunProposal(app, run.id, {}, DEPS).proposal;
   runId = run.id;
   return { proposalId: proposal.id, proposalDigest: proposal.proposalDigest };
@@ -350,8 +382,47 @@ function seedOperationIdentity(
   value: string | null,
 ): void {
   app
-    .statement(`UPDATE proposal_operations SET ${column} = ? WHERE proposal_id = ? AND rel_path = ?`)
+    .statement(
+      `UPDATE proposal_operations SET ${column} = ? WHERE proposal_id = ? AND rel_path = ?`,
+    )
     .run(value, proposalId, relPath);
+}
+
+/** sha256 hex of a utf8 string. */
+function sha256Hex(content: string): string {
+  return createHash('sha256').update(content).digest('hex');
+}
+
+/**
+ * A REAL workspace fixture for the propose-write -> assemble -> dispatch
+ * chain (F5-1 review round 2, P1-A): the base snapshot is recorded at
+ * intent time by proposeWriteTool itself.
+ */
+function seedWorkspaceFixture(): {
+  root: string;
+  write: (relPath: string, content: string) => void;
+} {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'acc-review-ws-')));
+  mkdirSync(join(root, 'src'), { recursive: true });
+  return {
+    root,
+    write: (relPath: string, content: string): void => {
+      writeFileSync(join(root, relPath), content);
+    },
+  };
+}
+
+/** The worker tool-dispatch context bound to a workspace fixture. */
+function toolCtx(ws: { root: string }): ToolDispatchContext {
+  return {
+    app,
+    root: ws.root,
+    guard: createPathGuard(ws.root),
+    runId,
+    actor: 'worker-1',
+    now: DEPS.now,
+    privateDataDir: privateDir(),
+  };
 }
 
 beforeEach(() => {
@@ -618,7 +689,9 @@ describe('dispatchReviewerReview — mid-call races and transport failures', () 
     expect(result.invocation.failureCode).toBe('provider_error');
     expect(result.invocation.failureReason).toContain('transport down');
     expect(getRun(app, runId)?.state).toBe('reviewing');
-    expect(listProposals(app, { runId }).every((proposal) => listReviews(app, proposal.id).length === 0)).toBe(true);
+    expect(
+      listProposals(app, { runId }).every((proposal) => listReviews(app, proposal.id).length === 0),
+    ).toBe(true);
   });
 
   it('a run that leaves reviewing during the call is never advanced (stale completion)', async () => {
@@ -638,7 +711,12 @@ describe('dispatchReviewerReview — mid-call races and transport failures', () 
     transitionRun(
       app,
       runId,
-      { to: 'paused', expectedStateVersion: live.stateVersion, reason: 'operator pause', resumeState: 'awaiting_plan_approval' },
+      {
+        to: 'paused',
+        expectedStateVersion: live.stateVersion,
+        reason: 'operator pause',
+        resumeState: 'awaiting_plan_approval',
+      },
       DEPS,
     );
 
@@ -650,7 +728,9 @@ describe('dispatchReviewerReview — mid-call races and transport failures', () 
     expect(result.failureCode).toBe('stale');
     // The run stays paused; no review; no advance.
     expect(getRun(app, runId)?.state).toBe('paused');
-    expect(listProposals(app, { runId }).every((proposal) => listReviews(app, proposal.id).length === 0)).toBe(true);
+    expect(
+      listProposals(app, { runId }).every((proposal) => listReviews(app, proposal.id).length === 0),
+    ).toBe(true);
   });
 
   it('an invocation replaced during the call is not applied (replaced_during_call)', async () => {
@@ -669,7 +749,12 @@ describe('dispatchReviewerReview — mid-call races and transport failures', () 
     // in-flight finalize must see a DIFFERENT active invocation and apply
     // nothing (a cancelled invocation reports 'cancelled_during_call'
     // instead; the cancelled path is covered by the cancellation suite).
-    failReviewerInvocation(app, active!.id, { code: 'operator_fail', reason: 'stuck invocation' }, DEPS);
+    failReviewerInvocation(
+      app,
+      active!.id,
+      { code: 'operator_fail', reason: 'stuck invocation' },
+      DEPS,
+    );
     const proposal = listProposals(app, { runId })[0]!;
     claimReviewerInvocation(
       app,
@@ -694,7 +779,9 @@ describe('dispatchReviewerReview — mid-call races and transport failures', () 
     expect(result.applied).toBe(false);
     expect(result.status).toBe('not-applied');
     expect(result.failureCode).toBe('replaced_during_call');
-    expect(listProposals(app, { runId }).every((p) => listReviews(app, p.id).length === 0)).toBe(true);
+    expect(listProposals(app, { runId }).every((p) => listReviews(app, p.id).length === 0)).toBe(
+      true,
+    );
     // The replacement invocation is untouched (still active).
     expect(getActiveReviewerInvocation(app, runId)?.serviceInstance).toBe('replacement');
   });
@@ -705,7 +792,12 @@ describe('dispatchReviewerReview — context bounds and module-level guards', ()
     const fake = await makeFake(reviewerResponse());
     saveLocalSettings(fake.url);
     let run = createRun(app, { cardId, projectId, goal: 'feature' }, DEPS);
-    run = transitionRun(app, run.id, { to: 'planning', expectedStateVersion: run.stateVersion }, DEPS);
+    run = transitionRun(
+      app,
+      run.id,
+      { to: 'planning', expectedStateVersion: run.stateVersion },
+      DEPS,
+    );
     const revision = savePlanRevision(app, { runId: run.id, plan: basePlan() }, DEPS);
     freezePlanRevision(app, run.id, revision.revision, DEPS);
     // A patch proposal (file operations, NO analysisResult) — the only
@@ -717,8 +809,18 @@ describe('dispatchReviewerReview — context bounds and module-level guards', ()
       planRevisionId: revision.id,
     });
     recordOperationPaths(app, intent.id, [{ relPath: 'src/feature.ts' }]);
-    run = transitionRun(app, run.id, { to: 'awaiting_plan_approval', expectedStateVersion: run.stateVersion }, DEPS);
-    run = transitionRun(app, run.id, { to: 'executing', expectedStateVersion: run.stateVersion }, DEPS);
+    run = transitionRun(
+      app,
+      run.id,
+      { to: 'awaiting_plan_approval', expectedStateVersion: run.stateVersion },
+      DEPS,
+    );
+    run = transitionRun(
+      app,
+      run.id,
+      { to: 'executing', expectedStateVersion: run.stateVersion },
+      DEPS,
+    );
     const proposal = submitRunProposal(app, run.id, {}, DEPS).proposal;
     runId = run.id;
     expect(listProposals(app, { runId })[0]!.analysisResult).toBeNull();
@@ -733,12 +835,32 @@ describe('dispatchReviewerReview — context bounds and module-level guards', ()
 
   it('refuses a reviewing run that carries no proposal (400, no invocation)', async () => {
     let run = createRun(app, { cardId, projectId, goal: 'feature' }, DEPS);
-    run = transitionRun(app, run.id, { to: 'planning', expectedStateVersion: run.stateVersion }, DEPS);
+    run = transitionRun(
+      app,
+      run.id,
+      { to: 'planning', expectedStateVersion: run.stateVersion },
+      DEPS,
+    );
     const revision = savePlanRevision(app, { runId: run.id, plan: basePlan() }, DEPS);
     freezePlanRevision(app, run.id, revision.revision, DEPS);
-    run = transitionRun(app, run.id, { to: 'awaiting_plan_approval', expectedStateVersion: run.stateVersion }, DEPS);
-    run = transitionRun(app, run.id, { to: 'executing', expectedStateVersion: run.stateVersion }, DEPS);
-    run = transitionRun(app, run.id, { to: 'reviewing', expectedStateVersion: run.stateVersion }, DEPS);
+    run = transitionRun(
+      app,
+      run.id,
+      { to: 'awaiting_plan_approval', expectedStateVersion: run.stateVersion },
+      DEPS,
+    );
+    run = transitionRun(
+      app,
+      run.id,
+      { to: 'executing', expectedStateVersion: run.stateVersion },
+      DEPS,
+    );
+    run = transitionRun(
+      app,
+      run.id,
+      { to: 'reviewing', expectedStateVersion: run.stateVersion },
+      DEPS,
+    );
     runId = run.id;
 
     await expect(dispatchReviewerReview(app, runId, {}, DEPS)).rejects.toThrow(/no proposal/i);
@@ -1052,25 +1174,38 @@ describe('events — proposal.assembled + check.recorded at creation (G7)', () =
 // ---------------------------------------------------------------------------
 
 describe('P1-1 — digest-verified proposal content reaches the reviewer', () => {
-  it('delivers the actual proposed content (create + change) in the role call', async () => {
+  it('delivers the actual proposed content (create) and BOTH sides for a change (base + proposed)', async () => {
     const fake = await makeFake(reviewerResponse());
     saveLocalSettings(fake.url);
     const created = 'export const feature = 1;\n';
+    const oldBase = 'export const existing = 1;\n';
     const edited = 'export const existing = 2;\n';
+    const baseStored = storeProposedContent(app, oldBase, { privateDataDir: privateDir() });
     const candidate = seedPatchProposal([
       { relPath: 'src/new.ts', content: created },
       {
         relPath: 'src/existing.ts',
-        beforeIdentity: { kind: 'file', size: 10, mode: 0o644, executable: false },
+        beforeIdentity: {
+          kind: 'file',
+          size: baseStored.size,
+          mode: 0o644,
+          executable: false,
+          digest: baseStored.digest,
+        },
         content: edited,
       },
     ]);
 
-    const result = await dispatchReviewerReview(app, runId, {}, {
-      ...DEPS,
-      privateDataDir: privateDir(),
-      serviceInstance: 'test-instance',
-    });
+    const result = await dispatchReviewerReview(
+      app,
+      runId,
+      {},
+      {
+        ...DEPS,
+        privateDataDir: privateDir(),
+        serviceInstance: 'test-instance',
+      },
+    );
 
     expect(result.status).toBe('completed');
     const bodies = reviewerCallBodies(fake);
@@ -1084,6 +1219,8 @@ describe('P1-1 — digest-verified proposal content reaches the reviewer', () =>
         proposedContent?: string;
         proposedContentDigest?: string;
         proposedContentSize?: number;
+        baseContent?: string;
+        baseContentDigest?: string;
       }>;
     };
     expect(context.proposalContentNote).toBeTruthy();
@@ -1091,14 +1228,16 @@ describe('P1-1 — digest-verified proposal content reaches the reviewer', () =>
     const createEntry = context.operations.find((entry) => entry.relPath === 'src/new.ts')!;
     expect(createEntry.changeKind).toBe('create');
     expect(createEntry.proposedContent).toBe(created);
-    expect(createEntry.proposedContentDigest).toBe(createHash('sha256').update(created).digest('hex'));
+    expect(createEntry.proposedContentDigest).toBe(sha256Hex(created));
     expect(createEntry.proposedContentSize).toBe(Buffer.byteLength(created, 'utf8'));
     const changeEntry = context.operations.find((entry) => entry.relPath === 'src/existing.ts')!;
     expect(changeEntry.changeKind).toBe('change');
     expect(changeEntry.proposedContent).toBe(edited);
-    expect(changeEntry.proposedContentDigest).toBe(
-      createHash('sha256').update(edited).digest('hex'),
-    );
+    expect(changeEntry.proposedContentDigest).toBe(sha256Hex(edited));
+    // F5-1 review round 2 (P1-A): the reviewer also receives the BASE
+    // side — the exact recorded before-bytes, digest-verified.
+    expect(changeEntry.baseContent).toBe(oldBase);
+    expect(changeEntry.baseContentDigest).toBe(baseStored.digest);
     expect(listReviews(app, candidate.proposalId)[0]!.verified).toBe(true);
   });
 
@@ -1108,19 +1247,30 @@ describe('P1-1 — digest-verified proposal content reaches the reviewer', () =>
     seedPatchProposal([
       {
         relPath: 'src/gone.ts',
-        afterIdentity: { kind: 'file', digest: createHash('sha256').update('x').digest('hex'), size: 1 },
+        afterIdentity: {
+          kind: 'file',
+          digest: createHash('sha256').update('x').digest('hex'),
+          size: 1,
+        },
       },
     ]);
 
-    const result = await dispatchReviewerReview(app, runId, {}, {
-      ...DEPS,
-      privateDataDir: privateDir(),
-    });
+    const result = await dispatchReviewerReview(
+      app,
+      runId,
+      {},
+      {
+        ...DEPS,
+        privateDataDir: privateDir(),
+      },
+    );
 
     expect(result.status).toBe('failed');
     expect(result.invocation.failureCode).toBe('proposal_content_unavailable');
     expect(getRun(app, runId)?.state).toBe('reviewing');
-    expect(listProposals(app, { runId }).every((p) => listReviews(app, p.id).length === 0)).toBe(true);
+    expect(listProposals(app, { runId }).every((p) => listReviews(app, p.id).length === 0)).toBe(
+      true,
+    );
     expect(reviewerCallBodies(fake)).toHaveLength(0);
   });
 
@@ -1138,10 +1288,15 @@ describe('P1-1 — digest-verified proposal content reaches the reviewer', () =>
       },
     ]);
 
-    const result = await dispatchReviewerReview(app, runId, {}, {
-      ...DEPS,
-      privateDataDir: privateDir(),
-    });
+    const result = await dispatchReviewerReview(
+      app,
+      runId,
+      {},
+      {
+        ...DEPS,
+        privateDataDir: privateDir(),
+      },
+    );
 
     expect(result.status).toBe('failed');
     expect(result.invocation.failureCode).toBe('proposal_content_tampered');
@@ -1161,10 +1316,15 @@ describe('P1-1 — digest-verified proposal content reaches the reviewer', () =>
       },
     ]);
 
-    const result = await dispatchReviewerReview(app, runId, {}, {
-      ...DEPS,
-      privateDataDir: privateDir(),
-    });
+    const result = await dispatchReviewerReview(
+      app,
+      runId,
+      {},
+      {
+        ...DEPS,
+        privateDataDir: privateDir(),
+      },
+    );
 
     expect(result.status).toBe('failed');
     expect(result.invocation.failureCode).toBe('proposal_content_tampered');
@@ -1178,10 +1338,15 @@ describe('P1-1 — digest-verified proposal content reaches the reviewer', () =>
     const oversized = 'x'.repeat(192 * 1024 + 1024);
     seedPatchProposal([{ relPath: 'src/big.ts', content: oversized }]);
 
-    const result = await dispatchReviewerReview(app, runId, {}, {
-      ...DEPS,
-      privateDataDir: privateDir(),
-    });
+    const result = await dispatchReviewerReview(
+      app,
+      runId,
+      {},
+      {
+        ...DEPS,
+        privateDataDir: privateDir(),
+      },
+    );
 
     expect(result.status).toBe('failed');
     expect(result.invocation.failureCode).toBe('proposal_content_too_large');
@@ -1196,7 +1361,11 @@ describe('P1-1 — digest-verified proposal content reaches the reviewer', () =>
     seedPatchProposal([
       {
         relPath: 'src/no-dir.ts',
-        afterIdentity: { kind: 'file', digest: createHash('sha256').update('x').digest('hex'), size: 1 },
+        afterIdentity: {
+          kind: 'file',
+          digest: createHash('sha256').update('x').digest('hex'),
+          size: 1,
+        },
       },
     ]);
 
@@ -1209,14 +1378,24 @@ describe('P1-1 — digest-verified proposal content reaches the reviewer', () =>
     expect(reviewerCallBodies(fake)).toHaveLength(0);
   });
 
-  it('delivers move rows as content-unchanged (no stored bytes required)', async () => {
+  it('delivers move rows with the verified unchanged content and move-source context', async () => {
     const fake = await makeFake(reviewerResponse());
     saveLocalSettings(fake.url);
-    const sourceDigest = createHash('sha256').update('moved content').digest('hex');
+    // Round 2 (P1-A): a move is not self-evident from identities alone —
+    // the unchanged content is stored at intent time (the source bytes)
+    // and delivered, digest-verified, so the reviewer inspects it.
+    const moved = 'const payload = "moved content";\n';
+    const stored = storeProposedContent(app, moved, { privateDataDir: privateDir() });
     const candidate = seedPatchProposal([
       {
         relPath: 'src/a.ts',
-        beforeIdentity: { kind: 'file', size: 13, mode: 0o644, executable: false },
+        beforeIdentity: {
+          kind: 'file',
+          size: stored.size,
+          mode: 0o644,
+          executable: false,
+          digest: stored.digest,
+        },
         afterIdentity: { kind: 'absent' },
       },
       {
@@ -1224,8 +1403,8 @@ describe('P1-1 — digest-verified proposal content reaches the reviewer', () =>
         beforeIdentity: { kind: 'absent', moveTo: 'src/a.ts' },
         afterIdentity: {
           kind: 'file',
-          digest: sourceDigest,
-          size: 13,
+          digest: stored.digest,
+          size: stored.size,
           mode: 0o644,
           executable: false,
           moveTo: 'src/a.ts',
@@ -1233,23 +1412,34 @@ describe('P1-1 — digest-verified proposal content reaches the reviewer', () =>
       },
     ]);
 
-    const result = await dispatchReviewerReview(app, runId, {}, {
-      ...DEPS,
-      privateDataDir: privateDir(),
-    });
+    const result = await dispatchReviewerReview(
+      app,
+      runId,
+      {},
+      {
+        ...DEPS,
+        privateDataDir: privateDir(),
+      },
+    );
 
     expect(result.status).toBe('completed');
     const bodies = reviewerCallBodies(fake);
     expect(bodies).toHaveLength(1);
     const messages = JSON.parse(bodies[0]!) as Array<{ role: string; content: string }>;
     const context = JSON.parse(messages[messages.length - 1]!.content) as {
-      operations: Array<{ relPath: string; changeKind: string; proposedContent?: string }>;
+      operations: Array<{
+        relPath: string;
+        changeKind: string;
+        proposedContent?: string;
+        baseContent?: string;
+      }>;
     };
     const source = context.operations.find((entry) => entry.relPath === 'src/a.ts')!;
     const destination = context.operations.find((entry) => entry.relPath === 'src/b.ts')!;
     expect(source.changeKind).toBe('move-source');
+    expect(source.baseContent).toBe(moved);
     expect(destination.changeKind).toBe('move');
-    expect(destination.proposedContent).toBeUndefined();
+    expect(destination.proposedContent).toBe(moved);
     expect(listReviews(app, candidate.proposalId)[0]!.verified).toBe(true);
   });
 
@@ -1258,10 +1448,15 @@ describe('P1-1 — digest-verified proposal content reaches the reviewer', () =>
     saveLocalSettings(fake.url);
     seedPatchProposal([{ relPath: 'src/no-identity.ts' }]);
 
-    const result = await dispatchReviewerReview(app, runId, {}, {
-      ...DEPS,
-      privateDataDir: privateDir(),
-    });
+    const result = await dispatchReviewerReview(
+      app,
+      runId,
+      {},
+      {
+        ...DEPS,
+        privateDataDir: privateDir(),
+      },
+    );
 
     expect(result.status).toBe('completed');
     const bodies = reviewerCallBodies(fake);
@@ -1362,7 +1557,9 @@ describe('P1-2 — boundary rechecks: cancellation during probe/transport never 
     expect(result.failureCode).toBe('cancelled_during_call');
     expect(listReviewerInvocations(app, { runId })[0]!.status).toBe('cancelled');
     expect(getRun(app, runId)?.state).toBe('reviewing');
-    expect(listProposals(app, { runId }).every((p) => listReviews(app, p.id).length === 0)).toBe(true);
+    expect(listProposals(app, { runId }).every((p) => listReviews(app, p.id).length === 0)).toBe(
+      true,
+    );
   });
 
   it('run leaves reviewing during the probe: the invocation fails as stale WITHOUT sending', async () => {
@@ -1376,7 +1573,12 @@ describe('P1-2 — boundary rechecks: cancellation during probe/transport never 
     transitionRun(
       app,
       runId,
-      { to: 'paused', expectedStateVersion: live.stateVersion, reason: 'operator pause', resumeState: 'awaiting_plan_approval' },
+      {
+        to: 'paused',
+        expectedStateVersion: live.stateVersion,
+        reason: 'operator pause',
+        resumeState: 'awaiting_plan_approval',
+      },
       DEPS,
     );
 
@@ -1462,7 +1664,9 @@ describe('P1-3 — settings/policy revalidation across async boundaries', () => 
     expect(result.invocation.failureCode).toBe('settings_drifted');
     expect(reviewerCallBodies(fake)).toHaveLength(0);
     expect(getRun(app, runId)?.state).toBe('reviewing');
-    expect(listProposals(app, { runId }).every((p) => listReviews(app, p.id).length === 0)).toBe(true);
+    expect(listProposals(app, { runId }).every((p) => listReviews(app, p.id).length === 0)).toBe(
+      true,
+    );
   });
 
   it('local-only confirmation revoked during the probe (hand-edited settings, same revision): policy_revoked', async () => {
@@ -1476,7 +1680,11 @@ describe('P1-3 — settings/policy revalidation across async boundaries', () => 
     // operator-confirmed local.
     app
       .statement('UPDATE provider_settings SET models_json = ? WHERE id = 1')
-      .run(JSON.stringify([{ alias: 'fake-local', classification: 'cloud', operatorConfirmedLocal: false }]));
+      .run(
+        JSON.stringify([
+          { alias: 'fake-local', classification: 'cloud', operatorConfirmedLocal: false },
+        ]),
+      );
 
     const result = await dispatchPromise;
     expect(result.status).toBe('failed');
@@ -1517,7 +1725,9 @@ describe('P1-3 — settings/policy revalidation across async boundaries', () => 
     expect(result.invocation.failureCode).toBe('settings_drifted');
     expect(result.applied).toBe(false);
     expect(getRun(app, runId)?.state).toBe('reviewing');
-    expect(listProposals(app, { runId }).every((p) => listReviews(app, p.id).length === 0)).toBe(true);
+    expect(listProposals(app, { runId }).every((p) => listReviews(app, p.id).length === 0)).toBe(
+      true,
+    );
   });
 });
 
@@ -1543,11 +1753,21 @@ describe('P2-5 — a stale candidate can never advance the run', () => {
     transitionRun(
       app,
       runId,
-      { to: 'paused', expectedStateVersion: live.stateVersion, reason: 'operator pause', resumeState: 'executing' },
+      {
+        to: 'paused',
+        expectedStateVersion: live.stateVersion,
+        reason: 'operator pause',
+        resumeState: 'executing',
+      },
       DEPS,
     );
     const resumed = getRun(app, runId)!;
-    transitionRun(app, runId, { to: 'executing', expectedStateVersion: resumed.stateVersion }, DEPS);
+    transitionRun(
+      app,
+      runId,
+      { to: 'executing', expectedStateVersion: resumed.stateVersion },
+      DEPS,
+    );
     // A LATER clock keeps created_at ordering deterministic (the suite's
     // fixed DEPS clock would tie-break on UUID ids — a test artifact;
     // dispatch and finalize share the same query order in production).
@@ -1712,10 +1932,15 @@ describe('P1-1 edge cases — corrupt identities, validation edges, recorded che
     const candidate = seedPatchProposal([{ relPath: 'src/x.ts', content: 'hello' }]);
     seedOperationIdentity(candidate.proposalId, 'src/x.ts', 'proposed_identity', 'not-json{');
 
-    const result = await dispatchReviewerReview(app, runId, {}, {
-      ...DEPS,
-      privateDataDir: privateDir(),
-    });
+    const result = await dispatchReviewerReview(
+      app,
+      runId,
+      {},
+      {
+        ...DEPS,
+        privateDataDir: privateDir(),
+      },
+    );
 
     expect(result.status).toBe('failed');
     expect(result.invocation.failureCode).toBe('proposal_content_tampered');
@@ -1735,10 +1960,15 @@ describe('P1-1 edge cases — corrupt identities, validation edges, recorded che
     ]);
     seedOperationIdentity(candidate.proposalId, 'src/x.ts', 'base_identity', '[1,2]');
 
-    const result = await dispatchReviewerReview(app, runId, {}, {
-      ...DEPS,
-      privateDataDir: privateDir(),
-    });
+    const result = await dispatchReviewerReview(
+      app,
+      runId,
+      {},
+      {
+        ...DEPS,
+        privateDataDir: privateDir(),
+      },
+    );
 
     expect(result.status).toBe('failed');
     expect(result.invocation.failureCode).toBe('proposal_content_tampered');
@@ -1757,10 +1987,15 @@ describe('P1-1 edge cases — corrupt identities, validation edges, recorded che
       JSON.stringify({ kind: 'symlink', target: 'elsewhere' }),
     );
 
-    const result = await dispatchReviewerReview(app, runId, {}, {
-      ...DEPS,
-      privateDataDir: privateDir(),
-    });
+    const result = await dispatchReviewerReview(
+      app,
+      runId,
+      {},
+      {
+        ...DEPS,
+        privateDataDir: privateDir(),
+      },
+    );
 
     expect(result.status).toBe('failed');
     expect(result.invocation.failureCode).toBe('proposal_content_tampered');
@@ -1779,10 +2014,15 @@ describe('P1-1 edge cases — corrupt identities, validation edges, recorded che
       JSON.stringify({ kind: 'file', size: 5 }),
     );
 
-    const result = await dispatchReviewerReview(app, runId, {}, {
-      ...DEPS,
-      privateDataDir: privateDir(),
-    });
+    const result = await dispatchReviewerReview(
+      app,
+      runId,
+      {},
+      {
+        ...DEPS,
+        privateDataDir: privateDir(),
+      },
+    );
 
     expect(result.status).toBe('failed');
     expect(result.invocation.failureCode).toBe('proposal_content_tampered');
@@ -1802,41 +2042,69 @@ describe('P1-1 edge cases — corrupt identities, validation edges, recorded che
       JSON.stringify({ kind: 'file', digest: stored.digest, size: stored.size + 100 }),
     );
 
-    const result = await dispatchReviewerReview(app, runId, {}, {
-      ...DEPS,
-      privateDataDir: privateDir(),
-    });
+    const result = await dispatchReviewerReview(
+      app,
+      runId,
+      {},
+      {
+        ...DEPS,
+        privateDataDir: privateDir(),
+      },
+    );
 
     expect(result.status).toBe('failed');
     expect(result.invocation.failureCode).toBe('proposal_content_tampered');
-    expect(result.invocation.failureReason).toContain('does not match the proposed identity size');
+    expect(result.invocation.failureReason).toContain('does not match the recorded identity size');
     expect(reviewerCallBodies(fake)).toHaveLength(0);
   });
 
-  it('delivers a pure deletion without content (the absent state is the change)', async () => {
+  it('delivers a pure deletion WITH the removed content (base snapshot)', async () => {
     const fake = await makeFake(reviewerResponse());
     saveLocalSettings(fake.url);
+    // Round 2 (P1-A): a deletion's actual change IS the removed content —
+    // the base snapshot recorded at intent time must be delivered.
+    const removed = 'SENSITIVE_RECORDS = ["secret-1", "secret-2"];\n';
+    const baseStored = storeProposedContent(app, removed, { privateDataDir: privateDir() });
     const candidate = seedPatchProposal([
       {
         relPath: 'src/gone.ts',
-        beforeIdentity: { kind: 'file', size: 42, mode: 0o644, executable: false },
+        beforeIdentity: {
+          kind: 'file',
+          size: baseStored.size,
+          mode: 0o644,
+          executable: false,
+          digest: baseStored.digest,
+        },
         afterIdentity: { kind: 'absent' },
       },
     ]);
 
-    const result = await dispatchReviewerReview(app, runId, {}, {
-      ...DEPS,
-      privateDataDir: privateDir(),
-    });
+    const result = await dispatchReviewerReview(
+      app,
+      runId,
+      {},
+      {
+        ...DEPS,
+        privateDataDir: privateDir(),
+      },
+    );
 
     expect(result.status).toBe('completed');
     const bodies = reviewerCallBodies(fake);
     expect(bodies).toHaveLength(1);
     const messages = JSON.parse(bodies[0]!) as Array<{ role: string; content: string }>;
     const context = JSON.parse(messages[messages.length - 1]!.content) as {
-      operations: Array<{ relPath: string; changeKind: string; proposedContent?: string }>;
+      operations: Array<{
+        relPath: string;
+        changeKind: string;
+        proposedContent?: string;
+        baseContent?: string;
+        baseContentDigest?: string;
+      }>;
     };
     expect(context.operations[0]!.changeKind).toBe('delete');
+    expect(context.operations[0]!.baseContent).toBe(removed);
+    expect(context.operations[0]!.baseContentDigest).toBe(baseStored.digest);
     expect(context.operations[0]!.proposedContent).toBeUndefined();
     expect(listReviews(app, candidate.proposalId)[0]!.verified).toBe(true);
   });
@@ -1858,14 +2126,24 @@ describe('P1-1 edge cases — corrupt identities, validation edges, recorded che
     );
     recordCheck(
       app,
-      { proposalId: candidate.proposalId, checkKind: 'lint', observedStatus: 'passed', source: 'fixture' },
+      {
+        proposalId: candidate.proposalId,
+        checkKind: 'lint',
+        observedStatus: 'passed',
+        source: 'fixture',
+      },
       DEPS,
     );
 
-    const result = await dispatchReviewerReview(app, runId, {}, {
-      ...DEPS,
-      privateDataDir: privateDir(),
-    });
+    const result = await dispatchReviewerReview(
+      app,
+      runId,
+      {},
+      {
+        ...DEPS,
+        privateDataDir: privateDir(),
+      },
+    );
 
     expect(result.status).toBe('completed');
     const bodies = reviewerCallBodies(fake);
@@ -1969,7 +2247,9 @@ describe('P1-2/P1-3 edge cases — probe throws, post-probe cancellation, settin
     expect(result.failureCode).toBe('cancelled_during_call');
     expect(listReviewerInvocations(app, { runId })[0]!.status).toBe('cancelled');
     expect(getRun(app, runId)?.state).toBe('reviewing');
-    expect(listProposals(app, { runId }).every((p) => listReviews(app, p.id).length === 0)).toBe(true);
+    expect(listProposals(app, { runId }).every((p) => listReviews(app, p.id).length === 0)).toBe(
+      true,
+    );
   });
 
   it('a run that leaves reviewing during the ROLE call: finalize records stale (no advance)', async () => {
@@ -1989,7 +2269,12 @@ describe('P1-2/P1-3 edge cases — probe throws, post-probe cancellation, settin
     transitionRun(
       app,
       runId,
-      { to: 'paused', expectedStateVersion: live.stateVersion, reason: 'operator pause', resumeState: 'awaiting_plan_approval' },
+      {
+        to: 'paused',
+        expectedStateVersion: live.stateVersion,
+        reason: 'operator pause',
+        resumeState: 'awaiting_plan_approval',
+      },
       DEPS,
     );
     // A VALID late response arrives after the run left `reviewing`.
@@ -2000,7 +2285,9 @@ describe('P1-2/P1-3 edge cases — probe throws, post-probe cancellation, settin
     expect(result.failureCode).toBe('stale');
     expect(result.applied).toBe(false);
     expect(getRun(app, runId)?.state).toBe('paused');
-    expect(listProposals(app, { runId }).every((p) => listReviews(app, p.id).length === 0)).toBe(true);
+    expect(listProposals(app, { runId }).every((p) => listReviews(app, p.id).length === 0)).toBe(
+      true,
+    );
   });
 
   it('settings removed during the invocation: fail closed before sending (settings_drifted)', async () => {
@@ -2024,14 +2311,12 @@ describe('P1-2/P1-3 edge cases — probe throws, post-probe cancellation, settin
     const fake = await makeFake(reviewerResponse(), { latencyMs: 600 });
     saveLocalSettings(fake.url);
     // A second configured alias so the hand-edited override resolves.
-    app
-      .statement('UPDATE provider_settings SET models_json = ? WHERE id = 1')
-      .run(
-        JSON.stringify([
-          { alias: 'fake-local', classification: 'local', operatorConfirmedLocal: true },
-          { alias: 'fake-other', classification: 'local', operatorConfirmedLocal: true },
-        ]),
-      );
+    app.statement('UPDATE provider_settings SET models_json = ? WHERE id = 1').run(
+      JSON.stringify([
+        { alias: 'fake-local', classification: 'local', operatorConfirmedLocal: true },
+        { alias: 'fake-other', classification: 'local', operatorConfirmedLocal: true },
+      ]),
+    );
     seedReviewingRun();
 
     const dispatchPromise = dispatchReviewerReview(app, runId, {}, DEPS);
@@ -2039,7 +2324,7 @@ describe('P1-2/P1-3 edge cases — probe throws, post-probe cancellation, settin
     // Hand-edited drift: the SAME revision, but the reviewer override now
     // resolves to a DIFFERENT alias than the claimed route.
     app
-      .statement("UPDATE provider_settings SET role_overrides_json = ? WHERE id = 1")
+      .statement('UPDATE provider_settings SET role_overrides_json = ? WHERE id = 1')
       .run(JSON.stringify({ reviewer: 'fake-other' }));
 
     const result = await dispatchPromise;
@@ -2060,7 +2345,7 @@ describe('P1-2/P1-3 edge cases — probe throws, post-probe cancellation, settin
     // Hand-edited drift: the override points at an alias that is no
     // longer configured — route resolution must fail closed.
     app
-      .statement("UPDATE provider_settings SET role_overrides_json = ? WHERE id = 1")
+      .statement('UPDATE provider_settings SET role_overrides_json = ? WHERE id = 1')
       .run(JSON.stringify({ reviewer: 'ghost' }));
 
     const result = await dispatchPromise;
@@ -2087,7 +2372,11 @@ describe('P1-2/P1-3 edge cases — probe throws, post-probe cancellation, settin
     // confirmation while the role call is in flight.
     app
       .statement('UPDATE provider_settings SET models_json = ? WHERE id = 1')
-      .run(JSON.stringify([{ alias: 'fake-local', classification: 'local', operatorConfirmedLocal: false }]));
+      .run(
+        JSON.stringify([
+          { alias: 'fake-local', classification: 'local', operatorConfirmedLocal: false },
+        ]),
+      );
     gate.release();
 
     const result = await dispatchPromise;
@@ -2095,6 +2384,727 @@ describe('P1-2/P1-3 edge cases — probe throws, post-probe cancellation, settin
     expect(result.failureCode).toBe('policy_revoked');
     expect(result.applied).toBe(false);
     expect(getRun(app, runId)?.state).toBe('reviewing');
-    expect(listProposals(app, { runId }).every((p) => listReviews(app, p.id).length === 0)).toBe(true);
+    expect(listProposals(app, { runId }).every((p) => listReviews(app, p.id).length === 0)).toBe(
+      true,
+    );
+  });
+});
+
+// ---------------------------------------------------------------------------
+// F5-1 review round 2 (REVIEW_FAILED, request 0075b427): P1-A — the review
+// must see the ACTUAL change (base + proposed) for edits/deletes/moves,
+// fail-closed when the base evidence cannot be obtained or verified; P1-B —
+// a durable single-flight cancellation barrier: cancel during an in-flight
+// role call holds the single-active slot until the external call settles,
+// including restart recovery.
+// ---------------------------------------------------------------------------
+
+describe('P1-A round 2 — full change context via the real propose-write chain', () => {
+  it('records the BASE snapshot at intent time and delivers BOTH sides to the reviewer', async () => {
+    const ws = seedWorkspaceFixture();
+    const oldContent = 'const SECRET_BASELINE = "old sensitive value";\n';
+    const newContent =
+      'const SECRET_BASELINE = "new sensitive value"; // safeguard removed on purpose\n';
+    ws.write('src/app.ts', oldContent);
+    const fake = await makeFake(reviewerResponse());
+    saveLocalSettings(fake.url);
+
+    let run = createRun(app, { cardId, projectId, goal: 'feature' }, DEPS);
+    run = transitionRun(
+      app,
+      run.id,
+      { to: 'planning', expectedStateVersion: run.stateVersion },
+      DEPS,
+    );
+    const revision = savePlanRevision(
+      app,
+      {
+        runId: run.id,
+        plan: {
+          goal: 'feature',
+          steps: [
+            {
+              kind: 'files',
+              changes: [{ operation: 'edit', path: 'src/app.ts' }],
+              dependencies: [],
+              checkResources: [],
+              checkFiles: [],
+              checks: '',
+              reason: 'test',
+            },
+          ],
+          roleAssignments: { coordinator: 'local', worker: 'local', reviewer: 'local' },
+          readScope: ['src'],
+          commands: [],
+        },
+      },
+      DEPS,
+    );
+    freezePlanRevision(app, run.id, revision.revision, DEPS);
+    run = transitionRun(
+      app,
+      run.id,
+      { to: 'awaiting_plan_approval', expectedStateVersion: run.stateVersion },
+      DEPS,
+    );
+    run = transitionRun(
+      app,
+      run.id,
+      { to: 'executing', expectedStateVersion: run.stateVersion },
+      DEPS,
+    );
+    runId = run.id;
+
+    // The worker proposes the edit: proposeWriteTool records the base
+    // snapshot content-addressed at intent time (round 2, P1-A).
+    const proposed = proposeWriteTool(toolCtx(ws), {
+      role: 'worker',
+      operation: 'edit',
+      relPath: 'src/app.ts',
+      content: newContent,
+    });
+    const paths = listOperationPaths(app, proposed.operation.id);
+    const baseDigest = sha256Hex(oldContent);
+    const baseIdentity = JSON.parse(paths[0]!.beforeIdentity ?? '{}') as { digest?: string };
+    expect(baseIdentity.digest).toBe(baseDigest);
+    const baseObject = join(privateDir(), 'proposal-content', baseDigest);
+    expect(readFileSync(baseObject, 'utf8')).toBe(oldContent);
+
+    const proposal = submitRunProposal(app, run.id, {}, DEPS).proposal;
+    expect(getRun(app, run.id)?.state).toBe('reviewing');
+
+    const result = await dispatchReviewerReview(
+      app,
+      run.id,
+      {},
+      {
+        ...DEPS,
+        privateDataDir: privateDir(),
+        serviceInstance: 'test-instance',
+      },
+    );
+
+    expect(result.status).toBe('completed');
+    const bodies = reviewerCallBodies(fake);
+    expect(bodies).toHaveLength(1);
+    const messages = JSON.parse(bodies[0]!) as Array<{ role: string; content: string }>;
+    const context = JSON.parse(messages[messages.length - 1]!.content) as {
+      operations: Array<{
+        relPath: string;
+        changeKind: string;
+        baseContent?: string;
+        baseContentDigest?: string;
+        proposedContent?: string;
+        proposedContentDigest?: string;
+      }>;
+    };
+    expect(context.operations).toHaveLength(1);
+    const entry = context.operations[0]!;
+    expect(entry.relPath).toBe('src/app.ts');
+    expect(entry.changeKind).toBe('change');
+    // The reviewer sees the ACTUAL change: both sides, digest-verified,
+    // distinct sensitive content.
+    expect(entry.baseContent).toBe(oldContent);
+    expect(entry.baseContentDigest).toBe(baseDigest);
+    expect(entry.proposedContent).toBe(newContent);
+    expect(entry.proposedContentDigest).toBe(sha256Hex(newContent));
+    expect(listReviews(app, proposal.id)[0]!.verified).toBe(true);
+  });
+
+  it('fails closed when the base snapshot is missing (pre-round-2 proposal) — proposal_content_unavailable', async () => {
+    const fake = await makeFake(reviewerResponse());
+    saveLocalSettings(fake.url);
+    // A proposal recorded BEFORE the base-snapshot requirement: the base
+    // identity carries a digest, but no base object was ever stored.
+    seedPatchProposal([
+      {
+        relPath: 'src/x.ts',
+        beforeIdentity: {
+          kind: 'file',
+          size: 11,
+          mode: 0o644,
+          executable: false,
+          digest: sha256Hex('never stored'),
+        },
+        content: 'new content',
+      },
+    ]);
+
+    const result = await dispatchReviewerReview(
+      app,
+      runId,
+      {},
+      {
+        ...DEPS,
+        privateDataDir: privateDir(),
+      },
+    );
+
+    expect(result.status).toBe('failed');
+    expect(result.invocation.failureCode).toBe('proposal_content_unavailable');
+    expect(result.invocation.failureReason).toContain('src/x.ts');
+    expect(getRun(app, runId)?.state).toBe('reviewing');
+    expect(listProposals(app, { runId }).every((p) => listReviews(app, p.id).length === 0)).toBe(
+      true,
+    );
+    expect(reviewerCallBodies(fake)).toHaveLength(0);
+  });
+
+  it('fails closed on tampered base bytes — proposal_content_tampered', async () => {
+    const fake = await makeFake(reviewerResponse());
+    saveLocalSettings(fake.url);
+    const stored = storeProposedContent(app, 'ORIGINAL BASE', { privateDataDir: privateDir() });
+    // Same length, different bytes — the digest no longer matches.
+    writeFileSync(stored.path, 'TAMPERED BASE ');
+    seedPatchProposal([
+      {
+        relPath: 'src/x.ts',
+        beforeIdentity: {
+          kind: 'file',
+          size: stored.size,
+          mode: 0o644,
+          executable: false,
+          digest: stored.digest,
+        },
+        content: 'new content',
+      },
+    ]);
+
+    const result = await dispatchReviewerReview(
+      app,
+      runId,
+      {},
+      {
+        ...DEPS,
+        privateDataDir: privateDir(),
+      },
+    );
+
+    expect(result.status).toBe('failed');
+    expect(result.invocation.failureCode).toBe('proposal_content_tampered');
+    expect(reviewerCallBodies(fake)).toHaveLength(0);
+    expect(getRun(app, runId)?.state).toBe('reviewing');
+  });
+
+  it('fails closed on a base identity without a verifiable digest — proposal_content_tampered', async () => {
+    const fake = await makeFake(reviewerResponse());
+    saveLocalSettings(fake.url);
+    // A base above the write bound carries NO digest (size proxies
+    // identity) — the base cannot be verified, so the review fails closed
+    // rather than issuing a verified approval without base evidence.
+    seedPatchProposal([
+      {
+        relPath: 'src/x.ts',
+        beforeIdentity: { kind: 'file', size: 9_999_999, mode: 0o644, executable: false },
+        content: 'new content',
+      },
+    ]);
+
+    const result = await dispatchReviewerReview(
+      app,
+      runId,
+      {},
+      {
+        ...DEPS,
+        privateDataDir: privateDir(),
+      },
+    );
+
+    expect(result.status).toBe('failed');
+    expect(result.invocation.failureCode).toBe('proposal_content_tampered');
+    expect(result.invocation.failureReason).toContain('digest');
+    expect(reviewerCallBodies(fake)).toHaveLength(0);
+  });
+
+  it('fails closed on an unrecognized base identity kind — proposal_content_tampered', async () => {
+    const fake = await makeFake(reviewerResponse());
+    saveLocalSettings(fake.url);
+    seedPatchProposal([{ relPath: 'src/x.ts', content: 'new content' }]);
+    seedOperationIdentity(
+      listProposals(app, { runId })[0]!.id,
+      'src/x.ts',
+      'base_identity',
+      JSON.stringify({ kind: 'symlink', digest: sha256Hex('x') }),
+    );
+
+    const result = await dispatchReviewerReview(
+      app,
+      runId,
+      {},
+      {
+        ...DEPS,
+        privateDataDir: privateDir(),
+      },
+    );
+
+    expect(result.status).toBe('failed');
+    expect(result.invocation.failureCode).toBe('proposal_content_tampered');
+    expect(result.invocation.failureReason).toContain('unrecognized base identity kind');
+    expect(reviewerCallBodies(fake)).toHaveLength(0);
+  });
+
+  it('fails closed on a move destination without a valid digest — proposal_content_tampered', async () => {
+    const fake = await makeFake(reviewerResponse());
+    saveLocalSettings(fake.url);
+    // The source row carries a verifiable base; the DESTINATION row's
+    // identity lacks a digest — the moved content cannot be verified, so
+    // the review fails closed.
+    const sourceBase = storeProposedContent(app, 'moved content', { privateDataDir: privateDir() });
+    seedPatchProposal([
+      {
+        relPath: 'src/a.ts',
+        beforeIdentity: {
+          kind: 'file',
+          size: sourceBase.size,
+          mode: 0o644,
+          executable: false,
+          digest: sourceBase.digest,
+        },
+        afterIdentity: { kind: 'absent' },
+      },
+      {
+        relPath: 'src/b.ts',
+        beforeIdentity: { kind: 'absent', moveTo: 'src/a.ts' },
+        afterIdentity: {
+          kind: 'file',
+          size: 5,
+          mode: 0o644,
+          executable: false,
+          moveTo: 'src/a.ts',
+        },
+      },
+    ]);
+
+    const result = await dispatchReviewerReview(
+      app,
+      runId,
+      {},
+      {
+        ...DEPS,
+        privateDataDir: privateDir(),
+      },
+    );
+
+    expect(result.status).toBe('failed');
+    expect(result.invocation.failureCode).toBe('proposal_content_tampered');
+    expect(result.invocation.failureReason).toContain(
+      'move destination identity carries no valid sha256 content digest',
+    );
+    expect(reviewerCallBodies(fake)).toHaveLength(0);
+  });
+
+  it('fails closed on a deletion row without a recorded base identity — proposal_content_tampered', async () => {
+    const fake = await makeFake(reviewerResponse());
+    saveLocalSettings(fake.url);
+    // No base_identity recorded (the column is NULL — the recording
+    // contract allows it only for the no-base case): the removed content
+    // cannot be inspected — fail closed rather than deliver a verified
+    // approval of an un-inspectable deletion.
+    seedPatchProposal([
+      {
+        relPath: 'src/gone.ts',
+        afterIdentity: { kind: 'absent' },
+      },
+    ]);
+
+    const result = await dispatchReviewerReview(
+      app,
+      runId,
+      {},
+      {
+        ...DEPS,
+        privateDataDir: privateDir(),
+      },
+    );
+
+    expect(result.status).toBe('failed');
+    expect(result.invocation.failureCode).toBe('proposal_content_tampered');
+    expect(result.invocation.failureReason).toContain(
+      'deletion row records no verifiable base file identity',
+    );
+    expect(reviewerCallBodies(fake)).toHaveLength(0);
+  });
+
+  it('fails closed when the total change content exceeds the delivery bound — proposal_content_too_large', async () => {
+    const fake = await makeFake(reviewerResponse());
+    saveLocalSettings(fake.url);
+    // Each object is within the per-object bound, but the TOTAL change
+    // (base + proposed) exceeds the delivery bound — the reviewer is never
+    // sent unbounded content.
+    const base = 'B'.repeat(120 * 1024);
+    const proposed = 'P'.repeat(120 * 1024);
+    const baseStored = storeProposedContent(app, base, { privateDataDir: privateDir() });
+    seedPatchProposal([
+      {
+        relPath: 'src/big.ts',
+        beforeIdentity: {
+          kind: 'file',
+          size: baseStored.size,
+          mode: 0o644,
+          executable: false,
+          digest: baseStored.digest,
+        },
+        content: proposed,
+      },
+    ]);
+
+    const result = await dispatchReviewerReview(
+      app,
+      runId,
+      {},
+      {
+        ...DEPS,
+        privateDataDir: privateDir(),
+      },
+    );
+
+    expect(result.status).toBe('failed');
+    expect(result.invocation.failureCode).toBe('proposal_content_too_large');
+    expect(result.invocation.failureReason).toContain('delivery bound');
+    expect(reviewerCallBodies(fake)).toHaveLength(0);
+    expect(getRun(app, runId)?.state).toBe('reviewing');
+  });
+
+  it('fails closed when a move pair (base + moved content) exceeds the delivery bound — proposal_content_too_large', async () => {
+    const fake = await makeFake(reviewerResponse());
+    saveLocalSettings(fake.url);
+    // A move's source row charges the base AND the destination row charges
+    // the unchanged content — the same bytes twice against the total
+    // bound: a large move fails closed instead of delivering unbounded
+    // content.
+    const moved = 'M'.repeat(120 * 1024);
+    const stored = storeProposedContent(app, moved, { privateDataDir: privateDir() });
+    seedPatchProposal([
+      {
+        relPath: 'src/a.ts',
+        beforeIdentity: {
+          kind: 'file',
+          size: stored.size,
+          mode: 0o644,
+          executable: false,
+          digest: stored.digest,
+        },
+        afterIdentity: { kind: 'absent' },
+      },
+      {
+        relPath: 'src/b.ts',
+        beforeIdentity: { kind: 'absent', moveTo: 'src/a.ts' },
+        afterIdentity: {
+          kind: 'file',
+          digest: stored.digest,
+          size: stored.size,
+          mode: 0o644,
+          executable: false,
+          moveTo: 'src/a.ts',
+        },
+      },
+    ]);
+
+    const result = await dispatchReviewerReview(
+      app,
+      runId,
+      {},
+      {
+        ...DEPS,
+        privateDataDir: privateDir(),
+      },
+    );
+
+    expect(result.status).toBe('failed');
+    expect(result.invocation.failureCode).toBe('proposal_content_too_large');
+    expect(reviewerCallBodies(fake)).toHaveLength(0);
+  });
+});
+
+describe('P1-B round 2 — durable single-flight cancellation barrier', () => {
+  it('cancel during an in-flight ROLE call holds the slot until the call settles; redispatch refused, then succeeds', async () => {
+    const fake = await makeFake(reviewerResponse());
+    saveLocalSettings(fake.url);
+    seedReviewingRun();
+
+    const gate = gatedFetch(fetch);
+    const dispatchPromise = dispatchReviewerReview(
+      app,
+      runId,
+      {},
+      { ...DEPS, providerDeps: { fetchImpl: gate.fetchImpl } },
+    );
+    await gate.entered;
+    const inFlight = getActiveReviewerInvocation(app, runId)!;
+
+    // Cancel WHILE the provider call is outstanding: the invocation moves
+    // to 'cancelling' (NON-terminal) and the single-active slot is HELD.
+    const cancelled = cancelActiveReviewerReview(app, runId, DEPS);
+    expect(cancelled.status).toBe('cancelling');
+    expect(getReviewerInvocation(app, inFlight.id).status).toBe('cancelling');
+
+    // An immediate redispatch is REFUSED while the previous external call
+    // may still be active (the durable single-flight barrier).
+    await expectStatus(() => dispatchReviewerReview(app, runId, {}, DEPS), 409);
+
+    // A VALID late response arrives after the cancellation.
+    gate.release();
+    const result = await dispatchPromise;
+    expect(result.status).toBe('not-applied');
+    expect(result.applied).toBe(false);
+    expect(result.failureCode).toBe('cancelled_during_call');
+    // The invocation settled TERMINAL (cancelled) — the barrier released.
+    expect(getReviewerInvocation(app, inFlight.id).status).toBe('cancelled');
+    const events = readEvents(app, { runId }).events.map((event) => event.type);
+    expect(events).toContain('review.invocation.cancelling');
+    expect(events).toContain('review.invocation.cancelled');
+    // A fresh dispatch now succeeds (the slot is free again).
+    const retry = await dispatchReviewerReview(app, runId, {}, DEPS);
+    expect(retry.status).toBe('completed');
+    expect(retry.run?.state).toBe('awaiting_acceptance');
+  });
+
+  it('a late provider ERROR after cancel settles the barrier cleanly (no terminal conflict)', async () => {
+    const fake = await makeFake(reviewerResponse());
+    saveLocalSettings(fake.url);
+    seedReviewingRun();
+
+    const gate = gatedFetch(fetch);
+    const dispatchPromise = dispatchReviewerReview(
+      app,
+      runId,
+      {},
+      { ...DEPS, providerDeps: { fetchImpl: gate.fetchImpl } },
+    );
+    await gate.entered;
+    const inFlight = getActiveReviewerInvocation(app, runId)!;
+    cancelActiveReviewerReview(app, runId, DEPS);
+    gate.release({ error: new Error('provider failed after cancellation') });
+
+    const result = await dispatchPromise;
+    expect(result.status).toBe('not-applied');
+    expect(result.applied).toBe(false);
+    expect(result.failureCode).toBe('cancelled_during_call');
+    expect(getReviewerInvocation(app, inFlight.id).status).toBe('cancelled');
+    expect(getRun(app, runId)?.state).toBe('reviewing');
+    expect(listProposals(app, { runId }).every((p) => listReviews(app, p.id).length === 0)).toBe(
+      true,
+    );
+  });
+
+  it('a second cancel while a cancellation is settling conflicts (no double cancellation)', async () => {
+    const fake = await makeFake(reviewerResponse());
+    saveLocalSettings(fake.url);
+    seedReviewingRun();
+
+    const gate = gatedFetch(fetch);
+    const dispatchPromise = dispatchReviewerReview(
+      app,
+      runId,
+      {},
+      { ...DEPS, providerDeps: { fetchImpl: gate.fetchImpl } },
+    );
+    await gate.entered;
+    cancelActiveReviewerReview(app, runId, DEPS);
+    // The cancellation is already settling — a second cancel conflicts.
+    await expectStatus(() => cancelActiveReviewerReview(app, runId, DEPS), 409);
+    // Settle the in-flight call so the test leaves no pending promise.
+    gate.release();
+    const result = await dispatchPromise;
+    expect(result.status).toBe('not-applied');
+  });
+
+  it('a cancelling invocation survives restart; the barrier blocks claims; cancel confirms terminal; redispatch works', async () => {
+    const dbPath = join(sandboxRoot, 'cancelling-restart.sqlite');
+    const first = openDatabase({ path: dbPath });
+    let invocationId = '';
+    try {
+      runMigrations(first, allMigrations);
+      saveProviderSettings(
+        first,
+        {
+          endpoint: 'http://127.0.0.1:9',
+          defaultModel: 'fake-local',
+          models: [{ alias: 'fake-local', classification: 'local', operatorConfirmedLocal: true }],
+          roleOverrides: {},
+          reviewerAlternatives: [],
+        },
+        0,
+        DEPS,
+      );
+      const projId = Number(
+        first
+          .statement(
+            "INSERT INTO projects (alias, root_path, git_detected, registered_at, revision) VALUES ('fixture', ?, 0, '2026-12-06T00:00:00.000Z', 1)",
+          )
+          .run(join(sandboxRoot, 'workspace')).lastInsertRowid,
+      );
+      const localCardId = Number(
+        first
+          .statement(
+            "INSERT INTO cards (project_id, area, title, details, status, revision, created_at, updated_at) VALUES (?, 'default', 'feature', '', 'open', 1, '2026-12-06T00:00:00.000Z', '2026-12-06T00:00:00.000Z')",
+          )
+          .run(projId).lastInsertRowid,
+      );
+      let run = createRun(first, { cardId: localCardId, projectId: projId, goal: 'feature' }, DEPS);
+      run = transitionRun(
+        first,
+        run.id,
+        { to: 'planning', expectedStateVersion: run.stateVersion },
+        DEPS,
+      );
+      const revision = savePlanRevision(first, { runId: run.id, plan: basePlan() }, DEPS);
+      freezePlanRevision(first, run.id, revision.revision, DEPS);
+      run = transitionRun(
+        first,
+        run.id,
+        { to: 'awaiting_plan_approval', expectedStateVersion: run.stateVersion },
+        DEPS,
+      );
+      run = transitionRun(
+        first,
+        run.id,
+        { to: 'executing', expectedStateVersion: run.stateVersion },
+        DEPS,
+      );
+      const proposal = submitRunProposal(
+        first,
+        run.id,
+        { analysisResult: { summary: 'x' } },
+        DEPS,
+      ).proposal;
+      const claimed = claimReviewerInvocation(
+        first,
+        {
+          runId: run.id,
+          proposalId: proposal.id,
+          proposalDigest: proposal.proposalDigest,
+          planRevisionId: proposal.planRevisionId,
+          role: 'reviewer',
+          routeAlias: 'fake-local',
+          routeModel: 'fake-model',
+          routeClassification: 'local',
+          operatorConfirmedLocal: true,
+          settingsRevision: 1,
+          serviceInstance: 'crashed-instance',
+        },
+        DEPS,
+      );
+      invocationId = claimed.id;
+      // The operator requested cancellation while the call was in flight:
+      // the invocation is 'cancelling' (non-terminal, barrier held) when
+      // the process dies — the settle never happened.
+      requestReviewerCancellation(first, claimed.id, DEPS);
+      expect(getReviewerInvocation(first, claimed.id).status).toBe('cancelling');
+    } finally {
+      first.close();
+    }
+
+    // RESTART: reopen — the 'cancelling' state SURVIVES (durable barrier).
+    app = openDatabase({ path: dbPath });
+    const reopenedRun = getRun(app, 1)!;
+    expect(getReviewerInvocation(app, invocationId).status).toBe('cancelling');
+    // The barrier blocks a new claim for the run.
+    const proposal = listProposals(app, { runId: reopenedRun.id })[0]!;
+    await expectStatus(
+      () =>
+        claimReviewerInvocation(
+          app,
+          {
+            runId: reopenedRun.id,
+            proposalId: proposal.id,
+            proposalDigest: proposal.proposalDigest,
+            planRevisionId: proposal.planRevisionId,
+            role: 'reviewer',
+            routeAlias: 'fake-local',
+            routeModel: 'fake-model',
+            routeClassification: 'local',
+            operatorConfirmedLocal: true,
+            settingsRevision: 1,
+            serviceInstance: 'post-restart',
+          },
+          DEPS,
+        ),
+      409,
+    );
+    // Cancel confirms the terminal state (no live call can outlive the
+    // restart) and releases the barrier.
+    const cancelled = cancelActiveReviewerReview(app, reopenedRun.id, DEPS);
+    expect(cancelled.status).toBe('cancelled');
+    expect(getReviewerInvocation(app, invocationId).status).toBe('cancelled');
+    // A fresh claim now succeeds.
+    const reclaimed = claimReviewerInvocation(
+      app,
+      {
+        runId: reopenedRun.id,
+        proposalId: proposal.id,
+        proposalDigest: proposal.proposalDigest,
+        planRevisionId: proposal.planRevisionId,
+        role: 'reviewer',
+        routeAlias: 'fake-local',
+        routeModel: 'fake-model',
+        routeClassification: 'local',
+        operatorConfirmedLocal: true,
+        settingsRevision: 1,
+        serviceInstance: 'post-restart',
+      },
+      DEPS,
+    );
+    expect(reclaimed.status).toBe('dispatched');
+  });
+
+  it('the single-active index covers BOTH non-terminal statuses (migration v16)', () => {
+    const rowIndex = app
+      .statement<{ sql: string }>(
+        "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'uq_reviewer_invocation_active'",
+      )
+      .get();
+    expect(rowIndex).toBeDefined();
+    expect(rowIndex!.sql).toContain("status IN ('dispatched', 'cancelling')");
+
+    // Functional proof: a 'cancelling' row blocks a second claim for the
+    // same run at the DATABASE level (not just the store pre-check).
+    const candidate = seedReviewingRun();
+    const claimed = claimReviewerInvocation(
+      app,
+      {
+        runId,
+        proposalId: candidate.proposalId,
+        proposalDigest: candidate.proposalDigest,
+        planRevisionId: candidate.planRevisionId,
+        role: 'reviewer',
+        routeAlias: 'fake-local',
+        routeModel: 'fake-model',
+        routeClassification: 'local',
+        operatorConfirmedLocal: true,
+        settingsRevision: 1,
+        serviceInstance: 'first',
+      },
+      DEPS,
+    );
+    requestReviewerCancellation(app, claimed.id, DEPS);
+    expect(getReviewerInvocation(app, claimed.id).status).toBe('cancelling');
+    // Bypass the store pre-check: the UNIQUE index itself must refuse.
+    expect(() =>
+      app
+        .statement(
+          `INSERT INTO reviewer_invocations
+             (id, run_id, proposal_id, proposal_digest, plan_revision_id, role, route_alias,
+              route_model, route_classification, operator_confirmed_local, settings_revision,
+              probe_evidence, status, failure_code, failure_reason, result, dispatched_at,
+              terminal_at, service_instance)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 'dispatched', NULL, NULL, NULL, ?, NULL, ?)`,
+        )
+        .run(
+          'bypass-claim',
+          runId,
+          candidate.proposalId,
+          candidate.proposalDigest,
+          candidate.planRevisionId,
+          'reviewer',
+          'fake-local',
+          'fake-model',
+          'local',
+          1,
+          1,
+          '2026-12-07T12:00:00.000Z',
+          'bypass',
+        ),
+    ).toThrow(/UNIQUE/);
   });
 });
