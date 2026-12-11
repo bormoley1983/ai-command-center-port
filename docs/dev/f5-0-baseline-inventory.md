@@ -42,24 +42,24 @@ gate" section.
 
 Runs/proposals routes (`src/server/routes/runs.ts`):
 
-| Route                                                | Purpose                                                                                           | F5 relevance                                                               |
-| ---------------------------------------------------- | ------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------- |
-| `POST /api/v1/runs`                                  | create run for a card                                                                             | -                                                                          |
-| `GET /api/v1/runs?cardId=`                           | runs of a card (retry history)                                                                    | -                                                                          |
-| `GET /api/v1/runs/:id`                               | run detail: plan revisions, questions, decisions, failure reason, pendingCommand/pendingExecution | F5-1/F5-2 add review-verification + cycle state display                    |
-| `GET /api/v1/runs/:id/events?after=&limit=`          | per-run event stream (cursor)                                                                     | F5-4 consumes; new event types must be readable here                       |
-| `GET /api/v1/runs/:id/proposals`                     | run's proposals (read side)                                                                       | F5-1 binds reviews to these                                                |
-| `GET /api/v1/runs/:id/proposals/:proposalId`         | proposal + operations + reviews + checks (ownership-checked: another run's proposal 404s)         | F5-1/F5-2/F5-4 read side                                                   |
-| `POST /api/v1/runs/:id/plan`                         | planner flow (async, claim-then-apply)                                                            | local-only policy gate precedent                                           |
-| `POST /api/v1/runs/:id/decisions`                    | plan/command/acceptance/question decisions                                                        | F5-2 revision-bound decisions; see gap G4 (acceptance digest not enforced) |
-| `POST /api/v1/runs/:id/questions`, `.../answer`      | blocking questions                                                                                | -                                                                          |
-| `POST /api/v1/runs/:id/cancel`, `.../resume`         | cancellation / resume to recorded resume state                                                    | F5-3 cancellation boundary                                                 |
-| `POST /api/v1/runs/:id/commands/:commandId/approval` | command-request trigger (async)                                                                   | -                                                                          |
-| `POST /api/v1/runs/:id/worker/commands/approval`     | worker loop command step (async)                                                                  | caller-triggerable advancement (section 4)                                 |
-| `POST /api/v1/runs/:id/worker/proposal`              | worker proposal step: assemble proposal, executing -> reviewing (sync)                            | caller-triggerable advancement (section 4)                                 |
-| `POST /api/v1/runs/:id/review`                       | worker loop review step: record review + advance run (sync)                                       | THE unverified review path (section 4)                                     |
-| `POST /api/v1/runs/:id/acceptance`                   | analysis-only acceptance, digest-bound (sync)                                                     | acceptance gate F5-1 must condition on verified review                     |
-| `POST /api/v1/runs/:id/commands/:commandId/execute`  | post-grant execution (async; contained mode fail-closed)                                          | -                                                                          |
+| Route                                                | Purpose                                                                                           | F5 relevance                                                                                |
+| ---------------------------------------------------- | ------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------- |
+| `POST /api/v1/runs`                                  | create run for a card                                                                             | -                                                                                           |
+| `GET /api/v1/runs?cardId=`                           | runs of a card (retry history)                                                                    | -                                                                                           |
+| `GET /api/v1/runs/:id`                               | run detail: plan revisions, questions, decisions, failure reason, pendingCommand/pendingExecution | F5-1/F5-2 add review-verification + cycle state display                                     |
+| `GET /api/v1/runs/:id/events?after=&limit=`          | per-run event stream (cursor)                                                                     | F5-4 consumes; new event types must be readable here                                        |
+| `GET /api/v1/runs/:id/proposals`                     | run's proposals (read side)                                                                       | F5-1 binds reviews to these                                                                 |
+| `GET /api/v1/runs/:id/proposals/:proposalId`         | proposal + operations + reviews + checks (ownership-checked: another run's proposal 404s)         | F5-1/F5-2/F5-4 read side                                                                    |
+| `POST /api/v1/runs/:id/plan`                         | planner flow (async, claim-then-apply)                                                            | local-only policy gate precedent                                                            |
+| `POST /api/v1/runs/:id/decisions`                    | plan/command/acceptance/question decisions                                                        | F5-2 revision-bound decisions; see gap G4 (acceptance digest not enforced)                  |
+| `POST /api/v1/runs/:id/questions`, `.../answer`      | blocking questions                                                                                | -                                                                                           |
+| `POST /api/v1/runs/:id/cancel`, `.../resume`         | cancellation / resume to recorded resume state                                                    | F5-3 cancellation boundary                                                                  |
+| `POST /api/v1/runs/:id/commands/:commandId/approval` | command-request trigger (async)                                                                   | -                                                                                           |
+| `POST /api/v1/runs/:id/worker/commands/approval`     | worker loop command step (async)                                                                  | caller-triggerable advancement (section 4)                                                  |
+| `POST /api/v1/runs/:id/worker/proposal`              | worker proposal step: assemble proposal, executing -> reviewing (sync)                            | caller-triggerable advancement (section 4)                                                  |
+| `POST /api/v1/runs/:id/review`                       | worker loop review step: record review + advance run (sync)                                       | THE unverified review path (section 4)                                                      |
+| `POST /api/v1/runs/:id/acceptance`                   | analysis-only acceptance, digest-bound (sync)                                                     | acceptance gate F5-1 must condition on a verified APPROVED review (outcome-aware; ADR 0007) |
+| `POST /api/v1/runs/:id/commands/:commandId/execute`  | post-grant execution (async; contained mode fail-closed)                                          | -                                                                                           |
 
 Guards in force on every route (reused by F5): `requireSession` (401),
 double-submit CSRF (403), mandatory `idempotency-key` header on mutations,
@@ -286,27 +286,32 @@ planner.ts). There are no privileged/internal (non-HTTP) acceptance paths in
 the merged code.
 
 **F5-1 closure requirement:** an unverified review record must not authorize
-any acceptance transition; legacy records (paths 1-3 above) must remain
-visibly unverified and cannot silently become verified during migration; runs
-already in flight need a safe transition (re-review or actionable pause);
-explicit acceptance of unresolved findings under the cycle-cap policy does not
-confer verified-review provenance.
+any acceptance transition, and a verified review authorizes acceptance only
+when its outcome is `approved` (ADR 0007, outcome-aware acceptance gate): a
+verified `changes_requested` review authorizes only a fix cycle or the cap
+pause, and a verified `rejected` review never authorizes acceptance. Legacy
+records (paths 1-3 above) must remain visibly unverified and cannot silently
+become verified during migration; runs already in flight need a safe
+transition (re-review or actionable pause); explicit acceptance of unresolved
+findings under the cycle-cap policy is a separately authorized user decision
+(digest-bound consent, only at the cap, only for a verified
+`changes_requested` outcome) and does not confer verified-review provenance.
 
 ## 5. Gap list (mapped to owners)
 
-| #   | Gap                                                                                                                                                                                                  | Owner                                                    |
-| --- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------- |
-| G1  | Reviews are caller-supplied and unverified: no service-owned reviewer invocation, no read-only tool enforcement at dispatch/tool boundaries, no independence from the worker                         | F5-1                                                     |
-| G2  | Acceptance transitions (analysis-only route + acceptance decision) do not require a verified review of the current digest                                                                            | F5-1 (gate), F5-2 (consent path)                         |
-| G3  | `acceptRunProposal`/`recordRunReview` pick "the run's latest proposal" implicitly; reviews are bound to the digest at record time but advancement does not re-verify proposal identity at completion | F5-1/F5-2                                                |
-| G4  | Acceptance decision (`kind=acceptance`) does not enforce `targetDigest` against the current proposal digest (reason string claims digest binding; nothing checks)                                    | F5-2 (revision-bound decisions), F6 re-verified on apply |
-| G5  | Cycle budget is a flat total (4); no ordinary/extended split, no flow issue for extended loops, no pause options (bounded continuation / rejection / explicit acceptance of unresolved outcome)      | F5-2 (config per ADR 0008)                               |
-| G6  | No durable events for proposals, checks, reviews, invocations, acceptance, cycles or outages — F5-4 metrics and F5-5 retention need them                                                             | F5-0 decision (section 6), F5-1..F5-3 emit               |
-| G7  | No reviewer-invocation persistence, no retry scheduling, no fallback dispatch, no cancellation of in-flight invocations                                                                              | F5-3                                                     |
-| G8  | No metrics/flow-issues projections; usage `missing                                                                                                                                                   | invalid` not yet surfaced as unknown                     | F5-4 |
-| G9  | No retention settings, no scoped deletion, no deletion preview                                                                                                                                       | F5-5                                                     |
-| G10 | No project progress log projection                                                                                                                                                                   | F5-6                                                     |
-| G11 | `docs/dev/status.md` on `origin/develop` still describes F4 as in progress (stale after the merge) — coordinate with the F6 flow before updating to avoid a conflict                                 | coordination (not an F5 code gap)                        |
+| #   | Gap                                                                                                                                                                                                                                       | Owner                                                    |
+| --- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------- |
+| G1  | Reviews are caller-supplied and unverified: no service-owned reviewer invocation, no read-only tool enforcement at dispatch/tool boundaries, no independence from the worker                                                              | F5-1                                                     |
+| G2  | Acceptance transitions (analysis-only route + acceptance decision) do not require a verified review of the current digest, and do not distinguish the review OUTCOME (an unverified or non-approved review must not authorize acceptance) | F5-1 (outcome-aware gate), F5-2 (consent path)           |
+| G3  | `acceptRunProposal`/`recordRunReview` pick "the run's latest proposal" implicitly; reviews are bound to the digest at record time but advancement does not re-verify proposal identity at completion                                      | F5-1/F5-2                                                |
+| G4  | Acceptance decision (`kind=acceptance`) does not enforce `targetDigest` against the current proposal digest (reason string claims digest binding; nothing checks)                                                                         | F5-2 (revision-bound decisions), F6 re-verified on apply |
+| G5  | Cycle budget is a flat total (4); no ordinary/extended split, no flow issue for extended loops, no pause options (bounded continuation / rejection / explicit acceptance of unresolved outcome)                                           | F5-2 (config per ADR 0008)                               |
+| G6  | No durable events for proposals, checks, reviews, invocations, acceptance, cycles or outages — F5-4 metrics and F5-5 retention need them                                                                                                  | F5-0 decision (section 6), F5-1..F5-3 emit               |
+| G7  | No reviewer-invocation persistence, no retry scheduling, no fallback dispatch, no cancellation of in-flight invocations                                                                                                                   | F5-3                                                     |
+| G8  | No metrics/flow-issues projections; usage `missing                                                                                                                                                                                        | invalid` not yet surfaced as unknown                     | F5-4 |
+| G9  | No retention settings, no scoped deletion, no deletion preview                                                                                                                                                                            | F5-5                                                     |
+| G10 | No project progress log projection                                                                                                                                                                                                        | F5-6                                                     |
+| G11 | `docs/dev/status.md` on `origin/develop` still describes F4 as in progress (stale after the merge) — coordinate with the F6 flow before updating to avoid a conflict                                                                      | coordination (not an F5 code gap)                        |
 
 ## 6. Contract decisions (F5-0)
 
@@ -322,11 +327,15 @@ confer verified-review provenance.
   in every surface (detail API, UI, reports). A migration must never set a
   verified marker on existing rows.
 - **In-flight runs:** a run in `reviewing` or `awaiting_acceptance` whose only
-  reviews are unverified cannot advance to acceptance; the safe transition is
-  re-review (a fresh verified invocation) or an actionable pause. Explicit
-  acceptance of unresolved findings (cycle-cap policy) is a USER decision
-  recorded as a decision + consent; it does NOT convert an unverified review
-  into a verified one.
+  reviews are unverified cannot advance to acceptance; advancing to acceptance
+  additionally requires a verified APPROVED review of the current digest (the
+  outcome-aware gate, ADR 0007 — verified `changes_requested`/`rejected`
+  reviews do not authorize acceptance). The safe transition for unverified
+  history is re-review (a fresh verified invocation) or an actionable pause.
+  Explicit acceptance of unresolved findings (cycle-cap policy) is a USER
+  decision recorded as a decision + consent (only at the cap, only for a
+  verified `changes_requested` outcome); it does NOT convert an unverified
+  review into a verified one.
 - **API compatibility:** additive only. Existing route shapes and response
   fields stay; new fields (review verification state, invocation data, cycle
   state) are added. The F4 review endpoint is constrained/replaced by the
@@ -386,17 +395,18 @@ projects, `syntheticContent`, sanitized git env), `startLitellmFake`
 
 F5 additions (ownership):
 
-| Fixture                                                                                                      | Owner                        | Notes                                                                                                                        |
-| ------------------------------------------------------------------------------------------------------------ | ---------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
-| Advancable fake clock (deterministic scheduling)                                                             | F5-3 (shared with F5-2/F5-4) | required for retry-window tests; today only fixed closures + `vi.useFakeTimers`                                              |
-| Reviewer-role fake provider responses (valid/malformed/stale-digest)                                         | F5-1                         | via `RoleCallDeps` injection + LitellmFake; sanitized content only                                                           |
-| Sanitized proposal/check fixtures (no secrets, synthetic identities)                                         | F5-1/F5-4                    | derive from `syntheticContent`; adapted upstream scenarios need provenance per [source-reference.md](../source-reference.md) |
-| Invocation dispatch doubles (dispatched/completed/failed/cancelled)                                          | F5-1/F5-3                    |                                                                                                                              |
-| Cycle-cap pause-option fixtures                                                                              | F5-2                         |                                                                                                                              |
-| Metrics projection fixtures (duplicate events, partial intervals, missing usage/prices, multiple currencies) | F5-4                         |                                                                                                                              |
-| Retention preview/deletion fixtures                                                                          | F5-5                         |                                                                                                                              |
-| Progress-log Git/non-Git fixtures                                                                            | F5-6                         | extend harness; path/link-swap cases                                                                                         |
-| Playwright review/acceptance/metrics flows                                                                   | F5-7                         | extend `tests/e2e/runs.spec.ts`                                                                                              |
+| Fixture                                                                                                                                                                                       | Owner                             | Notes                                                                                                                                                                            |
+| --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Advancable fake clock (deterministic scheduling)                                                                                                                                              | F5-3 (shared with F5-2/F5-4)      | required for retry-window tests; today only fixed closures + `vi.useFakeTimers`                                                                                                  |
+| Reviewer-role fake provider responses (valid/malformed/stale-digest)                                                                                                                          | F5-1                              | via `RoleCallDeps` injection + LitellmFake; sanitized content only                                                                                                               |
+| Acceptance-gate bypass fixtures (unverified review; verified `changes_requested`/`rejected` review; stale digest; cycle-cap consent without cap / without consent / for a `rejected` outcome) | F5-1 (gate) + F5-2 (consent path) | ordinary acceptance requires a verified APPROVED review; every non-approved and bypass attempt must fail closed (typed refusal, no state change) per ADR 0007 outcome-aware gate |
+| Sanitized proposal/check fixtures (no secrets, synthetic identities)                                                                                                                          | F5-1/F5-4                         | derive from `syntheticContent`; adapted upstream scenarios need provenance per [source-reference.md](../source-reference.md)                                                     |
+| Invocation dispatch doubles (dispatched/completed/failed/cancelled)                                                                                                                           | F5-1/F5-3                         |                                                                                                                                                                                  |
+| Cycle-cap pause-option fixtures                                                                                                                                                               | F5-2                              |                                                                                                                                                                                  |
+| Metrics projection fixtures (duplicate events, partial intervals, missing usage/prices, multiple currencies)                                                                                  | F5-4                              |                                                                                                                                                                                  |
+| Retention preview/deletion fixtures                                                                                                                                                           | F5-5                              |                                                                                                                                                                                  |
+| Progress-log Git/non-Git fixtures                                                                                                                                                             | F5-6                              | extend harness; path/link-swap cases                                                                                                                                             |
+| Playwright review/acceptance/metrics flows                                                                                                                                                    | F5-7                              | extend `tests/e2e/runs.spec.ts`                                                                                                                                                  |
 
 Source attribution: any adapted upstream fixture or prompt keeps its license/
 provenance notes (AGENTS.md; [source-reference.md](../source-reference.md)).
