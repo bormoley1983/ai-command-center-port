@@ -64,8 +64,14 @@ import type { AppDatabase } from '../db/database.js';
 import { withWriteTransaction } from '../db/transaction.js';
 import { getRun, listPlanRevisions } from '../runs/store.js';
 import { runNotFoundError } from '../runs/errors.js';
+import { appendEvent } from '../board/events.js';
 import { getOperation, listOperationPaths, listOperations } from '../workspace/operations.js';
-import { invalidProposalError, proposalConflictError, proposalNotFoundError } from './errors.js';
+import {
+  invalidProposalError,
+  proposalConflictError,
+  proposalNotFoundError,
+  reviewNotFoundError,
+} from './errors.js';
 
 // ---------------------------------------------------------------------------
 // Vocabulary
@@ -153,11 +159,20 @@ export interface ReviewRecord {
   limitations: string | null;
   suggestedCorrections: string | null;
   createdAt: string;
+  /** F5-1 (G4): the review carries a service-owned invocation link AND
+   *  the linked invocation is completed with matching proposal identity
+   *  + digest. REPRESENTATION of the link — the acceptance gate's
+   *  derived verification (findVerifiedApprovedReview) enforces the full
+   *  invariant set. Legacy rows are false + null (visibly unverified). */
+  verified: boolean;
+  verifiedInvocationId: string | null;
 }
 
 export interface ProposalDeps {
   /** Injectable clock (tests). */
   now?: () => Date;
+  /** Who performs the mutation (recorded on F5-1 events; defaults to 'system'). */
+  actor?: string;
 }
 
 interface ProposalRow {
@@ -208,6 +223,10 @@ interface ReviewRow {
   limitations: string | null;
   suggested_corrections: string | null;
   created_at: string;
+  verified_invocation_id: string | null;
+  /** 1 when the link resolves to a completed invocation with matching
+   *  proposal identity + digest (the display-side verified marker). */
+  verified_join: number;
 }
 
 const PROPOSAL_COLUMNS = `id, run_id, project_id, plan_revision_id, status, base_digest,
@@ -216,9 +235,14 @@ const OPERATION_COLUMNS = `id, proposal_id, ordinal, operation_id, rel_path, bas
   proposed_identity`;
 const CHECK_COLUMNS = `id, proposal_id, check_kind, operation_id, observed_status,
   observed_detail, source, created_at`;
-const REVIEW_COLUMNS = `id, proposal_id, proposal_digest, reviewer_model,
-  reviewer_invocation_id, outcome, findings, observed_check_ids, limitations,
-  suggested_corrections, created_at`;
+const REVIEW_COLUMNS = `r.id, r.proposal_id, r.proposal_digest, r.reviewer_model,
+  r.reviewer_invocation_id, r.outcome, r.findings, r.observed_check_ids, r.limitations,
+  r.suggested_corrections, r.created_at, r.verified_invocation_id,
+  CASE WHEN ri.id IS NOT NULL AND ri.status = 'completed'
+        AND ri.proposal_id = r.proposal_id
+        AND ri.proposal_digest = r.proposal_digest
+       THEN 1 ELSE 0 END AS verified_join`;
+const REVIEW_FROM = `FROM reviews r LEFT JOIN reviewer_invocations ri ON ri.id = r.verified_invocation_id`;
 
 function toProposal(row: ProposalRow): ProposalRecord {
   return {
@@ -275,6 +299,8 @@ function toReview(row: ReviewRow): ReviewRecord {
     limitations: row.limitations,
     suggestedCorrections: row.suggested_corrections,
     createdAt: row.created_at,
+    verified: row.verified_join === 1,
+    verifiedInvocationId: row.verified_invocation_id,
   };
 }
 
@@ -703,7 +729,29 @@ export function recordCheck(
     const row = app
       .statement<ProposalCheckRow>(`SELECT ${CHECK_COLUMNS} FROM proposal_checks WHERE id = ?`)
       .get(Number(result.lastInsertRowid))!;
-    return toCheck(row);
+    const check = toCheck(row);
+    // F5-1 (G7): the durable creation point of an observed check emits
+    // its event atomically with the row (versioned bounded payload; no
+    // unbounded content embedded).
+    appendEvent(
+      app,
+      {
+        type: 'check.recorded',
+        actor: deps.actor ?? 'system',
+        runId: proposal.run_id,
+        payload: {
+          checkId: check.id,
+          proposalId: input.proposalId,
+          runId: proposal.run_id,
+          checkKind: input.checkKind,
+          observedStatus: input.observedStatus,
+          source,
+          ...(input.operationId === undefined ? {} : { operationId: input.operationId }),
+        },
+      },
+      deps.now === undefined ? {} : { now: deps.now },
+    );
+    return check;
   });
 }
 
@@ -817,17 +865,30 @@ export function recordReview(
         now,
       );
     const row = app
-      .statement<ReviewRow>(`SELECT ${REVIEW_COLUMNS} FROM reviews WHERE id = ?`)
+      .statement<ReviewRow>(`SELECT ${REVIEW_COLUMNS} ${REVIEW_FROM} WHERE r.id = ?`)
       .get(Number(result.lastInsertRowid))!;
     return toReview(row);
   });
+}
+
+/** Load one review by id (typed 404 when missing). */
+export function getReview(app: AppDatabase, id: number): ReviewRecord {
+  const row = app
+    .statement<ReviewRow>(`SELECT ${REVIEW_COLUMNS} ${REVIEW_FROM} WHERE r.id = ?`)
+    .get(id);
+  if (row === undefined) {
+    throw reviewNotFoundError(id);
+  }
+  return toReview(row);
 }
 
 /** List a proposal's reviews (insertion order). */
 export function listReviews(app: AppDatabase, proposalId: string): ReviewRecord[] {
   requireProposal(app, proposalId);
   return app
-    .statement<ReviewRow>(`SELECT ${REVIEW_COLUMNS} FROM reviews WHERE proposal_id = ? ORDER BY id`)
+    .statement<ReviewRow>(
+      `SELECT ${REVIEW_COLUMNS} ${REVIEW_FROM} WHERE r.proposal_id = ? ORDER BY r.id`,
+    )
     .all(proposalId)
     .map(toReview);
 }

@@ -39,16 +39,13 @@ import {
   assembleProposal,
   listProposalOperations,
   listProposals,
-  recordReview,
-  reviewLimitReached,
   transitionProposal,
-  REVIEW_CYCLE_LIMIT,
   type ProposalRecord,
-  type ReviewOutcome,
-  type ReviewRecord,
 } from '../proposals/store.js';
 import { invalidProposalError, proposalConflictError } from '../proposals/errors.js';
-import type { RunState } from '../runs/lifecycle.js';
+import { appendEvent } from '../board/events.js';
+import { findVerifiedApprovedReview } from '../review/invocations.js';
+import { unverifiedReviewError } from '../review/errors.js';
 import {
   getRun,
   listCommandApprovals,
@@ -536,6 +533,28 @@ export function submitRunProposal(
       },
       deps.now === undefined ? {} : { now: deps.now },
     );
+    // F5-1 (G7): the durable creation point of a proposal emits its
+    // event atomically with the assembly — bounded payload, no
+    // unbounded proposal content embedded.
+    const operationCount = listProposalOperations(app, proposal.id).length;
+    appendEvent(
+      app,
+      {
+        type: 'proposal.assembled',
+        actor: deps.actor,
+        runId,
+        payload: {
+          proposalId: proposal.id,
+          runId,
+          projectId: proposal.projectId,
+          planRevisionId: proposal.planRevisionId,
+          proposalDigest: proposal.proposalDigest,
+          operationCount,
+          analysisOnly: operationCount === 0,
+        },
+      },
+      deps.now === undefined ? {} : { now: deps.now },
+    );
     const transitioned = transitionRun(
       app,
       runId,
@@ -543,153 +562,6 @@ export function submitRunProposal(
       { actor: deps.actor, ...(deps.now === undefined ? {} : { now: deps.now }) },
     );
     return { proposal, run: transitioned };
-  });
-}
-
-export interface RunReviewInput {
-  /** The reviewing model/agent identity (non-empty). */
-  reviewerModel: string;
-  /** Optional invocation ID (ties the review to a specific worker run). */
-  reviewerInvocationId?: string;
-  /** approved | changes_requested | rejected. */
-  outcome: ReviewOutcome;
-  /** Findings (each: non-empty severity + message; empty = clean approval). */
-  findings: Array<{ severity: string; message: string; evidenceRef?: string }>;
-  /** Check IDs the reviewer observed (must belong to the proposal). */
-  observedCheckIds: number[];
-  /** Optional reviewer limitations. */
-  limitations?: unknown;
-  /** Optional suggested corrections. */
-  suggestedCorrections?: unknown;
-}
-
-export interface RunReviewResult {
-  /** The recorded review. */
-  review: ReviewRecord;
-  /** The run AFTER the review transition. */
-  run: RunRecord;
-  /** The proposal that was reviewed. */
-  proposal: ProposalRecord;
-}
-
-/**
- * The worker loop's review step: a run in `reviewing` gets its latest
- * proposal reviewed (recordReview) + the run advances on the lifecycle's
- * `reviewing` edges. The proposal's OWN status is transitioned alongside
- * (transitionProposal), and the review-cycle budget is consumed here:
- *
- * - approved -> the run advances to awaiting_acceptance (the proposal is
- *   left as-is; acceptance is a separate step).
- * - changes_requested -> the proposal moves under_review -> changes_requested
- *   (CONSUMING one unit of the run's cycle budget). Below the cap the run
- *   returns to executing (the fix cycle); AT the cap (REVIEW_CYCLE_LIMIT)
- *   the run PAUSES instead of looping.
- * - rejected -> the proposal is marked rejected + the run PAUSES.
- *
- * The pause is the fail-closed, conservative resolution of the
- * rejection/pause flow: BOTH the `rejected` outcome and cycle-cap
- * exhaustion use the EXISTING `reviewing -> paused` lifecycle edge with
- * resumeState=awaiting_plan_approval — a human resumes into plan revision
- * via the resume route (which transitions to the RECORDED resume state).
- * No lifecycle-table change is needed (`reviewing -> paused` already
- * exists for "review-cycle cap / reviewer outage"); the terminal `rejected`
- * run state stays reachable only from the plan-approval / acceptance edges
- * (the orchestrator does not guess a new terminal `reviewing` edge).
- *
- * Atomic: the review record + the proposal transitions + the run
- * transition share one transaction.
- */
-export function recordRunReview(
-  app: AppDatabase,
-  runId: number,
-  input: RunReviewInput,
-  deps: ProposalSubmissionDeps,
-): RunReviewResult {
-  return withWriteTransaction(app, () => {
-    const run = getRun(app, runId);
-    if (run === undefined) {
-      throw runNotFoundError(runId);
-    }
-    if (run.state !== 'reviewing') {
-      throw invalidRunInputError(
-        `the review step requires the run to be in reviewing (got ${run.state})`,
-      );
-    }
-    // The run's latest proposal is the artifact under review.
-    const proposals = listProposals(app, { runId });
-    const proposal = proposals[proposals.length - 1];
-    if (proposal === undefined) {
-      throw invalidRunInputError(`run ${String(runId)} is reviewing but has no proposal to review`);
-    }
-    const review = recordReview(
-      app,
-      {
-        proposalId: proposal.id,
-        reviewerModel: input.reviewerModel,
-        ...(input.reviewerInvocationId === undefined
-          ? {}
-          : { reviewerInvocationId: input.reviewerInvocationId }),
-        outcome: input.outcome,
-        findings: input.findings,
-        observedCheckIds: input.observedCheckIds,
-        ...(input.limitations === undefined ? {} : { limitations: input.limitations }),
-        ...(input.suggestedCorrections === undefined
-          ? {}
-          : { suggestedCorrections: input.suggestedCorrections }),
-      },
-      deps.now === undefined ? {} : { now: deps.now },
-    );
-    const proposalDeps = deps.now === undefined ? {} : { now: deps.now };
-    // Outcome -> the run's next state (+ the proposal's own status + the
-    // cycle budget). A `paused` outcome carries the recorded resume target.
-    let to: RunState;
-    let reason: string;
-    let resumeState: RunState | undefined;
-    if (input.outcome === 'approved') {
-      to = 'awaiting_acceptance';
-      reason = 'review approved';
-    } else if (input.outcome === 'rejected') {
-      // The reviewer rejected the proposal outright: mark the proposal
-      // rejected + PAUSE the run for human intervention (fail closed —
-      // never auto-continue, never guess a terminal `reviewing -> rejected`
-      // edge). Resume goes to plan revision.
-      transitionProposal(app, proposal.id, { to: 'rejected' }, proposalDeps);
-      to = 'paused';
-      reason = 'review rejected — paused for human intervention';
-      resumeState = 'awaiting_plan_approval';
-    } else {
-      // changes_requested: the review happened (the proposal is under
-      // review), then the cycle budget is consumed. REVIEW_CYCLE_LIMIT (4)
-      // is the total number of changes_requested transitions the run may
-      // make: the data layer's transitionProposal refuses changes_requested
-      // once consumed >= LIMIT, so FOUR fix cycles execute and the request
-      // AFTER the cap pauses here. The pre-check mirrors that refusal —
-      // both run inside one transaction, so the budget cannot move between
-      // them — converting the would-be 409 into the pause. Below the cap
-      // the run returns to executing (the fix cycle).
-      transitionProposal(app, proposal.id, { to: 'under_review' }, proposalDeps);
-      if (reviewLimitReached(app, proposal.id)) {
-        to = 'paused';
-        reason = `review-cycle budget exhausted (${String(REVIEW_CYCLE_LIMIT)} fix cycles) — paused for human intervention`;
-        resumeState = 'awaiting_plan_approval';
-      } else {
-        transitionProposal(app, proposal.id, { to: 'changes_requested' }, proposalDeps);
-        to = 'executing';
-        reason = 'review changes_requested (fix cycle)';
-      }
-    }
-    const transitioned = transitionRun(
-      app,
-      runId,
-      {
-        to,
-        expectedStateVersion: run.stateVersion,
-        reason,
-        ...(resumeState === undefined ? {} : { resumeState }),
-      },
-      { actor: deps.actor, ...(deps.now === undefined ? {} : { now: deps.now }) },
-    );
-    return { review, run: transitioned, proposal };
   });
 }
 
@@ -764,6 +636,21 @@ export function acceptRunProposal(
     if (operations.length > 0) {
       throw invalidProposalError(
         `run ${String(runId)}'s proposal carries ${String(operations.length)} file operation(s); patch application is not implemented yet — only analysis-only proposals can be accepted at this stage`,
+      );
+    }
+    // F5-1 (ADR 0007 outcome-aware gate): ordinary acceptance requires a
+    // VERIFIED review whose outcome is `approved`, bound to the CURRENT
+    // proposal digest. A legacy unverified review, or a verified
+    // changes_requested/rejected review, NEVER authorizes acceptance (the
+    // cycle-cap consent path is F5-2's; until it exists, acceptance
+    // without a verified approved review is refused — no partial
+    // acceptance path).
+    const verifiedReview = findVerifiedApprovedReview(app, proposal.id);
+    if (verifiedReview === null) {
+      throw unverifiedReviewError(
+        `run ${String(runId)} cannot be accepted: acceptance requires a verified review with outcome 'approved' ` +
+          `bound to proposal digest ${proposal.proposalDigest} — request a fresh verified review (POST /api/v1/runs/:id/review), ` +
+          'or use an existing safe transition (an acceptance rejection starts a new attempt; rejecting the run ends it)',
       );
     }
     // Transition the proposal to `accepted` alongside the run (F4

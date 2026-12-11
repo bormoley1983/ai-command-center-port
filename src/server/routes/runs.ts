@@ -59,10 +59,12 @@ import {
   requestCommandApproval,
   requestNextCommandApproval,
   submitRunProposal,
-  recordRunReview,
   acceptRunProposal,
   executeRunCommand,
 } from '../commands/orchestration.js';
+import { dispatchReviewerReview, cancelActiveReviewerReview } from '../review/dispatch.js';
+import { getActiveReviewerInvocation } from '../review/invocations.js';
+import type { ProbeDeps } from '../provider/probe.js';
 import {
   getProposal,
   listChecks,
@@ -94,6 +96,8 @@ export interface RunRoutesOptions {
   now?: () => Date;
   /** Injectable provider-call deps (tests: fetchImpl/timeoutMs/apiKey). */
   providerDeps?: RoleCallDeps;
+  /** Injectable capability-probe deps (F5-1 tests: fetchImpl/timeoutMs). */
+  probeDeps?: ProbeDeps;
   /** Base directory under which per-run command workspaces are
    *  materialized (F4.6a command execution). Defaults to a
    *  re-materializable temp directory; a configured source is future
@@ -287,6 +291,12 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
       // of Execute-able commands. Undefined (omitted) otherwise.
       pendingExecution:
         run.state === 'executing' ? listPendingExecutionCommands(db, id) : undefined,
+      // F5-1 (G4): the ACTIVE service-owned reviewer invocation (when the
+      // run is reviewing) — additive; omitted otherwise. The reviews'
+      // own verified state travels with the proposal-detail route (each
+      // review carries verified + verifiedInvocationId).
+      reviewerInvocation:
+        run.state === 'reviewing' ? getActiveReviewerInvocation(db, id) : undefined,
     };
   });
 
@@ -945,51 +955,57 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
   );
 
   // --- POST /api/v1/runs/:id/review ----------------------------------------
-  // F4.6b worker review step — the "review completed" transition. Records a
-  // review on the run's latest proposal (recordReview) + advances the run on
-  // the lifecycle's `reviewing` edges: approved -> awaiting_acceptance,
-  // changes_requested -> executing (the fix cycle, consuming one unit of the
-  // review-cycle budget). A `rejected` outcome AND cycle-cap exhaustion PAUSE
-  // the run on the EXISTING `reviewing -> paused` edge (fail closed — a human
-  // resumes into plan revision; no new terminal lifecycle edge is guessed).
-  // SYNCHRONOUS (pure DB work), so the ledger uses the synchronous variant.
-  // The proposal's own status is transitioned alongside (transitionProposal).
-  server.post<{
-    Body: {
-      reviewerModel: string;
-      reviewerInvocationId?: string;
-      outcome: 'approved' | 'changes_requested' | 'rejected';
-      findings: Array<{ severity: string; message: string; evidenceRef?: string }>;
-      observedCheckIds: number[];
-    };
-    Params: { id: string };
-  }>(
+  // F5-1 VERIFIED review dispatch — REPLACES the F4.6b caller-supplied
+  // review step. The old form (caller-supplied reviewerModel/outcome/
+  // findings with no invocation verification) was an unverified path
+  // into acceptance (backlog P4; F4 evidence "Known limits"; ADR 0007).
+  // This route dispatches ONE service-owned reviewer invocation for the
+  // run's current candidate proposal: the service owns the route, the
+  // read-only context, the policy/capability gates, and the response
+  // validation. ASYNC (the probe + provider call cannot run inside the
+  // writer transaction) — the ledger uses the claim-then-apply variant.
+  // Old-format bodies are refused (400) by the strict schema.
+  server.post<{ Body: { localOnly?: boolean }; Params: { id: string } }>(
     '/api/v1/runs/:id/review',
     {
+      // F5-1: the strict body contract is enforced EXPLICITLY here, not
+      // left to the schema: in this stack (fastify 5.12.8 / Node 26) a
+      // schema with additionalProperties:false STRIPS unknown properties
+      // instead of refusing them (verified empirically), which would
+      // silently reinterpret the old F4 caller-supplied review form as a
+      // dispatch trigger. The old form must be refused (400) — a
+      // caller-forged review body is never a valid path (ADR 0007).
+      // request.body at preValidation is the PARSED body, before schema
+      // processing.
+      preValidation: async (request) => {
+        // Session FIRST: an anonymous caller gets the typed 401 (the
+        // guard contract), never the body-strictness 400.
+        await guard(request);
+        const body = request.body as unknown;
+        if (
+          body !== undefined &&
+          body !== null &&
+          typeof body === 'object' &&
+          !Array.isArray(body)
+        ) {
+          const unknownKeys = Object.keys(body as Record<string, unknown>).filter(
+            (key) => key !== 'localOnly',
+          );
+          if (unknownKeys.length > 0) {
+            throw invalidRunInputError(
+              `unsupported review request body: unknown field(s) ${unknownKeys.join(', ')} — ` +
+                'the F4 caller-supplied review form is replaced by the F5-1 verified dispatch (body: { localOnly?: boolean })',
+            );
+          }
+        }
+      },
       preHandler: guard,
       schema: {
         body: {
           type: 'object' as const,
           additionalProperties: false,
-          required: ['reviewerModel', 'outcome', 'findings', 'observedCheckIds'],
           properties: {
-            reviewerModel: { type: 'string', minLength: 1 },
-            reviewerInvocationId: { type: 'string' },
-            outcome: { type: 'string', enum: ['approved', 'changes_requested', 'rejected'] },
-            findings: {
-              type: 'array',
-              items: {
-                type: 'object',
-                additionalProperties: false,
-                required: ['severity', 'message'],
-                properties: {
-                  severity: { type: 'string', minLength: 1 },
-                  message: { type: 'string', minLength: 1 },
-                  evidenceRef: { type: 'string' },
-                },
-              },
-            },
-            observedCheckIds: { type: 'array', items: { type: 'integer' } },
+            localOnly: { type: 'boolean' },
           },
         },
       },
@@ -1005,31 +1021,66 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
         throw runNotFoundError(runId);
       }
       const body = request.body;
-      const outcome = runIdempotent(
+      const outcome = await runIdempotentAsync(
         db,
         {
           key,
-          resourceType: 'run.review',
-          intent: { runId, outcome: body.outcome, reviewerModel: body.reviewerModel },
+          resourceType: 'run.review.dispatch',
+          intent: { runId, localOnly: body.localOnly ?? null },
           apply: () =>
-            recordRunReview(
+            dispatchReviewerReview(
               db,
               runId,
+              body.localOnly === undefined ? {} : { localOnly: body.localOnly },
               {
-                reviewerModel: body.reviewerModel,
-                ...(body.reviewerInvocationId === undefined
-                  ? {}
-                  : { reviewerInvocationId: body.reviewerInvocationId }),
-                outcome: body.outcome,
-                findings: body.findings,
-                observedCheckIds: body.observedCheckIds,
+                actor,
+                ...(opts.now === undefined ? {} : { now: opts.now }),
+                ...(opts.providerDeps === undefined ? {} : { providerDeps: opts.providerDeps }),
+                ...(opts.probeDeps === undefined ? {} : { probeDeps: opts.probeDeps }),
+                serviceInstance: `service-${String(process.pid)}`,
               },
-              { actor, now: opts.now },
             ),
         },
         { now: opts.now },
       );
       return reply.code(200).send({ ...outcome.result, duplicate: outcome.duplicate });
+    },
+  );
+
+  // --- POST /api/v1/runs/:id/review/cancel ---------------------------------
+  // F5-1: cancel the run's active reviewer invocation (operator recovery:
+  // a stuck 'dispatched' invocation after a restart with an uncertain
+  // outcome, or an explicit user cancellation). The run state is NOT
+  // changed; a late provider response can never revive the cancelled
+  // invocation or advance the run (the finalize re-checks the invocation
+  // status). SYNCHRONOUS (pure DB work).
+  server.post<{ Params: { id: string } }>(
+    '/api/v1/runs/:id/review/cancel',
+    { preHandler: guard },
+    async (request, reply: FastifyReply) => {
+      assertCsrf(request);
+      const key = idempotencyKeyHeader(request);
+      const actor = actorFor(request);
+      const runId = parseIdParam(request.params.id);
+      const existing = getRun(db, runId);
+      if (existing === undefined) {
+        throw runNotFoundError(runId);
+      }
+      const outcome = runIdempotent(
+        db,
+        {
+          key,
+          resourceType: 'run.review.cancel',
+          intent: { runId },
+          apply: () =>
+            cancelActiveReviewerReview(db, runId, {
+              actor,
+              ...(opts.now === undefined ? {} : { now: opts.now }),
+            }),
+        },
+        { now: opts.now },
+      );
+      return reply.code(200).send({ invocation: outcome.result, duplicate: outcome.duplicate });
     },
   );
 

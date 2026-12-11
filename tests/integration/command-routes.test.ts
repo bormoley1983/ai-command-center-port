@@ -53,6 +53,17 @@ import {
 import type { PlanRevisionInput } from '../../src/server/runs/plan-schema.js';
 import type { ResolvedCommandDisplay } from '../../src/server/commands/gate.js';
 import { resetCommandOrchestrationCache } from '../../src/server/commands/orchestration.js';
+import { startLitellmFake, type LitellmFake } from '../../src/server/provider/fake.js';
+import { saveProviderSettings } from '../../src/server/provider/settings.js';
+import { REVIEW_RESPONSE_SCHEMA_VERSION } from '../../src/server/review/response.js';
+import { getProposal, listProposals } from '../../src/server/proposals/store.js';
+import {
+  claimReviewerInvocation,
+  completeReviewerInvocation,
+  getActiveReviewerInvocation,
+  listReviewerInvocations,
+  recordVerifiedReview,
+} from '../../src/server/review/invocations.js';
 
 const FLOOR = { n: CALIBRATION_LADDER[0]!, r: SCRYPT_R, p: SCRYPT_P };
 const ACCOUNT_PASS = ['f', '4', '-', 'r', 'o', 'u', 't', 'e', 's', '-', 'p', 'a', 's', 's'].join(
@@ -69,6 +80,7 @@ let projectRoot: string;
 let workspaceBase: string;
 let projectId: number;
 let cardId: number;
+const liveFakes: LitellmFake[] = [];
 
 beforeEach(() => {
   app = openDatabase({ path: ':memory:' });
@@ -96,7 +108,10 @@ beforeEach(() => {
   );
 });
 
-afterEach(() => {
+afterEach(async () => {
+  for (const instance of liveFakes.splice(0)) {
+    await instance.close();
+  }
   app.close();
   // Bounded retry (repo pattern: workspace-commands.test.ts,
   // crash-recovery.test.ts): real children execute with their CWD
@@ -579,7 +594,7 @@ describe('POST /api/v1/runs/:id/worker/proposal (F4.6b worker proposal step)', (
   });
 });
 
-describe('POST /api/v1/runs/:id/review (F4.6b worker review step)', () => {
+describe('POST /api/v1/runs/:id/review (F5-1 verified review dispatch)', () => {
   /** Drive an executing run to `reviewing` via the proposal route. */
   async function toReviewing(server: FastifyInstance, jar: Jar, runId: number): Promise<void> {
     const res = await server.inject({
@@ -591,7 +606,38 @@ describe('POST /api/v1/runs/:id/review (F4.6b worker review step)', () => {
     expect(res.statusCode).toBe(200);
   }
 
-  it('approved records the review + moves the run to awaiting_acceptance', async () => {
+  /** Configure the provider against a loopback fake answering with the given response text. */
+  async function useFakeReviewer(
+    responseText: string,
+    options: { missingCapabilities?: boolean; latencyMs?: number } = {},
+  ): Promise<LitellmFake> {
+    const fake = await startLitellmFake({ responseText, ...options });
+    liveFakes.push(fake);
+    saveProviderSettings(
+      app,
+      {
+        endpoint: fake.url,
+        defaultModel: 'fake-local',
+        models: [{ alias: 'fake-local', classification: 'local', operatorConfirmedLocal: true }],
+        roleOverrides: {},
+        reviewerAlternatives: [],
+      },
+      0,
+      DEPS,
+    );
+    return fake;
+  }
+
+  function approvedReviewerResponse(): string {
+    return JSON.stringify({
+      schemaVersion: REVIEW_RESPONSE_SCHEMA_VERSION,
+      outcome: 'approved',
+      findings: [],
+      observedCheckIds: [],
+    });
+  }
+
+  it('refuses the F4 caller-supplied review form (400) — an unverified review is no longer a valid path', async () => {
     await makeAccount();
     const runId = setupExecutingRun([]);
     const server = await buildServer();
@@ -608,73 +654,55 @@ describe('POST /api/v1/runs/:id/review (F4.6b worker review step)', () => {
       },
       headers: mutationHeaders(jar, randomUUID()),
     });
+    expect(res.statusCode).toBe(400);
+    // The run never moved: a caller-forged review cannot advance it
+    // (ADR 0007; backlog P4).
+    expect(getRun(app, runId)!.state).toBe('reviewing');
+    await server.close();
+  });
+
+  it('dispatches a service-owned verified review (approved -> awaiting_acceptance, linked review)', async () => {
+    await makeAccount();
+    const runId = setupExecutingRun([]);
+    await useFakeReviewer(approvedReviewerResponse());
+    const server = await buildServer();
+    const jar = await signIn(server);
+    await toReviewing(server, jar, runId);
+    const res = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/review`,
+      payload: {},
+      headers: mutationHeaders(jar, randomUUID()),
+    });
     expect(res.statusCode).toBe(200);
     const body = res.json() as {
-      review: { outcome: string };
+      status: string;
+      applied: boolean;
+      invocation: { id: string; routeAlias: string };
       run: { state: string };
+      reviewId: number;
       duplicate: boolean;
     };
     expect(body.duplicate).toBe(false);
-    expect(body.review.outcome).toBe('approved');
+    expect(body.status).toBe('completed');
+    expect(body.applied).toBe(true);
+    expect(body.invocation.routeAlias).toBe('fake-local');
     expect(body.run.state).toBe('awaiting_acceptance');
     expect(getRun(app, runId)!.state).toBe('awaiting_acceptance');
-    await server.close();
-  });
-
-  it('changes_requested sends the run back to executing (fix cycle)', async () => {
-    await makeAccount();
-    const runId = setupExecutingRun([]);
-    const server = await buildServer();
-    const jar = await signIn(server);
-    await toReviewing(server, jar, runId);
-    const res = await server.inject({
-      method: 'POST',
-      url: `/api/v1/runs/${String(runId)}/review`,
-      payload: {
-        reviewerModel: 'reviewer',
-        outcome: 'changes_requested',
-        findings: [{ severity: 'warning', message: 'naming' }],
-        observedCheckIds: [],
-      },
-      headers: mutationHeaders(jar, randomUUID()),
+    // The recorded review is LINKED (verified) — additive field (G4).
+    const proposals = listProposals(app, { runId });
+    const detail = await server.inject({
+      method: 'GET',
+      url: `/api/v1/runs/${String(runId)}/proposals/${proposals[0]!.id}`,
+      headers: headersWith(jar),
     });
-    expect(res.statusCode).toBe(200);
-    const body = res.json() as { run: { state: string } };
-    expect(body.run.state).toBe('executing');
-    await server.close();
-  });
-
-  it('rejected pauses the run (resume -> plan revision) instead of refusing', async () => {
-    await makeAccount();
-    const runId = setupExecutingRun([]);
-    const server = await buildServer();
-    const jar = await signIn(server);
-    await toReviewing(server, jar, runId);
-    const res = await server.inject({
-      method: 'POST',
-      url: `/api/v1/runs/${String(runId)}/review`,
-      payload: {
-        reviewerModel: 'reviewer',
-        outcome: 'rejected',
-        findings: [],
-        observedCheckIds: [],
-      },
-      headers: mutationHeaders(jar, randomUUID()),
-    });
-    expect(res.statusCode).toBe(200);
-    const body = res.json() as {
-      review: { outcome: string };
-      run: { state: string; resumeState: string | null };
-      duplicate: boolean;
+    expect(detail.statusCode).toBe(200);
+    const detailBody = detail.json() as {
+      reviews: Array<{ verified: boolean; verifiedInvocationId: string | null }>;
     };
-    expect(body.duplicate).toBe(false);
-    expect(body.review.outcome).toBe('rejected');
-    // The fail-closed pause: the run moves to paused on the EXISTING
-    // reviewing -> paused edge with the recorded resume target (the resume
-    // route transitions there); no new terminal lifecycle edge is guessed.
-    expect(body.run.state).toBe('paused');
-    expect(body.run.resumeState).toBe('awaiting_plan_approval');
-    expect(getRun(app, runId)!.state).toBe('paused');
+    expect(detailBody.reviews).toHaveLength(1);
+    expect(detailBody.reviews[0]!.verified).toBe(true);
+    expect(detailBody.reviews[0]!.verifiedInvocationId).toBe(body.invocation.id);
     await server.close();
   });
 
@@ -685,12 +713,7 @@ describe('POST /api/v1/runs/:id/review (F4.6b worker review step)', () => {
     const res = await server.inject({
       method: 'POST',
       url: '/api/v1/runs/999/review',
-      payload: {
-        reviewerModel: 'reviewer',
-        outcome: 'approved',
-        findings: [],
-        observedCheckIds: [],
-      },
+      payload: {},
       headers: mutationHeaders(jar, randomUUID()),
     });
     expect(res.statusCode).toBe(404);
@@ -705,56 +728,285 @@ describe('POST /api/v1/runs/:id/review (F4.6b worker review step)', () => {
     const res = await server.inject({
       method: 'POST',
       url: `/api/v1/runs/${String(runId)}/review`,
-      payload: {
-        reviewerModel: 'reviewer',
-        outcome: 'approved',
-        findings: [],
-        observedCheckIds: [],
-      },
+      payload: {},
       headers: mutationHeaders(jar, randomUUID()),
     });
     expect(res.statusCode).toBe(400);
     await server.close();
   });
 
-  it('a retry with the same idempotency key returns the original result (duplicate)', async () => {
+  it('refuses dispatch when the provider is not configured (409, no invocation record)', async () => {
     await makeAccount();
     const runId = setupExecutingRun([]);
     const server = await buildServer();
     const jar = await signIn(server);
     await toReviewing(server, jar, runId);
-    const key = randomUUID();
-    const payload = {
-      reviewerModel: 'reviewer',
-      outcome: 'approved',
-      findings: [],
-      observedCheckIds: [],
+    const res = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/review`,
+      payload: {},
+      headers: mutationHeaders(jar, randomUUID()),
+    });
+    expect(res.statusCode).toBe(409);
+    expect(listReviewerInvocations(app, { runId }).length).toBe(0);
+    await server.close();
+  });
+
+  it('records a capability denial when the role gate is not permitted (fail closed; the run stays reviewing)', async () => {
+    await makeAccount();
+    const runId = setupExecutingRun([]);
+    await useFakeReviewer(approvedReviewerResponse(), { missingCapabilities: true });
+    const server = await buildServer();
+    const jar = await signIn(server);
+    await toReviewing(server, jar, runId);
+    const res = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/review`,
+      payload: {},
+      headers: mutationHeaders(jar, randomUUID()),
+    });
+    expect(res.statusCode).toBe(200);
+    const body = res.json() as {
+      status: string;
+      applied: boolean;
+      invocation: { status: string; failureCode: string };
     };
+    expect(body.applied).toBe(false);
+    expect(body.status).toBe('failed');
+    expect(body.invocation.status).toBe('failed');
+    expect(body.invocation.failureCode).toBe('capability_denied');
+    // The run stays usable: no state change, no review recorded.
+    expect(getRun(app, runId)!.state).toBe('reviewing');
+    await server.close();
+  });
+
+  it('a retry with the same idempotency key returns the original result (duplicate)', async () => {
+    await makeAccount();
+    const runId = setupExecutingRun([]);
+    await useFakeReviewer(approvedReviewerResponse());
+    const server = await buildServer();
+    const jar = await signIn(server);
+    await toReviewing(server, jar, runId);
+    const key = randomUUID();
     const first = await server.inject({
       method: 'POST',
       url: `/api/v1/runs/${String(runId)}/review`,
-      payload,
+      payload: {},
       headers: mutationHeaders(jar, key),
     });
     expect(first.statusCode).toBe(200);
     // The run is now awaiting_acceptance; a retry with the SAME key must
-    // return the original result (duplicate), never re-run the step.
+    // return the original result (duplicate), never re-dispatch.
     const second = await server.inject({
       method: 'POST',
       url: `/api/v1/runs/${String(runId)}/review`,
-      payload,
+      payload: {},
       headers: mutationHeaders(jar, key),
     });
     expect(second.statusCode).toBe(200);
     const body = second.json() as { run: { state: string }; duplicate: boolean };
     expect(body.duplicate).toBe(true);
     expect(body.run.state).toBe('awaiting_acceptance');
+    expect(listReviewerInvocations(app, { runId }).length).toBe(1);
+    await server.close();
+  });
+
+  it('the run detail exposes the active reviewer invocation only while reviewing (additive, G4)', async () => {
+    await makeAccount();
+    const runId = setupExecutingRun([]);
+    const server = await buildServer();
+    const jar = await signIn(server);
+    // Not reviewing: the additive field is absent.
+    const before = await server.inject({
+      method: 'GET',
+      url: `/api/v1/runs/${String(runId)}`,
+      headers: headersWith(jar),
+    });
+    expect(before.statusCode).toBe(200);
+    expect((before.json() as { reviewerInvocation?: unknown }).reviewerInvocation).toBeUndefined();
+    // Reviewing, no active invocation: still absent.
+    await toReviewing(server, jar, runId);
+    const during = await server.inject({
+      method: 'GET',
+      url: `/api/v1/runs/${String(runId)}`,
+      headers: headersWith(jar),
+    });
+    expect(during.statusCode).toBe(200);
+    expect((during.json() as { reviewerInvocation?: unknown }).reviewerInvocation).toBeUndefined();
+    // Reviewing with an active invocation (pre-claimed at the data layer):
+    // the additive field surfaces it.
+    const proposal = getProposal(app, listProposals(app, { runId })[0]!.id);
+    claimReviewerInvocation(
+      app,
+      {
+        runId,
+        proposalId: proposal.id,
+        proposalDigest: proposal.proposalDigest,
+        planRevisionId: proposal.planRevisionId,
+        role: 'reviewer',
+        routeAlias: 'fake-local',
+        routeModel: 'fake-model',
+        routeClassification: 'local',
+        operatorConfirmedLocal: true,
+        settingsRevision: 0,
+        serviceInstance: 'test-instance',
+      },
+      DEPS,
+    );
+    const active = await server.inject({
+      method: 'GET',
+      url: `/api/v1/runs/${String(runId)}`,
+      headers: headersWith(jar),
+    });
+    expect(active.statusCode).toBe(200);
+    const activeBody = active.json() as { reviewerInvocation?: { status: string } };
+    expect(activeBody.reviewerInvocation?.status).toBe('dispatched');
+    await server.close();
+  });
+
+  it('refuses a non-object review body (array payload -> 400)', async () => {
+    await makeAccount();
+    const runId = setupExecutingRun([]);
+    const server = await buildServer();
+    const jar = await signIn(server);
+    await toReviewing(server, jar, runId);
+    const res = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/review`,
+      payload: [],
+      headers: mutationHeaders(jar, randomUUID()),
+    });
+    expect(res.statusCode).toBe(400);
+    await server.close();
+  });
+
+  it('the dispatch route is session-guarded and CSRF-gated', async () => {
+    await makeAccount();
+    const server = await buildServer();
+    const anonymous = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/review',
+      payload: {},
+      headers: { 'idempotency-key': randomUUID() },
+    });
+    expect(anonymous.statusCode).toBe(401);
+    const jar = await signIn(server);
+    // A signed-in caller WITHOUT the double-submit CSRF header is refused.
+    const noCsrf = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/review',
+      payload: {},
+      headers: { cookie: [...jar].map(([k, v]) => `${k}=${v}`).join('; ') },
+    });
+    expect(noCsrf.statusCode).toBe(403);
+    await server.close();
+  });
+});
+
+describe('POST /api/v1/runs/:id/review/cancel (F5-1 invocation cancellation)', () => {
+  it('cancels the active invocation (operator recovery) without changing the run', async () => {
+    await makeAccount();
+    const runId = setupExecutingRun([]);
+    const server = await buildServer();
+    const jar = await signIn(server);
+    // Drive to reviewing, then pre-claim an invocation at the data layer
+    // (a stuck 'dispatched' invocation, e.g. after a crash mid-dispatch).
+    const proposalRes = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/worker/proposal`,
+      payload: { analysisResult: { summary: 'done' } },
+      headers: mutationHeaders(jar, randomUUID()),
+    });
+    expect(proposalRes.statusCode).toBe(200);
+    const proposal = getProposal(
+      app,
+      (proposalRes.json() as { proposal: { id: string } }).proposal.id,
+    );
+    claimReviewerInvocation(
+      app,
+      {
+        runId,
+        proposalId: proposal.id,
+        proposalDigest: proposal.proposalDigest,
+        planRevisionId: proposal.planRevisionId,
+        role: 'reviewer',
+        routeAlias: 'fake-local',
+        routeModel: 'fake-model',
+        routeClassification: 'local',
+        operatorConfirmedLocal: true,
+        settingsRevision: 0,
+        serviceInstance: 'stuck-instance',
+      },
+      DEPS,
+    );
+    const res = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/review/cancel`,
+      headers: mutationHeaders(jar, randomUUID()),
+    });
+    expect(res.statusCode).toBe(200);
+    const body = res.json() as { invocation: { status: string }; duplicate: boolean };
+    expect(body.duplicate).toBe(false);
+    expect(body.invocation.status).toBe('cancelled');
+    expect(getActiveReviewerInvocation(app, runId)).toBeUndefined();
+    // The run state is NOT changed by the cancellation.
+    expect(getRun(app, runId)!.state).toBe('reviewing');
+    await server.close();
+  });
+
+  it('refuses when no invocation is active (400)', async () => {
+    await makeAccount();
+    const runId = setupExecutingRun([]);
+    const server = await buildServer();
+    const jar = await signIn(server);
+    await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/worker/proposal`,
+      payload: { analysisResult: { summary: 'done' } },
+      headers: mutationHeaders(jar, randomUUID()),
+    });
+    const res = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/review/cancel`,
+      headers: mutationHeaders(jar, randomUUID()),
+    });
+    expect(res.statusCode).toBe(400);
+    await server.close();
+  });
+
+  it('404s an unknown run (resource check first)', async () => {
+    await makeAccount();
+    const server = await buildServer();
+    const jar = await signIn(server);
+    const res = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/999/review/cancel',
+      headers: mutationHeaders(jar, randomUUID()),
+    });
+    expect(res.statusCode).toBe(404);
+    await server.close();
+  });
+
+  it('is session-guarded', async () => {
+    await makeAccount();
+    const server = await buildServer();
+    const anonymous = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/review/cancel',
+      headers: { 'idempotency-key': randomUUID() },
+    });
+    expect(anonymous.statusCode).toBe(401);
     await server.close();
   });
 });
 
 describe('POST /api/v1/runs/:id/acceptance (F4.6b worker acceptance step)', () => {
-  /** Drive an executing run to `awaiting_acceptance` (proposal + review approved); return the proposal digest. */
+  /** Drive an executing run to `awaiting_acceptance` (proposal + VERIFIED
+   *  approved review) + return the proposal digest. F5-1: awaiting_acceptance
+   *  is reached only through a verified approved review — the service-owned
+   *  chain is built at the data layer here (exactly what the dispatch
+   *  module produces; the dispatch flow itself is covered by the review
+   *  route tests + review-dispatch.test.ts). */
   async function toAccepting(server: FastifyInstance, jar: Jar, runId: number): Promise<string> {
     const proposalRes = await server.inject({
       method: 'POST',
@@ -763,25 +1015,98 @@ describe('POST /api/v1/runs/:id/acceptance (F4.6b worker acceptance step)', () =
       headers: mutationHeaders(jar, randomUUID()),
     });
     expect(proposalRes.statusCode).toBe(200);
-    const reviewRes = await server.inject({
-      method: 'POST',
-      url: `/api/v1/runs/${String(runId)}/review`,
-      payload: {
-        reviewerModel: 'reviewer',
+    const proposal = getProposal(
+      app,
+      (proposalRes.json() as { proposal: { id: string } }).proposal.id,
+    );
+    const invocation = claimReviewerInvocation(
+      app,
+      {
+        runId,
+        proposalId: proposal.id,
+        proposalDigest: proposal.proposalDigest,
+        planRevisionId: proposal.planRevisionId,
+        role: 'reviewer',
+        routeAlias: 'fake-local',
+        routeModel: 'fake-model',
+        routeClassification: 'local',
+        operatorConfirmedLocal: true,
+        settingsRevision: 0,
+        serviceInstance: 'test-instance',
+      },
+      DEPS,
+    );
+    completeReviewerInvocation(
+      app,
+      invocation.id,
+      { result: JSON.stringify({ outcome: 'approved' }) },
+      DEPS,
+    );
+    recordVerifiedReview(
+      app,
+      {
+        proposalId: proposal.id,
+        invocationId: invocation.id,
         outcome: 'approved',
         findings: [],
         observedCheckIds: [],
       },
+      DEPS,
+    );
+    const run = getRun(app, runId)!;
+    transitionRun(
+      app,
+      runId,
+      {
+        to: 'awaiting_acceptance',
+        expectedStateVersion: run.stateVersion,
+        reason: 'verified review approved',
+      },
+      DEPS,
+    );
+    return proposal.proposalDigest;
+  }
+
+  it('refuses acceptance without a verified approved review (409) — the outcome-aware gate', async () => {
+    await makeAccount();
+    const runId = setupExecutingRun([]);
+    const server = await buildServer();
+    const jar = await signIn(server);
+    // A proposal WITHOUT any review: awaiting_acceptance is forced at the
+    // data layer, but the acceptance route's verified-review gate must
+    // still refuse (no partial acceptance path).
+    const proposalRes = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/worker/proposal`,
+      payload: { analysisResult: { summary: 'done' } },
       headers: mutationHeaders(jar, randomUUID()),
     });
-    expect(reviewRes.statusCode).toBe(200);
-    const reviewBody = reviewRes.json() as {
-      proposal: { proposalDigest: string };
-      run: { state: string };
-    };
-    expect(reviewBody.run.state).toBe('awaiting_acceptance');
-    return reviewBody.proposal.proposalDigest;
-  }
+    expect(proposalRes.statusCode).toBe(200);
+    const proposal = getProposal(
+      app,
+      (proposalRes.json() as { proposal: { id: string } }).proposal.id,
+    );
+    const run = getRun(app, runId)!;
+    transitionRun(
+      app,
+      runId,
+      {
+        to: 'awaiting_acceptance',
+        expectedStateVersion: run.stateVersion,
+        reason: 'unverified transition (test)',
+      },
+      DEPS,
+    );
+    const res = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/acceptance`,
+      payload: { proposalDigest: proposal.proposalDigest },
+      headers: mutationHeaders(jar, randomUUID()),
+    });
+    expect(res.statusCode).toBe(409);
+    expect(getRun(app, runId)!.state).toBe('awaiting_acceptance');
+    await server.close();
+  });
 
   it('analysis-only acceptance moves the run to accepted', async () => {
     await makeAccount();

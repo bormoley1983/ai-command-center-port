@@ -58,6 +58,10 @@ import {
   runNotFoundError,
   staleRunVersionError,
 } from './errors.js';
+import { listProposals } from '../proposals/store.js';
+import { proposalConflictError } from '../proposals/errors.js';
+import { findVerifiedApprovedReview } from '../review/invocations.js';
+import { unverifiedReviewError } from '../review/errors.js';
 
 export interface PlanRunInput {
   runId: number;
@@ -446,6 +450,44 @@ export function applyDecision(
         );
       }
       if (runBefore.state === 'awaiting_acceptance') {
+        // F5-1 (closes the F5-0 G4 gap; ADR 0007): the acceptance
+        // decision BINDS the proposal digest — the transition reason
+        // always claimed it, now it is enforced. `accept` REQUIRES the
+        // targetDigest and a VERIFIED review whose outcome is approved
+        // for the current digest (a legacy unverified review or a
+        // verified changes_requested/rejected review never authorizes
+        // acceptance; the cycle-cap consent path is F5-2's). A mismatched
+        // digest — on accept OR reject — is a typed conflict: a decision
+        // bound to a stale proposal cannot advance anything.
+        const proposals = listProposals(app, { runId: input.runId });
+        const proposal = proposals[proposals.length - 1];
+        if (proposal === undefined) {
+          throw invalidDecisionError(
+            `run ${String(input.runId)} is awaiting_acceptance but has no proposal to decide on`,
+          );
+        }
+        if (input.targetDigest !== undefined && input.targetDigest !== proposal.proposalDigest) {
+          throw proposalConflictError(
+            `acceptance decision is bound to proposal digest ${input.targetDigest}, but the run's current proposal digest is ${proposal.proposalDigest} — re-review the current proposal`,
+          );
+        }
+        let acceptReviewId: number | null = null;
+        if (input.decision === 'accept') {
+          if (input.targetDigest === undefined) {
+            throw invalidDecisionError(
+              'an acceptance decision must bind the proposal digest (targetDigest) — acceptance is bound to the reviewed revision',
+            );
+          }
+          const verifiedReview = findVerifiedApprovedReview(app, proposal.id);
+          if (verifiedReview === null) {
+            throw unverifiedReviewError(
+              `run ${String(input.runId)} cannot be accepted: acceptance requires a verified review with outcome 'approved' ` +
+                `bound to proposal digest ${proposal.proposalDigest} — request a fresh verified review (POST /api/v1/runs/:id/review), ` +
+                'or use an existing safe transition (an acceptance rejection starts a new attempt; rejecting the run ends it)',
+            );
+          }
+          acceptReviewId = verifiedReview.review.id;
+        }
         const to = input.decision === 'accept' ? 'applying' : 'executing';
         transition = { from: runBefore.state, to };
         run = transitionRun(
@@ -456,7 +498,7 @@ export function applyDecision(
             expectedStateVersion: input.expectedRunVersion,
             reason:
               input.decision === 'accept'
-                ? 'acceptance recorded (bound to the proposal digest)'
+                ? `acceptance recorded (bound to proposal digest ${proposal.proposalDigest}; verified review ${String(acceptReviewId)})`
                 : 'patch rejection ends the attempt — new attempt',
           },
           deps,

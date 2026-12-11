@@ -44,6 +44,18 @@ export const EVENT_TYPES: Readonly<Record<string, number>> = Object.freeze({
   'question.asked': 1,
   'question.answered': 1,
   'decision.recorded': 1,
+  // F5-1 verified review chain (proposal/check creation + service-owned
+  // reviewer invocations). Versioned payloads; stable event identities;
+  // causation links. The PRE-F5-1 gap is documented in the F5-1 task
+  // record: proposals/checks/reviews recorded before F5-1 have no events
+  // (F5-4 owns the explicit reconciliation/backfill decision).
+  'proposal.assembled': 1,
+  'check.recorded': 1,
+  'review.recorded': 1,
+  'review.invocation.dispatched': 1,
+  'review.invocation.completed': 1,
+  'review.invocation.failed': 1,
+  'review.invocation.cancelled': 1,
 });
 
 export type EventType = keyof typeof EVENT_TYPES;

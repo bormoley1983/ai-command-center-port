@@ -23,3 +23,7 @@ export function proposalNotFoundError(id: string): WorkspaceError {
 export function proposalConflictError(reason: string): WorkspaceError {
   return new WorkspaceError(409, reason);
 }
+
+export function reviewNotFoundError(id: number): WorkspaceError {
+  return new WorkspaceError(404, `review ${String(id)} not found`);
+}
