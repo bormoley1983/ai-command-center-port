@@ -403,3 +403,45 @@ build / format:check PASS; test 72 files **1511 passed | 1 skipped**;
 coverage **all 96 production modules ≥90%**; e2e **39 passed**; the
 reviewer's required command + the client-contract regressions → **46
 passed**.
+
+## Review round 5 — remediation (request `ce85f8ce`, verdict at `2e799e3`)
+
+The round-4 review (read-only protocol) returned **REVIEW_FAILED** with
+1 P2 + 1 P3 — and confirmed the round-3 findings fixed + all nine QA gates
+PASS (no reviewer QA was run; the verdict-publish dialog resolved itself
+without developer approval). Both findings remediated TDD:
+
+- **P2 — the guarded reader still followed an out-of-store DIRECTORY
+  junction/symlink** (`content-store.ts`). The round-3 lstat/handle checks
+  covered the digest-named LEAF, but if `proposal-content` ITSELF was a
+  directory junction/symlink outside the canonical private data root, the
+  leaf lstat saw a regular file, the dev/ino check matched, and a matching
+  digest served the out-of-store bytes. Fix: the store directory is now
+  resolved to its canonical form (`realpathSync`) and verified to resolve
+  UNDER the canonical private data root (the workspace guard's
+  ancestor-resolution pattern, `path-guard.ts:251`) BEFORE the leaf is
+  touched; the leaf is opened THROUGH the resolved store path; the
+  regular-file + handle-identity checks are retained. An escaped store
+  directory is refused. Covered: a directory junction at `proposal-content`
+  (Windows, no elevation) / directory symlink (POSIX) pointing at an
+  external target holding a regular benign MATCHING-digest object → refused
+  (the matching bytes are NOT served); a regular object under an ordinary
+  in-store directory still succeeds (control). The Windows junction case
+  EXECUTES on this host (junctions need no elevation); file symlinks still
+  need elevation/developer mode (EPERM) — reported separately.
+- **P3 — the legacy reason predicate accepted a substring instead of the
+  documented prefix** (`cycle-decisions.ts`). The legacy cap-transition
+  evidence matched the cap phrase with `instr(...) > 0` (substring), so text
+  merely MENTIONING the phrase qualified. Fix: a PREFIX match
+  (`LIKE 'review-cycle budget exhausted%'`). Covered: a current-version
+  legacy pause (right shape: reviewing → paused, cap resume surface,
+  exhausted budget) whose reason only mentions the phrase mid-sentence does
+  NOT qualify (the decision 409s; nothing changes).
+
+Gates at the round-5 head (Hermes-run, per protocol): typecheck / lint /
+build / format:check PASS; test 72 files **1513 passed | 1 skipped**;
+coverage **all 96 production modules ≥90%**; e2e **39 passed**; the
+reviewer's required command
+(`npm run test -- tests/integration/f5-round3-regressions.test.ts
+tests/unit/content-store.test.ts tests/integration/fix-cycle-diff.test.ts`)
+→ **48 passed** (with cycle-decisions).

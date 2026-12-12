@@ -136,8 +136,10 @@ function latestCapMarker(app: AppDatabase, runId: number): CapMarker | undefined
  * - `stateVersion` EQUALS the run's CURRENT pause version (the transition
  *   that PRODUCED the current pause — an earlier pause's cap event never
  *   authorizes the current one, even when the budget is exhausted),
- * - a recognized cap-exhaustion reason (the F4-era and current cap
- *   reasons both start with "review-cycle budget exhausted").
+ * - a reason that STARTS WITH the recognized cap-exhaustion phrase (the
+ *   F4-era and current dispatch cap reasons both begin with "review-cycle
+ *   budget exhausted") — a PREFIX match, not a substring: text that merely
+ *   MENTIONS the phrase mid-sentence does not qualify.
  *
  * An exhausted pause WITHOUT such current-pause evidence (a narrative
  * exhaustion alone, or only an EARLIER pause's cap event) never
@@ -157,7 +159,7 @@ function hasLegacyCapTransitionEvidence(
            AND json_extract(payload, '$.from') = 'reviewing'
            AND json_extract(payload, '$.resumeState') = 'awaiting_plan_approval'
            AND json_extract(payload, '$.stateVersion') = ?
-           AND instr(json_extract(payload, '$.reason'), 'review-cycle budget exhausted') > 0
+           AND json_extract(payload, '$.reason') LIKE 'review-cycle budget exhausted%'
          LIMIT 1`,
       )
       .get(runId, pauseVersion) !== undefined
