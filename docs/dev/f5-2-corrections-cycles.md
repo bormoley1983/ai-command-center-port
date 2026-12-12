@@ -445,3 +445,11 @@ reviewer's required command
 (`npm run test -- tests/integration/f5-round3-regressions.test.ts
 tests/unit/content-store.test.ts tests/integration/fix-cycle-diff.test.ts`)
 → **48 passed** (with cycle-decisions).
+
+**REVIEW_PASSED at `3b95845`** (request `3f321d55`: qa.status=PASS, 9
+checks, 0 findings — the round-4 P2 store-directory containment + P3
+cap-reason prefix confirmed resolved; the Windows proposal-content junction
+test ran and passed its refusal + regular-store control; the reviewer
+supplied no QA — the read-only protocol held). **F5-2 APPROVED** across
+rounds 1–5 (requests `c601cdb0`, `89525cd8`, `a5fae831`, `ce85f8ce`,
+`3f321d55`). PR #19 remains open/unmerged (the operator's merge action).
