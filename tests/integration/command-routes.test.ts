@@ -1556,11 +1556,14 @@ describe('POST /api/v1/runs/:id/review/cancel (F5-1 invocation cancellation)', (
     await server.close();
   });
 
-  it('the recovery target survives a service restart and stays visible in the run detail (round 5, P2)', async () => {
+  it('the recovery target survives a service restart and stays visible in the run detail — combined with PUBLIC cancellation (round 5 P2 + round 6 non-blocking gap)', async () => {
     // PHASE A — seed a FILE-backed database (the in-memory test database
     // cannot survive a reopen): account + reviewing run + a claimed
-    // invocation + a requested cancellation ('cancelling') + an unconfirmed
-    // local settlement ('uncertain').
+    // invocation, then CANCEL THE RUN through the PUBLIC cancel route
+    // (reviewing -> cancelled while the invocation holds the barrier) and
+    // record the unconfirmed local settlement ('uncertain'). Public
+    // cancellation, restart and recovery are combined in ONE scenario — the
+    // previous round's non-reviewing restart case (round 6 review note).
     const dbPath = join(sandboxRoot, 'p2-restart.sqlite');
     app = openDatabase({ path: dbPath });
     runMigrations(app, allMigrations);
@@ -1629,66 +1632,84 @@ describe('POST /api/v1/runs/:id/review/cancel (F5-1 invocation cancellation)', (
       },
       DEPS,
     );
-    requestReviewerCancellation(app, seededInvocation.id, DEPS);
+    // PUBLIC cancellation: reviewing -> cancelled while the invocation holds
+    // the barrier (the cancel route does NOT terminalize the invocation — a
+    // terminal run never implies the external call settled).
+    const server = await buildServer();
+    const jar = await signIn(server);
+    const cancel = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(seeded.id)}/cancel`,
+      payload: {
+        expectedStateVersion: getRun(app, seeded.id)!.stateVersion,
+        reason: 'operator cancellation with a reviewer call in flight',
+      },
+      headers: mutationHeaders(jar, randomUUID()),
+    });
+    expect(cancel.statusCode).toBe(200);
+    expect((cancel.json() as { run: { state: string } }).run.state).toBe('cancelled');
+    // The unconfirmed local settlement: the invocation is 'uncertain'.
     markUncertainReviewerInvocation(
       app,
       seededInvocation.id,
       { localSettlementReason: 'local_timeout: the call settled without an observed response' },
       DEPS,
     );
-    const seededRunId = seeded.id;
+    await server.close();
     app.close();
 
     // PHASE B — RESTART: reopen the database, rebuild the service, sign in
-    // and repeat the GET. The recovery target is STILL visible (durable
-    // state — a restart never assumes the remote settled).
+    // and repeat the GET. The recovery target is STILL visible on the
+    // CANCELLED (non-reviewing) run — durable state; a restart never assumes
+    // the remote settled.
     app = openDatabase({ path: dbPath });
-    const server = await buildServer();
-    const jar = await signIn(server);
-    const detail = await server.inject({
+    const reopened = await buildServer();
+    const reopenedJar = await signIn(reopened);
+    const detail = await reopened.inject({
       method: 'GET',
-      url: `/api/v1/runs/${String(seededRunId)}`,
-      headers: headersWith(jar),
+      url: `/api/v1/runs/${String(seeded.id)}`,
+      headers: headersWith(reopenedJar),
     });
     expect(detail.statusCode).toBe(200);
     const body = detail.json() as {
       run: { state: string };
       reviewerInvocation?: { id: string; status: string };
     };
-    expect(body.run.state).toBe('reviewing');
+    expect(body.run.state).toBe('cancelled');
     expect(body.reviewerInvocation?.id).toBe(seededInvocation.id);
     expect(body.reviewerInvocation?.status).toBe('uncertain');
-    // The bound recovery decision works after the restart; a stale one is
-    // refused (the round-4 binding invariant spans the restart).
-    const stale = await server.inject({
+    // The bound recovery decision works after the restart on the cancelled
+    // run; a stale one is refused (the round-4 binding invariant spans the
+    // restart).
+    const stale = await reopened.inject({
       method: 'POST',
-      url: `/api/v1/runs/${String(seededRunId)}/review/abandon`,
+      url: `/api/v1/runs/${String(seeded.id)}/review/abandon`,
       payload: { reason: 'stale decision after restart', invocationId: randomUUID() },
-      headers: mutationHeaders(jar, randomUUID()),
+      headers: mutationHeaders(reopenedJar, randomUUID()),
     });
     expect(stale.statusCode).toBe(409);
-    const bound = await server.inject({
+    const bound = await reopened.inject({
       method: 'POST',
-      url: `/api/v1/runs/${String(seededRunId)}/review/abandon`,
+      url: `/api/v1/runs/${String(seeded.id)}/review/abandon`,
       payload: {
         reason: 'restart orphan: operator accepted the remote uncertainty',
         invocationId: seededInvocation.id,
       },
-      headers: mutationHeaders(jar, randomUUID()),
+      headers: mutationHeaders(reopenedJar, randomUUID()),
     });
     expect(bound.statusCode).toBe(200);
     expect((bound.json() as { invocation: { status: string } }).invocation.status).toBe(
       'abandoned',
     );
-    // No barrier holder anymore: the field is omitted.
-    const after = await server.inject({
+    // No barrier holder anymore: the field is omitted (cancelled run).
+    const after = await reopened.inject({
       method: 'GET',
-      url: `/api/v1/runs/${String(seededRunId)}`,
-      headers: headersWith(jar),
+      url: `/api/v1/runs/${String(seeded.id)}`,
+      headers: headersWith(reopenedJar),
     });
     expect(after.statusCode).toBe(200);
     expect((after.json() as { reviewerInvocation?: unknown }).reviewerInvocation).toBeUndefined();
-    await server.close();
+    await reopened.close();
   });
 
   it('refuses when no invocation is active (400)', async () => {

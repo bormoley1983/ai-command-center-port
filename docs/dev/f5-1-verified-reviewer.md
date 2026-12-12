@@ -1,13 +1,15 @@
 # F5-1 — Verified read-only reviewer: task record
 
-Status: review round 5 REMEDIATED — the reviewer's round-5 independent
-review (REVIEW_FAILED, request `0e3cc190`, at `fc3dcbb` pre-rebase) returned
-two recovery-boundary findings; both are fixed with acceptance-derived
-regression tests (see "Review round 5 — remediation" below) and re-review is
-requested for the remediated head (the exact SHA is recorded in the
-round-5 re-review request; the branch was rebased onto the relocated
-`develop` before round 5 — pre-rebase SHAs are superseded). Original
-implementation gates were green at
+Status: review round 6 REMEDIATED — the reviewer's round-6 independent
+review (REVIEW_FAILED, request `2438ae56`, at `8a815da`) dispositioned the
+round-5 findings FIXED and all six host QA gates green, but returned one P2
+BLOCKER (the response bound was still not enforced DURING consumption:
+`response.text()` buffered whole bodies and counted UTF-16 code units
+against a BYTE cap) and one non-blocking test gap; both are addressed with
+acceptance-derived regression tests (see "Review round 6 — remediation"
+below) and re-review is requested for the remediated head (the exact SHA is
+recorded in the round-6 re-review request). Original implementation gates
+were green at
 `42339450a84e98c73517e1c021c55b5a6fc34eda` (pre-rebase).
 Session continuity: [f5-session-handoff.md](f5-session-handoff.md).
 Branch: `feat/f5-0-baseline-contracts` (same branch/MR as F5-0 — PR #19 carries the
@@ -632,6 +634,83 @@ visibility problem):
 
 Round-5 gates at the remediated head: see the "Gate evidence" section /
 the round-5 re-review request (the gates re-run per round at the exact head).
+
+## Review round 6 — remediation (request `2438ae56`, verdict at `8a815da`)
+
+The reviewer's round-6 independent QA was fully green outside the sandbox —
+all six host gates PASS at `8a815da` (typecheck/lint/test 1420 passed | 1
+skipped/build/coverage 92 modules ≥90%/e2e 39/format/diff-check) — and the
+round-5 findings were dispositioned FIXED (the timeout, disconnect and
+declared-oversize error cases keep the durable uncertainty barrier; ordinary
+complete error bodies allow a new dispatch; the authenticated run detail
+exposes its barrier holder regardless of state and omits the field when no
+holder exists; the cancelled and paused cases and the stale-decision refusal
+passed). One P2 BLOCKER and one non-blocking test gap remained; both are
+addressed below with acceptance-derived regression tests (TDD: RED confirmed
+first — 4 new behavior tests failed at the pre-fix client for exactly the
+finding's reasons — then green).
+
+**P2 BLOCKER — round 5 extended unbounded response buffering to every
+non-success provider response** (`readBounded` sent non-2xx bodies through
+`response.text()`, which buffers the FULL body before checking the
+JavaScript string length and compares UTF-16 code units against a BYTE cap:
+a streamed body without Content-Length can exceed the 4 MiB cap while the
+request is still open — memory grows throughout the window and only the
+timeout bounds waiting — and a multibyte body can exceed the cap in bytes
+while staying under it in code units. The reviewer's independent
+deterministic fixture on the exact commit's compiled client: a 503 with no
+Content-Length delivered 6,291,456 bytes against the configured 4,194,304-
+byte limit while the call stayed pending; on closing the stream it returned
+the ordinary terminal HTTP 503, since the UTF-8 content decoded to 3,145,728
+code units. The reader behavior pre-dated round 5 for success responses;
+the round-5 delta newly applied it to error responses that formerly skipped
+body buffering):
+
+- The body consumption now uses a SHARED BYTE-COUNTING STREAMING reader for
+  ALL statuses: chunks are counted in exact BYTES (no UTF-16 code-unit
+  drift), and the moment the cap is crossed BEFORE end-of-body the reader
+  FAILS CLOSED — it CANCELS (closes) the local stream and throws the typed
+  payload error marked `response_incomplete` (the dispatch records durable
+  uncertainty; the single-active barrier holds). A body that completes
+  WITHIN the cap is fully consumed (settled — the status decides: the
+  sanitized terminal 401/403/HTTP error or the parsed success). The
+  declared-oversize refusal BEFORE consumption, the composed
+  timeout/caller cancellation signal and the sanitized errors (no body
+  content surfaced anywhere) are retained. The old "fully-read oversize =
+  terminal, no kind" classification is SUBSUMED: any body over the cap now
+  trips the byte counter before end-of-body and fails closed (strictly
+  safer — the bound now limits memory use during consumption, as stated).
+- Tests (RED first): a REAL HTTP provider streaming a 503 with CHUNKED
+  encoding (no Content-Length) — 5 x 1 MiB chunks (5 MiB > the 4 MiB cap)
+  then HOLDING the connection open (the remote keeps processing): the client
+  fails closed on the cap crossing (`response_incomplete`, 'exceeds the
+  bound') well before the call budget while the provider is still
+  processing; the dispatch records `provider_settlement_uncertain` with the
+  cap-crossing classification, the invocation is 'uncertain', no review and
+  no run-state advancement, and redispatch conflicts (the barrier holds). A
+  MULTIBYTE body over the byte cap (1,500,000 '€' characters = 1,500,000
+  code units — under the cap — but 4,500,000 UTF-8 bytes — over the cap)
+  fails closed on BYTES (the old code-unit check would have ACCEPTED it —
+  the reviewer's fixture). A within-bound multibyte completion split across
+  irregular chunk boundaries decodes exactly (the streaming reader's decode
+  path). The stub-based read-failure tests now exercise real erroring body
+  streams.
+
+**Non-blocking test gap — the file-backed restart test reopened a run that
+remained 'reviewing'** (the round-6 review note). The restart test now
+COMBINES public cancellation, restart and recovery in ONE scenario (the
+reviewer's suggestion, which directly verifies the previous round's
+non-reviewing restart case): phase A seeds a file-backed database, drives
+the run to 'reviewing', claims an invocation, CANCELS THE RUN through the
+PUBLIC cancel route (reviewing -> cancelled while the invocation holds the
+barrier) and records the unconfirmed settlement ('uncertain'); phase B
+reopens the database, rebuilds the service and verifies the recovery target
+is STILL visible on the CANCELLED (non-reviewing) run, the bound recovery
+decision works after the restart while a stale decision is refused, and the
+field is omitted once no holder remains.
+
+Round-6 gates at the remediated head: see the "Gate evidence" section /
+the round-6 re-review request (the gates re-run per round at the exact head).
 
 ## Gate evidence
 

@@ -115,13 +115,16 @@ export interface RoleCallDeps {
  * - 'request_failed': any other fetch rejection (network/DNS/etc.) — no
  *   response was observed;
  * - 'response_incomplete': response HEADERS were observed but the body
- *   was NOT fully consumed (the body read failed — network/abort/timeout
- *   — or a declared-oversize body was refused BEFORE consumption). fetch
+ *   was NOT fully consumed within the bound (the body read failed —
+ *   network/abort/timeout/disconnect; a declared-oversize body was refused
+ *   BEFORE consumption; or the byte bound was reached BEFORE end-of-body —
+ *   round 6, P2: the bound is enforced DURING consumption by a byte-counting
+ *   streaming reader, so an over-cap body never buffers unbounded). fetch
  *   resolves on response headers, not body completion: the provider may
  *   still be processing/generating the response, so the outcome is
  *   unconfirmed (round 4, P1 — header receipt is NOT remote settlement).
- * Errors thrown AFTER a fully observed response (auth/HTTP status/parse/
- * schema/post-read size) carry NO kind: the remote settled (the request
+ * Errors thrown AFTER a fully observed, within-bound response (auth/HTTP
+ * status/parse/schema) carry NO kind: the remote settled (the request
  * completed at the protocol level) — terminal failures.
  */
 export type RoleCallFailureKind =
@@ -151,12 +154,26 @@ export function isProviderRole(value: string): value is ProviderRole {
   return (PROVIDER_ROLES as readonly string[]).includes(value);
 }
 
-/** Read a response body with a hard size bound (fail closed).
- *  Round 4 (P1): a DECLARED-oversize body is refused BEFORE consumption —
- *  the provider may still be generating it (header receipt is NOT remote
- *  settlement): the error is marked 'response_incomplete' so the dispatch
- *  records durable uncertainty. A body that was FULLY read but exceeds the
- *  bound is a completed observation (settled -> terminal, no kind). */
+/** Read a response body with a hard BYTE bound enforced DURING consumption
+ *  (fail closed). Round 4 (P1): a DECLARED-oversize body is refused BEFORE
+ *  consumption — the provider may still be generating it (header receipt is
+ *  NOT remote settlement): the error is marked 'response_incomplete' so the
+ *  dispatch records durable uncertainty.
+ *
+ *  Round 6 (P2, request 2438ae56): the bound is enforced with a shared
+ *  BYTE-COUNTING STREAMING reader. The previous `response.text()` path
+ *  buffered the entire body before any size check and compared a JavaScript
+ *  (UTF-16 code unit) length against a BYTE cap — so a streamed body with no
+ *  Content-Length could grow past the cap while the request was still open,
+ *  and a multibyte body could exceed the cap in bytes while staying under it
+ *  in code units. The reader now counts BYTES as they arrive and fails closed
+ *  the moment the cap is crossed BEFORE end-of-body: the local stream is
+ *  CANCELLED (closed) and the error is marked 'response_incomplete' — the
+ *  remote outcome is unconfirmed (the request may still be open), so the
+ *  dispatch records durable uncertainty and the single-active barrier holds.
+ *  A body that completes WITHIN the bound is fully consumed (settled — the
+ *  status decides; terminal, no kind). Byte counting is exact (no UTF-16
+ *  drift): a multibyte body over the bound trips the cap on bytes. */
 async function readBounded(response: Response, maxBytes: number): Promise<string> {
   const declared = response.headers.get('content-length');
   if (declared !== null && Number(declared) > maxBytes) {
@@ -165,11 +182,56 @@ async function readBounded(response: Response, maxBytes: number): Promise<string
     roleCallFailureKinds.set(error, 'response_incomplete');
     throw error;
   }
-  const text = await response.text();
-  if (text.length > maxBytes) {
-    // Fully read (settled) — a terminal observation, no kind.
-    throw providerPayloadError(`response exceeds the ${String(maxBytes)}-byte bound`);
+  const body = response.body;
+  if (body === null) {
+    // No body to consume (e.g. a 204): trivially complete within the bound.
+    return '';
   }
+  const reader = body.getReader();
+  const chunks: Uint8Array[] = [];
+  let totalBytes = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) {
+        break;
+      }
+      if (value === undefined) {
+        continue;
+      }
+      totalBytes += value.byteLength;
+      if (totalBytes > maxBytes) {
+        // Limit reached BEFORE end-of-body: fail closed, CLOSE the local
+        // stream, and mark the outcome incomplete — the remote may still be
+        // generating the response (durable uncertainty; the barrier holds).
+        await reader.cancel().catch(() => {});
+        const error = providerPayloadError(`response exceeds the ${String(maxBytes)}-byte bound`);
+        roleCallFailureKinds.set(error, 'response_incomplete');
+        throw error;
+      }
+      chunks.push(value);
+    }
+  } catch (error) {
+    if (error instanceof Error && error.name === 'ProviderError') {
+      // The typed outcomes keep their classification (declared-oversize /
+      // limit-reached-above — both 'response_incomplete').
+      throw error;
+    }
+    // A failed mid-read (network/abort/timeout/disconnect): close the local
+    // stream and rethrow — callRole classifies it 'response_incomplete'
+    // ('could not be read'): the body was NOT fully consumed, for ANY status.
+    await reader.cancel().catch(() => {});
+    throw error;
+  }
+  // The body completed WITHIN the bound: decode the accumulated bytes
+  // (totalBytes <= maxBytes). Streaming decode preserves multibyte
+  // boundaries across chunk edges.
+  const decoder = new TextDecoder('utf-8');
+  let text = '';
+  for (const chunk of chunks) {
+    text += decoder.decode(chunk, { stream: true });
+  }
+  text += decoder.decode();
   return text;
 }
 
@@ -284,9 +346,10 @@ export async function callRole(
   } catch (error) {
     if (error instanceof Error && error.name === 'ProviderError') {
       // readBounded's typed outcomes keep their own classification:
-      // declared-oversize = 'response_incomplete' (refused BEFORE
-      // consumption — the remote may still be generating it); fully-read-
-      // oversize = a completed observation (settled — no kind).
+      // declared-oversize (refused BEFORE consumption) and limit-reached
+      // BEFORE end-of-body (round 6, P2 — the byte bound is enforced during
+      // consumption) are both marked 'response_incomplete' — the remote
+      // outcome is unconfirmed, so the dispatch records durable uncertainty.
       throw error;
     }
     // Round 4 (P1) + round 5 (P1): the body read FAILED (network/abort/

@@ -1,4 +1,4 @@
-# F5 session handoff — developer role (verified 2026-12-12, post-review-round-5 remediation)
+# F5 session handoff — developer role (verified 2026-12-12, post-review-round-6 remediation)
 
 Authoritative artifact for a fresh F5 developer session. State below was verified
 with commands on 2026-12-12 (not from memory); re-verify with git before acting —
@@ -6,24 +6,23 @@ this file can go stale relative to disk.
 
 ## Confirmed next task
 
-**F5-1 review round 5 is REMEDIATED; an independent re-review (REVIEW_REQUEST)
-of the exact remediated head is pending with the reviewer (t14).** Round 5
-(request `0e3cc190`, verdict at `fc3dcbb` pre-rebase) came back REVIEW_FAILED
-with the reviewer's own QA fully green outside the sandbox — two
-recovery-boundary findings; the reviewer's ADVISORY (request `9d6d2132`,
-ANSWER) supplied the fix approach (explicitly not implementation approval).
-Both are fixed with acceptance-derived regression tests (see
-`docs/dev/f5-1-verified-reviewer.md`, "Review round 5 — remediation"):
-P1 (non-success HTTP headers treated as fully observed responses — `callRole`
-now routes ALL statuses through the same bounded body consumption; an
-unconsumed error body is `response_incomplete` -> durable uncertainty;
-complete error bodies stay terminal) and P2 (the run detail exposes the
-barrier-holding invocation regardless of run state — cancelled/paused/restart
-visibility with the bound recovery decision).
+**F5-1 review round 6 is REMEDIATED; an independent re-review (REVIEW_REQUEST)
+of the exact remediated head is pending with the reviewer (t14).** Round 6
+(request `2438ae56`, verdict at `8a815da`) dispositioned the round-5 findings
+FIXED with all six host QA gates green, but returned one P2 BLOCKER — the
+response bound was not enforced DURING consumption (`response.text()`
+buffered whole bodies and counted UTF-16 code units against a BYTE cap; a
+streamed non-2xx body without Content-Length could exceed the 4 MiB cap
+while the request was still open) — and one non-blocking test gap. Both are
+addressed (see `docs/dev/f5-1-verified-reviewer.md`, "Review round 6 —
+remediation"): a shared byte-counting STREAMING reader fails closed (cancels
+the local stream, `response_incomplete`) on cap-crossing before end-of-body
+for ANY status, with regression tests for the reviewer's two named scenarios;
+the restart test now combines public cancellation + restart + recovery.
 
 What the next session does, in order:
 
-1. **Consume the round-5 re-review event** (mailbox, request id in
+1. **Consume the round-6 re-review event** (mailbox, request id in
    `developer-review-journal.jsonl`): REVIEW_FAILED → remediate per the
    findings, rerun the affected gates, push, request a new review of the new
    exact SHA. REVIEW_PASSED (with QA evidence) → F5-1 is approved for its SHA;
@@ -42,12 +41,12 @@ What the next session does, in order:
    (`developer-review-journal.jsonl`) and the reviewer's live state before any
    new send; never resend an uncertain delivery.
 
-## Verified state (2026-12-12, post-round-5 remediation)
+## Verified state (2026-12-12, post-round-6 remediation)
 
 - Worktree: `D:\DEV\ai-command-center-port\workflows\f5` (RELOCATED — PR #22
   moved task worktrees to the Git-ignored `workflows/` folder; the old
   `D:\DEV\ai-command-center-port-f5` path NO LONGER EXISTS), branch
-  `feat/f5-0-baseline-contracts`. HEAD is the round-5 remediation commit
+  `feat/f5-0-baseline-contracts`. HEAD is the round-6 remediation commit
   (code + regression tests + task-documentation updates); check
   `git rev-parse HEAD` / `git log` for the exact current head. HEAD ==
   `origin/feat/f5-0-baseline-contracts` after the push, working tree clean.
@@ -63,8 +62,9 @@ What the next session does, in order:
   ancestor; plan file `docs/first-deliverable-pack/f5-development-plan.md`
   identical at both refs.
 - Gates at the round-4 head (pre-rebase `fc3dcbb`, reviewer-verified): all
-  six gates PASS. Round-5 gates at the new remediated head: recorded in the
-  round-5 re-review request and the task record.
+  six gates PASS. Round-5 head (`8a815da`, reviewer-verified): all six host
+  gates PASS. Round-6 gates at the new remediated head: recorded in the
+  round-6 re-review request and the task record.
 - Main checkout `D:\DEV\ai-command-center-port` sits on a docs branch —
   do not touch it; all F5 work happens in the `workflows/f5` worktree.
 
@@ -181,6 +181,22 @@ What the next session does, in order:
   anonymous-401 tests (`tests/unit/provider-client.test.ts`,
   `tests/integration/review-dispatch.test.ts`,
   `tests/integration/command-routes.test.ts`).
+- **Review round 6 remediation (do not rebuild):** the response byte bound
+  is enforced DURING consumption — `readBounded` (`src/server/provider/client.ts`)
+  now reads the response through a shared BYTE-COUNTING STREAMING reader for
+  ALL statuses: chunks counted in exact bytes (no UTF-16 code-unit drift),
+  cap-crossing BEFORE end-of-body fails closed (the local stream is CANCELLED,
+  the typed payload error is marked `response_incomplete` -> durable
+  uncertainty / barrier); a within-bound body completes (settled — the status
+  decides); the declared-oversize refusal, the composed timeout/caller signal
+  and the sanitized errors are retained; the old "fully-read oversize =
+  terminal" classification is subsumed (any over-cap body trips the counter
+  before end-of-body). Tests: real streamed chunked 503 (no Content-Length)
+  crossing the cap while the provider holds the connection open -> cap-crossing
+  durable uncertainty + barrier holds; a multibyte body over the byte cap
+  (code units under it) fails closed on bytes; within-bound multibyte decode
+  across chunk edges; the restart test combines public cancellation + restart
+  + recovery on a cancelled (non-reviewing) run.
 
 ## Gaps and their resolutions (do not reopen without cause)
 
@@ -266,11 +282,13 @@ maxRetries: 10, retryDelay: 200 })` (a dying child briefly holds its CWD
   REVIEW_REQUEST @ fc3dcbb → REVIEW_FAILED, P1 non-success headers treated as
   complete / P2 recovery target hidden when the run leaves reviewing),
   round-5 remediation assistance (9d6d2132 → ANSWER advisory), round-5
-  remediation re-review (pending at the round-5 head — the request id is
-  recorded in `developer-review-journal.jsonl`). NOTE: pre-rebase SHAs in
-  this history are historical (the branch was rebased onto the relocated
-  develop before round 5); the 2026-12-12 session-resume reconciliation
-  records are in `developer-review-journal.jsonl`.
+  remediation re-review (2438ae56 REVIEW_REQUEST @ 8a815da → REVIEW_FAILED,
+  P2 the bound not enforced during consumption + a non-blocking restart
+  test gap), round-6 remediation re-review (pending at the round-6 head —
+  the request id is recorded in `developer-review-journal.jsonl`). NOTE:
+  pre-rebase SHAs in this history are historical (the branch was rebased
+  onto the relocated develop before round 5); the 2026-12-12 session-resume
+  reconciliation records are in `developer-review-journal.jsonl`.
 
 ## User working style
 
