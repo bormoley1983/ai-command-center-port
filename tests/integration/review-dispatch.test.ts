@@ -603,7 +603,12 @@ describe('dispatchReviewerReview — fail-closed gates (G5)', () => {
     const result = await dispatchReviewerReview(app, runId, {}, DEPS);
 
     expect(result.status).toBe('failed');
-    expect(['provider_error', 'capability_denied']).toContain(result.invocation.failureCode);
+    // Round-1 P2-5 (request 4243d52a): an unreachable endpoint fails the
+    // REACHABILITY probe check — the transient infrastructure outage the
+    // reviewer retry window exists for (D3: connection/timeout) -> the
+    // retryable `probe_error` (never a permanent `provider_error` a retry
+    // must not chase, never an invented capability claim).
+    expect(result.invocation.failureCode).toBe('probe_error');
     expect(getRun(app, runId)?.state).toBe('reviewing');
     expect(listReviews(app, listProposals(app, { runId })[0]!.id)).toHaveLength(0);
   });
@@ -3726,7 +3731,7 @@ describe('P1 round 3 coverage — the remaining fail-closed edges', () => {
     expect(result.status).toBe('failed');
     expect(result.applied).toBe(false);
     expect(result.invocation.status).toBe('failed');
-    expect(result.failureCode).toBe('provider_error');
+    expect(result.failureCode).toBe('provider_transient');
     expect(result.invocation.failureReason).toContain('HTTP 500');
     expect(getRun(app, runId)?.state).toBe('reviewing');
     expect(listProposals(app, { runId }).every((p) => listReviews(app, p.id).length === 0)).toBe(
@@ -3956,7 +3961,7 @@ describe('P1 round 4 — an interrupted response body never releases the barrier
 
     expect(result.status).toBe('failed');
     expect(result.invocation.status).toBe('failed');
-    expect(result.failureCode).toBe('provider_error');
+    expect(result.failureCode).toBe('provider_transient');
     expect(result.invocation.failureReason).toContain('HTTP 503');
     // The run stays usable: a fresh dispatch is allowed immediately.
     const retry = await dispatchReviewerReview(app, runId, {}, DEPS);
@@ -4127,7 +4132,7 @@ describe('P1 round 5 — non-success statuses: headers alone are never completio
 
       expect(result.status).toBe('failed');
       expect(result.invocation.status).toBe('failed');
-      expect(result.failureCode).toBe('provider_error');
+      expect(result.failureCode).toBe('provider_transient');
       expect(result.invocation.failureReason).toContain('HTTP 503');
       expect(delayed.requestCount()).toBe(1);
       // The run stays usable: a fresh dispatch is allowed immediately.

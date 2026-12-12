@@ -119,6 +119,21 @@ requested) and the proposal identity (run/proposal/digest/plan revision) —
 a route that became impermissible or a proposal that moved on converts the
 scheduled attempt into the ACTIONABLE PAUSE (D4), never a silent switch.
 
+**Round-1 refinement (request `4243d52a`, P2-5):** F5-1 recorded
+`provider_error` for EVERY fully observed response failure — transient 5xx
+and permanent 401/403/other-4xx/invalid-envelope alike — so the scheduler
+could consume the retry budget and fall back on a PERMANENT rejection. The
+retryable set is now narrowed to the transient infrastructure outages only:
+fully observed 408/429/5xx are recorded as the retryable `provider_transient`
+(the client marks them via an observed-response disposition); permanent
+observed rejections (401/403 auth, other 4xx, invalid JSON/envelope) stay the
+NON-retryable `provider_error`; a probe REACHABILITY failure (connection
+refused / timeout — the connection/timeout outage this section retries) is the
+retryable `probe_error`. Durable uncertainty for incomplete responses
+(`provider_settlement_uncertain`) is unchanged (pause with evidence, never a
+blind replay). The retryable set is exactly
+`provider_transient` / `transmission`-class / `probe_error`.
+
 ### D4 — Ordered fallback + actionable pause
 
 After the retry window is exhausted (attempts 1–3 failed), a FALLBACK
@@ -196,7 +211,8 @@ infrastructure outages.
       Gates green (test 1533 passed | 1 skipped; coverage 98/98 ≥90%; e2e
       39). The store is fake-clock testable (the caller owns
       `nextAttemptAt`).
-- [x] **Slice 2 DONE** (part 1: commit `c26f7e3`; part 2: this commit):
+- [x] **Slice 2 DONE** (part 1: commit `c26f7e3`; part 2: commit `9805272`,
+      remediated in the round-1 review below):
       - **Part 1 — the retry config** `review/retry-policy.ts`: the typed,
         injectable `ReviewerOutageConfig` (ADR 0008 shipped defaults
         `[5,15,30]`s + `60`s), `normalizeOutageConfig` (fail-closed
@@ -235,12 +251,54 @@ infrastructure outages.
         fallback SCHEDULE is persisted durably here; a due FALLBACK is left
         PENDING (never silently mis-dispatched to the current route) until
         that step lands.
-      - Gates at the part-2 head: typecheck/lint/build/format PASS; test
-        1563 passed | 1 skipped; coverage all 100 production modules ≥90%
-        (per module); e2e 13 passed (chromium).
+      - Gates at the part-2 head (`9805272`): typecheck/lint/build/format
+        PASS; test 1563 passed | 1 skipped; coverage all 100 production
+        modules ≥90% (per module); e2e 13 passed (chromium).
+      - **Review round 1** (request `4243d52a`, reviewer Codex `t20`) →
+        **REVIEW_FAILED** (1×P1 + 5×P2 + 1×P3). Remediated TDD in this
+        commit:
+        - **P1 — the chain BINDS the failed invocation + its policy**: the
+          schedule now records the failed invocation's id, proposal
+          identity, recorded route, claim-time settings revision and the
+          dispatch's local-only constraint (migration **v20** adds the
+          `local_only` column). A retry re-dispatch carries the bound
+          local-only constraint into the F5-1 gate; a settings-revision
+          drift pauses actionably. A local-only call can never silently
+          move to a changed/cloud destination, and an old attempt can never
+          seed a retry for a new proposal.
+        - **P2-1 — batch robustness**: one schedule's pre-transmission
+          typed 409 (the single-active barrier — e.g. a manual review
+          invocation active) settles that row `expired` and the BATCH
+          CONTINUES (the per-row guard); an unexpected storage error
+          propagates (never misreported as a concurrency expiry).
+        - **P2-2 — drift pauses actionably**: a candidate change / settings
+          removal / settings-revision drift while the run still owns the
+          outage settles the row AND applies the D3 actionable pause (a
+          `reviewer_outage` flow issue + the plan-approval resume surface)
+          — never a silent outage end, with zero provider sends for the
+          stale attempt.
+        - **P2-3 — atomic settle + continuation**: the local settlement,
+          the chained schedule or pause and their events commit as ONE
+          transaction (an injected write failure rolls the whole unit back
+          — no partial outcome, no settled-without-continuation row, no
+          partial exhaustion issue/event).
+        - **P2-4 — cancelled rows preserved**: a concurrently CANCELLED
+          schedule stays terminal at settlement (no throw, no chaining).
+        - **P2-5 — retryability narrowed** (see the D3 refinement): only
+          transient observed failures chain; permanent rejections never
+          consume the retry budget.
+        - **P3 — one ordered eligible list**: the fallback availability
+          count and the route selection consume the SAME ordered
+          eligible-alternative list (the fallback targets the first
+          CONFIGURED alternative, never a stale leading alias).
+      - Gates at the round-1 remediation head: typecheck/lint/build/
+        format:check PASS; test 1571 passed | 1 skipped; coverage all 101
+        production modules ≥90% (per module). The redundant dispatch-conflict
+        handler was consolidated into the per-row batch guard (identical
+        outcome), keeping retry-dispatch.ts branches ≥90%.
 - [ ] **Slice 3**: dispatch integration (schedule a retry on a RETRYABLE
-      failure — `provider_error`/transmission/`probe_error`; leave state on
-      a non-retryable failure) + ordered fallback to the next eligible
+      failure — `provider_transient`/transmission/`probe_error`; leave state
+      on a non-retryable failure) + ordered fallback to the next eligible
       `reviewerAlternatives` candidate + the actionable pause
       (`reviewer_outage` flow issue) on impermissible/exhausted fallback.
 - [ ] **Slice 4**: cancellation integration (cancel pending schedules +

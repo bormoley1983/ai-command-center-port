@@ -61,6 +61,12 @@ export interface RetryScheduleRecord {
   routeModel: string;
   routeClassification: string;
   operatorConfirmedLocal: boolean;
+  /**
+   * The dispatch's local-only constraint (round-1 P1): a retry/fallback
+   * re-dispatch carries it through to the F5-1 local-only gate — the
+   * constraint survives the outage chain.
+   */
+  localOnly: boolean;
   settingsRevision: number;
   /** Epoch milliseconds at which the attempt becomes due (the caller owns the clock). */
   nextAttemptAt: number;
@@ -91,6 +97,8 @@ export interface ScheduleRetryInput {
   routeModel: string;
   routeClassification: string;
   operatorConfirmedLocal: boolean;
+  /** The dispatch's local-only constraint (round-1 P1) — carried through the retry chain. */
+  localOnly?: boolean;
   settingsRevision: number;
   nextAttemptAt: number;
   failureCode?: string;
@@ -110,6 +118,7 @@ interface RetryScheduleRow {
   routeModel: string;
   routeClassification: string;
   operatorConfirmedLocal: number;
+  localOnly: number;
   settingsRevision: number;
   nextAttemptAt: number;
   status: string;
@@ -127,6 +136,7 @@ const RETRY_SCHEDULE_SELECT = `
          route_alias AS routeAlias, route_model AS routeModel,
          route_classification AS routeClassification,
          operator_confirmed_local AS operatorConfirmedLocal,
+         local_only AS localOnly,
          settings_revision AS settingsRevision,
          next_attempt_at AS nextAttemptAt, status, failure_code AS failureCode,
          created_at AS createdAt, updated_at AS updatedAt, settled_at AS settledAt
@@ -149,6 +159,7 @@ function rowToRecord(row: RetryScheduleRow): RetryScheduleRecord {
     routeModel: row.routeModel,
     routeClassification: row.routeClassification,
     operatorConfirmedLocal: row.operatorConfirmedLocal === 1,
+    localOnly: row.localOnly === 1,
     settingsRevision: row.settingsRevision,
     nextAttemptAt: row.nextAttemptAt,
     status: row.status as RetryScheduleStatus,
@@ -207,9 +218,9 @@ export function scheduleRetry(
         `INSERT INTO reviewer_retry_schedule
            (run_id, proposal_id, proposal_digest, plan_revision_id, role,
             failed_invocation_id, attempt_number, phase, route_alias, route_model,
-            route_classification, operator_confirmed_local, settings_revision,
+            route_classification, operator_confirmed_local, local_only, settings_revision,
             next_attempt_at, status, failure_code, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'scheduled', ?, ?, ?)`,
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'scheduled', ?, ?, ?)`,
       )
       .run(
         input.runId,
@@ -224,6 +235,7 @@ export function scheduleRetry(
         input.routeModel,
         input.routeClassification,
         input.operatorConfirmedLocal ? 1 : 0,
+        input.localOnly === true ? 1 : 0,
         input.settingsRevision,
         input.nextAttemptAt,
         input.failureCode ?? null,

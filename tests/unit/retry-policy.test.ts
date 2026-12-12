@@ -30,13 +30,17 @@ describe('retry policy — config + classification', () => {
     for (const code of RETRYABLE_OUTAGE_CODES) {
       expect(isRetryableOutageCode(code)).toBe(true);
     }
-    // Terminal / non-outage codes are NEVER retried.
+    // Terminal / non-outage codes are NEVER retried. Round-1 P2-5:
+    // `provider_error` (fully observed 401/403 auth, other 4xx, invalid
+    // JSON/envelope) is a PERMANENT rejection — the retryable set carries
+    // only the transient observed failures (`provider_transient`).
     for (const code of [
       'stale',
       'stale_candidate',
       'capability_denied',
       'cancelled_during_call',
       'provider_settlement_uncertain',
+      'provider_error',
       'settings_drifted',
       'policy_revoked',
       'invalid_output',
