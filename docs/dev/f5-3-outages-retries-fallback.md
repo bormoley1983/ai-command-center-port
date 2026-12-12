@@ -196,25 +196,48 @@ infrastructure outages.
       Gates green (test 1533 passed | 1 skipped; coverage 98/98 ≥90%; e2e
       39). The store is fake-clock testable (the caller owns
       `nextAttemptAt`).
-- [~] **Slice 2 (part 1 — the retry config) DONE**: `review/retry-policy.ts`
-      — the typed, injectable `ReviewerOutageConfig` (ADR 0008 shipped
-      defaults `[5,15,30]`s + `60`s), `normalizeOutageConfig` (fail-closed
-      validation), the retryable-outage classification
-      (`provider_error`/`transmission`/`probe_error` — never
-      stale/capability/cancelled/uncertain/gate codes), and the PURE
-      `decideOutageSchedule` decision (retry window → single fallback to the
-      next eligible route → exhaustion). 9 unit tests; gates green (coverage
-      99/99 ≥90%). **Slice 2 (part 2 — `processDueRetries`) NEXT**: the
-      scheduler core (select due → recheck policy + proposal identity →
-      claim a NEW F5-1 invocation for the scheduled route → dispatch →
-      settle atomically). DESIGN NOTE for part 2: `dispatchReviewerReview`
-      targets the CURRENT reviewer route (`resolveModelRouteForRole`), so a
-      same-route RETRY re-dispatches via it directly, but a FALLBACK to an
-      alternative route needs route-targeted dispatch — either a
-      `targetRoute` extension on the dispatch input or a route-targeted
-      claim+call path in the scheduler. The fallback route targeting is the
-      substantive part of part 2; the retry (same-route) path reuses the
-      existing dispatch.
+- [x] **Slice 2 DONE** (part 1: commit `c26f7e3`; part 2: this commit):
+      - **Part 1 — the retry config** `review/retry-policy.ts`: the typed,
+        injectable `ReviewerOutageConfig` (ADR 0008 shipped defaults
+        `[5,15,30]`s + `60`s), `normalizeOutageConfig` (fail-closed
+        validation), the retryable-outage classification
+        (`provider_error`/`transmission`/`probe_error` — never
+        stale/capability/cancelled/uncertain/gate codes), and the PURE
+        `decideOutageSchedule` decision (retry window → single fallback to
+        the next eligible route → exhaustion). 9 unit tests.
+      - **Part 2 — the scheduler core + the chaining hook**
+        `review/retry-dispatch.ts` + `tests/integration/retry-dispatch.test.ts`
+        (21 tests): `processDueRetries` (select due → claim the schedule
+        ATOMICALLY FIRST → recheck the run state + the proposal identity +
+        the settings revision → re-dispatch the reviewer through the
+        existing F5-1 `dispatchReviewerReview` → settle + chain) and
+        `scheduleNextOutageAttempt` (a retryable outage → the persisted
+        retry/fallback schedule or the ACTIONABLE PAUSE: a `reviewer_outage`
+        flow issue + the run pauses at the plan-approval resume surface; a
+        non-retryable failure is a no-op). Fail-closed: a stale schedule
+        (run left reviewing / candidate changed / settings removed or
+        drifted) settles `expired`; a concurrent-pass claim refusal skips
+        (never double-dispatches); a `not-applied` re-dispatch expires
+        WITHOUT chaining (the F5-1 barrier + recovery own it — never a blind
+        replay). The mid-call-cancellation and concurrent-claim tests use
+        the repo's established gatedFetch / vi.mock pass-through patterns.
+        Coverage at the part-2 head: lines 99.5%, branches 94.4% — the 4
+        remaining uncovered branch paths are defensive fallbacks provably
+        unreachable through the validated settings write path (the
+        alternatives/index fallback, the run-undefined stateVersion default,
+        and the two always-set `failureReason` fallbacks).
+      - **Route-targeted FALLBACK re-dispatch — the focused follow-up**
+        (design note carried forward): `dispatchReviewerReview` targets the
+        CURRENT resolved reviewer route, so a same-route RETRY re-dispatches
+        through it directly; a FALLBACK to an alternative route needs
+        route-targeted dispatch (a `targetRoute` extension on the dispatch
+        input / `callRole`, or a route-targeted claim+call path). The
+        fallback SCHEDULE is persisted durably here; a due FALLBACK is left
+        PENDING (never silently mis-dispatched to the current route) until
+        that step lands.
+      - Gates at the part-2 head: typecheck/lint/build/format PASS; test
+        1563 passed | 1 skipped; coverage all 100 production modules ≥90%
+        (per module); e2e 13 passed (chromium).
 - [ ] **Slice 3**: dispatch integration (schedule a retry on a RETRYABLE
       failure — `provider_error`/transmission/`probe_error`; leave state on
       a non-retryable failure) + ordered fallback to the next eligible
