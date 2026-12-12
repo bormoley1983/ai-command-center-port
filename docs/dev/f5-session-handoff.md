@@ -23,32 +23,50 @@ results at the exact head).
 independent byte-boundary probe; no open findings). PR #19 remains OPEN and
 UNMERGED — the merge is the human operator's action; never merge it yourself.
 
-**F5-2 (Corrections, cycle limits and user decisions) is IMPLEMENTED —
-round-1 review (request `c601cdb0`) returned REVIEW_FAILED (2 P1 + 3 P2);
-all five findings are REMEDIATED (TDD) and the round-2 re-review is
-requested at the remediation head** (the exact SHA + the complete gate
-evidence are in the round-2 review request; the request id is recorded in
-`developer-review-journal.jsonl`). Task record:
-[f5-2-corrections-cycles.md](f5-2-corrections-cycles.md) (scope, design
-decisions D1-D8, acceptance map, implementation status, round-2
-remediation). Consume the reviewer's decision through the mailbox under the
-read-only protocol below; remediate findings if any (TDD), then continue
-F5-3 … F5-6 on the same branch/MR, then F5-7 (integration/evidence — the
-FINAL head, including task-documentation updates, must receive independent
-review and QA before the whole assignment is reported ready for human
-approval).
+**F5-2 (Corrections, cycle limits and user decisions) is APPROVED:
+REVIEW_PASSED at `3b9584596e6f3c5526d67e379e8865403e26e381`** (round-5
+re-review, request `3f321d55`; qa PASS 9 checks, 0 findings; every finding
+across rounds 1–5 — `c601cdb0`, `89525cd8`, `a5fae831`, `ce85f8ce`,
+`3f321d55` — was remediated TDD; Hermes supplied all QA, the read-only
+protocol held). The approval is recorded (task record
+[f5-2-corrections-cycles.md](f5-2-corrections-cycles.md) + status.md) and
+the docs checkpoint is committed. PR #19 remains OPEN and UNMERGED — the
+merge is the human operator's action; never merge it yourself.
+
+**F5-3 (Reviewer outage and fallback) is SCOPPED + design settled** — task
+record [f5-3-outages-retries-fallback.md](f5-3-outages-retries-fallback.md)
+(scope, design decisions D1-D6, acceptance map, implementation plan). Key
+decisions: retry/fallback settings persist in the SERVICE-WIDE provider
+settings singleton (resolves ADR 0008's deferred storage question — the
+fallback destinations `reviewerAlternatives` already live there); a
+persisted `reviewer_retry_schedule` (migration v19) + a
+`processDueRetries(app, now, deps)` scheduler core driven by an advancable
+fake clock (restart-safe, deterministic); retries ONLY the retryable
+infrastructure outages F5-1 already classifies (`provider_error` /
+transmission / `probe_error` — never `stale` / `capability_denied` /
+`cancelled` / durable uncertainty); ordered fallback to the next ELIGIBLE
+`reviewerAlternatives` candidate with a policy recheck at dispatch, else an
+ACTIONABLE PAUSE (a `reviewer_outage` flow issue on the F5-2 `flow_issues`
+table); cancellation stops future retries + refuses late responses; NO
+silent quota; provider failure stays distinct from findings.
 
 What the next session does, in order:
 
-1. **Consume the F5-2 review decision** (mailbox + journal): REVIEW_PASSED
-   → record the approval (task record + status.md) and start F5-3
-   (Reviewer outage and fallback — retry/fallback scheduling per ADR 0008:
-   retries 5/15/30 s then fallback 60 s, configurable; fake-clock
-   scheduling tests; the advancable fake-clock fixture is F5-3's per the
-   F5-0 fixture inventory). REVIEW_FAILED → remediate per the findings
-   (TDD), rerun the affected gates, push, request a new review of the new
-   exact SHA.
-2. **If no reviewer event arrives:** reconstruct from the mailbox journal
+1. **Implement F5-3 per the task record** (TDD, red-green): migration v19
+   (`reviewer_retry_schedule` + the partial unique index) + the provider
+   settings retry config (defaults `[5,15,30]` + `60`); the retry-schedule
+   store + `processDueRetries`; dispatch integration (schedule a retry on a
+   retryable failure, leave state on a non-retryable one); cancellation +
+   late-response refusal; the restart tick; the advancable fake-clock
+   fixture (F5-0 section 7, shared with F5-2/F5-4); the acceptance tests per
+   the task record's mapping. Then the full gates (typecheck/lint/build/
+   format/test/coverage ≥90% per module/e2e), commit + push, and request the
+   review of the new exact SHA under the read-only protocol below.
+2. **Then F5-4 … F5-6 on the same branch/MR, then F5-7** (integration/
+   evidence — the FINAL head, including task-documentation updates, must
+   receive independent review and QA before the whole assignment is reported
+   ready for human approval).
+3. **If no reviewer event arrives:** reconstruct from the mailbox journal
    (`developer-review-journal.jsonl`) and the reviewer's live state before
    any new send; never resend an uncertain delivery.
 
