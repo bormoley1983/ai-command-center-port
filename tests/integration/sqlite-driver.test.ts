@@ -153,9 +153,10 @@ describe('migration runner', () => {
     // + reviewer-invocations (v15, F5-1)
     // + reviewer-cancellation (v16, F5-1 review round 2)
     // + reviewer-uncertain (v17, F5-1 review round 3)
-    // + cycle-controls (v18, F5-2).
+    // + cycle-controls (v18, F5-2)
+    // + retry-schedule (v19, F5-3).
     // Order and identity:
-    expect(result.applied).toHaveLength(18);
+    expect(result.applied).toHaveLength(19);
     expect(result.applied[0]!.version).toBe(1);
     expect(result.applied[0]!.name).toBe('baseline');
     expect(result.applied[1]!.version).toBe(2);
@@ -192,14 +193,16 @@ describe('migration runner', () => {
     expect(result.applied[16]!.name).toBe('reviewer-uncertain');
     expect(result.applied[17]!.version).toBe(18);
     expect(result.applied[17]!.name).toBe('cycle-controls');
-    expect(appliedMigrations(app)).toHaveLength(18);
+    expect(result.applied[18]!.version).toBe(19);
+    expect(result.applied[18]!.name).toBe('retry-schedule');
+    expect(appliedMigrations(app)).toHaveLength(19);
     // Baseline side effect visible; the latest migration keeps the marker
-    // truthful (bumps it to '18') so it never disagrees with
+    // truthful (bumps it to '19') so it never disagrees with
     // schema_migrations.
     const meta = app
       .statement<{ value: string }>("SELECT value FROM app_meta WHERE key = 'schema_version'")
       .get()!;
-    expect(meta.value).toBe('18');
+    expect(meta.value).toBe('19');
   });
 
   it('is idempotent: re-running skips applied migrations', () => {
@@ -207,7 +210,7 @@ describe('migration runner', () => {
     runMigrations(app, allMigrations);
     const second = runMigrations(app, allMigrations);
     expect(second.applied).toHaveLength(0);
-    expect(second.skipped).toBe(18);
+    expect(second.skipped).toBe(19);
   });
 
   it('rolls back a failing migration completely and reports identity', () => {
@@ -349,9 +352,10 @@ describe('backup and restore', () => {
     // + proposals + reservation-owner + grant-claims + grant-binding +
     // command-approvals + command-approval-revision +
     // command-approval-granted-decision + reviewer-invocations +
-    // reviewer-cancellation + reviewer-uncertain + cycle-controls).
+    // reviewer-cancellation + reviewer-uncertain + cycle-controls +
+    // retry-schedule).
     expect(appliedMigrations(restored).map((r) => r.version)).toEqual([
-      1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18,
+      1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19,
     ]);
   });
 

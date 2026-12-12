@@ -25,6 +25,7 @@ import { reservationOwnerMigration } from './migrations-reservation-owner.js';
 import { reviewerInvocationsMigration } from './migrations-reviewer-invocations.js';
 import { reviewerCancellationMigration } from './migrations-reviewer-cancellation.js';
 import { reviewerUncertainMigration } from './migrations-reviewer-uncertain.js';
+import { retryScheduleMigration } from './migrations-retry-schedule.js';
 import { runsMigration } from './migrations-runs.js';
 import { workspaceMigration } from './migrations-workspace.js';
 
@@ -63,4 +64,5 @@ export const allMigrations: readonly Migration[] = [
   reviewerCancellationMigration,
   reviewerUncertainMigration,
   cycleControlsMigration,
+  retryScheduleMigration,
 ];

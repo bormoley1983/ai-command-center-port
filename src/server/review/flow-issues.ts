@@ -26,7 +26,7 @@ import { appendEvent } from '../board/events.js';
 import { invalidFlowIssueError } from './errors.js';
 
 /** The application-level closed type vocabulary (F5-2 owns the first). */
-export const FLOW_ISSUE_TYPES = ['extended_review_cycle'] as const;
+export const FLOW_ISSUE_TYPES = ['extended_review_cycle', 'reviewer_outage'] as const;
 export type FlowIssueType = (typeof FLOW_ISSUE_TYPES)[number];
 
 export const FLOW_ISSUE_STATUSES = ['open', 'resolved'] as const;
