@@ -347,3 +347,59 @@ reviewer's required command
 (`npm run test -- tests/integration/fix-cycle-diff.test.ts
 tests/integration/cycle-decisions.test.ts tests/integration/command-routes.test.ts`)
 → **106 passed**.
+
+## Review round 4 — remediation (request `a5fae831`, verdict at `d7ac6ad`)
+
+The round-3 review (read-only protocol) returned **REVIEW_FAILED** with
+3 P2s — and confirmed the round-2 findings fixed + all nine QA gates PASS
+(no reviewer QA was run; the protocol held). All three findings
+remediated TDD (new regression file
+`tests/integration/f5-round3-regressions.test.ts`):
+
+- **P2-1 — legacy cap evidence could come from a different pause**
+  (`cycle-decisions.ts`). `hasLegacyCapTransitionEvidence` accepted ANY
+  historical cap transition (to=paused + the cap phrase) without inspecting
+  the source state, resume state, or version — a markerless run with an
+  older cap event and a later eligible pause could gain Continue/Reject.
+  Fix: the legacy evidence is now bound to the transition that produced the
+  CURRENT pause version and validated against the genuine legacy shape
+  (`from='reviewing'`, `resumeState='awaiting_plan_approval'`,
+  `stateVersion === run.stateVersion`, recognized cap reason). The
+  classification is restructured to "positive cap provenance for the
+  CURRENT pause": a marker bound to the active pause OR legacy evidence
+  bound to the current pause version. A persisted marker lacking
+  `pausedAtVersion` (a prior-revision record) never binds on its own — it
+  qualifies ONLY through the same current-pause evidence. Covered: a
+  genuine legacy cap pause qualifies; an earlier pause's cap event never
+  authorizes a later eligible pause (the reviewer's scenario); an
+  unversioned marker qualifies only via current-pause evidence.
+- **P2-2 — the bounded reader followed filesystem links + never required a
+  regular file** (`content-store.ts`). Fix: the guarded-open pattern
+  (the repository's path-guard containment) applied to the content store —
+  the final component is lstat-checked and symbolic links / reparse points
+  (node reports Windows junctions as symlinks) and non-regular files are
+  REFUSED; the opened handle is then verified against the lstat identity
+  (dev/ino) so a path swap between the check and the open is refused (no
+  check-then-open race); reads go only through the verified handle.
+  Covered: a regular in-store object still succeeds; a benign
+  matching-digest out-of-store alias (symlink, or a Windows junction —
+  created without elevation and reported by node as a symlink) is refused;
+  a non-regular file (a directory at the digest path) is refused.
+  PLATFORM LIMITATION: file symlinks need elevation/developer mode on this
+  Windows host (EPERM); the junction path exercises the same
+  `isSymbolicLink` refusal branch here, and Linux CI exercises real symlinks.
+- **P2-3 — the typed worker diff client promised fields the server no
+  longer returns** (`runs-api.ts`). `FixDiffEntry` still required
+  `baseTruncated`/`proposedTruncated` (the server now omits both) and
+  `FixCycleDiff` omitted `entriesTruncated` (the proposal-level marker the
+  server sends). Fix: the client contract now matches the server — the side
+  truncation markers are removed and `entriesTruncated` is added. Covered:
+  the client wrapper consumes `entriesTruncated` + an unavailable side
+  through the published `getFixCycleDiff`, and a type-level guard fails to
+  compile if the contract drifts.
+
+Gates at the round-4 head (Hermes-run, per protocol): typecheck / lint /
+build / format:check PASS; test 72 files **1511 passed | 1 skipped**;
+coverage **all 96 production modules ≥90%**; e2e **39 passed**; the
+reviewer's required command + the client-contract regressions → **46
+passed**.
