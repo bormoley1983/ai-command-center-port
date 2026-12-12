@@ -1,25 +1,29 @@
-# F5 session handoff — developer role (verified 2026-12-11, updated post-review-round-4)
+# F5 session handoff — developer role (verified 2026-12-12, post-review-round-5 remediation)
 
 Authoritative artifact for a fresh F5 developer session. State below was verified
-with commands on 2026-12-11 (not from memory); re-verify with git before acting —
+with commands on 2026-12-12 (not from memory); re-verify with git before acting —
 this file can go stale relative to disk.
 
 ## Confirmed next task
 
-**F5-1 review round 4 is REMEDIATED; an independent re-review (REVIEW_REQUEST) of
-the exact remediated head is pending with the reviewer (t14).** Round 4
-(request `29b2df75`, at `5da0c5d`) came back REVIEW_FAILED with the reviewer's
-own QA fully green outside the sandbox — the round-3 P2 (incomplete
-identities) was confirmed ADDRESSED; two recovery-boundary findings remained:
-P1 (an interrupted response BODY could release the single-active barrier while
-remote work was still active) and P2 (the abandon decision was not bound to
-the invocation the operator reviewed). Both are fixed with acceptance-derived
-regression tests (see `docs/dev/f5-1-verified-reviewer.md`, "Review round 4 —
-remediation").
+**F5-1 review round 5 is REMEDIATED; an independent re-review (REVIEW_REQUEST)
+of the exact remediated head is pending with the reviewer (t14).** Round 5
+(request `0e3cc190`, verdict at `fc3dcbb` pre-rebase) came back REVIEW_FAILED
+with the reviewer's own QA fully green outside the sandbox — two
+recovery-boundary findings; the reviewer's ADVISORY (request `9d6d2132`,
+ANSWER) supplied the fix approach (explicitly not implementation approval).
+Both are fixed with acceptance-derived regression tests (see
+`docs/dev/f5-1-verified-reviewer.md`, "Review round 5 — remediation"):
+P1 (non-success HTTP headers treated as fully observed responses — `callRole`
+now routes ALL statuses through the same bounded body consumption; an
+unconsumed error body is `response_incomplete` -> durable uncertainty;
+complete error bodies stay terminal) and P2 (the run detail exposes the
+barrier-holding invocation regardless of run state — cancelled/paused/restart
+visibility with the bound recovery decision).
 
 What the next session does, in order:
 
-1. **Consume the round-4 re-review event** (mailbox, request id in
+1. **Consume the round-5 re-review event** (mailbox, request id in
    `developer-review-journal.jsonl`): REVIEW_FAILED → remediate per the
    findings, rerun the affected gates, push, request a new review of the new
    exact SHA. REVIEW_PASSED (with QA evidence) → F5-1 is approved for its SHA;
@@ -38,30 +42,31 @@ What the next session does, in order:
    (`developer-review-journal.jsonl`) and the reviewer's live state before any
    new send; never resend an uncertain delivery.
 
-## Verified state (2026-12-11, post-round-4 remediation)
+## Verified state (2026-12-12, post-round-5 remediation)
 
-- Worktree: `D:\DEV\ai-command-center-port\workflows\f5`, branch
-  `feat/f5-0-baseline-contracts`. HEAD is the round-4 remediation commit
+- Worktree: `D:\DEV\ai-command-center-port\workflows\f5` (RELOCATED — PR #22
+  moved task worktrees to the Git-ignored `workflows/` folder; the old
+  `D:\DEV\ai-command-center-port-f5` path NO LONGER EXISTS), branch
+  `feat/f5-0-baseline-contracts`. HEAD is the round-5 remediation commit
   (code + regression tests + task-documentation updates); check
   `git rev-parse HEAD` / `git log` for the exact current head. HEAD ==
   `origin/feat/f5-0-baseline-contracts` after the push, working tree clean.
-- 9 commits ahead of `origin/develop` (`7160737`): `1a9d35b` (F5-0 inventory +
-  ADR cross-refs), `735c508` (review round 1 P1 — outcome-aware gate docs),
-  `8870357` (review round 2 — Windows cleanup race + E2E rate-limit isolation),
-  `4233945` (F5-1 implementation), `d1bb366` (session handoff + status docs),
-  `a36d617` (round-1 remediation), `01b78d4` (round-2 remediation),
-  `5da0c5d` (round-3 remediation), + the round-4 remediation commit. PR #19 =
-  the accumulated F5-0 + F5-1 MR per the operator's same-branch directive.
-- `origin/develop` = `7160737`; approved plan commit `d5289f8` is an ancestor;
-  plan file `docs/first-deliverable-pack/f5-development-plan.md` identical at
-  both refs.
-- Gates green at the round-4 remediated head: typecheck; lint
-  (`--max-warnings 0`); test — 67 files, **1406 passed | 1 skipped** (the skip
-  is the POSIX-only launch-barrier test, `it.skipIf(win32)`, by design); build;
-  coverage — **all 92 production modules ≥ 90%** lines+branches; e2e — 39
-  passed (chromium + webkit + firefox); format clean; `git diff --check` clean.
+- The branch was REBASED onto the relocated `develop` (`e334d9f`) before
+  round 5 — pre-rebase SHAs are SUPERSEDED: F5-1 implementation is now
+  `eea7095`, the round-4 remediation content is now `f6273b5`, + `ab1a49d`
+  (worktree-path docs). Old SHAs (`4233945`, `d1bb366`, `a36d617`, `01b78d4`,
+  `5da0c5d`, `fc3dcbb`) are no longer ancestors — journal/PR references to
+  them are historical. PR #19 = the accumulated F5-0 + F5-1 MR per the
+  operator's same-branch directive (open, unmerged, mergeable; head verified
+  via the GitHub REST API — no `gh` CLI on this host).
+- `origin/develop` = `e334d9f`; approved plan commit `d5289f8` is an
+  ancestor; plan file `docs/first-deliverable-pack/f5-development-plan.md`
+  identical at both refs.
+- Gates at the round-4 head (pre-rebase `fc3dcbb`, reviewer-verified): all
+  six gates PASS. Round-5 gates at the new remediated head: recorded in the
+  round-5 re-review request and the task record.
 - Main checkout `D:\DEV\ai-command-center-port` sits on a docs branch —
-  do not touch it; all F5 work happens in the `-f5` worktree.
+  do not touch it; all F5 work happens in the `workflows/f5` worktree.
 
 ## What already exists — REUSE, do not rebuild
 
@@ -156,6 +161,26 @@ What the next session does, in order:
   (`src/server/routes/runs.ts`); the run detail exposes the BARRIER-HOLDING
   invocation ('dispatched'/'cancelling'/'uncertain') via
   `getNonTerminalReviewerInvocation` (the recovery target stays visible).
+- **Review round 5 remediation (do not rebuild):** ALL statuses through the
+  same bounded body consumption — `callRole` reads the response body (same
+  `readBounded`, same timeout/abort signal composition) BEFORE the status
+  decides: a fully consumed 401/403/other non-2xx stays the existing
+  sanitized TERMINAL provider error (no kind); an UNCONSUMED error body
+  (failed mid-read — network/abort/timeout/disconnect — or declared-oversize
+  refused before consumption) is `response_incomplete` for ANY status ->
+  the dispatch's durable-uncertainty path holds the barrier
+  (`src/server/provider/client.ts`); state-independent recovery visibility —
+  the run detail exposes `getNonTerminalReviewerInvocation(db, id)`
+  REGARDLESS of `run.state` (cancelled/paused/failed runs keep the recovery
+  target; omitted when there is no holder; the session guard is unchanged;
+  no extra secrets; never claims remote settlement)
+  (`src/server/routes/runs.ts`). Tests: real 401/403/503 held-body
+  (timeout + disconnect + declared-oversize) durable-uncertainty tests,
+  complete-error-body terminal tests, client classification tests, and the
+  cancelled/paused/restart run-detail visibility + bound/stale abandon +
+  anonymous-401 tests (`tests/unit/provider-client.test.ts`,
+  `tests/integration/review-dispatch.test.ts`,
+  `tests/integration/command-routes.test.ts`).
 
 ## Gaps and their resolutions (do not reopen without cause)
 
@@ -237,8 +262,15 @@ maxRetries: 10, retryDelay: 200 })` (a dying child briefly holds its CWD
   REVIEW_REQUEST @ 01b78d4 → REVIEW_FAILED, P1 remote-vs-local settlement /
   P2 incomplete identities), round-3 remediation re-review (29b2df75
   REVIEW_REQUEST @ 5da0c5d → REVIEW_FAILED, P1 interrupted response body /
-  P2 unbound abandon decision), round-4 remediation re-review (pending at
-  the round-4 head).
+  P2 unbound abandon decision), round-4 remediation re-review (0e3cc190
+  REVIEW_REQUEST @ fc3dcbb → REVIEW_FAILED, P1 non-success headers treated as
+  complete / P2 recovery target hidden when the run leaves reviewing),
+  round-5 remediation assistance (9d6d2132 → ANSWER advisory), round-5
+  remediation re-review (pending at the round-5 head — the request id is
+  recorded in `developer-review-journal.jsonl`). NOTE: pre-rebase SHAs in
+  this history are historical (the branch was rebased onto the relocated
+  develop before round 5); the 2026-12-12 session-resume reconciliation
+  records are in `developer-review-journal.jsonl`.
 
 ## User working style
 

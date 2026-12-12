@@ -600,3 +600,109 @@ describe('roleCallFailureKind — incomplete response bodies (F5-1 review round 
     expect(roleCallFailureKind(error)).toBeUndefined();
   });
 });
+
+// ---------------------------------------------------------------------------
+// F5-1 review round 5 (REVIEW_FAILED, request 0e3cc190, P1): NON-SUCCESS
+// statuses follow the SAME bounded, cancellation-aware body-consumption rule.
+// fetch resolves on response headers: a proxy or provider can flush 401/403/
+// 503 headers and keep processing or generating the response — headers alone
+// are NEVER proof of completion. An error response whose body is NOT fully
+// observed (a failed mid-read) or a declared-oversize error body refused
+// BEFORE consumption is 'response_incomplete' (the dispatch records durable
+// uncertainty). A COMPLETELY consumed error body stays a TERMINAL provider
+// failure (no kind — the remote settled).
+// ---------------------------------------------------------------------------
+
+describe('roleCallFailureKind — non-2xx incomplete bodies (F5-1 review round 5, P1)', () => {
+  it('classifies a failed body read on a NON-2xx response as response_incomplete', async () => {
+    // A 503 whose body read fails (headers observed, body never completed):
+    // the outcome is incomplete for ANY status — never an unclassified
+    // terminal error on headers alone.
+    const error = await expectCallError(
+      callRole(
+        settings('https://example.invalid'),
+        'coordinator',
+        { messages: MESSAGES },
+        {
+          fetchImpl: (async () =>
+            ({
+              status: 503,
+              ok: false,
+              headers: new Headers({ 'content-type': 'application/json' }),
+              text: async () => {
+                throw new Error('body read failed');
+              },
+            }) as unknown as Response) as unknown as typeof fetch,
+        },
+      ),
+      502,
+      'could not be read',
+    );
+    expect(roleCallFailureKind(error)).toBe('response_incomplete');
+  });
+
+  it('classifies a failed auth-error body read (401) as response_incomplete', async () => {
+    // A 401 whose body is held open / never completes: the client must NOT
+    // emit the terminal auth error on headers alone.
+    const error = await expectCallError(
+      callRole(
+        settings('https://example.invalid'),
+        'coordinator',
+        { messages: MESSAGES },
+        {
+          fetchImpl: (async () =>
+            ({
+              status: 401,
+              ok: false,
+              headers: new Headers({ 'content-type': 'application/json' }),
+              text: async () => {
+                throw new Error('body read failed');
+              },
+            }) as unknown as Response) as unknown as typeof fetch,
+        },
+      ),
+      502,
+      'could not be read',
+    );
+    expect(roleCallFailureKind(error)).toBe('response_incomplete');
+  });
+
+  it('classifies a DECLARED-oversize NON-2xx body (refused BEFORE consumption) as response_incomplete', async () => {
+    const error = await expectCallError(
+      callRole(
+        settings('https://example.invalid'),
+        'coordinator',
+        { messages: MESSAGES },
+        {
+          fetchImpl: (async () =>
+            new Response('upstream boom', {
+              status: 503,
+              headers: { 'content-length': String(8 * 1024 * 1024) },
+            })) as unknown as typeof fetch,
+        },
+      ),
+      400,
+      'exceeds the',
+    );
+    expect(roleCallFailureKind(error)).toBe('response_incomplete');
+  });
+
+  it('a COMPLETE non-2xx error body carries NO kind (the remote settled — terminal)', async () => {
+    // The round-4 rule preserved for non-2xx: a fully consumed error response
+    // is a completed observation — the terminal auth/HTTP error, no kind.
+    const error = await expectCallError(
+      callRole(
+        settings('https://example.invalid'),
+        'coordinator',
+        { messages: MESSAGES },
+        {
+          fetchImpl: (async () =>
+            new Response('forbidden', { status: 403 })) as unknown as typeof fetch,
+        },
+      ),
+      502,
+      '403',
+    );
+    expect(roleCallFailureKind(error)).toBeUndefined();
+  });
+});

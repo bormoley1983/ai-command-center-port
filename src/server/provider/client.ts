@@ -269,6 +269,41 @@ export async function callRole(
     throw thrown;
   }
 
+  // Round 5 (P1, request 0e3cc190): ALL response statuses go through the
+  // SAME bounded, cancellation-aware body consumption BEFORE the response
+  // counts as complete. fetch resolves on response HEADERS: a proxy or
+  // provider can flush error headers (401/403/503) and keep processing or
+  // generating the response — headers alone are NEVER proof of full
+  // completion. Only once the body was FULLY observed does the status
+  // decide: the sanitized terminal auth/HTTP error (no kind — the remote
+  // settled) or the parsed success. The body text is NEVER surfaced (the
+  // errors stay sanitized; provider content is not a finding).
+  let text: string;
+  try {
+    text = await readBounded(response, MAX_ROLE_CALL_RESPONSE_BYTES);
+  } catch (error) {
+    if (error instanceof Error && error.name === 'ProviderError') {
+      // readBounded's typed outcomes keep their own classification:
+      // declared-oversize = 'response_incomplete' (refused BEFORE
+      // consumption — the remote may still be generating it); fully-read-
+      // oversize = a completed observation (settled — no kind).
+      throw error;
+    }
+    // Round 4 (P1) + round 5 (P1): the body read FAILED (network/abort/
+    // timeout/disconnect during consumption) — for ANY status. Headers were
+    // observed but the body was NOT fully consumed, so the remote may still
+    // be processing/generating the response. Mark the outcome incomplete
+    // (the dispatch records durable uncertainty) instead of an unclassified
+    // terminal error: round 4 fixed the 2xx branch; round 5 extends the same
+    // rule to non-2xx statuses (an error body held open must not release the
+    // single-active barrier).
+    const thrown = providerCallError('completion response could not be read');
+    roleCallFailureKinds.set(thrown, 'response_incomplete');
+    throw thrown;
+  }
+
+  // The body was FULLY observed: the status now decides (terminal errors —
+  // the remote settled; these carry NO failure kind).
   if (response.status === 401 || response.status === 403) {
     // Upstream auth failure is a PROVIDER failure (502), never a 401 —
     // a 401 here would be confused with the app's own session expiry.
@@ -276,26 +311,6 @@ export async function callRole(
   }
   if (!response.ok) {
     throw providerCallError(`endpoint returned HTTP ${String(response.status)}`);
-  }
-
-  let text: string;
-  try {
-    text = await readBounded(response, MAX_ROLE_CALL_RESPONSE_BYTES);
-  } catch (error) {
-    if (error instanceof Error && error.name === 'ProviderError') {
-      // Declared-oversize (marked 'response_incomplete' — the body was
-      // never consumed) or fully-read-oversize (settled — no kind):
-      // rethrow unchanged.
-      throw error;
-    }
-    // Round 4 (P1): the body read FAILED (network/abort/timeout during
-    // consumption). fetch resolved on response HEADERS — the body was NOT
-    // fully observed, so the remote may still be processing/generating the
-    // response. Mark the outcome incomplete (the dispatch records durable
-    // uncertainty) instead of an unclassified terminal error.
-    const thrown = providerCallError('completion response could not be read');
-    roleCallFailureKinds.set(thrown, 'response_incomplete');
-    throw thrown;
   }
 
   let parsedBody: unknown;
