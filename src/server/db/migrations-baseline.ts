@@ -16,6 +16,7 @@ import { boardProjectsMigration, boardStateMigration } from './migrations-board.
 import { commandApprovalGrantedDecisionMigration } from './migrations-command-approval-granted-decision.js';
 import { commandApprovalRevisionMigration } from './migrations-command-approval-revision.js';
 import { commandApprovalsMigration } from './migrations-command-approvals.js';
+import { cycleControlsMigration } from './migrations-cycle-controls.js';
 import { grantBindingMigration } from './migrations-grant-binding.js';
 import { grantClaimsMigration } from './migrations-grant-claims.js';
 import { providerSettingsMigration } from './migrations-provider.js';
@@ -61,4 +62,5 @@ export const allMigrations: readonly Migration[] = [
   reviewerInvocationsMigration,
   reviewerCancellationMigration,
   reviewerUncertainMigration,
+  cycleControlsMigration,
 ];

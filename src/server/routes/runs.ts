@@ -68,6 +68,13 @@ import {
   abandonUncertainReviewerReview,
 } from '../review/dispatch.js';
 import { getNonTerminalReviewerInvocation } from '../review/invocations.js';
+import {
+  CYCLE_DECISIONS,
+  applyCycleDecision,
+  getCycleCapOptions,
+  getFixCycleContext,
+  type CycleDecision,
+} from '../review/cycle-decisions.js';
 import type { ProbeDeps } from '../provider/probe.js';
 import {
   getProposal,
@@ -309,6 +316,18 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
       // the proposal-detail route (each review carries verified +
       // verifiedInvocationId).
       reviewerInvocation: getNonTerminalReviewerInvocation(db, id),
+      // F5-2 (plan: "when there are actionable findings, send the full
+      // findings and the relevant diff to the worker through a permitted
+      // route, within the approved scope"): the fix-cycle delivery
+      // context — present while the run's LATEST proposal carries a
+      // VERIFIED changes_requested review (the fix-cycle window). It
+      // carries the full findings + limitations + suggested corrections,
+      // the failed/skipped recorded checks, the CURRENT proposal's
+      // operations (the relevant diff) and the cycle state — scoped to
+      // the current proposal ONLY (no scope escalation). The session
+      // guard is the permitted route; the proposal-detail route carries
+      // the full proposal aggregate. Additive; omitted otherwise.
+      fixCycle: getFixCycleContext(db, id),
     };
   });
 
@@ -1183,6 +1202,132 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
         { now: opts.now },
       );
       return reply.code(200).send({ invocation: outcome.result, duplicate: outcome.duplicate });
+    },
+  );
+
+  // --- GET /api/v1/runs/:id/cycle-cap ---------------------------------------
+  // F5-2: the cycle-cap confirmation content for a run paused at the
+  // review-cycle cap — the specific findings, the failed and skipped
+  // recorded checks, the review limitations, the selected proposal digest
+  // and the cycle state (consumed/base/extension/effective budget, the
+  // open flow issue, the recorded cycle decisions). `available: false` +
+  // `reason` whenever the pause is not a cycle-cap pause. Resource check
+  // first (unknown run 404). Read-only (no CSRF/idempotency needed).
+  server.get<IdParams>('/api/v1/runs/:id/cycle-cap', { preHandler: guard }, async (request) => {
+    const id = parseIdParam(request.params.id);
+    const run = getRun(db, id);
+    if (run === undefined) {
+      throw runNotFoundError(id);
+    }
+    return getCycleCapOptions(db, id);
+  });
+
+  // --- POST /api/v1/runs/:id/cycle-decisions --------------------------------
+  // F5-2: apply one of the three cycle-cap options (ADR 0008) — an
+  // explicit, digest-bound decision (kind 'cycle'): `continue` (a counted
+  // bounded extension), `reject` (the proposal is rejected; the run
+  // terminates) or `accept-unresolved` (the explicit-consent acceptance
+  // of the unresolved outcome — requires a VERIFIED changes_requested
+  // review of the current digest; never confers verified provenance).
+  // SYNCHRONOUS (pure DB work). The decision is bound to the CURRENT
+  // proposal digest + the expected run version (stale → typed 409);
+  // duplicate idempotency keys replay, changed intent conflicts.
+  server.post<{
+    Body: { decision: string; targetDigest: string; expectedRunVersion: number; reason?: string };
+    Params: { id: string };
+  }>(
+    '/api/v1/runs/:id/cycle-decisions',
+    {
+      // Strict body contract enforced EXPLICITLY (the same fastify/Node
+      // stripping hazard as the review/abandon routes: unknown fields
+      // must be refused, not stripped — a cycle decision binds explicit
+      // intent).
+      preValidation: async (request) => {
+        await guard(request);
+        const body = request.body as unknown;
+        if (
+          body !== undefined &&
+          body !== null &&
+          typeof body === 'object' &&
+          !Array.isArray(body)
+        ) {
+          const unknownKeys = Object.keys(body as Record<string, unknown>).filter(
+            (key) =>
+              key !== 'decision' &&
+              key !== 'targetDigest' &&
+              key !== 'expectedRunVersion' &&
+              key !== 'reason',
+          );
+          if (unknownKeys.length > 0) {
+            throw invalidRunInputError(
+              `unsupported cycle-decision request body: unknown field(s) ${unknownKeys.join(', ')} — ` +
+                'the cycle decision takes exactly { decision, targetDigest, expectedRunVersion, reason? }',
+            );
+          }
+        }
+      },
+      preHandler: guard,
+      schema: {
+        body: {
+          type: 'object' as const,
+          additionalProperties: false,
+          required: ['decision', 'targetDigest', 'expectedRunVersion'] as const,
+          properties: {
+            decision: { type: 'string', enum: [...CYCLE_DECISIONS] },
+            targetDigest: { type: 'string', minLength: 1, maxLength: MAX_DIGEST_LENGTH },
+            expectedRunVersion: { type: 'integer', minimum: 0 },
+            reason: { type: 'string', maxLength: MAX_REASON_LENGTH },
+          },
+        },
+      },
+    },
+    async (request, reply: FastifyReply) => {
+      assertCsrf(request);
+      const key = idempotencyKeyHeader(request);
+      const actor = actorFor(request);
+      const runId = parseIdParam(request.params.id);
+      // Resource check first: an unknown run 404s before anything else.
+      const existing = getRun(db, runId);
+      if (existing === undefined) {
+        throw runNotFoundError(runId);
+      }
+      const body = request.body;
+      const outcome = runIdempotent(
+        db,
+        {
+          key,
+          resourceType: 'run.cycle-decision',
+          // The digest binding + decision + version are part of the
+          // intent: a duplicate key with a changed target is a conflict,
+          // never a silent replay against a different proposal.
+          intent: {
+            runId,
+            decision: body.decision,
+            targetDigest: body.targetDigest,
+            expectedRunVersion: body.expectedRunVersion,
+            reason: body.reason ?? null,
+          },
+          apply: () =>
+            applyCycleDecision(
+              db,
+              runId,
+              {
+                decision: body.decision as CycleDecision,
+                targetDigest: body.targetDigest,
+                expectedRunVersion: body.expectedRunVersion,
+                ...(body.reason === undefined ? {} : { reason: body.reason }),
+              },
+              { actor, now: opts.now },
+            ),
+        },
+        { now: opts.now },
+      );
+      return reply.code(200).send({
+        decision: outcome.result.decision,
+        run: outcome.result.run,
+        transition: outcome.result.transition,
+        duplicate: outcome.duplicate,
+      });
     },
   );
 

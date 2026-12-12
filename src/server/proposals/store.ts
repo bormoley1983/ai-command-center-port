@@ -94,8 +94,17 @@ const FILE_OPERATION_KINDS = new Set(['file_create', 'file_edit', 'file_delete',
  * cycles followed by up to two additional cycles with an open flow
  * issue. At the cap, pause with options ...". The store enforces the
  * total; the flow-issue distinction is orchestration territory (F4.6).
+ *
+ * F5-2 (ADR 0008): the total stays the merged data layer's REVIEW_CYCLE_LIMIT
+ * changes_requested transitions, expressed as ORDINARY_CYCLE_LIMIT ordinary
+ * cycles followed by the extended ones (the split is behavior, not a new
+ * total). An explicit, counted continuation widens the EFFECTIVE budget
+ * (REVIEW_CYCLE_LIMIT + runs.cycle_extension) — never an unbounded raise.
  */
 export const REVIEW_CYCLE_LIMIT = 4;
+
+/** The ordinary-cycle count of the split (ADR 0008: ordinary = 2). */
+export const ORDINARY_CYCLE_LIMIT = 2;
 
 /** Valid status transitions (terminal states are final). */
 const VALID_TRANSITIONS: Record<ProposalStatus, readonly ProposalStatus[]> = {
@@ -620,9 +629,11 @@ export function transitionProposal(
     let cycleCount = row.cycle_count;
     if (input.to === 'changes_requested') {
       const consumed = runCycleCount(app, row.run_id);
-      if (consumed >= REVIEW_CYCLE_LIMIT) {
+      const budget = runEffectiveCycleBudget(app, row.run_id);
+      if (consumed >= budget) {
         throw proposalConflictError(
-          `run ${String(row.run_id)} reached the review-cycle limit (${String(REVIEW_CYCLE_LIMIT)}: two ordinary + two extended cycles) — ` +
+          `run ${String(row.run_id)} reached the review-cycle limit (${String(budget)} effective: ` +
+            `${String(REVIEW_CYCLE_LIMIT)} base + ${String(budget - REVIEW_CYCLE_LIMIT)} counted continuation) — ` +
             'pause with options: approve a new bounded continuation, reject, or explicitly accept the unresolved outcome',
         );
       }
@@ -652,7 +663,23 @@ export function runCycleCount(app: AppDatabase, runId: number): number {
 /** True when the proposal's run exhausted its review-cycle budget. */
 export function reviewLimitReached(app: AppDatabase, id: string): boolean {
   const proposal = requireProposal(app, id);
-  return runCycleCount(app, proposal.run_id) >= REVIEW_CYCLE_LIMIT;
+  return runCycleCount(app, proposal.run_id) >= runEffectiveCycleBudget(app, proposal.run_id);
+}
+
+/**
+ * The EFFECTIVE review-cycle budget of a run (F5-2, ADR 0008): the base
+ * REVIEW_CYCLE_LIMIT plus the run's durable counted continuation
+ * (`runs.cycle_extension` — each explicit `continue` cycle decision adds
+ * one unit; never an unbounded raise). The cap checks (this read and
+ * `transitionProposal`) use it, so an approved continuation widens the
+ * budget exactly as much as it was counted for.
+ */
+export function runEffectiveCycleBudget(app: AppDatabase, runId: number): number {
+  const run = getRun(app, runId);
+  if (run === undefined) {
+    throw runNotFoundError(runId);
+  }
+  return REVIEW_CYCLE_LIMIT + run.cycleExtension;
 }
 
 // ---------------------------------------------------------------------------

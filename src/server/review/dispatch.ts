@@ -75,10 +75,14 @@ import {
   listProposalOperations,
   transitionProposal,
   reviewLimitReached,
+  runCycleCount,
+  runEffectiveCycleBudget,
   REVIEW_CYCLE_LIMIT,
+  ORDINARY_CYCLE_LIMIT,
   type ProposalRecord,
   type ReviewOutcome,
 } from '../proposals/store.js';
+import { ensureOpenFlowIssue } from './flow-issues.js';
 import {
   loadProviderSettings,
   resolveModelRouteForRole,
@@ -1348,14 +1352,52 @@ export async function dispatchReviewerReview(
       // changes_requested: the existing fix-cycle semantics (F4
       // recordRunReview) — the proposal moves under_review, then
       // changes_requested BELOW the cap (fix cycle) or the run PAUSES at
-      // the cap. The cycle-cap CHOICES (continuation/rejection/explicit
-      // acceptance) are F5-2's; F5-1 refuses acceptance until then.
+      // the cap. F5-2 (ADR 0008): corrections beyond the ORDINARY ones
+      // are EXTENDED and require an open flow issue — the issue is
+      // opened atomically with the cycle's consumption (same
+      // transaction): if it cannot be opened, the cycle does not start.
+      // At the cap the run PAUSES and a review.cycle.cap_reached event
+      // marks the pause (the cycle-cap options gate on it — a
+      // reviewer-rejected pause never exposes them).
       transitionProposal(app, candidate.id, { to: 'under_review' }, failDeps);
       if (reviewLimitReached(app, candidate.id)) {
+        const consumed = runCycleCount(app, runId);
+        appendEvent(
+          app,
+          {
+            type: 'review.cycle.cap_reached',
+            actor: deps.actor,
+            runId,
+            causationId: event.eventId,
+            payload: {
+              runId,
+              proposalId: candidate.id,
+              reviewId: review.id,
+              consumed,
+              baseBudget: REVIEW_CYCLE_LIMIT,
+              effectiveBudget: runEffectiveCycleBudget(app, runId),
+            },
+          },
+          deps.now === undefined ? {} : { now: deps.now },
+        );
         to = 'paused';
-        reason = `review-cycle budget exhausted (${String(REVIEW_CYCLE_LIMIT)}) — paused (cycle-cap choices are F5-2)`;
+        reason = `review-cycle budget exhausted (${String(runEffectiveCycleBudget(app, runId))} effective) — paused; cycle-cap options: continue / reject / accept-unresolved`;
         resumeState = 'awaiting_plan_approval';
       } else {
+        if (runCycleCount(app, runId) >= ORDINARY_CYCLE_LIMIT) {
+          // Extended cycle (ADR 0008): require the open flow issue —
+          // opened here, atomically with the consumption below.
+          ensureOpenFlowIssue(
+            app,
+            {
+              runId,
+              type: 'extended_review_cycle',
+              proposalId: candidate.id,
+              reason: `extended review cycle starting (consumed ${String(runCycleCount(app, runId))} of ${String(runEffectiveCycleBudget(app, runId))})`,
+            },
+            failDeps,
+          );
+        }
         transitionProposal(app, candidate.id, { to: 'changes_requested' }, failDeps);
         to = 'executing';
         reason = 'verified review changes_requested (fix cycle)';

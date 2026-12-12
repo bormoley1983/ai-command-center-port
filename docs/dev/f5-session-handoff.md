@@ -23,50 +23,41 @@ results at the exact head).
 independent byte-boundary probe; no open findings). PR #19 remains OPEN and
 UNMERGED — the merge is the human operator's action; never merge it yourself.
 
-**Next: F5-2 (Corrections, cycle limits and acceptance)** as commits on THIS
-branch/MR per the operator's standing same-branch directive for the full F5
-assignment (no intermediate merge between subtasks; the plan's merge dependency
-applies to the F5-7 integration stage). F5-2 scope per the plan: on actionable
-findings, send the full findings + relevant diff to the worker through a
-permitted route within the approved scope; a new immutable proposal + reviewer
-invocation per revision; persist cycle counters and a flow issue for extended
-loops; ordinary + extended cycle caps and the paused choices (bounded
-continuation, rejection, explicit acceptance of an unresolved outcome — ADR
-0008 configuration); the confirmation shows the actual findings, failed/skipped
-checks, limitations and selected digest; explicit persisted consent; clean
-approval + analysis-only outcomes stay digest-bound. Acceptance tests: ordinary
-and extended boundaries, capped pause, continuation, rejection, explicit
-consent; no scope escalation; old-revision decisions, duplicate keys with
-changed intent and concurrent decisions fail safely; history and warnings
-survive restart; fake provider/clock + keyboard-accessible UI tests. F6 owns
-patch bytes / changed-base re-review. Then F5-3 … F5-6, then F5-7
-(integration/evidence — the FINAL head, including task-documentation updates,
-must receive independent review and QA before the whole assignment is reported
-ready for human approval).
+**F5-2 (Corrections, cycle limits and user decisions) is IMPLEMENTED —
+review requested at the F5-2 head** (the exact SHA + the complete gate
+evidence are in the round-1 review request; the request id is recorded in
+`developer-review-journal.jsonl`). Task record:
+[f5-2-corrections-cycles.md](f5-2-corrections-cycles.md) (scope, design
+decisions D1-D8, acceptance map, implementation status). Consume the
+reviewer's decision through the mailbox under the read-only protocol
+below; remediate findings if any (TDD), then continue F5-3 … F5-6 on the
+same branch/MR, then F5-7 (integration/evidence — the FINAL head,
+including task-documentation updates, must receive independent review and
+QA before the whole assignment is reported ready for human approval).
 
 What the next session does, in order:
 
-1. **Implement F5-2** (task record in `docs/dev/`; TDD; full gates at the exact
-   head) and send the Tech Lead the exact commit + COMPLETE test evidence under
-   the read-only review protocol above; remediate findings; obtain REVIEW_PASSED
-   for the F5-2 head before starting F5-3.
-2. **After each subtask approval:** continue F5-3 … F5-6 the same way (same
-   branch/MR, no intermediate merges), then F5-7 (integration/evidence). The
-   FINAL head (including task-documentation updates) must receive independent
-   review and QA before the whole assignment is reported ready for human
-   approval. The plan's merge dependency applies to the F5-7 integration stage.
-3. **If no reviewer event arrives:** reconstruct from the mailbox journal
-   (`developer-review-journal.jsonl`) and the reviewer's live state before any
-   new send; never resend an uncertain delivery.
+1. **Consume the F5-2 review decision** (mailbox + journal): REVIEW_PASSED
+   → record the approval (task record + status.md) and start F5-3
+   (Reviewer outage and fallback — retry/fallback scheduling per ADR 0008:
+   retries 5/15/30 s then fallback 60 s, configurable; fake-clock
+   scheduling tests; the advancable fake-clock fixture is F5-3's per the
+   F5-0 fixture inventory). REVIEW_FAILED → remediate per the findings
+   (TDD), rerun the affected gates, push, request a new review of the new
+   exact SHA.
+2. **If no reviewer event arrives:** reconstruct from the mailbox journal
+   (`developer-review-journal.jsonl`) and the reviewer's live state before
+   any new send; never resend an uncertain delivery.
 
 ## Verified state (2026-12-12, F5-1 APPROVED at `effcec2`)
 
 - Worktree: `D:\DEV\ai-command-center-port\workflows\f5` (RELOCATED — PR #22
   moved task worktrees to the Git-ignored `workflows/` folder; the old
   `D:\DEV\ai-command-center-port-f5` path NO LONGER EXISTS), branch
-  `feat/f5-0-baseline-contracts`. HEAD is `effcec2f94218fbaa808fa96899806d5b38b1d7c`
-  — the F5-1 round-6 remediation commit, REVIEW_PASSED (request `7938fe1a`);
-  a docs commit recording the approval follows on the same branch. HEAD ==
+  `feat/f5-0-baseline-contracts`. HEAD is the F5-2 head (verify with
+  `git rev-parse HEAD`); the F5-1 APPROVED head is
+  `effcec2f94218fbaa808fa96899806d5b38b1d7c` (round-6 remediation) with the
+  approval-record docs checkpoint `489d1ff` on top. HEAD ==
   `origin/feat/f5-0-baseline-contracts` after each push, working tree clean.
 - The branch was REBASED onto the relocated `develop` (`e334d9f`) before
   round 5 — pre-rebase SHAs are SUPERSEDED: F5-1 implementation is now

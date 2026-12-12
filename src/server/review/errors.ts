@@ -37,3 +37,23 @@ export function reviewerUncertainError(reason: string): WorkspaceError {
 export function unverifiedReviewError(reason: string): WorkspaceError {
   return new WorkspaceError(409, reason);
 }
+
+/**
+ * Flow-issue input refusal (F5-2): an unknown type (the application-level
+ * closed vocabulary) or a malformed request. 400 — it is an input error,
+ * not a state conflict.
+ */
+export function invalidFlowIssueError(reason: string): WorkspaceError {
+  return new WorkspaceError(400, reason);
+}
+
+/**
+ * Cycle-decision refusal (F5-2): a cap decision that does not meet its
+ * preconditions (the run is not at a cycle-cap pause, the decision is
+ * bound to a stale proposal digest, the state version is stale, or the
+ * explicit-consent path lacks a verified changes_requested review of the
+ * current digest). 409 — the decision cannot be applied to this state.
+ */
+export function cycleDecisionError(reason: string): WorkspaceError {
+  return new WorkspaceError(409, reason);
+}

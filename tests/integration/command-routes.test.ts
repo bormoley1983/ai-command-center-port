@@ -41,6 +41,7 @@ import { LoginRateLimiter } from '../../src/server/auth/rate-limit.js';
 import { SESSION_COOKIE_NAME } from '../../src/server/auth/sessions.js';
 import { CSRF_COOKIE_NAME } from '../../src/server/auth/csrf.js';
 import { mapErrorToEnvelope, sendError } from '../../src/server/errors.js';
+import { appendEvent } from '../../src/server/board/events.js';
 import {
   createRun,
   freezePlanRevision,
@@ -59,7 +60,11 @@ import {
 import { startLitellmFake, type LitellmFake } from '../../src/server/provider/fake.js';
 import { saveProviderSettings } from '../../src/server/provider/settings.js';
 import { REVIEW_RESPONSE_SCHEMA_VERSION } from '../../src/server/review/response.js';
-import { getProposal, listProposals } from '../../src/server/proposals/store.js';
+import {
+  getProposal,
+  listProposals,
+  transitionProposal,
+} from '../../src/server/proposals/store.js';
 import {
   cancelReviewerInvocation,
   claimReviewerInvocation,
@@ -2276,6 +2281,414 @@ describe('GET /api/v1/runs/:id/proposals (F4 read side — the worker ledger)', 
       url: '/api/v1/runs/1/proposals/x',
     });
     expect(anonymousDetail.statusCode).toBe(401);
+    await server.close();
+  });
+});
+
+describe('F5-2 cycle-cap routes (GET cycle-cap / POST cycle-decisions)', () => {
+  /**
+   * Drive an executing run to a CYCLE-CAP PAUSE at the data layer (the
+   * same convention as the acceptance describe's `toAccepting`): the
+   * worker/proposal route assembles the proposal, then the verified
+   * changes_requested chain is built exactly as the dispatch module
+   * produces it (claim -> complete -> verified review), the budget is
+   * consumed, the run pauses at the cap and the cap_reached marker is
+   * recorded. Returns the proposal digest + id.
+   */
+  async function toCapPaused(
+    server: FastifyInstance,
+    jar: Jar,
+    runId: number,
+  ): Promise<{ proposalId: string; proposalDigest: string }> {
+    const proposalRes = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/worker/proposal`,
+      payload: { analysisResult: { summary: 'done' } },
+      headers: mutationHeaders(jar, randomUUID()),
+    });
+    expect(proposalRes.statusCode).toBe(200);
+    const proposal = getProposal(
+      app,
+      (proposalRes.json() as { proposal: { id: string } }).proposal.id,
+    );
+    const invocation = claimReviewerInvocation(
+      app,
+      {
+        runId,
+        proposalId: proposal.id,
+        proposalDigest: proposal.proposalDigest,
+        planRevisionId: proposal.planRevisionId,
+        role: 'reviewer',
+        routeAlias: 'fake-local',
+        routeModel: 'fake-model',
+        routeClassification: 'local',
+        operatorConfirmedLocal: true,
+        settingsRevision: 0,
+        serviceInstance: 'test-instance',
+      },
+      DEPS,
+    );
+    completeReviewerInvocation(
+      app,
+      invocation.id,
+      { result: JSON.stringify({ outcome: 'changes_requested' }) },
+      DEPS,
+    );
+    recordVerifiedReview(
+      app,
+      {
+        proposalId: proposal.id,
+        invocationId: invocation.id,
+        outcome: 'changes_requested',
+        findings: [{ severity: 'warning', message: 'naming could mislead' }],
+        observedCheckIds: [],
+        limitations: 'integration checks were not run',
+      },
+      DEPS,
+    );
+    // The dispatch moves the candidate to under_review BEFORE the cap
+    // check (the real finalize path) — the fixture matches it.
+    transitionProposal(app, proposal.id, { to: 'under_review' }, DEPS);
+    // Consume the run-level budget + pause at the cap with the marker.
+    app.statement('UPDATE proposals SET cycle_count = 4 WHERE id = ?').run(proposal.id);
+    const run = getRun(app, runId)!;
+    transitionRun(
+      app,
+      runId,
+      {
+        to: 'paused',
+        expectedStateVersion: run.stateVersion,
+        reason: 'review-cycle budget exhausted — cycle-cap pause',
+        resumeState: 'awaiting_plan_approval',
+      },
+      DEPS,
+    );
+    appendEvent(app, {
+      type: 'review.cycle.cap_reached',
+      actor: 'owner',
+      runId,
+      payload: {
+        runId,
+        proposalId: proposal.id,
+        consumed: 4,
+        baseBudget: 4,
+        effectiveBudget: 4,
+      },
+    });
+    return { proposalId: proposal.id, proposalDigest: proposal.proposalDigest };
+  }
+
+  it('GET cycle-cap is session-guarded and 404s an unknown run', async () => {
+    await makeAccount();
+    const server = await buildServer();
+    const anonymous = await server.inject({ method: 'GET', url: '/api/v1/runs/1/cycle-cap' });
+    expect(anonymous.statusCode).toBe(401);
+    const jar = await signIn(server);
+    const missing = await server.inject({
+      method: 'GET',
+      url: '/api/v1/runs/999/cycle-cap',
+      headers: headersWith(jar),
+    });
+    expect(missing.statusCode).toBe(404);
+    await server.close();
+  });
+
+  it('GET cycle-cap serves the confirmation content at a cap pause', async () => {
+    await makeAccount();
+    const runId = setupExecutingRun([]);
+    const server = await buildServer();
+    const jar = await signIn(server);
+    const candidate = await toCapPaused(server, jar, runId);
+    const res = await server.inject({
+      method: 'GET',
+      url: `/api/v1/runs/${String(runId)}/cycle-cap`,
+      headers: headersWith(jar),
+    });
+    expect(res.statusCode).toBe(200);
+    const body = res.json() as {
+      available: boolean;
+      proposal?: { proposalDigest: string };
+      consumed?: number;
+      baseBudget?: number;
+      cycleExtension?: number;
+      effectiveBudget?: number;
+      review?: { findings?: unknown[]; limitations?: string | null };
+      failedChecks?: unknown[];
+      skippedChecks?: unknown[];
+      decisions?: unknown[];
+    };
+    expect(body.available).toBe(true);
+    expect(body.proposal?.proposalDigest).toBe(candidate.proposalDigest);
+    expect(body.consumed).toBe(4);
+    expect(body.baseBudget).toBe(4);
+    expect(body.cycleExtension).toBe(0);
+    expect(body.effectiveBudget).toBe(4);
+    // The confirmation shows the specific findings + limitations.
+    expect(body.review?.findings).toHaveLength(1);
+    expect(body.review?.limitations).toContain('integration checks');
+    expect(body.failedChecks).toEqual([]);
+    expect(body.skippedChecks).toEqual([]);
+    expect(body.decisions).toEqual([]);
+    await server.close();
+  });
+
+  it('GET cycle-cap reports unavailable (with a reason) for a non-cap run', async () => {
+    await makeAccount();
+    const runId = setupExecutingRun([]);
+    const server = await buildServer();
+    const jar = await signIn(server);
+    const res = await server.inject({
+      method: 'GET',
+      url: `/api/v1/runs/${String(runId)}/cycle-cap`,
+      headers: headersWith(jar),
+    });
+    expect(res.statusCode).toBe(200);
+    const body = res.json() as { available: boolean; reason?: string };
+    expect(body.available).toBe(false);
+    expect(body.reason).toBeTruthy();
+    await server.close();
+  });
+
+  it('POST cycle-decisions continue: +1 counted extension, the run resumes executing', async () => {
+    await makeAccount();
+    const runId = setupExecutingRun([]);
+    const server = await buildServer();
+    const jar = await signIn(server);
+    const candidate = await toCapPaused(server, jar, runId);
+    const version = getRun(app, runId)!.stateVersion;
+    const res = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/cycle-decisions`,
+      payload: {
+        decision: 'continue',
+        targetDigest: candidate.proposalDigest,
+        expectedRunVersion: version,
+      },
+      headers: mutationHeaders(jar, randomUUID()),
+    });
+    expect(res.statusCode).toBe(200);
+    const body = res.json() as {
+      decision: { kind: string; decision: string; targetDigest: string };
+      run: { state: string; cycleExtension: number };
+      duplicate: boolean;
+    };
+    expect(body.duplicate).toBe(false);
+    expect(body.decision.kind).toBe('cycle');
+    expect(body.decision.decision).toBe('continue');
+    expect(body.decision.targetDigest).toBe(candidate.proposalDigest);
+    expect(body.run.state).toBe('executing');
+    expect(body.run.cycleExtension).toBe(1);
+    expect(getRun(app, runId)!.state).toBe('executing');
+    expect(getRun(app, runId)!.cycleExtension).toBe(1);
+    await server.close();
+  });
+
+  it('POST cycle-decisions reject: the proposal is rejected and the run terminates', async () => {
+    await makeAccount();
+    const runId = setupExecutingRun([]);
+    const server = await buildServer();
+    const jar = await signIn(server);
+    const candidate = await toCapPaused(server, jar, runId);
+    const version = getRun(app, runId)!.stateVersion;
+    const res = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/cycle-decisions`,
+      payload: {
+        decision: 'reject',
+        targetDigest: candidate.proposalDigest,
+        expectedRunVersion: version,
+      },
+      headers: mutationHeaders(jar, randomUUID()),
+    });
+    expect(res.statusCode).toBe(200);
+    expect((res.json() as { run: { state: string } }).run.state).toBe('rejected');
+    expect(getRun(app, runId)!.state).toBe('rejected');
+    expect(getProposal(app, candidate.proposalId).status).toBe('rejected');
+    await server.close();
+  });
+
+  it('POST cycle-decisions accept-unresolved: the consent acceptance persists the consent + confers no provenance', async () => {
+    await makeAccount();
+    const runId = setupExecutingRun([]);
+    const server = await buildServer();
+    const jar = await signIn(server);
+    const candidate = await toCapPaused(server, jar, runId);
+    const version = getRun(app, runId)!.stateVersion;
+    const res = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/cycle-decisions`,
+      payload: {
+        decision: 'accept-unresolved',
+        targetDigest: candidate.proposalDigest,
+        expectedRunVersion: version,
+        reason: 'the findings are accepted as-is',
+      },
+      headers: mutationHeaders(jar, randomUUID()),
+    });
+    expect(res.statusCode).toBe(200);
+    expect((res.json() as { run: { state: string } }).run.state).toBe('accepted');
+    expect(getRun(app, runId)!.state).toBe('accepted');
+    // The review stays changes_requested — no verified provenance is
+    // conferred; the proposal stays under_review.
+    expect(getProposal(app, candidate.proposalId).status).toBe('under_review');
+    // The consent decision is persisted, digest-bound, with the reason.
+    const detail = await server.inject({
+      method: 'GET',
+      url: `/api/v1/runs/${String(runId)}`,
+      headers: headersWith(jar),
+    });
+    const decisions = (
+      detail.json() as {
+        decisions: Array<{ kind: string; decision: string; reason: string | null }>;
+      }
+    ).decisions;
+    const cycle = decisions.find((entry) => entry.kind === 'cycle');
+    expect(cycle?.decision).toBe('accept-unresolved');
+    expect(cycle?.reason).toContain('explicit consent');
+    expect(cycle?.reason).toContain('the findings are accepted as-is');
+    await server.close();
+  });
+
+  it('POST cycle-decisions refuses a stale digest and a stale version (409)', async () => {
+    await makeAccount();
+    const runId = setupExecutingRun([]);
+    const server = await buildServer();
+    const jar = await signIn(server);
+    const candidate = await toCapPaused(server, jar, runId);
+    const version = getRun(app, runId)!.stateVersion;
+    const staleDigest = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/cycle-decisions`,
+      payload: { decision: 'reject', targetDigest: 'stale', expectedRunVersion: version },
+      headers: mutationHeaders(jar, randomUUID()),
+    });
+    expect(staleDigest.statusCode).toBe(409);
+    const staleVersion = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/cycle-decisions`,
+      payload: {
+        decision: 'reject',
+        targetDigest: candidate.proposalDigest,
+        expectedRunVersion: version - 1,
+      },
+      headers: mutationHeaders(jar, randomUUID()),
+    });
+    expect(staleVersion.statusCode).toBe(409);
+    // Nothing applied: the run is still paused at the cap.
+    expect(getRun(app, runId)!.state).toBe('paused');
+    await server.close();
+  });
+
+  it('POST cycle-decisions is session-guarded, CSRF-gated and strict-bodied', async () => {
+    await makeAccount();
+    const server = await buildServer();
+    const anonymous = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/cycle-decisions',
+      payload: { decision: 'continue', targetDigest: 'x', expectedRunVersion: 1 },
+      headers: { 'idempotency-key': randomUUID() },
+    });
+    expect(anonymous.statusCode).toBe(401);
+    const jar = await signIn(server);
+    // Signed in, no CSRF header: refused.
+    const noCsrf = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/cycle-decisions',
+      payload: { decision: 'continue', targetDigest: 'x', expectedRunVersion: 1 },
+      headers: { cookie: [...jar].map(([k, v]) => `${k}=${v}`).join('; ') },
+    });
+    expect(noCsrf.statusCode).toBe(403);
+    // Unknown field: refused (never stripped).
+    const unknownField = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/cycle-decisions',
+      payload: { decision: 'continue', targetDigest: 'x', expectedRunVersion: 1, extra: true },
+      headers: mutationHeaders(jar, randomUUID()),
+    });
+    expect(unknownField.statusCode).toBe(400);
+    await server.close();
+  });
+
+  it('POST cycle-decisions: a duplicate key replays; a changed intent with the same key conflicts', async () => {
+    await makeAccount();
+    const runId = setupExecutingRun([]);
+    const server = await buildServer();
+    const jar = await signIn(server);
+    const candidate = await toCapPaused(server, jar, runId);
+    const version = getRun(app, runId)!.stateVersion;
+    const key = randomUUID();
+    const payload = {
+      decision: 'continue',
+      targetDigest: candidate.proposalDigest,
+      expectedRunVersion: version,
+    };
+    const first = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/cycle-decisions`,
+      payload,
+      headers: mutationHeaders(jar, key),
+    });
+    expect(first.statusCode).toBe(200);
+    // Same key, SAME intent: the original result replays.
+    const replay = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/cycle-decisions`,
+      payload,
+      headers: mutationHeaders(jar, key),
+    });
+    expect(replay.statusCode).toBe(200);
+    expect((replay.json() as { duplicate: boolean }).duplicate).toBe(true);
+    // Same key, CHANGED intent (a different digest): a conflict, never a
+    // silent replay against a different proposal.
+    const changed = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/cycle-decisions`,
+      payload: { ...payload, targetDigest: randomUUID() },
+      headers: mutationHeaders(jar, key),
+    });
+    expect(changed.statusCode).toBe(409);
+    await server.close();
+  });
+
+  it('the run detail exposes fixCycle during a fix cycle (full findings + operations + cycle state) and omits it otherwise', async () => {
+    await makeAccount();
+    const runId = setupExecutingRun([]);
+    const server = await buildServer();
+    const jar = await signIn(server);
+    // No review yet: the additive field is absent.
+    const before = await server.inject({
+      method: 'GET',
+      url: `/api/v1/runs/${String(runId)}`,
+      headers: headersWith(jar),
+    });
+    expect(before.statusCode).toBe(200);
+    expect((before.json() as { fixCycle?: unknown }).fixCycle).toBeUndefined();
+    // Drive to the cap pause (the verified changes_requested review is
+    // recorded): the fix-cycle delivery context is now present with the
+    // full findings + the current proposal's operations + cycle state.
+    await toCapPaused(server, jar, runId);
+    const during = await server.inject({
+      method: 'GET',
+      url: `/api/v1/runs/${String(runId)}`,
+      headers: headersWith(jar),
+    });
+    expect(during.statusCode).toBe(200);
+    const body = during.json() as {
+      fixCycle?: {
+        proposalDigest: string;
+        findings?: unknown[];
+        limitations?: string | null;
+        operations?: unknown[];
+        consumed?: number;
+        effectiveBudget?: number;
+      };
+    };
+    expect(body.fixCycle).toBeDefined();
+    expect(body.fixCycle?.findings).toHaveLength(1);
+    expect(body.fixCycle?.limitations).toContain('integration checks');
+    expect(Array.isArray(body.fixCycle?.operations)).toBe(true);
+    expect(body.fixCycle?.consumed).toBe(4);
+    expect(body.fixCycle?.effectiveBudget).toBe(4);
     await server.close();
   });
 });
