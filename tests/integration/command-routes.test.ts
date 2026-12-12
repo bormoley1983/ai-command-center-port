@@ -2691,4 +2691,121 @@ describe('F5-2 cycle-cap routes (GET cycle-cap / POST cycle-decisions)', () => {
     expect(body.fixCycle?.effectiveBudget).toBe(4);
     await server.close();
   });
+
+  it('POST resume refuses an ACTIVE cycle-cap pause (P2-1) and allows ordinary pauses', async () => {
+    await makeAccount();
+    const runId = setupExecutingRun([]);
+    const server = await buildServer();
+    const jar = await signIn(server);
+    await toCapPaused(server, jar, runId);
+    const capVersion = getRun(app, runId)!.stateVersion;
+    // The cap pause exits ONLY through a cycle decision — resume 409s.
+    const refused = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/resume`,
+      payload: { expectedStateVersion: capVersion },
+      headers: mutationHeaders(jar, randomUUID()),
+    });
+    expect(refused.statusCode).toBe(409);
+    expect(getRun(app, runId)!.state).toBe('paused');
+    // An ORDINARY pause (not a cap pause) still resumes normally.
+    let ordinary = createRun(app, { cardId, projectId, goal: 'ordinary' }, DEPS);
+    ordinary = transitionRun(
+      app,
+      ordinary.id,
+      { to: 'planning', expectedStateVersion: ordinary.stateVersion },
+      DEPS,
+    );
+    ordinary = transitionRun(
+      app,
+      ordinary.id,
+      { to: 'awaiting_plan_approval', expectedStateVersion: ordinary.stateVersion },
+      DEPS,
+    );
+    ordinary = transitionRun(
+      app,
+      ordinary.id,
+      { to: 'executing', expectedStateVersion: ordinary.stateVersion },
+      DEPS,
+    );
+    ordinary = transitionRun(
+      app,
+      ordinary.id,
+      {
+        to: 'paused',
+        expectedStateVersion: ordinary.stateVersion,
+        resumeState: 'executing',
+        reason: 'explicit pause',
+      },
+      DEPS,
+    );
+    const resumed = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(ordinary.id)}/resume`,
+      payload: { expectedStateVersion: ordinary.stateVersion },
+      headers: mutationHeaders(jar, randomUUID()),
+    });
+    expect(resumed.statusCode).toBe(200);
+    expect(getRun(app, ordinary.id)!.state).toBe('executing');
+    await server.close();
+  });
+
+  it('the run detail exposes the cycleCapPause classification (P2-1)', async () => {
+    await makeAccount();
+    const runId = setupExecutingRun([]);
+    const server = await buildServer();
+    const jar = await signIn(server);
+    const before = await server.inject({
+      method: 'GET',
+      url: `/api/v1/runs/${String(runId)}`,
+      headers: headersWith(jar),
+    });
+    expect((before.json() as { cycleCapPause: boolean }).cycleCapPause).toBe(false);
+    await toCapPaused(server, jar, runId);
+    const during = await server.inject({
+      method: 'GET',
+      url: `/api/v1/runs/${String(runId)}`,
+      headers: headersWith(jar),
+    });
+    expect((during.json() as { cycleCapPause: boolean }).cycleCapPause).toBe(true);
+    await server.close();
+  });
+
+  it('GET fix-cycle/diff is session-guarded, 404s an unknown run, and serves the bound proposal (P2-3)', async () => {
+    await makeAccount();
+    const runId = setupExecutingRun([]);
+    const server = await buildServer();
+    const anonymous = await server.inject({
+      method: 'GET',
+      url: `/api/v1/runs/${String(runId)}/fix-cycle/diff`,
+    });
+    expect(anonymous.statusCode).toBe(401);
+    const jar = await signIn(server);
+    const missing = await server.inject({
+      method: 'GET',
+      url: '/api/v1/runs/999/fix-cycle/diff',
+      headers: headersWith(jar),
+    });
+    expect(missing.statusCode).toBe(404);
+    // No fix cycle pending (no proposal yet).
+    const none = await server.inject({
+      method: 'GET',
+      url: `/api/v1/runs/${String(runId)}/fix-cycle/diff`,
+      headers: headersWith(jar),
+    });
+    expect((none.json() as { available: boolean }).available).toBe(false);
+    // The cap-pause fixture carries a verified changes_requested review:
+    // the diff is available; the analysis-only proposal has no operations.
+    await toCapPaused(server, jar, runId);
+    const res = await server.inject({
+      method: 'GET',
+      url: `/api/v1/runs/${String(runId)}/fix-cycle/diff`,
+      headers: headersWith(jar),
+    });
+    expect(res.statusCode).toBe(200);
+    const body = res.json() as { available: boolean; entries?: unknown[] };
+    expect(body.available).toBe(true);
+    expect(body.entries).toEqual([]);
+    await server.close();
+  });
 });

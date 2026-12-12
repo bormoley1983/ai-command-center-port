@@ -3,10 +3,16 @@
  * review-cycle cap (ADR 0008 + plan F5-2 + F5-0 inventory G5).
  *
  * At the cap the run PAUSES (existing `reviewing -> paused` edge,
- * resumeState `awaiting_plan_approval`) and a `review.cycle.cap_reached`
- * event marks the pause (a reviewer-rejected pause never carries it — D8).
- * Exactly three options exist, each persisted as an explicit digest-bound
- * decision (`run_decisions`, kind `cycle`):
+ * resumeState `awaiting_plan_approval`); a `review.cycle.cap_reached`
+ * event marks a marker-carrying pause, and the SHARED cap-pause
+ * classification (P1-1) binds the decision surface to the ACTIVE pause:
+ * the latest marker must bind to the current proposal/review, the latest
+ * proposal must still be eligible, and the budget must actually be
+ * exhausted — a historical marker, a reviewer-rejected pause or an
+ * exhausted-by-narrative-only pause never authorizes a decision. Genuine
+ * pre-v18 cap pauses (which predate the marker) qualify through the
+ * structural checks. Exactly three options exist, each persisted as an
+ * explicit digest-bound decision (`run_decisions`, kind `cycle`):
  *
  * - `continue` — approve a new BOUNDED CONTINUATION: an explicit, counted
  *   extension of the budget (`runs.cycle_extension` += 1; never an
@@ -55,7 +61,7 @@ import {
   type ReviewRecord,
   type ProposalCheckRecord,
 } from '../proposals/store.js';
-import { getOpenFlowIssue, type FlowIssueRecord } from './flow-issues.js';
+import { getOpenFlowIssue, ensureOpenFlowIssue, type FlowIssueRecord } from './flow-issues.js';
 import { findVerifiedChangesRequestedReview } from './invocations.js';
 import { cycleDecisionError } from './errors.js';
 
@@ -82,6 +88,126 @@ function safeJsonParse<T>(raw: string | null): T | null {
   }
 }
 
+/** The latest cycle-cap marker for a run (payload binding), if any. */
+interface CapMarker {
+  proposalId?: string;
+  reviewId?: number;
+}
+
+function latestCapMarker(app: AppDatabase, runId: number): CapMarker | undefined {
+  const row = app
+    .statement<{ payload: string }>(
+      "SELECT payload FROM events WHERE run_id = ? AND type = 'review.cycle.cap_reached' ORDER BY seq DESC LIMIT 1",
+    )
+    .get(runId);
+  if (row === undefined) {
+    return undefined;
+  }
+  const payload = safeJsonParse<Record<string, unknown>>(row.payload);
+  if (payload === null) {
+    // A malformed marker binds to nothing (it excludes via the mismatch
+    // checks below — fail closed).
+    return {};
+  }
+  return {
+    ...(typeof payload.proposalId === 'string' ? { proposalId: payload.proposalId } : {}),
+    ...(typeof payload.reviewId === 'number' ? { reviewId: payload.reviewId } : {}),
+  };
+}
+
+/**
+ * The SHARED cap-pause classification (review round 1, P1-1): ONE
+ * predicate for the confirmation (GET) and the mutation (POST), so a
+ * historical marker can never authorize a decision on a later pause. A
+ * pause qualifies when:
+ *
+ * - the run is paused at the plan-approval resume surface;
+ * - the run's LATEST proposal exists and is still ELIGIBLE
+ *   (`under_review`/`changes_requested`) — a rejected, superseded or
+ *   accepted proposal never authorizes a decision (a reviewer-rejected
+ *   pause after a continuation is exactly the P1-1 scenario);
+ * - the run-level budget is actually exhausted (`consumed >= effective`)
+ *   — this structural check ALSO reaches genuine pre-v18 cap pauses,
+ *   which predate the marker event entirely (upgrades keep their
+ *   decision surface without reviving historical or rejected pauses);
+ * - IF a `review.cycle.cap_reached` marker exists for the run, the
+ *   LATEST one must bind to the ACTIVE pause: its `proposalId` equals
+ *   the current proposal's id, and its `reviewId` (when present) equals
+ *   the current proposal's latest review id. A marker from an EARLIER
+ *   pause never authorizes.
+ */
+function classifyCapPause(
+  app: AppDatabase,
+  runId: number,
+): {
+  qualifies: boolean;
+  reason?: string;
+  proposal?: ProposalRecord;
+  consumed?: number;
+  effectiveBudget?: number;
+} {
+  const run = getRun(app, runId);
+  if (run === undefined) {
+    return { qualifies: false, reason: `run ${String(runId)} not found` };
+  }
+  if (run.state !== 'paused') {
+    return {
+      qualifies: false,
+      reason: `the run is ${run.state}, not paused — cycle-cap options exist only at the cap pause`,
+    };
+  }
+  if (run.resumeState !== 'awaiting_plan_approval') {
+    return {
+      qualifies: false,
+      reason: 'the pause does not resume at the plan-approval surface — not a cycle-cap pause',
+    };
+  }
+  const proposals = listProposals(app, { runId });
+  const proposal = proposals[proposals.length - 1];
+  if (proposal === undefined) {
+    return { qualifies: false, reason: 'the run has no proposal to decide on' };
+  }
+  if (proposal.status !== 'under_review' && proposal.status !== 'changes_requested') {
+    return {
+      qualifies: false,
+      reason:
+        `the run's latest proposal is ${proposal.status} — not eligible for a cycle decision ` +
+        '(a reviewer-rejected or superseded proposal never authorizes one)',
+    };
+  }
+  const consumed = runCycleCount(app, runId);
+  const effectiveBudget = REVIEW_CYCLE_LIMIT + run.cycleExtension;
+  if (consumed < effectiveBudget) {
+    return {
+      qualifies: false,
+      reason:
+        `the review-cycle budget is not exhausted (consumed ${String(consumed)} of ` +
+        `${String(effectiveBudget)}) — not a cycle-cap pause`,
+    };
+  }
+  const marker = latestCapMarker(app, runId);
+  if (marker !== undefined) {
+    if (marker.proposalId !== proposal.id) {
+      return {
+        qualifies: false,
+        reason:
+          'the latest review.cycle.cap_reached marker binds to an EARLIER proposal — a ' +
+          'historical marker never authorizes a decision on a later pause',
+      };
+    }
+    const latestReview = listReviews(app, proposal.id).at(-1);
+    if (marker.reviewId !== undefined && marker.reviewId !== latestReview?.id) {
+      return {
+        qualifies: false,
+        reason:
+          'the latest review.cycle.cap_reached marker binds to an EARLIER review of the ' +
+          'current proposal — not the active pause',
+      };
+    }
+  }
+  return { qualifies: true, proposal, consumed, effectiveBudget };
+}
+
 export interface CycleCapReviewSummary {
   id: number;
   outcome: ReviewRecord['outcome'];
@@ -102,6 +228,13 @@ export interface CycleCapOptions {
   reason?: string;
   runId?: number;
   runState?: RunRecord['state'];
+  /**
+   * The run's state version AT THIS CONFIRMATION (P2-2): the decision
+   * surface binds consent and the mutation to the confirmation's own
+   * version — a refreshed confirmation for a different pause carries a
+   * different version, which invalidates an older consent.
+   */
+  runStateVersion?: number;
   proposal?: {
     id: string;
     status: ProposalRecord['status'];
@@ -119,57 +252,23 @@ export interface CycleCapOptions {
   decisions?: DecisionRecord[];
 }
 
-function hasCapReachedEvent(app: AppDatabase, runId: number): boolean {
-  return (
-    app
-      .statement<{ one: number }>(
-        "SELECT 1 AS one FROM events WHERE run_id = ? AND type = 'review.cycle.cap_reached' LIMIT 1",
-      )
-      .get(runId) !== undefined
-  );
-}
-
 /** The cycle-cap options for a run (confirmation content; never throws for state). */
 export function getCycleCapOptions(app: AppDatabase, runId: number): CycleCapOptions {
   const run = getRun(app, runId);
-  if (run === undefined) {
-    return { available: false, reason: `run ${String(runId)} not found` };
-  }
-  if (run.state !== 'paused') {
+  // The SAME shared classification gates the confirmation and the
+  // mutation (P1-1) — a historical marker or an ineligible proposal
+  // never reaches the confirmation surface either.
+  const classification = classifyCapPause(app, runId);
+  if (!classification.qualifies || run === undefined) {
     return {
       available: false,
-      reason: `the run is ${run.state}, not paused — cycle-cap options exist only at the cap pause`,
-      runId,
-      runState: run.state,
+      ...(classification.reason === undefined ? {} : { reason: classification.reason }),
+      ...(run === undefined ? {} : { runId, runState: run.state }),
     };
   }
-  if (run.resumeState !== 'awaiting_plan_approval') {
-    return {
-      available: false,
-      reason: 'the pause does not resume at the plan-approval surface — not a cycle-cap pause',
-      runId,
-      runState: run.state,
-    };
-  }
-  if (!hasCapReachedEvent(app, runId)) {
-    return {
-      available: false,
-      reason:
-        'the pause carries no review.cycle.cap_reached marker — it is not a cycle-cap pause ' +
-        '(a reviewer-rejected pause stays paused for human intervention)',
-      runId,
-      runState: run.state,
-    };
-  }
-  const proposals = listProposals(app, { runId });
-  const proposal = proposals[proposals.length - 1];
+  const proposal = classification.proposal;
   if (proposal === undefined) {
-    return {
-      available: false,
-      reason: 'the run has no proposal to decide on',
-      runId,
-      runState: run.state,
-    };
+    return { available: false, reason: 'the cap pause lost its proposal — not a cycle-cap pause' };
   }
   const reviewRow = listReviews(app, proposal.id).at(-1);
   const checks = listChecks(app, proposal.id);
@@ -177,15 +276,18 @@ export function getCycleCapOptions(app: AppDatabase, runId: number): CycleCapOpt
     available: true,
     runId,
     runState: run.state,
+    // P2-2: the confirmation carries ITS OWN run version — consent and
+    // the mutation bind to this confirmation, never to a later refresh.
+    runStateVersion: run.stateVersion,
     proposal: {
       id: proposal.id,
       status: proposal.status,
       proposalDigest: proposal.proposalDigest,
     },
-    consumed: runCycleCount(app, runId),
+    consumed: classification.consumed,
     baseBudget: REVIEW_CYCLE_LIMIT,
     cycleExtension: run.cycleExtension,
-    effectiveBudget: REVIEW_CYCLE_LIMIT + run.cycleExtension,
+    effectiveBudget: classification.effectiveBudget,
     flowIssue: getOpenFlowIssue(app, runId, 'extended_review_cycle') ?? null,
     review:
       reviewRow === undefined
@@ -215,8 +317,9 @@ export function getCycleCapOptions(app: AppDatabase, runId: number): CycleCapOpt
  * the run's LATEST proposal carries a VERIFIED `changes_requested` review
  * — exactly the fix-cycle window (from the changes_requested transition
  * until the worker assembles the next proposal). Everything it carries
- * belongs to the CURRENT proposal ONLY (no scope escalation); the full
- * operation identities travel with the proposal-detail route.
+ * belongs to the CURRENT proposal ONLY (no scope escalation); the
+ * relevant bounded diff travels with the fix-cycle diff route
+ * (workspace/fix-diff.ts — review round 1 P2-3).
  */
 export interface FixCycleContext {
   proposalId: string;
@@ -276,6 +379,17 @@ export function getFixCycleContext(app: AppDatabase, runId: number): FixCycleCon
   };
 }
 
+/**
+ * True when the run is paused at an ACTIVE cycle-cap pause (the shared
+ * P1-1 classification). The resume gate (P2-1) and the run detail use
+ * it: a cap pause exits ONLY through a counted, digest-bound cycle
+ * decision — never through the generic resume. Exported for the route
+ * tests' direct classification coverage.
+ */
+export function isCycleCapPause(app: AppDatabase, runId: number): boolean {
+  return classifyCapPause(app, runId).qualifies;
+}
+
 export interface ApplyCycleDecisionInput {
   decision: CycleDecision;
   /** The CURRENT proposal digest the decision is bound to (stale → 409). */
@@ -316,23 +430,17 @@ export function applyCycleDecision(
     if (run === undefined) {
       throw runNotFoundError(runId);
     }
-    // --- Gates (D4): every precondition, fail closed, nothing recorded. ---
-    if (run.state !== 'paused' || run.resumeState !== 'awaiting_plan_approval') {
+    // --- Gates (D4 + review round 1 P1-1): every precondition through the
+    // SHARED cap-pause classification (the same predicate that gates the
+    // confirmation), fail closed, nothing recorded. ---
+    const classification = classifyCapPause(app, runId);
+    if (!classification.qualifies || classification.proposal === undefined) {
       throw cycleDecisionError(
-        `cycle decisions apply only to a run paused at the review-cycle cap (run ${String(runId)} is ${run.state})`,
+        `cycle decisions apply only to an active cycle-cap pause — ` +
+          `${classification.reason ?? 'the pause does not qualify'}`,
       );
     }
-    if (!hasCapReachedEvent(app, runId)) {
-      throw cycleDecisionError(
-        `run ${String(runId)} is paused but carries no review.cycle.cap_reached marker — ` +
-          'not a cycle-cap pause (a reviewer-rejected pause stays paused for human intervention)',
-      );
-    }
-    const proposals = listProposals(app, { runId });
-    const proposal = proposals[proposals.length - 1];
-    if (proposal === undefined) {
-      throw cycleDecisionError(`run ${String(runId)} has no proposal to decide on`);
-    }
+    const proposal = classification.proposal;
     if (input.targetDigest !== proposal.proposalDigest) {
       throw cycleDecisionError(
         `cycle decision is bound to proposal digest ${input.targetDigest}, but the run's current ` +
@@ -412,6 +520,29 @@ export function applyCycleDecision(
           'UPDATE runs SET cycle_extension = cycle_extension + 1, updated_at = ? WHERE id = ?',
         )
         .run(resumed.updatedAt, runId);
+      // P1-2: CHARGE the extension for the correction the continuation
+      // starts — exactly ONE worker revision per +1. The unit is charged
+      // to the run-level consumed total NOW (the current proposal's
+      // cycle counter), so the next changes_requested finds the budget
+      // exhausted and PAUSES instead of silently starting a second
+      // correction. The extended cycle's flow issue is ensured open in
+      // the SAME transaction (a continuation is always an extended
+      // cycle: the budget was exhausted at or above the ordinary limit).
+      app
+        .statement(
+          'UPDATE proposals SET cycle_count = cycle_count + 1, updated_at = ? WHERE id = ?',
+        )
+        .run(resumed.updatedAt, proposal.id);
+      ensureOpenFlowIssue(
+        app,
+        {
+          runId,
+          type: 'extended_review_cycle',
+          proposalId: proposal.id,
+          reason: `cycle continuation charged (bounded extension +1, bound to proposal digest ${input.targetDigest})`,
+        },
+        deps,
+      );
       const transitioned = transitionRun(
         app,
         runId,

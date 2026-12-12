@@ -213,3 +213,73 @@ Gates at this head (Hermes-run, per the operator protocol):
 Review: requested at this exact head (the request id is recorded in
 `developer-review-journal.jsonl` at send time) under the read-only
 protocol above.
+
+## Review round 2 — remediation (request `c601cdb0`, verdict at `1c52d86`)
+
+The round-1 review (read-only protocol) returned **REVIEW_FAILED** with
+2 P1s + 3 P2s (all eight QA gates PASS — the reviewer inspected read-only
+per protocol; no reviewer QA was run). All five findings remediated TDD:
+
+- **P1-1 — a historical cap marker authorizing a later pause.** The
+  predicate checked for ANY historical `review.cycle.cap_reached` event by
+  run id. Fix: the shared `classifyCapPause` predicate (used by BOTH the
+  GET confirmation and the POST mutation) binds the decision to the ACTIVE
+  pause: the latest marker must bind to the current proposal id (and its
+  review id, when present), the latest proposal must still be ELIGIBLE
+  (`under_review`/`changes_requested` — rejected/superseded never
+  authorize), and the budget must actually be exhausted. Genuine pre-v18
+  cap pauses (no marker) qualify through the structural checks — the
+  upgrade path keeps its decision surface without reviving historical or
+  reviewer-rejected pauses. Covered: the full cap → continuation →
+  reviewer-rejection scenario (dispatch path), the synthetic historical-
+  marker exclusion, and the pre-v18 structural qualification.
+- **P1-2 — one continuation starting two corrections.** `continue` raised
+  the budget while `consumed` stayed at 4, so the next changes_requested
+  consumed the new unit and re-entered executing (starting a second
+  correction without another approval). Fix: the extension is CHARGED at
+  approval — the unit is charged to the run-level consumed total at once
+  (the current proposal's cycle counter) and the extended cycle's flow
+  issue is ensured open in the SAME transaction; the next changes_requested
+  finds the budget exhausted and PAUSES. Exactly one worker revision per
+  +1. Covered: the rewritten P1-2 regression (two continuations, one
+  revision each) + normal behavior after the continuation revision
+  (approved → awaiting_acceptance; rejected → human-intervention pause
+  with no cap options + generic resume still available).
+- **P2-1 — the generic Resume dismissing an active cap pause.** Fix: the
+  resume route gates on the shared classification (an active cap pause
+  409s — the decision surface is the only exit; ordinary pauses resume
+  normally); the run detail exposes `cycleCapPause` (the server-side
+  classification) and the client withholds the generic Resume control for
+  a cap pause INCLUDING while the confirmation cannot be fetched (the
+  classification governs, not the fetch). Covered: route tests (cap resume
+  409 + no state change; ordinary resume 200) + client tests (Resume
+  withheld for a cap pause, including on fetch failure).
+- **P2-2 — consent carrying into a later confirmation.** The consent
+  boolean survived a confirmation replacement (a refresh could swap a
+  different pause's digest while the checkbox stayed checked). Fix:
+  consent is now a KEY bound to the confirmation's identity (run id + the
+  confirmation's OWN run version + proposal digest — the confirmation now
+  carries `runStateVersion`); a replacement confirmation invalidates the
+  older consent, and the decision binds to the confirmation's version
+  (never to an independently refreshed detail). Covered: the
+  delayed-response component test (consent on paused revision A →
+  in-place refresh to paused revision B → the old checkmark no longer
+  authorizes; fresh consent required; the request uses B's version +
+  digest).
+- **P2-3 — the worker handoff without the relevant diff.** Fix: the new
+  bounded, revision-scoped diff delivery — `src/server/workspace/fix-diff.ts`
+  (content-addressed base/proposed reads from the private store, per-side
+  64 KiB bound with truncation markers, LCS line diff capped at 400 output
+  lines / 1000 computation lines, unavailable sides MARKED never fatal) +
+  `GET /api/v1/runs/:id/fix-cycle/diff` (session-guarded; ONLY the bound
+  proposal's own operation paths — previous-revision and out-of-scope
+  content never touched). Covered: the full worker-surface test (a real
+  file-edit correction through proposeWriteTool → the findings on the run
+  detail + the ACTUAL change on the diff route; previous-revision v2 and
+  out-of-scope content withheld), the degradation paths (absent/null/
+  malformed identities, missing stored objects), the bounds (side + diff
+  truncation), and direct computeLineDiff alignment/bound unit tests.
+
+Gates at the remediation head (Hermes-run, per protocol): typecheck / lint
+/ build / format:check PASS; test 70 files **1495 passed | 1 skipped**;
+coverage **all 96 production modules ≥90%**; e2e **39 passed**.
