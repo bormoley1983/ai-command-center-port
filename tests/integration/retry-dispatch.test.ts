@@ -32,7 +32,7 @@ import {
 } from '../../src/server/runs/store.js';
 import type { PlanRevisionInput } from '../../src/server/runs/plan-schema.js';
 import { submitRunProposal } from '../../src/server/commands/orchestration.js';
-import { listProposals } from '../../src/server/proposals/store.js';
+import { assembleProposal, listProposals } from '../../src/server/proposals/store.js';
 import {
   LITELLM_KEY_ENV_NAME,
   loadProviderSettings,
@@ -95,6 +95,42 @@ vi.mock('../../src/server/board/events.js', async (importOriginal) => {
 vi.mock('../../src/server/review/retry-schedule.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../src/server/review/retry-schedule.js')>();
   return { ...actual, claimRetrySchedule: vi.fn(actual.claimRetrySchedule) };
+});
+
+// Pass-through mock (round-3 P2, request 97a8997d): the F5-1 invocation
+// claim is the REAL operation by default. The scheduler's preflight rechecks
+// and the atomic claim run back-to-back with NO await between them, so a
+// settings/candidate save that lands "between the preflight and the claim"
+// (the TOCTOU boundary the round-2 P1 in-claim binding validation guards)
+// is not reproducible single-threaded through real timing. This mock lets a
+// test arm a state change that is applied IMMEDIATELY BEFORE the real claim
+// reads state — deterministically placing the drift exactly at that
+// boundary. The real claim then performs its own in-transaction binding
+// validation against the drifted state (the real code path under test).
+const claimMock = vi.hoisted(() => ({ before: null as null | (() => void) }));
+vi.mock('../../src/server/review/invocations.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/server/review/invocations.js')>();
+  return {
+    ...actual,
+    claimReviewerInvocationWithEvent: vi.fn(
+      (
+        app: Parameters<typeof actual.claimReviewerInvocationWithEvent>[0],
+        input: Parameters<typeof actual.claimReviewerInvocationWithEvent>[1],
+        ...rest: unknown[]
+      ) => {
+        if (claimMock.before !== null) {
+          const before = claimMock.before;
+          claimMock.before = null;
+          before();
+        }
+        return (actual.claimReviewerInvocationWithEvent as (...args: unknown[]) => unknown)(
+          app,
+          input,
+          ...rest,
+        );
+      },
+    ),
+  };
 });
 
 let app: AppDatabase;
@@ -1486,5 +1522,183 @@ describe('round-2 review remediation (request d1347051)', () => {
     expect(getOpenFlowIssue(app, runId, 'reviewer_outage')).toBeDefined();
     // No further attempt is chained (the drift ends the outage at the pause).
     expect(getPendingRetrySchedule(app, runId, 'reviewer')).toBeUndefined();
+  });
+});
+
+describe('round-3 review remediation (request 97a8997d)', () => {
+  // --- P2: the expected claim-time BINDING refusal is settled AND paused ----
+  it('settles AND pauses when the settings drift between the preflight and the claim — the row is never stranded and the batch continues (round-3 P2)', async () => {
+    // The round-3 P2 scenario, end to end: a due retry's expected binding is
+    // validated INSIDE the F5-1 claim (round-2 P1). A settings save that
+    // lands AFTER the scheduler's preflight rechecks but BEFORE the atomic
+    // claim (the TOCTOU boundary — there is no natural yield between them, so
+    // the drift is injected immediately before the real claim via the
+    // pass-through claim mock) makes the claim refuse the retry
+    // (ReviewerRetryBindingError). The batch guard must handle that ordinary
+    // pre-transmission policy refusal by settling the row AND pausing
+    // actionably — never let it escape (which would strand the row
+    // `dispatched`, leave the run reviewing with no issue/pause, and skip the
+    // remaining due rows).
+    const fake = await makeFake(reviewerResponse());
+    saveSettings(fake.url);
+    const candidate = seedReviewingRun();
+    const settings = loadProviderSettings(app)!;
+    const scheduleIdA = seedDueRetry(candidate, settings.revision);
+
+    // A SECOND unrelated due row on another run — the batch must not stop at
+    // the binding refusal.
+    let runB = createRun(app, { cardId, projectId, goal: 'feature-b' }, DEPS);
+    runB = transitionRun(
+      app,
+      runB.id,
+      { to: 'planning', expectedStateVersion: runB.stateVersion },
+      DEPS,
+    );
+    const revB = savePlanRevision(app, { runId: runB.id, plan: basePlan() }, DEPS);
+    freezePlanRevision(app, runB.id, revB.revision, DEPS);
+    runB = transitionRun(
+      app,
+      runB.id,
+      { to: 'awaiting_plan_approval', expectedStateVersion: runB.stateVersion },
+      DEPS,
+    );
+    runB = transitionRun(
+      app,
+      runB.id,
+      { to: 'executing', expectedStateVersion: runB.stateVersion },
+      DEPS,
+    );
+    const propB = submitRunProposal(
+      app,
+      runB.id,
+      { analysisResult: { summary: 'analysis' } },
+      DEPS,
+    ).proposal;
+    const scheduleIdB = scheduleRetry(
+      app,
+      {
+        runId: runB.id,
+        proposalId: propB.id,
+        proposalDigest: propB.proposalDigest,
+        planRevisionId: revB.id,
+        role: 'reviewer',
+        attemptNumber: 2,
+        phase: 'retry',
+        routeAlias: 'fake-local',
+        routeModel: 'fake-local',
+        routeClassification: 'local',
+        operatorConfirmedLocal: true,
+        localOnly: false,
+        settingsRevision: settings.revision,
+        nextAttemptAt: NOW_MS - 1000,
+        failureCode: 'provider_transient',
+      },
+      DEPS,
+    ).id;
+
+    // The INTERVENING settings save: applied IMMEDIATELY BEFORE the F5-1
+    // claim reads state (the TOCTOU boundary). The reviewer route moves to a
+    // cloud model at a NEW revision — the schedule's expected binding (the
+    // claim-time revision + route) no longer matches the current state.
+    claimMock.before = (): void => {
+      saveProviderSettings(
+        app,
+        {
+          endpoint: fake.url,
+          defaultModel: 'fake-cloud',
+          models: [
+            { alias: 'fake-local', classification: 'local', operatorConfirmedLocal: true },
+            { alias: 'fake-cloud', classification: 'cloud', operatorConfirmedLocal: false },
+          ],
+          roleOverrides: {},
+          reviewerAlternatives: [],
+        },
+        settings.revision,
+        DEPS,
+      );
+    };
+
+    const result = await processDueRetries(app, NOW_MS, {
+      ...DEPS,
+      serviceInstance: 'test-instance',
+    });
+
+    // The batch CONSIDERED BOTH rows (the refusal did not abort the pass).
+    expect(result.considered).toBe(2);
+    expect(result.outcomes).toHaveLength(2);
+
+    // Row A: the expected-binding refusal was handled — the row is settled
+    // (terminal `expired`, NEVER stranded `dispatched`) and the run still
+    // owning the outage is paused actionably.
+    const outcomeA = result.outcomes[0]!;
+    expect(outcomeA.outcome).toBe('expired');
+    if (outcomeA.outcome !== 'expired') {
+      return;
+    }
+    expect(outcomeA.reason).toContain('refused at the claim');
+    expect(getRetrySchedule(app, scheduleIdA)?.status).toBe('expired');
+    expect(getRun(app, runId)?.state).toBe('paused');
+    expect(getRun(app, runId)?.resumeState).toBe('awaiting_plan_approval');
+    expect(getOpenFlowIssue(app, runId, 'reviewer_outage')).toBeDefined();
+    // Zero proposal sends + NO retry invocation: the claim was refused BEFORE
+    // any transmission (the proposal never reached the changed destination).
+    expect(fake.requests()).toHaveLength(0);
+    expect(listReviewerInvocations(app, { runId })).toHaveLength(0);
+    // No further attempt is chained for the refused row.
+    expect(getPendingRetrySchedule(app, runId, 'reviewer')).toBeUndefined();
+
+    // Row B: the batch CONTINUED — the second (unrelated) due row was
+    // processed (its outcome recorded), never skipped by the refusal.
+    const outcomeB = result.outcomes[1]!;
+    expect(['redispatched', 'expired']).toContain(outcomeB.outcome);
+    expect(getRetrySchedule(app, scheduleIdB)?.status).not.toBe('scheduled');
+  });
+
+  it('settles AND pauses when the run candidate moves on between the preflight and the claim (round-3 P2 — the candidate-change boundary)', async () => {
+    // The analogous candidate-change boundary: the run's candidate proposal
+    // is REPLACED after the scheduler's preflight (which still sees the bound
+    // candidate) but before the atomic claim. The claim's in-transaction
+    // binding validation refuses the stale retry (ReviewerRetryBindingError);
+    // the guard settles the row AND pauses — the stale attempt is never
+    // re-targeted onto the new proposal, and nothing is transmitted.
+    const fake = await makeFake(reviewerResponse());
+    saveSettings(fake.url);
+    const candidate = seedReviewingRun();
+    const settings = loadProviderSettings(app)!;
+    const scheduleId = seedDueRetry(candidate, settings.revision);
+
+    // The INTERVENING candidate change: a NEW proposal is assembled for the
+    // run IMMEDIATELY BEFORE the claim (the bound candidate is no longer the
+    // run's current candidate). `assembleProposal` is used directly (it does
+    // NOT gate on the run state — only the orchestration's `submitRunProposal`
+    // does), so the run stays `reviewing` while its candidate moves on; a
+    // later clock makes the new proposal the CURRENT candidate (listProposals
+    // orders by created_at, id).
+    claimMock.before = (): void => {
+      assembleProposal(
+        app,
+        { runId, analysisResult: { summary: 'a newer candidate' } },
+        { now: (): Date => new Date('2026-12-07T13:00:00.000Z') },
+      );
+    };
+
+    const result = await processDueRetries(app, NOW_MS, {
+      ...DEPS,
+      serviceInstance: 'test-instance',
+    });
+
+    const outcome = result.outcomes[0]!;
+    expect(outcome.outcome).toBe('expired');
+    if (outcome.outcome !== 'expired') {
+      return;
+    }
+    expect(outcome.reason).toContain('refused at the claim');
+    expect(getRetrySchedule(app, scheduleId)?.status).toBe('expired');
+    expect(getRun(app, runId)?.state).toBe('paused');
+    expect(getOpenFlowIssue(app, runId, 'reviewer_outage')).toBeDefined();
+    // Zero proposal sends + no retry invocation (the stale retry was refused
+    // before transmission; it never targeted the new proposal).
+    expect(fake.requests()).toHaveLength(0);
+    expect(listReviewerInvocations(app, { runId })).toHaveLength(0);
   });
 });

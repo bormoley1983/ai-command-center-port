@@ -42,6 +42,7 @@ import {
 } from '../provider/settings.js';
 import {
   ReviewerInvocationBarrierError,
+  ReviewerRetryBindingError,
   reviewerInvocationConflictError,
   reviewerInvocationNotFoundError,
 } from './errors.js';
@@ -227,23 +228,27 @@ function claimInternal(
         `proposal ${input.proposalId} digest mismatch: claimed ${input.proposalDigest}, current ${proposal.proposalDigest}`,
       );
     }
-    // Round-2 P1 (request d1347051): validate the retry re-dispatch's
-    // EXPECTED binding against the CURRENT settings/route/candidate under
-    // THIS SAME write transaction — the reads below run under the
-    // transaction's write lock, so a second-connection settings/candidate
-    // save that committed after the scheduler's recheck cannot slip the
-    // retry onto a changed destination (the TOCTOU gap). A mismatch is a
-    // typed conflict and leaves NO claim behind (nothing is transmitted).
+    // Round-2 P1 (request d1347051) + Round-3 P2 (request 97a8997d):
+    // validate the retry re-dispatch's EXPECTED binding against the CURRENT
+    // settings/route/candidate under THIS SAME write transaction — the reads
+    // below run under the transaction's write lock, so a second-connection
+    // settings/candidate save that committed after the scheduler's recheck
+    // cannot slip the retry onto a changed destination (the TOCTOU gap). A
+    // mismatch is the DISCRIMINATED ReviewerRetryBindingError (round-3 P2) —
+    // an ordinary pre-transmission policy refusal the retry scheduler's batch
+    // guard settles AND pauses actionably, never a plain 409 that escapes the
+    // guard and strands the row. It leaves NO claim behind (nothing is
+    // transmitted).
     if (input.expectedBinding !== undefined) {
       const expected = input.expectedBinding;
       const currentSettings = loadProviderSettings(app);
       if (currentSettings === null) {
-        throw reviewerInvocationConflictError(
+        throw new ReviewerRetryBindingError(
           `the provider settings were removed before the retry claim — the expected binding (revision ${String(expected.settingsRevision)}, route ${expected.routeAlias}) can no longer be honoured`,
         );
       }
       if (currentSettings.revision !== expected.settingsRevision) {
-        throw reviewerInvocationConflictError(
+        throw new ReviewerRetryBindingError(
           `the provider settings drifted before the retry claim (expected revision ${String(expected.settingsRevision)}, current ${String(currentSettings.revision)}) — the retry is refused, never re-targeted onto changed settings`,
         );
       }
@@ -253,12 +258,12 @@ function claimInternal(
         // the expected binding is the reviewer route binding.
         currentRoute = resolveModelRouteForRole(currentSettings, input.role as ProviderRole);
       } catch (error) {
-        throw reviewerInvocationConflictError(
+        throw new ReviewerRetryBindingError(
           `the reviewer route no longer resolves under the current settings before the retry claim (expected ${expected.routeAlias}): ${error instanceof Error ? error.message : String(error)}`,
         );
       }
       if (currentRoute.alias !== expected.routeAlias) {
-        throw reviewerInvocationConflictError(
+        throw new ReviewerRetryBindingError(
           `the reviewer route changed before the retry claim (expected ${expected.routeAlias}, current ${currentRoute.alias}) — the retry is refused, never re-targeted onto a changed destination`,
         );
       }
@@ -269,7 +274,7 @@ function claimInternal(
         currentCandidate?.proposalDigest !== expected.proposalDigest ||
         currentCandidate?.planRevisionId !== expected.planRevisionId
       ) {
-        throw reviewerInvocationConflictError(
+        throw new ReviewerRetryBindingError(
           `the run candidate moved on before the retry claim (expected proposal ${expected.proposalId}) — the stale retry is refused, never re-targeted onto a new proposal`,
         );
       }

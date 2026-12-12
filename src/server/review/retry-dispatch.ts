@@ -83,7 +83,7 @@ import type { ProbeDeps } from '../provider/probe.js';
 import { WorkspaceError } from '../workspace/errors.js';
 import { dispatchReviewerReview, type ReviewDispatchResult } from './dispatch.js';
 import type { ReviewerInvocationRecord } from './invocations.js';
-import { ReviewerInvocationBarrierError } from './errors.js';
+import { ReviewerInvocationBarrierError, ReviewerRetryBindingError } from './errors.js';
 import {
   claimRetrySchedule,
   getRetrySchedule,
@@ -440,6 +440,36 @@ async function processOneDueRetryGuarded(
   try {
     return await processOneDueRetry(app, schedule, deps);
   } catch (error) {
+    // Round-3 P2 (request 97a8997d): the DISCRIMINATED expected claim-time
+    // BINDING refusal (ReviewerRetryBindingError — the schedule's expected
+    // settings revision / route / proposal no longer match the CURRENT state
+    // read under the claim's own write transaction, i.e. the settings or the
+    // candidate drifted between the preflight rechecks above and the atomic
+    // claim). This is an ORDINARY, FULLY-CLASSIFIED pre-transmission policy
+    // rejection during a live pass (NOT the single-active barrier): the run
+    // still owns the outage, so handle it by atomically expiring the schedule
+    // AND pausing actionably (the D3 reviewer_outage pause) — never let the
+    // refusal escape the guard (which would strand the row `dispatched`,
+    // leave the run reviewing with no issue/pause and skip the remaining due
+    // rows). A concurrently CANCELLED row is preserved terminal (no settle,
+    // no pause).
+    if (error instanceof ReviewerRetryBindingError) {
+      const current = getRetrySchedule(app, schedule.id);
+      if (current?.status === 'cancelled') {
+        return {
+          scheduleId: schedule.id,
+          outcome: 'expired',
+          reason:
+            'the schedule was cancelled concurrently — preserved terminal; the claim-time binding refusal is moot',
+        };
+      }
+      return settleAndPauseForDrift(
+        app,
+        schedule,
+        `the retry was refused at the claim — the settings/candidate drifted before transmission: ${error.message}`,
+        deps,
+      );
+    }
     // Round-2 P2-b (request d1347051): handle ONLY the DISCRIMINATED
     // invocation-claim barrier refusal (ReviewerInvocationBarrierError — the
     // single-active barrier, PRE-transmission: nothing was sent by the
