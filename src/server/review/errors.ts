@@ -57,3 +57,14 @@ export function invalidFlowIssueError(reason: string): WorkspaceError {
 export function cycleDecisionError(reason: string): WorkspaceError {
   return new WorkspaceError(409, reason);
 }
+
+/**
+ * Retry-schedule refusal (F5-3): a retry/fallback schedule operation that
+ * does not meet its preconditions (no pending schedule to claim/cancel, a
+ * schedule in an unexpected state, or a duplicate pending schedule for the
+ * (run, role) single-active invariant). 409 — the operation cannot be
+ * applied to this state.
+ */
+export function retryScheduleError(reason: string): WorkspaceError {
+  return new WorkspaceError(409, reason);
+}

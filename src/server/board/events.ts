@@ -65,6 +65,14 @@ export const EVENT_TYPES: Readonly<Record<string, number>> = Object.freeze({
   'review.cycle.cap_reached': 1,
   'flow_issue.opened': 1,
   'flow_issue.resolved': 1,
+  // F5-3 reviewer outages, retries and fallback (ADR 0008 reviewer-outage
+  // section): the persisted retry/fallback schedule lifecycle + the
+  // exhaustion pause. F5-4 metrics count retries from these events.
+  'reviewer.retry.scheduled': 1,
+  'reviewer.retry.dispatched': 1,
+  'reviewer.retry.settled': 1,
+  'reviewer.retry.cancelled': 1,
+  'reviewer.outage.exhausted': 1,
 });
 
 export type EventType = keyof typeof EVENT_TYPES;
