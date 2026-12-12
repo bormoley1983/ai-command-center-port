@@ -1376,6 +1376,13 @@ export async function dispatchReviewerReview(
               consumed,
               baseBudget: REVIEW_CYCLE_LIMIT,
               effectiveBudget: runEffectiveCycleBudget(app, runId),
+              // P2-D: the marker binds to the ACTUAL pause transition —
+              // the state version the pause below produces (the transition
+              // bumps liveRun.stateVersion by exactly one). The shared
+              // classification requires the ACTIVE pause's marker to carry
+              // this version, so a historical marker can never authorize a
+              // decision on a later pause.
+              pausedAtVersion: liveRun.stateVersion + 1,
             },
           },
           deps.now === undefined ? {} : { now: deps.now },

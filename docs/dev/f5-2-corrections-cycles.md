@@ -283,3 +283,67 @@ per protocol; no reviewer QA was run). All five findings remediated TDD:
 Gates at the remediation head (Hermes-run, per protocol): typecheck / lint
 / build / format:check PASS; test 70 files **1495 passed | 1 skipped**;
 coverage **all 96 production modules ≥90%**; e2e **39 passed**.
+
+## Review round 3 — remediation (request `89525cd8`, verdict at `d2e1c1b`)
+
+The round-2 review (read-only protocol) returned **REVIEW_FAILED** with
+4 P2s — and confirmed all five round-1 findings fixed + all eight QA gates
+PASS (no reviewer QA was run; the protocol held). All four findings
+remediated TDD:
+
+- **P2-A — the 64 KiB limit applied AFTER a full `readFileSync`** (unbounded
+  at read time). Fix: the shared bounded handle-based reader
+  `readBoundedContentBytes` (extracted into `src/server/workspace/content-store.ts`
+  from the F5-1 verified-content pattern): the digest is validated as a
+  sha256 hex string (CONTAINMENT), the object size is stat-checked BEFORE
+  the read, and at most `maxBytes` are read through the handle — an
+  oversized object is NEVER fully read. An oversized side is UNAVAILABLE
+  (its bounded prefix cannot be verified against the recorded digest, so no
+  unverified bytes are delivered); the full bytes stay private for F6. A
+  proposal-level work bound (`FIX_DIFF_MAX_OPERATIONS = 500` + an
+  `entriesTruncated` marker) bounds the work across the proposal. Covered:
+  the oversized-object refusal test (route) + the direct
+  `readBoundedContentBytes` unit tests (bounded read, containment refusal,
+  missing object, truncated prefix, short-read defensive path via the
+  injectable read seam).
+- **P2-B — the diff route served bytes without verifying the recorded
+  digest/containment.** Fix: a delivered side's bytes are verified against
+  the recorded identity digest + strict UTF-8 BEFORE delivery (the same
+  verification the reviewer-evidence path uses); a mismatch, a missing
+  object, or a semantically invalid identity (a non-sha256-hex digest can
+  never become a path component) is UNAVAILABLE, never delivered. Covered:
+  the reviewer's two regressions — a benign out-of-store sentinel (the
+  store directory is the containment boundary; the sentinel is unreachable,
+  no sentinel bytes in the response) and a validly-named object containing
+  mismatched bytes (the recorded-digest verification refuses it; the
+  substituted bytes are never served).
+- **P2-C — the worker diff stayed available after the correction ended**
+  (no run-state gate; a terminal run exposed private content). Fix: the
+  `isFixCycleActive` gate in `getFixCycleContext` — the fix-cycle delivery
+  (the run-detail `fixCycle` findings AND the diff route, the shared gate)
+  is available only while the run's correction loop can still proceed (a
+  terminal run keeps its records but delivers no private content). Covered:
+  the worker-surface test extended to cancel the correction through the
+  PUBLIC route → the handoff + the private diff stop being available, while
+  the normal active handoff still works.
+- **P2-D — the cap classification lacked active-pause evidence.** Fix: cap
+  markers now carry `pausedAtVersion` (dispatch emits
+  `liveRun.stateVersion + 1` — the state version the pause produces); the
+  marker path strictly checks it (a marker bound to an earlier pause never
+  authorizes); the markerless path requires POSITIVE legacy evidence (a
+  `run.transitioned` to `paused` whose reason records the budget
+  exhaustion). Covered: the no-provenance refusal test (an exhausted
+  markerless pause with a narrative reason refuses; counter, run state and
+  audit history stay untouched) + the genuine legacy cap pause on a
+  file-backed database (a real store-chain pause with a persisted VERIFIED
+  changes_requested review + the cap-exhaustion transition reason, marker
+  stripped to simulate pre-marker data — the decision surface is kept and
+  the continuation applies).
+
+Gates at the round-3 head (Hermes-run, per protocol): typecheck / lint /
+build / format:check PASS; test 71 files **1503 passed | 1 skipped**;
+coverage **all 96 production modules ≥90%**; e2e **39 passed**; the
+reviewer's required command
+(`npm run test -- tests/integration/fix-cycle-diff.test.ts
+tests/integration/cycle-decisions.test.ts tests/integration/command-routes.test.ts`)
+→ **106 passed**.

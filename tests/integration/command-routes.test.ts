@@ -2352,7 +2352,7 @@ describe('F5-2 cycle-cap routes (GET cycle-cap / POST cycle-decisions)', () => {
     // Consume the run-level budget + pause at the cap with the marker.
     app.statement('UPDATE proposals SET cycle_count = 4 WHERE id = ?').run(proposal.id);
     const run = getRun(app, runId)!;
-    transitionRun(
+    const paused = transitionRun(
       app,
       runId,
       {
@@ -2373,6 +2373,9 @@ describe('F5-2 cycle-cap routes (GET cycle-cap / POST cycle-decisions)', () => {
         consumed: 4,
         baseBudget: 4,
         effectiveBudget: 4,
+        // P2-D: the marker binds to the ACTUAL pause transition (the
+        // state version the pause produced).
+        pausedAtVersion: paused.stateVersion,
       },
     });
     return { proposalId: proposal.id, proposalDigest: proposal.proposalDigest };

@@ -64,6 +64,7 @@ import {
 import { getOpenFlowIssue, ensureOpenFlowIssue, type FlowIssueRecord } from './flow-issues.js';
 import { findVerifiedChangesRequestedReview } from './invocations.js';
 import { cycleDecisionError } from './errors.js';
+import { isTerminalRunState } from '../runs/lifecycle.js';
 
 /** The closed cycle-decision vocabulary (ADR 0008's three options). */
 export const CYCLE_DECISIONS = ['continue', 'reject', 'accept-unresolved'] as const;
@@ -92,6 +93,11 @@ function safeJsonParse<T>(raw: string | null): T | null {
 interface CapMarker {
   proposalId?: string;
   reviewId?: number;
+  /**
+   * The run state version the marker's pause transition produced (P2-D):
+   * the marker binds to the ACTUAL pause, not just the proposal/review.
+   */
+  pausedAtVersion?: number;
 }
 
 function latestCapMarker(app: AppDatabase, runId: number): CapMarker | undefined {
@@ -112,7 +118,33 @@ function latestCapMarker(app: AppDatabase, runId: number): CapMarker | undefined
   return {
     ...(typeof payload.proposalId === 'string' ? { proposalId: payload.proposalId } : {}),
     ...(typeof payload.reviewId === 'number' ? { reviewId: payload.reviewId } : {}),
+    ...(typeof payload.pausedAtVersion === 'number'
+      ? { pausedAtVersion: payload.pausedAtVersion }
+      : {}),
   };
+}
+
+/**
+ * Positive evidence of a LEGACY cap transition (P2-D): a genuine pre-v18
+ * cap pause predates the `review.cycle.cap_reached` marker, but its
+ * pause transition is durably recorded — a `run.transitioned` event into
+ * `paused` whose reason records the budget exhaustion (the F4-era and
+ * current cap reasons both start with "review-cycle budget exhausted").
+ * An exhausted pause WITHOUT such evidence (a narrative exhaustion alone)
+ * never authorizes a decision.
+ */
+function hasLegacyCapTransitionEvidence(app: AppDatabase, runId: number): boolean {
+  return (
+    app
+      .statement<{ one: number }>(
+        `SELECT 1 AS one FROM events
+         WHERE run_id = ? AND type = 'run.transitioned'
+           AND json_extract(payload, '$.to') = 'paused'
+           AND instr(json_extract(payload, '$.reason'), 'review-cycle budget exhausted') > 0
+         LIMIT 1`,
+      )
+      .get(runId) !== undefined
+  );
 }
 
 /**
@@ -187,12 +219,23 @@ function classifyCapPause(
   }
   const marker = latestCapMarker(app, runId);
   if (marker !== undefined) {
+    // The marker must bind to the ACTIVE pause (P1-1 + P2-D): the current
+    // proposal, the pause transition's actual state version, and (when
+    // present) the current proposal's latest review.
     if (marker.proposalId !== proposal.id) {
       return {
         qualifies: false,
         reason:
           'the latest review.cycle.cap_reached marker binds to an EARLIER proposal — a ' +
           'historical marker never authorizes a decision on a later pause',
+      };
+    }
+    if (marker.pausedAtVersion !== run.stateVersion) {
+      return {
+        qualifies: false,
+        reason:
+          'the latest review.cycle.cap_reached marker binds to an EARLIER pause (state version ' +
+          `${String(marker.pausedAtVersion)} vs ${String(run.stateVersion)}) — not the active pause`,
       };
     }
     const latestReview = listReviews(app, proposal.id).at(-1);
@@ -204,6 +247,17 @@ function classifyCapPause(
           'current proposal — not the active pause',
       };
     }
+  } else if (!hasLegacyCapTransitionEvidence(app, runId)) {
+    // No marker (P2-D): a genuine pre-v18 cap pause carries its pause
+    // transition as positive evidence; an exhausted pause WITHOUT cap
+    // provenance (a narrative exhaustion alone) never authorizes.
+    return {
+      qualifies: false,
+      reason:
+        'the exhausted pause carries no cycle-cap provenance — neither a review.cycle.cap_reached ' +
+        'marker bound to this pause nor a legacy cap-exhausted transition is recorded (a narrative ' +
+        'exhaustion alone never authorizes a decision)',
+    };
   }
   return { qualifies: true, proposal, consumed, effectiveBudget };
 }
@@ -341,12 +395,32 @@ export interface FixCycleContext {
 }
 
 /**
- * The run's fix-cycle delivery context, or undefined when the run's
- * latest proposal does not carry a verified changes_requested review (no
- * fix cycle pending). The run detail route exposes it additively; the
- * session guard is the permitted route.
+ * The eligible ACTIVE correction states (P2-C): the fix-cycle delivery
+ * (the run-detail `fixCycle` findings AND the private diff route — the
+ * shared gate) is available only while the run's correction loop can
+ * still proceed, i.e. the run has NOT reached a terminal outcome. A
+ * terminal run (cancelled/accepted/rejected/failed) keeps its
+ * proposal/review records but no longer delivers private content (the
+ * review-round-1 cancellation scenario).
+ */
+export function isFixCycleActive(run: RunRecord): boolean {
+  return !isTerminalRunState(run.state);
+}
+
+/**
+ * The run's fix-cycle delivery context, or undefined when no fix cycle is
+ * pending (the run's latest proposal carries no verified changes_requested
+ * review) OR the run's correction loop has ended (a terminal run — P2-C).
+ * The run detail route exposes it additively; the session guard is the
+ * permitted route; the diff route shares this gate.
  */
 export function getFixCycleContext(app: AppDatabase, runId: number): FixCycleContext | undefined {
+  const run = getRun(app, runId);
+  // P2-C: a terminal run's correction has ended — no delivery, even though
+  // its proposal/review records remain.
+  if (run === undefined || !isFixCycleActive(run)) {
+    return undefined;
+  }
   const proposals = listProposals(app, { runId });
   const proposal = proposals[proposals.length - 1];
   if (proposal === undefined) {
@@ -375,7 +449,7 @@ export function getFixCycleContext(app: AppDatabase, runId: number): FixCycleCon
       proposedIdentity: operation.proposedIdentity,
     })),
     consumed: runCycleCount(app, runId),
-    effectiveBudget: REVIEW_CYCLE_LIMIT + (getRun(app, runId)?.cycleExtension ?? 0),
+    effectiveBudget: REVIEW_CYCLE_LIMIT + run.cycleExtension,
   };
 }
 
