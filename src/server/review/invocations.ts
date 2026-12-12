@@ -29,12 +29,22 @@ import { runNotFoundError } from '../runs/errors.js';
 import {
   getProposal,
   getReview,
+  listProposals,
   recordReview,
   type ProposalRecord,
   type ReviewOutcome,
   type ReviewRecord,
 } from '../proposals/store.js';
-import { reviewerInvocationConflictError, reviewerInvocationNotFoundError } from './errors.js';
+import {
+  loadProviderSettings,
+  resolveModelRouteForRole,
+  type ProviderRole,
+} from '../provider/settings.js';
+import {
+  ReviewerInvocationBarrierError,
+  reviewerInvocationConflictError,
+  reviewerInvocationNotFoundError,
+} from './errors.js';
 
 /** The invocation lifecycle. NON-terminal statuses: 'dispatched' (the flow
  *  owns the claim), 'cancelling' (a cancellation was requested; the remote
@@ -91,6 +101,25 @@ export interface ClaimReviewerInvocationInput {
   operatorConfirmedLocal: boolean;
   settingsRevision: number;
   serviceInstance: string;
+  /**
+   * Round-2 P1 (request d1347051): the retry re-dispatch's EXPECTED binding
+   * — the schedule's claim-time settings revision, resolved reviewer route
+   * identity and proposal identity. The claim validates these against the
+   * CURRENT settings/route/candidate under THIS SAME write transaction
+   * (read under the transaction's write lock, so a second-connection
+   * settings/candidate save that committed after the scheduler's recheck
+   * cannot slip the retry onto a changed destination — the TOCTOU gap). A
+   * mismatch is a typed conflict and leaves NO claim behind. Absent for a
+   * manual dispatch (no expected binding — the dispatch targets the current
+   * route/candidate by design).
+   */
+  expectedBinding?: {
+    settingsRevision: number;
+    routeAlias: string;
+    proposalId: string;
+    proposalDigest: string;
+    planRevisionId: number;
+  };
 }
 
 interface InvocationRow {
@@ -198,9 +227,59 @@ function claimInternal(
         `proposal ${input.proposalId} digest mismatch: claimed ${input.proposalDigest}, current ${proposal.proposalDigest}`,
       );
     }
+    // Round-2 P1 (request d1347051): validate the retry re-dispatch's
+    // EXPECTED binding against the CURRENT settings/route/candidate under
+    // THIS SAME write transaction — the reads below run under the
+    // transaction's write lock, so a second-connection settings/candidate
+    // save that committed after the scheduler's recheck cannot slip the
+    // retry onto a changed destination (the TOCTOU gap). A mismatch is a
+    // typed conflict and leaves NO claim behind (nothing is transmitted).
+    if (input.expectedBinding !== undefined) {
+      const expected = input.expectedBinding;
+      const currentSettings = loadProviderSettings(app);
+      if (currentSettings === null) {
+        throw reviewerInvocationConflictError(
+          `the provider settings were removed before the retry claim — the expected binding (revision ${String(expected.settingsRevision)}, route ${expected.routeAlias}) can no longer be honoured`,
+        );
+      }
+      if (currentSettings.revision !== expected.settingsRevision) {
+        throw reviewerInvocationConflictError(
+          `the provider settings drifted before the retry claim (expected revision ${String(expected.settingsRevision)}, current ${String(currentSettings.revision)}) — the retry is refused, never re-targeted onto changed settings`,
+        );
+      }
+      let currentRoute: { alias: string };
+      try {
+        // The claim's role is the reviewer role (F5-1 reviewer dispatch);
+        // the expected binding is the reviewer route binding.
+        currentRoute = resolveModelRouteForRole(currentSettings, input.role as ProviderRole);
+      } catch (error) {
+        throw reviewerInvocationConflictError(
+          `the reviewer route no longer resolves under the current settings before the retry claim (expected ${expected.routeAlias}): ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+      if (currentRoute.alias !== expected.routeAlias) {
+        throw reviewerInvocationConflictError(
+          `the reviewer route changed before the retry claim (expected ${expected.routeAlias}, current ${currentRoute.alias}) — the retry is refused, never re-targeted onto a changed destination`,
+        );
+      }
+      const currentProposals = listProposals(app, { runId: input.runId });
+      const currentCandidate = currentProposals[currentProposals.length - 1];
+      if (
+        currentCandidate?.id !== expected.proposalId ||
+        currentCandidate?.proposalDigest !== expected.proposalDigest ||
+        currentCandidate?.planRevisionId !== expected.planRevisionId
+      ) {
+        throw reviewerInvocationConflictError(
+          `the run candidate moved on before the retry claim (expected proposal ${expected.proposalId}) — the stale retry is refused, never re-targeted onto a new proposal`,
+        );
+      }
+    }
     const active = getActiveReviewerInvocation(app, input.runId);
     if (active !== undefined) {
-      throw reviewerInvocationConflictError(
+      // Round-2 P2-b: the DISCRIMINATED single-active-barrier refusal —
+      // PRE-transmission (nothing was sent), so the retry scheduler's batch
+      // guard can settle the claimed row and continue the batch.
+      throw new ReviewerInvocationBarrierError(
         `run ${String(input.runId)} already has an active reviewer invocation (${active.id}) — ` +
           'one active invocation per role: wait for it, cancel it, or re-dispatch after it completes',
       );
@@ -214,7 +293,9 @@ function claimInternal(
     // pre-check makes the refusal actionable.
     const settling = getNonTerminalReviewerInvocation(app, input.runId);
     if (settling !== undefined) {
-      throw reviewerInvocationConflictError(
+      // Round-2 P2-b: the DISCRIMINATED single-active-barrier refusal (an
+      // unresolved remote outcome holds the slot) — PRE-transmission.
+      throw new ReviewerInvocationBarrierError(
         `run ${String(input.runId)} has a reviewer invocation whose remote outcome is unresolved (${settling.id}, status ${settling.status}) — ` +
           'the single-active barrier holds until the previous external call is confirmed settled or a documented, explicitly authorized ' +
           'recovery decision (review abandon) terminalizes it',
@@ -252,7 +333,9 @@ function claimInternal(
       // enforcement; a race that slips past the pre-check surfaces here
       // and becomes the same typed conflict.
       if (String(error instanceof Error ? error.message : error).includes('UNIQUE')) {
-        throw reviewerInvocationConflictError(
+        // Round-2 P2-b: the database-level single-active enforcement — the
+        // same DISCRIMINATED pre-transmission barrier refusal.
+        throw new ReviewerInvocationBarrierError(
           `run ${String(input.runId)} already has an active reviewer invocation — ` +
             'one active invocation per role',
         );

@@ -58,6 +58,7 @@ import {
   cancelActiveReviewerReview,
   dispatchReviewerReview,
 } from '../../src/server/review/dispatch.js';
+import { listReviewerInvocations } from '../../src/server/review/invocations.js';
 import { retryScheduleError } from '../../src/server/review/errors.js';
 import { readEvents } from '../../src/server/board/events.js';
 
@@ -1164,9 +1165,21 @@ describe('processDueRetries — the scheduler core', () => {
     }
 
     // The settlement rolled back WITH the failed continuation (one unit):
-    // the ORIGINAL row stays 'dispatched' (the recoverable state the next
-    // pass resumes) and NO chained schedule was committed — the only pending
-    // row is the original one (the chain's new row rolled back with it).
+    // the ORIGINAL row stays 'dispatched' and NO chained schedule was
+    // committed — the only pending row is the original one (the chain's new
+    // row rolled back with it).
+    //
+    // Round-2 P2-c (request d1347051): this 'dispatched' row is STRANDED,
+    // NOT "the recoverable state the next pass resumes" — `listDueRetrySchedules`
+    // loads ONLY 'scheduled' rows, and the re-dispatch's invocation already
+    // committed separately (terminal `failed`). The active-schedule index
+    // (status IN ('scheduled','dispatched')) also blocks a replacement. So an
+    // injected one-off chain-write failure leaves the review stuck after
+    // storage recovers UNLESS a recovery checkpoint reconciles the claimed
+    // schedule to its retry invocation. Production ticking is NOT yet enabled
+    // (dispatch integration = slice 3, restart/recovery tick = slice 4), so
+    // this cannot strand a live review yet; the recovery checkpoint is recorded
+    // as a slice-4 prerequisite in docs/dev/f5-3-outages-retries-fallback.md.
     expect(getRetrySchedule(app, scheduleId)?.status).toBe('dispatched');
     expect(getPendingRetrySchedule(app, runId, 'reviewer')?.id).toBe(scheduleId);
     const eventTypes = readEvents(app, { runId }).events.map((event) => event.type);
@@ -1283,5 +1296,195 @@ describe('processDueRetries — the scheduler core', () => {
     // A permanent auth rejection never chains (no retry, no fallback).
     expect(getPendingRetrySchedule(app, runId, 'reviewer')).toBeUndefined();
     expect(getRun(app, runId)?.state).toBe('reviewing');
+  });
+});
+
+describe('round-2 review remediation (request d1347051)', () => {
+  // --- P1: the TOCTOU claim-binding validation -------------------------
+  it('the claim REFUSES a retry whose expected binding drifted before the claim — no proposal send to the changed destination (round-2 P1)', async () => {
+    // The deterministic intervening settings save: the schedule's expected
+    // binding is captured at the claim-time revision/route, THEN the operator
+    // re-saves the settings (a second connection / the reviewer route moves to
+    // a cloud model at a new revision). The retry re-dispatch carries the
+    // (now stale) expected binding into the F5-1 claim, which validates it
+    // against the CURRENT settings/route/candidate under the claim's OWN write
+    // transaction — the drifted binding is refused and NOTHING is transmitted
+    // (the TOCTOU gap closed; the proposal never reaches the new route).
+    const fake = await makeFake(reviewerResponse());
+    saveSettings(fake.url);
+    const candidate = seedReviewingRun();
+    const settings = loadProviderSettings(app)!;
+    const expectedBinding = {
+      settingsRevision: settings.revision,
+      routeAlias: 'fake-local',
+      proposalId: candidate.proposalId,
+      proposalDigest: candidate.proposalDigest,
+      planRevisionId: candidate.planRevisionId,
+    };
+    // The INTERVENING save (new revision; the reviewer route moves to cloud).
+    saveProviderSettings(
+      app,
+      {
+        endpoint: fake.url,
+        defaultModel: 'fake-cloud',
+        models: [
+          { alias: 'fake-local', classification: 'local', operatorConfirmedLocal: true },
+          { alias: 'fake-cloud', classification: 'cloud', operatorConfirmedLocal: false },
+        ],
+        roleOverrides: {},
+        reviewerAlternatives: [],
+      },
+      settings.revision,
+      DEPS,
+    );
+
+    await expect(
+      dispatchReviewerReview(
+        app,
+        runId,
+        { expectedBinding },
+        { ...DEPS, serviceInstance: 'test-instance' },
+      ),
+    ).rejects.toThrow(/drifted before the retry claim|changed before the retry claim/);
+
+    // No invocation was claimed (the refusal leaves NO claim behind) and the
+    // proposal was NEVER sent to the changed destination.
+    expect(listReviewerInvocations(app, { runId })).toHaveLength(0);
+    expect(fake.requests()).toHaveLength(0);
+  });
+
+  // --- P2-d: the discovery transient-vs-permanent HTTP classification ----
+  it('does NOT chain after a PERMANENT discovery HTTP rejection (a /v1/models 404 -> provider_error, round-2 P2-d)', async () => {
+    // The endpoint ANSWERS the discovery request with a permanent rejection
+    // (404): the probe's reachability disposition is 'permanent', so the
+    // dispatch records the NON-retryable provider_error — a retry must not
+    // chase a permanent rejection (the retry budget is not consumed).
+    const fake = await makeFake(reviewerResponse());
+    saveSettings(fake.url);
+    const candidate = seedReviewingRun();
+    const settings = loadProviderSettings(app)!;
+    const scheduleId = seedDueRetry(candidate, settings.revision);
+
+    const discovery404: typeof fetch = async (input) => {
+      const url = String(input instanceof Request ? input.url : input);
+      if (url.includes('/v1/models')) {
+        return new Response(JSON.stringify({ error: { message: 'no models endpoint' } }), {
+          status: 404,
+        });
+      }
+      return new Response(reviewerResponse(), { status: 200 });
+    };
+
+    const result = await processDueRetries(app, NOW_MS, {
+      ...DEPS,
+      probeDeps: { fetchImpl: discovery404 },
+    });
+
+    expect(result.outcomes[0]!.outcome).toBe('expired');
+    expect(getRetrySchedule(app, scheduleId)?.status).toBe('expired');
+    // A permanent discovery rejection never chains (no retry, no fallback).
+    expect(getPendingRetrySchedule(app, runId, 'reviewer')).toBeUndefined();
+    expect(getRun(app, runId)?.state).toBe('reviewing');
+  });
+
+  it('chains after a TRANSIENT discovery failure (a /v1/models 503 -> probe_error, round-2 P2-d)', async () => {
+    // The endpoint answers the discovery request with a TRANSIENT status
+    // (503): the probe's reachability disposition is 'transient' -> the
+    // retryable probe_error -> the scheduler chains the next attempt.
+    const fake = await makeFake(reviewerResponse());
+    saveSettings(fake.url);
+    const candidate = seedReviewingRun();
+    const settings = loadProviderSettings(app)!;
+    const scheduleId = seedDueRetry(candidate, settings.revision);
+
+    const discovery503: typeof fetch = async (input) => {
+      const url = String(input instanceof Request ? input.url : input);
+      if (url.includes('/v1/models')) {
+        return new Response(JSON.stringify({ error: { message: 'overloaded' } }), {
+          status: 503,
+        });
+      }
+      return new Response(reviewerResponse(), { status: 200 });
+    };
+
+    const result = await processDueRetries(app, NOW_MS, {
+      ...DEPS,
+      probeDeps: { fetchImpl: discovery503 },
+    });
+
+    expect(result.outcomes[0]!.outcome).toBe('redispatched');
+    expect(getRetrySchedule(app, scheduleId)?.status).toBe('settled');
+    // The transient discovery outage chains the next attempt.
+    const chained = getPendingRetrySchedule(app, runId, 'reviewer');
+    expect(chained).toBeDefined();
+    expect(chained!.attemptNumber).toBe(3);
+    expect(getRun(app, runId)?.state).toBe('reviewing');
+  });
+
+  // --- P2-a: drift detected DURING the dispatch settles AND pauses --------
+  it('settles AND pauses actionably when the dispatch is refused on settings drift at the apply gate (round-2 P2-a — never a silent expire)', async () => {
+    // The role call SUCCEEDS (a fully observed response), but the settings
+    // DRIFT during the call (the operator re-saves at a new revision). The
+    // finalize's apply-gate revalidation refuses the stale completion
+    // (settings_drifted) — and the scheduler must settle AND pause
+    // actionably (the run still owns the outage), never a silent expire that
+    // leaves a reviewing run with no issue and no pause.
+    const fake = await makeFake(reviewerResponse());
+    saveSettings(fake.url);
+    const candidate = seedReviewingRun();
+    const settings = loadProviderSettings(app)!;
+    const scheduleId = seedDueRetry(candidate, settings.revision);
+
+    const driftDuringCall: typeof fetch = async () => {
+      // The operator re-saves the settings WHILE the call is outstanding (a
+      // new revision; the route is unchanged, so the revision is the drift).
+      saveProviderSettings(
+        app,
+        {
+          endpoint: fake.url,
+          defaultModel: 'fake-local',
+          models: [{ alias: 'fake-local', classification: 'local', operatorConfirmedLocal: true }],
+          roleOverrides: {},
+          reviewerAlternatives: [],
+        },
+        settings.revision,
+        DEPS,
+      );
+      // The OpenAI-style completion envelope the role-call transport expects
+      // (the review JSON rides `choices[0].message.content`).
+      return new Response(
+        JSON.stringify({
+          id: 'chatcmpl-fake',
+          object: 'chat.completion',
+          created: 0,
+          model: 'fake-local',
+          choices: [
+            {
+              index: 0,
+              message: { role: 'assistant', content: reviewerResponse() },
+              finish_reason: 'stop',
+            },
+          ],
+        }),
+        { status: 200 },
+      );
+    };
+
+    const result = await processDueRetries(app, NOW_MS, {
+      ...DEPS,
+      serviceInstance: 'test-instance',
+      providerDeps: { fetchImpl: driftDuringCall },
+    });
+
+    expect(result.outcomes[0]!.outcome).toBe('expired');
+    expect(getRetrySchedule(app, scheduleId)?.status).toBe('expired');
+    // Round-2 P2-a: the drift-during-dispatch outcome settles AND pauses
+    // actionably (a reviewer_outage flow issue + the plan-approval resume
+    // surface) — never a silent expire.
+    expect(getRun(app, runId)?.state).toBe('paused');
+    expect(getRun(app, runId)?.resumeState).toBe('awaiting_plan_approval');
+    expect(getOpenFlowIssue(app, runId, 'reviewer_outage')).toBeDefined();
+    // No further attempt is chained (the drift ends the outage at the pause).
+    expect(getPendingRetrySchedule(app, runId, 'reviewer')).toBeUndefined();
   });
 });

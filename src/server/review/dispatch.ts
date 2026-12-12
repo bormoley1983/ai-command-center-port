@@ -140,6 +140,21 @@ export interface ReviewDispatchDeps extends ReviewerInvocationDeps {
 export interface ReviewDispatchInput {
   /** Local-only task: the resolved reviewer route must be operator-confirmed local. */
   localOnly?: boolean;
+  /**
+   * Round-2 P1 (request d1347051): the retry re-dispatch's EXPECTED binding
+   * — the schedule's claim-time settings revision, resolved reviewer route
+   * identity and proposal identity. Carried into the F5-1 invocation claim,
+   * which validates it against the CURRENT settings/route/candidate under
+   * the claim's own write transaction (the TOCTOU gap closed). Absent for a
+   * manual dispatch (no expected binding).
+   */
+  expectedBinding?: {
+    settingsRevision: number;
+    routeAlias: string;
+    proposalId: string;
+    proposalDigest: string;
+    planRevisionId: number;
+  };
 }
 
 export interface ReviewDispatchResult {
@@ -919,7 +934,9 @@ export async function dispatchReviewerReview(
   }
 
   // --- Phase 2: claim the single active invocation (atomic + dispatched
-  // event in the same transaction).
+  // event in the same transaction). Round-2 P1: the retry re-dispatch's
+  // expected binding rides the claim — validated against the CURRENT
+  // settings/route/candidate under the claim's own write transaction.
   const { invocation, event } = claimReviewerInvocationWithEvent(
     app,
     {
@@ -934,6 +951,7 @@ export async function dispatchReviewerReview(
       operatorConfirmedLocal: route.operatorConfirmedLocal,
       settingsRevision: settings.revision,
       serviceInstance: deps.serviceInstance ?? `service-${String(process.pid)}`,
+      ...(input.expectedBinding === undefined ? {} : { expectedBinding: input.expectedBinding }),
     },
     deps,
   );
@@ -1029,9 +1047,20 @@ export async function dispatchReviewerReview(
     const infrastructureFailed = report.checks.some(
       (check) => INFRASTRUCTURE_CHECK_IDS.has(check.id) && check.status !== 'supported',
     );
-    const code = reachabilityFailed
+    // Round-2 P2-d (request d1347051): a discovery failure's retryability
+    // is the probe's DISPOSITION — a TRANSIENT reachability failure
+    // (connection refused / timeout / 408/429/5xx) is the retryable
+    // infrastructure outage (probe_error); a PERMANENT discovery HTTP
+    // rejection (e.g. 404/400 on /v1/models — the endpoint answered but
+    // rejected) is provider_error, never something a retry chases.
+    const reachabilityCheck = report.checks.find((check) => check.id === 'reachability');
+    const reachabilityTransient =
+      reachabilityCheck !== undefined &&
+      reachabilityCheck.status !== 'supported' &&
+      reachabilityCheck.disposition === 'transient';
+    const code = reachabilityTransient
       ? 'probe_error'
-      : infrastructureFailed
+      : reachabilityFailed || infrastructureFailed
         ? 'provider_error'
         : 'capability_denied';
     const reason =

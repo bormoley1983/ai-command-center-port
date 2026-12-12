@@ -15,6 +15,26 @@ export function reviewerInvocationConflictError(reason: string): WorkspaceError 
 }
 
 /**
+ * The INVOCATION-CLAIM BARRIER refusal (F5-3 round-2 P2-b, request
+ * d1347051): the DISCRIMINATED typed 409 the single-active claim barrier
+ * raises BEFORE any provider transmission (an active invocation holds the
+ * slot, or a prior invocation's remote outcome is unresolved). It is a
+ * subclass of the plain conflict error so every existing `instanceof
+ * WorkspaceError` / statusCode-409 path keeps working, while the reviewer
+ * retry scheduler's batch guard can tell a PRE-TRANSMISSION barrier refusal
+ * (settle the claimed schedule row and continue the batch) apart from ANY
+ * other 409 — e.g. one raised AFTER the provider response during local
+ * finalization, which is not a pre-transmission conflict and must propagate.
+ */
+export class ReviewerInvocationBarrierError extends WorkspaceError {
+  readonly preTransmissionBarrier = true;
+  constructor(reason: string) {
+    super(409, reason);
+    this.name = 'ReviewerInvocationBarrierError';
+  }
+}
+
+/**
  * The durable-uncertainty refusal (F5-1 review round 3, P1): an invocation
  * whose LOCAL settlement does not establish that the REMOTE provider stopped
  * processing (local abort/timeout, or an owner process that no longer exists)

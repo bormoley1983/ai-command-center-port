@@ -83,6 +83,7 @@ import type { ProbeDeps } from '../provider/probe.js';
 import { WorkspaceError } from '../workspace/errors.js';
 import { dispatchReviewerReview, type ReviewDispatchResult } from './dispatch.js';
 import type { ReviewerInvocationRecord } from './invocations.js';
+import { ReviewerInvocationBarrierError } from './errors.js';
 import {
   claimRetrySchedule,
   getRetrySchedule,
@@ -177,6 +178,21 @@ function eligibleReviewerRoutes(settings: ProviderSettings): string[] {
 function isTypedConflict(error: unknown): boolean {
   return error instanceof WorkspaceError && error.statusCode === 409;
 }
+
+/**
+ * Round-2 P2-a (request d1347051): the dispatch refusal codes that indicate
+ * the settings / policy / candidate DRIFTED DURING the dispatch — the send
+ * was refused before apply (the F5-1 settings/policy revalidation or the
+ * final apply gate). The run still owns the outage (nothing was applied), so
+ * these are an explicit terminal drift outcome for the retry: settle AND
+ * pause atomically (the D3 actionable pause) — never a silent expire that
+ * leaves a reviewing run with no issue and no pause.
+ */
+const DRIFT_DURING_DISPATCH_CODES = new Set([
+  'settings_drifted',
+  'policy_revoked',
+  'stale_candidate',
+]);
 
 /**
  * CHAIN one retryable reviewer outage forward (the scheduling hook). After
@@ -424,16 +440,29 @@ async function processOneDueRetryGuarded(
   try {
     return await processOneDueRetry(app, schedule, deps);
   } catch (error) {
-    if (!isTypedConflict(error)) {
+    // Round-2 P2-b (request d1347051): handle ONLY the DISCRIMINATED
+    // invocation-claim barrier refusal (ReviewerInvocationBarrierError — the
+    // single-active barrier, PRE-transmission: nothing was sent by the
+    // refused attempt). ANY other error propagates (a visible failure — never
+    // swallowed, never misreported as a pre-transmission conflict): that
+    // includes a 409 raised AFTER the provider response during local
+    // finalization (not a pre-transmission refusal) and unexpected storage
+    // errors.
+    if (!(error instanceof ReviewerInvocationBarrierError)) {
       throw error;
     }
-    const reason = error instanceof Error ? error.message : String(error);
+    const reason = error.message;
     try {
       settleRetrySchedule(app, schedule.id, 'expired', deps);
-    } catch {
-      // The row changed under us (concurrent settlement/cancellation) —
-      // the original conflict reason is the operative outcome; never mask
-      // it with a settlement failure.
+    } catch (settleError) {
+      // A settle 409 = the row changed under us (a concurrent settlement /
+      // cancellation) — expected; the barrier reason is the operative
+      // outcome. ANY other settle error (storage / event-write) is
+      // unexpected — propagate it (the row may remain dispatched; never mask
+      // it with an expiry).
+      if (!isTypedConflict(settleError)) {
+        throw settleError;
+      }
     }
     return {
       scheduleId: schedule.id,
@@ -536,10 +565,25 @@ async function processOneDueRetry(
   // the F5-1 uncertainty barrier is preserved (nothing was transmitted by
   // the refused attempt). Any UNEXPECTED (storage) error propagates too
   // (the guard rethrows it — never misreported as a concurrency expiry).
+  //
+  // Round-2 P1 (request d1347051): the re-dispatch carries the schedule's
+  // EXPECTED binding into the F5-1 invocation claim, which validates it
+  // against the CURRENT settings/route/candidate under the claim's own write
+  // transaction — a settings/candidate save that committed after the recheck
+  // above cannot slip this retry onto a changed destination (the TOCTOU gap).
   const dispatch = await dispatchReviewerReview(
     app,
     runId,
-    schedule.localOnly ? { localOnly: true } : {},
+    {
+      ...(schedule.localOnly ? { localOnly: true } : {}),
+      expectedBinding: {
+        settingsRevision: schedule.settingsRevision,
+        routeAlias: schedule.routeAlias,
+        proposalId: schedule.proposalId,
+        proposalDigest: schedule.proposalDigest,
+        planRevisionId: schedule.planRevisionId,
+      },
+    },
     {
       actor: deps.actor,
       ...(deps.now === undefined ? {} : { now: deps.now }),
@@ -620,6 +664,27 @@ function settleAndChain(
         deps,
       );
       return { scheduleId: schedule.id, outcome: 'redispatched' as const, dispatch };
+    }
+    // Round-2 P2-a (request d1347051): drift detected DURING the dispatch —
+    // the settings/policy revalidation or the final apply gate refused the
+    // send with a drift outcome (settings_drifted / policy_revoked /
+    // stale_candidate) — is an explicit terminal drift outcome for the
+    // retry. The run still owns the outage (nothing was applied), so settle
+    // AND pause atomically (the D3 actionable pause) — never a silent expire
+    // that leaves a reviewing run with no issue and no pause.
+    if (
+      dispatch.status === 'failed' &&
+      dispatch.failureCode !== undefined &&
+      DRIFT_DURING_DISPATCH_CODES.has(dispatch.failureCode)
+    ) {
+      return settleAndPauseForDrift(
+        app,
+        schedule,
+        `the re-dispatch was refused on settings/policy drift (${dispatch.failureCode}): ${
+          dispatch.failureReason ?? 'the reviewer route/policy changed during the outage'
+        }`,
+        deps,
+      );
     }
     // Non-retryable failure or not-applied: settle expired (no chaining).
     const reason =

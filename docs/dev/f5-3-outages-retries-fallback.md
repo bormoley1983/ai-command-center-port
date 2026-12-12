@@ -296,6 +296,57 @@ infrastructure outages.
         production modules ≥90% (per module). The redundant dispatch-conflict
         handler was consolidated into the per-row batch guard (identical
         outcome), keeping retry-dispatch.ts branches ≥90%.
+      - **Review round 2** (request `d1347051`, reviewer Codex `t20`) →
+        **REVIEW_FAILED** (1×P1 + 4×P2); the round-1 findings were confirmed
+        addressed. Remediated TDD in this commit:
+        - **P1 — the TOCTOU claim-binding gap**: the scheduler's route/
+          candidate/settings-revision rechecks happened OUTSIDE the F5-1
+          invocation claim, and the dispatch independently re-read + claimed
+          the CURRENT candidate/route — a settings save committing between
+          the recheck and the claim could slip the retry onto a changed
+          destination. Fix: the re-dispatch carries the schedule's EXPECTED
+          binding (settings revision + resolved route identity + proposal
+          identity) into the F5-1 claim, which validates it against the
+          CURRENT settings/route/candidate under the claim's OWN write
+          transaction (a typed conflict leaves NO claim behind). Regression:
+          a deterministic intervening settings save → the claim refuses, zero
+          proposal sends to the changed destination.
+        - **P2-a — drift detected DURING the dispatch**: a settings/policy
+          drift refused at the transmission/apply gate (`settings_drifted` /
+          `policy_revoked` / `stale_candidate`) now settles AND pauses
+          actionably (the run still owns the outage) instead of silently
+          expiring the only pending row. Regression: the apply-gate drift
+          settles + pauses (a `reviewer_outage` issue + the plan-approval
+          resume surface), no further attempt chained.
+        - **P2-b — the batch guard over-translated 409s**: the guard now
+          handles ONLY the DISCRIMINATED invocation-claim barrier refusal
+          (`ReviewerInvocationBarrierError`, a WorkspaceError-409 subclass)
+          as a pre-transmission conflict; every other error (incl. a
+          post-response finalization 409 and unexpected settlement errors)
+          propagates. The nested conflict-settlement catch propagates a
+          non-409 settle error (never masking a stranded row with an expiry).
+        - **P2-c — the stranded `dispatched` row after a rollback**: the
+          round-1 P2-3 rollback leaves the claimed row `dispatched` (later
+          ticks load only `scheduled`; the active-schedule index blocks a
+          replacement) — the earlier "the next pass resumes" comment was
+          WRONG (corrected in the test). **RECOVERY CHECKPOINT (recorded; a
+          slice-4 prerequisite):** production ticking is NOT yet enabled
+          (dispatch integration = slice 3, restart/recovery tick = slice 4),
+          so this cannot strand a live review yet; before the production tick
+          is enabled, a recovery checkpoint MUST reconcile a stranded
+          `dispatched` schedule row to its exact retry invocation and safely
+          complete the settle/pause WITHOUT another provider send (covering
+          the ambiguous case conservatively under the F5-1 barrier).
+        - **P2-d — the discovery probe retried permanent HTTP**: the probe
+          now carries a transient/permanent DISPOSITION for the discovery
+          failure — connection/timeout/408/429/5xx are transient (the
+          retryable `probe_error`); a permanent discovery HTTP rejection
+          (e.g. /v1/models 404/400) is the non-retryable `provider_error`.
+          Regression: a /v1/models 404 does NOT chain; a /v1/models 503 does.
+      - Gates at the round-2 remediation head: typecheck/lint/build/
+        format:check PASS; test 1575 passed | 1 skipped; coverage all 101
+        production modules ≥90% (per module); e2e (chromium) see the review
+        request.
 - [ ] **Slice 3**: dispatch integration (schedule a retry on a RETRYABLE
       failure — `provider_transient`/transmission/`probe_error`; leave state
       on a non-retryable failure) + ordered fallback to the next eligible
