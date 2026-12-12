@@ -1,55 +1,73 @@
-# F5 session handoff — developer role (verified 2026-12-12, post-review-round-6 remediation)
+# F5 session handoff — developer role (verified 2026-12-12, F5-1 APPROVED)
 
 Authoritative artifact for a fresh F5 developer session. State below was verified
 with commands on 2026-12-12 (not from memory); re-verify with git before acting —
 this file can go stale relative to disk.
 
+## Review protocol (operator directive, 2026-12-12 — applies to the REST of F5)
+
+**Hermes (the developer) runs ALL tests, builds and QA.** The Codex Tech Lead
+reviews the exact commit and the developer's test evidence using READ-ONLY
+project inspection — the reviewer must NOT generate or run QA scripts and must
+NOT request shell escalation for QA. If evidence is missing, the reviewer names
+the exact check to run and the result needed; the developer runs it and reports.
+Review decisions come through the existing mailbox (the established
+`developer-review-journal.jsonl` + `<request_id>.json` event flow). Review
+requests must therefore carry COMPLETE test evidence (commands + observed
+results at the exact head).
+
 ## Confirmed next task
 
-**F5-1 review round 6 is REMEDIATED; an independent re-review (REVIEW_REQUEST)
-of the exact remediated head is pending with the reviewer (t14).** Round 6
-(request `2438ae56`, verdict at `8a815da`) dispositioned the round-5 findings
-FIXED with all six host QA gates green, but returned one P2 BLOCKER — the
-response bound was not enforced DURING consumption (`response.text()`
-buffered whole bodies and counted UTF-16 code units against a BYTE cap; a
-streamed non-2xx body without Content-Length could exceed the 4 MiB cap
-while the request was still open) — and one non-blocking test gap. Both are
-addressed (see `docs/dev/f5-1-verified-reviewer.md`, "Review round 6 —
-remediation"): a shared byte-counting STREAMING reader fails closed (cancels
-the local stream, `response_incomplete`) on cap-crossing before end-of-body
-for ANY status, with regression tests for the reviewer's two named scenarios;
-the restart test now combines public cancellation + restart + recovery.
+**F5-1 is APPROVED: REVIEW_PASSED at `effcec2f94218fbaa808fa96899806d5b38b1d7c`**
+(round-6 re-review, request `7938fe1a`; reviewer QA all green incl. an
+independent byte-boundary probe; no open findings). PR #19 remains OPEN and
+UNMERGED — the merge is the human operator's action; never merge it yourself.
+
+**Next: F5-2 (Corrections, cycle limits and acceptance)** as commits on THIS
+branch/MR per the operator's standing same-branch directive for the full F5
+assignment (no intermediate merge between subtasks; the plan's merge dependency
+applies to the F5-7 integration stage). F5-2 scope per the plan: on actionable
+findings, send the full findings + relevant diff to the worker through a
+permitted route within the approved scope; a new immutable proposal + reviewer
+invocation per revision; persist cycle counters and a flow issue for extended
+loops; ordinary + extended cycle caps and the paused choices (bounded
+continuation, rejection, explicit acceptance of an unresolved outcome — ADR
+0008 configuration); the confirmation shows the actual findings, failed/skipped
+checks, limitations and selected digest; explicit persisted consent; clean
+approval + analysis-only outcomes stay digest-bound. Acceptance tests: ordinary
+and extended boundaries, capped pause, continuation, rejection, explicit
+consent; no scope escalation; old-revision decisions, duplicate keys with
+changed intent and concurrent decisions fail safely; history and warnings
+survive restart; fake provider/clock + keyboard-accessible UI tests. F6 owns
+patch bytes / changed-base re-review. Then F5-3 … F5-6, then F5-7
+(integration/evidence — the FINAL head, including task-documentation updates,
+must receive independent review and QA before the whole assignment is reported
+ready for human approval).
 
 What the next session does, in order:
 
-1. **Consume the round-6 re-review event** (mailbox, request id in
-   `developer-review-journal.jsonl`): REVIEW_FAILED → remediate per the
-   findings, rerun the affected gates, push, request a new review of the new
-   exact SHA. REVIEW_PASSED (with QA evidence) → F5-1 is approved for its SHA;
-   the merge of PR #19 is the human operator's action — never merge yourself.
-2. **After F5-1 approval:** continue the remaining approved F5 scope (F5-2 …
-   F5-6) as commits on THIS branch/MR per the operator's standing same-branch
-   directive for the full F5 assignment (no intermediate merge between
-   subtasks; the plan's merge dependency applies to the F5-7 integration
-   stage). F5-2 scope: ADR 0008 (ordinary/extended cycles, three persisted
-   cap-pause decisions bound to the proposal digest, durable run-level
-   counters) + the outage retry/fallback rules the plan assigns there.
-   F5-7 (integration/evidence) follows. The FINAL head (including task-
-   documentation updates) must receive independent review and QA before the
-   whole assignment is reported ready for human approval.
+1. **Implement F5-2** (task record in `docs/dev/`; TDD; full gates at the exact
+   head) and send the Tech Lead the exact commit + COMPLETE test evidence under
+   the read-only review protocol above; remediate findings; obtain REVIEW_PASSED
+   for the F5-2 head before starting F5-3.
+2. **After each subtask approval:** continue F5-3 … F5-6 the same way (same
+   branch/MR, no intermediate merges), then F5-7 (integration/evidence). The
+   FINAL head (including task-documentation updates) must receive independent
+   review and QA before the whole assignment is reported ready for human
+   approval. The plan's merge dependency applies to the F5-7 integration stage.
 3. **If no reviewer event arrives:** reconstruct from the mailbox journal
    (`developer-review-journal.jsonl`) and the reviewer's live state before any
    new send; never resend an uncertain delivery.
 
-## Verified state (2026-12-12, post-round-6 remediation)
+## Verified state (2026-12-12, F5-1 APPROVED at `effcec2`)
 
 - Worktree: `D:\DEV\ai-command-center-port\workflows\f5` (RELOCATED — PR #22
   moved task worktrees to the Git-ignored `workflows/` folder; the old
   `D:\DEV\ai-command-center-port-f5` path NO LONGER EXISTS), branch
-  `feat/f5-0-baseline-contracts`. HEAD is the round-6 remediation commit
-  (code + regression tests + task-documentation updates); check
-  `git rev-parse HEAD` / `git log` for the exact current head. HEAD ==
-  `origin/feat/f5-0-baseline-contracts` after the push, working tree clean.
+  `feat/f5-0-baseline-contracts`. HEAD is `effcec2f94218fbaa808fa96899806d5b38b1d7c`
+  — the F5-1 round-6 remediation commit, REVIEW_PASSED (request `7938fe1a`);
+  a docs commit recording the approval follows on the same branch. HEAD ==
+  `origin/feat/f5-0-baseline-contracts` after each push, working tree clean.
 - The branch was REBASED onto the relocated `develop` (`e334d9f`) before
   round 5 — pre-rebase SHAs are SUPERSEDED: F5-1 implementation is now
   `eea7095`, the round-4 remediation content is now `f6273b5`, + `ab1a49d`
@@ -63,8 +81,8 @@ What the next session does, in order:
   identical at both refs.
 - Gates at the round-4 head (pre-rebase `fc3dcbb`, reviewer-verified): all
   six gates PASS. Round-5 head (`8a815da`, reviewer-verified): all six host
-  gates PASS. Round-6 gates at the new remediated head: recorded in the
-  round-6 re-review request and the task record.
+  gates PASS. Round-6 head (`effcec2`, reviewer-verified): all six host gates
+  + an independent byte-boundary probe PASS — REVIEW_PASSED, F5-1 approved.
 - Main checkout `D:\DEV\ai-command-center-port` sits on a docs branch —
   do not touch it; all F5 work happens in the `workflows/f5` worktree.
 
@@ -238,12 +256,13 @@ What the next session does, in order:
 - Severity ladder `info|warning|error|critical` (contract decision; changing it
   is a reviewed schema-version bump).
 
-## Out of scope (authoritative sources)
+## Out of scope for F5-1 (authoritative sources)
 
 - F5-2 cycle-cap choices + consent UI, F5-3 retry/fallback scheduling, F5-4
   metrics/flow-issues + event reconciliation, F5-5 retention/deletion, F5-6
   progress log — `docs/first-deliverable-pack/f5-development-plan.md` (the
-  approved plan; read-only spec ref).
+  approved plan; read-only spec ref). These are the NEXT approved scopes
+  (F5-2 is now current — see "Confirmed next task").
 - Patch application (analysis-only acceptance unchanged) — F4 evidence
   `docs/f4-workspace-evidence.md` "Known limits".
 - The strict-body audit of other routes — follow-up recommendation only.
@@ -284,8 +303,9 @@ maxRetries: 10, retryDelay: 200 })` (a dying child briefly holds its CWD
   round-5 remediation assistance (9d6d2132 → ANSWER advisory), round-5
   remediation re-review (2438ae56 REVIEW_REQUEST @ 8a815da → REVIEW_FAILED,
   P2 the bound not enforced during consumption + a non-blocking restart
-  test gap), round-6 remediation re-review (pending at the round-6 head —
-  the request id is recorded in `developer-review-journal.jsonl`). NOTE:
+  test gap), round-6 remediation re-review (7938fe1a REVIEW_REQUEST @ effcec2
+  → **REVIEW_PASSED** — F5-1 APPROVED; reviewer QA all green incl. an
+  independent byte-boundary probe). NOTE:
   pre-rebase SHAs in this history are historical (the branch was rebased
   onto the relocated develop before round 5); the 2026-12-12 session-resume
   reconciliation records are in `developer-review-journal.jsonl`.

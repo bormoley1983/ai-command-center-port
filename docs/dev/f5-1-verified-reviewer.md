@@ -1,15 +1,15 @@
 # F5-1 — Verified read-only reviewer: task record
 
-Status: review round 6 REMEDIATED — the reviewer's round-6 independent
-review (REVIEW_FAILED, request `2438ae56`, at `8a815da`) dispositioned the
-round-5 findings FIXED and all six host QA gates green, but returned one P2
-BLOCKER (the response bound was still not enforced DURING consumption:
+Status: **REVIEW_PASSED — F5-1 APPROVED** for commit
+`effcec2f94218fbaa808fa96899806d5b38b1d7c` (round-6 re-review, request
+`7938fe1a`; reviewer QA: all six host gates + an independent byte-boundary
+probe PASS; no open findings). The path there: round 6 (request `2438ae56`,
+at `8a815da`) dispositioned the round-5 findings FIXED but returned one P2
+BLOCKER (the response bound was not enforced DURING consumption:
 `response.text()` buffered whole bodies and counted UTF-16 code units
-against a BYTE cap) and one non-blocking test gap; both are addressed with
-acceptance-derived regression tests (see "Review round 6 — remediation"
-below) and re-review is requested for the remediated head (the exact SHA is
-recorded in the round-6 re-review request). Original implementation gates
-were green at
+against a BYTE cap) and one non-blocking test gap; both are addressed below
+("Review round 6 — remediation"). Original implementation gates were green
+at
 `42339450a84e98c73517e1c021c55b5a6fc34eda` (pre-rebase).
 Session continuity: [f5-session-handoff.md](f5-session-handoff.md).
 Branch: `feat/f5-0-baseline-contracts` (same branch/MR as F5-0 — PR #19 carries the
