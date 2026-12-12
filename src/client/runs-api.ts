@@ -369,8 +369,6 @@ export interface FixDiffEntry {
   proposedAvailable: boolean;
   baseContent: string | null;
   proposedContent: string | null;
-  baseTruncated: boolean;
-  proposedTruncated: boolean;
   diff: string | null;
   diffTruncated: boolean;
 }
@@ -382,6 +380,12 @@ export interface FixCycleDiff {
   proposalDigest?: string;
   reviewId?: number;
   entries?: FixDiffEntry[];
+  /**
+   * The proposal-level work bound marker (server: routes/runs.ts): true
+   * when the bound proposal had more operations than the delivery bound
+   * (FIX_DIFF_MAX_OPERATIONS) and the entries are capped.
+   */
+  entriesTruncated?: boolean;
 }
 
 /** Apply one of the three cycle-cap options (F5-2; caller owns the key). */

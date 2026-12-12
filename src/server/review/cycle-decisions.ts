@@ -125,48 +125,66 @@ function latestCapMarker(app: AppDatabase, runId: number): CapMarker | undefined
 }
 
 /**
- * Positive evidence of a LEGACY cap transition (P2-D): a genuine pre-v18
- * cap pause predates the `review.cycle.cap_reached` marker, but its
- * pause transition is durably recorded — a `run.transitioned` event into
- * `paused` whose reason records the budget exhaustion (the F4-era and
- * current cap reasons both start with "review-cycle budget exhausted").
- * An exhausted pause WITHOUT such evidence (a narrative exhaustion alone)
- * never authorizes a decision.
+ * Positive evidence of a LEGACY cap transition bound to the CURRENT pause
+ * (P2-D + review round 3 P2-1): a genuine pre-marker cap pause predates
+ * the `review.cycle.cap_reached` marker, but its pause transition is
+ * durably recorded — a `run.transitioned` event into `paused` with the
+ * genuine legacy cap shape:
+ *
+ * - `from = 'reviewing'` (the cap pause follows the review),
+ * - `resumeState = 'awaiting_plan_approval'` (the cap resume surface),
+ * - `stateVersion` EQUALS the run's CURRENT pause version (the transition
+ *   that PRODUCED the current pause — an earlier pause's cap event never
+ *   authorizes the current one, even when the budget is exhausted),
+ * - a recognized cap-exhaustion reason (the F4-era and current cap
+ *   reasons both start with "review-cycle budget exhausted").
+ *
+ * An exhausted pause WITHOUT such current-pause evidence (a narrative
+ * exhaustion alone, or only an EARLIER pause's cap event) never
+ * authorizes a decision.
  */
-function hasLegacyCapTransitionEvidence(app: AppDatabase, runId: number): boolean {
+function hasLegacyCapTransitionEvidence(
+  app: AppDatabase,
+  runId: number,
+  pauseVersion: number,
+): boolean {
   return (
     app
       .statement<{ one: number }>(
         `SELECT 1 AS one FROM events
          WHERE run_id = ? AND type = 'run.transitioned'
            AND json_extract(payload, '$.to') = 'paused'
+           AND json_extract(payload, '$.from') = 'reviewing'
+           AND json_extract(payload, '$.resumeState') = 'awaiting_plan_approval'
+           AND json_extract(payload, '$.stateVersion') = ?
            AND instr(json_extract(payload, '$.reason'), 'review-cycle budget exhausted') > 0
          LIMIT 1`,
       )
-      .get(runId) !== undefined
+      .get(runId, pauseVersion) !== undefined
   );
 }
 
 /**
- * The SHARED cap-pause classification (review round 1, P1-1): ONE
- * predicate for the confirmation (GET) and the mutation (POST), so a
- * historical marker can never authorize a decision on a later pause. A
- * pause qualifies when:
+ * The SHARED cap-pause classification (review round 1 P1-1 + round 3
+ * P2-1): ONE predicate for the confirmation (GET) and the mutation
+ * (POST), so a historical marker or an earlier pause's evidence can never
+ * authorize a decision on a later pause. A pause qualifies when:
  *
  * - the run is paused at the plan-approval resume surface;
  * - the run's LATEST proposal exists and is still ELIGIBLE
  *   (`under_review`/`changes_requested`) — a rejected, superseded or
  *   accepted proposal never authorizes a decision (a reviewer-rejected
  *   pause after a continuation is exactly the P1-1 scenario);
- * - the run-level budget is actually exhausted (`consumed >= effective`)
- *   — this structural check ALSO reaches genuine pre-v18 cap pauses,
- *   which predate the marker event entirely (upgrades keep their
- *   decision surface without reviving historical or rejected pauses);
- * - IF a `review.cycle.cap_reached` marker exists for the run, the
- *   LATEST one must bind to the ACTIVE pause: its `proposalId` equals
- *   the current proposal's id, and its `reviewId` (when present) equals
- *   the current proposal's latest review id. A marker from an EARLIER
- *   pause never authorizes.
+ * - the run-level budget is actually exhausted (`consumed >= effective`);
+ * - the CURRENT pause carries positive cap provenance: EITHER a
+ *   `review.cycle.cap_reached` marker bound to the active pause (the
+ *   current proposal, the pause transition's actual state version, and —
+ *   when present — the current proposal's latest review), OR legacy
+ *   cap-transition evidence bound to the current pause version (a genuine
+ *   pre-marker cap pause: a `reviewing -> paused` transition with the
+ *   cap resume surface + a recognized cap-exhaustion reason at the
+ *   CURRENT pause version). A marker or legacy event from an EARLIER
+ *   pause never authorizes; a narrative exhaustion alone never does.
  */
 function classifyCapPause(
   app: AppDatabase,
@@ -217,46 +235,45 @@ function classifyCapPause(
         `${String(effectiveBudget)}) — not a cycle-cap pause`,
     };
   }
+  // Positive cap provenance for the CURRENT pause (P2-D + review round 3
+  // P2-1): EITHER a cap marker bound to the active pause (the current
+  // proposal, the pause transition's actual state version, and — when
+  // present — the current proposal's latest review), OR legacy
+  // cap-transition evidence bound to the CURRENT pause version (a genuine
+  // pre-marker cap pause). A marker that binds to an EARLIER
+  // proposal/pause/review never authorizes, and a legacy event from an
+  // EARLIER pause never authorizes — the current pause must carry its own
+  // positive evidence.
   const marker = latestCapMarker(app, runId);
+  const legacyProven = hasLegacyCapTransitionEvidence(app, runId, run.stateVersion);
+  let markerBindsCurrentPause = false;
   if (marker !== undefined) {
-    // The marker must bind to the ACTIVE pause (P1-1 + P2-D): the current
-    // proposal, the pause transition's actual state version, and (when
-    // present) the current proposal's latest review.
-    if (marker.proposalId !== proposal.id) {
-      return {
-        qualifies: false,
-        reason:
-          'the latest review.cycle.cap_reached marker binds to an EARLIER proposal — a ' +
-          'historical marker never authorizes a decision on a later pause',
-      };
-    }
-    if (marker.pausedAtVersion !== run.stateVersion) {
-      return {
-        qualifies: false,
-        reason:
-          'the latest review.cycle.cap_reached marker binds to an EARLIER pause (state version ' +
-          `${String(marker.pausedAtVersion)} vs ${String(run.stateVersion)}) — not the active pause`,
-      };
-    }
     const latestReview = listReviews(app, proposal.id).at(-1);
-    if (marker.reviewId !== undefined && marker.reviewId !== latestReview?.id) {
+    markerBindsCurrentPause =
+      marker.proposalId === proposal.id &&
+      marker.pausedAtVersion === run.stateVersion &&
+      (marker.reviewId === undefined || marker.reviewId === latestReview?.id);
+  }
+  if (!markerBindsCurrentPause && !legacyProven) {
+    if (marker !== undefined) {
+      // A marker exists but binds to an EARLIER pause/proposal/review —
+      // and the current pause carries no legacy cap evidence either.
       return {
         qualifies: false,
         reason:
-          'the latest review.cycle.cap_reached marker binds to an EARLIER review of the ' +
-          'current proposal — not the active pause',
+          'the latest review.cycle.cap_reached marker binds to an EARLIER proposal/pause/review — ' +
+          'a historical marker never authorizes a decision on a later pause, and the current pause ' +
+          'carries no legacy cap-transition evidence either',
       };
     }
-  } else if (!hasLegacyCapTransitionEvidence(app, runId)) {
-    // No marker (P2-D): a genuine pre-v18 cap pause carries its pause
-    // transition as positive evidence; an exhausted pause WITHOUT cap
-    // provenance (a narrative exhaustion alone) never authorizes.
+    // No marker and no current-pause legacy cap evidence (P2-D): a
+    // narrative exhaustion alone never authorizes.
     return {
       qualifies: false,
       reason:
         'the exhausted pause carries no cycle-cap provenance — neither a review.cycle.cap_reached ' +
-        'marker bound to this pause nor a legacy cap-exhausted transition is recorded (a narrative ' +
-        'exhaustion alone never authorizes a decision)',
+        'marker bound to this pause nor a legacy cap-exhausted transition bound to this pause is ' +
+        'recorded (a narrative exhaustion alone never authorizes a decision)',
     };
   }
   return { qualifies: true, proposal, consumed, effectiveBudget };

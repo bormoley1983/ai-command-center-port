@@ -29,6 +29,7 @@ import {
   closeSync,
   existsSync,
   fstatSync,
+  lstatSync,
   mkdirSync,
   openSync,
   readFileSync,
@@ -119,13 +120,20 @@ export interface BoundedContentRead {
  * - CONTAINMENT: the digest MUST be a validated sha256 hex string — a
  *   semantically invalid identity can never become a path component that
  *   resolves outside the store directory.
+ * - GUARDED OPEN (round-3 P2-2): the final component is lstat-checked —
+ *   symbolic links / reparse points (node reports Windows junctions as
+ *   symlinks) and non-regular files are REFUSED — and the opened handle is
+ *   verified against the lstat identity (dev/ino), so a path swap between
+ *   the check and the open is refused (no check-then-open race). Reads go
+ *   only through the verified handle.
  * - BOUNDED: the object size is stat-checked and at most `maxBytes` are
  *   read through the handle — an oversized object is NEVER fully read
  *   (the prefix is returned with `truncated: true`; the full bytes stay
  *   private for the verified application path).
  * - FAILURES THROW (missing object, missing private directory, invalid
- *   digest, incomplete read): the caller decides the marker — this
- *   function never delivers bytes it could not bound.
+ *   digest, symlink/reparse point, non-regular file, path swap, incomplete
+ *   read): the caller decides the marker — this function never delivers
+ *   bytes it could not bound and verify.
  *
  * Digest/size/UTF-8 VERIFICATION of the delivered bytes is the caller's
  * step (the reviewer-evidence path verifies with its own typed outcomes;
@@ -160,9 +168,26 @@ export function readBoundedContentBytes(
   }
   const dir = proposedContentDir(app, options);
   const path = join(dir, digest);
+  // Guarded open (F5-2 review round 3 P2-2): the repository's containment
+  // pattern (path-guard) applied to the content store — lstat the final
+  // component and REFUSE symbolic links / reparse points (node reports
+  // Windows junctions as symlinks) and non-regular files, THEN open and
+  // verify the opened handle against the lstat identity (dev/ino) so a
+  // path swap between the two is refused (no check-then-open race). Read
+  // only through the verified handle — never reopen the pathname.
+  const lstats = lstatSync(path);
+  if (lstats.isSymbolicLink()) {
+    throw new Error(`content object is a symbolic link / reparse point (refused): ${digest}`);
+  }
+  if (!lstats.isFile()) {
+    throw new Error(`content object is not a regular file (refused): ${digest}`);
+  }
   const handle = openSync(path, 'r');
   try {
     const stats = fstatSync(handle);
+    if (!stats.isFile() || stats.dev !== lstats.dev || stats.ino !== lstats.ino) {
+      throw new Error(`content object identity mismatch — path swap refused: ${digest}`);
+    }
     const readBytes = Math.min(stats.size, maxBytes);
     const buffer = Buffer.alloc(readBytes);
     let offset = 0;
