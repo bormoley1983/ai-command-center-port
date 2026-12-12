@@ -810,3 +810,61 @@ export function findVerifiedApprovedReview(
   }
   return { review: getReview(app, row.review_id), invocation: toInvocation(row) };
 }
+
+/** The verified link for a changes_requested review (F5-2 consent path). */
+export interface VerifiedChangesRequestedReview {
+  review: ReviewRecord;
+  invocation: ReviewerInvocationRecord;
+}
+
+/**
+ * The derived verification query behind the F5-2 explicit-consent
+ * acceptance (ADR 0008 cycle-cap option (c)): the proposal's VERIFIED
+ * review whose outcome is `changes_requested` — the SAME full invariant
+ * set as `findVerifiedApprovedReview` (non-null invocation link; the
+ * invocation COMPLETED with a non-null result; the invocation matches the
+ * proposal identity — run, plan revision, proposal id, CURRENT digest;
+ * the review bound to the same digest). The consent path refuses without
+ * it: a legacy unverified row or a different outcome never authorizes the
+ * explicit acceptance of an unresolved outcome, and the acceptance never
+ * converts this review into an approved one (F5-0 §6.1).
+ */
+export function findVerifiedChangesRequestedReview(
+  app: AppDatabase,
+  proposalId: string,
+): VerifiedChangesRequestedReview | null {
+  const proposal = getProposal(app, proposalId);
+  const row = app
+    .statement<InvocationRow & { review_id: number }>(
+      `SELECT ri.id, ri.run_id, ri.proposal_id, ri.proposal_digest, ri.plan_revision_id, ri.role,
+         ri.route_alias, ri.route_model, ri.route_classification, ri.operator_confirmed_local,
+         ri.settings_revision, ri.probe_evidence, ri.status, ri.failure_code, ri.failure_reason,
+         ri.result, ri.dispatched_at, ri.terminal_at, ri.service_instance,
+         r.id AS review_id
+       FROM reviews r
+       JOIN reviewer_invocations ri ON ri.id = r.verified_invocation_id
+       WHERE r.proposal_id = ?
+         AND r.verified_invocation_id IS NOT NULL
+         AND r.outcome = 'changes_requested'
+         AND ri.status = 'completed'
+         AND ri.result IS NOT NULL
+         AND ri.run_id = ?
+         AND ri.proposal_id = r.proposal_id
+         AND ri.plan_revision_id = ?
+         AND ri.proposal_digest = ?
+         AND r.proposal_digest = ?
+       ORDER BY r.id DESC
+       LIMIT 1`,
+    )
+    .get(
+      proposalId,
+      proposal.runId,
+      proposal.planRevisionId,
+      proposal.proposalDigest,
+      proposal.proposalDigest,
+    );
+  if (row === undefined) {
+    return null;
+  }
+  return { review: getReview(app, row.review_id), invocation: toInvocation(row) };
+}

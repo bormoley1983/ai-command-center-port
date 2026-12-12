@@ -16,11 +16,13 @@ import { Board } from '../../src/client/Board.js';
 import { UNREACHABLE_MESSAGE } from '../../src/client/auth.js';
 import {
   answerQuestion,
+  applyCycleDecision,
   askQuestion,
   cancelRun,
   createRun,
   decide,
   executeCommand,
+  getCycleCap,
   getRun,
   listRuns,
   planRun,
@@ -29,6 +31,8 @@ import {
 } from '../../src/client/runs-api.js';
 import type {
   CommandApprovalRecord,
+  CycleCapOptions,
+  CycleCheckRecord,
   PlanRevisionRecord,
   ResolvedCommandDisplay,
   RunDetail,
@@ -92,6 +96,22 @@ function run(partial: Partial<RunRecord> & Pick<RunRecord, 'id'>): RunRecord {
     resumeReason: null,
     createdAt: '2026-06-01T12:00:00.000Z',
     updatedAt: '2026-06-01T12:00:00.000Z',
+    cycleExtension: 0,
+    ...partial,
+  };
+}
+
+/** A recorded check as the cycle-cap confirmation shows it. */
+function checkRecord(partial: Partial<CycleCheckRecord> = {}): CycleCheckRecord {
+  return {
+    id: 1,
+    proposalId: 'prop-1',
+    checkKind: 'test',
+    operationId: null,
+    observedStatus: 'passed',
+    observedDetail: null,
+    source: 'recorded_execution',
+    createdAt: '2026-06-01T12:00:00.000Z',
     ...partial,
   };
 }
@@ -177,6 +197,8 @@ interface RouterState {
   eventPages?: Array<{ events: unknown[]; nextCursor: number }>;
   /** Decision POSTs stay pending until resolved (K2 tests). */
   deferDecisionFor?: number;
+  /** F5-2: per-run cycle-cap options (GET cycle-cap responses). */
+  cycleCapByRun?: Record<number, CycleCapOptions>;
 }
 
 let state: RouterState;
@@ -453,6 +475,67 @@ function routeFetch(): (input: unknown, init?: RequestInit) => Promise<Response>
         resumeReason: null,
       });
       return ok({ run: resumed, duplicate: false });
+    }
+
+    // F5-2 cycle-cap options (GET /api/v1/runs/:id/cycle-cap).
+    const cycleCapMatch = url.match(/^\/api\/v1\/runs\/(\d+)\/cycle-cap$/);
+    if (cycleCapMatch !== null) {
+      const id = Number(cycleCapMatch[1]);
+      return ok(state.cycleCapByRun?.[id] ?? { available: false, reason: 'not a cycle-cap pause' });
+    }
+
+    // F5-2 cycle decisions (POST /api/v1/runs/:id/cycle-decisions).
+    const cycleDecisionMatch = url.match(/^\/api\/v1\/runs\/(\d+)\/cycle-decisions$/);
+    if (cycleDecisionMatch !== null && init?.method === 'POST') {
+      const id = Number(cycleDecisionMatch[1]);
+      const body = JSON.parse(String(init.body ?? '{}')) as {
+        decision: string;
+        targetDigest: string;
+        expectedRunVersion: number;
+        reason?: string;
+      };
+      const detail = state.runById[id]!;
+      const decisionRecord = {
+        id: `cyc-${String(nextRunId++)}`,
+        runId: id,
+        actor: 'owner',
+        kind: 'cycle',
+        decision: body.decision,
+        targetPlanRevision: null,
+        targetDigest: body.targetDigest,
+        expectedRunVersion: body.expectedRunVersion,
+        reason: body.reason ?? null,
+        createdAt: '2026-06-02T12:00:00.000Z',
+        outcome: 'recorded',
+        executable: null,
+        arguments: null,
+        workingDirectory: null,
+        effectivePolicy: null,
+      };
+      let updated = detail.run;
+      if (body.decision === 'continue') {
+        updated = bumpRun(id, {
+          state: 'executing',
+          cycleExtension: detail.run.cycleExtension + 1,
+          resumeState: null,
+          resumeReason: null,
+        });
+      } else if (body.decision === 'reject') {
+        updated = bumpRun(id, { state: 'rejected', resumeState: null, resumeReason: null });
+      } else if (body.decision === 'accept-unresolved') {
+        updated = bumpRun(id, { state: 'accepted', resumeState: null, resumeReason: null });
+      }
+      state.runById[id] = {
+        ...detail,
+        decisions: [...detail.decisions, decisionRecord],
+        run: updated,
+      };
+      return ok({
+        decision: decisionRecord,
+        run: updated,
+        transition: { from: detail.run.state, to: updated.state },
+        duplicate: false,
+      });
     }
 
     // Board endpoints (the panel lives on the card screen).
@@ -1356,6 +1439,239 @@ describe('runs panel — event-driven refresh (A7) + stale guards (K3)', () => {
   });
 });
 
+describe('runs panel — cycle-cap options (F5-2)', () => {
+  function capOptions(partial: Partial<CycleCapOptions> = {}): CycleCapOptions {
+    return {
+      available: true,
+      runId: 50,
+      runState: 'paused',
+      proposal: { id: 'prop-1', status: 'under_review', proposalDigest: 'digest-abc' },
+      consumed: 4,
+      baseBudget: 4,
+      cycleExtension: 0,
+      effectiveBudget: 4,
+      flowIssue: null,
+      review: {
+        id: 1,
+        outcome: 'changes_requested',
+        verified: true,
+        findings: [
+          { severity: 'warning', message: 'naming could mislead', evidenceRef: 'check 1' },
+        ],
+        limitations: 'integration checks were not run',
+        suggestedCorrections: null,
+      },
+      failedChecks: [],
+      skippedChecks: [],
+      decisions: [],
+      ...partial,
+    };
+  }
+
+  async function seedCapPaused(options?: Partial<CycleCapOptions>): Promise<void> {
+    seedRun(
+      10,
+      run({
+        id: 50,
+        state: 'paused',
+        stateVersion: 6,
+        resumeState: 'awaiting_plan_approval',
+        resumeReason: 'review-cycle budget exhausted — cycle-cap pause',
+        cycleExtension: options?.cycleExtension ?? 0,
+      }),
+    );
+    state.cycleCapByRun = { 50: capOptions(options) };
+    await openCard(10);
+  }
+
+  function cycleDecisionCall(): { url: string; init: RequestInit | undefined } | undefined {
+    return calls.find(
+      (call) => call.url === '/api/v1/runs/50/cycle-decisions' && call.init?.method === 'POST',
+    );
+  }
+
+  it('shows the confirmation content + the three options at a cap pause', async () => {
+    await seedCapPaused();
+    expect(byTestId('cycle-cap-panel')).not.toBeNull();
+    expect(text('cycle-cap-budget')).toContain('4 of 4');
+    expect(text('cycle-cap-digest')).toContain('digest-abc');
+    expect(text('cycle-finding-0')).toContain('[warning] naming could mislead');
+    expect(text('cycle-finding-0')).toContain('(check 1)');
+    expect(text('cycle-cap-limitations')).toContain('integration checks were not run');
+    // The three options (ADR 0008) are keyboard-accessible semantic
+    // buttons (K6) + the labeled consent checkbox.
+    expect(byTestId('cycle-continue-button')).not.toBeNull();
+    expect(byTestId('cycle-reject-button')).not.toBeNull();
+    expect(byTestId('cycle-accept-unresolved-button')).not.toBeNull();
+    expect(byTestId('cycle-consent-checkbox')).not.toBeNull();
+    // The generic Resume control stays available (additive surface).
+    expect(byTestId('resume-run')).not.toBeNull();
+  });
+
+  it('shows the failed + skipped checks in the confirmation', async () => {
+    await seedCapPaused({
+      failedChecks: [checkRecord({ checkKind: 'lint', observedStatus: 'failed' })],
+      skippedChecks: [checkRecord({ checkKind: 'e2e', observedStatus: 'skipped', id: 2 })],
+    });
+    expect(text('cycle-cap-failed-checks')).toContain('lint (failed)');
+    expect(text('cycle-cap-skipped-checks')).toContain('e2e (skipped)');
+  });
+
+  it('shows the counted continuation in the budget line', async () => {
+    await seedCapPaused({ cycleExtension: 1, effectiveBudget: 5 });
+    expect(text('cycle-cap-budget')).toContain('4 of 5');
+    expect(text('cycle-cap-budget')).toContain('base 4 + 1 counted continuation');
+  });
+
+  it('gates accept-unresolved behind the explicit consent checkbox', async () => {
+    await seedCapPaused();
+    const accept = byTestId('cycle-accept-unresolved-button') as HTMLButtonElement;
+    expect(accept.disabled).toBe(true);
+    setCheckbox('cycle-consent-checkbox');
+    expect((byTestId('cycle-accept-unresolved-button') as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  it('continue posts the digest-bound decision and resumes the run', async () => {
+    await seedCapPaused();
+    click('cycle-continue-button');
+    await settle();
+    const call = cycleDecisionCall();
+    expect(call).toBeDefined();
+    expect(JSON.parse(String(call?.init?.body))).toEqual({
+      decision: 'continue',
+      targetDigest: 'digest-abc',
+      expectedRunVersion: 6,
+    });
+    expect((call?.init?.headers as Record<string, string>)['idempotency-key']).toBeTruthy();
+    expect((call?.init?.headers as Record<string, string>)['x-csrf-token']).toBeDefined();
+    expect(text('run-detail-state')).toBe('Executing');
+  });
+
+  it('reject posts the digest-bound decision and terminates the run', async () => {
+    await seedCapPaused();
+    click('cycle-reject-button');
+    await settle();
+    const call = cycleDecisionCall();
+    expect(call).toBeDefined();
+    expect(JSON.parse(String(call?.init?.body))).toEqual({
+      decision: 'reject',
+      targetDigest: 'digest-abc',
+      expectedRunVersion: 6,
+    });
+    expect(text('run-detail-state')).toBe('Rejected');
+  });
+
+  it('accept-unresolved posts the consent decision with the persisted reason', async () => {
+    await seedCapPaused();
+    setCheckbox('cycle-consent-checkbox');
+    click('cycle-accept-unresolved-button');
+    await settle();
+    const call = cycleDecisionCall();
+    expect(call).toBeDefined();
+    const body = JSON.parse(String(call?.init?.body)) as {
+      decision: string;
+      targetDigest: string;
+      expectedRunVersion: number;
+      reason?: string;
+    };
+    expect(body.decision).toBe('accept-unresolved');
+    expect(body.targetDigest).toBe('digest-abc');
+    expect(body.expectedRunVersion).toBe(6);
+    expect(body.reason).toContain('Explicit consent');
+    expect(body.reason).toContain('digest-abc');
+    expect(text('run-detail-state')).toBe('Accepted');
+  });
+
+  it('shows no options for a paused run that is not at the cap', async () => {
+    seedRun(10, run({ id: 50, state: 'paused', stateVersion: 6 }));
+    // No cycleCapByRun entry -> the router answers available: false.
+    await openCard(10);
+    expect(byTestId('cycle-cap-panel')).toBeNull();
+    // The generic Resume control stays.
+    expect(byTestId('resume-run')).not.toBeNull();
+  });
+
+  it('shows no options for a non-paused run (no cycle-cap fetch noise)', async () => {
+    seedRun(10, run({ id: 50, state: 'executing', stateVersion: 4 }));
+    await openCard(10);
+    expect(byTestId('cycle-cap-panel')).toBeNull();
+    const capCalls = calls.filter((call) => call.url === '/api/v1/runs/50/cycle-cap');
+    expect(capCalls).toHaveLength(0);
+  });
+
+  it('degrades quietly when the cycle-cap options fetch fails (Resume stays)', async () => {
+    seedRun(
+      10,
+      run({
+        id: 50,
+        state: 'paused',
+        stateVersion: 6,
+        resumeState: 'awaiting_plan_approval',
+        resumeReason: 'review-cycle budget exhausted',
+      }),
+    );
+    state.failures = { '/api/v1/runs/50/cycle-cap': 500 };
+    await openCard(10);
+    // The quiet failure: no panel, no load error, the generic Resume
+    // control stays available.
+    expect(byTestId('cycle-cap-panel')).toBeNull();
+    expect(byTestId('runs-load-error')).toBeNull();
+    expect(byTestId('resume-run')).not.toBeNull();
+  });
+
+  it('renders the panel without the findings/checks sections when the server omits them', async () => {
+    seedRun(
+      10,
+      run({
+        id: 50,
+        state: 'paused',
+        stateVersion: 6,
+        resumeState: 'awaiting_plan_approval',
+        resumeReason: 'review-cycle budget exhausted',
+      }),
+    );
+    // A minimal options payload: no review, no failed/skipped checks, no
+    // budget numbers — the optional-chain fallbacks render.
+    state.cycleCapByRun = {
+      50: {
+        available: true,
+        runId: 50,
+        runState: 'paused',
+        proposal: { id: 'prop-1', status: 'under_review', proposalDigest: 'digest-min' },
+        review: null,
+      },
+    };
+    await openCard(10);
+    expect(byTestId('cycle-cap-panel')).not.toBeNull();
+    expect(text('cycle-cap-digest')).toContain('digest-min');
+    expect(text('cycle-cap-budget')).toContain('0 of 0');
+    expect(byTestId('cycle-cap-findings')).toBeNull();
+    expect(byTestId('cycle-cap-failed-checks')).toBeNull();
+    expect(byTestId('cycle-cap-skipped-checks')).toBeNull();
+    expect(byTestId('cycle-cap-limitations')).toBeNull();
+    // The three options still render (the consent gate still applies).
+    expect(byTestId('cycle-continue-button')).not.toBeNull();
+    expect((byTestId('cycle-accept-unresolved-button') as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it('renders a finding without an evidence reference', async () => {
+    await seedCapPaused({
+      review: {
+        id: 1,
+        outcome: 'changes_requested',
+        verified: true,
+        findings: [{ severity: 'error', message: 'no evidence ref here' }],
+        limitations: null,
+        suggestedCorrections: null,
+      },
+    });
+    expect(text('cycle-finding-0')).toContain('[error] no evidence ref here');
+    expect(text('cycle-finding-0')).not.toContain('(');
+    // A null limitations summary renders no limitations line.
+    expect(byTestId('cycle-cap-limitations')).toBeNull();
+  });
+});
+
 describe('runs-api wrappers (direct — endpoints without a panel control yet)', () => {
   let apiCalls: Array<{ url: string; init: RequestInit | undefined }>;
 
@@ -1470,6 +1786,30 @@ describe('runs-api wrappers (direct — endpoints without a panel control yet)',
     });
     const headers = call.init?.headers as Record<string, string>;
     expect(headers['idempotency-key']).toBe('grant-key-1');
+    expect(headers['x-csrf-token']).toBeDefined();
+  });
+
+  it('getCycleCap reads the cycle-cap endpoint; applyCycleDecision posts the digest-bound decision', async () => {
+    await getCycleCap(7);
+    await applyCycleDecision('cyc-key-1', 7, {
+      decision: 'accept-unresolved',
+      targetDigest: 'digest-7',
+      expectedRunVersion: 2,
+      reason: 'explicit consent',
+    });
+    expect(apiCalls[0]?.url).toBe('/api/v1/runs/7/cycle-cap');
+    expect(apiCalls[0]?.init?.method).toBe('GET');
+    const call = apiCalls[1]!;
+    expect(call.url).toBe('/api/v1/runs/7/cycle-decisions');
+    expect(call.init?.method).toBe('POST');
+    expect(JSON.parse(String(call.init?.body))).toEqual({
+      decision: 'accept-unresolved',
+      targetDigest: 'digest-7',
+      expectedRunVersion: 2,
+      reason: 'explicit consent',
+    });
+    const headers = call.init?.headers as Record<string, string>;
+    expect(headers['idempotency-key']).toBe('cyc-key-1');
     expect(headers['x-csrf-token']).toBeDefined();
   });
 });

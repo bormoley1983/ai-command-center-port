@@ -36,14 +36,18 @@ import { CommandApprovals } from './CommandApprovals.js';
 import { PendingExecution } from './PendingExecution.js';
 import {
   answerQuestion,
+  applyCycleDecision,
   cancelRun,
   createRun,
   decide,
   executeCommand,
+  getCycleCap,
   getRun,
   listRuns,
   planRun,
   resumeRun,
+  type CycleCapOptions,
+  type CycleDecision,
   type PlanRevisionRecord,
   type RunDetail,
   type RunRecord,
@@ -108,6 +112,13 @@ export function RunsPanel(props: RunsPanelProps): JSX.Element {
   const [newGoal, setNewGoal] = useState('');
   const [localOnly, setLocalOnly] = useState(false);
   const [answerText, setAnswerText] = useState('');
+  // F5-2: the cycle-cap confirmation content (loaded while the selected
+  // run is paused) + the explicit consent for the accept-unresolved
+  // option (the confirmation shows the findings / failed + skipped
+  // checks / limitations / digest; consent is explicit and persisted).
+  const [cycleCap, setCycleCap] = useState<CycleCapOptions | null>(null);
+  const [cycleConsent, setCycleConsent] = useState(false);
+  const cycleCapGenRef = useRef(0);
 
   // K3: request generation — stale responses are discarded. The runs
   // list and the run detail get SEPARATE counters: a detail load must
@@ -167,6 +178,8 @@ export function RunsPanel(props: RunsPanelProps): JSX.Element {
     setSelectedRunId(null);
     setDetail(null);
     setAnswerText('');
+    setCycleCap(null);
+    setCycleConsent(false);
   }, [cardId]);
 
   useEffect(() => {
@@ -175,6 +188,35 @@ export function RunsPanel(props: RunsPanelProps): JSX.Element {
     }
     void loadDetail(selectedRunId);
   }, [selectedRunId, refreshTick, loadDetail]);
+
+  // F5-2: the cycle-cap confirmation content loads while the SELECTED
+  // run is paused (the cycle-cap options exist only at the cap pause);
+  // K3 generation guard + a quiet failure (the generic Resume control
+  // stays available — the options surface is additive).
+  const selectedRunState =
+    detail !== null && selectedRunId !== null && detail.run.id === selectedRunId
+      ? detail.run.state
+      : null;
+  useEffect(() => {
+    if (selectedRunState !== 'paused' || selectedRunId === null) {
+      setCycleCap(null);
+      setCycleConsent(false);
+      return;
+    }
+    const gen = ++cycleCapGenRef.current;
+    void getCycleCap(selectedRunId).then(
+      (options) => {
+        if (cycleCapGenRef.current === gen) {
+          setCycleCap(options);
+        }
+      },
+      () => {
+        if (cycleCapGenRef.current === gen) {
+          setCycleCap(null);
+        }
+      },
+    );
+  }, [selectedRunState, selectedRunId, refreshTick]);
 
   // --- mutations -----------------------------------------------------------
 
@@ -251,6 +293,43 @@ export function RunsPanel(props: RunsPanelProps): JSX.Element {
   const handleResume = async (run: RunRecord): Promise<void> => {
     await onSubmit('resume run', (key) =>
       resumeRun(key, run.id, { expectedStateVersion: run.stateVersion }).then(async () => {
+        await loadDetail(run.id);
+      }),
+    );
+  };
+
+  // --- F5-2 cycle-cap decisions ----------------------------------------------
+
+  /**
+   * Apply one of the three cycle-cap options (ADR 0008). The decision is
+   * bound to the CURRENT proposal digest + the expected run version (the
+   * server refuses stale bindings); the accept-unresolved option requires
+   * the explicit consent checkbox (the confirmation shows the findings,
+   * the failed + skipped checks, the limitations and the digest). K4:
+   * the board's submitMutation owns the idempotency key; K8: errors
+   * surface in the board's error strip.
+   */
+  const handleCycleDecision = async (run: RunRecord, decision: CycleDecision): Promise<void> => {
+    if (cycleCap === null || !cycleCap.available || cycleCap.proposal === undefined) {
+      return;
+    }
+    if (decision === 'accept-unresolved' && !cycleConsent) {
+      return;
+    }
+    const digest = cycleCap.proposal.proposalDigest;
+    await onSubmit(`cycle decision ${decision}`, (key) =>
+      applyCycleDecision(key, run.id, {
+        decision,
+        targetDigest: digest,
+        expectedRunVersion: run.stateVersion,
+        ...(decision === 'accept-unresolved'
+          ? {
+              reason:
+                'Explicit consent: the unresolved outcome is accepted as-is for proposal digest ' +
+                `${digest}; no verified-review provenance is conferred and the findings are not marked resolved.`,
+            }
+          : {}),
+      }).then(async () => {
         await loadDetail(run.id);
       }),
     );
@@ -517,6 +596,112 @@ export function RunsPanel(props: RunsPanelProps): JSX.Element {
                 busy={busy}
                 onExecute={(commandId) => void handleExecuteCommand(run, commandId)}
               />
+            )}
+
+          {/* F5-2 cycle-cap options: the confirmation shows the specific
+              findings, the failed + skipped recorded checks, the review
+              limitations and the selected proposal digest; the three
+              options (ADR 0008) are keyboard-accessible semantic
+              controls (K6) and the accept-unresolved option requires the
+              explicit consent checkbox. The generic Resume control below
+              stays available (the options surface is additive). */}
+          {run.state === 'paused' &&
+            cycleCap !== null &&
+            cycleCap.available &&
+            cycleCap.proposal !== undefined && (
+              <div
+                className="cycle-cap-panel"
+                data-testid="cycle-cap-panel"
+                role="group"
+                aria-label="Review cycle cap options"
+              >
+                <h5>Review cycle cap reached</h5>
+                <p data-testid="cycle-cap-budget">
+                  Cycles consumed {String(cycleCap.consumed ?? 0)} of{' '}
+                  {String(cycleCap.effectiveBudget ?? 0)}
+                  {(cycleCap.cycleExtension ?? 0) > 0
+                    ? ` (base ${String(cycleCap.baseBudget ?? 0)} + ${String(cycleCap.cycleExtension ?? 0)} counted continuation)`
+                    : ''}
+                </p>
+                <p data-testid="cycle-cap-digest">
+                  Proposal digest: {cycleCap.proposal.proposalDigest}
+                </p>
+                {cycleCap.review !== null &&
+                  cycleCap.review !== undefined &&
+                  cycleCap.review.findings !== null &&
+                  cycleCap.review.findings.length > 0 && (
+                    <div data-testid="cycle-cap-findings">
+                      <h6>Findings</h6>
+                      <ul>
+                        {cycleCap.review.findings.map((finding, index) => (
+                          <li key={String(index)} data-testid={`cycle-finding-${String(index)}`}>
+                            [{finding.severity}] {finding.message}
+                            {finding.evidenceRef === undefined ? '' : ` (${finding.evidenceRef})`}
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+                {(cycleCap.failedChecks ?? []).length > 0 && (
+                  <p data-testid="cycle-cap-failed-checks">
+                    Failed checks:{' '}
+                    {(cycleCap.failedChecks ?? [])
+                      .map((check) => `${check.checkKind} (${check.observedStatus})`)
+                      .join(', ')}
+                  </p>
+                )}
+                {(cycleCap.skippedChecks ?? []).length > 0 && (
+                  <p data-testid="cycle-cap-skipped-checks">
+                    Skipped checks:{' '}
+                    {(cycleCap.skippedChecks ?? [])
+                      .map((check) => `${check.checkKind} (${check.observedStatus})`)
+                      .join(', ')}
+                  </p>
+                )}
+                {cycleCap.review?.limitations !== null &&
+                  cycleCap.review?.limitations !== undefined && (
+                    <p data-testid="cycle-cap-limitations">
+                      Limitations: {cycleCap.review.limitations}
+                    </p>
+                  )}
+                <div className="cycle-cap-controls">
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => void handleCycleDecision(run, 'continue')}
+                    data-testid="cycle-continue-button"
+                  >
+                    {busy ? 'Working…' : 'Approve bounded continuation (+1 cycle)'}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => void handleCycleDecision(run, 'reject')}
+                    data-testid="cycle-reject-button"
+                  >
+                    {busy ? 'Working…' : 'Reject proposal'}
+                  </button>
+                  <label htmlFor="cycle-consent" className="cycle-consent">
+                    <input
+                      id="cycle-consent"
+                      type="checkbox"
+                      checked={cycleConsent}
+                      onChange={(event) => setCycleConsent(event.target.checked)}
+                      data-testid="cycle-consent-checkbox"
+                    />{' '}
+                    I explicitly consent to accept the unresolved outcome (no verified-review
+                    provenance is conferred; the findings are not marked resolved)
+                  </label>
+                  <button
+                    type="button"
+                    disabled={busy || !cycleConsent}
+                    onClick={() => void handleCycleDecision(run, 'accept-unresolved')}
+                    data-testid="cycle-accept-unresolved-button"
+                  >
+                    {busy ? 'Working…' : 'Accept unresolved outcome'}
+                  </button>
+                </div>
+              </div>
             )}
 
           {/* State-specific controls. */}

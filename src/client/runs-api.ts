@@ -48,6 +48,12 @@ export interface RunRecord {
   resumeReason: string | null;
   createdAt: string;
   updatedAt: string;
+  /**
+   * The durable COUNTED continuation budget (F5-2, ADR 0008): each
+   * explicit `continue` cycle decision adds one unit; the effective
+   * review-cycle budget is the base limit (4) + this counter.
+   */
+  cycleExtension: number;
 }
 
 /** One plan step (the U3-adapted WritePlan entry; server shape). */
@@ -142,6 +148,96 @@ export interface RunDetail {
    * time — this list is a UI affordance, not a re-verification.
    */
   pendingExecution?: CommandApprovalRecord[];
+  /**
+   * The fix-cycle delivery context (F5-2): present while the run's
+   * LATEST proposal carries a VERIFIED changes_requested review — the
+   * full findings + limitations + suggested corrections, the failed /
+   * skipped recorded checks, the CURRENT proposal's operations (the
+   * relevant diff) and the cycle state. Scoped to the current proposal
+   * only (no scope escalation). Omitted otherwise.
+   */
+  fixCycle?: FixCycleContext;
+}
+
+// --- F5-2 cycle-cap options + fix-cycle delivery ----------------------------
+
+/** One recorded check as the confirmation shows it (server shape). */
+export interface CycleCheckRecord {
+  id: number;
+  proposalId: string;
+  checkKind: string;
+  operationId: string | null;
+  observedStatus: string;
+  observedDetail: string | null;
+  source: string;
+  createdAt: string;
+}
+
+/** The review summary inside the cycle-cap confirmation (server shape). */
+export interface CycleCapReviewSummary {
+  id: number;
+  outcome: string;
+  verified: boolean;
+  findings: Array<{ severity: string; message: string; evidenceRef?: string }> | null;
+  limitations: string | null;
+  suggestedCorrections: string | null;
+}
+
+/** The cycle-cap confirmation content (server: cycle-decisions.ts). */
+export interface CycleCapOptions {
+  available: boolean;
+  reason?: string;
+  runId?: number;
+  runState?: RunState;
+  proposal?: { id: string; status: string; proposalDigest: string };
+  consumed?: number;
+  baseBudget?: number;
+  cycleExtension?: number;
+  effectiveBudget?: number;
+  flowIssue?: { id: number; type: string; status: string } | null;
+  review?: CycleCapReviewSummary | null;
+  failedChecks?: CycleCheckRecord[];
+  skippedChecks?: CycleCheckRecord[];
+  decisions?: RunDecisionRecord[];
+}
+
+/** The fix-cycle delivery context on the run detail (server shape). */
+export interface FixCycleContext {
+  proposalId: string;
+  proposalDigest: string;
+  reviewId: number;
+  reviewerModel: string;
+  findings: Array<{ severity: string; message: string; evidenceRef?: string }> | null;
+  limitations: string | null;
+  suggestedCorrections: string | null;
+  failedChecks: CycleCheckRecord[];
+  skippedChecks: CycleCheckRecord[];
+  operations: Array<{
+    relPath: string;
+    baseIdentity: string | null;
+    proposedIdentity: string | null;
+  }>;
+  consumed: number;
+  effectiveBudget: number;
+}
+
+/** The three cycle-cap options (ADR 0008; server: CYCLE_DECISIONS). */
+export type CycleDecision = 'continue' | 'reject' | 'accept-unresolved';
+
+export interface CycleDecisionInput {
+  decision: CycleDecision;
+  /** The CURRENT proposal digest the decision is bound to. */
+  targetDigest: string;
+  expectedRunVersion: number;
+  /** Recorded on the decision (the consent path persists the consent). */
+  reason?: string;
+}
+
+export interface CycleDecisionOutcome {
+  decision: RunDecisionRecord;
+  run: RunRecord;
+  transition: { from: RunState; to: RunState } | null;
+  duplicate: boolean;
 }
 
 /** The planner flow outcome (provider failures are outcomes, not throws). */
@@ -234,6 +330,20 @@ export function listRuns(cardId: number): Promise<{ runs: RunRecord[] }> {
 
 export function getRun(runId: number): Promise<RunDetail> {
   return request(`/api/v1/runs/${String(runId)}`, { method: 'GET' });
+}
+
+/** The cycle-cap confirmation content for a run (F5-2; read-only). */
+export function getCycleCap(runId: number): Promise<CycleCapOptions> {
+  return request(`/api/v1/runs/${String(runId)}/cycle-cap`, { method: 'GET' });
+}
+
+/** Apply one of the three cycle-cap options (F5-2; caller owns the key). */
+export function applyCycleDecision(
+  key: string,
+  runId: number,
+  input: CycleDecisionInput,
+): Promise<CycleDecisionOutcome> {
+  return mutate(`/api/v1/runs/${String(runId)}/cycle-decisions`, key, input);
 }
 
 // --- Mutations (caller owns the idempotency key) ----------------------------

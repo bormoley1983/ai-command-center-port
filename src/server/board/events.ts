@@ -59,6 +59,12 @@ export const EVENT_TYPES: Readonly<Record<string, number>> = Object.freeze({
   'review.invocation.failed': 1,
   'review.invocation.cancelled': 1,
   'review.invocation.abandoned': 1,
+  // F5-2 cycle controls (ADR 0008 + F5-0 inventory §6.3 identities):
+  // the cap pause marker, the flow-issue lifecycle (extended cycles /
+  // outage types F5-3 consumes / the F5-4 flow-issues report).
+  'review.cycle.cap_reached': 1,
+  'flow_issue.opened': 1,
+  'flow_issue.resolved': 1,
 });
 
 export type EventType = keyof typeof EVENT_TYPES;
