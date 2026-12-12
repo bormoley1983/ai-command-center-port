@@ -109,8 +109,11 @@ function seedExecutingRun(): number {
  * A genuine legacy cap pause: a real `reviewing -> paused` transition with
  * the cap resume surface + a recognized cap-exhaustion reason at the
  * CURRENT pause version (the durable legacy evidence — no marker event).
+ * `reason` overrides the pause reason (for the round-4 P3 prefix test).
  */
-function seedLegacyCapPause(): { proposalDigest: string; pausedVersion: number } {
+function seedLegacyCapPause(
+  reason = 'review-cycle budget exhausted (4) — paused (cycle-cap choices are F5-2)',
+): { proposalDigest: string; pausedVersion: number } {
   const id = seedExecutingRun();
   runId = id;
   const proposal = submitRunProposal(app, id, { analysisResult: { summary: 'x' } }, DEPS).proposal;
@@ -124,7 +127,7 @@ function seedLegacyCapPause(): { proposalDigest: string; pausedVersion: number }
       to: 'paused',
       expectedStateVersion: reviewing.stateVersion,
       resumeState: 'awaiting_plan_approval',
-      reason: 'review-cycle budget exhausted (4) — paused (cycle-cap choices are F5-2)',
+      reason,
     },
     DEPS,
   );
@@ -234,6 +237,35 @@ describe('P2-1 — legacy cap evidence bound to the CURRENT pause', () => {
     expect(options.available).toBe(false);
     expect(options.reason).toBeDefined();
   });
+
+  it('a reason that merely MENTIONS the cap phrase mid-sentence does not qualify (round-4 P3)', () => {
+    // A genuine current-version legacy pause (right shape: reviewing ->
+    // paused, cap resume surface, exhausted budget) but the reason only
+    // MENTIONS the phrase mid-sentence — the legacy evidence is a PREFIX
+    // match, so this does NOT qualify (round-4 P3: substring matching would
+    // have accepted it).
+    seedLegacyCapPause(
+      'the operator noted in passing that review-cycle budget exhausted had been mentioned before',
+    );
+    const options = getCycleCapOptions(app, runId);
+    expect(options.available).toBe(false);
+    expect(options.reason).toBeDefined();
+    // A decision against it is refused; nothing changes.
+    const fixtureDigest = listProposals(app, { runId }).at(-1)!.proposalDigest;
+    expect(() =>
+      applyCycleDecision(
+        app,
+        runId,
+        {
+          decision: 'continue',
+          targetDigest: fixtureDigest,
+          expectedRunVersion: getRun(app, runId)!.stateVersion,
+        },
+        DEPS,
+      ),
+    ).toThrow(/cycle-cap pause/);
+    expect(getRun(app, runId)?.state).toBe('paused');
+  });
 });
 
 describe('P2-2 — the bounded reader refuses links + non-regular files', () => {
@@ -306,6 +338,54 @@ describe('P2-2 — the bounded reader refuses links + non-regular files', () => 
     expect(() =>
       readBoundedContentBytes(app, DIGEST, 1024, { privateDataDir: privateDir }),
     ).toThrow(/not a regular file/);
+  });
+
+  it('refuses a STORE DIRECTORY (proposal-content) that is a junction/symlink escaping the root (round-4 P2)', () => {
+    // The trusted private root + an EXTERNAL target directory holding a
+    // regular, benign, MATCHING-digest object. The store directory
+    // (proposal-content) is made a directory junction (Windows, no elevation)
+    // / symlink (POSIX) pointing at the external target. The reader must
+    // refuse the ESCAPED STORE DIRECTORY before the leaf is touched — even
+    // though the external object has matching bytes (round-4 P2: the leaf
+    // checks alone do not contain a linked store directory).
+    const privateRoot = join(sandboxRoot, 'private-round4');
+    mkdirSync(privateRoot, { recursive: true });
+    const externalStore = join(sandboxRoot, 'external-store');
+    mkdirSync(externalStore, { recursive: true });
+    writeFileSync(join(externalStore, DIGEST), 'hello world');
+    const storeLink = join(privateRoot, 'proposal-content');
+    let linkCreated = false;
+    for (const type of ['junction', 'dir'] as const) {
+      try {
+        symlinkSync(externalStore, storeLink, type);
+        linkCreated = true;
+        break;
+      } catch {
+        // Try the next link type (Windows: junction; POSIX: dir symlink).
+      }
+    }
+    if (!linkCreated) {
+      // PLATFORM LIMITATION: neither a directory junction nor a directory
+      // symlink could be created. The ancestor-containment check is in place
+      // and exercised on link-capable platforms; reported separately from
+      // the file-symlink limit.
+      return;
+    }
+    try {
+      expect(() =>
+        readBoundedContentBytes(app, DIGEST, 1024, { privateDataDir: privateRoot }),
+      ).toThrow(/escapes the private data root|store directory/);
+    } finally {
+      rmSync(storeLink, { recursive: true, force: true });
+    }
+    // CONTROL: a regular object under an ORDINARY in-store directory still
+    // succeeds (the containment refusal is specific to the escaped store).
+    const normalRoot = join(sandboxRoot, 'private-normal');
+    const normalStore = join(normalRoot, 'proposal-content');
+    mkdirSync(normalStore, { recursive: true });
+    writeFileSync(join(normalStore, DIGEST), 'hello world');
+    const result = readBoundedContentBytes(app, DIGEST, 1024, { privateDataDir: normalRoot });
+    expect(result.bytes.toString('utf8')).toBe('hello world');
   });
 });
 

@@ -34,10 +34,11 @@ import {
   openSync,
   readFileSync,
   readSync,
+  realpathSync,
   renameSync,
   writeFileSync,
 } from 'node:fs';
-import { join } from 'node:path';
+import { isAbsolute, join, relative } from 'node:path';
 import type { AppDatabase } from '../db/database.js';
 import { privateDataDirFor } from './registration.js';
 import { privateDataDirectoryError } from './errors.js';
@@ -67,6 +68,17 @@ function privateBase(app: AppDatabase, options: ContentStoreOptions): string {
 /** The private content directory for a database (fail-closed without one). */
 export function proposedContentDir(app: AppDatabase, options: ContentStoreOptions = {}): string {
   return join(privateBase(app, options), 'proposal-content');
+}
+
+/**
+ * True when `child` is `parent` or resolves under it (a path-separator
+ * boundary — `..` escapes or an absolute child are NOT under the parent).
+ * Both inputs must already be canonical (realpath-resolved) so the comparison
+ * is not fooled by spelling/casing.
+ */
+function isUnderCanonical(child: string, parent: string): boolean {
+  const rel = relative(parent, child);
+  return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel));
 }
 
 /**
@@ -166,15 +178,36 @@ export function readBoundedContentBytes(
   if (!SHA256_HEX.test(digest)) {
     throw new Error(`content digest is not a sha256 hex string: ${digest.slice(0, 64)}`);
   }
-  const dir = proposedContentDir(app, options);
-  const path = join(dir, digest);
-  // Guarded open (F5-2 review round 3 P2-2): the repository's containment
-  // pattern (path-guard) applied to the content store — lstat the final
-  // component and REFUSE symbolic links / reparse points (node reports
+  // Physical containment (F5-2 review round 4 P2): the STORE DIRECTORY
+  // (`proposal-content`) must resolve UNDER the canonical private data root.
+  // A directory junction/symlink AT the store directory escaping the root is
+  // REFUSED BEFORE the leaf is touched (the workspace guard's
+  // ancestor-resolution pattern, path-guard.ts:251) — resolving the store
+  // directory to its canonical form and opening the leaf THROUGH it keeps a
+  // linked store directory from serving out-of-store bytes.
+  const base = privateBase(app, options);
+  const realBase = realpathSync(base);
+  const storeDir = join(base, 'proposal-content');
+  let realStore: string;
+  try {
+    realStore = realpathSync(storeDir);
+  } catch {
+    throw new Error(`the content store directory is not resolvable: ${storeDir}`);
+  }
+  if (!isUnderCanonical(realStore, realBase)) {
+    throw new Error(
+      `the content store directory escapes the private data root (link/junction): ` +
+        `${storeDir} -> ${realStore}`,
+    );
+  }
+  const path = join(realStore, digest);
+  // Guarded leaf open (F5-2 review round 3 P2-2): the repository's
+  // containment pattern (path-guard) applied to the content leaf — lstat the
+  // final component and REFUSE symbolic links / reparse points (node reports
   // Windows junctions as symlinks) and non-regular files, THEN open and
-  // verify the opened handle against the lstat identity (dev/ino) so a
-  // path swap between the two is refused (no check-then-open race). Read
-  // only through the verified handle — never reopen the pathname.
+  // verify the opened handle against the lstat identity (dev/ino) so a path
+  // swap between the two is refused (no check-then-open race). Read only
+  // through the verified handle — never reopen the pathname.
   const lstats = lstatSync(path);
   if (lstats.isSymbolicLink()) {
     throw new Error(`content object is a symbolic link / reparse point (refused): ${digest}`);
