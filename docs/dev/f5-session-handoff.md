@@ -24,16 +24,19 @@ independent byte-boundary probe; no open findings). PR #19 remains OPEN and
 UNMERGED — the merge is the human operator's action; never merge it yourself.
 
 **F5-2 (Corrections, cycle limits and user decisions) is IMPLEMENTED —
-review requested at the F5-2 head** (the exact SHA + the complete gate
-evidence are in the round-1 review request; the request id is recorded in
+round-1 review (request `c601cdb0`) returned REVIEW_FAILED (2 P1 + 3 P2);
+all five findings are REMEDIATED (TDD) and the round-2 re-review is
+requested at the remediation head** (the exact SHA + the complete gate
+evidence are in the round-2 review request; the request id is recorded in
 `developer-review-journal.jsonl`). Task record:
 [f5-2-corrections-cycles.md](f5-2-corrections-cycles.md) (scope, design
-decisions D1-D8, acceptance map, implementation status). Consume the
-reviewer's decision through the mailbox under the read-only protocol
-below; remediate findings if any (TDD), then continue F5-3 … F5-6 on the
-same branch/MR, then F5-7 (integration/evidence — the FINAL head,
-including task-documentation updates, must receive independent review and
-QA before the whole assignment is reported ready for human approval).
+decisions D1-D8, acceptance map, implementation status, round-2
+remediation). Consume the reviewer's decision through the mailbox under the
+read-only protocol below; remediate findings if any (TDD), then continue
+F5-3 … F5-6 on the same branch/MR, then F5-7 (integration/evidence — the
+FINAL head, including task-documentation updates, must receive independent
+review and QA before the whole assignment is reported ready for human
+approval).
 
 What the next session does, in order:
 

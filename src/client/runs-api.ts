@@ -149,6 +149,14 @@ export interface RunDetail {
    */
   pendingExecution?: CommandApprovalRecord[];
   /**
+   * P2-1: the run is paused at an ACTIVE cycle-cap pause (the server's
+   * shared P1-1 classification). The client withholds the generic Resume
+   * control for such a pause even while the confirmation fetch is pending
+   * or failing — a cap pause exits only through a counted, digest-bound
+   * cycle decision (ADR 0008).
+   */
+  cycleCapPause: boolean;
+  /**
    * The fix-cycle delivery context (F5-2): present while the run's
    * LATEST proposal carries a VERIFIED changes_requested review — the
    * full findings + limitations + suggested corrections, the failed /
@@ -189,6 +197,13 @@ export interface CycleCapOptions {
   reason?: string;
   runId?: number;
   runState?: RunState;
+  /**
+   * P2-2: the run's state version AT THIS CONFIRMATION. Consent and the
+   * mutation bind to the confirmation's own version — a refreshed
+   * confirmation for a different pause carries a different version,
+   * which invalidates an older consent.
+   */
+  runStateVersion?: number;
   proposal?: { id: string; status: string; proposalDigest: string };
   consumed?: number;
   baseBudget?: number;
@@ -335,6 +350,38 @@ export function getRun(runId: number): Promise<RunDetail> {
 /** The cycle-cap confirmation content for a run (F5-2; read-only). */
 export function getCycleCap(runId: number): Promise<CycleCapOptions> {
   return request(`/api/v1/runs/${String(runId)}/cycle-cap`, { method: 'GET' });
+}
+
+/**
+ * The bounded, revision-scoped fix-cycle diff (F5-2 review round 1
+ * P2-3): the relevant diff the worker handoff delivers with the
+ * findings. `available: false` + `reason` when no fix cycle is pending.
+ */
+export function getFixCycleDiff(runId: number): Promise<FixCycleDiff> {
+  return request(`/api/v1/runs/${String(runId)}/fix-cycle/diff`, { method: 'GET' });
+}
+
+/** One bounded diff entry (server: workspace/fix-diff.ts). */
+export interface FixDiffEntry {
+  relPath: string;
+  ordinal: number;
+  baseAvailable: boolean;
+  proposedAvailable: boolean;
+  baseContent: string | null;
+  proposedContent: string | null;
+  baseTruncated: boolean;
+  proposedTruncated: boolean;
+  diff: string | null;
+  diffTruncated: boolean;
+}
+
+export interface FixCycleDiff {
+  available: boolean;
+  reason?: string;
+  proposalId?: string;
+  proposalDigest?: string;
+  reviewId?: number;
+  entries?: FixDiffEntry[];
 }
 
 /** Apply one of the three cycle-cap options (F5-2; caller owns the key). */

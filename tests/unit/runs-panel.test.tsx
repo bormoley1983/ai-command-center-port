@@ -277,6 +277,7 @@ function routeFetch(): (input: unknown, init?: RequestInit) => Promise<Response>
         questions: [],
         decisions: [],
         failureReason: null,
+        cycleCapPause: false,
       };
       state.runsByCard[body.cardId] = [...(state.runsByCard[body.cardId] ?? []), id];
       return ok({ run: created, duplicate: false }, 201);
@@ -594,6 +595,7 @@ function seedRun(cardId: number, runRecord: RunRecord, detail: Partial<RunDetail
     questions: [],
     decisions: [],
     failureReason: null,
+    cycleCapPause: false,
     ...detail,
   };
 }
@@ -1445,6 +1447,9 @@ describe('runs panel — cycle-cap options (F5-2)', () => {
       available: true,
       runId: 50,
       runState: 'paused',
+      // P2-2: the confirmation carries its own run version — the decision
+      // surface binds consent + the mutation to THIS confirmation.
+      runStateVersion: 6,
       proposal: { id: 'prop-1', status: 'under_review', proposalDigest: 'digest-abc' },
       consumed: 4,
       baseBudget: 4,
@@ -1669,6 +1674,118 @@ describe('runs panel — cycle-cap options (F5-2)', () => {
     expect(text('cycle-finding-0')).not.toContain('(');
     // A null limitations summary renders no limitations line.
     expect(byTestId('cycle-cap-limitations')).toBeNull();
+  });
+
+  it('withholds the generic Resume control for a cycle-cap pause (P2-1)', async () => {
+    seedRun(
+      10,
+      run({
+        id: 50,
+        state: 'paused',
+        stateVersion: 6,
+        resumeState: 'awaiting_plan_approval',
+        resumeReason: 'review-cycle budget exhausted — cycle-cap pause',
+      }),
+      { cycleCapPause: true },
+    );
+    state.cycleCapByRun = { 50: capOptions() };
+    await openCard(10);
+    // The cap pause exits only through a cycle decision — Resume is gone.
+    expect(byTestId('cycle-cap-panel')).not.toBeNull();
+    expect(byTestId('resume-run')).toBeNull();
+  });
+
+  it('withholds Resume for a cap pause even while the confirmation cannot be fetched (P2-1)', async () => {
+    seedRun(
+      10,
+      run({
+        id: 50,
+        state: 'paused',
+        stateVersion: 6,
+        resumeState: 'awaiting_plan_approval',
+        resumeReason: 'review-cycle budget exhausted — cycle-cap pause',
+      }),
+      { cycleCapPause: true },
+    );
+    state.failures = { '/api/v1/runs/50/cycle-cap': 500 };
+    await openCard(10);
+    // The quiet failure leaves no panel — and Resume stays WITHHELD (the
+    // server's cycleCapPause classification governs, not the fetch).
+    expect(byTestId('cycle-cap-panel')).toBeNull();
+    expect(byTestId('resume-run')).toBeNull();
+  });
+
+  it('invalidates consent when a refresh replaces the confirmation for the same run (P2-2)', async () => {
+    // Revision A: the run is paused at a cap pause (version 6, digest A).
+    await seedCapPaused({
+      proposal: { id: 'prop-A', status: 'under_review', proposalDigest: 'digest-A' },
+    });
+    // The operator consents to revision A.
+    setCheckbox('cycle-consent-checkbox');
+    expect((byTestId('cycle-accept-unresolved-button') as HTMLButtonElement).disabled).toBe(false);
+
+    // Another session continued and reached a NEW cap: a refresh replaces
+    // the confirmation in place (the same run, still paused — now version
+    // 7, digest B). The event-driven refresh (A7) bumps the tick.
+    state.runById[50] = {
+      ...state.runById[50]!,
+      run: { ...state.runById[50]!.run, stateVersion: 7 },
+    };
+    state.cycleCapByRun = {
+      50: capOptions({
+        runStateVersion: 7,
+        proposal: { id: 'prop-B', status: 'under_review', proposalDigest: 'digest-B' },
+      }),
+    };
+    state.eventPages = [
+      {
+        events: [
+          {
+            seq: 1,
+            eventId: 'evt-1',
+            type: 'run.transitioned',
+            version: 1,
+            occurredAt: '2026-06-01T12:00:00.000Z',
+            actor: 'owner',
+            payload: { runId: 50 },
+          },
+        ],
+        nextCursor: 1,
+      },
+    ];
+    act(() => {
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    });
+    await settle();
+
+    // The replacement confirmation is rendered (revision B) — and the OLD
+    // checkmark no longer authorizes it: fresh consent is required.
+    expect(text('cycle-cap-digest')).toContain('digest-B');
+    const checkbox = byTestId('cycle-consent-checkbox') as HTMLInputElement;
+    expect(checkbox.checked).toBe(false);
+    expect((byTestId('cycle-accept-unresolved-button') as HTMLButtonElement).disabled).toBe(true);
+
+    // Fresh consent for revision B — and the request uses the version
+    // belonging to THAT confirmation (7), not the stale one (6).
+    setCheckbox('cycle-consent-checkbox');
+    expect((byTestId('cycle-accept-unresolved-button') as HTMLButtonElement).disabled).toBe(false);
+    click('cycle-accept-unresolved-button');
+    await settle();
+    const call = calls.find(
+      (entry) => entry.url === '/api/v1/runs/50/cycle-decisions' && entry.init?.method === 'POST',
+    );
+    expect(call).toBeDefined();
+    const body = JSON.parse(String(call?.init?.body)) as {
+      decision: string;
+      targetDigest: string;
+      expectedRunVersion: number;
+    };
+    expect(body.decision).toBe('accept-unresolved');
+    expect(body.targetDigest).toBe('digest-B');
+    expect(body.expectedRunVersion).toBe(7);
   });
 });
 

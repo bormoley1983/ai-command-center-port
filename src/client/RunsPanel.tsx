@@ -116,8 +116,12 @@ export function RunsPanel(props: RunsPanelProps): JSX.Element {
   // run is paused) + the explicit consent for the accept-unresolved
   // option (the confirmation shows the findings / failed + skipped
   // checks / limitations / digest; consent is explicit and persisted).
+  // P2-2: the consent is a KEY bound to the confirmation's identity
+  // (run id + the confirmation's own run version + proposal digest) — a
+  // refreshed confirmation for a different pause invalidates an older
+  // consent, so a stale checkmark can never authorize a new revision.
   const [cycleCap, setCycleCap] = useState<CycleCapOptions | null>(null);
-  const [cycleConsent, setCycleConsent] = useState(false);
+  const [cycleConsentKey, setCycleConsentKey] = useState<string | null>(null);
   const cycleCapGenRef = useRef(0);
 
   // K3: request generation — stale responses are discarded. The runs
@@ -179,7 +183,7 @@ export function RunsPanel(props: RunsPanelProps): JSX.Element {
     setDetail(null);
     setAnswerText('');
     setCycleCap(null);
-    setCycleConsent(false);
+    setCycleConsentKey(null);
   }, [cardId]);
 
   useEffect(() => {
@@ -200,7 +204,7 @@ export function RunsPanel(props: RunsPanelProps): JSX.Element {
   useEffect(() => {
     if (selectedRunState !== 'paused' || selectedRunId === null) {
       setCycleCap(null);
-      setCycleConsent(false);
+      setCycleConsentKey(null);
       return;
     }
     const gen = ++cycleCapGenRef.current;
@@ -217,6 +221,23 @@ export function RunsPanel(props: RunsPanelProps): JSX.Element {
       },
     );
   }, [selectedRunState, selectedRunId, refreshTick]);
+
+  /**
+   * P2-2: the identity of the CURRENT confirmation (run id + the
+   * confirmation's OWN run version + proposal digest). The consent
+   * checkbox binds to this key; when a refresh replaces the confirmation
+   * (a different pause/revision of the same run), the key changes and an
+   * older consent no longer matches — the operator must consent again.
+   */
+  const currentCapKey =
+    cycleCap !== null &&
+    cycleCap.available &&
+    cycleCap.proposal !== undefined &&
+    typeof cycleCap.runStateVersion === 'number'
+      ? `${String(cycleCap.runId ?? selectedRunId ?? -1)}:${String(cycleCap.runStateVersion)}:${cycleCap.proposal.proposalDigest}`
+      : null;
+  const consentMatchesCurrent =
+    currentCapKey !== null && cycleConsentKey !== null && cycleConsentKey === currentCapKey;
 
   // --- mutations -----------------------------------------------------------
 
@@ -313,7 +334,15 @@ export function RunsPanel(props: RunsPanelProps): JSX.Element {
     if (cycleCap === null || !cycleCap.available || cycleCap.proposal === undefined) {
       return;
     }
-    if (decision === 'accept-unresolved' && !cycleConsent) {
+    // P2-2: the decision binds to the CONFIRMATION's own run version
+    // (never to an independently refreshed run detail), and the
+    // accept-unresolved option requires the consent checkmark to match
+    // the CURRENT confirmation's identity key.
+    const version = cycleCap.runStateVersion;
+    if (version === undefined) {
+      return;
+    }
+    if (decision === 'accept-unresolved' && !consentMatchesCurrent) {
       return;
     }
     const digest = cycleCap.proposal.proposalDigest;
@@ -321,7 +350,7 @@ export function RunsPanel(props: RunsPanelProps): JSX.Element {
       applyCycleDecision(key, run.id, {
         decision,
         targetDigest: digest,
-        expectedRunVersion: run.stateVersion,
+        expectedRunVersion: version,
         ...(decision === 'accept-unresolved'
           ? {
               reason:
@@ -685,8 +714,10 @@ export function RunsPanel(props: RunsPanelProps): JSX.Element {
                     <input
                       id="cycle-consent"
                       type="checkbox"
-                      checked={cycleConsent}
-                      onChange={(event) => setCycleConsent(event.target.checked)}
+                      checked={consentMatchesCurrent}
+                      onChange={(event) =>
+                        setCycleConsentKey(event.target.checked ? currentCapKey : null)
+                      }
                       data-testid="cycle-consent-checkbox"
                     />{' '}
                     I explicitly consent to accept the unresolved outcome (no verified-review
@@ -694,7 +725,7 @@ export function RunsPanel(props: RunsPanelProps): JSX.Element {
                   </label>
                   <button
                     type="button"
-                    disabled={busy || !cycleConsent}
+                    disabled={busy || !consentMatchesCurrent}
                     onClick={() => void handleCycleDecision(run, 'accept-unresolved')}
                     data-testid="cycle-accept-unresolved-button"
                   >
@@ -785,7 +816,7 @@ export function RunsPanel(props: RunsPanelProps): JSX.Element {
               </div>
             )}
 
-            {run.state === 'paused' && (
+            {run.state === 'paused' && detail?.cycleCapPause !== true && (
               <button
                 type="button"
                 disabled={busy}

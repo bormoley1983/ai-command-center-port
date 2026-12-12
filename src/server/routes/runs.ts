@@ -73,8 +73,11 @@ import {
   applyCycleDecision,
   getCycleCapOptions,
   getFixCycleContext,
+  isCycleCapPause,
   type CycleDecision,
 } from '../review/cycle-decisions.js';
+import { cycleDecisionError } from '../review/errors.js';
+import { buildProposalDiff } from '../workspace/fix-diff.js';
 import type { ProbeDeps } from '../provider/probe.js';
 import {
   getProposal,
@@ -328,6 +331,11 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
       // guard is the permitted route; the proposal-detail route carries
       // the full proposal aggregate. Additive; omitted otherwise.
       fixCycle: getFixCycleContext(db, id),
+      // P2-1: the ACTIVE cycle-cap classification (the shared P1-1
+      // predicate) — the client withholds the generic Resume control for
+      // a cap pause even while the confirmation fetch is pending or
+      // failing (a cap pause exits only through a cycle decision).
+      cycleCapPause: isCycleCapPause(db, id),
     };
   });
 
@@ -812,6 +820,19 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
             if (run.resumeState === null) {
               throw invalidRunInputError('the paused run has no recorded resume state');
             }
+            // P2-1: a cycle-cap pause exits ONLY through a counted,
+            // digest-bound cycle decision (ADR 0008) — the generic resume
+            // must not dismiss it into ordinary plan actions without the
+            // decision record. The shared P1-1 classification gates this
+            // (a reviewer-rejected or historical pause still resumes
+            // normally for human intervention).
+            if (isCycleCapPause(db, runId)) {
+              throw cycleDecisionError(
+                'the run is paused at the review-cycle cap — the generic resume does not ' +
+                  'apply; use the cycle-cap decision (continue / reject / accept-unresolved) ' +
+                  'so the exit stays counted, digest-bound and audited',
+              );
+            }
             return transitionRun(
               db,
               runId,
@@ -1221,6 +1242,41 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
     }
     return getCycleCapOptions(db, id);
   });
+
+  // --- GET /api/v1/runs/:id/fix-cycle/diff ---------------------------------
+  // F5-2 review round 1 (P2-3): the bounded, revision-scoped diff the
+  // worker handoff delivers WITH the findings ("send the full findings
+  // and the relevant diff to the worker through a permitted route"). The
+  // session guard is the permitted route; ONLY the bound proposal's own
+  // operation paths are delivered (previous-revision and out-of-scope
+  // content is never touched). Bounded per side (FIX_DIFF_MAX_SIDE_BYTES)
+  // with truncation markers; unavailable sides are marked, never fatal.
+  server.get<IdParams>(
+    '/api/v1/runs/:id/fix-cycle/diff',
+    { preHandler: guard },
+    async (request) => {
+      const id = parseIdParam(request.params.id);
+      const run = getRun(db, id);
+      if (run === undefined) {
+        throw runNotFoundError(id);
+      }
+      const context = getFixCycleContext(db, id);
+      if (context === undefined) {
+        return {
+          available: false,
+          reason:
+            "no fix cycle pending — the run's latest proposal carries no verified changes_requested review",
+        };
+      }
+      return {
+        available: true,
+        proposalId: context.proposalId,
+        proposalDigest: context.proposalDigest,
+        reviewId: context.reviewId,
+        entries: buildProposalDiff(db, context.proposalId),
+      };
+    },
+  );
 
   // --- POST /api/v1/runs/:id/cycle-decisions --------------------------------
   // F5-2: apply one of the three cycle-cap options (ADR 0008) — an

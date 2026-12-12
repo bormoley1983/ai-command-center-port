@@ -4,9 +4,13 @@
  * Acceptance-derived (plan F5-2 + ADR 0008 + F5-0 inventory G5/D4-D8):
  * - the cap pause (dispatch with the budget consumed) marks the pause
  *   with review.cycle.cap_reached;
- * - `continue`: a counted extension (+1) resumes the run into the
- *   worker loop; a later cycle consumes the extension; a second
+ * - `continue`: a counted extension (+1) CHARGED for the correction it
+ *   starts — exactly ONE worker revision per +1 (P1-2); a second
  *   continuation needs another explicit decision;
+ * - the shared cap-pause classification (P1-1): a historical marker,
+ *   an ineligible (rejected/superseded) proposal or a non-exhausted
+ *   budget never authorizes a decision — while a genuine pre-v18 cap
+ *   pause (no marker) keeps its decision surface;
  * - `reject`: the proposal is rejected and the run terminates; the flow
  *   issue resolves;
  * - `accept-unresolved`: requires the cap + a VERIFIED changes_requested
@@ -37,6 +41,7 @@ import {
   listReviews,
   recordCheck,
   runCycleCount,
+  transitionProposal,
   REVIEW_CYCLE_LIMIT,
 } from '../../src/server/proposals/store.js';
 import { readEvents, appendEvent } from '../../src/server/board/events.js';
@@ -100,6 +105,7 @@ async function makeFake(responseText: string): Promise<LitellmFake> {
   return fake;
 }
 
+let settingsRevision = 0;
 function saveLocalSettings(endpoint: string): void {
   saveProviderSettings(
     app,
@@ -116,9 +122,10 @@ function saveLocalSettings(endpoint: string): void {
       roleOverrides: {},
       reviewerAlternatives: [],
     },
-    0,
+    settingsRevision,
     DEPS,
   );
+  settingsRevision += 1;
 }
 
 /** A run moved to `reviewing` with an assembled analysis-only proposal. */
@@ -192,6 +199,7 @@ function expectStatus(fn: () => unknown, statusCode: number, part?: string): voi
 beforeEach(() => {
   app = openDatabase({ path: ':memory:' });
   runMigrations(app, allMigrations);
+  settingsRevision = 0;
   sandboxRoot = realpathSync(mkdtempSync(join(tmpdir(), 'acc-cycle-decisions-')));
   projectId = Number(
     app
@@ -274,7 +282,7 @@ describe('continue — the bounded continuation', () => {
     expect(cycle!.targetDigest).toBe(candidate.proposalDigest);
   });
 
-  it('a later cycle consumes the extension; a second continuation needs another decision', async () => {
+  it('charges the extension for the correction it starts: exactly ONE worker revision per +1 (P1-2)', async () => {
     const candidate = await seedCapPausedRun();
     let run = getRun(app, runId)!;
     applyCycleDecision(
@@ -287,12 +295,13 @@ describe('continue — the bounded continuation', () => {
       },
       DEPS,
     );
-    // The run is executing again: a NEW proposal assembles + dispatches;
-    // the changes_requested now fits the EXTENDED budget (consumed 4 < 5).
-    // (The settings from seedCapPausedRun already point at a fake that
-    // returns changes_requested — no second save needed.) LATER clocks
-    // keep the created_at ordering deterministic (the suite's fixed DEPS
-    // clock would tie-break on UUID ids — the P2-5 test artifact).
+    // The continuation CHARGED its unit at approval (consumed 5 of the
+    // extended budget 5). The correction it started produces the next
+    // proposal; its changes_requested finds the budget exhausted and
+    // PAUSES the run — a SECOND correction never starts without another
+    // explicit decision. (LATER clocks keep the created_at ordering
+    // deterministic — the suite's fixed DEPS clock would tie-break on
+    // UUID ids, the P2-5 test artifact.)
     submitRunProposal(
       app,
       runId,
@@ -305,28 +314,14 @@ describe('continue — the bounded continuation', () => {
     expect(getRun(app, runId)?.state).toBe('reviewing');
     const result = await dispatchReviewerReview(app, runId, {}, DEPS);
     expect(result.status).toBe('completed');
-    expect(result.run?.state).toBe('executing');
+    expect(result.run?.state).toBe('paused');
     expect(runCycleCount(app, runId)).toBe(5);
-    // The extension is consumed: the budget is exhausted again and the
-    // run pauses at the cap (a second continuation needs a NEW decision).
-    const third = submitRunProposal(
-      app,
-      runId,
-      { analysisResult: { summary: 'fix 2' } },
-      {
-        actor: 'owner',
-        now: (): Date => new Date('2026-12-12T14:00:00.000Z'),
-      },
-    ).proposal;
-    expect(getRun(app, runId)?.state).toBe('reviewing');
-    const result2 = await dispatchReviewerReview(app, runId, {}, DEPS);
-    expect(result2.run?.state).toBe('paused');
-    expect(getRun(app, runId)?.cycleExtension).toBe(1);
     // The flow issue opened for the extended cycles stays open (the run
     // is not terminal) and is visible.
     expect(getOpenFlowIssue(app, runId, 'extended_review_cycle')).toBeDefined();
-    // A second 'continue' is a NEW explicit decision (allowed — each is
-    // counted); applying it without the current state version fails.
+    // A second 'continue' is a NEW explicit decision (bound to the
+    // now-current proposal); a stale version is refused first.
+    const secondDigest = listProposals(app, { runId }).at(-1)!.proposalDigest;
     const live = getRun(app, runId)!;
     expectStatus(
       () =>
@@ -335,7 +330,7 @@ describe('continue — the bounded continuation', () => {
           runId,
           {
             decision: 'continue',
-            targetDigest: third.proposalDigest,
+            targetDigest: secondDigest,
             expectedRunVersion: live.stateVersion - 1,
           },
           DEPS,
@@ -347,7 +342,7 @@ describe('continue — the bounded continuation', () => {
       runId,
       {
         decision: 'continue',
-        targetDigest: third.proposalDigest,
+        targetDigest: secondDigest,
         expectedRunVersion: live.stateVersion,
       },
       DEPS,
@@ -357,6 +352,111 @@ describe('continue — the bounded continuation', () => {
     expect(
       listDecisions(app, runId).filter((d) => d.kind === 'cycle' && d.decision === 'continue'),
     ).toHaveLength(2);
+    // The second continuation's charge: consumed 6 of 6 — the next
+    // changes_requested pauses again (one revision per +1, again).
+    submitRunProposal(
+      app,
+      runId,
+      { analysisResult: { summary: 'fix 2' } },
+      {
+        actor: 'owner',
+        now: (): Date => new Date('2026-12-12T14:00:00.000Z'),
+      },
+    );
+    const result2 = await dispatchReviewerReview(app, runId, {}, DEPS);
+    expect(result2.run?.state).toBe('paused');
+    expect(runCycleCount(app, runId)).toBe(6);
+  });
+
+  it('an approved response after the continuation revision proceeds normally', async () => {
+    const candidate = await seedCapPausedRun();
+    const run = getRun(app, runId)!;
+    applyCycleDecision(
+      app,
+      runId,
+      {
+        decision: 'continue',
+        targetDigest: candidate.proposalDigest,
+        expectedRunVersion: run.stateVersion,
+      },
+      DEPS,
+    );
+    // The continuation's correction is reviewed APPROVED: the budget
+    // never blocks an approval — the run moves to acceptance normally.
+    const fake = await makeFake(reviewerResponse({ outcome: 'approved' }));
+    saveLocalSettings(fake.url);
+    submitRunProposal(
+      app,
+      runId,
+      { analysisResult: { summary: 'fix' } },
+      {
+        actor: 'owner',
+        now: (): Date => new Date('2026-12-12T13:00:00.000Z'),
+      },
+    );
+    const result = await dispatchReviewerReview(app, runId, {}, DEPS);
+    expect(result.status).toBe('completed');
+    expect(result.run?.state).toBe('awaiting_acceptance');
+  });
+
+  it('a rejected response after the continuation revision stays a human-intervention pause (P1-1 full scenario)', async () => {
+    const candidate = await seedCapPausedRun();
+    const run = getRun(app, runId)!;
+    applyCycleDecision(
+      app,
+      runId,
+      {
+        decision: 'continue',
+        targetDigest: candidate.proposalDigest,
+        expectedRunVersion: run.stateVersion,
+      },
+      DEPS,
+    );
+    // The continuation's correction is REVIEWER-REJECTED: the run pauses
+    // for human intervention. The historical cap marker (bound to the
+    // EARLIER proposal) must not authorize a decision here, and the
+    // rejected proposal is ineligible — the cap surface stays closed.
+    const fake = await makeFake(reviewerResponse({ outcome: 'rejected' }));
+    saveLocalSettings(fake.url);
+    submitRunProposal(
+      app,
+      runId,
+      { analysisResult: { summary: 'fix' } },
+      {
+        actor: 'owner',
+        now: (): Date => new Date('2026-12-12T13:00:00.000Z'),
+      },
+    );
+    const result = await dispatchReviewerReview(app, runId, {}, DEPS);
+    expect(result.run?.state).toBe('paused');
+    const options = getCycleCapOptions(app, runId);
+    expect(options.available).toBe(false);
+    const live = getRun(app, runId)!;
+    expectStatus(
+      () =>
+        applyCycleDecision(
+          app,
+          runId,
+          {
+            decision: 'continue',
+            targetDigest: listProposals(app, { runId }).at(-1)!.proposalDigest,
+            expectedRunVersion: live.stateVersion,
+          },
+          DEPS,
+        ),
+      409,
+      'cycle-cap pause',
+    );
+    expect(getRun(app, runId)?.state).toBe('paused');
+    // The generic resume STILL applies (ordinary human intervention —
+    // only ACTIVE cap pauses are resume-gated).
+    const resumed = transitionRun(
+      app,
+      runId,
+      { to: 'awaiting_plan_approval', expectedStateVersion: live.stateVersion },
+      DEPS,
+    );
+    expect(resumed.state).toBe('awaiting_plan_approval');
   });
 });
 
@@ -454,6 +554,11 @@ describe('accept-unresolved — the explicit consent path', () => {
       DEPS,
     ).proposal;
     runId = run.id;
+    // Exhaust the budget so the pause is a genuine cap pause (the shared
+    // classification requires an exhausted budget) — the consent path's
+    // verified-review gate is then the ONLY thing missing.
+    transitionProposal(app, proposal.id, { to: 'under_review' }, DEPS);
+    app.statement('UPDATE proposals SET cycle_count = 4 WHERE id = ?').run(proposal.id);
     // submitRunProposal moved the run to `reviewing` (version bumped) —
     // re-read before the paused transition.
     const reviewing = getRun(app, run.id)!;
@@ -666,6 +771,23 @@ describe('F5-2 coverage — classification, corrupt records, degenerate states',
       { analysisResult: { summary: 'x' } },
       DEPS,
     ).proposal;
+    // Exhaust the budget + a marker bound to THIS proposal (the phase-1
+    // marker bound to nothing): the pause is a genuine cap pause with a
+    // proposal but WITHOUT a review.
+    transitionProposal(app, proposal.id, { to: 'under_review' }, DEPS);
+    app.statement('UPDATE proposals SET cycle_count = 4 WHERE id = ?').run(proposal.id);
+    appendEvent(app, {
+      type: 'review.cycle.cap_reached',
+      actor: 'owner',
+      runId,
+      payload: {
+        runId,
+        proposalId: proposal.id,
+        consumed: 4,
+        baseBudget: 4,
+        effectiveBudget: 4,
+      },
+    });
     // submitRunProposal moved the run to reviewing; back to the cap pause.
     const reviewing = getRun(app, runId)!;
     transitionRun(
@@ -702,7 +824,7 @@ describe('F5-2 coverage — classification, corrupt records, degenerate states',
           DEPS,
         ),
       409,
-      'not a cycle-cap pause',
+      'cycle-cap pause',
     );
     expect(getRun(app, runId)?.state).toBe('paused');
   });
@@ -723,6 +845,144 @@ describe('F5-2 coverage — classification, corrupt records, degenerate states',
     );
     const decision = listDecisions(app, runId).find((entry) => entry.kind === 'cycle');
     expect(decision?.reason).toBe('operator noted the budget');
+  });
+});
+
+describe('P1-1 classification — historical markers + upgrade paths', () => {
+  /** A synthetic eligible cap pause (no dispatch; the structural state). */
+  function seedSyntheticCapPause(markerProposalId: string | null): {
+    proposalDigest: string;
+    stateVersion: number;
+  } {
+    let run = createRun(app, { cardId, projectId, goal: 'feature' }, DEPS);
+    run = transitionRun(
+      app,
+      run.id,
+      { to: 'planning', expectedStateVersion: run.stateVersion },
+      DEPS,
+    );
+    const revision = savePlanRevision(app, { runId: run.id, plan: basePlan() }, DEPS);
+    freezePlanRevision(app, run.id, revision.revision, DEPS);
+    run = transitionRun(
+      app,
+      run.id,
+      { to: 'awaiting_plan_approval', expectedStateVersion: run.stateVersion },
+      DEPS,
+    );
+    run = transitionRun(
+      app,
+      run.id,
+      { to: 'executing', expectedStateVersion: run.stateVersion },
+      DEPS,
+    );
+    const proposal = submitRunProposal(
+      app,
+      run.id,
+      { analysisResult: { summary: 'x' } },
+      DEPS,
+    ).proposal;
+    runId = run.id;
+    transitionProposal(app, proposal.id, { to: 'under_review' }, DEPS);
+    app.statement('UPDATE proposals SET cycle_count = 4 WHERE id = ?').run(proposal.id);
+    const reviewing = getRun(app, run.id)!;
+    run = transitionRun(
+      app,
+      run.id,
+      {
+        to: 'paused',
+        expectedStateVersion: reviewing.stateVersion,
+        resumeState: 'awaiting_plan_approval',
+        reason: 'cap fixture',
+      },
+      DEPS,
+    );
+    if (markerProposalId !== null) {
+      appendEvent(app, {
+        type: 'review.cycle.cap_reached',
+        actor: 'owner',
+        runId,
+        payload: {
+          runId,
+          proposalId: markerProposalId,
+          consumed: 4,
+          baseBudget: 4,
+          effectiveBudget: 4,
+        },
+      });
+    }
+    return { proposalDigest: proposal.proposalDigest, stateVersion: run.stateVersion };
+  }
+
+  it('a historical marker bound to an earlier proposal never authorizes (P1-1)', () => {
+    const fixture = seedSyntheticCapPause('earlier-proposal');
+    // The shared classification excludes the pause: the latest marker
+    // binds to an EARLIER proposal, so neither surface is available.
+    const options = getCycleCapOptions(app, runId);
+    expect(options.available).toBe(false);
+    expect(options.reason).toContain('EARLIER proposal');
+    expectStatus(
+      () =>
+        applyCycleDecision(
+          app,
+          runId,
+          {
+            decision: 'continue',
+            targetDigest: fixture.proposalDigest,
+            expectedRunVersion: fixture.stateVersion,
+          },
+          DEPS,
+        ),
+      409,
+      'EARLIER proposal',
+    );
+    expect(getRun(app, runId)?.state).toBe('paused');
+    expect(listDecisions(app, runId).filter((entry) => entry.kind === 'cycle')).toHaveLength(0);
+  });
+
+  it('an extended cycle below the cap opens the flow issue through the dispatch path', async () => {
+    // The dispatch's extended-cycle gate (consumed >= ORDINARY and below
+    // the cap): the flow issue opens ATOMICALLY with the consumption.
+    const fake = await makeFake(reviewerResponse());
+    saveLocalSettings(fake.url);
+    const candidate = seedReviewingRun();
+    // Consume the two ordinary cycles: the next changes_requested is the
+    // first EXTENDED cycle (still below the cap of 4).
+    app.statement('UPDATE proposals SET cycle_count = 2 WHERE id = ?').run(candidate.proposalId);
+    const result = await dispatchReviewerReview(app, runId, {}, DEPS);
+    expect(result.status).toBe('completed');
+    expect(result.run?.state).toBe('executing');
+    expect(runCycleCount(app, runId)).toBe(3);
+    // The extended cycle's flow issue is open (opened in the consumption's
+    // transaction).
+    expect(getOpenFlowIssue(app, runId, 'extended_review_cycle')).toBeDefined();
+  });
+
+  it('a genuine pre-v18 cap pause (no marker) keeps its decision surface', () => {
+    // A cap pause that predates the marker event (pre-v18 databases):
+    // paused@apa + eligible proposal + exhausted budget, NO cap_reached
+    // event — the structural checks carry it (the upgrade path keeps its
+    // decision surface without reviving historical or rejected pauses).
+    const fixture = seedSyntheticCapPause(null);
+    const options = getCycleCapOptions(app, runId);
+    expect(options.available).toBe(true);
+    expect(options.consumed).toBe(4);
+    expect(options.effectiveBudget).toBe(4);
+    // A decision applies and works (the charge + the resume).
+    const outcome = applyCycleDecision(
+      app,
+      runId,
+      {
+        decision: 'continue',
+        targetDigest: fixture.proposalDigest,
+        expectedRunVersion: fixture.stateVersion,
+      },
+      DEPS,
+    );
+    expect(outcome.run.state).toBe('executing');
+    expect(getRun(app, runId)?.cycleExtension).toBe(1);
+    // The continuation's flow issue is open (ensured in the decision's
+    // transaction).
+    expect(getOpenFlowIssue(app, runId, 'extended_review_cycle')).toBeDefined();
   });
 });
 
