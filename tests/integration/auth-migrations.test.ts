@@ -68,7 +68,7 @@ describe('auth migration (version 2)', () => {
   it('creates the accounts/credentials/sessions schema on a fresh install', () => {
     const result = runMigrations(app, allMigrations);
     expect(result.applied.map((m) => m.version)).toEqual([
-      1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14,
+      1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
     ]);
 
     expect(tableColumns('accounts')).toEqual(['id', 'username', 'created_at']);
@@ -101,12 +101,12 @@ describe('auth migration (version 2)', () => {
     expect(indexes).toContain('idx_sessions_account');
 
     // The app_meta marker stays truthful (bumped by the latest applied
-    // migration — the F4 Codex-remediation command-approval-granted-decision
-    // migration lands version 14).
+    // migration — the F5-3 retry-schedule migration lands version 19 and
+    // the F5-3 round-1 P1 retry-schedule local-only binding lands version 20).
     const meta = app
       .statement<{ value: string }>("SELECT value FROM app_meta WHERE key = 'schema_version'")
       .get()!;
-    expect(meta.value).toBe('14');
+    expect(meta.value).toBe('20');
   });
 
   it('upgrades a version-1 database cleanly, preserving existing data', () => {
@@ -123,10 +123,15 @@ describe('auth migration (version 2)', () => {
     // (provider-settings, runs), F4 (workspace), F4.5 (proposals),
     // F4 review #9 (reservation-owner), F4 review #2 (grant-claims)
     // F4 review #2 (grant-binding), F4.7a (command-approvals), the
-    // F4 review-remediation command-approval-revision migration and the
-    // F4 Codex-remediation command-approval-granted-decision migration are
-    // all pending on a version-1 database and apply in version order.
-    expect(result.applied).toHaveLength(13);
+    // F4 review-remediation command-approval-revision migration, the
+    // F4 Codex-remediation command-approval-granted-decision migration,
+    // the F5-1 reviewer-invocations migration, the F5-1 review-round-2
+    // reviewer-cancellation migration, the F5-1 review-round-3
+    // reviewer-uncertain migration, the F5-2 cycle-controls migration, the
+    // F5-3 retry-schedule migration and the F5-3 round-1 P1 retry-schedule
+    // local-only binding migration are all pending on a version-1
+    // database and apply in version order.
+    expect(result.applied).toHaveLength(19);
     expect(result.applied[0]!.version).toBe(2);
     expect(result.applied[1]!.version).toBe(3);
     expect(result.applied[2]!.version).toBe(4);
@@ -140,6 +145,12 @@ describe('auth migration (version 2)', () => {
     expect(result.applied[10]!.version).toBe(12);
     expect(result.applied[11]!.version).toBe(13);
     expect(result.applied[12]!.version).toBe(14);
+    expect(result.applied[13]!.version).toBe(15);
+    expect(result.applied[14]!.version).toBe(16);
+    expect(result.applied[15]!.version).toBe(17);
+    expect(result.applied[16]!.version).toBe(18);
+    expect(result.applied[17]!.version).toBe(19);
+    expect(result.applied[18]!.version).toBe(20);
     expect(result.skipped).toBe(1);
 
     // Existing data survived; the marker was bumped, not reset.
@@ -150,7 +161,7 @@ describe('auth migration (version 2)', () => {
     const meta = app
       .statement<{ value: string }>("SELECT value FROM app_meta WHERE key = 'schema_version'")
       .get()!;
-    expect(meta.value).toBe('14');
+    expect(meta.value).toBe('20');
 
     // The new tables are usable on the upgraded database.
     const accountId = insertAccount('owner');

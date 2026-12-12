@@ -25,8 +25,20 @@
  *   anywhere else.
  */
 import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import {
+  closeSync,
+  existsSync,
+  fstatSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  readSync,
+  realpathSync,
+  renameSync,
+  writeFileSync,
+} from 'node:fs';
+import { isAbsolute, join, relative } from 'node:path';
 import type { AppDatabase } from '../db/database.js';
 import { privateDataDirFor } from './registration.js';
 import { privateDataDirectoryError } from './errors.js';
@@ -56,6 +68,17 @@ function privateBase(app: AppDatabase, options: ContentStoreOptions): string {
 /** The private content directory for a database (fail-closed without one). */
 export function proposedContentDir(app: AppDatabase, options: ContentStoreOptions = {}): string {
   return join(privateBase(app, options), 'proposal-content');
+}
+
+/**
+ * True when `child` is `parent` or resolves under it (a path-separator
+ * boundary — `..` escapes or an absolute child are NOT under the parent).
+ * Both inputs must already be canonical (realpath-resolved) so the comparison
+ * is not fooled by spelling/casing.
+ */
+function isUnderCanonical(child: string, parent: string): boolean {
+  const rel = relative(parent, child);
+  return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel));
 }
 
 /**
@@ -90,4 +113,129 @@ export function storeProposedContent(
  */
 export function readProposedContent(stored: Pick<StoredContent, 'path'>): Buffer {
   return readFileSync(stored.path);
+}
+
+/** A validated sha256 hex digest — never an untrusted path component. */
+export const SHA256_HEX = /^[0-9a-f]{64}$/;
+
+export interface BoundedContentRead {
+  /** The read bytes (at most `maxBytes`). */
+  bytes: Buffer;
+  /** True when the stored object exceeded the bound (only the prefix read). */
+  truncated: boolean;
+}
+
+/**
+ * The shared bounded, handle-based content-store read (extracted from the
+ * F5-1 verified-content path — F5-2 review round 2 P2-A/P2-B).
+ *
+ * - CONTAINMENT: the digest MUST be a validated sha256 hex string — a
+ *   semantically invalid identity can never become a path component that
+ *   resolves outside the store directory.
+ * - GUARDED OPEN (round-3 P2-2): the final component is lstat-checked —
+ *   symbolic links / reparse points (node reports Windows junctions as
+ *   symlinks) and non-regular files are REFUSED — and the opened handle is
+ *   verified against the lstat identity (dev/ino), so a path swap between
+ *   the check and the open is refused (no check-then-open race). Reads go
+ *   only through the verified handle.
+ * - BOUNDED: the object size is stat-checked and at most `maxBytes` are
+ *   read through the handle — an oversized object is NEVER fully read
+ *   (the prefix is returned with `truncated: true`; the full bytes stay
+ *   private for the verified application path).
+ * - FAILURES THROW (missing object, missing private directory, invalid
+ *   digest, symlink/reparse point, non-regular file, path swap, incomplete
+ *   read): the caller decides the marker — this function never delivers
+ *   bytes it could not bound and verify.
+ *
+ * Digest/size/UTF-8 VERIFICATION of the delivered bytes is the caller's
+ * step (the reviewer-evidence path verifies with its own typed outcomes;
+ * the fix-cycle delivery verifies before serving).
+ */
+/**
+ * The node:fs readSync signature (injectable seam for deterministic
+ * short-read testing; the default is the real readSync).
+ */
+export type ContentReadImpl = (
+  fd: number,
+  buffer: Buffer,
+  offset: number,
+  length: number,
+  position: number,
+) => number;
+
+export function readBoundedContentBytes(
+  app: AppDatabase,
+  digest: string,
+  maxBytes: number,
+  options: ContentStoreOptions = {},
+  // Testability seam: the read implementation (defaults to the real
+  // node:fs readSync). Injecting a stub lets the short-read / incomplete-
+  // read defensive paths be exercised deterministically (a real regular
+  // file never short-reads before EOF, and the loop is capped at the
+  // stat-checked size).
+  readImpl: ContentReadImpl = readSync,
+): BoundedContentRead {
+  if (!SHA256_HEX.test(digest)) {
+    throw new Error(`content digest is not a sha256 hex string: ${digest.slice(0, 64)}`);
+  }
+  // Physical containment (F5-2 review round 4 P2): the STORE DIRECTORY
+  // (`proposal-content`) must resolve UNDER the canonical private data root.
+  // A directory junction/symlink AT the store directory escaping the root is
+  // REFUSED BEFORE the leaf is touched (the workspace guard's
+  // ancestor-resolution pattern, path-guard.ts:251) — resolving the store
+  // directory to its canonical form and opening the leaf THROUGH it keeps a
+  // linked store directory from serving out-of-store bytes.
+  const base = privateBase(app, options);
+  const realBase = realpathSync(base);
+  const storeDir = join(base, 'proposal-content');
+  let realStore: string;
+  try {
+    realStore = realpathSync(storeDir);
+  } catch {
+    throw new Error(`the content store directory is not resolvable: ${storeDir}`);
+  }
+  if (!isUnderCanonical(realStore, realBase)) {
+    throw new Error(
+      `the content store directory escapes the private data root (link/junction): ` +
+        `${storeDir} -> ${realStore}`,
+    );
+  }
+  const path = join(realStore, digest);
+  // Guarded leaf open (F5-2 review round 3 P2-2): the repository's
+  // containment pattern (path-guard) applied to the content leaf — lstat the
+  // final component and REFUSE symbolic links / reparse points (node reports
+  // Windows junctions as symlinks) and non-regular files, THEN open and
+  // verify the opened handle against the lstat identity (dev/ino) so a path
+  // swap between the two is refused (no check-then-open race). Read only
+  // through the verified handle — never reopen the pathname.
+  const lstats = lstatSync(path);
+  if (lstats.isSymbolicLink()) {
+    throw new Error(`content object is a symbolic link / reparse point (refused): ${digest}`);
+  }
+  if (!lstats.isFile()) {
+    throw new Error(`content object is not a regular file (refused): ${digest}`);
+  }
+  const handle = openSync(path, 'r');
+  try {
+    const stats = fstatSync(handle);
+    if (!stats.isFile() || stats.dev !== lstats.dev || stats.ino !== lstats.ino) {
+      throw new Error(`content object identity mismatch — path swap refused: ${digest}`);
+    }
+    const readBytes = Math.min(stats.size, maxBytes);
+    const buffer = Buffer.alloc(readBytes);
+    let offset = 0;
+    while (offset < readBytes) {
+      const bytesRead = readImpl(handle, buffer, offset, readBytes - offset, offset);
+      if (bytesRead === 0) {
+        break;
+      }
+      offset += bytesRead;
+    }
+    if (offset !== readBytes) {
+      throw new Error(`the stored content object could not be read completely (digest ${digest})`);
+    }
+    return { bytes: buffer, truncated: stats.size > maxBytes };
+  } finally {
+    closeSync(handle);
+  }
 }

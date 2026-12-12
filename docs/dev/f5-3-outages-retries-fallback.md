@@ -1,0 +1,419 @@
+# F5-3 — Reviewer outages, retries and fallback
+
+Status: **scopped + design settled; implementation in progress** (PR #19,
+branch `feat/f5-0-baseline-contracts`). Prerequisites met: F5-1
+(reviewer-approved at `effcec2`) and F5-2 (reviewer-approved at `3b95845`).
+
+Authoritative sources: [f5-development-plan.md](../first-deliverable-pack/f5-development-plan.md)
+(section "F5-3 — Outages, retries and fallback"), [ADR 0008](../decisions/0008-review-cycle-and-outage-configuration.md)
+(reviewer-outage configuration semantics — accepted), the technical
+specification's reviewer-outage section, and the [F5-0 baseline
+inventory](f5-0-baseline-inventory.md) (gap G7, section 7 fixtures, the
+deferred storage decision).
+
+## Scope
+
+When a service-owned reviewer invocation FAILS with a retryable provider
+outage (connection failure, timeout, 5xx, incomplete transmission — NOT a
+reviewer finding, NOT a malformed-response/capability/stale/cancelled
+failure), F5-3:
+
+1. **Persists retry timing + attempt identity + an actionable pause reason**
+   so scheduling survives restart and is fake-clock testable.
+2. **Applies the agreed retry window** — retries at 5, 15 and 30 seconds
+   after the first failure (ADR 0008 shipped defaults; the window and each
+   delay are CONFIGURABLE) — then a **fallback attempt at 60 seconds**.
+3. **Falls back ONLY to the configured eligible reviewer** — the ordered
+   permitted reviewer alternatives already modeled in provider settings
+   (`reviewerAlternatives`). The service NEVER silently switches
+   destination: each candidate route is RE-CHECKED against policy (role
+   route, local/cloud classification, operator confirmation, local-only
+   policy where requested) at dispatch.
+4. **Leaves an ACTIONABLE PAUSE with the reason** when the fallback is
+   impermissible or exhausted — never a silent continue.
+5. **Keeps outage backoff separate from active time** (F5-4 metrics consume
+   this; the schedule persists the interval boundaries).
+6. **Cancellation stops future retries and prevents a late response from
+   advancing state**; at most ONE active invocation per role (F5-1 already
+   enforces the single-active index); policy + proposal identity are
+   rechecked at dispatch AND completion.
+7. **Handles restart + ambiguous provider outcomes under the replay-safe
+   rules** (spec §"restart"): a persisted retry schedule resumes after
+   restart; an uncertain in-flight effect pauses with its evidence rather
+   than being replayed blindly (F5-1's `provider_settlement_uncertain` /
+   `response_incomplete` durable-uncertainty path is preserved).
+8. **Reports provider failure separately from reviewer findings and from an
+   unverified claim** (F5-1 response contract) — the retry/fallback path
+   never conflates an outage with a review outcome.
+9. **Introduces NO local runtime or usage quota** (spec + ADR 0008): local
+   role invocations keep no default runtime/token/cost quota; review-cycle
+   limits, connection failures, payload bounds and explicit cancellation
+   remain the enforceable bounds.
+
+Out of scope (later deliverables): F5-4 metrics projections that CONSUME
+the outage intervals (F5-3 only persists them); F5-5 retention of the
+retry records; F6 crash reconciliation beyond the replay-safe pause.
+
+## Design decisions
+
+### D1 — Retry/fallback settings: a typed config with ADR 0008 shipped defaults (provider-settings API surface is a documented follow-up)
+
+ADR 0008 deferred "service-wide provider settings vs per-project override"
+to F5-3. **Decision: service-wide** — the retry window is one global
+configuration concern, and the fallback DESTINATIONS (`reviewerAlternatives`,
+`roleOverrides`, `models`, `endpoint`) already live in the single revisioned
+provider settings document, so a per-project override would create a second
+source of truth for eligibility with no spec requirement.
+
+**Implementation refinement (slice 1):** the retry/fallback timing is a
+typed, validated config structure with the ADR 0008 shipped defaults
+(retry delays `[5, 15, 30]` seconds, fallback delay `60` seconds — recorded
+as spec-proposed), defined in the retry-scheduling module and INJECTED into
+the scheduler (defaulting to the shipped values). The operator-editable
+provider-settings API surface (a `retryConfig` field on the settings
+document) is a **documented follow-up within ADR 0008's semantics**: the
+config structure + defaults + eligibility rules are settled here, and
+wiring the settings API surface later does NOT change them. This keeps
+F5-3's first slices off the reviewed F3 settings surface while satisfying
+"configurable" (a named, validated, injectable config — not magic numbers).
+
+### D2 — Persisted retry schedule + a `processDueRetries(app, now, deps)` scheduler core
+
+Retries are persisted (ADR 0008: "attempt identity, next-attempt time …
+survive restart and are testable with a fake clock"). A new migration adds a
+`reviewer_retry_schedule` table:
+
+- `id`, `run_id`, `proposal_id`, `proposal_digest`, `plan_revision_id`,
+  `role`, `failed_invocation_id` (the F5-1 invocation that failed),
+  `attempt_number` (1-based: 1→retry@+5s, 2→retry@+15s, 3→retry@+30s,
+  then fallback), `phase` (`retry` | `fallback`), `route_alias`/`route_model`
+  (the destination for THIS scheduled attempt — same route for a retry, the
+  next eligible alternative for a fallback), `next_attempt_at` (epoch ms),
+  `status` (`scheduled` | `dispatched` | `settled` | `cancelled` | `expired`),
+  `created_at`, `updated_at`, `settled_at`.
+- A partial unique index enforces ONE pending schedule per (run, role) —
+  the single-active-invocation invariant extended to the schedule.
+
+`processDueRetries(app, now, deps)` is the scheduler core: it selects
+`scheduled` rows with `next_attempt_at <= now`, rechecks policy + proposal
+identity at dispatch (D3), claims a NEW F5-1 reviewer invocation for the
+scheduled route, dispatches the reviewer, and settles the schedule row
+(`settled`/`expired`/`cancelled`) atomically with the outcome. The
+PRODUCTION scheduler ticks `processDueRetries` on an interval and once at
+startup (restart resumes the persisted schedule); TESTS drive it with an
+advancable fake clock (advance time → call `processDueRetries`), never real
+timers. This keeps scheduling deterministic and restart-safe.
+
+### D3 — Retryable-vs-terminal failure classification + policy recheck at dispatch
+
+F5-1 already classifies invocation failures by `failure_code`. F5-3 retries
+ONLY the retryable INFRASTRUCTURE outages: `provider_error` (connection /
+timeout / 5xx), `transmission`-class codes, and `probe_error` — NOT
+`stale`, `stale_candidate`, `capability_denied`, `cancelled_during_call`,
+`provider_settlement_uncertain` (durable uncertainty pauses, never blind
+replay), or a gate rejection. A non-retryable failure leaves the run in its
+existing F5-1/F5-2 state (no retry scheduled). At each scheduled dispatch
+AND at completion, the route is rechecked against policy (role route
+permitted, classification, operator confirmation, local-only where
+requested) and the proposal identity (run/proposal/digest/plan revision) —
+a route that became impermissible or a proposal that moved on converts the
+scheduled attempt into the ACTIONABLE PAUSE (D4), never a silent switch.
+
+**Round-1 refinement (request `4243d52a`, P2-5):** F5-1 recorded
+`provider_error` for EVERY fully observed response failure — transient 5xx
+and permanent 401/403/other-4xx/invalid-envelope alike — so the scheduler
+could consume the retry budget and fall back on a PERMANENT rejection. The
+retryable set is now narrowed to the transient infrastructure outages only:
+fully observed 408/429/5xx are recorded as the retryable `provider_transient`
+(the client marks them via an observed-response disposition); permanent
+observed rejections (401/403 auth, other 4xx, invalid JSON/envelope) stay the
+NON-retryable `provider_error`; a probe REACHABILITY failure (connection
+refused / timeout — the connection/timeout outage this section retries) is the
+retryable `probe_error`. Durable uncertainty for incomplete responses
+(`provider_settlement_uncertain`) is unchanged (pause with evidence, never a
+blind replay). The retryable set is exactly
+`provider_transient` / `transmission`-class / `probe_error`.
+
+### D4 — Ordered fallback + actionable pause
+
+After the retry window is exhausted (attempts 1–3 failed), a FALLBACK
+schedule (`phase='fallback'`, `next_attempt_at = last_failure + 60s`)
+targets the NEXT configured eligible reviewer alternative in
+`reviewerAlternatives` order. Each fallback candidate is policy-rechecked
+(D3). If NO eligible alternative remains, or the fallback itself is
+impermissible, the run pauses with an ACTIONABLE reason (the existing
+`reviewing -> paused` fail-closed edge + a `reviewer_outage` flow issue
+reusing the F5-2 `flow_issues` table, type `reviewer_outage`) — the pause
+carries the attempt history + the reason, never a silent continue or a
+silent destination switch.
+
+### D5 — Cancellation + late responses
+
+User cancellation (the existing `POST /runs/:id/cancel` boundary, F5-0
+inventory line 56 "F5-3 cancellation boundary") marks pending schedule rows
+`cancelled` and cancels any `dispatched` invocation (F5-1
+`cancelReviewerInvocation`). A late response from a cancelled/lapsed
+invocation CANNOT advance state (F5-1's stale/cancelled gates already refuse
+terminal-invocation writes; F5-3 preserves this and ensures a cancelled
+schedule never dispatches). One active invocation per role is preserved
+through the schedule (the partial unique index + F5-1's single-active
+index).
+
+### D6 — No silent quota; provider failure ≠ findings
+
+The retry/fallback path introduces NO runtime/token/cost quota (spec +
+ADR 0008). Provider failure is recorded as an invocation FAILURE
+(`failure_code`), never as a reviewer finding or an unverified claim (F5-1
+response contract); the retry/fallback machinery only ever reacts to
+infrastructure outages.
+
+## Acceptance mapping (plan F5-3 acceptance tests)
+
+| Acceptance test | Coverage |
+| --- | --- |
+| fake-clock scheduling and exhaustion | `processDueRetries` driven by an advancable fake clock: retries fire at +5/+15/+30s, exhaustion after attempt 3 → fallback scheduled |
+| permitted and forbidden fallback | fallback to an eligible alternative dispatches; an impermissible alternative (policy recheck) is refused → actionable pause, no silent switch |
+| local-only denial | a local-only task policy denies a cloud alternative → the fallback is impermissible → actionable pause |
+| cancellation at each boundary | cancel before a retry fires (schedule cancelled, never dispatches); cancel mid-dispatch (invocation cancelled, late response refused) |
+| late responses | a late/late-settling response from a cancelled or superseded invocation cannot advance state (F5-1 gates preserved) |
+| restart | a persisted `scheduled` row survives a restart; the startup tick resumes it (fake-clock) |
+| duplicate triggers | duplicate retry triggers / concurrent `processDueRetries` do not double-dispatch (single-active index + atomic settle) |
+| provider failure distinguished from findings | an outage is an invocation FAILURE (retry/fallback), never a finding or unverified claim; a reviewer `changes_requested` is NOT retried |
+| no local runtime/usage quota silently introduced | no quota field/gate added; review-cycle limits + payload bounds + cancellation remain the only bounds |
+
+## Implementation plan (TDD, red-green)
+
+1. **Migration v19** (`reviewer_retry_schedule` + the partial unique index)
+   + the `flow_issues` type vocabulary already open (no new CHECK — F5-2
+   left `type` CHECK-free for exactly this).
+2. **Provider settings**: add the retry/fallback config (defaults
+   `[5,15,30]` + `60`) to the settings schema + a typed reader.
+3. **Retry-schedule store** (`src/server/review/retry-schedule.ts`):
+   schedule/claim/settle/cancel + `processDueRetries`.
+4. **Dispatch integration**: on a retryable `failReviewerInvocation`,
+   schedule the retry/fallback; on a non-retryable failure, leave state.
+5. **Cancellation integration**: cancel pending schedules + late-response
+   refusal.
+6. **Restart**: the startup tick resumes the persisted schedule.
+7. **Fake-clock fixture** (F5-0 section 7: an advancable clock shared with
+   F5-2/F5-4).
+8. **Acceptance tests** per the mapping above; gates (typecheck/lint/build/
+   format/test/coverage ≥90% per module/e2e).
+
+## Status
+
+- [x] Scope + design decisions settled (this record).
+- [x] **Slice 1** (commit `c4d67f6`): migration v19 (`reviewer_retry_schedule`
+      + the one-pending-per-(run,role) partial unique index) + the
+      retry-schedule store (schedule/get/list-due/claim/settle/cancel +
+      events) + 20 unit tests + the v19 migration pins + the F5-3 event
+      types + the `reviewer_outage` flow-issue type + `retryScheduleError`.
+      Gates green (test 1533 passed | 1 skipped; coverage 98/98 ≥90%; e2e
+      39). The store is fake-clock testable (the caller owns
+      `nextAttemptAt`).
+- [x] **Slice 2 DONE** (part 1: commit `c26f7e3`; part 2: commit `9805272`,
+      remediated in the round-1 review below):
+      - **Part 1 — the retry config** `review/retry-policy.ts`: the typed,
+        injectable `ReviewerOutageConfig` (ADR 0008 shipped defaults
+        `[5,15,30]`s + `60`s), `normalizeOutageConfig` (fail-closed
+        validation), the retryable-outage classification
+        (`provider_error`/`transmission`/`probe_error` — never
+        stale/capability/cancelled/uncertain/gate codes), and the PURE
+        `decideOutageSchedule` decision (retry window → single fallback to
+        the next eligible route → exhaustion). 9 unit tests.
+      - **Part 2 — the scheduler core + the chaining hook**
+        `review/retry-dispatch.ts` + `tests/integration/retry-dispatch.test.ts`
+        (21 tests): `processDueRetries` (select due → claim the schedule
+        ATOMICALLY FIRST → recheck the run state + the proposal identity +
+        the settings revision → re-dispatch the reviewer through the
+        existing F5-1 `dispatchReviewerReview` → settle + chain) and
+        `scheduleNextOutageAttempt` (a retryable outage → the persisted
+        retry/fallback schedule or the ACTIONABLE PAUSE: a `reviewer_outage`
+        flow issue + the run pauses at the plan-approval resume surface; a
+        non-retryable failure is a no-op). Fail-closed: a stale schedule
+        (run left reviewing / candidate changed / settings removed or
+        drifted) settles `expired`; a concurrent-pass claim refusal skips
+        (never double-dispatches); a `not-applied` re-dispatch expires
+        WITHOUT chaining (the F5-1 barrier + recovery own it — never a blind
+        replay). The mid-call-cancellation and concurrent-claim tests use
+        the repo's established gatedFetch / vi.mock pass-through patterns.
+        Coverage at the part-2 head: lines 99.5%, branches 94.4% — the 4
+        remaining uncovered branch paths are defensive fallbacks provably
+        unreachable through the validated settings write path (the
+        alternatives/index fallback, the run-undefined stateVersion default,
+        and the two always-set `failureReason` fallbacks).
+      - **Route-targeted FALLBACK re-dispatch — the focused follow-up**
+        (design note carried forward): `dispatchReviewerReview` targets the
+        CURRENT resolved reviewer route, so a same-route RETRY re-dispatches
+        through it directly; a FALLBACK to an alternative route needs
+        route-targeted dispatch (a `targetRoute` extension on the dispatch
+        input / `callRole`, or a route-targeted claim+call path). The
+        fallback SCHEDULE is persisted durably here; a due FALLBACK is left
+        PENDING (never silently mis-dispatched to the current route) until
+        that step lands.
+      - Gates at the part-2 head (`9805272`): typecheck/lint/build/format
+        PASS; test 1563 passed | 1 skipped; coverage all 100 production
+        modules ≥90% (per module); e2e 13 passed (chromium).
+      - **Review round 1** (request `4243d52a`, reviewer Codex `t20`) →
+        **REVIEW_FAILED** (1×P1 + 5×P2 + 1×P3). Remediated TDD in this
+        commit:
+        - **P1 — the chain BINDS the failed invocation + its policy**: the
+          schedule now records the failed invocation's id, proposal
+          identity, recorded route, claim-time settings revision and the
+          dispatch's local-only constraint (migration **v20** adds the
+          `local_only` column). A retry re-dispatch carries the bound
+          local-only constraint into the F5-1 gate; a settings-revision
+          drift pauses actionably. A local-only call can never silently
+          move to a changed/cloud destination, and an old attempt can never
+          seed a retry for a new proposal.
+        - **P2-1 — batch robustness**: one schedule's pre-transmission
+          typed 409 (the single-active barrier — e.g. a manual review
+          invocation active) settles that row `expired` and the BATCH
+          CONTINUES (the per-row guard); an unexpected storage error
+          propagates (never misreported as a concurrency expiry).
+        - **P2-2 — drift pauses actionably**: a candidate change / settings
+          removal / settings-revision drift while the run still owns the
+          outage settles the row AND applies the D3 actionable pause (a
+          `reviewer_outage` flow issue + the plan-approval resume surface)
+          — never a silent outage end, with zero provider sends for the
+          stale attempt.
+        - **P2-3 — atomic settle + continuation**: the local settlement,
+          the chained schedule or pause and their events commit as ONE
+          transaction (an injected write failure rolls the whole unit back
+          — no partial outcome, no settled-without-continuation row, no
+          partial exhaustion issue/event).
+        - **P2-4 — cancelled rows preserved**: a concurrently CANCELLED
+          schedule stays terminal at settlement (no throw, no chaining).
+        - **P2-5 — retryability narrowed** (see the D3 refinement): only
+          transient observed failures chain; permanent rejections never
+          consume the retry budget.
+        - **P3 — one ordered eligible list**: the fallback availability
+          count and the route selection consume the SAME ordered
+          eligible-alternative list (the fallback targets the first
+          CONFIGURED alternative, never a stale leading alias).
+      - Gates at the round-1 remediation head: typecheck/lint/build/
+        format:check PASS; test 1571 passed | 1 skipped; coverage all 101
+        production modules ≥90% (per module). The redundant dispatch-conflict
+        handler was consolidated into the per-row batch guard (identical
+        outcome), keeping retry-dispatch.ts branches ≥90%.
+      - **Review round 2** (request `d1347051`, reviewer Codex `t20`) →
+        **REVIEW_FAILED** (1×P1 + 4×P2); the round-1 findings were confirmed
+        addressed. Remediated TDD in this commit:
+        - **P1 — the TOCTOU claim-binding gap**: the scheduler's route/
+          candidate/settings-revision rechecks happened OUTSIDE the F5-1
+          invocation claim, and the dispatch independently re-read + claimed
+          the CURRENT candidate/route — a settings save committing between
+          the recheck and the claim could slip the retry onto a changed
+          destination. Fix: the re-dispatch carries the schedule's EXPECTED
+          binding (settings revision + resolved route identity + proposal
+          identity) into the F5-1 claim, which validates it against the
+          CURRENT settings/route/candidate under the claim's OWN write
+          transaction (a typed conflict leaves NO claim behind). Regression:
+          a deterministic intervening settings save → the claim refuses, zero
+          proposal sends to the changed destination.
+        - **P2-a — drift detected DURING the dispatch**: a settings/policy
+          drift refused at the transmission/apply gate (`settings_drifted` /
+          `policy_revoked` / `stale_candidate`) now settles AND pauses
+          actionably (the run still owns the outage) instead of silently
+          expiring the only pending row. Regression: the apply-gate drift
+          settles + pauses (a `reviewer_outage` issue + the plan-approval
+          resume surface), no further attempt chained.
+        - **P2-b — the batch guard over-translated 409s**: the guard now
+          handles ONLY the DISCRIMINATED invocation-claim barrier refusal
+          (`ReviewerInvocationBarrierError`, a WorkspaceError-409 subclass)
+          as a pre-transmission conflict; every other error (incl. a
+          post-response finalization 409 and unexpected settlement errors)
+          propagates. The nested conflict-settlement catch propagates a
+          non-409 settle error (never masking a stranded row with an expiry).
+        - **P2-c — the stranded `dispatched` row after a rollback**: the
+          round-1 P2-3 rollback leaves the claimed row `dispatched` (later
+          ticks load only `scheduled`; the active-schedule index blocks a
+          replacement) — the earlier "the next pass resumes" comment was
+          WRONG (corrected in the test). **RECOVERY CHECKPOINT (recorded; a
+          slice-4 prerequisite):** production ticking is NOT yet enabled
+          (dispatch integration = slice 3, restart/recovery tick = slice 4),
+          so this cannot strand a live review yet; before the production tick
+          is enabled, a recovery checkpoint MUST reconcile a stranded
+          `dispatched` schedule row to its exact retry invocation and safely
+          complete the settle/pause WITHOUT another provider send (covering
+          the ambiguous case conservatively under the F5-1 barrier).
+        - **P2-d — the discovery probe retried permanent HTTP**: the probe
+          now carries a transient/permanent DISPOSITION for the discovery
+          failure — connection/timeout/408/429/5xx are transient (the
+          retryable `probe_error`); a permanent discovery HTTP rejection
+          (e.g. /v1/models 404/400) is the non-retryable `provider_error`.
+          Regression: a /v1/models 404 does NOT chain; a /v1/models 503 does.
+      - Gates at the round-2 remediation head: typecheck/lint/build/
+        format:check PASS; test 1575 passed | 1 skipped; coverage all 101
+        production modules ≥90% (per module); e2e (chromium) see the review
+        request.
+      - **Review round 3** (request `97a8997d`, reviewer Codex `t20`) →
+        **REVIEW_FAILED** (1×P2 — a direct consequence of the round-2 P1 /
+        P2-b fixes); the reviewer ACCEPTED the round-2 P1 in-transaction
+        binding check, the apply-gate drift tests, the discriminated barrier
+        handling, the discovery disposition and the documented slice-4
+        recovery checkpoint. Remediated TDD in this commit:
+        - **P2 — the expected claim-time binding refusal escaped the batch
+          guard**: the round-2 P1 in-claim binding validation raised a PLAIN
+          `WorkspaceError` 409, which the round-2 P2-b guard (discriminating
+          ONLY `ReviewerInvocationBarrierError`) let escape — stranding the
+          schedule row `dispatched`, leaving the run `reviewing` with no
+          actionable pause and skipping the remaining due rows. Fix: the
+          refusal now raises the DISCRIMINATED `ReviewerRetryBindingError`
+          (a WorkspaceError-409 subclass with a `retryBindingRefusal`
+          marker); the batch guard handles it by atomically expiring the
+          schedule AND pausing the run if it still owns the outage (a
+          concurrently CANCELLED row is preserved terminal; unrelated errors
+          still propagate). Regressions: a settings save AND a candidate
+          change injected immediately before the atomic claim (the TOCTOU
+          boundary — there is no natural yield between the preflight and the
+          claim, so a pass-through claim mock places the drift there) settle
+          the row AND pause, with zero proposal sends, no retry invocation
+          and the batch continuing to a second due row.
+      - Gates at the round-3 remediation head: typecheck/lint/build/
+        format:check PASS; test 1577 passed | 1 skipped; coverage all 101
+        production modules ≥90% (per module); e2e (chromium) see the review
+        request.
+      - **Review round 4** (request `101200a7`, reviewer Codex `t20`) →
+        **REVIEW_FAILED** (1×P2 — the remainder of the round-3 P2 at the
+        dispatch's EARLY gates); the reviewer CONFIRMED the round-3 fix (the
+        typed refusal correctly handles settings/candidate drift detected
+        inside the claim; both pass-through claim tests verified) and
+        accepted the Hermes gate evidence. Remediated TDD in this commit:
+        - **P2 — expected drift could still escape BEFORE the typed claim
+          check**: a local-only retry passed the scheduler's preflight on
+          local settings; a settings save landing after that read but before
+          the dispatch's own settings read made the dispatch's EARLY gates
+          throw PLAIN errors (settings removed → `providerNotConfiguredError`
+          at dispatch.ts:926; local-only denial → `localOnlyDenialError` at
+          dispatch.ts:932) which the discriminating batch guard let escape —
+          stranding the row `dispatched`, leaving the run `reviewing` with no
+          actionable pause and skipping the remaining due rows (the claim-
+          injection regressions could not catch this: they inject drift AFTER
+          both early gates). Fix: for an EXPECTED-BINDING retry, both early
+          gates now raise the SAME typed `ReviewerRetryBindingError` the
+          claim raises, so the batch guard settles the row AND pauses
+          actionably (a MANUAL dispatch keeps its existing typed errors;
+          unexpected failures still propagate). Regressions: a pass-through
+          settings mock places the drift exactly in the preflight → dispatch-
+          read window; the local-only case (the reviewer route moves to cloud
+          at a new revision) AND the settings-removal case each verify zero
+          proposal sends, no retry invocation, an expired schedule, the
+          persisted `reviewer_outage` pause, and the batch continuing to a
+          second due row. RED verified first (both tests fail at HEAD with
+          the plain errors escaping the guard), then GREEN with the fix.
+      - Gates at the round-4 remediation head: typecheck/lint/build/
+        format:check PASS; test 1579 passed | 1 skipped (75 files); coverage
+        all 101 production modules ≥90% (per module); e2e (chromium) see the
+        review request.
+- [ ] **Slice 3**: dispatch integration (schedule a retry on a RETRYABLE
+      failure — `provider_transient`/transmission/`probe_error`; leave state
+      on a non-retryable failure) + ordered fallback to the next eligible
+      `reviewerAlternatives` candidate + the actionable pause
+      (`reviewer_outage` flow issue) on impermissible/exhausted fallback.
+- [ ] **Slice 4**: cancellation integration (cancel pending schedules +
+      late-response refusal) + the restart tick (resume the persisted
+      schedule).
+- [ ] **Slice 5**: the advancable fake-clock fixture (F5-0 §7) + the
+      acceptance tests per the mapping above.
+- [ ] Gates + reviewer request.

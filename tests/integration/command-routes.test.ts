@@ -41,6 +41,7 @@ import { LoginRateLimiter } from '../../src/server/auth/rate-limit.js';
 import { SESSION_COOKIE_NAME } from '../../src/server/auth/sessions.js';
 import { CSRF_COOKIE_NAME } from '../../src/server/auth/csrf.js';
 import { mapErrorToEnvelope, sendError } from '../../src/server/errors.js';
+import { appendEvent } from '../../src/server/board/events.js';
 import {
   createRun,
   freezePlanRevision,
@@ -52,7 +53,28 @@ import {
 } from '../../src/server/runs/store.js';
 import type { PlanRevisionInput } from '../../src/server/runs/plan-schema.js';
 import type { ResolvedCommandDisplay } from '../../src/server/commands/gate.js';
-import { resetCommandOrchestrationCache } from '../../src/server/commands/orchestration.js';
+import {
+  resetCommandOrchestrationCache,
+  submitRunProposal,
+} from '../../src/server/commands/orchestration.js';
+import { startLitellmFake, type LitellmFake } from '../../src/server/provider/fake.js';
+import { saveProviderSettings } from '../../src/server/provider/settings.js';
+import { REVIEW_RESPONSE_SCHEMA_VERSION } from '../../src/server/review/response.js';
+import {
+  getProposal,
+  listProposals,
+  transitionProposal,
+} from '../../src/server/proposals/store.js';
+import {
+  cancelReviewerInvocation,
+  claimReviewerInvocation,
+  completeReviewerInvocation,
+  getActiveReviewerInvocation,
+  listReviewerInvocations,
+  markUncertainReviewerInvocation,
+  recordVerifiedReview,
+  requestReviewerCancellation,
+} from '../../src/server/review/invocations.js';
 
 const FLOOR = { n: CALIBRATION_LADDER[0]!, r: SCRYPT_R, p: SCRYPT_P };
 const ACCOUNT_PASS = ['f', '4', '-', 'r', 'o', 'u', 't', 'e', 's', '-', 'p', 'a', 's', 's'].join(
@@ -69,6 +91,7 @@ let projectRoot: string;
 let workspaceBase: string;
 let projectId: number;
 let cardId: number;
+const liveFakes: LitellmFake[] = [];
 
 beforeEach(() => {
   app = openDatabase({ path: ':memory:' });
@@ -96,9 +119,16 @@ beforeEach(() => {
   );
 });
 
-afterEach(() => {
+afterEach(async () => {
+  for (const instance of liveFakes.splice(0)) {
+    await instance.close();
+  }
   app.close();
-  rmSync(sandboxRoot, { recursive: true, force: true });
+  // Bounded retry (repo pattern: workspace-commands.test.ts,
+  // crash-recovery.test.ts): real children execute with their CWD
+  // inside this sandbox; on Windows a dying child holds its CWD handle
+  // briefly after exit and the plain rmSync then fails with EPERM.
+  rmSync(sandboxRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
 });
 
 const DEPS = { now: (): Date => new Date('2026-12-07T12:00:00.000Z'), actor: 'owner' };
@@ -575,7 +605,7 @@ describe('POST /api/v1/runs/:id/worker/proposal (F4.6b worker proposal step)', (
   });
 });
 
-describe('POST /api/v1/runs/:id/review (F4.6b worker review step)', () => {
+describe('POST /api/v1/runs/:id/review (F5-1 verified review dispatch)', () => {
   /** Drive an executing run to `reviewing` via the proposal route. */
   async function toReviewing(server: FastifyInstance, jar: Jar, runId: number): Promise<void> {
     const res = await server.inject({
@@ -587,7 +617,38 @@ describe('POST /api/v1/runs/:id/review (F4.6b worker review step)', () => {
     expect(res.statusCode).toBe(200);
   }
 
-  it('approved records the review + moves the run to awaiting_acceptance', async () => {
+  /** Configure the provider against a loopback fake answering with the given response text. */
+  async function useFakeReviewer(
+    responseText: string,
+    options: { missingCapabilities?: boolean; latencyMs?: number } = {},
+  ): Promise<LitellmFake> {
+    const fake = await startLitellmFake({ responseText, ...options });
+    liveFakes.push(fake);
+    saveProviderSettings(
+      app,
+      {
+        endpoint: fake.url,
+        defaultModel: 'fake-local',
+        models: [{ alias: 'fake-local', classification: 'local', operatorConfirmedLocal: true }],
+        roleOverrides: {},
+        reviewerAlternatives: [],
+      },
+      0,
+      DEPS,
+    );
+    return fake;
+  }
+
+  function approvedReviewerResponse(): string {
+    return JSON.stringify({
+      schemaVersion: REVIEW_RESPONSE_SCHEMA_VERSION,
+      outcome: 'approved',
+      findings: [],
+      observedCheckIds: [],
+    });
+  }
+
+  it('refuses the F4 caller-supplied review form (400) — an unverified review is no longer a valid path', async () => {
     await makeAccount();
     const runId = setupExecutingRun([]);
     const server = await buildServer();
@@ -604,73 +665,55 @@ describe('POST /api/v1/runs/:id/review (F4.6b worker review step)', () => {
       },
       headers: mutationHeaders(jar, randomUUID()),
     });
+    expect(res.statusCode).toBe(400);
+    // The run never moved: a caller-forged review cannot advance it
+    // (ADR 0007; backlog P4).
+    expect(getRun(app, runId)!.state).toBe('reviewing');
+    await server.close();
+  });
+
+  it('dispatches a service-owned verified review (approved -> awaiting_acceptance, linked review)', async () => {
+    await makeAccount();
+    const runId = setupExecutingRun([]);
+    await useFakeReviewer(approvedReviewerResponse());
+    const server = await buildServer();
+    const jar = await signIn(server);
+    await toReviewing(server, jar, runId);
+    const res = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/review`,
+      payload: {},
+      headers: mutationHeaders(jar, randomUUID()),
+    });
     expect(res.statusCode).toBe(200);
     const body = res.json() as {
-      review: { outcome: string };
+      status: string;
+      applied: boolean;
+      invocation: { id: string; routeAlias: string };
       run: { state: string };
+      reviewId: number;
       duplicate: boolean;
     };
     expect(body.duplicate).toBe(false);
-    expect(body.review.outcome).toBe('approved');
+    expect(body.status).toBe('completed');
+    expect(body.applied).toBe(true);
+    expect(body.invocation.routeAlias).toBe('fake-local');
     expect(body.run.state).toBe('awaiting_acceptance');
     expect(getRun(app, runId)!.state).toBe('awaiting_acceptance');
-    await server.close();
-  });
-
-  it('changes_requested sends the run back to executing (fix cycle)', async () => {
-    await makeAccount();
-    const runId = setupExecutingRun([]);
-    const server = await buildServer();
-    const jar = await signIn(server);
-    await toReviewing(server, jar, runId);
-    const res = await server.inject({
-      method: 'POST',
-      url: `/api/v1/runs/${String(runId)}/review`,
-      payload: {
-        reviewerModel: 'reviewer',
-        outcome: 'changes_requested',
-        findings: [{ severity: 'warning', message: 'naming' }],
-        observedCheckIds: [],
-      },
-      headers: mutationHeaders(jar, randomUUID()),
+    // The recorded review is LINKED (verified) — additive field (G4).
+    const proposals = listProposals(app, { runId });
+    const detail = await server.inject({
+      method: 'GET',
+      url: `/api/v1/runs/${String(runId)}/proposals/${proposals[0]!.id}`,
+      headers: headersWith(jar),
     });
-    expect(res.statusCode).toBe(200);
-    const body = res.json() as { run: { state: string } };
-    expect(body.run.state).toBe('executing');
-    await server.close();
-  });
-
-  it('rejected pauses the run (resume -> plan revision) instead of refusing', async () => {
-    await makeAccount();
-    const runId = setupExecutingRun([]);
-    const server = await buildServer();
-    const jar = await signIn(server);
-    await toReviewing(server, jar, runId);
-    const res = await server.inject({
-      method: 'POST',
-      url: `/api/v1/runs/${String(runId)}/review`,
-      payload: {
-        reviewerModel: 'reviewer',
-        outcome: 'rejected',
-        findings: [],
-        observedCheckIds: [],
-      },
-      headers: mutationHeaders(jar, randomUUID()),
-    });
-    expect(res.statusCode).toBe(200);
-    const body = res.json() as {
-      review: { outcome: string };
-      run: { state: string; resumeState: string | null };
-      duplicate: boolean;
+    expect(detail.statusCode).toBe(200);
+    const detailBody = detail.json() as {
+      reviews: Array<{ verified: boolean; verifiedInvocationId: string | null }>;
     };
-    expect(body.duplicate).toBe(false);
-    expect(body.review.outcome).toBe('rejected');
-    // The fail-closed pause: the run moves to paused on the EXISTING
-    // reviewing -> paused edge with the recorded resume target (the resume
-    // route transitions there); no new terminal lifecycle edge is guessed.
-    expect(body.run.state).toBe('paused');
-    expect(body.run.resumeState).toBe('awaiting_plan_approval');
-    expect(getRun(app, runId)!.state).toBe('paused');
+    expect(detailBody.reviews).toHaveLength(1);
+    expect(detailBody.reviews[0]!.verified).toBe(true);
+    expect(detailBody.reviews[0]!.verifiedInvocationId).toBe(body.invocation.id);
     await server.close();
   });
 
@@ -681,12 +724,7 @@ describe('POST /api/v1/runs/:id/review (F4.6b worker review step)', () => {
     const res = await server.inject({
       method: 'POST',
       url: '/api/v1/runs/999/review',
-      payload: {
-        reviewerModel: 'reviewer',
-        outcome: 'approved',
-        findings: [],
-        observedCheckIds: [],
-      },
+      payload: {},
       headers: mutationHeaders(jar, randomUUID()),
     });
     expect(res.statusCode).toBe(404);
@@ -701,56 +739,1037 @@ describe('POST /api/v1/runs/:id/review (F4.6b worker review step)', () => {
     const res = await server.inject({
       method: 'POST',
       url: `/api/v1/runs/${String(runId)}/review`,
-      payload: {
-        reviewerModel: 'reviewer',
-        outcome: 'approved',
-        findings: [],
-        observedCheckIds: [],
-      },
+      payload: {},
       headers: mutationHeaders(jar, randomUUID()),
     });
     expect(res.statusCode).toBe(400);
     await server.close();
   });
 
-  it('a retry with the same idempotency key returns the original result (duplicate)', async () => {
+  it('refuses dispatch when the provider is not configured (409, no invocation record)', async () => {
     await makeAccount();
     const runId = setupExecutingRun([]);
     const server = await buildServer();
     const jar = await signIn(server);
     await toReviewing(server, jar, runId);
-    const key = randomUUID();
-    const payload = {
-      reviewerModel: 'reviewer',
-      outcome: 'approved',
-      findings: [],
-      observedCheckIds: [],
+    const res = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/review`,
+      payload: {},
+      headers: mutationHeaders(jar, randomUUID()),
+    });
+    expect(res.statusCode).toBe(409);
+    expect(listReviewerInvocations(app, { runId }).length).toBe(0);
+    await server.close();
+  });
+
+  it('records a capability denial when the role gate is not permitted (fail closed; the run stays reviewing)', async () => {
+    await makeAccount();
+    const runId = setupExecutingRun([]);
+    await useFakeReviewer(approvedReviewerResponse(), { missingCapabilities: true });
+    const server = await buildServer();
+    const jar = await signIn(server);
+    await toReviewing(server, jar, runId);
+    const res = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/review`,
+      payload: {},
+      headers: mutationHeaders(jar, randomUUID()),
+    });
+    expect(res.statusCode).toBe(200);
+    const body = res.json() as {
+      status: string;
+      applied: boolean;
+      invocation: { status: string; failureCode: string };
     };
+    expect(body.applied).toBe(false);
+    expect(body.status).toBe('failed');
+    expect(body.invocation.status).toBe('failed');
+    expect(body.invocation.failureCode).toBe('capability_denied');
+    // The run stays usable: no state change, no review recorded.
+    expect(getRun(app, runId)!.state).toBe('reviewing');
+    await server.close();
+  });
+
+  it('a retry with the same idempotency key returns the original result (duplicate)', async () => {
+    await makeAccount();
+    const runId = setupExecutingRun([]);
+    await useFakeReviewer(approvedReviewerResponse());
+    const server = await buildServer();
+    const jar = await signIn(server);
+    await toReviewing(server, jar, runId);
+    const key = randomUUID();
     const first = await server.inject({
       method: 'POST',
       url: `/api/v1/runs/${String(runId)}/review`,
-      payload,
+      payload: {},
       headers: mutationHeaders(jar, key),
     });
     expect(first.statusCode).toBe(200);
     // The run is now awaiting_acceptance; a retry with the SAME key must
-    // return the original result (duplicate), never re-run the step.
+    // return the original result (duplicate), never re-dispatch.
     const second = await server.inject({
       method: 'POST',
       url: `/api/v1/runs/${String(runId)}/review`,
-      payload,
+      payload: {},
       headers: mutationHeaders(jar, key),
     });
     expect(second.statusCode).toBe(200);
     const body = second.json() as { run: { state: string }; duplicate: boolean };
     expect(body.duplicate).toBe(true);
     expect(body.run.state).toBe('awaiting_acceptance');
+    expect(listReviewerInvocations(app, { runId }).length).toBe(1);
+    await server.close();
+  });
+
+  it('the run detail exposes the barrier-holding reviewer invocation and omits it when there is none (additive, G4; round 5: state-independent)', async () => {
+    await makeAccount();
+    const runId = setupExecutingRun([]);
+    const server = await buildServer();
+    const jar = await signIn(server);
+    // No barrier-holding invocation: the additive field is absent (executing).
+    const before = await server.inject({
+      method: 'GET',
+      url: `/api/v1/runs/${String(runId)}`,
+      headers: headersWith(jar),
+    });
+    expect(before.statusCode).toBe(200);
+    expect((before.json() as { reviewerInvocation?: unknown }).reviewerInvocation).toBeUndefined();
+    // Reviewing, no active invocation: still absent.
+    await toReviewing(server, jar, runId);
+    const during = await server.inject({
+      method: 'GET',
+      url: `/api/v1/runs/${String(runId)}`,
+      headers: headersWith(jar),
+    });
+    expect(during.statusCode).toBe(200);
+    expect((during.json() as { reviewerInvocation?: unknown }).reviewerInvocation).toBeUndefined();
+    // Reviewing with an active invocation (pre-claimed at the data layer):
+    // the additive field surfaces it. (Round 5: the exposure is no longer
+    // state-gated — a holder is visible in ANY run state; the round-5 tests
+    // below cover the non-reviewing states.)
+    const proposal = getProposal(app, listProposals(app, { runId })[0]!.id);
+    claimReviewerInvocation(
+      app,
+      {
+        runId,
+        proposalId: proposal.id,
+        proposalDigest: proposal.proposalDigest,
+        planRevisionId: proposal.planRevisionId,
+        role: 'reviewer',
+        routeAlias: 'fake-local',
+        routeModel: 'fake-model',
+        routeClassification: 'local',
+        operatorConfirmedLocal: true,
+        settingsRevision: 0,
+        serviceInstance: 'test-instance',
+      },
+      DEPS,
+    );
+    const active = await server.inject({
+      method: 'GET',
+      url: `/api/v1/runs/${String(runId)}`,
+      headers: headersWith(jar),
+    });
+    expect(active.statusCode).toBe(200);
+    const activeBody = active.json() as { reviewerInvocation?: { status: string } };
+    expect(activeBody.reviewerInvocation?.status).toBe('dispatched');
+    await server.close();
+  });
+
+  it('refuses a non-object review body (array payload -> 400)', async () => {
+    await makeAccount();
+    const runId = setupExecutingRun([]);
+    const server = await buildServer();
+    const jar = await signIn(server);
+    await toReviewing(server, jar, runId);
+    const res = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/review`,
+      payload: [],
+      headers: mutationHeaders(jar, randomUUID()),
+    });
+    expect(res.statusCode).toBe(400);
+    await server.close();
+  });
+
+  it('the dispatch route is session-guarded and CSRF-gated', async () => {
+    await makeAccount();
+    const server = await buildServer();
+    const anonymous = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/review',
+      payload: {},
+      headers: { 'idempotency-key': randomUUID() },
+    });
+    expect(anonymous.statusCode).toBe(401);
+    const jar = await signIn(server);
+    // A signed-in caller WITHOUT the double-submit CSRF header is refused.
+    const noCsrf = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/review',
+      payload: {},
+      headers: { cookie: [...jar].map(([k, v]) => `${k}=${v}`).join('; ') },
+    });
+    expect(noCsrf.statusCode).toBe(403);
+    await server.close();
+  });
+});
+
+describe('POST /api/v1/runs/:id/review/cancel (F5-1 invocation cancellation)', () => {
+  it('cancels the active invocation (operator recovery) without changing the run', async () => {
+    await makeAccount();
+    const runId = setupExecutingRun([]);
+    const server = await buildServer();
+    const jar = await signIn(server);
+    // Drive to reviewing, then pre-claim an invocation at the data layer
+    // (a stuck 'dispatched' invocation, e.g. after a crash mid-dispatch).
+    const proposalRes = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/worker/proposal`,
+      payload: { analysisResult: { summary: 'done' } },
+      headers: mutationHeaders(jar, randomUUID()),
+    });
+    expect(proposalRes.statusCode).toBe(200);
+    const proposal = getProposal(
+      app,
+      (proposalRes.json() as { proposal: { id: string } }).proposal.id,
+    );
+    claimReviewerInvocation(
+      app,
+      {
+        runId,
+        proposalId: proposal.id,
+        proposalDigest: proposal.proposalDigest,
+        planRevisionId: proposal.planRevisionId,
+        role: 'reviewer',
+        routeAlias: 'fake-local',
+        routeModel: 'fake-model',
+        routeClassification: 'local',
+        operatorConfirmedLocal: true,
+        settingsRevision: 0,
+        serviceInstance: 'stuck-instance',
+      },
+      DEPS,
+    );
+    const res = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/review/cancel`,
+      headers: mutationHeaders(jar, randomUUID()),
+    });
+    expect(res.statusCode).toBe(200);
+    const body = res.json() as { invocation: { status: string }; duplicate: boolean };
+    expect(body.duplicate).toBe(false);
+    // Round 3 (P1): the cancellation REQUEST is recorded ('cancelling' —
+    // NON-terminal). A stuck invocation's remote outcome is unconfirmed —
+    // the documented, explicitly authorized recovery decision (abandon)
+    // terminalizes it; the cancel itself never does.
+    expect(body.invocation.status).toBe('cancelling');
+    expect(getActiveReviewerInvocation(app, runId)).toBeUndefined();
+    // The run state is NOT changed by the cancellation.
+    expect(getRun(app, runId)!.state).toBe('reviewing');
+    await server.close();
+  });
+
+  it('abandon: the documented recovery decision terminalizes a cancelling invocation (round 3, P1)', async () => {
+    await makeAccount();
+    const runId = setupExecutingRun([]);
+    const server = await buildServer();
+    const jar = await signIn(server);
+    const proposalRes = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/worker/proposal`,
+      payload: { analysisResult: { summary: 'done' } },
+      headers: mutationHeaders(jar, randomUUID()),
+    });
+    expect(proposalRes.statusCode).toBe(200);
+    const proposal = getProposal(
+      app,
+      (proposalRes.json() as { proposal: { id: string } }).proposal.id,
+    );
+    claimReviewerInvocation(
+      app,
+      {
+        runId,
+        proposalId: proposal.id,
+        proposalDigest: proposal.proposalDigest,
+        planRevisionId: proposal.planRevisionId,
+        role: 'reviewer',
+        routeAlias: 'fake-local',
+        routeModel: 'fake-model',
+        routeClassification: 'local',
+        operatorConfirmedLocal: true,
+        settingsRevision: 0,
+        serviceInstance: 'stuck-instance',
+      },
+      DEPS,
+    );
+    // The cancellation request first ('cancelling' — non-terminal).
+    const cancelRes = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/review/cancel`,
+      headers: mutationHeaders(jar, randomUUID()),
+    });
+    expect(cancelRes.statusCode).toBe(200);
+    const cancelBody = cancelRes.json() as { invocation: { id: string; status: string } };
+    expect(cancelBody.invocation.status).toBe('cancelling');
+    // The DOCUMENTED, explicitly authorized recovery decision terminalizes.
+    // Round 4 (P2): the decision is BOUND to the invocation the operator
+    // reviewed (invocationId required).
+    const abandonRes = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/review/abandon`,
+      payload: {
+        reason: 'operator accepted the remote uncertainty; re-review is safe',
+        invocationId: cancelBody.invocation.id,
+      },
+      headers: mutationHeaders(jar, randomUUID()),
+    });
+    expect(abandonRes.statusCode).toBe(200);
+    const abandonBody = abandonRes.json() as {
+      invocation: { status: string; failureReason: string | null };
+    };
+    expect(abandonBody.invocation.status).toBe('abandoned');
+    expect(abandonBody.invocation.failureReason).toContain('operator accepted');
+    // The run state is NOT changed by the decision.
+    expect(getRun(app, runId)!.state).toBe('reviewing');
+    await server.close();
+  });
+
+  it('abandon: refuses when there is no uncertain invocation (409)', async () => {
+    await makeAccount();
+    const runId = setupExecutingRun([]);
+    const server = await buildServer();
+    const jar = await signIn(server);
+    await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/worker/proposal`,
+      payload: { analysisResult: { summary: 'done' } },
+      headers: mutationHeaders(jar, randomUUID()),
+    });
+    const res = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/review/abandon`,
+      payload: { reason: 'nothing to decide', invocationId: randomUUID() },
+      headers: mutationHeaders(jar, randomUUID()),
+    });
+    expect(res.statusCode).toBe(409);
+    await server.close();
+  });
+
+  it('abandon: strict body — unknown fields and missing reason are refused (400)', async () => {
+    await makeAccount();
+    const runId = setupExecutingRun([]);
+    const server = await buildServer();
+    const jar = await signIn(server);
+    const unknownRes = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/review/abandon`,
+      payload: { reason: 'ok', extra: 1 },
+      headers: mutationHeaders(jar, randomUUID()),
+    });
+    expect(unknownRes.statusCode).toBe(400);
+    const missingRes = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/review/abandon`,
+      payload: {},
+      headers: mutationHeaders(jar, randomUUID()),
+    });
+    expect(missingRes.statusCode).toBe(400);
+    await server.close();
+  });
+
+  it('abandon: is session-guarded', async () => {
+    await makeAccount();
+    const server = await buildServer();
+    const anonymous = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/review/abandon',
+      payload: { reason: 'x' },
+      headers: { 'idempotency-key': randomUUID() },
+    });
+    expect(anonymous.statusCode).toBe(401);
+    await server.close();
+  });
+
+  it('abandon: 404s an unknown run (resource check first)', async () => {
+    await makeAccount();
+    const server = await buildServer();
+    const jar = await signIn(server);
+    const res = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/999/review/abandon',
+      payload: { reason: 'nothing to decide', invocationId: randomUUID() },
+      headers: mutationHeaders(jar, randomUUID()),
+    });
+    expect(res.statusCode).toBe(404);
+    await server.close();
+  });
+
+  it('abandon: refuses a non-object body (400)', async () => {
+    await makeAccount();
+    const runId = setupExecutingRun([]);
+    const server = await buildServer();
+    const jar = await signIn(server);
+    const res = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/review/abandon`,
+      payload: ['not', 'an', 'object'],
+      headers: mutationHeaders(jar, randomUUID()),
+    });
+    expect(res.statusCode).toBe(400);
+    await server.close();
+  });
+
+  it('abandon: a stale decision (the reviewed invocation settled; a NEW one is uncertain) is refused — the new invocation is NOT abandoned (round 4, P2)', async () => {
+    await makeAccount();
+    const runId = setupExecutingRun([]);
+    const server = await buildServer();
+    const jar = await signIn(server);
+    const proposalRes = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/worker/proposal`,
+      payload: { analysisResult: { summary: 'done' } },
+      headers: mutationHeaders(jar, randomUUID()),
+    });
+    expect(proposalRes.statusCode).toBe(200);
+    const proposal = getProposal(
+      app,
+      (proposalRes.json() as { proposal: { id: string } }).proposal.id,
+    );
+    const claim = (serviceInstance: string): string =>
+      claimReviewerInvocation(
+        app,
+        {
+          runId,
+          proposalId: proposal.id,
+          proposalDigest: proposal.proposalDigest,
+          planRevisionId: proposal.planRevisionId,
+          role: 'reviewer',
+          routeAlias: 'fake-local',
+          routeModel: 'fake-model',
+          routeClassification: 'local',
+          operatorConfirmedLocal: true,
+          settingsRevision: 0,
+          serviceInstance,
+        },
+        DEPS,
+      ).id;
+
+    // Invocation A: the operator requested cancellation ('cancelling'),
+    // THEN it settled (observed response -> 'cancelled') after the operator
+    // prepared a decision against it; invocation B then becomes uncertain.
+    const invocationA = claim('instance-a');
+    requestReviewerCancellation(app, invocationA, DEPS);
+    cancelReviewerInvocation(app, invocationA, DEPS);
+    expect(getActiveReviewerInvocation(app, runId)).toBeUndefined();
+    const invocationB = claim('instance-b');
+    markUncertainReviewerInvocation(
+      app,
+      invocationB,
+      { localSettlementReason: 'local_timeout: test' },
+      DEPS,
+    );
+
+    // The STALE decision (targeting A) is REFUSED — B is NOT abandoned.
+    const staleRes = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/review/abandon`,
+      payload: {
+        reason: 'decision prepared against A before it settled',
+        invocationId: invocationA,
+      },
+      headers: mutationHeaders(jar, randomUUID()),
+    });
+    expect(staleRes.statusCode).toBe(409);
+    expect(
+      listReviewerInvocations(app, { runId }).find((row) => row.id === invocationB)?.status,
+    ).toBe('uncertain');
+
+    // The decision BOUND to B (the current barrier holder) succeeds.
+    const boundRes = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/review/abandon`,
+      payload: {
+        reason: 'decision bound to the current uncertain invocation',
+        invocationId: invocationB,
+      },
+      headers: mutationHeaders(jar, randomUUID()),
+    });
+    expect(boundRes.statusCode).toBe(200);
+    expect(
+      (boundRes.json() as { invocation: { id: string; status: string } }).invocation.status,
+    ).toBe('abandoned');
+    expect(getActiveReviewerInvocation(app, runId)).toBeUndefined();
+    await server.close();
+  });
+
+  it('abandon: a duplicate key with a CHANGED intent (different invocationId) conflicts (409) — never a silent replay against a different invocation (round 4, P2)', async () => {
+    await makeAccount();
+    const runId = setupExecutingRun([]);
+    const server = await buildServer();
+    const jar = await signIn(server);
+    const proposalRes = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/worker/proposal`,
+      payload: { analysisResult: { summary: 'done' } },
+      headers: mutationHeaders(jar, randomUUID()),
+    });
+    expect(proposalRes.statusCode).toBe(200);
+    const proposal = getProposal(
+      app,
+      (proposalRes.json() as { proposal: { id: string } }).proposal.id,
+    );
+    const invocationA = claimReviewerInvocation(
+      app,
+      {
+        runId,
+        proposalId: proposal.id,
+        proposalDigest: proposal.proposalDigest,
+        planRevisionId: proposal.planRevisionId,
+        role: 'reviewer',
+        routeAlias: 'fake-local',
+        routeModel: 'fake-model',
+        routeClassification: 'local',
+        operatorConfirmedLocal: true,
+        settingsRevision: 0,
+        serviceInstance: 'instance-a',
+      },
+      DEPS,
+    ).id;
+    requestReviewerCancellation(app, invocationA, DEPS);
+
+    const key = randomUUID();
+    const first = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/review/abandon`,
+      payload: { reason: 'first decision', invocationId: invocationA },
+      headers: mutationHeaders(jar, key),
+    });
+    expect(first.statusCode).toBe(200);
+    // Same key, DIFFERENT invocationId: the intent changed — a conflict,
+    // never a replay against a different invocation.
+    const changed = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/review/abandon`,
+      payload: { reason: 'first decision', invocationId: randomUUID() },
+      headers: mutationHeaders(jar, key),
+    });
+    expect(changed.statusCode).toBe(409);
+    // Same key, SAME intent: the original result replays (duplicate).
+    const replay = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/review/abandon`,
+      payload: { reason: 'first decision', invocationId: invocationA },
+      headers: mutationHeaders(jar, key),
+    });
+    expect(replay.statusCode).toBe(200);
+    expect((replay.json() as { duplicate: boolean }).duplicate).toBe(true);
+    await server.close();
+  });
+
+  it('the run detail exposes the cancelling/uncertain invocation — the recovery target stays visible after cancellation/uncertainty/restart (round 4, P2)', async () => {
+    await makeAccount();
+    const runId = setupExecutingRun([]);
+    const server = await buildServer();
+    const jar = await signIn(server);
+    const proposalRes = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/worker/proposal`,
+      payload: { analysisResult: { summary: 'done' } },
+      headers: mutationHeaders(jar, randomUUID()),
+    });
+    expect(proposalRes.statusCode).toBe(200);
+    const proposal = getProposal(
+      app,
+      (proposalRes.json() as { proposal: { id: string } }).proposal.id,
+    );
+    const invocation = claimReviewerInvocation(
+      app,
+      {
+        runId,
+        proposalId: proposal.id,
+        proposalDigest: proposal.proposalDigest,
+        planRevisionId: proposal.planRevisionId,
+        role: 'reviewer',
+        routeAlias: 'fake-local',
+        routeModel: 'fake-model',
+        routeClassification: 'local',
+        operatorConfirmedLocal: true,
+        settingsRevision: 0,
+        serviceInstance: 'test-instance',
+      },
+      DEPS,
+    );
+    // Cancellation requested: the recovery target ('cancelling') stays
+    // visible in the run detail (a dispatched-only view made it vanish).
+    requestReviewerCancellation(app, invocation.id, DEPS);
+    const cancelling = await server.inject({
+      method: 'GET',
+      url: `/api/v1/runs/${String(runId)}`,
+      headers: headersWith(jar),
+    });
+    expect(cancelling.statusCode).toBe(200);
+    const cancellingBody = cancelling.json() as {
+      reviewerInvocation?: { id: string; status: string };
+    };
+    expect(cancellingBody.reviewerInvocation?.id).toBe(invocation.id);
+    expect(cancellingBody.reviewerInvocation?.status).toBe('cancelling');
+    // Durable uncertainty: the target stays visible as 'uncertain'.
+    markUncertainReviewerInvocation(
+      app,
+      invocation.id,
+      { localSettlementReason: 'local_abort: test' },
+      DEPS,
+    );
+    const uncertain = await server.inject({
+      method: 'GET',
+      url: `/api/v1/runs/${String(runId)}`,
+      headers: headersWith(jar),
+    });
+    expect(uncertain.statusCode).toBe(200);
+    const uncertainBody = uncertain.json() as {
+      reviewerInvocation?: { id: string; status: string };
+    };
+    expect(uncertainBody.reviewerInvocation?.id).toBe(invocation.id);
+    expect(uncertainBody.reviewerInvocation?.status).toBe('uncertain');
+    await server.close();
+  });
+
+  it('the run detail exposes the barrier-holding invocation after the run leaves reviewing — the public cancel route, the bound recovery decision, no leak (round 5, P2)', async () => {
+    await makeAccount();
+    const runId = setupExecutingRun([]);
+    const server = await buildServer();
+    const jar = await signIn(server);
+    const proposalRes = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/worker/proposal`,
+      payload: { analysisResult: { summary: 'done' } },
+      headers: mutationHeaders(jar, randomUUID()),
+    });
+    expect(proposalRes.statusCode).toBe(200);
+    const proposal = getProposal(
+      app,
+      (proposalRes.json() as { proposal: { id: string } }).proposal.id,
+    );
+    const invocation = claimReviewerInvocation(
+      app,
+      {
+        runId,
+        proposalId: proposal.id,
+        proposalDigest: proposal.proposalDigest,
+        planRevisionId: proposal.planRevisionId,
+        role: 'reviewer',
+        routeAlias: 'fake-local',
+        routeModel: 'fake-model',
+        routeClassification: 'local',
+        operatorConfirmedLocal: true,
+        settingsRevision: 0,
+        serviceInstance: 'test-instance',
+      },
+      DEPS,
+    );
+    // Baseline: reviewing + a dispatched holder -> visible.
+    const base = await server.inject({
+      method: 'GET',
+      url: `/api/v1/runs/${String(runId)}`,
+      headers: headersWith(jar),
+    });
+    expect(base.statusCode).toBe(200);
+    expect((base.json() as { reviewerInvocation?: { id: string } }).reviewerInvocation?.id).toBe(
+      invocation.id,
+    );
+
+    // The PUBLIC run-cancel route: reviewing -> cancelled while the reviewer
+    // invocation holds the barrier (the edge the finding names). A terminal
+    // run NEVER implies the external invocation settled.
+    const live = getRun(app, runId)!;
+    const cancel = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/cancel`,
+      payload: {
+        expectedStateVersion: live.stateVersion,
+        reason: 'operator cancellation with a reviewer call in flight',
+      },
+      headers: mutationHeaders(jar, randomUUID()),
+    });
+    expect(cancel.statusCode).toBe(200);
+    expect((cancel.json() as { run: { state: string } }).run.state).toBe('cancelled');
+
+    // Session guard first: an anonymous caller gets 401 — no recovery-target
+    // leak on the cancelled run.
+    const anonymous = await server.inject({
+      method: 'GET',
+      url: `/api/v1/runs/${String(runId)}`,
+    });
+    expect(anonymous.statusCode).toBe(401);
+
+    // The cancelled run STILL exposes the barrier-holding invocation (the
+    // round-4 state gate made the recovery target disappear here).
+    const afterCancel = await server.inject({
+      method: 'GET',
+      url: `/api/v1/runs/${String(runId)}`,
+      headers: headersWith(jar),
+    });
+    expect(afterCancel.statusCode).toBe(200);
+    const afterCancelBody = afterCancel.json() as {
+      run: { state: string };
+      reviewerInvocation?: { id: string; status: string };
+    };
+    expect(afterCancelBody.run.state).toBe('cancelled');
+    expect(afterCancelBody.reviewerInvocation?.id).toBe(invocation.id);
+    expect(afterCancelBody.reviewerInvocation?.status).toBe('dispatched');
+
+    // Unconfirmed outcome (the call settled locally without an observed
+    // response): the target stays visible as 'uncertain' — the field claims
+    // the barrier holder only, never remote settlement.
+    markUncertainReviewerInvocation(
+      app,
+      invocation.id,
+      { localSettlementReason: 'local_timeout: the call settled without an observed response' },
+      DEPS,
+    );
+    const afterUncertain = await server.inject({
+      method: 'GET',
+      url: `/api/v1/runs/${String(runId)}`,
+      headers: headersWith(jar),
+    });
+    expect(afterUncertain.statusCode).toBe(200);
+    const afterUncertainBody = afterUncertain.json() as {
+      reviewerInvocation?: { id: string; status: string };
+    };
+    expect(afterUncertainBody.reviewerInvocation?.id).toBe(invocation.id);
+    expect(afterUncertainBody.reviewerInvocation?.status).toBe('uncertain');
+
+    // The invocation-bound recovery decision works on the cancelled run; a
+    // STALE decision is refused (the round-4 binding invariant).
+    const stale = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/review/abandon`,
+      payload: { reason: 'stale decision', invocationId: randomUUID() },
+      headers: mutationHeaders(jar, randomUUID()),
+    });
+    expect(stale.statusCode).toBe(409);
+    const bound = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/review/abandon`,
+      payload: {
+        reason: 'operator accepted the remote uncertainty; re-review is safe',
+        invocationId: invocation.id,
+      },
+      headers: mutationHeaders(jar, randomUUID()),
+    });
+    expect(bound.statusCode).toBe(200);
+    expect((bound.json() as { invocation: { status: string } }).invocation.status).toBe(
+      'abandoned',
+    );
+
+    // No barrier holder anymore: the field is omitted (cancelled run).
+    const afterAbandon = await server.inject({
+      method: 'GET',
+      url: `/api/v1/runs/${String(runId)}`,
+      headers: headersWith(jar),
+    });
+    expect(afterAbandon.statusCode).toBe(200);
+    expect(
+      (afterAbandon.json() as { reviewerInvocation?: unknown }).reviewerInvocation,
+    ).toBeUndefined();
+    expect(getRun(app, runId)?.state).toBe('cancelled');
+    await server.close();
+  });
+
+  it('a PAUSED run keeps the recovery target visible (round 5, P2; the lifecycle edge reviewing -> paused exists)', async () => {
+    await makeAccount();
+    const runId = setupExecutingRun([]);
+    const server = await buildServer();
+    const jar = await signIn(server);
+    const proposalRes = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/worker/proposal`,
+      payload: { analysisResult: { summary: 'done' } },
+      headers: mutationHeaders(jar, randomUUID()),
+    });
+    expect(proposalRes.statusCode).toBe(200);
+    const proposal = getProposal(
+      app,
+      (proposalRes.json() as { proposal: { id: string } }).proposal.id,
+    );
+    const invocation = claimReviewerInvocation(
+      app,
+      {
+        runId,
+        proposalId: proposal.id,
+        proposalDigest: proposal.proposalDigest,
+        planRevisionId: proposal.planRevisionId,
+        role: 'reviewer',
+        routeAlias: 'fake-local',
+        routeModel: 'fake-model',
+        routeClassification: 'local',
+        operatorConfirmedLocal: true,
+        settingsRevision: 0,
+        serviceInstance: 'test-instance',
+      },
+      DEPS,
+    );
+    // The run pauses (the cycle-cap/outage edge) while the invocation holds
+    // the barrier: the recovery target stays visible on the paused run.
+    const live = getRun(app, runId)!;
+    transitionRun(
+      app,
+      runId,
+      {
+        to: 'paused',
+        expectedStateVersion: live.stateVersion,
+        reason: 'reviewer outage pause',
+        resumeState: 'awaiting_plan_approval',
+      },
+      DEPS,
+    );
+    const paused = await server.inject({
+      method: 'GET',
+      url: `/api/v1/runs/${String(runId)}`,
+      headers: headersWith(jar),
+    });
+    expect(paused.statusCode).toBe(200);
+    const pausedBody = paused.json() as {
+      run: { state: string };
+      reviewerInvocation?: { id: string; status: string };
+    };
+    expect(pausedBody.run.state).toBe('paused');
+    expect(pausedBody.reviewerInvocation?.id).toBe(invocation.id);
+    expect(pausedBody.reviewerInvocation?.status).toBe('dispatched');
+    // An unconfirmed settlement on the paused run: still visible as uncertain.
+    markUncertainReviewerInvocation(
+      app,
+      invocation.id,
+      { localSettlementReason: 'local_timeout: test' },
+      DEPS,
+    );
+    const pausedUncertain = await server.inject({
+      method: 'GET',
+      url: `/api/v1/runs/${String(runId)}`,
+      headers: headersWith(jar),
+    });
+    expect(pausedUncertain.statusCode).toBe(200);
+    const pausedUncertainBody = pausedUncertain.json() as {
+      run: { state: string };
+      reviewerInvocation?: { id: string; status: string };
+    };
+    expect(pausedUncertainBody.run.state).toBe('paused');
+    expect(pausedUncertainBody.reviewerInvocation?.id).toBe(invocation.id);
+    expect(pausedUncertainBody.reviewerInvocation?.status).toBe('uncertain');
+    await server.close();
+  });
+
+  it('the recovery target survives a service restart and stays visible in the run detail — combined with PUBLIC cancellation (round 5 P2 + round 6 non-blocking gap)', async () => {
+    // PHASE A — seed a FILE-backed database (the in-memory test database
+    // cannot survive a reopen): account + reviewing run + a claimed
+    // invocation, then CANCEL THE RUN through the PUBLIC cancel route
+    // (reviewing -> cancelled while the invocation holds the barrier) and
+    // record the unconfirmed local settlement ('uncertain'). Public
+    // cancellation, restart and recovery are combined in ONE scenario — the
+    // previous round's non-reviewing restart case (round 6 review note).
+    const dbPath = join(sandboxRoot, 'p2-restart.sqlite');
+    app = openDatabase({ path: dbPath });
+    runMigrations(app, allMigrations);
+    await makeAccount();
+    const projId = Number(
+      app
+        .statement(
+          "INSERT INTO projects (alias, root_path, git_detected, registered_at, revision) VALUES ('fixture', ?, 0, '2026-12-06T00:00:00.000Z', 1)",
+        )
+        .run(projectRoot).lastInsertRowid,
+    );
+    const localCardId = Number(
+      app
+        .statement(
+          "INSERT INTO cards (project_id, area, title, details, status, revision, created_at, updated_at) VALUES (?, 'default', 'feature', '', 'open', 1, '2026-12-06T00:00:00.000Z', '2026-12-06T00:00:00.000Z')",
+        )
+        .run(projId).lastInsertRowid,
+    );
+    let seeded = createRun(app, { cardId: localCardId, projectId: projId, goal: 'feature' }, DEPS);
+    seeded = transitionRun(
+      app,
+      seeded.id,
+      { to: 'planning', expectedStateVersion: seeded.stateVersion },
+      DEPS,
+    );
+    // A command-less plan (the proposal step's fixture convention): the
+    // proposal gate requires every planned command resolved first.
+    const revision = savePlanRevision(
+      app,
+      { runId: seeded.id, plan: { ...basePlan(), commands: [] } },
+      DEPS,
+    );
+    freezePlanRevision(app, seeded.id, revision.revision, DEPS);
+    seeded = transitionRun(
+      app,
+      seeded.id,
+      { to: 'awaiting_plan_approval', expectedStateVersion: seeded.stateVersion },
+      DEPS,
+    );
+    seeded = transitionRun(
+      app,
+      seeded.id,
+      { to: 'executing', expectedStateVersion: seeded.stateVersion },
+      DEPS,
+    );
+    const seededProposal = submitRunProposal(
+      app,
+      seeded.id,
+      { analysisResult: { summary: 'x' } },
+      DEPS,
+    ).proposal;
+    const seededInvocation = claimReviewerInvocation(
+      app,
+      {
+        runId: seeded.id,
+        proposalId: seededProposal.id,
+        proposalDigest: seededProposal.proposalDigest,
+        planRevisionId: revision.id,
+        role: 'reviewer',
+        routeAlias: 'fake-local',
+        routeModel: 'fake-model',
+        routeClassification: 'local',
+        operatorConfirmedLocal: true,
+        settingsRevision: 0,
+        serviceInstance: 'crashed-instance',
+      },
+      DEPS,
+    );
+    // PUBLIC cancellation: reviewing -> cancelled while the invocation holds
+    // the barrier (the cancel route does NOT terminalize the invocation — a
+    // terminal run never implies the external call settled).
+    const server = await buildServer();
+    const jar = await signIn(server);
+    const cancel = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(seeded.id)}/cancel`,
+      payload: {
+        expectedStateVersion: getRun(app, seeded.id)!.stateVersion,
+        reason: 'operator cancellation with a reviewer call in flight',
+      },
+      headers: mutationHeaders(jar, randomUUID()),
+    });
+    expect(cancel.statusCode).toBe(200);
+    expect((cancel.json() as { run: { state: string } }).run.state).toBe('cancelled');
+    // The unconfirmed local settlement: the invocation is 'uncertain'.
+    markUncertainReviewerInvocation(
+      app,
+      seededInvocation.id,
+      { localSettlementReason: 'local_timeout: the call settled without an observed response' },
+      DEPS,
+    );
+    await server.close();
+    app.close();
+
+    // PHASE B — RESTART: reopen the database, rebuild the service, sign in
+    // and repeat the GET. The recovery target is STILL visible on the
+    // CANCELLED (non-reviewing) run — durable state; a restart never assumes
+    // the remote settled.
+    app = openDatabase({ path: dbPath });
+    const reopened = await buildServer();
+    const reopenedJar = await signIn(reopened);
+    const detail = await reopened.inject({
+      method: 'GET',
+      url: `/api/v1/runs/${String(seeded.id)}`,
+      headers: headersWith(reopenedJar),
+    });
+    expect(detail.statusCode).toBe(200);
+    const body = detail.json() as {
+      run: { state: string };
+      reviewerInvocation?: { id: string; status: string };
+    };
+    expect(body.run.state).toBe('cancelled');
+    expect(body.reviewerInvocation?.id).toBe(seededInvocation.id);
+    expect(body.reviewerInvocation?.status).toBe('uncertain');
+    // The bound recovery decision works after the restart on the cancelled
+    // run; a stale one is refused (the round-4 binding invariant spans the
+    // restart).
+    const stale = await reopened.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(seeded.id)}/review/abandon`,
+      payload: { reason: 'stale decision after restart', invocationId: randomUUID() },
+      headers: mutationHeaders(reopenedJar, randomUUID()),
+    });
+    expect(stale.statusCode).toBe(409);
+    const bound = await reopened.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(seeded.id)}/review/abandon`,
+      payload: {
+        reason: 'restart orphan: operator accepted the remote uncertainty',
+        invocationId: seededInvocation.id,
+      },
+      headers: mutationHeaders(reopenedJar, randomUUID()),
+    });
+    expect(bound.statusCode).toBe(200);
+    expect((bound.json() as { invocation: { status: string } }).invocation.status).toBe(
+      'abandoned',
+    );
+    // No barrier holder anymore: the field is omitted (cancelled run).
+    const after = await reopened.inject({
+      method: 'GET',
+      url: `/api/v1/runs/${String(seeded.id)}`,
+      headers: headersWith(reopenedJar),
+    });
+    expect(after.statusCode).toBe(200);
+    expect((after.json() as { reviewerInvocation?: unknown }).reviewerInvocation).toBeUndefined();
+    await reopened.close();
+  });
+
+  it('refuses when no invocation is active (400)', async () => {
+    await makeAccount();
+    const runId = setupExecutingRun([]);
+    const server = await buildServer();
+    const jar = await signIn(server);
+    await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/worker/proposal`,
+      payload: { analysisResult: { summary: 'done' } },
+      headers: mutationHeaders(jar, randomUUID()),
+    });
+    const res = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/review/cancel`,
+      headers: mutationHeaders(jar, randomUUID()),
+    });
+    expect(res.statusCode).toBe(400);
+    await server.close();
+  });
+
+  it('404s an unknown run (resource check first)', async () => {
+    await makeAccount();
+    const server = await buildServer();
+    const jar = await signIn(server);
+    const res = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/999/review/cancel',
+      headers: mutationHeaders(jar, randomUUID()),
+    });
+    expect(res.statusCode).toBe(404);
+    await server.close();
+  });
+
+  it('is session-guarded', async () => {
+    await makeAccount();
+    const server = await buildServer();
+    const anonymous = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/review/cancel',
+      headers: { 'idempotency-key': randomUUID() },
+    });
+    expect(anonymous.statusCode).toBe(401);
     await server.close();
   });
 });
 
 describe('POST /api/v1/runs/:id/acceptance (F4.6b worker acceptance step)', () => {
-  /** Drive an executing run to `awaiting_acceptance` (proposal + review approved); return the proposal digest. */
+  /** Drive an executing run to `awaiting_acceptance` (proposal + VERIFIED
+   *  approved review) + return the proposal digest. F5-1: awaiting_acceptance
+   *  is reached only through a verified approved review — the service-owned
+   *  chain is built at the data layer here (exactly what the dispatch
+   *  module produces; the dispatch flow itself is covered by the review
+   *  route tests + review-dispatch.test.ts). */
   async function toAccepting(server: FastifyInstance, jar: Jar, runId: number): Promise<string> {
     const proposalRes = await server.inject({
       method: 'POST',
@@ -759,25 +1778,98 @@ describe('POST /api/v1/runs/:id/acceptance (F4.6b worker acceptance step)', () =
       headers: mutationHeaders(jar, randomUUID()),
     });
     expect(proposalRes.statusCode).toBe(200);
-    const reviewRes = await server.inject({
-      method: 'POST',
-      url: `/api/v1/runs/${String(runId)}/review`,
-      payload: {
-        reviewerModel: 'reviewer',
+    const proposal = getProposal(
+      app,
+      (proposalRes.json() as { proposal: { id: string } }).proposal.id,
+    );
+    const invocation = claimReviewerInvocation(
+      app,
+      {
+        runId,
+        proposalId: proposal.id,
+        proposalDigest: proposal.proposalDigest,
+        planRevisionId: proposal.planRevisionId,
+        role: 'reviewer',
+        routeAlias: 'fake-local',
+        routeModel: 'fake-model',
+        routeClassification: 'local',
+        operatorConfirmedLocal: true,
+        settingsRevision: 0,
+        serviceInstance: 'test-instance',
+      },
+      DEPS,
+    );
+    completeReviewerInvocation(
+      app,
+      invocation.id,
+      { result: JSON.stringify({ outcome: 'approved' }) },
+      DEPS,
+    );
+    recordVerifiedReview(
+      app,
+      {
+        proposalId: proposal.id,
+        invocationId: invocation.id,
         outcome: 'approved',
         findings: [],
         observedCheckIds: [],
       },
+      DEPS,
+    );
+    const run = getRun(app, runId)!;
+    transitionRun(
+      app,
+      runId,
+      {
+        to: 'awaiting_acceptance',
+        expectedStateVersion: run.stateVersion,
+        reason: 'verified review approved',
+      },
+      DEPS,
+    );
+    return proposal.proposalDigest;
+  }
+
+  it('refuses acceptance without a verified approved review (409) — the outcome-aware gate', async () => {
+    await makeAccount();
+    const runId = setupExecutingRun([]);
+    const server = await buildServer();
+    const jar = await signIn(server);
+    // A proposal WITHOUT any review: awaiting_acceptance is forced at the
+    // data layer, but the acceptance route's verified-review gate must
+    // still refuse (no partial acceptance path).
+    const proposalRes = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/worker/proposal`,
+      payload: { analysisResult: { summary: 'done' } },
       headers: mutationHeaders(jar, randomUUID()),
     });
-    expect(reviewRes.statusCode).toBe(200);
-    const reviewBody = reviewRes.json() as {
-      proposal: { proposalDigest: string };
-      run: { state: string };
-    };
-    expect(reviewBody.run.state).toBe('awaiting_acceptance');
-    return reviewBody.proposal.proposalDigest;
-  }
+    expect(proposalRes.statusCode).toBe(200);
+    const proposal = getProposal(
+      app,
+      (proposalRes.json() as { proposal: { id: string } }).proposal.id,
+    );
+    const run = getRun(app, runId)!;
+    transitionRun(
+      app,
+      runId,
+      {
+        to: 'awaiting_acceptance',
+        expectedStateVersion: run.stateVersion,
+        reason: 'unverified transition (test)',
+      },
+      DEPS,
+    );
+    const res = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/acceptance`,
+      payload: { proposalDigest: proposal.proposalDigest },
+      headers: mutationHeaders(jar, randomUUID()),
+    });
+    expect(res.statusCode).toBe(409);
+    expect(getRun(app, runId)!.state).toBe('awaiting_acceptance');
+    await server.close();
+  });
 
   it('analysis-only acceptance moves the run to accepted', async () => {
     await makeAccount();
@@ -1189,6 +2281,534 @@ describe('GET /api/v1/runs/:id/proposals (F4 read side — the worker ledger)', 
       url: '/api/v1/runs/1/proposals/x',
     });
     expect(anonymousDetail.statusCode).toBe(401);
+    await server.close();
+  });
+});
+
+describe('F5-2 cycle-cap routes (GET cycle-cap / POST cycle-decisions)', () => {
+  /**
+   * Drive an executing run to a CYCLE-CAP PAUSE at the data layer (the
+   * same convention as the acceptance describe's `toAccepting`): the
+   * worker/proposal route assembles the proposal, then the verified
+   * changes_requested chain is built exactly as the dispatch module
+   * produces it (claim -> complete -> verified review), the budget is
+   * consumed, the run pauses at the cap and the cap_reached marker is
+   * recorded. Returns the proposal digest + id.
+   */
+  async function toCapPaused(
+    server: FastifyInstance,
+    jar: Jar,
+    runId: number,
+  ): Promise<{ proposalId: string; proposalDigest: string }> {
+    const proposalRes = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/worker/proposal`,
+      payload: { analysisResult: { summary: 'done' } },
+      headers: mutationHeaders(jar, randomUUID()),
+    });
+    expect(proposalRes.statusCode).toBe(200);
+    const proposal = getProposal(
+      app,
+      (proposalRes.json() as { proposal: { id: string } }).proposal.id,
+    );
+    const invocation = claimReviewerInvocation(
+      app,
+      {
+        runId,
+        proposalId: proposal.id,
+        proposalDigest: proposal.proposalDigest,
+        planRevisionId: proposal.planRevisionId,
+        role: 'reviewer',
+        routeAlias: 'fake-local',
+        routeModel: 'fake-model',
+        routeClassification: 'local',
+        operatorConfirmedLocal: true,
+        settingsRevision: 0,
+        serviceInstance: 'test-instance',
+      },
+      DEPS,
+    );
+    completeReviewerInvocation(
+      app,
+      invocation.id,
+      { result: JSON.stringify({ outcome: 'changes_requested' }) },
+      DEPS,
+    );
+    recordVerifiedReview(
+      app,
+      {
+        proposalId: proposal.id,
+        invocationId: invocation.id,
+        outcome: 'changes_requested',
+        findings: [{ severity: 'warning', message: 'naming could mislead' }],
+        observedCheckIds: [],
+        limitations: 'integration checks were not run',
+      },
+      DEPS,
+    );
+    // The dispatch moves the candidate to under_review BEFORE the cap
+    // check (the real finalize path) — the fixture matches it.
+    transitionProposal(app, proposal.id, { to: 'under_review' }, DEPS);
+    // Consume the run-level budget + pause at the cap with the marker.
+    app.statement('UPDATE proposals SET cycle_count = 4 WHERE id = ?').run(proposal.id);
+    const run = getRun(app, runId)!;
+    const paused = transitionRun(
+      app,
+      runId,
+      {
+        to: 'paused',
+        expectedStateVersion: run.stateVersion,
+        reason: 'review-cycle budget exhausted — cycle-cap pause',
+        resumeState: 'awaiting_plan_approval',
+      },
+      DEPS,
+    );
+    appendEvent(app, {
+      type: 'review.cycle.cap_reached',
+      actor: 'owner',
+      runId,
+      payload: {
+        runId,
+        proposalId: proposal.id,
+        consumed: 4,
+        baseBudget: 4,
+        effectiveBudget: 4,
+        // P2-D: the marker binds to the ACTUAL pause transition (the
+        // state version the pause produced).
+        pausedAtVersion: paused.stateVersion,
+      },
+    });
+    return { proposalId: proposal.id, proposalDigest: proposal.proposalDigest };
+  }
+
+  it('GET cycle-cap is session-guarded and 404s an unknown run', async () => {
+    await makeAccount();
+    const server = await buildServer();
+    const anonymous = await server.inject({ method: 'GET', url: '/api/v1/runs/1/cycle-cap' });
+    expect(anonymous.statusCode).toBe(401);
+    const jar = await signIn(server);
+    const missing = await server.inject({
+      method: 'GET',
+      url: '/api/v1/runs/999/cycle-cap',
+      headers: headersWith(jar),
+    });
+    expect(missing.statusCode).toBe(404);
+    await server.close();
+  });
+
+  it('GET cycle-cap serves the confirmation content at a cap pause', async () => {
+    await makeAccount();
+    const runId = setupExecutingRun([]);
+    const server = await buildServer();
+    const jar = await signIn(server);
+    const candidate = await toCapPaused(server, jar, runId);
+    const res = await server.inject({
+      method: 'GET',
+      url: `/api/v1/runs/${String(runId)}/cycle-cap`,
+      headers: headersWith(jar),
+    });
+    expect(res.statusCode).toBe(200);
+    const body = res.json() as {
+      available: boolean;
+      proposal?: { proposalDigest: string };
+      consumed?: number;
+      baseBudget?: number;
+      cycleExtension?: number;
+      effectiveBudget?: number;
+      review?: { findings?: unknown[]; limitations?: string | null };
+      failedChecks?: unknown[];
+      skippedChecks?: unknown[];
+      decisions?: unknown[];
+    };
+    expect(body.available).toBe(true);
+    expect(body.proposal?.proposalDigest).toBe(candidate.proposalDigest);
+    expect(body.consumed).toBe(4);
+    expect(body.baseBudget).toBe(4);
+    expect(body.cycleExtension).toBe(0);
+    expect(body.effectiveBudget).toBe(4);
+    // The confirmation shows the specific findings + limitations.
+    expect(body.review?.findings).toHaveLength(1);
+    expect(body.review?.limitations).toContain('integration checks');
+    expect(body.failedChecks).toEqual([]);
+    expect(body.skippedChecks).toEqual([]);
+    expect(body.decisions).toEqual([]);
+    await server.close();
+  });
+
+  it('GET cycle-cap reports unavailable (with a reason) for a non-cap run', async () => {
+    await makeAccount();
+    const runId = setupExecutingRun([]);
+    const server = await buildServer();
+    const jar = await signIn(server);
+    const res = await server.inject({
+      method: 'GET',
+      url: `/api/v1/runs/${String(runId)}/cycle-cap`,
+      headers: headersWith(jar),
+    });
+    expect(res.statusCode).toBe(200);
+    const body = res.json() as { available: boolean; reason?: string };
+    expect(body.available).toBe(false);
+    expect(body.reason).toBeTruthy();
+    await server.close();
+  });
+
+  it('POST cycle-decisions continue: +1 counted extension, the run resumes executing', async () => {
+    await makeAccount();
+    const runId = setupExecutingRun([]);
+    const server = await buildServer();
+    const jar = await signIn(server);
+    const candidate = await toCapPaused(server, jar, runId);
+    const version = getRun(app, runId)!.stateVersion;
+    const res = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/cycle-decisions`,
+      payload: {
+        decision: 'continue',
+        targetDigest: candidate.proposalDigest,
+        expectedRunVersion: version,
+      },
+      headers: mutationHeaders(jar, randomUUID()),
+    });
+    expect(res.statusCode).toBe(200);
+    const body = res.json() as {
+      decision: { kind: string; decision: string; targetDigest: string };
+      run: { state: string; cycleExtension: number };
+      duplicate: boolean;
+    };
+    expect(body.duplicate).toBe(false);
+    expect(body.decision.kind).toBe('cycle');
+    expect(body.decision.decision).toBe('continue');
+    expect(body.decision.targetDigest).toBe(candidate.proposalDigest);
+    expect(body.run.state).toBe('executing');
+    expect(body.run.cycleExtension).toBe(1);
+    expect(getRun(app, runId)!.state).toBe('executing');
+    expect(getRun(app, runId)!.cycleExtension).toBe(1);
+    await server.close();
+  });
+
+  it('POST cycle-decisions reject: the proposal is rejected and the run terminates', async () => {
+    await makeAccount();
+    const runId = setupExecutingRun([]);
+    const server = await buildServer();
+    const jar = await signIn(server);
+    const candidate = await toCapPaused(server, jar, runId);
+    const version = getRun(app, runId)!.stateVersion;
+    const res = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/cycle-decisions`,
+      payload: {
+        decision: 'reject',
+        targetDigest: candidate.proposalDigest,
+        expectedRunVersion: version,
+      },
+      headers: mutationHeaders(jar, randomUUID()),
+    });
+    expect(res.statusCode).toBe(200);
+    expect((res.json() as { run: { state: string } }).run.state).toBe('rejected');
+    expect(getRun(app, runId)!.state).toBe('rejected');
+    expect(getProposal(app, candidate.proposalId).status).toBe('rejected');
+    await server.close();
+  });
+
+  it('POST cycle-decisions accept-unresolved: the consent acceptance persists the consent + confers no provenance', async () => {
+    await makeAccount();
+    const runId = setupExecutingRun([]);
+    const server = await buildServer();
+    const jar = await signIn(server);
+    const candidate = await toCapPaused(server, jar, runId);
+    const version = getRun(app, runId)!.stateVersion;
+    const res = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/cycle-decisions`,
+      payload: {
+        decision: 'accept-unresolved',
+        targetDigest: candidate.proposalDigest,
+        expectedRunVersion: version,
+        reason: 'the findings are accepted as-is',
+      },
+      headers: mutationHeaders(jar, randomUUID()),
+    });
+    expect(res.statusCode).toBe(200);
+    expect((res.json() as { run: { state: string } }).run.state).toBe('accepted');
+    expect(getRun(app, runId)!.state).toBe('accepted');
+    // The review stays changes_requested — no verified provenance is
+    // conferred; the proposal stays under_review.
+    expect(getProposal(app, candidate.proposalId).status).toBe('under_review');
+    // The consent decision is persisted, digest-bound, with the reason.
+    const detail = await server.inject({
+      method: 'GET',
+      url: `/api/v1/runs/${String(runId)}`,
+      headers: headersWith(jar),
+    });
+    const decisions = (
+      detail.json() as {
+        decisions: Array<{ kind: string; decision: string; reason: string | null }>;
+      }
+    ).decisions;
+    const cycle = decisions.find((entry) => entry.kind === 'cycle');
+    expect(cycle?.decision).toBe('accept-unresolved');
+    expect(cycle?.reason).toContain('explicit consent');
+    expect(cycle?.reason).toContain('the findings are accepted as-is');
+    await server.close();
+  });
+
+  it('POST cycle-decisions refuses a stale digest and a stale version (409)', async () => {
+    await makeAccount();
+    const runId = setupExecutingRun([]);
+    const server = await buildServer();
+    const jar = await signIn(server);
+    const candidate = await toCapPaused(server, jar, runId);
+    const version = getRun(app, runId)!.stateVersion;
+    const staleDigest = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/cycle-decisions`,
+      payload: { decision: 'reject', targetDigest: 'stale', expectedRunVersion: version },
+      headers: mutationHeaders(jar, randomUUID()),
+    });
+    expect(staleDigest.statusCode).toBe(409);
+    const staleVersion = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/cycle-decisions`,
+      payload: {
+        decision: 'reject',
+        targetDigest: candidate.proposalDigest,
+        expectedRunVersion: version - 1,
+      },
+      headers: mutationHeaders(jar, randomUUID()),
+    });
+    expect(staleVersion.statusCode).toBe(409);
+    // Nothing applied: the run is still paused at the cap.
+    expect(getRun(app, runId)!.state).toBe('paused');
+    await server.close();
+  });
+
+  it('POST cycle-decisions is session-guarded, CSRF-gated and strict-bodied', async () => {
+    await makeAccount();
+    const server = await buildServer();
+    const anonymous = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/cycle-decisions',
+      payload: { decision: 'continue', targetDigest: 'x', expectedRunVersion: 1 },
+      headers: { 'idempotency-key': randomUUID() },
+    });
+    expect(anonymous.statusCode).toBe(401);
+    const jar = await signIn(server);
+    // Signed in, no CSRF header: refused.
+    const noCsrf = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/cycle-decisions',
+      payload: { decision: 'continue', targetDigest: 'x', expectedRunVersion: 1 },
+      headers: { cookie: [...jar].map(([k, v]) => `${k}=${v}`).join('; ') },
+    });
+    expect(noCsrf.statusCode).toBe(403);
+    // Unknown field: refused (never stripped).
+    const unknownField = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/cycle-decisions',
+      payload: { decision: 'continue', targetDigest: 'x', expectedRunVersion: 1, extra: true },
+      headers: mutationHeaders(jar, randomUUID()),
+    });
+    expect(unknownField.statusCode).toBe(400);
+    await server.close();
+  });
+
+  it('POST cycle-decisions: a duplicate key replays; a changed intent with the same key conflicts', async () => {
+    await makeAccount();
+    const runId = setupExecutingRun([]);
+    const server = await buildServer();
+    const jar = await signIn(server);
+    const candidate = await toCapPaused(server, jar, runId);
+    const version = getRun(app, runId)!.stateVersion;
+    const key = randomUUID();
+    const payload = {
+      decision: 'continue',
+      targetDigest: candidate.proposalDigest,
+      expectedRunVersion: version,
+    };
+    const first = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/cycle-decisions`,
+      payload,
+      headers: mutationHeaders(jar, key),
+    });
+    expect(first.statusCode).toBe(200);
+    // Same key, SAME intent: the original result replays.
+    const replay = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/cycle-decisions`,
+      payload,
+      headers: mutationHeaders(jar, key),
+    });
+    expect(replay.statusCode).toBe(200);
+    expect((replay.json() as { duplicate: boolean }).duplicate).toBe(true);
+    // Same key, CHANGED intent (a different digest): a conflict, never a
+    // silent replay against a different proposal.
+    const changed = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/cycle-decisions`,
+      payload: { ...payload, targetDigest: randomUUID() },
+      headers: mutationHeaders(jar, key),
+    });
+    expect(changed.statusCode).toBe(409);
+    await server.close();
+  });
+
+  it('the run detail exposes fixCycle during a fix cycle (full findings + operations + cycle state) and omits it otherwise', async () => {
+    await makeAccount();
+    const runId = setupExecutingRun([]);
+    const server = await buildServer();
+    const jar = await signIn(server);
+    // No review yet: the additive field is absent.
+    const before = await server.inject({
+      method: 'GET',
+      url: `/api/v1/runs/${String(runId)}`,
+      headers: headersWith(jar),
+    });
+    expect(before.statusCode).toBe(200);
+    expect((before.json() as { fixCycle?: unknown }).fixCycle).toBeUndefined();
+    // Drive to the cap pause (the verified changes_requested review is
+    // recorded): the fix-cycle delivery context is now present with the
+    // full findings + the current proposal's operations + cycle state.
+    await toCapPaused(server, jar, runId);
+    const during = await server.inject({
+      method: 'GET',
+      url: `/api/v1/runs/${String(runId)}`,
+      headers: headersWith(jar),
+    });
+    expect(during.statusCode).toBe(200);
+    const body = during.json() as {
+      fixCycle?: {
+        proposalDigest: string;
+        findings?: unknown[];
+        limitations?: string | null;
+        operations?: unknown[];
+        consumed?: number;
+        effectiveBudget?: number;
+      };
+    };
+    expect(body.fixCycle).toBeDefined();
+    expect(body.fixCycle?.findings).toHaveLength(1);
+    expect(body.fixCycle?.limitations).toContain('integration checks');
+    expect(Array.isArray(body.fixCycle?.operations)).toBe(true);
+    expect(body.fixCycle?.consumed).toBe(4);
+    expect(body.fixCycle?.effectiveBudget).toBe(4);
+    await server.close();
+  });
+
+  it('POST resume refuses an ACTIVE cycle-cap pause (P2-1) and allows ordinary pauses', async () => {
+    await makeAccount();
+    const runId = setupExecutingRun([]);
+    const server = await buildServer();
+    const jar = await signIn(server);
+    await toCapPaused(server, jar, runId);
+    const capVersion = getRun(app, runId)!.stateVersion;
+    // The cap pause exits ONLY through a cycle decision — resume 409s.
+    const refused = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/resume`,
+      payload: { expectedStateVersion: capVersion },
+      headers: mutationHeaders(jar, randomUUID()),
+    });
+    expect(refused.statusCode).toBe(409);
+    expect(getRun(app, runId)!.state).toBe('paused');
+    // An ORDINARY pause (not a cap pause) still resumes normally.
+    let ordinary = createRun(app, { cardId, projectId, goal: 'ordinary' }, DEPS);
+    ordinary = transitionRun(
+      app,
+      ordinary.id,
+      { to: 'planning', expectedStateVersion: ordinary.stateVersion },
+      DEPS,
+    );
+    ordinary = transitionRun(
+      app,
+      ordinary.id,
+      { to: 'awaiting_plan_approval', expectedStateVersion: ordinary.stateVersion },
+      DEPS,
+    );
+    ordinary = transitionRun(
+      app,
+      ordinary.id,
+      { to: 'executing', expectedStateVersion: ordinary.stateVersion },
+      DEPS,
+    );
+    ordinary = transitionRun(
+      app,
+      ordinary.id,
+      {
+        to: 'paused',
+        expectedStateVersion: ordinary.stateVersion,
+        resumeState: 'executing',
+        reason: 'explicit pause',
+      },
+      DEPS,
+    );
+    const resumed = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(ordinary.id)}/resume`,
+      payload: { expectedStateVersion: ordinary.stateVersion },
+      headers: mutationHeaders(jar, randomUUID()),
+    });
+    expect(resumed.statusCode).toBe(200);
+    expect(getRun(app, ordinary.id)!.state).toBe('executing');
+    await server.close();
+  });
+
+  it('the run detail exposes the cycleCapPause classification (P2-1)', async () => {
+    await makeAccount();
+    const runId = setupExecutingRun([]);
+    const server = await buildServer();
+    const jar = await signIn(server);
+    const before = await server.inject({
+      method: 'GET',
+      url: `/api/v1/runs/${String(runId)}`,
+      headers: headersWith(jar),
+    });
+    expect((before.json() as { cycleCapPause: boolean }).cycleCapPause).toBe(false);
+    await toCapPaused(server, jar, runId);
+    const during = await server.inject({
+      method: 'GET',
+      url: `/api/v1/runs/${String(runId)}`,
+      headers: headersWith(jar),
+    });
+    expect((during.json() as { cycleCapPause: boolean }).cycleCapPause).toBe(true);
+    await server.close();
+  });
+
+  it('GET fix-cycle/diff is session-guarded, 404s an unknown run, and serves the bound proposal (P2-3)', async () => {
+    await makeAccount();
+    const runId = setupExecutingRun([]);
+    const server = await buildServer();
+    const anonymous = await server.inject({
+      method: 'GET',
+      url: `/api/v1/runs/${String(runId)}/fix-cycle/diff`,
+    });
+    expect(anonymous.statusCode).toBe(401);
+    const jar = await signIn(server);
+    const missing = await server.inject({
+      method: 'GET',
+      url: '/api/v1/runs/999/fix-cycle/diff',
+      headers: headersWith(jar),
+    });
+    expect(missing.statusCode).toBe(404);
+    // No fix cycle pending (no proposal yet).
+    const none = await server.inject({
+      method: 'GET',
+      url: `/api/v1/runs/${String(runId)}/fix-cycle/diff`,
+      headers: headersWith(jar),
+    });
+    expect((none.json() as { available: boolean }).available).toBe(false);
+    // The cap-pause fixture carries a verified changes_requested review:
+    // the diff is available; the analysis-only proposal has no operations.
+    await toCapPaused(server, jar, runId);
+    const res = await server.inject({
+      method: 'GET',
+      url: `/api/v1/runs/${String(runId)}/fix-cycle/diff`,
+      headers: headersWith(jar),
+    });
+    expect(res.statusCode).toBe(200);
+    const body = res.json() as { available: boolean; entries?: unknown[] };
+    expect(body.available).toBe(true);
+    expect(body.entries).toEqual([]);
     await server.close();
   });
 });

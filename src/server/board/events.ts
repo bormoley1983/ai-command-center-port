@@ -44,6 +44,35 @@ export const EVENT_TYPES: Readonly<Record<string, number>> = Object.freeze({
   'question.asked': 1,
   'question.answered': 1,
   'decision.recorded': 1,
+  // F5-1 verified review chain (proposal/check creation + service-owned
+  // reviewer invocations). Versioned payloads; stable event identities;
+  // causation links. The PRE-F5-1 gap is documented in the F5-1 task
+  // record: proposals/checks/reviews recorded before F5-1 have no events
+  // (F5-4 owns the explicit reconciliation/backfill decision).
+  'proposal.assembled': 1,
+  'check.recorded': 1,
+  'review.recorded': 1,
+  'review.invocation.dispatched': 1,
+  'review.invocation.cancelling': 1,
+  'review.invocation.uncertain': 1,
+  'review.invocation.completed': 1,
+  'review.invocation.failed': 1,
+  'review.invocation.cancelled': 1,
+  'review.invocation.abandoned': 1,
+  // F5-2 cycle controls (ADR 0008 + F5-0 inventory §6.3 identities):
+  // the cap pause marker, the flow-issue lifecycle (extended cycles /
+  // outage types F5-3 consumes / the F5-4 flow-issues report).
+  'review.cycle.cap_reached': 1,
+  'flow_issue.opened': 1,
+  'flow_issue.resolved': 1,
+  // F5-3 reviewer outages, retries and fallback (ADR 0008 reviewer-outage
+  // section): the persisted retry/fallback schedule lifecycle + the
+  // exhaustion pause. F5-4 metrics count retries from these events.
+  'reviewer.retry.scheduled': 1,
+  'reviewer.retry.dispatched': 1,
+  'reviewer.retry.settled': 1,
+  'reviewer.retry.cancelled': 1,
+  'reviewer.outage.exhausted': 1,
 });
 
 export type EventType = keyof typeof EVENT_TYPES;

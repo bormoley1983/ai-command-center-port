@@ -1,0 +1,729 @@
+/**
+ * Reviewer outage retry scheduler (F5-3 slice 2 part 2) — the
+ * `processDueRetries` scheduler core + the `scheduleNextOutageAttempt`
+ * chaining hook that chains a retryable outage through the retry window,
+ * the fallback and the actionable pause (ADR 0008 reviewer-outage section
+ * + plan F5-3).
+ *
+ * Round-1 review remediation (request 4243d52a):
+ * - P1: the chaining hook BINDS the failed invocation and its policy to
+ *   the schedule — invocation id, proposal identity, the invocation's
+ *   recorded route, its settings revision and the dispatch's local-only
+ *   constraint — instead of reloading the current candidate/route. A
+ *   retry re-dispatch carries the bound local-only constraint into the
+ *   F5-1 local-only gate; a settings revision drift pauses actionably
+ *   (never a silent retry onto a changed destination).
+ * - P2-1: one schedule's pre-transmission dispatch rejection (the
+ *   single-active barrier — e.g. a manual review invocation is active)
+ *   settles that row expired and the BATCH CONTINUES; expected typed
+ *   claim conflicts are distinguished from unexpected storage errors
+ *   (which propagate — never misreported as concurrency expiries).
+ * - P2-2: a candidate/settings drift settles the row AND applies the
+ *   D3 actionable pause (a `reviewer_outage` flow issue + the run pause)
+ *   where the run still owns the outage — never a silent outage end.
+ * - P2-3: the local settlement, the chained schedule or pause and their
+ *   events commit as ONE transaction after the dispatch returns (no
+ *   partial outcomes under interruption).
+ * - P2-4: a concurrently CANCELLED schedule is preserved terminal at
+ *   settlement (no throw, no chaining).
+ * - P3: the fallback availability count and the route selection use the
+ *   SAME ordered eligible-alternative list.
+ *
+ * Flow:
+ * - `scheduleNextOutageAttempt` is the CHAINING hook: after a retryable
+ *   infrastructure outage on an attempt, it decides (via the pure
+ *   `decideOutageSchedule`) the next step and persists it — a same-route
+ *   RETRY or the FALLBACK schedule (durable), or, on exhaustion, the
+ *   ACTIONABLE PAUSE (a `reviewer_outage` flow issue + the run pauses at
+ *   the plan-approval resume surface). The dispatch-failure integration
+ *   (slice 3) calls it for the INITIAL dispatch; `processDueRetries` calls
+ *   it after a re-dispatched attempt fails retryably.
+ * - `processDueRetries` is the SCHEDULER CORE: it selects the DUE retry
+ *   schedules (the fake clock drives `nowMs`), rechecks the run state +
+ *   proposal identity + route policy, claims the schedule, RE-DISPATCHES
+ *   the reviewer through the existing F5-1 `dispatchReviewerReview`
+ *   (same-route retry — the dispatch targets the current reviewer route),
+ *   settles the schedule with the outcome and chains the next attempt.
+ *
+ * ROUTE-TARGETED FALLBACK (the next step): `dispatchReviewerReview` targets
+ * the CURRENT resolved reviewer route, so a same-route RETRY re-dispatches
+ * through it directly. A FALLBACK to an alternative `reviewerAlternatives`
+ * route needs route-targeted dispatch (a `targetRoute` extension on the
+ * dispatch input / `callRole`). The fallback SCHEDULE is created durably
+ * here (the chain is persisted + restart-safe); its route-targeted
+ * re-dispatch is the separate, focused change that follows. `processDueRetries`
+ * therefore processes the due RETRY schedules this slice and leaves a due
+ * FALLBACK schedule pending (never silently mis-dispatched to the wrong
+ * route) for the route-targeting step.
+ *
+ * Fail-closed rules (ADR 0008 + the F5-1 dispatch contract):
+ * - a schedule whose run left `reviewing` settles `expired` (the run moved
+ *   on — no pause: the operator/system already moved it); a drift WHILE
+ *   the run still owns the outage (candidate changed, settings removed or
+ *   drifted) settles `expired` AND pauses actionably with the reason (D3);
+ * - a pre-transmission dispatch rejection (the single-active barrier)
+ *   settles the claimed row `expired` and continues the batch (the
+ *   blocking invocation owns the review; the uncertainty barrier is
+ *   preserved — nothing was transmitted by the refused attempt);
+ * - a non-retryable failure leaves the run in its existing F5-1/F5-2 state
+ *   (the schedule is settled `expired`; no further attempt is chained);
+ * - a durable-uncertainty / cancellation outcome (`not-applied`) settles
+ *   the schedule `expired` — the F5-1 barrier + recovery own it, the
+ *   scheduler never blind-replays an uncertain remote call;
+ * - a concurrently CANCELLED schedule is preserved terminal (no settle,
+ *   no chaining — the cancellation already succeeded).
+ */
+import type { AppDatabase } from '../db/database.js';
+import { withWriteTransaction } from '../db/transaction.js';
+import { getRun, transitionRun } from '../runs/store.js';
+import { listProposals } from '../proposals/store.js';
+import { loadProviderSettings, type ProviderSettings } from '../provider/settings.js';
+import type { RoleCallDeps } from '../provider/client.js';
+import type { ProbeDeps } from '../provider/probe.js';
+import { WorkspaceError } from '../workspace/errors.js';
+import { dispatchReviewerReview, type ReviewDispatchResult } from './dispatch.js';
+import type { ReviewerInvocationRecord } from './invocations.js';
+import { ReviewerInvocationBarrierError, ReviewerRetryBindingError } from './errors.js';
+import {
+  claimRetrySchedule,
+  getRetrySchedule,
+  listDueRetrySchedules,
+  scheduleRetry,
+  settleRetrySchedule,
+  type RetryScheduleDeps,
+  type RetryScheduleRecord,
+} from './retry-schedule.js';
+import {
+  decideOutageSchedule,
+  isRetryableOutageCode,
+  normalizeOutageConfig,
+  type ReviewerOutageConfig,
+} from './retry-policy.js';
+import { ensureOpenFlowIssue } from './flow-issues.js';
+import { appendEvent } from '../board/events.js';
+
+export interface ProcessDueRetriesDeps extends RetryScheduleDeps {
+  /** Role-call transport deps (tests: fetchImpl/timeoutMs/apiKey). */
+  providerDeps?: RoleCallDeps;
+  /** Probe deps (tests: fetchImpl/timeoutMs). */
+  probeDeps?: ProbeDeps;
+  /** Server instance identity (ownership evidence). */
+  serviceInstance?: string;
+  /** Private data directory override for the proposed-content store. */
+  privateDataDir?: string;
+  /** The retry/fallback timing config (defaults: ADR 0008 [5,15,30]s + 60s). */
+  outageConfig?: ReviewerOutageConfig;
+}
+
+export interface ScheduleNextOutageAttemptDeps extends RetryScheduleDeps {
+  /** The retry/fallback timing config (defaults: ADR 0008 [5,15,30]s + 60s). */
+  outageConfig?: ReviewerOutageConfig;
+}
+
+/**
+ * The failed attempt's BINDING context (round-1 P1): the F5-1 invocation
+ * that failed retryably + the policy the chain must carry. The schedule
+ * records the invocation's identity and its policy — never a reloaded
+ * current candidate or route — so a retry/fallback can never silently
+ * change destination or drop the local-only constraint.
+ */
+export interface OutageFailureBinding {
+  /** The F5-1 invocation that failed (its recorded policy is binding). */
+  invocation: ReviewerInvocationRecord;
+  /** The 1-based attempt number that failed (the invocation's attempt). */
+  failedAttemptNumber: number;
+  /** The failure code recorded on the invocation. */
+  failureCode: string;
+  /** The dispatch's local-only constraint — carried through planning + dispatch. */
+  localOnly: boolean;
+}
+
+/** The outcome of chaining one retryable outage forward. */
+export type OutageChainResult =
+  | { action: 'scheduled'; phase: 'retry' | 'fallback'; attemptNumber: number; delayMs: number }
+  | { action: 'paused'; reason: string }
+  | { action: 'skipped'; reason: string };
+
+/** The per-schedule outcome of one `processDueRetries` pass. */
+export type ProcessDueRetryOutcome =
+  | { scheduleId: number; outcome: 'redispatched'; dispatch: ReviewDispatchResult }
+  | { scheduleId: number; outcome: 'expired'; reason: string }
+  | { scheduleId: number; outcome: 'pending-route-targeting' };
+
+export interface ProcessDueRetriesResult {
+  /** The due schedules considered this pass. */
+  considered: number;
+  outcomes: ProcessDueRetryOutcome[];
+}
+
+/**
+ * The policy-ELIGIBLE reviewer alternatives, in configured order (round-1
+ * P3): the availability count AND the fallback route selection consume the
+ * SAME ordered list — an alternative that is no longer a configured model
+ * alias is NOT eligible (settings drift), and the fallback never targets a
+ * route the settings no longer offer.
+ */
+function eligibleReviewerRoutes(settings: ProviderSettings): string[] {
+  const configured = new Set(settings.models.map((model) => model.alias));
+  return settings.reviewerAlternatives.filter((alias) => configured.has(alias));
+}
+
+/**
+ * True for the EXPECTED typed conflicts the scheduler handles per row:
+ * the store's 409 refusals (a claim on a non-`scheduled` row; a dispatch
+ * claim against the single-active barrier). Anything else (storage errors)
+ * is unexpected and must propagate — never misreported as a concurrency
+ * expiry (round-1 P2-1).
+ */
+function isTypedConflict(error: unknown): boolean {
+  return error instanceof WorkspaceError && error.statusCode === 409;
+}
+
+/**
+ * Round-2 P2-a (request d1347051): the dispatch refusal codes that indicate
+ * the settings / policy / candidate DRIFTED DURING the dispatch — the send
+ * was refused before apply (the F5-1 settings/policy revalidation or the
+ * final apply gate). The run still owns the outage (nothing was applied), so
+ * these are an explicit terminal drift outcome for the retry: settle AND
+ * pause atomically (the D3 actionable pause) — never a silent expire that
+ * leaves a reviewing run with no issue and no pause.
+ */
+const DRIFT_DURING_DISPATCH_CODES = new Set([
+  'settings_drifted',
+  'policy_revoked',
+  'stale_candidate',
+]);
+
+/**
+ * CHAIN one retryable reviewer outage forward (the scheduling hook). After
+ * a retryable infrastructure outage on the attempt numbered
+ * `failed.failedAttemptNumber`, decide (pure `decideOutageSchedule`) the
+ * next step and persist it — BOUND to the failed invocation's recorded
+ * policy (round-1 P1):
+ * - the schedule records the invocation id, its proposal identity, its
+ *   recorded route (same-route retry) or the first eligible alternative
+ *   (fallback, round-1 P3), its settings revision and its local-only
+ *   constraint;
+ * - a same-route RETRY or the FALLBACK schedule (durable, restart-safe,
+ *   fake-clock testable — `nextAttemptAt` is the caller's clock + the
+ *   decision's delay);
+ * - or, on exhaustion, the ACTIONABLE PAUSE: a `reviewer_outage` flow issue
+ *   (the operator's recovery surface) + the run pauses at the plan-approval
+ *   resume surface with the exhaustion reason.
+ *
+ * A NON-retryable failure is a no-op here (the run keeps its existing
+ * F5-1/F5-2 state — the dispatch already recorded the failure). The caller
+ * passes the run's CURRENT state version (read at the failure point) for
+ * the exhaustion pause.
+ */
+export function scheduleNextOutageAttempt(
+  app: AppDatabase,
+  failed: OutageFailureBinding,
+  currentStateVersion: number,
+  deps: ScheduleNextOutageAttemptDeps,
+): OutageChainResult {
+  const { invocation } = failed;
+  if (!isRetryableOutageCode(failed.failureCode)) {
+    return {
+      action: 'skipped',
+      reason: `failure '${failed.failureCode}' is not a retryable outage`,
+    };
+  }
+  const settings = loadProviderSettings(app);
+  if (settings === null) {
+    // No provider settings: the outage cannot be retried or fallen back
+    // from — pause actionably rather than silently dropping the outage.
+    return pauseForOutageExhaustion(
+      app,
+      invocation.runId,
+      currentStateVersion,
+      'the provider settings are no longer configured — the reviewer outage cannot be retried',
+      deps,
+    );
+  }
+  const eligibleRoutes = eligibleReviewerRoutes(settings);
+  const eligibleRouteCount = 1 + eligibleRoutes.length;
+  const config = normalizeOutageConfig(deps.outageConfig);
+  const decision = decideOutageSchedule(config, failed.failedAttemptNumber, eligibleRouteCount);
+  if (decision.action === 'exhausted') {
+    return pauseForOutageExhaustion(
+      app,
+      invocation.runId,
+      currentStateVersion,
+      decision.reason,
+      deps,
+    );
+  }
+  // The schedule's route (round-1 P1 + P3): a RETRY stays on the FAILED
+  // INVOCATION's recorded route (the same-route retry re-dispatches through
+  // it — the dispatch-time settings-revision recheck guarantees the
+  // settings identity); the FALLBACK targets the FIRST ELIGIBLE alternative
+  // — the same ordered list the availability count uses (P3), so the
+  // selection can never name a route the settings no longer offer. The
+  // route fields + the settings revision + the local-only constraint are
+  // recorded for the (route-targeted) re-dispatch + audit.
+  let routeAlias: string;
+  let routeModel: string;
+  let routeClassification: string;
+  let operatorConfirmedLocal: boolean;
+  if (decision.routeIndex === 0) {
+    routeAlias = invocation.routeAlias;
+    routeModel = invocation.routeModel;
+    routeClassification = invocation.routeClassification;
+    operatorConfirmedLocal = invocation.operatorConfirmedLocal;
+  } else {
+    routeAlias = eligibleRoutes[decision.routeIndex - 1]!;
+    const route = settings.models.find((model) => model.alias === routeAlias)!;
+    routeModel = route.alias;
+    routeClassification = route.classification;
+    operatorConfirmedLocal = route.operatorConfirmedLocal;
+  }
+  const nowMs = (deps.now?.() ?? new Date()).getTime();
+  scheduleRetry(
+    app,
+    {
+      runId: invocation.runId,
+      // The BINDING proposal identity: the failed invocation's — never a
+      // reloaded current candidate (round-1 P1: an old attempt must never
+      // seed a retry for a new proposal).
+      proposalId: invocation.proposalId,
+      proposalDigest: invocation.proposalDigest,
+      planRevisionId: invocation.planRevisionId,
+      role: invocation.role,
+      failedInvocationId: invocation.id,
+      attemptNumber: decision.attemptNumber,
+      phase: decision.phase,
+      routeAlias,
+      routeModel,
+      routeClassification,
+      operatorConfirmedLocal,
+      // The dispatch's local-only constraint rides the chain (round-1 P1).
+      localOnly: failed.localOnly,
+      // The invocation's CLAIM-time settings revision: a drift pauses
+      // actionably at dispatch (round-1 P1/P2-2) — never a silent retry
+      // onto changed settings.
+      settingsRevision: invocation.settingsRevision,
+      nextAttemptAt: nowMs + decision.delayMs,
+      failureCode: failed.failureCode,
+    },
+    deps,
+  );
+  return {
+    action: 'scheduled',
+    phase: decision.phase,
+    attemptNumber: decision.attemptNumber,
+    delayMs: decision.delayMs,
+  };
+}
+
+/**
+ * The ACTIONABLE PAUSE on outage exhaustion (or a drift that leaves the run
+ * owning the outage): open the `reviewer_outage` flow issue (the operator's
+ * recovery surface, resolved when the run reaches a terminal state or the
+ * outage recovers) + pause the run at the plan-approval resume surface with
+ * the reason. A run that is no longer `reviewing` (it left the review —
+ * cancelled/paused/terminal) is NOT paused again (the flow issue still
+ * records the outage).
+ *
+ * Round-1 P2-3: the issue, the event and the transition commit as ONE
+ * transaction — a failed version check can never leave a partial outcome
+ * (an issue/event without the pause).
+ */
+function pauseForOutageExhaustion(
+  app: AppDatabase,
+  runId: number,
+  currentStateVersion: number,
+  reason: string,
+  deps: ScheduleNextOutageAttemptDeps,
+): OutageChainResult {
+  withWriteTransaction(app, () => {
+    ensureOpenFlowIssue(
+      app,
+      { runId, type: 'reviewer_outage', reason },
+      { actor: deps.actor, ...(deps.now === undefined ? {} : { now: deps.now }) },
+    );
+    appendEvent(
+      app,
+      {
+        type: 'reviewer.outage.exhausted',
+        actor: deps.actor,
+        runId,
+        payload: { runId, reason },
+      },
+      deps.now === undefined ? {} : { now: deps.now },
+    );
+    const run = getRun(app, runId);
+    if (run?.state === 'reviewing') {
+      transitionRun(
+        app,
+        runId,
+        {
+          to: 'paused',
+          expectedStateVersion: currentStateVersion,
+          resumeState: 'awaiting_plan_approval',
+          reason: `reviewer outage exhausted — paused for operator intervention: ${reason}`,
+        },
+        { actor: deps.actor, ...(deps.now === undefined ? {} : { now: deps.now }) },
+      );
+    }
+  });
+  return { action: 'paused', reason };
+}
+
+/**
+ * The D3 actionable pause for a DRIFT that leaves the run owning the
+ * outage (round-1 P2-2): the schedule's settlement and the operator-facing
+ * pause are ONE transaction (round-1 P2-3) — a stale schedule never ends
+ * the outage silently while the run sits in `reviewing` with no pending
+ * schedule and no pause.
+ */
+function settleAndPauseForDrift(
+  app: AppDatabase,
+  schedule: RetryScheduleRecord,
+  reason: string,
+  deps: ProcessDueRetriesDeps,
+): ProcessDueRetryOutcome {
+  withWriteTransaction(app, () => {
+    settleRetrySchedule(app, schedule.id, 'expired', deps);
+    const run = getRun(app, schedule.runId);
+    pauseForOutageExhaustion(
+      app,
+      schedule.runId,
+      run?.stateVersion ?? 0,
+      `the reviewer outage could not continue — ${reason}`,
+      deps,
+    );
+  });
+  return { scheduleId: schedule.id, outcome: 'expired', reason };
+}
+
+/**
+ * The SCHEDULER CORE: process the DUE retry schedules (the fake clock
+ * drives `nowMs`). For each due RETRY schedule: recheck the run state +
+ * proposal identity + route policy, claim the schedule, re-dispatch the
+ * reviewer through the existing F5-1 `dispatchReviewerReview` (same-route
+ * retry), settle the schedule with the outcome and chain the next attempt.
+ *
+ * A due FALLBACK schedule is left PENDING this slice (its route-targeted
+ * re-dispatch is the separate, focused change that follows) — it is never
+ * silently mis-dispatched to the wrong (current) route.
+ *
+ * Round-1 P2-1: one schedule's pre-transmission dispatch rejection settles
+ * that row and the BATCH CONTINUES — an expected typed conflict never
+ * aborts the remaining rows; an unexpected (storage) error propagates.
+ */
+export async function processDueRetries(
+  app: AppDatabase,
+  nowMs: number,
+  deps: ProcessDueRetriesDeps,
+): Promise<ProcessDueRetriesResult> {
+  const due = listDueRetrySchedules(app, nowMs);
+  const outcomes: ProcessDueRetryOutcome[] = [];
+  for (const schedule of due) {
+    outcomes.push(await processOneDueRetryGuarded(app, schedule, deps));
+  }
+  return { considered: due.length, outcomes };
+}
+
+/**
+ * One due schedule with the round-1 P2-1 batch guard: an EXPECTED typed
+ * conflict (the single-active barrier — e.g. a manual review invocation is
+ * active/unresolved; nothing was transmitted by the refused attempt)
+ * settles the claimed row `expired` (best effort) and the pass continues;
+ * ANY other error propagates (visible failure — never swallowed).
+ */
+async function processOneDueRetryGuarded(
+  app: AppDatabase,
+  schedule: RetryScheduleRecord,
+  deps: ProcessDueRetriesDeps,
+): Promise<ProcessDueRetryOutcome> {
+  try {
+    return await processOneDueRetry(app, schedule, deps);
+  } catch (error) {
+    // Round-3 P2 (request 97a8997d): the DISCRIMINATED expected claim-time
+    // BINDING refusal (ReviewerRetryBindingError — the schedule's expected
+    // settings revision / route / proposal no longer match the CURRENT state
+    // read under the claim's own write transaction, i.e. the settings or the
+    // candidate drifted between the preflight rechecks above and the atomic
+    // claim). This is an ORDINARY, FULLY-CLASSIFIED pre-transmission policy
+    // rejection during a live pass (NOT the single-active barrier): the run
+    // still owns the outage, so handle it by atomically expiring the schedule
+    // AND pausing actionably (the D3 reviewer_outage pause) — never let the
+    // refusal escape the guard (which would strand the row `dispatched`,
+    // leave the run reviewing with no issue/pause and skip the remaining due
+    // rows). A concurrently CANCELLED row is preserved terminal (no settle,
+    // no pause).
+    if (error instanceof ReviewerRetryBindingError) {
+      const current = getRetrySchedule(app, schedule.id);
+      if (current?.status === 'cancelled') {
+        return {
+          scheduleId: schedule.id,
+          outcome: 'expired',
+          reason:
+            'the schedule was cancelled concurrently — preserved terminal; the claim-time binding refusal is moot',
+        };
+      }
+      return settleAndPauseForDrift(
+        app,
+        schedule,
+        `the retry was refused at the claim — the settings/candidate drifted before transmission: ${error.message}`,
+        deps,
+      );
+    }
+    // Round-2 P2-b (request d1347051): handle ONLY the DISCRIMINATED
+    // invocation-claim barrier refusal (ReviewerInvocationBarrierError — the
+    // single-active barrier, PRE-transmission: nothing was sent by the
+    // refused attempt). ANY other error propagates (a visible failure — never
+    // swallowed, never misreported as a pre-transmission conflict): that
+    // includes a 409 raised AFTER the provider response during local
+    // finalization (not a pre-transmission refusal) and unexpected storage
+    // errors.
+    if (!(error instanceof ReviewerInvocationBarrierError)) {
+      throw error;
+    }
+    const reason = error.message;
+    try {
+      settleRetrySchedule(app, schedule.id, 'expired', deps);
+    } catch (settleError) {
+      // A settle 409 = the row changed under us (a concurrent settlement /
+      // cancellation) — expected; the barrier reason is the operative
+      // outcome. ANY other settle error (storage / event-write) is
+      // unexpected — propagate it (the row may remain dispatched; never mask
+      // it with an expiry).
+      if (!isTypedConflict(settleError)) {
+        throw settleError;
+      }
+    }
+    return {
+      scheduleId: schedule.id,
+      outcome: 'expired',
+      reason: `pre-transmission dispatch conflict — the claimed attempt was not dispatched: ${reason}`,
+    };
+  }
+}
+
+async function processOneDueRetry(
+  app: AppDatabase,
+  schedule: RetryScheduleRecord,
+  deps: ProcessDueRetriesDeps,
+): Promise<ProcessDueRetryOutcome> {
+  const { runId } = schedule;
+  // A FALLBACK schedule needs route-targeted dispatch (the next step) —
+  // leave it pending rather than mis-dispatch it to the current route.
+  if (schedule.phase === 'fallback') {
+    return { scheduleId: schedule.id, outcome: 'pending-route-targeting' };
+  }
+  // Claim the schedule FIRST (scheduled -> dispatched, atomic). The claim is
+  // the single entry: a concurrent pass finds the row no longer 'scheduled'
+  // and the claim is refused -> skip (never double-dispatch). Claiming first
+  // also lets every recheck below settle the row through the store's
+  // dispatched -> expired transition (the store settles only a dispatched row).
+  // Round-1 P2-1: an EXPECTED typed claim conflict skips the row; an
+  // unexpected storage error propagates (never misreported as concurrency).
+  let claimed: RetryScheduleRecord;
+  try {
+    claimed = claimRetrySchedule(app, schedule.id, deps);
+  } catch (error) {
+    if (!isTypedConflict(error)) {
+      throw error;
+    }
+    return {
+      scheduleId: schedule.id,
+      outcome: 'expired',
+      reason: 'already claimed or cancelled by a concurrent pass',
+    };
+  }
+  // Recheck the run state: the retry only proceeds while the run is still
+  // `reviewing` (the proposal is still under review). A run that left the
+  // review (cancelled/paused/terminal) is never re-dispatched — and needs
+  // no pause (the operator/system already moved it).
+  const run = getRun(app, runId);
+  if (run?.state !== 'reviewing') {
+    settleRetrySchedule(app, schedule.id, 'expired', deps);
+    return { scheduleId: schedule.id, outcome: 'expired', reason: 'run left reviewing' };
+  }
+  // Recheck the proposal identity: the run's CURRENT candidate must still
+  // be the bound proposal (id + digest + plan revision). A new candidate
+  // assembled during the outage blocks the stale retry — and, the run still
+  // owning the outage, pauses actionably with the reason (round-1 P2-2/D3).
+  const proposals = listProposals(app, { runId });
+  const candidate = proposals[proposals.length - 1];
+  if (
+    candidate?.id !== schedule.proposalId ||
+    candidate?.proposalDigest !== schedule.proposalDigest ||
+    candidate?.planRevisionId !== schedule.planRevisionId
+  ) {
+    return settleAndPauseForDrift(
+      app,
+      claimed,
+      'the run candidate proposal moved on during the outage',
+      deps,
+    );
+  }
+  // Recheck the route policy: the retry only proceeds on settings the
+  // CURRENT document still offers at the invocation's claim-time revision.
+  // A removed setting or a drifted revision pauses actionably (round-1
+  // P2-2/D3) — never a silent outage end, never a retry onto stale or
+  // changed settings (the local-only policy is rechecked by the dispatch).
+  const settings = loadProviderSettings(app);
+  if (settings === null) {
+    return settleAndPauseForDrift(
+      app,
+      claimed,
+      'the provider settings were removed during the outage',
+      deps,
+    );
+  }
+  if (settings.revision !== schedule.settingsRevision) {
+    return settleAndPauseForDrift(
+      app,
+      claimed,
+      'the provider settings drifted during the outage',
+      deps,
+    );
+  }
+  // Re-dispatch the reviewer through the existing F5-1 dispatch (same-route
+  // retry — the dispatch targets the current reviewer route, gates, probes,
+  // calls + finalizes with the full fail-closed contract). The bound
+  // local-only constraint rides the dispatch input (round-1 P1).
+  //
+  // Round-1 P2-1: a PRE-TRANSMISSION dispatch rejection (the typed 409
+  // single-active barrier conflict — e.g. a manual review invocation is
+  // active/unresolved) PROPAGATES to the per-row batch guard
+  // (`processOneDueRetryGuarded`), which settles the claimed row `expired`
+  // and continues the batch — the blocking invocation owns the review and
+  // the F5-1 uncertainty barrier is preserved (nothing was transmitted by
+  // the refused attempt). Any UNEXPECTED (storage) error propagates too
+  // (the guard rethrows it — never misreported as a concurrency expiry).
+  //
+  // Round-2 P1 (request d1347051): the re-dispatch carries the schedule's
+  // EXPECTED binding into the F5-1 invocation claim, which validates it
+  // against the CURRENT settings/route/candidate under the claim's own write
+  // transaction — a settings/candidate save that committed after the recheck
+  // above cannot slip this retry onto a changed destination (the TOCTOU gap).
+  const dispatch = await dispatchReviewerReview(
+    app,
+    runId,
+    {
+      ...(schedule.localOnly ? { localOnly: true } : {}),
+      expectedBinding: {
+        settingsRevision: schedule.settingsRevision,
+        routeAlias: schedule.routeAlias,
+        proposalId: schedule.proposalId,
+        proposalDigest: schedule.proposalDigest,
+        planRevisionId: schedule.planRevisionId,
+      },
+    },
+    {
+      actor: deps.actor,
+      ...(deps.now === undefined ? {} : { now: deps.now }),
+      ...(deps.providerDeps === undefined ? {} : { providerDeps: deps.providerDeps }),
+      ...(deps.probeDeps === undefined ? {} : { probeDeps: deps.probeDeps }),
+      ...(deps.serviceInstance === undefined ? {} : { serviceInstance: deps.serviceInstance }),
+      ...(deps.privateDataDir === undefined ? {} : { privateDataDir: deps.privateDataDir }),
+    },
+  );
+  // Settle the schedule with the outcome + chain the next attempt.
+  return settleAndChain(app, claimed, dispatch, deps);
+}
+
+/**
+ * Settle a claimed retry schedule with the dispatch outcome and chain the
+ * next outage step — round-1 P2-3: the local settlement, the chained
+ * schedule or pause and their events commit as ONE transaction (an
+ * interruption can never leave a reviewing run with neither a pending
+ * schedule nor a pause, nor a partial exhaustion outcome):
+ * - the row is CANCELLED concurrently (round-1 P2-4) -> preserved
+ *   terminal; no settlement, no chaining (the cancellation already
+ *   succeeded; never blind-replay);
+ * - `completed` (the review was applied) -> `settled` (the outage ended);
+ * - `failed` with a RETRYABLE code -> `settled` (the attempt was made) +
+ *   chain the next attempt (retry/fallback/pause) BOUND to the failed
+ *   re-dispatch's invocation record + the schedule's local-only constraint
+ *   (round-1 P1 — never a reloaded current candidate);
+ * - `failed` NON-retryably -> `expired` (the run keeps its existing
+ *   F5-1/F5-2 state — no further outage attempt);
+ * - `not-applied` (a late response after cancellation/state change, or a
+ *   LOCAL settlement recorded as durable uncertainty) -> `expired` (the
+ *   F5-1 barrier + recovery own it; the scheduler never blind-replays an
+ *   uncertain remote call).
+ */
+function settleAndChain(
+  app: AppDatabase,
+  schedule: RetryScheduleRecord,
+  dispatch: ReviewDispatchResult,
+  deps: ProcessDueRetriesDeps,
+): ProcessDueRetryOutcome {
+  return withWriteTransaction(app, () => {
+    const current = getRetrySchedule(app, schedule.id);
+    if (current?.status === 'cancelled') {
+      // Round-1 P2-4: preserve the cancelled row terminal; the no-chaining
+      // result resolves the pass (the cancellation already succeeded).
+      return {
+        scheduleId: schedule.id,
+        outcome: 'expired' as const,
+        reason: 'the schedule was cancelled concurrently — preserved terminal; no chaining',
+      };
+    }
+    if (dispatch.status === 'completed') {
+      settleRetrySchedule(app, schedule.id, 'settled', deps);
+      return { scheduleId: schedule.id, outcome: 'redispatched' as const, dispatch };
+    }
+    if (
+      dispatch.status === 'failed' &&
+      dispatch.failureCode !== undefined &&
+      isRetryableOutageCode(dispatch.failureCode)
+    ) {
+      // The attempt was made (it failed retryably): settle it, then chain the
+      // next outage step. The attempt number advances (this retry was the
+      // schedule's attempt). Round-1 P1: the chain binds the FAILED
+      // RE-DISPATCH's invocation record (its proposal identity, route and
+      // claim-time settings revision) + the schedule's bound local-only
+      // constraint.
+      settleRetrySchedule(app, schedule.id, 'settled', deps);
+      const run = getRun(app, schedule.runId);
+      scheduleNextOutageAttempt(
+        app,
+        {
+          invocation: dispatch.invocation,
+          failedAttemptNumber: schedule.attemptNumber,
+          failureCode: dispatch.failureCode,
+          localOnly: schedule.localOnly,
+        },
+        run?.stateVersion ?? 0,
+        deps,
+      );
+      return { scheduleId: schedule.id, outcome: 'redispatched' as const, dispatch };
+    }
+    // Round-2 P2-a (request d1347051): drift detected DURING the dispatch —
+    // the settings/policy revalidation or the final apply gate refused the
+    // send with a drift outcome (settings_drifted / policy_revoked /
+    // stale_candidate) — is an explicit terminal drift outcome for the
+    // retry. The run still owns the outage (nothing was applied), so settle
+    // AND pause atomically (the D3 actionable pause) — never a silent expire
+    // that leaves a reviewing run with no issue and no pause.
+    if (
+      dispatch.status === 'failed' &&
+      dispatch.failureCode !== undefined &&
+      DRIFT_DURING_DISPATCH_CODES.has(dispatch.failureCode)
+    ) {
+      return settleAndPauseForDrift(
+        app,
+        schedule,
+        `the re-dispatch was refused on settings/policy drift (${dispatch.failureCode}): ${
+          dispatch.failureReason ?? 'the reviewer route/policy changed during the outage'
+        }`,
+        deps,
+      );
+    }
+    // Non-retryable failure or not-applied: settle expired (no chaining).
+    const reason =
+      dispatch.status === 'not-applied'
+        ? (dispatch.failureReason ??
+          'the re-dispatch was not applied (cancellation / durable uncertainty)')
+        : (dispatch.failureReason ??
+          `the re-dispatch failed (${dispatch.failureCode ?? 'unknown'})`);
+    settleRetrySchedule(app, schedule.id, 'expired', deps);
+    return { scheduleId: schedule.id, outcome: 'expired' as const, reason };
+  });
+}

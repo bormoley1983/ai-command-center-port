@@ -59,10 +59,26 @@ import {
   requestCommandApproval,
   requestNextCommandApproval,
   submitRunProposal,
-  recordRunReview,
   acceptRunProposal,
   executeRunCommand,
 } from '../commands/orchestration.js';
+import {
+  dispatchReviewerReview,
+  cancelActiveReviewerReview,
+  abandonUncertainReviewerReview,
+} from '../review/dispatch.js';
+import { getNonTerminalReviewerInvocation } from '../review/invocations.js';
+import {
+  CYCLE_DECISIONS,
+  applyCycleDecision,
+  getCycleCapOptions,
+  getFixCycleContext,
+  isCycleCapPause,
+  type CycleDecision,
+} from '../review/cycle-decisions.js';
+import { cycleDecisionError } from '../review/errors.js';
+import { buildProposalDiff } from '../workspace/fix-diff.js';
+import type { ProbeDeps } from '../provider/probe.js';
 import {
   getProposal,
   listChecks,
@@ -94,6 +110,8 @@ export interface RunRoutesOptions {
   now?: () => Date;
   /** Injectable provider-call deps (tests: fetchImpl/timeoutMs/apiKey). */
   providerDeps?: RoleCallDeps;
+  /** Injectable capability-probe deps (F5-1 tests: fetchImpl/timeoutMs). */
+  probeDeps?: ProbeDeps;
   /** Base directory under which per-run command workspaces are
    *  materialized (F4.6a command execution). Defaults to a
    *  re-materializable temp directory; a configured source is future
@@ -287,6 +305,37 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
       // of Execute-able commands. Undefined (omitted) otherwise.
       pendingExecution:
         run.state === 'executing' ? listPendingExecutionCommands(db, id) : undefined,
+      // F5-1 (G4) + round 4 (P2) + round 5 (P2): the run's BARRIER-HOLDING
+      // service-owned reviewer invocation — 'dispatched', 'cancelling' OR
+      // 'uncertain' — exposed REGARDLESS of the run state: the recovery
+      // target must stay visible after the run leaves 'reviewing' (e.g.
+      // reviewing -> cancelled via the public cancel route while a reviewer
+      // call is in flight; paused; failed). Omitted when the run has no
+      // barrier-holding invocation. The field NEVER claims the remote
+      // invocation settled — a terminal run does NOT imply the external
+      // call completed (that is what the documented recovery decision is
+      // for). Additive; the session guard is unchanged and no extra
+      // secrets are exposed. The reviews' own verified state travels with
+      // the proposal-detail route (each review carries verified +
+      // verifiedInvocationId).
+      reviewerInvocation: getNonTerminalReviewerInvocation(db, id),
+      // F5-2 (plan: "when there are actionable findings, send the full
+      // findings and the relevant diff to the worker through a permitted
+      // route, within the approved scope"): the fix-cycle delivery
+      // context — present while the run's LATEST proposal carries a
+      // VERIFIED changes_requested review (the fix-cycle window). It
+      // carries the full findings + limitations + suggested corrections,
+      // the failed/skipped recorded checks, the CURRENT proposal's
+      // operations (the relevant diff) and the cycle state — scoped to
+      // the current proposal ONLY (no scope escalation). The session
+      // guard is the permitted route; the proposal-detail route carries
+      // the full proposal aggregate. Additive; omitted otherwise.
+      fixCycle: getFixCycleContext(db, id),
+      // P2-1: the ACTIVE cycle-cap classification (the shared P1-1
+      // predicate) — the client withholds the generic Resume control for
+      // a cap pause even while the confirmation fetch is pending or
+      // failing (a cap pause exits only through a cycle decision).
+      cycleCapPause: isCycleCapPause(db, id),
     };
   });
 
@@ -771,6 +820,19 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
             if (run.resumeState === null) {
               throw invalidRunInputError('the paused run has no recorded resume state');
             }
+            // P2-1: a cycle-cap pause exits ONLY through a counted,
+            // digest-bound cycle decision (ADR 0008) — the generic resume
+            // must not dismiss it into ordinary plan actions without the
+            // decision record. The shared P1-1 classification gates this
+            // (a reviewer-rejected or historical pause still resumes
+            // normally for human intervention).
+            if (isCycleCapPause(db, runId)) {
+              throw cycleDecisionError(
+                'the run is paused at the review-cycle cap — the generic resume does not ' +
+                  'apply; use the cycle-cap decision (continue / reject / accept-unresolved) ' +
+                  'so the exit stays counted, digest-bound and audited',
+              );
+            }
             return transitionRun(
               db,
               runId,
@@ -945,51 +1007,337 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
   );
 
   // --- POST /api/v1/runs/:id/review ----------------------------------------
-  // F4.6b worker review step — the "review completed" transition. Records a
-  // review on the run's latest proposal (recordReview) + advances the run on
-  // the lifecycle's `reviewing` edges: approved -> awaiting_acceptance,
-  // changes_requested -> executing (the fix cycle, consuming one unit of the
-  // review-cycle budget). A `rejected` outcome AND cycle-cap exhaustion PAUSE
-  // the run on the EXISTING `reviewing -> paused` edge (fail closed — a human
-  // resumes into plan revision; no new terminal lifecycle edge is guessed).
-  // SYNCHRONOUS (pure DB work), so the ledger uses the synchronous variant.
-  // The proposal's own status is transitioned alongside (transitionProposal).
-  server.post<{
-    Body: {
-      reviewerModel: string;
-      reviewerInvocationId?: string;
-      outcome: 'approved' | 'changes_requested' | 'rejected';
-      findings: Array<{ severity: string; message: string; evidenceRef?: string }>;
-      observedCheckIds: number[];
-    };
-    Params: { id: string };
-  }>(
+  // F5-1 VERIFIED review dispatch — REPLACES the F4.6b caller-supplied
+  // review step. The old form (caller-supplied reviewerModel/outcome/
+  // findings with no invocation verification) was an unverified path
+  // into acceptance (backlog P4; F4 evidence "Known limits"; ADR 0007).
+  // This route dispatches ONE service-owned reviewer invocation for the
+  // run's current candidate proposal: the service owns the route, the
+  // read-only context, the policy/capability gates, and the response
+  // validation. ASYNC (the probe + provider call cannot run inside the
+  // writer transaction) — the ledger uses the claim-then-apply variant.
+  // Old-format bodies are refused (400) by the strict schema.
+  server.post<{ Body: { localOnly?: boolean }; Params: { id: string } }>(
     '/api/v1/runs/:id/review',
     {
+      // F5-1: the strict body contract is enforced EXPLICITLY here, not
+      // left to the schema: in this stack (fastify 5.12.8 / Node 26) a
+      // schema with additionalProperties:false STRIPS unknown properties
+      // instead of refusing them (verified empirically), which would
+      // silently reinterpret the old F4 caller-supplied review form as a
+      // dispatch trigger. The old form must be refused (400) — a
+      // caller-forged review body is never a valid path (ADR 0007).
+      // request.body at preValidation is the PARSED body, before schema
+      // processing.
+      preValidation: async (request) => {
+        // Session FIRST: an anonymous caller gets the typed 401 (the
+        // guard contract), never the body-strictness 400.
+        await guard(request);
+        const body = request.body as unknown;
+        if (
+          body !== undefined &&
+          body !== null &&
+          typeof body === 'object' &&
+          !Array.isArray(body)
+        ) {
+          const unknownKeys = Object.keys(body as Record<string, unknown>).filter(
+            (key) => key !== 'localOnly',
+          );
+          if (unknownKeys.length > 0) {
+            throw invalidRunInputError(
+              `unsupported review request body: unknown field(s) ${unknownKeys.join(', ')} — ` +
+                'the F4 caller-supplied review form is replaced by the F5-1 verified dispatch (body: { localOnly?: boolean })',
+            );
+          }
+        }
+      },
       preHandler: guard,
       schema: {
         body: {
           type: 'object' as const,
           additionalProperties: false,
-          required: ['reviewerModel', 'outcome', 'findings', 'observedCheckIds'],
           properties: {
-            reviewerModel: { type: 'string', minLength: 1 },
-            reviewerInvocationId: { type: 'string' },
-            outcome: { type: 'string', enum: ['approved', 'changes_requested', 'rejected'] },
-            findings: {
-              type: 'array',
-              items: {
-                type: 'object',
-                additionalProperties: false,
-                required: ['severity', 'message'],
-                properties: {
-                  severity: { type: 'string', minLength: 1 },
-                  message: { type: 'string', minLength: 1 },
-                  evidenceRef: { type: 'string' },
-                },
+            localOnly: { type: 'boolean' },
+          },
+        },
+      },
+    },
+    async (request, reply: FastifyReply) => {
+      assertCsrf(request);
+      const key = idempotencyKeyHeader(request);
+      const actor = actorFor(request);
+      const runId = parseIdParam(request.params.id);
+      // Resource check first: an unknown run 404s before anything else.
+      const existing = getRun(db, runId);
+      if (existing === undefined) {
+        throw runNotFoundError(runId);
+      }
+      const body = request.body;
+      const outcome = await runIdempotentAsync(
+        db,
+        {
+          key,
+          resourceType: 'run.review.dispatch',
+          intent: { runId, localOnly: body.localOnly ?? null },
+          apply: () =>
+            dispatchReviewerReview(
+              db,
+              runId,
+              body.localOnly === undefined ? {} : { localOnly: body.localOnly },
+              {
+                actor,
+                ...(opts.now === undefined ? {} : { now: opts.now }),
+                ...(opts.providerDeps === undefined ? {} : { providerDeps: opts.providerDeps }),
+                ...(opts.probeDeps === undefined ? {} : { probeDeps: opts.probeDeps }),
+                serviceInstance: `service-${String(process.pid)}`,
               },
-            },
-            observedCheckIds: { type: 'array', items: { type: 'integer' } },
+            ),
+        },
+        { now: opts.now },
+      );
+      return reply.code(200).send({ ...outcome.result, duplicate: outcome.duplicate });
+    },
+  );
+
+  // --- POST /api/v1/runs/:id/review/cancel ---------------------------------
+  // F5-1: cancel the run's active reviewer invocation (operator recovery or
+  // explicit user cancellation). Round 3 (P1): the cancellation REQUEST
+  // never terminalizes an invocation whose remote settlement is unobserved —
+  // 'dispatched' -> 'cancelling' (the single-active barrier holds; a live
+  // in-flight request is aborted when this process owns it); 'cancelling' /
+  // 'uncertain' -> conflict (the request stands — wait for the owning flow
+  // to settle it or take the documented recovery decision below). The run
+  // state is NOT changed; a late provider response can never revive a
+  // terminal invocation or advance the run. SYNCHRONOUS (pure DB work).
+  server.post<{ Params: { id: string } }>(
+    '/api/v1/runs/:id/review/cancel',
+    { preHandler: guard },
+    async (request, reply: FastifyReply) => {
+      assertCsrf(request);
+      const key = idempotencyKeyHeader(request);
+      const actor = actorFor(request);
+      const runId = parseIdParam(request.params.id);
+      const existing = getRun(db, runId);
+      if (existing === undefined) {
+        throw runNotFoundError(runId);
+      }
+      const outcome = runIdempotent(
+        db,
+        {
+          key,
+          resourceType: 'run.review.cancel',
+          intent: { runId },
+          apply: () =>
+            cancelActiveReviewerReview(db, runId, {
+              actor,
+              ...(opts.now === undefined ? {} : { now: opts.now }),
+            }),
+        },
+        { now: opts.now },
+      );
+      return reply.code(200).send({ invocation: outcome.result, duplicate: outcome.duplicate });
+    },
+  );
+
+  // --- POST /api/v1/runs/:id/review/abandon --------------------------------
+  // F5-1 review round 3 (P1) + round 4 (P2): the documented, explicitly
+  // authorized recovery decision for an uncertain reviewer invocation. The
+  // operator EXPLICITLY accepts that the provider may have completed the
+  // request, that the outcome is NEVER applied, and that a fresh invocation
+  // may be dispatched. Round 4 (P2): the decision is BOUND to the
+  // invocation the operator reviewed (`invocationId` is required and must
+  // be the run's CURRENT barrier holder — a stale decision is refused, so a
+  // new uncertain invocation is never abandoned without specific
+  // authorization for IT; the binding is part of the idempotency intent).
+  // The decision is DOCUMENTED: the reason is persisted on the invocation
+  // and recorded in the abandoned event with the actor. A run without an
+  // uncertain/cancelling invocation is refused (409 — there is nothing to
+  // decide). SYNCHRONOUS (pure DB work). Strict body:
+  // { reason: string, invocationId: string }.
+  server.post<{ Body: { reason: string; invocationId: string }; Params: { id: string } }>(
+    '/api/v1/runs/:id/review/abandon',
+    {
+      // Strict body contract enforced EXPLICITLY (the same fastify/Node
+      // stripping hazard as the dispatch route: unknown fields must be
+      // refused, not stripped).
+      preValidation: async (request) => {
+        await guard(request);
+        const body = request.body as unknown;
+        if (
+          body !== undefined &&
+          body !== null &&
+          typeof body === 'object' &&
+          !Array.isArray(body)
+        ) {
+          const unknownKeys = Object.keys(body as Record<string, unknown>).filter(
+            (key) => key !== 'reason' && key !== 'invocationId',
+          );
+          if (unknownKeys.length > 0) {
+            throw invalidRunInputError(
+              `unsupported abandon request body: unknown field(s) ${unknownKeys.join(', ')} — ` +
+                'the abandonment decision takes exactly two documented fields ' +
+                '(body: { reason: string, invocationId: string })',
+            );
+          }
+        }
+      },
+      preHandler: guard,
+      schema: {
+        body: {
+          type: 'object' as const,
+          additionalProperties: false,
+          required: ['reason', 'invocationId'],
+          properties: {
+            reason: { type: 'string', minLength: 1, maxLength: 2000 },
+            invocationId: { type: 'string', minLength: 1, maxLength: 200 },
+          },
+        },
+      },
+    },
+    async (request, reply: FastifyReply) => {
+      assertCsrf(request);
+      const key = idempotencyKeyHeader(request);
+      const actor = actorFor(request);
+      const runId = parseIdParam(request.params.id);
+      const existing = getRun(db, runId);
+      if (existing === undefined) {
+        throw runNotFoundError(runId);
+      }
+      const outcome = runIdempotent(
+        db,
+        {
+          key,
+          resourceType: 'run.review.abandon',
+          // Round 4 (P2): the invocation binding is part of the intent —
+          // a duplicate key with a changed target is a conflict, never a
+          // silent replay against a different invocation.
+          intent: { runId, invocationId: request.body.invocationId, reason: request.body.reason },
+          apply: () =>
+            abandonUncertainReviewerReview(
+              db,
+              runId,
+              { reason: request.body.reason, invocationId: request.body.invocationId },
+              { actor, ...(opts.now === undefined ? {} : { now: opts.now }) },
+            ),
+        },
+        { now: opts.now },
+      );
+      return reply.code(200).send({ invocation: outcome.result, duplicate: outcome.duplicate });
+    },
+  );
+
+  // --- GET /api/v1/runs/:id/cycle-cap ---------------------------------------
+  // F5-2: the cycle-cap confirmation content for a run paused at the
+  // review-cycle cap — the specific findings, the failed and skipped
+  // recorded checks, the review limitations, the selected proposal digest
+  // and the cycle state (consumed/base/extension/effective budget, the
+  // open flow issue, the recorded cycle decisions). `available: false` +
+  // `reason` whenever the pause is not a cycle-cap pause. Resource check
+  // first (unknown run 404). Read-only (no CSRF/idempotency needed).
+  server.get<IdParams>('/api/v1/runs/:id/cycle-cap', { preHandler: guard }, async (request) => {
+    const id = parseIdParam(request.params.id);
+    const run = getRun(db, id);
+    if (run === undefined) {
+      throw runNotFoundError(id);
+    }
+    return getCycleCapOptions(db, id);
+  });
+
+  // --- GET /api/v1/runs/:id/fix-cycle/diff ---------------------------------
+  // F5-2 review round 1 (P2-3): the bounded, revision-scoped diff the
+  // worker handoff delivers WITH the findings ("send the full findings
+  // and the relevant diff to the worker through a permitted route"). The
+  // session guard is the permitted route; ONLY the bound proposal's own
+  // operation paths are delivered (previous-revision and out-of-scope
+  // content is never touched). Bounded per side (FIX_DIFF_MAX_SIDE_BYTES)
+  // with truncation markers; unavailable sides are marked, never fatal.
+  server.get<IdParams>(
+    '/api/v1/runs/:id/fix-cycle/diff',
+    { preHandler: guard },
+    async (request) => {
+      const id = parseIdParam(request.params.id);
+      const run = getRun(db, id);
+      if (run === undefined) {
+        throw runNotFoundError(id);
+      }
+      const context = getFixCycleContext(db, id);
+      if (context === undefined) {
+        return {
+          available: false,
+          reason:
+            "no fix cycle pending — the run's latest proposal carries no verified changes_requested review, " +
+            "or the run's correction loop has ended (a terminal run never delivers private content)",
+        };
+      }
+      const diff = buildProposalDiff(db, context.proposalId);
+      return {
+        available: true,
+        proposalId: context.proposalId,
+        proposalDigest: context.proposalDigest,
+        reviewId: context.reviewId,
+        entries: diff.entries,
+        // P2-A: the proposal-level work bound marker (beyond
+        // FIX_DIFF_MAX_OPERATIONS the entries are capped).
+        entriesTruncated: diff.entriesTruncated,
+      };
+    },
+  );
+
+  // --- POST /api/v1/runs/:id/cycle-decisions --------------------------------
+  // F5-2: apply one of the three cycle-cap options (ADR 0008) — an
+  // explicit, digest-bound decision (kind 'cycle'): `continue` (a counted
+  // bounded extension), `reject` (the proposal is rejected; the run
+  // terminates) or `accept-unresolved` (the explicit-consent acceptance
+  // of the unresolved outcome — requires a VERIFIED changes_requested
+  // review of the current digest; never confers verified provenance).
+  // SYNCHRONOUS (pure DB work). The decision is bound to the CURRENT
+  // proposal digest + the expected run version (stale → typed 409);
+  // duplicate idempotency keys replay, changed intent conflicts.
+  server.post<{
+    Body: { decision: string; targetDigest: string; expectedRunVersion: number; reason?: string };
+    Params: { id: string };
+  }>(
+    '/api/v1/runs/:id/cycle-decisions',
+    {
+      // Strict body contract enforced EXPLICITLY (the same fastify/Node
+      // stripping hazard as the review/abandon routes: unknown fields
+      // must be refused, not stripped — a cycle decision binds explicit
+      // intent).
+      preValidation: async (request) => {
+        await guard(request);
+        const body = request.body as unknown;
+        if (
+          body !== undefined &&
+          body !== null &&
+          typeof body === 'object' &&
+          !Array.isArray(body)
+        ) {
+          const unknownKeys = Object.keys(body as Record<string, unknown>).filter(
+            (key) =>
+              key !== 'decision' &&
+              key !== 'targetDigest' &&
+              key !== 'expectedRunVersion' &&
+              key !== 'reason',
+          );
+          if (unknownKeys.length > 0) {
+            throw invalidRunInputError(
+              `unsupported cycle-decision request body: unknown field(s) ${unknownKeys.join(', ')} — ` +
+                'the cycle decision takes exactly { decision, targetDigest, expectedRunVersion, reason? }',
+            );
+          }
+        }
+      },
+      preHandler: guard,
+      schema: {
+        body: {
+          type: 'object' as const,
+          additionalProperties: false,
+          required: ['decision', 'targetDigest', 'expectedRunVersion'] as const,
+          properties: {
+            decision: { type: 'string', enum: [...CYCLE_DECISIONS] },
+            targetDigest: { type: 'string', minLength: 1, maxLength: MAX_DIGEST_LENGTH },
+            expectedRunVersion: { type: 'integer', minimum: 0 },
+            reason: { type: 'string', maxLength: MAX_REASON_LENGTH },
           },
         },
       },
@@ -1009,27 +1357,38 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
         db,
         {
           key,
-          resourceType: 'run.review',
-          intent: { runId, outcome: body.outcome, reviewerModel: body.reviewerModel },
+          resourceType: 'run.cycle-decision',
+          // The digest binding + decision + version are part of the
+          // intent: a duplicate key with a changed target is a conflict,
+          // never a silent replay against a different proposal.
+          intent: {
+            runId,
+            decision: body.decision,
+            targetDigest: body.targetDigest,
+            expectedRunVersion: body.expectedRunVersion,
+            reason: body.reason ?? null,
+          },
           apply: () =>
-            recordRunReview(
+            applyCycleDecision(
               db,
               runId,
               {
-                reviewerModel: body.reviewerModel,
-                ...(body.reviewerInvocationId === undefined
-                  ? {}
-                  : { reviewerInvocationId: body.reviewerInvocationId }),
-                outcome: body.outcome,
-                findings: body.findings,
-                observedCheckIds: body.observedCheckIds,
+                decision: body.decision as CycleDecision,
+                targetDigest: body.targetDigest,
+                expectedRunVersion: body.expectedRunVersion,
+                ...(body.reason === undefined ? {} : { reason: body.reason }),
               },
               { actor, now: opts.now },
             ),
         },
         { now: opts.now },
       );
-      return reply.code(200).send({ ...outcome.result, duplicate: outcome.duplicate });
+      return reply.code(200).send({
+        decision: outcome.result.decision,
+        run: outcome.result.run,
+        transition: outcome.result.transition,
+        duplicate: outcome.duplicate,
+      });
     },
   );
 

@@ -45,7 +45,14 @@ import {
   type PlanRevisionInput,
   type WritePlanStep,
 } from './plan-schema.js';
-import { canRunTransition, isBlockerRunState, isRunState, type RunState } from './lifecycle.js';
+import {
+  canRunTransition,
+  isBlockerRunState,
+  isRunState,
+  isTerminalRunState,
+  type RunState,
+} from './lifecycle.js';
+import { resolveOpenFlowIssues } from '../review/flow-issues.js';
 import {
   invalidDecisionError,
   invalidRunInputError,
@@ -75,6 +82,13 @@ export interface RunRecord {
   resumeReason: string | null;
   createdAt: string;
   updatedAt: string;
+  /**
+   * The durable COUNTED continuation budget (F5-2, ADR 0008): each
+   * explicit `continue` cycle decision adds one unit; the effective
+   * review-cycle budget is REVIEW_CYCLE_LIMIT + this counter. Durable
+   * (migration v18) — visible in run history after restart.
+   */
+  cycleExtension: number;
 }
 
 export interface PlanRevisionRecord {
@@ -106,7 +120,7 @@ export interface QuestionRecord {
   state: QuestionState;
 }
 
-export const DECISION_KINDS = ['plan', 'command', 'question', 'acceptance'] as const;
+export const DECISION_KINDS = ['plan', 'command', 'question', 'acceptance', 'cycle'] as const;
 export type DecisionKind = (typeof DECISION_KINDS)[number];
 
 export const DECISION_OUTCOMES = ['recorded', 'denied', 'expired', 'superseded'] as const;
@@ -157,13 +171,14 @@ interface RunRow {
   resumeReason: string | null;
   createdAt: string;
   updatedAt: string;
+  cycleExtension: number;
 }
 
 const RUN_SELECT = `
   SELECT id, card_id AS cardId, project_id AS projectId, goal, state,
          state_version AS stateVersion, resume_state AS resumeState,
          resume_reason AS resumeReason, created_at AS createdAt,
-         updated_at AS updatedAt
+         updated_at AS updatedAt, cycle_extension AS cycleExtension
   FROM runs
 `;
 
@@ -253,6 +268,7 @@ function rowToRun(row: RunRow): RunRecord {
     resumeReason: row.resumeReason,
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
+    cycleExtension: row.cycleExtension,
   };
 }
 
@@ -377,6 +393,7 @@ export function createRun(app: AppDatabase, input: CreateRunInput, deps: RunDeps
       resumeReason: null,
       createdAt: now,
       updatedAt: now,
+      cycleExtension: 0,
     };
   });
 }
@@ -504,6 +521,18 @@ export function transitionRun(
       },
       { now: deps.now },
     );
+
+    // F5-2 (D7): a run entering a TERMINAL state resolves its open flow
+    // issues (extended cycles / outage records) in the SAME transaction —
+    // no terminal run keeps a stale open issue, whatever path reached the
+    // terminal state (cap rejection, consent acceptance, cancellation,
+    // failure). The resolution text records the terminal state.
+    if (isTerminalRunState(input.to)) {
+      resolveOpenFlowIssues(app, runId, `run ${input.to}`, {
+        actor: deps.actor,
+        ...(deps.now === undefined ? {} : { now: deps.now }),
+      });
+    }
 
     return {
       ...rowToRun(row),

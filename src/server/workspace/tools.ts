@@ -812,9 +812,9 @@ function beforeIdentity(
   // THE HANDLE verified against the guard's identity facts (F4 review
   // #4, P1 — the pathname is never reopened).
   if ((resolved.size ?? 0) <= bounds.maxWriteBytes) {
+    let baseContent: Buffer | undefined;
     try {
-      const content = readVerifiedFile(resolved, bounds.maxWriteBytes);
-      identity.digest = createHash('sha256').update(content).digest('hex');
+      baseContent = readVerifiedFile(resolved, bounds.maxWriteBytes);
     } catch (error) {
       // A VANISHED file mid-proposal: the size/mode facts stand. An
       // identity-race refusal is NOT a vanished file — it propagates
@@ -822,6 +822,19 @@ function beforeIdentity(
       if (!isEnoent(error)) {
         throw error;
       }
+    }
+    if (baseContent !== undefined) {
+      identity.digest = createHash('sha256').update(baseContent).digest('hex');
+      // F5-1 review round 2 (P1-A): store the BASE bytes content-addressed
+      // (the same private store; content-addressed dedup) so the verified
+      // review path can deliver an identity-verified base snapshot for
+      // edit/delete/move — the reviewer must be able to inspect what is
+      // removed or changed, not just the proposed side. The store fails
+      // closed without a private directory (same rule as the proposed
+      // content): an intent whose base cannot be snapshotted is refused
+      // here, never recorded without its base evidence. A store failure
+      // PROPAGATES — it is never swallowed as a vanished file.
+      storeProposedContent(ctx.app, baseContent, { privateDataDir: ctx.privateDataDir });
     }
   }
   return identity;

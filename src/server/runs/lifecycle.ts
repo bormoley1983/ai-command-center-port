@@ -142,6 +142,19 @@ export const RUN_TRANSITIONS: readonly RunTransition[] = Object.freeze([
     to: 'paused',
     trigger: 'review-cycle cap / reviewer outage pause (record resume state)',
   },
+  // F5-2 (ADR 0008 cycle-cap options): the explicit-consent acceptance of
+  // the unresolved outcome — the ONLY new paused edge. It is the consent
+  // decision path's exclusive target: `applyCycleDecision` gates it on a
+  // cycle-cap pause (review.cycle.cap_reached), the current proposal
+  // digest and a VERIFIED changes_requested review, and the acceptance
+  // never confers verified-review provenance (F5-0 §6.1). Continue/reject
+  // reuse the existing dynamic resume edge + the awaiting_plan_approval
+  // edges (no further table change).
+  {
+    from: 'paused',
+    to: 'accepted',
+    trigger: 'cycle-cap explicit consent acceptance (F5-2 decision path only)',
+  },
   // --- command + question blockers ---------------------------------------
   {
     from: 'executing',
