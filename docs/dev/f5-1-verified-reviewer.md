@@ -1,11 +1,14 @@
 # F5-1 — Verified read-only reviewer: task record
 
-Status: review round 1 REMEDIATED — the reviewer's independent review
-(REVIEW_FAILED, request `811705e9`, at `d1bb366`) returned five implementation
-findings; all five are fixed with acceptance-derived regression tests (see
-"Review round 1 — remediation" below) and re-review is requested for the
-remediated head. Original implementation gates were green at
-`42339450a84e98c73517e1c021c55b5a6fc34eda`.
+Status: review round 5 REMEDIATED — the reviewer's round-5 independent
+review (REVIEW_FAILED, request `0e3cc190`, at `fc3dcbb` pre-rebase) returned
+two recovery-boundary findings; both are fixed with acceptance-derived
+regression tests (see "Review round 5 — remediation" below) and re-review is
+requested for the remediated head (the exact SHA is recorded in the
+round-5 re-review request; the branch was rebased onto the relocated
+`develop` before round 5 — pre-rebase SHAs are superseded). Original
+implementation gates were green at
+`42339450a84e98c73517e1c021c55b5a6fc34eda` (pre-rebase).
 Session continuity: [f5-session-handoff.md](f5-session-handoff.md).
 Branch: `feat/f5-0-baseline-contracts` (same branch/MR as F5-0 — PR #19 carries the
 accumulated F5-0 + F5-1 scope per the operator directive; see Delivery shape).
@@ -549,6 +552,86 @@ Round-4 gates at the remediated head: typecheck PASS; lint PASS; test 67
 files, 1406 passed | 1 skipped; build PASS; coverage 92/92 production
 modules ≥90% lines AND branches; chromium/webkit/firefox e2e 39 passed;
 format clean; `git diff --check` clean.
+
+## Review round 5 — remediation (request `0e3cc190`, verdict at `fc3dcbb`)
+
+The reviewer's round-5 independent QA was fully green outside the sandbox —
+all six gates PASS at `fc3dcbb` — but two recovery-boundary findings remained.
+The reviewer also sent an ADVISORY (request `9d6d2132`, ANSWER event —
+explicitly not implementation approval) with the fix approach; both findings
+are remediated below per the verdict + advisory, with acceptance-derived
+regression tests (TDD: RED confirmed first — 11 new tests failed at the
+pre-fix head for exactly the findings' reasons — then green).
+
+Branch note: before round 5 the branch was rebased onto the relocated
+`develop` (`e334d9f`, PR #22 moved task worktrees to `workflows/`);
+pre-rebase SHAs are superseded (the round-4 remediation content is now
+`f6273b5`, + the `ab1a49d` worktree-path docs commit). The round-5 review
+target is the new exact head recorded in the round-5 re-review request.
+
+**P1 — Non-success HTTP headers were still treated as a fully observed
+response without reading the body** (`client.ts` threw for 401/403 and other
+non-2xx BEFORE `readBounded`; those errors carried no `response_incomplete`
+classification, so the dispatch recorded a terminal provider failure and
+released the single-flight barrier — a proxy or provider that flushes error
+headers and continues processing could have a replacement call overlap an
+uncertain external invocation; the same header/body distinction round 4
+fixed was open on the 2xx-branch counterpart):
+
+- `callRole` now routes ALL response statuses through the SAME bounded,
+  cancellation-aware body consumption before the response counts as
+  complete: fetch resolves on response headers; only once the body was
+  FULLY observed does the status decide — the existing sanitized 401/403 or
+  HTTP provider error (terminal, no kind — the remote settled) or the parsed
+  success. The timeout/abort signal composition and the error classification
+  are retained; provider body text is NEVER surfaced as an error or a
+  finding; the independent reviewer outcome and policy gates are unchanged.
+- An error body that was NOT fully consumed — a failed mid-read (network/
+  abort/timeout/disconnect) or a declared-oversize body refused BEFORE
+  consumption — is classified `response_incomplete` for ANY status: the
+  dispatch's existing durable-uncertainty path (`roleCallFailureKind` ->
+  `markUncertainReviewerInvocation`) holds the single-active barrier until
+  verified settlement or a documented recovery decision.
+- Tests: a REAL HTTP provider that flushes 401, 403 and 503 headers, holds
+  the body open and records that it is still processing — a timeout during
+  the error body read, a mid-body DISCONNECT and a declared-oversize non-2xx
+  all record durable uncertainty (`response_incomplete`), with no review
+  recorded, no run-state advancement and an immediate redispatch conflicting
+  before a second reviewer request reaches the provider. Separately, a
+  COMPLETELY consumed 503 / 401 error body stays a TERMINAL provider failure
+  (never uncertainty) with a safe re-review path. Client-level classification
+  tests cover the non-2xx failed-read and declared-oversize cases; the round-4
+  2xx-interruption, late-cancel and fully-read tests are retained unchanged.
+
+**P2 — The recovery target disappeared when the run left `reviewing`** (run
+detail included `getNonTerminalReviewerInvocation` only while
+`run.state === 'reviewing'`; the public cancel route allows
+reviewing -> cancelled while a reviewer call is in flight — the
+barrier-holding 'cancelling'/'uncertain' invocation's ID and state vanished
+from the run detail precisely when the newly invocation-bound abandonment
+decision needs them; paused and other non-reviewing states had the same
+visibility problem):
+
+- The run detail now exposes the BARRIER-HOLDING invocation ('dispatched',
+  'cancelling' OR 'uncertain') REGARDLESS of the run state; the field is
+  omitted when the run has no barrier-holding invocation. The session guard
+  is unchanged and no extra secrets are exposed. The field NEVER claims the
+  remote invocation settled — a terminal run does NOT imply the external
+  call completed (that is what the documented recovery decision is for).
+- Tests: a run cancelled through the PUBLIC cancel route while a
+  'dispatched' invocation holds the barrier still exposes it (and shows
+  'uncertain' after an unconfirmed local settlement); the invocation-bound
+  abandonment decision works on the cancelled run while a stale decision is
+  refused (409) — the round-4 binding invariant; a PAUSED run (the
+  reviewing -> paused lifecycle edge exists) keeps the target visible
+  ('dispatched' then 'uncertain'); the target SURVIVES A REAL SERVICE
+  RESTART (file-backed database reopen) with the bound/stale decisions
+  behaving correctly afterwards; the anonymous GET is 401 (no recovery-
+  target leak); the no-holder case omits the field (the round-4
+  state-independent exposure test updated accordingly).
+
+Round-5 gates at the remediated head: see the "Gate evidence" section /
+the round-5 re-review request (the gates re-run per round at the exact head).
 
 ## Gate evidence
 

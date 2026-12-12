@@ -295,16 +295,20 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
       // of Execute-able commands. Undefined (omitted) otherwise.
       pendingExecution:
         run.state === 'executing' ? listPendingExecutionCommands(db, id) : undefined,
-      // F5-1 (G4) + round 4 (P2): the run's BARRIER-HOLDING service-owned
-      // reviewer invocation (when the run is reviewing) — 'dispatched',
-      // 'cancelling' OR 'uncertain' (the recovery target stays visible to
-      // the operator after a cancellation/uncertainty/restart; a
-      // dispatched-only view made the recovery target disappear). Additive;
-      // omitted otherwise. The reviews' own verified state travels with the
-      // proposal-detail route (each review carries verified +
+      // F5-1 (G4) + round 4 (P2) + round 5 (P2): the run's BARRIER-HOLDING
+      // service-owned reviewer invocation — 'dispatched', 'cancelling' OR
+      // 'uncertain' — exposed REGARDLESS of the run state: the recovery
+      // target must stay visible after the run leaves 'reviewing' (e.g.
+      // reviewing -> cancelled via the public cancel route while a reviewer
+      // call is in flight; paused; failed). Omitted when the run has no
+      // barrier-holding invocation. The field NEVER claims the remote
+      // invocation settled — a terminal run does NOT imply the external
+      // call completed (that is what the documented recovery decision is
+      // for). Additive; the session guard is unchanged and no extra
+      // secrets are exposed. The reviews' own verified state travels with
+      // the proposal-detail route (each review carries verified +
       // verifiedInvocationId).
-      reviewerInvocation:
-        run.state === 'reviewing' ? getNonTerminalReviewerInvocation(db, id) : undefined,
+      reviewerInvocation: getNonTerminalReviewerInvocation(db, id),
     };
   });
 

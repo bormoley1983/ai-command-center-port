@@ -3749,17 +3749,34 @@ describe('P1 round 3 coverage — the remaining fail-closed edges', () => {
 // ---------------------------------------------------------------------------
 
 /**
- * A REAL HTTP provider that flushes 200 response headers and then DELAYS the
+ * A REAL HTTP provider that flushes response headers and then DELAYS the
  * body indefinitely: the client's fetch resolves on headers, but the body
  * never completes — the remote may still be processing/generating. Counts
  * requests and tracks whether the handler is still active.
+ *
+ * Round 5 (P1, request 0e3cc190): the same provider serves NON-2xx statuses
+ * (`status`, default 200) — a proxy/provider can flush error headers and
+ * keep processing, so headers alone are never completion. `completeBody`
+ * writes a COMPLETE error body and ends the response (a settled
+ * observation); `destroyAfterHeaders` disconnects mid-body (a failed read).
  */
-async function startDelayedBodyProvider(options: { declaredOversize?: boolean } = {}): Promise<{
+async function startDelayedBodyProvider(
+  options: {
+    declaredOversize?: boolean;
+    /** Response status (default 200). */
+    status?: number;
+    /** When set, the COMPLETE body is written and the response ends. */
+    completeBody?: string;
+    /** Flush headers, then DESTROY the connection (a disconnect mid-body). */
+    destroyAfterHeaders?: boolean;
+  } = {},
+): Promise<{
   url: string;
   requestCount: () => number;
   stillProcessing: () => boolean;
   close: () => Promise<void>;
 }> {
+  const status = options.status ?? 200;
   let requests = 0;
   let processing = false;
   const server = createServer((req, res) => {
@@ -3770,7 +3787,7 @@ async function startDelayedBodyProvider(options: { declaredOversize?: boolean } 
       if (options.declaredOversize === true) {
         // Declare an oversized body, then flush headers + a partial chunk
         // and never complete (the client refuses BEFORE consuming).
-        res.writeHead(200, {
+        res.writeHead(status, {
           'content-type': 'application/json',
           'content-length': String(5 * 1024 * 1024),
         });
@@ -3778,9 +3795,23 @@ async function startDelayedBodyProvider(options: { declaredOversize?: boolean } 
         res.write('{"partial":');
         return;
       }
-      // Flush 200 headers — the client's fetch resolves here; the body
-      // never completes (the remote keeps "processing").
-      res.writeHead(200, { 'content-type': 'application/json' });
+      if (options.completeBody !== undefined) {
+        // A COMPLETE error/success body — the response settled.
+        res.writeHead(status, { 'content-type': 'application/json' });
+        res.end(options.completeBody);
+        return;
+      }
+      if (options.destroyAfterHeaders === true) {
+        // Flush headers, then DESTROY the connection: the client's body
+        // read fails with a network error (a disconnect, not a timeout).
+        res.writeHead(status, { 'content-type': 'application/json' });
+        res.flushHeaders();
+        res.destroy();
+        return;
+      }
+      // Flush headers (round 5: ANY status) — the client's fetch resolves
+      // here; the body never completes (the remote keeps "processing").
+      res.writeHead(status, { 'content-type': 'application/json' });
       res.flushHeaders();
     });
   });
@@ -3930,5 +3961,206 @@ describe('P1 round 4 — an interrupted response body never releases the barrier
     // The run stays usable: a fresh dispatch is allowed immediately.
     const retry = await dispatchReviewerReview(app, runId, {}, DEPS);
     expect(retry.status).toBe('completed');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// F5-1 review round 5 (REVIEW_FAILED, request 0e3cc190, P1): NON-SUCCESS
+// statuses follow the SAME bounded, cancellation-aware body-consumption rule.
+// fetch resolves on response HEADERS: a proxy or provider can flush 401/403/
+// 503 headers and keep processing or generating the response — headers alone
+// are NEVER proof of completion. An error response whose body is NOT fully
+// observed (held open until the call budget elapses, disconnected mid-body,
+// or declared-oversize refused before consumption) records DURABLE
+// UNCERTAINTY; a COMPLETELY consumed error response stays a TERMINAL provider
+// failure (the remote settled).
+// ---------------------------------------------------------------------------
+
+describe('P1 round 5 — non-success statuses: headers alone are never completion', () => {
+  /** Redirect the ROLE call to the delayed provider (the probe stays on the healthy fake). */
+  function redirectFetch(url: string): typeof fetch {
+    return (async (
+      _url: Parameters<typeof fetch>[0],
+      init: Parameters<typeof fetch>[1],
+    ): Promise<Response> => fetch(`${url}/v1/chat/completions`, init)) as unknown as typeof fetch;
+  }
+
+  it.each([401, 403, 503] as const)(
+    'an HTTP %d with the body held open is DURABLE UNCERTAINTY — no review, no state advance, redispatch conflicts',
+    async (status) => {
+      const delayed = await startDelayedBodyProvider({ status });
+      try {
+        const fake = await makeFake(reviewerResponse());
+        saveLocalSettings(fake.url); // the probe stays on the healthy fake
+        const candidate = seedReviewingRun();
+
+        // The timeout elapses DURING the error body read — headers were
+        // observed, the body never completed.
+        const result = await dispatchReviewerReview(
+          app,
+          runId,
+          {},
+          {
+            ...DEPS,
+            privateDataDir: privateDir(),
+            providerDeps: { timeoutMs: 80, fetchImpl: redirectFetch(delayed.url) },
+          },
+        );
+
+        expect(result.status).toBe('not-applied');
+        expect(result.failureCode).toBe('provider_settlement_uncertain');
+        const invocation = listReviewerInvocations(app, { runId })[0]!;
+        expect(getReviewerInvocation(app, invocation.id).status).toBe('uncertain');
+        expect(getReviewerInvocation(app, invocation.id).failureReason).toContain(
+          'response_incomplete',
+        );
+        // No review and NO state advancement: the run stays reviewing.
+        expect(getRun(app, runId)?.state).toBe('reviewing');
+        expect(listReviews(app, candidate.proposalId)).toHaveLength(0);
+        // The provider received exactly ONE request and is STILL processing
+        // (the body never completed) — the remote settlement is unobserved.
+        expect(delayed.requestCount()).toBe(1);
+        expect(delayed.stillProcessing()).toBe(true);
+        // No second provider call can start while the outcome is uncertain.
+        await expectStatus(() => dispatchReviewerReview(app, runId, {}, DEPS), 409);
+        expect(delayed.requestCount()).toBe(1);
+      } finally {
+        await delayed.close();
+      }
+    },
+  );
+
+  it('a DISCONNECT during an error body (headers flushed, connection destroyed) is DURABLE UNCERTAINTY', async () => {
+    const delayed = await startDelayedBodyProvider({ status: 503, destroyAfterHeaders: true });
+    try {
+      const fake = await makeFake(reviewerResponse());
+      saveLocalSettings(fake.url);
+      const candidate = seedReviewingRun();
+
+      // The body read fails with a NETWORK error (a disconnect, not a
+      // timeout): headers were observed, the body never completed.
+      const result = await dispatchReviewerReview(
+        app,
+        runId,
+        {},
+        {
+          ...DEPS,
+          privateDataDir: privateDir(),
+          providerDeps: { timeoutMs: 2000, fetchImpl: redirectFetch(delayed.url) },
+        },
+      );
+
+      expect(result.status).toBe('not-applied');
+      expect(result.failureCode).toBe('provider_settlement_uncertain');
+      const invocation = listReviewerInvocations(app, { runId })[0]!;
+      expect(getReviewerInvocation(app, invocation.id).status).toBe('uncertain');
+      expect(getReviewerInvocation(app, invocation.id).failureReason).toContain(
+        'response_incomplete',
+      );
+      expect(getRun(app, runId)?.state).toBe('reviewing');
+      expect(listReviews(app, candidate.proposalId)).toHaveLength(0);
+      expect(delayed.requestCount()).toBe(1);
+      // No second provider call while the outcome is uncertain.
+      await expectStatus(() => dispatchReviewerReview(app, runId, {}, DEPS), 409);
+      expect(delayed.requestCount()).toBe(1);
+    } finally {
+      await delayed.close();
+    }
+  });
+
+  it('a DECLARED-oversize NON-2xx body (refused BEFORE consumption) is DURABLE UNCERTAINTY', async () => {
+    const delayed = await startDelayedBodyProvider({ status: 503, declaredOversize: true });
+    try {
+      const fake = await makeFake(reviewerResponse());
+      saveLocalSettings(fake.url);
+      const candidate = seedReviewingRun();
+
+      const result = await dispatchReviewerReview(
+        app,
+        runId,
+        {},
+        {
+          ...DEPS,
+          privateDataDir: privateDir(),
+          providerDeps: { timeoutMs: 500, fetchImpl: redirectFetch(delayed.url) },
+        },
+      );
+
+      expect(result.status).toBe('not-applied');
+      expect(result.failureCode).toBe('provider_settlement_uncertain');
+      const invocation = listReviewerInvocations(app, { runId })[0]!;
+      expect(getReviewerInvocation(app, invocation.id).status).toBe('uncertain');
+      expect(getReviewerInvocation(app, invocation.id).failureReason).toContain(
+        'response_incomplete',
+      );
+      expect(getRun(app, runId)?.state).toBe('reviewing');
+      expect(listReviews(app, candidate.proposalId)).toHaveLength(0);
+      // The oversized error body was refused before consumption — the remote
+      // may still be generating it: exactly ONE request, no second call.
+      expect(delayed.requestCount()).toBe(1);
+      expect(delayed.stillProcessing()).toBe(true);
+      await expectStatus(() => dispatchReviewerReview(app, runId, {}, DEPS), 409);
+      expect(delayed.requestCount()).toBe(1);
+    } finally {
+      await delayed.close();
+    }
+  });
+
+  it('a COMPLETE non-2xx error body stays a TERMINAL provider failure (the remote settled) — a fresh dispatch is allowed', async () => {
+    const delayed = await startDelayedBodyProvider({
+      status: 503,
+      completeBody: 'service unavailable',
+    });
+    try {
+      const fake = await makeFake(reviewerResponse());
+      saveLocalSettings(fake.url);
+      seedReviewingRun();
+
+      // The 503 error body was FULLY consumed: the request completed at the
+      // protocol level — terminal provider failure, never uncertainty.
+      const result = await dispatchReviewerReview(
+        app,
+        runId,
+        {},
+        { ...DEPS, providerDeps: { fetchImpl: redirectFetch(delayed.url) } },
+      );
+
+      expect(result.status).toBe('failed');
+      expect(result.invocation.status).toBe('failed');
+      expect(result.failureCode).toBe('provider_error');
+      expect(result.invocation.failureReason).toContain('HTTP 503');
+      expect(delayed.requestCount()).toBe(1);
+      // The run stays usable: a fresh dispatch is allowed immediately.
+      const retry = await dispatchReviewerReview(app, runId, {}, DEPS);
+      expect(retry.status).toBe('completed');
+    } finally {
+      await delayed.close();
+    }
+  });
+
+  it('a COMPLETE auth-error body stays the TERMINAL auth provider failure (not uncertainty)', async () => {
+    const delayed = await startDelayedBodyProvider({ status: 401, completeBody: 'denied' });
+    try {
+      const fake = await makeFake(reviewerResponse());
+      saveLocalSettings(fake.url);
+      seedReviewingRun();
+
+      const result = await dispatchReviewerReview(
+        app,
+        runId,
+        {},
+        { ...DEPS, providerDeps: { fetchImpl: redirectFetch(delayed.url) } },
+      );
+
+      expect(result.status).toBe('failed');
+      expect(result.invocation.status).toBe('failed');
+      expect(result.failureCode).toBe('provider_error');
+      expect(result.invocation.failureReason).toContain('authentication failed');
+      // The run stays usable: a fresh dispatch is allowed immediately.
+      const retry = await dispatchReviewerReview(app, runId, {}, DEPS);
+      expect(retry.status).toBe('completed');
+    } finally {
+      await delayed.close();
+    }
   });
 });
