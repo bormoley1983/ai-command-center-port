@@ -347,6 +347,33 @@ infrastructure outages.
         format:check PASS; test 1575 passed | 1 skipped; coverage all 101
         production modules ≥90% (per module); e2e (chromium) see the review
         request.
+      - **Review round 3** (request `97a8997d`, reviewer Codex `t20`) →
+        **REVIEW_FAILED** (1×P2 — a direct consequence of the round-2 P1 /
+        P2-b fixes); the reviewer ACCEPTED the round-2 P1 in-transaction
+        binding check, the apply-gate drift tests, the discriminated barrier
+        handling, the discovery disposition and the documented slice-4
+        recovery checkpoint. Remediated TDD in this commit:
+        - **P2 — the expected claim-time binding refusal escaped the batch
+          guard**: the round-2 P1 in-claim binding validation raised a PLAIN
+          `WorkspaceError` 409, which the round-2 P2-b guard (discriminating
+          ONLY `ReviewerInvocationBarrierError`) let escape — stranding the
+          schedule row `dispatched`, leaving the run `reviewing` with no
+          actionable pause and skipping the remaining due rows. Fix: the
+          refusal now raises the DISCRIMINATED `ReviewerRetryBindingError`
+          (a WorkspaceError-409 subclass with a `retryBindingRefusal`
+          marker); the batch guard handles it by atomically expiring the
+          schedule AND pausing the run if it still owns the outage (a
+          concurrently CANCELLED row is preserved terminal; unrelated errors
+          still propagate). Regressions: a settings save AND a candidate
+          change injected immediately before the atomic claim (the TOCTOU
+          boundary — there is no natural yield between the preflight and the
+          claim, so a pass-through claim mock places the drift there) settle
+          the row AND pause, with zero proposal sends, no retry invocation
+          and the batch continuing to a second due row.
+      - Gates at the round-3 remediation head: typecheck/lint/build/
+        format:check PASS; test 1577 passed | 1 skipped; coverage all 101
+        production modules ≥90% (per module); e2e (chromium) see the review
+        request.
 - [ ] **Slice 3**: dispatch integration (schedule a retry on a RETRYABLE
       failure — `provider_transient`/transmission/`probe_error`; leave state
       on a non-retryable failure) + ordered fallback to the next eligible

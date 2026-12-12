@@ -35,6 +35,35 @@ export class ReviewerInvocationBarrierError extends WorkspaceError {
 }
 
 /**
+ * Round-3 P2 (F5-3 review request 97a8997d, verdict on d954ea3): the
+ * DISCRIMINATED expected-claim-BINDING refusal. The F5-1 invocation claim
+ * raises this when a retry re-dispatch's EXPECTED binding (the schedule's
+ * claim-time settings revision + resolved route identity + proposal identity)
+ * no longer matches the CURRENT settings/route/candidate read under the
+ * claim's OWN write transaction — i.e. the settings or the run candidate
+ * drifted between the scheduler's preflight rechecks and the atomic claim.
+ *
+ * This is a PRE-TRANSMISSION refusal (nothing was transmitted, no invocation
+ * was created) and an ORDINARY, FULLY-CLASSIFIED policy rejection during a
+ * live pass — NOT the single-active barrier. It is therefore a distinct
+ * error KIND so the reviewer retry scheduler's batch guard can handle it by
+ * atomically expiring the schedule AND pausing the run if it still owns the
+ * outage (the D3 reviewer_outage pause), instead of letting a plain 409
+ * escape the guard — which would strand the row `dispatched`, leave the run
+ * reviewing with no actionable pause, and skip unrelated due rows. It stays
+ * a subclass of the plain conflict error, so every existing
+ * `instanceof WorkspaceError` / statusCode-409 path keeps working.
+ */
+export class ReviewerRetryBindingError extends WorkspaceError {
+  /** Discriminator: this 409 is the expected claim-time binding refusal. */
+  readonly retryBindingRefusal = true;
+  constructor(reason: string) {
+    super(409, reason);
+    this.name = 'ReviewerRetryBindingError';
+  }
+}
+
+/**
  * The durable-uncertainty refusal (F5-1 review round 3, P1): an invocation
  * whose LOCAL settlement does not establish that the REMOTE provider stopped
  * processing (local abort/timeout, or an owner process that no longer exists)
