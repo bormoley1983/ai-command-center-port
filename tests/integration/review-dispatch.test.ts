@@ -4164,3 +4164,88 @@ describe('P1 round 5 — non-success statuses: headers alone are never completio
     }
   });
 });
+
+// ---------------------------------------------------------------------------
+// F5-1 review round 6 (REVIEW_FAILED, request 2438ae56, P2): the response
+// byte bound is enforced DURING consumption by a shared byte-counting
+// streaming reader. A streamed non-2xx body without Content-Length crossing
+// the cap WHILE STILL OPEN fails closed as 'response_incomplete' (durable
+// uncertainty; the single-active barrier holds) — the cap-crossing is
+// classified, not a read failure at the call budget. The old text() path
+// buffered the whole body and only settled at the timeout.
+// ---------------------------------------------------------------------------
+
+describe('P2 round 6 — the byte bound is enforced during consumption', () => {
+  it('a streamed 503 without Content-Length crossing the cap while the provider holds the connection open is DURABLE UNCERTAINTY (cap-crossing classification) — the barrier holds', async () => {
+    // A real HTTP provider streaming 5 x 1 MiB chunks (5 MiB > the 4 MiB
+    // cap) with CHUNKED encoding (no Content-Length), then HOLDING the
+    // connection open (the body never ends; the remote keeps processing).
+    let written = 0;
+    let processing = false;
+    const provider = createServer((req, res) => {
+      res.on('error', () => {});
+      req.on('data', () => {});
+      req.on('end', () => {
+        processing = true;
+        res.writeHead(503, { 'content-type': 'application/octet-stream' });
+        for (let index = 0; index < 5; index += 1) {
+          res.write(Buffer.alloc(1024 * 1024, 120));
+          written += 1;
+        }
+        // holdOpen: the connection stays open; the body never ends.
+      });
+    });
+    await new Promise<void>((resolve): void => {
+      provider.listen(0, '127.0.0.1', resolve);
+    });
+    const url = `http://127.0.0.1:${String((provider.address() as { port: number }).port)}`;
+    try {
+      const fake = await makeFake(reviewerResponse());
+      saveLocalSettings(fake.url); // the probe stays on the healthy fake
+      const candidate = seedReviewingRun();
+
+      const result = await dispatchReviewerReview(
+        app,
+        runId,
+        {},
+        {
+          ...DEPS,
+          privateDataDir: privateDir(),
+          providerDeps: {
+            timeoutMs: 5000,
+            fetchImpl: (async (
+              _url: Parameters<typeof fetch>[0],
+              init: Parameters<typeof fetch>[1],
+            ): Promise<Response> =>
+              fetch(`${url}/v1/chat/completions`, init)) as unknown as typeof fetch,
+          },
+        },
+      );
+
+      expect(result.status).toBe('not-applied');
+      expect(result.failureCode).toBe('provider_settlement_uncertain');
+      const invocation = listReviewerInvocations(app, { runId })[0]!;
+      expect(getReviewerInvocation(app, invocation.id).status).toBe('uncertain');
+      // The CAP CROSSING is the classified cause (not a read failure at the
+      // call budget — the old text() path waited the full budget).
+      expect(getReviewerInvocation(app, invocation.id).failureReason).toContain('exceeds the');
+      expect(getReviewerInvocation(app, invocation.id).failureReason).toContain(
+        'response_incomplete',
+      );
+      // No review, no state advancement; the provider is STILL processing
+      // (holding the open connection) — the remote outcome is unconfirmed.
+      expect(getRun(app, runId)?.state).toBe('reviewing');
+      expect(listReviews(app, candidate.proposalId)).toHaveLength(0);
+      expect(processing).toBe(true);
+      expect(written).toBe(5);
+      // The barrier holds: no second provider call while uncertain.
+      await expectStatus(() => dispatchReviewerReview(app, runId, {}, DEPS), 409);
+      expect(written).toBe(5);
+    } finally {
+      provider.closeAllConnections();
+      await new Promise<void>((resolve, reject) => {
+        provider.close((error) => (error === undefined ? resolve() : reject(error)));
+      });
+    }
+  });
+});

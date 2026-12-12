@@ -10,6 +10,7 @@
  * payload bounds and credential isolation.
  */
 import { afterEach, describe, expect, it } from 'vitest';
+import { createServer } from 'node:http';
 import { startLitellmFake, type LitellmFake } from '../../src/server/provider/fake.js';
 import { callRole, roleCallFailureKind } from '../../src/server/provider/client.js';
 import { LITELLM_KEY_ENV_NAME, type ProviderSettings } from '../../src/server/provider/settings.js';
@@ -256,16 +257,16 @@ describe('callRole provider failures (typed 502s)', () => {
   });
 
   it('maps an unreadable response body to a provider failure', async () => {
-    // A response whose text() rejects: the client cannot read it.
+    // A response whose BODY stream fails: the client cannot read it.
     const fetchImpl = (async () =>
-      ({
-        ok: true,
-        status: 200,
-        headers: { get: () => null },
-        text: async () => {
-          throw new Error('stream destroyed');
-        },
-      }) as unknown as Response) as unknown as typeof fetch;
+      new Response(
+        new ReadableStream<Uint8Array>({
+          start(controller): void {
+            controller.error(new Error('stream destroyed'));
+          },
+        }),
+        { status: 200 },
+      )) as unknown as typeof fetch;
     await expectCallError(
       callRole(
         settings('https://example.invalid'),
@@ -278,16 +279,22 @@ describe('callRole provider failures (typed 502s)', () => {
     );
   });
 
-  it('maps an over-bounds body WITHOUT a declared content-length', async () => {
-    // No content-length header: the size check falls to the text bound.
+  it('fails closed (response_incomplete) when a STREAMED body crosses the bound BEFORE end-of-body (no declared content-length)', async () => {
+    // Round 6 (P2): no content-length header — the BYTE bound is enforced
+    // DURING consumption by the streaming reader: the limit is reached
+    // before end-of-body, the local stream is closed, and the outcome is
+    // 'response_incomplete' (durable uncertainty) — never unbounded
+    // buffering of an over-cap body.
     const fetchImpl = (async () =>
-      ({
-        ok: true,
-        status: 200,
-        headers: { get: () => null },
-        text: async () => 'x'.repeat(5 * 1024 * 1024),
-      }) as unknown as Response) as unknown as typeof fetch;
-    await expectCallError(
+      new Response(
+        new ReadableStream<Uint8Array>({
+          pull(controller): void {
+            controller.enqueue(new Uint8Array(1024 * 1024).fill(120));
+          },
+        }),
+        { status: 200 },
+      )) as unknown as typeof fetch;
+    const error = await expectCallError(
       callRole(
         settings('https://example.invalid'),
         'coordinator',
@@ -295,8 +302,9 @@ describe('callRole provider failures (typed 502s)', () => {
         { fetchImpl },
       ),
       400,
-      'bound',
+      'exceeds the',
     );
+    expect(roleCallFailureKind(error)).toBe('response_incomplete');
   });
 
   it('maps an HTTP error status', async () => {
@@ -550,14 +558,14 @@ describe('roleCallFailureKind — incomplete response bodies (F5-1 review round 
         { messages: MESSAGES },
         {
           fetchImpl: (async () =>
-            ({
-              status: 200,
-              ok: true,
-              headers: new Headers({ 'content-type': 'application/json' }),
-              text: async () => {
-                throw new Error('body read failed');
-              },
-            }) as unknown as Response) as unknown as typeof fetch,
+            new Response(
+              new ReadableStream<Uint8Array>({
+                start(controller): void {
+                  controller.error(new Error('body read failed'));
+                },
+              }),
+              { status: 200 },
+            )) as unknown as typeof fetch,
         },
       ),
       502,
@@ -625,14 +633,14 @@ describe('roleCallFailureKind — non-2xx incomplete bodies (F5-1 review round 5
         { messages: MESSAGES },
         {
           fetchImpl: (async () =>
-            ({
-              status: 503,
-              ok: false,
-              headers: new Headers({ 'content-type': 'application/json' }),
-              text: async () => {
-                throw new Error('body read failed');
-              },
-            }) as unknown as Response) as unknown as typeof fetch,
+            new Response(
+              new ReadableStream<Uint8Array>({
+                start(controller): void {
+                  controller.error(new Error('body read failed'));
+                },
+              }),
+              { status: 503 },
+            )) as unknown as typeof fetch,
         },
       ),
       502,
@@ -651,14 +659,14 @@ describe('roleCallFailureKind — non-2xx incomplete bodies (F5-1 review round 5
         { messages: MESSAGES },
         {
           fetchImpl: (async () =>
-            ({
-              status: 401,
-              ok: false,
-              headers: new Headers({ 'content-type': 'application/json' }),
-              text: async () => {
-                throw new Error('body read failed');
-              },
-            }) as unknown as Response) as unknown as typeof fetch,
+            new Response(
+              new ReadableStream<Uint8Array>({
+                start(controller): void {
+                  controller.error(new Error('body read failed'));
+                },
+              }),
+              { status: 401 },
+            )) as unknown as typeof fetch,
         },
       ),
       502,
@@ -704,5 +712,171 @@ describe('roleCallFailureKind — non-2xx incomplete bodies (F5-1 review round 5
       '403',
     );
     expect(roleCallFailureKind(error)).toBeUndefined();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// F5-1 review round 6 (REVIEW_FAILED, request 2438ae56, P2): the response
+// bound is enforced DURING consumption by a shared byte-counting streaming
+// reader. The old response.text() path buffered the whole body before any
+// size check and compared a UTF-16 code-unit length against a BYTE cap: a
+// streamed non-2xx body without Content-Length could exceed the cap while
+// the request was still open (memory grew throughout the window), and a
+// multibyte body could exceed the cap in bytes while staying under it in
+// code units. The cap is now crossed-checked per chunk: the local stream is
+// closed and the outcome is 'response_incomplete' (durable uncertainty)
+// BEFORE end-of-body — for ANY status.
+// ---------------------------------------------------------------------------
+
+/**
+ * A REAL HTTP provider streaming a body with CHUNKED encoding (NO
+ * Content-Length header): the given chunks are written in order; with
+ * `holdOpen` the connection is then HELD OPEN (the remote keeps
+ * "processing" and the body never ends). Tracks chunks written and whether
+ * the handler is active. Response errors (the client cancelling mid-stream)
+ * are swallowed — they are the expected early-close signal.
+ */
+async function startStreamedProvider(options: {
+  status: number;
+  chunks: Buffer[];
+  holdOpen?: boolean;
+}): Promise<{
+  url: string;
+  chunksWritten: () => number;
+  stillProcessing: () => boolean;
+  close: () => Promise<void>;
+}> {
+  let written = 0;
+  let processing = false;
+  const server = createServer((req, res) => {
+    res.on('error', () => {});
+    req.on('data', () => {});
+    req.on('end', () => {
+      processing = true;
+      // Chunked transfer-encoding: NO Content-Length is declared.
+      res.writeHead(options.status, { 'content-type': 'application/octet-stream' });
+      for (const chunk of options.chunks) {
+        res.write(chunk);
+        written += 1;
+      }
+      if (options.holdOpen !== true) {
+        res.end();
+      }
+    });
+  });
+  await new Promise<void>((resolve): void => {
+    server.listen(0, '127.0.0.1', resolve);
+  });
+  const address = server.address() as { port: number };
+  return {
+    url: `http://127.0.0.1:${String(address.port)}`,
+    chunksWritten: () => written,
+    stillProcessing: () => processing,
+    close: async (): Promise<void> => {
+      server.closeAllConnections();
+      await new Promise<void>((resolve, reject) => {
+        server.close((error) => (error === undefined ? resolve() : reject(error)));
+      });
+    },
+  };
+}
+
+describe('response byte bound enforced during consumption (F5-1 review round 6, P2)', () => {
+  it('a STREAMED non-2xx body without Content-Length crossing the cap WHILE STILL OPEN fails closed as response_incomplete — before end-of-body, not at the timeout', async () => {
+    // 5 x 1 MiB chunks (5 MiB > the 4 MiB cap), chunked (no Content-Length),
+    // then the connection is HELD OPEN — the remote keeps processing and the
+    // body never ends. The old text() path buffered the whole body and only
+    // settled at the call budget; the streaming byte reader fails closed the
+    // moment the cap is crossed (the local stream is closed, the outcome is
+    // marked incomplete — the remote outcome is genuinely unconfirmed).
+    const provider = await startStreamedProvider({
+      status: 503,
+      chunks: Array.from({ length: 5 }, () => Buffer.alloc(1024 * 1024, 120)),
+      holdOpen: true,
+    });
+    try {
+      const started = Date.now();
+      const error = await expectCallError(
+        callRole(
+          settings(provider.url),
+          'coordinator',
+          { messages: MESSAGES },
+          { timeoutMs: 5000 },
+        ),
+        400,
+        'exceeds the',
+      );
+      const elapsed = Date.now() - started;
+      expect(roleCallFailureKind(error)).toBe('response_incomplete');
+      // The provider received the request and is STILL processing (holding
+      // the open connection) — the remote outcome is unconfirmed.
+      expect(provider.stillProcessing()).toBe(true);
+      expect(provider.chunksWritten()).toBe(5);
+      // The call failed closed on the CAP CROSSING — it did NOT wait for the
+      // end-of-body or the call budget (the old path waited the full budget).
+      expect(elapsed).toBeLessThan(4500);
+    } finally {
+      await provider.close();
+    }
+  });
+
+  it('a MULTIBYTE body over the byte cap fails closed even though its code-unit count is under it', async () => {
+    // 1,500,000 '€' characters: 1,500,000 UTF-16 code units (UNDER the
+    // 4,194,304 cap) but 4,500,000 UTF-8 bytes (OVER the cap). The old check
+    // compared the JavaScript string length (code units) against the BYTE cap
+    // and ACCEPTED this body (the reviewer's fixture: a 6,291,456-byte body
+    // decoded to 3,145,728 code units and returned the terminal 503). The
+    // byte-counting reader fails closed on BYTES for any status.
+    const body = '\u20ac'.repeat(1_500_000);
+    expect(body.length).toBe(1_500_000); // under the cap in code units
+    expect(Buffer.byteLength(body, 'utf8')).toBe(4_500_000); // over the cap in bytes
+    const bytes = Buffer.from(body, 'utf8');
+    const chunkSize = 512 * 1024;
+    const chunks: Buffer[] = [];
+    for (let offset = 0; offset < bytes.length; offset += chunkSize) {
+      chunks.push(bytes.subarray(offset, offset + chunkSize));
+    }
+    const provider = await startStreamedProvider({ status: 503, chunks });
+    try {
+      const error = await expectCallError(
+        callRole(
+          settings(provider.url),
+          'coordinator',
+          { messages: MESSAGES },
+          { timeoutMs: 5000 },
+        ),
+        400,
+        'exceeds the',
+      );
+      expect(roleCallFailureKind(error)).toBe('response_incomplete');
+    } finally {
+      await provider.close();
+    }
+  });
+
+  it('a within-bound MULTIBYTE body is decoded correctly across chunk edges (no byte/count drift for valid bodies)', async () => {
+    // A valid multibyte completion split across chunk boundaries must decode
+    // to the exact content (the streaming reader's decode path).
+    const payload = JSON.stringify({
+      choices: [{ message: { role: 'assistant', content: '€èé日\u00e9€'.repeat(100) } }],
+    });
+    const bytes = Buffer.from(payload, 'utf8');
+    // Split into irregular chunks (odd sizes straddle multibyte boundaries).
+    const chunks: Buffer[] = [];
+    for (let offset = 0; offset < bytes.length; offset += 7) {
+      chunks.push(bytes.subarray(offset, offset + 7));
+    }
+    const provider = await startStreamedProvider({ status: 200, chunks });
+    try {
+      const result = await callRole(
+        settings(provider.url),
+        'coordinator',
+        { messages: MESSAGES },
+        { timeoutMs: 5000 },
+      );
+      expect(result.content).toBe('€èé日\u00e9€'.repeat(100));
+    } finally {
+      await provider.close();
+    }
   });
 });
