@@ -1,0 +1,188 @@
+# F5-3 — Reviewer outages, retries and fallback
+
+Status: **scopped + design settled; implementation in progress** (PR #19,
+branch `feat/f5-0-baseline-contracts`). Prerequisites met: F5-1
+(reviewer-approved at `effcec2`) and F5-2 (reviewer-approved at `3b95845`).
+
+Authoritative sources: [f5-development-plan.md](../first-deliverable-pack/f5-development-plan.md)
+(section "F5-3 — Outages, retries and fallback"), [ADR 0008](../decisions/0008-review-cycle-and-outage-configuration.md)
+(reviewer-outage configuration semantics — accepted), the technical
+specification's reviewer-outage section, and the [F5-0 baseline
+inventory](f5-0-baseline-inventory.md) (gap G7, section 7 fixtures, the
+deferred storage decision).
+
+## Scope
+
+When a service-owned reviewer invocation FAILS with a retryable provider
+outage (connection failure, timeout, 5xx, incomplete transmission — NOT a
+reviewer finding, NOT a malformed-response/capability/stale/cancelled
+failure), F5-3:
+
+1. **Persists retry timing + attempt identity + an actionable pause reason**
+   so scheduling survives restart and is fake-clock testable.
+2. **Applies the agreed retry window** — retries at 5, 15 and 30 seconds
+   after the first failure (ADR 0008 shipped defaults; the window and each
+   delay are CONFIGURABLE) — then a **fallback attempt at 60 seconds**.
+3. **Falls back ONLY to the configured eligible reviewer** — the ordered
+   permitted reviewer alternatives already modeled in provider settings
+   (`reviewerAlternatives`). The service NEVER silently switches
+   destination: each candidate route is RE-CHECKED against policy (role
+   route, local/cloud classification, operator confirmation, local-only
+   policy where requested) at dispatch.
+4. **Leaves an ACTIONABLE PAUSE with the reason** when the fallback is
+   impermissible or exhausted — never a silent continue.
+5. **Keeps outage backoff separate from active time** (F5-4 metrics consume
+   this; the schedule persists the interval boundaries).
+6. **Cancellation stops future retries and prevents a late response from
+   advancing state**; at most ONE active invocation per role (F5-1 already
+   enforces the single-active index); policy + proposal identity are
+   rechecked at dispatch AND completion.
+7. **Handles restart + ambiguous provider outcomes under the replay-safe
+   rules** (spec §"restart"): a persisted retry schedule resumes after
+   restart; an uncertain in-flight effect pauses with its evidence rather
+   than being replayed blindly (F5-1's `provider_settlement_uncertain` /
+   `response_incomplete` durable-uncertainty path is preserved).
+8. **Reports provider failure separately from reviewer findings and from an
+   unverified claim** (F5-1 response contract) — the retry/fallback path
+   never conflates an outage with a review outcome.
+9. **Introduces NO local runtime or usage quota** (spec + ADR 0008): local
+   role invocations keep no default runtime/token/cost quota; review-cycle
+   limits, connection failures, payload bounds and explicit cancellation
+   remain the enforceable bounds.
+
+Out of scope (later deliverables): F5-4 metrics projections that CONSUME
+the outage intervals (F5-3 only persists them); F5-5 retention of the
+retry records; F6 crash reconciliation beyond the replay-safe pause.
+
+## Design decisions
+
+### D1 — Retry/fallback settings persist in the SERVICE-WIDE provider settings singleton
+
+ADR 0008 deferred "service-wide provider settings vs per-project override"
+to F5-3. **Decision: service-wide provider settings singleton.** Rationale:
+the fallback DESTINATIONS (`reviewerAlternatives`, `roleOverrides`,
+`models`, `endpoint`) already live in the single revisioned provider
+settings document; the retry window is a global configuration concern ("use
+a configurable retry window" — one window, not per-project); and per-project
+overrides would add a second source of truth for eligibility without a
+spec requirement. The retry/fallback config is added to the provider
+settings document (shipped defaults: retry delays `[5, 15, 30]` seconds,
+fallback delay `60` seconds, recorded as spec-proposed per ADR 0008). This
+does NOT change the ADR 0008 defaults or eligibility rules.
+
+### D2 — Persisted retry schedule + a `processDueRetries(app, now, deps)` scheduler core
+
+Retries are persisted (ADR 0008: "attempt identity, next-attempt time …
+survive restart and are testable with a fake clock"). A new migration adds a
+`reviewer_retry_schedule` table:
+
+- `id`, `run_id`, `proposal_id`, `proposal_digest`, `plan_revision_id`,
+  `role`, `failed_invocation_id` (the F5-1 invocation that failed),
+  `attempt_number` (1-based: 1→retry@+5s, 2→retry@+15s, 3→retry@+30s,
+  then fallback), `phase` (`retry` | `fallback`), `route_alias`/`route_model`
+  (the destination for THIS scheduled attempt — same route for a retry, the
+  next eligible alternative for a fallback), `next_attempt_at` (epoch ms),
+  `status` (`scheduled` | `dispatched` | `settled` | `cancelled` | `expired`),
+  `created_at`, `updated_at`, `settled_at`.
+- A partial unique index enforces ONE pending schedule per (run, role) —
+  the single-active-invocation invariant extended to the schedule.
+
+`processDueRetries(app, now, deps)` is the scheduler core: it selects
+`scheduled` rows with `next_attempt_at <= now`, rechecks policy + proposal
+identity at dispatch (D3), claims a NEW F5-1 reviewer invocation for the
+scheduled route, dispatches the reviewer, and settles the schedule row
+(`settled`/`expired`/`cancelled`) atomically with the outcome. The
+PRODUCTION scheduler ticks `processDueRetries` on an interval and once at
+startup (restart resumes the persisted schedule); TESTS drive it with an
+advancable fake clock (advance time → call `processDueRetries`), never real
+timers. This keeps scheduling deterministic and restart-safe.
+
+### D3 — Retryable-vs-terminal failure classification + policy recheck at dispatch
+
+F5-1 already classifies invocation failures by `failure_code`. F5-3 retries
+ONLY the retryable INFRASTRUCTURE outages: `provider_error` (connection /
+timeout / 5xx), `transmission`-class codes, and `probe_error` — NOT
+`stale`, `stale_candidate`, `capability_denied`, `cancelled_during_call`,
+`provider_settlement_uncertain` (durable uncertainty pauses, never blind
+replay), or a gate rejection. A non-retryable failure leaves the run in its
+existing F5-1/F5-2 state (no retry scheduled). At each scheduled dispatch
+AND at completion, the route is rechecked against policy (role route
+permitted, classification, operator confirmation, local-only where
+requested) and the proposal identity (run/proposal/digest/plan revision) —
+a route that became impermissible or a proposal that moved on converts the
+scheduled attempt into the ACTIONABLE PAUSE (D4), never a silent switch.
+
+### D4 — Ordered fallback + actionable pause
+
+After the retry window is exhausted (attempts 1–3 failed), a FALLBACK
+schedule (`phase='fallback'`, `next_attempt_at = last_failure + 60s`)
+targets the NEXT configured eligible reviewer alternative in
+`reviewerAlternatives` order. Each fallback candidate is policy-rechecked
+(D3). If NO eligible alternative remains, or the fallback itself is
+impermissible, the run pauses with an ACTIONABLE reason (the existing
+`reviewing -> paused` fail-closed edge + a `reviewer_outage` flow issue
+reusing the F5-2 `flow_issues` table, type `reviewer_outage`) — the pause
+carries the attempt history + the reason, never a silent continue or a
+silent destination switch.
+
+### D5 — Cancellation + late responses
+
+User cancellation (the existing `POST /runs/:id/cancel` boundary, F5-0
+inventory line 56 "F5-3 cancellation boundary") marks pending schedule rows
+`cancelled` and cancels any `dispatched` invocation (F5-1
+`cancelReviewerInvocation`). A late response from a cancelled/lapsed
+invocation CANNOT advance state (F5-1's stale/cancelled gates already refuse
+terminal-invocation writes; F5-3 preserves this and ensures a cancelled
+schedule never dispatches). One active invocation per role is preserved
+through the schedule (the partial unique index + F5-1's single-active
+index).
+
+### D6 — No silent quota; provider failure ≠ findings
+
+The retry/fallback path introduces NO runtime/token/cost quota (spec +
+ADR 0008). Provider failure is recorded as an invocation FAILURE
+(`failure_code`), never as a reviewer finding or an unverified claim (F5-1
+response contract); the retry/fallback machinery only ever reacts to
+infrastructure outages.
+
+## Acceptance mapping (plan F5-3 acceptance tests)
+
+| Acceptance test | Coverage |
+| --- | --- |
+| fake-clock scheduling and exhaustion | `processDueRetries` driven by an advancable fake clock: retries fire at +5/+15/+30s, exhaustion after attempt 3 → fallback scheduled |
+| permitted and forbidden fallback | fallback to an eligible alternative dispatches; an impermissible alternative (policy recheck) is refused → actionable pause, no silent switch |
+| local-only denial | a local-only task policy denies a cloud alternative → the fallback is impermissible → actionable pause |
+| cancellation at each boundary | cancel before a retry fires (schedule cancelled, never dispatches); cancel mid-dispatch (invocation cancelled, late response refused) |
+| late responses | a late/late-settling response from a cancelled or superseded invocation cannot advance state (F5-1 gates preserved) |
+| restart | a persisted `scheduled` row survives a restart; the startup tick resumes it (fake-clock) |
+| duplicate triggers | duplicate retry triggers / concurrent `processDueRetries` do not double-dispatch (single-active index + atomic settle) |
+| provider failure distinguished from findings | an outage is an invocation FAILURE (retry/fallback), never a finding or unverified claim; a reviewer `changes_requested` is NOT retried |
+| no local runtime/usage quota silently introduced | no quota field/gate added; review-cycle limits + payload bounds + cancellation remain the only bounds |
+
+## Implementation plan (TDD, red-green)
+
+1. **Migration v19** (`reviewer_retry_schedule` + the partial unique index)
+   + the `flow_issues` type vocabulary already open (no new CHECK — F5-2
+   left `type` CHECK-free for exactly this).
+2. **Provider settings**: add the retry/fallback config (defaults
+   `[5,15,30]` + `60`) to the settings schema + a typed reader.
+3. **Retry-schedule store** (`src/server/review/retry-schedule.ts`):
+   schedule/claim/settle/cancel + `processDueRetries`.
+4. **Dispatch integration**: on a retryable `failReviewerInvocation`,
+   schedule the retry/fallback; on a non-retryable failure, leave state.
+5. **Cancellation integration**: cancel pending schedules + late-response
+   refusal.
+6. **Restart**: the startup tick resumes the persisted schedule.
+7. **Fake-clock fixture** (F5-0 section 7: an advancable clock shared with
+   F5-2/F5-4).
+8. **Acceptance tests** per the mapping above; gates (typecheck/lint/build/
+   format/test/coverage ≥90% per module/e2e).
+
+## Status
+
+- [x] Scope + design decisions settled (this record).
+- [ ] Migration v19 + provider-settings retry config.
+- [ ] Retry-schedule store + `processDueRetries`.
+- [ ] Dispatch + cancellation + restart integration.
+- [ ] Fake-clock fixture + acceptance tests.
+- [ ] Gates + reviewer request.
