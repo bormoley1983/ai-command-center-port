@@ -374,6 +374,38 @@ infrastructure outages.
         format:check PASS; test 1577 passed | 1 skipped; coverage all 101
         production modules ≥90% (per module); e2e (chromium) see the review
         request.
+      - **Review round 4** (request `101200a7`, reviewer Codex `t20`) →
+        **REVIEW_FAILED** (1×P2 — the remainder of the round-3 P2 at the
+        dispatch's EARLY gates); the reviewer CONFIRMED the round-3 fix (the
+        typed refusal correctly handles settings/candidate drift detected
+        inside the claim; both pass-through claim tests verified) and
+        accepted the Hermes gate evidence. Remediated TDD in this commit:
+        - **P2 — expected drift could still escape BEFORE the typed claim
+          check**: a local-only retry passed the scheduler's preflight on
+          local settings; a settings save landing after that read but before
+          the dispatch's own settings read made the dispatch's EARLY gates
+          throw PLAIN errors (settings removed → `providerNotConfiguredError`
+          at dispatch.ts:926; local-only denial → `localOnlyDenialError` at
+          dispatch.ts:932) which the discriminating batch guard let escape —
+          stranding the row `dispatched`, leaving the run `reviewing` with no
+          actionable pause and skipping the remaining due rows (the claim-
+          injection regressions could not catch this: they inject drift AFTER
+          both early gates). Fix: for an EXPECTED-BINDING retry, both early
+          gates now raise the SAME typed `ReviewerRetryBindingError` the
+          claim raises, so the batch guard settles the row AND pauses
+          actionably (a MANUAL dispatch keeps its existing typed errors;
+          unexpected failures still propagate). Regressions: a pass-through
+          settings mock places the drift exactly in the preflight → dispatch-
+          read window; the local-only case (the reviewer route moves to cloud
+          at a new revision) AND the settings-removal case each verify zero
+          proposal sends, no retry invocation, an expired schedule, the
+          persisted `reviewer_outage` pause, and the batch continuing to a
+          second due row. RED verified first (both tests fail at HEAD with
+          the plain errors escaping the guard), then GREEN with the fix.
+      - Gates at the round-4 remediation head: typecheck/lint/build/
+        format:check PASS; test 1579 passed | 1 skipped (75 files); coverage
+        all 101 production modules ≥90% (per module); e2e (chromium) see the
+        review request.
 - [ ] **Slice 3**: dispatch integration (schedule a retry on a RETRYABLE
       failure — `provider_transient`/transmission/`probe_error`; leave state
       on a non-retryable failure) + ordered fallback to the next eligible

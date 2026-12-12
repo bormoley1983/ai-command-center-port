@@ -38,6 +38,7 @@ import {
   loadProviderSettings,
   saveProviderSettings,
   type ModelRoute,
+  type ProviderSettings,
 } from '../../src/server/provider/settings.js';
 import { startLitellmFake, type LitellmFake } from '../../src/server/provider/fake.js';
 import { REVIEW_RESPONSE_SCHEMA_VERSION } from '../../src/server/review/response.js';
@@ -130,6 +131,41 @@ vi.mock('../../src/server/review/invocations.js', async (importOriginal) => {
         );
       },
     ),
+  };
+});
+
+// Pass-through mock (round-4 P2, request 101200a7): loadProviderSettings is
+// the REAL settings load by default. The scheduler's preflight settings read
+// and the dispatch's phase-1 settings read run back-to-back with NO await
+// between them, so a settings save landing "after the preflight but before
+// the dispatch's settings read" (the TOCTOU window the round-4 finding
+// describes) is not reproducible single-threaded through real timing. This
+// mock lets a test arm a drift returned from the SECOND loadProviderSettings
+// read onward — deterministically placing the drift exactly in that window,
+// BEFORE the dispatch's settings-null / local-only EARLY gates (which run
+// before the claim the `claimMock` above injects at). The real early gates +
+// the real binding validation are the code path under test.
+const settingsDrift = vi.hoisted(() => ({
+  armed: false,
+  reads: 0,
+  drifted: null as ProviderSettings | null,
+}));
+vi.mock('../../src/server/provider/settings.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/server/provider/settings.js')>();
+  return {
+    ...actual,
+    loadProviderSettings: vi.fn((app: Parameters<typeof actual.loadProviderSettings>[0]) => {
+      const real = actual.loadProviderSettings(app);
+      if (settingsDrift.armed) {
+        settingsDrift.reads += 1;
+        if (settingsDrift.reads > 1) {
+          // From the 2nd read onward return the armed drift — `null` models
+          // settings REMOVAL, an object models a drifted settings document.
+          return settingsDrift.drifted;
+        }
+      }
+      return real;
+    }),
   };
 });
 
@@ -372,6 +408,12 @@ afterEach(async () => {
   app.close();
   rmSync(sandboxRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
   delete process.env[LITELLM_KEY_ENV_NAME];
+  // Reset the round-3/round-4 pass-through mock state so an armed drift (or
+  // an un-applied claim hook) can never leak into the next test.
+  claimMock.before = null;
+  settingsDrift.armed = false;
+  settingsDrift.reads = 0;
+  settingsDrift.drifted = null;
 });
 
 describe('scheduleNextOutageAttempt — the chaining hook', () => {
@@ -1700,5 +1742,214 @@ describe('round-3 review remediation (request 97a8997d)', () => {
     // before transmission; it never targeted the new proposal).
     expect(fake.requests()).toHaveLength(0);
     expect(listReviewerInvocations(app, { runId })).toHaveLength(0);
+  });
+});
+
+describe('round-4 review remediation (request 101200a7)', () => {
+  // --- P2: the EARLY-gate remainder of the expected-binding refusal --------
+  it("settles AND pauses when a local-only retry's reviewer route moves to cloud between the preflight and the dispatch settings read (round-4 P2 — the early-gate remainder)", async () => {
+    // The round-4 remainder: a LOCAL-ONLY retry passes the scheduler's
+    // preflight on LOCAL settings; a cloud reviewer save lands AFTER that
+    // read but BEFORE the dispatch's phase-1 settings read, so the dispatch's
+    // EARLY local-only gate (which runs BEFORE the claim the round-3 tests
+    // inject at) would throw the plain localOnlyDenialError that escapes the
+    // guard — stranding the row + aborting the batch. The early gate must
+    // route the expected-binding retry through the typed refusal
+    // (ReviewerRetryBindingError) -> the guard settles the row AND pauses.
+    const fake = await makeFake(reviewerResponse());
+    saveSettings(fake.url);
+    const candidate = seedReviewingRun();
+    const settings = loadProviderSettings(app)!;
+    const scheduleId = seedDueRetry(candidate, settings.revision, NOW_MS - 1000, true);
+
+    // A SECOND unrelated due row on another run — the batch must not stop at
+    // the early-gate refusal (the finding's "continued batch processing").
+    let runB = createRun(app, { cardId, projectId, goal: 'feature-b' }, DEPS);
+    runB = transitionRun(
+      app,
+      runB.id,
+      { to: 'planning', expectedStateVersion: runB.stateVersion },
+      DEPS,
+    );
+    const revB = savePlanRevision(app, { runId: runB.id, plan: basePlan() }, DEPS);
+    freezePlanRevision(app, runB.id, revB.revision, DEPS);
+    runB = transitionRun(
+      app,
+      runB.id,
+      { to: 'awaiting_plan_approval', expectedStateVersion: runB.stateVersion },
+      DEPS,
+    );
+    runB = transitionRun(
+      app,
+      runB.id,
+      { to: 'executing', expectedStateVersion: runB.stateVersion },
+      DEPS,
+    );
+    const propB = submitRunProposal(
+      app,
+      runB.id,
+      { analysisResult: { summary: 'analysis' } },
+      DEPS,
+    ).proposal;
+    const scheduleIdB = scheduleRetry(
+      app,
+      {
+        runId: runB.id,
+        proposalId: propB.id,
+        proposalDigest: propB.proposalDigest,
+        planRevisionId: revB.id,
+        role: 'reviewer',
+        attemptNumber: 2,
+        phase: 'retry',
+        routeAlias: 'fake-local',
+        routeModel: 'fake-local',
+        routeClassification: 'local',
+        operatorConfirmedLocal: true,
+        localOnly: false,
+        settingsRevision: settings.revision,
+        nextAttemptAt: NOW_MS - 1000,
+        failureCode: 'provider_transient',
+      },
+      DEPS,
+    ).id;
+
+    // The drift: the reviewer route moves to a CLOUD model at a new revision,
+    // returned from the 2nd settings read onward — i.e. AFTER the preflight
+    // (read 1, local) but BEFORE the dispatch's settings read (read 2, cloud).
+    settingsDrift.armed = true;
+    settingsDrift.reads = 0;
+    settingsDrift.drifted = {
+      ...settings,
+      defaultModel: 'fake-cloud',
+      models: [
+        { alias: 'fake-local', classification: 'local', operatorConfirmedLocal: true },
+        { alias: 'fake-cloud', classification: 'cloud', operatorConfirmedLocal: false },
+      ],
+      revision: settings.revision + 1,
+    };
+
+    const result = await processDueRetries(app, NOW_MS, {
+      ...DEPS,
+      serviceInstance: 'test-instance',
+    });
+
+    // The batch CONSIDERED BOTH rows (the early-gate refusal did not abort
+    // the pass).
+    expect(result.considered).toBe(2);
+    expect(result.outcomes).toHaveLength(2);
+    const outcome = result.outcomes[0]!;
+    expect(outcome.outcome).toBe('expired');
+    if (outcome.outcome !== 'expired') {
+      return;
+    }
+    expect(outcome.reason).toContain('refused');
+    expect(getRetrySchedule(app, scheduleId)?.status).toBe('expired');
+    expect(getRun(app, runId)?.state).toBe('paused');
+    expect(getRun(app, runId)?.resumeState).toBe('awaiting_plan_approval');
+    expect(getOpenFlowIssue(app, runId, 'reviewer_outage')).toBeDefined();
+    // Zero proposal sends + no retry invocation (refused before transmission).
+    expect(fake.requests()).toHaveLength(0);
+    expect(listReviewerInvocations(app, { runId })).toHaveLength(0);
+    // Row B: the batch CONTINUED — the second (unrelated) due row was
+    // processed (its outcome recorded), never skipped by the refusal.
+    const outcomeB = result.outcomes[1]!;
+    expect(['redispatched', 'expired']).toContain(outcomeB.outcome);
+    expect(getRetrySchedule(app, scheduleIdB)?.status).not.toBe('scheduled');
+  });
+
+  it('settles AND pauses when the provider settings are REMOVED between the preflight and the dispatch settings read (round-4 P2 — the early-gate remainder)', async () => {
+    // The settings-removal remainder: the preflight saw settings, but the
+    // dispatch's phase-1 settings read (read 2) sees NULL. The early
+    // settings-null gate must route the expected-binding retry through the
+    // typed refusal (ReviewerRetryBindingError), not the plain
+    // providerNotConfiguredError that would escape the guard (stranding the
+    // row + aborting the batch).
+    const fake = await makeFake(reviewerResponse());
+    saveSettings(fake.url);
+    const candidate = seedReviewingRun();
+    const settings = loadProviderSettings(app)!;
+    const scheduleId = seedDueRetry(candidate, settings.revision);
+
+    // A SECOND unrelated due row on another run — the batch must not stop at
+    // the early-gate refusal (the finding's "continued batch processing").
+    let runB = createRun(app, { cardId, projectId, goal: 'feature-b' }, DEPS);
+    runB = transitionRun(
+      app,
+      runB.id,
+      { to: 'planning', expectedStateVersion: runB.stateVersion },
+      DEPS,
+    );
+    const revB = savePlanRevision(app, { runId: runB.id, plan: basePlan() }, DEPS);
+    freezePlanRevision(app, runB.id, revB.revision, DEPS);
+    runB = transitionRun(
+      app,
+      runB.id,
+      { to: 'awaiting_plan_approval', expectedStateVersion: runB.stateVersion },
+      DEPS,
+    );
+    runB = transitionRun(
+      app,
+      runB.id,
+      { to: 'executing', expectedStateVersion: runB.stateVersion },
+      DEPS,
+    );
+    const propB = submitRunProposal(
+      app,
+      runB.id,
+      { analysisResult: { summary: 'analysis' } },
+      DEPS,
+    ).proposal;
+    const scheduleIdB = scheduleRetry(
+      app,
+      {
+        runId: runB.id,
+        proposalId: propB.id,
+        proposalDigest: propB.proposalDigest,
+        planRevisionId: revB.id,
+        role: 'reviewer',
+        attemptNumber: 2,
+        phase: 'retry',
+        routeAlias: 'fake-local',
+        routeModel: 'fake-local',
+        routeClassification: 'local',
+        operatorConfirmedLocal: true,
+        localOnly: false,
+        settingsRevision: settings.revision,
+        nextAttemptAt: NOW_MS - 1000,
+        failureCode: 'provider_transient',
+      },
+      DEPS,
+    ).id;
+
+    // The drift: settings REMOVED (null) from the 2nd read onward.
+    settingsDrift.armed = true;
+    settingsDrift.reads = 0;
+    settingsDrift.drifted = null;
+
+    const result = await processDueRetries(app, NOW_MS, {
+      ...DEPS,
+      serviceInstance: 'test-instance',
+    });
+
+    // The batch CONSIDERED BOTH rows (the early-gate refusal did not abort
+    // the pass).
+    expect(result.considered).toBe(2);
+    expect(result.outcomes).toHaveLength(2);
+    const outcome = result.outcomes[0]!;
+    expect(outcome.outcome).toBe('expired');
+    if (outcome.outcome !== 'expired') {
+      return;
+    }
+    expect(outcome.reason).toContain('refused');
+    expect(getRetrySchedule(app, scheduleId)?.status).toBe('expired');
+    expect(getRun(app, runId)?.state).toBe('paused');
+    expect(getOpenFlowIssue(app, runId, 'reviewer_outage')).toBeDefined();
+    expect(fake.requests()).toHaveLength(0);
+    expect(listReviewerInvocations(app, { runId })).toHaveLength(0);
+    // Row B: the batch CONTINUED — the second (unrelated) due row was
+    // processed (its outcome recorded), never skipped by the refusal.
+    const outcomeB = result.outcomes[1]!;
+    expect(['redispatched', 'expired']).toContain(outcomeB.outcome);
+    expect(getRetrySchedule(app, scheduleIdB)?.status).not.toBe('scheduled');
   });
 });
