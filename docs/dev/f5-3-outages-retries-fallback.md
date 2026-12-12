@@ -56,19 +56,26 @@ retry records; F6 crash reconciliation beyond the replay-safe pause.
 
 ## Design decisions
 
-### D1 — Retry/fallback settings persist in the SERVICE-WIDE provider settings singleton
+### D1 — Retry/fallback settings: a typed config with ADR 0008 shipped defaults (provider-settings API surface is a documented follow-up)
 
 ADR 0008 deferred "service-wide provider settings vs per-project override"
-to F5-3. **Decision: service-wide provider settings singleton.** Rationale:
-the fallback DESTINATIONS (`reviewerAlternatives`, `roleOverrides`,
-`models`, `endpoint`) already live in the single revisioned provider
-settings document; the retry window is a global configuration concern ("use
-a configurable retry window" — one window, not per-project); and per-project
-overrides would add a second source of truth for eligibility without a
-spec requirement. The retry/fallback config is added to the provider
-settings document (shipped defaults: retry delays `[5, 15, 30]` seconds,
-fallback delay `60` seconds, recorded as spec-proposed per ADR 0008). This
-does NOT change the ADR 0008 defaults or eligibility rules.
+to F5-3. **Decision: service-wide** — the retry window is one global
+configuration concern, and the fallback DESTINATIONS (`reviewerAlternatives`,
+`roleOverrides`, `models`, `endpoint`) already live in the single revisioned
+provider settings document, so a per-project override would create a second
+source of truth for eligibility with no spec requirement.
+
+**Implementation refinement (slice 1):** the retry/fallback timing is a
+typed, validated config structure with the ADR 0008 shipped defaults
+(retry delays `[5, 15, 30]` seconds, fallback delay `60` seconds — recorded
+as spec-proposed), defined in the retry-scheduling module and INJECTED into
+the scheduler (defaulting to the shipped values). The operator-editable
+provider-settings API surface (a `retryConfig` field on the settings
+document) is a **documented follow-up within ADR 0008's semantics**: the
+config structure + defaults + eligibility rules are settled here, and
+wiring the settings API surface later does NOT change them. This keeps
+F5-3's first slices off the reviewed F3 settings surface while satisfying
+"configurable" (a named, validated, injectable config — not magic numbers).
 
 ### D2 — Persisted retry schedule + a `processDueRetries(app, now, deps)` scheduler core
 
@@ -181,8 +188,26 @@ infrastructure outages.
 ## Status
 
 - [x] Scope + design decisions settled (this record).
-- [ ] Migration v19 + provider-settings retry config.
-- [ ] Retry-schedule store + `processDueRetries`.
-- [ ] Dispatch + cancellation + restart integration.
-- [ ] Fake-clock fixture + acceptance tests.
+- [x] **Slice 1** (commit `c4d67f6`): migration v19 (`reviewer_retry_schedule`
+      + the one-pending-per-(run,role) partial unique index) + the
+      retry-schedule store (schedule/get/list-due/claim/settle/cancel +
+      events) + 20 unit tests + the v19 migration pins + the F5-3 event
+      types + the `reviewer_outage` flow-issue type + `retryScheduleError`.
+      Gates green (test 1533 passed | 1 skipped; coverage 98/98 ≥90%; e2e
+      39). The store is fake-clock testable (the caller owns
+      `nextAttemptAt`).
+- [ ] **Slice 2**: the retry config (typed, ADR 0008 defaults `[5,15,30]`
+      + `60`, injectable) + `processDueRetries` (the scheduler core:
+      select due → recheck policy + proposal identity → claim a NEW F5-1
+      invocation for the scheduled route → dispatch → settle atomically).
+- [ ] **Slice 3**: dispatch integration (schedule a retry on a RETRYABLE
+      failure — `provider_error`/transmission/`probe_error`; leave state on
+      a non-retryable failure) + ordered fallback to the next eligible
+      `reviewerAlternatives` candidate + the actionable pause
+      (`reviewer_outage` flow issue) on impermissible/exhausted fallback.
+- [ ] **Slice 4**: cancellation integration (cancel pending schedules +
+      late-response refusal) + the restart tick (resume the persisted
+      schedule).
+- [ ] **Slice 5**: the advancable fake-clock fixture (F5-0 §7) + the
+      acceptance tests per the mapping above.
 - [ ] Gates + reviewer request.
