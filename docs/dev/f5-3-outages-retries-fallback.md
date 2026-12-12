@@ -196,10 +196,25 @@ infrastructure outages.
       Gates green (test 1533 passed | 1 skipped; coverage 98/98 ≥90%; e2e
       39). The store is fake-clock testable (the caller owns
       `nextAttemptAt`).
-- [ ] **Slice 2**: the retry config (typed, ADR 0008 defaults `[5,15,30]`
-      + `60`, injectable) + `processDueRetries` (the scheduler core:
-      select due → recheck policy + proposal identity → claim a NEW F5-1
-      invocation for the scheduled route → dispatch → settle atomically).
+- [~] **Slice 2 (part 1 — the retry config) DONE**: `review/retry-policy.ts`
+      — the typed, injectable `ReviewerOutageConfig` (ADR 0008 shipped
+      defaults `[5,15,30]`s + `60`s), `normalizeOutageConfig` (fail-closed
+      validation), the retryable-outage classification
+      (`provider_error`/`transmission`/`probe_error` — never
+      stale/capability/cancelled/uncertain/gate codes), and the PURE
+      `decideOutageSchedule` decision (retry window → single fallback to the
+      next eligible route → exhaustion). 9 unit tests; gates green (coverage
+      99/99 ≥90%). **Slice 2 (part 2 — `processDueRetries`) NEXT**: the
+      scheduler core (select due → recheck policy + proposal identity →
+      claim a NEW F5-1 invocation for the scheduled route → dispatch →
+      settle atomically). DESIGN NOTE for part 2: `dispatchReviewerReview`
+      targets the CURRENT reviewer route (`resolveModelRouteForRole`), so a
+      same-route RETRY re-dispatches via it directly, but a FALLBACK to an
+      alternative route needs route-targeted dispatch — either a
+      `targetRoute` extension on the dispatch input or a route-targeted
+      claim+call path in the scheduler. The fallback route targeting is the
+      substantive part of part 2; the retry (same-route) path reuses the
+      existing dispatch.
 - [ ] **Slice 3**: dispatch integration (schedule a retry on a RETRYABLE
       failure — `provider_error`/transmission/`probe_error`; leave state on
       a non-retryable failure) + ordered fallback to the next eligible

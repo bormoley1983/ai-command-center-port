@@ -255,9 +255,9 @@ describe('retry schedule — input validation', () => {
 
   it('refuses a negative nextAttemptAt', () => {
     const runId = newRun();
-    expect(() =>
-      scheduleRetry(app, scheduleInput(runId, { nextAttemptAt: -1 }), DEPS),
-    ).toThrow(/non-negative epoch-ms/);
+    expect(() => scheduleRetry(app, scheduleInput(runId, { nextAttemptAt: -1 }), DEPS)).toThrow(
+      /non-negative epoch-ms/,
+    );
   });
 
   it('refuses an unknown phase (closed application vocabulary)', () => {
