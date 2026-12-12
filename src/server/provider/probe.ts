@@ -55,6 +55,17 @@ export interface ProbeCheck {
   id: ProbeCheckId;
   status: ProbeCheckStatus;
   detail: string;
+  /**
+   * Round-2 P2-d (request d1347051): the DISCOVERY transport/HTTP
+   * disposition for a reachability failure — 'transient' (connection
+   * refused / timeout / a transient HTTP status: the infrastructure
+   * outage the reviewer retry window exists for) vs 'permanent' (the
+   * endpoint answered with a permanent HTTP rejection, e.g. 404/400 on
+   * /v1/models — a retry must not chase it). Absent for successes and
+   * for the non-reachability checks (authentication / model-availability
+   * are permanent by nature and handled separately).
+   */
+  disposition?: 'transient' | 'permanent';
 }
 
 export interface ProbeRoleGate {
@@ -137,6 +148,17 @@ function joinUrl(endpoint: string, path: string): string {
   return `${endpoint.replace(/\/+$/, '')}${path}`;
 }
 
+/**
+ * Round-2 P2-d (request d1347051): the discovery HTTP statuses that are a
+ * TRANSIENT infrastructure outage (the retry window exists for them) — the
+ * same vocabulary as the role-call classification (408 / 429 / 5xx). Every
+ * other non-OK discovery status (e.g. 404 / 400 on /v1/models) is a
+ * PERMANENT rejection a retry must not chase.
+ */
+function isTransientDiscoveryStatus(status: number): boolean {
+  return status === 408 || status === 429 || status >= 500;
+}
+
 /** Best-effort error message extraction (never includes credentials). */
 async function errorDetail(response: Response): Promise<string> {
   try {
@@ -166,6 +188,11 @@ interface ProbeTransport {
         reached: boolean;
         check: ProbeCheckId;
         detail: string;
+        /** Round-2 P2-d: the discovery disposition (transient vs permanent
+         *  HTTP) — carried for the reachability check so the dispatch can
+         *  classify a discovery failure's retryability. Absent for the
+         *  authentication / model-availability checks. */
+        disposition?: 'transient' | 'permanent';
       };
 }
 
@@ -198,6 +225,9 @@ async function probeModels(
       ok: false,
       reached: false,
       check: 'reachability',
+      // Round-2 P2-d: no response at all (connection refused / timeout) is
+      // the TRANSIENT infrastructure outage the retry window exists for.
+      disposition: 'transient',
       detail: timedOut
         ? 'endpoint timed out (no response within the probe budget)'
         : `endpoint unreachable: ${message}`,
@@ -216,6 +246,10 @@ async function probeModels(
       ok: false,
       reached: true,
       check: 'reachability',
+      // Round-2 P2-d: the endpoint ANSWERED, so the disposition is the
+      // HTTP status's — a transient status (408/429/5xx) is retryable, a
+      // permanent rejection (e.g. 404/400) is not.
+      disposition: isTransientDiscoveryStatus(response.status) ? 'transient' : 'permanent',
       detail: `unexpected status — ${await errorDetail(response)}`,
     };
   }
@@ -376,7 +410,16 @@ export async function probeProvider(
         });
       }
     }
-    checks.push({ id: failedId, status: 'unproven', detail: modelsResult.detail });
+    checks.push({
+      id: failedId,
+      status: 'unproven',
+      detail: modelsResult.detail,
+      // Round-2 P2-d: carry the discovery disposition (transient vs
+      // permanent) for the reachability failure so the dispatch classifies
+      // its retryability (a permanent /v1/models 404/400 must not consume
+      // the retry budget).
+      ...(modelsResult.disposition === undefined ? {} : { disposition: modelsResult.disposition }),
+    });
     // Dependent checks cannot run: report them unproven (fail closed).
     for (const id of PROBE_CHECK_IDS) {
       if (id !== failedId && !checks.some((check) => check.id === id)) {
