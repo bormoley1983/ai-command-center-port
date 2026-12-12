@@ -119,7 +119,11 @@ import {
   type ReviewerInvocationRecord,
   type ReviewerInvocationStatus,
 } from './invocations.js';
-import { reviewerInvocationConflictError, reviewerUncertainError } from './errors.js';
+import {
+  reviewerInvocationConflictError,
+  reviewerUncertainError,
+  ReviewerRetryBindingError,
+} from './errors.js';
 import { parseReviewerResponse } from './response.js';
 
 export interface ReviewDispatchDeps extends ReviewerInvocationDeps {
@@ -923,12 +927,38 @@ export async function dispatchReviewerReview(
   }
   const settings = loadProviderSettings(app);
   if (settings === null) {
+    // Round-4 P2 (request 101200a7): for an EXPECTED-BINDING retry, settings
+    // removal in the window AFTER the scheduler's preflight and BEFORE this
+    // dispatch's settings read is a drift the claim's in-transaction binding
+    // validation can no longer see (the claim is never reached) — so route it
+    // through the SAME typed refusal path (ReviewerRetryBindingError) the
+    // claim raises, and the scheduler's batch guard settles the row AND pauses
+    // actionably instead of letting a plain error escape (stranding the row
+    // `dispatched` + aborting the batch). A MANUAL dispatch (no expected
+    // binding) keeps its existing typed error.
+    if (input.expectedBinding !== undefined) {
+      throw new ReviewerRetryBindingError(
+        `the provider settings were removed before the retry claim — the expected binding (revision ${String(input.expectedBinding.settingsRevision)}, route ${input.expectedBinding.routeAlias}) can no longer be honoured`,
+      );
+    }
     throw providerNotConfiguredError();
   }
   const route = resolveModelRouteForRole(settings, 'reviewer');
   if (input.localOnly === true) {
     const evaluation = evaluateLocalOnlyRoute(settings, 'reviewer');
     if (!evaluation.allowed) {
+      // Round-4 P2 (request 101200a7): for an EXPECTED-BINDING retry, a
+      // local-only denial at this EARLY gate (the reviewer route moved to a
+      // non-local destination after the scheduler's preflight, before this
+      // dispatch's settings read) is a drift the claim's binding validation
+      // can no longer see — route it through the SAME typed refusal path so
+      // the scheduler's batch guard settles the row AND pauses. A MANUAL
+      // dispatch keeps its existing typed error.
+      if (input.expectedBinding !== undefined) {
+        throw new ReviewerRetryBindingError(
+          `the local-only reviewer route is no longer permitted before the retry claim (the resolved route is '${evaluation.alias}' (${evaluation.classification}), expected the bound local route ${input.expectedBinding.routeAlias}) — the retry is refused, never re-targeted onto a non-local destination`,
+        );
+      }
       throw localOnlyDenialError(evaluation.alias, evaluation.classification);
     }
   }
