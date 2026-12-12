@@ -40,7 +40,7 @@ What the next session does, in order:
 
 ## Verified state (2026-12-11, post-round-4 remediation)
 
-- Worktree: `D:\DEV\ai-command-center-port-f5`, branch
+- Worktree: `D:\DEV\ai-command-center-port\workflows\f5`, branch
   `feat/f5-0-baseline-contracts`. HEAD is the round-4 remediation commit
   (code + regression tests + task-documentation updates); check
   `git rev-parse HEAD` / `git log` for the exact current head. HEAD ==
@@ -210,7 +210,7 @@ What the next session does, in order:
 
 ## Environment pitfalls (this host)
 
-- Run node/npm ONLY via `cmd.exe /c "cd /d D:\DEV\ai-command-center-port-f5 && ..."`
+- Run node/npm ONLY via `cmd.exe /c "cd /d D:\DEV\ai-command-center-port\workflows\f5 && ..."`
   (direct node.exe = Access Denied). Git push ONLY via an `execute_code`
   subprocess (`git push` in the terminal tool stalls ~180s on credentials);
   credentials live in Git Credential Manager — never print/log them.
