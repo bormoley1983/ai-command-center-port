@@ -90,7 +90,12 @@ import {
   type ProviderSettings,
 } from '../provider/settings.js';
 import { localOnlyDenialError, providerNotConfiguredError } from '../provider/errors.js';
-import { callRole, roleCallFailureKind, type RoleCallDeps } from '../provider/client.js';
+import {
+  callRole,
+  isTransientObservedProviderFailure,
+  roleCallFailureKind,
+  type RoleCallDeps,
+} from '../provider/client.js';
 import {
   probeProvider,
   type ProbeDeps,
@@ -1007,10 +1012,28 @@ export async function dispatchReviewerReview(
   // capability on an override.
   const probeEvidence = buildProbeEvidence(report, settings.revision, roleGate);
   if (!roleGate?.permitted) {
+    // Round-1 P2-5 (request 4243d52a): the probe-denial classification
+    // carries a RELIABLE retryability signal. A REACHABILITY failure
+    // (connection refused / timeout / an unexpected status on the
+    // discovery request — the endpoint never proved the reviewer route)
+    // is the TRANSIENT infrastructure outage the retry window exists for
+    // (D3: "connection / timeout / 5xx") -> the retryable `probe_error`.
+    // An authentication / model-availability failure BEHIND A REACHABLE
+    // endpoint is a PERMANENT configuration rejection (bad credentials /
+    // the alias is not offered) -> the non-retryable `provider_error`; a
+    // capability-only failure -> `capability_denied`. A retry must never
+    // chase a permanent rejection (P2-5).
+    const reachabilityFailed = report.checks.some(
+      (check) => check.id === 'reachability' && check.status !== 'supported',
+    );
     const infrastructureFailed = report.checks.some(
       (check) => INFRASTRUCTURE_CHECK_IDS.has(check.id) && check.status !== 'supported',
     );
-    const code = infrastructureFailed ? 'provider_error' : 'capability_denied';
+    const code = reachabilityFailed
+      ? 'probe_error'
+      : infrastructureFailed
+        ? 'provider_error'
+        : 'capability_denied';
     const reason =
       roleGate?.denialReason ?? 'the reviewer role gate did not resolve to a permitted route';
     // The denial is RECORDED with its own auditable evidence (P2-4).
@@ -1158,18 +1181,25 @@ export async function dispatchReviewerReview(
     }
     // No failure kind: an HTTP response WAS observed (auth/HTTP/parse
     // failures) — the remote settled; record the terminal provider
-    // failure (unchanged behavior).
+    // failure. Round-1 P2-5 (request 4243d52a): TRANSIENT observed
+    // failures (408/429/5xx) carry the retryable `provider_transient`
+    // code; every other observed failure (401/403 auth, other 4xx,
+    // parse/envelope) stays the PERMANENT `provider_error` — a permanent
+    // rejection must NOT consume the outage retry budget.
+    const observedCode = isTransientObservedProviderFailure(error)
+      ? 'provider_transient'
+      : 'provider_error';
     const failed = failReviewerInvocation(
       app,
       invocation.id,
-      { code: 'provider_error', reason },
+      { code: observedCode, reason },
       failDeps,
     );
     return {
       status: 'failed',
       applied: false,
       invocation: failed,
-      failureCode: 'provider_error',
+      failureCode: observedCode,
       failureReason: failed.failureReason,
     };
   } finally {

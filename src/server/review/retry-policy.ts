@@ -15,10 +15,12 @@
  * scheduler core (`processDueRetries`) and the dispatch failure hook call
  * it; the fake-clock acceptance tests drive it deterministically.
  *
- * RETRYABLE-vs-TERMINAL classification (task record D3): ONLY the
- * retryable INFRASTRUCTURE outages F5-1 already classifies are retried —
- * `provider_error` (connection / timeout / 5xx), the transmission-class
- * codes and `probe_error`. NEVER `stale`, `stale_candidate`,
+ * RETRYABLE-vs-TERMINAL classification (task record D3 + round-1 P2-5):
+ * ONLY the retryable INFRASTRUCTURE outages are retried —
+ * `provider_transient` (fully observed 408/429/5xx), the transmission-
+ * class codes and `probe_error` (pre-transmission). `provider_error`
+ * (fully observed 401/403 auth, other 4xx, invalid JSON/envelope) is a
+ * PERMANENT rejection — never retried. NEVER `stale`, `stale_candidate`,
  * `capability_denied`, `cancelled_during_call`, `provider_settlement_uncertain`
  * (durable uncertainty pauses with its evidence — never a blind replay), or
  * a gate rejection (`settings_drifted` / `policy_revoked` /
@@ -31,12 +33,28 @@ export const DEFAULT_RETRY_DELAYS_SECONDS = [5, 15, 30] as const;
 export const DEFAULT_FALLBACK_DELAY_SECONDS = 60;
 
 /**
- * The retryable infrastructure-outage failure codes (F5-1 classification).
- * A failure with any OTHER code is terminal for the outage path (never
- * retried, never fallen back from) — it leaves the run in its existing
- * F5-1/F5-2 state.
+ * The retryable infrastructure-outage failure codes (F5-1 classification
+ * + round-1 P2-5 refinement). A failure with any OTHER code is terminal
+ * for the outage path (never retried, never fallen back from) — it leaves
+ * the run in its existing F5-1/F5-2 state.
+ *
+ * Round-1 P2-5 (request 4243d52a): `provider_error` MOVED OUT of this
+ * set — F5-1 records it for EVERY fully observed response failure
+ * (401/403 auth, other 4xx, invalid JSON/envelope), which are PERMANENT
+ * rejections a retry must not chase. Only the transient observed
+ * failures (408/429/5xx) carry `provider_transient` (dispatched by the
+ * client's observed-response disposition marker); `transmission` stays
+ * reserved for transmission-class codes; `probe_error` is the pre-
+ * transmission capability-probe failure (safe to retry — nothing was
+ * sent). Durable uncertainty (`provider_settlement_uncertain`) and the
+ * non-retryable vocabulary (stale/capability/cancelled/gate codes) are
+ * NEVER retried — see the classification above.
  */
-export const RETRYABLE_OUTAGE_CODES = ['provider_error', 'transmission', 'probe_error'] as const;
+export const RETRYABLE_OUTAGE_CODES = [
+  'provider_transient',
+  'transmission',
+  'probe_error',
+] as const;
 export type RetryableOutageCode = (typeof RETRYABLE_OUTAGE_CODES)[number];
 
 /** True when the failure code is a retryable infrastructure outage. */

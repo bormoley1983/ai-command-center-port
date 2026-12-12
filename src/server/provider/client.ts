@@ -138,6 +138,31 @@ export function roleCallFailureKind(error: unknown): RoleCallFailureKind | undef
   return typeof error === 'object' && error !== null ? roleCallFailureKinds.get(error) : undefined;
 }
 
+/**
+ * Round-1 P2-5 (request 4243d52a): the observed-response disposition.
+ * TRANSIENT statuses (408, 429, 5xx) are marked here; the dispatch
+ * records them as the retryable `provider_transient` failure code, while
+ * every other observed-response failure (401/403 auth, other 4xx,
+ * invalid JSON/envelope) stays the PERMANENT `provider_error` — a
+ * permanent rejection must not consume the outage retry budget. Carried
+ * in a WeakSet (like the failure kinds) so `callRole`'s error contract
+ * is unchanged. Errors with NO observed response keep their failure
+ * kinds (the dispatch's durable-uncertainty path) and are never marked.
+ */
+const observedTransientProviderFailures = new WeakSet<object>();
+
+/** True for an observed-response provider failure the retry may succeed on. */
+export function isTransientObservedProviderFailure(error: unknown): boolean {
+  return (
+    typeof error === 'object' && error !== null && observedTransientProviderFailures.has(error)
+  );
+}
+
+/** The retryable observed HTTP statuses (408, 429, 5xx) — round-1 P2-5. */
+function isTransientHttpStatus(status: number): boolean {
+  return status === 408 || status === 429 || (status >= 500 && status <= 599);
+}
+
 const completionSchema = z.object({
   choices: z
     .array(
@@ -373,7 +398,14 @@ export async function callRole(
     throw providerCallError(`endpoint authentication failed (HTTP ${String(response.status)})`);
   }
   if (!response.ok) {
-    throw providerCallError(`endpoint returned HTTP ${String(response.status)}`);
+    const thrown = providerCallError(`endpoint returned HTTP ${String(response.status)}`);
+    // Round-1 P2-5: TRANSIENT observed statuses (408/429/5xx) are marked
+    // for the dispatch's retryable `provider_transient` classification;
+    // other 4xx stay PERMANENT (`provider_error`).
+    if (isTransientHttpStatus(response.status)) {
+      observedTransientProviderFailures.add(thrown);
+    }
+    throw thrown;
   }
 
   let parsedBody: unknown;

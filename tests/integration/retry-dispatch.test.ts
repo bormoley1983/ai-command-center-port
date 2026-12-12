@@ -41,7 +41,9 @@ import {
 } from '../../src/server/provider/settings.js';
 import { startLitellmFake, type LitellmFake } from '../../src/server/provider/fake.js';
 import { REVIEW_RESPONSE_SCHEMA_VERSION } from '../../src/server/review/response.js';
+import type { ReviewerInvocationRecord } from '../../src/server/review/invocations.js';
 import {
+  cancelRetrySchedules,
   claimRetrySchedule,
   getPendingRetrySchedule,
   getRetrySchedule,
@@ -52,8 +54,37 @@ import {
   processDueRetries,
   scheduleNextOutageAttempt,
 } from '../../src/server/review/retry-dispatch.js';
-import { cancelActiveReviewerReview } from '../../src/server/review/dispatch.js';
+import {
+  cancelActiveReviewerReview,
+  dispatchReviewerReview,
+} from '../../src/server/review/dispatch.js';
 import { retryScheduleError } from '../../src/server/review/errors.js';
+import { readEvents } from '../../src/server/board/events.js';
+
+// Pass-through mock (repo pattern): appendEvent is the REAL event append by
+// default; the round-1 P2-3 atomicity tests inject a write failure at a
+// chosen event type via the hoisted `failOn` marker. NOTE the signature:
+// appendEvent(app, input, deps) — the EVENT (`input`, carrying `.type`) is
+// the SECOND argument, never the first.
+const eventsMock = vi.hoisted(() => ({ failOn: null as string | null }));
+vi.mock('../../src/server/board/events.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/server/board/events.js')>();
+  return {
+    ...actual,
+    appendEvent: vi.fn(
+      (
+        app: Parameters<typeof actual.appendEvent>[0],
+        input: Parameters<typeof actual.appendEvent>[1],
+        ...rest: unknown[]
+      ) => {
+        if (eventsMock.failOn !== null && input.type === eventsMock.failOn) {
+          throw new Error(`injected write failure on ${String(eventsMock.failOn)}`);
+        }
+        return (actual.appendEvent as (...args: unknown[]) => unknown)(app, input, ...rest);
+      },
+    ),
+  };
+});
 
 // Pass-through mock (repo pattern, board-routes-guards.test.ts): the claim
 // is the REAL store operation by default; one test overrides a single call
@@ -214,6 +245,8 @@ function seedDueRetry(
   candidate: { proposalId: string; proposalDigest: string; planRevisionId: number },
   settingsRevision: number,
   nextAttemptAt = NOW_MS - 1000,
+  localOnly = false,
+  attemptNumber = 2,
 ): number {
   return scheduleRetry(
     app,
@@ -223,18 +256,56 @@ function seedDueRetry(
       proposalDigest: candidate.proposalDigest,
       planRevisionId: candidate.planRevisionId,
       role: 'reviewer',
-      attemptNumber: 2,
+      attemptNumber,
       phase: 'retry',
       routeAlias: 'fake-local',
       routeModel: 'fake-local',
       routeClassification: 'local',
       operatorConfirmedLocal: true,
+      localOnly,
       settingsRevision,
       nextAttemptAt,
-      failureCode: 'provider_error',
+      failureCode: 'provider_transient',
     },
     DEPS,
   ).id;
+}
+
+/**
+ * A fixture failed-invocation record for the chaining hook's BINDING input
+ * (round-1 P1): the hook records the invocation's identity + policy — it
+ * never looks the invocation up, so a fully-formed record exercises the
+ * binding contract directly. The end-to-end binding (the chain consuming
+ * the real failed re-dispatch's invocation) is covered by the
+ * `processDueRetries` integration tests.
+ */
+function failedInvocationFixture(
+  candidate: { proposalId: string; proposalDigest: string; planRevisionId: number },
+  settingsRevision: number,
+  overrides: Partial<ReviewerInvocationRecord> = {},
+): ReviewerInvocationRecord {
+  return {
+    id: 'inv-fixture-1',
+    runId,
+    proposalId: candidate.proposalId,
+    proposalDigest: candidate.proposalDigest,
+    planRevisionId: candidate.planRevisionId,
+    role: 'reviewer',
+    routeAlias: 'fake-local',
+    routeModel: 'fake-local',
+    routeClassification: 'local',
+    operatorConfirmedLocal: true,
+    settingsRevision,
+    probeEvidence: null,
+    status: 'failed',
+    failureCode: 'provider_transient',
+    failureReason: 'fixture outage',
+    result: null,
+    dispatchedAt: '2026-12-07T11:59:00.000Z',
+    terminalAt: '2026-12-07T12:00:00.000Z',
+    serviceInstance: 'test-instance',
+    ...overrides,
+  };
 }
 
 beforeEach(() => {
@@ -270,11 +341,17 @@ describe('scheduleNextOutageAttempt — the chaining hook', () => {
   it('schedules a same-route retry after a retryable failure within the window', () => {
     saveSettings('http://127.0.0.1:1');
     const candidate = seedReviewingRun();
+    const settings = loadProviderSettings(app)!;
+    // Round-1 P1: the hook BINDS the failed invocation's recorded policy —
+    // the schedule records the invocation's route/identity/revision.
     const result = scheduleNextOutageAttempt(
       app,
-      runId,
-      1,
-      'provider_error',
+      {
+        invocation: failedInvocationFixture(candidate, settings.revision),
+        failedAttemptNumber: 1,
+        failureCode: 'provider_transient',
+        localOnly: false,
+      },
       getRun(app, runId)!.stateVersion,
       DEPS,
     );
@@ -291,16 +368,25 @@ describe('scheduleNextOutageAttempt — the chaining hook', () => {
     expect(pending!.attemptNumber).toBe(2);
     expect(pending!.nextAttemptAt).toBe(NOW_MS + 5000);
     expect(pending!.proposalId).toBe(candidate.proposalId);
+    // Round-1 P1: the binding fields are recorded on the schedule.
+    expect(pending!.failedInvocationId).toBe('inv-fixture-1');
+    expect(pending!.routeAlias).toBe('fake-local');
+    expect(pending!.settingsRevision).toBe(settings.revision);
+    expect(pending!.localOnly).toBe(false);
   });
 
   it('skips a non-retryable failure (the run keeps its state; no schedule)', () => {
     saveSettings('http://127.0.0.1:1');
-    seedReviewingRun();
+    const candidate = seedReviewingRun();
+    const settings = loadProviderSettings(app)!;
     const result = scheduleNextOutageAttempt(
       app,
-      runId,
-      1,
-      'capability_denied',
+      {
+        invocation: failedInvocationFixture(candidate, settings.revision),
+        failedAttemptNumber: 1,
+        failureCode: 'capability_denied',
+        localOnly: false,
+      },
       getRun(app, runId)!.stateVersion,
       DEPS,
     );
@@ -311,14 +397,18 @@ describe('scheduleNextOutageAttempt — the chaining hook', () => {
 
   it('pauses actionably on exhaustion (no eligible fallback route)', () => {
     saveSettings('http://127.0.0.1:1');
-    seedReviewingRun();
+    const candidate = seedReviewingRun();
+    const settings = loadProviderSettings(app)!;
     // Attempt 4 is past the 3-delay retry window; with no eligible
     // alternative the outage is exhausted -> the actionable pause.
     const result = scheduleNextOutageAttempt(
       app,
-      runId,
-      4,
-      'provider_error',
+      {
+        invocation: failedInvocationFixture(candidate, settings.revision),
+        failedAttemptNumber: 4,
+        failureCode: 'provider_transient',
+        localOnly: false,
+      },
       getRun(app, runId)!.stateVersion,
       DEPS,
     );
@@ -338,14 +428,18 @@ describe('scheduleNextOutageAttempt — the chaining hook', () => {
       ],
       reviewerAlternatives: ['fake-alt'],
     });
-    seedReviewingRun();
+    const candidate = seedReviewingRun();
+    const settings = loadProviderSettings(app)!;
     // Attempt 4 is past the retry window; an eligible alternative exists ->
     // the fallback is scheduled (route-targeted re-dispatch is the next step).
     const result = scheduleNextOutageAttempt(
       app,
-      runId,
-      4,
-      'provider_error',
+      {
+        invocation: failedInvocationFixture(candidate, settings.revision),
+        failedAttemptNumber: 4,
+        failureCode: 'provider_transient',
+        localOnly: false,
+      },
       getRun(app, runId)!.stateVersion,
       DEPS,
     );
@@ -364,12 +458,15 @@ describe('scheduleNextOutageAttempt — the chaining hook', () => {
   it('pauses actionably when the provider settings are no longer configured', () => {
     // NO settings saved: a retryable outage cannot be retried or fallen
     // back from -> the actionable pause (not a silent drop).
-    seedReviewingRun();
+    const candidate = seedReviewingRun();
     const result = scheduleNextOutageAttempt(
       app,
-      runId,
-      1,
-      'provider_error',
+      {
+        invocation: failedInvocationFixture(candidate, 0),
+        failedAttemptNumber: 1,
+        failureCode: 'provider_transient',
+        localOnly: false,
+      },
       getRun(app, runId)!.stateVersion,
       DEPS,
     );
@@ -380,7 +477,8 @@ describe('scheduleNextOutageAttempt — the chaining hook', () => {
 
   it('records the outage on a run that already left reviewing (no second pause)', () => {
     saveSettings('http://127.0.0.1:1');
-    seedReviewingRun();
+    const candidate = seedReviewingRun();
+    const settings = loadProviderSettings(app)!;
     // The run leaves `reviewing` before the exhaustion is chained: the
     // flow issue still records the outage, but the run is NOT paused again.
     const live = getRun(app, runId)!;
@@ -397,9 +495,12 @@ describe('scheduleNextOutageAttempt — the chaining hook', () => {
     );
     const result = scheduleNextOutageAttempt(
       app,
-      runId,
-      4,
-      'provider_error',
+      {
+        invocation: failedInvocationFixture(candidate, settings.revision),
+        failedAttemptNumber: 4,
+        failureCode: 'provider_transient',
+        localOnly: false,
+      },
       getRun(app, runId)!.stateVersion,
       DEPS,
     );
@@ -414,12 +515,16 @@ describe('scheduleNextOutageAttempt — the chaining hook', () => {
     // run transition) must work on the internal clock — the defensive
     // `now` spreads are exercised, never a silent drop.
     saveSettings('http://127.0.0.1:1');
-    seedReviewingRun();
+    const candidate = seedReviewingRun();
+    const settings = loadProviderSettings(app)!;
     const result = scheduleNextOutageAttempt(
       app,
-      runId,
-      4,
-      'provider_error',
+      {
+        invocation: failedInvocationFixture(candidate, settings.revision),
+        failedAttemptNumber: 4,
+        failureCode: 'provider_transient',
+        localOnly: false,
+      },
       getRun(app, runId)!.stateVersion,
       { actor: 'owner' },
     );
@@ -429,24 +534,48 @@ describe('scheduleNextOutageAttempt — the chaining hook', () => {
     expect(getOpenFlowIssue(app, runId, 'reviewer_outage')).toBeDefined();
   });
 
-  it('fails closed with a typed error when the run has no proposal to retry', () => {
-    // Defensive guard: the chaining hook binds the schedule to the run's
-    // CURRENT candidate; a run without a proposal can never be scheduled
-    // (a typed error — never a silent drop, never a dangling schedule).
+  it('binds the failed invocation identity + policy — never a reloaded candidate (round-1 P1)', () => {
+    // Round-1 P1: the chaining hook records the FAILED INVOCATION's binding
+    // context (proposal identity, route, claim-time settings revision,
+    // local-only constraint) — an old attempt can never seed a retry for a
+    // NEW proposal, and the local-only constraint rides the chain.
     saveSettings('http://127.0.0.1:1');
-    const run = createRun(app, { cardId, projectId, goal: 'feature' }, DEPS);
-    expect(() =>
-      scheduleNextOutageAttempt(app, run.id, 1, 'provider_error', run.stateVersion, DEPS),
-    ).toThrow(/no proposal to retry/);
+    const candidate = seedReviewingRun();
+    const settings = loadProviderSettings(app)!;
+    const result = scheduleNextOutageAttempt(
+      app,
+      {
+        invocation: failedInvocationFixture(candidate, settings.revision, {
+          proposalId: 'stale-proposal-id',
+          proposalDigest: 'stale-digest',
+          planRevisionId: 999,
+        }),
+        failedAttemptNumber: 1,
+        failureCode: 'provider_transient',
+        localOnly: true,
+      },
+      getRun(app, runId)!.stateVersion,
+      DEPS,
+    );
+    expect(result.action).toBe('scheduled');
+    const pending = getPendingRetrySchedule(app, runId, 'reviewer');
+    expect(pending!.proposalId).toBe('stale-proposal-id');
+    expect(pending!.proposalDigest).toBe('stale-digest');
+    expect(pending!.planRevisionId).toBe(999);
+    expect(pending!.failedInvocationId).toBe('inv-fixture-1');
+    expect(pending!.localOnly).toBe(true);
+    expect(pending!.routeAlias).toBe('fake-local'); // the invocation's route
+    expect(pending!.settingsRevision).toBe(settings.revision);
   });
 
-  it('degrades the fallback route fields to "unknown" on a settings document violating the configured-alias invariant (defense in depth)', () => {
+  it('targets the FIRST ELIGIBLE alternative for the fallback even when a stale alias leads the list (round-1 P3)', () => {
     // The WRITE path validates every reviewer alternative as a configured
     // alias; a document violating that invariant can only exist through
-    // direct database access. The scheduler must NEVER crash on it and
-    // never silently retarget: the fallback's recorded route fields degrade
-    // to "unknown" (the policy recheck at dispatch governs whether the
-    // route is ever used).
+    // direct database access. Round-1 P3: availability AND selection use
+    // the SAME ordered eligible list — the fallback targets the first
+    // CONFIGURED alternative ('fake-alt'), never the stale leading alias
+    // ('ghost-model'), and the recorded route fields are the target's
+    // real ones (never a silent "unknown" retarget).
     saveSettings('http://127.0.0.1:1');
     app
       .statement(
@@ -459,15 +588,18 @@ describe('scheduleNextOutageAttempt — the chaining hook', () => {
         ]),
         JSON.stringify(['ghost-model', 'fake-alt']),
       );
-    seedReviewingRun();
+    const candidate = seedReviewingRun();
+    const settings = loadProviderSettings(app)!;
     // Attempt 4: past the retry window; ONE eligible alternative ('fake-alt')
-    // exists -> a fallback is scheduled. Its route (alternatives[0]) is the
-    // STALE 'ghost-model' — not a configured alias.
+    // exists -> a fallback is scheduled at the FIRST ELIGIBLE route.
     const result = scheduleNextOutageAttempt(
       app,
-      runId,
-      4,
-      'provider_error',
+      {
+        invocation: failedInvocationFixture(candidate, settings.revision),
+        failedAttemptNumber: 4,
+        failureCode: 'provider_transient',
+        localOnly: false,
+      },
       getRun(app, runId)!.stateVersion,
       DEPS,
     );
@@ -477,10 +609,10 @@ describe('scheduleNextOutageAttempt — the chaining hook', () => {
     }
     expect(result.phase).toBe('fallback');
     const pending = getPendingRetrySchedule(app, runId, 'reviewer');
-    expect(pending!.routeAlias).toBe('ghost-model');
-    expect(pending!.routeModel).toBe('unknown');
-    expect(pending!.routeClassification).toBe('unknown');
-    expect(pending!.operatorConfirmedLocal).toBe(false);
+    expect(pending!.routeAlias).toBe('fake-alt');
+    expect(pending!.routeModel).toBe('fake-alt');
+    expect(pending!.routeClassification).toBe('local');
+    expect(pending!.operatorConfirmedLocal).toBe(true);
   });
 });
 
@@ -532,7 +664,7 @@ describe('processDueRetries — the scheduler core', () => {
     expect(getRun(app, runId)?.state).toBe('paused');
   });
 
-  it('expires a schedule whose settings drifted (no re-dispatch on stale settings)', async () => {
+  it('pauses actionably when the settings drifted during the outage (round-1 P2-2 — never a silent outage end)', async () => {
     const fake = await makeFake(reviewerResponse());
     saveSettings(fake.url);
     const candidate = seedReviewingRun();
@@ -555,8 +687,17 @@ describe('processDueRetries — the scheduler core', () => {
 
     expect(result.outcomes[0]!.outcome).toBe('expired');
     expect(getRetrySchedule(app, scheduleId)?.status).toBe('expired');
-    // The run was NOT re-dispatched (still reviewing).
-    expect(getRun(app, runId)?.state).toBe('reviewing');
+    // Round-1 P2-2: the drift while the run still owns the outage pauses
+    // actionably (a reviewer_outage flow issue + the plan-approval resume
+    // surface) — never a silent outage end, and NEVER a re-dispatch on
+    // stale/changed settings.
+    expect(getRun(app, runId)?.state).toBe('paused');
+    expect(getRun(app, runId)?.resumeState).toBe('awaiting_plan_approval');
+    const issue = getOpenFlowIssue(app, runId, 'reviewer_outage');
+    expect(issue).toBeDefined();
+    expect(issue!.status).toBe('open');
+    // Zero provider sends for the stale attempt (the recheck precedes dispatch).
+    expect(fake.requests()).toHaveLength(0);
   });
 
   it('leaves a due FALLBACK schedule pending (route-targeting is the next step)', async () => {
@@ -611,15 +752,24 @@ describe('processDueRetries — the scheduler core', () => {
     expect(chained).toBeDefined();
     expect(chained!.id).not.toBe(scheduleId);
     expect(chained!.proposalId).toBe(candidate.proposalId);
+    // Round-1 P1: the chain binds the FAILED RE-DISPATCH's invocation record
+    // (identity + route + claim-time settings revision) — never a reloaded
+    // current candidate.
+    const firstOutcome = result.outcomes[0]!;
+    if (firstOutcome.outcome === 'redispatched') {
+      expect(chained!.failedInvocationId).toBe(firstOutcome.dispatch.invocation.id);
+    }
+    expect(chained!.routeAlias).toBe('fake-local');
+    expect(chained!.settingsRevision).toBe(settings.revision);
     expect(getRun(app, runId)?.state).toBe('reviewing');
   });
 
-  it('expires a schedule bound to a candidate that is no longer current', async () => {
+  it('pauses actionably when the schedule candidate is no longer current (round-1 P2-2 — the stale attempt never seeds a retry for the new proposal)', async () => {
     saveSettings('http://127.0.0.1:1');
     seedReviewingRun();
     const settings = loadProviderSettings(app)!;
     // The schedule binds a proposal that is NOT the run's current candidate
-    // (a new candidate was assembled during the outage) -> stale, expired.
+    // (a new candidate was assembled during the outage) -> stale.
     const scheduleId = scheduleRetry(
       app,
       {
@@ -636,7 +786,7 @@ describe('processDueRetries — the scheduler core', () => {
         operatorConfirmedLocal: true,
         settingsRevision: settings.revision,
         nextAttemptAt: NOW_MS - 1000,
-        failureCode: 'provider_error',
+        failureCode: 'provider_transient',
       },
       DEPS,
     ).id;
@@ -645,9 +795,13 @@ describe('processDueRetries — the scheduler core', () => {
 
     expect(result.outcomes[0]!.outcome).toBe('expired');
     expect(getRetrySchedule(app, scheduleId)?.status).toBe('expired');
+    // Round-1 P2-2: the run still owns the outage -> the actionable pause
+    // (never a silent outage end); the stale attempt is never re-dispatched.
+    expect(getRun(app, runId)?.state).toBe('paused');
+    expect(getOpenFlowIssue(app, runId, 'reviewer_outage')).toBeDefined();
   });
 
-  it('expires a schedule when the provider settings were removed during the outage', async () => {
+  it('pauses actionably when the provider settings were removed during the outage (round-1 P2-2)', async () => {
     saveSettings('http://127.0.0.1:1');
     const candidate = seedReviewingRun();
     const settings = loadProviderSettings(app)!;
@@ -659,13 +813,19 @@ describe('processDueRetries — the scheduler core', () => {
 
     expect(result.outcomes[0]!.outcome).toBe('expired');
     expect(getRetrySchedule(app, scheduleId)?.status).toBe('expired');
-    expect(getRun(app, runId)?.state).toBe('reviewing');
+    // Round-1 P2-2: the run still owns the outage -> the actionable pause
+    // (never a silent outage end), with zero provider sends.
+    expect(getRun(app, runId)?.state).toBe('paused');
+    expect(getOpenFlowIssue(app, runId, 'reviewer_outage')).toBeDefined();
   });
 
   it('expires without chaining when the re-dispatch fails NON-retryably', async () => {
-    // Malformed reviewer output: the re-dispatch fails with invalid_output
-    // (a NON-retryable failure) -> the schedule expires; no further attempt
-    // is chained (the run keeps its existing state).
+    // Malformed reviewer output: the re-dispatch fails with a PERMANENT
+    // observed-response failure (invalid JSON -> `provider_error`; round-1
+    // P2-5 moved permanent rejections OUT of the retryable set) -> the
+    // schedule expires; no further attempt is chained (the run keeps its
+    // existing state — a permanent rejection never consumes the retry
+    // budget).
     const fake = await makeFake('this is not JSON at all');
     saveSettings(fake.url);
     const candidate = seedReviewingRun();
@@ -791,6 +951,337 @@ describe('processDueRetries — the scheduler core', () => {
     // The row was NOT dispatched by this pass (the claim was refused): it
     // stays scheduled for the pass that owns it.
     expect(getRetrySchedule(app, scheduleId)?.status).toBe('scheduled');
+    expect(getRun(app, runId)?.state).toBe('reviewing');
+  });
+
+  it('never sends the proposal to a destination changed during the outage — the drift pauses actionably (round-1 P1)', async () => {
+    // The round-1 P1 scenario, end to end: a LOCAL-ONLY retry is due; the
+    // operator changes the reviewer route to a CLOUD model WHILE the
+    // re-dispatched call is in flight; a fully observed transient 503
+    // fails the attempt. The chain is bound to the failed invocation's
+    // route + claim-time revision + local-only constraint; the next tick
+    // sees the settings drift and pauses actionably — the proposal is
+    // NEVER sent to the new destination.
+    const fake = await makeFake(reviewerResponse());
+    saveSettings(fake.url);
+    const candidate = seedReviewingRun();
+    const settings = loadProviderSettings(app)!;
+    const scheduleId = seedDueRetry(candidate, settings.revision, NOW_MS - 1000, true);
+
+    let roleCallCount = 0;
+    const changeRouteAndFail503: typeof fetch = async () => {
+      roleCallCount += 1;
+      // The operator re-saves settings MID-CALL: the reviewer route moves
+      // to a cloud model (a new settings revision).
+      saveProviderSettings(
+        app,
+        {
+          endpoint: fake.url,
+          defaultModel: 'fake-cloud',
+          models: [
+            { alias: 'fake-local', classification: 'local', operatorConfirmedLocal: true },
+            { alias: 'fake-cloud', classification: 'cloud', operatorConfirmedLocal: false },
+          ],
+          roleOverrides: {},
+          reviewerAlternatives: [],
+        },
+        settings.revision,
+        DEPS,
+      );
+      return new Response(JSON.stringify({ error: { message: 'overloaded' } }), { status: 503 });
+    };
+
+    const first = await processDueRetries(app, NOW_MS, {
+      ...DEPS,
+      serviceInstance: 'test-instance',
+      providerDeps: { fetchImpl: changeRouteAndFail503 },
+    });
+    const firstOutcome = first.outcomes[0]!;
+    expect(firstOutcome.outcome).toBe('redispatched');
+    if (firstOutcome.outcome !== 'redispatched') {
+      return;
+    }
+    // The first attempt settled (the chain replaces it).
+    expect(getRetrySchedule(app, scheduleId)?.status).toBe('settled');
+    // The chain is BOUND to the failed re-dispatch's invocation: its route
+    // (fake-local), its claim-time settings revision, localOnly=true.
+    const chained = getPendingRetrySchedule(app, runId, 'reviewer');
+    expect(chained).toBeDefined();
+    expect(chained!.failedInvocationId).toBe(firstOutcome.dispatch.invocation.id);
+    expect(chained!.routeAlias).toBe('fake-local');
+    expect(chained!.localOnly).toBe(true);
+    expect(chained!.settingsRevision).toBe(settings.revision);
+
+    // The retry is due; the settings DRIFTED during the outage -> the
+    // actionable pause. The proposal is never sent to the new destination.
+    const second = await processDueRetries(app, chained!.nextAttemptAt, DEPS);
+    expect(second.outcomes[0]!.outcome).toBe('expired');
+    expect(getRetrySchedule(app, chained!.id)?.status).toBe('expired');
+    expect(getRun(app, runId)?.state).toBe('paused');
+    expect(getOpenFlowIssue(app, runId, 'reviewer_outage')).toBeDefined();
+    // Exactly ONE role call ever left (the first re-dispatch); the drifted
+    // attempt sent nothing to the cloud route.
+    expect(roleCallCount).toBe(1);
+  });
+
+  it('a manual invocation conflict expires the claimed row and the batch CONTINUES (round-1 P2-1)', async () => {
+    const fake = await makeFake(reviewerResponse());
+    saveSettings(fake.url);
+    const candidate = seedReviewingRun();
+    const settings = loadProviderSettings(app)!;
+    const scheduleIdA = seedDueRetry(candidate, settings.revision);
+
+    // A SECOND unrelated due row on another run — the batch must not stop
+    // at the expected conflict.
+    let runB = createRun(app, { cardId, projectId, goal: 'feature-b' }, DEPS);
+    runB = transitionRun(
+      app,
+      runB.id,
+      { to: 'planning', expectedStateVersion: runB.stateVersion },
+      DEPS,
+    );
+    const revB = savePlanRevision(app, { runId: runB.id, plan: basePlan() }, DEPS);
+    freezePlanRevision(app, runB.id, revB.revision, DEPS);
+    runB = transitionRun(
+      app,
+      runB.id,
+      { to: 'awaiting_plan_approval', expectedStateVersion: runB.stateVersion },
+      DEPS,
+    );
+    runB = transitionRun(
+      app,
+      runB.id,
+      { to: 'executing', expectedStateVersion: runB.stateVersion },
+      DEPS,
+    );
+    const propB = submitRunProposal(
+      app,
+      runB.id,
+      { analysisResult: { summary: 'analysis' } },
+      DEPS,
+    ).proposal;
+    const scheduleIdB = scheduleRetry(
+      app,
+      {
+        runId: runB.id,
+        proposalId: propB.id,
+        proposalDigest: propB.proposalDigest,
+        planRevisionId: revB.id,
+        role: 'reviewer',
+        attemptNumber: 2,
+        phase: 'retry',
+        routeAlias: 'fake-local',
+        routeModel: 'fake-local',
+        routeClassification: 'local',
+        operatorConfirmedLocal: true,
+        settingsRevision: settings.revision,
+        nextAttemptAt: NOW_MS - 1000,
+        failureCode: 'provider_transient',
+      },
+      DEPS,
+    ).id;
+
+    // A MANUAL review dispatch on run A is in flight (the role call is
+    // gated) — it holds the single-active barrier.
+    const gate = gatedFetch(fetch);
+    const manualPromise = dispatchReviewerReview(
+      app,
+      runId,
+      {},
+      {
+        ...DEPS,
+        serviceInstance: 'test-instance',
+        providerDeps: { fetchImpl: gate.fetchImpl },
+      },
+    );
+    await gate.entered;
+
+    const result = await processDueRetries(app, NOW_MS, {
+      ...DEPS,
+      serviceInstance: 'test-instance',
+    });
+
+    expect(result.considered).toBe(2);
+    // Row A: the PRE-TRANSMISSION claim conflict (the typed single-active
+    // barrier) expires the claimed row — nothing was transmitted by the
+    // refused attempt; the F5-1 uncertainty barrier is preserved (the
+    // blocking invocation owns the review).
+    const outcomeA = result.outcomes[0]!;
+    expect(outcomeA.outcome).toBe('expired');
+    if (outcomeA.outcome !== 'expired') {
+      return;
+    }
+    expect(outcomeA.reason).toContain('pre-transmission dispatch conflict');
+    expect(getRetrySchedule(app, scheduleIdA)?.status).toBe('expired');
+    // ...and the BATCH CONTINUES: row B (unrelated) re-dispatched normally.
+    const outcomeB = result.outcomes[1]!;
+    expect(outcomeB.outcome).toBe('redispatched');
+    expect(getRetrySchedule(app, scheduleIdB)?.status).toBe('settled');
+    expect(getRun(app, runB.id)?.state).toBe('awaiting_acceptance');
+    // Run A was NOT re-dispatched by the conflicted row (still reviewing —
+    // the manual dispatch owns it).
+    expect(getRun(app, runId)?.state).toBe('reviewing');
+
+    gate.release({ validResponse: true });
+    await manualPromise;
+  });
+
+  it('propagates an unexpected storage error — never misreported as a concurrency expiry (round-1 P2-1)', async () => {
+    saveSettings('http://127.0.0.1:1');
+    const candidate = seedReviewingRun();
+    const settings = loadProviderSettings(app)!;
+    const scheduleId = seedDueRetry(candidate, settings.revision);
+
+    vi.mocked(claimRetrySchedule).mockImplementationOnce(() => {
+      throw new Error('injected storage failure');
+    });
+
+    await expect(processDueRetries(app, NOW_MS, DEPS)).rejects.toThrow('injected storage failure');
+    // The row was untouched (the claim never happened) — the error surfaced
+    // instead of being swallowed as an expiry.
+    expect(getRetrySchedule(app, scheduleId)?.status).toBe('scheduled');
+    expect(getRun(app, runId)?.state).toBe('reviewing');
+  });
+
+  it('rolls back the whole settle+chain on an injected write failure (round-1 P2-3 — no partial outcome)', async () => {
+    // An unreachable endpoint: the re-dispatch fails retryably (probe_error)
+    // -> settle + chain. The chain's schedule event write fails -> the WHOLE
+    // unit rolls back: the row stays dispatched (never settled-without-
+    // continuation), no partial settle event, no chained schedule, the run
+    // is unchanged.
+    saveSettings('http://127.0.0.1:1');
+    const candidate = seedReviewingRun();
+    const settings = loadProviderSettings(app)!;
+    const scheduleId = seedDueRetry(candidate, settings.revision);
+
+    eventsMock.failOn = 'reviewer.retry.scheduled';
+    try {
+      await expect(processDueRetries(app, NOW_MS, DEPS)).rejects.toThrow(
+        'injected write failure on reviewer.retry.scheduled',
+      );
+    } finally {
+      eventsMock.failOn = null;
+    }
+
+    // The settlement rolled back WITH the failed continuation (one unit):
+    // the ORIGINAL row stays 'dispatched' (the recoverable state the next
+    // pass resumes) and NO chained schedule was committed — the only pending
+    // row is the original one (the chain's new row rolled back with it).
+    expect(getRetrySchedule(app, scheduleId)?.status).toBe('dispatched');
+    expect(getPendingRetrySchedule(app, runId, 'reviewer')?.id).toBe(scheduleId);
+    const eventTypes = readEvents(app, { runId }).events.map((event) => event.type);
+    expect(eventTypes).not.toContain('reviewer.retry.settled');
+    expect(getRun(app, runId)?.state).toBe('reviewing');
+  });
+
+  it('rolls back a partial exhaustion — no issue, no event, no pause without the transition (round-1 P2-3)', async () => {
+    // Attempt 4 with no eligible alternative: the chain is EXHAUSTION. The
+    // pause's event write fails -> the whole unit rolls back: NO flow issue,
+    // NO exhaustion event, NO pause — the recoverable state is the untouched
+    // dispatched row (the settlement rolled back with it).
+    saveSettings('http://127.0.0.1:1');
+    const candidate = seedReviewingRun();
+    const settings = loadProviderSettings(app)!;
+    const scheduleId = seedDueRetry(candidate, settings.revision, NOW_MS - 1000, false, 4);
+
+    eventsMock.failOn = 'reviewer.outage.exhausted';
+    try {
+      await expect(processDueRetries(app, NOW_MS, DEPS)).rejects.toThrow(
+        'injected write failure on reviewer.outage.exhausted',
+      );
+    } finally {
+      eventsMock.failOn = null;
+    }
+
+    expect(getRetrySchedule(app, scheduleId)?.status).toBe('dispatched');
+    expect(getOpenFlowIssue(app, runId, 'reviewer_outage')).toBeUndefined();
+    const eventTypes = readEvents(app, { runId }).events.map((event) => event.type);
+    expect(eventTypes).not.toContain('reviewer.outage.exhausted');
+    expect(eventTypes).not.toContain('reviewer.retry.settled');
+    expect(getRun(app, runId)?.state).toBe('reviewing');
+  });
+
+  it('preserves a concurrently cancelled schedule terminal — no settle, no chaining (round-1 P2-4)', async () => {
+    // The cancellation lands DURING the re-dispatched role call — BOTH the
+    // invocation and the durable schedule are cancelled (the slice-4 cancel
+    // flow). The late (valid) completion is refused (not-applied); the
+    // scheduler must resolve the pass WITHOUT throwing on the cancelled row
+    // and WITHOUT settling or chaining it.
+    const fake = await makeFake(reviewerResponse());
+    saveSettings(fake.url);
+    const candidate = seedReviewingRun();
+    const settings = loadProviderSettings(app)!;
+    const scheduleId = seedDueRetry(candidate, settings.revision);
+
+    const gate = gatedFetch(fetch);
+    const processPromise = processDueRetries(app, NOW_MS, {
+      ...DEPS,
+      serviceInstance: 'test-instance',
+      providerDeps: { fetchImpl: gate.fetchImpl },
+    });
+    await gate.entered;
+    cancelActiveReviewerReview(app, runId, DEPS);
+    cancelRetrySchedules(app, runId, DEPS);
+    gate.release({ validResponse: true });
+
+    const result = await processPromise; // resolves — never throws
+
+    const outcome = result.outcomes[0]!;
+    expect(outcome.outcome).toBe('expired');
+    if (outcome.outcome !== 'expired') {
+      return;
+    }
+    expect(outcome.reason).toContain('cancelled');
+    // The cancelled row stays terminal (never settled/expired by the
+    // scheduler); no next attempt is created.
+    expect(getRetrySchedule(app, scheduleId)?.status).toBe('cancelled');
+    expect(getPendingRetrySchedule(app, runId, 'reviewer')).toBeUndefined();
+    expect(getRun(app, runId)?.state).toBe('reviewing');
+  });
+
+  it('chains after a fully observed transient 503 — the retryable case (round-1 P2-5)', async () => {
+    const fake = await makeFake(reviewerResponse());
+    saveSettings(fake.url);
+    const candidate = seedReviewingRun();
+    const settings = loadProviderSettings(app)!;
+    const scheduleId = seedDueRetry(candidate, settings.revision);
+
+    const transient503: typeof fetch = async () =>
+      new Response(JSON.stringify({ error: { message: 'overloaded' } }), { status: 503 });
+
+    const result = await processDueRetries(app, NOW_MS, {
+      ...DEPS,
+      providerDeps: { fetchImpl: transient503 },
+    });
+
+    expect(result.outcomes[0]!.outcome).toBe('redispatched');
+    expect(getRetrySchedule(app, scheduleId)?.status).toBe('settled');
+    // The transient outage chains the next attempt (the window continues).
+    const chained = getPendingRetrySchedule(app, runId, 'reviewer');
+    expect(chained).toBeDefined();
+    expect(chained!.attemptNumber).toBe(3); // attempt 2 failed -> retry attempt 3
+    expect(getRun(app, runId)?.state).toBe('reviewing');
+  });
+
+  it('does NOT chain after a fully observed permanent 401 (round-1 P2-5 — the retry budget is not consumed)', async () => {
+    const fake = await makeFake(reviewerResponse());
+    saveSettings(fake.url);
+    const candidate = seedReviewingRun();
+    const settings = loadProviderSettings(app)!;
+    const scheduleId = seedDueRetry(candidate, settings.revision);
+
+    const permanent401: typeof fetch = async () =>
+      new Response(JSON.stringify({ error: { message: 'bad credentials' } }), { status: 401 });
+
+    const result = await processDueRetries(app, NOW_MS, {
+      ...DEPS,
+      providerDeps: { fetchImpl: permanent401 },
+    });
+
+    expect(result.outcomes[0]!.outcome).toBe('expired');
+    expect(getRetrySchedule(app, scheduleId)?.status).toBe('expired');
+    // A permanent auth rejection never chains (no retry, no fallback).
+    expect(getPendingRetrySchedule(app, runId, 'reviewer')).toBeUndefined();
     expect(getRun(app, runId)?.state).toBe('reviewing');
   });
 });
