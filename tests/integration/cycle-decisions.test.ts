@@ -49,7 +49,12 @@ import { saveProviderSettings } from '../../src/server/provider/settings.js';
 import { startLitellmFake, type LitellmFake } from '../../src/server/provider/fake.js';
 import { LITELLM_KEY_ENV_NAME } from '../../src/server/provider/settings.js';
 import { dispatchReviewerReview } from '../../src/server/review/dispatch.js';
-import { findVerifiedApprovedReview } from '../../src/server/review/invocations.js';
+import {
+  findVerifiedApprovedReview,
+  claimReviewerInvocation,
+  completeReviewerInvocation,
+  recordVerifiedReview,
+} from '../../src/server/review/invocations.js';
 import {
   applyCycleDecision,
   getCycleCapOptions,
@@ -578,7 +583,16 @@ describe('accept-unresolved — the explicit consent path', () => {
       type: 'review.cycle.cap_reached',
       actor: 'owner',
       runId,
-      payload: { runId, proposalId: proposal.id, consumed: 4, baseBudget: 4, effectiveBudget: 4 },
+      payload: {
+        runId,
+        proposalId: proposal.id,
+        consumed: 4,
+        baseBudget: 4,
+        effectiveBudget: 4,
+        // P2-D: the marker binds to the ACTUAL pause (the state version
+        // the pause produced).
+        pausedAtVersion: run.stateVersion,
+      },
     });
     expectStatus(
       () =>
@@ -776,21 +790,9 @@ describe('F5-2 coverage — classification, corrupt records, degenerate states',
     // proposal but WITHOUT a review.
     transitionProposal(app, proposal.id, { to: 'under_review' }, DEPS);
     app.statement('UPDATE proposals SET cycle_count = 4 WHERE id = ?').run(proposal.id);
-    appendEvent(app, {
-      type: 'review.cycle.cap_reached',
-      actor: 'owner',
-      runId,
-      payload: {
-        runId,
-        proposalId: proposal.id,
-        consumed: 4,
-        baseBudget: 4,
-        effectiveBudget: 4,
-      },
-    });
     // submitRunProposal moved the run to reviewing; back to the cap pause.
     const reviewing = getRun(app, runId)!;
-    transitionRun(
+    const repaused = transitionRun(
       app,
       runId,
       {
@@ -801,6 +803,21 @@ describe('F5-2 coverage — classification, corrupt records, degenerate states',
       },
       DEPS,
     );
+    appendEvent(app, {
+      type: 'review.cycle.cap_reached',
+      actor: 'owner',
+      runId,
+      payload: {
+        runId,
+        proposalId: proposal.id,
+        consumed: 4,
+        baseBudget: 4,
+        effectiveBudget: 4,
+        // P2-D: the marker binds to the ACTUAL pause (the state version
+        // the pause produced).
+        pausedAtVersion: repaused.stateVersion,
+      },
+    });
     const options = getCycleCapOptions(app, runId);
     expect(options.available).toBe(true);
     expect(options.review).toBeNull();
@@ -907,6 +924,9 @@ describe('P1-1 classification — historical markers + upgrade paths', () => {
           consumed: 4,
           baseBudget: 4,
           effectiveBudget: 4,
+          // P2-D: the marker binds to the ACTUAL pause (the state version
+          // the pause produced).
+          pausedAtVersion: run.stateVersion,
         },
       });
     }
@@ -957,32 +977,174 @@ describe('P1-1 classification — historical markers + upgrade paths', () => {
     expect(getOpenFlowIssue(app, runId, 'extended_review_cycle')).toBeDefined();
   });
 
-  it('a genuine pre-v18 cap pause (no marker) keeps its decision surface', () => {
-    // A cap pause that predates the marker event (pre-v18 databases):
-    // paused@apa + eligible proposal + exhausted budget, NO cap_reached
-    // event — the structural checks carry it (the upgrade path keeps its
-    // decision surface without reviving historical or rejected pauses).
+  it('an exhausted markerless pause without cap provenance refuses (P2-D)', () => {
+    // An exhausted pause with an ELIGIBLE proposal but NO cap provenance
+    // (neither a review.cycle.cap_reached marker nor a legacy cap-exhausted
+    // transition — the fixture's pause reason is a narrative one): the
+    // classification refuses; a decision changes nothing (counter, run
+    // state and audit history stay untouched).
     const fixture = seedSyntheticCapPause(null);
+    const before = getRun(app, runId)!;
     const options = getCycleCapOptions(app, runId);
-    expect(options.available).toBe(true);
-    expect(options.consumed).toBe(4);
-    expect(options.effectiveBudget).toBe(4);
-    // A decision applies and works (the charge + the resume).
-    const outcome = applyCycleDecision(
-      app,
-      runId,
-      {
-        decision: 'continue',
-        targetDigest: fixture.proposalDigest,
-        expectedRunVersion: fixture.stateVersion,
-      },
-      DEPS,
+    expect(options.available).toBe(false);
+    expect(options.reason).toContain('provenance');
+    expectStatus(
+      () =>
+        applyCycleDecision(
+          app,
+          runId,
+          {
+            decision: 'continue',
+            targetDigest: fixture.proposalDigest,
+            expectedRunVersion: fixture.stateVersion,
+          },
+          DEPS,
+        ),
+      409,
+      'provenance',
     );
-    expect(outcome.run.state).toBe('executing');
-    expect(getRun(app, runId)?.cycleExtension).toBe(1);
-    // The continuation's flow issue is open (ensured in the decision's
-    // transaction).
-    expect(getOpenFlowIssue(app, runId, 'extended_review_cycle')).toBeDefined();
+    // Nothing changed: the run is still paused, the budget unextended, no
+    // cycle decision recorded.
+    const after = getRun(app, runId)!;
+    expect(after.state).toBe('paused');
+    expect(after.stateVersion).toBe(before.stateVersion);
+    expect(after.cycleExtension).toBe(0);
+    expect(listDecisions(app, runId).filter((entry) => entry.kind === 'cycle')).toHaveLength(0);
+  });
+
+  it('a genuine legacy cap pause (pre-marker) keeps its decision surface on a file-backed database', () => {
+    // The reviewer's upgrade scenario on a FILE-BACKED database: a genuine
+    // cycle-cap pause built through the real store chain (a persisted
+    // VERIFIED changes_requested review + the cap-exhaustion transition
+    // reason — the durable legacy evidence), then the marker event is
+    // REMOVED to simulate PRE-MARKER data (a pause that predates the
+    // review.cycle.cap_reached marker). The genuine cap keeps its decision
+    // surface through the legacy-evidence path — WITHOUT reviving
+    // historical or rejected pauses. (The store code requires the v18
+    // schema, so the pause is built on it and the marker stripped — the
+    // legacy-evidence path is exercised with genuine surrounding data.)
+    const dbPath = join(sandboxRoot, 'legacy-cap.db');
+    const db = openDatabase({ path: dbPath });
+    try {
+      runMigrations(db, allMigrations);
+      const projectId2 = Number(
+        db
+          .statement(
+            "INSERT INTO projects (alias, root_path, git_detected, registered_at, revision) VALUES ('legacy', ?, 0, '2026-12-06T00:00:00.000Z', 1)",
+          )
+          .run(join(sandboxRoot, 'workspace')).lastInsertRowid,
+      );
+      const cardId2 = Number(
+        db
+          .statement(
+            "INSERT INTO cards (project_id, area, title, details, status, revision, created_at, updated_at) VALUES (?, 'default', 'feature', '', 'open', 1, '2026-12-06T00:00:00.000Z', '2026-12-06T00:00:00.000Z')",
+          )
+          .run(projectId2).lastInsertRowid,
+      );
+      let run2 = createRun(db, { cardId: cardId2, projectId: projectId2, goal: 'feature' }, DEPS);
+      run2 = transitionRun(
+        db,
+        run2.id,
+        { to: 'planning', expectedStateVersion: run2.stateVersion },
+        DEPS,
+      );
+      const revision2 = savePlanRevision(db, { runId: run2.id, plan: basePlan() }, DEPS);
+      freezePlanRevision(db, run2.id, revision2.revision, DEPS);
+      run2 = transitionRun(
+        db,
+        run2.id,
+        { to: 'awaiting_plan_approval', expectedStateVersion: run2.stateVersion },
+        DEPS,
+      );
+      run2 = transitionRun(
+        db,
+        run2.id,
+        { to: 'executing', expectedStateVersion: run2.stateVersion },
+        DEPS,
+      );
+      const proposal2 = submitRunProposal(
+        db,
+        run2.id,
+        { analysisResult: { summary: 'x' } },
+        DEPS,
+      ).proposal;
+      // The persisted VERIFIED changes_requested review (the real chain).
+      transitionProposal(db, proposal2.id, { to: 'under_review' }, DEPS);
+      const invocation2 = claimReviewerInvocation(
+        db,
+        {
+          runId: run2.id,
+          proposalId: proposal2.id,
+          proposalDigest: proposal2.proposalDigest,
+          planRevisionId: proposal2.planRevisionId,
+          role: 'reviewer',
+          routeAlias: 'fake-local',
+          routeModel: 'fake-model',
+          routeClassification: 'local',
+          operatorConfirmedLocal: true,
+          settingsRevision: 0,
+          serviceInstance: 'test-instance',
+        },
+        DEPS,
+      );
+      completeReviewerInvocation(
+        db,
+        invocation2.id,
+        { result: JSON.stringify({ outcome: 'changes_requested' }) },
+        DEPS,
+      );
+      recordVerifiedReview(
+        db,
+        {
+          proposalId: proposal2.id,
+          invocationId: invocation2.id,
+          outcome: 'changes_requested',
+          findings: [{ severity: 'warning', message: 'legacy cap' }],
+          observedCheckIds: [],
+          limitations: 'none',
+        },
+        DEPS,
+      );
+      // Exhaust the budget + pause at the cap (the genuine cap transition —
+      // its run.transitioned reason carries the cap-exhaustion evidence).
+      db.statement('UPDATE proposals SET cycle_count = 4 WHERE id = ?').run(proposal2.id);
+      const reviewing2 = getRun(db, run2.id)!;
+      const paused2 = transitionRun(
+        db,
+        run2.id,
+        {
+          to: 'paused',
+          expectedStateVersion: reviewing2.stateVersion,
+          resumeState: 'awaiting_plan_approval',
+          reason: 'review-cycle budget exhausted (4) — paused (cycle-cap choices are F5-2)',
+        },
+        DEPS,
+      );
+      // Simulate PRE-MARKER data: remove any cap_reached marker so the
+      // pause relies on the legacy cap-transition evidence alone.
+      db.statement("DELETE FROM events WHERE type = 'review.cycle.cap_reached'").run();
+      // The genuine legacy cap pause keeps its decision surface.
+      const options2 = getCycleCapOptions(db, run2.id);
+      expect(options2.available).toBe(true);
+      expect(options2.consumed).toBe(4);
+      expect(options2.effectiveBudget).toBe(4);
+      expect(options2.review?.findings).toHaveLength(1);
+      // A decision applies and works (the charge + the resume).
+      const outcome2 = applyCycleDecision(
+        db,
+        run2.id,
+        {
+          decision: 'continue',
+          targetDigest: proposal2.proposalDigest,
+          expectedRunVersion: paused2.stateVersion,
+        },
+        DEPS,
+      );
+      expect(outcome2.run.state).toBe('executing');
+      expect(getRun(db, run2.id)?.cycleExtension).toBe(1);
+    } finally {
+      db.close();
+    }
   });
 });
 

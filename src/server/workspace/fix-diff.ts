@@ -10,25 +10,32 @@
  * content-addressed private store (the same store F5-1 round 2 and F6
  * application use).
  *
- * Bounds (documented):
+ * Bounds (documented; review round 2 P2-A/P2-B):
  * - Revision-scoped: ONLY the bound proposal's own operation paths are
  *   delivered — previous-revision and out-of-scope content is never
  *   touched (no operation outside the proposal is read).
- * - Per-side content bound: FIX_DIFF_MAX_SIDE_BYTES per side; a side
- *   above the bound is delivered truncated (first N bytes) with
- *   `contentTruncated: true` — the full bytes stay in the private store
- *   for F6's application step.
+ * - Per-side content bound: FIX_DIFF_MAX_SIDE_BYTES per side, enforced by
+ *   the shared bounded handle-based read (the size is stat-checked BEFORE
+ *   the read — an oversized object is NEVER fully read). An oversized side
+ *   is UNAVAILABLE (its bounded prefix cannot be verified against the
+ *   recorded digest, so no unverified bytes are delivered); the full bytes
+ *   stay in the private store for F6's verified application step.
+ * - Verification: a delivered side's bytes are verified against the
+ *   recorded identity digest + strict UTF-8 BEFORE delivery (the same
+ *   verification the reviewer-evidence path uses); a mismatch or a
+ *   semantically invalid identity (a non-sha256-hex digest can never
+ *   become a path component) is UNAVAILABLE, never delivered.
  * - Diff bound: the line diff is computed over at most
  *   FIX_DIFF_MAX_LINES lines per side and emitted with at most
  *   FIX_DIFF_MAX_OUTPUT_LINES lines (`diffTruncated: true` beyond).
+ * - Proposal-level work bound: at most FIX_DIFF_MAX_OPERATIONS operations
+ *   are read/diffed (`entriesTruncated: true` beyond).
  * - Unavailable sides are MARKED (`baseAvailable`/`proposedAvailable`
- *   false), never a server error: a missing private directory, a missing
- *   object or a malformed identity degrades the entry, not the route.
+ *   false), never a server error.
  */
-import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { createHash } from 'node:crypto';
 import type { AppDatabase } from '../db/database.js';
-import { proposedContentDir, type ContentStoreOptions } from './content-store.js';
+import { readBoundedContentBytes, type ContentStoreOptions } from './content-store.js';
 import { listProposalOperations } from '../proposals/store.js';
 
 /** Per-side content bound for diff delivery (bytes). */
@@ -37,6 +44,12 @@ export const FIX_DIFF_MAX_SIDE_BYTES = 64 * 1024;
 export const FIX_DIFF_MAX_LINES = 1000;
 /** Emitted diff bound (lines). */
 export const FIX_DIFF_MAX_OUTPUT_LINES = 400;
+/**
+ * Proposal-level work bound (P2-A: "bound the work across the proposal as
+ * well as per object"): at most this many operations are read/diffed; the
+ * route marks the response `entriesTruncated` beyond it.
+ */
+export const FIX_DIFF_MAX_OPERATIONS = 500;
 
 /** The identity document shape the content store keys on (F4.2). */
 interface IdentityDoc {
@@ -49,12 +62,10 @@ export interface FixDiffEntry {
   ordinal: number;
   baseAvailable: boolean;
   proposedAvailable: boolean;
-  /** Bounded base content (null when unavailable — create/absent/damaged). */
+  /** Bounded base content (null when unavailable — create/absent/damaged/oversized). */
   baseContent: string | null;
-  /** Bounded proposed content (null when unavailable — delete/damaged). */
+  /** Bounded proposed content (null when unavailable — delete/damaged/oversized). */
   proposedContent: string | null;
-  baseTruncated: boolean;
-  proposedTruncated: boolean;
   /** Unified-style line diff (' '/'-'/'+' markers); null when a side is unavailable. */
   diff: string | null;
   diffTruncated: boolean;
@@ -78,7 +89,6 @@ function parseIdentity(raw: string | null): IdentityDoc | null {
 interface SideContent {
   content: string | null;
   available: boolean;
-  truncated: boolean;
 }
 
 function readIdentitySide(
@@ -91,20 +101,45 @@ function readIdentitySide(
   // ('absent' identities are creates; non-file/non-digest identities
   // carry no content object).
   if (identity?.kind !== 'file' || typeof identity.digest !== 'string') {
-    return { content: null, available: false, truncated: false };
+    return { content: null, available: false };
   }
   try {
-    // The directory resolves lazily: a database without a private store
-    // degrades the side to unavailable (marked), never a server error.
-    const dir = proposedContentDir(app, options);
-    const bytes = readFileSync(join(dir, identity.digest));
-    const truncated = bytes.byteLength > FIX_DIFF_MAX_SIDE_BYTES;
-    const slice = truncated ? bytes.subarray(0, FIX_DIFF_MAX_SIDE_BYTES) : bytes;
-    return { content: slice.toString('utf8'), available: true, truncated };
+    // The shared bounded handle-based read (P2-A): the digest is validated
+    // as a sha256 hex string (CONTAINMENT — join cannot escape the store
+    // directory), the size is stat-checked and at most FIX_DIFF_MAX_SIDE_BYTES
+    // are read (an oversized object is NEVER fully read).
+    const { bytes, truncated } = readBoundedContentBytes(
+      app,
+      identity.digest,
+      FIX_DIFF_MAX_SIDE_BYTES,
+      options,
+    );
+    if (truncated) {
+      // Oversized: refused before full read. The bounded prefix is NOT
+      // deliverable — it cannot be verified against the recorded digest
+      // (P2-B: no unverified/mismatched bytes in the response) — so the
+      // side is unavailable (marked, never a 500). The full bytes stay
+      // private for the verified application path.
+      return { content: null, available: false };
+    }
+    // P2-B: the delivered bytes MUST belong to the recorded operation —
+    // verify the recorded digest + strict UTF-8 BEFORE delivery (the same
+    // verification the reviewer-evidence path uses). Mismatch/damage ->
+    // unavailable (marked, never delivered).
+    const actualDigest = createHash('sha256').update(bytes).digest('hex');
+    if (actualDigest !== identity.digest) {
+      return { content: null, available: false };
+    }
+    const text = bytes.toString('utf8');
+    if (!Buffer.from(text, 'utf8').equals(bytes)) {
+      return { content: null, available: false };
+    }
+    return { content: text, available: true };
   } catch {
-    // Missing object / missing private directory / read error: the side
-    // is unavailable (the worker sees the marker, not a 500).
-    return { content: null, available: false, truncated: false };
+    // Missing object / missing private directory / invalid digest / read
+    // error: the side is unavailable (marked, never a 500, never unverified
+    // bytes).
+    return { content: null, available: false };
   }
 }
 
@@ -160,14 +195,18 @@ export function computeLineDiff(base: string[], proposed: string[]): string[] | 
 /**
  * The bounded diff entries for ONE proposal's operations (the bound
  * proposal only — revision-scoped). Each entry carries the bounded
- * base/proposed contents (when retrievable) and their line diff.
+ * base/proposed contents (when retrievable + VERIFIED against the
+ * recorded digest) and their line diff. The proposal-level work bound
+ * (FIX_DIFF_MAX_OPERATIONS) caps how many operations are read/diffed.
  */
 export function buildProposalDiff(
   app: AppDatabase,
   proposalId: string,
   options: ContentStoreOptions = {},
-): FixDiffEntry[] {
-  return listProposalOperations(app, proposalId).map((operation) => {
+): { entries: FixDiffEntry[]; entriesTruncated: boolean } {
+  const operations = listProposalOperations(app, proposalId);
+  const bounded = operations.slice(0, FIX_DIFF_MAX_OPERATIONS);
+  const entries = bounded.map((operation) => {
     const base = readIdentitySide(app, options, operation.baseIdentity);
     const proposed = readIdentitySide(app, options, operation.proposedIdentity);
     let diff: string[] | null = null;
@@ -186,10 +225,9 @@ export function buildProposalDiff(
       proposedAvailable: proposed.available,
       baseContent: base.content,
       proposedContent: proposed.content,
-      baseTruncated: base.truncated,
-      proposedTruncated: proposed.truncated,
       diff: diff === null ? null : diff.join('\n'),
       diffTruncated,
     };
   });
+  return { entries, entriesTruncated: operations.length > FIX_DIFF_MAX_OPERATIONS };
 }

@@ -1265,15 +1265,20 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
         return {
           available: false,
           reason:
-            "no fix cycle pending — the run's latest proposal carries no verified changes_requested review",
+            "no fix cycle pending — the run's latest proposal carries no verified changes_requested review, " +
+            "or the run's correction loop has ended (a terminal run never delivers private content)",
         };
       }
+      const diff = buildProposalDiff(db, context.proposalId);
       return {
         available: true,
         proposalId: context.proposalId,
         proposalDigest: context.proposalDigest,
         reviewId: context.reviewId,
-        entries: buildProposalDiff(db, context.proposalId),
+        entries: diff.entries,
+        // P2-A: the proposal-level work bound marker (beyond
+        // FIX_DIFF_MAX_OPERATIONS the entries are capped).
+        entriesTruncated: diff.entriesTruncated,
       };
     },
   );

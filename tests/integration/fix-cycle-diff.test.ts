@@ -18,7 +18,8 @@
  * production content path's default.
  */
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import Fastify, { type FastifyInstance } from 'fastify';
@@ -440,10 +441,14 @@ describe('worker findings + relevant-diff delivery (P2-3)', () => {
     expect(body.reason).toContain('no fix cycle pending');
   });
 
-  it('bounds the delivered content per side with truncation markers', async () => {
+  it('refuses an oversized stored object before full read (unavailable marker)', async () => {
     const runId = seedExecutingRun();
     const ctx = makeCtx({ bounds: { maxWriteBytes: 256 * 1024 } });
     (ctx as { runId: number }).runId = runId;
+    // A proposed object ABOVE the per-side bound: the shared bounded read
+    // stats it BEFORE reading (never fully reads an oversized object) and
+    // the side is refused (unavailable marker) — its bounded prefix cannot
+    // be verified against the recorded digest, so no bytes are delivered.
     const large = 'x'.repeat(FIX_DIFF_MAX_SIDE_BYTES + 1024);
     proposeWriteTool(ctx, {
       role: 'worker',
@@ -472,17 +477,18 @@ describe('worker findings + relevant-diff delivery (P2-3)', () => {
       entries?: Array<{
         proposedAvailable: boolean;
         proposedContent: string | null;
-        proposedTruncated: boolean;
-        baseTruncated: boolean;
+        baseAvailable: boolean;
+        diff: string | null;
       }>;
     };
     expect(body.available).toBe(true);
     const entry = body.entries![0]!;
-    expect(entry.proposedAvailable).toBe(true);
-    // The proposed side is bounded + marked; the small base side is not.
-    expect(entry.proposedTruncated).toBe(true);
-    expect(entry.proposedContent!.length).toBeLessThanOrEqual(FIX_DIFF_MAX_SIDE_BYTES);
-    expect(entry.baseTruncated).toBe(false);
+    // The oversized proposed side is REFUSED (unavailable marker, no bytes);
+    // the small base side stays available; no diff without both sides.
+    expect(entry.proposedAvailable).toBe(false);
+    expect(entry.proposedContent).toBeNull();
+    expect(entry.baseAvailable).toBe(true);
+    expect(entry.diff).toBeNull();
   });
 
   it('degrades gracefully: absent/null identities, context diffs, malformed and missing content', async () => {
@@ -599,6 +605,174 @@ describe('worker findings + relevant-diff delivery (P2-3)', () => {
     )!;
     expect(missing.proposedAvailable).toBe(false);
     expect(missing.proposedContent).toBeNull();
+  });
+
+  it('refuses an out-of-store sentinel and mismatched bytes (P2-B containment + verification)', async () => {
+    const runId = seedExecutingRun();
+    const ctx = makeCtx();
+    (ctx as { runId: number }).runId = runId;
+    // A real edit (v1 -> v2) with its content stored content-addressed.
+    proposeWriteTool(ctx, {
+      role: 'worker',
+      operation: 'edit',
+      relPath: 'src/main.txt',
+      content: 'main content v2 changed',
+    });
+    const proposal = submitRunProposal(app, runId, {}, DEPS).proposal;
+    recordChangesRequestedReview(runId, proposal.id, 'containment check');
+    const reviewing = getRun(app, runId)!;
+    transitionRun(
+      app,
+      runId,
+      { to: 'executing', expectedStateVersion: reviewing.stateVersion },
+      DEPS,
+    );
+
+    const storeDir = join(sandboxRoot, 'proposal-content');
+    const identityRow = app
+      .statement<{ proposed_identity: string | null }>(
+        "SELECT proposed_identity FROM proposal_operations WHERE rel_path = 'src/main.txt'",
+      )
+      .get()!;
+    const realDigest = JSON.parse(String(identityRow.proposed_identity)) as { digest: string };
+
+    async function proposedSide(): Promise<{
+      proposedAvailable: boolean;
+      proposedContent: string | null;
+    }> {
+      const res = await server.inject({
+        method: 'GET',
+        url: `/api/v1/runs/${String(runId)}/fix-cycle/diff`,
+        headers: headersWith(jar),
+      });
+      expect(res.statusCode).toBe(200);
+      const body = res.json() as {
+        available: boolean;
+        entries?: Array<{
+          proposedAvailable: boolean;
+          proposedContent: string | null;
+        }>;
+      };
+      expect(body.available).toBe(true);
+      return body.entries![0]!;
+    }
+
+    // (a) OUT-OF-STORE SENTINEL: the identity names a digest whose object
+    //     is NOT in the store; a benign sentinel file with that exact name
+    //     exists in the sandbox root (OUTSIDE proposal-content). The
+    //     store directory is the containment boundary — the sentinel is
+    //     unreachable, the side is unavailable, no sentinel bytes.
+    const sentinelDigest = 'b'.repeat(64);
+    writeFileSync(join(sandboxRoot, sentinelDigest), 'SENTINEL-OUT-OF-STORE');
+    app
+      .statement(
+        "UPDATE proposal_operations SET proposed_identity = ? WHERE rel_path = 'src/main.txt'",
+      )
+      .run(JSON.stringify({ kind: 'file', digest: sentinelDigest, size: 21 }));
+    const sentinelSide = await proposedSide();
+    expect(sentinelSide.proposedAvailable).toBe(false);
+    expect(sentinelSide.proposedContent).toBeNull();
+    const sentinelRes = await server.inject({
+      method: 'GET',
+      url: `/api/v1/runs/${String(runId)}/fix-cycle/diff`,
+      headers: headersWith(jar),
+    });
+    expect(String(sentinelRes.body)).not.toContain('SENTINEL-OUT-OF-STORE');
+
+    // (b) MISMATCHED BYTES: an object EXISTS at the named path, but its
+    //     bytes do not hash to the recorded digest. The recorded-digest
+    //     verification refuses it — the substituted bytes are never served.
+    const mismatchDigest = 'c'.repeat(64);
+    const realBytes = readFileSync(join(storeDir, realDigest.digest));
+    writeFileSync(join(storeDir, mismatchDigest), realBytes);
+    app
+      .statement(
+        "UPDATE proposal_operations SET proposed_identity = ? WHERE rel_path = 'src/main.txt'",
+      )
+      .run(
+        JSON.stringify({
+          kind: 'file',
+          digest: mismatchDigest,
+          size: realBytes.byteLength,
+        }),
+      );
+    const mismatchSide = await proposedSide();
+    expect(mismatchSide.proposedAvailable).toBe(false);
+    expect(mismatchSide.proposedContent).toBeNull();
+    const mismatchRes = await server.inject({
+      method: 'GET',
+      url: `/api/v1/runs/${String(runId)}/fix-cycle/diff`,
+      headers: headersWith(jar),
+    });
+    expect(String(mismatchRes.body)).not.toContain('main content v2 changed');
+  });
+
+  it('stops delivering the handoff and the private diff once the correction is cancelled (P2-C)', async () => {
+    const runId = seedExecutingRun();
+    const ctx = makeCtx();
+    (ctx as { runId: number }).runId = runId;
+    proposeWriteTool(ctx, {
+      role: 'worker',
+      operation: 'edit',
+      relPath: 'src/main.txt',
+      content: 'main content v2 changed',
+    });
+    const proposal = submitRunProposal(app, runId, {}, DEPS).proposal;
+    recordChangesRequestedReview(runId, proposal.id, 'cancelled correction');
+    const reviewing = getRun(app, runId)!;
+    transitionRun(
+      app,
+      runId,
+      { to: 'executing', expectedStateVersion: reviewing.stateVersion },
+      DEPS,
+    );
+
+    // The NORMAL ACTIVE handoff works: the findings + the private diff.
+    const activeDetail = await server.inject({
+      method: 'GET',
+      url: `/api/v1/runs/${String(runId)}`,
+      headers: headersWith(jar),
+    });
+    expect((activeDetail.json() as { fixCycle?: unknown }).fixCycle).toBeDefined();
+    const activeDiff = await server.inject({
+      method: 'GET',
+      url: `/api/v1/runs/${String(runId)}/fix-cycle/diff`,
+      headers: headersWith(jar),
+    });
+    expect((activeDiff.json() as { available: boolean }).available).toBe(true);
+
+    // CANCEL the correction through the PUBLIC route.
+    const version = getRun(app, runId)!.stateVersion;
+    const cancelRes = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/cancel`,
+      payload: { expectedStateVersion: version },
+      headers: {
+        ...headersWith(jar),
+        'x-csrf-token': jar.get(CSRF_COOKIE_NAME) ?? '',
+        'idempotency-key': randomUUID(),
+      },
+    });
+    expect(cancelRes.statusCode).toBe(200);
+    expect(getRun(app, runId)?.state).toBe('cancelled');
+
+    // The correction has ended: the worker handoff AND the private diff
+    // stop being available — the terminal run keeps its records but no
+    // longer delivers private content.
+    const afterDetail = await server.inject({
+      method: 'GET',
+      url: `/api/v1/runs/${String(runId)}`,
+      headers: headersWith(jar),
+    });
+    expect((afterDetail.json() as { fixCycle?: unknown }).fixCycle).toBeUndefined();
+    const afterDiff = await server.inject({
+      method: 'GET',
+      url: `/api/v1/runs/${String(runId)}/fix-cycle/diff`,
+      headers: headersWith(jar),
+    });
+    const afterBody = afterDiff.json() as { available: boolean; reason?: string };
+    expect(afterBody.available).toBe(false);
+    expect(afterBody.reason).toContain('correction loop has ended');
   });
 
   it('truncates the emitted diff beyond the output bound', async () => {

@@ -25,7 +25,17 @@
  *   anywhere else.
  */
 import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import {
+  closeSync,
+  existsSync,
+  fstatSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  readSync,
+  renameSync,
+  writeFileSync,
+} from 'node:fs';
 import { join } from 'node:path';
 import type { AppDatabase } from '../db/database.js';
 import { privateDataDirFor } from './registration.js';
@@ -90,4 +100,84 @@ export function storeProposedContent(
  */
 export function readProposedContent(stored: Pick<StoredContent, 'path'>): Buffer {
   return readFileSync(stored.path);
+}
+
+/** A validated sha256 hex digest — never an untrusted path component. */
+export const SHA256_HEX = /^[0-9a-f]{64}$/;
+
+export interface BoundedContentRead {
+  /** The read bytes (at most `maxBytes`). */
+  bytes: Buffer;
+  /** True when the stored object exceeded the bound (only the prefix read). */
+  truncated: boolean;
+}
+
+/**
+ * The shared bounded, handle-based content-store read (extracted from the
+ * F5-1 verified-content path — F5-2 review round 2 P2-A/P2-B).
+ *
+ * - CONTAINMENT: the digest MUST be a validated sha256 hex string — a
+ *   semantically invalid identity can never become a path component that
+ *   resolves outside the store directory.
+ * - BOUNDED: the object size is stat-checked and at most `maxBytes` are
+ *   read through the handle — an oversized object is NEVER fully read
+ *   (the prefix is returned with `truncated: true`; the full bytes stay
+ *   private for the verified application path).
+ * - FAILURES THROW (missing object, missing private directory, invalid
+ *   digest, incomplete read): the caller decides the marker — this
+ *   function never delivers bytes it could not bound.
+ *
+ * Digest/size/UTF-8 VERIFICATION of the delivered bytes is the caller's
+ * step (the reviewer-evidence path verifies with its own typed outcomes;
+ * the fix-cycle delivery verifies before serving).
+ */
+/**
+ * The node:fs readSync signature (injectable seam for deterministic
+ * short-read testing; the default is the real readSync).
+ */
+export type ContentReadImpl = (
+  fd: number,
+  buffer: Buffer,
+  offset: number,
+  length: number,
+  position: number,
+) => number;
+
+export function readBoundedContentBytes(
+  app: AppDatabase,
+  digest: string,
+  maxBytes: number,
+  options: ContentStoreOptions = {},
+  // Testability seam: the read implementation (defaults to the real
+  // node:fs readSync). Injecting a stub lets the short-read / incomplete-
+  // read defensive paths be exercised deterministically (a real regular
+  // file never short-reads before EOF, and the loop is capped at the
+  // stat-checked size).
+  readImpl: ContentReadImpl = readSync,
+): BoundedContentRead {
+  if (!SHA256_HEX.test(digest)) {
+    throw new Error(`content digest is not a sha256 hex string: ${digest.slice(0, 64)}`);
+  }
+  const dir = proposedContentDir(app, options);
+  const path = join(dir, digest);
+  const handle = openSync(path, 'r');
+  try {
+    const stats = fstatSync(handle);
+    const readBytes = Math.min(stats.size, maxBytes);
+    const buffer = Buffer.alloc(readBytes);
+    let offset = 0;
+    while (offset < readBytes) {
+      const bytesRead = readImpl(handle, buffer, offset, readBytes - offset, offset);
+      if (bytesRead === 0) {
+        break;
+      }
+      offset += bytesRead;
+    }
+    if (offset !== readBytes) {
+      throw new Error(`the stored content object could not be read completely (digest ${digest})`);
+    }
+    return { bytes: buffer, truncated: stats.size > maxBytes };
+  } finally {
+    closeSync(handle);
+  }
 }
