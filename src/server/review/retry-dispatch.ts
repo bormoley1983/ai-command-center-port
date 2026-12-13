@@ -36,8 +36,9 @@
  *   RETRY or the FALLBACK schedule (durable), or, on exhaustion, the
  *   ACTIONABLE PAUSE (a `reviewer_outage` flow issue + the run pauses at
  *   the plan-approval resume surface). The dispatch-failure integration
- *   (slice 3) calls it for the INITIAL dispatch; `processDueRetries` calls
- *   it after a re-dispatched attempt fails retryably.
+ *   (`dispatchReviewerReviewWithOutageChain` — slice 3, the review route's
+ *   entry) calls it for the INITIAL dispatch; `processDueRetries` calls it
+ *   after a re-dispatched attempt fails retryably.
  * - `processDueRetries` is the SCHEDULER CORE: it selects the DUE retry
  *   schedules (the fake clock drives `nowMs`), rechecks the run state +
  *   proposal identity + route policy, claims the schedule, RE-DISPATCHES
@@ -84,11 +85,17 @@ import { loadProviderSettings, type ProviderSettings } from '../provider/setting
 import type { RoleCallDeps } from '../provider/client.js';
 import type { ProbeDeps } from '../provider/probe.js';
 import { WorkspaceError } from '../workspace/errors.js';
-import { dispatchReviewerReview, type ReviewDispatchResult } from './dispatch.js';
+import {
+  dispatchReviewerReview,
+  type ReviewDispatchDeps,
+  type ReviewDispatchInput,
+  type ReviewDispatchResult,
+} from './dispatch.js';
 import type { ReviewerInvocationRecord } from './invocations.js';
 import { ReviewerInvocationBarrierError, ReviewerRetryBindingError } from './errors.js';
 import {
   claimRetrySchedule,
+  getPendingRetrySchedule,
   getRetrySchedule,
   listDueRetrySchedules,
   scheduleRetry,
@@ -316,6 +323,79 @@ export function scheduleNextOutageAttempt(
     attemptNumber: decision.attemptNumber,
     delayMs: decision.delayMs,
   };
+}
+
+export interface ReviewDispatchWithOutageChainDeps extends ReviewDispatchDeps {
+  /** The retry/fallback timing config (defaults: ADR 0008 [5,15,30]s + 60s). */
+  outageConfig?: ReviewerOutageConfig;
+}
+
+/**
+ * F5-3 slice 3 (dispatch integration): the review route's dispatch entry —
+ * the F5-1 dispatch PLUS the outage chaining for the INITIAL dispatch.
+ *
+ * When the initial dispatch records a RETRYABLE failure (provider_transient
+ * / transmission / probe_error — the retryable infrastructure outages), the
+ * retry window STARTS here: `scheduleNextOutageAttempt` persists attempt 2
+ * (the first retry) bound to the failed invocation's recorded policy (round-
+ * 1 P1), and the persisted schedule survives restart (slice 4's tick
+ * consumes it). EVERY other outcome leaves the state untouched:
+ * - `completed` (the review applied) / `not-applied` (durable uncertainty —
+ *   the F5-1 barrier + recovery own it; the scheduler NEVER blind-replays an
+ *   uncertain remote call) / a NON-retryable failure (the run keeps its
+ *   F5-1/F5-2 state — a permanent rejection never consumes the retry
+ *   budget);
+ * - an ALREADY-pending schedule keeps ownership of the chain (the one-
+ *   pending-per-(run,role) invariant — e.g. the operator re-dispatched
+ *   manually while a retry was pending): the existing schedule rechecks the
+ *   proposal identity + settings at its own dispatch, so a second schedule
+ *   is never created. The store's in-transaction single-pending check is
+ *   the backstop for a racing chain (a typed 409 then propagates — a
+ *   visible failure, never a silent drop).
+ *
+ * The dispatch result is returned UNCHANGED (the route response contract);
+ * the chaining outcome is durable state (the schedule + its events; on the
+ * exhaustion path — unreachable for the initial dispatch, which is attempt
+ * 1 — the `reviewer_outage` pause). The scheduler's re-dispatch path does
+ * NOT use this wrapper: `processDueRetries` settles the schedule row and
+ * chains atomically (`settleAndChain`) — double-chaining is impossible.
+ */
+export async function dispatchReviewerReviewWithOutageChain(
+  app: AppDatabase,
+  runId: number,
+  input: ReviewDispatchInput,
+  deps: ReviewDispatchWithOutageChainDeps,
+): Promise<ReviewDispatchResult> {
+  const result = await dispatchReviewerReview(app, runId, input, deps);
+  if (
+    result.status !== 'failed' ||
+    result.failureCode === undefined ||
+    !isRetryableOutageCode(result.failureCode)
+  ) {
+    return result;
+  }
+  if (getPendingRetrySchedule(app, runId, 'reviewer') !== undefined) {
+    return result;
+  }
+  const run = getRun(app, runId);
+  scheduleNextOutageAttempt(
+    app,
+    {
+      invocation: result.invocation,
+      // The INITIAL dispatch is attempt 1: its first retry is attempt 2
+      // (the ADR 0008 window starts at the first failure).
+      failedAttemptNumber: 1,
+      failureCode: result.failureCode,
+      localOnly: input.localOnly === true,
+    },
+    run?.stateVersion ?? 0,
+    {
+      actor: deps.actor,
+      ...(deps.now === undefined ? {} : { now: deps.now }),
+      ...(deps.outageConfig === undefined ? {} : { outageConfig: deps.outageConfig }),
+    },
+  );
+  return result;
 }
 
 /**

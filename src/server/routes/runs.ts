@@ -62,11 +62,8 @@ import {
   acceptRunProposal,
   executeRunCommand,
 } from '../commands/orchestration.js';
-import {
-  dispatchReviewerReview,
-  cancelActiveReviewerReview,
-  abandonUncertainReviewerReview,
-} from '../review/dispatch.js';
+import { cancelActiveReviewerReview, abandonUncertainReviewerReview } from '../review/dispatch.js';
+import { dispatchReviewerReviewWithOutageChain } from '../review/retry-dispatch.js';
 import { getNonTerminalReviewerInvocation } from '../review/invocations.js';
 import {
   CYCLE_DECISIONS,
@@ -1017,6 +1014,11 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
   // validation. ASYNC (the probe + provider call cannot run inside the
   // writer transaction) — the ledger uses the claim-then-apply variant.
   // Old-format bodies are refused (400) by the strict schema.
+  // F5-3 slice 3 (dispatch integration): the apply is the outage-chaining
+  // wrapper — a RETRYABLE failure of this INITIAL dispatch persists the
+  // retry window (the schedule is durable + restart-safe; slice 4's tick
+  // consumes it). A duplicate key replays the stored result WITHOUT
+  // re-chaining (the ledger runs apply at most once per key).
   server.post<{ Body: { localOnly?: boolean }; Params: { id: string } }>(
     '/api/v1/runs/:id/review',
     {
@@ -1080,7 +1082,7 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
           resourceType: 'run.review.dispatch',
           intent: { runId, localOnly: body.localOnly ?? null },
           apply: () =>
-            dispatchReviewerReview(
+            dispatchReviewerReviewWithOutageChain(
               db,
               runId,
               body.localOnly === undefined ? {} : { localOnly: body.localOnly },

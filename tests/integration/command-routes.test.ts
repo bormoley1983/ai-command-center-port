@@ -59,6 +59,7 @@ import {
 } from '../../src/server/commands/orchestration.js';
 import { startLitellmFake, type LitellmFake } from '../../src/server/provider/fake.js';
 import { saveProviderSettings } from '../../src/server/provider/settings.js';
+import { getPendingRetrySchedule } from '../../src/server/review/retry-schedule.js';
 import { REVIEW_RESPONSE_SCHEMA_VERSION } from '../../src/server/review/response.js';
 import {
   getProposal,
@@ -912,6 +913,67 @@ describe('POST /api/v1/runs/:id/review (F5-1 verified review dispatch)', () => {
       headers: { cookie: [...jar].map(([k, v]) => `${k}=${v}`).join('; ') },
     });
     expect(noCsrf.statusCode).toBe(403);
+    await server.close();
+  });
+
+  it('chains the persisted retry window on a retryable dispatch failure (F5-3 slice 3 route integration)', async () => {
+    // The dispatch-failure integration (F5-3 slice 3): the review route's
+    // INITIAL dispatch failure chains the persisted retry window (ADR 0008)
+    // — the schedule is durable + restart-safe; the production tick that
+    // CONSUMES it is slice 4.
+    await makeAccount();
+    const runId = setupExecutingRun([]);
+    // The endpoint is UNREACHABLE: the probe's reachability fails with a
+    // TRANSIENT disposition -> the retryable probe_error outage (the most
+    // common initial dispatch failure — no fake needed).
+    saveProviderSettings(
+      app,
+      {
+        endpoint: 'http://127.0.0.1:1',
+        defaultModel: 'fake-local',
+        models: [{ alias: 'fake-local', classification: 'local', operatorConfirmedLocal: true }],
+        roleOverrides: {},
+        reviewerAlternatives: [],
+      },
+      0,
+      DEPS,
+    );
+    const server = await buildServer();
+    const jar = await signIn(server);
+    await toReviewing(server, jar, runId);
+    const key = randomUUID();
+    const res = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/review`,
+      payload: {},
+      headers: mutationHeaders(jar, key),
+    });
+    expect(res.statusCode).toBe(200);
+    const body = res.json() as { status: string; failureCode?: string; duplicate: boolean };
+    expect(body.status).toBe('failed');
+    expect(body.failureCode).toBe('probe_error');
+    expect(body.duplicate).toBe(false);
+    // The retry window STARTED: attempt 2 is persisted, bound to the failed
+    // invocation; the run stays reviewing (the outage continues on the
+    // schedule).
+    const pending = getPendingRetrySchedule(app, runId, 'reviewer');
+    expect(pending).toBeDefined();
+    expect(pending!.phase).toBe('retry');
+    expect(pending!.attemptNumber).toBe(2);
+    expect(pending!.failureCode).toBe('probe_error');
+    expect(getRun(app, runId)!.state).toBe('reviewing');
+
+    // A duplicate request (same idempotency key) replays the stored result
+    // and does NOT re-chain (exactly one pending schedule).
+    const second = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/review`,
+      payload: {},
+      headers: mutationHeaders(jar, key),
+    });
+    expect(second.statusCode).toBe(200);
+    expect((second.json() as { duplicate: boolean }).duplicate).toBe(true);
+    expect(getPendingRetrySchedule(app, runId, 'reviewer')?.id).toBe(pending?.id);
     await server.close();
   });
 });

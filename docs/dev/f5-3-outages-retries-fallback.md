@@ -406,14 +406,80 @@ infrastructure outages.
         format:check PASS; test 1579 passed | 1 skipped (75 files); coverage
         all 101 production modules ≥90% (per module); e2e (chromium) see the
         review request.
-- [ ] **Slice 3**: dispatch integration (schedule a retry on a RETRYABLE
-      failure — `provider_transient`/transmission/`probe_error`; leave state
-      on a non-retryable failure) + ordered fallback to the next eligible
-      `reviewerAlternatives` candidate + the actionable pause
-      (`reviewer_outage` flow issue) on impermissible/exhausted fallback.
+- [x] **Slice 3 DONE** (part 1: commit `dc4b455`; part 2: the dispatch
+      integration below):
+      - **Part 1 — route-targeted FALLBACK dispatch**: the fallback
+        re-dispatch binds the schedule's RECORDED target route through a
+        `targetRouteAlias` extension on the dispatch input — the phase-1
+        gates recheck the target (still a configured alias; the local-only
+        policy applies to the TARGET itself via the new
+        `evaluateLocalOnlyModel`/`findModelRoute` settings entry points),
+        the F5-1 claim binds it (the expected-binding validation checks the
+        TARGET under its own write transaction — a removed/drifted target is
+        the DISCRIMINATED `ReviewerRetryBindingError` the batch guard
+        settles AND pauses actionably, D4), the probe capability-verifies
+        the target's OWN alias (`extraAliases` + `extraAliasGates` — the
+        gap-8 rule: a fallback target never inherits the default model's
+        results), the transmission/apply revalidations and the role call
+        target it too. A same-route RETRY rides the current resolved
+        reviewer route (unchanged). The due-FALLBACK 'pending-route-
+        targeting' hold from slice 2 is REMOVED (a due fallback now
+        re-dispatches on its recorded target).
+      - **Part 2 — dispatch integration**: the review route's apply is the
+        new `dispatchReviewerReviewWithOutageChain` wrapper
+        (`review/retry-dispatch.ts`): the INITIAL dispatch failure chains
+        the persisted retry window. Design decisions recorded here:
+        - The wrapper lives in `retry-dispatch.ts` (it already imports
+          `dispatch.ts` — no cycle) and is the review route's ONLY dispatch
+          entry; the scheduler's re-dispatch path does NOT use it
+          (`settleAndChain` settles the row and chains atomically — double
+          chaining is impossible).
+        - The chaining runs INSIDE the idempotent ledger's apply (at most
+          once per key): a duplicate request replays the stored result
+          WITHOUT re-chaining (regression-tested); a chaining failure
+          releases the ledger claim (a visible failure + a retry that
+          re-applies — never a silent loss).
+        - `failedAttemptNumber: 1` (the initial dispatch IS attempt 1; the
+          first retry is attempt 2 at +5s — the ADR 0008 window starts at
+          the first failure). The exhaustion pause is unreachable for the
+          initial dispatch (attempt 1 always schedules a retry; the
+          settings-removal path still pauses actionably via the hook).
+        - An ALREADY-pending schedule keeps ownership of the chain (the
+          one-pending-per-(run,role) invariant — e.g. the operator
+          re-dispatched manually while a retry was pending): the wrapper
+          skips (the existing schedule rechecks the proposal identity +
+          settings at its own dispatch). The store's in-transaction
+          single-pending check is the race backstop (a typed 409 then
+          propagates — visible, never silent).
+        - The route response contract is UNCHANGED (the dispatch result is
+          returned verbatim; the chaining outcome is durable state — the
+          schedule + events).
+        - Non-retryable failures / completion / durable uncertainty leave
+          the state untouched (each pinned by a test: observed 401 ->
+          `provider_error` no schedule; completed no schedule; transport
+          failure -> `provider_settlement_uncertain` not-applied no
+          schedule).
+      - Tests (RED verified first — 9 wrapper tests failed at HEAD with the
+        missing export + the route test with no pending schedule; then
+        GREEN): the dispatch-integration describe (retryable 503 chains
+        attempt 2 bound to the failed invocation — identity/route/
+        revision/localOnly/failureCode + the `reviewer.retry.scheduled`
+        event; unreachable endpoint chains `probe_error`; non-retryable /
+        completed / not-applied leave state; pending-schedule skip;
+        localOnly carried; injected config window; internal clock) + the
+        route-level wiring test (POST /runs/:id/review against an
+        unreachable endpoint -> 200 failed/probe_error + the pending
+        schedule; a duplicate key replays without re-chaining) + the
+        part-1 route-targeted tests (committed in part 1).
+      - Gates at the slice-3 head: lint/format:check/typecheck PASS; test
+        1613 passed | 1 skipped (75 files); coverage all 101 production
+        modules ≥90% (lines 97.8%, branches 94.61%); build PASS; e2e 39
+        passed (chromium/firefox/webkit).
 - [ ] **Slice 4**: cancellation integration (cancel pending schedules +
       late-response refusal) + the restart tick (resume the persisted
-      schedule).
+      schedule). The round-2 P2-c RECOVERY CHECKPOINT (reconcile a stranded
+      `dispatched` schedule row without another provider send) is a
+      prerequisite of the production tick.
 - [ ] **Slice 5**: the advancable fake-clock fixture (F5-0 §7) + the
       acceptance tests per the mapping above.
 - [ ] Gates + reviewer request.
