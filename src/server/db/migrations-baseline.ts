@@ -30,6 +30,7 @@ import { retryScheduleLocalOnlyMigration } from './migrations-retry-schedule-loc
 import { retryScheduleWindowStartMigration } from './migrations-retry-schedule-window-start.js';
 import { reviewDispatchRecoveryMigration } from './migrations-review-dispatch-recovery.js';
 import { reviewDispatchBridgeIntentMigration } from './migrations-review-dispatch-bridge-intent.js';
+import { reviewCompletionSnapshotMigration } from './migrations-review-completion-snapshot.js';
 import { runsMigration } from './migrations-runs.js';
 import { workspaceMigration } from './migrations-workspace.js';
 
@@ -73,4 +74,5 @@ export const allMigrations: readonly Migration[] = [
   retryScheduleWindowStartMigration,
   reviewDispatchRecoveryMigration,
   reviewDispatchBridgeIntentMigration,
+  reviewCompletionSnapshotMigration,
 ];

@@ -1543,12 +1543,12 @@ describe('POST /api/v1/runs/:id/review (F5-1 verified review dispatch)', () => {
     await server.close();
   });
 
-  it('recovers the EXACT committed completed response when the receipt write fails AFTER the review commit (F5-3 slice-3 review round 4 I1)', async () => {
-    // The receipt boundary: a SUCCESSFUL review whose receipt write fails
-    // (an injected abort on the bridge UPDATE — a recoverable LOCAL write
-    // failure, not just a process interruption) — the recovery
-    // reconstructs the EXACT committed response from durable evidence (the
-    // verified review + run snapshot), never a reduced result.
+  it('the replay retains the review-time run snapshot + version after the operator accepts the proposal (F5-3 slice-3 review round 5 J1)', async () => {
+    // J1: the recovered completed response must return the EXACT snapshot
+    // produced by the review transition — never the run's current row. The
+    // receipt is persisted IN the review's completion transaction (atomic
+    // with the review + run transition), so a later operator acceptance
+    // (which moves the run on) cannot leak into the recovered response.
     await makeAccount();
     const runId = setupExecutingRun([]);
     const fake = await useFakeReviewer(approvedReviewerResponse());
@@ -1557,9 +1557,12 @@ describe('POST /api/v1/runs/:id/review (F5-1 verified review dispatch)', () => {
     const jar = await signIn(server);
     await toReviewing(server, jar, runId);
 
-    // The dispatch SUCCEEDS (the review is applied + the run advances);
-    // the receipt write (the bridge UPDATE after dispatch) fails -> apply
-    // throws -> the ledger releases the claim.
+    // The review is dispatched + approved: the run advances to
+    // awaiting_acceptance. Inject a failure on the ROUTE's outcome-receipt
+    // write (the bridge UPDATE after dispatch) so the ledger holds NO
+    // stored receipt — the same-key replay must recover the review-time
+    // run snapshot from the completion transaction's durable snapshot
+    // (J1), never the run's later current row.
     app.db.exec(
       `CREATE TRIGGER injected_receipt_write_failure BEFORE UPDATE ON reviewer_dispatch_bridge
        BEGIN SELECT RAISE(ABORT, 'injected receipt write failure'); END`,
@@ -1572,8 +1575,11 @@ describe('POST /api/v1/runs/:id/review (F5-1 verified review dispatch)', () => {
       headers: mutationHeaders(jar, key),
     });
     expect(first.statusCode).toBe(500);
-    // The review IS committed (the receipt failure is after the commit).
+    // The review IS committed (the run snapshot is atomic with the review
+    // commit); the run sits at awaiting_acceptance with its review-time
+    // state version.
     expect(getRun(app, runId)?.state).toBe('awaiting_acceptance');
+    const reviewTimeVersion = getRun(app, runId)!.stateVersion;
     const invocations = listReviewerInvocations(app, { runId });
     expect(invocations).toHaveLength(1);
     expect(invocations[0]!.status).toBe('completed');
@@ -1581,24 +1587,39 @@ describe('POST /api/v1/runs/:id/review (F5-1 verified review dispatch)', () => {
     app.db.exec('DROP TRIGGER injected_receipt_write_failure');
     ledgerNow = new Date(ledgerNow.getTime() + 130_000);
 
-    const second = await server.inject({
+    // The operator accepts the analysis-only proposal through the NORMAL
+    // acceptance endpoint: the run moves on (state + version advance).
+    const proposal = listProposals(app, { runId }).at(-1)!;
+    const acceptance = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/acceptance`,
+      payload: { proposalDigest: proposal.proposalDigest },
+      headers: mutationHeaders(jar, randomUUID()),
+    });
+    expect(acceptance.statusCode).toBe(200);
+    expect(getRun(app, runId)?.state).toBe('accepted');
+
+    // The same-key replay: the ledger reaps the stale pending claim; the
+    // re-apply recovers from the bridge — the receipt persisted in the
+    // completion transaction carries the REVIEW-TIME snapshot + version.
+    const replay = await server.inject({
       method: 'POST',
       url: `/api/v1/runs/${String(runId)}/review`,
       payload: {},
       headers: mutationHeaders(jar, key),
     });
-    expect(second.statusCode).toBe(200);
-    const body = second.json() as {
+    expect(replay.statusCode).toBe(200);
+    const body = replay.json() as {
       status: string;
       applied: boolean;
       invocation?: { id: string };
       outcome?: string;
       reviewId?: number;
       duplicate: boolean;
-      run?: { state: string };
+      run?: { state: string; stateVersion: number };
     };
-    // The EXACT committed completed response — the same fields + review
-    // identity recovered from durable evidence (never a reduced result).
+    // The replay retains the REVIEW-TIME state + version — never the later
+    // accepted state — plus the original review ID, marked as a replay.
     expect(body.duplicate).toBe(true);
     expect(body.status).toBe('completed');
     expect(body.applied).toBe(true);
@@ -1606,6 +1627,7 @@ describe('POST /api/v1/runs/:id/review (F5-1 verified review dispatch)', () => {
     expect(body.reviewId).toBeTypeOf('number');
     expect(body.invocation?.id).toBe(invocations[0]!.id);
     expect(body.run?.state).toBe('awaiting_acceptance');
+    expect(body.run?.stateVersion).toBe(reviewTimeVersion);
     // ONE proposal-bearing send — the recovery re-sent nothing.
     const reviewCalls = fake
       .requests()

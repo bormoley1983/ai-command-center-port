@@ -765,6 +765,46 @@ infrastructure outages.
       - Gates at the round-4 remediation head: see the review request
         (lint/format:check/typecheck, full test suite, per-module coverage,
         build, e2e).
+      - **Review round 5** (request `30d1ccd1`, reviewer Codex `t20`) →
+        **REVIEW_FAILED** (1×P2 — J1, the completed-response recovery read
+        the run's CURRENT row); the reviewer CONFIRMED I2 (the first bridge
+        association preserved, a second invocation under the same key
+        refused, receipt updates scoped to the bound invocation with an
+        empty receipt, the claim-conflict handler reruns intent-checked
+        recovery) and the I1 verified-review link (the original outcome +
+        review ID). Remediated TDD (RED verified: the J1 regression fails at
+        `63cc9f0` with the fix absent). Migration **v24**
+        (review-completion-snapshot).
+        - **J1 (P2) — the recovered completed response read the run's
+          current row**: the original response returns the exact snapshot
+          produced by the review transition; if the route's outcome-receipt
+          write fails (a recoverable local write failure), the review still
+          commits and leaves the run awaiting acceptance — the operator can
+          then accept the analysis-only proposal before replaying the review
+          key, and the recovery returned AND cached the later accepted state
+          + state version as the original review result. Fix: the review's
+          completion transaction now persists the ORIGINAL run snapshot
+          (migration v24 `review_completion_snapshots`, keyed by the
+          completed invocation, written atomically with the review + run
+          transition via `recordReviewCompletionSnapshot`); the completed
+          recovery reads that review-time snapshot — never the run's later
+          current row. A committed review ALWAYS has its snapshot, and a
+          snapshot persistence failure rolls the review commit back with it.
+          The durable-evidence reconstruction's reduced representation
+          remains only for an invocation with no committed review + snapshot
+          (an operator-resolved / legacy edge that never produced an
+          original response). Regression (route-level, the receipt boundary
+          + the run mutation): a successful review with an injected abort on
+          the ROUTE outcome-receipt write -> the review IS committed (the
+          snapshot is atomic with it); the operator accepts the proposal
+          through the NORMAL acceptance endpoint (the run moves to accepted,
+          state + version advance); the same-key replay -> the replay
+          retains the REVIEW-TIME state (awaiting_acceptance) + state
+          version, the original review ID, duplicate:true, and ONE
+          proposal-bearing send.
+      - Gates at the round-5 remediation head: see the review request
+        (lint/format:check/typecheck, full test suite, per-module coverage,
+        build, e2e).
 - [ ] **Slice 4**: cancellation integration (cancel pending schedules +
       late-response refusal) + the restart tick (resume the persisted
       schedule). The round-2 P2-c RECOVERY CHECKPOINT (reconcile a stranded

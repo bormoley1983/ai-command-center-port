@@ -110,6 +110,7 @@ import {
   claimReviewerInvocationWithEvent,
   abandonUncertainReviewerInvocation,
   cancelReviewerInvocation,
+  recordReviewCompletionSnapshot,
   completeReviewerInvocation,
   failReviewerInvocation,
   getActiveReviewerInvocation,
@@ -1722,6 +1723,18 @@ export async function dispatchReviewerReview(
       },
       deps.now === undefined ? {} : { now: deps.now },
     );
+    // J1 (slice-3 review round 5): persist the ORIGINAL run snapshot
+    // produced by this review transition — atomically with the review +
+    // run completion transaction. The recovery returns the review-time
+    // snapshot + state version from it, never the run's later current row
+    // (a route receipt-write failure must not reduce the recovered
+    // response, and a snapshot persistence failure rolls this commit back
+    // with it).
+    recordReviewCompletionSnapshot(app, {
+      invocationId: completed.id,
+      runSnapshot: transitioned,
+      ...(deps.now === undefined ? {} : { now: deps.now }),
+    });
     return {
       status: 'completed' as const,
       applied: true,

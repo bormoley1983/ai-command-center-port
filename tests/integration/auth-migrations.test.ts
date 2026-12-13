@@ -68,7 +68,7 @@ describe('auth migration (version 2)', () => {
   it('creates the accounts/credentials/sessions schema on a fresh install', () => {
     const result = runMigrations(app, allMigrations);
     expect(result.applied.map((m) => m.version)).toEqual([
-      1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
+      1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24,
     ]);
 
     expect(tableColumns('accounts')).toEqual(['id', 'username', 'created_at']);
@@ -111,7 +111,7 @@ describe('auth migration (version 2)', () => {
     const meta = app
       .statement<{ value: string }>("SELECT value FROM app_meta WHERE key = 'schema_version'")
       .get()!;
-    expect(meta.value).toBe('23');
+    expect(meta.value).toBe('24');
   });
 
   it('upgrades a version-1 database cleanly, preserving existing data', () => {
@@ -139,7 +139,7 @@ describe('auth migration (version 2)', () => {
     // G1/G2 review-dispatch-recovery migration and the F5-3 slice-3
     // review round-3 H1/H2 review-dispatch-bridge-intent migration are
     // all pending on a version-1 database and apply in version order.
-    expect(result.applied).toHaveLength(22);
+    expect(result.applied).toHaveLength(23);
     expect(result.applied[0]!.version).toBe(2);
     expect(result.applied[1]!.version).toBe(3);
     expect(result.applied[2]!.version).toBe(4);
@@ -162,6 +162,7 @@ describe('auth migration (version 2)', () => {
     expect(result.applied[19]!.version).toBe(21);
     expect(result.applied[20]!.version).toBe(22);
     expect(result.applied[21]!.version).toBe(23);
+    expect(result.applied[22]!.version).toBe(24);
     expect(result.skipped).toBe(1);
 
     // Existing data survived; the marker was bumped, not reset.
@@ -172,7 +173,7 @@ describe('auth migration (version 2)', () => {
     const meta = app
       .statement<{ value: string }>("SELECT value FROM app_meta WHERE key = 'schema_version'")
       .get()!;
-    expect(meta.value).toBe('23');
+    expect(meta.value).toBe('24');
 
     // The new tables are usable on the upgraded database.
     const accountId = insertAccount('owner');

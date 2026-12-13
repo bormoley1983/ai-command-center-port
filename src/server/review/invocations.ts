@@ -916,6 +916,52 @@ export function recordVerifiedReview(
   });
 }
 
+/**
+ * J1 (slice-3 review round 5): persist the ORIGINAL run snapshot produced
+ * by the review transition — atomically with the review + run completion
+ * transaction. The durable, transactional source for the review-time run
+ * snapshot: a committed review ALWAYS has its snapshot, so a route
+ * receipt-write failure can never reduce the recovered response to the
+ * run's later current row (a snapshot persistence failure rolls the review
+ * commit back with it). Keyed by the completed invocation.
+ */
+export function recordReviewCompletionSnapshot(
+  app: AppDatabase,
+  input: { invocationId: string; runSnapshot: unknown; now?: () => Date },
+): void {
+  app
+    .statement(
+      `INSERT OR REPLACE INTO review_completion_snapshots
+         (invocation_id, run_snapshot_json, created_at)
+       VALUES (?, ?, ?)`,
+    )
+    .run(
+      input.invocationId,
+      JSON.stringify(input.runSnapshot),
+      (input.now === undefined ? new Date() : input.now()).toISOString(),
+    );
+}
+
+/**
+ * The review-time run snapshot persisted for a completed invocation (J1),
+ * or null when none was recorded. The caller casts the snapshot to the
+ * RunRecord it was serialized from.
+ */
+export function getReviewCompletionSnapshot(
+  app: AppDatabase,
+  invocationId: string,
+): Record<string, unknown> | null {
+  const row = app
+    .statement<{ runSnapshotJson: string }>(
+      'SELECT run_snapshot_json AS runSnapshotJson FROM review_completion_snapshots WHERE invocation_id = ?',
+    )
+    .get(invocationId);
+  if (row === undefined) {
+    return null;
+  }
+  return JSON.parse(row.runSnapshotJson) as Record<string, unknown>;
+}
+
 export interface VerifiedApprovedReview {
   review: ReviewRecord;
   invocation: ReviewerInvocationRecord;

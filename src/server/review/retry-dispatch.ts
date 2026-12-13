@@ -79,7 +79,7 @@
  */
 import type { AppDatabase } from '../db/database.js';
 import { withWriteTransaction } from '../db/transaction.js';
-import { getRun, transitionRun } from '../runs/store.js';
+import { getRun, transitionRun, type RunRecord } from '../runs/store.js';
 import { getVerifiedReviewForInvocation, listProposals } from '../proposals/store.js';
 import { loadProviderSettings, type ProviderSettings } from '../provider/settings.js';
 import type { RoleCallDeps } from '../provider/client.js';
@@ -92,7 +92,7 @@ import {
   type ReviewDispatchResult,
 } from './dispatch.js';
 import type { ReviewerInvocationRecord } from './invocations.js';
-import { getReviewerInvocation } from './invocations.js';
+import { getReviewerInvocation, getReviewCompletionSnapshot } from './invocations.js';
 import { getDispatchBridgeClaim } from './dispatch-bridge.js';
 import { getOutageChainRecord, recordOutageChainDisposition } from './outage-chain-records.js';
 import {
@@ -497,15 +497,16 @@ export function recoverRecordedDispatchOutcome(
         },
       };
     case 'completed': {
-      // I1 (slice-3 review round 4): recover the EXACT committed completed
-      // response from durable evidence — the verified review (outcome +
-      // review identity) + the run snapshot — so a receipt write failure
-      // after the commit can never reduce the recovered result. The
-      // reduced representation remains ONLY for an invocation an operator
-      // later resolved that never produced an original response (no
-      // verified review linked).
+      // J1 (slice-3 review round 5): the review-time run snapshot is
+      // persisted IN the review's completion transaction (atomic with the
+      // review + run transition), so the recovery returns the review-time
+      // snapshot + state version — never the run's later current row (a
+      // later operator acceptance cannot leak in). The reduced
+      // representation remains only for an invocation with no committed
+      // review + snapshot (an operator-resolved / legacy edge that never
+      // produced an original response).
       const review = getVerifiedReviewForInvocation(app, invocation.id);
-      const completedRun = getRun(app, invocation.runId);
+      const snapshot = getReviewCompletionSnapshot(app, invocation.id);
       return {
         kind: 'replayed',
         localOnly: claim.localOnly,
@@ -516,7 +517,7 @@ export function recoverRecordedDispatchOutcome(
                 status: 'completed',
                 applied: true,
                 invocation,
-                ...(completedRun === undefined ? {} : { run: completedRun }),
+                ...(snapshot === null ? {} : { run: snapshot as unknown as RunRecord }),
                 outcome: review.outcome,
                 reviewId: review.id,
               },
