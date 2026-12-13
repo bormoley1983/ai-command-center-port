@@ -18,6 +18,7 @@ import { runRoutes } from './routes/runs.js';
 import { LoginRateLimiter } from './auth/rate-limit.js';
 import type { SessionDeps } from './auth/sessions.js';
 import { reconcileStaleReservations } from './workspace/reservations.js';
+import { resumePersistedSchedules } from './review/retry-dispatch.js';
 import { registerStaticAssets, resolveClientDir } from './static-assets.js';
 import { logger, loggerOptions } from './logger.js';
 import { isLoopbackHostname, parseHostHeader, explicitBindAddress } from './loopback.js';
@@ -171,6 +172,27 @@ export async function createServer(options: CreateServerOptions = {}): Promise<F
     const reconciled = reconcileStaleReservations(authDb);
     if (reconciled.reservations > 0 || reconciled.resources > 0) {
       server.log.info(reconciled, 'Reconciled stale workspace reservation owners at startup');
+    }
+    // F5-3 slice 4: the restart/recovery tick — resume the persisted
+    // reviewer retry schedule at startup. FIRST the P2-c recovery checkpoint
+    // (reconcile a stranded `dispatched` schedule row to its exact retry
+    // invocation WITHOUT another provider send — the row settles `expired`
+    // + the run pauses actionably; a barrier-owned retry invocation stays
+    // under the F5-1 barrier), THEN the due `scheduled` rows. This is the
+    // production-tick entry: a prerequisite recovery checkpoint runs BEFORE
+    // the resume so the active-schedule index never blocks a replacement. A
+    // failure is logged (never crashes startup — the tick is idempotent and
+    // the next tick/restart retries it).
+    try {
+      const resumed = await resumePersistedSchedules(authDb, Date.now(), { actor: 'system' });
+      if (resumed.recovered.reconciled > 0 || resumed.resumed.considered > 0) {
+        server.log.info(resumed, 'Resumed the persisted reviewer retry schedule at startup');
+      }
+    } catch (err) {
+      server.log.error(
+        { err },
+        'The startup retry-recovery tick failed (the tick is idempotent; the next tick retries)',
+      );
     }
     await server.register(authRoutes, {
       db: authDb,

@@ -808,7 +808,7 @@ infrastructure outages.
       - Gates at the round-5 remediation head: see the review request
         (lint/format:check/typecheck, full test suite, per-module coverage,
         build, e2e).
-- [~] **Slice 4** (IN PROGRESS): cancellation integration (cancel pending schedules +
+- [x] **Slice 4** DONE: cancellation integration (cancel pending schedules +
       late-response refusal) + the restart tick (resume the persisted
       schedule). The round-2 P2-c RECOVERY CHECKPOINT (reconcile a stranded
       `dispatched` schedule row without another provider send) is a
@@ -844,12 +844,39 @@ infrastructure outages.
           "an uncertain invocation stays barrier-owned"; "run-cancel with no
           active invocation succeeds". The existing round-5/6 run-cancel
           test's status expectation is updated (`dispatched` -> `cancelling`).
-      - **REMAINING (slice 4):** the restart tick (resume the persisted
-        schedule at startup) + the round-2 P2-c recovery checkpoint
-        (reconcile a stranded `dispatched` schedule row to its exact retry
-        invocation WITHOUT another provider send, conservatively under the
-        F5-1 barrier) — the recovery checkpoint is a prerequisite of the
-        production tick.
+      - **Restart tick + P2-c recovery checkpoint — DONE.**
+        - `reconcileStrandedDispatchedSchedules` (`retry-dispatch.ts`) — the
+          P2-c recovery checkpoint: reconciles STRANDED `dispatched` schedule
+          rows (claimed for dispatch but never settled — the process died
+          between `claimRetrySchedule` and `settleAndChain`) to their exact
+          retry invocation and safely completes the settle/pause WITHOUT
+          another provider send. Conservatively under the F5-1 barrier: the
+          row settles `expired`, the run pauses actionably (a
+          `reviewer_outage` issue + the plan-approval resume surface) while
+          still `reviewing`, and a barrier-owned retry invocation
+          (`dispatched`/`uncertain`) is LEFT to the F5-1 barrier (the
+          abandonment/recovery path resolves it). The settlement + pause +
+          a `reviewer.retry.reconciled` event commit as ONE transaction.
+          `listDispatchedRetrySchedules` (`retry-schedule.ts`) selects the
+          stranded rows; the `reviewer.retry.reconciled` event type is
+          registered in the closed `EVENT_TYPES` vocabulary.
+        - `resumePersistedSchedules` (`retry-dispatch.ts`) — the restart
+          tick: FIRST the recovery checkpoint (reconcile stranded rows),
+          THEN the scheduler core (`processDueRetries`) resumes the due
+          `scheduled` rows — so the active-schedule index never blocks a
+          replacement. Idempotent (a second tick finds nothing).
+        - **Production-tick wiring:** `createServer` (`index.ts`) runs the
+          restart tick at startup (after the F4.1 reservation
+          reconciliation, before the route registration), awaited with a
+          try/catch (a failure is logged — never crashes startup; the tick
+          is idempotent and the next tick/restart retries). Actor `system`.
+        - Tests (RED verified first — the P2-c regressions fail at the D5
+          head with the functions absent): "reconciles a stranded `dispatched`
+          row — settled expired + the run pauses, WITHOUT another provider
+          send"; "leaves a barrier-owned retry invocation to the F5-1
+          barrier"; "the restart tick reconciles stranded rows BEFORE resuming
+          the due scheduled rows, and is idempotent"; "the STARTUP tick
+          (createServer) runs the recovery checkpoint at server startup".
 - [ ] **Slice 5**: the advancable fake-clock fixture (F5-0 §7) + the
       acceptance tests per the mapping above.
 - [ ] Gates + reviewer request.

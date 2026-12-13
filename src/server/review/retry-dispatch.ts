@@ -92,7 +92,11 @@ import {
   type ReviewDispatchResult,
 } from './dispatch.js';
 import type { ReviewerInvocationRecord } from './invocations.js';
-import { getReviewerInvocation, getReviewCompletionSnapshot } from './invocations.js';
+import {
+  getReviewerInvocation,
+  getReviewCompletionSnapshot,
+  getNonTerminalReviewerInvocation,
+} from './invocations.js';
 import { getDispatchBridgeClaim } from './dispatch-bridge.js';
 import { getOutageChainRecord, recordOutageChainDisposition } from './outage-chain-records.js';
 import {
@@ -104,6 +108,7 @@ import {
   claimRetrySchedule,
   getPendingRetrySchedule,
   getRetrySchedule,
+  listDispatchedRetrySchedules,
   listDueRetrySchedules,
   scheduleRetry,
   settleRetrySchedule,
@@ -855,6 +860,130 @@ export async function processDueRetries(
     outcomes.push(await processOneDueRetryGuarded(app, schedule, deps));
   }
   return { considered: due.length, outcomes };
+}
+
+/** The P2-c recovery checkpoint result (F5-3 slice 4). */
+export interface RecoveryCheckpointResult {
+  /** Stranded `dispatched` rows considered. */
+  considered: number;
+  /** Stranded rows reconciled (settled `expired` + the run paused). */
+  reconciled: number;
+}
+
+/**
+ * P2-c recovery checkpoint (F5-3 slice 4): reconcile STRANDED `dispatched`
+ * schedule rows — rows claimed for dispatch (`scheduled` -> `dispatched`)
+ * but never settled (the process died between `claimRetrySchedule` and
+ * `settleAndChain`). The scheduler loads only `scheduled` rows, and the
+ * active-schedule index blocks a replacement, so a stranded row would block
+ * the run's retry chain forever.
+ *
+ * Each stranded row is reconciled to its exact retry invocation and the
+ * settle/pause is safely completed WITHOUT another provider send —
+ * conservatively under the F5-1 barrier:
+ * - the row settles `expired` (the attempt was interrupted; it is NEVER
+ *   re-dispatched — the service makes NO provider send here);
+ * - the run pauses actionably (a `reviewer_outage` issue + the
+ *   plan-approval resume surface) while it is still `reviewing` — a run
+ *   that left reviewing needs no pause (the operator/system moved it);
+ * - a barrier-held retry invocation (`dispatched`/`uncertain`) is LEFT to
+ *   the F5-1 barrier — the documented abandonment/recovery path resolves
+ *   it (the service never re-dispatches or force-settles it).
+ *
+ * The settlement, the pause and the reconciliation event commit as ONE
+ * transaction. A prerequisite of the production tick: it runs at the
+ * restart/recovery tick (`resumePersistedSchedules`) BEFORE the due
+ * `scheduled` rows resume, so the active-schedule index never blocks a
+ * replacement.
+ */
+export function reconcileStrandedDispatchedSchedules(
+  app: AppDatabase,
+  deps: ProcessDueRetriesDeps,
+): RecoveryCheckpointResult {
+  const stranded = listDispatchedRetrySchedules(app);
+  let reconciled = 0;
+  for (const schedule of stranded) {
+    reconcileOneStrandedSchedule(app, schedule, deps);
+    reconciled += 1;
+  }
+  return { considered: stranded.length, reconciled };
+}
+
+function reconcileOneStrandedSchedule(
+  app: AppDatabase,
+  schedule: RetryScheduleRecord,
+  deps: ProcessDueRetriesDeps,
+): void {
+  withWriteTransaction(app, () => {
+    // The run's single active invocation — the retry attempt this stranded
+    // row claimed (if the process died after claiming it). LEFT to the
+    // F5-1 barrier (the abandonment/recovery path resolves it); never
+    // re-dispatched or force-settled here (NO provider send).
+    const barrier = getNonTerminalReviewerInvocation(app, schedule.runId);
+    const reason =
+      'the retry attempt was interrupted by a restart before it settled — the stranded schedule row is reconciled conservatively ' +
+      (barrier === undefined
+        ? '(no retry invocation was claimed; nothing was transmitted)'
+        : `(the barrier-held retry invocation ${barrier.id} stays under the F5-1 barrier; no provider send)`) +
+      '.';
+    // Settle the stranded row `expired` (the store settles a dispatched
+    // row) — the attempt is never re-dispatched (NO provider send).
+    settleRetrySchedule(app, schedule.id, 'expired', deps);
+    // Pause the run actionably while it is still `reviewing` (the outage is
+    // unresolved; conservative — never silently continue, never a silent
+    // outage end).
+    const run = getRun(app, schedule.runId);
+    if (run?.state === 'reviewing') {
+      pauseForOutageExhaustion(app, schedule.runId, run.stateVersion, reason, deps);
+    }
+    // The reconciliation event (observability — F5-4 counts recoveries).
+    appendEvent(
+      app,
+      {
+        type: 'reviewer.retry.reconciled',
+        actor: deps.actor,
+        runId: schedule.runId,
+        payload: {
+          runId: schedule.runId,
+          scheduleId: schedule.id,
+          attemptNumber: schedule.attemptNumber,
+          phase: schedule.phase,
+          ...(barrier === undefined ? {} : { barrierInvocationId: barrier.id }),
+          reason,
+        },
+      },
+      deps.now === undefined ? {} : { now: deps.now },
+    );
+  });
+}
+
+/** The restart/recovery tick result (F5-3 slice 4). */
+export interface ResumePersistedSchedulesResult {
+  /** The P2-c recovery checkpoint (stranded `dispatched` rows reconciled). */
+  recovered: RecoveryCheckpointResult;
+  /** The scheduler core pass over the due `scheduled` rows. */
+  resumed: ProcessDueRetriesResult;
+}
+
+/**
+ * The restart/recovery tick (F5-3 slice 4): resume the persisted retry
+ * schedule after a restart — FIRST the P2-c recovery checkpoint (reconcile
+ * stranded `dispatched` rows WITHOUT another provider send), THEN the due
+ * `scheduled` rows (the scheduler core resumes them; the fake clock drives
+ * `nowMs`). Persisted `scheduled` rows survive restarts; the stranded
+ * `dispatched` rows are reconciled BEFORE the resume so the active-schedule
+ * index never blocks a replacement. This is the production-tick entry: it
+ * runs at server startup and is idempotent (a second run finds no stranded
+ * rows and only processes what is due).
+ */
+export async function resumePersistedSchedules(
+  app: AppDatabase,
+  nowMs: number,
+  deps: ProcessDueRetriesDeps,
+): Promise<ResumePersistedSchedulesResult> {
+  const recovered = reconcileStrandedDispatchedSchedules(app, deps);
+  const resumed = await processDueRetries(app, nowMs, deps);
+  return { recovered, resumed };
 }
 
 /**

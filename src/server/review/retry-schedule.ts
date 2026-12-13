@@ -336,6 +336,24 @@ export function listDueRetrySchedules(app: AppDatabase, nowMs: number): RetrySch
 }
 
 /**
+ * P2-c recovery checkpoint (F5-3 slice 4): the STRANDED `dispatched` rows —
+ * rows claimed for dispatch (`scheduled` -> `dispatched`) but never settled
+ * (the process died between `claimRetrySchedule` and `settleAndChain`). The
+ * scheduler loads only `scheduled` rows, and the active-schedule index
+ * blocks a replacement, so a stranded row would block the run's retry chain
+ * forever. The recovery checkpoint reconciles each one (settle `expired` +
+ * pause) WITHOUT another provider send.
+ */
+export function listDispatchedRetrySchedules(app: AppDatabase): RetryScheduleRecord[] {
+  return app
+    .statement<RetryScheduleRow>(
+      `${RETRY_SCHEDULE_SELECT} WHERE status = 'dispatched' ORDER BY next_attempt_at, id`,
+    )
+    .all()
+    .map(rowToRecord);
+}
+
+/**
  * Claim a scheduled attempt for dispatch (`scheduled` → `dispatched`).
  * Atomic: a concurrent/duplicate claim finds the row no longer
  * `scheduled` and is refused (typed 409) — duplicate triggers never

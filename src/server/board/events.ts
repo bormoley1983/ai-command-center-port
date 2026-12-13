@@ -73,6 +73,11 @@ export const EVENT_TYPES: Readonly<Record<string, number>> = Object.freeze({
   'reviewer.retry.settled': 1,
   'reviewer.retry.cancelled': 1,
   'reviewer.outage.exhausted': 1,
+  // F5-3 slice-4 (P2-c recovery checkpoint): a stranded `dispatched`
+  // schedule row reconciled at the restart/recovery tick — the row settles
+  // `expired` + the run pauses actionably WITHOUT another provider send
+  // (the barrier-owned retry invocation stays under the F5-1 barrier).
+  'reviewer.retry.reconciled': 1,
   // F5-3 slice-3 review round 2 (G1/G2): the durable stage-2 completion
   // record per initial invocation (scheduled / paused / superseded) +
   // the idempotency-ledger replay recovery of a recorded dispatch outcome.

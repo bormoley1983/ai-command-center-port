@@ -61,6 +61,8 @@ import {
   scheduleNextOutageAttempt,
   completeOutageChainFromOutcome,
   recoverRecordedDispatchOutcome,
+  reconcileStrandedDispatchedSchedules,
+  resumePersistedSchedules,
 } from '../../src/server/review/retry-dispatch.js';
 import {
   getOutageChainRecord,
@@ -3059,6 +3061,145 @@ describe('slice-3 review round 2 (G1/G2): recorded-outcome recovery + durable st
       expect(aRecovery.result.status).toBe('failed');
       expect(aRecovery.result.failureCode).toBe('provider_transient');
       expect(aRecovery.result.invocation.id).toBe(bInvocation.id);
+    }
+  });
+});
+
+describe('P2-c recovery checkpoint + restart tick (F5-3 slice 4)', () => {
+  // The recovery checkpoint reconciles STRANDED `dispatched` schedule rows
+  // (claimed for dispatch but never settled — the process died between
+  // `claimRetrySchedule` and `settleAndChain`) WITHOUT another provider
+  // send: the row settles `expired` + the run pauses actionably; a
+  // barrier-owned retry invocation stays under the F5-1 barrier (the
+  // abandonment/recovery path resolves it). The restart tick
+  // (`resumePersistedSchedules`) runs the checkpoint BEFORE resuming the due
+  // `scheduled` rows, so the active-schedule index never blocks a
+  // replacement. A prerequisite of the production tick.
+
+  /** Seed a due retry + CLAIM it (stranded `dispatched`, never settled). */
+  function seedStrandedDispatched(
+    candidate: { proposalId: string; proposalDigest: string; planRevisionId: number },
+    settingsRevision: number,
+  ): number {
+    const scheduleId = seedDueRetry(candidate, settingsRevision);
+    claimRetrySchedule(app, scheduleId, DEPS);
+    expect(getRetrySchedule(app, scheduleId)?.status).toBe('dispatched');
+    return scheduleId;
+  }
+
+  it('reconciles a stranded `dispatched` row — settled expired + the run pauses, WITHOUT another provider send (P2-c)', () => {
+    saveSettings('http://127.0.0.1:1');
+    const candidate = seedReviewingRun();
+    const settings = loadProviderSettings(app)!;
+    const scheduleId = seedStrandedDispatched(candidate, settings.revision);
+
+    const result = reconcileStrandedDispatchedSchedules(app, DEPS);
+
+    expect(result.considered).toBe(1);
+    expect(result.reconciled).toBe(1);
+    // The stranded row settles `expired` (it is NEVER re-dispatched).
+    expect(getRetrySchedule(app, scheduleId)?.status).toBe('expired');
+    expect(getPendingRetrySchedule(app, runId, 'reviewer')).toBeUndefined();
+    // The run pauses actionably (the outage is unresolved; conservative —
+    // never a silent outage end, never silently continue).
+    expect(getRun(app, runId)?.state).toBe('paused');
+    expect(getRun(app, runId)?.resumeState).toBe('awaiting_plan_approval');
+    expect(getOpenFlowIssue(app, runId, 'reviewer_outage')).toBeDefined();
+    // NO provider send + NO retry invocation claimed by the checkpoint.
+    expect(listReviewerInvocations(app, { runId })).toHaveLength(0);
+    // The settlement + the reconciliation are recorded.
+    const eventTypes = readEvents(app, { runId }).events.map((event) => event.type);
+    expect(eventTypes).toContain('reviewer.retry.reconciled');
+    expect(eventTypes).toContain('reviewer.retry.settled');
+  });
+
+  it('leaves a barrier-owned retry invocation to the F5-1 barrier — never re-dispatched or force-settled (P2-c)', () => {
+    saveSettings('http://127.0.0.1:1');
+    const candidate = seedReviewingRun();
+    const settings = loadProviderSettings(app)!;
+    // The stranded row's retry invocation WAS claimed (the process died
+    // after the claim, before settling) — it is barrier-owned.
+    const invocation = claimReviewerInvocation(
+      app,
+      {
+        runId,
+        proposalId: candidate.proposalId,
+        proposalDigest: candidate.proposalDigest,
+        planRevisionId: candidate.planRevisionId,
+        role: 'reviewer',
+        routeAlias: 'fake-local',
+        routeModel: 'fake-local',
+        routeClassification: 'local',
+        operatorConfirmedLocal: true,
+        settingsRevision: settings.revision,
+        serviceInstance: 'test-instance',
+      },
+      DEPS,
+    );
+    const scheduleId = seedStrandedDispatched(candidate, settings.revision);
+
+    const result = reconcileStrandedDispatchedSchedules(app, DEPS);
+
+    expect(result.reconciled).toBe(1);
+    expect(getRetrySchedule(app, scheduleId)?.status).toBe('expired');
+    // The barrier-owned invocation is LEFT to the F5-1 barrier (the
+    // abandonment/recovery path resolves it) — NOT force-settled, NOT
+    // re-dispatched by the checkpoint.
+    expect(getReviewerInvocation(app, invocation.id)?.status).toBe('dispatched');
+    expect(listReviewerInvocations(app, { runId })).toHaveLength(1);
+    // The run pauses actionably (the stranded attempt is unresolved).
+    expect(getRun(app, runId)?.state).toBe('paused');
+    expect(getOpenFlowIssue(app, runId, 'reviewer_outage')).toBeDefined();
+  });
+
+  it('the restart tick reconciles stranded rows BEFORE resuming the due scheduled rows, and is idempotent (P2-c)', async () => {
+    saveSettings('http://127.0.0.1:1');
+    const candidate = seedReviewingRun();
+    const settings = loadProviderSettings(app)!;
+    const strandedId = seedStrandedDispatched(candidate, settings.revision);
+
+    // The restart tick: the recovery checkpoint reconciles the stranded row
+    // (settled expired + the run pauses) BEFORE the due-row resume. The
+    // stranded row is now `expired` (not `scheduled`), so the resume pass
+    // finds no due rows for the run.
+    const first = await resumePersistedSchedules(app, NOW_MS, DEPS);
+    expect(first.recovered.considered).toBe(1);
+    expect(first.recovered.reconciled).toBe(1);
+    expect(getRetrySchedule(app, strandedId)?.status).toBe('expired');
+    expect(getRun(app, runId)?.state).toBe('paused');
+    expect(first.resumed.considered).toBe(0);
+
+    // Idempotent: a second tick finds no stranded rows (the first reconciled
+    // it) and resumes nothing.
+    const second = await resumePersistedSchedules(app, NOW_MS, DEPS);
+    expect(second.recovered.considered).toBe(0);
+    expect(second.recovered.reconciled).toBe(0);
+    expect(second.resumed.considered).toBe(0);
+    expect(getRetrySchedule(app, strandedId)?.status).toBe('expired');
+  });
+
+  it('the STARTUP tick (createServer) runs the recovery checkpoint at server startup (P2-c)', async () => {
+    // The production-tick wiring: createServer runs the restart/recovery
+    // tick at startup (against the provided db) — a stranded `dispatched`
+    // row is reconciled BEFORE the server is returned. (Lazy import: the
+    // server module is only loaded for this integration check.)
+    const { createServer } = await import('../../src/server/index.js');
+    saveSettings('http://127.0.0.1:1');
+    const candidate = seedReviewingRun();
+    const settings = loadProviderSettings(app)!;
+    const strandedId = seedStrandedDispatched(candidate, settings.revision);
+
+    const server = await createServer({ db: app, clientDir: null, logger: false });
+    try {
+      // The startup tick reconciled the stranded row + paused the run.
+      expect(getRetrySchedule(app, strandedId)?.status).toBe('expired');
+      expect(getPendingRetrySchedule(app, runId, 'reviewer')).toBeUndefined();
+      expect(getRun(app, runId)?.state).toBe('paused');
+      expect(getOpenFlowIssue(app, runId, 'reviewer_outage')).toBeDefined();
+      // NO provider send (the checkpoint never re-dispatches).
+      expect(listReviewerInvocations(app, { runId })).toHaveLength(0);
+    } finally {
+      await server.close();
     }
   });
 });
