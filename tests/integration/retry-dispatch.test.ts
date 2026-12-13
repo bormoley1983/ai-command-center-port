@@ -24,6 +24,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { Writable } from 'node:stream';
+import pino from 'pino';
 import { openDatabase, type AppDatabase } from '../../src/server/db/database.js';
 import { runMigrations } from '../../src/server/db/migrations.js';
 import { allMigrations } from '../../src/server/db/migrations-baseline.js';
@@ -3236,9 +3238,8 @@ describe('F5-3 acceptance mapping (slice 5)', () => {
     outcome: 'changes_requested',
     findings: [
       {
-        severity: 'major',
+        severity: 'error',
         message: 'the handler does not guard the empty list',
-        evidenceRefs: [],
       },
     ],
     observedCheckIds: [],
@@ -3366,8 +3367,14 @@ describe('F5-3 acceptance mapping (slice 5)', () => {
     const settings2 = loadProviderSettings(app)!;
     seedDueRetry(candidate2, settings2.revision);
     await processDueRetries(app, NOW_MS, { ...DEPS, serviceInstance: 'test-instance' });
-    // The changes_requested review consumed the cycle (the run left the
-    // review for a fix cycle) — and NO retry schedule was chained.
+    // The changes_requested review WAS RECORDED (a review outcome — the run
+    // left `reviewing` for a fix cycle) AND no retry schedule was chained (a
+    // review outcome is never retried as an outage). Asserting the run state
+    // is what makes this prove the distinction: a VALID changes_requested
+    // review advances the run, whereas a validation failure (the earlier
+    // invalid-severity fixture) would chain nothing WITHOUT recording a
+    // review — the same assertion, the wrong evidence.
+    expect(getRun(app, runId)?.state).toBe('executing');
     expect(getPendingRetrySchedule(app, runId, 'reviewer')).toBeUndefined();
   });
 
@@ -3462,5 +3469,69 @@ describe('F5-3 acceptance mapping (slice 5)', () => {
     expect(result.considered).toBe(0);
     expect(getRetrySchedule(app, scheduleId)?.status).toBe('cancelled');
     expect(listReviewerInvocations(app, { runId })).toHaveLength(0);
+  });
+});
+
+describe('round-1 remediation (request 83fdd5e4, commit 26a82ea)', () => {
+  // The five P2 findings of the round-1 verdict (REVIEW_FAILED at 26a82ea).
+  // Each regression is RED-verified (fails at 26a82ea) and turns GREEN with
+  // the fix. K5 (startup-log content) first; K4/K2/K3/K1 follow below.
+
+  it('K5: the startup tick logs ONLY operational counts — never the raw reviewer result or the run snapshot', async () => {
+    // Round-1 K5: the startup info log serialized the WHOLE resumed result —
+    // every redispatched outcome embedded the full ReviewDispatchResult,
+    // including the invocation's RAW reviewer result (findings/evidence) and
+    // the run snapshot. The startup log must carry operational COUNTS + safe
+    // identifiers only; review content stays in its access-controlled stores.
+    const { createServer } = await import('../../src/server/index.js');
+    const MARKER = 'K5-STARTUP-LOG-FIXTURE-MARKER-7Q2X';
+    // The reviewer result carries a fixture marker (in a finding) — the
+    // redispatched outcome's dispatch embeds it (invocation.result).
+    const fake = await makeFake(
+      JSON.stringify({
+        schemaVersion: REVIEW_RESPONSE_SCHEMA_VERSION,
+        outcome: 'changes_requested',
+        findings: [{ severity: 'error', message: MARKER }],
+        observedCheckIds: [],
+      }),
+    );
+    saveSettings(fake.url);
+    const candidate = seedReviewingRun();
+    const settings = loadProviderSettings(app)!;
+    // A DUE scheduled row -> the startup tick re-dispatches it; the review
+    // completes and the redispatched outcome embeds the dispatch result.
+    seedDueRetry(candidate, settings.revision, NOW_MS - 1000);
+
+    // Capture the startup log via an injected pino logger instance (a real
+    // logger Fastify accepts) writing into an in-memory stream.
+    const captured: string[] = [];
+    const captureStream = new Writable({
+      write(
+        chunk: unknown,
+        _encoding: BufferEncoding,
+        callback: (error?: Error | null) => void,
+      ): void {
+        captured.push(String(chunk));
+        callback();
+      },
+    });
+    const captureLogger = pino({ level: 'info' }, captureStream);
+
+    const server = await createServer({
+      db: app,
+      clientDir: null,
+      loggerInstance: captureLogger,
+    });
+    try {
+      const logBlob = captured.join('\n');
+      // The operational summary IS logged (the message + the counts).
+      expect(logBlob).toContain('Resumed the persisted reviewer retry schedule at startup');
+      expect(logBlob).toMatch(/resumedConsidered/);
+      // The raw reviewer result (the fixture marker) must NEVER reach the
+      // startup log — only summary fields.
+      expect(logBlob).not.toContain(MARKER);
+    } finally {
+      await server.close();
+    }
   });
 });

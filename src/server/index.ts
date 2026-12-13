@@ -186,7 +186,20 @@ export async function createServer(options: CreateServerOptions = {}): Promise<F
     try {
       const resumed = await resumePersistedSchedules(authDb, Date.now(), { actor: 'system' });
       if (resumed.recovered.reconciled > 0 || resumed.resumed.considered > 0) {
-        server.log.info(resumed, 'Resumed the persisted reviewer retry schedule at startup');
+        // Round-1 K5: log ONLY operational counts + safe identifiers — NEVER
+        // the raw resumed result. Each redispatched outcome embeds the full
+        // ReviewDispatchResult (the invocation's raw reviewer result with
+        // findings + the run snapshot); serializing it here would leak review
+        // content into the logs. Review content stays in its access-controlled
+        // stores; the log carries the operational summary only.
+        server.log.info(
+          {
+            recoveredConsidered: resumed.recovered.considered,
+            recoveredReconciled: resumed.recovered.reconciled,
+            resumedConsidered: resumed.resumed.considered,
+          },
+          'Resumed the persisted reviewer retry schedule at startup',
+        );
       }
     } catch (err) {
       server.log.error(
