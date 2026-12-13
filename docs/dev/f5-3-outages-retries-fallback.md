@@ -578,6 +578,63 @@ infrastructure outages.
       - Gates at the round-1 remediation head: see the review request
         (lint/format:check/typecheck, full test suite, per-module coverage,
         build, e2e).
+      - **Review round 2** (request `a1b2c3d4`, reviewer Codex `t20`) →
+        **REVIEW_FAILED** (2×P2 — G1/G2, both F3-area idempotency gaps);
+        the reviewer CONFIRMED the round-1 fixes (F0 probe independence,
+        F1 fallback terminal codes + preserved cancellation/uncertain/
+        review-validation paths, F2 exclusion basis, F4 terminalAt anchor +
+        inheritance + absolute +5/+15/+30/+60 deadlines, v21 default
+        compatibility). Remediated TDD (both new route-level regressions
+        RED-verified first — the three new tests fail at `c15703c` with
+        the fix absent):
+        - **G1 — a same-key replay could start an already-handled outage
+          again** (`retry-dispatch.ts` + migration **v22**
+          `reviewer_outage_chain_records`): stage 2 checked only a
+          CURRENTLY pending schedule — a settled/expired/cancelled original
+          row let the replay create another attempt 2 for the same
+          invocation (immediately due: the retained terminalAt anchors the
+          window at the first failure), and a previously SUPPRESSED outcome
+          (another chain owned the run) could revive once that chain ended.
+          Fix: stage-2 completion is tracked DURABLY by the initial
+          invocation — 'scheduled' (written atomically with the first
+          schedule), 'paused' (atomically with the pause) or 'superseded'
+          (the recording of the deliberate non-chaining: a pending schedule
+          keeps ownership, the run left the review, or the bound candidate
+          changed). Before completing a genuinely missing stage, the run +
+          the bound candidate must still OWN the failure. Regressions:
+          (a) same-key replay after the last scheduled row goes terminal
+          while the run stays reviewing -> the stored result replays, no
+          new schedule, no outage transition, no re-transmission; (b) a
+          previously suppressed outcome replayed after the owning chain
+          ends -> the stored result replays, no new schedule, no outage
+          transition. The existing failed-schedule-write replay case keeps
+          passing.
+        - **G2 — the key acquired the dispatch outcome only AFTER the
+          invocation failure commits** (`dispatch-bridge.ts` +
+          `invocations.ts` + `dispatch.ts` + `routes/runs.ts` + migration
+          **v22** `reviewer_dispatch_bridge`): if the ledger's result
+          update failed (or the server stopped between the two commits),
+          the key kept its pending sentinel WITHOUT the invocation
+          identity; when it aged out, the ledger deleted it and re-applied
+          the full dispatch — after a fully observed 503 the invocation is
+          terminal, so the F5-1 barrier permitted another proposal-bearing
+          send for the same key. Fix: the review route passes its
+          idempotency key into the dispatch; the F5-1 claim records the
+          key -> invocation association ATOMICALLY with the claim (the
+          review dispatch bridge). A re-apply after a stale-claim reap
+          recovers the recorded outcome from the bridge (terminal failed ->
+          the exact failed result; completed/cancelled/abandoned -> their
+          reconstructed outcomes; a NON-terminal invocation -> the F5-1
+          barrier owns it, the route refuses — never a blind replay), and
+          finishes the ledger + the outage chain from it WITHOUT
+          retransmission (`review.dispatch.replayed` event). Regression:
+          an injected ledger result-update abort after an observed 503,
+          the ledger clock advanced past staleness, same-key replay -> one
+          proposal-bearing call, one initial invocation, one schedule
+          anchored at its recorded terminalAt (windowStartAt + nextAttemptAt).
+      - Gates at the round-2 remediation head: see the review request
+        (lint/format:check/typecheck, full test suite, per-module coverage,
+        build, e2e).
 - [ ] **Slice 4**: cancellation integration (cancel pending schedules +
       late-response refusal) + the restart tick (resume the persisted
       schedule). The round-2 P2-c RECOVERY CHECKPOINT (reconcile a stranded

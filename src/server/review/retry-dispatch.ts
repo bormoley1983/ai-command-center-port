@@ -92,6 +92,9 @@ import {
   type ReviewDispatchResult,
 } from './dispatch.js';
 import type { ReviewerInvocationRecord } from './invocations.js';
+import { getReviewerInvocation } from './invocations.js';
+import { getDispatchBridgeClaim } from './dispatch-bridge.js';
+import { getOutageChainRecord, recordOutageChainDisposition } from './outage-chain-records.js';
 import { ReviewerInvocationBarrierError, ReviewerRetryBindingError } from './errors.js';
 import {
   claimRetrySchedule,
@@ -404,6 +407,64 @@ function outageChainAnchorMs(invocation: ReviewerInvocationRecord, fallbackMs: n
 }
 
 /**
+ * F5-3 slice-3 review round 2 (finding G2): the recorded-outcome recovery
+ * for a re-apply after a stale-claim reap. The dispatch bridge associates
+ * the idempotency key with the invocation claimed under it (atomically
+ * with the claim). This reads that association and the COMMITTED
+ * invocation, and interprets it:
+ * - a terminal failed/completed/cancelled/abandoned invocation -> the
+ *   recorded dispatch outcome (reconstructed from the invocation record —
+ *   for the retryable-failure case the exact shape the dispatch returns);
+ * - a NON-terminal invocation (dispatched/cancelling/uncertain) -> the
+ *   F5-1 barrier owns the remote outcome: NEVER a blind replay (the route
+ *   refuses; slice 4's recovery checkpoint resolves the stuck invocation);
+ * - no association -> a genuinely fresh apply.
+ */
+export type RecordedDispatchOutcomeRecovery =
+  | { kind: 'replayed'; result: ReviewDispatchResult }
+  | { kind: 'barrier-owned'; invocation: ReviewerInvocationRecord }
+  | { kind: 'none' };
+
+export function recoverRecordedDispatchOutcome(
+  app: AppDatabase,
+  idempotencyKey: string | undefined,
+): RecordedDispatchOutcomeRecovery {
+  if (idempotencyKey === undefined) {
+    return { kind: 'none' };
+  }
+  const claim = getDispatchBridgeClaim(app, idempotencyKey);
+  if (claim === undefined) {
+    return { kind: 'none' };
+  }
+  const invocation = getReviewerInvocation(app, claim.invocationId);
+  switch (invocation.status) {
+    case 'failed':
+      return {
+        kind: 'replayed',
+        result: {
+          status: 'failed',
+          applied: false,
+          invocation,
+          ...(invocation.failureCode === null ? {} : { failureCode: invocation.failureCode }),
+          ...(invocation.failureReason === null ? {} : { failureReason: invocation.failureReason }),
+        },
+      };
+    case 'completed':
+      // The review was applied + the run advanced (the completion commit);
+      // the replayed outcome carries the invocation identity (the run/
+      // outcome/review fields are informational for the response body).
+      return { kind: 'replayed', result: { status: 'completed', applied: true, invocation } };
+    case 'cancelled':
+    case 'abandoned':
+      return { kind: 'replayed', result: { status: 'not-applied', applied: false, invocation } };
+    default:
+      // 'dispatched' | 'cancelling' | 'uncertain' — the F5-1 barrier owns
+      // the remote outcome; never a blind replay.
+      return { kind: 'barrier-owned', invocation };
+  }
+}
+
+/**
  * F5-3 slice 3 (dispatch integration) + F3 (slice-3 review): the STAGE-2
  * retry-window completer — the idempotent half of the outage chain for the
  * INITIAL dispatch failure.
@@ -420,9 +481,18 @@ function outageChainAnchorMs(invocation: ReviewerInvocationRecord, fallbackMs: n
  * release the idempotency key: the committed dispatch outcome stays
  * associated with the key, and a same-key POST replays the stored outcome
  * and COMPLETES the missing schedule from it — WITHOUT another provider
- * call. The completer is idempotent by construction: a pending schedule
- * keeps ownership (one pending per (run, role)); a completed chain is
- * never doubled; a replay of a non-retryable outcome is a no-op.
+ * call.
+ *
+ * G1 (slice-3 review round 2): stage-2 completion is tracked DURABLY by
+ * the INITIAL invocation (the outage chain records: scheduled / paused /
+ * superseded). A same-key replay of an already-handled outcome — the
+ * schedule settled, expired or cancelled, or the chain paused — can never
+ * start the outage again (a new attempt 2 for the same invocation would be
+ * immediately due, because the retained terminalAt anchors the window at
+ * the first failure). A previously SUPPRESSED outcome (another chain owned
+ * the run) records its supersession, so it can never revive once the
+ * owning chain has ended. Before completing a GENUINELY missing stage,
+ * the run + the bound candidate must still OWN the failure.
  */
 export function completeOutageChainFromOutcome(
   app: AppDatabase,
@@ -438,29 +508,107 @@ export function completeOutageChainFromOutcome(
   ) {
     return;
   }
-  if (getPendingRetrySchedule(app, runId, 'reviewer') !== undefined) {
-    // An already-pending schedule keeps ownership of the chain — a replay
-    // (or a second dispatch failure) never doubles it.
+  const invocation = result.invocation;
+
+  // G1: stage 2 already handled this failure (a record exists) — a replay
+  // never starts the outage again, whatever the schedule's current state.
+  if (getOutageChainRecord(app, invocation.id) !== undefined) {
     return;
   }
+
+  // G1: the run + the bound candidate must still OWN the failure before a
+  // genuinely missing stage is completed.
   const run = getRun(app, runId);
-  scheduleNextOutageAttempt(
-    app,
-    {
-      invocation: result.invocation,
-      // The INITIAL dispatch is attempt 1: its first retry is attempt 2
-      // (the ADR 0008 window starts at the first failure).
-      failedAttemptNumber: 1,
-      failureCode: result.failureCode,
-      localOnly: input.localOnly === true,
-      // F3/F4: the episode's window anchor — the invocation's RECORDED
-      // terminal time (the original failure commit), so a chain completed
-      // from a ledger replay never stretches the window to the replay.
-      windowStartMs: outageChainAnchorMs(result.invocation, (deps.now?.() ?? new Date()).getTime()),
-    },
-    run?.stateVersion ?? 0,
-    deps,
-  );
+  if (run?.state !== 'reviewing') {
+    recordOutageChainDisposition(
+      app,
+      {
+        invocationId: invocation.id,
+        runId,
+        disposition: 'superseded',
+        detail: `the run is no longer reviewing (state: ${run?.state ?? 'gone'}) — the outage is never restarted by a replay`,
+      },
+      deps,
+    );
+    return;
+  }
+  const proposals = listProposals(app, { runId });
+  const currentCandidate = proposals[proposals.length - 1];
+  if (
+    currentCandidate?.id !== invocation.proposalId ||
+    currentCandidate?.proposalDigest !== invocation.proposalDigest ||
+    currentCandidate?.planRevisionId !== invocation.planRevisionId
+  ) {
+    recordOutageChainDisposition(
+      app,
+      {
+        invocationId: invocation.id,
+        runId,
+        disposition: 'superseded',
+        detail:
+          "the bound candidate is no longer the run's current candidate — the failure is not restarted by a replay",
+      },
+      deps,
+    );
+    return;
+  }
+  if (getPendingRetrySchedule(app, runId, 'reviewer') !== undefined) {
+    // An already-pending schedule keeps ownership of the chain — record
+    // the SUPERSESSION durably, so a replay never revives the outcome
+    // after the owning chain has ended (G1).
+    recordOutageChainDisposition(
+      app,
+      {
+        invocationId: invocation.id,
+        runId,
+        disposition: 'superseded',
+        detail:
+          'an already-pending retry schedule keeps ownership of the chain — the outcome is superseded, never revived',
+      },
+      deps,
+    );
+    return;
+  }
+
+  // Complete the genuinely missing stage — atomically with its record (one
+  // transaction: the schedule/pause + the chain record + its event).
+  withWriteTransaction(app, () => {
+    const outcome = scheduleNextOutageAttempt(
+      app,
+      {
+        invocation,
+        // The INITIAL dispatch is attempt 1: its first retry is attempt 2
+        // (the ADR 0008 window starts at the first failure).
+        failedAttemptNumber: 1,
+        failureCode: result.failureCode as string,
+        localOnly: input.localOnly === true,
+        // F3/F4: the episode's window anchor — the invocation's RECORDED
+        // terminal time (the original failure commit), so a chain completed
+        // from a ledger replay never stretches the window to the replay.
+        windowStartMs: outageChainAnchorMs(invocation, (deps.now?.() ?? new Date()).getTime()),
+      },
+      run.stateVersion,
+      deps,
+    );
+    recordOutageChainDisposition(
+      app,
+      {
+        invocationId: invocation.id,
+        runId,
+        disposition:
+          outcome.action === 'scheduled'
+            ? 'scheduled'
+            : outcome.action === 'paused'
+              ? 'paused'
+              : 'superseded',
+        detail:
+          outcome.action === 'scheduled'
+            ? `attempt ${String(outcome.attemptNumber)} (${outcome.phase}) — absolute window deadline`
+            : outcome.reason,
+      },
+      deps,
+    );
+  });
 }
 
 /**

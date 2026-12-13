@@ -35,7 +35,8 @@ import { SESSION_COOKIE_NAME, verifySession, type SessionDeps } from '../auth/se
 import { requireSession } from './auth.js';
 import { runIdempotent, runIdempotentAsync } from '../board/idempotency.js';
 import { readEvents } from '../board/events.js';
-import { invalidIdError } from '../board/errors.js';
+import { invalidIdError, idempotencyInProgressError } from '../board/errors.js';
+import { appendEvent } from '../board/events.js';
 import {
   DECISION_KINDS,
   createRun,
@@ -67,7 +68,10 @@ import {
   abandonUncertainReviewerReview,
   dispatchReviewerReview,
 } from '../review/dispatch.js';
-import { completeOutageChainFromOutcome } from '../review/retry-dispatch.js';
+import {
+  completeOutageChainFromOutcome,
+  recoverRecordedDispatchOutcome,
+} from '../review/retry-dispatch.js';
 import { getNonTerminalReviewerInvocation } from '../review/invocations.js';
 import {
   CYCLE_DECISIONS,
@@ -1099,7 +1103,45 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
           // the committed dispatch outcome (the failed invocation) stays
           // associated with the key, and a same-key POST replays it and
           // completes the missing schedule WITHOUT another provider call.
-          apply: () => dispatchReviewerReview(db, runId, dispatchInput, dispatchDeps),
+          //
+          // G2 (slice-3 review round 2): a re-apply after a stale-claim
+          // reap (the ledger's result update failed or the server stopped
+          // between the invocation commit and the ledger finalization)
+          // recovers the RECORDED outcome from the dispatch bridge — the
+          // key -> invocation association is recorded atomically with the
+          // claim — so the dispatch NEVER re-transmits for the same key.
+          // A non-terminal invocation under the key is barrier-owned
+          // (the F5-1 single-active barrier + slice-4 recovery own the
+          // remote outcome — never a blind replay).
+          apply: async () => {
+            const recovery = recoverRecordedDispatchOutcome(db, key);
+            if (recovery.kind === 'replayed') {
+              appendEvent(
+                db,
+                {
+                  type: 'review.dispatch.replayed',
+                  actor,
+                  runId,
+                  payload: {
+                    runId,
+                    invocationId: recovery.result.invocation.id,
+                    ...(key === undefined ? {} : { idempotencyKey: key }),
+                  },
+                },
+                opts.now === undefined ? {} : { now: opts.now },
+              );
+              return recovery.result;
+            }
+            if (recovery.kind === 'barrier-owned') {
+              throw idempotencyInProgressError();
+            }
+            return dispatchReviewerReview(
+              db,
+              runId,
+              { ...dispatchInput, ...(key === undefined ? {} : { idempotencyKey: key }) },
+              dispatchDeps,
+            );
+          },
         },
         { now: opts.now },
       );

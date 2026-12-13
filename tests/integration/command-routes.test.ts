@@ -59,7 +59,12 @@ import {
 } from '../../src/server/commands/orchestration.js';
 import { startLitellmFake, type LitellmFake } from '../../src/server/provider/fake.js';
 import { saveProviderSettings } from '../../src/server/provider/settings.js';
-import { getPendingRetrySchedule } from '../../src/server/review/retry-schedule.js';
+import {
+  getPendingRetrySchedule,
+  getRetrySchedule,
+} from '../../src/server/review/retry-schedule.js';
+import { processDueRetries } from '../../src/server/review/retry-dispatch.js';
+import { getOpenFlowIssue } from '../../src/server/review/flow-issues.js';
 import { REVIEW_RESPONSE_SCHEMA_VERSION } from '../../src/server/review/response.js';
 import {
   getProposal,
@@ -239,7 +244,7 @@ function headersWith(jar: Jar, extra: Record<string, string> = {}): Record<strin
 }
 
 async function buildServer(
-  opts: { providerDeps?: { fetchImpl?: typeof fetch } } = {},
+  opts: { providerDeps?: { fetchImpl?: typeof fetch }; now?: () => Date } = {},
 ): Promise<FastifyInstance> {
   const server = Fastify({ logger: false });
   await server.register(cookie, { secret: 'unit-test-cookie-signing-value' });
@@ -256,6 +261,7 @@ async function buildServer(
     db: app,
     workspaceRoot: workspaceBase,
     ...(opts.providerDeps === undefined ? {} : { providerDeps: opts.providerDeps }),
+    ...(opts.now === undefined ? {} : { now: opts.now }),
   });
   await server.ready();
   return server;
@@ -1055,6 +1061,239 @@ describe('POST /api/v1/runs/:id/review (F5-1 verified review dispatch)', () => {
     expect(pending!.failedInvocationId).toBe(invocations[0]!.id);
     expect(pending!.failureCode).toBe('provider_transient');
     expect(getRun(app, runId)!.state).toBe('reviewing');
+    await server.close();
+  });
+
+  it('recovers the recorded outcome after a ledger result-update failure + stale-claim reap — no second proposal-bearing send (F5-3 slice-3 review round 2 G2)', async () => {
+    // The EARLIER F3 boundary: the key acquires the dispatch outcome only
+    // AFTER the invocation failure commits. Inject a failure on the
+    // LEDGER RESULT UPDATE (phase 3) after a fully observed 503, advance
+    // the ledger clock past the staleness window, and replay the same
+    // key: the dispatch bridge (recorded atomically with the claim)
+    // recovers the exact key -> invocation association — the ledger +
+    // the outage chain finish from the recorded outcome WITHOUT
+    // retransmission.
+    await makeAccount();
+    const runId = setupExecutingRun([]);
+    await useFakeReviewer(approvedReviewerResponse());
+    let roleCalls = 0;
+    const transient503 = async (): Promise<Response> => {
+      roleCalls += 1;
+      return new Response(JSON.stringify({ error: { message: 'overloaded' } }), { status: 503 });
+    };
+    // The ledger clock is injectable through the route opts (the
+    // staleness reaping reads deps.now).
+    let ledgerNow = new Date('2026-06-01T00:00:00.000Z');
+    const server = await buildServer({
+      providerDeps: { fetchImpl: transient503 },
+      now: () => ledgerNow,
+    });
+
+    const jar = await signIn(server);
+    await toReviewing(server, jar, runId);
+
+    // Inject the ledger result-update failure (phase 3): a trigger
+    // aborting the idempotency_keys UPDATE. Created AFTER the setup calls
+    // (their own ledger finalization must not hit it).
+    app.db.exec(
+      `CREATE TRIGGER injected_ledger_result_failure BEFORE UPDATE ON idempotency_keys
+       BEGIN SELECT RAISE(ABORT, 'injected ledger result update failure'); END`,
+    );
+
+    const key = randomUUID();
+    const first = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/review`,
+      payload: {},
+      headers: mutationHeaders(jar, key),
+    });
+    // The dispatch COMMITTED (observed 503 -> failed invocation); the
+    // ledger's result update failed -> the response is an error and the
+    // key keeps its PENDING sentinel (no outcome stored).
+    expect(first.statusCode).toBe(500);
+    expect(roleCalls).toBe(1);
+    const invocations = listReviewerInvocations(app, { runId });
+    expect(invocations).toHaveLength(1);
+    expect(invocations[0]!.status).toBe('failed');
+    expect(invocations[0]!.failureCode).toBe('provider_transient');
+
+    // Remove the injection; advance the ledger clock PAST the staleness
+    // window so the reap path applies.
+    app.db.exec('DROP TRIGGER injected_ledger_result_failure');
+    ledgerNow = new Date(ledgerNow.getTime() + 130_000); // > STALE_CLAIM_MS
+
+    // The same-key replay: the stale pending claim is reaped; the re-apply
+    // recovers the recorded outcome from the bridge — NO re-dispatch.
+    const second = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/review`,
+      payload: {},
+      headers: mutationHeaders(jar, key),
+    });
+    expect(second.statusCode).toBe(200);
+    const body = second.json() as {
+      status: string;
+      failureCode?: string;
+      invocation?: { id: string };
+    };
+    expect(body.status).toBe('failed');
+    expect(body.failureCode).toBe('provider_transient');
+    // ONE proposal-bearing call, ONE initial invocation ...
+    expect(roleCalls).toBe(1);
+    expect(listReviewerInvocations(app, { runId })).toHaveLength(1);
+    // ... and ONE schedule anchored at its recorded terminalAt (the
+    // recovery-completed chain never stretches the window to the replay).
+    const pending = getPendingRetrySchedule(app, runId, 'reviewer');
+    expect(pending).toBeDefined();
+    expect(pending!.phase).toBe('retry');
+    expect(pending!.attemptNumber).toBe(2);
+    expect(pending!.failedInvocationId).toBe(invocations[0]!.id);
+    const terminalMs = Date.parse(invocations[0]!.terminalAt!);
+    expect(pending!.windowStartAt).toBe(terminalMs);
+    expect(pending!.nextAttemptAt).toBe(terminalMs + 5_000);
+    await server.close();
+  });
+
+  it('never restarts an already-handled outage on a same-key replay after the last scheduled row goes terminal (F5-3 slice-3 review round 2 G1)', async () => {
+    // The stage-2 completion is tracked durably by the initial invocation:
+    // a same-key replay after the chain's row went terminal (while the run
+    // stays reviewing) must return the stored result — no new schedule,
+    // no outage transition.
+    await makeAccount();
+    const runId = setupExecutingRun([]);
+    await useFakeReviewer(approvedReviewerResponse());
+    // The role call observes the injected failure (the probes pass against
+    // the fake — providerDeps carries the ROLE call only).
+    let mode: '503' | '401' = '503';
+    let roleCalls = 0;
+    const injected: typeof fetch = async () => {
+      roleCalls += 1;
+      return mode === '503'
+        ? new Response(JSON.stringify({ error: { message: 'overloaded' } }), { status: 503 })
+        : new Response(JSON.stringify({ error: { message: 'unauthorized' } }), { status: 401 });
+    };
+    const server = await buildServer({ providerDeps: { fetchImpl: injected } });
+    const jar = await signIn(server);
+    await toReviewing(server, jar, runId);
+    const key = randomUUID();
+    const first = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/review`,
+      payload: {},
+      headers: mutationHeaders(jar, key),
+    });
+    expect(first.statusCode).toBe(200);
+    const firstBody = first.json() as { status: string; failureCode?: string };
+    expect(firstBody.status).toBe('failed');
+    expect(firstBody.failureCode).toBe('provider_transient');
+    // The chain started: attempt 2 is pending.
+    const pending = getPendingRetrySchedule(app, runId, 'reviewer');
+    expect(pending).toBeDefined();
+
+    // The owning chain ENDS WITHOUT pausing: the due retry observes a
+    // PERMANENT 401 (provider_error) — a retry-phase terminal failure
+    // settles the row `expired` and the run stays reviewing (D3).
+    mode = '401';
+    await processDueRetries(app, Date.now() + 10_000, {
+      actor: 'owner',
+      providerDeps: { fetchImpl: injected },
+    });
+    expect(getRetrySchedule(app, pending!.id)?.status).toBe('expired');
+    expect(getPendingRetrySchedule(app, runId, 'reviewer')).toBeUndefined();
+    expect(getRun(app, runId)?.state).toBe('reviewing');
+    expect(getOpenFlowIssue(app, runId, 'reviewer_outage')).toBeUndefined();
+
+    // The same-key replay: the stored outcome replays; stage 2 must NOT
+    // restart the outage (the chain record exists — 'scheduled').
+    const replay = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/review`,
+      payload: {},
+      headers: mutationHeaders(jar, key),
+    });
+    expect(replay.statusCode).toBe(200);
+    const replayBody = replay.json() as { status: string; duplicate: boolean };
+    expect(replayBody.duplicate).toBe(true);
+    expect(replayBody.status).toBe('failed');
+    // No new schedule, no outage transition, no re-transmission.
+    expect(getPendingRetrySchedule(app, runId, 'reviewer')).toBeUndefined();
+    expect(getRun(app, runId)?.state).toBe('reviewing');
+    expect(getOpenFlowIssue(app, runId, 'reviewer_outage')).toBeUndefined();
+    // The provider was called exactly twice (the initial dispatch + the
+    // due retry) — the replay re-dispatched nothing.
+    expect(roleCalls).toBe(2);
+    await server.close();
+  });
+
+  it('never revives a previously SUPPRESSED outcome after the owning chain ends (F5-3 slice-3 review round 2 G1)', async () => {
+    // Dispatch #2's stage 2 was suppressed (another chain owned the run);
+    // its supersession is recorded durably, so the same-key replay after
+    // the owning chain has ended never restarts the outage.
+    await makeAccount();
+    const runId = setupExecutingRun([]);
+    await useFakeReviewer(approvedReviewerResponse());
+    let mode: '503' | '401' = '503';
+    const injected: typeof fetch = async () =>
+      mode === '503'
+        ? new Response(JSON.stringify({ error: { message: 'overloaded' } }), { status: 503 })
+        : new Response(JSON.stringify({ error: { message: 'unauthorized' } }), { status: 401 });
+    const server = await buildServer({ providerDeps: { fetchImpl: injected } });
+    const jar = await signIn(server);
+    await toReviewing(server, jar, runId);
+
+    // Dispatch #1 (key A): the outage chains — attempt 2 pending (the
+    // OWNING chain).
+    const keyA = randomUUID();
+    const first = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/review`,
+      payload: {},
+      headers: mutationHeaders(jar, keyA),
+    });
+    expect(first.statusCode).toBe(200);
+    const owning = getPendingRetrySchedule(app, runId, 'reviewer');
+    expect(owning).toBeDefined();
+
+    // Dispatch #2 (key B — a different key): the run is still reviewing;
+    // the new dispatch fails retryably too — its stage 2 is SUPPRESSED
+    // (the pending schedule keeps ownership; the supersession is
+    // recorded). Still exactly one pending schedule.
+    const keyB = randomUUID();
+    const second = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/review`,
+      payload: {},
+      headers: mutationHeaders(jar, keyB),
+    });
+    expect(second.statusCode).toBe(200);
+    expect((second.json() as { status: string }).status).toBe('failed');
+    expect(getPendingRetrySchedule(app, runId, 'reviewer')?.id).toBe(owning!.id);
+
+    // The owning chain ENDS WITHOUT pausing: the due retry observes a
+    // permanent 401 -> the row expires; the run stays reviewing (D3).
+    mode = '401';
+    await processDueRetries(app, Date.now() + 10_000, {
+      actor: 'owner',
+      providerDeps: { fetchImpl: injected },
+    });
+    expect(getRetrySchedule(app, owning!.id)?.status).toBe('expired');
+    expect(getRun(app, runId)?.state).toBe('reviewing');
+
+    // The SAME-key replay of dispatch #2: the suppressed outcome must
+    // NEVER revive after the owning chain has ended.
+    const replay = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/review`,
+      payload: {},
+      headers: mutationHeaders(jar, keyB),
+    });
+    expect(replay.statusCode).toBe(200);
+    const replayBody = replay.json() as { status: string; duplicate: boolean };
+    expect(replayBody.duplicate).toBe(true);
+    // No new schedule, no outage transition.
+    expect(getPendingRetrySchedule(app, runId, 'reviewer')).toBeUndefined();
+    expect(getRun(app, runId)?.state).toBe('reviewing');
+    expect(getOpenFlowIssue(app, runId, 'reviewer_outage')).toBeUndefined();
     await server.close();
   });
 });

@@ -26,6 +26,7 @@ import { withWriteTransaction } from '../db/transaction.js';
 import { appendEvent, type EventRecord } from '../board/events.js';
 import { getRun } from '../runs/store.js';
 import { runNotFoundError } from '../runs/errors.js';
+import { recordDispatchBridgeClaim } from './dispatch-bridge.js';
 import {
   getProposal,
   getReview,
@@ -103,6 +104,16 @@ export interface ClaimReviewerInvocationInput {
   operatorConfirmedLocal: boolean;
   settingsRevision: number;
   serviceInstance: string;
+  /**
+   * F5-3 slice-3 review round 2 (finding G2): the review route's
+   * idempotency key. The key -> invocation association is recorded
+   * ATOMICALLY with this claim (the review dispatch bridge), so a
+   * stale-claim reap + re-apply recovers the exact association across
+   * the ledger-finalization boundary — a fully observed failure is never
+   * re-transmitted for the same key. Absent for every non-route claim
+   * (the scheduler's re-dispatches, manual invocations).
+   */
+  idempotencyKey?: string;
   /**
    * F5-3 slice 3 (route-targeted fallback): the claim binds this EXPLICIT
    * target route (the fallback schedule's recorded alternative) instead of
@@ -388,6 +399,20 @@ function claimInternal(
         );
       }
       throw error;
+    }
+    // F5-3 slice-3 review round 2 (finding G2): the review route's
+    // dispatch carries its idempotency key — record the key -> invocation
+    // association ATOMICALLY with this claim (the review dispatch
+    // bridge), so a stale-claim reap + re-apply recovers the exact
+    // association across the ledger-finalization boundary (never a
+    // second proposal-bearing send for the same key).
+    if (input.idempotencyKey !== undefined) {
+      recordDispatchBridgeClaim(app, {
+        idempotencyKey: input.idempotencyKey,
+        runId: input.runId,
+        invocationId: id,
+        createdAt: now,
+      });
     }
     const event = appendEvent(
       app,

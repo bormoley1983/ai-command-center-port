@@ -59,12 +59,27 @@ import {
   dispatchReviewerReviewWithOutageChain,
   processDueRetries,
   scheduleNextOutageAttempt,
+  completeOutageChainFromOutcome,
+  recoverRecordedDispatchOutcome,
 } from '../../src/server/review/retry-dispatch.js';
+import {
+  getOutageChainRecord,
+  recordOutageChainDisposition,
+} from '../../src/server/review/outage-chain-records.js';
 import {
   cancelActiveReviewerReview,
   dispatchReviewerReview,
+  type ReviewDispatchResult,
 } from '../../src/server/review/dispatch.js';
-import { listReviewerInvocations } from '../../src/server/review/invocations.js';
+import {
+  abandonUncertainReviewerInvocation,
+  cancelReviewerInvocation,
+  claimReviewerInvocation,
+  completeReviewerInvocation,
+  failReviewerInvocation,
+  listReviewerInvocations,
+  markUncertainReviewerInvocation,
+} from '../../src/server/review/invocations.js';
 import { retryScheduleError } from '../../src/server/review/errors.js';
 import { readEvents } from '../../src/server/board/events.js';
 
@@ -2679,5 +2694,199 @@ describe('dispatch integration — the initial dispatch chains its retryable out
     expect(pending).toBeDefined();
     // The real clock + the first ADR 0008 delay (5s) ahead.
     expect(pending!.nextAttemptAt).toBeGreaterThan(Date.now() + 4000);
+  });
+});
+
+describe('slice-3 review round 2 (G1/G2): recorded-outcome recovery + durable stage-2 records', () => {
+  // The round-2 remediation surface (the route-level regressions live in
+  // command-routes.test.ts): the recovery MAPPING (a stale-claim reap
+  // recovers the recorded outcome from the claim-atomic dispatch bridge)
+  // + the durable stage-2 records (scheduled / paused / superseded) +
+  // the records module itself.
+
+  function claimFor(
+    candidate: { proposalId: string; proposalDigest: string; planRevisionId: number },
+    idempotencyKey?: string,
+  ): ReviewerInvocationRecord {
+    return claimReviewerInvocation(
+      app,
+      {
+        runId,
+        proposalId: candidate.proposalId,
+        proposalDigest: candidate.proposalDigest,
+        planRevisionId: candidate.planRevisionId,
+        role: 'reviewer',
+        routeAlias: 'fake-local',
+        routeModel: 'fake-local',
+        routeClassification: 'local',
+        operatorConfirmedLocal: true,
+        settingsRevision: 0,
+        serviceInstance: 'test-instance',
+        ...(idempotencyKey === undefined ? {} : { idempotencyKey }),
+      },
+      DEPS,
+    );
+  }
+
+  function failedResult(invocation: ReviewerInvocationRecord): ReviewDispatchResult {
+    return { status: 'failed', applied: false, invocation, failureCode: 'provider_transient' };
+  }
+
+  it('recovers a terminal FAILED invocation as the exact failed result (G2)', () => {
+    const candidate = seedReviewingRun();
+    const invocation = claimFor(candidate, 'key-failed');
+    failReviewerInvocation(
+      app,
+      invocation.id,
+      { code: 'provider_transient', reason: 'upstream boom' },
+      DEPS,
+    );
+
+    const recovery = recoverRecordedDispatchOutcome(app, 'key-failed');
+    expect(recovery.kind).toBe('replayed');
+    if (recovery.kind !== 'replayed') {
+      return;
+    }
+    expect(recovery.result.status).toBe('failed');
+    expect(recovery.result.applied).toBe(false);
+    expect(recovery.result.failureCode).toBe('provider_transient');
+    expect(recovery.result.failureReason).toBe('upstream boom');
+    expect(recovery.result.invocation.id).toBe(invocation.id);
+  });
+
+  it('recovers COMPLETED, CANCELLED and ABANDONED invocations as their reconstructed outcomes (G2)', () => {
+    const candidate = seedReviewingRun();
+    // Sequential claims on the SAME run (the single-active barrier): each
+    // invocation is terminal before the next claim.
+    const done = claimFor(candidate, 'key-done');
+    completeReviewerInvocation(app, done.id, { result: '{"review":1}' }, DEPS);
+    const cancelled = claimFor(candidate, 'key-cancelled');
+    cancelReviewerInvocation(app, cancelled.id, DEPS);
+    const abandoned = claimFor(candidate, 'key-abandoned');
+    markUncertainReviewerInvocation(
+      app,
+      abandoned.id,
+      { localSettlementReason: 'local settlement unobserved' },
+      DEPS,
+    );
+    abandonUncertainReviewerInvocation(app, abandoned.id, { reason: 'authorized recovery' }, DEPS);
+
+    const doneRecovery = recoverRecordedDispatchOutcome(app, 'key-done');
+    expect(doneRecovery.kind).toBe('replayed');
+    if (doneRecovery.kind === 'replayed') {
+      expect(doneRecovery.result.status).toBe('completed');
+      expect(doneRecovery.result.applied).toBe(true);
+    }
+    const cancelledRecovery = recoverRecordedDispatchOutcome(app, 'key-cancelled');
+    expect(cancelledRecovery.kind).toBe('replayed');
+    if (cancelledRecovery.kind === 'replayed') {
+      expect(cancelledRecovery.result.status).toBe('not-applied');
+      expect(cancelledRecovery.result.applied).toBe(false);
+    }
+    const abandonedRecovery = recoverRecordedDispatchOutcome(app, 'key-abandoned');
+    expect(abandonedRecovery.kind).toBe('replayed');
+    if (abandonedRecovery.kind === 'replayed') {
+      expect(abandonedRecovery.result.status).toBe('not-applied');
+    }
+  });
+
+  it('treats a NON-terminal invocation as barrier-owned — never a blind replay (G2)', () => {
+    const candidate = seedReviewingRun();
+    const invocation = claimFor(candidate, 'key-live');
+    const recovery = recoverRecordedDispatchOutcome(app, 'key-live');
+    expect(recovery.kind).toBe('barrier-owned');
+    if (recovery.kind !== 'barrier-owned') {
+      return;
+    }
+    expect(recovery.invocation.id).toBe(invocation.id);
+  });
+
+  it('returns none for a missing key or a key without an association (G2)', () => {
+    seedReviewingRun();
+    expect(recoverRecordedDispatchOutcome(app, undefined).kind).toBe('none');
+    expect(recoverRecordedDispatchOutcome(app, 'key-unknown').kind).toBe('none');
+  });
+
+  it('replays a failed invocation WITHOUT a failure code defensively (G2)', () => {
+    const candidate = seedReviewingRun();
+    const invocation = claimFor(candidate, 'key-null-code');
+    failReviewerInvocation(app, invocation.id, { code: 'provider_transient', reason: 'x' }, DEPS);
+    // Defensive: a failed row without a code (not reachable through the
+    // validated write path) replays WITHOUT the failureCode field.
+    app.db.exec(
+      `UPDATE reviewer_invocations SET failure_code = NULL WHERE id = '${invocation.id}'`,
+    );
+
+    const recovery = recoverRecordedDispatchOutcome(app, 'key-null-code');
+    expect(recovery.kind).toBe('replayed');
+    if (recovery.kind !== 'replayed') {
+      return;
+    }
+    expect(recovery.result.failureCode).toBeUndefined();
+  });
+
+  it('records SUPERSEDED when the run is gone (G1)', () => {
+    const candidate = seedReviewingRun();
+    const fixture = failedInvocationFixture(candidate, 0);
+    // A run that has LEFT the review (a fresh run in its initial state):
+    // the replay never restarts a foreign outage — the supersession is
+    // recorded durably (the run exists, so the record's event is valid).
+    const foreign = createRun(app, { cardId, projectId, goal: 'foreign' }, DEPS);
+    completeOutageChainFromOutcome(
+      app,
+      foreign.id,
+      { localOnly: false },
+      failedResult(fixture),
+      DEPS,
+    );
+
+    const record = getOutageChainRecord(app, fixture.id);
+    expect(record).toBeDefined();
+    expect(record!.disposition).toBe('superseded');
+    expect(record!.detail).toContain('no longer reviewing');
+    expect(getPendingRetrySchedule(app, runId, 'reviewer')).toBeUndefined();
+  });
+
+  it('records SUPERSEDED when the bound candidate is no longer current (G1)', () => {
+    seedReviewingRun();
+    const staleCandidate = {
+      proposalId: 'stale-proposal',
+      proposalDigest: 'stale-digest',
+      planRevisionId: 999,
+    };
+    const fixture = failedInvocationFixture(staleCandidate, 0);
+    completeOutageChainFromOutcome(app, runId, { localOnly: false }, failedResult(fixture), DEPS);
+
+    const record = getOutageChainRecord(app, fixture.id);
+    expect(record).toBeDefined();
+    expect(record!.disposition).toBe('superseded');
+    expect(record!.detail).toContain('current candidate');
+    expect(getPendingRetrySchedule(app, runId, 'reviewer')).toBeUndefined();
+  });
+
+  it('records PAUSED when the chain applies the actionable pause (G1)', () => {
+    const candidate = seedReviewingRun();
+    // NO settings saved (fresh db): the chain cannot retry or fall back ->
+    // the actionable pause -> the record is 'paused' (atomic with it).
+    const fixture = failedInvocationFixture(candidate, 0);
+    completeOutageChainFromOutcome(app, runId, { localOnly: false }, failedResult(fixture), DEPS);
+
+    const record = getOutageChainRecord(app, fixture.id);
+    expect(record).toBeDefined();
+    expect(record!.disposition).toBe('paused');
+    expect(getRun(app, runId)?.state).toBe('paused');
+    expect(getOpenFlowIssue(app, runId, 'reviewer_outage')).toBeDefined();
+  });
+
+  it('records without a detail and reads a missing record as undefined (records module)', () => {
+    seedReviewingRun();
+    const record = recordOutageChainDisposition(
+      app,
+      { invocationId: 'inv-plain', runId, disposition: 'scheduled' },
+      { actor: 'owner' },
+    );
+    expect(record.detail).toBeNull();
+    expect(getOutageChainRecord(app, 'inv-plain')?.detail).toBeNull();
+    expect(getOutageChainRecord(app, 'inv-missing')).toBeUndefined();
   });
 });

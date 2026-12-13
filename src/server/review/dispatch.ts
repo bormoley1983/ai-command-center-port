@@ -148,6 +148,17 @@ export interface ReviewDispatchInput {
   /** Local-only task: the resolved reviewer route must be operator-confirmed local. */
   localOnly?: boolean;
   /**
+   * F5-3 slice-3 review round 2 (finding G2): the review route's
+   * idempotency key — passed into the F5-1 claim, which records the
+   * key -> invocation association ATOMICALLY with the claim (the review
+   * dispatch bridge). A stale-claim reap + re-apply then recovers the
+   * exact association across the ledger-finalization boundary (the
+   * recorded outcome finishes the ledger + the outage chain — never a
+   * second proposal-bearing send for the same key). Route-only: the
+   * scheduler's re-dispatches and manual invocations never carry it.
+   */
+  idempotencyKey?: string;
+  /**
    * F5-3 slice 3 (route-targeted fallback): the FALLBACK schedule's
    * recorded target route — the claim binds THIS configured alias (its
    * policy recheck runs at the phase-1 gates, before any claim) instead
@@ -1126,6 +1137,7 @@ export async function dispatchReviewerReview(
       operatorConfirmedLocal: route.operatorConfirmedLocal,
       settingsRevision: settings.revision,
       serviceInstance: deps.serviceInstance ?? `service-${String(process.pid)}`,
+      ...(input.idempotencyKey === undefined ? {} : { idempotencyKey: input.idempotencyKey }),
       ...(input.targetRouteAlias === undefined ? {} : { targetRouteAlias: input.targetRouteAlias }),
       ...(input.expectedBinding === undefined ? {} : { expectedBinding: input.expectedBinding }),
     },
