@@ -68,6 +68,7 @@ import {
   abandonUncertainReviewerReview,
   dispatchReviewerReview,
   requestRunReviewerCancellation,
+  abortActiveReviewerCallController,
   type ReviewDispatchResult,
 } from '../review/dispatch.js';
 import {
@@ -778,12 +779,20 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
           // cancel the pending retry schedules (stops future retries —
           // ADR 0008), then transition the run. A terminal run NEVER implies
           // the external call settled (the F5-1 gates are preserved).
-          apply: () =>
-            withWriteTransaction(db, () => {
-              requestRunReviewerCancellation(db, runId, {
+          //
+          // Round-1 K4: the in-flight invocation's abort is DEFERRED to AFTER
+          // this cancellation transaction COMMITS (below). Aborting inside the
+          // transaction would kill the live call even when the cancellation
+          // ROLLS BACK (a stale-version 409 on the run transition) — a refused
+          // cancellation must leave the live call running.
+          apply: () => {
+            let cancellationTargetId: string | undefined;
+            const result = withWriteTransaction(db, () => {
+              const requested = requestRunReviewerCancellation(db, runId, {
                 actor,
                 ...(opts.now === undefined ? {} : { now: opts.now }),
               });
+              cancellationTargetId = requested?.id;
               cancelRetrySchedules(db, runId, {
                 actor,
                 ...(opts.now === undefined ? {} : { now: opts.now }),
@@ -798,7 +807,15 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
                 },
                 { actor, now: opts.now },
               );
-            }),
+            });
+            // The cancellation transaction COMMITTED (a rollback would have
+            // thrown before this line): now — and only now — abort the
+            // in-flight call when this process owns it.
+            if (cancellationTargetId !== undefined) {
+              abortActiveReviewerCallController(cancellationTargetId);
+            }
+            return result;
+          },
         },
         { now: opts.now },
       );

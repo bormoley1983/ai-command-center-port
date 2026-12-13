@@ -58,7 +58,7 @@ import {
   submitRunProposal,
 } from '../../src/server/commands/orchestration.js';
 import { startLitellmFake, type LitellmFake } from '../../src/server/provider/fake.js';
-import { saveProviderSettings } from '../../src/server/provider/settings.js';
+import { loadProviderSettings, saveProviderSettings } from '../../src/server/provider/settings.js';
 import {
   getPendingRetrySchedule,
   getRetrySchedule,
@@ -2677,6 +2677,130 @@ describe('POST /api/v1/runs/:id/cancel (F5-3 slice-4 D5 cancellation integration
     expect(cancel.statusCode).toBe(200);
     expect((cancel.json() as { run: { state: string } }).run.state).toBe('cancelled');
     expect(listReviewerInvocations(app, { runId })).toHaveLength(0);
+    await server.close();
+  });
+
+  it('K4: a stale-version run-cancel rejection (rollback) does NOT abort the in-flight retry call', async () => {
+    // Round-1 K4: the run-cancel route's in-flight abort is DEFERRED to AFTER
+    // the cancellation transaction COMMITS. A STALE expectedStateVersion makes
+    // the run transition 409 -> the cancellation transaction ROLLS BACK -> the
+    // deferred abort never runs -> the live retry call keeps running. (The
+    // pre-fix code aborted the controller INSIDE the transaction, so a
+    // rolled-back cancellation still killed the live call.)
+    await makeAccount();
+    runId = setupExecutingRun([]);
+    const server = await buildServer();
+    const jar = await signIn(server);
+    const proposal = await reviewingWithProposal(server, jar, runId);
+    // A fake reviewer: the probe target + the role-call passthrough.
+    const approvedReview = JSON.stringify({
+      schemaVersion: REVIEW_RESPONSE_SCHEMA_VERSION,
+      outcome: 'approved',
+      findings: [],
+      observedCheckIds: [],
+    });
+    const fake = await startLitellmFake({ responseText: approvedReview });
+    liveFakes.push(fake);
+    saveProviderSettings(
+      app,
+      {
+        endpoint: fake.url,
+        defaultModel: 'fake-local',
+        models: [{ alias: 'fake-local', classification: 'local', operatorConfirmedLocal: true }],
+        roleOverrides: {},
+        reviewerAlternatives: [],
+      },
+      0,
+      DEPS,
+    );
+    const settingsRevision = loadProviderSettings(app)!.revision;
+    // A DUE retry schedule for the run's current candidate.
+    scheduleRetry(
+      app,
+      {
+        runId,
+        proposalId: proposal.id,
+        proposalDigest: proposal.proposalDigest,
+        planRevisionId: proposal.planRevisionId,
+        role: 'reviewer',
+        attemptNumber: 2,
+        phase: 'retry',
+        routeAlias: 'fake-local',
+        routeModel: 'fake-local',
+        routeClassification: 'local',
+        operatorConfirmedLocal: true,
+        localOnly: false,
+        settingsRevision,
+        nextAttemptAt: Date.now() - 1000,
+        windowStartAt: Date.now() - 1000,
+        failureCode: 'probe_error',
+      },
+      DEPS,
+    );
+
+    // A gated role-call transport that TRACKS whether the in-flight call's
+    // abort signal fires. It blocks until released, then passes through to the
+    // fake (the review completes). The signal it receives is the dispatch's
+    // controller signal (composed with the timeout) — exactly the handle the
+    // run-cancel abort targets.
+    let callAborted = false;
+    let markEntered!: () => void;
+    let markReleased!: () => void;
+    const entered = new Promise<void>((resolve) => {
+      markEntered = resolve;
+    });
+    const released = new Promise<void>((resolve) => {
+      markReleased = resolve;
+    });
+    const gatedAbortFetch: typeof fetch = async (input, init) => {
+      const signal = init?.signal;
+      if (signal !== undefined && signal !== null) {
+        if (signal.aborted) {
+          callAborted = true;
+        } else {
+          signal.addEventListener(
+            'abort',
+            () => {
+              callAborted = true;
+            },
+            { once: true },
+          );
+        }
+      }
+      markEntered();
+      await released;
+      return fetch(input, { ...init, signal: undefined });
+    };
+
+    // Start the retry re-dispatch; the role call blocks at the gate (the
+    // invocation is 'dispatched' + its controller is registered).
+    const processPromise = processDueRetries(app, Date.now(), {
+      actor: 'owner',
+      providerDeps: { fetchImpl: gatedAbortFetch },
+    });
+    await entered;
+
+    // The PUBLIC run-cancel route with a STALE expectedStateVersion: the run
+    // transition 409s -> the whole cancellation transaction ROLLS BACK.
+    const live = getRun(app, runId)!;
+    const cancel = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/cancel`,
+      payload: { expectedStateVersion: live.stateVersion - 1, reason: 'stale cancellation' },
+      headers: mutationHeaders(jar, randomUUID()),
+    });
+    expect(cancel.statusCode).toBe(409);
+    // Let any (synchronous) abort event settle before asserting.
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    // K4: the rolled-back cancellation must NOT have aborted the in-flight
+    // call — the abort is deferred to AFTER the commit, which never happened.
+    expect(callAborted).toBe(false);
+    // The cancellation rolled back: the run is still reviewing (not cancelled).
+    expect(getRun(app, runId)?.state).toBe('reviewing');
+
+    // Release the gate; the retry call completes through the fake (cleanup).
+    markReleased();
+    await processPromise;
     await server.close();
   });
 });

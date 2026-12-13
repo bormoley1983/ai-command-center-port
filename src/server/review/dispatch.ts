@@ -1828,12 +1828,29 @@ export function requestRunReviewerCancellation(
       return blocking;
     }
     // 'dispatched' | 'cancelling': request cancellation (idempotent for
-    // 'cancelling'); abort the in-flight call when this process owns it.
-    const controller = activeReviewerCallControllers.get(blocking.id);
-    const requested = requestReviewerCancellation(app, blocking.id, deps);
-    controller?.abort();
-    return requested;
+    // 'cancelling'). Round-1 K4: do NOT abort the in-flight call HERE —
+    // the caller (the run-cancel route) aborts via
+    // `abortActiveReviewerCallController` AFTER the cancellation
+    // transaction COMMITS. Aborting inside the transaction would kill the
+    // live call even when the cancellation ROLLS BACK (a stale-version 409
+    // on the run transition) — a refused cancellation must leave the live
+    // call running.
+    return requestReviewerCancellation(app, blocking.id, deps);
   });
+}
+
+/**
+ * Round-1 K4: abort the in-flight reviewer call for an invocation WHEN
+ * THIS PROCESS OWNS IT — invoked by the caller AFTER the cancellation
+ * transaction COMMITS (never inside it). A rolled-back cancellation (e.g. a
+ * stale-version 409 on the run transition) must NOT abort the live call, so
+ * the abort is deliberately deferred past the commit. A no-op when no live
+ * call is registered (another process owns it, or the call already settled)
+ * — a local abort is never evidence of remote termination (the F5-1 barrier
+ * still holds until the remote outcome is confirmed).
+ */
+export function abortActiveReviewerCallController(invocationId: string): void {
+  activeReviewerCallControllers.get(invocationId)?.abort();
 }
 
 /**
