@@ -127,6 +127,7 @@ import {
   reviewerUncertainError,
   ReviewerRetryBindingError,
 } from './errors.js';
+import type { DispatchBridgeContext } from './dispatch-bridge.js';
 import { parseReviewerResponse } from './response.js';
 
 export interface ReviewDispatchDeps extends ReviewerInvocationDeps {
@@ -148,16 +149,18 @@ export interface ReviewDispatchInput {
   /** Local-only task: the resolved reviewer route must be operator-confirmed local. */
   localOnly?: boolean;
   /**
-   * F5-3 slice-3 review round 2 (finding G2): the review route's
-   * idempotency key — passed into the F5-1 claim, which records the
-   * key -> invocation association ATOMICALLY with the claim (the review
-   * dispatch bridge). A stale-claim reap + re-apply then recovers the
-   * exact association across the ledger-finalization boundary (the
-   * recorded outcome finishes the ledger + the outage chain — never a
-   * second proposal-bearing send for the same key). Route-only: the
-   * scheduler's re-dispatches and manual invocations never carry it.
+   * F5-3 slice-3 review round 2 (finding G2) + round 3 (finding H1): the
+   * review route's dispatch bridge context — passed into the F5-1 claim,
+   * which records the key -> invocation association + the ORIGINAL
+   * operation intent (hash + local-only) ATOMICALLY with the claim (the
+   * review dispatch bridge). A stale-claim reap + re-apply then recovers
+   * the recorded outcome (the exact receipt when finalization wrote it)
+   * and a changed request CONFLICTS — the dispatch never re-transmits for
+   * the same key, never schedules under a changed policy, never retrieves
+   * another run's invocation. Route-only: the scheduler's re-dispatches
+   * and manual invocations never carry it.
    */
-  idempotencyKey?: string;
+  dispatchBridge?: DispatchBridgeContext;
   /**
    * F5-3 slice 3 (route-targeted fallback): the FALLBACK schedule's
    * recorded target route — the claim binds THIS configured alias (its
@@ -1137,7 +1140,7 @@ export async function dispatchReviewerReview(
       operatorConfirmedLocal: route.operatorConfirmedLocal,
       settingsRevision: settings.revision,
       serviceInstance: deps.serviceInstance ?? `service-${String(process.pid)}`,
-      ...(input.idempotencyKey === undefined ? {} : { idempotencyKey: input.idempotencyKey }),
+      ...(input.dispatchBridge === undefined ? {} : { dispatchBridge: input.dispatchBridge }),
       ...(input.targetRouteAlias === undefined ? {} : { targetRouteAlias: input.targetRouteAlias }),
       ...(input.expectedBinding === undefined ? {} : { expectedBinding: input.expectedBinding }),
     },

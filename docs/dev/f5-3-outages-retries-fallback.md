@@ -635,6 +635,81 @@ infrastructure outages.
       - Gates at the round-2 remediation head: see the review request
         (lint/format:check/typecheck, full test suite, per-module coverage,
         build, e2e).
+      - **Review round 3** (request `f5aecb90`, reviewer Codex `t20`) →
+        **REVIEW_FAILED** (1×P1 + 2×P2 — H1/H2/H3, the bridge's durability
+        boundaries); the reviewer CONFIRMED the round-2 fixes (the
+        claim-time association is the right boundary, the barrier-owned
+        refusal is appropriate, the recorded terminalAt preserves the
+        window anchor, G1's durable dispositions close the sequential
+        terminal + superseded replay cases) and the gate evidence.
+        Remediated TDD (RED verified: all four new route-level regressions
+        fail at `c8aab71` with the fix absent). Migration **v23**
+        (review-dispatch-bridge-intent) extends the bridge.
+        - **H1 (P1) — the bridge preserved the key + invocation but LOST
+          the original intent when it outlives the ledger row**: a
+          released/reaped claim let a fresh same-key request with a CHANGED
+          localOnly (or a different run — the bridge's runId was never
+          checked) claim the key, recover the old failure, and schedule the
+          chain under the NEW request's policy (the local-only constraint
+          could later send the proposal to a cloud fallback; one run's key
+          could retrieve another run's invocation). Fix: the bridge now
+          persists the ORIGINAL operation intent (the ledger's canonical
+          intent hash + local-only) atomically with the claim, and the
+          recovery validates the recovering request's run + intent against
+          it — a changed run or intent CONFLICTS (typed
+          `dispatchBridgeConflictError` 409) BEFORE any old outcome data is
+          returned or work scheduled. The claim-side write refuses to
+          replace an existing association with an UNRELATED claim (typed
+          conflict). Stage 2 binds the ORIGINAL local-only policy (the
+          recovered operation's), never a changed replay request's.
+          Regressions (route-level, release path — an injected
+          receipt-write abort releases the ledger row while the bridge
+          survives): (a) a CHANGED localOnly intent -> 409 conflict, no
+          old outcome, no scheduled work, no re-transmission; (b) the same
+          key freshly claimed for ANOTHER run -> 409, the earlier run's
+          invocation is never retrieved (the other run gets no
+          invocation/schedule); (c) a VALID same-intent replay -> the
+          original outcome recovers (marked as a replay) and the chain
+          binds the original localOnly. Plus the claim-guard unit test
+          (matching re-claim re-associates; unrelated intent/run claims
+          are refused).
+        - **H2 (P2) — bridge recovery changed the response contract**: the
+          normal completed dispatch returns the committed run snapshot +
+          outcome + reviewId; recovery fabricated a reduced completed
+          object, and the first recovery was reported `duplicate:false`
+          despite replaying a committed dispatch. Fix: dispatch
+          finalization preserves the ORIGINAL response as the immutable
+          receipt (the bridge's `outcome_json`, written BEFORE the ledger
+          finalizes); recovery returns the EXACT committed result (the
+          same fields + review identity) when the receipt exists — the
+          crash-edge fallback (the server stopped between the invocation
+          commit and the receipt write) keeps the deliberate reconstruction
+          from the invocation record (documented limitation: reduced for
+          the terminal non-failure cases). The recovered response is marked
+          as a replay (`duplicate:true`). Regression (route-level): a
+          successful review + an injected ledger result-write failure +
+          stale-claim reap + same-key replay -> the SAME committed result
+          fields + review identity, `duplicate:true`, ONE proposal-bearing
+          send. The failed-outcome recovery test is kept.
+        - **H3 (P2) — the ownership reads were outside the write
+          transaction**: two connections completing the same recorded
+          outcome could both see no disposition + no pending schedule
+          (surfacing a conflict instead of replaying cleanly), and a run /
+          candidate moving between the read and the write could produce a
+          stale schedule from a superseded outcome; the supersession
+          transaction had the same split. Fix: the disposition read, the
+          live run + candidate reads, the pending-ownership read AND the
+          decision's write (the schedule/pause + record, or the
+          supersession record) commit as ONE write transaction
+          (BEGIN IMMEDIATE — the writer lock serializes the two
+          connections). Regression: two same-outcome completions resolve
+          with ONE schedule + ONE disposition (the second replays cleanly
+          off the committed record); the pre-existing run-gone /
+          candidate-changed / pending-ownership supersessions now commit
+          atomically with their reads.
+      - Gates at the round-3 remediation head: see the review request
+        (lint/format:check/typecheck, full test suite, per-module coverage,
+        build, e2e).
 - [ ] **Slice 4**: cancellation integration (cancel pending schedules +
       late-response refusal) + the restart tick (resume the persisted
       schedule). The round-2 P2-c RECOVERY CHECKPOINT (reconcile a stranded

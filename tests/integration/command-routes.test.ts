@@ -1296,6 +1296,252 @@ describe('POST /api/v1/runs/:id/review (F5-1 verified review dispatch)', () => {
     expect(getOpenFlowIssue(app, runId, 'reviewer_outage')).toBeUndefined();
     await server.close();
   });
+
+  it('conflicts a CHANGED localOnly intent over a released ledger row with a surviving bridge — no old outcome, no scheduled work (F5-3 slice-3 review round 3 H1)', async () => {
+    // The released-claim attack: the ledger row is released/reaped while
+    // the bridge SURVIVES — a fresh same-key request with a CHANGED
+    // localOnly must CONFLICT (the original local-only constraint is
+    // never replaced by the new request's policy, which could later send
+    // the proposal to a configured cloud fallback).
+    await makeAccount();
+    const runId = setupExecutingRun([]);
+    await useFakeReviewer(approvedReviewerResponse());
+    let roleCalls = 0;
+    const transient503 = async (): Promise<Response> => {
+      roleCalls += 1;
+      return new Response(JSON.stringify({ error: { message: 'overloaded' } }), { status: 503 });
+    };
+    let ledgerNow = new Date('2026-06-01T00:00:00.000Z');
+    const server = await buildServer({
+      providerDeps: { fetchImpl: transient503 },
+      now: () => ledgerNow,
+    });
+    const jar = await signIn(server);
+    await toReviewing(server, jar, runId);
+
+    // The ORIGINAL operation: localOnly TRUE. The receipt write fails
+    // (injected below) -> apply throws -> the ledger RELEASES the claim
+    // while the bridge (claim-atomic) SURVIVES with the original intent.
+    app.db.exec(
+      `CREATE TRIGGER injected_receipt_write_failure BEFORE UPDATE ON reviewer_dispatch_bridge
+       BEGIN SELECT RAISE(ABORT, 'injected receipt write failure'); END`,
+    );
+    const key = randomUUID();
+    const first = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/review`,
+      payload: { localOnly: true },
+      headers: mutationHeaders(jar, key),
+    });
+    expect(first.statusCode).toBe(500);
+    expect(roleCalls).toBe(1);
+
+    // Remove the injection: the ledger row is GONE (released) while the
+    // bridge survives — a fresh claim is the only path left.
+    app.db.exec('DROP TRIGGER injected_receipt_write_failure');
+
+    // The CHANGED-intent request (localOnly FALSE) with the same key:
+    // the bridge conflict refuses BEFORE any old outcome data is
+    // returned or work scheduled.
+    const changed = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/review`,
+      payload: { localOnly: false },
+      headers: mutationHeaders(jar, key),
+    });
+    expect(changed.statusCode).toBe(409);
+    // No re-transmission, no scheduled work under the changed policy.
+    expect(roleCalls).toBe(1);
+    expect(getPendingRetrySchedule(app, runId, 'reviewer')).toBeUndefined();
+    expect(getRun(app, runId)?.state).toBe('reviewing');
+    await server.close();
+  });
+
+  it('refuses a key freshly claimed for ANOTHER run from retrieving the earlier invocation (F5-3 slice-3 review round 3 H1)', async () => {
+    await makeAccount();
+    const runA = setupExecutingRun([]);
+    const runB = setupExecutingRun([]);
+    await useFakeReviewer(approvedReviewerResponse());
+    let roleCalls = 0;
+    const transient503 = async (): Promise<Response> => {
+      roleCalls += 1;
+      return new Response(JSON.stringify({ error: { message: 'overloaded' } }), { status: 503 });
+    };
+    let ledgerNow = new Date('2026-06-01T00:00:00.000Z');
+    const server = await buildServer({
+      providerDeps: { fetchImpl: transient503 },
+      now: () => ledgerNow,
+    });
+    const jar = await signIn(server);
+    await toReviewing(server, jar, runA);
+    await toReviewing(server, jar, runB);
+
+    // Run A's original operation fails retryably; the receipt write
+    // fails -> apply throws -> the ledger RELEASES the claim while the
+    // bridge SURVIVES (bound to run A).
+    app.db.exec(
+      `CREATE TRIGGER injected_receipt_write_failure BEFORE UPDATE ON reviewer_dispatch_bridge
+       BEGIN SELECT RAISE(ABORT, 'injected receipt write failure'); END`,
+    );
+    const key = randomUUID();
+    const first = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runA)}/review`,
+      payload: {},
+      headers: mutationHeaders(jar, key),
+    });
+    expect(first.statusCode).toBe(500);
+    expect(roleCalls).toBe(1);
+    app.db.exec('DROP TRIGGER injected_receipt_write_failure');
+
+    // The same key freshly claimed for RUN B (the ledger row is gone —
+    // a fresh claim): the bridge's run identity refuses the retrieval
+    // (the earlier run's invocation is never returned for another run's
+    // claim).
+    const crossRun = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runB)}/review`,
+      payload: {},
+      headers: mutationHeaders(jar, key),
+    });
+    expect(crossRun.statusCode).toBe(409);
+    // Run B: no invocation, no schedule; run A's records untouched.
+    expect(listReviewerInvocations(app, { runId: runB })).toHaveLength(0);
+    expect(getPendingRetrySchedule(app, runB, 'reviewer')).toBeUndefined();
+    expect(listReviewerInvocations(app, { runId: runA })).toHaveLength(1);
+    expect(roleCalls).toBe(1);
+    await server.close();
+  });
+
+  it('a valid same-intent replay recovers the ORIGINAL operation and the chain binds the original localOnly (F5-3 slice-3 review round 3 H1)', async () => {
+    await makeAccount();
+    const runId = setupExecutingRun([]);
+    await useFakeReviewer(approvedReviewerResponse());
+    let roleCalls = 0;
+    const transient503 = async (): Promise<Response> => {
+      roleCalls += 1;
+      return new Response(JSON.stringify({ error: { message: 'overloaded' } }), { status: 503 });
+    };
+    let ledgerNow = new Date('2026-06-01T00:00:00.000Z');
+    const server = await buildServer({
+      providerDeps: { fetchImpl: transient503 },
+      now: () => ledgerNow,
+    });
+    const jar = await signIn(server);
+    await toReviewing(server, jar, runId);
+
+    // The receipt write fails -> apply throws -> the ledger RELEASES
+    // the claim while the bridge SURVIVES (no receipt — the crash-edge
+    // fallback reconstructs from the committed invocation).
+    app.db.exec(
+      `CREATE TRIGGER injected_receipt_write_failure BEFORE UPDATE ON reviewer_dispatch_bridge
+       BEGIN SELECT RAISE(ABORT, 'injected receipt write failure'); END`,
+    );
+    const key = randomUUID();
+    const first = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/review`,
+      payload: { localOnly: true },
+      headers: mutationHeaders(jar, key),
+    });
+    expect(first.statusCode).toBe(500);
+    expect(roleCalls).toBe(1);
+    app.db.exec('DROP TRIGGER injected_receipt_write_failure');
+
+    // The VALID same-intent replay (a fresh claim — the ledger row is
+    // gone): the recovery returns the ORIGINAL outcome (marked as a
+    // replay — H2); the chain completes from the recorded outcome, bound
+    // to the ORIGINAL local-only constraint.
+    const replay = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/review`,
+      payload: { localOnly: true },
+      headers: mutationHeaders(jar, key),
+    });
+    expect(replay.statusCode).toBe(200);
+    const body = replay.json() as { status: string; failureCode?: string; duplicate: boolean };
+    expect(body.status).toBe('failed');
+    expect(body.failureCode).toBe('provider_transient');
+    expect(body.duplicate).toBe(true);
+    const pending = getPendingRetrySchedule(app, runId, 'reviewer');
+    expect(pending).toBeDefined();
+    expect(pending!.localOnly).toBe(true);
+    expect(roleCalls).toBe(1);
+    await server.close();
+  });
+
+  it('recovers the EXACT committed result (review identity) after a ledger result-write failure + stale recovery — marked as a replay (F5-3 slice-3 review round 3 H2)', async () => {
+    // The receipt path: a SUCCESSFUL review whose ledger result update
+    // failed — the recovery returns the EXACT committed result (the same
+    // fields + review identity), never a fabricated reduced object, and
+    // marks it as a replay.
+    await makeAccount();
+    const runId = setupExecutingRun([]);
+    const fake = await useFakeReviewer(approvedReviewerResponse());
+    let ledgerNow = new Date('2026-06-01T00:00:00.000Z');
+    const server = await buildServer({ now: () => ledgerNow });
+    const jar = await signIn(server);
+    await toReviewing(server, jar, runId);
+
+    // The dispatch SUCCEEDS (the review is applied + the run advances);
+    // the ledger's result update fails (phase 3) -> the key keeps its
+    // PENDING sentinel; the receipt was preserved at finalization.
+    app.db.exec(
+      `CREATE TRIGGER injected_ledger_result_failure BEFORE UPDATE ON idempotency_keys
+       BEGIN SELECT RAISE(ABORT, 'injected ledger result update failure'); END`,
+    );
+    const key = randomUUID();
+    const first = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/review`,
+      payload: {},
+      headers: mutationHeaders(jar, key),
+    });
+    expect(first.statusCode).toBe(500);
+    expect(getRun(app, runId)?.state).toBe('awaiting_acceptance');
+    const invocations = listReviewerInvocations(app, { runId });
+    expect(invocations).toHaveLength(1);
+    expect(invocations[0]!.status).toBe('completed');
+
+    app.db.exec('DROP TRIGGER injected_ledger_result_failure');
+    ledgerNow = new Date(ledgerNow.getTime() + 130_000);
+
+    const second = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/review`,
+      payload: {},
+      headers: mutationHeaders(jar, key),
+    });
+    expect(second.statusCode).toBe(200);
+    const body = second.json() as {
+      status: string;
+      applied: boolean;
+      invocation?: { id: string };
+      outcome?: string;
+      reviewId?: number;
+      duplicate: boolean;
+    };
+    // The EXACT committed result — the same fields + review identity —
+    // marked as a replay (H2).
+    expect(body.duplicate).toBe(true);
+    expect(body.status).toBe('completed');
+    expect(body.applied).toBe(true);
+    expect(body.outcome).toBe('approved');
+    expect(body.reviewId).toBeTypeOf('number');
+    expect(body.invocation?.id).toBe(invocations[0]!.id);
+    // ONE proposal-bearing send (the review call) — the recovery
+    // re-sent nothing.
+    const reviewCalls = fake
+      .requests()
+      .filter(
+        (r) =>
+          r.url.includes('/chat/completions') &&
+          (r.body as { messages?: { content?: string }[] } | undefined)?.messages?.[0]?.content !==
+            'probe',
+      );
+    expect(reviewCalls).toHaveLength(1);
+    await server.close();
+  });
 });
 
 describe('POST /api/v1/runs/:id/review/cancel (F5-1 invocation cancellation)', () => {

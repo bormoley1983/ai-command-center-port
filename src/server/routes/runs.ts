@@ -33,7 +33,7 @@ import { authenticationRequiredError, csrfFailedError } from '../auth/errors.js'
 import { loadCredentialByAccountId } from '../auth/account-store.js';
 import { SESSION_COOKIE_NAME, verifySession, type SessionDeps } from '../auth/sessions.js';
 import { requireSession } from './auth.js';
-import { runIdempotent, runIdempotentAsync } from '../board/idempotency.js';
+import { runIdempotent, runIdempotentAsync, intentHash } from '../board/idempotency.js';
 import { readEvents } from '../board/events.js';
 import { invalidIdError, idempotencyInProgressError } from '../board/errors.js';
 import { appendEvent } from '../board/events.js';
@@ -72,6 +72,7 @@ import {
   completeOutageChainFromOutcome,
   recoverRecordedDispatchOutcome,
 } from '../review/retry-dispatch.js';
+import { recordDispatchBridgeOutcome } from '../review/dispatch-bridge.js';
 import { getNonTerminalReviewerInvocation } from '../review/invocations.js';
 import {
   CYCLE_DECISIONS,
@@ -1091,6 +1092,18 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
         ...(opts.probeDeps === undefined ? {} : { probeDeps: opts.probeDeps }),
         serviceInstance: `service-${String(process.pid)}`,
       };
+      // H1 (slice-3 review round 3): the ORIGINAL operation intent — the
+      // same canonical hash the ledger binds the key to. The dispatch
+      // bridge persists it (atomically with the claim) so a re-apply
+      // after a released/reaped claim recovers the ORIGINAL operation
+      // (run + intent + local-only); a changed request CONFLICTS before
+      // any old outcome data is returned or work scheduled.
+      const dispatchIntentHash = intentHash({ runId, localOnly: body.localOnly ?? null });
+      // H2: mark the recovered response as a replay (the first recovery is
+      // a freshly claimed ledger row, but it replayed a committed
+      // dispatch).
+      let recoveredByBridge = false;
+      let recoveredLocalOnly: boolean | undefined;
       const outcome = await runIdempotentAsync(
         db,
         {
@@ -1099,23 +1112,24 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
           intent: { runId, localOnly: body.localOnly ?? null },
           // F3 (slice-3 review): apply = the DISPATCH only — the outage
           // chaining runs AFTER the ledger (stage 2 below), so a
-          // chaining-write failure can never release the idempotency key:
-          // the committed dispatch outcome (the failed invocation) stays
-          // associated with the key, and a same-key POST replays it and
-          // completes the missing schedule WITHOUT another provider call.
-          //
-          // G2 (slice-3 review round 2): a re-apply after a stale-claim
-          // reap (the ledger's result update failed or the server stopped
-          // between the invocation commit and the ledger finalization)
-          // recovers the RECORDED outcome from the dispatch bridge — the
-          // key -> invocation association is recorded atomically with the
-          // claim — so the dispatch NEVER re-transmits for the same key.
-          // A non-terminal invocation under the key is barrier-owned
-          // (the F5-1 single-active barrier + slice-4 recovery own the
+          // chaining-write failure can never release the idempotency key.
+          // G2 (round 2) + H1/H2 (round 3): a re-apply after a
+          // released/reaped claim recovers the RECORDED outcome from the
+          // dispatch bridge (the key -> invocation association + the
+          // original intent, recorded atomically with the claim; the
+          // immutable receipt preserved at finalization) — the dispatch
+          // NEVER re-transmits for the same key, a changed request
+          // CONFLICTS, and a non-terminal invocation under the key is
+          // barrier-owned (the F5-1 barrier + slice-4 recovery own the
           // remote outcome — never a blind replay).
           apply: async () => {
-            const recovery = recoverRecordedDispatchOutcome(db, key);
+            const recovery = recoverRecordedDispatchOutcome(db, key, {
+              runId,
+              intentHash: dispatchIntentHash,
+            });
             if (recovery.kind === 'replayed') {
+              recoveredByBridge = true;
+              recoveredLocalOnly = recovery.localOnly;
               appendEvent(
                 db,
                 {
@@ -1135,23 +1149,51 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
             if (recovery.kind === 'barrier-owned') {
               throw idempotencyInProgressError();
             }
-            return dispatchReviewerReview(
+            const result = await dispatchReviewerReview(
               db,
               runId,
-              { ...dispatchInput, ...(key === undefined ? {} : { idempotencyKey: key }) },
+              {
+                ...dispatchInput,
+                ...(key === undefined
+                  ? {}
+                  : {
+                      dispatchBridge: {
+                        idempotencyKey: key,
+                        intentHash: dispatchIntentHash,
+                        localOnly: body.localOnly === true,
+                      },
+                    }),
+              },
               dispatchDeps,
             );
+            // H2: preserve the ORIGINAL response as the immutable receipt
+            // — written BEFORE the ledger finalizes, so a stale-claim
+            // reap + re-apply recovers the exact committed result (the
+            // same fields + review identity), never a fabricated reduced
+            // object.
+            if (key !== undefined) {
+              recordDispatchBridgeOutcome(db, key, JSON.stringify(result));
+            }
+            return result;
           },
         },
         { now: opts.now },
       );
       // F3 stage 2: complete the episode's retry-window chain from the
       // outcome — fresh or replayed, idempotent (a pending schedule keeps
-      // ownership; a completed chain is never doubled). A chaining failure
-      // here propagates (the response is an error), but the key already
-      // holds the outcome — the next same-key POST completes the chain.
-      completeOutageChainFromOutcome(db, runId, dispatchInput, outcome.result, dispatchDeps);
-      return reply.code(200).send({ ...outcome.result, duplicate: outcome.duplicate });
+      // ownership; a completed chain is never doubled). H1: the chain
+      // binds the ORIGINAL local-only policy (the recovered operation's,
+      // from the bridge) — never a changed replay request's.
+      completeOutageChainFromOutcome(
+        db,
+        runId,
+        { localOnly: recoveredLocalOnly ?? dispatchInput.localOnly },
+        outcome.result,
+        dispatchDeps,
+      );
+      return reply
+        .code(200)
+        .send({ ...outcome.result, duplicate: outcome.duplicate || recoveredByBridge });
     },
   );
 

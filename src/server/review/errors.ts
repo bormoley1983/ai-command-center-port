@@ -15,6 +15,21 @@ export function reviewerInvocationConflictError(reason: string): WorkspaceError 
 }
 
 /**
+ * The DISPATCH-BRIDGE conflict refusal (F5-3 slice-3 review round 3,
+ * finding H1): the bridge may outlive the idempotency ledger row (a
+ * released/reaped claim), so a recovering request must carry the ORIGINAL
+ * operation's run + intent. A changed run or intent CONFLICTS — typed
+ * 409 — BEFORE any old outcome data is returned or work scheduled (the
+ * original local-only constraint is never replaced by a changed request's
+ * policy; one run's key never retrieves another run's invocation). The
+ * claim-side write raises the same typed refusal when an UNRELATED claim
+ * would replace an existing association.
+ */
+export function dispatchBridgeConflictError(reason: string): WorkspaceError {
+  return new WorkspaceError(409, reason);
+}
+
+/**
  * The INVOCATION-CLAIM BARRIER refusal (F5-3 round-2 P2-b, request
  * d1347051): the DISCRIMINATED typed 409 the single-active claim barrier
  * raises BEFORE any provider transmission (an active invocation holds the

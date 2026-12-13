@@ -95,7 +95,11 @@ import type { ReviewerInvocationRecord } from './invocations.js';
 import { getReviewerInvocation } from './invocations.js';
 import { getDispatchBridgeClaim } from './dispatch-bridge.js';
 import { getOutageChainRecord, recordOutageChainDisposition } from './outage-chain-records.js';
-import { ReviewerInvocationBarrierError, ReviewerRetryBindingError } from './errors.js';
+import {
+  ReviewerInvocationBarrierError,
+  ReviewerRetryBindingError,
+  dispatchBridgeConflictError,
+} from './errors.js';
 import {
   claimRetrySchedule,
   getPendingRetrySchedule,
@@ -407,27 +411,43 @@ function outageChainAnchorMs(invocation: ReviewerInvocationRecord, fallbackMs: n
 }
 
 /**
- * F5-3 slice-3 review round 2 (finding G2): the recorded-outcome recovery
- * for a re-apply after a stale-claim reap. The dispatch bridge associates
- * the idempotency key with the invocation claimed under it (atomically
- * with the claim). This reads that association and the COMMITTED
- * invocation, and interprets it:
- * - a terminal failed/completed/cancelled/abandoned invocation -> the
- *   recorded dispatch outcome (reconstructed from the invocation record —
- *   for the retryable-failure case the exact shape the dispatch returns);
- * - a NON-terminal invocation (dispatched/cancelling/uncertain) -> the
- *   F5-1 barrier owns the remote outcome: NEVER a blind replay (the route
- *   refuses; slice 4's recovery checkpoint resolves the stuck invocation);
- * - no association -> a genuinely fresh apply.
+ * F5-3 slice-3 review round 2 (finding G2) + round 3 (finding H1/H2): the
+ * recorded-outcome recovery for a re-apply after a stale-claim reap (or a
+ * released claim whose ledger row is gone while the bridge SURVIVES).
+ *
+ * The dispatch bridge associates the idempotency key with the invocation
+ * claimed under it AND the ORIGINAL operation intent (hash + local-only)
+ * — recorded atomically with the claim, so the bridge can outlive the
+ * ledger row without losing the operation's identity.
+ *
+ * H1 validation: the recovering request must carry the ORIGINAL run +
+ * intent — a changed run or intent CONFLICTS (typed 409) BEFORE any old
+ * outcome data is returned or work scheduled: the original local-only
+ * constraint is never replaced by a changed request's policy (which could
+ * later send the proposal to a cloud fallback), and one run's key never
+ * retrieves another run's invocation.
+ *
+ * H2 receipt: when dispatch finalization wrote the immutable receipt, the
+ * EXACT original response is recovered (the same committed fields +
+ * review identity — never a fabricated reduced object). The crash-edge
+ * fallback (the server stopped between the invocation commit and the
+ * receipt write) reconstructs the deliberate recovery representation from
+ * the invocation record — exact for the retryable-failure case; reduced
+ * for the terminal non-failure cases (documented limitation).
+ *
+ * A NON-terminal invocation (dispatched/cancelling/uncertain) is
+ * barrier-owned: the F5-1 barrier + slice-4 recovery own the remote
+ * outcome — never a blind replay. No association -> a fresh apply.
  */
 export type RecordedDispatchOutcomeRecovery =
-  | { kind: 'replayed'; result: ReviewDispatchResult }
+  | { kind: 'replayed'; result: ReviewDispatchResult; localOnly: boolean }
   | { kind: 'barrier-owned'; invocation: ReviewerInvocationRecord }
   | { kind: 'none' };
 
 export function recoverRecordedDispatchOutcome(
   app: AppDatabase,
   idempotencyKey: string | undefined,
+  context: { runId: number; intentHash: string },
 ): RecordedDispatchOutcomeRecovery {
   if (idempotencyKey === undefined) {
     return { kind: 'none' };
@@ -436,11 +456,38 @@ export function recoverRecordedDispatchOutcome(
   if (claim === undefined) {
     return { kind: 'none' };
   }
+  // H1: the recovering request must carry the ORIGINAL run + intent — the
+  // bridge may outlive the ledger row, and a changed request CONFLICTS
+  // before any old outcome data is returned or work scheduled.
+  if (claim.runId !== context.runId) {
+    throw dispatchBridgeConflictError(
+      `the dispatch bridge for this idempotency key is bound to run ${String(claim.runId)}, not run ${String(context.runId)} — a changed request never recovers another run's recorded outcome`,
+    );
+  }
+  if (claim.intentHash !== context.intentHash) {
+    throw dispatchBridgeConflictError(
+      'the dispatch bridge for this idempotency key is bound to a different operation intent — a changed request never recovers the original outcome or schedules work under the new policy',
+    );
+  }
+  if (claim.outcomeJson !== null) {
+    // H2: the immutable receipt — the ORIGINAL response (the exact
+    // committed fields + review identity), preserved at dispatch
+    // finalization.
+    return {
+      kind: 'replayed',
+      result: JSON.parse(claim.outcomeJson) as ReviewDispatchResult,
+      localOnly: claim.localOnly,
+    };
+  }
+  // Crash-edge fallback (the server stopped between the invocation commit
+  // and the receipt write): the deliberate recovery representation from
+  // the invocation record.
   const invocation = getReviewerInvocation(app, claim.invocationId);
   switch (invocation.status) {
     case 'failed':
       return {
         kind: 'replayed',
+        localOnly: claim.localOnly,
         result: {
           status: 'failed',
           applied: false,
@@ -451,12 +498,21 @@ export function recoverRecordedDispatchOutcome(
       };
     case 'completed':
       // The review was applied + the run advanced (the completion commit);
-      // the replayed outcome carries the invocation identity (the run/
-      // outcome/review fields are informational for the response body).
-      return { kind: 'replayed', result: { status: 'completed', applied: true, invocation } };
+      // the recovery representation carries the invocation identity (the
+      // run/outcome/review fields are informational — the receipt path
+      // above preserves them exactly).
+      return {
+        kind: 'replayed',
+        localOnly: claim.localOnly,
+        result: { status: 'completed', applied: true, invocation },
+      };
     case 'cancelled':
     case 'abandoned':
-      return { kind: 'replayed', result: { status: 'not-applied', applied: false, invocation } };
+      return {
+        kind: 'replayed',
+        localOnly: claim.localOnly,
+        result: { status: 'not-applied', applied: false, invocation },
+      };
     default:
       // 'dispatched' | 'cancelling' | 'uncertain' — the F5-1 barrier owns
       // the remote outcome; never a blind replay.
@@ -509,70 +565,75 @@ export function completeOutageChainFromOutcome(
     return;
   }
   const invocation = result.invocation;
-
-  // G1: stage 2 already handled this failure (a record exists) — a replay
-  // never starts the outage again, whatever the schedule's current state.
-  if (getOutageChainRecord(app, invocation.id) !== undefined) {
-    return;
-  }
-
-  // G1: the run + the bound candidate must still OWN the failure before a
-  // genuinely missing stage is completed.
-  const run = getRun(app, runId);
-  if (run?.state !== 'reviewing') {
-    recordOutageChainDisposition(
-      app,
-      {
-        invocationId: invocation.id,
-        runId,
-        disposition: 'superseded',
-        detail: `the run is no longer reviewing (state: ${run?.state ?? 'gone'}) — the outage is never restarted by a replay`,
-      },
-      deps,
-    );
-    return;
-  }
-  const proposals = listProposals(app, { runId });
-  const currentCandidate = proposals[proposals.length - 1];
-  if (
-    currentCandidate?.id !== invocation.proposalId ||
-    currentCandidate?.proposalDigest !== invocation.proposalDigest ||
-    currentCandidate?.planRevisionId !== invocation.planRevisionId
-  ) {
-    recordOutageChainDisposition(
-      app,
-      {
-        invocationId: invocation.id,
-        runId,
-        disposition: 'superseded',
-        detail:
-          "the bound candidate is no longer the run's current candidate — the failure is not restarted by a replay",
-      },
-      deps,
-    );
-    return;
-  }
-  if (getPendingRetrySchedule(app, runId, 'reviewer') !== undefined) {
-    // An already-pending schedule keeps ownership of the chain — record
-    // the SUPERSESSION durably, so a replay never revives the outcome
-    // after the owning chain has ended (G1).
-    recordOutageChainDisposition(
-      app,
-      {
-        invocationId: invocation.id,
-        runId,
-        disposition: 'superseded',
-        detail:
-          'an already-pending retry schedule keeps ownership of the chain — the outcome is superseded, never revived',
-      },
-      deps,
-    );
-    return;
-  }
-
-  // Complete the genuinely missing stage — atomically with its record (one
-  // transaction: the schedule/pause + the chain record + its event).
+  // H3 (slice-3 review round 3): the ownership reads (disposition / run /
+  // candidate / pending) AND the decision's write (the schedule/pause +
+  // its record, or the supersession record) commit as ONE write
+  // transaction (BEGIN IMMEDIATE — the writer lock serializes two
+  // connections completing the same recorded outcome): two
+  // same-outcome completions resolve with ONE schedule + ONE disposition
+  // (the second replays cleanly off the committed record instead of
+  // surfacing a conflict), and a run/candidate that changes before the
+  // write can never produce a stale schedule from a superseded outcome.
   withWriteTransaction(app, () => {
+    // G1: stage 2 already handled this failure — replay cleanly (no
+    // second schedule, no second disposition, no surfaced conflict).
+    if (getOutageChainRecord(app, invocation.id) !== undefined) {
+      return;
+    }
+    const run = getRun(app, runId);
+    if (run?.state !== 'reviewing') {
+      recordOutageChainDisposition(
+        app,
+        {
+          invocationId: invocation.id,
+          runId,
+          disposition: 'superseded',
+          detail: `the run is no longer reviewing (state: ${run?.state ?? 'gone'}) — the outage is never restarted by a replay`,
+        },
+        deps,
+      );
+      return;
+    }
+    const proposals = listProposals(app, { runId });
+    const currentCandidate = proposals[proposals.length - 1];
+    if (
+      currentCandidate?.id !== invocation.proposalId ||
+      currentCandidate?.proposalDigest !== invocation.proposalDigest ||
+      currentCandidate?.planRevisionId !== invocation.planRevisionId
+    ) {
+      recordOutageChainDisposition(
+        app,
+        {
+          invocationId: invocation.id,
+          runId,
+          disposition: 'superseded',
+          detail:
+            "the bound candidate is no longer the run's current candidate — the failure is not restarted by a replay",
+        },
+        deps,
+      );
+      return;
+    }
+    if (getPendingRetrySchedule(app, runId, 'reviewer') !== undefined) {
+      // An already-pending schedule keeps ownership of the chain — record
+      // the SUPERSESSION durably, so a replay never revives the outcome
+      // after the owning chain has ended (G1).
+      recordOutageChainDisposition(
+        app,
+        {
+          invocationId: invocation.id,
+          runId,
+          disposition: 'superseded',
+          detail:
+            'an already-pending retry schedule keeps ownership of the chain — the outcome is superseded, never revived',
+        },
+        deps,
+      );
+      return;
+    }
+    // Complete the genuinely missing stage — atomically with its record
+    // (the SAME transaction: the schedule/pause + the chain record +
+    // their events).
     const outcome = scheduleNextOutageAttempt(
       app,
       {

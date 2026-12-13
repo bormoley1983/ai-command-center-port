@@ -67,6 +67,10 @@ import {
   recordOutageChainDisposition,
 } from '../../src/server/review/outage-chain-records.js';
 import {
+  recordDispatchBridgeClaim,
+  getDispatchBridgeClaim,
+} from '../../src/server/review/dispatch-bridge.js';
+import {
   cancelActiveReviewerReview,
   dispatchReviewerReview,
   type ReviewDispatchResult,
@@ -2707,6 +2711,7 @@ describe('slice-3 review round 2 (G1/G2): recorded-outcome recovery + durable st
   function claimFor(
     candidate: { proposalId: string; proposalDigest: string; planRevisionId: number },
     idempotencyKey?: string,
+    localOnly = false,
   ): ReviewerInvocationRecord {
     return claimReviewerInvocation(
       app,
@@ -2722,10 +2727,23 @@ describe('slice-3 review round 2 (G1/G2): recorded-outcome recovery + durable st
         operatorConfirmedLocal: true,
         settingsRevision: 0,
         serviceInstance: 'test-instance',
-        ...(idempotencyKey === undefined ? {} : { idempotencyKey }),
+        ...(idempotencyKey === undefined
+          ? {}
+          : {
+              dispatchBridge: {
+                idempotencyKey,
+                intentHash: `intent-${idempotencyKey}`,
+                localOnly,
+              },
+            }),
       },
       DEPS,
     );
+  }
+
+  /** The recovery context matching claimFor's intent hash. */
+  function recoveryContext(key: string): { runId: number; intentHash: string } {
+    return { runId, intentHash: `intent-${key}` };
   }
 
   function failedResult(invocation: ReviewerInvocationRecord): ReviewDispatchResult {
@@ -2742,7 +2760,11 @@ describe('slice-3 review round 2 (G1/G2): recorded-outcome recovery + durable st
       DEPS,
     );
 
-    const recovery = recoverRecordedDispatchOutcome(app, 'key-failed');
+    const recovery = recoverRecordedDispatchOutcome(
+      app,
+      'key-failed',
+      recoveryContext('key-failed'),
+    );
     expect(recovery.kind).toBe('replayed');
     if (recovery.kind !== 'replayed') {
       return;
@@ -2771,19 +2793,31 @@ describe('slice-3 review round 2 (G1/G2): recorded-outcome recovery + durable st
     );
     abandonUncertainReviewerInvocation(app, abandoned.id, { reason: 'authorized recovery' }, DEPS);
 
-    const doneRecovery = recoverRecordedDispatchOutcome(app, 'key-done');
+    const doneRecovery = recoverRecordedDispatchOutcome(
+      app,
+      'key-done',
+      recoveryContext('key-done'),
+    );
     expect(doneRecovery.kind).toBe('replayed');
     if (doneRecovery.kind === 'replayed') {
       expect(doneRecovery.result.status).toBe('completed');
       expect(doneRecovery.result.applied).toBe(true);
     }
-    const cancelledRecovery = recoverRecordedDispatchOutcome(app, 'key-cancelled');
+    const cancelledRecovery = recoverRecordedDispatchOutcome(
+      app,
+      'key-cancelled',
+      recoveryContext('key-cancelled'),
+    );
     expect(cancelledRecovery.kind).toBe('replayed');
     if (cancelledRecovery.kind === 'replayed') {
       expect(cancelledRecovery.result.status).toBe('not-applied');
       expect(cancelledRecovery.result.applied).toBe(false);
     }
-    const abandonedRecovery = recoverRecordedDispatchOutcome(app, 'key-abandoned');
+    const abandonedRecovery = recoverRecordedDispatchOutcome(
+      app,
+      'key-abandoned',
+      recoveryContext('key-abandoned'),
+    );
     expect(abandonedRecovery.kind).toBe('replayed');
     if (abandonedRecovery.kind === 'replayed') {
       expect(abandonedRecovery.result.status).toBe('not-applied');
@@ -2793,7 +2827,7 @@ describe('slice-3 review round 2 (G1/G2): recorded-outcome recovery + durable st
   it('treats a NON-terminal invocation as barrier-owned — never a blind replay (G2)', () => {
     const candidate = seedReviewingRun();
     const invocation = claimFor(candidate, 'key-live');
-    const recovery = recoverRecordedDispatchOutcome(app, 'key-live');
+    const recovery = recoverRecordedDispatchOutcome(app, 'key-live', recoveryContext('key-live'));
     expect(recovery.kind).toBe('barrier-owned');
     if (recovery.kind !== 'barrier-owned') {
       return;
@@ -2803,8 +2837,12 @@ describe('slice-3 review round 2 (G1/G2): recorded-outcome recovery + durable st
 
   it('returns none for a missing key or a key without an association (G2)', () => {
     seedReviewingRun();
-    expect(recoverRecordedDispatchOutcome(app, undefined).kind).toBe('none');
-    expect(recoverRecordedDispatchOutcome(app, 'key-unknown').kind).toBe('none');
+    expect(recoverRecordedDispatchOutcome(app, undefined, { runId, intentHash: 'x' }).kind).toBe(
+      'none',
+    );
+    expect(
+      recoverRecordedDispatchOutcome(app, 'key-unknown', recoveryContext('key-unknown')).kind,
+    ).toBe('none');
   });
 
   it('replays a failed invocation WITHOUT a failure code defensively (G2)', () => {
@@ -2817,7 +2855,11 @@ describe('slice-3 review round 2 (G1/G2): recorded-outcome recovery + durable st
       `UPDATE reviewer_invocations SET failure_code = NULL WHERE id = '${invocation.id}'`,
     );
 
-    const recovery = recoverRecordedDispatchOutcome(app, 'key-null-code');
+    const recovery = recoverRecordedDispatchOutcome(
+      app,
+      'key-null-code',
+      recoveryContext('key-null-code'),
+    );
     expect(recovery.kind).toBe('replayed');
     if (recovery.kind !== 'replayed') {
       return;
@@ -2888,5 +2930,78 @@ describe('slice-3 review round 2 (G1/G2): recorded-outcome recovery + durable st
     expect(record.detail).toBeNull();
     expect(getOutageChainRecord(app, 'inv-plain')?.detail).toBeNull();
     expect(getOutageChainRecord(app, 'inv-missing')).toBeUndefined();
+  });
+
+  it('two same-outcome completions resolve with ONE schedule + ONE disposition (H3)', () => {
+    const candidate = seedReviewingRun();
+    saveSettings('http://127.0.0.1:1');
+    const fixture = failedInvocationFixture(candidate, 0);
+    const result = failedResult(fixture);
+
+    // The FIRST completion: the genuinely missing stage -> the schedule +
+    // the 'scheduled' record commit as ONE transaction.
+    completeOutageChainFromOutcome(app, runId, { localOnly: false }, result, DEPS);
+    const first = getPendingRetrySchedule(app, runId, 'reviewer');
+    expect(first).toBeDefined();
+    expect(getOutageChainRecord(app, fixture.id)?.disposition).toBe('scheduled');
+
+    // The SECOND completion (the concurrent same-outcome resolve — the
+    // writer lock serializes the two transactions): the committed record
+    // replays CLEANLY — no second schedule, no surfaced conflict.
+    expect(() =>
+      completeOutageChainFromOutcome(app, runId, { localOnly: false }, result, DEPS),
+    ).not.toThrow();
+    expect(getPendingRetrySchedule(app, runId, 'reviewer')?.id).toBe(first!.id);
+    // ONE disposition (the record is unchanged) + ONE schedule.
+    expect(getOutageChainRecord(app, fixture.id)?.disposition).toBe('scheduled');
+  });
+
+  it('refuses to replace an existing bridge association with an UNRELATED claim (H1 claim guard)', () => {
+    seedReviewingRun();
+    recordDispatchBridgeClaim(app, {
+      idempotencyKey: 'key-guard',
+      runId,
+      invocationId: 'inv-first',
+      intentHash: 'intent-one',
+      localOnly: true,
+      createdAt: '2026-06-01T00:00:00.000Z',
+    });
+    // A MATCHING re-claim (same run + intent) re-associates idempotently.
+    expect(() =>
+      recordDispatchBridgeClaim(app, {
+        idempotencyKey: 'key-guard',
+        runId,
+        invocationId: 'inv-second',
+        intentHash: 'intent-one',
+        localOnly: true,
+        createdAt: '2026-06-01T00:00:01.000Z',
+      }),
+    ).not.toThrow();
+    expect(getDispatchBridgeClaim(app, 'key-guard')?.invocationId).toBe('inv-second');
+    // An UNRELATED claim (different intent) is refused — the original
+    // association is never replaced.
+    expect(() =>
+      recordDispatchBridgeClaim(app, {
+        idempotencyKey: 'key-guard',
+        runId,
+        invocationId: 'inv-third',
+        intentHash: 'intent-two',
+        localOnly: false,
+        createdAt: '2026-06-01T00:00:02.000Z',
+      }),
+    ).toThrow(/never replaces the original association/);
+    expect(getDispatchBridgeClaim(app, 'key-guard')?.invocationId).toBe('inv-second');
+    // A DIFFERENT RUN is equally unrelated.
+    expect(() =>
+      recordDispatchBridgeClaim(app, {
+        idempotencyKey: 'key-guard',
+        runId: runId + 1000,
+        invocationId: 'inv-fourth',
+        intentHash: 'intent-one',
+        localOnly: true,
+        createdAt: '2026-06-01T00:00:03.000Z',
+      }),
+    ).toThrow(/never replaces the original association/);
+    expect(getDispatchBridgeClaim(app, 'key-guard')?.invocationId).toBe('inv-second');
   });
 });
