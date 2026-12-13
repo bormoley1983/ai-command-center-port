@@ -190,6 +190,17 @@ export interface ReviewDispatchInput {
     proposalDigest: string;
     planRevisionId: number;
   };
+  /**
+   * Round-1 K2 (request 83fdd5e4): the retry schedule row this dispatch is
+   * the retry attempt FOR. Carried into the F5-1 invocation claim, which
+   * records the schedule -> retry-invocation link ATOMICALLY with the claim
+   * (migration v25) — so the recovery checkpoint reconciles a stranded
+   * `dispatched` schedule row to the EXACT retry invocation (terminal
+   * evidence + unresolved barrier ownership), never the run's current
+   * non-terminal invocation. Scheduler-only (a retry re-dispatch); absent
+   * for a manual dispatch.
+   */
+  retryScheduleId?: number;
 }
 
 export interface ReviewDispatchResult {
@@ -1144,6 +1155,9 @@ export async function dispatchReviewerReview(
       ...(input.dispatchBridge === undefined ? {} : { dispatchBridge: input.dispatchBridge }),
       ...(input.targetRouteAlias === undefined ? {} : { targetRouteAlias: input.targetRouteAlias }),
       ...(input.expectedBinding === undefined ? {} : { expectedBinding: input.expectedBinding }),
+      // Round-1 K2: the retry schedule link rides the claim — recorded
+      // ATOMICALLY with it (the schedule -> retry-invocation link).
+      ...(input.retryScheduleId === undefined ? {} : { retryScheduleId: input.retryScheduleId }),
     },
     deps,
   );

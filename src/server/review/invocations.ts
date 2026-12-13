@@ -27,6 +27,7 @@ import { appendEvent, type EventRecord } from '../board/events.js';
 import { getRun } from '../runs/store.js';
 import { runNotFoundError } from '../runs/errors.js';
 import { recordDispatchBridgeClaim, type DispatchBridgeContext } from './dispatch-bridge.js';
+import { linkRetryScheduleInvocation } from './retry-schedule.js';
 import {
   getProposal,
   getReview,
@@ -147,6 +148,18 @@ export interface ClaimReviewerInvocationInput {
     proposalDigest: string;
     planRevisionId: number;
   };
+  /**
+   * Round-1 K2 (request 83fdd5e4): the retry schedule row this claim is the
+   * retry attempt FOR. Recorded ATOMICALLY with the claim (the schedule ->
+   * retry-invocation link, migration v25) so the recovery checkpoint
+   * reconciles a stranded `dispatched` schedule row to the EXACT retry
+   * invocation — terminal evidence + unresolved barrier ownership — instead
+   * of the run's current non-terminal invocation (which a different manual
+   * invocation could occupy, and which is absent when the retry already
+   * committed a terminal outcome). Absent for a manual dispatch / a
+   * non-schedule dispatch; NULL stays NULL for legacy rows.
+   */
+  retryScheduleId?: number;
 }
 
 interface InvocationRow {
@@ -420,6 +433,17 @@ function claimInternal(
         localOnly: input.dispatchBridge.localOnly,
         createdAt: now,
       });
+    }
+    // Round-1 K2 (request 83fdd5e4): record the schedule->retry-invocation
+    // link ATOMICALLY with this claim (the SAME write transaction — the link
+    // helper's withWriteTransaction nesting joins it). A retry's stranded
+    // `dispatched` schedule row therefore always identifies its EXACT retry
+    // invocation for recovery (terminal evidence + unresolved barrier
+    // ownership) — never the run's current non-terminal invocation (which a
+    // different manual invocation could occupy, and which is absent when the
+    // retry already committed a terminal outcome before the settlement).
+    if (input.retryScheduleId !== undefined) {
+      linkRetryScheduleInvocation(app, input.retryScheduleId, id, now);
     }
     const event = appendEvent(
       app,

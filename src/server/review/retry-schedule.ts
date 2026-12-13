@@ -54,6 +54,19 @@ export interface RetryScheduleRecord {
   role: string;
   /** The F5-1 invocation that failed and triggered this schedule (no FK — application-owned). */
   failedInvocationId: string | null;
+  /**
+   * Round-1 K2 (request 83fdd5e4): the NEW F5-1 invocation the scheduler
+   * claimed for THIS retry attempt — the schedule->retry-invocation link,
+   * persisted ATOMICALLY with that invocation's claim (migration v25). The
+   * recovery checkpoint reconciles a stranded `dispatched` row to the EXACT
+   * linked retry invocation (terminal evidence + unresolved barrier
+   * ownership) — never the run's current non-terminal invocation (which a
+   * different manual invocation could occupy, and which is absent when the
+   * retry already committed a terminal outcome). NULL until the retry claims
+   * its invocation (and NULL for legacy rows predating v25 — recovery treats
+   * a missing link as ambiguous evidence and records it conservatively).
+   */
+  retryInvocationId: string | null;
   /** 1-based: attempt 1 → first retry, …, then the fallback attempt. */
   attemptNumber: number;
   phase: RetrySchedulePhase;
@@ -128,6 +141,7 @@ interface RetryScheduleRow {
   planRevisionId: number;
   role: string;
   failedInvocationId: string | null;
+  retryInvocationId: string | null;
   attemptNumber: number;
   phase: string;
   routeAlias: string;
@@ -149,6 +163,7 @@ const RETRY_SCHEDULE_SELECT = `
   SELECT id, run_id AS runId, proposal_id AS proposalId,
          proposal_digest AS proposalDigest, plan_revision_id AS planRevisionId,
          role, failed_invocation_id AS failedInvocationId,
+         retry_invocation_id AS retryInvocationId,
          attempt_number AS attemptNumber, phase,
          route_alias AS routeAlias, route_model AS routeModel,
          route_classification AS routeClassification,
@@ -171,6 +186,7 @@ function rowToRecord(row: RetryScheduleRow): RetryScheduleRecord {
     planRevisionId: row.planRevisionId,
     role: row.role,
     failedInvocationId: row.failedInvocationId,
+    retryInvocationId: row.retryInvocationId,
     attemptNumber: row.attemptNumber,
     // The migration v19 CHECK keeps phase/status vocabularies closed.
     phase: row.phase as RetrySchedulePhase,
@@ -465,6 +481,30 @@ export function settleRetrySchedule(
       deps.now === undefined ? {} : { now: deps.now },
     );
     return record;
+  });
+}
+
+/**
+ * Round-1 K2 (request 83fdd5e4): record the schedule->retry-invocation link.
+ * The F5-1 invocation claim calls this ATOMICALLY with the claim (the claim's
+ * own write transaction — `withWriteTransaction` nesting JOINS the inner call),
+ * so a retry's stranded `dispatched` row always identifies its EXACT retry
+ * invocation for recovery. A single idempotent UPDATE (no event — the link is
+ * claim evidence, not a schedule state transition); a no-op when the schedule
+ * row is gone. NULL stays NULL for legacy rows / attempts that never claimed.
+ */
+export function linkRetryScheduleInvocation(
+  app: AppDatabase,
+  scheduleId: number,
+  invocationId: string,
+  nowIso: string,
+): void {
+  withWriteTransaction(app, () => {
+    app
+      .statement(
+        'UPDATE reviewer_retry_schedule SET retry_invocation_id = ?, updated_at = ? WHERE id = ?',
+      )
+      .run(invocationId, nowIso, scheduleId);
   });
 }
 

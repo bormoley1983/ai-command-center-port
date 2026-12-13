@@ -1276,6 +1276,11 @@ async function processOneDueRetry(
         proposalDigest: schedule.proposalDigest,
         planRevisionId: schedule.planRevisionId,
       },
+      // Round-1 K2 (request 83fdd5e4): the schedule->retry-invocation link
+      // rides the claim (recorded ATOMICALLY with it) — a stranded `dispatched`
+      // row is reconciled to the EXACT retry invocation this attempt claimed,
+      // never the run's current non-terminal invocation.
+      retryScheduleId: schedule.id,
     },
     {
       actor: deps.actor,
