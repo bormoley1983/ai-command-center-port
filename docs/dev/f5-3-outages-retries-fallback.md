@@ -710,6 +710,61 @@ infrastructure outages.
       - Gates at the round-3 remediation head: see the review request
         (lint/format:check/typecheck, full test suite, per-module coverage,
         build, e2e).
+      - **Review round 4** (request `4f75563a`, reviewer Codex `t20`) →
+        **REVIEW_FAILED** (2×P2 — I1/I2, the receipt boundary + the
+        same-intent claim ownership); the reviewer CONFIRMED H1 closed
+        (the recovery intent + run checks run before reading old outcome
+        data; stage 2 uses the original local-only policy), H3 closed (the
+        ownership reads + disposition under the same write transaction
+        including supersession) and the H2 receipt + duplicate flag for the
+        tested ledger-finalization failure. Remediated TDD (RED verified:
+        the I1 route regression + the two I2 claim tests fail at `b92e926`
+        with the fix absent).
+        - **I1 (P2) — a receipt write failure AFTER a successful review
+          commit still changed the recovered response**: the
+          invocation/review/run transition commit BEFORE the route writes
+          outcome_json; a receipt UPDATE failure (a recoverable LOCAL write
+          failure, not just a process interruption) releases the ledger
+          claim, and the same-key retry returned a permanently REDUCED
+          completed result (omitting the run snapshot, outcome and
+          reviewId). Fix: the recovery now reconstructs the EXACT committed
+          completed response from durable evidence — the verified review
+          linked to the invocation (`getVerifiedReviewForInvocation`: the
+          outcome + review identity) + the run snapshot — so the recovered
+          result carries the same fields as the original. The reduced
+          representation remains ONLY for an invocation an operator later
+          resolved that never produced an original response (no verified
+          review linked) — the distinct recovery representation the
+          reviewer noted as appropriate. Regression (route-level): a
+          successful review + an injected abort on the receipt write (the
+          bridge UPDATE) -> the review IS committed; replay -> the EXACT
+          committed completed response (outcome approved, reviewId, run
+          snapshot awaiting_acceptance, invocation identity),
+          duplicate:true, ONE proposal-bearing send.
+        - **I2 (P2) — a matching intent could replace the invocation
+          association for the same key**: request A reads no bridge row and
+          stalls before claiming; a second connection reaps A's stale
+          ledger claim + completes the same key with an observed 503 (the
+          run still reviewing, the barrier free); when A resumes, its claim
+          sees the same run + intent, REPLACES the committed bridge row,
+          clears the receipt and sends the proposal a second time. A
+          matching intent identifies the SAME logical operation and must
+          not authorize a new invocation. Fix: the claim transaction REFUSES
+          a different invocation under an existing bridge key (typed
+          `DispatchBridgeConflictError` 409 — the first association +
+          receipt are preserved; the receipt write is scoped to the bound
+          invocation and an existing receipt is immutable); the route routes
+          the refusal to existing-outcome recovery (or the in-progress
+          result), never a second invocation. Regressions: (a) the claim
+          guard — a matching re-claim is REFUSED (the first association
+          preserved; unrelated intent/run claims equally refused); (b) the
+          deterministic interleaving — recovery initially sees NO bridge,
+          B wins (claim + fail + receipt), A's claim sees the WINNING
+          association and refuses (first association + receipt preserved),
+          and A's recovery then replays B's committed outcome.
+      - Gates at the round-4 remediation head: see the review request
+        (lint/format:check/typecheck, full test suite, per-module coverage,
+        build, e2e).
 - [ ] **Slice 4**: cancellation integration (cancel pending schedules +
       late-response refusal) + the restart tick (resume the persisted
       schedule). The round-2 P2-c RECOVERY CHECKPOINT (reconcile a stranded

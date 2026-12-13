@@ -68,8 +68,10 @@ import {
 } from '../../src/server/review/outage-chain-records.js';
 import {
   recordDispatchBridgeClaim,
+  recordDispatchBridgeOutcome,
   getDispatchBridgeClaim,
 } from '../../src/server/review/dispatch-bridge.js';
+import { DispatchBridgeConflictError } from '../../src/server/review/errors.js';
 import {
   cancelActiveReviewerReview,
   dispatchReviewerReview,
@@ -81,6 +83,7 @@ import {
   claimReviewerInvocation,
   completeReviewerInvocation,
   failReviewerInvocation,
+  getReviewerInvocation,
   listReviewerInvocations,
   markUncertainReviewerInvocation,
 } from '../../src/server/review/invocations.js';
@@ -2956,7 +2959,7 @@ describe('slice-3 review round 2 (G1/G2): recorded-outcome recovery + durable st
     expect(getOutageChainRecord(app, fixture.id)?.disposition).toBe('scheduled');
   });
 
-  it('refuses to replace an existing bridge association with an UNRELATED claim (H1 claim guard)', () => {
+  it('never rebinds an existing bridge key — a matching intent does not authorize a new invocation (I2 claim guard)', () => {
     seedReviewingRun();
     recordDispatchBridgeClaim(app, {
       idempotencyKey: 'key-guard',
@@ -2966,7 +2969,9 @@ describe('slice-3 review round 2 (G1/G2): recorded-outcome recovery + durable st
       localOnly: true,
       createdAt: '2026-06-01T00:00:00.000Z',
     });
-    // A MATCHING re-claim (same run + intent) re-associates idempotently.
+    // A MATCHING re-claim (same run + intent) is REFUSED: a matching intent
+    // identifies the SAME logical operation and must not authorize a new
+    // invocation — the first association + receipt are preserved.
     expect(() =>
       recordDispatchBridgeClaim(app, {
         idempotencyKey: 'key-guard',
@@ -2976,10 +2981,9 @@ describe('slice-3 review round 2 (G1/G2): recorded-outcome recovery + durable st
         localOnly: true,
         createdAt: '2026-06-01T00:00:01.000Z',
       }),
-    ).not.toThrow();
-    expect(getDispatchBridgeClaim(app, 'key-guard')?.invocationId).toBe('inv-second');
-    // An UNRELATED claim (different intent) is refused — the original
-    // association is never replaced.
+    ).toThrow(DispatchBridgeConflictError);
+    expect(getDispatchBridgeClaim(app, 'key-guard')?.invocationId).toBe('inv-first');
+    // An UNRELATED claim (different intent) is equally refused.
     expect(() =>
       recordDispatchBridgeClaim(app, {
         idempotencyKey: 'key-guard',
@@ -2989,9 +2993,9 @@ describe('slice-3 review round 2 (G1/G2): recorded-outcome recovery + durable st
         localOnly: false,
         createdAt: '2026-06-01T00:00:02.000Z',
       }),
-    ).toThrow(/never replaces the original association/);
-    expect(getDispatchBridgeClaim(app, 'key-guard')?.invocationId).toBe('inv-second');
-    // A DIFFERENT RUN is equally unrelated.
+    ).toThrow(DispatchBridgeConflictError);
+    expect(getDispatchBridgeClaim(app, 'key-guard')?.invocationId).toBe('inv-first');
+    // A DIFFERENT RUN is equally refused.
     expect(() =>
       recordDispatchBridgeClaim(app, {
         idempotencyKey: 'key-guard',
@@ -3001,7 +3005,60 @@ describe('slice-3 review round 2 (G1/G2): recorded-outcome recovery + durable st
         localOnly: true,
         createdAt: '2026-06-01T00:00:03.000Z',
       }),
-    ).toThrow(/never replaces the original association/);
-    expect(getDispatchBridgeClaim(app, 'key-guard')?.invocationId).toBe('inv-second');
+    ).toThrow(DispatchBridgeConflictError);
+    expect(getDispatchBridgeClaim(app, 'key-guard')?.invocationId).toBe('inv-first');
+  });
+
+  it('a deterministic interleaving: recovery sees no bridge, the atomic claim sees the winning association — the refusal preserves the first association + receipt (I2)', () => {
+    const candidate = seedReviewingRun();
+    // A's recovery reads NO bridge (nothing committed under the key yet).
+    expect(
+      recoverRecordedDispatchOutcome(app, 'key-race', {
+        runId,
+        intentHash: 'intent-key-race',
+      }).kind,
+    ).toBe('none');
+    // B wins the race: B's claim creates the invocation + the bridge
+    // association; B's dispatch fails retryably; B's receipt is recorded.
+    const bInvocation = claimFor(candidate, 'key-race');
+    failReviewerInvocation(
+      app,
+      bInvocation.id,
+      { code: 'provider_transient', reason: 'b saw 503' },
+      DEPS,
+    );
+    // The receipt carries the COMMITTED failed invocation (the exact
+    // record the dispatch returns — re-fetched post-failure).
+    const bFailed = getReviewerInvocation(app, bInvocation.id);
+    recordDispatchBridgeOutcome(
+      app,
+      'key-race',
+      bInvocation.id,
+      JSON.stringify({
+        status: 'failed',
+        applied: false,
+        invocation: bFailed,
+        failureCode: 'provider_transient',
+      }),
+    );
+    // A resumes: A's claim (same run + intent — a MATCHING intent) sees
+    // the WINNING association — it must REFUSE (never a new invocation).
+    expect(() => claimFor(candidate, 'key-race')).toThrow(DispatchBridgeConflictError);
+    // B's association + receipt are preserved.
+    const bridge = getDispatchBridgeClaim(app, 'key-race');
+    expect(bridge?.invocationId).toBe(bInvocation.id);
+    expect(bridge?.outcomeJson).toContain('b saw 503');
+    // A's refusal routes to existing-outcome recovery: A's recovery now
+    // replays B's committed outcome (never a second invocation).
+    const aRecovery = recoverRecordedDispatchOutcome(app, 'key-race', {
+      runId,
+      intentHash: 'intent-key-race',
+    });
+    expect(aRecovery.kind).toBe('replayed');
+    if (aRecovery.kind === 'replayed') {
+      expect(aRecovery.result.status).toBe('failed');
+      expect(aRecovery.result.failureCode).toBe('provider_transient');
+      expect(aRecovery.result.invocation.id).toBe(bInvocation.id);
+    }
   });
 });

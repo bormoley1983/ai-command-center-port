@@ -16,17 +16,29 @@ export function reviewerInvocationConflictError(reason: string): WorkspaceError 
 
 /**
  * The DISPATCH-BRIDGE conflict refusal (F5-3 slice-3 review round 3,
- * finding H1): the bridge may outlive the idempotency ledger row (a
- * released/reaped claim), so a recovering request must carry the ORIGINAL
- * operation's run + intent. A changed run or intent CONFLICTS — typed
- * 409 — BEFORE any old outcome data is returned or work scheduled (the
- * original local-only constraint is never replaced by a changed request's
- * policy; one run's key never retrieves another run's invocation). The
- * claim-side write raises the same typed refusal when an UNRELATED claim
- * would replace an existing association.
+ * finding H1 + round 4, finding I2): the bridge may outlive the
+ * idempotency ledger row (a released/reaped claim), so a recovering
+ * request must carry the ORIGINAL operation's run + intent. A changed run
+ * or intent CONFLICTS — typed 409 — BEFORE any old outcome data is
+ * returned or work scheduled (the original local-only constraint is never
+ * replaced by a changed request's policy; one run's key never retrieves
+ * another run's invocation). The claim-side write raises the same typed
+ * refusal when an existing bridge key would be bound to a DIFFERENT
+ * invocation: a matching intent identifies the SAME logical operation and
+ * must never authorize a new invocation (I2) — the claim refuses, the
+ * first association + receipt are preserved, and the route routes the
+ * refusal to existing-outcome recovery (or the in-progress result).
  */
-export function dispatchBridgeConflictError(reason: string): WorkspaceError {
-  return new WorkspaceError(409, reason);
+export class DispatchBridgeConflictError extends WorkspaceError {
+  readonly bridgeConflict = true;
+  constructor(reason: string) {
+    super(409, reason);
+    this.name = 'DispatchBridgeConflictError';
+  }
+}
+
+export function dispatchBridgeConflictError(reason: string): DispatchBridgeConflictError {
+  return new DispatchBridgeConflictError(reason);
 }
 
 /**

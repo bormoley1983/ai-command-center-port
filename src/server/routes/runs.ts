@@ -67,6 +67,7 @@ import {
   cancelActiveReviewerReview,
   abandonUncertainReviewerReview,
   dispatchReviewerReview,
+  type ReviewDispatchResult,
 } from '../review/dispatch.js';
 import {
   completeOutageChainFromOutcome,
@@ -82,7 +83,7 @@ import {
   isCycleCapPause,
   type CycleDecision,
 } from '../review/cycle-decisions.js';
-import { cycleDecisionError } from '../review/errors.js';
+import { cycleDecisionError, DispatchBridgeConflictError } from '../review/errors.js';
 import { buildProposalDiff } from '../workspace/fix-diff.js';
 import type { ProbeDeps } from '../provider/probe.js';
 import {
@@ -1104,6 +1105,27 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
       // dispatch).
       let recoveredByBridge = false;
       let recoveredLocalOnly: boolean | undefined;
+      // The recovered response is marked as a replay (H2) + the original
+      // local-only policy is captured for stage 2 (H1). Shared by the
+      // direct recovery and the claim-conflict reroute (I2).
+      const markReplayed = (result: ReviewDispatchResult, localOnly: boolean): void => {
+        recoveredByBridge = true;
+        recoveredLocalOnly = localOnly;
+        appendEvent(
+          db,
+          {
+            type: 'review.dispatch.replayed',
+            actor,
+            runId,
+            payload: {
+              runId,
+              invocationId: result.invocation.id,
+              ...(key === undefined ? {} : { idempotencyKey: key }),
+            },
+          },
+          opts.now === undefined ? {} : { now: opts.now },
+        );
+      };
       const outcome = await runIdempotentAsync(
         db,
         {
@@ -1128,51 +1150,62 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
               intentHash: dispatchIntentHash,
             });
             if (recovery.kind === 'replayed') {
-              recoveredByBridge = true;
-              recoveredLocalOnly = recovery.localOnly;
-              appendEvent(
-                db,
-                {
-                  type: 'review.dispatch.replayed',
-                  actor,
-                  runId,
-                  payload: {
-                    runId,
-                    invocationId: recovery.result.invocation.id,
-                    ...(key === undefined ? {} : { idempotencyKey: key }),
-                  },
-                },
-                opts.now === undefined ? {} : { now: opts.now },
-              );
+              markReplayed(recovery.result, recovery.localOnly);
               return recovery.result;
             }
             if (recovery.kind === 'barrier-owned') {
               throw idempotencyInProgressError();
             }
-            const result = await dispatchReviewerReview(
-              db,
-              runId,
-              {
-                ...dispatchInput,
-                ...(key === undefined
-                  ? {}
-                  : {
-                      dispatchBridge: {
-                        idempotencyKey: key,
-                        intentHash: dispatchIntentHash,
-                        localOnly: body.localOnly === true,
-                      },
-                    }),
-              },
-              dispatchDeps,
-            );
+            let result: ReviewDispatchResult;
+            try {
+              result = await dispatchReviewerReview(
+                db,
+                runId,
+                {
+                  ...dispatchInput,
+                  ...(key === undefined
+                    ? {}
+                    : {
+                        dispatchBridge: {
+                          idempotencyKey: key,
+                          intentHash: dispatchIntentHash,
+                          localOnly: body.localOnly === true,
+                        },
+                      }),
+                },
+                dispatchDeps,
+              );
+            } catch (error) {
+              // I2 (slice-3 review round 4): the claim refused because the
+              // bridge key is already owned by a committed outcome (a
+              // concurrent same-key completion won the race between this
+              // request's recovery read and its atomic claim — the recovery
+              // initially saw NO bridge, but the claim saw the winning
+              // association). Route the refusal to existing-outcome recovery
+              // (or the in-progress result) — never a second invocation.
+              if (error instanceof DispatchBridgeConflictError) {
+                const retry = recoverRecordedDispatchOutcome(db, key, {
+                  runId,
+                  intentHash: dispatchIntentHash,
+                });
+                if (retry.kind === 'replayed') {
+                  markReplayed(retry.result, retry.localOnly);
+                  return retry.result;
+                }
+                if (retry.kind === 'barrier-owned') {
+                  throw idempotencyInProgressError();
+                }
+              }
+              throw error;
+            }
             // H2: preserve the ORIGINAL response as the immutable receipt
             // — written BEFORE the ledger finalizes, so a stale-claim
             // reap + re-apply recovers the exact committed result (the
             // same fields + review identity), never a fabricated reduced
-            // object.
+            // object. I2: scoped to the bound invocation; an existing
+            // receipt is immutable.
             if (key !== undefined) {
-              recordDispatchBridgeOutcome(db, key, JSON.stringify(result));
+              recordDispatchBridgeOutcome(db, key, result.invocation.id, JSON.stringify(result));
             }
             return result;
           },

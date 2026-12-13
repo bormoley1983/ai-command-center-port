@@ -80,7 +80,7 @@
 import type { AppDatabase } from '../db/database.js';
 import { withWriteTransaction } from '../db/transaction.js';
 import { getRun, transitionRun } from '../runs/store.js';
-import { listProposals } from '../proposals/store.js';
+import { getVerifiedReviewForInvocation, listProposals } from '../proposals/store.js';
 import { loadProviderSettings, type ProviderSettings } from '../provider/settings.js';
 import type { RoleCallDeps } from '../provider/client.js';
 import type { ProbeDeps } from '../provider/probe.js';
@@ -496,16 +496,32 @@ export function recoverRecordedDispatchOutcome(
           ...(invocation.failureReason === null ? {} : { failureReason: invocation.failureReason }),
         },
       };
-    case 'completed':
-      // The review was applied + the run advanced (the completion commit);
-      // the recovery representation carries the invocation identity (the
-      // run/outcome/review fields are informational — the receipt path
-      // above preserves them exactly).
+    case 'completed': {
+      // I1 (slice-3 review round 4): recover the EXACT committed completed
+      // response from durable evidence — the verified review (outcome +
+      // review identity) + the run snapshot — so a receipt write failure
+      // after the commit can never reduce the recovered result. The
+      // reduced representation remains ONLY for an invocation an operator
+      // later resolved that never produced an original response (no
+      // verified review linked).
+      const review = getVerifiedReviewForInvocation(app, invocation.id);
+      const completedRun = getRun(app, invocation.runId);
       return {
         kind: 'replayed',
         localOnly: claim.localOnly,
-        result: { status: 'completed', applied: true, invocation },
+        result:
+          review === null
+            ? { status: 'completed', applied: true, invocation }
+            : {
+                status: 'completed',
+                applied: true,
+                invocation,
+                ...(completedRun === undefined ? {} : { run: completedRun }),
+                outcome: review.outcome,
+                reviewId: review.id,
+              },
       };
+    }
     case 'cancelled':
     case 'abandoned':
       return {

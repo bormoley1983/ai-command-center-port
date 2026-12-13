@@ -1542,6 +1542,82 @@ describe('POST /api/v1/runs/:id/review (F5-1 verified review dispatch)', () => {
     expect(reviewCalls).toHaveLength(1);
     await server.close();
   });
+
+  it('recovers the EXACT committed completed response when the receipt write fails AFTER the review commit (F5-3 slice-3 review round 4 I1)', async () => {
+    // The receipt boundary: a SUCCESSFUL review whose receipt write fails
+    // (an injected abort on the bridge UPDATE — a recoverable LOCAL write
+    // failure, not just a process interruption) — the recovery
+    // reconstructs the EXACT committed response from durable evidence (the
+    // verified review + run snapshot), never a reduced result.
+    await makeAccount();
+    const runId = setupExecutingRun([]);
+    const fake = await useFakeReviewer(approvedReviewerResponse());
+    let ledgerNow = new Date('2026-06-01T00:00:00.000Z');
+    const server = await buildServer({ now: () => ledgerNow });
+    const jar = await signIn(server);
+    await toReviewing(server, jar, runId);
+
+    // The dispatch SUCCEEDS (the review is applied + the run advances);
+    // the receipt write (the bridge UPDATE after dispatch) fails -> apply
+    // throws -> the ledger releases the claim.
+    app.db.exec(
+      `CREATE TRIGGER injected_receipt_write_failure BEFORE UPDATE ON reviewer_dispatch_bridge
+       BEGIN SELECT RAISE(ABORT, 'injected receipt write failure'); END`,
+    );
+    const key = randomUUID();
+    const first = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/review`,
+      payload: {},
+      headers: mutationHeaders(jar, key),
+    });
+    expect(first.statusCode).toBe(500);
+    // The review IS committed (the receipt failure is after the commit).
+    expect(getRun(app, runId)?.state).toBe('awaiting_acceptance');
+    const invocations = listReviewerInvocations(app, { runId });
+    expect(invocations).toHaveLength(1);
+    expect(invocations[0]!.status).toBe('completed');
+
+    app.db.exec('DROP TRIGGER injected_receipt_write_failure');
+    ledgerNow = new Date(ledgerNow.getTime() + 130_000);
+
+    const second = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/review`,
+      payload: {},
+      headers: mutationHeaders(jar, key),
+    });
+    expect(second.statusCode).toBe(200);
+    const body = second.json() as {
+      status: string;
+      applied: boolean;
+      invocation?: { id: string };
+      outcome?: string;
+      reviewId?: number;
+      duplicate: boolean;
+      run?: { state: string };
+    };
+    // The EXACT committed completed response — the same fields + review
+    // identity recovered from durable evidence (never a reduced result).
+    expect(body.duplicate).toBe(true);
+    expect(body.status).toBe('completed');
+    expect(body.applied).toBe(true);
+    expect(body.outcome).toBe('approved');
+    expect(body.reviewId).toBeTypeOf('number');
+    expect(body.invocation?.id).toBe(invocations[0]!.id);
+    expect(body.run?.state).toBe('awaiting_acceptance');
+    // ONE proposal-bearing send — the recovery re-sent nothing.
+    const reviewCalls = fake
+      .requests()
+      .filter(
+        (r) =>
+          r.url.includes('/chat/completions') &&
+          (r.body as { messages?: { content?: string }[] } | undefined)?.messages?.[0]?.content !==
+            'probe',
+      );
+    expect(reviewCalls).toHaveLength(1);
+    await server.close();
+  });
 });
 
 describe('POST /api/v1/runs/:id/review/cancel (F5-1 invocation cancellation)', () => {

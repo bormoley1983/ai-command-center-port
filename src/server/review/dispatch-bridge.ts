@@ -61,27 +61,30 @@ export interface DispatchBridgeRecord extends DispatchBridgeContext {
  * Record the key -> invocation association + the original intent. Called
  * from the invocation claim's OWN write transaction (atomic with the
  * invocation row): a bridge row can never exist without its invocation,
- * and vice versa. An existing association bound to a DIFFERENT run or
- * intent is NEVER replaced (H1 — the typed bridge conflict); a matching
- * re-claim re-associates idempotently.
+ * and vice versa.
+ *
+ * I2 (slice-3 review round 4): an existing bridge key is NEVER rebound —
+ * a matching intent identifies the SAME logical operation and must not
+ * authorize a new invocation. If the key is already bound (a concurrent
+ * same-key completion won the race), the claim REFUSES (typed bridge
+ * conflict); the first association + its receipt are preserved, and the
+ * route routes the refusal to existing-outcome recovery (or the
+ * in-progress result) — never a second invocation / proposal send.
  */
 export function recordDispatchBridgeClaim(app: AppDatabase, claim: DispatchBridgeClaim): void {
   const existing = app
-    .statement<{ runId: number; intentHash: string }>(
-      'SELECT run_id AS runId, intent_hash AS intentHash FROM reviewer_dispatch_bridge WHERE idempotency_key = ?',
+    .statement<{ invocationId: string }>(
+      'SELECT invocation_id AS invocationId FROM reviewer_dispatch_bridge WHERE idempotency_key = ?',
     )
     .get(claim.idempotencyKey);
-  if (
-    existing !== undefined &&
-    (existing.runId !== claim.runId || existing.intentHash !== claim.intentHash)
-  ) {
+  if (existing !== undefined) {
     throw dispatchBridgeConflictError(
-      `the dispatch bridge for idempotency key ${claim.idempotencyKey} is already bound to run ${String(existing.runId)} with a different operation intent — an unrelated claim never replaces the original association`,
+      `the dispatch bridge for idempotency key ${claim.idempotencyKey} is already bound to invocation ${existing.invocationId} — a matching intent identifies the same logical operation and never authorizes a new invocation; the first association and receipt are preserved`,
     );
   }
   app
     .statement(
-      `INSERT OR REPLACE INTO reviewer_dispatch_bridge
+      `INSERT INTO reviewer_dispatch_bridge
          (idempotency_key, run_id, invocation_id, intent_hash, local_only, created_at)
        VALUES (?, ?, ?, ?, ?, ?)`,
     )
@@ -96,19 +99,23 @@ export function recordDispatchBridgeClaim(app: AppDatabase, claim: DispatchBridg
 }
 
 /**
- * Record the immutable receipt (H2) — the ORIGINAL response, preserved at
- * dispatch finalization (BEFORE the ledger finalizes). A stale-claim reap
- * + re-apply recovers the exact committed result from it. Updates the row
- * written by this request's own claim (the association exists by then).
+ * Record the immutable receipt — the ORIGINAL response, preserved at
+ * dispatch finalization. I2: the write is SCOPED to the bound invocation
+ * (the row this request's own claim wrote) and an existing receipt is
+ * IMMUTABLE (never overwritten).
  */
 export function recordDispatchBridgeOutcome(
   app: AppDatabase,
   idempotencyKey: string,
+  invocationId: string,
   outcomeJson: string,
 ): void {
   app
-    .statement('UPDATE reviewer_dispatch_bridge SET outcome_json = ? WHERE idempotency_key = ?')
-    .run(outcomeJson, idempotencyKey);
+    .statement(
+      `UPDATE reviewer_dispatch_bridge SET outcome_json = ?
+        WHERE idempotency_key = ? AND invocation_id = ? AND outcome_json IS NULL`,
+    )
+    .run(outcomeJson, idempotencyKey, invocationId);
 }
 
 /** The bridge association for a key (undefined when never claimed under it). */

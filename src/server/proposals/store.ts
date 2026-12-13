@@ -909,6 +909,28 @@ export function getReview(app: AppDatabase, id: number): ReviewRecord {
   return toReview(row);
 }
 
+/**
+ * I1 (slice-3 review round 4): the VERIFIED review linked to an
+ * invocation — durable evidence for recovering the EXACT completed
+ * dispatch response (outcome + review identity) when the receipt path is
+ * unavailable (a receipt write failure after the commit). Null when no
+ * verified review is linked (e.g. an invocation an operator later
+ * resolved that never produced an original response — the distinct
+ * recovery representation stays appropriate there).
+ */
+export function getVerifiedReviewForInvocation(
+  app: AppDatabase,
+  invocationId: string,
+): ReviewRecord | null {
+  const row = app
+    .statement<ReviewRow>(
+      `SELECT ${REVIEW_COLUMNS} ${REVIEW_FROM} WHERE r.verified_invocation_id = ?
+        ORDER BY r.id DESC LIMIT 1`,
+    )
+    .get(invocationId);
+  return row === undefined ? null : toReview(row);
+}
+
 /** List a proposal's reviews (insertion order). */
 export function listReviews(app: AppDatabase, proposalId: string): ReviewRecord[] {
   requireProposal(app, proposalId);
