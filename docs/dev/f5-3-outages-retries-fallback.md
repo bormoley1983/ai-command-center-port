@@ -952,25 +952,32 @@ suites. The five P2s + remediation status (same branch `feat/f5-0-baseline-contr
   a NOT-YET-DUE row in a FILE-BACKED database CLOSED + REOPENED (real
   persistence across restart) is left `scheduled` by the startup pass, then
   processed once the clock passes its due time; `stop()` halts it.
-- **K2 — OPEN.** Recovery does not reconcile the EXACT retry invocation: the
-  schedule stores only `failedInvocationId` (the PRECEDING attempt), so the
-  checkpoint labels the run's CURRENT non-terminal invocation as the retry (a
-  different manual invocation can be misattributed; a retry that already
-  committed a terminal failure before the settlement failure is missed).
-  Required: persist a schedule→retry-invocation link atomically with the claim
-  (likely a v25 migration); recovery uses that link for terminal evidence +
-  unresolved barrier ownership; missing/legacy evidence recorded conservatively.
-  Tests: a real retry driven to a fully observed response + an injected
-  settlement/chain failure + restart → recovery identifies that exact
-  invocation, no further provider send; separately an unrelated active
-  invocation + a linked non-terminal invocation (barrier not weakened).
+- **K2 — DONE (`0459770` schema + `e16332a` link + `bd681f9` recovery).**
+  Recovery reconciled a stranded `dispatched` row to the run's CURRENT
+  non-terminal invocation (misattribution; a retry that already committed a
+  terminal failure before the settlement failure was missed). Fixed in three
+  increments: (1) **v25 migration** adds
+  `reviewer_retry_schedule.retry_invocation_id` (nullable, no FK — the
+  application-layer-owned-link convention); (2) the link is recorded
+  **atomically with the invocation claim** — `ClaimReviewerInvocationInput.
+  retryScheduleId` → `claimInternal` records it in the claim's own write
+  transaction (the dispatch-bridge pattern), the scheduler's retry re-dispatch
+  carries `schedule.id`; (3) `reconcileOneStrandedSchedule` reconciles to the
+  **EXACT linked invocation** — linked+TERMINAL → terminal evidence,
+  linked+NON-TERMINAL → unresolved barrier ownership, NO link → conservative
+  (never substituting the run's current non-terminal invocation). The
+  reconciled event names the exact invocation. Regressions **RED-verified**
+  (stashing the rework fails the terminal-linked + misattribution tests while
+  the link-at-claim test still passes): link-at-claim, terminal-linked
+  evidence after restart (no provider send), unrelated active invocation NOT
+  misattributed (barrier not weakened).
 - **K3 — OPEN.** Startup treats EVERY `dispatched` schedule row as stranded
   without checking the owner is still running (a second instance could expire a
   live retry). Required: durable ownership / a fenced exclusivity rule, re-read
   under the recovery transaction.
-- Gates at the current remediation head (`ed39faf`): vitest **1662 passed |
+- Gates at the current remediation head (`bd681f9`): vitest **1665 passed |
   1 skipped (76 files)**; tsc + eslint `--max-warnings 0` + prettier clean.
   (Full `npm run test:coverage` + Playwright e2e run at the FINAL remediation
   head before the round-8 review request.)
-- [ ] K2 + K3 + K4 parts 2/3 confirmation, then the full gate battery + the
+- [ ] K3 + K4 parts 2/3 confirmation, then the full gate battery + the
   round-8 review request.
