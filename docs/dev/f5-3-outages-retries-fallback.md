@@ -808,11 +808,48 @@ infrastructure outages.
       - Gates at the round-5 remediation head: see the review request
         (lint/format:check/typecheck, full test suite, per-module coverage,
         build, e2e).
-- [ ] **Slice 4**: cancellation integration (cancel pending schedules +
+- [~] **Slice 4** (IN PROGRESS): cancellation integration (cancel pending schedules +
       late-response refusal) + the restart tick (resume the persisted
       schedule). The round-2 P2-c RECOVERY CHECKPOINT (reconcile a stranded
       `dispatched` schedule row without another provider send) is a
       prerequisite of the production tick.
+      - **Cancellation integration — DONE (D5 implemented as written;
+        reviewer-confirmed design decision).** The PUBLIC run-cancel boundary
+        (`POST /runs/:id/cancel`) now runs the cancellation integration
+        ATOMICALLY (one write transaction): (1) `requestRunReviewerCancellation`
+        (new, `dispatch.ts`) REQUESTS cancellation of the run's `dispatched`
+        reviewer invocation (dispatched -> cancelling, NON-terminal; aborts
+        the in-flight call when this process owns it) — an `uncertain`
+        invocation stays barrier-owned (the documented abandonment/recovery
+        path resolves it), no invocation -> nothing; (2)
+        `cancelRetrySchedules` cancels every pending schedule (stops future
+        retries — ADR 0008; the scheduler already refuses a cancelled row at
+        dispatch); (3) the run transitions to `cancelled`. A terminal run
+        NEVER implies the external call settled (the F5-1 gates are
+        preserved).
+        - **DESIGN DECISION (recorded; user-confirmed):** D5 as written —
+          "cancels any `dispatched` invocation" — is implemented as a
+          cancellation REQUEST (dispatched -> cancelling, NON-terminal), NOT
+          terminalization. This CHANGES the prior run-cancel behavior (the
+          route previously left the invocation `dispatched`); the existing
+          round-5/6 test expectation (`dispatched` -> `cancelling`) is
+          updated accordingly. The "recovery target stays visible on a
+          cancelled run" invariant is PRESERVED (cancelling is still a
+          barrier holder). An `uncertain` invocation is NOT touched by
+          run-cancel (the F5-1 barrier owns it).
+        - Tests (RED verified first — the two D5 behavior regressions fail at
+          the round-5 head with the fix absent): "cancel before a retry fires
+          — the pending schedule is cancelled and NEVER dispatches"; "cancel
+          mid-dispatch — the dispatched invocation moves to cancelling";
+          "an uncertain invocation stays barrier-owned"; "run-cancel with no
+          active invocation succeeds". The existing round-5/6 run-cancel
+          test's status expectation is updated (`dispatched` -> `cancelling`).
+      - **REMAINING (slice 4):** the restart tick (resume the persisted
+        schedule at startup) + the round-2 P2-c recovery checkpoint
+        (reconcile a stranded `dispatched` schedule row to its exact retry
+        invocation WITHOUT another provider send, conservatively under the
+        F5-1 barrier) — the recovery checkpoint is a prerequisite of the
+        production tick.
 - [ ] **Slice 5**: the advancable fake-clock fixture (F5-0 §7) + the
       acceptance tests per the mapping above.
 - [ ] Gates + reviewer request.

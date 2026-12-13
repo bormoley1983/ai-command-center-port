@@ -67,12 +67,15 @@ import {
   cancelActiveReviewerReview,
   abandonUncertainReviewerReview,
   dispatchReviewerReview,
+  requestRunReviewerCancellation,
   type ReviewDispatchResult,
 } from '../review/dispatch.js';
 import {
   completeOutageChainFromOutcome,
   recoverRecordedDispatchOutcome,
 } from '../review/retry-dispatch.js';
+import { cancelRetrySchedules } from '../review/retry-schedule.js';
+import { withWriteTransaction } from '../db/transaction.js';
 import { recordDispatchBridgeOutcome } from '../review/dispatch-bridge.js';
 import { getNonTerminalReviewerInvocation } from '../review/invocations.js';
 import {
@@ -768,17 +771,34 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
             expectedStateVersion: body.expectedStateVersion,
             reason: body.reason ?? null,
           },
+          // D5 (F5-3 slice 4): the cancellation integration — ATOMIC (one
+          // write transaction): REQUEST cancellation of a dispatched
+          // invocation (dispatched -> cancelling, NON-terminal; an uncertain
+          // one stays barrier-owned for the abandonment/recovery path),
+          // cancel the pending retry schedules (stops future retries —
+          // ADR 0008), then transition the run. A terminal run NEVER implies
+          // the external call settled (the F5-1 gates are preserved).
           apply: () =>
-            transitionRun(
-              db,
-              runId,
-              {
-                to: 'cancelled',
-                expectedStateVersion: body.expectedStateVersion,
-                ...(body.reason === undefined ? {} : { reason: body.reason }),
-              },
-              { actor, now: opts.now },
-            ),
+            withWriteTransaction(db, () => {
+              requestRunReviewerCancellation(db, runId, {
+                actor,
+                ...(opts.now === undefined ? {} : { now: opts.now }),
+              });
+              cancelRetrySchedules(db, runId, {
+                actor,
+                ...(opts.now === undefined ? {} : { now: opts.now }),
+              });
+              return transitionRun(
+                db,
+                runId,
+                {
+                  to: 'cancelled',
+                  expectedStateVersion: body.expectedStateVersion,
+                  ...(body.reason === undefined ? {} : { reason: body.reason }),
+                },
+                { actor, now: opts.now },
+              );
+            }),
         },
         { now: opts.now },
       );

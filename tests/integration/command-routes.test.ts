@@ -62,6 +62,7 @@ import { saveProviderSettings } from '../../src/server/provider/settings.js';
 import {
   getPendingRetrySchedule,
   getRetrySchedule,
+  scheduleRetry,
 } from '../../src/server/review/retry-schedule.js';
 import { processDueRetries } from '../../src/server/review/retry-dispatch.js';
 import { getOpenFlowIssue } from '../../src/server/review/flow-issues.js';
@@ -2144,7 +2145,11 @@ describe('POST /api/v1/runs/:id/review/cancel (F5-1 invocation cancellation)', (
     };
     expect(afterCancelBody.run.state).toBe('cancelled');
     expect(afterCancelBody.reviewerInvocation?.id).toBe(invocation.id);
-    expect(afterCancelBody.reviewerInvocation?.status).toBe('dispatched');
+    // D5 (F5-3 slice 4): the run-cancel boundary REQUESTS cancellation of
+    // the dispatched invocation (dispatched -> cancelling, NON-terminal) —
+    // the cancellation request stands; a terminal run never implies the
+    // external call settled.
+    expect(afterCancelBody.reviewerInvocation?.status).toBe('cancelling');
 
     // Unconfirmed outcome (the call settled locally without an observed
     // response): the target stays visible as 'uncertain' — the field claims
@@ -2485,6 +2490,193 @@ describe('POST /api/v1/runs/:id/review/cancel (F5-1 invocation cancellation)', (
       headers: { 'idempotency-key': randomUUID() },
     });
     expect(anonymous.statusCode).toBe(401);
+    await server.close();
+  });
+});
+
+describe('POST /api/v1/runs/:id/cancel (F5-3 slice-4 D5 cancellation integration)', () => {
+  // D5: user cancellation marks pending schedule rows `cancelled` (stops
+  // future retries — ADR 0008) AND requests cancellation of any `dispatched`
+  // invocation (F5-1 cancelReviewerInvocation: dispatched -> cancelling,
+  // NON-terminal). A late response from a cancelled/lapsed invocation cannot
+  // advance state (F5-1 gates preserved); a cancelled schedule never
+  // dispatches. An `uncertain` invocation stays barrier-owned (the documented
+  // abandonment/recovery path resolves it). A terminal run NEVER implies the
+  // external call settled.
+
+  /** Drive a reviewing run + return its current proposal. */
+  async function reviewingWithProposal(
+    server: FastifyInstance,
+    jar: Jar,
+    runId: number,
+  ): Promise<{ id: string; proposalDigest: string; planRevisionId: number }> {
+    await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/worker/proposal`,
+      payload: { analysisResult: { summary: 'done' } },
+      headers: mutationHeaders(jar, randomUUID()),
+    });
+    const proposal = getProposal(app, listProposals(app, { runId })[0]!.id);
+    return {
+      id: proposal.id,
+      proposalDigest: proposal.proposalDigest,
+      planRevisionId: proposal.planRevisionId,
+    };
+  }
+
+  function claimFor(proposal: {
+    id: string;
+    proposalDigest: string;
+    planRevisionId: number;
+  }): string {
+    return claimReviewerInvocation(
+      app,
+      {
+        runId,
+        proposalId: proposal.id,
+        proposalDigest: proposal.proposalDigest,
+        planRevisionId: proposal.planRevisionId,
+        role: 'reviewer',
+        routeAlias: 'fake-local',
+        routeModel: 'fake-model',
+        routeClassification: 'local',
+        operatorConfirmedLocal: true,
+        settingsRevision: 0,
+        serviceInstance: 'test-instance',
+      },
+      DEPS,
+    ).id;
+  }
+
+  // `runId` is set by the test before calling claimFor (the helper reads it).
+  let runId = 0;
+
+  it('cancel before a retry fires — the pending schedule is cancelled and NEVER dispatches (D5)', async () => {
+    await makeAccount();
+    runId = setupExecutingRun([]);
+    const server = await buildServer();
+    const jar = await signIn(server);
+    const proposal = await reviewingWithProposal(server, jar, runId);
+    // A pending retry schedule (attempt 2), already DUE.
+    const schedule = scheduleRetry(
+      app,
+      {
+        runId,
+        proposalId: proposal.id,
+        proposalDigest: proposal.proposalDigest,
+        planRevisionId: proposal.planRevisionId,
+        role: 'reviewer',
+        attemptNumber: 2,
+        phase: 'retry',
+        routeAlias: 'fake-local',
+        routeModel: 'fake-model',
+        routeClassification: 'local',
+        operatorConfirmedLocal: true,
+        settingsRevision: 0,
+        nextAttemptAt: Date.now() - 1_000,
+        windowStartAt: Date.now() - 1_000,
+        failureCode: 'probe_error',
+      },
+      DEPS,
+    );
+    expect(getPendingRetrySchedule(app, runId, 'reviewer')).toBeDefined();
+
+    // The PUBLIC run-cancel route: the pending schedule is cancelled.
+    const live = getRun(app, runId)!;
+    const cancel = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/cancel`,
+      payload: { expectedStateVersion: live.stateVersion, reason: 'operator cancellation' },
+      headers: mutationHeaders(jar, randomUUID()),
+    });
+    expect(cancel.statusCode).toBe(200);
+    expect((cancel.json() as { run: { state: string } }).run.state).toBe('cancelled');
+    expect(getRetrySchedule(app, schedule.id)?.status).toBe('cancelled');
+    expect(getPendingRetrySchedule(app, runId, 'reviewer')).toBeUndefined();
+
+    // The scheduler NEVER dispatches the cancelled row (even though it is
+    // due): no retry invocation is claimed.
+    await processDueRetries(app, Date.now(), { actor: 'owner' });
+    expect(listReviewerInvocations(app, { runId })).toHaveLength(0);
+    expect(getRetrySchedule(app, schedule.id)?.status).toBe('cancelled');
+    await server.close();
+  });
+
+  it('cancel mid-dispatch — the dispatched invocation moves to cancelling (the request stands; the run is cancelled) (D5)', async () => {
+    await makeAccount();
+    runId = setupExecutingRun([]);
+    const server = await buildServer();
+    const jar = await signIn(server);
+    const proposal = await reviewingWithProposal(server, jar, runId);
+    const invocationId = claimFor(proposal);
+
+    const live = getRun(app, runId)!;
+    const cancel = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/cancel`,
+      payload: {
+        expectedStateVersion: live.stateVersion,
+        reason: 'operator cancellation mid-dispatch',
+      },
+      headers: mutationHeaders(jar, randomUUID()),
+    });
+    expect(cancel.statusCode).toBe(200);
+    expect((cancel.json() as { run: { state: string } }).run.state).toBe('cancelled');
+    // The cancellation REQUEST stands ('cancelling' — NON-terminal): a
+    // terminal run never implies the external call settled.
+    expect(
+      listReviewerInvocations(app, { runId }).find((row) => row.id === invocationId)?.status,
+    ).toBe('cancelling');
+    await server.close();
+  });
+
+  it('an uncertain invocation stays barrier-owned — run-cancel leaves it for the abandonment path (D5)', async () => {
+    await makeAccount();
+    runId = setupExecutingRun([]);
+    const server = await buildServer();
+    const jar = await signIn(server);
+    const proposal = await reviewingWithProposal(server, jar, runId);
+    const invocationId = claimFor(proposal);
+    markUncertainReviewerInvocation(
+      app,
+      invocationId,
+      { localSettlementReason: 'local_timeout: the call settled without an observed response' },
+      DEPS,
+    );
+
+    const live = getRun(app, runId)!;
+    const cancel = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/cancel`,
+      payload: { expectedStateVersion: live.stateVersion, reason: 'operator cancellation' },
+      headers: mutationHeaders(jar, randomUUID()),
+    });
+    expect(cancel.statusCode).toBe(200);
+    expect((cancel.json() as { run: { state: string } }).run.state).toBe('cancelled');
+    // The uncertain invocation is NOT cancelled/cancelling by run-cancel —
+    // the F5-1 barrier owns it (the abandonment/recovery path resolves it).
+    expect(
+      listReviewerInvocations(app, { runId }).find((row) => row.id === invocationId)?.status,
+    ).toBe('uncertain');
+    await server.close();
+  });
+
+  it('run-cancel with no active invocation succeeds (nothing to cancel) (D5)', async () => {
+    await makeAccount();
+    runId = setupExecutingRun([]);
+    const server = await buildServer();
+    const jar = await signIn(server);
+    await reviewingWithProposal(server, jar, runId);
+    const live = getRun(app, runId)!;
+    const cancel = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/cancel`,
+      payload: { expectedStateVersion: live.stateVersion, reason: 'operator cancellation' },
+      headers: mutationHeaders(jar, randomUUID()),
+    });
+    expect(cancel.statusCode).toBe(200);
+    expect((cancel.json() as { run: { state: string } }).run.state).toBe('cancelled');
+    expect(listReviewerInvocations(app, { runId })).toHaveLength(0);
     await server.close();
   });
 });

@@ -1804,6 +1804,39 @@ export function cancelActiveReviewerReview(
 }
 
 /**
+ * D5 (F5-3 slice 4): the run-cancel boundary's cancellation integration —
+ * REQUEST cancellation of the run's 'dispatched' reviewer invocation
+ * (dispatched -> cancelling, NON-terminal; abort the in-flight call when
+ * this process owns it) so a late response cannot advance state. A
+ * 'cancelling' request already stands (idempotent — no event duplication);
+ * an 'uncertain' invocation is barrier-owned (the documented, explicitly
+ * authorized abandonment/recovery path resolves it); no invocation ->
+ * nothing. The run-cancel boundary then cancels the pending retry schedules
+ * + transitions the run — a terminal run NEVER implies the external call
+ * settled (the F5-1 gates are preserved).
+ */
+export function requestRunReviewerCancellation(
+  app: AppDatabase,
+  runId: number,
+  deps: ReviewerInvocationDeps,
+): ReviewerInvocationRecord | undefined {
+  return withWriteTransaction(app, () => {
+    const blocking = getNonTerminalReviewerInvocation(app, runId);
+    if (blocking === undefined || blocking.status === 'uncertain') {
+      // No invocation, or an uncertain one the F5-1 barrier owns (the
+      // abandonment/recovery path resolves it): run-cancel leaves it.
+      return blocking;
+    }
+    // 'dispatched' | 'cancelling': request cancellation (idempotent for
+    // 'cancelling'); abort the in-flight call when this process owns it.
+    const controller = activeReviewerCallControllers.get(blocking.id);
+    const requested = requestReviewerCancellation(app, blocking.id, deps);
+    controller?.abort();
+    return requested;
+  });
+}
+
+/**
  * The documented, explicitly authorized recovery decision for an uncertain
  * reviewer invocation (F5-1 review round 3, P1 + round 4, P2): terminalize
  * the run's 'cancelling'/'uncertain' invocation — the operator EXPLICITLY
