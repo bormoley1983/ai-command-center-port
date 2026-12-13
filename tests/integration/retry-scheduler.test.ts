@@ -1,0 +1,368 @@
+/**
+ * K1 (round-1 review remediation) — the LIFECYCLE-MANAGED production retry
+ * scheduler. Before K1 the only production caller of the scheduler ran a
+ * SINGLE pass at server startup; a review that failed after startup, a row
+ * that became due shortly after startup, and every follow-up chained during
+ * that startup pass waited for another restart.
+ *
+ * These tests exercise the production scheduler with an injectable clock +
+ * a controllable wakeup (the scheduler's `tick`), on a FILE-BACKED database
+ * that is CLOSED and REOPENED — verifying the persisted schedule survives the
+ * restart AND the scheduler processes a not-yet-due row once its due time
+ * passes (the slice-5 restart case called the helper on the same in-memory
+ * handle and never verified persistence across a real restart).
+ */
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { openDatabase, type AppDatabase } from '../../src/server/db/database.js';
+import { runMigrations } from '../../src/server/db/migrations.js';
+import { allMigrations } from '../../src/server/db/migrations-baseline.js';
+import {
+  createRun,
+  freezePlanRevision,
+  getRun,
+  savePlanRevision,
+  transitionRun,
+} from '../../src/server/runs/store.js';
+import type { PlanRevisionInput } from '../../src/server/runs/plan-schema.js';
+import { submitRunProposal } from '../../src/server/commands/orchestration.js';
+import {
+  getPendingRetrySchedule,
+  getRetrySchedule,
+  scheduleRetry,
+} from '../../src/server/review/retry-schedule.js';
+import { createRetryScheduler } from '../../src/server/review/retry-dispatch.js';
+import { createAdvancableClock } from '../fixtures/advancable-clock.js';
+import {
+  LITELLM_KEY_ENV_NAME,
+  loadProviderSettings,
+  saveProviderSettings,
+} from '../../src/server/provider/settings.js';
+import { startLitellmFake, type LitellmFake } from '../../src/server/provider/fake.js';
+import { REVIEW_RESPONSE_SCHEMA_VERSION } from '../../src/server/review/response.js';
+
+let app: AppDatabase;
+let sandboxRoot: string;
+let projectId: number;
+let cardId: number;
+let runId = 0;
+const liveFakes: LitellmFake[] = [];
+
+const DEPS = { now: (): Date => new Date('2026-12-07T12:00:00.000Z'), actor: 'owner' };
+const NOW_MS = DEPS.now().getTime();
+
+function basePlan(): PlanRevisionInput {
+  return {
+    goal: 'feature',
+    steps: [
+      {
+        kind: 'files',
+        changes: [{ operation: 'create', path: 'src/feature.ts' }],
+        dependencies: [],
+        checkResources: [],
+        checkFiles: [],
+        checks: '',
+        reason: 'test',
+      },
+    ],
+    roleAssignments: { coordinator: 'local', worker: 'local', reviewer: 'local' },
+    readScope: ['src'],
+    commands: [],
+  };
+}
+
+/** Drive a run to `reviewing` with an assembled candidate; return its identity. */
+function seedReviewingRun(): {
+  proposalId: string;
+  proposalDigest: string;
+  planRevisionId: number;
+} {
+  let run = createRun(app, { cardId, projectId, goal: 'feature' }, DEPS);
+  run = transitionRun(
+    app,
+    run.id,
+    { to: 'planning', expectedStateVersion: run.stateVersion },
+    DEPS,
+  );
+  const revision = savePlanRevision(app, { runId: run.id, plan: basePlan() }, DEPS);
+  freezePlanRevision(app, run.id, revision.revision, DEPS);
+  run = transitionRun(
+    app,
+    run.id,
+    { to: 'awaiting_plan_approval', expectedStateVersion: run.stateVersion },
+    DEPS,
+  );
+  run = transitionRun(
+    app,
+    run.id,
+    { to: 'executing', expectedStateVersion: run.stateVersion },
+    DEPS,
+  );
+  const proposal = submitRunProposal(
+    app,
+    run.id,
+    { analysisResult: { summary: 'analysis' } },
+    DEPS,
+  ).proposal;
+  runId = run.id;
+  return {
+    proposalId: proposal.id,
+    proposalDigest: proposal.proposalDigest,
+    planRevisionId: revision.id,
+  };
+}
+
+beforeEach(() => {
+  app = openDatabase({ path: ':memory:' });
+  runMigrations(app, allMigrations);
+  sandboxRoot = realpathSync(mkdtempSync(join(tmpdir(), 'k1-scheduler-')));
+  projectId = Number(
+    app
+      .statement(
+        "INSERT INTO projects (alias, root_path, git_detected, registered_at, revision) VALUES ('fixture', ?, 0, '2026-12-06T00:00:00.000Z', 1)",
+      )
+      .run(join(sandboxRoot, 'workspace')).lastInsertRowid,
+  );
+  cardId = Number(
+    app
+      .statement(
+        "INSERT INTO cards (project_id, area, title, details, status, revision, created_at, updated_at) VALUES (?, 'default', 'feature', '', 'open', 1, '2026-12-06T00:00:00.000Z', '2026-12-06T00:00:00.000Z')",
+      )
+      .run(projectId).lastInsertRowid,
+  );
+});
+
+afterEach(async () => {
+  for (const instance of liveFakes.splice(0)) {
+    await instance.close();
+  }
+  app.close();
+  rmSync(sandboxRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+  delete process.env[LITELLM_KEY_ENV_NAME];
+});
+
+describe('K1 — the lifecycle-managed production retry scheduler', () => {
+  it('processes a NOT-YET-DUE row once its due time passes, persisted across a file-backed close/reopen', async () => {
+    // The file-backed database: the schedule is seeded, the connection is
+    // CLOSED (shutdown) and REOPENED (restart) — the persisted row must
+    // survive the restart AND the scheduler must process it once due.
+    const dbPath = join(sandboxRoot, 'k1-retry.db');
+
+    // --- Phase 1: seed a reviewing run + a NOT-YET-DUE retry, then CLOSE. ---
+    const seedDb = openDatabase({ path: dbPath });
+    runMigrations(seedDb, allMigrations);
+    {
+      const seedProjectId = Number(
+        seedDb
+          .statement(
+            "INSERT INTO projects (alias, root_path, git_detected, registered_at, revision) VALUES ('fixture', ?, 0, '2026-12-06T00:00:00.000Z', 1)",
+          )
+          .run(join(sandboxRoot, 'ws')).lastInsertRowid,
+      );
+      const seedCardId = Number(
+        seedDb
+          .statement(
+            "INSERT INTO cards (project_id, area, title, details, status, revision, created_at, updated_at) VALUES (?, 'default', 'feature', '', 'open', 1, '2026-12-06T00:00:00.000Z', '2026-12-06T00:00:00.000Z')",
+          )
+          .run(seedProjectId).lastInsertRowid,
+      );
+      let run = createRun(
+        seedDb,
+        { cardId: seedCardId, projectId: seedProjectId, goal: 'feature' },
+        DEPS,
+      );
+      run = transitionRun(
+        seedDb,
+        run.id,
+        { to: 'planning', expectedStateVersion: run.stateVersion },
+        DEPS,
+      );
+      const revision = savePlanRevision(seedDb, { runId: run.id, plan: basePlan() }, DEPS);
+      freezePlanRevision(seedDb, run.id, revision.revision, DEPS);
+      run = transitionRun(
+        seedDb,
+        run.id,
+        { to: 'awaiting_plan_approval', expectedStateVersion: run.stateVersion },
+        DEPS,
+      );
+      run = transitionRun(
+        seedDb,
+        run.id,
+        { to: 'executing', expectedStateVersion: run.stateVersion },
+        DEPS,
+      );
+      const proposal = submitRunProposal(
+        seedDb,
+        run.id,
+        { analysisResult: { summary: 'a' } },
+        DEPS,
+      ).proposal;
+      const seededRunId = run.id;
+      saveProviderSettings(
+        seedDb,
+        {
+          endpoint: 'http://127.0.0.1:1',
+          defaultModel: 'fake-local',
+          models: [{ alias: 'fake-local', classification: 'local', operatorConfirmedLocal: true }],
+          roleOverrides: {},
+          reviewerAlternatives: [],
+        },
+        0,
+        DEPS,
+      );
+      const settingsRevision = loadProviderSettings(seedDb)!.revision;
+      // The row is NOT yet due: its deadline is NOW_MS + 60s (the clock starts
+      // at NOW_MS). The scheduler's startup pass must NOT process it.
+      const scheduleId = scheduleRetry(
+        seedDb,
+        {
+          runId: seededRunId,
+          proposalId: proposal.id,
+          proposalDigest: proposal.proposalDigest,
+          planRevisionId: proposal.planRevisionId,
+          role: 'reviewer',
+          attemptNumber: 2,
+          phase: 'retry',
+          routeAlias: 'fake-local',
+          routeModel: 'fake-local',
+          routeClassification: 'local',
+          operatorConfirmedLocal: true,
+          localOnly: false,
+          settingsRevision,
+          nextAttemptAt: NOW_MS + 60_000,
+          windowStartAt: NOW_MS,
+          failureCode: 'provider_transient',
+        },
+        DEPS,
+      ).id;
+      seedDb.close();
+
+      // --- Phase 2: REOPEN (restart) + drive the scheduler with a controllable clock. ---
+      const db = openDatabase({ path: dbPath });
+      const clock = createAdvancableClock(NOW_MS);
+      let passes = 0;
+      const scheduler = createRetryScheduler({
+        app: db,
+        now: () => clock.nowMs(),
+        intervalMs: 1_000,
+        deps: { actor: 'owner' },
+        onPass: (result) => {
+          passes += result.resumed.considered;
+        },
+      });
+      // The startup pass runs at NOW_MS — the row is NOT yet due (deadline
+      // NOW_MS + 60s): it stays `scheduled` (the startup pass does NOT process
+      // a not-yet-due row).
+      await scheduler.start();
+      expect(getRetrySchedule(db, scheduleId)?.status).toBe('scheduled');
+      expect(passes).toBe(0);
+
+      // Advance PAST the due time + tick (the controllable wakeup / the
+      // interval's pass): the row is now due -> the scheduler processes it.
+      clock.setTime(NOW_MS + 61_000);
+      await scheduler.tick();
+      expect(getRetrySchedule(db, scheduleId)?.status).not.toBe('scheduled');
+      expect(passes).toBe(1);
+      // The persisted schedule survived the close/reopen (the row was there to
+      // be processed) — the run is the seeded one (persistence verified).
+      expect(getRun(db, seededRunId)).toBeDefined();
+
+      scheduler.stop();
+      db.close();
+    }
+  });
+
+  it('stop() halts the scheduler — a stopped scheduler no longer processes due rows', async () => {
+    // Shutdown handling: after stop(), the scheduler's ticks are no-ops (the
+    // interval is cleared + a stopped scheduler refuses further passes).
+    const fake = await startLitellmFake({
+      responseText: JSON.stringify({
+        schemaVersion: REVIEW_RESPONSE_SCHEMA_VERSION,
+        outcome: 'approved',
+        findings: [],
+        observedCheckIds: [],
+      }),
+    });
+    liveFakes.push(fake);
+    saveProviderSettings(
+      app,
+      {
+        endpoint: fake.url,
+        defaultModel: 'fake-local',
+        models: [{ alias: 'fake-local', classification: 'local', operatorConfirmedLocal: true }],
+        roleOverrides: {},
+        reviewerAlternatives: [],
+      },
+      0,
+      DEPS,
+    );
+    const candidate = seedReviewingRun();
+    const settings = loadProviderSettings(app)!;
+    const scheduleId = scheduleRetry(
+      app,
+      {
+        runId,
+        proposalId: candidate.proposalId,
+        proposalDigest: candidate.proposalDigest,
+        planRevisionId: candidate.planRevisionId,
+        role: 'reviewer',
+        attemptNumber: 2,
+        phase: 'retry',
+        routeAlias: 'fake-local',
+        routeModel: 'fake-local',
+        routeClassification: 'local',
+        operatorConfirmedLocal: true,
+        localOnly: false,
+        settingsRevision: settings.revision,
+        nextAttemptAt: NOW_MS - 1000, // DUE
+        windowStartAt: NOW_MS - 120_000,
+        failureCode: 'provider_transient',
+      },
+      DEPS,
+    ).id;
+
+    const clock = createAdvancableClock(NOW_MS);
+    const scheduler = createRetryScheduler({
+      app,
+      now: () => clock.nowMs(),
+      intervalMs: 1_000,
+      deps: { actor: 'owner' },
+    });
+    await scheduler.start();
+    // The startup pass processed the DUE row (the review completed).
+    expect(getRetrySchedule(app, scheduleId)?.status).not.toBe('scheduled');
+
+    // A SECOND due row — but the scheduler is STOPPED first: its tick is a
+    // no-op (the row stays scheduled; shutdown halted the scheduler).
+    scheduler.stop();
+    const candidate2 = seedReviewingRun();
+    const settings2 = loadProviderSettings(app)!;
+    const scheduleId2 = scheduleRetry(
+      app,
+      {
+        runId,
+        proposalId: candidate2.proposalId,
+        proposalDigest: candidate2.proposalDigest,
+        planRevisionId: candidate2.planRevisionId,
+        role: 'reviewer',
+        attemptNumber: 2,
+        phase: 'retry',
+        routeAlias: 'fake-local',
+        routeModel: 'fake-local',
+        routeClassification: 'local',
+        operatorConfirmedLocal: true,
+        localOnly: false,
+        settingsRevision: settings2.revision,
+        nextAttemptAt: NOW_MS - 1000, // DUE
+        windowStartAt: NOW_MS - 120_000,
+        failureCode: 'provider_transient',
+      },
+      DEPS,
+    ).id;
+    await scheduler.tick();
+    expect(getRetrySchedule(app, scheduleId2)?.status).toBe('scheduled');
+    expect(getPendingRetrySchedule(app, runId, 'reviewer')?.id).toBe(scheduleId2);
+  });
+});

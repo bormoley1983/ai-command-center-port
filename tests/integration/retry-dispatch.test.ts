@@ -3525,7 +3525,7 @@ describe('round-1 remediation (request 83fdd5e4, commit 26a82ea)', () => {
     try {
       const logBlob = captured.join('\n');
       // The operational summary IS logged (the message + the counts).
-      expect(logBlob).toContain('Resumed the persisted reviewer retry schedule at startup');
+      expect(logBlob).toContain('Resumed the persisted reviewer retry schedule');
       expect(logBlob).toMatch(/resumedConsidered/);
       // The raw reviewer result (the fixture marker) must NEVER reach the
       // startup log — only summary fields.

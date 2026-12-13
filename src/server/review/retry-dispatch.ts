@@ -986,6 +986,101 @@ export async function resumePersistedSchedules(
   return { recovered, resumed };
 }
 
+/** The default production scheduler pass interval (ms). */
+export const DEFAULT_RETRY_SCHEDULER_INTERVAL_MS = 5_000;
+
+export interface RetrySchedulerOptions {
+  /** The database whose persisted retry schedules the scheduler drives. */
+  app: AppDatabase;
+  /** Clock (epoch ms) — injectable for tests (default `Date.now`). */
+  now?: () => number;
+  /** The interval between passes (ms; default DEFAULT_RETRY_SCHEDULER_INTERVAL_MS). */
+  intervalMs?: number;
+  /** The pass deps (actor, transport overrides, service identity). */
+  deps: ProcessDueRetriesDeps;
+  /** Called after each pass with the result (the caller logs the SUMMARY). */
+  onPass?: (result: ResumePersistedSchedulesResult) => void;
+  /** Called when a pass throws — the scheduler never crashes on a pass failure. */
+  onError?: (err: unknown) => void;
+}
+
+export interface RetryScheduler {
+  /** Start: the (awaited) startup pass + the periodic interval. */
+  start(): Promise<void>;
+  /** Stop: clear the interval (shutdown handling). Idempotent. */
+  stop(): void;
+  /** One SERIALIZED pass — the controllable wakeup (tests drive it directly). */
+  tick(): Promise<void>;
+}
+
+/**
+ * Round-1 K1: the LIFECYCLE-MANAGED production retry scheduler. Before K1 the
+ * ONLY production caller of the scheduler ran a SINGLE pass at server startup
+ * — a review that failed after startup, a row that became due shortly after
+ * startup, and every follow-up chained during that startup pass all waited for
+ * another restart. This scheduler runs the recovery + resume pass on an
+ * interval for the server's whole life:
+ *
+ * - a startup pass (awaited by `start`, so the server-entry contract — the
+ *   stranded/due rows are reconciled before the server is returned — is
+ *   preserved) PLUS the periodic interval;
+ * - SERIALIZED passes: a pass never overlaps another (a slow pass skips the
+ *   next tick rather than stacking);
+ * - SHUTDOWN handling: `stop()` clears the interval (wired to the server's
+ *   onClose); the interval is `unref`'d so it never keeps the process alive;
+ * - a controllable wakeup: `tick()` runs one pass directly (tests drive it
+ *   with an injectable clock instead of waiting on a real timer);
+ * - a pass failure is reported via `onError` (never crashes the scheduler —
+ *   the next pass retries; the pass is idempotent).
+ */
+export function createRetryScheduler(opts: RetrySchedulerOptions): RetryScheduler {
+  const now = opts.now ?? ((): number => Date.now());
+  let running = false;
+  let stopped = false;
+  let timer: ReturnType<typeof setInterval> | undefined;
+
+  async function tick(): Promise<void> {
+    // Serialize: a pass never overlaps another (a slow pass skips the tick).
+    if (running || stopped) {
+      return;
+    }
+    running = true;
+    try {
+      const result = await resumePersistedSchedules(opts.app, now(), opts.deps);
+      opts.onPass?.(result);
+    } catch (err) {
+      opts.onError?.(err);
+    } finally {
+      running = false;
+    }
+  }
+
+  async function start(): Promise<void> {
+    if (timer !== undefined) {
+      return; // already started
+    }
+    stopped = false;
+    await tick(); // the startup pass (awaited — the server-entry contract)
+    if (!stopped && timer === undefined) {
+      timer = setInterval(() => {
+        void tick();
+      }, opts.intervalMs ?? DEFAULT_RETRY_SCHEDULER_INTERVAL_MS);
+      // The scheduler must never keep the process alive on shutdown.
+      timer.unref?.();
+    }
+  }
+
+  function stop(): void {
+    stopped = true;
+    if (timer !== undefined) {
+      clearInterval(timer);
+      timer = undefined;
+    }
+  }
+
+  return { start, stop, tick };
+}
+
 /**
  * One due schedule with the round-1 P2-1 batch guard: an EXPECTED typed
  * conflict (the single-active barrier — e.g. a manual review invocation is
