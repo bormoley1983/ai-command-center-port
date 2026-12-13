@@ -109,8 +109,15 @@ export type OutageScheduleDecision =
       phase: 'retry' | 'fallback';
       /** The 1-based attempt number this schedule represents. */
       attemptNumber: number;
-      /** The delay until the next attempt, in MILLISECONDS. */
-      delayMs: number;
+      /**
+       * The ABSOLUTE epoch-ms deadline of the next attempt — the window
+       * start (the episode's FIRST failure, persisted across attempts) +
+       * the ADR 0008 offset (F4: the deadlines are measured from the first
+       * failure, never from the current one; a LATE attempt keeps its
+       * absolute deadline — the scheduler processes an already-due row on
+       * its next tick).
+       */
+      dueAtMs: number;
       /** The route index into the ordered eligible alternatives (0 = the primary). */
       routeIndex: number;
     }
@@ -127,35 +134,45 @@ export type OutageScheduleDecision =
  * numbered `failedAttemptNumber` (1-based: the FIRST dispatch is attempt 1;
  * its first retry is attempt 2, …). `eligibleRouteCount` is the number of
  * policy-eligible routes the caller resolved (1 = the primary route only;
- * >1 = eligible alternatives exist after it).
+ * >1 = eligible alternatives exist after it). `windowStartMs` is the
+ * episode's persisted FIRST-failure time (the retry-window anchor — F4:
+ * every deadline is absolute, measured from it, so attempt duration never
+ * stretches the ADR 0008 window).
  *
- * Decision (ADR 0008): the retry window is `retryDelaysSeconds` — after a
- * failure on attempt k (k <= len(delays)), a same-route RETRY of attempt
- * k+1 is scheduled after `delays[k-1]`. Once the retry window is exhausted,
- * a single FALLBACK attempt (after `fallbackDelaySeconds`) is scheduled to
- * the next eligible route (index 1) when one exists; a failure on the
- * fallback (or no eligible alternative) EXHAUSTS -> the actionable pause.
+ * Decision (ADR 0008: "retries at 5, 15 and 30 seconds after the first
+ * failure, then fallback at 60 seconds"): the retry window is
+ * `retryDelaysSeconds` — after a failure on attempt k (k <= len(delays)),
+ * a same-route RETRY of attempt k+1 is due at `windowStartMs +
+ * delays[k-1]`. Once the retry window is exhausted, a single FALLBACK
+ * attempt is due at `windowStartMs + fallbackDelaySeconds` to the next
+ * eligible route (index 1) when one exists; a failure on the fallback (or
+ * no eligible alternative) EXHAUSTS -> the actionable pause. The fallback
+ * deadline is anchored to the FIRST failure like the retries — the task
+ * record's earlier "last failure + 60s" wording is resolved against the
+ * accepted ADR's single window (slice-3 review F4).
  *
  * Example (defaults, 2 eligible routes): attempts 1-4 run on the primary
- * (1 dispatch + 3 retries at +5/+15/+30s); attempt 5 is the fallback to the
- * first alternative at +60s; a failure there exhausts. With 1 eligible
- * route: attempts 1-4 on the primary, then exhaustion (no fallback route).
+ * (1 dispatch + 3 retries due at first-failure +5/+15/+30s); attempt 5 is
+ * the fallback to the first alternative, due at first-failure +60s; a
+ * failure there exhausts. With 1 eligible route: attempts 1-4 on the
+ * primary, then exhaustion (no fallback route).
  */
 export function decideOutageSchedule(
   config: ReviewerOutageConfig,
   failedAttemptNumber: number,
   eligibleRouteCount: number,
+  windowStartMs: number,
 ): OutageScheduleDecision {
   const normalized = normalizeOutageConfig(config);
   const delays = normalized.retryDelaysSeconds;
   // The retry window: a failure on attempt k (1-based, k <= len(delays))
-  // schedules the retry of attempt k+1 on the SAME route after delays[k-1].
+  // makes the retry of attempt k+1 due at window start + delays[k-1].
   if (failedAttemptNumber <= delays.length) {
     return {
       action: 'schedule',
       phase: 'retry',
       attemptNumber: failedAttemptNumber + 1,
-      delayMs: delays[failedAttemptNumber - 1]! * 1000,
+      dueAtMs: windowStartMs + delays[failedAttemptNumber - 1]! * 1000,
       routeIndex: 0,
     };
   }
@@ -172,7 +189,8 @@ export function decideOutageSchedule(
   }
   // The fallback attempt number: the first attempt AFTER the retry window
   // (attempts 1..len(delays)+1 are the dispatch + retries; the fallback is
-  // attempt len(delays)+2). A failure on the fallback exhausts.
+  // attempt len(delays)+2). A failure on the fallback exhausts. The
+  // fallback DEADLINE is absolute: window start + the fallback delay.
   const fallbackAttemptNumber = delays.length + 2;
   if (failedAttemptNumber >= fallbackAttemptNumber) {
     return {
@@ -187,7 +205,7 @@ export function decideOutageSchedule(
     action: 'schedule',
     phase: 'fallback',
     attemptNumber: fallbackAttemptNumber,
-    delayMs: normalized.fallbackDelaySeconds * 1000,
+    dueAtMs: windowStartMs + normalized.fallbackDelaySeconds * 1000,
     routeIndex: 1,
   };
 }

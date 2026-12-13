@@ -137,15 +137,26 @@ blind replay). The retryable set is exactly
 ### D4 — Ordered fallback + actionable pause
 
 After the retry window is exhausted (attempts 1–3 failed), a FALLBACK
-schedule (`phase='fallback'`, `next_attempt_at = last_failure + 60s`)
-targets the NEXT configured eligible reviewer alternative in
-`reviewerAlternatives` order. Each fallback candidate is policy-rechecked
-(D3). If NO eligible alternative remains, or the fallback itself is
-impermissible, the run pauses with an ACTIONABLE reason (the existing
-`reviewing -> paused` fail-closed edge + a `reviewer_outage` flow issue
-reusing the F5-2 `flow_issues` table, type `reviewer_outage`) — the pause
-carries the attempt history + the reason, never a silent continue or a
-silent destination switch.
+schedule (`phase='fallback'`) targets the NEXT configured eligible reviewer
+alternative in `reviewerAlternatives` order. **Anchor (resolved against
+ADR 0008 in the slice-3 review, finding F4):** the retry window — and the
+fallback deadline — is measured from the episode's FIRST failure (the
+persisted `window_start_at`, migration v21): retries are due at
+`window_start + 5/15/30s` and the fallback at `window_start + 60s` —
+ABSOLUTE deadlines, so attempt duration never stretches the window and a
+late attempt keeps its absolute deadline (this record's earlier
+"last_failure + 60s" wording is superseded by the accepted ADR's single
+window). Each fallback candidate is policy-rechecked (D3), and the fallback
+target is always DISTINCT from the failed route (a settings list repeating
+the primary among its alternatives never re-dispatches the failed primary —
+finding F2). If NO eligible alternative remains, or the fallback itself is
+impermissible (the endpoint does not offer it, or it fails its own
+capability gate) or exhausts the route with a permanent provider rejection,
+the run pauses with an ACTIONABLE reason carrying the target-specific detail
+(the existing `reviewing -> paused` fail-closed edge + a `reviewer_outage`
+flow issue reusing the F5-2 `flow_issues` table, type `reviewer_outage`) —
+the pause carries the attempt history + the reason, never a silent continue,
+a silent destination switch, or a silent outage end (finding F1).
 
 ### D5 — Cancellation + late responses
 
@@ -438,7 +449,13 @@ infrastructure outages.
           once per key): a duplicate request replays the stored result
           WITHOUT re-chaining (regression-tested); a chaining failure
           releases the ledger claim (a visible failure + a retry that
-          re-applies — never a silent loss).
+          re-applies — never a silent loss). **[Superseded by the slice-3
+          review F3 below: the ledger's apply is now the DISPATCH only and
+          the chaining is an idempotent stage-2 completer run AFTER the
+          ledger, so a chaining-write failure can never release the key —
+          the committed outcome stays associated with it and a same-key
+          replay completes the missing schedule without another provider
+          call.]**
         - `failedAttemptNumber: 1` (the initial dispatch IS attempt 1; the
           first retry is attempt 2 at +5s — the ADR 0008 window starts at
           the first failure). The exhaustion pause is unreachable for the
@@ -475,6 +492,92 @@ infrastructure outages.
         1613 passed | 1 skipped (75 files); coverage all 101 production
         modules ≥90% (lines 97.8%, branches 94.61%); build PASS; e2e 39
         passed (chromium/firefox/webkit).
+      - **Review round 1 (slice 3)** (request `0f54e816`, reviewer Codex
+        `t20`) → **REVIEW_FAILED** (5×P2 — F0..F4); the reviewer confirmed
+        the focused successful-fallback path (the recorded alias through
+        claim/evidence/transport, the ledger replay skip) and accepted the
+        slice-3 gate evidence. Remediated TDD (each finding RED-verified
+        first — all 8 new regression tests fail at HEAD with the fix
+        absent):
+        - **F0 — a missing default suppressed the fallback target's OWN
+          capability probes** (`probe.ts`): when discovery SUCCEEDED but
+          the default model was not offered, `capabilityReady` was false
+          and the probe skipped the target alias's own checks — the target
+          was reported available with no capability evidence and dispatch
+          refused it on the DEFAULT's failed availability. Fix: when
+          discovery succeeds but a headline check fails, the caller's
+          TARGET aliases are STILL capability-probed themselves (own
+          availability + own checks); the default's headline checks stay
+          unproven. Regression: discovery lists ONLY the alternative ->
+          the fallback is probed itself, receives the review and the run
+          advances (awaiting_acceptance); no call ever targets the missing
+          default.
+        - **F1 — an impermissible/exhausted fallback ended the outage
+          silently** (`retry-dispatch.ts`): a fallback the endpoint does
+          not offer or that fails its own capability gate
+          (`capability_denied`), or a fallback exhausting the route with a
+          permanent observed provider rejection (`provider_error`), settled
+          the only row `expired` and left the run reviewing with no issue
+          and no pause. Fix: those FALLBACK outcomes settle AND apply the
+          actionable pause with the target-specific reason (the D3/D4
+          machinery); cancellation, durable uncertainty and review-result
+          validation failures keep their existing paths (they are not
+          outage outcomes). Regressions: missing-target + unsupported-
+          target (default offered) each assert zero proposal sends, a
+          terminal schedule and the durable target-specific pause; a
+          permanent 401 on the fallback asserts the pause and exactly one
+          proposal-bearing send (never re-sent).
+        - **F2 — the fallback could re-dispatch the SAME failed primary**
+          (`retry-dispatch.ts`): valid settings may list the resolved
+          primary as the first alternative; the fallback then targeted the
+          failed primary again, skipping a distinct configured backup.
+          Fix: the fallback target set excludes the failed invocation's
+          recorded route alias; when no DISTINCT alternative remains the
+          availability count drops and the policy EXHAUSTS into the
+          actionable pause. Regressions: a list containing the primary
+          then a distinct backup selects the backup; a list containing
+          only the primary pauses actionably.
+        - **F3 — a chaining-write failure could transmit the review
+          twice** (`retry-dispatch.ts` + `routes/runs.ts`): the wrapper
+          wrote the schedule separately from the committed dispatch
+          outcome; if that write (or its event) failed, the idempotency
+          ledger RELEASED the key (apply had no effect) and a same-key
+          retry called the provider again — a second proposal-bearing
+          call and a restarted retry window. Fix: the ledger's apply is
+          the DISPATCH only; the chaining is an idempotent STAGE-2
+          completer (`completeOutageChainFromOutcome`) run AFTER the
+          ledger — the committed outcome stays associated with the key,
+          and a same-key replay completes the missing schedule from the
+          RECORDED outcome without another provider call. The window
+          anchor is the invocation's RECORDED terminal time (so a
+          replay-completed chain never stretches the window to the replay
+          time). Regression (route-level): an injected schedule-INSERT
+          abort after an observed 503 -> first POST 500 with the outcome
+          committed + the key holding it; same-key POST after removing
+          the injection -> 200 duplicate, ONE proposal-bearing call, ONE
+          initial invocation, ONE schedule bound to it.
+        - **F4 — the chain read the ADR delays as successive gaps**
+          (`retry-policy.ts` + `retry-schedule.ts` + migration **v21**):
+          with instant failures the production entry point scheduled the
+          retries at +5/+20/+50s instead of ADR 0008's +5/+15/+30s from
+          the FIRST failure, and the task record's "last_failure + 60s"
+          fallback anchor contradicted the ADR's single window. Fix:
+          `decideOutageSchedule` returns ABSOLUTE deadlines anchored at
+          the persisted episode window start (migration v21 adds
+          `window_start_at` to `reviewer_retry_schedule`; the store
+          requires it — a missing/negative anchor is a typed refusal);
+          the chain inherits the anchor across attempts; the wrapper
+          anchors at the invocation's recorded terminal time. The
+          task-record D4 wording is resolved against the accepted ADR
+          (single window; fallback at window start + 60s). Regressions:
+          the rewritten pure-policy unit tests (absolute deadlines,
+          fallback anchor pinned) + an integration fake-clock test driven
+          from the initial dispatcher through a LATE tick (scheduler
+          +60s): the chained deadline stays window-absolute (+15s, never
+          a gap-based +65s).
+      - Gates at the round-1 remediation head: see the review request
+        (lint/format:check/typecheck, full test suite, per-module coverage,
+        build, e2e).
 - [ ] **Slice 4**: cancellation integration (cancel pending schedules +
       late-response refusal) + the restart tick (resume the persisted
       schedule). The round-2 P2-c RECOVERY CHECKPOINT (reconcile a stranded

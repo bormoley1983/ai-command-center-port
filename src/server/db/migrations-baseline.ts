@@ -27,6 +27,7 @@ import { reviewerCancellationMigration } from './migrations-reviewer-cancellatio
 import { reviewerUncertainMigration } from './migrations-reviewer-uncertain.js';
 import { retryScheduleMigration } from './migrations-retry-schedule.js';
 import { retryScheduleLocalOnlyMigration } from './migrations-retry-schedule-local-only.js';
+import { retryScheduleWindowStartMigration } from './migrations-retry-schedule-window-start.js';
 import { runsMigration } from './migrations-runs.js';
 import { workspaceMigration } from './migrations-workspace.js';
 
@@ -67,4 +68,5 @@ export const allMigrations: readonly Migration[] = [
   cycleControlsMigration,
   retryScheduleMigration,
   retryScheduleLocalOnlyMigration,
+  retryScheduleWindowStartMigration,
 ];

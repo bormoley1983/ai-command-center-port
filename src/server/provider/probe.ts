@@ -408,7 +408,11 @@ function collectRoleAliases(settings: ProviderSettings): string[] {
  * additional aliases to capability-probe THEMSELVES (the gap-8 rule —
  * a fallback target never inherits the default model's results) and
  * report in `extraAliasGates` with the endpoint's availability. An
- * alias already probed as a role alias is not probed twice.
+ * alias already probed as a role alias is not probed twice. When
+ * discovery SUCCEEDS but a headline check fails (typically a missing
+ * default), the target aliases are STILL probed themselves — the
+ * default's failure must never suppress the target's own evidence
+ * (slice-3 review F0).
  */
 export async function probeProvider(
   settings: ProviderSettings,
@@ -542,10 +546,59 @@ export async function probeProvider(
     if (defaultCaps !== undefined) {
       checks.push(defaultCaps.toolCalling, defaultCaps.structuredOutput);
     }
+  } else if (modelsResult.ok) {
+    // F0 (slice-3 review): the models stage SUCCEEDED — the endpoint is
+    // reachable, authenticated, and discovery listed models — but a
+    // headline check failed (typically: the DEFAULT model is not offered
+    // by the endpoint). The default's OWN headline capability checks stay
+    // unproven (its failed availability is recorded above) — but the
+    // caller's TARGET aliases (options.extraAliases — fallback targets)
+    // must still be capability-probed THEMSELVES: the target's OWN
+    // availability (in the discovery list) + the target's OWN capability
+    // probes. A missing default must never suppress the target's evidence
+    // — an available fallback has to be able to recover it.
+    for (const extra of extraAliases) {
+      const toolCheck = await probeCapability(
+        settings,
+        deps,
+        AbortSignal.timeout(timeoutMs),
+        extra,
+        {
+          messages: [{ role: 'user', content: 'probe' }],
+          tools: [
+            { type: 'function', function: { name: 'probe_tool', parameters: { type: 'object' } } },
+          ],
+          tool_choice: 'auto',
+          max_tokens: 1,
+        },
+        { requireJsonContent: false },
+      );
+      const jsonCheck = await probeCapability(
+        settings,
+        deps,
+        AbortSignal.timeout(timeoutMs),
+        extra,
+        {
+          messages: [{ role: 'user', content: 'probe' }],
+          response_format: { type: 'json_object' },
+          max_tokens: 1,
+        },
+        { requireJsonContent: true },
+      );
+      capabilityByAlias.set(extra, {
+        toolCalling: { ...toolCheck, id: 'tool-calling' },
+        structuredOutput: { ...jsonCheck, id: 'structured-output' },
+      });
+    }
+    for (const id of ['tool-calling', 'structured-output'] as const) {
+      if (!checks.some((check) => check.id === id)) {
+        checks.push({ id, status: 'unproven', detail: 'not probed — an earlier check failed' });
+      }
+    }
   } else {
-    // The models stage already failed (or the default model is not
-    // offered): capability requests cannot mean anything — report them
-    // unproven so the report always carries every check (skipping ids
+    // The models stage already FAILED (unreachable / unauthenticated /
+    // discovery failed): capability requests cannot mean anything — report
+    // them unproven so the report always carries every check (skipping ids
     // an earlier branch already filled in).
     for (const id of ['tool-calling', 'structured-output'] as const) {
       if (!checks.some((check) => check.id === id)) {
@@ -608,8 +661,10 @@ export async function probeProvider(
   });
 
   // F5-3 slice 3: the extra aliases' OWN availability + capability
-  // evidence (capabilities absent when the models stage failed — the
-  // headline checks already record why; the alias is unavailable).
+  // evidence (capabilities absent when the models stage FAILED — the
+  // headline checks already record why; the alias is unavailable. When
+  // discovery SUCCEEDED but the default is missing, the target aliases
+  // are still probed THEMSELVES — slice-3 review F0).
   const extraAliasGates: ProbeExtraAliasGate[] = extraAliases.map((alias) => {
     const caps = capabilityByAlias.get(alias);
     return {

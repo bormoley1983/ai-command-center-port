@@ -146,11 +146,29 @@ export interface OutageFailureBinding {
   failureCode: string;
   /** The dispatch's local-only constraint — carried through planning + dispatch. */
   localOnly: boolean;
+  /**
+   * The episode's retry-window anchor — the FIRST failure time (epoch ms;
+   * F4 / migration v21). EVERY deadline in the chain is `windowStartMs +
+   * the ADR 0008 offset` (absolute), so attempt duration never stretches
+   * the window: the initial dispatcher passes the chain-time clock (the
+   * same tick as the failure commit); `settleAndChain` inherits the
+   * settled row's persisted anchor across attempts.
+   */
+  windowStartMs: number;
 }
 
 /** The outcome of chaining one retryable outage forward. */
 export type OutageChainResult =
-  | { action: 'scheduled'; phase: 'retry' | 'fallback'; attemptNumber: number; delayMs: number }
+  | {
+      action: 'scheduled';
+      phase: 'retry' | 'fallback';
+      attemptNumber: number;
+      /**
+       * The ADR 0008 offset from the episode's window start (the schedule's
+       * absolute deadline is `windowStartMs + delayMs` — F4).
+       */
+      delayMs: number;
+    }
   | { action: 'paused'; reason: string }
   | { action: 'skipped'; reason: string };
 
@@ -204,6 +222,20 @@ const DRIFT_DURING_DISPATCH_CODES = new Set([
 ]);
 
 /**
+ * F1 (slice-3 review): the terminal FALLBACK outcomes ADR 0008 requires
+ * to END with the actionable pause — never a silent expire that leaves a
+ * reviewing run with no issue and no pause. The fallback target is
+ * impermissible (the endpoint does not offer it, or it fails its OWN
+ * capability gate — `capability_denied`) or the fallback exhausts the
+ * available route with a PERMANENT observed provider rejection
+ * (`provider_error`). Cancellation, durable uncertainty and
+ * review-result validation failures are NOT outage outcomes — they keep
+ * their existing paths (the cancellation barrier / the F5-1 uncertainty
+ * barrier / the review-result contract).
+ */
+const FALLBACK_TERMINAL_CODES = new Set(['capability_denied', 'provider_error']);
+
+/**
  * CHAIN one retryable reviewer outage forward (the scheduling hook). After
  * a retryable infrastructure outage on the attempt numbered
  * `failed.failedAttemptNumber`, decide (pure `decideOutageSchedule`) the
@@ -250,10 +282,29 @@ export function scheduleNextOutageAttempt(
       deps,
     );
   }
-  const eligibleRoutes = eligibleReviewerRoutes(settings);
+  // F2 (slice-3 review): the fallback must target an alternative that is
+  // GENUINELY DIFFERENT from the failed invocation's recorded route — a
+  // settings list that repeats the primary among its alternatives must
+  // never re-dispatch the fallback onto the SAME failed primary (that
+  // would waste the single fallback attempt and skip the distinct backup).
+  // When no distinct alternative remains, the availability count drops to
+  // the primary alone and the policy EXHAUSTS -> the actionable pause.
+  const eligibleRoutes = eligibleReviewerRoutes(settings).filter(
+    (alias) => alias !== invocation.routeAlias,
+  );
   const eligibleRouteCount = 1 + eligibleRoutes.length;
   const config = normalizeOutageConfig(deps.outageConfig);
-  const decision = decideOutageSchedule(config, failed.failedAttemptNumber, eligibleRouteCount);
+  // F4 (slice-3 review): the deadlines are ABSOLUTE — measured from the
+  // episode's persisted window start (the FIRST failure), never from the
+  // current failure. Attempt duration never stretches the ADR 0008 window;
+  // a LATE attempt keeps its absolute deadline (the scheduler processes an
+  // already-due row on its next tick).
+  const decision = decideOutageSchedule(
+    config,
+    failed.failedAttemptNumber,
+    eligibleRouteCount,
+    failed.windowStartMs,
+  );
   if (decision.action === 'exhausted') {
     return pauseForOutageExhaustion(
       app,
@@ -263,12 +314,13 @@ export function scheduleNextOutageAttempt(
       deps,
     );
   }
-  // The schedule's route (round-1 P1 + P3): a RETRY stays on the FAILED
-  // INVOCATION's recorded route (the same-route retry re-dispatches through
-  // it — the dispatch-time settings-revision recheck guarantees the
-  // settings identity); the FALLBACK targets the FIRST ELIGIBLE alternative
-  // — the same ordered list the availability count uses (P3), so the
-  // selection can never name a route the settings no longer offer. The
+  // The schedule's route (round-1 P1 + P3 + slice-3 review F2): a RETRY
+  // stays on the FAILED INVOCATION's recorded route (the same-route retry
+  // re-dispatches through it — the dispatch-time settings-revision recheck
+  // guarantees the settings identity); the FALLBACK targets the FIRST
+  // ELIGIBLE alternative DISTINCT from the failed route — the same ordered
+  // list the availability count uses (P3/F2), so the selection can never
+  // name a route the settings no longer offer, nor the failed primary. The
   // route fields + the settings revision + the local-only constraint are
   // recorded for the (route-targeted) re-dispatch + audit.
   let routeAlias: string;
@@ -287,7 +339,6 @@ export function scheduleNextOutageAttempt(
     routeClassification = route.classification;
     operatorConfirmedLocal = route.operatorConfirmedLocal;
   }
-  const nowMs = (deps.now?.() ?? new Date()).getTime();
   scheduleRetry(
     app,
     {
@@ -312,7 +363,11 @@ export function scheduleNextOutageAttempt(
       // actionably at dispatch (round-1 P1/P2-2) — never a silent retry
       // onto changed settings.
       settingsRevision: invocation.settingsRevision,
-      nextAttemptAt: nowMs + decision.delayMs,
+      // F4: the ABSOLUTE deadline — window start + the ADR 0008 offset —
+      // and the episode's window anchor, persisted for the chain's next
+      // attempt (settleAndChain inherits it).
+      nextAttemptAt: decision.dueAtMs,
+      windowStartAt: failed.windowStartMs,
       failureCode: failed.failureCode,
     },
     deps,
@@ -321,7 +376,7 @@ export function scheduleNextOutageAttempt(
     action: 'scheduled',
     phase: decision.phase,
     attemptNumber: decision.attemptNumber,
-    delayMs: decision.delayMs,
+    delayMs: decision.dueAtMs - failed.windowStartMs,
   };
 }
 
@@ -331,8 +386,92 @@ export interface ReviewDispatchWithOutageChainDeps extends ReviewDispatchDeps {
 }
 
 /**
- * F5-3 slice 3 (dispatch integration): the review route's dispatch entry —
- * the F5-1 dispatch PLUS the outage chaining for the INITIAL dispatch.
+ * F3 (slice-3 review): the episode's retry-window anchor is the invocation's
+ * RECORDED terminal time — the ORIGINAL failure commit — so a chain
+ * completed from an idempotency-ledger REPLAY anchors at the first failure,
+ * never at the replay time (the ADR 0008 window is absolute from the FIRST
+ * failure). The fallback (a missing/invalid timestamp) is the chain-time
+ * clock — on the fresh path the skew is the dispatch's own commit (ms).
+ */
+function outageChainAnchorMs(invocation: ReviewerInvocationRecord, fallbackMs: number): number {
+  if (invocation.terminalAt !== null) {
+    const terminal = Date.parse(invocation.terminalAt);
+    if (Number.isFinite(terminal)) {
+      return terminal;
+    }
+  }
+  return fallbackMs;
+}
+
+/**
+ * F5-3 slice 3 (dispatch integration) + F3 (slice-3 review): the STAGE-2
+ * retry-window completer — the idempotent half of the outage chain for the
+ * INITIAL dispatch failure.
+ *
+ * When the dispatch records a RETRYABLE failure (provider_transient /
+ * transmission / probe_error — the retryable infrastructure outages), the
+ * retry window STARTS here: `scheduleNextOutageAttempt` persists attempt 2
+ * (the first retry) bound to the failed invocation's recorded policy (round-
+ * 1 P1), and the persisted schedule survives restart (slice 4's tick
+ * consumes it). EVERY other outcome leaves the state untouched.
+ *
+ * F3: the review route runs this AFTER the idempotency ledger (the ledger's
+ * apply is the DISPATCH only) — so a chaining-write failure can never
+ * release the idempotency key: the committed dispatch outcome stays
+ * associated with the key, and a same-key POST replays the stored outcome
+ * and COMPLETES the missing schedule from it — WITHOUT another provider
+ * call. The completer is idempotent by construction: a pending schedule
+ * keeps ownership (one pending per (run, role)); a completed chain is
+ * never doubled; a replay of a non-retryable outcome is a no-op.
+ */
+export function completeOutageChainFromOutcome(
+  app: AppDatabase,
+  runId: number,
+  input: { localOnly?: boolean },
+  result: ReviewDispatchResult,
+  deps: ScheduleNextOutageAttemptDeps,
+): void {
+  if (
+    result.status !== 'failed' ||
+    result.failureCode === undefined ||
+    !isRetryableOutageCode(result.failureCode)
+  ) {
+    return;
+  }
+  if (getPendingRetrySchedule(app, runId, 'reviewer') !== undefined) {
+    // An already-pending schedule keeps ownership of the chain — a replay
+    // (or a second dispatch failure) never doubles it.
+    return;
+  }
+  const run = getRun(app, runId);
+  scheduleNextOutageAttempt(
+    app,
+    {
+      invocation: result.invocation,
+      // The INITIAL dispatch is attempt 1: its first retry is attempt 2
+      // (the ADR 0008 window starts at the first failure).
+      failedAttemptNumber: 1,
+      failureCode: result.failureCode,
+      localOnly: input.localOnly === true,
+      // F3/F4: the episode's window anchor — the invocation's RECORDED
+      // terminal time (the original failure commit), so a chain completed
+      // from a ledger replay never stretches the window to the replay.
+      windowStartMs: outageChainAnchorMs(result.invocation, (deps.now?.() ?? new Date()).getTime()),
+    },
+    run?.stateVersion ?? 0,
+    deps,
+  );
+}
+
+/**
+ * F5-3 slice 3 (dispatch integration) + F3 (slice-3 review): the COMBINED
+ * dispatch entry — the F5-1 dispatch PLUS the outage chaining for the
+ * INITIAL dispatch — for direct (non-ledger) callers. The review route
+ * composes the same two stages around its idempotency ledger: apply = the
+ * dispatch only, then `completeOutageChainFromOutcome` AFTER the ledger
+ * (a chaining-write failure must never release the idempotency key — the
+ * committed outcome stays associated with the key and a same-key replay
+ * completes the missing schedule without another provider call).
  *
  * When the initial dispatch records a RETRYABLE failure (provider_transient
  * / transmission / probe_error — the retryable infrastructure outages), the
@@ -367,34 +506,15 @@ export async function dispatchReviewerReviewWithOutageChain(
   deps: ReviewDispatchWithOutageChainDeps,
 ): Promise<ReviewDispatchResult> {
   const result = await dispatchReviewerReview(app, runId, input, deps);
-  if (
-    result.status !== 'failed' ||
-    result.failureCode === undefined ||
-    !isRetryableOutageCode(result.failureCode)
-  ) {
-    return result;
-  }
-  if (getPendingRetrySchedule(app, runId, 'reviewer') !== undefined) {
-    return result;
-  }
-  const run = getRun(app, runId);
-  scheduleNextOutageAttempt(
-    app,
-    {
-      invocation: result.invocation,
-      // The INITIAL dispatch is attempt 1: its first retry is attempt 2
-      // (the ADR 0008 window starts at the first failure).
-      failedAttemptNumber: 1,
-      failureCode: result.failureCode,
-      localOnly: input.localOnly === true,
-    },
-    run?.stateVersion ?? 0,
-    {
-      actor: deps.actor,
-      ...(deps.now === undefined ? {} : { now: deps.now }),
-      ...(deps.outageConfig === undefined ? {} : { outageConfig: deps.outageConfig }),
-    },
-  );
+  // F3: the chaining is the idempotent STAGE-2 completer — the review
+  // route composes the two stages around its idempotency ledger (the
+  // ledger's apply is the DISPATCH only, so a chaining-write failure can
+  // never release the key); direct callers get the combined entry.
+  completeOutageChainFromOutcome(app, runId, input, result, {
+    actor: deps.actor,
+    ...(deps.now === undefined ? {} : { now: deps.now }),
+    ...(deps.outageConfig === undefined ? {} : { outageConfig: deps.outageConfig }),
+  });
   return result;
 }
 
@@ -457,7 +577,9 @@ function pauseForOutageExhaustion(
  * outage (round-1 P2-2): the schedule's settlement and the operator-facing
  * pause are ONE transaction (round-1 P2-3) — a stale schedule never ends
  * the outage silently while the run sits in `reviewing` with no pending
- * schedule and no pause.
+ * schedule and no pause. The same settle+pause primitive serves the F1
+ * terminal-fallback outcomes (slice-3 review): an impermissible or
+ * exhausted fallback ends with the actionable pause, never a silent expire.
  */
 function settleAndPauseForDrift(
   app: AppDatabase,
@@ -733,7 +855,10 @@ async function processOneDueRetry(
  *   re-dispatch's invocation record + the schedule's local-only constraint
  *   (round-1 P1 — never a reloaded current candidate);
  * - `failed` NON-retryably -> `expired` (the run keeps its existing
- *   F5-1/F5-2 state — no further outage attempt);
+ *   F5-1/F5-2 state — no further outage attempt); EXCEPT a FALLBACK's
+ *   terminal outcomes (F1: capability_denied / provider_error), which
+ *   settle AND pause actionably — ADR 0008: an impermissible or exhausted
+ *   fallback never ends the outage silently;
  * - `not-applied` (a late response after cancellation/state change, or a
  *   LOCAL settlement recorded as durable uncertainty) -> `expired` (the
  *   F5-1 barrier + recovery own it; the scheduler never blind-replays an
@@ -780,6 +905,9 @@ function settleAndChain(
           failedAttemptNumber: schedule.attemptNumber,
           failureCode: dispatch.failureCode,
           localOnly: schedule.localOnly,
+          // F4: the chain INHERITS the episode's window anchor from the
+          // settled row — the deadlines stay absolute across attempts.
+          windowStartMs: schedule.windowStartAt,
         },
         run?.stateVersion ?? 0,
         deps,
@@ -804,6 +932,37 @@ function settleAndChain(
         `the re-dispatch was refused on settings/policy drift (${dispatch.failureCode}): ${
           dispatch.failureReason ?? 'the reviewer route/policy changed during the outage'
         }`,
+        deps,
+      );
+    }
+    // F1 (slice-3 review): a FALLBACK that the endpoint does not offer or
+    // that fails its OWN capability gate (capability_denied), or that
+    // exhausts the available route with a PERMANENT observed provider
+    // rejection (provider_error), ENDS THE OUTAGE — ADR 0008 requires the
+    // actionable pause when the fallback is impermissible or exhausted,
+    // never a silent expire that leaves a reviewing run with no issue and
+    // no pause. The pause carries the target-specific reason. Cancellation,
+    // durable uncertainty and review-result validation failures are NOT
+    // outage outcomes — they keep their existing paths (not-applied /
+    // cancelled rows are preserved terminal above; the F5-1 uncertainty
+    // barrier owns the rest).
+    if (
+      schedule.phase === 'fallback' &&
+      dispatch.status === 'failed' &&
+      dispatch.failureCode !== undefined &&
+      FALLBACK_TERMINAL_CODES.has(dispatch.failureCode)
+    ) {
+      const ending =
+        dispatch.failureCode === 'provider_error'
+          ? 'exhausted the available route with a permanent provider rejection'
+          : 'was impermissible — the target is not an available, capable reviewer route';
+      return settleAndPauseForDrift(
+        app,
+        schedule,
+        `the fallback to ${schedule.routeAlias} ${ending} ` +
+          `(${dispatch.failureCode}): ${
+            dispatch.failureReason ?? 'the endpoint did not permit the fallback target'
+          }`,
         deps,
       );
     }

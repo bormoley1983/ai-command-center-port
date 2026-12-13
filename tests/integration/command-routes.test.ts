@@ -238,7 +238,9 @@ function headersWith(jar: Jar, extra: Record<string, string> = {}): Record<strin
   return parts.length > 0 ? { cookie: parts.join('; '), ...extra } : extra;
 }
 
-async function buildServer(): Promise<FastifyInstance> {
+async function buildServer(
+  opts: { providerDeps?: { fetchImpl?: typeof fetch } } = {},
+): Promise<FastifyInstance> {
   const server = Fastify({ logger: false });
   await server.register(cookie, { secret: 'unit-test-cookie-signing-value' });
   server.setErrorHandler((error, _request, reply) => {
@@ -250,7 +252,11 @@ async function buildServer(): Promise<FastifyInstance> {
     rateLimiter: new LoginRateLimiter(),
     cookieSecure: false,
   });
-  await server.register(runRoutes, { db: app, workspaceRoot: workspaceBase });
+  await server.register(runRoutes, {
+    db: app,
+    workspaceRoot: workspaceBase,
+    ...(opts.providerDeps === undefined ? {} : { providerDeps: opts.providerDeps }),
+  });
   await server.ready();
   return server;
 }
@@ -974,6 +980,81 @@ describe('POST /api/v1/runs/:id/review (F5-1 verified review dispatch)', () => {
     expect(second.statusCode).toBe(200);
     expect((second.json() as { duplicate: boolean }).duplicate).toBe(true);
     expect(getPendingRetrySchedule(app, runId, 'reviewer')?.id).toBe(pending?.id);
+    await server.close();
+  });
+
+  it('completes the MISSING retry-window chain from the recorded outcome on a same-key replay — no second provider call (F5-3 slice-3 review F3)', async () => {
+    // The ledger-replay guarantee: an initial dispatch that observes a
+    // fully-transmitted TRANSIENT 503 commits the failed invocation; the
+    // chaining write then FAILS (injected below). The idempotency key must
+    // keep the committed outcome (never release it), and the same-key
+    // replay must complete the missing schedule from the RECORDED outcome
+    // — WITHOUT calling the provider again.
+    await makeAccount();
+    const runId = setupExecutingRun([]);
+    await useFakeReviewer(approvedReviewerResponse());
+    // The role call observes a fully-transmitted transient 503 (the probe
+    // passes against the fake) -> the retryable provider_transient outage.
+    // The counter proves how many proposal-bearing calls were made.
+    let roleCalls = 0;
+    const transient503 = async (): Promise<Response> => {
+      roleCalls += 1;
+      return new Response(JSON.stringify({ error: { message: 'overloaded' } }), { status: 503 });
+    };
+    const server = await buildServer({ providerDeps: { fetchImpl: transient503 } });
+
+    // Inject the chaining-write failure: a SQLite trigger aborting the
+    // schedule INSERT (the chain write is ONE transaction: INSERT + event).
+    app.db.exec(
+      `CREATE TRIGGER injected_chain_write_failure BEFORE INSERT ON reviewer_retry_schedule
+       BEGIN SELECT RAISE(ABORT, 'injected schedule write failure'); END`,
+    );
+
+    const jar = await signIn(server);
+    await toReviewing(server, jar, runId);
+    const key = randomUUID();
+    const first = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/review`,
+      payload: {},
+      headers: mutationHeaders(jar, key),
+    });
+    // The chaining failure propagates (the response is an error) — but the
+    // dispatch outcome is COMMITTED and the key HOLDS it (not released).
+    expect(first.statusCode).toBe(500);
+    expect(roleCalls).toBe(1);
+    const invocations = listReviewerInvocations(app, { runId });
+    expect(invocations).toHaveLength(1);
+    expect(invocations[0]!.status).toBe('failed');
+    expect(invocations[0]!.failureCode).toBe('provider_transient');
+    // The chain write failed: no schedule exists yet.
+    expect(getPendingRetrySchedule(app, runId, 'reviewer')).toBeUndefined();
+
+    // Remove the injection; the SAME-key POST replays the stored outcome
+    // and completes the missing schedule — WITHOUT another provider call.
+    app.db.exec('DROP TRIGGER injected_chain_write_failure');
+    const second = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/review`,
+      payload: {},
+      headers: mutationHeaders(jar, key),
+    });
+    expect(second.statusCode).toBe(200);
+    const body = second.json() as { status: string; failureCode?: string; duplicate: boolean };
+    expect(body.duplicate).toBe(true);
+    expect(body.status).toBe('failed');
+    expect(body.failureCode).toBe('provider_transient');
+    // ONE proposal-bearing call, ONE initial invocation, ONE schedule
+    // bound to it — the replay never re-transmitted the review.
+    expect(roleCalls).toBe(1);
+    expect(listReviewerInvocations(app, { runId })).toHaveLength(1);
+    const pending = getPendingRetrySchedule(app, runId, 'reviewer');
+    expect(pending).toBeDefined();
+    expect(pending!.phase).toBe('retry');
+    expect(pending!.attemptNumber).toBe(2);
+    expect(pending!.failedInvocationId).toBe(invocations[0]!.id);
+    expect(pending!.failureCode).toBe('provider_transient');
+    expect(getRun(app, runId)!.state).toBe('reviewing');
     await server.close();
   });
 });

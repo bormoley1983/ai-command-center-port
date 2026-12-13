@@ -93,6 +93,7 @@ function scheduleInput(
     operatorConfirmedLocal: false,
     settingsRevision: 3,
     nextAttemptAt: 5_000,
+    windowStartAt: 1_000,
     failureCode: 'provider_error',
     ...overrides,
   };
@@ -258,6 +259,26 @@ describe('retry schedule — input validation', () => {
     expect(() => scheduleRetry(app, scheduleInput(runId, { nextAttemptAt: -1 }), DEPS)).toThrow(
       /non-negative epoch-ms/,
     );
+  });
+
+  it('refuses a missing or negative windowStartAt (F4 — the anchor is required)', () => {
+    const runId = newRun();
+    // The retry-window anchor (migration v21) is REQUIRED: a schedule
+    // without it would break the absolute-window guarantee the ADR 0008
+    // retry window rests on.
+    expect(() =>
+      scheduleRetry(app, scheduleInput(runId, { windowStartAt: undefined }), DEPS),
+    ).toThrow(/non-negative epoch-ms/);
+    expect(() => scheduleRetry(app, scheduleInput(runId, { windowStartAt: -1 }), DEPS)).toThrow(
+      /non-negative epoch-ms/,
+    );
+  });
+
+  it('persists the window anchor on the record (F4 — inherited across attempts)', () => {
+    const runId = newRun();
+    const record = scheduleRetry(app, scheduleInput(runId, { windowStartAt: 42_000 }), DEPS);
+    expect(record.windowStartAt).toBe(42_000);
+    expect(getRetrySchedule(app, record.id)?.windowStartAt).toBe(42_000);
   });
 
   it('refuses an unknown phase (closed application vocabulary)', () => {

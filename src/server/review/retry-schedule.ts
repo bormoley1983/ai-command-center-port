@@ -70,6 +70,14 @@ export interface RetryScheduleRecord {
   settingsRevision: number;
   /** Epoch milliseconds at which the attempt becomes due (the caller owns the clock). */
   nextAttemptAt: number;
+  /**
+   * The episode's retry-window anchor — the FIRST failure time (epoch ms),
+   * persisted across attempts (F4 / migration v21). Every deadline in the
+   * chain is `windowStartAt + the ADR 0008 offset` (absolute), so attempt
+   * duration never stretches the window; a late attempt keeps its absolute
+   * deadline (the scheduler processes an already-due row on its next tick).
+   */
+  windowStartAt: number;
   status: RetryScheduleStatus;
   /** The failure code that triggered this schedule (the actionable-pause reason). */
   failureCode: string | null;
@@ -101,6 +109,14 @@ export interface ScheduleRetryInput {
   localOnly?: boolean;
   settingsRevision: number;
   nextAttemptAt: number;
+  /**
+   * The episode's retry-window anchor — the FIRST failure time (epoch ms;
+   * F4 / migration v21). REQUIRED: every schedule is created through the
+   * anchored path (the chaining hook passes the failed invocation's chain
+   * anchor); a schedule without it would break the absolute-window
+   * guarantee the ADR 0008 retry window rests on.
+   */
+  windowStartAt: number;
   failureCode?: string;
 }
 
@@ -121,6 +137,7 @@ interface RetryScheduleRow {
   localOnly: number;
   settingsRevision: number;
   nextAttemptAt: number;
+  windowStartAt: number;
   status: string;
   failureCode: string | null;
   createdAt: string;
@@ -138,7 +155,9 @@ const RETRY_SCHEDULE_SELECT = `
          operator_confirmed_local AS operatorConfirmedLocal,
          local_only AS localOnly,
          settings_revision AS settingsRevision,
-         next_attempt_at AS nextAttemptAt, status, failure_code AS failureCode,
+         next_attempt_at AS nextAttemptAt,
+         window_start_at AS windowStartAt,
+         status, failure_code AS failureCode,
          created_at AS createdAt, updated_at AS updatedAt, settled_at AS settledAt
   FROM reviewer_retry_schedule
 `;
@@ -162,6 +181,7 @@ function rowToRecord(row: RetryScheduleRow): RetryScheduleRecord {
     localOnly: row.localOnly === 1,
     settingsRevision: row.settingsRevision,
     nextAttemptAt: row.nextAttemptAt,
+    windowStartAt: row.windowStartAt,
     status: row.status as RetryScheduleStatus,
     failureCode: row.failureCode,
     createdAt: row.createdAt,
@@ -199,6 +219,12 @@ export function scheduleRetry(
   if (!Number.isInteger(input.nextAttemptAt) || input.nextAttemptAt < 0) {
     throw retryScheduleError(`next_attempt_at must be a non-negative epoch-ms integer`);
   }
+  // F4 (migration v21): the retry-window anchor is REQUIRED (the absolute
+  // window is the ADR 0008 guarantee — a schedule without it would be due
+  // relative to nothing).
+  if (!Number.isInteger(input.windowStartAt) || input.windowStartAt < 0) {
+    throw retryScheduleError(`window_start_at must be a non-negative epoch-ms integer`);
+  }
   const now = (deps.now?.() ?? new Date()).toISOString();
   return withWriteTransaction(app, () => {
     const existing = app
@@ -219,8 +245,8 @@ export function scheduleRetry(
            (run_id, proposal_id, proposal_digest, plan_revision_id, role,
             failed_invocation_id, attempt_number, phase, route_alias, route_model,
             route_classification, operator_confirmed_local, local_only, settings_revision,
-            next_attempt_at, status, failure_code, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'scheduled', ?, ?, ?)`,
+            next_attempt_at, window_start_at, status, failure_code, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'scheduled', ?, ?, ?)`,
       )
       .run(
         input.runId,
@@ -238,6 +264,7 @@ export function scheduleRetry(
         input.localOnly === true ? 1 : 0,
         input.settingsRevision,
         input.nextAttemptAt,
+        input.windowStartAt,
         input.failureCode ?? null,
         now,
         now,

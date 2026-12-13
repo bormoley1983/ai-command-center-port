@@ -62,8 +62,12 @@ import {
   acceptRunProposal,
   executeRunCommand,
 } from '../commands/orchestration.js';
-import { cancelActiveReviewerReview, abandonUncertainReviewerReview } from '../review/dispatch.js';
-import { dispatchReviewerReviewWithOutageChain } from '../review/retry-dispatch.js';
+import {
+  cancelActiveReviewerReview,
+  abandonUncertainReviewerReview,
+  dispatchReviewerReview,
+} from '../review/dispatch.js';
+import { completeOutageChainFromOutcome } from '../review/retry-dispatch.js';
 import { getNonTerminalReviewerInvocation } from '../review/invocations.js';
 import {
   CYCLE_DECISIONS,
@@ -1075,28 +1079,36 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
         throw runNotFoundError(runId);
       }
       const body = request.body;
+      const dispatchInput = body.localOnly === undefined ? {} : { localOnly: body.localOnly };
+      const dispatchDeps = {
+        actor,
+        ...(opts.now === undefined ? {} : { now: opts.now }),
+        ...(opts.providerDeps === undefined ? {} : { providerDeps: opts.providerDeps }),
+        ...(opts.probeDeps === undefined ? {} : { probeDeps: opts.probeDeps }),
+        serviceInstance: `service-${String(process.pid)}`,
+      };
       const outcome = await runIdempotentAsync(
         db,
         {
           key,
           resourceType: 'run.review.dispatch',
           intent: { runId, localOnly: body.localOnly ?? null },
-          apply: () =>
-            dispatchReviewerReviewWithOutageChain(
-              db,
-              runId,
-              body.localOnly === undefined ? {} : { localOnly: body.localOnly },
-              {
-                actor,
-                ...(opts.now === undefined ? {} : { now: opts.now }),
-                ...(opts.providerDeps === undefined ? {} : { providerDeps: opts.providerDeps }),
-                ...(opts.probeDeps === undefined ? {} : { probeDeps: opts.probeDeps }),
-                serviceInstance: `service-${String(process.pid)}`,
-              },
-            ),
+          // F3 (slice-3 review): apply = the DISPATCH only — the outage
+          // chaining runs AFTER the ledger (stage 2 below), so a
+          // chaining-write failure can never release the idempotency key:
+          // the committed dispatch outcome (the failed invocation) stays
+          // associated with the key, and a same-key POST replays it and
+          // completes the missing schedule WITHOUT another provider call.
+          apply: () => dispatchReviewerReview(db, runId, dispatchInput, dispatchDeps),
         },
         { now: opts.now },
       );
+      // F3 stage 2: complete the episode's retry-window chain from the
+      // outcome — fresh or replayed, idempotent (a pending schedule keeps
+      // ownership; a completed chain is never doubled). A chaining failure
+      // here propagates (the response is an error), but the key already
+      // holds the outcome — the next same-key POST completes the chain.
+      completeOutageChainFromOutcome(db, runId, dispatchInput, outcome.result, dispatchDeps);
       return reply.code(200).send({ ...outcome.result, duplicate: outcome.duplicate });
     },
   );

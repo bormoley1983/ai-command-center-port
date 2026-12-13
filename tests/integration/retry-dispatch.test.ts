@@ -346,6 +346,7 @@ function seedDueRetry(
       localOnly,
       settingsRevision,
       nextAttemptAt,
+      windowStartAt: NOW_MS - 120_000,
       failureCode: 'provider_transient',
     },
     DEPS,
@@ -438,6 +439,7 @@ describe('scheduleNextOutageAttempt — the chaining hook', () => {
         failedAttemptNumber: 1,
         failureCode: 'provider_transient',
         localOnly: false,
+        windowStartMs: NOW_MS,
       },
       getRun(app, runId)!.stateVersion,
       DEPS,
@@ -473,6 +475,7 @@ describe('scheduleNextOutageAttempt — the chaining hook', () => {
         failedAttemptNumber: 1,
         failureCode: 'capability_denied',
         localOnly: false,
+        windowStartMs: NOW_MS,
       },
       getRun(app, runId)!.stateVersion,
       DEPS,
@@ -495,6 +498,7 @@ describe('scheduleNextOutageAttempt — the chaining hook', () => {
         failedAttemptNumber: 4,
         failureCode: 'provider_transient',
         localOnly: false,
+        windowStartMs: NOW_MS,
       },
       getRun(app, runId)!.stateVersion,
       DEPS,
@@ -526,6 +530,7 @@ describe('scheduleNextOutageAttempt — the chaining hook', () => {
         failedAttemptNumber: 4,
         failureCode: 'provider_transient',
         localOnly: false,
+        windowStartMs: NOW_MS,
       },
       getRun(app, runId)!.stateVersion,
       DEPS,
@@ -542,6 +547,71 @@ describe('scheduleNextOutageAttempt — the chaining hook', () => {
     expect(pending!.routeAlias).toBe('fake-alt');
   });
 
+  it('targets a DISTINCT alternative for the fallback — never the failed primary the settings repeat (F5-3 slice-3 review F2)', () => {
+    // The settings list the PRIMARY among its alternatives (a misordered
+    // operator list). The fallback must still target the distinct backup —
+    // never re-dispatch the SAME failed primary.
+    saveSettings('http://127.0.0.1:1', {
+      models: [
+        { alias: 'fake-local', classification: 'local', operatorConfirmedLocal: true },
+        { alias: 'fake-alt', classification: 'local', operatorConfirmedLocal: true },
+      ],
+      reviewerAlternatives: ['fake-local', 'fake-alt'],
+    });
+    const candidate = seedReviewingRun();
+    const settings = loadProviderSettings(app)!;
+    const result = scheduleNextOutageAttempt(
+      app,
+      {
+        invocation: failedInvocationFixture(candidate, settings.revision),
+        failedAttemptNumber: 4, // the retry window is exhausted -> fallback
+        failureCode: 'provider_transient',
+        localOnly: false,
+        windowStartMs: NOW_MS,
+      },
+      getRun(app, runId)!.stateVersion,
+      DEPS,
+    );
+    expect(result.action).toBe('scheduled');
+    if (result.action !== 'scheduled') {
+      return;
+    }
+    expect(result.phase).toBe('fallback');
+    const pending = getPendingRetrySchedule(app, runId, 'reviewer');
+    expect(pending!.routeAlias).toBe('fake-alt');
+    expect(pending!.routeAlias).not.toBe('fake-local');
+  });
+
+  it('pauses actionably when the ONLY alternative is the failed primary itself (F5-3 slice-3 review F2)', () => {
+    // No DISTINCT backup exists: the fallback is impermissible — the
+    // outage EXHAUSTS into the actionable pause (never a silent re-target
+    // onto the failed primary, never a silent outage end).
+    saveSettings('http://127.0.0.1:1', {
+      reviewerAlternatives: ['fake-local'],
+    });
+    const candidate = seedReviewingRun();
+    const settings = loadProviderSettings(app)!;
+    const result = scheduleNextOutageAttempt(
+      app,
+      {
+        invocation: failedInvocationFixture(candidate, settings.revision),
+        failedAttemptNumber: 4,
+        failureCode: 'provider_transient',
+        localOnly: false,
+        windowStartMs: NOW_MS,
+      },
+      getRun(app, runId)!.stateVersion,
+      DEPS,
+    );
+    expect(result.action).toBe('paused');
+    expect(getPendingRetrySchedule(app, runId, 'reviewer')).toBeUndefined();
+    expect(getRun(app, runId)?.state).toBe('paused');
+    expect(getRun(app, runId)?.resumeState).toBe('awaiting_plan_approval');
+    const issue = getOpenFlowIssue(app, runId, 'reviewer_outage');
+    expect(issue).toBeDefined();
+    expect(issue!.status).toBe('open');
+  });
+
   it('pauses actionably when the provider settings are no longer configured', () => {
     // NO settings saved: a retryable outage cannot be retried or fallen
     // back from -> the actionable pause (not a silent drop).
@@ -553,6 +623,7 @@ describe('scheduleNextOutageAttempt — the chaining hook', () => {
         failedAttemptNumber: 1,
         failureCode: 'provider_transient',
         localOnly: false,
+        windowStartMs: NOW_MS,
       },
       getRun(app, runId)!.stateVersion,
       DEPS,
@@ -587,6 +658,7 @@ describe('scheduleNextOutageAttempt — the chaining hook', () => {
         failedAttemptNumber: 4,
         failureCode: 'provider_transient',
         localOnly: false,
+        windowStartMs: NOW_MS,
       },
       getRun(app, runId)!.stateVersion,
       DEPS,
@@ -611,6 +683,7 @@ describe('scheduleNextOutageAttempt — the chaining hook', () => {
         failedAttemptNumber: 4,
         failureCode: 'provider_transient',
         localOnly: false,
+        windowStartMs: NOW_MS,
       },
       getRun(app, runId)!.stateVersion,
       { actor: 'owner' },
@@ -640,6 +713,7 @@ describe('scheduleNextOutageAttempt — the chaining hook', () => {
         failedAttemptNumber: 1,
         failureCode: 'provider_transient',
         localOnly: true,
+        windowStartMs: NOW_MS,
       },
       getRun(app, runId)!.stateVersion,
       DEPS,
@@ -686,6 +760,7 @@ describe('scheduleNextOutageAttempt — the chaining hook', () => {
         failedAttemptNumber: 4,
         failureCode: 'provider_transient',
         localOnly: false,
+        windowStartMs: NOW_MS,
       },
       getRun(app, runId)!.stateVersion,
       DEPS,
@@ -816,6 +891,7 @@ describe('processDueRetries — the scheduler core', () => {
         operatorConfirmedLocal: true,
         settingsRevision: settings.revision,
         nextAttemptAt: NOW_MS - 1000,
+        windowStartAt: NOW_MS - 120_000,
         failureCode: 'provider_transient',
       },
       DEPS,
@@ -840,6 +916,66 @@ describe('processDueRetries — the scheduler core', () => {
       .filter((r) => r.url.includes('/chat/completions'))
       .map((r) => ((r.body ?? {}) as { model?: string }).model);
     expect(completionModels).toContain('fake-alt');
+  });
+
+  it('recovers a MISSING DEFAULT: the fallback target is probed ITSELF and receives the review (F5-3 slice-3 review F0)', async () => {
+    // The endpoint's discovery lists ONLY the configured alternative —
+    // the DEFAULT model is missing. The default's failed availability
+    // must not suppress the target's OWN capability probes: the target
+    // is probed itself (own availability + own checks) and the fallback
+    // review APPLIES (the run advances).
+    const fake = await makeFake(reviewerResponse(), { models: ['fake-alt'] });
+    saveSettings(fake.url, {
+      models: [
+        { alias: 'fake-local', classification: 'local', operatorConfirmedLocal: true },
+        { alias: 'fake-alt', classification: 'local', operatorConfirmedLocal: true },
+      ],
+      reviewerAlternatives: ['fake-alt'],
+    });
+    const candidate = seedReviewingRun();
+    const settings = loadProviderSettings(app)!;
+    const scheduleId = scheduleRetry(
+      app,
+      {
+        runId,
+        proposalId: candidate.proposalId,
+        proposalDigest: candidate.proposalDigest,
+        planRevisionId: candidate.planRevisionId,
+        role: 'reviewer',
+        attemptNumber: 5,
+        phase: 'fallback',
+        routeAlias: 'fake-alt',
+        routeModel: 'fake-alt',
+        routeClassification: 'local',
+        operatorConfirmedLocal: true,
+        settingsRevision: settings.revision,
+        nextAttemptAt: NOW_MS - 1000,
+        windowStartAt: NOW_MS - 120_000,
+        failureCode: 'provider_transient',
+      },
+      DEPS,
+    ).id;
+
+    const result = await processDueRetries(app, NOW_MS, DEPS);
+
+    expect(result.outcomes[0]!.outcome).toBe('redispatched');
+    const outcome = result.outcomes[0]!;
+    if (outcome.outcome !== 'redispatched') {
+      return;
+    }
+    // The fallback target RECEIVED the review on its OWN evidence and the
+    // run ADVANCED (the missing default did not refuse the fallback).
+    expect(outcome.dispatch.status).toBe('completed');
+    expect(outcome.dispatch.invocation.routeAlias).toBe('fake-alt');
+    expect(getRetrySchedule(app, scheduleId)?.status).toBe('settled');
+    expect(getRun(app, runId)?.state).toBe('awaiting_acceptance');
+    // The capability probes + the review call targeted fake-alt ITSELF.
+    const completionModels = fake
+      .requests()
+      .filter((r) => r.url.includes('/chat/completions'))
+      .map((r) => ((r.body ?? {}) as { model?: string }).model);
+    expect(completionModels).toContain('fake-alt');
+    expect(completionModels).not.toContain('fake-local');
   });
 
   it('chains the next attempt when the re-dispatch fails with a retryable outage', async () => {
@@ -895,6 +1031,7 @@ describe('processDueRetries — the scheduler core', () => {
         operatorConfirmedLocal: true,
         settingsRevision: settings.revision,
         nextAttemptAt: NOW_MS - 1000,
+        windowStartAt: NOW_MS - 120_000,
         failureCode: 'provider_transient',
       },
       DEPS,
@@ -1185,6 +1322,7 @@ describe('processDueRetries — the scheduler core', () => {
         operatorConfirmedLocal: true,
         settingsRevision: settings.revision,
         nextAttemptAt: NOW_MS - 1000,
+        windowStartAt: NOW_MS - 120_000,
         failureCode: 'provider_transient',
       },
       DEPS,
@@ -1663,6 +1801,7 @@ describe('round-3 review remediation (request 97a8997d)', () => {
         localOnly: false,
         settingsRevision: settings.revision,
         nextAttemptAt: NOW_MS - 1000,
+        windowStartAt: NOW_MS - 120_000,
         failureCode: 'provider_transient',
       },
       DEPS,
@@ -1838,6 +1977,7 @@ describe('round-4 review remediation (request 101200a7)', () => {
         localOnly: false,
         settingsRevision: settings.revision,
         nextAttemptAt: NOW_MS - 1000,
+        windowStartAt: NOW_MS - 120_000,
         failureCode: 'provider_transient',
       },
       DEPS,
@@ -1946,6 +2086,7 @@ describe('round-4 review remediation (request 101200a7)', () => {
         localOnly: false,
         settingsRevision: settings.revision,
         nextAttemptAt: NOW_MS - 1000,
+        windowStartAt: NOW_MS - 120_000,
         failureCode: 'provider_transient',
       },
       DEPS,
@@ -2018,6 +2159,7 @@ describe('route-targeted fallback — impermissible targets (F5-3 slice 3, D4)',
         localOnly: over.localOnly ?? false,
         settingsRevision: settings.revision,
         nextAttemptAt: NOW_MS - 1000,
+        windowStartAt: NOW_MS - 120_000,
         failureCode: 'provider_transient',
       },
       DEPS,
@@ -2114,6 +2256,146 @@ describe('route-targeted fallback — impermissible targets (F5-3 slice 3, D4)',
     expect(fake.requests()).toHaveLength(0);
     expect(listReviewerInvocations(app, { runId })).toHaveLength(0);
   });
+
+  it('ends with the ACTIONABLE pause when the endpoint does not offer the fallback target (F5-3 slice-3 review F1)', async () => {
+    // The default is healthy and offered; the fallback target is NOT in
+    // the endpoint's discovery list. The denial is capability_denied on
+    // the target's OWN missing availability — ADR 0008: the outage ends
+    // with the actionable pause (never a silent expire that leaves the
+    // run reviewing with no issue and no pause).
+    const fake = await makeFake(reviewerResponse(), { models: ['fake-local'] });
+    saveSettings(fake.url, {
+      models: [
+        { alias: 'fake-local', classification: 'local', operatorConfirmedLocal: true },
+        { alias: 'fake-alt', classification: 'local', operatorConfirmedLocal: true },
+      ],
+      reviewerAlternatives: ['fake-alt'],
+    });
+    const candidate = seedReviewingRun();
+    const settings = loadProviderSettings(app)!;
+    const scheduleId = seedFallbackSchedule(settings, candidate);
+
+    const result = await processDueRetries(app, NOW_MS, DEPS);
+
+    expect(result.outcomes[0]!.outcome).toBe('expired');
+    // Terminal schedule + durable, target-specific pause.
+    expect(getRetrySchedule(app, scheduleId)?.status).toBe('expired');
+    expect(getPendingRetrySchedule(app, runId, 'reviewer')).toBeUndefined();
+    expect(getRun(app, runId)?.state).toBe('paused');
+    expect(getRun(app, runId)?.resumeState).toBe('awaiting_plan_approval');
+    const issue = getOpenFlowIssue(app, runId, 'reviewer_outage');
+    expect(issue).toBeDefined();
+    expect(issue!.status).toBe('open');
+    expect(issue!.reason).toContain('fake-alt');
+    expect(issue!.reason).toContain('capability_denied');
+    // ZERO proposal sends: every recorded chat call is a capability
+    // probe — the review was never transmitted to any route.
+    const chatCalls = fake.requests().filter((r) => r.url.includes('/chat/completions'));
+    expect(chatCalls.length).toBeGreaterThan(0);
+    for (const call of chatCalls) {
+      const body = call.body as { messages?: { content?: string }[] } | undefined;
+      expect(body?.messages?.[0]?.content).toBe('probe');
+    }
+  });
+
+  it('ends with the ACTIONABLE pause when the fallback target fails its OWN capability gate (F5-3 slice-3 review F1)', async () => {
+    // The endpoint offers the target, but the target's capability probe
+    // fails: it is denied on its OWN evidence (capability_denied) — the
+    // default's healthy headline checks never override the target's own
+    // gate.
+    const fake = await makeFake(reviewerResponse(), { models: ['fake-local', 'fake-alt'] });
+    saveSettings(fake.url, {
+      models: [
+        { alias: 'fake-local', classification: 'local', operatorConfirmedLocal: true },
+        { alias: 'fake-alt', classification: 'local', operatorConfirmedLocal: true },
+      ],
+      reviewerAlternatives: ['fake-alt'],
+    });
+    const candidate = seedReviewingRun();
+    const settings = loadProviderSettings(app)!;
+    const scheduleId = seedFallbackSchedule(settings, candidate);
+
+    // The capability probe against fake-alt fails (a 500 on ITS chat
+    // completions); discovery + the default's probes pass through.
+    const probeFailAlt: typeof fetch = async (url, init) => {
+      const body =
+        typeof init?.body === 'string' ? (JSON.parse(init.body) as { model?: string }) : undefined;
+      if (body?.model === 'fake-alt') {
+        return new Response('capability probe boom', { status: 500 });
+      }
+      return fetch(url, init);
+    };
+
+    const result = await processDueRetries(app, NOW_MS, {
+      ...DEPS,
+      probeDeps: { fetchImpl: probeFailAlt },
+    });
+
+    expect(result.outcomes[0]!.outcome).toBe('expired');
+    expect(getRetrySchedule(app, scheduleId)?.status).toBe('expired');
+    expect(getPendingRetrySchedule(app, runId, 'reviewer')).toBeUndefined();
+    expect(getRun(app, runId)?.state).toBe('paused');
+    expect(getRun(app, runId)?.resumeState).toBe('awaiting_plan_approval');
+    const issue = getOpenFlowIssue(app, runId, 'reviewer_outage');
+    expect(issue).toBeDefined();
+    expect(issue!.reason).toContain('fake-alt');
+    expect(issue!.reason).toContain('capability_denied');
+    // ZERO proposal sends: no recorded chat call carried the review.
+    const chatCalls = fake.requests().filter((r) => r.url.includes('/chat/completions'));
+    for (const call of chatCalls) {
+      const body = call.body as { messages?: { content?: string }[] } | undefined;
+      expect(body?.messages?.[0]?.content).toBe('probe');
+    }
+  });
+
+  it('ends with the ACTIONABLE pause when the fallback exhausts the route with a PERMANENT provider rejection (F5-3 slice-3 review F1)', async () => {
+    // The endpoint offers the target and its capability probes pass; the
+    // ROLE CALL observes a PERMANENT 401 rejection (provider_error). The
+    // fallback exhausts the available route -> the actionable pause.
+    const fake = await makeFake(reviewerResponse(), { models: ['fake-local', 'fake-alt'] });
+    saveSettings(fake.url, {
+      models: [
+        { alias: 'fake-local', classification: 'local', operatorConfirmedLocal: true },
+        { alias: 'fake-alt', classification: 'local', operatorConfirmedLocal: true },
+      ],
+      reviewerAlternatives: ['fake-alt'],
+    });
+    const candidate = seedReviewingRun();
+    const settings = loadProviderSettings(app)!;
+    const scheduleId = seedFallbackSchedule(settings, candidate);
+
+    // The role call against the fallback target observes a permanent 401;
+    // everything else passes through to the fake. The counter proves the
+    // proposal was sent EXACTLY ONCE (never re-sent after the rejection).
+    let fallbackCalls = 0;
+    const rejectAlt: typeof fetch = async (url, init) => {
+      const body =
+        typeof init?.body === 'string' ? (JSON.parse(init.body) as { model?: string }) : undefined;
+      if (body?.model === 'fake-alt') {
+        fallbackCalls += 1;
+        return new Response(JSON.stringify({ error: { message: 'unauthorized' } }), {
+          status: 401,
+        });
+      }
+      return fetch(url, init);
+    };
+
+    const result = await processDueRetries(app, NOW_MS, {
+      ...DEPS,
+      providerDeps: { fetchImpl: rejectAlt },
+    });
+
+    expect(result.outcomes[0]!.outcome).toBe('expired');
+    expect(getRetrySchedule(app, scheduleId)?.status).toBe('expired');
+    expect(getPendingRetrySchedule(app, runId, 'reviewer')).toBeUndefined();
+    expect(getRun(app, runId)?.state).toBe('paused');
+    expect(getRun(app, runId)?.resumeState).toBe('awaiting_plan_approval');
+    const issue = getOpenFlowIssue(app, runId, 'reviewer_outage');
+    expect(issue).toBeDefined();
+    expect(issue!.reason).toContain('fake-alt');
+    expect(issue!.reason).toContain('provider_error');
+    expect(fallbackCalls).toBe(1);
+  });
 });
 
 describe('dispatch integration — the initial dispatch chains its retryable outage (F5-3 slice 3)', () => {
@@ -2168,6 +2450,61 @@ describe('dispatch integration — the initial dispatch chains its retryable out
     // The scheduled event is recorded (auditable).
     const eventTypes = readEvents(app, { runId }).events.map((event) => event.type);
     expect(eventTypes).toContain('reviewer.retry.scheduled');
+  });
+
+  it('chained deadlines are ABSOLUTE — anchored at the first failure, never stretched by attempt duration (F5-3 slice-3 review F4)', async () => {
+    const fake = await makeFake(reviewerResponse());
+    saveSettings(fake.url);
+    seedReviewingRun();
+
+    // The chain-time clock IS the episode's window start (F4). It starts at
+    // NOW_MS and the test ADVANCES it to simulate attempt duration.
+    const T0 = NOW_MS;
+    let nowMs = T0;
+    const advancingNow = (): Date => new Date(nowMs);
+    const transient503: typeof fetch = async () =>
+      new Response(JSON.stringify({ error: { message: 'overloaded' } }), { status: 503 });
+
+    const first = await dispatchReviewerReviewWithOutageChain(
+      app,
+      runId,
+      {},
+      {
+        ...DEPS,
+        serviceInstance: 'test-instance',
+        now: advancingNow,
+        providerDeps: { fetchImpl: transient503 },
+      },
+    );
+    expect(first.status).toBe('failed');
+    const s1 = getPendingRetrySchedule(app, runId, 'reviewer');
+    expect(s1!.phase).toBe('retry');
+    expect(s1!.attemptNumber).toBe(2);
+    expect(s1!.nextAttemptAt).toBe(T0 + 5_000);
+    expect(s1!.windowStartAt).toBe(T0);
+
+    // Attempt duration stretches REAL time: the scheduler ticks 60s later
+    // (a slow attempt, a busy tick queue — whatever the cause). The
+    // re-dispatch observes the SAME transient 503 (the outage continues).
+    nowMs = T0 + 60_000;
+    await processDueRetries(app, nowMs, {
+      ...DEPS,
+      now: advancingNow,
+      providerDeps: { fetchImpl: transient503 },
+    });
+
+    // The chained deadline stays ABSOLUTE: attempt 3 is due at T0 + 15s
+    // (ADR 0008 anchors at the FIRST failure) — NEVER a gap-based
+    // T0 + 65s. The late row keeps its absolute deadline; the scheduler
+    // processes it on the next tick (already due).
+    const s2 = getPendingRetrySchedule(app, runId, 'reviewer');
+    expect(s2!.phase).toBe('retry');
+    expect(s2!.attemptNumber).toBe(3);
+    expect(s2!.nextAttemptAt).toBe(T0 + 15_000);
+    expect(s2!.windowStartAt).toBe(T0);
+    expect(s2!.status).toBe('scheduled');
+    expect(s1!.id).not.toBe(s2!.id);
+    expect(getRetrySchedule(app, s1!.id)!.status).toBe('settled');
   });
 
   it('chains the retry window when the probe fails reachability (probe_error — unreachable endpoint)', async () => {
