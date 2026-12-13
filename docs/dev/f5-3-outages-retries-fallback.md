@@ -907,3 +907,70 @@ infrastructure outages.
         revision (so repeated saves within one test work; the first save on a
         fresh DB still uses expectedRevision 0 — unchanged behavior).
 - [ ] Gates + reviewer request.
+
+### Round-1 review of slices 4+5 (request `83fdd5e4`, commit `26a82ea`) — REMEDIATION
+
+The reviewer **REVIEW_FAILED** slices 4+5 with **5×P2** (K1–K5). It CONFIRMED
+the D5 non-terminal cancellation + uncertain-invocation preservation are
+appropriate and accepted the existing permitted/forbidden-fallback + local-only
+suites. The five P2s + remediation status (same branch `feat/f5-0-baseline-contracts`):
+
+- **K5 — DONE (`e0355c8`).** The startup retry-resume log serialized the WHOLE
+  result (each redispatched outcome embedded the full `ReviewDispatchResult`:
+  the invocation's RAW reviewer result with findings + the run snapshot + probe
+  evidence). The log now carries operational COUNTS only. Regression: capture
+  the startup log via an injected pino logger for a resumed retry whose reviewer
+  result carries a fixture marker; RED-verified (the buggy log leaked the marker
+  + snapshot; the fix logs counts only). Also fixed two latent INVALID
+  reviewer-response fixtures the K5 regression exposed (the slice-5
+  `CHANGE_REQUESTED` used severity `major` — the enum is info/warning/error/
+  critical — plus a plural `evidenceRefs` key the strict finding schema rejects,
+  so that test passed on a validation failure rather than a real
+  changes_requested review; both fixtures are now schema-valid + the test
+  asserts the run advanced to `executing`).
+- **K4 (part 1) — DONE (`88902ec`).** The run-cancel route aborted the
+  in-flight reviewer call's `AbortController` INSIDE the cancellation
+  transaction; a stale `expectedStateVersion` 409 rolled the cancellation back
+  but the abort (a non-DB side effect) had already fired, killing a live call
+  whose cancellation was refused. Fix: `requestRunReviewerCancellation` only
+  REQUESTS the cancellation; the route aborts via the new
+  `abortActiveReviewerCallController` ONLY AFTER the transaction commits.
+  Regression: a gated REAL retry + the public run-cancel route with a STALE
+  version — RED-verified (the pre-fix code aborts the in-flight call despite the
+  rolled-back cancellation; the fix leaves it running). **K4 parts 2–3**
+  (claim-time schedule/run validation; concurrent cancellation as a per-row
+  terminal outcome) are assessed as substantially covered by the existing
+  scheduler (`settleAndChain` preserves a concurrently cancelled row terminal) +
+  the D5 cancellation-during-call suites — to be confirmed in the re-review.
+- **K1 — DONE (`ed39faf`).** The headline: the ONLY production caller ran a
+  SINGLE startup pass — retries did NOT run during normal uptime. Fix:
+  `createRetryScheduler` — a lifecycle-managed scheduler (awaited startup pass +
+  periodic interval, SERIALIZED passes, `stop()` on server close, unref'd
+  interval, controllable `tick()` wakeup, `onError` never crashes it).
+  `createServer` starts it (awaited) + stops it on close; the K5 summary log
+  moved into `onPass`. Regressions (`tests/integration/retry-scheduler.test.ts`):
+  a NOT-YET-DUE row in a FILE-BACKED database CLOSED + REOPENED (real
+  persistence across restart) is left `scheduled` by the startup pass, then
+  processed once the clock passes its due time; `stop()` halts it.
+- **K2 — OPEN.** Recovery does not reconcile the EXACT retry invocation: the
+  schedule stores only `failedInvocationId` (the PRECEDING attempt), so the
+  checkpoint labels the run's CURRENT non-terminal invocation as the retry (a
+  different manual invocation can be misattributed; a retry that already
+  committed a terminal failure before the settlement failure is missed).
+  Required: persist a schedule→retry-invocation link atomically with the claim
+  (likely a v25 migration); recovery uses that link for terminal evidence +
+  unresolved barrier ownership; missing/legacy evidence recorded conservatively.
+  Tests: a real retry driven to a fully observed response + an injected
+  settlement/chain failure + restart → recovery identifies that exact
+  invocation, no further provider send; separately an unrelated active
+  invocation + a linked non-terminal invocation (barrier not weakened).
+- **K3 — OPEN.** Startup treats EVERY `dispatched` schedule row as stranded
+  without checking the owner is still running (a second instance could expire a
+  live retry). Required: durable ownership / a fenced exclusivity rule, re-read
+  under the recovery transaction.
+- Gates at the current remediation head (`ed39faf`): vitest **1662 passed |
+  1 skipped (76 files)**; tsc + eslint `--max-warnings 0` + prettier clean.
+  (Full `npm run test:coverage` + Playwright e2e run at the FINAL remediation
+  head before the round-8 review request.)
+- [ ] K2 + K3 + K4 parts 2/3 confirmation, then the full gate battery + the
+  round-8 review request.
