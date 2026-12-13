@@ -36,6 +36,7 @@ import {
   type ReviewRecord,
 } from '../proposals/store.js';
 import {
+  findModelRoute,
   loadProviderSettings,
   resolveModelRouteForRole,
   type ProviderRole,
@@ -102,6 +103,17 @@ export interface ClaimReviewerInvocationInput {
   operatorConfirmedLocal: boolean;
   settingsRevision: number;
   serviceInstance: string;
+  /**
+   * F5-3 slice 3 (route-targeted fallback): the claim binds this EXPLICIT
+   * target route (the fallback schedule's recorded alternative) instead of
+   * the role-resolved route. The expected-binding validation below checks
+   * the TARGET against the CURRENT settings under this same write
+   * transaction (still configured + identity unchanged) — never the
+   * role-resolved default route (which would refuse every legitimate
+   * fallback). Absent for role-route claims (manual dispatch + same-route
+   * retry).
+   */
+  targetRouteAlias?: string;
   /**
    * Round-2 P1 (request d1347051): the retry re-dispatch's EXPECTED binding
    * — the schedule's claim-time settings revision, resolved reviewer route
@@ -252,20 +264,50 @@ function claimInternal(
           `the provider settings drifted before the retry claim (expected revision ${String(expected.settingsRevision)}, current ${String(currentSettings.revision)}) — the retry is refused, never re-targeted onto changed settings`,
         );
       }
-      let currentRoute: { alias: string };
-      try {
-        // The claim's role is the reviewer role (F5-1 reviewer dispatch);
-        // the expected binding is the reviewer route binding.
-        currentRoute = resolveModelRouteForRole(currentSettings, input.role as ProviderRole);
-      } catch (error) {
-        throw new ReviewerRetryBindingError(
-          `the reviewer route no longer resolves under the current settings before the retry claim (expected ${expected.routeAlias}): ${error instanceof Error ? error.message : String(error)}`,
-        );
-      }
-      if (currentRoute.alias !== expected.routeAlias) {
-        throw new ReviewerRetryBindingError(
-          `the reviewer route changed before the retry claim (expected ${expected.routeAlias}, current ${currentRoute.alias}) — the retry is refused, never re-targeted onto a changed destination`,
-        );
+      if (input.targetRouteAlias !== undefined) {
+        // F5-3 slice 3 (route-targeted fallback): the claim binds the
+        // schedule's recorded TARGET route — validate the expected binding
+        // and the target against the CURRENT settings under THIS write
+        // transaction (the role-resolved default route is irrelevant here;
+        // checking it would refuse every legitimate fallback).
+        if (expected.routeAlias !== input.targetRouteAlias) {
+          throw new ReviewerRetryBindingError(
+            `the expected binding (route ${expected.routeAlias}) does not name the targeted fallback route (${input.targetRouteAlias}) — the claim's target and the expected binding must agree`,
+          );
+        }
+        const target = findModelRoute(currentSettings, input.targetRouteAlias);
+        if (target === undefined) {
+          throw new ReviewerRetryBindingError(
+            `the targeted fallback route (${input.targetRouteAlias}) is no longer a configured alias under the current settings — the fallback is refused, never re-targeted onto another route`,
+          );
+        }
+        if (
+          target.classification !== input.routeClassification ||
+          target.operatorConfirmedLocal !== input.operatorConfirmedLocal
+        ) {
+          // Same-revision hand-edited drift: the target's CURRENT identity
+          // (under the write lock) must match the claimed one — never claim
+          // onto a changed destination.
+          throw new ReviewerRetryBindingError(
+            `the targeted fallback route drifted before the retry claim (alias ${input.targetRouteAlias}: classified ${target.classification}/operator-confirmed ${String(target.operatorConfirmedLocal)}, claimed ${input.routeClassification}/${String(input.operatorConfirmedLocal)}) — the retry is refused, never claimed onto a changed destination`,
+          );
+        }
+      } else {
+        let currentRoute: { alias: string };
+        try {
+          // The claim's role is the reviewer role (F5-1 reviewer dispatch);
+          // the expected binding is the reviewer route binding.
+          currentRoute = resolveModelRouteForRole(currentSettings, input.role as ProviderRole);
+        } catch (error) {
+          throw new ReviewerRetryBindingError(
+            `the reviewer route no longer resolves under the current settings before the retry claim (expected ${expected.routeAlias}): ${error instanceof Error ? error.message : String(error)}`,
+          );
+        }
+        if (currentRoute.alias !== expected.routeAlias) {
+          throw new ReviewerRetryBindingError(
+            `the reviewer route changed before the retry claim (expected ${expected.routeAlias}, current ${currentRoute.alias}) — the retry is refused, never re-targeted onto a changed destination`,
+          );
+        }
       }
       const currentProposals = listProposals(app, { runId: input.runId });
       const currentCandidate = currentProposals[currentProposals.length - 1];

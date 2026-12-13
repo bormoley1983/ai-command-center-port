@@ -413,15 +413,25 @@ export interface LocalOnlyEvaluation {
 }
 
 /**
- * Local-only routing policy: the resolved alias must be classified
- * `local` AND operator-confirmed; unknown/cloud are prohibited (spec).
- * The caller turns a denial into localOnlyDenialError (typed 403).
+ * F5-3 slice 3 (route-targeted fallback): the configured model route for
+ * an EXPLICIT alias, or undefined when the settings no longer offer it.
+ * The fallback re-dispatch targets the schedule's recorded alternative —
+ * this is the lookup its policy recheck (and the claim/call backstops)
+ * perform; an alias the settings dropped is NOT found (impermissible —
+ * never re-targeted onto another route).
  */
-export function evaluateLocalOnlyRoute(
-  settings: ProviderSettings,
-  role: ProviderRole,
-): LocalOnlyEvaluation {
-  const model = resolveModelRouteForRole(settings, role);
+export function findModelRoute(settings: ProviderSettings, alias: string): ModelRoute | undefined {
+  return settings.models.find((model) => model.alias === alias);
+}
+
+/**
+ * Local-only routing policy for an EXPLICIT model route: the alias must
+ * be classified `local` AND operator-confirmed; unknown/cloud are
+ * prohibited (spec). The caller turns a denial into a typed refusal.
+ * The role-based evaluation below resolves the role route and defers to
+ * this same check (one policy, two entry points).
+ */
+export function evaluateLocalOnlyModel(model: ModelRoute): LocalOnlyEvaluation {
   if (model.classification !== 'local') {
     return {
       allowed: false,
@@ -439,4 +449,16 @@ export function evaluateLocalOnlyRoute(
     };
   }
   return { allowed: true, alias: model.alias, classification: model.classification };
+}
+
+/**
+ * Local-only routing policy: the resolved alias must be classified
+ * `local` AND operator-confirmed; unknown/cloud are prohibited (spec).
+ * The caller turns a denial into localOnlyDenialError (typed 403).
+ */
+export function evaluateLocalOnlyRoute(
+  settings: ProviderSettings,
+  role: ProviderRole,
+): LocalOnlyEvaluation {
+  return evaluateLocalOnlyModel(resolveModelRouteForRole(settings, role));
 }

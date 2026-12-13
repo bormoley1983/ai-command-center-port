@@ -51,13 +51,17 @@ import { proposeWriteTool, type ToolDispatchContext } from '../../src/server/wor
 import { createPathGuard } from '../../src/server/workspace/path-guard.js';
 import { listReviews } from '../../src/server/proposals/store.js';
 import { readEvents } from '../../src/server/board/events.js';
-import { saveProviderSettings } from '../../src/server/provider/settings.js';
+import {
+  LITELLM_KEY_ENV_NAME,
+  loadProviderSettings,
+  saveProviderSettings,
+} from '../../src/server/provider/settings.js';
 import { startLitellmFake, type LitellmFake } from '../../src/server/provider/fake.js';
-import { LITELLM_KEY_ENV_NAME } from '../../src/server/provider/settings.js';
 import {
   abandonUncertainReviewerReview,
   cancelActiveReviewerReview,
   dispatchReviewerReview,
+  type ReviewDispatchInput,
 } from '../../src/server/review/dispatch.js';
 import {
   claimReviewerInvocation,
@@ -113,7 +117,7 @@ function basePlan(): PlanRevisionInput {
 
 async function makeFake(
   responseText: string,
-  options: { missingCapabilities?: boolean; latencyMs?: number } = {},
+  options: { missingCapabilities?: boolean; latencyMs?: number; models?: string[] } = {},
 ): Promise<LitellmFake> {
   const fake = await startLitellmFake({ responseText, ...options });
   liveFakes.push(fake);
@@ -4252,5 +4256,183 @@ describe('P2 round 6 — the byte bound is enforced during consumption', () => {
         provider.close((error) => (error === undefined ? resolve() : reject(error)));
       });
     }
+  });
+});
+
+// --- F5-3 slice 3: route-targeted fallback dispatch -------------------------
+// The FALLBACK re-dispatch binds the schedule's recorded target route: the
+// phase-1 gates recheck it (configured alias + local-only), the claim binds
+// it, the probe capability-verifies the target's OWN alias, the
+// revalidation + the role call target it. An impermissible target is the
+// DISCRIMINATED typed refusal (the scheduler settles+pauses it) — never a
+// silent re-target onto another route.
+describe('route-targeted fallback dispatch (F5-3 slice 3)', () => {
+  function saveTargetedSettings(
+    endpoint: string,
+    models: Array<{
+      alias: string;
+      classification: 'local' | 'cloud' | 'unknown';
+      operatorConfirmedLocal: boolean;
+    }> = [
+      { alias: 'fake-local', classification: 'local', operatorConfirmedLocal: true },
+      { alias: 'fake-alt', classification: 'local', operatorConfirmedLocal: true },
+    ],
+  ): ReturnType<typeof saveProviderSettings> {
+    return saveProviderSettings(
+      app,
+      {
+        endpoint,
+        defaultModel: 'fake-local',
+        models,
+        roleOverrides: {},
+        reviewerAlternatives: models.filter((m) => m.alias !== 'fake-local').map((m) => m.alias),
+      },
+      0,
+      DEPS,
+    );
+  }
+
+  function targetedInput(
+    candidate: { proposalId: string; proposalDigest: string; planRevisionId: number },
+    over: Partial<ReviewDispatchInput> = {},
+  ): ReviewDispatchInput {
+    return {
+      targetRouteAlias: 'fake-alt',
+      expectedBinding: {
+        settingsRevision: loadProviderSettings(app)!.revision,
+        routeAlias: 'fake-alt',
+        proposalId: candidate.proposalId,
+        proposalDigest: candidate.proposalDigest,
+        planRevisionId: candidate.planRevisionId,
+      },
+      ...over,
+    };
+  }
+
+  it('dispatches a PERMITTED fallback on the target route (claim + call + review)', async () => {
+    const fake = await makeFake(reviewerResponse(), { models: ['fake-local', 'fake-alt'] });
+    saveTargetedSettings(fake.url);
+    const candidate = seedReviewingRun();
+
+    const result = await dispatchReviewerReview(app, runId, targetedInput(candidate), DEPS);
+
+    expect(result.status).toBe('completed');
+    expect(result.applied).toBe(true);
+    expect(result.invocation.routeAlias).toBe('fake-alt');
+    expect(result.invocation.routeModel).toBe('fake-alt');
+    // The reviewer call targeted the fallback alias ITSELF.
+    const calls = fake
+      .requests()
+      .filter((r) => r.url.includes('/chat/completions'))
+      .map((r) => (r.body as { model?: string }).model);
+    expect(calls).toContain('fake-alt');
+    expect(getRun(app, runId)?.state).toBe('awaiting_acceptance');
+  });
+
+  it('refuses a fallback whose target is no longer configured — typed refusal, no claim', async () => {
+    const fake = await makeFake(reviewerResponse(), { models: ['fake-local'] });
+    saveTargetedSettings(fake.url);
+    // A legitimate settings save REMOVES the alternative (revision bumps).
+    saveProviderSettings(
+      app,
+      {
+        endpoint: fake.url,
+        defaultModel: 'fake-local',
+        models: [{ alias: 'fake-local', classification: 'local', operatorConfirmedLocal: true }],
+        roleOverrides: {},
+        reviewerAlternatives: [],
+      },
+      1,
+      DEPS,
+    );
+    const candidate = seedReviewingRun();
+
+    await expectStatus(
+      () => dispatchReviewerReview(app, runId, targetedInput(candidate), DEPS),
+      409,
+      'no longer a configured alias',
+    );
+    expect(listReviewerInvocations(app, { runId })).toHaveLength(0);
+    expect(reviewerCallBodies(fake)).toHaveLength(0);
+    expect(getRun(app, runId)?.state).toBe('reviewing');
+  });
+
+  it('refuses a LOCAL-ONLY fallback onto a CLOUD target — typed refusal, never re-targeted', async () => {
+    const fake = await makeFake(reviewerResponse(), { models: ['fake-local', 'fake-alt'] });
+    saveTargetedSettings(fake.url, [
+      { alias: 'fake-local', classification: 'local', operatorConfirmedLocal: true },
+      { alias: 'fake-alt', classification: 'cloud', operatorConfirmedLocal: false },
+    ]);
+    const candidate = seedReviewingRun();
+
+    await expectStatus(
+      () => dispatchReviewerReview(app, runId, targetedInput(candidate, { localOnly: true }), DEPS),
+      409,
+      'local-only reviewer route is no longer permitted',
+    );
+    expect(listReviewerInvocations(app, { runId })).toHaveLength(0);
+    expect(reviewerCallBodies(fake)).toHaveLength(0);
+  });
+
+  it('fails the fallback CLOSED when the endpoint does not offer the target (capability_denied)', async () => {
+    // The target IS configured, but the endpoint does not serve it: the
+    // target's OWN probe evidence refuses it (never the default model's
+    // headline results).
+    const fake = await makeFake(reviewerResponse(), { models: ['fake-local'] });
+    saveTargetedSettings(fake.url);
+    const candidate = seedReviewingRun();
+
+    const result = await dispatchReviewerReview(app, runId, targetedInput(candidate), DEPS);
+
+    expect(result.status).toBe('failed');
+    expect(result.applied).toBe(false);
+    expect(result.failureCode).toBe('capability_denied');
+    expect(result.invocation.routeAlias).toBe('fake-alt');
+    expect(reviewerCallBodies(fake)).toHaveLength(0);
+    expect(getRun(app, runId)?.state).toBe('reviewing');
+  });
+
+  it('revalidates the TARGET before transmission (removed at the same revision during the probe: settings_drifted)', async () => {
+    const fake = await makeFake(reviewerResponse(), {
+      models: ['fake-local', 'fake-alt'],
+      latencyMs: 600,
+    });
+    saveTargetedSettings(fake.url);
+    const candidate = seedReviewingRun();
+
+    const dispatchPromise = dispatchReviewerReview(app, runId, targetedInput(candidate), DEPS);
+    await waitForClaim(runId);
+    // Hand-edited drift: the SAME revision, but the target is no longer
+    // configured — the pre-transmission revalidation of the BOUND route
+    // refuses before anything is sent.
+    app
+      .statement('UPDATE provider_settings SET models_json = ? WHERE id = 1')
+      .run(
+        JSON.stringify([
+          { alias: 'fake-local', classification: 'local', operatorConfirmedLocal: true },
+        ]),
+      );
+
+    const result = await dispatchPromise;
+    expect(result.status).toBe('failed');
+    expect(result.invocation.failureCode).toBe('settings_drifted');
+    expect(result.invocation.failureReason).toContain('fake-alt');
+    expect(reviewerCallBodies(fake)).toHaveLength(0);
+    expect(getRun(app, runId)?.state).toBe('reviewing');
+  });
+
+  it('refuses a route-targeted dispatch without an expected binding (caller error)', async () => {
+    const fake = await makeFake(reviewerResponse(), { models: ['fake-local'] });
+    saveTargetedSettings(fake.url, [
+      { alias: 'fake-local', classification: 'local', operatorConfirmedLocal: true },
+    ]);
+    seedReviewingRun();
+
+    await expectStatus(
+      () => dispatchReviewerReview(app, runId, { targetRouteAlias: 'removed-alt' }, DEPS),
+      400,
+      'not a configured alias',
+    );
+    expect(listReviewerInvocations(app, { runId })).toHaveLength(0);
   });
 });

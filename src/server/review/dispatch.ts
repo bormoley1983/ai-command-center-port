@@ -84,9 +84,12 @@ import {
 } from '../proposals/store.js';
 import { ensureOpenFlowIssue } from './flow-issues.js';
 import {
+  evaluateLocalOnlyModel,
+  evaluateLocalOnlyRoute,
+  findModelRoute,
   loadProviderSettings,
   resolveModelRouteForRole,
-  evaluateLocalOnlyRoute,
+  type ModelRoute,
   type ProviderSettings,
 } from '../provider/settings.js';
 import { localOnlyDenialError, providerNotConfiguredError } from '../provider/errors.js';
@@ -144,6 +147,19 @@ export interface ReviewDispatchDeps extends ReviewerInvocationDeps {
 export interface ReviewDispatchInput {
   /** Local-only task: the resolved reviewer route must be operator-confirmed local. */
   localOnly?: boolean;
+  /**
+   * F5-3 slice 3 (route-targeted fallback): the FALLBACK schedule's
+   * recorded target route — the claim binds THIS configured alias (its
+   * policy recheck runs at the phase-1 gates, before any claim) instead
+   * of the role-resolved reviewer route, the probe capability-verifies
+   * the target's OWN alias, the transmission revalidation and the role
+   * call target it as well, and the claim's expected-binding validation
+   * checks the target under its own write transaction. Scheduler-only: a
+   * route-targeted dispatch always carries the expected binding. Absent
+   * for a manual dispatch and a same-route retry (the dispatch targets
+   * the current resolved reviewer route).
+   */
+  targetRouteAlias?: string;
   /**
    * Round-2 P1 (request d1347051): the retry re-dispatch's EXPECTED binding
    * — the schedule's claim-time settings revision, resolved reviewer route
@@ -792,6 +808,7 @@ function revalidateSettingsForDispatch(
   app: AppDatabase,
   invocation: ReviewerInvocationRecord,
   localOnly: boolean,
+  targetRouteAlias?: string,
 ): SettingsRevalidation {
   const fresh = loadProviderSettings(app);
   if (fresh === null) {
@@ -811,6 +828,47 @@ function revalidateSettingsForDispatch(
         `(revision ${String(invocation.settingsRevision)} -> ${String(fresh.revision)}) — ` +
         'nothing is transmitted or applied on stale settings',
     };
+  }
+  if (targetRouteAlias !== undefined) {
+    // F5-3 slice 3 (route-targeted fallback): the invocation is bound to
+    // the TARGET alias — revalidate the TARGET (still offered + identity
+    // unchanged + local-only where requested), never the role-resolved
+    // default route (which is not this invocation's bound route).
+    const freshTarget = findModelRoute(fresh, targetRouteAlias);
+    if (freshTarget === undefined) {
+      return {
+        ok: false,
+        code: 'settings_drifted',
+        reason:
+          `the bound reviewer route (${targetRouteAlias}) is no longer a configured alias under ` +
+          'the current settings — nothing is transmitted or applied on stale settings',
+      };
+    }
+    if (
+      freshTarget.classification !== invocation.routeClassification ||
+      freshTarget.operatorConfirmedLocal !== invocation.operatorConfirmedLocal
+    ) {
+      return {
+        ok: false,
+        code: 'settings_drifted',
+        reason:
+          `the bound reviewer route drifted during the invocation (alias ${targetRouteAlias}: ` +
+          `classified ${freshTarget.classification}/operator-confirmed ${String(freshTarget.operatorConfirmedLocal)}, ` +
+          `claimed ${invocation.routeClassification}/${String(invocation.operatorConfirmedLocal)}) — ` +
+          'nothing is transmitted or applied on stale settings',
+      };
+    }
+    if (localOnly === true) {
+      const evaluation = evaluateLocalOnlyModel(freshTarget);
+      if (!evaluation.allowed) {
+        return {
+          ok: false,
+          code: 'policy_revoked',
+          reason: `the local-only policy no longer allows the bound reviewer route: ${evaluation.reason ?? 'denied'}`,
+        };
+      }
+    }
+    return { ok: true, settings: fresh };
   }
   let freshRoute;
   try {
@@ -899,6 +957,79 @@ function buildProbeEvidence(
 }
 
 /**
+ * F5-3 slice 3 (route-targeted fallback): resolve the targeted dispatch's
+ * route. The target must STILL be a configured alias under the CURRENT
+ * settings — a removed target is the DISCRIMINATED typed refusal for an
+ * expected-binding retry (the scheduler's batch guard settles the row AND
+ * pauses actionably — an impermissible fallback never ends silently), and
+ * a caller error for a dispatch without an expected binding (a
+ * route-targeted dispatch always carries one). Fail closed: never
+ * re-targeted onto another route.
+ */
+function resolveTargetRouteForDispatch(
+  settings: ProviderSettings,
+  targetRouteAlias: string,
+  hasExpectedBinding: boolean,
+): ModelRoute {
+  const target = findModelRoute(settings, targetRouteAlias);
+  if (target === undefined) {
+    if (hasExpectedBinding) {
+      throw new ReviewerRetryBindingError(
+        `the targeted fallback route (${targetRouteAlias}) is no longer a configured alias under the current settings — the fallback is refused, never re-targeted onto another route`,
+      );
+    }
+    throw invalidRunInputError(
+      `the targeted fallback route (${targetRouteAlias}) is not a configured alias — a route-targeted dispatch requires an expected binding`,
+    );
+  }
+  return target;
+}
+
+/**
+ * F5-3 slice 3 (route-targeted fallback): the synthesized reviewer gate
+ * for a targeted dispatch — the target alias's OWN probe evidence (never
+ * the default model's headline). Permitted only when the endpoint offers
+ * the target AND both of its capability probes succeeded (the same
+ * fail-closed rule a role gate applies to an override alias).
+ */
+function targetGateFromReport(
+  report: ProbeReport,
+  targetRouteAlias: string,
+  route: ModelRoute,
+): ProbeRoleGate {
+  const evidence = report.extraAliasGates.find((gate) => gate.alias === targetRouteAlias);
+  const caps = evidence?.capabilities;
+  const capabilitiesSupported =
+    caps?.toolCalling.status === 'supported' && caps?.structuredOutput.status === 'supported';
+  const aliasAvailable = evidence?.aliasAvailable ?? false;
+  const permitted = aliasAvailable && capabilitiesSupported;
+  const evaluation = evaluateLocalOnlyModel(route);
+  const denialReason =
+    permitted === false
+      ? aliasAvailable === false
+        ? `alias ${targetRouteAlias} is not offered by the endpoint`
+        : 'a provider check did not succeed'
+      : undefined;
+  return {
+    role: 'reviewer',
+    alias: targetRouteAlias,
+    classification: route.classification,
+    aliasAvailable,
+    localOnlyAllowed: evaluation.allowed,
+    permitted,
+    ...(denialReason === undefined ? {} : { denialReason }),
+    ...(caps === undefined
+      ? {}
+      : {
+          aliasCapabilities: {
+            toolCalling: caps.toolCalling,
+            structuredOutput: caps.structuredOutput,
+          },
+        }),
+  };
+}
+
+/**
  * Dispatch ONE service-owned reviewer invocation for the run's current
  * candidate proposal. See the module header for the flow and the
  * fail-closed guarantees.
@@ -943,9 +1074,23 @@ export async function dispatchReviewerReview(
     }
     throw providerNotConfiguredError();
   }
-  const route = resolveModelRouteForRole(settings, 'reviewer');
+  // F5-3 slice 3 (route-targeted fallback): the targeted dispatch binds the
+  // schedule's recorded route — its policy recheck (still a configured
+  // alias) runs HERE, before any claim (a denial consumes nothing). A
+  // role-route dispatch resolves the current reviewer route (unchanged).
+  const route =
+    input.targetRouteAlias === undefined
+      ? resolveModelRouteForRole(settings, 'reviewer')
+      : resolveTargetRouteForDispatch(
+          settings,
+          input.targetRouteAlias,
+          input.expectedBinding !== undefined,
+        );
   if (input.localOnly === true) {
-    const evaluation = evaluateLocalOnlyRoute(settings, 'reviewer');
+    // The local-only policy applies to the BOUND route (the role-resolved
+    // reviewer route, or the fallback target) — one model-level check
+    // covers both.
+    const evaluation = evaluateLocalOnlyModel(route);
     if (!evaluation.allowed) {
       // Round-4 P2 (request 101200a7): for an EXPECTED-BINDING retry, a
       // local-only denial at this EARLY gate (the reviewer route moved to a
@@ -981,6 +1126,7 @@ export async function dispatchReviewerReview(
       operatorConfirmedLocal: route.operatorConfirmedLocal,
       settingsRevision: settings.revision,
       serviceInstance: deps.serviceInstance ?? `service-${String(process.pid)}`,
+      ...(input.targetRouteAlias === undefined ? {} : { targetRouteAlias: input.targetRouteAlias }),
       ...(input.expectedBinding === undefined ? {} : { expectedBinding: input.expectedBinding }),
     },
     deps,
@@ -993,7 +1139,14 @@ export async function dispatchReviewerReview(
   // RECORDED on the invocation (auditable denial).
   let report: ProbeReport;
   try {
-    report = await probeProvider(settings, deps.probeDeps ?? {});
+    // F5-3 slice 3: a route-targeted dispatch capability-probes the
+    // TARGET's OWN alias (the extra alias) — the role gate reflects the
+    // default route, which is never the fallback's capability evidence.
+    report = await probeProvider(
+      settings,
+      deps.probeDeps ?? {},
+      input.targetRouteAlias === undefined ? {} : { extraAliases: [input.targetRouteAlias] },
+    );
   } catch (error) {
     const reason = error instanceof Error ? error.message : String(error);
     // P1-2: the invocation may have lapsed during the probe — a terminal
@@ -1051,7 +1204,16 @@ export async function dispatchReviewerReview(
     };
   }
 
-  const roleGate = report.roles.find((gate) => gate.role === 'reviewer');
+  // F5-3 slice 3: a route-targeted dispatch gates on the TARGET's OWN
+  // probe evidence (availability + capabilities) — the role gate reflects
+  // the default route, which is never the fallback's capability evidence
+  // (the gap-8 rule). The denial classification below (probe_error vs
+  // provider_error vs capability_denied) is unchanged: it reads the
+  // headline checks, which are endpoint-level facts.
+  const roleGate =
+    input.targetRouteAlias === undefined
+      ? report.roles.find((gate) => gate.role === 'reviewer')
+      : targetGateFromReport(report, input.targetRouteAlias, route);
   // Auditable probe-evidence snapshot (persisted with the terminal state —
   // completion OR recorded denial). P2-4: the capability evidence is the
   // REVIEWER ALIAS's own probe results (roleGate.aliasCapabilities); the
@@ -1114,7 +1276,12 @@ export async function dispatchReviewerReview(
   // P1-3: revalidate the AUTHORITATIVE settings immediately before
   // transmission — the probe awaited external time; settings/policy drift
   // during the wait must stop the transmission (fail closed, recorded).
-  const transmission = revalidateSettingsForDispatch(app, invocation, input.localOnly === true);
+  const transmission = revalidateSettingsForDispatch(
+    app,
+    invocation,
+    input.localOnly === true,
+    input.targetRouteAlias,
+  );
   if (!transmission.ok) {
     const failed = failReviewerInvocation(
       app,
@@ -1193,6 +1360,12 @@ export async function dispatchReviewerReview(
         ],
         jsonMode: true,
         ...(input.localOnly === true ? { localOnly: true } : {}),
+        // F5-3 slice 3: a route-targeted dispatch calls the TARGET alias
+        // itself (the claim's bound route) — the transport's local-only
+        // backstop + configured-alias check apply to the target.
+        ...(input.targetRouteAlias === undefined
+          ? {}
+          : { targetRouteAlias: input.targetRouteAlias }),
       },
       { ...(deps.providerDeps ?? {}), signal: controller.signal },
     );
@@ -1336,7 +1509,12 @@ export async function dispatchReviewerReview(
     // P1-3: revalidate the settings/policy BEFORE applying the result —
     // the role call awaited external time; drift during the call must not
     // confer acceptance on stale settings.
-    const applyGate = revalidateSettingsForDispatch(app, invocation, input.localOnly === true);
+    const applyGate = revalidateSettingsForDispatch(
+      app,
+      invocation,
+      input.localOnly === true,
+      input.targetRouteAlias,
+    );
     if (!applyGate.ok) {
       const failed = failReviewerInvocation(
         app,

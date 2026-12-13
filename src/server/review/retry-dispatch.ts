@@ -45,16 +45,19 @@
  *   (same-route retry — the dispatch targets the current reviewer route),
  *   settles the schedule with the outcome and chains the next attempt.
  *
- * ROUTE-TARGETED FALLBACK (the next step): `dispatchReviewerReview` targets
- * the CURRENT resolved reviewer route, so a same-route RETRY re-dispatches
- * through it directly. A FALLBACK to an alternative `reviewerAlternatives`
- * route needs route-targeted dispatch (a `targetRoute` extension on the
- * dispatch input / `callRole`). The fallback SCHEDULE is created durably
- * here (the chain is persisted + restart-safe); its route-targeted
- * re-dispatch is the separate, focused change that follows. `processDueRetries`
- * therefore processes the due RETRY schedules this slice and leaves a due
- * FALLBACK schedule pending (never silently mis-dispatched to the wrong
- * route) for the route-targeting step.
+ * ROUTE-TARGETED FALLBACK (F5-3 slice 3 — implemented): a FALLBACK
+ * re-dispatch binds the schedule's RECORDED target route through the
+ * dispatch's `targetRouteAlias` extension — the phase-1 gates recheck the
+ * target (still a configured alias + the local-only policy), the claim
+ * binds it (its expected-binding validation checks the TARGET under its
+ * own write transaction), the probe capability-verifies the target's OWN
+ * alias, the transmission/apply revalidations and the role call target it
+ * too. A same-route RETRY re-dispatches through the current resolved
+ * reviewer route directly (the preflight revision recheck + the claim's
+ * binding validation guarantee it is still the bound route). An
+ * impermissible fallback target is the DISCRIMINATED typed refusal the
+ * batch guard settles AND pauses actionably (D4) — the service NEVER
+ * silently switches destination.
  *
  * Fail-closed rules (ADR 0008 + the F5-1 dispatch contract):
  * - a schedule whose run left `reviewing` settles `expired` (the run moved
@@ -147,8 +150,7 @@ export type OutageChainResult =
 /** The per-schedule outcome of one `processDueRetries` pass. */
 export type ProcessDueRetryOutcome =
   | { scheduleId: number; outcome: 'redispatched'; dispatch: ReviewDispatchResult }
-  | { scheduleId: number; outcome: 'expired'; reason: string }
-  | { scheduleId: number; outcome: 'pending-route-targeting' };
+  | { scheduleId: number; outcome: 'expired'; reason: string };
 
 export interface ProcessDueRetriesResult {
   /** The due schedules considered this pass. */
@@ -399,14 +401,16 @@ function settleAndPauseForDrift(
 
 /**
  * The SCHEDULER CORE: process the DUE retry schedules (the fake clock
- * drives `nowMs`). For each due RETRY schedule: recheck the run state +
+ * drives `nowMs`). For each due schedule: recheck the run state +
  * proposal identity + route policy, claim the schedule, re-dispatch the
- * reviewer through the existing F5-1 `dispatchReviewerReview` (same-route
- * retry), settle the schedule with the outcome and chain the next attempt.
+ * reviewer through the existing F5-1 `dispatchReviewerReview` (a same-route
+ * RETRY rides the current resolved reviewer route; a FALLBACK binds the
+ * schedule's recorded target route via `targetRouteAlias`), settle the
+ * schedule with the outcome and chain the next attempt.
  *
- * A due FALLBACK schedule is left PENDING this slice (its route-targeted
- * re-dispatch is the separate, focused change that follows) — it is never
- * silently mis-dispatched to the wrong (current) route.
+ * An impermissible fallback target (removed / local-only-denied) is the
+ * DISCRIMINATED typed refusal the batch guard settles AND pauses
+ * actionably — never a silent re-target, never a silent outage end.
  *
  * Round-1 P2-1: one schedule's pre-transmission dispatch rejection settles
  * that row and the BATCH CONTINUES — an expected typed conflict never
@@ -508,11 +512,6 @@ async function processOneDueRetry(
   deps: ProcessDueRetriesDeps,
 ): Promise<ProcessDueRetryOutcome> {
   const { runId } = schedule;
-  // A FALLBACK schedule needs route-targeted dispatch (the next step) —
-  // leave it pending rather than mis-dispatch it to the current route.
-  if (schedule.phase === 'fallback') {
-    return { scheduleId: schedule.id, outcome: 'pending-route-targeting' };
-  }
   // Claim the schedule FIRST (scheduled -> dispatched, atomic). The claim is
   // the single entry: a concurrent pass finds the row no longer 'scheduled'
   // and the claim is refused -> skip (never double-dispatch). Claiming first
@@ -606,6 +605,18 @@ async function processOneDueRetry(
     runId,
     {
       ...(schedule.localOnly ? { localOnly: true } : {}),
+      // F5-3 slice 3 (route-targeted fallback): a FALLBACK re-dispatch
+      // binds the schedule's RECORDED target route (never the current
+      // resolved reviewer route — a silent re-target). The dispatch's
+      // phase-1 gates recheck the target (configured alias + local-only),
+      // its claim binds it, its probe capability-verifies the target's
+      // OWN alias, and its revalidation + role call target it; an
+      // impermissible target is the DISCRIMINATED typed refusal the batch
+      // guard settles AND pauses actionably (D4 — never a silent switch).
+      // A same-route RETRY rides the current resolved reviewer route
+      // (the preflight revision recheck + the claim's binding validation
+      // guarantee it is still the bound route).
+      ...(schedule.phase === 'fallback' ? { targetRouteAlias: schedule.routeAlias } : {}),
       expectedBinding: {
         settingsRevision: schedule.settingsRevision,
         routeAlias: schedule.routeAlias,

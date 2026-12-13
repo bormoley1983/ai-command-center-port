@@ -30,7 +30,9 @@
 import { z } from 'zod';
 import {
   PROVIDER_ROLES,
+  evaluateLocalOnlyModel,
   evaluateLocalOnlyRoute,
+  findModelRoute,
   litellmApiKeyFromEnv,
   resolveModelRouteForRole,
   type ProviderRole,
@@ -65,6 +67,14 @@ export interface RoleCallRequest {
   jsonMode?: boolean;
   /** Local-only task: the resolved route must be operator-confirmed local. */
   localOnly?: boolean;
+  /**
+   * F5-3 slice 3 (route-targeted fallback): bind this EXPLICIT configured
+   * alias instead of the role-resolved route (the fallback schedule's
+   * recorded target). Fail closed: an alias the settings no longer offer
+   * is a typed 400 BEFORE any HTTP request; the local-only backstop (when
+   * requested) is evaluated against the TARGET itself.
+   */
+  targetRouteAlias?: string;
   /** Sampling knobs (bounded; merged into the request body). */
   temperature?: number;
   maxTokens?: number;
@@ -280,23 +290,45 @@ export async function callRole(
     throw providerPayloadError('a role call requires at least one message');
   }
 
-  // Local-only policy: deny BEFORE any request leaves the process.
-  if (request.localOnly === true) {
-    const evaluation = evaluateLocalOnlyRoute(settings, role);
-    if (!evaluation.allowed) {
-      throw localOnlyDenialError(evaluation.alias, evaluation.classification);
-    }
-  }
-
-  // Resolve the model route (fail closed on inconsistent settings).
+  // F5-3 slice 3 (route-targeted fallback): bind the caller's EXPLICIT
+  // configured alias (the fallback schedule's recorded target) instead of
+  // the role-resolved route. Fail closed: an alias the settings no longer
+  // offer is refused BEFORE any HTTP request, and the local-only backstop
+  // (when requested) is evaluated against the TARGET itself — the fallback
+  // is never re-checked against a different route.
   let alias: string;
-  try {
-    alias = resolveModelRouteForRole(settings, role).alias;
-  } catch (error) {
-    if (error instanceof Error && error.name === 'ProviderError') {
-      throw error;
+  if (request.targetRouteAlias !== undefined) {
+    const target = findModelRoute(settings, request.targetRouteAlias);
+    if (target === undefined) {
+      throw invalidSettingsError(
+        `the targeted model route is no longer a configured alias: ${request.targetRouteAlias}`,
+      );
     }
-    throw invalidSettingsError(`cannot resolve the model route for ${role}`);
+    if (request.localOnly === true) {
+      const evaluation = evaluateLocalOnlyModel(target);
+      if (!evaluation.allowed) {
+        throw localOnlyDenialError(evaluation.alias, evaluation.classification);
+      }
+    }
+    alias = target.alias;
+  } else {
+    // Local-only policy: deny BEFORE any request leaves the process.
+    if (request.localOnly === true) {
+      const evaluation = evaluateLocalOnlyRoute(settings, role);
+      if (!evaluation.allowed) {
+        throw localOnlyDenialError(evaluation.alias, evaluation.classification);
+      }
+    }
+
+    // Resolve the model route (fail closed on inconsistent settings).
+    try {
+      alias = resolveModelRouteForRole(settings, role).alias;
+    } catch (error) {
+      if (error instanceof Error && error.name === 'ProviderError') {
+        throw error;
+      }
+      throw invalidSettingsError(`cannot resolve the model route for ${role}`);
+    }
   }
 
   const body: Record<string, unknown> = {

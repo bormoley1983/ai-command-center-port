@@ -24,7 +24,9 @@ import { runMigrations } from '../../src/server/db/migrations.js';
 import { allMigrations } from '../../src/server/db/migrations-baseline.js';
 import {
   LITELLM_KEY_ENV_NAME,
+  evaluateLocalOnlyModel,
   evaluateLocalOnlyRoute,
+  findModelRoute,
   litellmApiKeyFromEnv,
   loadProviderSettings,
   parseProviderSettingsInput,
@@ -409,5 +411,65 @@ describe('provider error factories', () => {
     expect(denial.statusCode).toBe(403);
     expect(denial.message).toContain('my-alias');
     expect(denial.message).toContain('cloud');
+  });
+});
+
+// --- F5-3 slice 3: route-targeted fallback helpers --------------------------
+// The fallback re-dispatch targets a SPECIFIC configured route (the
+// schedule's recorded alternative), not the role-resolved route: the
+// alias lookup + the model-level local-only evaluation are the policy
+// primitives it (and the claim/call backstops) recheck against.
+describe('findModelRoute + evaluateLocalOnlyModel (F5-3 slice 3)', () => {
+  const settings: ProviderSettings = {
+    endpoint: 'http://127.0.0.1:1',
+    defaultModel: 'local-main',
+    models: [
+      { alias: 'local-main', classification: 'local', operatorConfirmedLocal: true },
+      { alias: 'local-alt', classification: 'local', operatorConfirmedLocal: true },
+      { alias: 'local-unconfirmed', classification: 'local', operatorConfirmedLocal: false },
+      { alias: 'cloud-alt', classification: 'cloud', operatorConfirmedLocal: false },
+      { alias: 'mystery', classification: 'unknown', operatorConfirmedLocal: false },
+    ],
+    roleOverrides: {},
+    reviewerAlternatives: ['local-alt', 'cloud-alt'],
+    revision: 1,
+    updatedAt: '2026-12-06T00:00:00.000Z',
+  };
+
+  it('findModelRoute resolves a CONFIGURED alias and nothing else', () => {
+    expect(findModelRoute(settings, 'local-alt')?.alias).toBe('local-alt');
+    expect(findModelRoute(settings, 'local-alt')?.classification).toBe('local');
+    expect(findModelRoute(settings, 'local-alt')?.operatorConfirmedLocal).toBe(true);
+    // An alias the settings no longer offer (removed model) is NOT found —
+    // the fallback recheck treats it as impermissible, never re-targets.
+    expect(findModelRoute(settings, 'removed-alt')).toBeUndefined();
+  });
+
+  it('evaluateLocalOnlyModel enforces local + operator-confirmed per model', () => {
+    const local = evaluateLocalOnlyModel(findModelRoute(settings, 'local-alt')!);
+    expect(local.allowed).toBe(true);
+    expect(local.alias).toBe('local-alt');
+
+    const unconfirmed = evaluateLocalOnlyModel(findModelRoute(settings, 'local-unconfirmed')!);
+    expect(unconfirmed.allowed).toBe(false);
+    expect(unconfirmed.reason).toContain('lacks operator confirmation');
+
+    const cloud = evaluateLocalOnlyModel(findModelRoute(settings, 'cloud-alt')!);
+    expect(cloud.allowed).toBe(false);
+    expect(cloud.classification).toBe('cloud');
+    expect(cloud.reason).toContain('classified cloud');
+
+    const unknown = evaluateLocalOnlyModel(findModelRoute(settings, 'mystery')!);
+    expect(unknown.allowed).toBe(false);
+    expect(unknown.classification).toBe('unknown');
+  });
+
+  it('evaluateLocalOnlyRoute stays consistent with the model-level evaluation', () => {
+    // The role-based evaluation resolves the role route and defers to the
+    // SAME model-level check (no behavior change from the refactor).
+    const viaRole = evaluateLocalOnlyRoute(settings, 'reviewer');
+    const viaModel = evaluateLocalOnlyModel(findModelRoute(settings, 'local-main')!);
+    expect(viaRole.allowed).toBe(viaModel.allowed);
+    expect(viaRole.alias).toBe(viaModel.alias);
   });
 });

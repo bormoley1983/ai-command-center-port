@@ -59,6 +59,11 @@ import {
   type ReviewerInvocationRecord,
 } from '../../src/server/review/invocations.js';
 import { readEvents } from '../../src/server/board/events.js';
+import {
+  loadProviderSettings,
+  saveProviderSettings,
+  type ModelRoute,
+} from '../../src/server/provider/settings.js';
 import type { WorkspaceError } from '../../src/server/workspace/errors.js';
 
 let app: AppDatabase;
@@ -791,5 +796,137 @@ describe('durable uncertainty + the recovery decision (round 3, P1)', () => {
     const settled = cancelReviewerInvocation(app, claimed2.id, DEPS);
     expect(settled.status).toBe('cancelled');
     expect(getNonTerminalReviewerInvocation(app, runId)).toBeUndefined();
+  });
+});
+
+// --- F5-3 slice 3: target-aware expected-binding claim validation -----------
+// A FALLBACK re-dispatch targets the schedule's recorded alternative route —
+// the claim validates the expected binding against the TARGET (still
+// configured + identity unchanged, under the claim's own write transaction),
+// never against the role-resolved default route (which would refuse every
+// legitimate fallback). A removed or hand-edited target is the DISCRIMINATED
+// ReviewerRetryBindingError (the scheduler's batch guard settles+pauses it).
+describe('target-aware expected-binding claim (F5-3 slice 3)', () => {
+  const LOCAL_MODEL = {
+    alias: 'fake-local',
+    classification: 'local' as const,
+    operatorConfirmedLocal: true,
+  };
+  const ALT_MODEL = {
+    alias: 'fake-alt',
+    classification: 'local' as const,
+    operatorConfirmedLocal: true,
+  };
+
+  function saveSettings(
+    models: ModelRoute[] = [LOCAL_MODEL, ALT_MODEL],
+    revision = 0,
+  ): ReturnType<typeof saveProviderSettings> {
+    return saveProviderSettings(
+      app,
+      {
+        endpoint: 'http://127.0.0.1:1',
+        defaultModel: 'fake-local',
+        models,
+        roleOverrides: {},
+        reviewerAlternatives: models.some((m) => m.alias === 'fake-alt') ? ['fake-alt'] : [],
+      },
+      revision,
+      DEPS,
+    );
+  }
+
+  function targetedClaimInput(
+    candidate: { proposalId: string; proposalDigest: string; planRevisionId: number },
+    over: Record<string, unknown> = {},
+  ): ClaimReviewerInvocationInput {
+    // The claim-time revision is the CURRENT stored revision (a same-
+    // revision hand-edit scenario; the settings-save scenario bumps it and
+    // the revision check refuses first).
+    const revision = loadProviderSettings(app)!.revision;
+    return claimInput(candidate, {
+      routeAlias: 'fake-alt',
+      routeModel: 'fake-alt',
+      routeClassification: 'local',
+      operatorConfirmedLocal: true,
+      settingsRevision: revision,
+      targetRouteAlias: 'fake-alt',
+      expectedBinding: {
+        settingsRevision: revision,
+        routeAlias: 'fake-alt',
+        proposalId: candidate.proposalId,
+        proposalDigest: candidate.proposalDigest,
+        planRevisionId: candidate.planRevisionId,
+      },
+      ...over,
+    });
+  }
+
+  it('claims the TARGET route when it is still configured and unchanged', () => {
+    saveSettings();
+    const candidate = seedReviewCandidate();
+    const invocation = claimReviewerInvocation(app, targetedClaimInput(candidate), DEPS);
+    expect(invocation.routeAlias).toBe('fake-alt');
+    expect(invocation.routeModel).toBe('fake-alt');
+    expect(invocation.status).toBe('dispatched');
+  });
+
+  it('refuses the claim when the target is no longer a configured alias', () => {
+    // The settings were saved WITHOUT the alternative (a legitimate save
+    // path at a new revision): the bound fallback target cannot be honoured
+    // — the typed refusal names the removed target, never re-targets.
+    saveSettings([LOCAL_MODEL, ALT_MODEL], 0);
+    saveSettings([LOCAL_MODEL], 1);
+    const candidate = seedReviewCandidate();
+    expectStatus(
+      () => claimReviewerInvocation(app, targetedClaimInput(candidate), DEPS),
+      409,
+      'no longer a configured alias',
+    );
+    expect(listReviewerInvocations(app, { runId })).toHaveLength(0);
+  });
+
+  it('refuses the claim when the target identity drifted from the claimed one', () => {
+    // The target is still configured but its classification changed at the
+    // SAME revision (hand-edited drift): the claim's identity check (under
+    // its own write transaction) refuses — never claimed onto a changed
+    // destination.
+    saveSettings([
+      LOCAL_MODEL,
+      { alias: 'fake-alt', classification: 'cloud', operatorConfirmedLocal: false },
+    ]);
+    const candidate = seedReviewCandidate();
+    expectStatus(
+      () => claimReviewerInvocation(app, targetedClaimInput(candidate), DEPS),
+      409,
+      'drifted before the retry claim',
+    );
+    expect(listReviewerInvocations(app, { runId })).toHaveLength(0);
+  });
+
+  it('refuses an expected binding that does not name the targeted route', () => {
+    saveSettings();
+    const candidate = seedReviewCandidate();
+    // Defensive: the claim's target and the expected binding must agree —
+    // a mismatch is an internal inconsistency, never a claim.
+    expectStatus(
+      () =>
+        claimReviewerInvocation(
+          app,
+          targetedClaimInput(candidate, {
+            expectedBinding: {
+              settingsRevision: loadProviderSettings(app)!.revision,
+              routeAlias: 'fake-local',
+              proposalId: candidate.proposalId,
+              proposalDigest: candidate.proposalDigest,
+              planRevisionId: candidate.planRevisionId,
+            },
+          }),
+          DEPS,
+        ),
+      409,
+      'does not name the targeted fallback route',
+    );
+    expect(listReviewerInvocations(app, { runId })).toHaveLength(0);
   });
 });

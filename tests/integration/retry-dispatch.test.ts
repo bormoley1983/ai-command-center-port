@@ -209,8 +209,11 @@ function basePlan(): PlanRevisionInput {
   };
 }
 
-async function makeFake(responseText: string): Promise<LitellmFake> {
-  const fake = await startLitellmFake({ responseText });
+async function makeFake(
+  responseText: string,
+  options: { models?: string[] } = {},
+): Promise<LitellmFake> {
+  const fake = await startLitellmFake({ responseText, ...options });
   liveFakes.push(fake);
   return fake;
 }
@@ -779,8 +782,17 @@ describe('processDueRetries — the scheduler core', () => {
     expect(fake.requests()).toHaveLength(0);
   });
 
-  it('leaves a due FALLBACK schedule pending (route-targeting is the next step)', async () => {
-    saveSettings('http://127.0.0.1:1');
+  it('re-dispatches a due FALLBACK schedule on its RECORDED target route (F5-3 slice 3)', async () => {
+    // The fallback targets the schedule's recorded alternative — never the
+    // current resolved reviewer route (a silent re-target).
+    const fake = await makeFake(reviewerResponse(), { models: ['fake-local', 'fake-alt'] });
+    saveSettings(fake.url, {
+      models: [
+        { alias: 'fake-local', classification: 'local', operatorConfirmedLocal: true },
+        { alias: 'fake-alt', classification: 'local', operatorConfirmedLocal: true },
+      ],
+      reviewerAlternatives: ['fake-alt'],
+    });
     const candidate = seedReviewingRun();
     const settings = loadProviderSettings(app)!;
     const scheduleId = scheduleRetry(
@@ -799,17 +811,30 @@ describe('processDueRetries — the scheduler core', () => {
         operatorConfirmedLocal: true,
         settingsRevision: settings.revision,
         nextAttemptAt: NOW_MS - 1000,
-        failureCode: 'provider_error',
+        failureCode: 'provider_transient',
       },
       DEPS,
     ).id;
 
     const result = await processDueRetries(app, NOW_MS, DEPS);
 
-    expect(result.outcomes[0]!.outcome).toBe('pending-route-targeting');
-    // The fallback schedule is untouched (still scheduled — never mis-dispatched).
-    expect(getRetrySchedule(app, scheduleId)?.status).toBe('scheduled');
-    expect(getRun(app, runId)?.state).toBe('reviewing');
+    expect(result.outcomes[0]!.outcome).toBe('redispatched');
+    const outcome = result.outcomes[0]!;
+    if (outcome.outcome !== 'redispatched') {
+      return;
+    }
+    expect(outcome.dispatch.status).toBe('completed');
+    expect(outcome.dispatch.invocation.routeAlias).toBe('fake-alt');
+    // The schedule settled (the outage ended — the fallback review applied).
+    expect(getRetrySchedule(app, scheduleId)?.status).toBe('settled');
+    expect(getRun(app, runId)?.state).toBe('awaiting_acceptance');
+    // The reviewer call + the capability probes targeted the fallback alias
+    // ITSELF (never the default model's results).
+    const completionModels = fake
+      .requests()
+      .filter((r) => r.url.includes('/chat/completions'))
+      .map((r) => ((r.body ?? {}) as { model?: string }).model);
+    expect(completionModels).toContain('fake-alt');
   });
 
   it('chains the next attempt when the re-dispatch fails with a retryable outage', async () => {
@@ -1951,5 +1976,137 @@ describe('round-4 review remediation (request 101200a7)', () => {
     const outcomeB = result.outcomes[1]!;
     expect(['redispatched', 'expired']).toContain(outcomeB.outcome);
     expect(getRetrySchedule(app, scheduleIdB)?.status).not.toBe('scheduled');
+  });
+});
+
+describe('route-targeted fallback — impermissible targets (F5-3 slice 3, D4)', () => {
+  // The acceptance mapping: "permitted and forbidden fallback" + "local-only
+  // denial" — an impermissible fallback target (removed, or denied by the
+  // local-only policy) is REFUSED through the typed refusal path: the row
+  // is settled AND the run pauses actionably (the reviewer_outage issue) —
+  // never a silent re-target onto another route, never a silent outage end.
+
+  function seedFallbackSchedule(
+    settings: { revision: number },
+    candidate: { proposalId: string; proposalDigest: string; planRevisionId: number },
+    over: {
+      routeAlias?: string;
+      routeClassification?: 'local' | 'cloud' | 'unknown';
+      operatorConfirmedLocal?: boolean;
+      localOnly?: boolean;
+    } = {},
+  ): number {
+    return scheduleRetry(
+      app,
+      {
+        runId,
+        proposalId: candidate.proposalId,
+        proposalDigest: candidate.proposalDigest,
+        planRevisionId: candidate.planRevisionId,
+        role: 'reviewer',
+        attemptNumber: 5,
+        phase: 'fallback',
+        routeAlias: over.routeAlias ?? 'fake-alt',
+        routeModel: over.routeAlias ?? 'fake-alt',
+        routeClassification: over.routeClassification ?? 'local',
+        operatorConfirmedLocal: over.operatorConfirmedLocal ?? true,
+        localOnly: over.localOnly ?? false,
+        settingsRevision: settings.revision,
+        nextAttemptAt: NOW_MS - 1000,
+        failureCode: 'provider_transient',
+      },
+      DEPS,
+    ).id;
+  }
+
+  it('settles AND pauses when the fallback target is removed at the same revision before dispatch', async () => {
+    const fake = await makeFake(reviewerResponse(), { models: ['fake-local', 'fake-alt'] });
+    saveSettings(fake.url, {
+      models: [
+        { alias: 'fake-local', classification: 'local', operatorConfirmedLocal: true },
+        { alias: 'fake-alt', classification: 'local', operatorConfirmedLocal: true },
+      ],
+      reviewerAlternatives: ['fake-alt'],
+    });
+    const candidate = seedReviewingRun();
+    const settings = loadProviderSettings(app)!;
+    const scheduleId = seedFallbackSchedule(settings, candidate);
+
+    // The hand-edited drift (SAME revision): the target is no longer
+    // configured when the dispatch reads the settings. The pass-through
+    // settings mock places it exactly between the scheduler's preflight
+    // (read 1, real) and the dispatch's phase-1 settings read (read 2).
+    settingsDrift.armed = true;
+    settingsDrift.reads = 0;
+    settingsDrift.drifted = {
+      ...settings,
+      models: [{ alias: 'fake-local', classification: 'local', operatorConfirmedLocal: true }],
+      reviewerAlternatives: [],
+    };
+
+    const result = await processDueRetries(app, NOW_MS, {
+      ...DEPS,
+      serviceInstance: 'test-instance',
+    });
+
+    expect(result.considered).toBe(1);
+    const outcome = result.outcomes[0]!;
+    expect(outcome.outcome).toBe('expired');
+    if (outcome.outcome !== 'expired') {
+      return;
+    }
+    expect(outcome.reason).toContain('refused');
+    expect(outcome.reason).toContain('no longer a configured alias');
+    expect(getRetrySchedule(app, scheduleId)?.status).toBe('expired');
+    expect(getRun(app, runId)?.state).toBe('paused');
+    expect(getRun(app, runId)?.resumeState).toBe('awaiting_plan_approval');
+    expect(getOpenFlowIssue(app, runId, 'reviewer_outage')).toBeDefined();
+    // Zero proposal sends + no retry invocation (refused before the claim).
+    expect(fake.requests()).toHaveLength(0);
+    expect(listReviewerInvocations(app, { runId })).toHaveLength(0);
+  });
+
+  it('settles AND pauses when the local-only policy denies the cloud fallback target', async () => {
+    const fake = await makeFake(reviewerResponse(), { models: ['fake-local', 'fake-alt'] });
+    // The configured alternative is a CLOUD route (a legitimate settings
+    // document); the schedule's bound local-only constraint must be
+    // honoured at dispatch — the cloud target is impermissible.
+    saveSettings(fake.url, {
+      models: [
+        { alias: 'fake-local', classification: 'local', operatorConfirmedLocal: true },
+        { alias: 'fake-alt', classification: 'cloud', operatorConfirmedLocal: false },
+      ],
+      reviewerAlternatives: ['fake-alt'],
+    });
+    const candidate = seedReviewingRun();
+    const settings = loadProviderSettings(app)!;
+    const scheduleId = seedFallbackSchedule(settings, candidate, {
+      routeClassification: 'cloud',
+      operatorConfirmedLocal: false,
+      localOnly: true,
+    });
+
+    const result = await processDueRetries(app, NOW_MS, {
+      ...DEPS,
+      serviceInstance: 'test-instance',
+    });
+
+    expect(result.considered).toBe(1);
+    const outcome = result.outcomes[0]!;
+    expect(outcome.outcome).toBe('expired');
+    if (outcome.outcome !== 'expired') {
+      return;
+    }
+    expect(outcome.reason).toContain('refused');
+    expect(outcome.reason).toContain('local-only');
+    expect(getRetrySchedule(app, scheduleId)?.status).toBe('expired');
+    expect(getRun(app, runId)?.state).toBe('paused');
+    expect(getRun(app, runId)?.resumeState).toBe('awaiting_plan_approval');
+    expect(getOpenFlowIssue(app, runId, 'reviewer_outage')).toBeDefined();
+    // Zero proposal sends + no retry invocation (refused before the claim) —
+    // the fallback is NEVER re-targeted onto the local route or sent to the
+    // cloud destination.
+    expect(fake.requests()).toHaveLength(0);
+    expect(listReviewerInvocations(app, { runId })).toHaveLength(0);
   });
 });

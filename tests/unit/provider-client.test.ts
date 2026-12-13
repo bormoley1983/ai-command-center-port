@@ -880,3 +880,58 @@ describe('response byte bound enforced during consumption (F5-1 review round 6, 
     }
   });
 });
+
+// --- F5-3 slice 3: route-targeted role calls (the fallback re-dispatch) -----
+// A route-targeted call binds the EXPLICIT configured alias (the schedule's
+// recorded fallback target) instead of the role-resolved route. The local-only
+// backstop and the configured-alias check apply to the TARGET itself —
+// fail closed BEFORE any HTTP request.
+describe('callRole targetRouteAlias (F5-3 slice 3 route-targeted fallback)', () => {
+  it('targets the configured alias itself (body model + result alias)', async () => {
+    const endpoint = await fake({ models: ['fake-local', 'cloud-fallback'] });
+    const result = await callRole(settings(endpoint.url), 'reviewer', {
+      messages: MESSAGES,
+      targetRouteAlias: 'cloud-fallback',
+    });
+    expect(result.alias).toBe('cloud-fallback');
+    const completions = endpoint.requests().filter((r) => r.url === '/v1/chat/completions');
+    expect(completions).toHaveLength(1);
+    expect(((completions[0]!.body ?? {}) as { model?: string }).model).toBe('cloud-fallback');
+  });
+
+  it('refuses an alias the settings no longer offer — BEFORE any request', async () => {
+    const endpoint = await fake({ models: ['fake-local'] });
+    await expectCallError(
+      callRole(settings(endpoint.url), 'reviewer', {
+        messages: MESSAGES,
+        targetRouteAlias: 'removed-alt',
+      }),
+      400,
+    );
+    expect(endpoint.requests().filter((r) => r.url === '/v1/chat/completions')).toHaveLength(0);
+  });
+
+  it('denies a CLOUD target for a local-only task — BEFORE any request', async () => {
+    const endpoint = await fake({ models: ['fake-local', 'cloud-fallback'] });
+    await expectCallError(
+      callRole(settings(endpoint.url), 'reviewer', {
+        messages: MESSAGES,
+        localOnly: true,
+        targetRouteAlias: 'cloud-fallback',
+      }),
+      403,
+    );
+    expect(endpoint.requests().filter((r) => r.url === '/v1/chat/completions')).toHaveLength(0);
+  });
+
+  it('allows a local+confirmed target for a local-only task', async () => {
+    const endpoint = await fake({ models: ['fake-local', 'cloud-fallback'] });
+    const result = await callRole(settings(endpoint.url), 'reviewer', {
+      messages: MESSAGES,
+      localOnly: true,
+      targetRouteAlias: 'fake-local',
+    });
+    expect(result.alias).toBe('fake-local');
+    expect(endpoint.requests().filter((r) => r.url === '/v1/chat/completions')).toHaveLength(1);
+  });
+});

@@ -596,3 +596,71 @@ describe('provider error factories (F3.2 additions)', () => {
     expect(localOnlyDenialError('a', 'b').statusCode).toBe(403);
   });
 });
+
+// --- F5-3 slice 3: route-targeted fallback capability evidence --------------
+// The fallback re-dispatch capability-verifies the TARGET alternative's OWN
+// alias (never inheriting the default model's results — the gap-8 rule):
+// probeProvider takes optional extraAliases to probe and reports their
+// own availability + capability evidence.
+describe('probeProvider extraAliases (F5-3 slice 3 route-targeted fallback)', () => {
+  const multiSettings = (endpoint: string): ProviderSettings =>
+    settings(endpoint, {
+      models: [
+        { alias: 'fake-local', classification: 'local', operatorConfirmedLocal: true },
+        { alias: 'fake-alt', classification: 'local', operatorConfirmedLocal: true },
+      ],
+      reviewerAlternatives: ['fake-alt'],
+    });
+
+  function completionModels(report_: LitellmFake): string[] {
+    return report_
+      .requests()
+      .filter((r) => r.url === '/v1/chat/completions')
+      .map((r) => ((r.body ?? {}) as { model?: string }).model ?? '');
+  }
+
+  it('probes the extra alias ITSELF and reports its availability + capabilities', async () => {
+    const f = await fake({ models: ['fake-local', 'fake-alt'] });
+    const report = await probeProvider(multiSettings(f.url), {}, { extraAliases: ['fake-alt'] });
+    const gate = report.extraAliasGates.find((g) => g.alias === 'fake-alt');
+    expect(gate).toBeDefined();
+    expect(gate?.aliasAvailable).toBe(true);
+    expect(gate?.capabilities?.toolCalling.status).toBe('supported');
+    expect(gate?.capabilities?.structuredOutput.status).toBe('supported');
+    // The endpoint capability-probed the extra alias ITSELF (tool-calling
+    // + JSON mode) — never inheriting the default model's results.
+    expect(completionModels(f).filter((m) => m === 'fake-alt')).toHaveLength(2);
+  });
+
+  it('reports aliasAvailable=false for an extra alias the endpoint does not offer', async () => {
+    const f = await fake({ models: ['fake-local'] });
+    const report = await probeProvider(multiSettings(f.url), {}, { extraAliases: ['fake-alt'] });
+    const gate = report.extraAliasGates.find((g) => g.alias === 'fake-alt');
+    expect(gate?.aliasAvailable).toBe(false);
+  });
+
+  it('does not capability-probe an extra alias already probed as a role alias (dedup)', async () => {
+    const f = await fake({ models: ['fake-local', 'fake-alt'] });
+    await probeProvider(multiSettings(f.url), {}, { extraAliases: ['fake-local'] });
+    // 'fake-local' is the default model: probed ONCE (2 capability
+    // requests), never a second time just because it was named extra.
+    expect(completionModels(f).filter((m) => m === 'fake-local')).toHaveLength(2);
+  });
+
+  it('reports the extra gates (unavailable, no capabilities) when the models stage failed', async () => {
+    const f = await fake();
+    await f.close(); // the unavailable scenario
+    const report = await probeProvider(multiSettings(f.url), {}, { extraAliases: ['fake-alt'] });
+    expect(report.extraAliasGates).toHaveLength(1);
+    const gate = report.extraAliasGates[0]!;
+    expect(gate.alias).toBe('fake-alt');
+    expect(gate.aliasAvailable).toBe(false);
+    expect(gate.capabilities).toBeUndefined();
+  });
+
+  it('reports an empty extraAliasGates when no extra aliases were requested', async () => {
+    const f = await fake({ models: ['fake-local'] });
+    const report = await probeProvider(multiSettings(f.url));
+    expect(report.extraAliasGates).toEqual([]);
+  });
+});

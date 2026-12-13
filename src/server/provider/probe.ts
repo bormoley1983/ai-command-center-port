@@ -101,6 +101,29 @@ export interface ProbeReport {
   roles: ProbeRoleGate[];
   /** True when every role gate is permitted (the headline verdict). */
   allRolesPermitted: boolean;
+  /**
+   * F5-3 slice 3 (route-targeted fallback): the capability evidence for
+   * the EXTRA aliases the caller named (`probeProvider` options) — each
+   * probed ITSELF (the gap-8 rule: an alias that may serve the reviewer
+   * never inherits the default model's results), with the endpoint's
+   * availability. Empty when no extra aliases were requested. The
+   * route-targeted dispatch gates the target on `aliasAvailable` AND
+   * both capabilities being supported.
+   */
+  extraAliasGates: ProbeExtraAliasGate[];
+}
+
+/** One extra alias's availability + OWN capability evidence (F5-3 slice 3). */
+export interface ProbeExtraAliasGate {
+  alias: string;
+  /** The endpoint offers the alias (false when the models stage failed). */
+  aliasAvailable: boolean;
+  /**
+   * The alias's OWN capability probe results. Absent when capabilities
+   * were not probed (the models stage failed — the report's headline
+   * checks already record why).
+   */
+  capabilities?: { toolCalling: ProbeCheck; structuredOutput: ProbeCheck };
 }
 
 export interface ProbeDeps {
@@ -380,10 +403,17 @@ function collectRoleAliases(settings: ProviderSettings): string[] {
  * the report is safe to render (no credential values, no request
  * bodies). Local-only eligibility is reported per role; enforcement
  * for local-only tasks lives in the role-call layer.
+ *
+ * F5-3 slice 3 (route-targeted fallback): `options.extraAliases` names
+ * additional aliases to capability-probe THEMSELVES (the gap-8 rule —
+ * a fallback target never inherits the default model's results) and
+ * report in `extraAliasGates` with the endpoint's availability. An
+ * alias already probed as a role alias is not probed twice.
  */
 export async function probeProvider(
   settings: ProviderSettings,
   deps: ProbeDeps = {},
+  options: { extraAliases?: string[] } = {},
 ): Promise<ProbeReport> {
   const timeoutMs = deps.timeoutMs ?? PROBE_TIMEOUT_MS;
   const checks: ProbeCheck[] = [];
@@ -465,8 +495,16 @@ export async function probeProvider(
     string,
     { toolCalling: ProbeCheck; structuredOutput: ProbeCheck }
   >();
+  // F5-3 slice 3: the capability-probed alias set is the union of the
+  // role aliases and the caller's extra aliases (a fallback target is
+  // probed ITSELF); an alias already covered is never probed twice.
+  const capabilityProbeAliases = new Set<string>(collectRoleAliases(settings));
+  const extraAliases = [...new Set(options.extraAliases ?? [])];
+  for (const extra of extraAliases) {
+    capabilityProbeAliases.add(extra);
+  }
   if (capabilityReady) {
-    for (const alias of collectRoleAliases(settings)) {
+    for (const alias of capabilityProbeAliases) {
       const toolCheck = await probeCapability(
         settings,
         deps,
@@ -569,11 +607,31 @@ export async function probeProvider(
     };
   });
 
+  // F5-3 slice 3: the extra aliases' OWN availability + capability
+  // evidence (capabilities absent when the models stage failed — the
+  // headline checks already record why; the alias is unavailable).
+  const extraAliasGates: ProbeExtraAliasGate[] = extraAliases.map((alias) => {
+    const caps = capabilityByAlias.get(alias);
+    return {
+      alias,
+      aliasAvailable: offeredAliases.includes(alias),
+      ...(caps === undefined
+        ? {}
+        : {
+            capabilities: {
+              toolCalling: caps.toolCalling,
+              structuredOutput: caps.structuredOutput,
+            },
+          }),
+    };
+  });
+
   return {
     endpoint: settings.endpoint,
     probedAt: (deps.now?.() ?? new Date()).toISOString(),
     checks,
     roles,
     allRolesPermitted: roles.every((gate) => gate.permitted),
+    extraAliasGates,
   };
 }
