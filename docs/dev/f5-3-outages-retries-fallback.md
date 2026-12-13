@@ -877,6 +877,33 @@ infrastructure outages.
           barrier"; "the restart tick reconciles stranded rows BEFORE resuming
           the due scheduled rows, and is idempotent"; "the STARTUP tick
           (createServer) runs the recovery checkpoint at server startup".
-- [ ] **Slice 5**: the advancable fake-clock fixture (F5-0 §7) + the
+- [x] **Slice 5** DONE: the advancable fake-clock fixture (F5-0 §7) + the
       acceptance tests per the mapping above.
+      - **Fake-clock fixture** (`tests/fixtures/advancable-clock.ts`) — the
+        F5-3-owned advancable clock (F5-0 §7, shared with F5-2/F5-4):
+        `createAdvancableClock(startMs)` returns `{ now, nowMs, advance, setTime }`
+        — `now` is the injectable `now?: () => Date` closure the stores /
+        scheduler / routes already accept; `advance(ms)` / `setTime(ms)` move
+        the fake time so a test drives a retry window tick by tick (advance to
+        a deadline -> `processDueRetries` -> the attempt whose deadline passed
+        fires). Deterministic (no real-time coupling).
+      - **Acceptance tests** (`retry-dispatch.test.ts` "F5-3 acceptance
+        mapping (slice 5)"), driven by the advancable clock: fake-clock
+        scheduling and exhaustion (retries fire at the ABSOLUTE +5/+15/+30s
+        deadlines; the window exhausts -> the fallback is scheduled at +60s
+        bound to the eligible alternative); provider failure distinguished
+        from a finding (an outage is an invocation FAILURE + a chained retry,
+        never a review; a `changes_requested` review is recorded, NOT retried);
+        no local runtime/usage quota (the outage config carries ONLY the
+        retry/fallback knobs); restart (a persisted `scheduled` row survives a
+        restart; the startup tick `resumePersistedSchedules` resumes it);
+        duplicate triggers (a repeated tick never double-dispatches a settled
+        row); cancellation at the boundary (a cancelled schedule is never
+        dispatched). The permitted/forbidden-fallback + local-only-denial rows
+        are validated by the existing reviewer-approved slice-2/3 dispatch-level
+        suites (noted in the suite header); the late-response row is preserved
+        by the F5-1 gates.
+      - A `saveSettings` test-helper fix: it now reads the CURRENT settings
+        revision (so repeated saves within one test work; the first save on a
+        fresh DB still uses expectedRevision 0 — unchanged behavior).
 - [ ] Gates + reviewer request.

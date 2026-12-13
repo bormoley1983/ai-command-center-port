@@ -91,6 +91,11 @@ import {
 } from '../../src/server/review/invocations.js';
 import { retryScheduleError } from '../../src/server/review/errors.js';
 import { readEvents } from '../../src/server/board/events.js';
+import { createAdvancableClock } from '../fixtures/advancable-clock.js';
+import {
+  DEFAULT_REVIEWER_OUTAGE_CONFIG,
+  normalizeOutageConfig,
+} from '../../src/server/review/retry-policy.js';
 
 // Pass-through mock (repo pattern): appendEvent is the REAL event append by
 // default; the round-1 P2-3 atomicity tests inject a write failure at a
@@ -251,6 +256,10 @@ function saveSettings(
   endpoint: string,
   overrides: { reviewerAlternatives?: string[]; models?: ModelRoute[] } = {},
 ): void {
+  // Read the CURRENT revision so repeated saves within one test work (the
+  // first save on a fresh DB still uses expectedRevision 0 — unchanged
+  // behavior; loadProviderSettings is the real load here, pre-arming).
+  const currentRevision = loadProviderSettings(app)?.revision ?? 0;
   saveProviderSettings(
     app,
     {
@@ -262,7 +271,7 @@ function saveSettings(
       roleOverrides: {},
       reviewerAlternatives: overrides.reviewerAlternatives ?? [],
     },
-    0,
+    currentRevision,
     DEPS,
   );
 }
@@ -3201,5 +3210,257 @@ describe('P2-c recovery checkpoint + restart tick (F5-3 slice 4)', () => {
     } finally {
       await server.close();
     }
+  });
+});
+
+describe('F5-3 acceptance mapping (slice 5)', () => {
+  // The plan's F5-3 acceptance tests (docs/dev/f5-3-outages-retries-fallback.md
+  // "Acceptance mapping"), driven by the advancable fake clock (F5-0 §7).
+  //
+  // Covered HERE (end to end): fake-clock scheduling and exhaustion,
+  // provider failure distinguished from a finding, no local runtime/usage
+  // quota, restart (the startup tick resumes the persisted schedule),
+  // duplicate triggers, cancellation at the boundary.
+  //
+  // Covered by the EXISTING slice-2/3 suites above (the chaining hook +
+  // `processDueRetries` describes, reviewer-approved): permitted and forbidden
+  // fallback (the fallback targets the first DISTINCT eligible alternative;
+  // the only-alternative-is-the-failed-primary case exhausts into the
+  // actionable pause) and local-only denial (a local-only task policy denies
+  // a cloud fallback target at dispatch -> the actionable pause). The late-
+  // response row is preserved by the F5-1 gates (the cancellation tests above
+  // + the F5-1 dispatch/invocation suites).
+
+  const CHANGE_REQUESTED = JSON.stringify({
+    schemaVersion: REVIEW_RESPONSE_SCHEMA_VERSION,
+    outcome: 'changes_requested',
+    findings: [
+      {
+        severity: 'major',
+        message: 'the handler does not guard the empty list',
+        evidenceRefs: [],
+      },
+    ],
+    observedCheckIds: [],
+  });
+
+  it('fake-clock scheduling and exhaustion: retries fire at +5/+15/+30s, the window exhausts -> the fallback is scheduled', async () => {
+    // The headline acceptance row: an advancable fake clock drives
+    // `processDueRetries` tick by tick — each retry fires at its ABSOLUTE
+    // window deadline (+5/+15/+30s after the first failure), and after the
+    // retry window exhausts the FALLBACK is scheduled (+60s) bound to the
+    // eligible alternative.
+    const fake = await makeFake(reviewerResponse(), { models: ['fake-local', 'fake-alt'] });
+    saveSettings(fake.url, {
+      models: [
+        { alias: 'fake-local', classification: 'local', operatorConfirmedLocal: true },
+        { alias: 'fake-alt', classification: 'local', operatorConfirmedLocal: true },
+      ],
+      reviewerAlternatives: ['fake-alt'],
+    });
+    const candidate = seedReviewingRun();
+    const settings = loadProviderSettings(app)!;
+
+    const clock = createAdvancableClock(NOW_MS);
+    const deps = {
+      now: clock.now,
+      actor: 'owner' as const,
+      serviceInstance: 'test-instance',
+    };
+    // The first failure anchors the window at NOW_MS. Every role call
+    // observes a transient 503 (a retryable outage) -> each attempt fails +
+    // chains the next at its ABSOLUTE deadline.
+    const transient503: typeof fetch = async () =>
+      new Response(JSON.stringify({ error: { message: 'overloaded' } }), { status: 503 });
+    const passDeps = { ...deps, providerDeps: { fetchImpl: transient503 } };
+
+    // Attempt 2 is due at windowStart + 5s (as the chaining hook records it).
+    let scheduleId = scheduleRetry(
+      app,
+      {
+        runId,
+        proposalId: candidate.proposalId,
+        proposalDigest: candidate.proposalDigest,
+        planRevisionId: candidate.planRevisionId,
+        role: 'reviewer',
+        attemptNumber: 2,
+        phase: 'retry',
+        routeAlias: 'fake-local',
+        routeModel: 'fake-local',
+        routeClassification: 'local',
+        operatorConfirmedLocal: true,
+        localOnly: false,
+        settingsRevision: settings.revision,
+        nextAttemptAt: NOW_MS + 5_000,
+        windowStartAt: NOW_MS,
+        failureCode: 'provider_transient',
+      },
+      deps,
+    ).id;
+
+    // BEFORE attempt 2's deadline: nothing is due (the clock never fires
+    // early — deterministic scheduling).
+    clock.setTime(NOW_MS + 4_000);
+    expect((await processDueRetries(app, clock.nowMs(), passDeps)).considered).toBe(0);
+    expect(getRetrySchedule(app, scheduleId)?.status).toBe('scheduled');
+
+    // +5s: attempt 2 fires (503 -> chains attempt 3 at the ABSOLUTE +15s).
+    clock.setTime(NOW_MS + 5_000);
+    expect((await processDueRetries(app, clock.nowMs(), passDeps)).considered).toBe(1);
+    expect(getRetrySchedule(app, scheduleId)?.status).toBe('settled');
+    let chained = getPendingRetrySchedule(app, runId, 'reviewer')!;
+    expect(chained.attemptNumber).toBe(3);
+    expect(chained.nextAttemptAt).toBe(NOW_MS + 15_000);
+    scheduleId = chained.id;
+
+    // +15s: attempt 3 fires (chains attempt 4 at the ABSOLUTE +30s).
+    clock.setTime(NOW_MS + 15_000);
+    expect((await processDueRetries(app, clock.nowMs(), passDeps)).considered).toBe(1);
+    chained = getPendingRetrySchedule(app, runId, 'reviewer')!;
+    expect(chained.attemptNumber).toBe(4);
+    expect(chained.nextAttemptAt).toBe(NOW_MS + 30_000);
+    scheduleId = chained.id;
+
+    // +30s: attempt 4 fires — the retry window EXHAUSTS -> the FALLBACK is
+    // scheduled at the ABSOLUTE +60s, bound to the eligible alternative.
+    clock.setTime(NOW_MS + 30_000);
+    expect((await processDueRetries(app, clock.nowMs(), passDeps)).considered).toBe(1);
+    chained = getPendingRetrySchedule(app, runId, 'reviewer')!;
+    expect(chained.phase).toBe('fallback');
+    expect(chained.routeAlias).toBe('fake-alt');
+    expect(chained.nextAttemptAt).toBe(NOW_MS + 60_000);
+    // The run is still reviewing (the outage is unresolved; no silent end).
+    expect(getRun(app, runId)?.state).toBe('reviewing');
+  });
+
+  it('provider failure is distinguished from a finding: an outage is an invocation FAILURE (retry chained), never a review; a changes_requested review is NOT retried', async () => {
+    // An outage (a fully observed transient 503) is an invocation FAILURE:
+    // the invocation is `failed` (retryable -> a retry is chained), the run
+    // stays `reviewing`, and NO review/finding is recorded.
+    const fake = await makeFake(reviewerResponse());
+    saveSettings(fake.url);
+    const candidate = seedReviewingRun();
+    const settings = loadProviderSettings(app)!;
+    const scheduleId = seedDueRetry(candidate, settings.revision);
+    const transient503: typeof fetch = async () =>
+      new Response(JSON.stringify({ error: { message: 'overloaded' } }), { status: 503 });
+    await processDueRetries(app, NOW_MS, {
+      ...DEPS,
+      serviceInstance: 'test-instance',
+      providerDeps: { fetchImpl: transient503 },
+    });
+    const failed = listReviewerInvocations(app, { runId }).filter((row) => row.status === 'failed');
+    expect(failed.length).toBeGreaterThan(0);
+    expect(failed[0]!.failureCode).toBe('provider_transient');
+    // NO review was recorded for the outage (it is a failure, not a finding);
+    // the run stays reviewing + the retry chain continues.
+    expect(getRun(app, runId)?.state).toBe('reviewing');
+    expect(getPendingRetrySchedule(app, runId, 'reviewer')).toBeDefined();
+    expect(getRetrySchedule(app, scheduleId)?.status).toBe('settled');
+
+    // A reviewer `changes_requested` is a REVIEW OUTCOME — recorded, NOT
+    // retried (no outage schedule is chained for it).
+    const fake2 = await makeFake(CHANGE_REQUESTED);
+    saveSettings(fake2.url);
+    const candidate2 = seedReviewingRun();
+    const settings2 = loadProviderSettings(app)!;
+    seedDueRetry(candidate2, settings2.revision);
+    await processDueRetries(app, NOW_MS, { ...DEPS, serviceInstance: 'test-instance' });
+    // The changes_requested review consumed the cycle (the run left the
+    // review for a fix cycle) — and NO retry schedule was chained.
+    expect(getPendingRetrySchedule(app, runId, 'reviewer')).toBeUndefined();
+  });
+
+  it('no local runtime/usage quota is silently introduced: the outage config carries only the retry/fallback knobs', () => {
+    // F5-3 adds NO runtime/token/cost quota. The ONLY outage configuration is
+    // the retry window + the fallback delay (ReviewerOutageConfig) — no
+    // quota field/gate exists anywhere in the outage config.
+    const config = DEFAULT_REVIEWER_OUTAGE_CONFIG;
+    expect(Object.keys(config).sort()).toEqual(['fallbackDelaySeconds', 'retryDelaysSeconds']);
+    expect(config.retryDelaysSeconds).toEqual([5, 15, 30]);
+    expect(config.fallbackDelaySeconds).toBe(60);
+    // The normalized config (fail-closed validation) carries the SAME two
+    // knobs — never a quota.
+    const normalized = normalizeOutageConfig({
+      retryDelaysSeconds: [1, 2],
+      fallbackDelaySeconds: 3,
+    });
+    expect(Object.keys(normalized).sort()).toEqual(['fallbackDelaySeconds', 'retryDelaysSeconds']);
+  });
+
+  it('restart: a persisted scheduled row survives a restart; the startup tick resumes it (fake-clock)', async () => {
+    // The persisted schedule survives a restart (the DB is durable); the
+    // startup tick (resumePersistedSchedules) resumes the DUE row.
+    const fake = await makeFake(reviewerResponse());
+    saveSettings(fake.url);
+    const candidate = seedReviewingRun();
+    const settings = loadProviderSettings(app)!;
+    const scheduleId = seedDueRetry(candidate, settings.revision, NOW_MS - 1000);
+
+    // The restart tick at a time AFTER the row's deadline resumes it.
+    const clock = createAdvancableClock(NOW_MS);
+    clock.setTime(NOW_MS);
+    const result = await resumePersistedSchedules(app, clock.nowMs(), {
+      ...DEPS,
+      serviceInstance: 'test-instance',
+    });
+    // No stranded rows (the recovery checkpoint found none); the due row was
+    // resumed (re-dispatched + settled — the review completed).
+    expect(result.recovered.considered).toBe(0);
+    expect(result.resumed.considered).toBe(1);
+    expect(getRetrySchedule(app, scheduleId)?.status).toBe('settled');
+    expect(getRun(app, runId)?.state).toBe('awaiting_acceptance');
+  });
+
+  it('duplicate triggers: a repeated/duplicate tick never double-dispatches a settled row', async () => {
+    // The single-active index + the atomic claim: a DUPLICATE trigger (a
+    // second tick after the row settled) never double-dispatches.
+    const fake = await makeFake(reviewerResponse());
+    saveSettings(fake.url);
+    const candidate = seedReviewingRun();
+    const settings = loadProviderSettings(app)!;
+    seedDueRetry(candidate, settings.revision, NOW_MS - 1000);
+
+    // The first tick dispatches + settles (the review completes).
+    const first = await processDueRetries(app, NOW_MS, {
+      ...DEPS,
+      serviceInstance: 'test-instance',
+    });
+    expect(first.considered).toBe(1);
+    expect(getRun(app, runId)?.state).toBe('awaiting_acceptance');
+    const callsAfterFirst = fake
+      .requests()
+      .filter((r) => r.url.includes('/chat/completions')).length;
+
+    // The DUPLICATE trigger: a second tick finds NO due row (the row settled;
+    // the review completed -> the run advanced) — nothing is re-dispatched.
+    const second = await processDueRetries(app, NOW_MS, {
+      ...DEPS,
+      serviceInstance: 'test-instance',
+    });
+    expect(second.considered).toBe(0);
+    const callsAfterSecond = fake
+      .requests()
+      .filter((r) => r.url.includes('/chat/completions')).length;
+    expect(callsAfterSecond).toBe(callsAfterFirst);
+  });
+
+  it('cancellation at the boundary: a cancelled schedule is never dispatched (cancel before the retry fires)', async () => {
+    // User cancellation marks the pending schedule `cancelled`; the scheduler
+    // NEVER dispatches a cancelled row (a late/duplicate trigger is moot).
+    saveSettings('http://127.0.0.1:1');
+    const candidate = seedReviewingRun();
+    const settings = loadProviderSettings(app)!;
+    const scheduleId = seedDueRetry(candidate, settings.revision, NOW_MS - 1000);
+
+    // The user cancels the run's pending schedules.
+    cancelRetrySchedules(app, runId, DEPS);
+    expect(getRetrySchedule(app, scheduleId)?.status).toBe('cancelled');
+
+    // The scheduler never dispatches the cancelled row (even though it is due).
+    const result = await processDueRetries(app, NOW_MS, DEPS);
+    expect(result.considered).toBe(0);
+    expect(getRetrySchedule(app, scheduleId)?.status).toBe('cancelled');
+    expect(listReviewerInvocations(app, { runId })).toHaveLength(0);
   });
 });
