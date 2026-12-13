@@ -159,9 +159,10 @@ describe('migration runner', () => {
     // + retry-schedule-window-start (v21, F5-3 slice-3 review F4)
     // + review-dispatch-recovery (v22, F5-3 slice-3 review round 2 G1/G2)
     // + review-dispatch-bridge-intent (v23, F5-3 slice-3 review round 3 H1/H2)
-    // + review-completion-snapshot (v24, F5-3 slice-3 review round 5 J1).
+    // + review-completion-snapshot (v24, F5-3 slice-3 review round 5 J1)
+    // + retry-schedule-invocation-link (v25, F5-3 round-1 review K2).
     // Order and identity:
-    expect(result.applied).toHaveLength(24);
+    expect(result.applied).toHaveLength(25);
     expect(result.applied[0]!.version).toBe(1);
     expect(result.applied[0]!.name).toBe('baseline');
     expect(result.applied[1]!.version).toBe(2);
@@ -210,14 +211,16 @@ describe('migration runner', () => {
     expect(result.applied[22]!.name).toBe('review-dispatch-bridge-intent');
     expect(result.applied[23]!.version).toBe(24);
     expect(result.applied[23]!.name).toBe('review-completion-snapshot');
-    expect(appliedMigrations(app)).toHaveLength(24);
+    expect(result.applied[24]!.version).toBe(25);
+    expect(result.applied[24]!.name).toBe('retry-schedule-invocation-link');
+    expect(appliedMigrations(app)).toHaveLength(25);
     // Baseline side effect visible; the latest migration keeps the marker
-    // truthful (bumps it to '24') so it never disagrees with
+    // truthful (bumps it to '25') so it never disagrees with
     // schema_migrations.
     const meta = app
       .statement<{ value: string }>("SELECT value FROM app_meta WHERE key = 'schema_version'")
       .get()!;
-    expect(meta.value).toBe('24');
+    expect(meta.value).toBe('25');
   });
 
   it('is idempotent: re-running skips applied migrations', () => {
@@ -225,7 +228,7 @@ describe('migration runner', () => {
     runMigrations(app, allMigrations);
     const second = runMigrations(app, allMigrations);
     expect(second.applied).toHaveLength(0);
-    expect(second.skipped).toBe(24);
+    expect(second.skipped).toBe(25);
   });
 
   it('rolls back a failing migration completely and reports identity', () => {
@@ -370,9 +373,10 @@ describe('backup and restore', () => {
     // reviewer-cancellation + reviewer-uncertain + cycle-controls +
     // retry-schedule + retry-schedule-local-only +
     // retry-schedule-window-start + review-dispatch-recovery +
-    // review-dispatch-bridge-intent + review-completion-snapshot).
+    // review-dispatch-bridge-intent + review-completion-snapshot +
+    // retry-schedule-invocation-link).
     expect(appliedMigrations(restored).map((r) => r.version)).toEqual([
-      1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24,
+      1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25,
     ]);
   });
 
