@@ -417,8 +417,11 @@ infrastructure outages.
         format:check PASS; test 1579 passed | 1 skipped (75 files); coverage
         all 101 production modules ≥90% (per module); e2e (chromium) see the
         review request.
-- [x] **Slice 3 DONE** (part 1: commit `dc4b455`; part 2: the dispatch
-      integration below):
+- [x] **Slice 3 DONE + REVIEWER-APPROVED** (review request `baa132f1`,
+      verdict REVIEW_PASSED at commit `6e487272fafaf09b42d77247f2bb698520bcd81e`,
+      zero findings; part 1: commit `dc4b455`; part 2: the dispatch
+      integration below; review rounds 2–5 remediated G1/G2, H1/H2/H3,
+      I1/I2, J1):
       - **Part 1 — route-targeted FALLBACK dispatch**: the fallback
         re-dispatch binds the schedule's RECORDED target route through a
         `targetRouteAlias` extension on the dispatch input — the phase-1
