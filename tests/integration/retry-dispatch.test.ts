@@ -3213,6 +3213,182 @@ describe('P2-c recovery checkpoint + restart tick (F5-3 slice 4)', () => {
       await server.close();
     }
   });
+
+  // ---- Round-1 K2 (request 83fdd5e4): the recovery checkpoint reconciles a
+  // stranded `dispatched` row to its EXACT retry invocation via the
+  // schedule->retry-invocation link (recorded ATOMICALLY with the claim),
+  // never the run's current non-terminal invocation (misattribution) and
+  // never "nothing was claimed" when the retry already committed a terminal
+  // outcome. The link rides the claim: a retry re-dispatch that claims an
+  // invocation links it to the schedule (migration v25).
+
+  it('links the retry invocation to the schedule ATOMICALLY with the claim (round-1 K2)', () => {
+    saveSettings('http://127.0.0.1:1');
+    const candidate = seedReviewingRun();
+    const settings = loadProviderSettings(app)!;
+    const scheduleId = seedDueRetry(candidate, settings.revision);
+    // Before the claim the row carries NO link.
+    expect(getRetrySchedule(app, scheduleId)?.retryInvocationId).toBeNull();
+    // The retry's invocation claim carries the schedule id — the link is
+    // recorded in the SAME write transaction as the claim.
+    const invocation = claimReviewerInvocation(
+      app,
+      {
+        runId,
+        proposalId: candidate.proposalId,
+        proposalDigest: candidate.proposalDigest,
+        planRevisionId: candidate.planRevisionId,
+        role: 'reviewer',
+        routeAlias: 'fake-local',
+        routeModel: 'fake-local',
+        routeClassification: 'local',
+        operatorConfirmedLocal: true,
+        settingsRevision: settings.revision,
+        serviceInstance: 'test-instance',
+        retryScheduleId: scheduleId,
+      },
+      DEPS,
+    );
+    expect(getRetrySchedule(app, scheduleId)?.retryInvocationId).toBe(invocation.id);
+  });
+
+  it('reconciles a stranded row to its EXACT linked invocation after a terminal failure + restart — no provider send (round-1 K2)', () => {
+    saveSettings('http://127.0.0.1:1');
+    const candidate = seedReviewingRun();
+    const settings = loadProviderSettings(app)!;
+    const scheduleId = seedStrandedDispatched(candidate, settings.revision);
+    // The retry claimed its invocation (the link rides the claim) + the
+    // attempt committed a TERMINAL provider failure — but the schedule
+    // settlement/chain FAILED, stranding the row `dispatched`.
+    const invocation = claimReviewerInvocation(
+      app,
+      {
+        runId,
+        proposalId: candidate.proposalId,
+        proposalDigest: candidate.proposalDigest,
+        planRevisionId: candidate.planRevisionId,
+        role: 'reviewer',
+        routeAlias: 'fake-local',
+        routeModel: 'fake-local',
+        routeClassification: 'local',
+        operatorConfirmedLocal: true,
+        settingsRevision: settings.revision,
+        serviceInstance: 'test-instance',
+        retryScheduleId: scheduleId,
+      },
+      DEPS,
+    );
+    failReviewerInvocation(
+      app,
+      invocation.id,
+      { code: 'provider_transient', reason: 'the retry attempt failed retryably' },
+      DEPS,
+    );
+    expect(getRetrySchedule(app, scheduleId)?.retryInvocationId).toBe(invocation.id);
+
+    // The restart/recovery tick: the checkpoint reconciles the stranded row
+    // to its EXACT linked invocation (terminal evidence) — NEVER "no
+    // invocation was claimed" (the K2 miss for a terminal linked attempt).
+    const result = reconcileStrandedDispatchedSchedules(app, DEPS);
+
+    expect(result.considered).toBe(1);
+    expect(result.reconciled).toBe(1);
+    expect(getRetrySchedule(app, scheduleId)?.status).toBe('expired');
+    expect(getPendingRetrySchedule(app, runId, 'reviewer')).toBeUndefined();
+    // The run pauses actionably (the outage is unresolved).
+    expect(getRun(app, runId)?.state).toBe('paused');
+    expect(getRun(app, runId)?.resumeState).toBe('awaiting_plan_approval');
+    expect(getOpenFlowIssue(app, runId, 'reviewer_outage')).toBeDefined();
+    // NO provider send + NO NEW invocation claimed by the checkpoint (the
+    // linked invocation is preserved terminal — terminal evidence).
+    expect(listReviewerInvocations(app, { runId })).toHaveLength(1);
+    expect(getReviewerInvocation(app, invocation.id)?.status).toBe('failed');
+    // The reconciliation names the EXACT linked invocation + its status.
+    const reconciled = readEvents(app, { runId }).events.find(
+      (event) => event.type === 'reviewer.retry.reconciled',
+    );
+    expect(reconciled?.payload).toMatchObject({
+      scheduleId,
+      retryInvocationId: invocation.id,
+      retryInvocationStatus: 'failed',
+    });
+    expect(reconciled?.payload?.reason).toContain(invocation.id);
+  });
+
+  it('does NOT misattribute an unrelated active invocation — the checkpoint reconciles the LINKED invocation, leaving the unrelated one to the barrier (round-1 K2)', () => {
+    saveSettings('http://127.0.0.1:1');
+    const candidate = seedReviewingRun();
+    const settings = loadProviderSettings(app)!;
+    const scheduleId = seedStrandedDispatched(candidate, settings.revision);
+    // The stranded row's OWN retry invocation (linked) — committed a
+    // terminal failure before the settlement failed.
+    const linked = claimReviewerInvocation(
+      app,
+      {
+        runId,
+        proposalId: candidate.proposalId,
+        proposalDigest: candidate.proposalDigest,
+        planRevisionId: candidate.planRevisionId,
+        role: 'reviewer',
+        routeAlias: 'fake-local',
+        routeModel: 'fake-local',
+        routeClassification: 'local',
+        operatorConfirmedLocal: true,
+        settingsRevision: settings.revision,
+        serviceInstance: 'test-instance',
+        retryScheduleId: scheduleId,
+      },
+      DEPS,
+    );
+    failReviewerInvocation(
+      app,
+      linked.id,
+      { code: 'provider_transient', reason: 'the retry attempt failed retryably' },
+      DEPS,
+    );
+    // An UNRELATED active (non-terminal) invocation on the SAME run — the
+    // pre-K2 checkpoint would attribute THIS (the run's current non-terminal
+    // invocation) to the stranded schedule.
+    const unrelated = claimReviewerInvocation(
+      app,
+      {
+        runId,
+        proposalId: candidate.proposalId,
+        proposalDigest: candidate.proposalDigest,
+        planRevisionId: candidate.planRevisionId,
+        role: 'reviewer',
+        routeAlias: 'fake-local',
+        routeModel: 'fake-local',
+        routeClassification: 'local',
+        operatorConfirmedLocal: true,
+        settingsRevision: settings.revision,
+        serviceInstance: 'test-instance',
+      },
+      DEPS,
+    );
+    expect(getReviewerInvocation(app, unrelated.id)?.status).toBe('dispatched');
+
+    const result = reconcileStrandedDispatchedSchedules(app, DEPS);
+
+    expect(result.reconciled).toBe(1);
+    expect(getRetrySchedule(app, scheduleId)?.status).toBe('expired');
+    // The reconciliation names the LINKED invocation — NOT the unrelated one.
+    const reconciled = readEvents(app, { runId }).events.find(
+      (event) => event.type === 'reviewer.retry.reconciled',
+    );
+    expect(reconciled?.payload).toMatchObject({
+      scheduleId,
+      retryInvocationId: linked.id,
+      retryInvocationStatus: 'failed',
+    });
+    // The unrelated invocation is LEFT to the F5-1 barrier (untouched) — the
+    // barrier is NOT weakened by the reconciliation.
+    expect(getReviewerInvocation(app, unrelated.id)?.status).toBe('dispatched');
+    expect(listReviewerInvocations(app, { runId })).toHaveLength(2);
+    // The run pauses actionably.
+    expect(getRun(app, runId)?.state).toBe('paused');
+    expect(getOpenFlowIssue(app, runId, 'reviewer_outage')).toBeDefined();
+  });
 });
 
 describe('F5-3 acceptance mapping (slice 5)', () => {

@@ -92,11 +92,7 @@ import {
   type ReviewDispatchResult,
 } from './dispatch.js';
 import type { ReviewerInvocationRecord } from './invocations.js';
-import {
-  getReviewerInvocation,
-  getReviewCompletionSnapshot,
-  getNonTerminalReviewerInvocation,
-} from './invocations.js';
+import { getReviewerInvocation, getReviewCompletionSnapshot } from './invocations.js';
 import { getDispatchBridgeClaim } from './dispatch-bridge.js';
 import { getOutageChainRecord, recordOutageChainDisposition } from './outage-chain-records.js';
 import {
@@ -915,16 +911,32 @@ function reconcileOneStrandedSchedule(
   deps: ProcessDueRetriesDeps,
 ): void {
   withWriteTransaction(app, () => {
-    // The run's single active invocation — the retry attempt this stranded
-    // row claimed (if the process died after claiming it). LEFT to the
-    // F5-1 barrier (the abandonment/recovery path resolves it); never
-    // re-dispatched or force-settled here (NO provider send).
-    const barrier = getNonTerminalReviewerInvocation(app, schedule.runId);
+    // Round-1 K2 (request 83fdd5e4): reconcile the stranded row to its EXACT
+    // retry invocation via the schedule->retry-invocation link — recorded
+    // ATOMICALLY with that invocation's claim (migration v25). NEVER the run's
+    // current non-terminal invocation: a different manual invocation could
+    // occupy it (misattribution), and a retry that already committed a
+    // TERMINAL outcome before the settlement failed would otherwise be missed
+    // entirely ("no invocation was claimed"). The linked invocation — terminal
+    // (terminal evidence) or non-terminal (unresolved barrier ownership) — is
+    // LEFT to the F5-1 barrier / its committed outcome; never re-dispatched or
+    // force-settled here (NO provider send). A missing link (the attempt never
+    // claimed an invocation, or legacy ambiguous evidence) is recorded
+    // conservatively — never guessed.
+    const linked = loadLinkedRetryInvocation(app, schedule);
+    const linkedTerminal =
+      linked !== undefined &&
+      (linked.status === 'completed' ||
+        linked.status === 'failed' ||
+        linked.status === 'cancelled' ||
+        linked.status === 'abandoned');
     const reason =
       'the retry attempt was interrupted by a restart before it settled — the stranded schedule row is reconciled conservatively ' +
-      (barrier === undefined
-        ? '(no retry invocation was claimed; nothing was transmitted)'
-        : `(the barrier-held retry invocation ${barrier.id} stays under the F5-1 barrier; no provider send)`) +
+      (linked === undefined
+        ? '(no retry-invocation link: the attempt was interrupted before it claimed an invocation, or the evidence is legacy/ambiguous — nothing was transmitted by this schedule)'
+        : linkedTerminal
+          ? `(the linked retry invocation ${linked.id} (status ${linked.status}) is terminal evidence — the attempt committed its outcome before the schedule row settled; no provider send)`
+          : `(the linked retry invocation ${linked.id} (status ${linked.status}) stays under the F5-1 barrier — its remote outcome is unresolved; no provider send)`) +
       '.';
     // Settle the stranded row `expired` (the store settles a dispatched
     // row) — the attempt is never re-dispatched (NO provider send).
@@ -948,13 +960,40 @@ function reconcileOneStrandedSchedule(
           scheduleId: schedule.id,
           attemptNumber: schedule.attemptNumber,
           phase: schedule.phase,
-          ...(barrier === undefined ? {} : { barrierInvocationId: barrier.id }),
+          ...(linked === undefined
+            ? {}
+            : { retryInvocationId: linked.id, retryInvocationStatus: linked.status }),
           reason,
         },
       },
       deps.now === undefined ? {} : { now: deps.now },
     );
   });
+}
+
+/**
+ * Round-1 K2 (request 83fdd5e4): the EXACT retry invocation a stranded
+ * schedule row claimed — via the schedule->retry-invocation link (recorded
+ * atomically with the invocation's claim, migration v25). Undefined when the
+ * row carries no link (the attempt was interrupted before it claimed an
+ * invocation, or the row is legacy/ambiguous evidence) or the linked
+ * invocation is missing — the recovery records that conservatively, never
+ * substituting the run's current non-terminal invocation (the K2
+ * misattribution).
+ */
+function loadLinkedRetryInvocation(
+  app: AppDatabase,
+  schedule: RetryScheduleRecord,
+): ReviewerInvocationRecord | undefined {
+  if (schedule.retryInvocationId === null) {
+    return undefined;
+  }
+  try {
+    return getReviewerInvocation(app, schedule.retryInvocationId);
+  } catch {
+    // The linked invocation is missing (corruption) — conservative.
+    return undefined;
+  }
 }
 
 /** The restart/recovery tick result (F5-3 slice 4). */
