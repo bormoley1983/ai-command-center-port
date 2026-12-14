@@ -1,8 +1,9 @@
 # F5-4 — Metrics and flow issues (task record)
 
-Status: IN PROGRESS — slices 1–4 COMPLETE (ADR 0009; the interval/active-time
-model; the deduplicated event counter; the per-currency cost aggregation);
-slices 5–8 pending. The deliverable is
+Status: IN PROGRESS — slices 1–4 COMPLETE and slice 4 REVIEWER-APPROVED
+(ADR 0009; the interval/active-time model; the deduplicated event counter;
+the per-currency cost aggregation, REVIEW_PASSED at e721aaf); slices 5–8
+pending. The deliverable is
 larger than a single session's budget; this record is the running work order.
 The decomposition below is the plan; each slice is atomic and lands WITH its
 tests (the per-module 90% coverage gate blocks committing an untested module).
@@ -141,11 +142,11 @@ Slices 1–4 are COMPLETE: ADR 0009 (the interval-model decision), the
 interval/active-time model (`src/server/metrics/intervals.ts`), the
 deduplicated event counter (`src/server/metrics/event-counts.ts`) and the
 per-currency cost aggregation (`src/server/metrics/costs.ts`) — each an
-atomic, tested commit with the battery green. The slice-4 fix commit
-(round-3 P2: order-independent overflow availability via a canonical
-ascending-order per-currency sum) is under Tech Lead re-review
-(reviewer t20). The next concrete step after the slice-4
-verdict is slice 5: the task/project/global metrics projection (assemble
+atomic, tested commit with the battery green. Slice 4 is
+REVIEWER-APPROVED: REVIEW_PASSED at e721aaf (round 4, request
+3d0f2033, 0 findings; rounds 1–3 findings 2xP2+1xP3 then 1xP2 then 1xP2
+all remediated and re-reviewed). The next concrete step is
+slice 5: the task/project/global metrics projection (assemble
 slices 2–4 from durable state/events; totals reconcile at all levels and
 after restart). Work continues on the F5-3 approved head's branch
 (`feat/f5-0-baseline-contracts`, PR #19) per the operator directive (F5
