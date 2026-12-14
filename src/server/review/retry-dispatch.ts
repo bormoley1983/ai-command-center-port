@@ -85,6 +85,11 @@ import { loadProviderSettings, type ProviderSettings } from '../provider/setting
 import type { RoleCallDeps } from '../provider/client.js';
 import type { ProbeDeps } from '../provider/probe.js';
 import { WorkspaceError } from '../workspace/errors.js';
+// Round-1 K3 (request 83fdd5e4): reuse the F4.1 workspace-reservation PID
+// liveness predicate (`process.kill(pid, 0)`; ESRCH = dead, EPERM/indeterminate
+// = alive-conservative). The database is a local file, so every schedule owner
+// is on this machine and PID liveness is meaningful.
+import { isProcessAlive } from '../workspace/reservations.js';
 import {
   dispatchReviewerReview,
   type ReviewDispatchDeps,
@@ -131,6 +136,15 @@ export interface ProcessDueRetriesDeps extends RetryScheduleDeps {
   privateDataDir?: string;
   /** The retry/fallback timing config (defaults: ADR 0008 [5,15,30]s + 60s). */
   outageConfig?: ReviewerOutageConfig;
+  /**
+   * Round-1 K3 (request 83fdd5e4): the owner-process liveness predicate the
+   * recovery checkpoint uses (default: real PID liveness via the F4.1
+   * reservation helper). A stranded `dispatched` row is reconciled ONLY when
+   * its recorded owner is PROVABLY dead — a live owner (a second instance
+   * mid-dispatch) keeps its row. Tests inject a fake to control the liveness
+   * reconciliation sees (the F4.1 reservation pattern).
+   */
+  isProcessAlive?: (pid: number) => boolean;
 }
 
 export interface ScheduleNextOutageAttemptDeps extends RetryScheduleDeps {
@@ -899,8 +913,12 @@ export function reconcileStrandedDispatchedSchedules(
   const stranded = listDispatchedRetrySchedules(app);
   let reconciled = 0;
   for (const schedule of stranded) {
-    reconcileOneStrandedSchedule(app, schedule, deps);
-    reconciled += 1;
+    // Round-1 K3: reconcileOneStrandedSchedule returns false when the row is
+    // SKIPPED — a LIVE or UNKNOWN owner (the second-instance scenario) — so
+    // only the dead-owner rows count as reconciled.
+    if (reconcileOneStrandedSchedule(app, schedule, deps)) {
+      reconciled += 1;
+    }
   }
   return { considered: stranded.length, reconciled };
 }
@@ -909,8 +927,23 @@ function reconcileOneStrandedSchedule(
   app: AppDatabase,
   schedule: RetryScheduleRecord,
   deps: ProcessDueRetriesDeps,
-): void {
-  withWriteTransaction(app, () => {
+): boolean {
+  const alive = deps.isProcessAlive ?? isProcessAlive;
+  return withWriteTransaction(app, () => {
+    // Round-1 K3 (request 83fdd5e4): re-read the row under the recovery
+    // transaction + reconcile ONLY when its OWNER PROCESS is provably dead.
+    // A LIVE owner (a second service instance mid-dispatch — the K3 scenario)
+    // keeps its row; an UNKNOWN (NULL — legacy) owner is left alone
+    // (conservative: never invalidate what cannot be proven orphaned). This
+    // mirrors the F4.1 workspace-reservation ownership model (v9 `owner_pid`,
+    // F4 review #9) — a second instance never expires a live retry.
+    const current = getRetrySchedule(app, schedule.id);
+    if (current?.status !== 'dispatched') {
+      return false; // settled/cancelled concurrently — nothing to reconcile.
+    }
+    if (current.ownerPid === null || alive(current.ownerPid)) {
+      return false; // live or unknown owner — NOT stranded; leave it held.
+    }
     // Round-1 K2 (request 83fdd5e4): reconcile the stranded row to its EXACT
     // retry invocation via the schedule->retry-invocation link — recorded
     // ATOMICALLY with that invocation's claim (migration v25). NEVER the run's
@@ -923,7 +956,7 @@ function reconcileOneStrandedSchedule(
     // force-settled here (NO provider send). A missing link (the attempt never
     // claimed an invocation, or legacy ambiguous evidence) is recorded
     // conservatively — never guessed.
-    const linked = loadLinkedRetryInvocation(app, schedule);
+    const linked = loadLinkedRetryInvocation(app, current);
     const linkedTerminal =
       linked !== undefined &&
       (linked.status === 'completed' ||
@@ -940,13 +973,13 @@ function reconcileOneStrandedSchedule(
       '.';
     // Settle the stranded row `expired` (the store settles a dispatched
     // row) — the attempt is never re-dispatched (NO provider send).
-    settleRetrySchedule(app, schedule.id, 'expired', deps);
+    settleRetrySchedule(app, current.id, 'expired', deps);
     // Pause the run actionably while it is still `reviewing` (the outage is
     // unresolved; conservative — never silently continue, never a silent
     // outage end).
-    const run = getRun(app, schedule.runId);
+    const run = getRun(app, current.runId);
     if (run?.state === 'reviewing') {
-      pauseForOutageExhaustion(app, schedule.runId, run.stateVersion, reason, deps);
+      pauseForOutageExhaustion(app, current.runId, run.stateVersion, reason, deps);
     }
     // The reconciliation event (observability — F5-4 counts recoveries).
     appendEvent(
@@ -954,12 +987,12 @@ function reconcileOneStrandedSchedule(
       {
         type: 'reviewer.retry.reconciled',
         actor: deps.actor,
-        runId: schedule.runId,
+        runId: current.runId,
         payload: {
-          runId: schedule.runId,
-          scheduleId: schedule.id,
-          attemptNumber: schedule.attemptNumber,
-          phase: schedule.phase,
+          runId: current.runId,
+          scheduleId: current.id,
+          attemptNumber: current.attemptNumber,
+          phase: current.phase,
           ...(linked === undefined
             ? {}
             : { retryInvocationId: linked.id, retryInvocationStatus: linked.status }),
@@ -968,6 +1001,7 @@ function reconcileOneStrandedSchedule(
       },
       deps.now === undefined ? {} : { now: deps.now },
     );
+    return true;
   });
 }
 

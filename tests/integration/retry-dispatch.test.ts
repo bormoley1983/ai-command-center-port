@@ -214,6 +214,12 @@ const liveFakes: LitellmFake[] = [];
 
 const DEPS = { now: (): Date => new Date('2026-12-07T12:00:00.000Z'), actor: 'owner' };
 const NOW_MS = DEPS.now().getTime();
+// Round-1 K3 (request 83fdd5e4): the recovery-checkpoint tests simulate a
+// CRASHED owner — a stranded `dispatched` row is reconciled ONLY when its
+// owner process is provably dead (the liveness predicate is injectable, the
+// F4.1 reservation pattern). This predicate reports every owner dead (the
+// post-crash recovery scenario); the live-owner K3 regression overrides it.
+const RECOVERY_DEPS = { ...DEPS, isProcessAlive: (): boolean => false };
 
 function reviewerResponse(overrides: Record<string, unknown> = {}): string {
   return JSON.stringify({
@@ -3104,7 +3110,7 @@ describe('P2-c recovery checkpoint + restart tick (F5-3 slice 4)', () => {
     const settings = loadProviderSettings(app)!;
     const scheduleId = seedStrandedDispatched(candidate, settings.revision);
 
-    const result = reconcileStrandedDispatchedSchedules(app, DEPS);
+    const result = reconcileStrandedDispatchedSchedules(app, RECOVERY_DEPS);
 
     expect(result.considered).toBe(1);
     expect(result.reconciled).toBe(1);
@@ -3149,7 +3155,7 @@ describe('P2-c recovery checkpoint + restart tick (F5-3 slice 4)', () => {
     );
     const scheduleId = seedStrandedDispatched(candidate, settings.revision);
 
-    const result = reconcileStrandedDispatchedSchedules(app, DEPS);
+    const result = reconcileStrandedDispatchedSchedules(app, RECOVERY_DEPS);
 
     expect(result.reconciled).toBe(1);
     expect(getRetrySchedule(app, scheduleId)?.status).toBe('expired');
@@ -3173,7 +3179,7 @@ describe('P2-c recovery checkpoint + restart tick (F5-3 slice 4)', () => {
     // (settled expired + the run pauses) BEFORE the due-row resume. The
     // stranded row is now `expired` (not `scheduled`), so the resume pass
     // finds no due rows for the run.
-    const first = await resumePersistedSchedules(app, NOW_MS, DEPS);
+    const first = await resumePersistedSchedules(app, NOW_MS, RECOVERY_DEPS);
     expect(first.recovered.considered).toBe(1);
     expect(first.recovered.reconciled).toBe(1);
     expect(getRetrySchedule(app, strandedId)?.status).toBe('expired');
@@ -3182,7 +3188,7 @@ describe('P2-c recovery checkpoint + restart tick (F5-3 slice 4)', () => {
 
     // Idempotent: a second tick finds no stranded rows (the first reconciled
     // it) and resumes nothing.
-    const second = await resumePersistedSchedules(app, NOW_MS, DEPS);
+    const second = await resumePersistedSchedules(app, NOW_MS, RECOVERY_DEPS);
     expect(second.recovered.considered).toBe(0);
     expect(second.recovered.reconciled).toBe(0);
     expect(second.resumed.considered).toBe(0);
@@ -3200,7 +3206,15 @@ describe('P2-c recovery checkpoint + restart tick (F5-3 slice 4)', () => {
     const settings = loadProviderSettings(app)!;
     const strandedId = seedStrandedDispatched(candidate, settings.revision);
 
-    const server = await createServer({ db: app, clientDir: null, logger: false });
+    const server = await createServer({
+      db: app,
+      clientDir: null,
+      logger: false,
+      // Round-1 K3: simulate a DEAD owner so the startup recovery reconciles
+      // the stranded row (production uses real PID liveness — the stranded
+      // row's owner here is the (simulated-crashed) claiming process).
+      isProcessAlive: (): boolean => false,
+    });
     try {
       // The startup tick reconciled the stranded row + paused the run.
       expect(getRetrySchedule(app, strandedId)?.status).toBe('expired');
@@ -3289,7 +3303,7 @@ describe('P2-c recovery checkpoint + restart tick (F5-3 slice 4)', () => {
     // The restart/recovery tick: the checkpoint reconciles the stranded row
     // to its EXACT linked invocation (terminal evidence) — NEVER "no
     // invocation was claimed" (the K2 miss for a terminal linked attempt).
-    const result = reconcileStrandedDispatchedSchedules(app, DEPS);
+    const result = reconcileStrandedDispatchedSchedules(app, RECOVERY_DEPS);
 
     expect(result.considered).toBe(1);
     expect(result.reconciled).toBe(1);
@@ -3368,7 +3382,7 @@ describe('P2-c recovery checkpoint + restart tick (F5-3 slice 4)', () => {
     );
     expect(getReviewerInvocation(app, unrelated.id)?.status).toBe('dispatched');
 
-    const result = reconcileStrandedDispatchedSchedules(app, DEPS);
+    const result = reconcileStrandedDispatchedSchedules(app, RECOVERY_DEPS);
 
     expect(result.reconciled).toBe(1);
     expect(getRetrySchedule(app, scheduleId)?.status).toBe('expired');
@@ -3388,6 +3402,85 @@ describe('P2-c recovery checkpoint + restart tick (F5-3 slice 4)', () => {
     // The run pauses actionably.
     expect(getRun(app, runId)?.state).toBe('paused');
     expect(getOpenFlowIssue(app, runId, 'reviewer_outage')).toBeDefined();
+  });
+
+  // ---- Round-1 K3 (request 83fdd5e4): the recovery checkpoint reconciles a
+  // stranded `dispatched` row ONLY when its OWNER PROCESS is provably dead —
+  // mirroring the F4.1 workspace-reservation ownership model (v9 `owner_pid`,
+  // F4 review #9, the pattern the K3 finding names via reservations.ts). A
+  // SECOND service instance sharing the database never expires a LIVE retry;
+  // an UNKNOWN (NULL — legacy) owner is left alone (conservative).
+
+  it('records the OWNER PROCESS on the claimed row — the liveness evidence recovery uses (round-1 K3)', () => {
+    saveSettings('http://127.0.0.1:1');
+    const candidate = seedReviewingRun();
+    const settings = loadProviderSettings(app)!;
+    const scheduleId = seedDueRetry(candidate, settings.revision);
+    // Before the claim the row carries NO owner.
+    expect(getRetrySchedule(app, scheduleId)?.ownerPid).toBeNull();
+    // The claim records the owner process (deps.pid ?? process.pid).
+    claimRetrySchedule(app, scheduleId, { ...DEPS, pid: 4242 });
+    expect(getRetrySchedule(app, scheduleId)?.status).toBe('dispatched');
+    expect(getRetrySchedule(app, scheduleId)?.ownerPid).toBe(4242);
+  });
+
+  it('leaves a stranded row with a LIVE owner alone — a second instance never expires a live retry (round-1 K3)', () => {
+    saveSettings('http://127.0.0.1:1');
+    const candidate = seedReviewingRun();
+    const settings = loadProviderSettings(app)!;
+    const scheduleId = seedStrandedDispatched(candidate, settings.revision);
+    // The K3 scenario: the row is `dispatched` but its owner is ALIVE (a
+    // second instance / the same instance mid-dispatch). Recovery must NOT
+    // expire a live retry.
+    const result = reconcileStrandedDispatchedSchedules(app, {
+      ...DEPS,
+      isProcessAlive: (): boolean => true,
+    });
+    // CONSIDERED but NOT reconciled — the live owner keeps its row.
+    expect(result.considered).toBe(1);
+    expect(result.reconciled).toBe(0);
+    expect(getRetrySchedule(app, scheduleId)?.status).toBe('dispatched');
+    // The run is NOT paused + NO reconciliation event (the live retry owns it).
+    expect(getRun(app, runId)?.state).toBe('reviewing');
+    const eventTypes = readEvents(app, { runId }).events.map((event) => event.type);
+    expect(eventTypes).not.toContain('reviewer.retry.reconciled');
+  });
+
+  it('reconciles a stranded row whose owner is PROVABLY DEAD — the orphan-cleanup intent (round-1 K3)', () => {
+    saveSettings('http://127.0.0.1:1');
+    const candidate = seedReviewingRun();
+    const settings = loadProviderSettings(app)!;
+    const scheduleId = seedDueRetry(candidate, settings.revision);
+    claimRetrySchedule(app, scheduleId, { ...DEPS, pid: 4242 });
+    // The owner (4242) is DEAD; every other pid is alive.
+    const result = reconcileStrandedDispatchedSchedules(app, {
+      ...DEPS,
+      isProcessAlive: (pid): boolean => pid !== 4242,
+    });
+    expect(result.considered).toBe(1);
+    expect(result.reconciled).toBe(1);
+    expect(getRetrySchedule(app, scheduleId)?.status).toBe('expired');
+    expect(getRun(app, runId)?.state).toBe('paused');
+    expect(getOpenFlowIssue(app, runId, 'reviewer_outage')).toBeDefined();
+  });
+
+  it('leaves a stranded row with a NULL (legacy/unknown) owner alone — conservative, never invalidate what cannot be proven orphaned (round-1 K3)', () => {
+    saveSettings('http://127.0.0.1:1');
+    const candidate = seedReviewingRun();
+    const settings = loadProviderSettings(app)!;
+    const scheduleId = seedDueRetry(candidate, settings.revision);
+    claimRetrySchedule(app, scheduleId, DEPS);
+    // Simulate a LEGACY row (a pre-v26 claim recorded no owner):
+    app
+      .statement('UPDATE reviewer_retry_schedule SET owner_pid = NULL WHERE id = ?')
+      .run(scheduleId);
+    // Even when EVERY pid would be judged dead, a NULL owner is UNKNOWN —
+    // recovery leaves it alone (conservative).
+    const result = reconcileStrandedDispatchedSchedules(app, RECOVERY_DEPS);
+    expect(result.considered).toBe(1);
+    expect(result.reconciled).toBe(0);
+    expect(getRetrySchedule(app, scheduleId)?.status).toBe('dispatched');
+    expect(getRun(app, runId)?.state).toBe('reviewing');
   });
 });
 

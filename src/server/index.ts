@@ -77,6 +77,15 @@ export interface CreateServerOptions {
   cookieSecure?: boolean;
   /** Injectable session clock (tests). */
   sessionDeps?: SessionDeps;
+  /**
+   * Round-1 K3 (request 83fdd5e4): override the retry scheduler's
+   * owner-process liveness predicate. Production uses real PID liveness
+   * (the F4.1 reservation helper) — a stranded retry row is reconciled ONLY
+   * when its recorded owner is provably dead, so a second service instance
+   * never expires a live retry. Tests inject a predicate to simulate a dead
+   * (crashed) owner without a real process.
+   */
+  isProcessAlive?: (pid: number) => boolean;
 }
 
 export async function createServer(options: CreateServerOptions = {}): Promise<FastifyInstance> {
@@ -186,7 +195,12 @@ export async function createServer(options: CreateServerOptions = {}): Promise<F
     // (it never keeps the process alive).
     const retryScheduler = createRetryScheduler({
       app: authDb,
-      deps: { actor: 'system' },
+      deps: {
+        actor: 'system',
+        // Round-1 K3: the owner-liveness predicate (tests override it to
+        // simulate a dead owner; production uses real PID liveness).
+        ...(options.isProcessAlive === undefined ? {} : { isProcessAlive: options.isProcessAlive }),
+      },
       onPass: (resumed) => {
         // Round-1 K5: log ONLY operational counts + safe identifiers — NEVER
         // the raw result. Each redispatched outcome embeds the full

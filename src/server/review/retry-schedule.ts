@@ -67,6 +67,17 @@ export interface RetryScheduleRecord {
    * a missing link as ambiguous evidence and records it conservatively).
    */
   retryInvocationId: string | null;
+  /**
+   * Round-1 K3 (request 83fdd5e4): the OWNER PROCESS identity that claimed
+   * this row — `claimRetrySchedule` records `deps.pid ?? process.pid`
+   * (migration v26). The recovery checkpoint reconciles a stranded
+   * `dispatched` row ONLY when this owner is PROVABLY dead, mirroring the
+   * F4.1 workspace-reservation ownership model (v9 `owner_pid`, F4 review
+   * #9) — so a SECOND service instance sharing the database never expires a
+   * LIVE retry. NULL = unknown owner (a legacy row) — recovery leaves it
+   * alone (conservative: never invalidate what cannot be proven orphaned).
+   */
+  ownerPid: number | null;
   /** 1-based: attempt 1 → first retry, …, then the fallback attempt. */
   attemptNumber: number;
   phase: RetrySchedulePhase;
@@ -103,6 +114,15 @@ export interface RetryScheduleDeps {
   /** Who performs the mutation (recorded on the events). */
   actor: string;
   now?: () => Date;
+  /**
+   * Round-1 K3 (request 83fdd5e4): the owner-process identity recorded on a
+   * claimed schedule row (`claimRetrySchedule`; default `process.pid`).
+   * Recovery reconciles a stranded row ONLY when its recorded owner is
+   * provably dead — a second service instance never expires a live retry.
+   * Tests inject a token to control the liveness reconciliation sees (the
+   * F4.1 reservation pattern).
+   */
+  pid?: number;
 }
 
 export interface ScheduleRetryInput {
@@ -142,6 +162,7 @@ interface RetryScheduleRow {
   role: string;
   failedInvocationId: string | null;
   retryInvocationId: string | null;
+  ownerPid: number | null;
   attemptNumber: number;
   phase: string;
   routeAlias: string;
@@ -164,6 +185,7 @@ const RETRY_SCHEDULE_SELECT = `
          proposal_digest AS proposalDigest, plan_revision_id AS planRevisionId,
          role, failed_invocation_id AS failedInvocationId,
          retry_invocation_id AS retryInvocationId,
+         owner_pid AS ownerPid,
          attempt_number AS attemptNumber, phase,
          route_alias AS routeAlias, route_model AS routeModel,
          route_classification AS routeClassification,
@@ -187,6 +209,7 @@ function rowToRecord(row: RetryScheduleRow): RetryScheduleRecord {
     role: row.role,
     failedInvocationId: row.failedInvocationId,
     retryInvocationId: row.retryInvocationId,
+    ownerPid: row.ownerPid,
     attemptNumber: row.attemptNumber,
     // The migration v19 CHECK keeps phase/status vocabularies closed.
     phase: row.phase as RetrySchedulePhase,
@@ -394,9 +417,13 @@ export function claimRetrySchedule(
     }
     app
       .statement(
-        "UPDATE reviewer_retry_schedule SET status = 'dispatched', updated_at = ? WHERE id = ?",
+        "UPDATE reviewer_retry_schedule SET status = 'dispatched', owner_pid = ?, updated_at = ? WHERE id = ?",
       )
-      .run(now, id);
+      // Round-1 K3 (request 83fdd5e4): record the OWNER PROCESS that claims
+      // the row — recovery reconciles a stranded `dispatched` row ONLY when
+      // this owner is provably dead (a second instance never expires a live
+      // retry). Mirrors the F4.1 workspace-reservation ownership model.
+      .run(deps.pid ?? process.pid, now, id);
     const updated = app
       .statement<RetryScheduleRow>(`${RETRY_SCHEDULE_SELECT} WHERE id = ?`)
       .get(id)!;
