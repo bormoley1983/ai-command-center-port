@@ -31,13 +31,32 @@
  *
  * AS-OF: events dated after `now` are not yet evidence and are ignored
  * (the view is a point-in-time report; `now` unparseable -> no
- * filtering). Resolution pairing within a (run, type) group prefers an
- * exact `flowIssueId` match, then falls back to the earliest unmatched
- * open event (the store's partial unique index keeps at most one OPEN
- * issue per (run, type), so the fallback is unambiguous in practice).
+ * filtering).
  *
- * Deterministic: rows sorted by (openedAt-or-resolvedAt, runId, type,
- * issueId); re-deriving from the same events yields deep-equal output.
+ * IDENTITY: the durable store emits an INTEGER `payload.flowIssueId`
+ * (`flow_issues.id`); the view normalizes it at the boundary (safe
+ * integers -> their decimal string; strings preserved; anything else
+ * null). Pairing within a (run, type) group then works on the
+ * normalized identity:
+ * - an exact `flowIssueId` match closes the open row;
+ * - a resolution with a KNOWN id NEVER closes a different KNOWN issue:
+ *   without an exact match it may only fall back to an identity-less
+ *   open row, and only when that is unambiguous (exactly one) —
+ *   otherwise the resolution is emitted as an ORPHAN and the open row
+ *   is preserved (the unique-open invariant does not supply missing
+ *   identity evidence);
+ * - a resolution WITHOUT identity falls back to the earliest unmatched
+ *   open row (deterministic under the canonical processing order).
+ *
+ * ARRIVAL-ORDER INDEPENDENCE: events are processed in a canonical
+ * (occurredAt, eventId) order — and in TWO passes (all `opened` events
+ * first, then all `resolved` events) — so pairing never depends on the
+ * input order, including tied timestamps (the canonical order breaks
+ * ties by `eventId`; opens always exist before resolutions pair).
+ *
+ * Deterministic: rows sorted by (creating event's timestamp, runId,
+ * type, issueId); re-deriving from the same events yields deep-equal
+ * output whatever their arrival order.
  */
 
 /**
@@ -101,6 +120,48 @@ function stringOr(value: unknown): string | null {
 }
 
 /**
+ * Normalize the durable issue identity at the view boundary: the store
+ * emits an INTEGER `flow_issues.id` (safe integer), string forms are
+ * preserved as-is, anything else (non-integer, unsafe, other types) is
+ * null — a corrupt identity never pairs or fabricates.
+ */
+function issueIdOr(value: unknown): string | null {
+  if (typeof value === 'string') {
+    return value;
+  }
+  if (typeof value === 'number' && Number.isSafeInteger(value)) {
+    return String(value);
+  }
+  return null;
+}
+
+/** The parsed evidence of a flow-issue event (null when malformed). */
+interface FlowIssueEvidence {
+  type: string;
+  issueId: string | null;
+  reason: string | null;
+  resolution: string | null;
+}
+
+function flowIssueEvidence(event: FlowIssueEventInput): FlowIssueEvidence | null {
+  const payload = event.payload;
+  if (typeof payload !== 'object' || payload === null) {
+    return null; // malformed payload: no row, no crash
+  }
+  const record = payload as Record<string, unknown>;
+  const type = stringOr(record.type);
+  if (type === null) {
+    return null; // the issue type is mandatory evidence
+  }
+  return {
+    type,
+    issueId: issueIdOr(record.flowIssueId),
+    reason: stringOr(record.reason),
+    resolution: stringOr(record.resolution),
+  };
+}
+
+/**
  * Build the flow-issues view from the durable flow-issue events.
  * Deterministic and evidence-only (see the module contract).
  */
@@ -129,40 +190,55 @@ export function buildFlowIssueView(
     distinct.push(event);
   }
 
+  // Canonical processing order: (occurredAt, eventId) — the pairing
+  // result never depends on the input arrival order, tied timestamps
+  // included (eventId breaks the tie deterministically).
+  // After dedup the eventIds are unique, so the comparator never sees
+  // equal keys: occurredAt first, eventId as the deterministic tie-break.
+  const canonical = [...distinct].sort((a, b) =>
+    a.occurredAt !== b.occurredAt
+      ? a.occurredAt < b.occurredAt
+        ? -1
+        : 1
+      : a.eventId < b.eventId
+        ? -1
+        : 1,
+  );
+
   const rows: MutableRow[] = [];
-  for (const event of distinct) {
-    if (event.type !== 'flow_issue.opened' && event.type !== 'flow_issue.resolved') {
-      continue; // unrelated event types are not flow-issue evidence
-    }
-    const payload = event.payload;
-    if (typeof payload !== 'object' || payload === null) {
-      continue; // malformed payload: no row, no crash
-    }
-    const record = payload as Record<string, unknown>;
-    const type = stringOr(record.type);
-    if (type === null) {
-      continue; // the issue type is mandatory evidence
-    }
-    const issueId = stringOr(record.flowIssueId);
-    if (event.type === 'flow_issue.opened') {
-      rows.push({
-        runId: event.runId,
-        type,
-        issueId,
-        openedAt: event.occurredAt,
-        status: 'open',
-        resolvedAt: null,
-        resolution: null,
-        reason: stringOr(record.reason),
-        sortKey: event.occurredAt,
-      });
+  // PASS 1 — every `opened` event creates its row FIRST, so a resolution
+  // always sees the open evidence regardless of arrival order.
+  for (const event of canonical) {
+    if (event.type !== 'flow_issue.opened') {
       continue;
     }
-    // RESOLVED: pair with an open row of the same (run, type).
-    // Prefer an exact flowIssueId match; fall back to the earliest
-    // unmatched open row (the store keeps at most one OPEN per (run,
-    // type)). No open row -> an orphan resolution: its own events are
-    // the only evidence (openedAt null).
+    const evidence = flowIssueEvidence(event);
+    if (evidence === null) {
+      continue;
+    }
+    rows.push({
+      runId: event.runId,
+      type: evidence.type,
+      issueId: evidence.issueId,
+      openedAt: event.occurredAt,
+      status: 'open',
+      resolvedAt: null,
+      resolution: null,
+      reason: evidence.reason,
+      sortKey: event.occurredAt,
+    });
+  }
+  // PASS 2 — every `resolved` event pairs with an open row of the same
+  // (run, type) under the identity policy (module header).
+  for (const event of canonical) {
+    if (event.type !== 'flow_issue.resolved') {
+      continue;
+    }
+    const evidence = flowIssueEvidence(event);
+    if (evidence === null) {
+      continue;
+    }
+    const { type, issueId } = evidence;
     const candidates = rows.filter(
       (row) =>
         row.status === 'open' &&
@@ -170,10 +246,26 @@ export function buildFlowIssueView(
         row.type === type &&
         row.resolvedByEvent === undefined,
     );
-    const match =
-      (issueId !== null ? candidates.find((row) => row.issueId === issueId) : undefined) ??
-      candidates[0];
+    let match: MutableRow | undefined;
+    if (issueId !== null) {
+      match = candidates.find((row) => row.issueId === issueId);
+      if (match === undefined) {
+        // No exact match: a KNOWN id must never close a DIFFERENT known
+        // issue. Fall back to an identity-less open row only when that
+        // is unambiguous (exactly one); otherwise this resolution is an
+        // orphan and the open row is preserved.
+        const identityless = candidates.filter((row) => row.issueId === null);
+        if (identityless.length === 1) {
+          match = identityless[0];
+        }
+      }
+    } else {
+      // The resolution carries no identity: the earliest unmatched open
+      // row (canonical creation order) — deterministic.
+      match = candidates[0];
+    }
     if (match === undefined) {
+      // Orphan resolution: its own events are the only evidence.
       rows.push({
         runId: event.runId,
         type,
@@ -181,7 +273,7 @@ export function buildFlowIssueView(
         openedAt: null,
         status: 'resolved',
         resolvedAt: event.occurredAt,
-        resolution: stringOr(record.resolution),
+        resolution: evidence.resolution,
         reason: null,
         sortKey: event.occurredAt,
         resolvedByEvent: event.eventId,
@@ -190,7 +282,7 @@ export function buildFlowIssueView(
     }
     match.status = 'resolved';
     match.resolvedAt = event.occurredAt;
-    match.resolution = stringOr(record.resolution);
+    match.resolution = evidence.resolution;
     match.resolvedByEvent = event.eventId;
     if (match.issueId === null) {
       match.issueId = issueId; // adopt the resolution's identity if the open event had none

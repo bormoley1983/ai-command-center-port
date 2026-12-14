@@ -197,7 +197,9 @@ describe('buildFlowIssueView — resolution', () => {
           occurredAt: T2,
           payload: {
             runId: 'run-1',
-            flowIssueId: 'fi-ev-8',
+            // The producer emits the SAME flowIssueId on both events for
+            // one issue (flow_issues.id) — exact pairing.
+            flowIssueId: 'fi-ev-7',
             type: 'reviewer_outage',
             status: 'resolved',
           },
@@ -239,6 +241,210 @@ describe('buildFlowIssueView — resolution', () => {
       T3,
     );
     expect(rows).toEqual([]);
+  });
+});
+
+describe('buildFlowIssueView — durable identity (producer emits INTEGER flowIssueId)', () => {
+  it('a numeric flowIssueId (as the store emits) is normalized and enables EXACT pairing', () => {
+    // flow-issues.id is INTEGER; both producer events carry the same numeric id.
+    const rows = buildFlowIssueView(
+      [
+        {
+          eventId: 'ev-40',
+          type: 'flow_issue.opened',
+          runId: 'run-1',
+          occurredAt: T1,
+          payload: {
+            runId: 'run-1',
+            flowIssueId: 7,
+            type: 'reviewer_outage',
+            status: 'open',
+            reason: 'provider 503',
+          },
+        },
+        {
+          eventId: 'ev-41',
+          type: 'flow_issue.resolved',
+          runId: 'run-1',
+          occurredAt: T2,
+          payload: {
+            runId: 'run-1',
+            flowIssueId: 7,
+            type: 'reviewer_outage',
+            status: 'resolved',
+            resolution: 'outage ended',
+          },
+        },
+      ],
+      T3,
+    );
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({
+      issueId: '7',
+      status: 'resolved',
+      resolution: 'outage ended',
+      reason: 'provider 503',
+    });
+  });
+
+  it('a non-integer numeric id is null (defensive); a string id is preserved', () => {
+    const rows = buildFlowIssueView(
+      [
+        {
+          eventId: 'e1',
+          type: 'flow_issue.opened',
+          runId: 'r',
+          occurredAt: T1,
+          payload: { type: 'reviewer_outage', flowIssueId: 1.5 },
+        },
+        {
+          eventId: 'e2',
+          type: 'flow_issue.opened',
+          runId: 'r',
+          occurredAt: T1,
+          payload: { type: 'reviewer_outage', flowIssueId: 'str-id' },
+        },
+      ],
+      T3,
+    );
+    expect(rows.map((r) => r.issueId)).toEqual([null, 'str-id']);
+  });
+
+  it('a KNOWN mismatched id never closes a DIFFERENT known open issue — the resolution stays an orphan', () => {
+    const rows = buildFlowIssueView(
+      [
+        {
+          eventId: 'ev-42',
+          type: 'flow_issue.opened',
+          runId: 'run-1',
+          occurredAt: T1,
+          payload: { runId: 'run-1', flowIssueId: 10, type: 'reviewer_outage', status: 'open' },
+        },
+        {
+          eventId: 'ev-43',
+          type: 'flow_issue.resolved',
+          runId: 'run-1',
+          occurredAt: T2,
+          // Issue 9's opening event is ABSENT; its resolution must not be
+          // attributed to the open issue 10.
+          payload: {
+            runId: 'run-1',
+            flowIssueId: 9,
+            type: 'reviewer_outage',
+            status: 'resolved',
+            resolution: 'for issue 9',
+          },
+        },
+      ],
+      T3,
+    );
+    expect(rows).toHaveLength(2);
+    const open = rows.find((r) => r.status === 'open')!;
+    const orphan = rows.find((r) => r.status === 'resolved')!;
+    expect(open).toMatchObject({ issueId: '10', status: 'open', resolution: null });
+    expect(orphan).toMatchObject({ issueId: '9', openedAt: null, resolution: 'for issue 9' });
+  });
+
+  it('the identity-adoption path still works when the open event carried no id', () => {
+    const rows = buildFlowIssueView(
+      [
+        {
+          eventId: 'ev-44',
+          type: 'flow_issue.opened',
+          runId: 'run-1',
+          occurredAt: T1,
+          payload: { runId: 'run-1', type: 'reviewer_outage', status: 'open' },
+        },
+        {
+          eventId: 'ev-45',
+          type: 'flow_issue.resolved',
+          runId: 'run-1',
+          occurredAt: T2,
+          payload: {
+            runId: 'run-1',
+            flowIssueId: 'fi-99',
+            type: 'reviewer_outage',
+            status: 'resolved',
+            resolution: 'ok',
+          },
+        },
+      ],
+      T3,
+    );
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ issueId: 'fi-99', status: 'resolved', resolution: 'ok' });
+  });
+});
+
+describe('buildFlowIssueView — arrival-order-independent pairing', () => {
+  it('[open, resolve] and [resolve, open] yield the SAME single resolved row', () => {
+    const open = opened('ev-50', 'run-1', 'reviewer_outage', T1);
+    // The resolution carries the open row's identity (producer semantics).
+    const resWithId: FlowIssueEventInput = {
+      eventId: 'ev-51',
+      type: 'flow_issue.resolved',
+      runId: 'run-1',
+      occurredAt: T2,
+      payload: {
+        runId: 'run-1',
+        flowIssueId: 'fi-ev-50',
+        type: 'reviewer_outage',
+        status: 'resolved',
+        resolution: 'done',
+      },
+    };
+    const forward = buildFlowIssueView([open, resWithId], T3);
+    const reversed = buildFlowIssueView([resWithId, open], T3);
+    expect(forward).toHaveLength(1);
+    expect(forward[0]).toMatchObject({
+      status: 'resolved',
+      resolution: 'done',
+      issueId: 'fi-ev-50',
+    });
+    expect(reversed).toEqual(forward);
+  });
+
+  it('TIED timestamps pair deterministically regardless of arrival order', () => {
+    const open: FlowIssueEventInput = {
+      eventId: 'ev-b',
+      type: 'flow_issue.opened',
+      runId: 'run-1',
+      occurredAt: T1, // same timestamp
+      payload: { runId: 'run-1', flowIssueId: 'fi-tie', type: 'reviewer_outage', status: 'open' },
+    };
+    const res: FlowIssueEventInput = {
+      eventId: 'ev-a',
+      type: 'flow_issue.resolved',
+      runId: 'run-1',
+      occurredAt: T1, // same timestamp; canonical (occurredAt, eventId) order is deterministic
+      payload: {
+        runId: 'run-1',
+        flowIssueId: 'fi-tie',
+        type: 'reviewer_outage',
+        status: 'resolved',
+        resolution: 'tie',
+      },
+    };
+    const ab = buildFlowIssueView([open, res], T3);
+    const ba = buildFlowIssueView([res, open], T3);
+    expect(ab).toHaveLength(1);
+    expect(ab[0]).toMatchObject({ status: 'resolved', resolution: 'tie' });
+    expect(ba).toEqual(ab);
+  });
+
+  it('the no-id fallback resolves deterministically: canonical processing picks the EARLIEST open row', () => {
+    const open1 = opened('ev-52', 'run-1', 'reviewer_outage', T1);
+    const open2 = opened('ev-53', 'run-1', 'reviewer_outage', T2);
+    const res = resolved('ev-54', 'run-1', 'reviewer_outage', T2, { resolution: 'legacy' });
+    // Two open rows exist (an anomaly the store's unique-open invariant
+    // prevents) — the null-id resolution must still resolve the same way
+    // whatever the arrival order.
+    const forward = buildFlowIssueView([open1, open2, res], T3);
+    const reversed = buildFlowIssueView([res, open2, open1], T3);
+    expect(forward).toEqual(reversed);
+    const resolvedRow = forward.find((r) => r.status === 'resolved')!;
+    expect(resolvedRow).toMatchObject({ issueId: 'fi-ev-52', resolution: 'legacy' });
+    expect(forward.filter((r) => r.status === 'open')).toHaveLength(1);
   });
 });
 
@@ -312,6 +518,33 @@ describe('buildFlowIssueView — determinism and replays', () => {
     expect(rows.map((r) => r.type)).toEqual(['extended_review_cycle']);
   });
 
+  it('a malformed RESOLVED payload is ignored too (both passes defend)', () => {
+    const rows = buildFlowIssueView(
+      [
+        opened('ev-34', 'run-1', 'reviewer_outage', T1),
+        {
+          eventId: 'ev-35',
+          type: 'flow_issue.resolved',
+          runId: 'run-1',
+          occurredAt: T2,
+          payload: null,
+        },
+        {
+          eventId: 'ev-36',
+          type: 'flow_issue.resolved',
+          runId: 'run-1',
+          occurredAt: T2,
+          payload: { type: 7 },
+        },
+      ],
+      T3,
+    );
+    // The open row survives untouched; the malformed resolutions create
+    // no rows.
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ status: 'open', issueId: 'fi-ev-34' });
+  });
+
   it('an object payload WITHOUT a string type is ignored (type is mandatory evidence)', () => {
     const rows = buildFlowIssueView(
       [
@@ -362,6 +595,43 @@ describe('buildFlowIssueView — determinism and replays', () => {
       T3,
     );
     expect(rows[0]).toMatchObject({ issueId: 'fi-99', status: 'resolved', resolution: 'ok' });
+  });
+
+  it('the output comparator settles BOTH directions of every tie-break', () => {
+    // Same sortKey + same run, types DESCENDING in input order -> the
+    // comparator's `a.type > b.type` arm; the reversed input settles the
+    // other arm. Identical output either way.
+    const zeta = opened('ev-37', 'run-1', 'zeta', T1);
+    const alpha = opened('ev-38', 'run-1', 'alpha', T1);
+    const desc = buildFlowIssueView([zeta, alpha], T3);
+    const asc = buildFlowIssueView([alpha, zeta], T3);
+    expect(desc.map((r) => r.type)).toEqual(['alpha', 'zeta']);
+    expect(asc).toEqual(desc);
+    // Same sortKey, runIds DESCENDING in input order -> the `a.runId >
+    // b.runId` arm.
+    const r2 = opened('ev-39', 'run-2', 'reviewer_outage', T1);
+    const r1 = opened('ev-46', 'run-1', 'reviewer_outage', T1);
+    const descRuns = buildFlowIssueView([r2, r1], T3);
+    const ascRuns = buildFlowIssueView([r1, r2], T3);
+    expect(descRuns.map((r) => r.runId)).toEqual(['run-1', 'run-2']);
+    expect(ascRuns).toEqual(descRuns);
+    // A DESCENDING pair as the whole input settles the sortKey `a > b`
+    // arm of the output comparator.
+    const late = opened('ev-47', 'run-1', 'reviewer_outage', T2);
+    const early = opened('ev-48', 'run-1', 'extended_review_cycle', T1);
+    const descPair = buildFlowIssueView([late, early], T3);
+    expect(descPair.map((r) => r.openedAt)).toEqual([T1, T2]);
+    expect(buildFlowIssueView([early, late], T3)).toEqual(descPair);
+    // An ORPHAN resolution dated BEFORE an opened event: rows are built
+    // pass-by-pass (opens, then orphans), so the output comparator is
+    // what settles the orphan's position — it sorts by its creating
+    // event's timestamp regardless of arrival order.
+    const orphanEarly = resolved('ev-60', 'run-1', 'reviewer_outage', T1, { resolution: 'legacy' });
+    const openLate = opened('ev-61', 'run-1', 'extended_review_cycle', T2);
+    const orphanFirst = buildFlowIssueView([openLate, orphanEarly], T3);
+    const orphanLast = buildFlowIssueView([orphanEarly, openLate], T3);
+    expect(orphanFirst.map((r) => r.openedAt)).toEqual([null, T2]);
+    expect(orphanLast).toEqual(orphanFirst);
   });
 
   it('the sort tie-breaks deterministically: type, then issueId, then equality', () => {

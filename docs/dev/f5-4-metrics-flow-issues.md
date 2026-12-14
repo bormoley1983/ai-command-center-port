@@ -1,8 +1,9 @@
 # F5-4 — Metrics and flow issues (task record)
 
 Status: IN PROGRESS — slices 1–6 COMPLETE (slices 4–5 REVIEWER-APPROVED at
-e721aaf / 2415f23); slice 6 (the flow-issues view) implemented with tests
-and under Tech Lead review; slices 7–8 pending. The deliverable is
+e721aaf / 2415f23); slice 6 (the flow-issues view) implemented, round-1
+review (3xP2) remediated, fix under Tech Lead re-review; slices 7–8
+pending. The deliverable is
 larger than a single session's budget; this record is the running work order.
 The decomposition below is the plan; each slice is atomic and lands WITH its
 tests (the per-module 90% coverage gate blocks committing an untested module).
@@ -158,7 +159,7 @@ committed head.
      different projects, both orders).
 6. **Flow-issues view.** DONE —
    `src/server/metrics/flow-issues.ts` (+ `tests/unit/metrics-flow-issues.test.ts`,
-   19 tests): `buildFlowIssueView` assembles the report (run, type, opened
+   28 tests): `buildFlowIssueView` assembles the report (run, type, opened
    time, status, resolution) from the durable `flow_issue.opened`/`resolved`
    events. EVIDENCE-ONLY: a row exists only if an event exists; missing
    reason/resolution/identity stay null (never fabricated); an orphan
@@ -173,12 +174,25 @@ committed head.
    type-agnostic event consumption, documented in the module header.
    Replays deduplicate by `event_id` (first wins; a replayed resolution
    never overwrites the first evidence); as-of filtering ignores events
-   dated after `now`; resolution pairing prefers an exact `flowIssueId`
-   match then the (run, type) fallback; rows sorted deterministically
-   (sortKey/runId/type/issueId). Tests: each issue type + resolution,
+   dated after `now`. IDENTITY: the store's INTEGER `flowIssueId` is
+   normalized at the view boundary (safe integers -> decimal strings;
+   strings preserved; anything else null). Pairing within a (run, type)
+   group: exact `flowIssueId` match closes the open row; a KNOWN-id
+   resolution never closes a DIFFERENT known issue (fallback only to an
+   identity-less open row when unambiguous — otherwise the resolution is
+   an orphan and the open row is preserved); a no-id resolution falls
+   back to the earliest unmatched open row. ARRIVAL-ORDER
+   INDEPENDENCE: events process in canonical (occurredAt, eventId) order
+   in TWO passes (opens first, then resolutions), so pairing never
+   depends on input order — tied timestamps included. Rows sorted
+   deterministically (sortKey/runId/type/issueId). Tests: each issue type
+   + resolution,
    orphan resolution, missing-evidence nulls, identity adoption, malformed
    payloads, replays, as-of, reverse-order determinism, comparator
-   tie-breaks, unrelated events, empty input.
+   tie-breaks (both directions of every arm), numeric-id normalization +
+   exact pairing, known-id mismatch -> orphan, identity adoption,
+   [resolve,open] + tied-timestamp pairing, orphan ordering, malformed
+   resolved payloads, unrelated events, empty input.
 7. **Filters + routes.** Project/time/model/outcome filters over the
    projections; API routes (session guard, CSRF, idempotency where mutating;
    read-only GETs otherwise). Tests: auth/CSRF boundaries, each filter,
@@ -209,8 +223,11 @@ evidence, token metrics — and round-2 2xP2+1xP3 — interrupted elapsed
 semantics, review-only wait exclusion, duplicate runId inputs — all
 remediated and re-reviewed). Slice 6 (the flow-issues view,
 `src/server/metrics/flow-issues.ts`) is implemented with its tests and the
-battery green; its commit is under Tech Lead review (reviewer t20). The
-next concrete step after the slice-6 verdict is slice 7: filters + routes
+battery green; round-1 review (3xP2: numeric issue identity dropped,
+known-id mismatch closing the wrong issue, arrival-order-dependent
+pairing) is remediated and the fix commit is under Tech Lead re-review
+(reviewer t20). The next concrete step after the slice-6 verdict is
+slice 7: filters + routes
 (project/time/model/outcome filters over the projections; API routes with
 session guard, CSRF and idempotency). Work continues on the F5-3 approved
 head's branch
