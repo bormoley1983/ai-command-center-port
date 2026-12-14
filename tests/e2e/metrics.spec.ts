@@ -32,71 +32,82 @@ function seed(): void {
     // Parallel workers seed while the server holds the database — wait
     // for the writer lock instead of failing with SQLITE_BUSY.
     db.exec('PRAGMA busy_timeout = 10000');
-    const suffix = randomUUID().slice(0, 8);
-    const projectId = Number(
-      db
-        .prepare(
-          "INSERT INTO projects (alias, root_path, git_detected, registered_at, revision) VALUES (?, ?, 0, '2026-12-14T00:00:00.000Z', 1)",
-        )
-        .run(`e2e-metrics-${suffix}`, `D:/e2e-metrics/${suffix}`).lastInsertRowid,
-    );
-    const cardId = Number(
-      db
-        .prepare(
-          "INSERT INTO cards (project_id, area, title, details, status, revision, created_at, updated_at) VALUES (?, 'default', 'metrics e2e', '', 'open', 1, '2026-12-14T00:00:00.000Z', '2026-12-14T00:00:00.000Z')",
-        )
-        .run(projectId).lastInsertRowid,
-    );
-    runId = Number(
-      db
-        .prepare(
-          "INSERT INTO runs (card_id, project_id, goal, state, created_at, updated_at) VALUES (?, ?, 'metrics e2e run', 'executing', '2026-12-14T05:00:00.000Z', '2026-12-14T05:00:00.000Z')",
-        )
-        .run(cardId, projectId).lastInsertRowid,
-    );
-    const revisionId = Number(
-      db
-        .prepare(
-          "INSERT INTO plan_revisions (run_id, revision, schema_version, goal, steps_json, role_assignments_json, read_scope_json, commands_json, created_at, frozen) VALUES (?, 1, 1, 'metrics e2e run', '[]', '{}', '[]', '[]', '2026-12-14T05:00:00.000Z', 1)",
-        )
-        .run(runId).lastInsertRowid,
-    );
-    const proposalId = `e2e-metrics-proposal-${suffix}`;
-    db.prepare(
-      "INSERT INTO proposals (id, run_id, project_id, plan_revision_id, status, base_digest, proposal_digest, snapshot_operation_id, analysis_result, cycle_count, created_at, updated_at) VALUES (?, ?, ?, ?, 'approved', 'e2e-base', 'e2e-digest', NULL, NULL, 0, '2026-12-14T05:00:00.000Z', '2026-12-14T05:00:00.000Z')",
-    ).run(proposalId, runId, projectId, revisionId);
-    // The invocation has NO invocation_usage row -> costs/tokens UNKNOWN.
-    db.prepare(
-      "INSERT INTO reviewer_invocations (id, run_id, proposal_id, proposal_digest, plan_revision_id, role, route_alias, route_model, route_classification, operator_confirmed_local, settings_revision, probe_evidence, status, failure_code, failure_reason, result, dispatched_at, terminal_at, service_instance) VALUES (?, ?, ?, 'e2e-digest', ?, 'reviewer', 'fake-local', 'model-x', 'local', 1, 1, NULL, 'completed', NULL, NULL, NULL, '2026-12-14T06:00:00.000Z', '2026-12-14T06:30:00.000Z', 'e2e')",
-    ).run(`e2e-metrics-inv-${suffix}`, runId, proposalId, revisionId);
-    // Flow-issue events: one RESOLVED outage (with resolution evidence)
-    // and one OPEN extended cycle — both attributed to this run.
-    const insertEvent = (type: string, at: string, payload: Record<string, unknown>): void => {
+    // Round-5 P3: the WHOLE fixture commits atomically — a lock timeout
+    // on any statement rolls everything back, so a retried seed can
+    // never leave partial rows (orphan projects/runs/events) in the
+    // shared database.
+    db.exec('BEGIN');
+    try {
+      const suffix = randomUUID().slice(0, 8);
+      const projectId = Number(
+        db
+          .prepare(
+            "INSERT INTO projects (alias, root_path, git_detected, registered_at, revision) VALUES (?, ?, 0, '2026-12-14T00:00:00.000Z', 1)",
+          )
+          .run(`e2e-metrics-${suffix}`, `D:/e2e-metrics/${suffix}`).lastInsertRowid,
+      );
+      const cardId = Number(
+        db
+          .prepare(
+            "INSERT INTO cards (project_id, area, title, details, status, revision, created_at, updated_at) VALUES (?, 'default', 'metrics e2e', '', 'open', 1, '2026-12-14T00:00:00.000Z', '2026-12-14T00:00:00.000Z')",
+          )
+          .run(projectId).lastInsertRowid,
+      );
+      runId = Number(
+        db
+          .prepare(
+            "INSERT INTO runs (card_id, project_id, goal, state, created_at, updated_at) VALUES (?, ?, 'metrics e2e run', 'executing', '2026-12-14T05:00:00.000Z', '2026-12-14T05:00:00.000Z')",
+          )
+          .run(cardId, projectId).lastInsertRowid,
+      );
+      const revisionId = Number(
+        db
+          .prepare(
+            "INSERT INTO plan_revisions (run_id, revision, schema_version, goal, steps_json, role_assignments_json, read_scope_json, commands_json, created_at, frozen) VALUES (?, 1, 1, 'metrics e2e run', '[]', '{}', '[]', '[]', '2026-12-14T05:00:00.000Z', 1)",
+          )
+          .run(runId).lastInsertRowid,
+      );
+      const proposalId = `e2e-metrics-proposal-${suffix}`;
       db.prepare(
-        "INSERT INTO events (event_id, type, version, occurred_at, actor, causation_id, run_id, payload) VALUES (?, ?, 1, ?, 'e2e', NULL, ?, ?)",
-      ).run(randomUUID(), type, at, runId, JSON.stringify(payload));
-    };
-    insertEvent('flow_issue.opened', '2026-12-14T07:00:00.000Z', {
-      runId,
-      flowIssueId: 901,
-      type: 'reviewer_outage',
-      status: 'open',
-      reason: 'provider 503',
-    });
-    insertEvent('flow_issue.resolved', '2026-12-14T08:00:00.000Z', {
-      runId,
-      flowIssueId: 901,
-      type: 'reviewer_outage',
-      status: 'resolved',
-      resolution: resolutionMarker,
-    });
-    insertEvent('flow_issue.opened', '2026-12-14T09:00:00.000Z', {
-      runId,
-      flowIssueId: 902,
-      type: 'extended_review_cycle',
-      status: 'open',
-      reason: 'third correction',
-    });
+        "INSERT INTO proposals (id, run_id, project_id, plan_revision_id, status, base_digest, proposal_digest, snapshot_operation_id, analysis_result, cycle_count, created_at, updated_at) VALUES (?, ?, ?, ?, 'approved', 'e2e-base', 'e2e-digest', NULL, NULL, 0, '2026-12-14T05:00:00.000Z', '2026-12-14T05:00:00.000Z')",
+      ).run(proposalId, runId, projectId, revisionId);
+      // The invocation has NO invocation_usage row -> costs/tokens UNKNOWN.
+      db.prepare(
+        "INSERT INTO reviewer_invocations (id, run_id, proposal_id, proposal_digest, plan_revision_id, role, route_alias, route_model, route_classification, operator_confirmed_local, settings_revision, probe_evidence, status, failure_code, failure_reason, result, dispatched_at, terminal_at, service_instance) VALUES (?, ?, ?, 'e2e-digest', ?, 'reviewer', 'fake-local', 'model-x', 'local', 1, 1, NULL, 'completed', NULL, NULL, NULL, '2026-12-14T06:00:00.000Z', '2026-12-14T06:30:00.000Z', 'e2e')",
+      ).run(`e2e-metrics-inv-${suffix}`, runId, proposalId, revisionId);
+      // Flow-issue events: one RESOLVED outage (with resolution evidence)
+      // and one OPEN extended cycle — both attributed to this run.
+      const insertEvent = (type: string, at: string, payload: Record<string, unknown>): void => {
+        db.prepare(
+          "INSERT INTO events (event_id, type, version, occurred_at, actor, causation_id, run_id, payload) VALUES (?, ?, 1, ?, 'e2e', NULL, ?, ?)",
+        ).run(randomUUID(), type, at, runId, JSON.stringify(payload));
+      };
+      insertEvent('flow_issue.opened', '2026-12-14T07:00:00.000Z', {
+        runId,
+        flowIssueId: 901,
+        type: 'reviewer_outage',
+        status: 'open',
+        reason: 'provider 503',
+      });
+      insertEvent('flow_issue.resolved', '2026-12-14T08:00:00.000Z', {
+        runId,
+        flowIssueId: 901,
+        type: 'reviewer_outage',
+        status: 'resolved',
+        resolution: resolutionMarker,
+      });
+      insertEvent('flow_issue.opened', '2026-12-14T09:00:00.000Z', {
+        runId,
+        flowIssueId: 902,
+        type: 'extended_review_cycle',
+        status: 'open',
+        reason: 'third correction',
+      });
+      db.exec('COMMIT');
+    } catch (err) {
+      db.exec('ROLLBACK');
+      throw err;
+    }
   } finally {
     db.close();
   }

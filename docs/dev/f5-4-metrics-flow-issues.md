@@ -2,8 +2,8 @@
 
 Status: IN PROGRESS — slices 1–8 COMPLETE (slices 4–7 REVIEWER-APPROVED at
 e721aaf / 2415f23 / 54a66ff / 3924959); slice 8 (metrics dashboard)
-rounds 1–3 review (2xP2+1xP3, 1xP2, 1xP3) remediated, fix under Tech
-Lead re-review. The deliverable is
+rounds 1–5 review (2xP2+1xP3, 1xP2+1xP3, 1xP3, 1xP2, 1xP3) remediated,
+fix under Tech Lead re-review. The deliverable is
 larger than a single session's budget; this record is the running work order.
 The decomposition below is the plan; each slice is atomic and lands WITH its
 tests (the per-module 90% coverage gate blocks committing an untested module).
