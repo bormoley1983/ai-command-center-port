@@ -1,9 +1,7 @@
 # F5-4 — Metrics and flow issues (task record)
 
-Status: IN PROGRESS — slices 1–4 COMPLETE (slice 4 REVIEWER-APPROVED at
-e721aaf); slice 5 (the metrics projection) implemented, rounds 1–2 review
-(4xP2 + 2xP2 + 1xP3) remediated, fix under Tech Lead re-review; slices 6–8
-pending. The deliverable is
+Status: IN PROGRESS — slices 1–5 COMPLETE and slice 5 REVIEWER-APPROVED
+(REVIEW_PASSED at 2415f23); slices 6–8 pending. The deliverable is
 larger than a single session's budget; this record is the running work order.
 The decomposition below is the plan; each slice is atomic and lands WITH its
 tests (the per-module 90% coverage gate blocks committing an untested module).
@@ -184,11 +182,13 @@ REVIEWER-APPROVED: REVIEW_PASSED at e721aaf (round 4, request
 3d0f2033, 0 findings; rounds 1–3 findings 2xP2+1xP3 then 1xP2 then 1xP2
 all remediated and re-reviewed). Slice 5 (the metrics projection,
 `src/server/metrics/projection.ts`) is implemented with its tests and the
-battery green; round-1 review (4xP2) and round-2 review (2xP2: interrupted
-elapsed semantics, review-only wait exclusion + 1xP3: duplicate runId
-inputs) are remediated in the same slice and the fix commit is under Tech
-Lead re-review (reviewer t20). The next concrete step after the slice-5 verdict
-is slice 6: the flow-issues view (consume `flow_issue.opened`/`resolved`; coordinate recovery events
+battery green. Slice 5 is REVIEWER-APPROVED: REVIEW_PASSED at 2415f23
+(round 3, request bbd1ec7e, 0 findings; round-1 4xP2 — cross-run replay
+ownership, currency reconciliation precision, interruption/retry-wait
+evidence, token metrics — and round-2 2xP2+1xP3 — interrupted elapsed
+semantics, review-only wait exclusion, duplicate runId inputs — all
+remediated and re-reviewed). The next concrete step is
+slice 6: the flow-issues view (consume `flow_issue.opened`/`resolved`; coordinate recovery events
 with F6). Work continues on the F5-3 approved head's branch
 (`feat/f5-0-baseline-contracts`, PR #19) per the operator directive (F5
 subtasks continue on the SAME branch/MR; no intermediate merge before the
