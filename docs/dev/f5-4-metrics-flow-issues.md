@@ -1,7 +1,8 @@
 # F5-4 — Metrics and flow issues (task record)
 
-Status: IN PROGRESS — slices 1–5 COMPLETE and slice 5 REVIEWER-APPROVED
-(REVIEW_PASSED at 2415f23); slices 6–8 pending. The deliverable is
+Status: IN PROGRESS — slices 1–6 COMPLETE (slices 4–5 REVIEWER-APPROVED at
+e721aaf / 2415f23); slice 6 (the flow-issues view) implemented with tests
+and under Tech Lead review; slices 7–8 pending. The deliverable is
 larger than a single session's budget; this record is the running work order.
 The decomposition below is the plan; each slice is atomic and lands WITH its
 tests (the per-module 90% coverage gate blocks committing an untested module).
@@ -155,10 +156,29 @@ committed head.
      restart stability, empty input, review-only wait exclusion across a
      reviewing->executing transition, duplicate-runId rejection (same and
      different projects, both orders).
-6. **Flow-issues view.** Run, type, opened time, status, resolution for
-   extended loops, reviewer outages and unresolved recovery (consume
-   `flow_issue.opened`/`resolved`; coordinate recovery events with F6; show
-   only evidence actually available). Tests: each issue type + resolution.
+6. **Flow-issues view.** DONE —
+   `src/server/metrics/flow-issues.ts` (+ `tests/unit/metrics-flow-issues.test.ts`,
+   19 tests): `buildFlowIssueView` assembles the report (run, type, opened
+   time, status, resolution) from the durable `flow_issue.opened`/`resolved`
+   events. EVIDENCE-ONLY: a row exists only if an event exists; missing
+   reason/resolution/identity stay null (never fabricated); an orphan
+   resolution shows with `openedAt: null`; malformed payloads are ignored
+   defensively. TYPE-AGNOSTIC (the D2 application-level vocabulary): the
+   three concern categories are covered without special-casing — extended
+   loops (`extended_review_cycle`), reviewer outages (`reviewer_outage`),
+   and unresolved recovery: with no F6 recovery events in the stream the
+   view shows NO recovery rows (nothing fabricated); when F6's recovery
+   events land (any type), they surface as rows like any other issue and an
+   OPEN one IS an unresolved recovery — the F6 coordination point is the
+   type-agnostic event consumption, documented in the module header.
+   Replays deduplicate by `event_id` (first wins; a replayed resolution
+   never overwrites the first evidence); as-of filtering ignores events
+   dated after `now`; resolution pairing prefers an exact `flowIssueId`
+   match then the (run, type) fallback; rows sorted deterministically
+   (sortKey/runId/type/issueId). Tests: each issue type + resolution,
+   orphan resolution, missing-evidence nulls, identity adoption, malformed
+   payloads, replays, as-of, reverse-order determinism, comparator
+   tie-breaks, unrelated events, empty input.
 7. **Filters + routes.** Project/time/model/outcome filters over the
    projections; API routes (session guard, CSRF, idempotency where mutating;
    read-only GETs otherwise). Tests: auth/CSRF boundaries, each filter,
@@ -187,9 +207,13 @@ battery green. Slice 5 is REVIEWER-APPROVED: REVIEW_PASSED at 2415f23
 ownership, currency reconciliation precision, interruption/retry-wait
 evidence, token metrics — and round-2 2xP2+1xP3 — interrupted elapsed
 semantics, review-only wait exclusion, duplicate runId inputs — all
-remediated and re-reviewed). The next concrete step is
-slice 6: the flow-issues view (consume `flow_issue.opened`/`resolved`; coordinate recovery events
-with F6). Work continues on the F5-3 approved head's branch
+remediated and re-reviewed). Slice 6 (the flow-issues view,
+`src/server/metrics/flow-issues.ts`) is implemented with its tests and the
+battery green; its commit is under Tech Lead review (reviewer t20). The
+next concrete step after the slice-6 verdict is slice 7: filters + routes
+(project/time/model/outcome filters over the projections; API routes with
+session guard, CSRF and idempotency). Work continues on the F5-3 approved
+head's branch
 (`feat/f5-0-baseline-contracts`, PR #19) per the operator directive (F5
 subtasks continue on the SAME branch/MR; no intermediate merge before the
 F5-7 integration stage).
