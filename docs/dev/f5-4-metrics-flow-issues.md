@@ -1,11 +1,10 @@
 # F5-4 — Metrics and flow issues (task record)
 
-Status: IN PROGRESS — slice 1 (the interval-model ADR) COMPLETE as
-[ADR 0009](../decisions/0009-f5-4-metrics-interval-model.md); slices 2–8
-pending. The deliverable is larger than a single session's budget; this record
-is the running work order. The decomposition below is the plan; each slice is
-atomic and lands WITH its tests (the per-module 90% coverage gate blocks
-committing an untested module).
+Status: IN PROGRESS — slices 1–3 COMPLETE (ADR 0009; the interval/active-time
+model; the deduplicated event counter); slices 4–8 pending. The deliverable is
+larger than a single session's budget; this record is the running work order.
+The decomposition below is the plan; each slice is atomic and lands WITH its
+tests (the per-module 90% coverage gate blocks committing an untested module).
 
 ## Scope (plan F5-4 + spec M0-10)
 
@@ -86,9 +85,15 @@ committed head.
    interrupted end / now; active time summing ACTIVE phases with overlaps merged
    — never double-counted; waits/queues/blockers excluded; open/interrupted
    intervals PARTIAL, a terminal run NOT partial). Mutation-checked.
-3. **Deduplicated event counting** (pure module). Count cycles, handoffs and
-   retries from deduplicated events (`event_id`). Tests: duplicate events,
-   events from multiple sources, an interrupted chain.
+3. **Deduplicated event counting. DONE** —
+   `src/server/metrics/event-counts.ts` (+ `tests/unit/metrics-event-counts.test.ts`,
+   9 tests): `deduplicateByEventId` (first occurrence wins; a replay never
+   inflates a count) + `countDeduplicatedEvents` — `reviewCycles` (every
+   `review.recorded`), `workerHandoffs` (the `changes_requested` subset handed
+   back to the worker), `retries` (`reviewer.retry.scheduled`). The event
+   mapping is documented in the module (never a silent guess). Mutation-checked
+   (breaking the dedup fails 2 tests). Tests: dedup, replays, multiple sources,
+   an interrupted chain, malformed/missing payloads, empty input.
 4. **Cost aggregation** (pure module). Sum separately BY CURRENCY with
    known/unknown counts; `missing` usage and `invalid-cost`/`invalid-currency`
    prices surface as UNKNOWN (never zero-as-fact). Tests: multiple currencies,
@@ -115,16 +120,16 @@ the F5-2/F5-3 events as they stand at the F5-3 approved head (`ef16c8b`).
 
 ## Resume point
 
-Slice 1 (the interval-model ADR) is COMPLETE — ADR 0009
-(`docs/decisions/0009-f5-4-metrics-interval-model.md`). The next concrete step
-is slice 2: the interval / active-time computation (a pure module over the
-event-derived intervals per ADR 0009) with its fixture-driven tests (duplicate /
-overlapping intervals, an interrupted interval without an end, missing ends,
-zero-length and inverted windows, exclusion of user-wait/queue/backoff time),
-then slice 3 (deduplicated event counting). Work continues on the F5-3 approved
-head's branch (`feat/f5-0-baseline-contracts`, PR #19) per the operator
-directive (F5 subtasks continue on the SAME branch/MR; no intermediate merge
-before the F5-7 integration stage).
+Slices 1–3 are COMPLETE: ADR 0009 (the interval-model decision), the
+interval/active-time model (`src/server/metrics/intervals.ts`) and the
+deduplicated event counter (`src/server/metrics/event-counts.ts`) — each an
+atomic, tested, pushed commit with the battery green. The next concrete step is
+slice 4: cost aggregation (per-currency sums, missing/invalid usage and prices
+surfaced as UNKNOWN — never zero-as-fact), then slice 5 (the task/project/global
+projection). Work continues on the F5-3 approved head's branch
+(`feat/f5-0-baseline-contracts`, PR #19) per the operator directive (F5 subtasks
+continue on the SAME branch/MR; no intermediate merge before the F5-7
+integration stage).
 
 Budget note: F5-4 is a multi-session-scale milestone. The operator authorized
 continuing in-session; slices land incrementally as atomic, tested commits (the
