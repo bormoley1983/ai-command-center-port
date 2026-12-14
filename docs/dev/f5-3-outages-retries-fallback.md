@@ -939,9 +939,20 @@ suites. The five P2s + remediation status (same branch `feat/f5-0-baseline-contr
   version — RED-verified (the pre-fix code aborts the in-flight call despite the
   rolled-back cancellation; the fix leaves it running). **K4 parts 2–3**
   (claim-time schedule/run validation; concurrent cancellation as a per-row
-  terminal outcome) are assessed as substantially covered by the existing
-  scheduler (`settleAndChain` preserves a concurrently cancelled row terminal) +
-  the D5 cancellation-during-call suites — to be confirmed in the re-review.
+  terminal outcome) — **CONFIRMED covered** by the existing reviewer-approved
+  suites: part 2 by the round-2 P1 expected-binding in-claim validation (the
+  claim re-validates settings/route/candidate under its own write transaction) +
+  the scheduler's run-state recheck; part 3 by round-1 P2-4 (`settleAndChain`
+  preserves a concurrently cancelled row terminal — no settle, no chaining) +
+  the concurrent-pass claim refusal. The finding's six test rows map to existing
+  passing tests: stale-version rejection keeps the call running (the `K4:`
+  run-cancel test); cancellation before invocation claim + a cancelled schedule
+  never dispatching (the D5 "cancel before a retry fires" + the slice-5
+  boundary test); cancellation during the call + a late response not advancing
+  the run (the D5 "cancel mid-dispatch" + the F5-1 stale-completion / mid-call
+  cancel tests); unrelated due work continuing (the round-1 P2-1 / round-3 P2
+  batch-continuation tests). All green in the full suite; the re-review can
+  confirm the mapping.
 - **K1 — DONE (`ed39faf`).** The headline: the ONLY production caller ran a
   SINGLE startup pass — retries did NOT run during normal uptime. Fix:
   `createRetryScheduler` — a lifecycle-managed scheduler (awaited startup pass +
