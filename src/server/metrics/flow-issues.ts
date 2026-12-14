@@ -47,6 +47,13 @@
  *   identity evidence);
  * - a resolution WITHOUT identity falls back to the earliest unmatched
  *   open row (deterministic under the canonical processing order).
+ * - FALLBACK PRECEDENCE: a fallback candidate must PRECEDE the
+ *   resolution in durable canonical (occurredAt, eventId) sequence — a
+ *   resolution can only close an issue that opened BEFORE it (an older
+ *   resolution never attaches to a later-opened issue; ties are
+ *   conservative: an open whose eventId does not canonically precede
+ *   the resolution's is not a candidate). Exact-ID pairing is
+ *   identity evidence and is not precedence-bound.
  *
  * ARRIVAL-ORDER INDEPENDENCE: events are processed in a canonical
  * (occurredAt, eventId) order — and in TWO passes (all `opened` events
@@ -111,8 +118,33 @@ interface MutableRow {
    * bookkeeping; stripped from the output rows.
    */
   sortKey: string;
+  /**
+   * The CREATING event's id (opened event for open rows) — with
+   * `sortKey` (its timestamp) this is the row's durable canonical
+   * position, used for fallback precedence. Internal bookkeeping;
+   * stripped from the output rows.
+   */
+  createdByEvent: string;
   /** Pairing bookkeeping (not part of the output row). */
   resolvedByEvent?: string;
+}
+
+/**
+ * Durable canonical precedence: does the row (opened event) strictly
+ * precede the resolution event in (occurredAt, eventId) sequence? A
+ * fallback may only close a row that PRECEDES the resolution — an older
+ * resolution never attaches to a later-opened issue (ties are
+ * conservative: equal timestamps require the open's eventId to precede
+ * the resolution's).
+ */
+function precedes(
+  row: Pick<MutableRow, 'sortKey' | 'createdByEvent'>,
+  event: FlowIssueEventInput,
+): boolean {
+  if (row.sortKey !== event.occurredAt) {
+    return row.sortKey < event.occurredAt;
+  }
+  return row.createdByEvent < event.eventId;
 }
 
 function stringOr(value: unknown): string | null {
@@ -226,6 +258,7 @@ export function buildFlowIssueView(
       resolution: null,
       reason: evidence.reason,
       sortKey: event.occurredAt,
+      createdByEvent: event.eventId,
     });
   }
   // PASS 2 — every `resolved` event pairs with an open row of the same
@@ -239,30 +272,43 @@ export function buildFlowIssueView(
       continue;
     }
     const { type, issueId } = evidence;
-    const candidates = rows.filter(
+    // Exact-ID pairing is identity evidence: precedence-free. FALLBACK
+    // candidates are bounded to rows that PRECEDE the resolution in
+    // durable canonical order — a resolution can only close an issue
+    // that opened before it (an older resolution never attaches to a
+    // later-opened issue; ties are conservative).
+    const eligible = rows.filter(
       (row) =>
         row.status === 'open' &&
         row.runId === event.runId &&
         row.type === type &&
-        row.resolvedByEvent === undefined,
+        row.resolvedByEvent === undefined &&
+        precedes(row, event),
     );
     let match: MutableRow | undefined;
     if (issueId !== null) {
-      match = candidates.find((row) => row.issueId === issueId);
+      match = rows.find(
+        (row) =>
+          row.status === 'open' &&
+          row.runId === event.runId &&
+          row.type === type &&
+          row.resolvedByEvent === undefined &&
+          row.issueId === issueId,
+      );
       if (match === undefined) {
         // No exact match: a KNOWN id must never close a DIFFERENT known
-        // issue. Fall back to an identity-less open row only when that
-        // is unambiguous (exactly one); otherwise this resolution is an
-        // orphan and the open row is preserved.
-        const identityless = candidates.filter((row) => row.issueId === null);
+        // issue. Fall back to a PRECEDING identity-less open row only
+        // when that is unambiguous (exactly one); otherwise this
+        // resolution is an orphan and the open row is preserved.
+        const identityless = eligible.filter((row) => row.issueId === null);
         if (identityless.length === 1) {
           match = identityless[0];
         }
       }
     } else {
-      // The resolution carries no identity: the earliest unmatched open
-      // row (canonical creation order) — deterministic.
-      match = candidates[0];
+      // The resolution carries no identity: the earliest PRECEDING
+      // unmatched open row (canonical creation order) — deterministic.
+      match = eligible[0];
     }
     if (match === undefined) {
       // Orphan resolution: its own events are the only evidence.
@@ -276,6 +322,7 @@ export function buildFlowIssueView(
         resolution: evidence.resolution,
         reason: null,
         sortKey: event.occurredAt,
+        createdByEvent: event.eventId,
         resolvedByEvent: event.eventId,
       });
       continue;
@@ -303,5 +350,12 @@ export function buildFlowIssueView(
     const bId = b.issueId ?? '';
     return aId < bId ? -1 : aId > bId ? 1 : 0;
   });
-  return sorted.map(({ sortKey: _sortKey, resolvedByEvent: _resolvedByEvent, ...row }) => row);
+  return sorted.map(
+    ({
+      sortKey: _sortKey,
+      createdByEvent: _createdByEvent,
+      resolvedByEvent: _resolvedByEvent,
+      ...row
+    }) => row,
+  );
 }

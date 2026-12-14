@@ -1,8 +1,8 @@
 # F5-4 — Metrics and flow issues (task record)
 
 Status: IN PROGRESS — slices 1–6 COMPLETE (slices 4–5 REVIEWER-APPROVED at
-e721aaf / 2415f23); slice 6 (the flow-issues view) implemented, round-1
-review (3xP2) remediated, fix under Tech Lead re-review; slices 7–8
+e721aaf / 2415f23); slice 6 (the flow-issues view) implemented, rounds 1–2
+review (3xP2 + 1xP2) remediated, fix under Tech Lead re-review; slices 7–8
 pending. The deliverable is
 larger than a single session's budget; this record is the running work order.
 The decomposition below is the plan; each slice is atomic and lands WITH its
@@ -159,7 +159,7 @@ committed head.
      different projects, both orders).
 6. **Flow-issues view.** DONE —
    `src/server/metrics/flow-issues.ts` (+ `tests/unit/metrics-flow-issues.test.ts`,
-   28 tests): `buildFlowIssueView` assembles the report (run, type, opened
+   31 tests): `buildFlowIssueView` assembles the report (run, type, opened
    time, status, resolution) from the durable `flow_issue.opened`/`resolved`
    events. EVIDENCE-ONLY: a row exists only if an event exists; missing
    reason/resolution/identity stay null (never fabricated); an orphan
@@ -181,7 +181,11 @@ committed head.
    resolution never closes a DIFFERENT known issue (fallback only to an
    identity-less open row when unambiguous — otherwise the resolution is
    an orphan and the open row is preserved); a no-id resolution falls
-   back to the earliest unmatched open row. ARRIVAL-ORDER
+   back to the earliest unmatched open row. FALLBACK PRECEDENCE: fallback
+   candidates must PRECEDE the resolution in durable canonical (occurredAt,
+   eventId) sequence — an older resolution never attaches to a
+   later-opened issue (ties conservative); exact-ID pairing is identity
+   evidence and is not precedence-bound. ARRIVAL-ORDER
    INDEPENDENCE: events process in canonical (occurredAt, eventId) order
    in TWO passes (opens first, then resolutions), so pairing never
    depends on input order — tied timestamps included. Rows sorted
@@ -191,7 +195,9 @@ committed head.
    payloads, replays, as-of, reverse-order determinism, comparator
    tie-breaks (both directions of every arm), numeric-id normalization +
    exact pairing, known-id mismatch -> orphan, identity adoption,
-   [resolve,open] + tied-timestamp pairing, orphan ordering, malformed
+   [resolve,open] + tied-timestamp pairing, orphan ordering, fallback
+   precedence (older resolution stays orphan, later issue stays open,
+   both orders; legitimate earlier-open pairing kept), malformed
    resolved payloads, unrelated events, empty input.
 7. **Filters + routes.** Project/time/model/outcome filters over the
    projections; API routes (session guard, CSRF, idempotency where mutating;
@@ -225,8 +231,11 @@ remediated and re-reviewed). Slice 6 (the flow-issues view,
 `src/server/metrics/flow-issues.ts`) is implemented with its tests and the
 battery green; round-1 review (3xP2: numeric issue identity dropped,
 known-id mismatch closing the wrong issue, arrival-order-dependent
-pairing) is remediated and the fix commit is under Tech Lead re-review
-(reviewer t20). The next concrete step after the slice-6 verdict is
+pairing) and round-2 review (1xP2: fallback could attach an older
+resolution to a later-opened issue) are remediated — fallback candidates
+are now bounded to openings preceding the resolution in durable canonical
+sequence — and the fix commit is under Tech Lead re-review (reviewer
+t20). The next concrete step after the slice-6 verdict is
 slice 7: filters + routes
 (project/time/model/outcome filters over the projections; API routes with
 session guard, CSRF and idempotency). Work continues on the F5-3 approved

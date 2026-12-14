@@ -376,6 +376,85 @@ describe('buildFlowIssueView — durable identity (producer emits INTEGER flowIs
   });
 });
 
+describe('buildFlowIssueView — fallback precedence (a resolution never closes a LATER-opened issue)', () => {
+  it('the no-id fallback is bounded: an older resolution stays an ORPHAN, the later issue stays OPEN (both input orders)', () => {
+    // Identity-less resolution at T1 with NO opening evidence; a
+    // reviewer_outage opening at T2 on the same run. The resolution
+    // could not have closed the later issue — fallback must not attach
+    // it: orphan resolution + still-open issue, in BOTH input orders.
+    const res = resolved('ev-70', 'run-1', 'reviewer_outage', T1, { resolution: 'legacy' });
+    const open = opened('ev-71', 'run-1', 'reviewer_outage', T2);
+    const forward = buildFlowIssueView([res, open], T3);
+    const reversed = buildFlowIssueView([open, res], T3);
+    expect(forward).toEqual(reversed);
+    expect(forward).toHaveLength(2);
+    const orphan = forward.find((r) => r.status === 'resolved')!;
+    const stillOpen = forward.find((r) => r.status === 'open')!;
+    expect(orphan).toMatchObject({ openedAt: null, resolution: 'legacy' });
+    expect(stillOpen).toMatchObject({ openedAt: T2, status: 'open', resolution: null });
+  });
+
+  it('a KNOWN-id resolution with no exact match never closes a LATER identity-less open (both input orders)', () => {
+    const res: FlowIssueEventInput = {
+      eventId: 'ev-72',
+      type: 'flow_issue.resolved',
+      runId: 'run-1',
+      occurredAt: T1,
+      payload: {
+        runId: 'run-1',
+        flowIssueId: 'fi-x',
+        type: 'reviewer_outage',
+        status: 'resolved',
+        resolution: 'for fi-x',
+      },
+    };
+    // A TRULY identity-less open (no flowIssueId in the payload), LATER.
+    const open: FlowIssueEventInput = {
+      eventId: 'ev-73',
+      type: 'flow_issue.opened',
+      runId: 'run-1',
+      occurredAt: T2,
+      payload: { runId: 'run-1', type: 'reviewer_outage', status: 'open' },
+    };
+    const forward = buildFlowIssueView([res, open], T3);
+    const reversed = buildFlowIssueView([open, res], T3);
+    expect(forward).toEqual(reversed);
+    expect(forward).toHaveLength(2);
+    const orphan = forward.find((r) => r.status === 'resolved')!;
+    const stillOpen = forward.find((r) => r.status === 'open')!;
+    expect(orphan).toMatchObject({ issueId: 'fi-x', openedAt: null, resolution: 'for fi-x' });
+    expect(stillOpen).toMatchObject({ status: 'open', openedAt: T2 });
+  });
+
+  it('the precedence rule keeps legitimate pairing: earlier opens still close (identity adoption + earliest-open)', () => {
+    // Identity-less open at T1 PRECEDES the known-id resolution at T2 ->
+    // the unambiguous identity-less fallback still adopts it.
+    const openEarly: FlowIssueEventInput = {
+      eventId: 'ev-74',
+      type: 'flow_issue.opened',
+      runId: 'run-1',
+      occurredAt: T1,
+      payload: { runId: 'run-1', type: 'reviewer_outage', status: 'open' },
+    };
+    const resKnown: FlowIssueEventInput = {
+      eventId: 'ev-75',
+      type: 'flow_issue.resolved',
+      runId: 'run-1',
+      occurredAt: T2,
+      payload: {
+        runId: 'run-1',
+        flowIssueId: 'fi-early',
+        type: 'reviewer_outage',
+        status: 'resolved',
+        resolution: 'ok',
+      },
+    };
+    const rows = buildFlowIssueView([resKnown, openEarly], T3);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ status: 'resolved', issueId: 'fi-early', resolution: 'ok' });
+  });
+});
+
 describe('buildFlowIssueView — arrival-order-independent pairing', () => {
   it('[open, resolve] and [resolve, open] yield the SAME single resolved row', () => {
     const open = opened('ev-50', 'run-1', 'reviewer_outage', T1);
