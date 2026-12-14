@@ -16,14 +16,24 @@
  *
  * Attribution rules (documented so they are never a silent guess):
  * - Known records sum into their currency's bucket.
- * - Unknown records with a VALID currency attribute the unknown count to
- *   that currency's bucket (the cost is unknown, the currency is not).
- * - Unknown records with no usable currency (missing usage,
- *   invalid-currency status, malformed code) are global-unknown only —
- *   an unattributable cost is never folded into another currency's total.
- * - Unknown counts are NEVER added to a currency total: a total is the
- *   sum of known costs only, and `unknownCount` says how many records
- *   could not contribute.
+ * - A cost-side unknown (status `invalid-cost`, or a `reported` record
+ *   whose cost fails re-validation) with a VALID currency attributes the
+ *   unknown count to that currency's bucket (the cost is unknown, the
+ *   currency is not).
+ * - A currency-side unknown (status `missing` or `invalid-currency`, or a
+ *   malformed code) is GLOBAL-unknown only, EVEN WHEN the record retains
+ *   a syntactically valid code: the recorded status is the authority on
+ *   what failed, so an unattributable cost is never folded into a
+ *   currency's bucket.
+ * - Unknown counts are NEVER added to a currency total.
+ *
+ * Total representation (never zero-as-fact, always JSON-serializable):
+ * - `total` is `null` (explicit UNKNOWN/unavailable) when the bucket has
+ *   NO known cost, or when the finite sum overflows (e.g. two
+ *   `Number.MAX_VALUE` costs sum to Infinity, which JSON would silently
+ *   serialize as null); the structured counts still describe the records.
+ * - `total` is a number (including 0 for a reported zero cost) when at
+ *   least one valid cost is known and the sum is finite.
  */
 
 /** The usage statuses recorded by the provider usage layer (F3). */
@@ -46,8 +56,14 @@ export interface CostRecord {
 export interface CurrencyCostTotals {
   /** The ISO-4217-style currency code. */
   currency: string;
-  /** Sum of KNOWN costs in this currency (unknowns never contribute). */
-  total: number;
+  /**
+   * Sum of KNOWN costs in this currency (unknowns never contribute), or
+   * `null` — an explicit UNKNOWN/unavailable — when no known cost exists
+   * for this currency or the finite sum overflows. Never a numeric zero
+   * standing in for an absent aggregate; a reported zero cost IS a
+   * numeric 0.
+   */
+  total: number | null;
   /** Records with a known cost in this currency. */
   knownCount: number;
   /** Records attributed to this currency whose cost is UNKNOWN. */
@@ -114,33 +130,40 @@ export function aggregateCosts(records: readonly CostRecord[]): CostAggregation 
   const buckets = new Map<string, CurrencyCostTotals>();
   let knownCount = 0;
   let unknownCount = 0;
+  const bucketFor = (currency: string): CurrencyCostTotals => {
+    let bucket = buckets.get(currency);
+    if (bucket === undefined) {
+      bucket = { currency, total: null, knownCount: 0, unknownCount: 0 };
+      buckets.set(currency, bucket);
+    }
+    return bucket;
+  };
   for (const record of records) {
     const known = asKnownCost(record);
     if (known !== null) {
       knownCount += 1;
-      const bucket = buckets.get(known.currency) ?? {
-        currency: known.currency,
-        total: 0,
-        knownCount: 0,
-        unknownCount: 0,
-      };
-      bucket.total += known.cost;
+      const bucket = bucketFor(known.currency);
+      // Overflow policy: individually valid finite costs can still sum to
+      // Infinity; an overflowing aggregate is explicitly unavailable
+      // (null, JSON-serializable) while the counts still describe the
+      // underlying records.
+      const sum = bucket.total === null ? known.cost : bucket.total + known.cost;
+      bucket.total = Number.isFinite(sum) ? sum : null;
       bucket.knownCount += 1;
-      buckets.set(known.currency, bucket);
       continue;
     }
     unknownCount += 1;
-    // An unknown cost with a VALID currency still attributes its unknown
-    // to that currency's bucket; an unattributable one stays global.
-    if (isValidCurrency(record.currency)) {
-      const bucket = buckets.get(record.currency) ?? {
-        currency: record.currency,
-        total: 0,
-        knownCount: 0,
-        unknownCount: 0,
-      };
-      bucket.unknownCount += 1;
-      buckets.set(record.currency, bucket);
+    // A COST-side unknown (invalid-cost status, or a reported record whose
+    // cost failed re-validation) with a valid currency attributes the
+    // unknown to that currency's bucket. A currency-side unknown (missing
+    // usage, invalid-currency status, malformed code) is global-only even
+    // when it retains a syntactically valid code — the recorded status is
+    // the authority on what failed.
+    const costSideUnknown =
+      record.status === 'invalid-cost' ||
+      (record.status === 'reported' && !isValidCost(record.cost));
+    if (costSideUnknown && isValidCurrency(record.currency)) {
+      bucketFor(record.currency).unknownCount += 1;
     }
   }
   const currencies = [...buckets.values()].sort((a, b) =>

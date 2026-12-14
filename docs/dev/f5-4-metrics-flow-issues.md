@@ -97,16 +97,21 @@ committed head.
    an interrupted chain, malformed/missing payloads, empty input.
 4. **Cost aggregation** (pure module). DONE —
    `src/server/metrics/costs.ts` (+ `tests/unit/metrics-costs.test.ts`,
-   13 tests): `aggregateCosts` sums known costs separately BY CURRENCY with
-   per-currency known/unknown counts plus global known/unknown totals;
-   `isKnownCostRecord` re-validates cost/currency defensively (a `reported`
-   record with a negative/NaN/Infinity cost or a malformed code is unknown,
-   never trusted). `missing` usage, `invalid-cost` and `invalid-currency`
-   surface as UNKNOWN (never zero-as-fact); an unknown cost with a valid
-   currency attributes to that currency's bucket, an unattributable one
-   stays global-unknown only. Buckets sorted by code (deterministic).
+   19 tests): `aggregateCosts` sums known costs separately BY CURRENCY with
+   per-currency known/unknown counts plus global known/unknown totals.
+   `total` is an explicit `null` (UNKNOWN/unavailable — never zero-as-fact,
+   always JSON-serializable) when a bucket has no known cost or the finite
+   sum overflows; a reported zero cost is a numeric 0. Attribution: a
+   COST-side unknown (`invalid-cost`, or `reported` failing cost
+   re-validation) with a valid currency attributes to that currency's
+   bucket; a currency-side unknown (`missing`/`invalid-currency` status or
+   malformed code) is GLOBAL-only even when it retains a valid-looking code
+   (the recorded status is the authority). `isKnownCostRecord` re-validates
+   cost/currency defensively. Buckets sorted by code (deterministic).
    Tests: multiple currencies, missing usage/prices, invalid cost/currency,
-   mixed known/unknown, zero cost known, empty input, defensive bad values.
+   mixed known/unknown, zero cost known, unknown-only bucket null total,
+   overflow unavailability, status-authoritative global-only attribution,
+   empty input, defensive bad values.
 5. **Metrics projection** (task/project/global views). Assemble slices 2–4
    into task, project and cross-project projections from durable state/events.
    Tests: totals reconcile at all levels and after restart; deterministic
@@ -133,8 +138,9 @@ Slices 1–4 are COMPLETE: ADR 0009 (the interval-model decision), the
 interval/active-time model (`src/server/metrics/intervals.ts`), the
 deduplicated event counter (`src/server/metrics/event-counts.ts`) and the
 per-currency cost aggregation (`src/server/metrics/costs.ts`) — each an
-atomic, tested commit with the battery green. The slice-4 commit is under
-Tech Lead review (reviewer t20). The next concrete step after the slice-4
+atomic, tested commit with the battery green. The slice-4 remediation
+commit (review round 1: 2xP2 + 1xP3) is under Tech Lead re-review
+(reviewer t20). The next concrete step after the slice-4
 verdict is slice 5: the task/project/global metrics projection (assemble
 slices 2–4 from durable state/events; totals reconcile at all levels and
 after restart). Work continues on the F5-3 approved head's branch

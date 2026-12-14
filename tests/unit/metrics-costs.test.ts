@@ -85,6 +85,61 @@ describe('aggregateCosts', () => {
     expect(result.unknownCount).toBe(1);
   });
 
+  it('a reported record with a missing price (cost null, currency present) is unknown, not zero-as-fact', () => {
+    // The actual provider shape: a valid usage object with a currency but
+    // no price. The currency bucket exists (the unknown is attributable)
+    // but the total is an explicit UNKNOWN (null), never a numeric zero.
+    const record: CostRecord = { status: 'reported', cost: null, currency: 'USD' };
+    const result = aggregateCosts([record]);
+    expect(result.currencies).toEqual([
+      { currency: 'USD', total: null, knownCount: 0, unknownCount: 1 },
+    ]);
+    expect(result.unknownCount).toBe(1);
+  });
+
+  it('an unknown-only bucket has an explicit null total, never numeric zero', () => {
+    const result = aggregateCosts([{ status: 'invalid-cost', cost: null, currency: 'EUR' }]);
+    expect(result.currencies[0].total).toBeNull();
+  });
+
+  it('a mixed bucket keeps the numeric known subtotal alongside the unknown count', () => {
+    const result = aggregateCosts([
+      known('USD', 3),
+      { status: 'invalid-cost', cost: null, currency: 'USD' },
+    ]);
+    expect(result.currencies[0].total).toBe(3);
+  });
+
+  it('a reported zero cost keeps the numeric zero total (a reported zero is fact)', () => {
+    const result = aggregateCosts([known('USD', 0)]);
+    expect(result.currencies[0].total).toBe(0);
+  });
+
+  it('an overflowing sum of individually valid costs is an explicit unavailable total, counts retained, JSON-serializable', () => {
+    const result = aggregateCosts([known('USD', Number.MAX_VALUE), known('USD', Number.MAX_VALUE)]);
+    // The finite sum overflows: the total becomes explicitly unavailable
+    // (null) rather than Infinity (which JSON would serialize as null
+    // without explanation); the structured counts still describe the records.
+    expect(result.knownCount).toBe(2);
+    expect(result.currencies).toEqual([
+      { currency: 'USD', total: null, knownCount: 2, unknownCount: 0 },
+    ]);
+    expect(JSON.parse(JSON.stringify(result))).toEqual(result);
+  });
+
+  it('missing and invalid-currency records stay GLOBAL-unknown even when they carry a syntactically valid code', () => {
+    const result = aggregateCosts([
+      known('USD', 5),
+      { status: 'missing', cost: null, currency: 'USD' },
+      { status: 'invalid-currency', cost: 2, currency: 'USD' },
+    ]);
+    // Only the global unknown count changes; the USD bucket is untouched.
+    expect(result.currencies).toEqual([
+      { currency: 'USD', total: 5, knownCount: 1, unknownCount: 0 },
+    ]);
+    expect(result.unknownCount).toBe(2);
+  });
+
   it('missing usage has no currency and stays global-unknown only', () => {
     const result = aggregateCosts([known('EUR', 1), missingUsage()]);
     expect(result.currencies).toEqual([
@@ -140,7 +195,7 @@ describe('aggregateCosts', () => {
       { status: 'reported', cost: Number.NaN, currency: 'USD' },
     ]);
     expect(result.currencies).toEqual([
-      { currency: 'USD', total: 0, knownCount: 0, unknownCount: 2 },
+      { currency: 'USD', total: null, knownCount: 0, unknownCount: 2 },
     ]);
     expect(result.unknownCount).toBe(2);
   });
