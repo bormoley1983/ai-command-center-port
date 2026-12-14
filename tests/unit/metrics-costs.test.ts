@@ -127,6 +127,40 @@ describe('aggregateCosts', () => {
     expect(JSON.parse(JSON.stringify(result))).toEqual(result);
   });
 
+  it('overflow is STICKY per currency: a later known cost never resurrects a numeric subtotal (and order does not matter)', () => {
+    // Overflow last: the two MAX_VALUEs overflow; the third cost must not
+    // take the empty-subtotal branch and report a partial numeric total.
+    const overflowLast = aggregateCosts([
+      known('USD', Number.MAX_VALUE),
+      known('USD', Number.MAX_VALUE),
+      known('USD', 1),
+    ]);
+    expect(overflowLast.currencies).toEqual([
+      { currency: 'USD', total: null, knownCount: 3, unknownCount: 0 },
+    ]);
+    expect(overflowLast.knownCount).toBe(3);
+    // Same inputs with the small cost first: identical result — the
+    // unavailable-total decision must not depend on input order.
+    const overflowFirst = aggregateCosts([
+      known('USD', 1),
+      known('USD', Number.MAX_VALUE),
+      known('USD', Number.MAX_VALUE),
+    ]);
+    expect(overflowFirst.currencies).toEqual(overflowLast.currencies);
+    expect(overflowFirst.knownCount).toBe(3);
+    // Sticky overflow is per-currency: other currencies still aggregate.
+    const mixed = aggregateCosts([
+      known('USD', Number.MAX_VALUE),
+      known('USD', Number.MAX_VALUE),
+      known('EUR', 2),
+      known('EUR', 3),
+    ]);
+    expect(mixed.currencies).toEqual([
+      { currency: 'EUR', total: 5, knownCount: 2, unknownCount: 0 },
+      { currency: 'USD', total: null, knownCount: 2, unknownCount: 0 },
+    ]);
+  });
+
   it('missing and invalid-currency records stay GLOBAL-unknown even when they carry a syntactically valid code', () => {
     const result = aggregateCosts([
       known('USD', 5),

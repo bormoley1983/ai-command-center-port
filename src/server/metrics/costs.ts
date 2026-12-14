@@ -32,6 +32,9 @@
  *   NO known cost, or when the finite sum overflows (e.g. two
  *   `Number.MAX_VALUE` costs sum to Infinity, which JSON would silently
  *   serialize as null); the structured counts still describe the records.
+ *   Overflow is STICKY per currency: a later known cost never resurrects
+ *   a partial numeric subtotal, and the decision is input-order
+ *   independent.
  * - `total` is a number (including 0 for a reported zero cost) when at
  *   least one valid cost is known and the sum is finite.
  */
@@ -128,6 +131,12 @@ function asKnownCost(record: CostRecord): KnownCostRecord | null {
  */
 export function aggregateCosts(records: readonly CostRecord[]): CostAggregation {
   const buckets = new Map<string, CurrencyCostTotals>();
+  // Sticky per-currency overflow: once a bucket's finite sum overflows,
+  // its total stays explicitly unavailable (null) — a later known cost
+  // must never resurrect a partial numeric subtotal that silently
+  // discards the overflowed records, and the decision must not depend on
+  // input order. The structured counts still describe every record.
+  const overflowed = new Set<string>();
   let knownCount = 0;
   let unknownCount = 0;
   const bucketFor = (currency: string): CurrencyCostTotals => {
@@ -143,13 +152,21 @@ export function aggregateCosts(records: readonly CostRecord[]): CostAggregation 
     if (known !== null) {
       knownCount += 1;
       const bucket = bucketFor(known.currency);
+      bucket.knownCount += 1;
+      if (overflowed.has(known.currency)) {
+        continue; // sticky: the total stays unavailable
+      }
       // Overflow policy: individually valid finite costs can still sum to
       // Infinity; an overflowing aggregate is explicitly unavailable
       // (null, JSON-serializable) while the counts still describe the
       // underlying records.
       const sum = bucket.total === null ? known.cost : bucket.total + known.cost;
-      bucket.total = Number.isFinite(sum) ? sum : null;
-      bucket.knownCount += 1;
+      if (Number.isFinite(sum)) {
+        bucket.total = sum;
+      } else {
+        bucket.total = null;
+        overflowed.add(known.currency);
+      }
       continue;
     }
     unknownCount += 1;
