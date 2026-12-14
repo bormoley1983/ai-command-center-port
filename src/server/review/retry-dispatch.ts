@@ -1080,8 +1080,13 @@ export interface RetrySchedulerOptions {
 export interface RetryScheduler {
   /** Start: the (awaited) startup pass + the periodic interval. */
   start(): Promise<void>;
-  /** Stop: clear the interval (shutdown handling). Idempotent. */
-  stop(): void;
+  /**
+   * Stop: clear the interval AND DRAIN the in-flight pass (round-8 P2-4) —
+   * a pass that is mid-settlement completes before stop() returns, so the
+   * owned-db close (which awaits stop()) never closes the database under a
+   * live settlement. Idempotent.
+   */
+  stop(): Promise<void>;
   /** One SERIALIZED pass — the controllable wakeup (tests drive it directly). */
   tick(): Promise<void>;
 }
@@ -1108,23 +1113,32 @@ export interface RetryScheduler {
  */
 export function createRetryScheduler(opts: RetrySchedulerOptions): RetryScheduler {
   const now = opts.now ?? ((): number => Date.now());
-  let running = false;
   let stopped = false;
   let timer: ReturnType<typeof setInterval> | undefined;
+  // Round-8 P2-4: the in-flight pass's promise. stop() DRAINS it (awaits its
+  // settlement) before returning, so the owned-db close (which awaits stop())
+  // never closes the database while a pass is mid-settlement — durable work
+  // is never stranded by an otherwise orderly shutdown.
+  let inFlightPass: Promise<void> | undefined;
 
   async function tick(): Promise<void> {
     // Serialize: a pass never overlaps another (a slow pass skips the tick).
-    if (running || stopped) {
+    if (inFlightPass !== undefined || stopped) {
       return;
     }
-    running = true;
+    const pass = (async (): Promise<void> => {
+      try {
+        const result = await resumePersistedSchedules(opts.app, now(), opts.deps);
+        opts.onPass?.(result);
+      } catch (err) {
+        opts.onError?.(err);
+      }
+    })();
+    inFlightPass = pass;
     try {
-      const result = await resumePersistedSchedules(opts.app, now(), opts.deps);
-      opts.onPass?.(result);
-    } catch (err) {
-      opts.onError?.(err);
+      await pass;
     } finally {
-      running = false;
+      inFlightPass = undefined;
     }
   }
 
@@ -1143,11 +1157,18 @@ export function createRetryScheduler(opts: RetrySchedulerOptions): RetrySchedule
     }
   }
 
-  function stop(): void {
+  // Round-8 P2-4: stop() stops NEW ticks AND DRAINS the in-flight pass (if
+  // any) before returning. The server's owned-db close hook awaits stop(), so
+  // a pass that is mid-settlement (e.g. awaiting a provider response) settles
+  // BEFORE the database closes. Idempotent.
+  async function stop(): Promise<void> {
     stopped = true;
     if (timer !== undefined) {
       clearInterval(timer);
       timer = undefined;
+    }
+    if (inFlightPass !== undefined) {
+      await inFlightPass;
     }
   }
 

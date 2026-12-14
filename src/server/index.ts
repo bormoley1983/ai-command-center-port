@@ -162,7 +162,16 @@ export async function createServer(options: CreateServerOptions = {}): Promise<F
   } else {
     authDb = options.db;
   }
+  // Round-8 P2-4: the scheduler drain handle (set when the scheduler is
+  // created below). The owned-db close AWAITS it — an in-flight scheduler pass
+  // is drained (settled) BEFORE the database closes, so an orderly shutdown
+  // never strands durable work (the pass's settlement would otherwise fail
+  // against a closed database). A no-op when there is no scheduler (no auth
+  // db). Fastify runs onClose hooks in registration order, so this drain runs
+  // before the db closes regardless of the scheduler's own stop hook below.
+  let drainRetryScheduler: () => Promise<void> = async () => {};
   server.addHook('onClose', async () => {
+    await drainRetryScheduler();
     if (ownedDb !== null) {
       ownedDb.close();
     }
@@ -227,8 +236,11 @@ export async function createServer(options: CreateServerOptions = {}): Promise<F
       },
     });
     await retryScheduler.start();
+    // Round-8 P2-4: the owned-db close hook (above) AWAITS this drain — stop()
+    // stops new ticks and awaits the in-flight pass before the database closes.
+    drainRetryScheduler = (): Promise<void> => retryScheduler.stop();
     server.addHook('onClose', async () => {
-      retryScheduler.stop();
+      await retryScheduler.stop();
     });
     await server.register(authRoutes, {
       db: authDb,

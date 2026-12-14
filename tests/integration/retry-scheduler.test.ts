@@ -269,7 +269,7 @@ describe('K1 — the lifecycle-managed production retry scheduler', () => {
       // be processed) — the run is the seeded one (persistence verified).
       expect(getRun(db, seededRunId)).toBeDefined();
 
-      scheduler.stop();
+      await scheduler.stop();
       db.close();
     }
   });
@@ -336,7 +336,7 @@ describe('K1 — the lifecycle-managed production retry scheduler', () => {
 
     // A SECOND due row — but the scheduler is STOPPED first: its tick is a
     // no-op (the row stays scheduled; shutdown halted the scheduler).
-    scheduler.stop();
+    await scheduler.stop();
     const candidate2 = seedReviewingRun();
     const settings2 = loadProviderSettings(app)!;
     const scheduleId2 = scheduleRetry(
@@ -364,5 +364,115 @@ describe('K1 — the lifecycle-managed production retry scheduler', () => {
     await scheduler.tick();
     expect(getRetrySchedule(app, scheduleId2)?.status).toBe('scheduled');
     expect(getPendingRetrySchedule(app, runId, 'reviewer')?.id).toBe(scheduleId2);
+  });
+
+  it('stop() DRAINS an in-flight pass before returning — the attempt settles before the database closes (round-8 P2-4)', async () => {
+    // Round-8 P2-4: stop() stops NEW ticks AND DRAINS the in-flight pass, so
+    // the owned-db close (which awaits stop()) never closes the database while
+    // a pass is mid-settlement. A gated role call: the startup pass begins the
+    // retry and blocks at the gate; stop() is called DURING the gate (it must
+    // NOT resolve — the drain awaits the pass); the gate is released; the pass
+    // settles the row; stop() resolves; the database closes cleanly.
+    const fake = await startLitellmFake({
+      responseText: JSON.stringify({
+        schemaVersion: REVIEW_RESPONSE_SCHEMA_VERSION,
+        outcome: 'approved',
+        findings: [],
+        observedCheckIds: [],
+      }),
+    });
+    liveFakes.push(fake);
+    saveProviderSettings(
+      app,
+      {
+        endpoint: fake.url,
+        defaultModel: 'fake-local',
+        models: [{ alias: 'fake-local', classification: 'local', operatorConfirmedLocal: true }],
+        roleOverrides: {},
+        reviewerAlternatives: [],
+      },
+      0,
+      DEPS,
+    );
+    const candidate = seedReviewingRun();
+    const settings = loadProviderSettings(app)!;
+    const scheduleId = scheduleRetry(
+      app,
+      {
+        runId,
+        proposalId: candidate.proposalId,
+        proposalDigest: candidate.proposalDigest,
+        planRevisionId: candidate.planRevisionId,
+        role: 'reviewer',
+        attemptNumber: 2,
+        phase: 'retry',
+        routeAlias: 'fake-local',
+        routeModel: 'fake-local',
+        routeClassification: 'local',
+        operatorConfirmedLocal: true,
+        localOnly: false,
+        settingsRevision: settings.revision,
+        nextAttemptAt: NOW_MS - 1000, // DUE
+        windowStartAt: NOW_MS - 120_000,
+        failureCode: 'provider_transient',
+      },
+      DEPS,
+    ).id;
+
+    // A gated role-call transport: the role call blocks until released (the
+    // probe uses the fake's default fetch — only the role call is gated).
+    let markEntered!: () => void;
+    let markReleased!: () => void;
+    const entered = new Promise<void>((resolve) => {
+      markEntered = resolve;
+    });
+    const released = new Promise<void>((resolve) => {
+      markReleased = resolve;
+    });
+    const gatedFetch: typeof fetch = async (input, init) => {
+      markEntered();
+      await released;
+      return fetch(input, init);
+    };
+
+    const scheduler = createRetryScheduler({
+      app,
+      now: (): number => NOW_MS,
+      intervalMs: 1_000,
+      deps: { actor: 'owner', providerDeps: { fetchImpl: gatedFetch } },
+    });
+    // The startup pass begins the retry; the role call blocks at the gate.
+    const startPromise = scheduler.start();
+    await entered; // the role call is in flight (gated)
+
+    try {
+      // stop() DURING the gate — it must DRAIN (await the in-flight pass), so
+      // it does NOT resolve while the pass is gated. (The async wrapper keeps
+      // this a clean assertion at HEAD, where stop() returned void.)
+      let stopResolved = false;
+      const stopPromise = (async (): Promise<void> => {
+        await scheduler.stop();
+        stopResolved = true;
+      })();
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      expect(stopResolved).toBe(false); // the drain awaits the gated pass
+
+      // Release the gate — the pass completes (settles the row).
+      markReleased();
+      await stopPromise;
+      expect(stopResolved).toBe(true);
+      await startPromise;
+
+      // The attempt SETTLED during the drain (before stop() returned) — the
+      // row is no longer scheduled/dispatched. The database closes cleanly
+      // (no in-flight access — the drain completed).
+      const finalStatus = getRetrySchedule(app, scheduleId)?.status;
+      expect(finalStatus).not.toBe('scheduled');
+      expect(finalStatus).not.toBe('dispatched');
+    } finally {
+      markReleased(); // a failing assertion cannot strand the gated pass
+      await startPromise;
+      await scheduler.stop();
+    }
   });
 });
