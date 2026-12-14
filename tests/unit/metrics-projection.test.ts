@@ -331,9 +331,11 @@ describe('projectMetrics — interrupted runs and retry waits (M0-10: last confi
     const p = projectMetrics([interrupted], NOW);
     const task = p.tasks[0]!;
     // created 09:00; draft->planning 09:30; last confirmed activity 10:00.
-    // Elapsed ends at 10:00 (60m), NOT at now; active = planning 30m;
-    // the run is PARTIAL (interrupted — never complete fact).
-    expect(task.time.elapsedMs).toBe(60 * 60 * 1000);
+    // ELAPSED (ADR 0009 rule 3) = creation -> now for a NON-TERMINAL run:
+    // 180m. Only the interrupted phase's ACTIVE time is capped at the last
+    // confirmed activity (rule 5): planning 09:30->10:00 = 30m. The run is
+    // PARTIAL (interrupted — never complete fact).
+    expect(task.time.elapsedMs).toBe(3 * 60 * 60 * 1000);
     expect(task.time.activeMs).toBe(30 * 60 * 1000);
     expect(task.time.partial).toBe(true);
     // The partial marker propagates to the project and global scopes.
@@ -374,6 +376,44 @@ describe('projectMetrics — interrupted runs and retry waits (M0-10: last confi
     // reviewing 10:00->11:00 active (60m), 11:00->NOW excluded (wait open).
     expect(task.time.activeMs).toBe(175 * 60 * 1000);
     expect(task.time.partial).toBe(true);
+  });
+
+  it('a retry wait is excluded from ACTIVE REVIEW only — a later execution phase keeps its time (ADR 0009 rule 4)', () => {
+    // reviewing 09:00->10:00, then a manual review advances the run to
+    // executing 10:00->NOW while the scheduled retry wait [09:30, 11:00]
+    // is still pending. The wait excludes the overlapping REVIEW time
+    // (09:30->10:00 = 30m) but must NOT remove the subsequent EXECUTION
+    // time (10:00->NOW = 120m).
+    const run: ProjectedRunInput = {
+      runId: 'run-w',
+      projectId: 'proj-1',
+      createdAt: '2026-12-14T08:00:00.000Z',
+      transitions: [
+        transition('draft', 'reviewing', '2026-12-14T09:00:00.000Z'),
+        transition('reviewing', 'executing', '2026-12-14T10:00:00.000Z'),
+      ],
+      events: [reviewRecorded('ev-w')],
+      invocations: [],
+      retryWaits: [{ startedAt: '2026-12-14T09:30:00.000Z', endedAt: '2026-12-14T11:00:00.000Z' }],
+    };
+    const task = projectMetrics([run], NOW).tasks[0]!;
+    // draft 0 -> reviewing active 30m (60m minus the 30m wait overlap)
+    // + executing active 120m (RETAINED) = 150m; elapsed 08:00->NOW 240m.
+    expect(task.time.activeMs).toBe(150 * 60 * 1000);
+    expect(task.time.elapsedMs).toBe(4 * 60 * 60 * 1000);
+    expect(task.time.partial).toBe(true); // open run
+    // Scope totals reconcile with the task values.
+    const p = projectMetrics([run], NOW);
+    expect(p.global.activeMs).toBe(task.time.activeMs);
+  });
+
+  it('two input rows with the SAME durable runId are rejected (no doubled evidence)', () => {
+    const a = runA();
+    expect(() => projectMetrics([a, a], NOW)).toThrow(/run-a/);
+    // Same runId under a DIFFERENT project is still a duplicate input.
+    expect(() => projectMetrics([a, { ...a, projectId: 'proj-2' }], NOW)).toThrow(/run-a/);
+    // Order-independent rejection.
+    expect(() => projectMetrics([{ ...a, projectId: 'proj-2' }, a], NOW)).toThrow(/run-a/);
   });
 
   it('wait exclusion reconciles: the project active sum equals the task sums', () => {

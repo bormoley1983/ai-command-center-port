@@ -8,9 +8,11 @@
  * - time: {@link derivePhaseIntervals} + {@link computeRunTimeMetrics}
  *   (ADR 0009), EXTENDED here with the two durable evidence kinds the
  *   lifecycle events cannot express: an interrupted run's LAST CONFIRMED
- *   ACTIVITY bounds its open interval (marked interrupted -> PARTIAL, and
- *   elapsed never extends past it), and persisted RETRY-WAIT windows are
- *   subtracted from active time (outage backoff is never active work).
+ *   ACTIVITY caps the interrupted phase's ACTIVE time and marks the run
+ *   PARTIAL (rule 5 — ELAPSED stays creation-to-now for a non-terminal
+ *   run per rule 3), and persisted RETRY-WAIT windows are subtracted
+ *   from the REVIEW phase's active time ONLY (rule 4 — outage backoff is
+ *   never review work, and a later phase's time is never removed).
  * - counts: {@link countDeduplicatedEvents} (dedup by `event_id`).
  * - costs: {@link aggregateCosts} over `invocation_id`-deduplicated usage
  *   (a replayed invocation never double-counts).
@@ -104,15 +106,19 @@ export interface ProjectedRunInput {
    * The run's last confirmed activity (durable evidence for an
    * interrupted run). When present and the run's final interval is open
    * and NON-TERMINAL, that interval is bounded here and marked
-   * interrupted: the run is PARTIAL and its elapsed/active time never
-   * extends past the last confirmed activity. A terminal run's bounded
-   * history is never truncated by this evidence.
+   * interrupted: the interrupted phase's ACTIVE time never extends past
+   * the last confirmed activity and the run is PARTIAL (ADR 0009 rule
+   * 5). ELAPSED is unaffected (rule 3: creation to now for a
+   * non-terminal run). A terminal run's bounded history is never
+   * truncated by this evidence.
    */
   lastConfirmedActivityAt?: string | null;
   /**
    * Persisted retry/outage-backoff wait windows overlapping this run;
-   * their time is EXCLUDED from active time (M0-10: outage backoff is
-   * not active work). An open window excludes activity up to `now`.
+   * their time is EXCLUDED from the REVIEW phase's active time ONLY
+   * (ADR 0009 rule 4 — a retry can stay pending while the run advances
+   * into another phase; that phase's time is real work). An open window
+   * excludes review activity up to `now`.
    */
   retryWaits?: readonly RetryWait[];
 }
@@ -298,6 +304,15 @@ function excludeRetryWaits(
   }
   const result: PhaseInterval[] = [];
   for (const interval of intervals) {
+    // ADR 0009 rule 4: the outage-backoff subtraction applies to the
+    // REVIEW phase's active time ONLY — a scheduled retry can remain
+    // pending while the run advances into another phase (a manual review
+    // handing back to correction execution), and that later phase's time
+    // is real work, not backoff. Non-review intervals pass through whole.
+    if (interval.phase !== 'review') {
+      result.push({ ...interval });
+      continue;
+    }
     const startMs = Date.parse(interval.startedAt);
     const isOpen = interval.endedAt === null;
     const endMs = isOpen ? nowMs : Date.parse(interval.endedAt!);
@@ -429,6 +444,23 @@ function composeTokens(children: readonly TokenTotals[]): TokenTotals {
  * rejection is deterministic regardless of input order.
  */
 function assertOwnership(runs: readonly ProjectedRunInput[]): void {
+  // One input row per durable run ID: two rows with the same runId would
+  // project TWO tasks and double every piece of evidence (and could place
+  // one run under two projects). Rejected deterministically (the
+  // lexicographically smallest duplicated id), whatever the projects.
+  const runIdCounts = new Map<string, number>();
+  for (const run of runs) {
+    runIdCounts.set(run.runId, (runIdCounts.get(run.runId) ?? 0) + 1);
+  }
+  const duplicatedRunIds = [...runIdCounts.entries()]
+    .filter(([, count]) => count > 1)
+    .map(([runId]) => runId)
+    .sort();
+  if (duplicatedRunIds.length > 0) {
+    throw new Error(
+      `metrics projection: duplicate run input ${duplicatedRunIds[0]} — one input per durable run ID`,
+    );
+  }
   const eventOwners = new Map<string, Set<string>>();
   const invocationOwners = new Map<string, Set<string>>();
   for (const run of runs) {
@@ -462,10 +494,15 @@ function projectTask(run: ProjectedRunInput, now: string): TaskMetrics {
   const nowMs = Date.parse(now);
   const derived = derivePhaseIntervals(run.transitions, run.createdAt);
   const bounded = applyInterruption(derived, run.lastConfirmedActivityAt);
-  // Elapsed + partial come from the bounded intervals (an interrupted
-  // run's elapsed ends at the last confirmed activity); ACTIVE time comes
-  // from the wait-excluded split (outage backoff is never active work).
-  const boundedMetrics = computeRunTimeMetrics(bounded, run.createdAt, now);
+  // ELAPSED (ADR 0009 rule 3) comes from the run LIFECYCLE: creation to
+  // the terminal transition, or to `now` for a NON-TERMINAL run — an
+  // interrupted run is non-terminal, so its elapsed still extends to now.
+  // Only the interrupted phase's ACTIVE time is capped at the last
+  // confirmed activity (rule 5) and the retry waits are excluded from the
+  // review phase's active time (rule 4) — both via the bounded/split
+  // intervals. PARTIAL is true when either derivation marks it (an open
+  // lifecycle interval or an interrupted/wait-split active interval).
+  const lifecycleMetrics = computeRunTimeMetrics(derived, run.createdAt, now);
   const splitMetrics = computeRunTimeMetrics(
     excludeRetryWaits(bounded, run.retryWaits ?? [], nowMs),
     run.createdAt,
@@ -476,9 +513,9 @@ function projectTask(run: ProjectedRunInput, now: string): TaskMetrics {
     runId: run.runId,
     projectId: run.projectId,
     time: {
-      elapsedMs: boundedMetrics.elapsedMs,
+      elapsedMs: lifecycleMetrics.elapsedMs,
       activeMs: splitMetrics.activeMs,
-      partial: boundedMetrics.partial || splitMetrics.partial,
+      partial: lifecycleMetrics.partial || splitMetrics.partial,
     },
     counts: countDeduplicatedEvents(run.events),
     costs: aggregateCosts(distinctInvocations.map((invocation) => invocation.usage)),
