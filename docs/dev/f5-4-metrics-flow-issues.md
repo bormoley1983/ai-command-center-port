@@ -1,11 +1,11 @@
 # F5-4 — Metrics and flow issues (task record)
 
-Status: SCOPED / PLANNED — not started. Checkpointed before implementation
-because the deliverable is larger than the remaining session budget of the
-F5 developer session that scoped it (the session has been context-compacted
-repeatedly). This record is the resume point: the decomposition below is the
-work order; each slice is atomic and lands WITH its tests (the per-module 90%
-coverage gate blocks committing an untested module).
+Status: IN PROGRESS — slice 1 (the interval-model ADR) COMPLETE as
+[ADR 0009](../decisions/0009-f5-4-metrics-interval-model.md); slices 2–8
+pending. The deliverable is larger than a single session's budget; this record
+is the running work order. The decomposition below is the plan; each slice is
+atomic and lands WITH its tests (the per-module 90% coverage gate blocks
+committing an untested module).
 
 ## Scope (plan F5-4 + spec M0-10)
 
@@ -71,9 +71,13 @@ Each slice lands WITH its tests and meets the 90% line/branch floors; the
 battery (lint/format/typecheck/test:coverage/build/e2e) is green at every
 committed head.
 
-1. **ADR — interval-model persistence + derivation.** Record the design
-   decision (persisted rows vs derived-from-events), the partial-interval rule
-   (last confirmed activity), and the dedup key. (Docs; no code.)
+1. **ADR — interval-model persistence + derivation. DONE** —
+   [ADR 0009](../decisions/0009-f5-4-metrics-interval-model.md): DERIVE the
+   phase intervals from the run's durable event stream (`run.created` +
+   `run.transitioned`), no separate interval table; the state→phase/activity
+   mapping beside the lifecycle; elapsed/active/partial rules; outage-backoff
+   exclusion via the retry schedule; the pre-F5-1 gap surfaced as unknown/
+   partial (never fabricated); dedup by `event_id`. (Docs; no code.)
 2. **Interval / active-time computation** (pure module). Given persisted
    phase intervals, compute elapsed time (creation → terminal/now) and active
    time (nonoverlapping sum, excluding waits/queues/outage backoff) and mark
@@ -109,14 +113,18 @@ the F5-2/F5-3 events as they stand at the F5-3 approved head (`ef16c8b`).
 
 ## Resume point
 
-Next concrete step: slice 1 (the interval-model ADR), then slice 2 (the
-interval/active-time computation) with its fixture-driven tests. Start from the
-F5-3 approved head (`ef16c8b`, PR #19) on the SAME branch per the operator
-directive (F5 subtasks continue on the same branch/MR; no intermediate merge
+Slice 1 (the interval-model ADR) is COMPLETE — ADR 0009
+(`docs/decisions/0009-f5-4-metrics-interval-model.md`). The next concrete step
+is slice 2: the interval / active-time computation (a pure module over the
+event-derived intervals per ADR 0009) with its fixture-driven tests (duplicate /
+overlapping intervals, an interrupted interval without an end, missing ends,
+zero-length and inverted windows, exclusion of user-wait/queue/backoff time),
+then slice 3 (deduplicated event counting). Work continues on the F5-3 approved
+head's branch (`feat/f5-0-baseline-contracts`, PR #19) per the operator
+directive (F5 subtasks continue on the SAME branch/MR; no intermediate merge
 before the F5-7 integration stage).
 
-Budget note: this record was written instead of beginning slice 1 in-session
-because a metrics-projection milestone cannot land its first atomic, tested
-slice within the remaining context of the session that scoped it — beginning it
-would leave uncommitted, coverage-gate-blocked work. The decomposition above is
-the handoff.
+Budget note: F5-4 is a multi-session-scale milestone. The operator authorized
+continuing in-session; slices land incrementally as atomic, tested commits (the
+coverage gate blocks an untested module), so progress is always committable and
+the record above is the running work order for any resumption.
