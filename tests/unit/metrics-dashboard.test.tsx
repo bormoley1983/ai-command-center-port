@@ -301,6 +301,43 @@ describe('MetricsDashboard — M0-10 filters (round-1 P2)', () => {
   });
 });
 
+describe('MetricsDashboard — a rejected filter keeps the form (round-2 P2)', () => {
+  it('after a rejected request the form stays available; clearing recovers the view', async () => {
+    mockedIssues.mockResolvedValue({ issues: [] } as never);
+    act(() => root.render(createElement(MetricsDashboard)));
+    await flush();
+    // Apply a filter the server rejects (an invalid from bound -> 400).
+    mockedProjection.mockRejectedValue(new Error('bad request') as never);
+    const fromInput = container.querySelector<HTMLInputElement>(
+      '[data-testid="metrics-filter-from"]',
+    )!;
+    const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')?.set;
+    act(() => {
+      setter?.call(fromInput, 'not-a-date');
+      fromInput.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    const applyButton = container.querySelector<HTMLButtonElement>(
+      '[data-testid="metrics-filters-apply"]',
+    )!;
+    act(() => applyButton.click());
+    await flush();
+    expect(countOf('metrics-error')).toBe(1);
+    // The form is STILL there — the user can correct or clear without
+    // leaving and reopening the view.
+    expect(countOf('metrics-filters')).toBe(1);
+    expect(countOf('metrics-filters-clear')).toBe(1);
+    // Clear the rejected query: the refetch succeeds and the alert clears.
+    mockedProjection.mockResolvedValue(projectionFixture() as never);
+    const clearButton = container.querySelector<HTMLButtonElement>(
+      '[data-testid="metrics-filters-clear"]',
+    )!;
+    act(() => clearButton.click());
+    await flush();
+    expect(countOf('metrics-error')).toBe(0);
+    expect(countOf('metrics-dashboard')).toBe(1);
+  });
+});
+
 describe('MetricsDashboard — duration formatting distinguishes measured zero', () => {
   it('subsecond positive durations render <1s; a measured zero renders 0s; unavailable renders UNKNOWN', async () => {
     mockedProjection.mockResolvedValue(

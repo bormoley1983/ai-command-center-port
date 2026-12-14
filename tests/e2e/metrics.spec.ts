@@ -150,3 +150,20 @@ test('the metrics dashboard identifies PARTIAL and UNKNOWN values (never zero-as
   ).toBeVisible();
   await expect(page.getByTestId('metrics-filtered-empty')).toHaveCount(0);
 });
+
+test('a rejected filter keeps the form available (round-2 P2 regression)', async ({ page }) => {
+  await signIn(page);
+  await page.getByTestId('view-metrics').click();
+  await expect(page.getByTestId('metrics-dashboard')).toBeVisible();
+  // An invalid from bound: the server refuses it (typed 400) — the
+  // dashboard shows the alert BUT KEEPS the filter form so the user can
+  // correct or clear the query without leaving and reopening the view.
+  await page.getByTestId('metrics-filter-from').fill('not-a-date');
+  await page.getByTestId('metrics-filters-apply').click();
+  await expect(page.getByTestId('metrics-error')).toBeVisible();
+  await expect(page.getByTestId('metrics-filters')).toBeVisible();
+  await expect(page.getByTestId('metrics-filters-clear')).toBeVisible();
+  // Clearing recovers the full view.
+  await page.getByTestId('metrics-filters-clear').click();
+  await expect(page.getByTestId('metrics-error')).toHaveCount(0);
+});

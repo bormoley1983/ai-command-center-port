@@ -229,10 +229,78 @@ export function MetricsDashboard(): JSX.Element {
     applied.model !== '' ||
     applied.outcome !== '';
 
+  const filterForm = (
+    <form
+      data-testid="metrics-filters"
+      onSubmit={(event) => {
+        event.preventDefault();
+        setApplied(filters);
+      }}
+    >
+      <label>
+        project{' '}
+        <input
+          data-testid="metrics-filter-project"
+          value={filters.projectId}
+          onChange={(e) => setFilters({ ...filters, projectId: e.target.value })}
+        />
+      </label>{' '}
+      <label>
+        from{' '}
+        <input
+          data-testid="metrics-filter-from"
+          value={filters.from}
+          onChange={(e) => setFilters({ ...filters, from: e.target.value })}
+        />
+      </label>{' '}
+      <label>
+        to{' '}
+        <input
+          data-testid="metrics-filter-to"
+          value={filters.to}
+          onChange={(e) => setFilters({ ...filters, to: e.target.value })}
+        />
+      </label>{' '}
+      <label>
+        model{' '}
+        <input
+          data-testid="metrics-filter-model"
+          value={filters.model}
+          onChange={(e) => setFilters({ ...filters, model: e.target.value })}
+        />
+      </label>{' '}
+      <label>
+        outcome{' '}
+        <input
+          data-testid="metrics-filter-outcome"
+          value={filters.outcome}
+          onChange={(e) => setFilters({ ...filters, outcome: e.target.value })}
+        />
+      </label>{' '}
+      <button type="submit" data-testid="metrics-filters-apply">
+        Apply
+      </button>{' '}
+      <button
+        type="button"
+        data-testid="metrics-filters-clear"
+        onClick={() => {
+          setFilters(EMPTY_FILTERS);
+          setApplied(EMPTY_FILTERS);
+        }}
+      >
+        Clear
+      </button>
+    </form>
+  );
+
   if (error !== null) {
+    // Round-2 P2: the filter form STAYS available when a request was
+    // rejected (e.g. an invalid from/to bound) — the user can correct
+    // or clear the query without leaving and reopening the view.
     return (
       <section data-testid="metrics-dashboard">
         <h2>Metrics</h2>
+        {filterForm}
         <p role="alert" data-testid="metrics-error">
           Metrics unavailable: {error}
         </p>
@@ -254,67 +322,7 @@ export function MetricsDashboard(): JSX.Element {
   return (
     <section data-testid="metrics-dashboard">
       <h2>Metrics</h2>
-      <form
-        data-testid="metrics-filters"
-        onSubmit={(event) => {
-          event.preventDefault();
-          setApplied(filters);
-        }}
-      >
-        <label>
-          project{' '}
-          <input
-            data-testid="metrics-filter-project"
-            value={filters.projectId}
-            onChange={(e) => setFilters({ ...filters, projectId: e.target.value })}
-          />
-        </label>{' '}
-        <label>
-          from{' '}
-          <input
-            data-testid="metrics-filter-from"
-            value={filters.from}
-            onChange={(e) => setFilters({ ...filters, from: e.target.value })}
-          />
-        </label>{' '}
-        <label>
-          to{' '}
-          <input
-            data-testid="metrics-filter-to"
-            value={filters.to}
-            onChange={(e) => setFilters({ ...filters, to: e.target.value })}
-          />
-        </label>{' '}
-        <label>
-          model{' '}
-          <input
-            data-testid="metrics-filter-model"
-            value={filters.model}
-            onChange={(e) => setFilters({ ...filters, model: e.target.value })}
-          />
-        </label>{' '}
-        <label>
-          outcome{' '}
-          <input
-            data-testid="metrics-filter-outcome"
-            value={filters.outcome}
-            onChange={(e) => setFilters({ ...filters, outcome: e.target.value })}
-          />
-        </label>{' '}
-        <button type="submit" data-testid="metrics-filters-apply">
-          Apply
-        </button>{' '}
-        <button
-          type="button"
-          data-testid="metrics-filters-clear"
-          onClick={() => {
-            setFilters(EMPTY_FILTERS);
-            setApplied(EMPTY_FILTERS);
-          }}
-        >
-          Clear
-        </button>
-      </form>
+      {filterForm}
       {empty && anyFilterApplied && (
         <p data-testid="metrics-filtered-empty">
           No runs match the current filters — this is an empty RESULT, not an empty workspace.
