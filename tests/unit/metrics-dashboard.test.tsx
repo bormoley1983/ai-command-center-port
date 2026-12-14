@@ -1,0 +1,337 @@
+/**
+ * F5-4 slice 8 — metrics dashboard component tests (jsdom) + the
+ * metrics-api fetch wrappers.
+ *
+ * The M0-10 rendering contract: null aggregates render UNKNOWN (never
+ * zero-as-fact) with known/unknown counts; PARTIAL durations carry the
+ * badge; missing text evidence (resolution/reason/opened) renders
+ * UNKNOWN; explicit loading/error/empty states.
+ *
+ * @vitest-environment jsdom
+ */
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { act, createElement } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { fetchFlowIssues, fetchMetricsProjection } from '../../src/client/metrics-api.js';
+import { MetricsDashboard } from '../../src/client/MetricsDashboard.js';
+
+vi.mock('../../src/client/metrics-api.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/client/metrics-api.js')>();
+  return {
+    ...actual,
+    fetchMetricsProjection: vi.fn(),
+    fetchFlowIssues: vi.fn(),
+  };
+});
+
+const mockedProjection = vi.mocked(fetchMetricsProjection);
+const mockedIssues = vi.mocked(fetchFlowIssues);
+
+const TOKEN_FIELD_UNKNOWN = { total: null, knownCount: 0, unknownCount: 2 };
+const TOKEN_FIELD_KNOWN = { total: 150, knownCount: 2, unknownCount: 1 };
+
+function taskFixture(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    runId: '7',
+    projectId: '3',
+    time: { elapsedMs: 3_600_000, activeMs: 1_800_000, partial: true },
+    counts: { reviewCycles: 2, workerHandoffs: 1, retries: 1 },
+    costs: {
+      currencies: [
+        { currency: 'USD', total: null, knownCount: 0, unknownCount: 1 },
+        { currency: 'EUR', total: 0.5, knownCount: 1, unknownCount: 0 },
+      ],
+      knownCount: 1,
+      unknownCount: 1,
+    },
+    tokens: {
+      prompt: TOKEN_FIELD_UNKNOWN,
+      completion: TOKEN_FIELD_KNOWN,
+      total: TOKEN_FIELD_UNKNOWN,
+    },
+    ...overrides,
+  };
+}
+
+function scopeFixture(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    projectId: '3',
+    runCount: 1,
+    elapsedMs: 3_600_000,
+    activeMs: 1_800_000,
+    partialRunCount: 1,
+    counts: { reviewCycles: 2, workerHandoffs: 1, retries: 1 },
+    costs: taskFixture().costs,
+    tokens: {
+      prompt: TOKEN_FIELD_UNKNOWN,
+      completion: TOKEN_FIELD_KNOWN,
+      total: TOKEN_FIELD_UNKNOWN,
+    },
+    ...overrides,
+  };
+}
+
+function projectionFixture(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    tasks: [taskFixture()],
+    projects: [scopeFixture()],
+    global: scopeFixture({ projectId: undefined }),
+    ...overrides,
+  };
+}
+
+function issueFixture(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    runId: '7',
+    type: 'reviewer_outage',
+    issueId: '11',
+    openedAt: '2026-12-14T10:00:00.000Z',
+    status: 'resolved',
+    resolvedAt: '2026-12-14T11:00:00.000Z',
+    resolution: 'recovered',
+    reason: null,
+    ...overrides,
+  };
+}
+
+let container: HTMLDivElement;
+let root: Root;
+
+beforeEach(() => {
+  container = document.createElement('div');
+  document.body.append(container);
+  root = createRoot(container);
+  vi.clearAllMocks();
+});
+
+afterEach(() => {
+  act(() => root.unmount());
+  container.remove();
+});
+
+async function flush(): Promise<void> {
+  await act(async () => {
+    await Promise.resolve();
+    await Promise.resolve();
+  });
+}
+
+function textOf(testId: string): string {
+  const el = container.querySelector(`[data-testid="${testId}"]`);
+  return el === null ? '' : (el.textContent ?? '');
+}
+
+function countOf(testId: string): number {
+  return container.querySelectorAll(`[data-testid="${testId}"]`).length;
+}
+
+describe('MetricsDashboard — UNKNOWN is never zero-as-fact', () => {
+  it('a null cost total renders UNKNOWN with counts; a known bucket renders its total', async () => {
+    mockedProjection.mockResolvedValue(projectionFixture() as never);
+    mockedIssues.mockResolvedValue({ issues: [] } as never);
+    act(() => root.render(createElement(MetricsDashboard)));
+    await flush();
+    // The USD bucket has total null -> UNKNOWN (never 0); EUR is known.
+    const buckets = container.querySelectorAll('[data-testid="metrics-cost-bucket"]');
+    expect(buckets.length).toBeGreaterThanOrEqual(2);
+    expect(textOf('metrics-costs')).toContain('USD: UNKNOWN');
+    expect(textOf('metrics-costs')).toContain('EUR: 0.5');
+    expect(textOf('metrics-costs')).toContain('(0 known / 1 unknown)');
+    // Tokens: null totals render UNKNOWN.
+    expect(textOf('metrics-tokens')).toContain('prompt: UNKNOWN');
+    expect(textOf('metrics-tokens')).toContain('completion: 150');
+    // No numeric zero masquerades as a null aggregate.
+    expect(container.textContent).not.toMatch(/USD:\s*0\b/);
+  });
+
+  it('a scope with no cost records at all renders the explicit no-records state', async () => {
+    mockedProjection.mockResolvedValue(
+      projectionFixture({
+        tasks: [],
+        projects: [],
+        global: scopeFixture({
+          costs: { currencies: [], knownCount: 0, unknownCount: 0 },
+          runCount: 0,
+          partialRunCount: 0,
+        }),
+      }) as never,
+    );
+    mockedIssues.mockResolvedValue({ issues: [] } as never);
+    act(() => root.render(createElement(MetricsDashboard)));
+    await flush();
+    expect(textOf('metrics-costs')).toContain('no cost records');
+  });
+});
+
+describe('MetricsDashboard — PARTIAL is identified, never implied complete', () => {
+  it('a partial task carries the PARTIAL badge; the scope shows its partial run count', async () => {
+    mockedProjection.mockResolvedValue(projectionFixture() as never);
+    mockedIssues.mockResolvedValue({ issues: [] } as never);
+    act(() => root.render(createElement(MetricsDashboard)));
+    await flush();
+    expect(countOf('metrics-partial')).toBeGreaterThanOrEqual(2); // task badge + scope count(s)
+    expect(textOf('metrics-global')).toContain('1 PARTIAL');
+    expect(textOf('metrics-time')).toContain('elapsed 60m 0s / active 30m 0s');
+  });
+
+  it('a complete scope shows no PARTIAL badge', async () => {
+    mockedProjection.mockResolvedValue(
+      projectionFixture({
+        tasks: [taskFixture({ time: { elapsedMs: 60_000, activeMs: 60_000, partial: false } })],
+        projects: [scopeFixture({ partialRunCount: 0 })],
+        global: scopeFixture({ projectId: undefined, partialRunCount: 0 }),
+      }) as never,
+    );
+    mockedIssues.mockResolvedValue({ issues: [] } as never);
+    act(() => root.render(createElement(MetricsDashboard)));
+    await flush();
+    expect(countOf('metrics-partial')).toBe(0);
+  });
+});
+
+describe('MetricsDashboard — flow issues show only evidence', () => {
+  it('a resolved issue shows its resolution; an OPEN issue shows OPEN and no invented resolution', async () => {
+    mockedProjection.mockResolvedValue(projectionFixture() as never);
+    mockedIssues.mockResolvedValue({
+      issues: [
+        issueFixture(),
+        issueFixture({ issueId: null, status: 'open', resolvedAt: null, resolution: null }),
+        issueFixture({ issueId: '12', status: 'resolved', resolution: null }),
+      ],
+    } as never);
+    act(() => root.render(createElement(MetricsDashboard)));
+    await flush();
+    const rows = container.querySelectorAll('[data-testid="metrics-flow-issue"]');
+    expect(rows).toHaveLength(3);
+    expect(textOf('metrics-issue-resolution')).toContain('recovered');
+    expect(container.textContent).toContain('OPEN');
+    // The resolved-without-text issue renders UNKNOWN, never an invented value.
+    const unknownResolutions = Array.from(rows).filter((row) =>
+      (row.querySelector('[data-testid="metrics-issue-resolution"]')?.textContent ?? '').includes(
+        'UNKNOWN',
+      ),
+    );
+    expect(unknownResolutions).toHaveLength(1);
+  });
+
+  it('an empty issue stream renders the explicit no-issues state', async () => {
+    mockedProjection.mockResolvedValue(projectionFixture() as never);
+    mockedIssues.mockResolvedValue({ issues: [] } as never);
+    act(() => root.render(createElement(MetricsDashboard)));
+    await flush();
+    expect(countOf('metrics-flow-issues-empty')).toBe(1);
+  });
+});
+
+describe('MetricsDashboard — remaining evidence branches', () => {
+  it('empty currencies WITH unknown records render UNKNOWN (not "no records")', async () => {
+    mockedProjection.mockResolvedValue(
+      projectionFixture({
+        tasks: [
+          taskFixture({
+            costs: { currencies: [], knownCount: 0, unknownCount: 1 },
+          }),
+        ],
+      }) as never,
+    );
+    mockedIssues.mockResolvedValue({ issues: [] } as never);
+    act(() => root.render(createElement(MetricsDashboard)));
+    await flush();
+    const taskCosts = container.querySelector(
+      '[data-testid="metrics-task-row"] [data-testid="metrics-costs"]',
+    )!;
+    expect(taskCosts.textContent).toContain('UNKNOWN (0 known / 1 unknown)');
+  });
+
+  it('known buckets with no unknowns render no "+unknown overall" suffix', async () => {
+    mockedProjection.mockResolvedValue(
+      projectionFixture({
+        tasks: [
+          taskFixture({
+            costs: {
+              currencies: [{ currency: 'USD', total: 2, knownCount: 3, unknownCount: 0 }],
+              knownCount: 3,
+              unknownCount: 0,
+            },
+          }),
+        ],
+      }) as never,
+    );
+    mockedIssues.mockResolvedValue({ issues: [] } as never);
+    act(() => root.render(createElement(MetricsDashboard)));
+    await flush();
+    const taskCosts = container.querySelector(
+      '[data-testid="metrics-task-row"] [data-testid="metrics-costs"]',
+    )!;
+    expect(taskCosts.textContent).toContain('USD: 2 (3 known / 0 unknown)');
+    expect(taskCosts.textContent).not.toContain('unknown overall');
+  });
+
+  it('an orphan issue row (no opened evidence) renders UNKNOWN opened time', async () => {
+    mockedProjection.mockResolvedValue(projectionFixture() as never);
+    mockedIssues.mockResolvedValue({
+      issues: [issueFixture({ openedAt: null, status: 'resolved', resolution: 'legacy' })],
+    } as never);
+    act(() => root.render(createElement(MetricsDashboard)));
+    await flush();
+    const row = container.querySelector('[data-testid="metrics-flow-issue"]')!;
+    expect(row.textContent).toContain('UNKNOWN');
+  });
+
+  it('a non-finite duration renders UNKNOWN (never a fabricated number)', async () => {
+    mockedProjection.mockResolvedValue(
+      projectionFixture({
+        tasks: [taskFixture({ time: { elapsedMs: Infinity, activeMs: NaN, partial: false } })],
+      }) as never,
+    );
+    mockedIssues.mockResolvedValue({ issues: [] } as never);
+    act(() => root.render(createElement(MetricsDashboard)));
+    await flush();
+    const taskTime = container.querySelector(
+      '[data-testid="metrics-task-row"] [data-testid="metrics-time"]',
+    )!;
+    expect(taskTime.textContent).toContain('elapsed UNKNOWN / active UNKNOWN');
+  });
+});
+
+describe('MetricsDashboard — states', () => {
+  it('loading is explicit while the requests are pending', async () => {
+    mockedProjection.mockReturnValue(new Promise(() => undefined) as never);
+    mockedIssues.mockReturnValue(new Promise(() => undefined) as never);
+    act(() => root.render(createElement(MetricsDashboard)));
+    await flush();
+    expect(countOf('metrics-loading')).toBe(1);
+  });
+
+  it('a failed request renders the alert (never a blank that reads as zero)', async () => {
+    mockedProjection.mockRejectedValue(new Error('boom') as never);
+    mockedIssues.mockResolvedValue({ issues: [] } as never);
+    act(() => root.render(createElement(MetricsDashboard)));
+    await flush();
+    expect(countOf('metrics-error')).toBe(1);
+    expect(textOf('metrics-error')).toContain('boom');
+  });
+
+  it('a non-Error rejection still renders the generic alert', async () => {
+    mockedProjection.mockRejectedValue('string failure' as never);
+    mockedIssues.mockResolvedValue({ issues: [] } as never);
+    act(() => root.render(createElement(MetricsDashboard)));
+    await flush();
+    expect(countOf('metrics-error')).toBe(1);
+    expect(textOf('metrics-error')).toContain('metrics request failed');
+  });
+
+  it('the empty projection renders the explicit empty state', async () => {
+    mockedProjection.mockResolvedValue(
+      projectionFixture({
+        tasks: [],
+        projects: [],
+        global: scopeFixture({ projectId: undefined, runCount: 0, partialRunCount: 0 }),
+      }) as never,
+    );
+    mockedIssues.mockResolvedValue({ issues: [] } as never);
+    act(() => root.render(createElement(MetricsDashboard)));
+    await flush();
+    expect(countOf('metrics-empty')).toBe(1);
+  });
+});

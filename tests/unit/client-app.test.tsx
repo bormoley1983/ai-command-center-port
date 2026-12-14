@@ -212,3 +212,63 @@ describe('main.tsx bootstrap', () => {
     );
   });
 });
+
+describe('SignedInShell view switching (F5-4 slice 8)', () => {
+  it('switches between the board and the metrics dashboard and back', async () => {
+    const projection = {
+      tasks: [],
+      projects: [],
+      global: {
+        projectId: undefined,
+        runCount: 0,
+        elapsedMs: 0,
+        activeMs: 0,
+        partialRunCount: 0,
+        counts: { reviewCycles: 0, workerHandoffs: 0, retries: 0 },
+        costs: { currencies: [], knownCount: 0, unknownCount: 0 },
+        tokens: {
+          prompt: { total: null, knownCount: 0, unknownCount: 0 },
+          completion: { total: null, knownCount: 0, unknownCount: 0 },
+          total: { total: null, knownCount: 0, unknownCount: 0 },
+        },
+      },
+    };
+    const router = apiFetchRouter({
+      name: 'AI Command Center Port',
+      version: '1.0.0',
+      apiVersion: '1',
+    });
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: unknown): Promise<Response> => {
+        const url = String(input);
+        if (url.includes('/metrics/flow-issues')) {
+          return jsonResponse({ issues: [] })();
+        }
+        if (url.includes('/metrics/projection')) {
+          return jsonResponse(projection)();
+        }
+        return router(input);
+      }),
+    );
+    renderShell();
+    await flush();
+    // The board is the default view; the dashboard is not mounted yet.
+    expect(container.querySelector('[data-testid="metrics-dashboard"]')).toBeNull();
+    // Switch to metrics: the dashboard mounts (its own state renders).
+    const metricsButton = container.querySelector<HTMLButtonElement>(
+      '[data-testid="view-metrics"]',
+    )!;
+    act(() => metricsButton.click());
+    await flush();
+    expect(container.querySelector('[data-testid="metrics-dashboard"]')).not.toBeNull();
+    expect(
+      container.querySelector('[data-testid="view-metrics"]')?.getAttribute('aria-pressed'),
+    ).toBe('true');
+    // Back to the board: the dashboard unmounts.
+    const boardButton = container.querySelector<HTMLButtonElement>('[data-testid="view-board"]')!;
+    act(() => boardButton.click());
+    await flush();
+    expect(container.querySelector('[data-testid="metrics-dashboard"]')).toBeNull();
+  });
+});

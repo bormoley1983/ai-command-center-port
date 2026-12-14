@@ -1,9 +1,8 @@
 # F5-4 — Metrics and flow issues (task record)
 
-Status: IN PROGRESS — slices 1–7 COMPLETE (slices 4–6 REVIEWER-APPROVED at
-e721aaf / 2415f23 / 54a66ff); slice 7 (filters + routes) rounds 1–3 review
-(3xP2 + 1xP3, 2xP2, 1xP2) remediated, fix under Tech Lead re-review;
-slice 8 pending. The deliverable is
+Status: IN PROGRESS — slices 1–8 COMPLETE (slices 4–7 REVIEWER-APPROVED at
+e721aaf / 2415f23 / 54a66ff / 3924959); slice 8 (metrics dashboard)
+implemented with tests and under Tech Lead review. The deliverable is
 larger than a single session's budget; this record is the running work order.
 The decomposition below is the plan; each slice is atomic and lands WITH its
 tests (the per-module 90% coverage gate blocks committing an untested module).
@@ -295,9 +294,32 @@ committed head.
      derivation (pending/dispatched/cancelled) + exact active values +
      reconciliation through the API, snapshot coherence, migration v27
      count assertions updated across the four migration suites.
-8. **UI — metrics dashboard.** Identify PARTIAL and UNKNOWN values rather than
-   presenting zero as fact. Tests: Playwright metrics flow (extend the F5-7
-   e2e harness; F5-4 owns its dashboard assertions).
+8. **UI — metrics dashboard.** DONE —
+   `src/client/metrics-api.ts` + `src/client/MetricsDashboard.tsx` (+
+   SignedInShell view switch Board|Metrics; `tests/unit/metrics-dashboard.test.tsx`
+   14 tests, `tests/unit/metrics-api.test.ts` 3 tests, client-app view-switch
+   test, `tests/e2e/metrics.spec.ts` Playwright flow):
+   - M0-10 rendering contract: null cost/token totals render UNKNOWN
+     (never zero-as-fact) with known/unknown counts; PARTIAL durations
+     carry the badge (task + scope partialRunCount); missing text
+     evidence (resolution/reason/opened) renders UNKNOWN; explicit
+     loading/error/empty states (never a blank that reads as zero);
+     non-finite durations render UNKNOWN.
+   - The dashboard reads the slice-7 API (two session-guarded GETs on
+     mount; read-only). The flow-issues section shows the slice-6 view
+     rows (run, type, opened, status, resolution) from the durable
+     events.
+   - E2E (extends the F5-7 harness: same webServer/DB provisioning and
+     signIn helper): the spec seeds a minimal durable fixture through
+     the live e2e database (the same second-connection write pattern
+     global-setup.ts uses) — one OPEN run with a completed invocation
+     WITHOUT usage evidence (costs/tokens must render UNKNOWN) plus one
+     RESOLVED and one OPEN flow-issue event — then signs in through the
+     real UI, switches to the Metrics view and asserts PARTIAL/UNKNOWN
+     identification + the issue rows. Selectors are exact
+     (`data-runid` attribute match — hasText substring matching would
+     collide across parallel workers sharing the database).
+   - Full e2e suite green (42/42 across chromium/firefox/webkit).
 
 Integration note (plan line 32): F5-3 and F5-4 were designed independently but
 integration MUST use the final shared event/state contract — slice 5/6 consume
