@@ -1,8 +1,8 @@
 # F5-4 — Metrics and flow issues (task record)
 
 Status: IN PROGRESS — slices 1–4 COMPLETE (slice 4 REVIEWER-APPROVED at
-e721aaf); slice 5 (the metrics projection) implemented with tests and under
-Tech Lead review; slices 6–8 pending. The deliverable is
+e721aaf); slice 5 (the metrics projection) implemented, round-1 review
+(4xP2) remediated, fix under Tech Lead re-review; slices 6–8 pending. The deliverable is
 larger than a single session's budget; this record is the running work order.
 The decomposition below is the plan; each slice is atomic and lands WITH its
 tests (the per-module 90% coverage gate blocks committing an untested module).
@@ -117,20 +117,39 @@ committed head.
    empty input, defensive bad values.
 5. **Metrics projection** (task/project/global views). DONE —
    `src/server/metrics/projection.ts` (+ `tests/unit/metrics-projection.test.ts`,
-   8 tests): `projectMetrics` assembles the slices 2–4 primitives into task
-   (run), project and cross-project views from the durable run inputs
-   (transitions, events, invocations+usage): time via
-   `derivePhaseIntervals`/`computeRunTimeMetrics` (partial markers carried),
-   counts via `countDeduplicatedEvents` over `event_id`-deduplicated events,
-   costs via `aggregateCosts` over `invocation_id`-deduplicated usage
-   (a replayed invocation never double-counts). Totals reconcile at all
-   levels (project = sum of tasks; global = sum of projects; per-currency
-   totals reconcile); re-derivation is pure — after a restart the same
-   durable rows yield deep-equal projections. Tasks sorted by runId,
-   projects by projectId (deterministic). Tests: task assembly (time/
-   counts/costs incl. missing usage unknown), terminal-vs-open partial,
-   duplicate events + duplicate invocations, level reconciliation,
-   deterministic ordering, restart stability, empty input.
+   24 tests): `projectMetrics` assembles the slices 2–4 primitives into
+   task (run), project and cross-project views from the durable run
+   inputs, plus the M0-10 contract elements the review requires:
+   - time: `derivePhaseIntervals`/`computeRunTimeMetrics` extended with
+     interrupted-run evidence (`lastConfirmedActivityAt` bounds the open
+     non-terminal interval, marks it interrupted -> PARTIAL, elapsed never
+     extends past it; a terminal run is never truncated) and persisted
+     retry-wait windows (`retryWaits`, open waits exclude up to now)
+     subtracted from active time;
+   - counts: `countDeduplicatedEvents` over `event_id`-deduplicated events;
+   - costs: `aggregateCosts` over `invocation_id`-deduplicated usage;
+   - tokens (M0-10): per-field prompt/completion/total known/unknown
+     counts over distinct invocations; missing/negative/non-finite values
+     are UNKNOWN (null), a reported zero is numeric 0;
+   - ownership: a durable `event_id`/`invocation_id` under TWO runs is
+     conflicting ownership — REJECTED (throws, deterministic message)
+     instead of emitting views that cannot reconcile; same-run duplicates
+     are replays (first wins);
+   - reconciliation policy: scope currency/token totals compose
+     HIERARCHICALLY from the displayed child totals in canonical ascending
+     order (no hidden raw re-summation at parent levels), so the hierarchy
+     reconciles exactly with the displayed numbers even when a contribution
+     rounds away; overflow/unavailability is sticky upward; counts sum
+     exactly. Re-derivation is pure — after a restart the same durable rows
+     yield deep-equal projections. Tasks sorted by runId, projects by
+     projectId. Tests: task assembly, terminal-vs-open partial, same-run
+     replays (events/invocations/tokens), cross-run ownership rejection
+     (both orders, both scopes), token aggregation (zeros, missing,
+     negative/NaN, unknown price, overflow, scope reconciliation),
+     interruption bounding + partial propagation, retry-wait exclusion
+     (closed/open/invalid/junk, reconciliation), non-exact currency
+     reconciliation + upward-sticky overflow, deterministic ordering,
+     restart stability, empty input.
 6. **Flow-issues view.** Run, type, opened time, status, resolution for
    extended loops, reviewer outages and unresolved recovery (consume
    `flow_issue.opened`/`resolved`; coordinate recovery events with F6; show
@@ -158,9 +177,11 @@ REVIEWER-APPROVED: REVIEW_PASSED at e721aaf (round 4, request
 3d0f2033, 0 findings; rounds 1–3 findings 2xP2+1xP3 then 1xP2 then 1xP2
 all remediated and re-reviewed). Slice 5 (the metrics projection,
 `src/server/metrics/projection.ts`) is implemented with its tests and the
-battery green; its commit is under Tech Lead review (reviewer t20). The
-next concrete step after the slice-5 verdict is slice 6: the flow-issues
-view (consume `flow_issue.opened`/`resolved`; coordinate recovery events
+battery green; round-1 review (4xP2: cross-run replay ownership, currency
+reconciliation precision, interrupted/retry-wait evidence, token metrics)
+is remediated in the same slice and the fix commit is under Tech Lead
+re-review (reviewer t20). The next concrete step after the slice-5 verdict
+is slice 6: the flow-issues view (consume `flow_issue.opened`/`resolved`; coordinate recovery events
 with F6). Work continues on the F5-3 approved head's branch
 (`feat/f5-0-baseline-contracts`, PR #19) per the operator directive (F5
 subtasks continue on the SAME branch/MR; no intermediate merge before the
