@@ -223,6 +223,114 @@ describe('MetricsDashboard — flow issues show only evidence', () => {
   });
 });
 
+describe('MetricsDashboard — M0-10 filters (round-1 P2)', () => {
+  function fillFilter(testId: string, value: string): void {
+    const input = container.querySelector<HTMLInputElement>(`[data-testid="${testId}"]`)!;
+    act(() => {
+      // React controlled inputs: set the value through the native setter.
+      const setter = Object.getOwnPropertyDescriptor(
+        window.HTMLInputElement.prototype,
+        'value',
+      )?.set;
+      setter?.call(input, value);
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+  }
+
+  function click(testId: string): void {
+    const button = container.querySelector<HTMLButtonElement>(`[data-testid="${testId}"]`)!;
+    act(() => button.click());
+  }
+
+  it('Apply drives BOTH endpoints: project/time go to projection AND flow-issues; model/outcome to projection only', async () => {
+    mockedProjection.mockResolvedValue(projectionFixture() as never);
+    mockedIssues.mockResolvedValue({ issues: [] } as never);
+    act(() => root.render(createElement(MetricsDashboard)));
+    await flush();
+    fillFilter('metrics-filter-project', '3');
+    fillFilter('metrics-filter-from', '2026-12-14T00:00:00.000Z');
+    fillFilter('metrics-filter-model', 'model-x');
+    fillFilter('metrics-filter-outcome', 'accepted');
+    click('metrics-filters-apply');
+    await flush();
+    expect(mockedProjection).toHaveBeenLastCalledWith({
+      projectId: '3',
+      from: '2026-12-14T00:00:00.000Z',
+      model: 'model-x',
+      outcome: 'accepted',
+    });
+    expect(mockedIssues).toHaveBeenLastCalledWith({
+      projectId: '3',
+      from: '2026-12-14T00:00:00.000Z',
+    });
+  });
+
+  it('Clear resets the query (both endpoints called with empty filters)', async () => {
+    mockedProjection.mockResolvedValue(projectionFixture() as never);
+    mockedIssues.mockResolvedValue({ issues: [] } as never);
+    act(() => root.render(createElement(MetricsDashboard)));
+    await flush();
+    fillFilter('metrics-filter-project', '3');
+    click('metrics-filters-apply');
+    await flush();
+    click('metrics-filters-clear');
+    await flush();
+    expect(mockedProjection).toHaveBeenLastCalledWith({});
+    expect(mockedIssues).toHaveBeenLastCalledWith({});
+  });
+
+  it('a filtered EMPTY result is distinguished from an empty workspace', async () => {
+    const emptyProjection = projectionFixture({
+      tasks: [],
+      projects: [],
+      global: scopeFixture({ projectId: undefined, runCount: 0, partialRunCount: 0 }),
+    });
+    mockedProjection.mockResolvedValue(emptyProjection as never);
+    mockedIssues.mockResolvedValue({ issues: [] } as never);
+    act(() => root.render(createElement(MetricsDashboard)));
+    await flush();
+    // No filters: the empty-workspace state.
+    expect(countOf('metrics-empty')).toBe(1);
+    expect(countOf('metrics-filtered-empty')).toBe(0);
+    // Apply a filter that matches nothing: the FILTERED-empty state.
+    fillFilter('metrics-filter-project', '999');
+    click('metrics-filters-apply');
+    await flush();
+    expect(countOf('metrics-filtered-empty')).toBe(1);
+    expect(countOf('metrics-empty')).toBe(0);
+  });
+});
+
+describe('MetricsDashboard — duration formatting distinguishes measured zero', () => {
+  it('subsecond positive durations render <1s; a measured zero renders 0s; unavailable renders UNKNOWN', async () => {
+    mockedProjection.mockResolvedValue(
+      projectionFixture({
+        tasks: [
+          taskFixture({
+            runId: '1',
+            time: { elapsedMs: 250, activeMs: 999, partial: false },
+          }),
+        ],
+        projects: [],
+        global: scopeFixture({
+          projectId: undefined,
+          elapsedMs: 0,
+          activeMs: 0,
+          partialRunCount: 0,
+        }),
+      }) as never,
+    );
+    mockedIssues.mockResolvedValue({ issues: [] } as never);
+    act(() => root.render(createElement(MetricsDashboard)));
+    await flush();
+    const taskTime = container.querySelector(
+      '[data-testid="metrics-task-row"] [data-testid="metrics-time"]',
+    )!;
+    expect(taskTime.textContent).toContain('elapsed <1s / active <1s');
+    expect(textOf('metrics-global')).toContain('elapsed 0s / active 0s');
+  });
+});
+
 describe('MetricsDashboard — remaining evidence branches', () => {
   it('empty currencies WITH unknown records render UNKNOWN (not "no records")', async () => {
     mockedProjection.mockResolvedValue(

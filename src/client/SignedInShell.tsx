@@ -139,7 +139,15 @@ export function SignedInShell({ username, onSignedOut }: SignedInShellProps): JS
         {status.state === 'connecting' && 'Connecting to API…'}
         {status.state === 'offline' && `API offline: ${status.message}`}
       </p>
-      {view === 'board' ? <Board /> : <MetricsDashboard />}
+      {/* Round-1 P2: the Board stays MOUNTED across view switches
+          (hidden, not unmounted) — its project/card selection and draft
+          values live only in Board state and must survive a Metrics
+          visit. The read-only dashboard mounts fresh (its GETs
+          re-derive on every visit). */}
+      <div data-testid="board-view" hidden={view !== 'board'}>
+        <Board />
+      </div>
+      {view === 'metrics' && <MetricsDashboard />}
     </section>
   );
 }

@@ -272,3 +272,53 @@ describe('SignedInShell view switching (F5-4 slice 8)', () => {
     expect(container.querySelector('[data-testid="metrics-dashboard"]')).toBeNull();
   });
 });
+
+describe('SignedInShell keeps the Board mounted across view switches (F5-4 slice 8 round-1 P2)', () => {
+  it('the board-view element is a stable instance; switching hides, never unmounts (draft state survives)', async () => {
+    const projection = {
+      tasks: [],
+      projects: [],
+      global: {
+        projectId: undefined,
+        runCount: 0,
+        elapsedMs: 0,
+        activeMs: 0,
+        partialRunCount: 0,
+        counts: { reviewCycles: 0, workerHandoffs: 0, retries: 0 },
+        costs: { currencies: [], knownCount: 0, unknownCount: 0 },
+        tokens: {
+          prompt: { total: null, knownCount: 0, unknownCount: 0 },
+          completion: { total: null, knownCount: 0, unknownCount: 0 },
+          total: { total: null, knownCount: 0, unknownCount: 0 },
+        },
+      },
+    };
+    const router = apiFetchRouter({ version: '1.0.0' });
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: unknown): Promise<Response> => {
+        const url = String(input);
+        if (url.includes('/metrics/flow-issues')) {
+          return jsonResponse({ issues: [] })();
+        }
+        if (url.includes('/metrics/projection')) {
+          return jsonResponse(projection)();
+        }
+        return router(input);
+      }),
+    );
+    renderShell();
+    await flush();
+    const boardView = container.querySelector<HTMLElement>('[data-testid="board-view"]')!;
+    expect(boardView).not.toBeNull();
+    expect(boardView.hidden).toBe(false);
+    act(() => container.querySelector<HTMLButtonElement>('[data-testid="view-metrics"]')!.click());
+    await flush();
+    expect(container.querySelector('[data-testid="board-view"]')).toBe(boardView);
+    expect(boardView.hidden).toBe(true);
+    act(() => container.querySelector<HTMLButtonElement>('[data-testid="view-board"]')!.click());
+    await flush();
+    expect(container.querySelector('[data-testid="board-view"]')).toBe(boardView);
+    expect(boardView.hidden).toBe(false);
+  });
+});

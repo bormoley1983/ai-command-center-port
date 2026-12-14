@@ -127,4 +127,26 @@ test('the metrics dashboard identifies PARTIAL and UNKNOWN values (never zero-as
   await expect(myIssues).toHaveCount(2);
   await expect(myIssues.filter({ hasText: resolutionMarker })).toHaveCount(1);
   await expect(myIssues.filter({ hasText: 'extended_review_cycle' })).toContainText('OPEN');
+
+  // M0-10 filters (round-1 P2): apply the project filter — the run's
+  // project (read from the task row's project cell) — and this run
+  // stays visible; a filter matching nothing shows the filtered-empty
+  // state; clearing restores the full view.
+  const projectCell = await taskRow.locator('td').nth(1).textContent();
+  expect(projectCell).toBeTruthy();
+  await page.getByTestId('metrics-filter-project').fill(projectCell!.trim());
+  await page.getByTestId('metrics-filters-apply').click();
+  await expect(
+    page.locator(`[data-testid="metrics-task-row"][data-runid="${runId}"]`),
+  ).toBeVisible();
+  // A filter matching nothing: the filtered-empty state (NOT the empty workspace).
+  await page.getByTestId('metrics-filter-project').fill('999999');
+  await page.getByTestId('metrics-filters-apply').click();
+  await expect(page.getByTestId('metrics-filtered-empty')).toBeVisible();
+  // Clear: the full view recovers.
+  await page.getByTestId('metrics-filters-clear').click();
+  await expect(
+    page.locator(`[data-testid="metrics-task-row"][data-runid="${runId}"]`),
+  ).toBeVisible();
+  await expect(page.getByTestId('metrics-filtered-empty')).toHaveCount(0);
 });

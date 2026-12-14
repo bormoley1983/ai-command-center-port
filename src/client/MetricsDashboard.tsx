@@ -22,8 +22,10 @@ import {
   fetchFlowIssues,
   fetchMetricsProjection,
   type CostAggregation,
+  type FlowIssueFilters,
   type FlowIssueRow,
   type MetricsProjection,
+  type ProjectionFilters,
   type TimeView,
   type TokenTotals,
 } from './metrics-api.js';
@@ -34,6 +36,12 @@ const UNKNOWN = 'UNKNOWN';
 function formatMs(ms: number): string {
   if (!Number.isFinite(ms)) {
     return UNKNOWN;
+  }
+  if (ms === 0) {
+    return '0s'; // a MEASURED zero stays a zero
+  }
+  if (ms < 1000) {
+    return '<1s'; // positive subsecond activity is never a displayed zero
   }
   const totalSeconds = Math.round(ms / 1000);
   const minutes = Math.floor(totalSeconds / 60);
@@ -141,16 +149,62 @@ function FlowIssueCell({ issue }: { issue: FlowIssueRow }): JSX.Element {
   );
 }
 
+/** The M0-10 filter query (the server's strict contract). */
+interface FilterState {
+  projectId: string;
+  from: string;
+  to: string;
+  model: string;
+  outcome: string;
+}
+
+const EMPTY_FILTERS: FilterState = { projectId: '', from: '', to: '', model: '', outcome: '' };
+
+function definedFilters(filters: FilterState): {
+  projection: ProjectionFilters;
+  flow: FlowIssueFilters;
+} {
+  // The flow-issue endpoint supports project + time only (the server's
+  // strict contract refuses model/outcome there).
+  const projection: ProjectionFilters = {};
+  const flow: FlowIssueFilters = {};
+  if (filters.projectId !== '') {
+    projection.projectId = filters.projectId;
+    flow.projectId = filters.projectId;
+  }
+  if (filters.from !== '') {
+    projection.from = filters.from;
+    flow.from = filters.from;
+  }
+  if (filters.to !== '') {
+    projection.to = filters.to;
+    flow.to = filters.to;
+  }
+  if (filters.model !== '') {
+    projection.model = filters.model;
+  }
+  if (filters.outcome !== '') {
+    projection.outcome = filters.outcome;
+  }
+  return { projection, flow };
+}
+
 export function MetricsDashboard(): JSX.Element {
   const [projection, setProjection] = useState<MetricsProjection | null>(null);
   const [issues, setIssues] = useState<FlowIssueRow[] | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [filters, setFilters] = useState<FilterState>(EMPTY_FILTERS);
+  const [applied, setApplied] = useState<FilterState>(EMPTY_FILTERS);
 
   useEffect(() => {
     let cancelled = false;
+    const { projection: projQuery, flow: flowQuery } = definedFilters(applied);
     const load = async (): Promise<void> => {
       try {
-        const [proj, flow] = await Promise.all([fetchMetricsProjection(), fetchFlowIssues()]);
+        const [proj, flow] = await Promise.all([
+          fetchMetricsProjection(projQuery),
+          fetchFlowIssues(flowQuery),
+        ]);
         if (!cancelled) {
           setProjection(proj);
           setIssues(flow.issues);
@@ -166,7 +220,14 @@ export function MetricsDashboard(): JSX.Element {
     return (): void => {
       cancelled = true;
     };
-  }, []);
+  }, [applied]);
+
+  const anyFilterApplied =
+    applied.projectId !== '' ||
+    applied.from !== '' ||
+    applied.to !== '' ||
+    applied.model !== '' ||
+    applied.outcome !== '';
 
   if (error !== null) {
     return (
@@ -193,7 +254,73 @@ export function MetricsDashboard(): JSX.Element {
   return (
     <section data-testid="metrics-dashboard">
       <h2>Metrics</h2>
-      {empty && (
+      <form
+        data-testid="metrics-filters"
+        onSubmit={(event) => {
+          event.preventDefault();
+          setApplied(filters);
+        }}
+      >
+        <label>
+          project{' '}
+          <input
+            data-testid="metrics-filter-project"
+            value={filters.projectId}
+            onChange={(e) => setFilters({ ...filters, projectId: e.target.value })}
+          />
+        </label>{' '}
+        <label>
+          from{' '}
+          <input
+            data-testid="metrics-filter-from"
+            value={filters.from}
+            onChange={(e) => setFilters({ ...filters, from: e.target.value })}
+          />
+        </label>{' '}
+        <label>
+          to{' '}
+          <input
+            data-testid="metrics-filter-to"
+            value={filters.to}
+            onChange={(e) => setFilters({ ...filters, to: e.target.value })}
+          />
+        </label>{' '}
+        <label>
+          model{' '}
+          <input
+            data-testid="metrics-filter-model"
+            value={filters.model}
+            onChange={(e) => setFilters({ ...filters, model: e.target.value })}
+          />
+        </label>{' '}
+        <label>
+          outcome{' '}
+          <input
+            data-testid="metrics-filter-outcome"
+            value={filters.outcome}
+            onChange={(e) => setFilters({ ...filters, outcome: e.target.value })}
+          />
+        </label>{' '}
+        <button type="submit" data-testid="metrics-filters-apply">
+          Apply
+        </button>{' '}
+        <button
+          type="button"
+          data-testid="metrics-filters-clear"
+          onClick={() => {
+            setFilters(EMPTY_FILTERS);
+            setApplied(EMPTY_FILTERS);
+          }}
+        >
+          Clear
+        </button>
+      </form>
+      {empty && anyFilterApplied && (
+        <p data-testid="metrics-filtered-empty">
+          No runs match the current filters — this is an empty RESULT, not an empty workspace.
+        </p>
+      )}
+      {empty && !anyFilterApplied && (
         <p data-testid="metrics-empty">
           No runs recorded yet — metrics appear once runs exist. (No value here is zero-as-fact;
           absent evidence reads UNKNOWN.)
