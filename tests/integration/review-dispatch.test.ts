@@ -1938,6 +1938,21 @@ describe('P2-5 — a stale candidate can never advance the run', () => {
     expect(result.status).toBe('failed');
     expect(result.failureCode).toBe('stale_candidate');
     expect(result.applied).toBe(false);
+    // Round-3 P2 (slice 7): the observed response CONSUMED usage — the
+    // stale refusal still persists the validated verdict (the fake's
+    // default 'reported' usage: 10/5/15 tokens).
+    expect(
+      app
+        .statement(
+          'SELECT status, prompt_tokens, completion_tokens, total_tokens FROM invocation_usage WHERE invocation_id = ?',
+        )
+        .get(result.invocation.id),
+    ).toMatchObject({
+      status: 'recorded',
+      prompt_tokens: 10,
+      completion_tokens: 5,
+      total_tokens: 15,
+    });
     // The run stays reviewing; the OLD candidate got no verified review
     // and the run did NOT advance to awaiting_acceptance.
     expect(getRun(app, runId)?.state).toBe('reviewing');

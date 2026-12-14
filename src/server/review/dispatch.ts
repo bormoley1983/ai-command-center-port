@@ -1547,6 +1547,7 @@ export async function dispatchReviewerReview(
       currentCandidate?.proposalDigest !== invocation.proposalDigest ||
       currentCandidate?.planRevisionId !== invocation.planRevisionId
     ) {
+      persistUsage(); // the observed response consumed usage; record it
       const failed = failReviewerInvocation(
         app,
         invocation.id,
