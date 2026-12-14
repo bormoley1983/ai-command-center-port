@@ -2,7 +2,8 @@
 
 Status: IN PROGRESS — slices 1–8 COMPLETE (slices 4–7 REVIEWER-APPROVED at
 e721aaf / 2415f23 / 54a66ff / 3924959); slice 8 (metrics dashboard)
-implemented with tests and under Tech Lead review. The deliverable is
+rounds 1–3 review (2xP2+1xP3, 1xP2, 1xP3) remediated, fix under Tech
+Lead re-review. The deliverable is
 larger than a single session's budget; this record is the running work order.
 The decomposition below is the plan; each slice is atomic and lands WITH its
 tests (the per-module 90% coverage gate blocks committing an untested module).
@@ -320,6 +321,18 @@ committed head.
      (`data-runid` attribute match — hasText substring matching would
      collide across parallel workers sharing the database).
    - Full e2e suite green (42/42 across chromium/firefox/webkit).
+   - Round-3 review remediation (request b84fb8c1, 1xP3 — clearing an
+     empty filtered result could display the empty-workspace message
+     while the replacement request was pending): FIXED — `loading` is
+     set SYNCHRONOUSLY with every query change (applyQuery handler), so
+     the previous response and its empty-state labels never render
+     against a different, still-pending query; the loading state keeps
+     the filter form available (round-2 invariant). Regression exactly
+     as the reviewer verified: deferred third response — start on a
+     nonempty unfiltered result, apply an empty-filtered response,
+     Clear, assert metrics-empty NEVER appears while pending (loading
+     shows), resolve, assert the run row returns. The rejected-filter
+     e2e case now also asserts the seeded run's row after Clear.
 
 Integration note (plan line 32): F5-3 and F5-4 were designed independently but
 integration MUST use the final shared event/state contract — slice 5/6 consume

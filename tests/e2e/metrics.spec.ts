@@ -163,7 +163,11 @@ test('a rejected filter keeps the form available (round-2 P2 regression)', async
   await expect(page.getByTestId('metrics-error')).toBeVisible();
   await expect(page.getByTestId('metrics-filters')).toBeVisible();
   await expect(page.getByTestId('metrics-filters-clear')).toBeVisible();
-  // Clearing recovers the full view.
+  // Clearing recovers the full view — including the seeded run's row
+  // (the reviewer's run-recovery verification for this scenario).
   await page.getByTestId('metrics-filters-clear').click();
   await expect(page.getByTestId('metrics-error')).toHaveCount(0);
+  await expect(
+    page.locator(`[data-testid="metrics-task-row"][data-runid="${runId}"]`),
+  ).toBeVisible();
 });

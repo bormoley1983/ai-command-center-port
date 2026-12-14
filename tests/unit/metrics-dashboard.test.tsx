@@ -279,6 +279,48 @@ describe('MetricsDashboard — M0-10 filters (round-1 P2)', () => {
     expect(mockedIssues).toHaveBeenLastCalledWith({});
   });
 
+  it('Clearing an empty filtered result never shows the empty-workspace message while the refresh is pending (round-3 P3)', async () => {
+    // Deferred third response: the Clear-triggered refetch stays
+    // UNRESOLVED for the assertion window.
+    let resolveThird: ((value: unknown) => void) | undefined;
+    const thirdPromise = new Promise((resolve) => {
+      resolveThird = resolve;
+    });
+    const emptyFixture = projectionFixture({
+      tasks: [],
+      projects: [],
+      global: scopeFixture({ projectId: undefined, runCount: 0, partialRunCount: 0 }),
+    });
+    mockedProjection
+      .mockResolvedValueOnce(projectionFixture() as never) // initial unfiltered: nonempty
+      .mockResolvedValueOnce(emptyFixture as never) // filtered: empty
+      .mockReturnValueOnce(thirdPromise as never); // after Clear: pending
+    mockedIssues.mockResolvedValue({ issues: [] } as never);
+    act(() => root.render(createElement(MetricsDashboard)));
+    await flush();
+    // Start: a run row is visible (the nonempty unfiltered result).
+    expect(countOf('metrics-task-row')).toBeGreaterThanOrEqual(1);
+    // Apply a filter whose response is empty.
+    fillFilter('metrics-filter-project', '999');
+    click('metrics-filters-apply');
+    await flush();
+    expect(countOf('metrics-filtered-empty')).toBe(1);
+    // Clear — the replacement response stays unresolved.
+    click('metrics-filters-clear');
+    await flush();
+    // The stale empty-workspace message must NEVER render while the
+    // refresh is pending (the results stay tied to their query).
+    expect(countOf('metrics-empty')).toBe(0);
+    expect(countOf('metrics-loading')).toBe(1);
+    // Resolve: the run row returns.
+    act(() => {
+      resolveThird?.(projectionFixture() as never);
+    });
+    await flush();
+    expect(countOf('metrics-task-row')).toBeGreaterThanOrEqual(1);
+    expect(countOf('metrics-loading')).toBe(0);
+  });
+
   it('a filtered EMPTY result is distinguished from an empty workspace', async () => {
     const emptyProjection = projectionFixture({
       tasks: [],

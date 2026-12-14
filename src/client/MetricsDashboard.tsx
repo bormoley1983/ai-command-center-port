@@ -195,9 +195,20 @@ export function MetricsDashboard(): JSX.Element {
   const [error, setError] = useState<string | null>(null);
   const [filters, setFilters] = useState<FilterState>(EMPTY_FILTERS);
   const [applied, setApplied] = useState<FilterState>(EMPTY_FILTERS);
+  // Round-3 P3: the results are tied to the query that produced them —
+  // `loading` is set SYNCHRONOUSLY with every query change (the handler
+  // below), so the previous response (and its empty-state labels) never
+  // renders against a different, still-pending query.
+  const [loading, setLoading] = useState(true);
+
+  const applyQuery = (next: FilterState): void => {
+    setApplied(next);
+    setLoading(true);
+  };
 
   useEffect(() => {
     let cancelled = false;
+    setLoading(true);
     const { projection: projQuery, flow: flowQuery } = definedFilters(applied);
     const load = async (): Promise<void> => {
       try {
@@ -209,10 +220,12 @@ export function MetricsDashboard(): JSX.Element {
           setProjection(proj);
           setIssues(flow.issues);
           setError(null);
+          setLoading(false);
         }
       } catch (err) {
         if (!cancelled) {
           setError(err instanceof Error ? err.message : 'metrics request failed');
+          setLoading(false);
         }
       }
     };
@@ -234,7 +247,7 @@ export function MetricsDashboard(): JSX.Element {
       data-testid="metrics-filters"
       onSubmit={(event) => {
         event.preventDefault();
-        setApplied(filters);
+        applyQuery(filters);
       }}
     >
       <label>
@@ -285,7 +298,7 @@ export function MetricsDashboard(): JSX.Element {
         data-testid="metrics-filters-clear"
         onClick={() => {
           setFilters(EMPTY_FILTERS);
-          setApplied(EMPTY_FILTERS);
+          applyQuery(EMPTY_FILTERS);
         }}
       >
         Clear
@@ -307,10 +320,11 @@ export function MetricsDashboard(): JSX.Element {
       </section>
     );
   }
-  if (projection === null || issues === null) {
+  if (loading || projection === null || issues === null) {
     return (
       <section data-testid="metrics-dashboard">
         <h2>Metrics</h2>
+        {filterForm}
         <p data-testid="metrics-loading">Loading metrics…</p>
       </section>
     );
