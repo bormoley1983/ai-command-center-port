@@ -1,9 +1,8 @@
 # F5-4 — Metrics and flow issues (task record)
 
-Status: IN PROGRESS — slices 1–4 COMPLETE and slice 4 REVIEWER-APPROVED
-(ADR 0009; the interval/active-time model; the deduplicated event counter;
-the per-currency cost aggregation, REVIEW_PASSED at e721aaf); slices 5–8
-pending. The deliverable is
+Status: IN PROGRESS — slices 1–4 COMPLETE (slice 4 REVIEWER-APPROVED at
+e721aaf); slice 5 (the metrics projection) implemented with tests and under
+Tech Lead review; slices 6–8 pending. The deliverable is
 larger than a single session's budget; this record is the running work order.
 The decomposition below is the plan; each slice is atomic and lands WITH its
 tests (the per-module 90% coverage gate blocks committing an untested module).
@@ -116,10 +115,22 @@ committed head.
    mixed known/unknown, zero cost known, unknown-only bucket null total,
    overflow unavailability, status-authoritative global-only attribution,
    empty input, defensive bad values.
-5. **Metrics projection** (task/project/global views). Assemble slices 2–4
-   into task, project and cross-project projections from durable state/events.
-   Tests: totals reconcile at all levels and after restart; deterministic
-   fixtures (duplicate events/invocations, partial intervals).
+5. **Metrics projection** (task/project/global views). DONE —
+   `src/server/metrics/projection.ts` (+ `tests/unit/metrics-projection.test.ts`,
+   8 tests): `projectMetrics` assembles the slices 2–4 primitives into task
+   (run), project and cross-project views from the durable run inputs
+   (transitions, events, invocations+usage): time via
+   `derivePhaseIntervals`/`computeRunTimeMetrics` (partial markers carried),
+   counts via `countDeduplicatedEvents` over `event_id`-deduplicated events,
+   costs via `aggregateCosts` over `invocation_id`-deduplicated usage
+   (a replayed invocation never double-counts). Totals reconcile at all
+   levels (project = sum of tasks; global = sum of projects; per-currency
+   totals reconcile); re-derivation is pure — after a restart the same
+   durable rows yield deep-equal projections. Tasks sorted by runId,
+   projects by projectId (deterministic). Tests: task assembly (time/
+   counts/costs incl. missing usage unknown), terminal-vs-open partial,
+   duplicate events + duplicate invocations, level reconciliation,
+   deterministic ordering, restart stability, empty input.
 6. **Flow-issues view.** Run, type, opened time, status, resolution for
    extended loops, reviewer outages and unresolved recovery (consume
    `flow_issue.opened`/`resolved`; coordinate recovery events with F6; show
@@ -145,10 +156,12 @@ per-currency cost aggregation (`src/server/metrics/costs.ts`) — each an
 atomic, tested commit with the battery green. Slice 4 is
 REVIEWER-APPROVED: REVIEW_PASSED at e721aaf (round 4, request
 3d0f2033, 0 findings; rounds 1–3 findings 2xP2+1xP3 then 1xP2 then 1xP2
-all remediated and re-reviewed). The next concrete step is
-slice 5: the task/project/global metrics projection (assemble
-slices 2–4 from durable state/events; totals reconcile at all levels and
-after restart). Work continues on the F5-3 approved head's branch
+all remediated and re-reviewed). Slice 5 (the metrics projection,
+`src/server/metrics/projection.ts`) is implemented with its tests and the
+battery green; its commit is under Tech Lead review (reviewer t20). The
+next concrete step after the slice-5 verdict is slice 6: the flow-issues
+view (consume `flow_issue.opened`/`resolved`; coordinate recovery events
+with F6). Work continues on the F5-3 approved head's branch
 (`feat/f5-0-baseline-contracts`, PR #19) per the operator directive (F5
 subtasks continue on the SAME branch/MR; no intermediate merge before the
 F5-7 integration stage).
