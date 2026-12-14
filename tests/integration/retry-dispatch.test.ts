@@ -3379,6 +3379,44 @@ describe('P2-c recovery checkpoint + restart tick (F5-3 slice 4)', () => {
     expect(eventTypes).toContain('reviewer.retry.settled');
   });
 
+  it('reconciles a stranded row whose link is a KNOWN ABSENCE with the conservative "transmission could not be established" reason — never the unsupported "nothing was transmitted" (round-8 P3)', () => {
+    saveSettings('http://127.0.0.1:1');
+    const candidate = seedReviewingRun();
+    const settings = loadProviderSettings(app)!;
+    const scheduleId = seedStrandedDispatched(candidate, settings.revision);
+    // The link points to a record that is a KNOWN ABSENCE (a dangling link):
+    // point retry_invocation_id at a non-existent invocation (the typed 404
+    // not-found the lookup raises) — NOT the no-link case. The lookup must NOT
+    // conflate this with "nothing was transmitted".
+    app
+      .statement('UPDATE reviewer_retry_schedule SET retry_invocation_id = ? WHERE id = ?')
+      .run('inv-dangling-absent', scheduleId);
+
+    const result = reconcileStrandedDispatchedSchedules(app, RECOVERY_DEPS);
+
+    expect(result.considered).toBe(1);
+    expect(result.reconciled).toBe(1);
+    expect(getRetrySchedule(app, scheduleId)?.status).toBe('expired');
+    const event = readEvents(app, { runId }).events.find(
+      (candidate2) => candidate2.type === 'reviewer.retry.reconciled',
+    );
+    expect(event).toBeDefined();
+    const payload = event!.payload as {
+      reason: string;
+      retryInvocationId?: string;
+      retryInvocationStatus?: string | null;
+    };
+    // The conservative reason: transmission COULD NOT BE ESTABLISHED (a KNOWN
+    // record absence / dangling link) — NEVER the unsupported "nothing was
+    // transmitted" the no-link case may carry.
+    expect(payload.reason).toContain('COULD NOT BE ESTABLISHED');
+    expect(payload.reason).toContain('KNOWN record absence');
+    expect(payload.reason).not.toContain('nothing was transmitted');
+    // The dangling link's id is recorded; the status is unknown (null).
+    expect(payload.retryInvocationId).toBe('inv-dangling-absent');
+    expect(payload.retryInvocationStatus).toBeNull();
+  });
+
   it('leaves a barrier-owned retry invocation to the F5-1 barrier — never re-dispatched or force-settled (P2-c)', () => {
     saveSettings('http://127.0.0.1:1');
     const candidate = seedReviewingRun();

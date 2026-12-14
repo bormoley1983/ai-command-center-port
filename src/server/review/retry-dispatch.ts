@@ -982,20 +982,24 @@ function reconcileOneStrandedSchedule(
     // force-settled here (NO provider send). A missing link (the attempt never
     // claimed an invocation, or legacy ambiguous evidence) is recorded
     // conservatively — never guessed.
-    const linked = loadLinkedRetryInvocation(app, current);
+    const evidence = loadLinkedRetryInvocationEvidence(app, current);
     const linkedTerminal =
-      linked !== undefined &&
-      (linked.status === 'completed' ||
-        linked.status === 'failed' ||
-        linked.status === 'cancelled' ||
-        linked.status === 'abandoned');
+      evidence.kind === 'found' &&
+      (evidence.invocation.status === 'completed' ||
+        evidence.invocation.status === 'failed' ||
+        evidence.invocation.status === 'cancelled' ||
+        evidence.invocation.status === 'abandoned');
     const reason =
       'the retry attempt was interrupted by a restart before it settled — the stranded schedule row is reconciled conservatively ' +
-      (linked === undefined
-        ? '(no retry-invocation link: the attempt was interrupted before it claimed an invocation, or the evidence is legacy/ambiguous — nothing was transmitted by this schedule)'
-        : linkedTerminal
-          ? `(the linked retry invocation ${linked.id} (status ${linked.status}) is terminal evidence — the attempt committed its outcome before the schedule row settled; no provider send)`
-          : `(the linked retry invocation ${linked.id} (status ${linked.status}) stays under the F5-1 barrier — its remote outcome is unresolved; no provider send)`) +
+      (evidence.kind === 'found'
+        ? linkedTerminal
+          ? `(the linked retry invocation ${evidence.invocation.id} (status ${evidence.invocation.status}) is terminal evidence — the attempt committed its outcome before the schedule row settled; no provider send)`
+          : `(the linked retry invocation ${evidence.invocation.id} (status ${evidence.invocation.status}) stays under the F5-1 barrier — its remote outcome is unresolved; no provider send)`
+        : evidence.kind === 'no-link'
+          ? '(no retry-invocation link: the attempt was interrupted before it claimed an invocation — nothing was transmitted by this schedule)'
+          : evidence.kind === 'dangling-absent'
+            ? `(the linked retry invocation ${evidence.invocationId} is a KNOWN record absence (a dangling link) — transmission COULD NOT BE ESTABLISHED; the reconciliation is conservative)`
+            : `(the linked retry invocation ${evidence.invocationId} could not be read (an unexpected storage failure) — transmission COULD NOT BE ESTABLISHED; the reconciliation is conservative)`) +
       '.';
     // Settle the stranded row `expired` (the store settles a dispatched
     // row) — the attempt is never re-dispatched (NO provider send).
@@ -1019,9 +1023,14 @@ function reconcileOneStrandedSchedule(
           scheduleId: current.id,
           attemptNumber: current.attemptNumber,
           phase: current.phase,
-          ...(linked === undefined
-            ? {}
-            : { retryInvocationId: linked.id, retryInvocationStatus: linked.status }),
+          ...(evidence.kind === 'found'
+            ? {
+                retryInvocationId: evidence.invocation.id,
+                retryInvocationStatus: evidence.invocation.status,
+              }
+            : evidence.kind === 'no-link'
+              ? {}
+              : { retryInvocationId: evidence.invocationId, retryInvocationStatus: null }),
           reason,
         },
       },
@@ -1032,27 +1041,49 @@ function reconcileOneStrandedSchedule(
 }
 
 /**
- * Round-1 K2 (request 83fdd5e4): the EXACT retry invocation a stranded
- * schedule row claimed — via the schedule->retry-invocation link (recorded
- * atomically with the invocation's claim, migration v25). Undefined when the
- * row carries no link (the attempt was interrupted before it claimed an
- * invocation, or the row is legacy/ambiguous evidence) or the linked
- * invocation is missing — the recovery records that conservatively, never
- * substituting the run's current non-terminal invocation (the K2
- * misattribution).
+ * The EXACT retry invocation a stranded schedule row claimed (round-1 K2,
+ * request 83fdd5e4) — via the schedule->retry-invocation link (recorded
+ * atomically with the invocation's claim, migration v25) — as a DISCRIMINATED
+ * state, so the recovery reason is never an unsupported audit claim (round-8
+ * P3, request 24b0e1c1):
+ * - `no-link` (the row carries no link — the attempt never claimed one, or
+ *   legacy/ambiguous evidence): "nothing was transmitted" is SUPPORTED;
+ * - `found`: the linked invocation loaded (terminal evidence / barrier);
+ * - `dangling-absent` (the link points to a record that is a KNOWN absence —
+ *   the typed 404 not-found; a dangling link): AMBIGUOUS — transmission could
+ *   NOT be established;
+ * - `dangling-unreadable` (the link points to a record that could NOT be read —
+ *   an unexpected storage failure): AMBIGUOUS — transmission could NOT be
+ *   established.
+ * The two dangling cases are distinguished (known absence vs storage failure)
+ * and NEVER conflated with the no-link case — the recovery never asserts
+ * "nothing was transmitted" for a dangling link.
  */
-function loadLinkedRetryInvocation(
+type LinkedRetryInvocationEvidence =
+  | { kind: 'no-link' }
+  | { kind: 'found'; invocation: ReviewerInvocationRecord }
+  | { kind: 'dangling-absent'; invocationId: string }
+  | { kind: 'dangling-unreadable'; invocationId: string };
+
+function loadLinkedRetryInvocationEvidence(
   app: AppDatabase,
   schedule: RetryScheduleRecord,
-): ReviewerInvocationRecord | undefined {
+): LinkedRetryInvocationEvidence {
   if (schedule.retryInvocationId === null) {
-    return undefined;
+    return { kind: 'no-link' };
   }
+  const invocationId = schedule.retryInvocationId;
   try {
-    return getReviewerInvocation(app, schedule.retryInvocationId);
-  } catch {
-    // The linked invocation is missing (corruption) — conservative.
-    return undefined;
+    return { kind: 'found', invocation: getReviewerInvocation(app, invocationId) };
+  } catch (error) {
+    // A KNOWN record absence (the typed 404 not-found) is a dangling link;
+    // ANY other error is an unexpected storage failure (unavailable /
+    // unreadable). Both are ambiguous — distinguished for the audit reason
+    // (round-8 P3), never conflated with the no-link case.
+    if (error instanceof WorkspaceError && error.statusCode === 404) {
+      return { kind: 'dangling-absent', invocationId };
+    }
+    return { kind: 'dangling-unreadable', invocationId };
   }
 }
 
