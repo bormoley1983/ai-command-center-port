@@ -1053,3 +1053,68 @@ races sit at the ledger / claim boundaries. The five findings + remediation
   `npm run test:e2e` **39 passed** (chromium / firefox / webkit).
 - [x] Round-8 remediation COMPLETE; the full battery green at `eae62db`.
       Round-9 review request to reviewer t20 (fresh id).
+
+## Round-9 review of the round-8 remediation (request `215c1429`, commit `9b87a76`) — REMEDIATION
+
+The round-9 verdict (`REVIEW_FAILED`, 2×P2 at `9b87a76`) **confirmed all five
+round-8 fixes** (P2-1 ledger-boundary abort, P2-2 claim-transaction validation,
+P2-3 known-failed recovery, P2-4 shutdown drain, P3 dangling-link wording) and
+**accepted the gate evidence** (the reviewer ran no tests/builds; it verified the
+post-`eae62db` delta is documentation only). It opened two new P2 findings —
+sibling paths that bypass the round-8 handlers — both remediated here.
+
+- **P2 — a public cancel could still abort the batch before the claim.** The
+  round-8 regression injects the cancel only at the invocation claim. Two earlier
+  boundaries abort the batch: (a) a cancel landing **after `claimRetrySchedule`
+  but before the scheduler's run read** hits the run-left-reviewing settle on an
+  already-cancelled row — `settleRetrySchedule` throws a typed conflict that,
+  unwrapped, escapes the per-row guard; (b) a cancel landing **after the run read
+  but before the dispatch's run read** hits the dispatch's EARLY run-state gate,
+  which threw a plain invalid-run-input error that likewise escapes. Fixes:
+  (1) the run-left-reviewing settle now HONORS an already-terminal schedule state
+  (a typed conflict = the row changed under us — its terminal state is preserved;
+  any storage error still propagates); (2) `settleAndPauseForDrift` honors an
+  already-terminal row inside its transaction (no settle/pause when the row is no
+  longer `dispatched`); (3) the dispatch's EARLY run-state gate routes a claimed
+  retry's refusal (expected binding) through the typed `ReviewerRetryBindingError`
+  the batch guard handles per-row (a cancelled row preserved terminal; the batch
+  continues) — a manual dispatch keeps its existing error. Regressions (RED
+  verified — `git stash push -- src/`, all fail at HEAD with the exact targeted
+  bug): a public cancel lands immediately after the schedule claim (boundary 1 —
+  the unwrapped settle throws `retry schedule … is cancelled, not dispatched`)
+  and at the dispatch's early state gate (boundary 2 — the plain
+  `Invalid run input … (got cancelled)` escapes); in both the cancelled row stays
+  terminal, no invocation occurs, and the second due row proceeds in the same
+  pass. Deterministic injection: the schedule-claim pass-through mock's `after`
+  hook (boundary 1) + the settings mock's read hook (boundary 2 — the scheduler's
+  settings recheck sits in the window).
+- **P2 — a dispatch FINALIZATION failure stranded a row under its own live pid.**
+  The round-8 known-failed hook wrapped only `settleAndChain` (after the dispatch
+  returned). A dispatch REJECTION — e.g. a completion-event write failure rolling
+  back the finalize transaction after a fully observed approval — was never
+  recorded, so the row stayed `dispatched` under the scheduler's own LIVE pid and
+  every later tick skipped it (the K3 liveness check). Fix: the WHOLE attempt is
+  tracked from the schedule claim — `onAttemptStarted` records the id,
+  `onAttemptCompleted` clears it on success, and any throw (dispatch rejection,
+  preflight settlement failure, settlement/chaining failure) leaves it recorded so
+  the next recovery pass reconciles the stranded row. The attempt body is split
+  into `runClaimedRetryAttempt` so the tracking spans the dispatch +
+  `settleAndChain`; the settleAndChain-only hook is superseded (kept optional, no
+  longer invoked). Regression (RED verified — `expected 'dispatched' to be
+'expired'` at HEAD): inject a `review.invocation.completed` write failure after
+  a fully observed approval, then tick again without restarting — the exact linked
+  invocation (barrier-held, status `dispatched`) is reconciled, the schedule is
+  terminal (`expired`) with an actionable pause (a `reviewer_outage` issue), no
+  second provider send occurs (exactly one invocation), and unrelated due work
+  advances.
+- Both findings landed as ONE commit (`e7a33d1`) — the changes are entangled via
+  the attempt-body extraction.
+- Gates at the round-9 remediation head (`e7a33d1`, all run from the worktree):
+  `npx eslint . --max-warnings 0` PASS; `npm run format:check` PASS;
+  `npx tsc --noEmit` PASS; `npm run test:coverage` **exit 0 — all 109 production
+  modules meet the 90% thresholds** (inventory complete, metrics valid; overall
+  97.73% lines / 94.66% branches / 99.86% functions); full suite **1680 passed | 1
+  skipped (76 files)**; `npm run build` PASS; `npm run test:e2e` **39 passed**
+  (chromium / firefox / webkit).
+- [x] Round-9 remediation COMPLETE; the full battery green at `e7a33d1`.
+      Round-10 review request to reviewer t20 (fresh id).
