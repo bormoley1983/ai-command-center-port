@@ -1117,4 +1117,17 @@ sibling paths that bypass the round-8 handlers — both remediated here.
   skipped (76 files)**; `npm run build` PASS; `npm run test:e2e` **39 passed**
   (chromium / firefox / webkit).
 - [x] Round-9 remediation COMPLETE; the full battery green at `e7a33d1`.
-      Round-10 review request to reviewer t20 (fresh id).
+      Round-10 review request to reviewer t20 (fresh id `5058781b`).
+- [x] **Round-10 review: REVIEW_PASSED at `ef16c8b`** (request `5058781b`, 0 findings). The
+      reviewer approved F5-3 slices 4+5 at the pinned commit — confirmed both round-9 boundary
+      regressions (the cancellation placed at the exact TOCTOU boundaries: after the schedule claim /
+      during the settings recheck; the cancelled row stays terminal, no invocation, the next row
+      proceeds), the discriminated early-gate refusal (a manual dispatch keeps its error; unrelated
+      storage errors propagate), the drift-settlement terminal preservation, the whole-attempt
+      tracker (starts only after the claim; covers preflight / dispatch finalization / settlement),
+      the serialized recovery acting on tracked IDs only while the row is still `dispatched`, and the
+      finalization regression (recovery through the exact linked invocation + barrier preservation +
+      second-row progress without retrying the interrupted call). Gate evidence accepted (the reviewer
+      ran no tests/builds; the post-`e7a33d1` delta verified documentation-only). **F5-3 slices 4+5
+      are DONE + REVIEWER-APPROVED at `ef16c8b`** — the approval binds to that SHA; the next scope
+      (F5-4..6) starts from the approved head.
