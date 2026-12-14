@@ -65,6 +65,7 @@ import {
   recoverRecordedDispatchOutcome,
   reconcileStrandedDispatchedSchedules,
   resumePersistedSchedules,
+  createRetryScheduler,
 } from '../../src/server/review/retry-dispatch.js';
 import {
   getOutageChainRecord,
@@ -1472,6 +1473,134 @@ describe('processDueRetries — the scheduler core', () => {
     const eventTypes = readEvents(app, { runId }).events.map((event) => event.type);
     expect(eventTypes).not.toContain('reviewer.retry.settled');
     expect(getRun(app, runId)?.state).toBe('reviewing');
+  });
+
+  it('the owning scheduler reconciles its OWN failed attempt on the next tick — the stranded row (live pid) is recovered, the exact invocation named, no provider send, unrelated due work advances (round-8 P2-3)', async () => {
+    // Round-8 P2-3: a LOCAL settlement/chaining failure AFTER the dispatch
+    // committed strands the row `dispatched` under the scheduler's OWN live
+    // pid — the K3 liveness check would skip it on every pass until process
+    // exit (the active index blocks a replacement). The scheduler records its
+    // own failed attempt; the next recovery pass reconciles it (the known-failed
+    // set bypasses the liveness check for exactly that row), while a row NOT in
+    // the set (a live owner / a second instance mid-dispatch) keeps the K3
+    // protection. Inject a one-off chain failure (run A), leave the service
+    // running, tick again: run A's stranded row is reconciled to the EXACT
+    // linked invocation (no provider send); run B's unrelated due work advances.
+    saveSettings('http://127.0.0.1:1'); // unreachable -> probe_error (retryable)
+    const candidate = seedReviewingRun(); // run A (module-level runId)
+    const runAId = runId;
+    const settings = loadProviderSettings(app)!;
+    const scheduleIdA = seedDueRetry(candidate, settings.revision); // due NOW
+
+    // Run B: an unrelated due row — but NOT yet due at the first tick.
+    let runB = createRun(app, { cardId, projectId, goal: 'feature-b' }, DEPS);
+    runB = transitionRun(
+      app,
+      runB.id,
+      { to: 'planning', expectedStateVersion: runB.stateVersion },
+      DEPS,
+    );
+    const revB = savePlanRevision(app, { runId: runB.id, plan: basePlan() }, DEPS);
+    freezePlanRevision(app, runB.id, revB.revision, DEPS);
+    runB = transitionRun(
+      app,
+      runB.id,
+      { to: 'awaiting_plan_approval', expectedStateVersion: runB.stateVersion },
+      DEPS,
+    );
+    runB = transitionRun(
+      app,
+      runB.id,
+      { to: 'executing', expectedStateVersion: runB.stateVersion },
+      DEPS,
+    );
+    const propB = submitRunProposal(
+      app,
+      runB.id,
+      { analysisResult: { summary: 'analysis' } },
+      DEPS,
+    ).proposal;
+    const scheduleIdB = scheduleRetry(
+      app,
+      {
+        runId: runB.id,
+        proposalId: propB.id,
+        proposalDigest: propB.proposalDigest,
+        planRevisionId: revB.id,
+        role: 'reviewer',
+        attemptNumber: 2,
+        phase: 'retry',
+        routeAlias: 'fake-local',
+        routeModel: 'fake-local',
+        routeClassification: 'local',
+        operatorConfirmedLocal: true,
+        localOnly: false,
+        settingsRevision: settings.revision,
+        nextAttemptAt: NOW_MS + 60_000, // NOT due at tick 1
+        windowStartAt: NOW_MS - 120_000,
+        failureCode: 'provider_transient',
+      },
+      DEPS,
+    ).id;
+
+    const clock = createAdvancableClock(NOW_MS);
+    const errors: unknown[] = [];
+    const scheduler = createRetryScheduler({
+      app,
+      now: (): number => clock.nowMs(),
+      intervalMs: 1_000_000, // the interval never fires — the test drives tick()
+      deps: { actor: 'owner' },
+      onError: (err): void => {
+        errors.push(err);
+      },
+    });
+
+    try {
+      // TICK 1: run A's retry is due; the dispatch commits (the probe fails
+      // retryably), then the LOCAL chain write fails (injected) -> the row is
+      // stranded `dispatched` under the scheduler's OWN live pid + the id is
+      // recorded. Run B is NOT yet due (not processed).
+      eventsMock.failOn = 'reviewer.retry.scheduled';
+      try {
+        await scheduler.tick();
+      } finally {
+        eventsMock.failOn = null;
+      }
+      expect(errors).toHaveLength(1); // the pass failure is reported (never crashes)
+      // Run A's row is STRANDED (dispatched) — the K3 liveness check would skip
+      // it (the owner is the scheduler's own LIVE pid).
+      expect(getRetrySchedule(app, scheduleIdA)?.status).toBe('dispatched');
+
+      // TICK 2: advance past run B's due time. The recovery reconciles run A's
+      // stranded row (the scheduler KNOWS the attempt failed — the known-failed
+      // set bypasses the liveness check); run B's unrelated due work advances.
+      clock.setTime(NOW_MS + 61_000);
+      await scheduler.tick();
+
+      // Run A: the stranded row is RECONCILED (settled expired) — NO provider
+      // send (the recovery reconciles to the EXACT linked invocation, never
+      // re-dispatching). The reconciliation names the linked invocation.
+      expect(getRetrySchedule(app, scheduleIdA)?.status).toBe('expired');
+      const invocationsA = listReviewerInvocations(app, { runId: runAId });
+      expect(invocationsA).toHaveLength(1); // the tick-1 dispatch's invocation
+      expect(invocationsA[0]!.status).toBe('failed');
+      const reconciled = readEvents(app, { runId: runAId }).events.find(
+        (event) => event.type === 'reviewer.retry.reconciled',
+      );
+      expect(reconciled).toBeDefined();
+      expect((reconciled!.payload as { retryInvocationId?: string }).retryInvocationId).toBe(
+        invocationsA[0]!.id,
+      );
+      // Run A is NOT re-dispatched (no second invocation, no new chain).
+      expect(getPendingRetrySchedule(app, runAId, 'reviewer')).toBeUndefined();
+
+      // Run B: the unrelated due work ADVANCED (processed — not skipped by run
+      // A's failure): its row settled + the next attempt chained.
+      expect(getRetrySchedule(app, scheduleIdB)?.status).toBe('settled');
+      expect(getPendingRetrySchedule(app, runB.id, 'reviewer')).toBeDefined();
+    } finally {
+      await scheduler.stop();
+    }
   });
 
   it('rolls back a partial exhaustion — no issue, no event, no pause without the transition (round-1 P2-3)', async () => {

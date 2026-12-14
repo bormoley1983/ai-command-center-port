@@ -145,6 +145,25 @@ export interface ProcessDueRetriesDeps extends RetryScheduleDeps {
    * reconciliation sees (the F4.1 reservation pattern).
    */
   isProcessAlive?: (pid: number) => boolean;
+  /**
+   * Round-8 P2-3 (request 24b0e1c1): the schedule IDs the OWNING scheduler
+   * knows finished UN-successfully (the dispatch committed the provider
+   * outcome, but the local settlement/chaining threw — the row is stranded
+   * `dispatched` under the scheduler's own LIVE pid, so the K3 liveness check
+   * would skip it on every pass until process exit). The recovery reconciles a
+   * stranded row in this set REGARDLESS of the owner's liveness — the owning
+   * scheduler KNOWS the attempt finished. Rows NOT in the set keep the K3
+   * protection (a live owner / a second instance mid-dispatch keeps its row).
+   */
+  knownFailedScheduleIds?: () => readonly number[];
+  /**
+   * Round-8 P2-3: the owning scheduler's hook — records a schedule ID whose
+   * local settlement/chaining threw after the dispatch committed (the attempt
+   * finished but the row is stranded). The scheduler feeds this into
+   * {@link ProcessDueRetriesDeps.knownFailedScheduleIds} so the next recovery
+   * pass reconciles it.
+   */
+  onLocalSettlementFailure?: (scheduleId: number) => void;
 }
 
 export interface ScheduleNextOutageAttemptDeps extends RetryScheduleDeps {
@@ -941,8 +960,15 @@ function reconcileOneStrandedSchedule(
     if (current?.status !== 'dispatched') {
       return false; // settled/cancelled concurrently — nothing to reconcile.
     }
-    if (current.ownerPid === null || alive(current.ownerPid)) {
-      return false; // live or unknown owner — NOT stranded; leave it held.
+    // Round-8 P2-3: a stranded row the OWNING scheduler knows finished
+    // unsuccessfully (settlement/chaining threw after the dispatch committed)
+    // is reconciled REGARDLESS of the owner's liveness — the scheduler KNOWS
+    // the attempt ended, so the K3 liveness check (which would skip it forever
+    // under its own live pid) must not strand it. Rows NOT in the set keep the
+    // K3 protection below (a live owner / a second instance mid-dispatch).
+    const knownFailed = deps.knownFailedScheduleIds?.().includes(current.id) ?? false;
+    if (!knownFailed && (current.ownerPid === null || alive(current.ownerPid))) {
+      return false; // live or unknown owner (and not a known-failed attempt) — leave it held.
     }
     // Round-1 K2 (request 83fdd5e4): reconcile the stranded row to its EXACT
     // retry invocation via the schedule->retry-invocation link — recorded
@@ -1120,6 +1146,20 @@ export function createRetryScheduler(opts: RetrySchedulerOptions): RetrySchedule
   // never closes the database while a pass is mid-settlement — durable work
   // is never stranded by an otherwise orderly shutdown.
   let inFlightPass: Promise<void> | undefined;
+  // Round-8 P2-3: the schedule IDs of THIS scheduler's own attempts that
+  // finished unsuccessfully (settlement/chaining threw after the dispatch
+  // committed). The recovery reconciles a stranded row in this set regardless
+  // of the owner's liveness (the K3 check would skip it forever under its own
+  // live pid). Stale IDs are harmless — the row settles and auto-increment
+  // IDs are never reused.
+  const knownFailedScheduleIds = new Set<number>();
+  const deps: ProcessDueRetriesDeps = {
+    ...opts.deps,
+    knownFailedScheduleIds: (): readonly number[] => [...knownFailedScheduleIds],
+    onLocalSettlementFailure: (scheduleId: number): void => {
+      knownFailedScheduleIds.add(scheduleId);
+    },
+  };
 
   async function tick(): Promise<void> {
     // Serialize: a pass never overlaps another (a slow pass skips the tick).
@@ -1128,7 +1168,7 @@ export function createRetryScheduler(opts: RetrySchedulerOptions): RetrySchedule
     }
     const pass = (async (): Promise<void> => {
       try {
-        const result = await resumePersistedSchedules(opts.app, now(), opts.deps);
+        const result = await resumePersistedSchedules(opts.app, now(), deps);
         opts.onPass?.(result);
       } catch (err) {
         opts.onError?.(err);
@@ -1386,7 +1426,20 @@ async function processOneDueRetry(
     },
   );
   // Settle the schedule with the outcome + chain the next attempt.
-  return settleAndChain(app, claimed, dispatch, deps);
+  //
+  // Round-8 P2-3: if the LOCAL settlement/chaining throws AFTER the dispatch
+  // committed the provider outcome, the row is stranded `dispatched` under the
+  // scheduler's own LIVE pid — the K3 liveness check would skip it on every
+  // pass until process exit. Record the schedule id so the OWNING scheduler's
+  // next recovery pass reconciles it (the known-failed-set bypasses the
+  // liveness check for exactly this row), then rethrow (the pass failure is
+  // reported via onError — the settlement rolled back, no partial outcome).
+  try {
+    return settleAndChain(app, claimed, dispatch, deps);
+  } catch (error) {
+    deps.onLocalSettlementFailure?.(claimed.id);
+    throw error;
+  }
 }
 
 /**
