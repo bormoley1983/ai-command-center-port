@@ -1,0 +1,142 @@
+/**
+ * F5-5 slice 1 — pins the schema facts the retention contract
+ * (docs/decisions/0010-f5-5-retention-contract.md) depends on.
+ *
+ * These are CONTRACT PINS, not behavior tests: if a future slice adds or
+ * removes an inventoried table, bumps the migration marker, changes the
+ * events attribution columns or adds conversation/attachment storage, the
+ * relevant pin FAILS and ADR 0010 must be extended deliberately before
+ * deletion behavior may touch the category (the queue's rule: a missing
+ * recovery ownership contract blocks deletion of that category).
+ */
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import type { AppDatabase } from '../../src/server/db/database.js';
+import { openDatabase } from '../../src/server/db/database.js';
+import { runMigrations } from '../../src/server/db/migrations.js';
+import { allMigrations } from '../../src/server/db/migrations-baseline.js';
+
+/** ADR 0010 §2 — the verified 32-table inventory at head 50c2505. */
+const EXPECTED_TABLES = [
+  'accounts',
+  'app_meta',
+  'attempts',
+  'cards',
+  'command_approvals',
+  'command_grant_claims',
+  'credentials',
+  'events',
+  'flow_issues',
+  'idempotency_keys',
+  'invocation_usage',
+  'operation_paths',
+  'operations',
+  'plan_revisions',
+  'projects',
+  'proposal_checks',
+  'proposal_operations',
+  'proposals',
+  'provider_settings',
+  'reservations',
+  'review_completion_snapshots',
+  'reviewer_dispatch_bridge',
+  'reviewer_invocations',
+  'reviewer_outage_chain_records',
+  'reviewer_retry_schedule',
+  'reviews',
+  'run_decisions',
+  'run_questions',
+  'runs',
+  'schema_migrations',
+  'sessions',
+  'verification_resources',
+];
+
+let app: AppDatabase;
+
+beforeAll(() => {
+  app = openDatabase({ path: ':memory:' });
+  runMigrations(app, allMigrations);
+});
+
+afterAll(() => {
+  app.close();
+});
+
+function tableNames(): string[] {
+  const rows = app
+    .statement(
+      "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+    )
+    .all() as Array<{ name: string }>;
+  return rows.map((row) => row.name);
+}
+
+describe('retention contract — pinned schema inventory (ADR 0010 §2)', () => {
+  it('creates exactly the 32 inventoried tables — no more, no less', () => {
+    expect(tableNames()).toEqual([...EXPECTED_TABLES].sort());
+  });
+
+  it('tracks the schema marker at version 27 (the verified head)', () => {
+    const meta = app.statement("SELECT value FROM app_meta WHERE key = 'schema_version'").get() as {
+      value: string;
+    };
+    expect(meta.value).toBe('27');
+  });
+
+  it('enforces foreign keys per connection (the reference-counted deletion boundary)', () => {
+    const fk = app.statement('PRAGMA foreign_keys').get() as { foreign_keys: number };
+    expect(fk.foreign_keys).toBe(1);
+  });
+});
+
+describe('retention contract — pinned category facts (ADR 0010 §3)', () => {
+  it('has NO conversation or attachment storage — adding either forces a contract update', () => {
+    const names = tableNames().map((name) => name.toLowerCase());
+    expect(names.filter((name) => name.includes('conversation'))).toEqual([]);
+    expect(names.filter((name) => name.includes('attachment'))).toEqual([]);
+  });
+
+  it('binds usage evidence to its invocation (invocation_usage FK -> reviewer_invocations)', () => {
+    const fks = app.statement("PRAGMA foreign_key_list('invocation_usage')").all() as Array<{
+      table: string;
+      from: string;
+      to: string;
+    }>;
+    expect(fks).toContainEqual(
+      expect.objectContaining({ table: 'reviewer_invocations', from: 'invocation_id', to: 'id' }),
+    );
+  });
+
+  it('keeps the events attribution + dedup identity the read models rely on', () => {
+    const cols = app.statement('PRAGMA table_info(events)').all() as Array<{ name: string }>;
+    const names = cols.map((col) => col.name);
+    for (const required of [
+      'event_id',
+      'seq',
+      'type',
+      'occurred_at',
+      'run_id',
+      'payload',
+      'causation_id',
+    ]) {
+      expect(names).toContain(required);
+    }
+  });
+
+  it('has the unresolved-operation and recovery tables the protection checks need (ADR 0010 §4)', () => {
+    const names = tableNames();
+    for (const required of [
+      'reviewer_invocations',
+      'reviewer_retry_schedule',
+      'reviewer_outage_chain_records',
+      'reviewer_dispatch_bridge',
+      'reservations',
+      'operations',
+      'idempotency_keys',
+      'review_completion_snapshots',
+      'flow_issues',
+    ]) {
+      expect(names).toContain(required);
+    }
+  });
+});

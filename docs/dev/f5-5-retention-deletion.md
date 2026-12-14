@@ -1,0 +1,85 @@
+# F5-5 — Retention and deletion: task record
+
+Milestone: F5-5 (retention and deletion execution plan; the local queue at
+`C:\Users\localadmin\AppData\Local\HerdrFlows\f5-5-queue.md` is the driver
+input — this tracked record is authoritative for implementation decisions,
+record ownership, acceptance evidence and the resume point, per the queue).
+
+Contract: [ADR 0010 — F5-5 retention contract](../decisions/0010-f5-5-retention-contract.md)
+(verified at head `50c2505b762dc2ce60db782ea1b6b2786bd793e9`). Requirements:
+specification §9 (persistence, retention and recovery) and the technical
+specification "Metrics and retention" section.
+
+**Record ownership:** the F5 developer (this record) owns implementation
+decisions and acceptance evidence for F5-5; the reviewer (t20 via the F5
+mailbox) owns exact-HEAD review; the operator owns merge approval. F6-owned
+recovery categories stay protected until the F6 contract exists.
+
+## Slices
+
+1. **Inventory persisted history and define the retention contract** — DONE
+   (this record + ADR 0010 + the pinning test
+   `tests/unit/retention-inventory.test.ts`). Verified the actual schema
+   (32 tables, 27 versioned migrations, WAL, FKs), migrations, storage
+   adapters (content-addressed proposal objects in the private data dir;
+   workspace baseline snapshots) and the F5-4 read models (metrics
+   projection + flow-issues view — computed per request, never stored).
+   Mapped terminal histories to events, conversations (ABSENT — no storage
+   exists; pinned by test), proposal data, attachments (ABSENT — pinned),
+   invocations, derived views and shared resources. Identified unresolved
+   operations and recovery artifacts with the ownership map (ADR 0010 §4):
+   a missing recovery ownership contract BLOCKS deletion of that category;
+   F6-owned categories are protected until their contract exists.
+   Reconciled the F5-0 baseline (G6/G7 implemented; G9 open — this
+   milestone; `retention.deletion_started`/`retention.deletion_completed`
+   event vocabulary RESERVED for slice 4). Recorded checked fixtures,
+   transaction/retry requirements and scope/concurrency constraints. NO
+   deletion behavior is available from this slice.
+2. **Persist and expose authenticated project retention settings** — PENDING.
+   Defaults retain histories indefinitely (including existing projects);
+   only the migration/setting the approved design needs; test defaults,
+   existing/new projects, validation, restart persistence, isolation,
+   authenticated access; record actual API + migration evidence.
+3. **Preview terminal-history scope and bind confirmation** — PENDING.
+   Authenticated read-only preview; affected categories + excluded
+   unresolved operations; confirmation bound to the previewed scope and
+   current evidence; test isolation, exclusions, no-mutation, stale
+   confirmation, concurrent activity, eligibility changes; disposable
+   fixtures only.
+4. **Commit scoped deletion and record pending cleanup durably** — PENDING.
+   Revalidate authorization/project/scope/staleness/unresolved protection
+   at the destructive boundary; durable cleanup intent survives partial
+   failure (same transaction); test transactional failure, stale/concurrent
+   confirmation, retries, idempotency, out-of-scope retention.
+5. **Reconcile artifact cleanup and metrics after deletion** — PENDING.
+   Bounded cleanup of file-backed artifacts incl. shared-content references
+   (reference-counted per ADR 0010 §3/§8) + retry after interruption;
+   restart behavior; metrics/flow-issue reconciliation against retained
+   state; partial failure, replay, unsafe paths, isolation. F6-owned
+   categories stay protected.
+6. **Connect project controls to settings, preview, confirmation, status** —
+   PENDING. User-facing surface; browser coverage (normal flow,
+   cancellation, stale confirmation, protected active/unresolved history).
+7. **Close the F5-5 acceptance and review record** — PENDING. Requirements→
+   tests/commits mapping; all gates; SQLite WAL/backup/deletion behavior
+   from verified evidence with bounded erasure claims; F6 dependency
+   boundaries; F5-6 handoff.
+
+## Exit criteria (milestone)
+
+- Scoped, previewed, authenticated deletion of TERMINAL histories per
+  ADR 0010; unresolved operations and recovery artifacts preserved;
+  shared references and workspace-root user data never deleted.
+- Durable cleanup intent; bounded retry; restart and partial-failure
+  recovery verified; metrics reconcile after deletion (UNKNOWN/PARTIAL
+  contract).
+- Default indefinite retention verified for existing and new projects.
+- Full project gates green (typecheck, lint, format, per-module ≥90%
+  coverage, build, e2e) with actual results recorded per slice.
+- Independent exact-HEAD review recorded per slice; F6 boundaries
+  documented; handoff prepared.
+
+## Resume point
+
+Slice 1 complete (ADR 0010 + this record + pinning test), under Tech Lead
+review. Next: slice 2 (retention settings) once slice 1 is approved.

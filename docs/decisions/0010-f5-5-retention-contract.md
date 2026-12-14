@@ -1,0 +1,186 @@
+# ADR 0010 — F5-5 retention contract: inventory, ownership and deletion boundaries
+
+- Status: accepted (F5-5 slice 1)
+- Date: 2026-12-14
+- Verified at head: `50c2505b762dc2ce60db782ea1b6b2786bd793e9` (F5-4 complete, slices 4–8 reviewer-approved)
+- Scope: this ADR defines the retention contract. It makes NO deletion behavior
+  available (queue slice 1: "This slice makes no deletion behavior available").
+
+## 1. Context
+
+The technical specification ("Metrics and retention") and specification §9
+require: histories retained indefinitely by default (including existing
+projects); configurable project retention settings; deletion of TERMINAL
+histories with an explicit scope preview; unresolved operations and their
+recovery artifacts kept until reconciled; retention applied to events, model
+conversations, proposals and attachments TOGETHER; derived metrics tested
+after deletion; SQLite WAL/backup/deletion behavior documented; sensitive
+data limited to the authenticated user. The F5-0 baseline inventory
+(`docs/dev/f5-0-baseline-inventory.md`) recorded the persistence seams, the
+planned `retention.deletion_started` / `retention.deletion_completed` event
+vocabulary and the G6/G7/G9 gaps. This ADR verifies that baseline against the
+implemented schema at the approved head and fixes the contract F5-5 slices
+2–7 implement against.
+
+## 2. Verified schema inventory (checked at the head above)
+
+Driver: `node:sqlite` (`DatabaseSync`), WAL mode, `PRAGMA foreign_keys = ON`
+per connection, single writer; 27 versioned migrations (v1–v27, registered in
+`src/server/db/migrations-baseline.ts`; the schema marker in `app_meta`
+tracks the latest; the runner keeps its own `schema_migrations` tracking
+table). 32 tables, grouped:
+
+- **Identity/access (app-level, NOT project history):** `accounts`,
+  `credentials`, `sessions`, `provider_settings`. Project-scoped retention
+  deletion never touches these; access stays limited to the authenticated
+  user (existing session/CSRF posture).
+- **Board configuration (survives history deletion):** `projects`, `cards`.
+- **Run history (terminal histories are the deletion target):** `runs`,
+  `run_decisions`, `run_questions`, `plan_revisions`, `proposals`,
+  `proposal_checks`, `proposal_operations`, `attempts`, `operations`,
+  `operation_paths`, `command_approvals`, `command_grant_claims`,
+  `reservations`.
+- **Review/verification history:** `reviews`, `verification_resources`,
+  `reviewer_invocations`, `invocation_usage` (v27),
+  `review_completion_snapshots`, `reviewer_dispatch_bridge`,
+  `reviewer_retry_schedule`, `reviewer_outage_chain_records`, `flow_issues`.
+- **Durable event history:** `events` (append-only; `event_id` UUID + `seq`
+  dedup identity, `causation_id` links, `run_id` attribution, JSON `payload`).
+- **Mechanism tables:** `app_meta` (schema marker), `schema_migrations`
+  (migration tracking), `idempotency_keys` (replay protection).
+
+Event vocabulary implemented at the head (30+ dotted types in
+`src/server/board/events.ts`), including `proposal.assembled`,
+`check.recorded`, `review.recorded`, `review.invocation.{dispatched,
+completed,failed,cancelled,cancelling,uncertain,abandoned}`,
+`review.cycle.cap_reached`, `reviewer.retry.{scheduled,dispatched,settled,
+cancelled,reconciled}`, `reviewer.outage.{chain.recorded,exhausted}`,
+`flow_issue.{opened,resolved}`, `run.created`, board events. The baseline's
+planned `retention.deletion_started` / `retention.deletion_completed` are
+NOT yet emitted — this contract RESERVES them for slice 4 (emitted by the
+deletion executor); `progress_log.updated` stays F5-6's.
+
+## 3. Category map: terminal history → persisted records
+
+| Spec category       | Implementation at the head                                                                                                                                             | Deletion boundary (contract)                                                                                                                                                                                                                                                                |
+| ------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| events              | `events` rows attributed by `run_id`                                                                                                                                   | Delete event rows of DELETED terminal history only; events of unresolved operations, recovery evidence and cross-run causation references survive (section 4).                                                                                                                              |
+| model conversations | **NOT IMPLEMENTED** — no conversation storage exists anywhere in `src/` (verified by search)                                                                           | Nothing to delete; the contract records the category as absent. If a conversation store is ever added, it MUST extend this ADR before deletion touches it (queue slice 5 protects F6-owned categories the same way).                                                                        |
+| proposals           | `proposals`, `plan_revisions`, `proposal_checks`, `proposal_operations` + proposal-content objects (below)                                                             | Delete with the terminal run's history; digest references from UNRESOLVED operations survive.                                                                                                                                                                                               |
+| attachments         | **NOT IMPLEMENTED** — no attachment storage exists in `src/` (verified by search)                                                                                      | Same treatment as conversations: absent, recorded, not invented.                                                                                                                                                                                                                            |
+| invocations         | `reviewer_invocations`, `invocation_usage`, `probe_evidence` column, `reviewer_dispatch_bridge`, `review_completion_snapshots`                                         | Terminal invocations of deleted history are deletable; DISPATCHED/UNCERTAIN invocations and their evidence are unresolved operations (section 4) and survive until reconciled.                                                                                                              |
+| derived views       | F5-4 metrics projection + flow-issues view (computed per request from durable state)                                                                                   | Never stored → nothing to delete; they MUST reconcile against retained state after deletion (the slice-8 UNKNOWN/PARTIAL contract already renders absent evidence honestly). Slice 5 tests the reconciliation.                                                                              |
+| shared resources    | content-addressed proposal objects `<privateDataDir>/proposal-content/<sha256>` (`src/server/workspace/content-store.ts`); workspace-root files (`projects.root_path`) | Content-addressed objects are deleted BY REFERENCE only: an object survives while ANY retained operation (unresolved or out-of-scope) references its digest; F6 application state decides the final release. Workspace-root files are USER data, not app history — NEVER in deletion scope. |
+
+## 4. Unresolved operations and recovery artifacts (must survive deletion)
+
+A category may not be deleted while any of its unresolved operations or
+recovery artifacts exist for the affected history — and the ABSENCE of a
+recovery ownership contract is a BLOCKER for deleting that category (queue
+slice 1). Ownership map:
+
+| Category / artifact                                                                                                       | Owner                                    | Recoverable?                       | Deletable while unresolved?                                                               |
+| ------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------- | ---------------------------------- | ----------------------------------------------------------------------------------------- |
+| Non-terminal `runs` (any state ≠ terminal)                                                                                | run lifecycle (F5)                       | yes — restart recovery             | NO (preview excludes them)                                                                |
+| Dispatched/uncertain `reviewer_invocations`, `probe_evidence`, `reviewer_dispatch_bridge`, `service_instance`/`owner_pid` | review dispatch (F5-1/F5-3)              | uncertain — never replayed blindly | NO                                                                                        |
+| `reviewer_retry_schedule` pending waits, `reviewer_outage_chain_records`                                                  | F5-3                                     | yes — reconciliation events        | NO                                                                                        |
+| `reservations`, `operations`, `operation_paths`, `command_approvals`, `command_grant_claims`                              | command safety (F5-1/2) + F6 application | yes — rollback/identity checks     | NO                                                                                        |
+| `idempotency_keys`                                                                                                        | all mutating endpoints                   | replay protection                  | NO while any in-flight operation may replay them                                          |
+| `review_completion_snapshots`                                                                                             | completion evidence (F5-1)               | yes                                | NO for unresolved runs                                                                    |
+| Unreconciled `flow_issues`                                                                                                | F5-2/F5-3                                | yes                                | NO (resolution evidence)                                                                  |
+| Proposal-content objects with retained digests                                                                            | F6 application                           | yes                                | NO while referenced                                                                       |
+| **F6-owned recovery categories** (patch bytes application, changed-base re-review, rollback postimages)                   | **F6 — contract NOT yet available**      | unknown                            | **BLOCKED — protected until the F6 contract exists** (queue slice 5 keeps them protected) |
+
+## 5. Reconciliation of the F5-0 baseline against implemented code
+
+- **G6** ("no durable events for proposals, checks, reviews, invocations,
+  acceptance, cycles or outages") — IMPLEMENTED: the `events` table carries
+  all of the above (vocabulary in section 2); F5-4 reads them.
+- **G7** ("no reviewer-invocation persistence, retry scheduling, fallback
+  dispatch, cancellation") — IMPLEMENTED: `reviewer_invocations`,
+  `reviewer_retry_schedule`, `reviewer_outage_chain_records`,
+  `reviewer_dispatch_bridge`, cancellation events, v27 `invocation_usage`.
+- **G9** ("no retention settings, no scoped deletion, no deletion preview")
+  — STILL OPEN: F5-5 slices 2–6 build them; this slice fixes the contract.
+- Baseline line 368's planned event vocabulary — retained; the two
+  `retention.*` types are RESERVED for slice 4 and must be appended to
+  `EVENT_TYPES` (version 1) when implemented.
+- Baseline line 407 ("Retention preview/deletion fixtures — F5-5") — fixture
+  ownership confirmed: F5-5 owns them (disposable fixtures only; queue
+  slices 3–5).
+
+## 6. Checked test fixtures, transaction and retry requirements
+
+- **Fixtures available to F5-5 tests:** the fake LiteLLM provider
+  (`startLitellmFake`, usage modes incl. `reported-cost`), `DEPS {actor, now}`
+  injection, in-memory and file-backed migrated databases, the live-service
+  e2e pattern (second connection + atomic seed with `busy_timeout` and
+  bounded retry — established in slice 8), the metrics API harness (session
+  cookie + strict-query fixtures). Retention preview/deletion fixtures are
+  F5-5-owned and disposable-only.
+- **Transactions:** all multi-table mutations inside `withWriteTransaction`
+  (BEGIN IMMEDIATE); read assemblies inside `withReadTransaction` (one
+  consistent snapshot); the deletion executor's durable cleanup intent MUST
+  be written inside the SAME transaction as the state change (queue slice 4:
+  "durable cleanup intent must survive a partial failure").
+- **Retries:** bounded retry after interruption for file-backed artifact
+  cleanup (queue slice 5), idempotent by digest/key; `idempotency_keys`
+  guard mutating endpoints; never replay an uncertain external invocation.
+- **Concurrency:** SQLite single writer serializes deletions against live
+  activity; the destructive boundary REVALIDATES authorization, project,
+  scope, staleness (confirmation bound to the previewed scope + current
+  evidence) and unresolved protection at deletion time (queue slice 4);
+  concurrent new activity re-checks eligibility.
+
+## 7. Scope and concurrency constraints
+
+- Deletion is PROJECT-scoped (`projects.id`); cross-project references
+  (shared content objects, app-level tables) are preserved by reference.
+- Only TERMINAL histories are eligible; in-progress/unresolved work is
+  excluded by the preview (slice 3) and re-excluded at the boundary (slice 4).
+- Default retention is INDEFINITE, including existing projects (settings
+  default to retain; slice 2).
+- Backups/WAL: deletion does not erase prior backups or WAL frames — erasure
+  claims are bounded in slice 7's documentation (verified evidence only).
+
+## 8. Material choices
+
+1. **Conversations/attachments recorded as ABSENT** — the spec names them,
+   the implementation has no such storage; inventing storage or pretending
+   deletion coverage would violate the evidence-only principle. The contract
+   pins their absence with a test (section 9) so adding them forces a
+   contract update.
+2. **Content-addressed objects: reference-counted deletion**, never
+   directory-wide sweeps.
+3. **Workspace-root files are out of scope** — user data, not app history.
+4. **F6-owned categories are protected** until the F6 recovery contract
+   exists (mirrors queue slice 5's rule).
+5. **Derived views are never stored** — post-deletion correctness is proven
+   by metrics reconciliation tests against retained state, using the
+   existing UNKNOWN/PARTIAL rendering contract.
+6. **`retention.deletion_started`/`retention.deletion_completed` reserved**
+   for slice 4, appended to `EVENT_TYPES` at version 1 when implemented.
+
+## 9. Pinned facts (regression test)
+
+`tests/unit/retention-inventory.test.ts` pins the schema facts this contract
+depends on: the 32-table inventory, schema marker v27, FK enforcement, the
+`invocation_usage`→`reviewer_invocations` FK, the `events` attribution
+columns, the retry-schedule/outage-chain tables, and the ABSENCE of
+conversation/attachment storage. If a future slice adds those categories,
+the test fails and the contract must be extended deliberately.
+
+## 10. Slice-1 exit criteria (met by this ADR + task record + pinning test)
+
+- [x] Actual schema, migrations, storage adapters and F5-4 read models
+      verified at the approved head (sections 2–3).
+- [x] Terminal histories mapped to events, conversations, proposal data,
+      attachments, invocations, derived views and shared resources (section 3).
+- [x] Unresolved operations, recovery artifacts, provenance and
+      must-survive records identified with ownership (section 4).
+- [x] Baseline reconciled against implemented code (section 5).
+- [x] Checked schema/fixtures, transaction/retry requirements, scope/
+      concurrency constraints and material choices recorded (sections 6–8).
+- [x] Tracked F5-5 task record established with exit criteria
+      (`docs/dev/f5-5-retention-deletion.md`).
+- [x] No deletion behavior made available.
