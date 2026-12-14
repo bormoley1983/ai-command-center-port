@@ -1,0 +1,147 @@
+/**
+ * F5-4 slice 4 — pure cost aggregation by currency.
+ *
+ * Covered: per-currency sums with known/unknown counts, multiple
+ * currencies, missing usage, missing prices, invalid cost values,
+ * invalid currency codes, mixed known/unknown records, deterministic
+ * ordering, and the empty input. UNKNOWN is never presented as zero.
+ */
+import { describe, expect, it } from 'vitest';
+import {
+  aggregateCosts,
+  isKnownCostRecord,
+  type CostRecord,
+} from '../../src/server/metrics/costs.js';
+
+function known(currency: string, cost: number): CostRecord {
+  return { status: 'reported', cost, currency };
+}
+function missingUsage(): CostRecord {
+  return { status: 'missing', cost: null, currency: null };
+}
+function invalidCost(): CostRecord {
+  return { status: 'invalid-cost', cost: null, currency: null };
+}
+function invalidCurrency(): CostRecord {
+  return { status: 'invalid-currency', cost: 1.5, currency: 'usd' };
+}
+
+describe('isKnownCostRecord', () => {
+  it('a reported record with a finite non-negative cost and a valid code is known', () => {
+    expect(isKnownCostRecord(known('USD', 2.5))).toBe(true);
+  });
+
+  it('zero cost is a known value (not unknown)', () => {
+    expect(isKnownCostRecord(known('EUR', 0))).toBe(true);
+  });
+
+  it('missing usage, invalid cost and invalid currency are NOT known', () => {
+    expect(isKnownCostRecord(missingUsage())).toBe(false);
+    expect(isKnownCostRecord(invalidCost())).toBe(false);
+    expect(isKnownCostRecord(invalidCurrency())).toBe(false);
+  });
+
+  it('defensively refuses bad values even when status claims reported', () => {
+    expect(isKnownCostRecord({ status: 'reported', cost: -1, currency: 'USD' })).toBe(false);
+    expect(isKnownCostRecord({ status: 'reported', cost: Number.NaN, currency: 'USD' })).toBe(
+      false,
+    );
+    expect(
+      isKnownCostRecord({ status: 'reported', cost: Number.POSITIVE_INFINITY, currency: 'USD' }),
+    ).toBe(false);
+    expect(isKnownCostRecord({ status: 'reported', cost: 1, currency: 'usd' })).toBe(false);
+    expect(isKnownCostRecord({ status: 'reported', cost: 1, currency: 'US' })).toBe(false);
+    expect(isKnownCostRecord({ status: 'reported', cost: null, currency: 'USD' })).toBe(false);
+    expect(isKnownCostRecord({ status: 'reported', cost: 1, currency: null })).toBe(false);
+  });
+});
+
+describe('aggregateCosts', () => {
+  it('sums separately BY CURRENCY with known/unknown counts', () => {
+    const result = aggregateCosts([known('USD', 1.5), known('USD', 2.25), known('EUR', 4)]);
+    expect(result.currencies).toEqual([
+      { currency: 'EUR', total: 4, knownCount: 1, unknownCount: 0 },
+      { currency: 'USD', total: 3.75, knownCount: 2, unknownCount: 0 },
+    ]);
+    expect(result.knownCount).toBe(3);
+    expect(result.unknownCount).toBe(0);
+  });
+
+  it('unknown records (missing usage / invalid cost / invalid currency) are counted, never zero-as-fact', () => {
+    const result = aggregateCosts([missingUsage(), invalidCost(), invalidCurrency()]);
+    expect(result.currencies).toEqual([]);
+    expect(result.knownCount).toBe(0);
+    expect(result.unknownCount).toBe(3);
+  });
+
+  it('an unknown cost with a valid currency attributes the unknown to that currency', () => {
+    const result = aggregateCosts([
+      known('USD', 2),
+      { status: 'invalid-cost', cost: null, currency: 'USD' },
+    ]);
+    expect(result.currencies).toEqual([
+      { currency: 'USD', total: 2, knownCount: 1, unknownCount: 1 },
+    ]);
+    expect(result.unknownCount).toBe(1);
+  });
+
+  it('missing usage has no currency and stays global-unknown only', () => {
+    const result = aggregateCosts([known('EUR', 1), missingUsage()]);
+    expect(result.currencies).toEqual([
+      { currency: 'EUR', total: 1, knownCount: 1, unknownCount: 0 },
+    ]);
+    expect(result.unknownCount).toBe(1);
+  });
+
+  it('invalid currency is unattributable — unknown without a currency bucket', () => {
+    const result = aggregateCosts([invalidCurrency()]);
+    expect(result.currencies).toEqual([]);
+    expect(result.unknownCount).toBe(1);
+  });
+
+  it('mixed known and unknown across multiple currencies', () => {
+    const result = aggregateCosts([
+      known('USD', 1),
+      known('USD', 2),
+      known('EUR', 3),
+      known('EUR', 4),
+      missingUsage(),
+      { status: 'invalid-cost', cost: null, currency: 'USD' }, // USD, cost unknown
+      { status: 'invalid-cost', cost: null, currency: 'EUR' }, // EUR, cost unknown
+      invalidCurrency(), // cost 1.5 but currency not attributable
+      known('ILS', 0), // zero cost is known
+    ]);
+    expect(result.currencies).toEqual([
+      { currency: 'EUR', total: 7, knownCount: 2, unknownCount: 1 },
+      { currency: 'ILS', total: 0, knownCount: 1, unknownCount: 0 },
+      { currency: 'USD', total: 3, knownCount: 2, unknownCount: 1 },
+    ]);
+    expect(result.knownCount).toBe(5);
+    expect(result.unknownCount).toBe(4);
+  });
+
+  it('an empty input aggregates to empty with zero counts', () => {
+    expect(aggregateCosts([])).toEqual({ currencies: [], knownCount: 0, unknownCount: 0 });
+  });
+
+  it('currency buckets are sorted for deterministic output', () => {
+    const result = aggregateCosts([
+      known('USD', 1),
+      known('AAA', 1),
+      known('ZZZ', 1),
+      known('MMM', 1),
+    ]);
+    expect(result.currencies.map((c) => c.currency)).toEqual(['AAA', 'MMM', 'USD', 'ZZZ']);
+  });
+
+  it('defensive: a reported record with a bad cost value counts as unknown in its currency', () => {
+    const result = aggregateCosts([
+      { status: 'reported', cost: -5, currency: 'USD' },
+      { status: 'reported', cost: Number.NaN, currency: 'USD' },
+    ]);
+    expect(result.currencies).toEqual([
+      { currency: 'USD', total: 0, knownCount: 0, unknownCount: 2 },
+    ]);
+    expect(result.unknownCount).toBe(2);
+  });
+});

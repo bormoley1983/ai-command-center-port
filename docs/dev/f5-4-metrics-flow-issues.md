@@ -1,7 +1,8 @@
 # F5-4 — Metrics and flow issues (task record)
 
-Status: IN PROGRESS — slices 1–3 COMPLETE (ADR 0009; the interval/active-time
-model; the deduplicated event counter); slices 4–8 pending. The deliverable is
+Status: IN PROGRESS — slices 1–4 COMPLETE (ADR 0009; the interval/active-time
+model; the deduplicated event counter; the per-currency cost aggregation);
+slices 5–8 pending. The deliverable is
 larger than a single session's budget; this record is the running work order.
 The decomposition below is the plan; each slice is atomic and lands WITH its
 tests (the per-module 90% coverage gate blocks committing an untested module).
@@ -94,10 +95,18 @@ committed head.
    mapping is documented in the module (never a silent guess). Mutation-checked
    (breaking the dedup fails 2 tests). Tests: dedup, replays, multiple sources,
    an interrupted chain, malformed/missing payloads, empty input.
-4. **Cost aggregation** (pure module). Sum separately BY CURRENCY with
-   known/unknown counts; `missing` usage and `invalid-cost`/`invalid-currency`
-   prices surface as UNKNOWN (never zero-as-fact). Tests: multiple currencies,
-   missing tokens/prices, invalid currency, known/unknown mixing.
+4. **Cost aggregation** (pure module). DONE —
+   `src/server/metrics/costs.ts` (+ `tests/unit/metrics-costs.test.ts`,
+   13 tests): `aggregateCosts` sums known costs separately BY CURRENCY with
+   per-currency known/unknown counts plus global known/unknown totals;
+   `isKnownCostRecord` re-validates cost/currency defensively (a `reported`
+   record with a negative/NaN/Infinity cost or a malformed code is unknown,
+   never trusted). `missing` usage, `invalid-cost` and `invalid-currency`
+   surface as UNKNOWN (never zero-as-fact); an unknown cost with a valid
+   currency attributes to that currency's bucket, an unattributable one
+   stays global-unknown only. Buckets sorted by code (deterministic).
+   Tests: multiple currencies, missing usage/prices, invalid cost/currency,
+   mixed known/unknown, zero cost known, empty input, defensive bad values.
 5. **Metrics projection** (task/project/global views). Assemble slices 2–4
    into task, project and cross-project projections from durable state/events.
    Tests: totals reconcile at all levels and after restart; deterministic
@@ -120,16 +129,18 @@ the F5-2/F5-3 events as they stand at the F5-3 approved head (`ef16c8b`).
 
 ## Resume point
 
-Slices 1–3 are COMPLETE: ADR 0009 (the interval-model decision), the
-interval/active-time model (`src/server/metrics/intervals.ts`) and the
-deduplicated event counter (`src/server/metrics/event-counts.ts`) — each an
-atomic, tested, pushed commit with the battery green. The next concrete step is
-slice 4: cost aggregation (per-currency sums, missing/invalid usage and prices
-surfaced as UNKNOWN — never zero-as-fact), then slice 5 (the task/project/global
-projection). Work continues on the F5-3 approved head's branch
-(`feat/f5-0-baseline-contracts`, PR #19) per the operator directive (F5 subtasks
-continue on the SAME branch/MR; no intermediate merge before the F5-7
-integration stage).
+Slices 1–4 are COMPLETE: ADR 0009 (the interval-model decision), the
+interval/active-time model (`src/server/metrics/intervals.ts`), the
+deduplicated event counter (`src/server/metrics/event-counts.ts`) and the
+per-currency cost aggregation (`src/server/metrics/costs.ts`) — each an
+atomic, tested commit with the battery green. The slice-4 commit is under
+Tech Lead review (reviewer t20). The next concrete step after the slice-4
+verdict is slice 5: the task/project/global metrics projection (assemble
+slices 2–4 from durable state/events; totals reconcile at all levels and
+after restart). Work continues on the F5-3 approved head's branch
+(`feat/f5-0-baseline-contracts`, PR #19) per the operator directive (F5
+subtasks continue on the SAME branch/MR; no intermediate merge before the
+F5-7 integration stage).
 
 Budget note: F5-4 is a multi-session-scale milestone. The operator authorized
 continuing in-session; slices land incrementally as atomic, tested commits (the
