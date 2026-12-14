@@ -78,12 +78,14 @@ committed head.
    mapping beside the lifecycle; elapsed/active/partial rules; outage-backoff
    exclusion via the retry schedule; the pre-F5-1 gap surfaced as unknown/
    partial (never fabricated); dedup by `event_id`. (Docs; no code.)
-2. **Interval / active-time computation** (pure module). Given persisted
-   phase intervals, compute elapsed time (creation → terminal/now) and active
-   time (nonoverlapping sum, excluding waits/queues/outage backoff) and mark
-   interrupted-without-end intervals PARTIAL. Tests: duplicate/overlapping
-   intervals, an interrupted interval without an end, missing ends, zero-length
-   and inverted windows, exclusion of user-wait/queue/backoff time.
+2. **Interval / active-time computation. DONE** —
+   `src/server/metrics/intervals.ts` (+ `tests/unit/metrics-intervals.test.ts`,
+   17 tests): the state→phase/activity mapping (exhaustive over `RunState`),
+   `derivePhaseIntervals` (contiguous, nonoverlapping, open final interval) and
+   `computeRunTimeMetrics` (elapsed bounded at the terminal transition / an
+   interrupted end / now; active time summing ACTIVE phases with overlaps merged
+   — never double-counted; waits/queues/blockers excluded; open/interrupted
+   intervals PARTIAL, a terminal run NOT partial). Mutation-checked.
 3. **Deduplicated event counting** (pure module). Count cycles, handoffs and
    retries from deduplicated events (`event_id`). Tests: duplicate events,
    events from multiple sources, an interrupted chain.
