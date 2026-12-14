@@ -48,12 +48,16 @@
  * - a resolution WITHOUT identity falls back to the earliest unmatched
  *   open row (deterministic under the canonical processing order).
  * - FALLBACK PRECEDENCE: a fallback candidate must PRECEDE the
- *   resolution in durable canonical (occurredAt, eventId) sequence — a
- *   resolution can only close an issue that opened BEFORE it (an older
- *   resolution never attaches to a later-opened issue; ties are
- *   conservative: an open whose eventId does not canonically precede
- *   the resolution's is not a candidate). Exact-ID pairing is
- *   identity evidence and is not precedence-bound.
+ *   resolution in the DURABLE sequence — a resolution can only close an
+ *   issue that opened BEFORE it (an older resolution never attaches to
+ *   a later-opened issue). Precedence uses the durable event `seq` when
+ *   BOTH events carry it (the authoritative chronology); event IDs are
+ *   UUID identities without chronology and never settle a tie by
+ *   themselves. WITHOUT sequence evidence the rule is conservative:
+ *   only a STRICTLY earlier `occurredAt` qualifies — a timestamp tie is
+ *   refused (the resolution stays an orphan) rather than fabricating
+ *   precedence. Exact-ID pairing is identity evidence and is not
+ *   precedence-bound (same-timestamp exact pairs still pair).
  *
  * ARRIVAL-ORDER INDEPENDENCE: events are processed in a canonical
  * (occurredAt, eventId) order — and in TWO passes (all `opened` events
@@ -79,6 +83,13 @@ export interface FlowIssueEventInput {
   runId: string;
   /** ISO timestamp (the event's `occurred_at`). */
   occurredAt: string;
+  /**
+   * The durable event sequence (the events table's `seq`), when the
+   * caller supplies it. Sequence is the authoritative chronology for
+   * fallback precedence; event IDs are UUID identities WITHOUT
+   * chronology and never settle a tie on their own.
+   */
+  seq?: number;
   /** The parsed event payload (shape varies by type). */
   payload?: unknown;
 }
@@ -119,32 +130,34 @@ interface MutableRow {
    */
   sortKey: string;
   /**
-   * The CREATING event's id (opened event for open rows) — with
-   * `sortKey` (its timestamp) this is the row's durable canonical
-   * position, used for fallback precedence. Internal bookkeeping;
-   * stripped from the output rows.
+   * The CREATING event's durable sequence (`seq`), or null when the
+   * caller did not supply one — the authoritative chronology for
+   * fallback precedence. Internal bookkeeping; stripped from the output
+   * rows.
    */
-  createdByEvent: string;
+  seq: number | null;
   /** Pairing bookkeeping (not part of the output row). */
   resolvedByEvent?: string;
 }
 
+function safeSeq(value: unknown): number | null {
+  return typeof value === 'number' && Number.isSafeInteger(value) ? value : null;
+}
+
 /**
- * Durable canonical precedence: does the row (opened event) strictly
- * precede the resolution event in (occurredAt, eventId) sequence? A
- * fallback may only close a row that PRECEDES the resolution — an older
- * resolution never attaches to a later-opened issue (ties are
- * conservative: equal timestamps require the open's eventId to precede
- * the resolution's).
+ * Durable precedence: does the row (opened event) precede the resolution
+ * event? With sequence evidence on BOTH events the durable `seq` is
+ * authoritative. Without it the rule is conservative: only a STRICTLY
+ * earlier `occurredAt` qualifies — a timestamp tie is refused (event
+ * IDs are UUID identities without chronology and never settle a tie).
  */
-function precedes(
-  row: Pick<MutableRow, 'sortKey' | 'createdByEvent'>,
-  event: FlowIssueEventInput,
-): boolean {
-  if (row.sortKey !== event.occurredAt) {
-    return row.sortKey < event.occurredAt;
+function precedes(row: Pick<MutableRow, 'sortKey' | 'seq'>, event: FlowIssueEventInput): boolean {
+  const rowSeq = row.seq;
+  const eventSeq = safeSeq(event.seq);
+  if (rowSeq !== null && eventSeq !== null) {
+    return rowSeq < eventSeq;
   }
-  return row.createdByEvent < event.eventId;
+  return row.sortKey < event.occurredAt;
 }
 
 function stringOr(value: unknown): string | null {
@@ -258,7 +271,7 @@ export function buildFlowIssueView(
       resolution: null,
       reason: evidence.reason,
       sortKey: event.occurredAt,
-      createdByEvent: event.eventId,
+      seq: safeSeq(event.seq),
     });
   }
   // PASS 2 — every `resolved` event pairs with an open row of the same
@@ -322,7 +335,7 @@ export function buildFlowIssueView(
         resolution: evidence.resolution,
         reason: null,
         sortKey: event.occurredAt,
-        createdByEvent: event.eventId,
+        seq: safeSeq(event.seq),
         resolvedByEvent: event.eventId,
       });
       continue;
@@ -351,11 +364,6 @@ export function buildFlowIssueView(
     return aId < bId ? -1 : aId > bId ? 1 : 0;
   });
   return sorted.map(
-    ({
-      sortKey: _sortKey,
-      createdByEvent: _createdByEvent,
-      resolvedByEvent: _resolvedByEvent,
-      ...row
-    }) => row,
+    ({ sortKey: _sortKey, seq: _seq, resolvedByEvent: _resolvedByEvent, ...row }) => row,
   );
 }

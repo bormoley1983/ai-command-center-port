@@ -1,9 +1,9 @@
 # F5-4 — Metrics and flow issues (task record)
 
 Status: IN PROGRESS — slices 1–6 COMPLETE (slices 4–5 REVIEWER-APPROVED at
-e721aaf / 2415f23); slice 6 (the flow-issues view) implemented, rounds 1–2
-review (3xP2 + 1xP2) remediated, fix under Tech Lead re-review; slices 7–8
-pending. The deliverable is
+e721aaf / 2415f23); slice 6 (the flow-issues view) implemented, rounds 1–3
+review (3xP2 + 1xP2 + 1xP2) remediated, fix under Tech Lead re-review;
+slices 7–8 pending. The deliverable is
 larger than a single session's budget; this record is the running work order.
 The decomposition below is the plan; each slice is atomic and lands WITH its
 tests (the per-module 90% coverage gate blocks committing an untested module).
@@ -159,7 +159,7 @@ committed head.
      different projects, both orders).
 6. **Flow-issues view.** DONE —
    `src/server/metrics/flow-issues.ts` (+ `tests/unit/metrics-flow-issues.test.ts`,
-   31 tests): `buildFlowIssueView` assembles the report (run, type, opened
+   34 tests): `buildFlowIssueView` assembles the report (run, type, opened
    time, status, resolution) from the durable `flow_issue.opened`/`resolved`
    events. EVIDENCE-ONLY: a row exists only if an event exists; missing
    reason/resolution/identity stay null (never fabricated); an orphan
@@ -184,8 +184,13 @@ committed head.
    back to the earliest unmatched open row. FALLBACK PRECEDENCE: fallback
    candidates must PRECEDE the resolution in durable canonical (occurredAt,
    eventId) sequence — an older resolution never attaches to a
-   later-opened issue (ties conservative); exact-ID pairing is identity
-   evidence and is not precedence-bound. ARRIVAL-ORDER
+   later-opened issue). Precedence uses the durable event `seq` when BOTH
+   events carry it (authoritative chronology — event IDs are UUID
+   identities without chronology and never settle a tie); WITHOUT
+   sequence evidence only a STRICTLY earlier `occurredAt` qualifies (a
+   timestamp tie is refused — the resolution stays an orphan — rather
+   than fabricating precedence). Exact-ID pairing is identity evidence
+   and is not precedence-bound (same-timestamp exact pairs still pair). ARRIVAL-ORDER
    INDEPENDENCE: events process in canonical (occurredAt, eventId) order
    in TWO passes (opens first, then resolutions), so pairing never
    depends on input order — tied timestamps included. Rows sorted
@@ -197,7 +202,9 @@ committed head.
    exact pairing, known-id mismatch -> orphan, identity adoption,
    [resolve,open] + tied-timestamp pairing, orphan ordering, fallback
    precedence (older resolution stays orphan, later issue stays open,
-   both orders; legitimate earlier-open pairing kept), malformed
+   both orders; legitimate earlier-open pairing kept), timestamp ties
+   (no-seq refusal; seq-authoritative later-seq refusal; seq-enabled
+   same-millisecond adoption in both fallback branches), malformed
    resolved payloads, unrelated events, empty input.
 7. **Filters + routes.** Project/time/model/outcome filters over the
    projections; API routes (session guard, CSRF, idempotency where mutating;
@@ -231,11 +238,13 @@ remediated and re-reviewed). Slice 6 (the flow-issues view,
 `src/server/metrics/flow-issues.ts`) is implemented with its tests and the
 battery green; round-1 review (3xP2: numeric issue identity dropped,
 known-id mismatch closing the wrong issue, arrival-order-dependent
-pairing) and round-2 review (1xP2: fallback could attach an older
-resolution to a later-opened issue) are remediated — fallback candidates
-are now bounded to openings preceding the resolution in durable canonical
-sequence — and the fix commit is under Tech Lead re-review (reviewer
-t20). The next concrete step after the slice-6 verdict is
+pairing), round-2 review (1xP2: fallback could attach an older
+resolution to a later-opened issue) and round-3 review (1xP2: UUID
+eventId tie-break has no chronology and can fabricate precedence on
+same-millisecond ties) are remediated — fallback precedence now uses
+the durable event `seq` when evidenced and refuses timestamp ties
+without sequence evidence — and the fix commit is under Tech Lead
+re-review (reviewer t20). The next concrete step after the slice-6 verdict is
 slice 7: filters + routes
 (project/time/model/outcome filters over the projections; API routes with
 session guard, CSRF and idempotency). Work continues on the F5-3 approved

@@ -426,6 +426,113 @@ describe('buildFlowIssueView — fallback precedence (a resolution never closes 
     expect(stillOpen).toMatchObject({ status: 'open', openedAt: T2 });
   });
 
+  it('a timestamp tie WITHOUT sequence evidence refuses fallback (UUID eventId order is not chronology)', () => {
+    // Same millisecond: resolution eventId 'z' sorts AFTER opening
+    // eventId 'a' — the old eventId tie-break treated 'a' as preceding
+    // and fabricated precedence. Without durable seq evidence a tie is
+    // refused: orphan resolution + still-open issue, both input orders.
+    const res: FlowIssueEventInput = {
+      eventId: 'z',
+      type: 'flow_issue.resolved',
+      runId: 'run-1',
+      occurredAt: T1,
+      payload: {
+        runId: 'run-1',
+        type: 'reviewer_outage',
+        status: 'resolved',
+        resolution: 'legacy',
+      },
+    };
+    const open: FlowIssueEventInput = {
+      eventId: 'a',
+      type: 'flow_issue.opened',
+      runId: 'run-1',
+      occurredAt: T1,
+      payload: { runId: 'run-1', type: 'reviewer_outage', status: 'open' },
+    };
+    const forward = buildFlowIssueView([res, open], T3);
+    const reversed = buildFlowIssueView([open, res], T3);
+    expect(forward).toEqual(reversed);
+    expect(forward).toHaveLength(2);
+    expect(forward.find((r) => r.status === 'resolved')).toMatchObject({ openedAt: null });
+    expect(forward.find((r) => r.status === 'open')).toMatchObject({ openedAt: T1 });
+  });
+
+  it('durable seq is authoritative for tied timestamps: a LATER seq never closes an EARLIER resolution', () => {
+    // Same millisecond; the events table's seq says the opening (11)
+    // came AFTER the resolution (10) — fallback must refuse even though
+    // eventId 'a' < 'z'.
+    const res: FlowIssueEventInput = {
+      eventId: 'z',
+      seq: 10,
+      type: 'flow_issue.resolved',
+      runId: 'run-1',
+      occurredAt: T1,
+      payload: {
+        runId: 'run-1',
+        type: 'reviewer_outage',
+        status: 'resolved',
+        resolution: 'legacy',
+      },
+    };
+    const open: FlowIssueEventInput = {
+      eventId: 'a',
+      seq: 11,
+      type: 'flow_issue.opened',
+      runId: 'run-1',
+      occurredAt: T1,
+      payload: { runId: 'run-1', type: 'reviewer_outage', status: 'open' },
+    };
+    const forward = buildFlowIssueView([res, open], T3);
+    const reversed = buildFlowIssueView([open, res], T3);
+    expect(forward).toEqual(reversed);
+    expect(forward).toHaveLength(2);
+    expect(forward.find((r) => r.status === 'resolved')).toMatchObject({ openedAt: null });
+    expect(forward.find((r) => r.status === 'open')).toMatchObject({ openedAt: T1 });
+  });
+
+  it('durable seq ENABLES same-millisecond fallback when the opening genuinely precedes (both branches)', () => {
+    // no-id branch: open seq 10 PRECEDES resolution seq 11 (same ms) ->
+    // the unambiguous identity-less fallback adopts it.
+    const openEarly: FlowIssueEventInput = {
+      eventId: 'a',
+      seq: 10,
+      type: 'flow_issue.opened',
+      runId: 'run-1',
+      occurredAt: T1,
+      payload: { runId: 'run-1', type: 'reviewer_outage', status: 'open' },
+    };
+    const resLater: FlowIssueEventInput = {
+      eventId: 'z',
+      seq: 11,
+      type: 'flow_issue.resolved',
+      runId: 'run-1',
+      occurredAt: T1,
+      payload: { runId: 'run-1', type: 'reviewer_outage', status: 'resolved', resolution: 'ok' },
+    };
+    const rows = buildFlowIssueView([resLater, openEarly], T3);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ status: 'resolved', resolution: 'ok' });
+    // known-id branch: same seq evidence adopts a known-id resolution.
+    const resKnown: FlowIssueEventInput = {
+      eventId: 'z2',
+      seq: 11,
+      type: 'flow_issue.resolved',
+      runId: 'run-1',
+      occurredAt: T1,
+      payload: {
+        runId: 'run-1',
+        flowIssueId: 'fi-seq',
+        type: 'reviewer_outage',
+        status: 'resolved',
+        resolution: 'ok2',
+      },
+    };
+    const rows2 = buildFlowIssueView([resKnown, openEarly], T3);
+    expect(rows2).toHaveLength(1);
+    expect(rows2[0]).toMatchObject({ status: 'resolved', issueId: 'fi-seq' });
+  });
+
   it('the precedence rule keeps legitimate pairing: earlier opens still close (identity adoption + earliest-open)', () => {
     // Identity-less open at T1 PRECEDES the known-id resolution at T2 ->
     // the unambiguous identity-less fallback still adopts it.
