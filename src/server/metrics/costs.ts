@@ -29,14 +29,17 @@
  *
  * Total representation (never zero-as-fact, always JSON-serializable):
  * - `total` is `null` (explicit UNKNOWN/unavailable) when the bucket has
- *   NO known cost, or when the finite sum overflows (e.g. two
- *   `Number.MAX_VALUE` costs sum to Infinity, which JSON would silently
- *   serialize as null); the structured counts still describe the records.
- *   Overflow is STICKY per currency: a later known cost never resurrects
- *   a partial numeric subtotal, and the decision is input-order
- *   independent.
+ *   NO known cost, or when the sum of its known costs overflows (e.g.
+ *   costs whose finite sum exceeds Number.MAX_VALUE, which JSON would
+ *   silently serialize as null); the structured counts still describe the
+ *   records.
  * - `total` is a number (including 0 for a reported zero cost) when at
  *   least one valid cost is known and the sum is finite.
+ * - Availability is ORDER-INDEPENDENT: each currency's known costs are
+ *   summed in a canonical ASCENDING order (the multiset is sorted first),
+ *   so the same set of costs always yields the same total decision no
+ *   matter how the records arrived. Ascending order is also the standard
+ *   choice that minimizes rounding loss.
  */
 
 /** The usage statuses recorded by the provider usage layer (F3). */
@@ -131,14 +134,14 @@ function asKnownCost(record: CostRecord): KnownCostRecord | null {
  */
 export function aggregateCosts(records: readonly CostRecord[]): CostAggregation {
   const buckets = new Map<string, CurrencyCostTotals>();
-  // Sticky per-currency overflow: once a bucket's finite sum overflows,
-  // its total stays explicitly unavailable (null) — a later known cost
-  // must never resurrect a partial numeric subtotal that silently
-  // discards the overflowed records, and the decision must not depend on
-  // input order. The structured counts still describe every record.
-  const overflowed = new Set<string>();
   let knownCount = 0;
   let unknownCount = 0;
+  // Phase 1 — classify every record. Known costs are COLLECTED per
+  // currency (not summed inline): the total decision must depend only on
+  // the cost multiset, never on the arrival order (a sequential sum can
+  // round small addends away after a large one, or overflow on a
+  // different permutation of the same costs).
+  const knownCosts = new Map<string, number[]>();
   const bucketFor = (currency: string): CurrencyCostTotals => {
     let bucket = buckets.get(currency);
     if (bucket === undefined) {
@@ -151,21 +154,12 @@ export function aggregateCosts(records: readonly CostRecord[]): CostAggregation 
     const known = asKnownCost(record);
     if (known !== null) {
       knownCount += 1;
-      const bucket = bucketFor(known.currency);
-      bucket.knownCount += 1;
-      if (overflowed.has(known.currency)) {
-        continue; // sticky: the total stays unavailable
-      }
-      // Overflow policy: individually valid finite costs can still sum to
-      // Infinity; an overflowing aggregate is explicitly unavailable
-      // (null, JSON-serializable) while the counts still describe the
-      // underlying records.
-      const sum = bucket.total === null ? known.cost : bucket.total + known.cost;
-      if (Number.isFinite(sum)) {
-        bucket.total = sum;
+      bucketFor(known.currency).knownCount += 1;
+      const costs = knownCosts.get(known.currency);
+      if (costs === undefined) {
+        knownCosts.set(known.currency, [known.cost]);
       } else {
-        bucket.total = null;
-        overflowed.add(known.currency);
+        costs.push(known.cost);
       }
       continue;
     }
@@ -183,8 +177,25 @@ export function aggregateCosts(records: readonly CostRecord[]): CostAggregation 
       bucketFor(record.currency).unknownCount += 1;
     }
   }
-  const currencies = [...buckets.values()].sort((a, b) =>
-    a.currency < b.currency ? -1 : a.currency > b.currency ? 1 : 0,
-  );
+  // Phase 2 — sum each currency's known costs in canonical ASCENDING
+  // order (order-independent, rounding-minimal). An overflowing sum is an
+  // explicit unavailable total (null, JSON-serializable), never Infinity
+  // and never a numeric zero standing in for an absent aggregate.
+  for (const [currency, costs] of knownCosts) {
+    const bucket = bucketFor(currency); // always exists: known costs created it
+    const sorted = [...costs].sort((a, b) => a - b);
+    let sum = 0;
+    for (const cost of sorted) {
+      sum += cost;
+      if (!Number.isFinite(sum)) {
+        sum = Number.NaN; // overflow: stop early, mark unavailable
+        break;
+      }
+    }
+    bucket.total = Number.isFinite(sum) ? sum : null;
+  }
+  // Buckets are keyed by unique currency codes, so the comparator never
+  // sees equal keys; the sort is deterministic for the same multiset.
+  const currencies = [...buckets.values()].sort((a, b) => (a.currency < b.currency ? -1 : 1));
   return { currencies, knownCount, unknownCount };
 }

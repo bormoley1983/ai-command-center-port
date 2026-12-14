@@ -97,11 +97,14 @@ committed head.
    an interrupted chain, malformed/missing payloads, empty input.
 4. **Cost aggregation** (pure module). DONE —
    `src/server/metrics/costs.ts` (+ `tests/unit/metrics-costs.test.ts`,
-   19 tests): `aggregateCosts` sums known costs separately BY CURRENCY with
+   21 tests): `aggregateCosts` sums known costs separately BY CURRENCY with
    per-currency known/unknown counts plus global known/unknown totals.
    `total` is an explicit `null` (UNKNOWN/unavailable — never zero-as-fact,
-   always JSON-serializable) when a bucket has no known cost or the finite
-   sum overflows; a reported zero cost is a numeric 0. Attribution: a
+   always JSON-serializable) when a bucket has no known cost or the sum of
+   its known costs overflows; a reported zero cost is a numeric 0.
+   Availability is ORDER-INDEPENDENT: each currency's known costs are
+   collected and summed in a canonical ascending order, so the same cost
+   multiset always yields the same total decision. Attribution: a
    COST-side unknown (`invalid-cost`, or `reported` failing cost
    re-validation) with a valid currency attributes to that currency's
    bucket; a currency-side unknown (`missing`/`invalid-currency` status or
@@ -139,7 +142,8 @@ interval/active-time model (`src/server/metrics/intervals.ts`), the
 deduplicated event counter (`src/server/metrics/event-counts.ts`) and the
 per-currency cost aggregation (`src/server/metrics/costs.ts`) — each an
 atomic, tested commit with the battery green. The slice-4 fix commit
-(round-2 P2: sticky per-currency overflow) is under Tech Lead re-review
+(round-3 P2: order-independent overflow availability via a canonical
+ascending-order per-currency sum) is under Tech Lead re-review
 (reviewer t20). The next concrete step after the slice-4
 verdict is slice 5: the task/project/global metrics projection (assemble
 slices 2–4 from durable state/events; totals reconcile at all levels and

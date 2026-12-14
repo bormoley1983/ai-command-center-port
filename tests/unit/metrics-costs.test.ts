@@ -161,6 +161,42 @@ describe('aggregateCosts', () => {
     ]);
   });
 
+  it('overflow availability depends only on the cost MULTISET, not the input order (canonical ascending-order sum)', () => {
+    // Reviewer's permutation: MAX_VALUE + four costs of 2**969. Summed in
+    // input order with MAX_VALUE first, the smaller additions round away
+    // (finite MAX_VALUE); smaller-first the subtotal 2**971 plus MAX_VALUE
+    // overflows. The canonical policy sums each currency's known costs in
+    // ascending order, so both permutations give the SAME explicit
+    // unavailable total and the same counts.
+    const small = 2 ** 969;
+    const maxFirst = aggregateCosts([
+      known('USD', Number.MAX_VALUE),
+      known('USD', small),
+      known('USD', small),
+      known('USD', small),
+      known('USD', small),
+    ]);
+    const smallFirst = aggregateCosts([
+      known('USD', small),
+      known('USD', small),
+      known('USD', small),
+      known('USD', small),
+      known('USD', Number.MAX_VALUE),
+    ]);
+    expect(maxFirst.currencies).toEqual([
+      { currency: 'USD', total: null, knownCount: 5, unknownCount: 0 },
+    ]);
+    expect(maxFirst.knownCount).toBe(5);
+    expect(smallFirst.currencies).toEqual(maxFirst.currencies);
+    expect(smallFirst.knownCount).toBe(5);
+    expect(JSON.parse(JSON.stringify(maxFirst))).toEqual(maxFirst);
+    // A finite multiset is also order-independent and numeric.
+    const a = aggregateCosts([known('EUR', 1), known('EUR', 2), known('EUR', 3)]);
+    const b = aggregateCosts([known('EUR', 3), known('EUR', 1), known('EUR', 2)]);
+    expect(a.currencies).toEqual(b.currencies);
+    expect(a.currencies[0].total).toBe(6);
+  });
+
   it('missing and invalid-currency records stay GLOBAL-unknown even when they carry a syntactically valid code', () => {
     const result = aggregateCosts([
       known('USD', 5),
