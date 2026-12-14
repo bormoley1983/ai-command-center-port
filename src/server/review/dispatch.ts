@@ -123,6 +123,7 @@ import {
   type ReviewerInvocationDeps,
   type ReviewerInvocationRecord,
   type ReviewerInvocationStatus,
+  persistObservedUsage,
 } from './invocations.js';
 import {
   reviewerInvocationConflictError,
@@ -1391,6 +1392,15 @@ export async function dispatchReviewerReview(
   // persisted atomically with the completion below.
   let callUsage:
     { status: 'recorded' | 'missing' | 'invalid'; usage: InvocationUsage | null } | undefined;
+  // Round-2 P2: the invocation CONSUMED the reported usage even when the
+  // review result is refused below — persist the observed verdict on
+  // every refusal path (state-free; the failure/cancellation/uncertainty
+  // rules are unchanged).
+  const persistUsage = (): void => {
+    if (callUsage !== undefined) {
+      persistObservedUsage(app, invocation.id, callUsage, failDeps);
+    }
+  };
   try {
     // The LAST point before the request leaves the service: recheck the
     // claim (a cancellation requested during content building stops the
@@ -1500,12 +1510,14 @@ export async function dispatchReviewerReview(
     // here and the late result is never applied.
     const lapsed = lapsedClaim(app, runId, invocation.id);
     if (lapsed !== undefined) {
+      persistUsage(); // the observed response consumed usage; record it
       return settleLapsed(app, invocation, lapsed, failDeps, { kind: 'response-observed' });
     }
     const liveRun = getRun(app, runId);
     if (liveRun?.state !== 'reviewing') {
       // The run left `reviewing` during the call (e.g. cancellation):
       // never advance it; record the invocation as failed (stale).
+      persistUsage(); // the observed response consumed usage; record it
       const failed = failReviewerInvocation(
         app,
         invocation.id,
@@ -1566,6 +1578,7 @@ export async function dispatchReviewerReview(
       input.targetRouteAlias,
     );
     if (!applyGate.ok) {
+      persistUsage(); // the observed response consumed usage; record it
       const failed = failReviewerInvocation(
         app,
         invocation.id,
@@ -1586,6 +1599,7 @@ export async function dispatchReviewerReview(
     // failure, never a finding).
     const parsed = parseReviewerResponse(content);
     if (!parsed.ok) {
+      persistUsage(); // the observed response consumed usage; record it
       const failed = failReviewerInvocation(
         app,
         invocation.id,
@@ -1608,6 +1622,7 @@ export async function dispatchReviewerReview(
     const ownedCheckIds = new Set(listChecks(app, candidate.id).map((check) => check.id));
     const unknownChecks = response.observedCheckIds.filter((id) => !ownedCheckIds.has(id));
     if (unknownChecks.length > 0) {
+      persistUsage(); // the observed response consumed usage; record it
       const failed = failReviewerInvocation(
         app,
         invocation.id,

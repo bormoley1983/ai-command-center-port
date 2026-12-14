@@ -517,30 +517,50 @@ describe('readMetricsInputs — retry-wait windows from the durable schedule', (
       created: string;
       updated: string;
       settled: string | null;
+      /** The durable dispatch-event time (distinct from `updated` when set). */
+      dispatchedAt?: string;
     },
-  ): void {
-    app
-      .statement(
-        `INSERT INTO reviewer_retry_schedule
-           (run_id, proposal_id, proposal_digest, plan_revision_id, role, attempt_number, phase,
-            route_alias, route_model, route_classification, operator_confirmed_local, settings_revision,
-            next_attempt_at, status, created_at, updated_at, settled_at)
-         VALUES (?, ?, 'digest', ?, ?, 1, 'retry', 'fake-local', 'model-x', 'local', 1, 1, ?, ?, ?, ?, ?)`,
-      )
-      .run(
-        runId,
-        proposalId,
-        revisionId,
-        row.role,
-        Number(Date.parse(row.created)),
-        row.status,
-        row.created,
-        row.updated,
-        row.settled,
-      );
+  ): number {
+    const id = Number(
+      app
+        .statement(
+          `INSERT INTO reviewer_retry_schedule
+             (run_id, proposal_id, proposal_digest, plan_revision_id, role, attempt_number, phase,
+              route_alias, route_model, route_classification, operator_confirmed_local, settings_revision,
+              next_attempt_at, status, created_at, updated_at, settled_at)
+           VALUES (?, ?, 'digest', ?, ?, 1, 'retry', 'fake-local', 'model-x', 'local', 1, 1, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          runId,
+          proposalId,
+          revisionId,
+          row.role,
+          Number(Date.parse(row.created)),
+          row.status,
+          row.created,
+          row.updated,
+          row.settled,
+        ).lastInsertRowid,
+    );
+    if (row.dispatchedAt !== undefined) {
+      // The durable dispatch event keyed by schedule ID (the adapter's
+      // authoritative boundary — NOT the mutable updated_at).
+      app
+        .statement(
+          `INSERT INTO events (event_id, type, version, occurred_at, actor, causation_id, run_id, payload)
+           VALUES (?, 'reviewer.retry.dispatched', 1, ?, 'test-owner', NULL, ?, ?)`,
+        )
+        .run(
+          `ev-disp-${id}`,
+          row.dispatchedAt,
+          runId,
+          JSON.stringify({ runId, scheduleId: id, proposalId }),
+        );
+    }
+    return id;
   }
 
-  it('derives bounded waits: pending OPEN, dispatched bounded at dispatch, cancelled bounded at settle', () => {
+  it('derives bounded waits: pending OPEN, dispatch-event boundary, cancelled-before-dispatch at settle', () => {
     const { projectId, cardId } = insertProjectCard();
     const runId = newRun(cardId, projectId, 'waits run');
     const { proposalId, revisionId } = insertInvocation(runId, projectId, 'inv-w', 'model-x');
@@ -552,13 +572,17 @@ describe('readMetricsInputs — retry-wait windows from the durable schedule', (
       updated: '2026-12-14T09:00:00.000Z',
       settled: null,
     });
+    // Dispatched: the EVENT (09:20) is the boundary — updated_at (09:25,
+    // e.g. the invocation-link write) must NOT move it.
     insertSchedule(runId, proposalId, revisionId, {
       role: 'worker',
       status: 'dispatched',
       created: '2026-12-14T09:10:00.000Z',
-      updated: '2026-12-14T09:20:00.000Z',
+      updated: '2026-12-14T09:25:00.000Z',
       settled: null,
+      dispatchedAt: '2026-12-14T09:20:00.000Z',
     });
+    // Cancelled BEFORE dispatch: bounded at the cancel (settle) boundary.
     insertSchedule(runId, proposalId, revisionId, {
       role: 'reviewer',
       status: 'cancelled',
@@ -571,6 +595,38 @@ describe('readMetricsInputs — retry-wait windows from the durable schedule', (
       { startedAt: '2026-12-14T09:00:00.000Z', endedAt: null },
       { startedAt: '2026-12-14T09:10:00.000Z', endedAt: '2026-12-14T09:20:00.000Z' },
       { startedAt: '2026-12-14T09:30:00.000Z', endedAt: '2026-12-14T09:40:00.000Z' },
+    ]);
+  });
+
+  it('the dispatch boundary is STABLE: settling (and a later updated_at) never moves it', () => {
+    const { projectId, cardId } = insertProjectCard();
+    const runId = newRun(cardId, projectId, 'stable wait');
+    const { proposalId, revisionId } = insertInvocation(runId, projectId, 'inv-s', 'model-x');
+    // created 08:00, dispatched 08:30 (event), later settled 09:00 with a
+    // nonzero provider duration: the retry's 08:30-09:00 execution was
+    // ACTIVE reviewer work — later reads must still exclude only the
+    // original backoff [08:00, 08:30].
+    insertSchedule(runId, proposalId, revisionId, {
+      role: 'worker',
+      status: 'dispatched',
+      created: '2026-12-14T08:00:00.000Z',
+      updated: '2026-12-14T08:30:00.000Z',
+      settled: null,
+      dispatchedAt: '2026-12-14T08:30:00.000Z',
+    });
+    const before = readMetricsInputs(app).find((r) => r.runId === String(runId))!;
+    expect(before.retryWaits).toEqual([
+      { startedAt: '2026-12-14T08:00:00.000Z', endedAt: '2026-12-14T08:30:00.000Z' },
+    ]);
+    // Settle the schedule (status + settled_at + a mutable updated_at).
+    app
+      .statement(
+        "UPDATE reviewer_retry_schedule SET status = 'settled', settled_at = '2026-12-14T09:00:00.000Z', updated_at = '2026-12-14T09:00:00.000Z' WHERE run_id = ?",
+      )
+      .run(runId);
+    const after = readMetricsInputs(app).find((r) => r.runId === String(runId))!;
+    expect(after.retryWaits).toEqual([
+      { startedAt: '2026-12-14T08:00:00.000Z', endedAt: '2026-12-14T08:30:00.000Z' },
     ]);
   });
 });

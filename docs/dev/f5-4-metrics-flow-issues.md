@@ -1,8 +1,9 @@
 # F5-4 — Metrics and flow issues (task record)
 
 Status: IN PROGRESS — slices 1–7 COMPLETE (slices 4–6 REVIEWER-APPROVED at
-e721aaf / 2415f23 / 54a66ff); slice 7 (filters + routes) round-1 review
-(3xP2 + 1xP3) remediated, fix under Tech Lead re-review; slice 8 pending. The deliverable is
+e721aaf / 2415f23 / 54a66ff); slice 7 (filters + routes) rounds 1–2 review
+(3xP2 + 1xP3, then 2xP2) remediated, fix under Tech Lead re-review;
+slice 8 pending. The deliverable is
 larger than a single session's budget; this record is the running work order.
 The decomposition below is the plan; each slice is atomic and lands WITH its
 tests (the per-module 90% coverage gate blocks committing an untested module).
@@ -238,7 +239,16 @@ committed head.
      projection re-derived per request (nothing cached); registered in
      index.ts behind the auth db.
    - Round-1 review remediation (request f0b3d149, 3xP2 + 1xP3):
-     * P2-2 usage persistence: migration v27 `invocation_usage`
+     * P2-2 usage persistence (round-2 extended): the validated verdict
+       is persisted on EVERY observed-response refusal path — invalid
+       reviewer content, invalid evidence, settings-drift refusal, a
+       lapsed claim and a stale-run late response all keep the consumed
+       usage via `persistObservedUsage` (INSERT OR IGNORE, state-free;
+       failure/cancellation/uncertainty rules unchanged). A real
+       fake-provider dispatch with invalid content + valid usage
+       (reported-cost mode) proves the recorded verdict flows through to
+       known currency/token totals counted exactly once via the API.
+       Migration v27 `invocation_usage`
        (invocation_id PK, status recorded|missing|invalid, validated
        token/price fields, recorded_at); `completeReviewerInvocation`
        persists the role call's VALIDATED usage verdict atomically with
@@ -249,14 +259,19 @@ committed head.
        zero-as-fact). Known currency/token totals now flow through the
        API; survive a database reopen (tested); invalid evidence is
        stored AS the invalid verdict (fields null).
-     * P2-1 retry waits: the adapter derives bounded `retryWaits` from
-       the durable `reviewer_retry_schedule` lifecycle — pending
-       schedules are OPEN windows (exclude review active time up to now),
-       dispatched bounded at the dispatch moment (`updated_at`),
-       settled/expired/cancelled at `settled_at` (ADR 0009 rule 4: review
-       phase only). No durable interruption evidence exists, so open runs
-       keep the partial/unknown treatment (documented; F6 recovery events
-       will carry interruption evidence when they land).
+     * P2-1 retry waits (round-2 corrected): the adapter derives bounded
+       `retryWaits` from the durable `reviewer_retry_schedule` lifecycle.
+       The DISPATCH boundary is the durable `reviewer.retry.dispatched`
+       event keyed by schedule ID (round-2 P2: `updated_at` is mutable —
+       the invocation-link write moves it — and a settle boundary would
+       swallow the retry's ACTIVE execution time): dispatched schedules
+       are bounded at the dispatch event; pending schedules are OPEN
+       windows (exclude review active time up to now); schedules ended
+       before dispatch (cancelled/expired/settled with no dispatch event)
+       bound at `settled_at`. ADR 0009 rule 4 (review phase only). No
+       durable interruption evidence exists, so open runs keep the
+       partial/unknown treatment (documented; F6 recovery events will
+       carry interruption evidence when they land).
      * P2-3 snapshot coherence: all evidence reads (runs, events,
        invocations, usage, schedules) run inside ONE `withReadTransaction`
        (new deferred-BEGIN/COMMIT helper, depth-tracked, joins an outer

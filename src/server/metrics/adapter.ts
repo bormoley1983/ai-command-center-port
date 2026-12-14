@@ -124,6 +124,7 @@ function usageFromRow(row: UsageRow | undefined): ProjectedUsage {
 }
 
 interface ScheduleRow {
+  id: number;
   run_id: number;
   status: 'scheduled' | 'dispatched' | 'settled' | 'cancelled' | 'expired';
   created_at: string;
@@ -135,19 +136,26 @@ interface ScheduleRow {
  * Derive a bounded retry-wait window from one durable schedule row
  * (slice-7 round-1 P2-1: the persisted retry schedule's backoff is
  * excluded from review active time, per ADR 0009 rule 4). The window
- * starts when the retry was scheduled (`created_at`) and ends at its
- * dispatch or cancel/settle boundary:
- * - 'scheduled' (PENDING): still open — excludes review activity up to
- *   `now` (the slice-5 open-wait semantics);
- * - 'dispatched': bounded at `updated_at` (the dispatch moment; the
- *   retry's own execution afterwards is real active review work);
- * - 'settled'/'expired'/'cancelled': bounded at `settled_at` (set by
- *   every one of those transitions; `updated_at` as a defensive
- *   fallback).
+ * starts when the retry was scheduled (`created_at`); its end follows
+ * the round-2 P2 rule — the DISPATCH boundary is authoritative:
+ * - dispatched (the durable `reviewer.retry.dispatched` event, keyed by
+ *   schedule ID, exists): bounded at the event's `occurred_at` — the
+ *   retry's own execution afterwards is ACTIVE reviewer work, and
+ *   settling or a later `updated_at` write (the invocation-link update)
+ *   must NEVER move the boundary;
+ * - 'scheduled' (PENDING, never dispatched): still open — excludes
+ *   review activity up to `now` (the slice-5 open-wait semantics);
+ * - ended BEFORE dispatch (cancelled/expired/settled with no dispatch
+ *   event): bounded at `settled_at`.
  */
-function retryWaitFromSchedule(row: ScheduleRow): RetryWait {
-  const endedAt = row.status === 'scheduled' ? null : (row.settled_at ?? row.updated_at);
-  return { startedAt: row.created_at, endedAt };
+function retryWaitFromSchedule(row: ScheduleRow, dispatchedAt: string | null): RetryWait {
+  if (dispatchedAt !== null) {
+    return { startedAt: row.created_at, endedAt: dispatchedAt };
+  }
+  if (row.status === 'scheduled') {
+    return { startedAt: row.created_at, endedAt: null };
+  }
+  return { startedAt: row.created_at, endedAt: row.settled_at };
 }
 
 /**
@@ -258,10 +266,30 @@ function readMetricsSnapshot(app: AppDatabase): ProjectedRunInput[] {
   }
 
   // Persisted retry/outage-backoff schedules -> bounded wait windows
-  // (slice 5 excludes them from the REVIEW phase's active time).
+  // (slice 5 excludes them from the REVIEW phase's active time). The
+  // dispatch boundary comes from the durable `reviewer.retry.dispatched`
+  // event keyed by schedule ID (round-2 P2: `updated_at` is mutable and
+  // `settled_at` would swallow the retry's active execution time).
+  const dispatchedAt = new Map<number, string>();
+  const dispatchedEvents = app
+    .prepare(
+      `SELECT occurred_at, payload FROM events WHERE type = 'reviewer.retry.dispatched' ORDER BY seq`,
+    )
+    .all() as unknown as Array<{ occurred_at: string; payload: string }>;
+  for (const row of dispatchedEvents) {
+    const payload = parseJsonObject(row.payload);
+    const scheduleId = payload?.scheduleId;
+    if (
+      typeof scheduleId === 'number' &&
+      Number.isSafeInteger(scheduleId) &&
+      !dispatchedAt.has(scheduleId)
+    ) {
+      dispatchedAt.set(scheduleId, row.occurred_at);
+    }
+  }
   const schedules = app
     .prepare(
-      'SELECT run_id, status, created_at, updated_at, settled_at FROM reviewer_retry_schedule ORDER BY id',
+      'SELECT id, run_id, status, created_at, updated_at, settled_at FROM reviewer_retry_schedule ORDER BY id',
     )
     .all() as unknown as ScheduleRow[];
   for (const row of schedules) {
@@ -269,7 +297,7 @@ function readMetricsSnapshot(app: AppDatabase): ProjectedRunInput[] {
     if (run === undefined) {
       continue; // FK-guaranteed unreachable; defensive symmetry
     }
-    run.retryWaits.push(retryWaitFromSchedule(row));
+    run.retryWaits.push(retryWaitFromSchedule(row, dispatchedAt.get(row.id) ?? null));
   }
 
   return [...byRun.values()];

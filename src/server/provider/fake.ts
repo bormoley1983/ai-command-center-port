@@ -30,7 +30,8 @@ import { createServer, type IncomingMessage, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 
 /** Shape of the usage object the fake attaches to completions. */
-export type LitellmFakeUsageMode = 'reported' | 'missing' | 'invalid-cost' | 'invalid-currency';
+export type LitellmFakeUsageMode =
+  'reported' | 'reported-cost' | 'missing' | 'invalid-cost' | 'invalid-currency';
 
 export interface LitellmFakeOptions {
   /**
@@ -114,6 +115,16 @@ function usageFor(mode: LitellmFakeUsageMode): Record<string, unknown> | undefin
       };
     case 'reported':
       return { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 };
+    case 'reported-cost':
+      // Valid usage WITH a reported price (F5-4 slice 7 round-2 P2: the
+      // refused-result usage evidence must be observable end to end).
+      return {
+        prompt_tokens: 10,
+        completion_tokens: 5,
+        total_tokens: 15,
+        cost: 0.02,
+        currency: 'USD',
+      };
   }
 }
 

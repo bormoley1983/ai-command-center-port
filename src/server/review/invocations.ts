@@ -527,6 +527,42 @@ export function claimReviewerInvocationWithEvent(
  * transaction (it carries the review id + outcome); this primitive keeps
  * the state transition atomic with the result.
  */
+/**
+ * Persist the VALIDATED usage verdict of an OBSERVED role response whose
+ * review result was REFUSED (F5-4 slice 7 round-2 P2: the invocation
+ * consumed the reported tokens/cost even when the reviewer JSON or
+ * evidence failed validation, a claim lapsed mid-call, or the run left
+ * `reviewing` — the usage evidence must survive the refusal). Idempotent
+ * (INSERT OR IGNORE on the invocation PK) and STATE-FREE: it never
+ * touches the invocation row, so the failure, cancellation and
+ * uncertainty rules are unchanged.
+ */
+export function persistObservedUsage(
+  app: AppDatabase,
+  invocationId: string,
+  usage: { status: 'recorded' | 'missing' | 'invalid'; usage: InvocationUsage | null },
+  deps: ReviewerInvocationDeps,
+): void {
+  withWriteTransaction(app, () => {
+    app
+      .statement(
+        `INSERT OR IGNORE INTO invocation_usage
+           (invocation_id, status, prompt_tokens, completion_tokens, total_tokens, cost, currency, recorded_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        invocationId,
+        usage.status,
+        usage.usage?.promptTokens ?? null,
+        usage.usage?.completionTokens ?? null,
+        usage.usage?.totalTokens ?? null,
+        usage.usage?.cost ?? null,
+        usage.usage?.currency ?? null,
+        (deps.now?.() ?? new Date()).toISOString(),
+      );
+  });
+}
+
 export function completeReviewerInvocation(
   app: AppDatabase,
   invocationId: string,

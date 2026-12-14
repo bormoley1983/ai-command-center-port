@@ -19,6 +19,11 @@ import Fastify from 'fastify';
 import type { FastifyInstance } from 'fastify';
 import cookiePlugin from '@fastify/cookie';
 import { metricsRoutes } from '../../src/server/routes/metrics.js';
+import { startLitellmFake, type LitellmFake } from '../../src/server/provider/fake.js';
+import { saveProviderSettings } from '../../src/server/provider/settings.js';
+import { freezePlanRevision, transitionRun } from '../../src/server/runs/store.js';
+import { submitRunProposal } from '../../src/server/commands/orchestration.js';
+import { dispatchReviewerReview } from '../../src/server/review/dispatch.js';
 import type { AppDatabase } from '../../src/server/db/database.js';
 import { openDatabase } from '../../src/server/db/database.js';
 import { runMigrations } from '../../src/server/db/migrations.js';
@@ -480,20 +485,41 @@ describe('metrics API — retry-wait exclusion through the API (exact values)', 
   const WAIT_NOW = '2026-12-14T12:00:00.000Z';
   let waitServer: FastifyInstance;
   let wProjectId = 0;
+  let w1Id = 0;
+  let w2Id = 0;
+  let w3Id = 0;
+
+  function insertDispatchedEvent(
+    scheduleId: number,
+    runId: number,
+    at: string,
+    eventId: string,
+  ): void {
+    app
+      .statement(
+        `INSERT INTO events (event_id, type, version, occurred_at, actor, causation_id, run_id, payload)
+         VALUES (?, 'reviewer.retry.dispatched', 1, ?, 'test-owner', NULL, ?, ?)`,
+      )
+      .run(eventId, at, runId, JSON.stringify({ runId, scheduleId }));
+  }
 
   beforeAll(async () => {
-    // Fixtures: two runs on one project, each with a persisted retry
+    // Fixtures: three runs on one project, each with a persisted retry
     // schedule. W1: reviewing open, PENDING wait (open window). W2:
     // reviewing closed at 09:00 by a manual transition to executing,
-    // DISPATCHED wait bounded at its dispatch moment (08:30).
+    // DISPATCHED wait bounded by its durable dispatch event (08:30).
+    // W3: reviewing open, schedule created 08:00, DISPATCHED 08:30
+    // (event) and SETTLED 09:00 with a nonzero provider duration — the
+    // later settle must NOT move the boundary (the 08:30-09:00 execution
+    // was active reviewer work).
     const w = insertProjectCard();
     wProjectId = w.projectId;
-    const w1 = newRun(w.cardId, w.projectId, 'wait run 1');
+    w1Id = newRun(w.cardId, w.projectId, 'wait run 1');
     app
       .statement('UPDATE runs SET created_at = ? WHERE id = ?')
-      .run('2026-12-14T05:00:00.000Z', w1);
-    insertTransition(w1, 'draft', 'reviewing', '2026-12-14T07:00:00.000Z', 'ev-w1');
-    const w1inv = insertInvocation(w1, w.projectId, 'inv-w1', 'model-x');
+      .run('2026-12-14T05:00:00.000Z', w1Id);
+    insertTransition(w1Id, 'draft', 'reviewing', '2026-12-14T07:00:00.000Z', 'ev-w1');
+    const w1inv = insertInvocation(w1Id, w.projectId, 'inv-w1', 'model-x');
     app
       .statement(
         `INSERT INTO reviewer_retry_schedule
@@ -502,24 +528,61 @@ describe('metrics API — retry-wait exclusion through the API (exact values)', 
             next_attempt_at, status, created_at, updated_at, settled_at)
          VALUES (?, ?, 'digest', ?, 'reviewer', 1, 'retry', 'fake-local', 'model-x', 'local', 1, 1, ?, 'scheduled', '2026-12-14T08:00:00.000Z', '2026-12-14T08:00:00.000Z', NULL)`,
       )
-      .run(w1, w1inv.proposalId, w1inv.revisionId, Number(Date.parse('2026-12-14T09:00:00.000Z')));
+      .run(
+        w1Id,
+        w1inv.proposalId,
+        w1inv.revisionId,
+        Number(Date.parse('2026-12-14T09:00:00.000Z')),
+      );
 
-    const w2 = newRun(w.cardId, w.projectId, 'wait run 2');
+    w2Id = newRun(w.cardId, w.projectId, 'wait run 2');
     app
       .statement('UPDATE runs SET created_at = ? WHERE id = ?')
-      .run('2026-12-14T05:00:00.000Z', w2);
-    insertTransition(w2, 'draft', 'reviewing', '2026-12-14T07:00:00.000Z', 'ev-w2a');
-    insertTransition(w2, 'reviewing', 'executing', '2026-12-14T09:00:00.000Z', 'ev-w2b');
-    const w2inv = insertInvocation(w2, w.projectId, 'inv-w2', 'model-x');
+      .run('2026-12-14T05:00:00.000Z', w2Id);
+    insertTransition(w2Id, 'draft', 'reviewing', '2026-12-14T07:00:00.000Z', 'ev-w2a');
+    insertTransition(w2Id, 'reviewing', 'executing', '2026-12-14T09:00:00.000Z', 'ev-w2b');
+    const w2inv = insertInvocation(w2Id, w.projectId, 'inv-w2', 'model-x');
+    const w2ScheduleId = Number(
+      app
+        .statement(
+          `INSERT INTO reviewer_retry_schedule
+             (run_id, proposal_id, proposal_digest, plan_revision_id, role, attempt_number, phase,
+              route_alias, route_model, route_classification, operator_confirmed_local, settings_revision,
+              next_attempt_at, status, created_at, updated_at, settled_at)
+           VALUES (?, ?, 'digest', ?, 'worker', 1, 'retry', 'fake-local', 'model-x', 'local', 1, 1, ?, 'dispatched', '2026-12-14T08:00:00.000Z', '2026-12-14T08:30:00.000Z', NULL)`,
+        )
+        .run(
+          w2Id,
+          w2inv.proposalId,
+          w2inv.revisionId,
+          Number(Date.parse('2026-12-14T08:30:00.000Z')),
+        ).lastInsertRowid,
+    );
+    insertDispatchedEvent(w2ScheduleId, w2Id, '2026-12-14T08:30:00.000Z', 'ev-w2-disp');
+
+    w3Id = newRun(w.cardId, w.projectId, 'wait run 3');
     app
-      .statement(
-        `INSERT INTO reviewer_retry_schedule
-           (run_id, proposal_id, proposal_digest, plan_revision_id, role, attempt_number, phase,
-            route_alias, route_model, route_classification, operator_confirmed_local, settings_revision,
-            next_attempt_at, status, created_at, updated_at, settled_at)
-         VALUES (?, ?, 'digest', ?, 'worker', 1, 'retry', 'fake-local', 'model-x', 'local', 1, 1, ?, 'dispatched', '2026-12-14T08:00:00.000Z', '2026-12-14T08:30:00.000Z', NULL)`,
-      )
-      .run(w2, w2inv.proposalId, w2inv.revisionId, Number(Date.parse('2026-12-14T08:30:00.000Z')));
+      .statement('UPDATE runs SET created_at = ? WHERE id = ?')
+      .run('2026-12-14T05:00:00.000Z', w3Id);
+    insertTransition(w3Id, 'draft', 'reviewing', '2026-12-14T07:00:00.000Z', 'ev-w3');
+    const w3inv = insertInvocation(w3Id, w.projectId, 'inv-w3', 'model-x');
+    const w3ScheduleId = Number(
+      app
+        .statement(
+          `INSERT INTO reviewer_retry_schedule
+             (run_id, proposal_id, proposal_digest, plan_revision_id, role, attempt_number, phase,
+              route_alias, route_model, route_classification, operator_confirmed_local, settings_revision,
+              next_attempt_at, status, created_at, updated_at, settled_at)
+           VALUES (?, ?, 'digest', ?, 'worker', 1, 'retry', 'fake-local', 'model-x', 'local', 1, 1, ?, 'settled', '2026-12-14T08:00:00.000Z', '2026-12-14T09:00:00.000Z', '2026-12-14T09:00:00.000Z')`,
+        )
+        .run(
+          w3Id,
+          w3inv.proposalId,
+          w3inv.revisionId,
+          Number(Date.parse('2026-12-14T08:30:00.000Z')),
+        ).lastInsertRowid,
+    );
+    insertDispatchedEvent(w3ScheduleId, w3Id, '2026-12-14T08:30:00.000Z', 'ev-w3-disp');
 
     waitServer = Fastify();
     await waitServer.register(cookiePlugin);
@@ -534,48 +597,43 @@ describe('metrics API — retry-wait exclusion through the API (exact values)', 
     await waitServer.close();
   });
 
-  function getWaits(): Promise<{
-    statusCode: number;
-    json: () => {
-      tasks: Array<{
-        runId: string;
-        time: { activeMs: number; elapsedMs: number; partial: boolean };
-      }>;
-      projects: Array<{ projectId: string; activeMs: number; partialRunCount: number }>;
-    };
-  }> {
-    return waitServer.inject({
+  it('pending/dispatched/settled waits exclude only the backoff; exact values + reconciliation', async () => {
+    const res = await waitServer.inject({
       method: 'GET',
       url: `/api/v1/metrics/projection?projectId=${wProjectId}`,
       headers: { cookie },
-    }) as never;
-  }
-
-  it('a PENDING wait excludes review active time up to now; the interrupted-style open run is PARTIAL', async () => {
-    const res = await getWaits();
+    });
     expect(res.statusCode).toBe(200);
     const body = res.json();
     // W1 (pending wait [08:00, open->now]): review active = 07:00->08:00
     // = 60m; elapsed = 05:00->12:00 = 420m; PARTIAL (open reviewing run —
     // no durable interruption evidence exists, so the partial/unknown
     // treatment is preserved).
-    const w1task = body.tasks.find((t) => t.time.activeMs === 60 * 60 * 1000);
-    expect(w1task).toBeDefined();
-    expect(w1task!.time.elapsedMs).toBe(420 * 60 * 1000);
-    expect(w1task!.time.partial).toBe(true);
-    // W2 (dispatched wait bounded at 08:30): review active = 07:00->08:00
+    const w1task = body.tasks.find((t: { runId: string }) => t.runId === String(w1Id));
+    expect(w1task.time.activeMs).toBe(60 * 60 * 1000);
+    expect(w1task.time.elapsedMs).toBe(420 * 60 * 1000);
+    expect(w1task.time.partial).toBe(true);
+    // W2 (dispatch-event boundary 08:30): review active = 07:00->08:00
     // (60m) + 08:30->09:00 (30m) = 90m; executing 09:00->now = 180m
     // RETAINED (a later phase's time is real work, not backoff); total
     // 270m; elapsed 420m; PARTIAL (open executing).
-    const w2task = body.tasks.find((t) => t.time.activeMs === 270 * 60 * 1000);
-    expect(w2task).toBeDefined();
-    expect(w2task!.time.elapsedMs).toBe(420 * 60 * 1000);
-    expect(w2task!.time.partial).toBe(true);
-    // Scope reconciliation: project active = sum of tasks; both partial.
+    const w2task = body.tasks.find((t: { runId: string }) => t.runId === String(w2Id));
+    expect(w2task.time.activeMs).toBe(270 * 60 * 1000);
+    expect(w2task.time.elapsedMs).toBe(420 * 60 * 1000);
+    expect(w2task.time.partial).toBe(true);
+    // W3 (dispatched 08:30, SETTLED 09:00): the boundary stays the
+    // dispatch event — review active = 07:00->08:00 (60m) +
+    // 08:30->now (210m) = 270m; the 08:30-09:00 retry execution was
+    // ACTIVE work and is NOT excluded. elapsed 420m; PARTIAL.
+    const w3task = body.tasks.find((t: { runId: string }) => t.runId === String(w3Id));
+    expect(w3task.time.activeMs).toBe(270 * 60 * 1000);
+    expect(w3task.time.elapsedMs).toBe(420 * 60 * 1000);
+    expect(w3task.time.partial).toBe(true);
+    // Scope reconciliation: project active = sum of tasks; all partial.
     const project = body.projects[0]!;
     expect(project.projectId).toBe(String(wProjectId));
-    expect(project.activeMs).toBe(60 * 60 * 1000 + 270 * 60 * 1000);
-    expect(project.partialRunCount).toBe(2);
+    expect(project.activeMs).toBe((60 + 270 + 270) * 60 * 1000);
+    expect(project.partialRunCount).toBe(3);
     expect(
       body.tasks.reduce(
         (sum: number, t: { time: { activeMs: number } }) => sum + t.time.activeMs,
@@ -584,3 +642,111 @@ describe('metrics API — retry-wait exclusion through the API (exact values)', 
     ).toBe(project.activeMs);
   });
 });
+
+describe('metrics API — refused review result keeps the observed usage (real fake-provider dispatch)', () => {
+  let fake: LitellmFake | undefined;
+
+  afterAll(async () => {
+    await fake?.close();
+  });
+
+  it('invalid reviewer content + VALID usage: the invocation is a recorded review failure whose known totals count exactly once through the API', async () => {
+    fake = await startLitellmFake({
+      responseText: 'this is not JSON at all',
+      usageMode: 'reported-cost',
+    });
+    saveProviderSettings(
+      app,
+      {
+        endpoint: fake.url,
+        defaultModel: 'fake-local',
+        models: [{ alias: 'fake-local', classification: 'local', operatorConfirmedLocal: true }],
+        roleOverrides: {},
+        reviewerAlternatives: [],
+      },
+      0,
+      DEPS,
+    );
+    // The full production chain to `reviewing`.
+    const proj = insertProjectCard();
+    let run = createRun(
+      app,
+      { cardId: proj.cardId, projectId: proj.projectId, goal: 'refused' },
+      DEPS,
+    );
+    run = transitionRun(
+      app,
+      run.id,
+      { to: 'planning', expectedStateVersion: run.stateVersion },
+      DEPS,
+    );
+    const revision = savePlanRevision(app, { runId: run.id, plan: refusalPlan() }, DEPS);
+    freezePlanRevision(app, run.id, revision.revision, DEPS);
+    run = transitionRun(
+      app,
+      run.id,
+      { to: 'awaiting_plan_approval', expectedStateVersion: run.stateVersion },
+      DEPS,
+    );
+    run = transitionRun(
+      app,
+      run.id,
+      { to: 'executing', expectedStateVersion: run.stateVersion },
+      DEPS,
+    );
+    submitRunProposal(app, run.id, { analysisResult: { summary: 'analysis' } }, DEPS);
+
+    const result = await dispatchReviewerReview(app, run.id, {}, DEPS);
+    expect(result.status).toBe('failed');
+    expect(result.invocation.failureCode).toBe('invalid_output');
+
+    // The consumed usage is persisted as the recorded verdict.
+    expect(
+      app
+        .statement(
+          'SELECT status, cost, currency, prompt_tokens, completion_tokens, total_tokens FROM invocation_usage WHERE invocation_id = ?',
+        )
+        .get(result.invocation.id),
+    ).toMatchObject({
+      status: 'recorded',
+      cost: 0.02,
+      currency: 'USD',
+      prompt_tokens: 10,
+      completion_tokens: 5,
+      total_tokens: 15,
+    });
+
+    // The metrics API counts it EXACTLY ONCE with known totals.
+    const res = await get(`/api/v1/metrics/projection?projectId=${proj.projectId}`);
+    expect(res.statusCode).toBe(200);
+    const body = res.json();
+    const task = body.tasks.find((t: { runId: string }) => t.runId === String(run.id));
+    expect(task).toBeDefined();
+    expect(task.tokens.prompt).toEqual({ total: 10, knownCount: 1, unknownCount: 0 });
+    expect(task.tokens.completion.total).toBe(5);
+    expect(task.tokens.total.total).toBe(15);
+    expect(task.costs.currencies).toEqual([
+      { currency: 'USD', total: 0.02, knownCount: 1, unknownCount: 0 },
+    ]);
+  });
+});
+
+function refusalPlan(): PlanRevisionInput {
+  return {
+    goal: 'feature',
+    steps: [
+      {
+        kind: 'files',
+        changes: [{ operation: 'create', path: 'src/feature.ts' }],
+        dependencies: [],
+        checkResources: [],
+        checkFiles: [],
+        checks: '',
+        reason: 'test',
+      },
+    ],
+    roleAssignments: { coordinator: 'local', worker: 'local', reviewer: 'local' },
+    readScope: ['src'],
+    commands: [],
+  };
+}
