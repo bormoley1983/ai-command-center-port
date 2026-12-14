@@ -27,7 +27,7 @@ import { appendEvent, type EventRecord } from '../board/events.js';
 import { getRun } from '../runs/store.js';
 import { runNotFoundError } from '../runs/errors.js';
 import { recordDispatchBridgeClaim, type DispatchBridgeContext } from './dispatch-bridge.js';
-import { linkRetryScheduleInvocation } from './retry-schedule.js';
+import { getRetrySchedule, linkRetryScheduleInvocation } from './retry-schedule.js';
 import {
   getProposal,
   getReview,
@@ -345,6 +345,35 @@ function claimInternal(
       ) {
         throw new ReviewerRetryBindingError(
           `the run candidate moved on before the retry claim (expected proposal ${expected.proposalId}) — the stale retry is refused, never re-targeted onto a new proposal`,
+        );
+      }
+    }
+    // Round-8 P2 (finding 2 — the pre-claim cancellation gap): a RETRY claim
+    // (retryScheduleId) validates the LIVE RUN + the CLAIMED, UNLINKED
+    // schedule under THIS SAME write transaction. A public cancellation on a
+    // second connection that lands AFTER the scheduler's preflight but BEFORE
+    // this atomic claim cancels the schedule (+ transitions the run) — without
+    // this check the claim would commit a fresh invocation and the link would
+    // attach it to the CANCELLED schedule (the pre-send gate stops the proposal
+    // transmission, but a new invocation + provider probe could already occur).
+    // The refusal is the DISCRIMINATED ReviewerRetryBindingError the batch
+    // guard resolves as a per-row terminal outcome (a cancelled row is preserved
+    // terminal; the batch continues). It leaves NO claim behind.
+    if (input.retryScheduleId !== undefined) {
+      const schedule = getRetrySchedule(app, input.retryScheduleId);
+      if (schedule === undefined) {
+        throw new ReviewerRetryBindingError(
+          `the retry schedule ${String(input.retryScheduleId)} is gone before the retry claim — the attempt is refused, never claimed onto a missing schedule`,
+        );
+      }
+      if (schedule.status !== 'dispatched' || schedule.retryInvocationId !== null) {
+        throw new ReviewerRetryBindingError(
+          `the retry schedule ${String(input.retryScheduleId)} is ${schedule.status} (linked: ${String(schedule.retryInvocationId !== null)}), not a claimed-unlinked schedule — a concurrent cancellation or settlement won the race; the attempt is refused, never attached to a settled schedule`,
+        );
+      }
+      if (run.state !== 'reviewing') {
+        throw new ReviewerRetryBindingError(
+          `the run is ${run.state}, not reviewing, before the retry claim — the run left the review (cancellation / pause); the attempt is refused, never claimed onto a moved-on run`,
         );
       }
     }

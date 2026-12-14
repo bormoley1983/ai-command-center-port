@@ -1953,6 +1953,126 @@ describe('round-3 review remediation (request 97a8997d)', () => {
     expect(fake.requests()).toHaveLength(0);
     expect(listReviewerInvocations(app, { runId })).toHaveLength(0);
   });
+
+  it('refuses a retry whose schedule the public cancel won before the claim — no fresh invocation attached to the cancelled schedule, the row stays terminal, the batch continues (round-8 P2)', async () => {
+    // Round-8 P2 (finding 2 — the pre-claim cancellation gap): a public
+    // cancellation on a second connection lands AFTER the scheduler's preflight
+    // but BEFORE the atomic invocation claim. The cancel cancels the schedule
+    // (+ transitions the run). The claim's in-transaction validation (the live
+    // run + the claimed-unlinked schedule) REFUSES the retry — without it the
+    // claim would commit a fresh invocation and the link would attach it to the
+    // CANCELLED schedule (a provider probe + new invocation could already
+    // occur; the pre-send gate only stops the proposal transmission). The batch
+    // guard resolves the cancelled row as a per-row terminal outcome (preserved
+    // terminal; no settle, no chaining) and CONTINUES the unrelated row.
+    const fake = await makeFake(reviewerResponse());
+    saveSettings(fake.url);
+    const candidate = seedReviewingRun();
+    const settings = loadProviderSettings(app)!;
+    const scheduleIdA = seedDueRetry(candidate, settings.revision);
+
+    // A SECOND unrelated due row on another run — the batch must not stop at
+    // the cancelled row's refusal.
+    let runB = createRun(app, { cardId, projectId, goal: 'feature-b' }, DEPS);
+    runB = transitionRun(
+      app,
+      runB.id,
+      { to: 'planning', expectedStateVersion: runB.stateVersion },
+      DEPS,
+    );
+    const revB = savePlanRevision(app, { runId: runB.id, plan: basePlan() }, DEPS);
+    freezePlanRevision(app, runB.id, revB.revision, DEPS);
+    runB = transitionRun(
+      app,
+      runB.id,
+      { to: 'awaiting_plan_approval', expectedStateVersion: runB.stateVersion },
+      DEPS,
+    );
+    runB = transitionRun(
+      app,
+      runB.id,
+      { to: 'executing', expectedStateVersion: runB.stateVersion },
+      DEPS,
+    );
+    const propB = submitRunProposal(
+      app,
+      runB.id,
+      { analysisResult: { summary: 'analysis' } },
+      DEPS,
+    ).proposal;
+    const scheduleIdB = scheduleRetry(
+      app,
+      {
+        runId: runB.id,
+        proposalId: propB.id,
+        proposalDigest: propB.proposalDigest,
+        planRevisionId: revB.id,
+        role: 'reviewer',
+        attemptNumber: 2,
+        phase: 'retry',
+        routeAlias: 'fake-local',
+        routeModel: 'fake-local',
+        routeClassification: 'local',
+        operatorConfirmedLocal: true,
+        localOnly: false,
+        settingsRevision: settings.revision,
+        nextAttemptAt: NOW_MS - 1000,
+        windowStartAt: NOW_MS - 120_000,
+        failureCode: 'provider_transient',
+      },
+      DEPS,
+    ).id;
+
+    // The INTERVENING PUBLIC CANCEL: applied IMMEDIATELY BEFORE the F5-1 claim
+    // reads state (the race boundary). It cancels run A's schedule + transitions
+    // the run to cancelled (the run-cancel route's effect — a second connection).
+    claimMock.before = (): void => {
+      cancelRetrySchedules(app, runId, DEPS);
+      const liveA = getRun(app, runId)!;
+      transitionRun(
+        app,
+        runId,
+        {
+          to: 'cancelled',
+          expectedStateVersion: liveA.stateVersion,
+          reason: 'operator cancellation',
+        },
+        DEPS,
+      );
+    };
+
+    const result = await processDueRetries(app, NOW_MS, {
+      ...DEPS,
+      serviceInstance: 'test-instance',
+    });
+
+    // The batch CONSIDERED BOTH rows (the refusal did not abort the pass).
+    expect(result.considered).toBe(2);
+    expect(result.outcomes).toHaveLength(2);
+
+    // Row A: the claim was REFUSED (the cancelled schedule / moved-on run) —
+    // NO fresh invocation. The claim refusal precedes the dispatch's probe, so
+    // run A's attempt makes NO provider request either (the probe runs AFTER
+    // the claim the refusal guards). Row B (unrelated) makes its own requests.
+    expect(listReviewerInvocations(app, { runId })).toHaveLength(0);
+    // The cancelled row is PRESERVED TERMINAL (never settled/expired by the
+    // scheduler; no chaining) — the per-row terminal outcome.
+    const outcomeA = result.outcomes[0]!;
+    expect(outcomeA.outcome).toBe('expired');
+    if (outcomeA.outcome !== 'expired') {
+      return;
+    }
+    expect(outcomeA.reason).toContain('cancelled');
+    expect(getRetrySchedule(app, scheduleIdA)?.status).toBe('cancelled');
+    // The run is cancelled (the cancel transitioned it; no second pause).
+    expect(getRun(app, runId)?.state).toBe('cancelled');
+
+    // Row B: the batch CONTINUED — the unrelated due row was processed.
+    const outcomeB = result.outcomes[1]!;
+    expect(outcomeB.outcome).toBe('redispatched');
+    expect(getRetrySchedule(app, scheduleIdB)?.status).toBe('settled');
+    expect(getRun(app, runB.id)?.state).toBe('awaiting_acceptance');
+  });
 });
 
 describe('round-4 review remediation (request 101200a7)', () => {
@@ -3241,6 +3361,11 @@ describe('P2-c recovery checkpoint + restart tick (F5-3 slice 4)', () => {
     const candidate = seedReviewingRun();
     const settings = loadProviderSettings(app)!;
     const scheduleId = seedDueRetry(candidate, settings.revision);
+    // The scheduler CLAIMS the schedule before the retry re-dispatches
+    // (scheduled -> dispatched) — the real flow's state at the invocation
+    // claim (the claim's in-transaction validation requires a claimed,
+    // unlinked schedule; the round-8 P2 cancel-race guard).
+    claimRetrySchedule(app, scheduleId, DEPS);
     // Before the claim the row carries NO link.
     expect(getRetrySchedule(app, scheduleId)?.retryInvocationId).toBeNull();
     // The retry's invocation claim carries the schedule id — the link is
