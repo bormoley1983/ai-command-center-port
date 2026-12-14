@@ -3482,6 +3482,80 @@ describe('P2-c recovery checkpoint + restart tick (F5-3 slice 4)', () => {
     expect(getRetrySchedule(app, scheduleId)?.status).toBe('dispatched');
     expect(getRun(app, runId)?.state).toBe('reviewing');
   });
+
+  it('uses the REAL PID liveness predicate by default — a stranded row owned by a LIVE process is never expired (round-1 K3)', () => {
+    saveSettings('http://127.0.0.1:1');
+    const candidate = seedReviewingRun();
+    const settings = loadProviderSettings(app)!;
+    // The stranded row's owner is the CURRENT process (the claim records
+    // deps.pid ?? process.pid) — and this process IS running.
+    const scheduleId = seedStrandedDispatched(candidate, settings.revision);
+    // NO predicate injected: the recovery uses the REAL PID liveness
+    // (the F4.1 helper — process.kill(pid, 0); a self-signal always
+    // succeeds). The live owner keeps its row — the production default is
+    // the conservative one.
+    const result = reconcileStrandedDispatchedSchedules(app, DEPS);
+    expect(result.considered).toBe(1);
+    expect(result.reconciled).toBe(0);
+    expect(getRetrySchedule(app, scheduleId)?.status).toBe('dispatched');
+    expect(getRun(app, runId)?.state).toBe('reviewing');
+  });
+
+  it('reconciles a stranded row whose linked invocation was ABANDONED — terminal evidence names it, the abandonment is untouched (round-1 K2)', () => {
+    saveSettings('http://127.0.0.1:1');
+    const candidate = seedReviewingRun();
+    const settings = loadProviderSettings(app)!;
+    const scheduleId = seedStrandedDispatched(candidate, settings.revision);
+    // The retry claimed its invocation (the link rides the claim); the
+    // remote outcome stayed UNCERTAIN and the authorized abandonment
+    // resolved it TERMINAL (`abandoned`) — but the schedule settlement
+    // failed, stranding the row `dispatched`.
+    const invocation = claimReviewerInvocation(
+      app,
+      {
+        runId,
+        proposalId: candidate.proposalId,
+        proposalDigest: candidate.proposalDigest,
+        planRevisionId: candidate.planRevisionId,
+        role: 'reviewer',
+        routeAlias: 'fake-local',
+        routeModel: 'fake-local',
+        routeClassification: 'local',
+        operatorConfirmedLocal: true,
+        settingsRevision: settings.revision,
+        serviceInstance: 'test-instance',
+        retryScheduleId: scheduleId,
+      },
+      DEPS,
+    );
+    markUncertainReviewerInvocation(
+      app,
+      invocation.id,
+      { localSettlementReason: 'local settlement unobserved' },
+      DEPS,
+    );
+    abandonUncertainReviewerInvocation(app, invocation.id, { reason: 'authorized recovery' }, DEPS);
+    expect(getReviewerInvocation(app, invocation.id)?.status).toBe('abandoned');
+
+    const result = reconcileStrandedDispatchedSchedules(app, RECOVERY_DEPS);
+
+    expect(result.considered).toBe(1);
+    expect(result.reconciled).toBe(1);
+    expect(getRetrySchedule(app, scheduleId)?.status).toBe('expired');
+    // The abandonment is TERMINAL evidence — the reconciliation names it.
+    const reconciled = readEvents(app, { runId }).events.find(
+      (event) => event.type === 'reviewer.retry.reconciled',
+    );
+    expect(reconciled?.payload).toMatchObject({
+      scheduleId,
+      retryInvocationId: invocation.id,
+      retryInvocationStatus: 'abandoned',
+    });
+    // The abandoned invocation is UNTOUCHED (the checkpoint never re-settles
+    // a committed outcome); NO provider send.
+    expect(getReviewerInvocation(app, invocation.id)?.status).toBe('abandoned');
+    expect(listReviewerInvocations(app, { runId })).toHaveLength(1);
+  });
 });
 
 describe('F5-3 acceptance mapping (slice 5)', () => {
@@ -3799,6 +3873,57 @@ describe('round-1 remediation (request 83fdd5e4, commit 26a82ea)', () => {
       // The raw reviewer result (the fixture marker) must NEVER reach the
       // startup log — only summary fields.
       expect(logBlob).not.toContain(MARKER);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('K1: a failing scheduler pass is reported via onError — the server still starts; the stranded row is untouched (the next pass retries)', async () => {
+    // Round-1 K1: the lifecycle-managed scheduler must NEVER crash the
+    // server on a pass failure — the failure is reported via onError (the
+    // next pass retries; the pass is idempotent). The injected throwing
+    // liveness predicate fails the startup pass at its recovery boundary
+    // (the stranded row's owner probe); the recovery transaction rolls
+    // back, the server starts, and the failure is logged.
+    const { createServer } = await import('../../src/server/index.js');
+    saveSettings('http://127.0.0.1:1');
+    const candidate = seedReviewingRun();
+    const settings = loadProviderSettings(app)!;
+    const strandedId = seedDueRetry(candidate, settings.revision);
+    claimRetrySchedule(app, strandedId, DEPS);
+
+    // Capture the log via an injected pino logger instance (the K5 pattern).
+    const captured: string[] = [];
+    const captureStream = new Writable({
+      write(
+        chunk: unknown,
+        _encoding: BufferEncoding,
+        callback: (error?: Error | null) => void,
+      ): void {
+        captured.push(String(chunk));
+        callback();
+      },
+    });
+    const captureLogger = pino({ level: 'info' }, captureStream);
+
+    const server = await createServer({
+      db: app,
+      clientDir: null,
+      loggerInstance: captureLogger,
+      // The liveness probe THROWS -> the startup pass fails -> onError.
+      isProcessAlive: (): boolean => {
+        throw new Error('injected liveness failure');
+      },
+    });
+    try {
+      // The server STARTED (a pass failure never crashes the scheduler) and
+      // the failure is reported (the next pass retries).
+      expect(captured.join('\n')).toContain('The retry scheduler pass failed');
+      // The stranded row is UNTOUCHED (the recovery transaction rolled
+      // back) + the run is NOT paused (no partial outcome).
+      expect(getRetrySchedule(app, strandedId)?.status).toBe('dispatched');
+      expect(getRun(app, runId)?.state).toBe('reviewing');
+      expect(getOpenFlowIssue(app, runId, 'reviewer_outage')).toBeUndefined();
     } finally {
       await server.close();
     }
