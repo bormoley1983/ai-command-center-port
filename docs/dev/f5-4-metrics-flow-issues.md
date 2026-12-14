@@ -1,9 +1,7 @@
 # F5-4 — Metrics and flow issues (task record)
 
-Status: IN PROGRESS — slices 1–6 COMPLETE (slices 4–5 REVIEWER-APPROVED at
-e721aaf / 2415f23); slice 6 (the flow-issues view) implemented, rounds 1–3
-review (3xP2 + 1xP2 + 1xP2) remediated, fix under Tech Lead re-review;
-slices 7–8 pending. The deliverable is
+Status: IN PROGRESS — slices 1–6 COMPLETE and slice 6 REVIEWER-APPROVED
+(REVIEW_PASSED at 54a66ff); slices 7–8 pending. The deliverable is
 larger than a single session's budget; this record is the running work order.
 The decomposition below is the plan; each slice is atomic and lands WITH its
 tests (the per-module 90% coverage gate blocks committing an untested module).
@@ -236,16 +234,15 @@ evidence, token metrics — and round-2 2xP2+1xP3 — interrupted elapsed
 semantics, review-only wait exclusion, duplicate runId inputs — all
 remediated and re-reviewed). Slice 6 (the flow-issues view,
 `src/server/metrics/flow-issues.ts`) is implemented with its tests and the
-battery green; round-1 review (3xP2: numeric issue identity dropped,
-known-id mismatch closing the wrong issue, arrival-order-dependent
-pairing), round-2 review (1xP2: fallback could attach an older
-resolution to a later-opened issue) and round-3 review (1xP2: UUID
-eventId tie-break has no chronology and can fabricate precedence on
-same-millisecond ties) are remediated — fallback precedence now uses
-the durable event `seq` when evidenced and refuses timestamp ties
-without sequence evidence — and the fix commit is under Tech Lead
-re-review (reviewer t20). The next concrete step after the slice-6 verdict is
-slice 7: filters + routes
+battery green. Slice 6 is REVIEWER-APPROVED: REVIEW_PASSED at 54a66ff
+(round 4, request 171ffa21, 0 findings; round-1 3xP2 — numeric issue
+identity dropped, known-id mismatch closing the wrong issue,
+arrival-order-dependent pairing — round-2 1xP2 — fallback attaching an
+older resolution to a later-opened issue — and round-3 1xP2 — UUID
+eventId tie-break fabricating precedence on same-millisecond ties — all
+remediated and re-reviewed; fallback precedence uses the durable event
+`seq` when evidenced and refuses timestamp ties without sequence
+evidence). The next concrete step is slice 7: filters + routes
 (project/time/model/outcome filters over the projections; API routes with
 session guard, CSRF and idempotency). Work continues on the F5-3 approved
 head's branch
