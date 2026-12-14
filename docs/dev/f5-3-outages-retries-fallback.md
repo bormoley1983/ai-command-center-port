@@ -1001,9 +1001,32 @@ suites. The five P2s + remediation status (same branch `feat/f5-0-baseline-contr
   (`CreateServerOptions.isProcessAlive`). Regressions **RED-verified**
   (stashing the logic fails the owner-recording, live-owner and NULL-owner
   tests while the dead-owner positive path + all existing recovery tests pass).
-- Gates at the current remediation head (`b1e4af6`): vitest **1669 passed |
-  1 skipped (76 files)**; tsc + eslint `--max-warnings 0` + prettier clean.
-  (Full `npm run test:coverage` + Playwright e2e run at the FINAL remediation
-  head before the round-8 review request.)
-- [x] K3 DONE. Remaining: K4 parts 2/3 confirmation, then the full gate
-  battery + the round-8 review request.
+- **Coverage-gate remediation (`136aa91` + `3fcf696`).** The per-module
+  coverage gate at `b1e4af6` flagged two violations introduced by the K1–K3
+  remediation: `src/server/index.ts` functions 88.88% (the scheduler's
+  `onError` callback was never exercised — no test made a production
+  scheduler pass fail) and `retry-dispatch.ts` branches 89.39% (the K3
+  default-liveness path `deps.isProcessAlive ?? isProcessAlive` + the K2
+  linkedTerminal `abandoned` operand untested). Three regressions (the K5
+  capture-logger pattern; the G2 uncertain→abandoned sequence): a throwing
+  liveness predicate fails the startup pass → `onError` reports it, the
+  server starts, the stranded row is untouched (transaction rollback, no
+  pause, no partial outcome); NO predicate injected → recovery uses the REAL
+  PID liveness (a live-process-owned row is never expired — the production
+  default is the conservative one); a linked ABANDONED invocation is
+  reconciled as terminal evidence, left untouched. Plus a trailing-newline
+  style fix for the v25 migration (`3fcf696`).
+- Gates at the FINAL remediation head (`3fcf696`, all run from the worktree):
+  `npm run lint` PASS (0 warnings); `npm run format:check` PASS;
+  `npm run typecheck` PASS; `npm run test` **1672 passed | 1 skipped
+  (76 files)**; `npm run test:coverage` **exit 0 — all 109 production
+  modules meet the 90% thresholds** (inventory complete, metrics valid;
+  overall 97.74% lines / 94.6% branches / 99.86% functions);
+  `npm run build` PASS; `npm run test:e2e` **39 passed** (chromium /
+  firefox / webkit). Gate provenance: lint/typecheck/test/coverage ran at
+  `136aa91`; the delta to `3fcf696` is a single trailing newline in the v25
+  migration SQL (whitespace-only — cannot affect them); format:check passed
+  at the exact `3fcf696` content and e2e ran at `3fcf696`.
+- [x] Round-1 K1–K5 remediation COMPLETE; the full battery green at
+  `3fcf696`. Round-8 review request (id `24b0e1c1-7286-4967-ac5f-a70cc6735349`)
+  to reviewer t20.
