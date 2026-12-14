@@ -15,6 +15,7 @@ import { authRoutes } from './routes/auth.js';
 import { boardRoutes } from './routes/board.js';
 import { providerRoutes } from './routes/provider.js';
 import { runRoutes } from './routes/runs.js';
+import { metricsRoutes } from './routes/metrics.js';
 import { LoginRateLimiter } from './auth/rate-limit.js';
 import type { SessionDeps } from './auth/sessions.js';
 import { reconcileStaleReservations } from './workspace/reservations.js';
@@ -262,6 +263,12 @@ export async function createServer(options: CreateServerOptions = {}): Promise<F
     // F3 runs: the run lifecycle surface (plan/decisions/questions/
     // cancel/resume) — same session-guarded shape.
     await server.register(runRoutes, {
+      db: authDb,
+      sessionDeps: options.sessionDeps,
+    });
+    // F5-4 metrics API (read-only): the durable-state projections
+    // behind the session guard (slice 7).
+    await server.register(metricsRoutes, {
       db: authDb,
       sessionDeps: options.sessionDeps,
     });

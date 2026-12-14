@@ -1,7 +1,8 @@
 # F5-4 — Metrics and flow issues (task record)
 
-Status: IN PROGRESS — slices 1–6 COMPLETE and slice 6 REVIEWER-APPROVED
-(REVIEW_PASSED at 54a66ff); slices 7–8 pending. The deliverable is
+Status: IN PROGRESS — slices 1–7 COMPLETE (slices 4–6 REVIEWER-APPROVED at
+e721aaf / 2415f23 / 54a66ff); slice 7 (filters + routes) implemented with
+tests and under Tech Lead review; slice 8 pending. The deliverable is
 larger than a single session's budget; this record is the running work order.
 The decomposition below is the plan; each slice is atomic and lands WITH its
 tests (the per-module 90% coverage gate blocks committing an untested module).
@@ -204,10 +205,44 @@ committed head.
    (no-seq refusal; seq-authoritative later-seq refusal; seq-enabled
    same-millisecond adoption in both fallback branches), malformed
    resolved payloads, unrelated events, empty input.
-7. **Filters + routes.** Project/time/model/outcome filters over the
-   projections; API routes (session guard, CSRF, idempotency where mutating;
-   read-only GETs otherwise). Tests: auth/CSRF boundaries, each filter,
-   reconciliation through the API.
+7. **Filters + routes.** DONE —
+   `src/server/metrics/filters.ts` + `src/server/metrics/adapter.ts` +
+   `src/server/routes/metrics.ts` (+ `tests/unit/metrics-filters.test.ts`
+   29 tests, `tests/unit/metrics-adapter.test.ts` 9 tests,
+   `tests/integration/metrics-api.test.ts` 18 tests; projection.ts gained
+   ADDITIVE optional evidence fields `ProjectedInvocation.model` /
+   `ProjectedRunInput.outcome` — the projection itself never reads them):
+   - filters (pure): `parseMetricsFilters`/`parseFlowIssueFilters` with a
+     STRICT query contract (unknown params, array values, empty values,
+     unparseable date bounds -> typed 400 `MetricsFilterError`, the F0
+     error contract maps it); `applyMetricsFilters` (project exact,
+     creation-time closed window, outcome exact — evidence-only, a run
+     without outcome evidence never matches; model narrows INVOCATIONS,
+     never drops runs — time/events are not invocation evidence);
+     `filterFlowIssueRows` (project via the run->project map, time over
+     the opening-or-resolution evidence — evidence-only).
+   - adapter (durable reader): `readMetricsInputs` (runs + transitioned
+     events -> StateTransition[] + per-run events + invocations with
+     their durable route model; usage honestly `missing` — usage is
+     validated at call time (F3) but not persisted per invocation, so
+     costs/tokens show UNKNOWN, never zero-as-fact; terminal state ->
+     outcome evidence), `readFlowIssueEvents` (WITH the durable seq;
+     run_id column else numeric payload.runId else skipped),
+     `readRunProjectMap`. Malformed evidence (bad JSON, non-object,
+     unknown states, NULL run_id) is skipped, never guessed; FK ON makes
+     orphan-run guards unnecessary (documented).
+   - routes: GET /api/v1/metrics/projection + GET
+     /api/v1/metrics/flow-issues — session guard on every route;
+     READ-ONLY surface (no mutations -> no CSRF/idempotency machinery;
+     a future mutating metrics route must add both, F0 contract);
+     projection re-derived per request (nothing cached); registered in
+     index.ts behind the auth db.
+   - Tests: auth boundaries (401 no/invalid cookie, 200 with session,
+     GET without CSRF token, POST 404), each filter through the API,
+     reconciliation THROUGH the API (project = sum of tasks, global = sum
+     of projects, costs unknown-count reconcile), strict-query 400s,
+     flow-issue rows + filters, injected-clock route contract, adapter
+     mapping + malformed-evidence refusal, filter evidence-only rules.
 8. **UI — metrics dashboard.** Identify PARTIAL and UNKNOWN values rather than
    presenting zero as fact. Tests: Playwright metrics flow (extend the F5-7
    e2e harness; F5-4 owns its dashboard assertions).
@@ -242,9 +277,15 @@ older resolution to a later-opened issue — and round-3 1xP2 — UUID
 eventId tie-break fabricating precedence on same-millisecond ties — all
 remediated and re-reviewed; fallback precedence uses the durable event
 `seq` when evidenced and refuses timestamp ties without sequence
-evidence). The next concrete step is slice 7: filters + routes
-(project/time/model/outcome filters over the projections; API routes with
-session guard, CSRF and idempotency). Work continues on the F5-3 approved
+evidence). Slice 7 (filters + routes — `src/server/metrics/filters.ts`,
+`src/server/metrics/adapter.ts`, `src/server/routes/metrics.ts`: the
+strict-query filters, the durable-state adapter and the read-only
+session-guarded GET /api/v1/metrics/projection +
+/api/v1/metrics/flow-issues) is implemented with its tests and the
+battery green; its commit is under Tech Lead review (reviewer t20). The
+next concrete step after the slice-7 verdict is slice 8: the UI metrics
+dashboard (PARTIAL/UNKNOWN identification; Playwright metrics flow).
+Work continues on the F5-3 approved
 head's branch
 (`feat/f5-0-baseline-contracts`, PR #19) per the operator directive (F5
 subtasks continue on the SAME branch/MR; no intermediate merge before the

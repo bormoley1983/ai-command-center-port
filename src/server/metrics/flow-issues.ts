@@ -344,9 +344,8 @@ export function buildFlowIssueView(
     match.resolvedAt = event.occurredAt;
     match.resolution = evidence.resolution;
     match.resolvedByEvent = event.eventId;
-    if (match.issueId === null) {
-      match.issueId = issueId; // adopt the resolution's identity if the open event had none
-    }
+    // Adopt the resolution's identity if the open event had none.
+    match.issueId ??= issueId;
   }
 
   const sorted = [...rows].sort((a, b) => {

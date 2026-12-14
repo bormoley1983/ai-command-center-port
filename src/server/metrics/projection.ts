@@ -85,6 +85,13 @@ export interface ProjectedInvocation {
   /** The invocation's durable identity (a same-run replay repeats it). */
   invocationId: string;
   usage: ProjectedUsage;
+  /**
+   * The invocation's durable route model (F5-4 slice 7: the model filter
+   * evidence). Additive and OPTIONAL — the projection itself never reads
+   * it; the adapter (slice 7) supplies it from `reviewer_invocations`,
+   * and the filters module narrows invocations by it.
+   */
+  model?: string | null;
 }
 
 /**
@@ -113,6 +120,15 @@ export interface ProjectedRunInput {
    * truncated by this evidence.
    */
   lastConfirmedActivityAt?: string | null;
+  /**
+   * The run's durable OUTCOME evidence (F5-4 slice 7: the outcome filter).
+   * Additive and OPTIONAL — the projection itself never reads it; the
+   * adapter supplies the run's TERMINAL state when the run reached one
+   * (and null/absent while open or unevidenced), and the filters module
+   * matches it. A run without outcome evidence never matches an outcome
+   * filter (evidence-only).
+   */
+  outcome?: string | null;
   /**
    * Persisted retry/outage-backoff wait windows overlapping this run;
    * their time is EXCLUDED from the REVIEW phase's active time ONLY
@@ -322,7 +338,7 @@ function excludeRetryWaits(
     for (const [waitStart, waitEnd] of windows) {
       const next: Array<[number, number | null]> = [];
       for (const [pieceStart, pieceEndRaw] of pieces) {
-        const pieceEnd = pieceEndRaw === null ? nowMs : pieceEndRaw;
+        const pieceEnd = pieceEndRaw ?? nowMs;
         // No overlap (touching at a point is not an overlap): keep.
         if (waitEnd <= pieceStart || waitStart >= pieceEnd) {
           next.push([pieceStart, pieceEndRaw]);
