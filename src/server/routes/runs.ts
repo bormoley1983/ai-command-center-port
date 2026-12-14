@@ -762,6 +762,11 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
       const actor = actorFor(request);
       const runId = parseIdParam(request.params.id);
       const body = request.body;
+      // Round-8 P2 (finding 1): the abort target captured by the EXECUTED
+      // mutation (undefined on a duplicate replay — the mutation did not
+      // run). The abort runs AFTER runIdempotent returns (below): an
+      // in-memory side effect is not rolled back with the ledger transaction.
+      let cancellationTargetId: string | undefined;
       const outcome = runIdempotent(
         db,
         {
@@ -786,7 +791,6 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
           // ROLLS BACK (a stale-version 409 on the run transition) — a refused
           // cancellation must leave the live call running.
           apply: () => {
-            let cancellationTargetId: string | undefined;
             const result = withWriteTransaction(db, () => {
               const requested = requestRunReviewerCancellation(db, runId, {
                 actor,
@@ -808,17 +812,25 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
                 { actor, now: opts.now },
               );
             });
-            // The cancellation transaction COMMITTED (a rollback would have
-            // thrown before this line): now — and only now — abort the
-            // in-flight call when this process owns it.
-            if (cancellationTargetId !== undefined) {
-              abortActiveReviewerCallController(cancellationTargetId);
-            }
             return result;
           },
         },
         { now: opts.now },
       );
+      // Round-8 P2 (finding 1): the abort runs ONLY AFTER runIdempotent
+      // returns successfully — the LEDGER transaction (the cancellation
+      // writes + the ledger result row) has COMMITTED. The round-1 K4 fix
+      // deferred the abort past the nested cancellation transaction, but the
+      // apply callback runs INSIDE the ledger's write transaction: a
+      // result-write or COMMIT failure after apply would roll the
+      // cancellation back while the live call was already aborted. An
+      // in-memory side effect (the abort signal) is NOT rolled back — so it
+      // belongs AFTER the outermost commit. A stale-version 409 (or any
+      // apply failure) throws here before the abort; a duplicate replay
+      // executes no mutation, so no target is captured.
+      if (cancellationTargetId !== undefined) {
+        abortActiveReviewerCallController(cancellationTargetId);
+      }
       return reply.code(200).send({ run: outcome.result, duplicate: outcome.duplicate });
     },
   );

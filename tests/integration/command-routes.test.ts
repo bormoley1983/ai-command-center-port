@@ -2803,6 +2803,169 @@ describe('POST /api/v1/runs/:id/cancel (F5-3 slice-4 D5 cancellation integration
     await processPromise;
     await server.close();
   });
+
+  it('K4 (round 8): a run.cancel ledger INSERT failure after apply does NOT abort the in-flight retry call — and a committed cancel still aborts it', async () => {
+    // Round-8 P2 (finding 1): the run-cancel route aborted the in-flight call
+    // from INSIDE runIdempotent's apply callback — which runs inside the
+    // LEDGER write transaction (the nested cancellation transaction does not
+    // commit independently). A ledger result-write or final-COMMIT failure
+    // therefore rolled the cancellation back WHILE the live call was already
+    // aborted. The abort must run only AFTER runIdempotent returns
+    // successfully. This regression injects a run.cancel LEDGER INSERT
+    // failure after apply: the call stays live + the database is unchanged;
+    // then (trigger dropped) a committed cancel STILL aborts the owned call.
+    await makeAccount();
+    runId = setupExecutingRun([]);
+    const server = await buildServer();
+    const jar = await signIn(server);
+    const proposal = await reviewingWithProposal(server, jar, runId);
+    // A fake reviewer: the probe target + the role-call passthrough.
+    const approvedReview = JSON.stringify({
+      schemaVersion: REVIEW_RESPONSE_SCHEMA_VERSION,
+      outcome: 'approved',
+      findings: [],
+      observedCheckIds: [],
+    });
+    const fake = await startLitellmFake({ responseText: approvedReview });
+    liveFakes.push(fake);
+    saveProviderSettings(
+      app,
+      {
+        endpoint: fake.url,
+        defaultModel: 'fake-local',
+        models: [{ alias: 'fake-local', classification: 'local', operatorConfirmedLocal: true }],
+        roleOverrides: {},
+        reviewerAlternatives: [],
+      },
+      0,
+      DEPS,
+    );
+    const settingsRevision = loadProviderSettings(app)!.revision;
+    // A DUE retry schedule for the run's current candidate.
+    const schedule = scheduleRetry(
+      app,
+      {
+        runId,
+        proposalId: proposal.id,
+        proposalDigest: proposal.proposalDigest,
+        planRevisionId: proposal.planRevisionId,
+        role: 'reviewer',
+        attemptNumber: 2,
+        phase: 'retry',
+        routeAlias: 'fake-local',
+        routeModel: 'fake-local',
+        routeClassification: 'local',
+        operatorConfirmedLocal: true,
+        localOnly: false,
+        settingsRevision,
+        nextAttemptAt: Date.now() - 1000,
+        windowStartAt: Date.now() - 1000,
+        failureCode: 'probe_error',
+      },
+      DEPS,
+    );
+
+    // A gated role-call transport tracking whether the in-flight call's abort
+    // signal fires (the same probe as the K4 stale-version test).
+    let callAborted = false;
+    let markEntered!: () => void;
+    let markReleased!: () => void;
+    const entered = new Promise<void>((resolve) => {
+      markEntered = resolve;
+    });
+    const released = new Promise<void>((resolve) => {
+      markReleased = resolve;
+    });
+    const gatedAbortFetch: typeof fetch = async (input, init) => {
+      const signal = init?.signal;
+      if (signal !== undefined && signal !== null) {
+        if (signal.aborted) {
+          callAborted = true;
+        } else {
+          signal.addEventListener(
+            'abort',
+            () => {
+              callAborted = true;
+            },
+            { once: true },
+          );
+        }
+      }
+      markEntered();
+      await released;
+      return fetch(input, { ...init, signal: undefined });
+    };
+
+    // Start the retry re-dispatch; the role call blocks at the gate (the
+    // invocation is 'dispatched' + its controller is registered).
+    const processPromise = processDueRetries(app, Date.now(), {
+      actor: 'owner',
+      providerDeps: { fetchImpl: gatedAbortFetch },
+    });
+    await entered;
+    const invocationId = listReviewerInvocations(app, { runId })[0]!.id;
+
+    try {
+      // INJECT the fault at the EXACT boundary the fix moves: the run.cancel
+      // LEDGER INSERT (idempotency_keys) — which runs AFTER apply (the
+      // cancellation writes) inside the ledger write transaction.
+      app
+        .statement(
+          `CREATE TRIGGER injected_ledger_failure BEFORE INSERT ON idempotency_keys BEGIN SELECT RAISE(ABORT, 'injected ledger insert failure'); END`,
+        )
+        .run();
+
+      // The PUBLIC run-cancel route with a VALID expectedStateVersion: apply
+      // executes (the cancellation writes succeed), then the ledger INSERT
+      // fails -> the WHOLE ledger transaction rolls back -> 500.
+      const live = getRun(app, runId)!;
+      const failed = await server.inject({
+        method: 'POST',
+        url: `/api/v1/runs/${String(runId)}/cancel`,
+        payload: {
+          expectedStateVersion: live.stateVersion,
+          reason: 'ledger-failure cancellation',
+        },
+        headers: mutationHeaders(jar, randomUUID()),
+      });
+      expect(failed.statusCode).toBe(500);
+      // Let any (synchronous) abort event settle before asserting.
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      // The rolled-back cancellation must NOT have aborted the in-flight
+      // call — the abort runs only AFTER runIdempotent returns successfully.
+      expect(callAborted).toBe(false);
+      // The database is UNCHANGED: the run is still reviewing (not
+      // cancelled), the invocation is still dispatched (the cancellation
+      // request rolled back), the schedule is still dispatched (not
+      // cancelled).
+      expect(getRun(app, runId)?.state).toBe('reviewing');
+      expect(
+        listReviewerInvocations(app, { runId }).find((row) => row.id === invocationId)?.status,
+      ).toBe('dispatched');
+      expect(getRetrySchedule(app, schedule.id)?.status).toBe('dispatched');
+
+      // DROP the trigger; a COMMITTED cancel STILL aborts the owned call.
+      app.statement('DROP TRIGGER injected_ledger_failure').run();
+      const committed = await server.inject({
+        method: 'POST',
+        url: `/api/v1/runs/${String(runId)}/cancel`,
+        payload: { expectedStateVersion: live.stateVersion, reason: 'committed cancellation' },
+        headers: mutationHeaders(jar, randomUUID()),
+      });
+      expect(committed.statusCode).toBe(200);
+      expect((committed.json() as { run: { state: string } }).run.state).toBe('cancelled');
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      // The committed cancellation aborts the owned in-flight call.
+      expect(callAborted).toBe(true);
+      expect(getRetrySchedule(app, schedule.id)?.status).toBe('cancelled');
+    } finally {
+      // Release the gate so a failing assertion cannot strand the operation.
+      markReleased();
+      await processPromise;
+      app.statement('DROP TRIGGER IF EXISTS injected_ledger_failure').run();
+    }
+    await server.close();
+  });
 });
 
 describe('POST /api/v1/runs/:id/acceptance (F4.6b worker acceptance step)', () => {
