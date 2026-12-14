@@ -138,8 +138,8 @@ Slices 1–4 are COMPLETE: ADR 0009 (the interval-model decision), the
 interval/active-time model (`src/server/metrics/intervals.ts`), the
 deduplicated event counter (`src/server/metrics/event-counts.ts`) and the
 per-currency cost aggregation (`src/server/metrics/costs.ts`) — each an
-atomic, tested commit with the battery green. The slice-4 remediation
-commit (review round 1: 2xP2 + 1xP3) is under Tech Lead re-review
+atomic, tested commit with the battery green. The slice-4 fix commit
+(round-2 P2: sticky per-currency overflow) is under Tech Lead re-review
 (reviewer t20). The next concrete step after the slice-4
 verdict is slice 5: the task/project/global metrics projection (assemble
 slices 2–4 from durable state/events; totals reconcile at all levels and
