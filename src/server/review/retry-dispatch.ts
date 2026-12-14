@@ -146,22 +146,44 @@ export interface ProcessDueRetriesDeps extends RetryScheduleDeps {
    */
   isProcessAlive?: (pid: number) => boolean;
   /**
-   * Round-8 P2-3 (request 24b0e1c1): the schedule IDs the OWNING scheduler
-   * knows finished UN-successfully (the dispatch committed the provider
-   * outcome, but the local settlement/chaining threw — the row is stranded
-   * `dispatched` under the scheduler's own LIVE pid, so the K3 liveness check
-   * would skip it on every pass until process exit). The recovery reconciles a
-   * stranded row in this set REGARDLESS of the owner's liveness — the owning
-   * scheduler KNOWS the attempt finished. Rows NOT in the set keep the K3
-   * protection (a live owner / a second instance mid-dispatch keeps its row).
+   * Round-8 P2-3 (request 24b0e1c1), broadened by round-9 P2 (finding 2): the
+   * schedule IDs the OWNING scheduler knows finished UN-successfully. The
+   * attempt is tracked from the schedule CLAIM until it COMPLETES
+   * successfully ({@link ProcessDueRetriesDeps.onAttemptCompleted} clears it);
+   * if ANYTHING throws in between — a dispatch REJECTION (e.g. a finalization
+   * transaction failure rolled back the completion after a fully observed
+   * approval), a preflight settlement failure, or the settlement/chaining
+   * failure — the id STAYS recorded. The row is then stranded `dispatched`
+   * under the scheduler's own LIVE pid, so the K3 liveness check would skip it
+   * on every pass until process exit. The recovery reconciles a stranded row in
+   * this set REGARDLESS of the owner's liveness — the owning scheduler KNOWS
+   * the attempt finished. Rows NOT in the set keep the K3 protection (a live
+   * owner / a second instance mid-dispatch keeps its row).
    */
   knownFailedScheduleIds?: () => readonly number[];
   /**
-   * Round-8 P2-3: the owning scheduler's hook — records a schedule ID whose
-   * local settlement/chaining threw after the dispatch committed (the attempt
-   * finished but the row is stranded). The scheduler feeds this into
-   * {@link ProcessDueRetriesDeps.knownFailedScheduleIds} so the next recovery
-   * pass reconciles it.
+   * Round-9 P2 (finding 2): the owning scheduler's hook — records a schedule
+   * id whose attempt STARTED (the schedule was claimed). The id stays recorded
+   * until {@link ProcessDueRetriesDeps.onAttemptCompleted} clears it; an
+   * unsuccessful termination (any throw after the claim) leaves it recorded so
+   * the next recovery pass reconciles the stranded row. Feeds
+   * {@link ProcessDueRetriesDeps.knownFailedScheduleIds}.
+   */
+  onAttemptStarted?: (scheduleId: number) => void;
+  /**
+   * Round-9 P2 (finding 2): the owning scheduler's hook — CLEARS a schedule id
+   * whose attempt COMPLETED successfully (the settlement/chaining committed).
+   * A completed attempt's row is settled (never stranded), so it must leave
+   * the known-failed set.
+   */
+  onAttemptCompleted?: (scheduleId: number) => void;
+  /**
+   * @deprecated Round-8 P2-3's settleAndChain-only failure hook — superseded by
+   * round-9 P2's whole-attempt tracking ({@link
+   * ProcessDueRetriesDeps.onAttemptStarted} / {@link
+   * ProcessDueRetriesDeps.onAttemptCompleted}), which also covers dispatch
+   * finalization + preflight settlement failures. Kept optional for any
+   * external caller; the scheduler core no longer invokes it.
    */
   onLocalSettlementFailure?: (scheduleId: number) => void;
 }
@@ -848,15 +870,23 @@ function settleAndPauseForDrift(
   deps: ProcessDueRetriesDeps,
 ): ProcessDueRetryOutcome {
   withWriteTransaction(app, () => {
-    settleRetrySchedule(app, schedule.id, 'expired', deps);
-    const run = getRun(app, schedule.runId);
-    pauseForOutageExhaustion(
-      app,
-      schedule.runId,
-      run?.stateVersion ?? 0,
-      `the reviewer outage could not continue — ${reason}`,
-      deps,
-    );
+    // Round-9 P2 (finding 1): HONOR an already-terminal schedule state — a
+    // concurrent cancellation may have cancelled this row, and settling it
+    // would throw a typed conflict (escaping the guard + aborting the batch).
+    // If the row is no longer `dispatched` (terminal), PRESERVE it (no settle,
+    // no pause) — the cancellation already succeeded.
+    const current = getRetrySchedule(app, schedule.id);
+    if (current?.status === 'dispatched') {
+      settleRetrySchedule(app, schedule.id, 'expired', deps);
+      const run = getRun(app, schedule.runId);
+      pauseForOutageExhaustion(
+        app,
+        schedule.runId,
+        run?.stateVersion ?? 0,
+        `the reviewer outage could not continue — ${reason}`,
+        deps,
+      );
+    }
   });
   return { scheduleId: schedule.id, outcome: 'expired', reason };
 }
@@ -1177,18 +1207,24 @@ export function createRetryScheduler(opts: RetrySchedulerOptions): RetrySchedule
   // never closes the database while a pass is mid-settlement — durable work
   // is never stranded by an otherwise orderly shutdown.
   let inFlightPass: Promise<void> | undefined;
-  // Round-8 P2-3: the schedule IDs of THIS scheduler's own attempts that
-  // finished unsuccessfully (settlement/chaining threw after the dispatch
-  // committed). The recovery reconciles a stranded row in this set regardless
-  // of the owner's liveness (the K3 check would skip it forever under its own
-  // live pid). Stale IDs are harmless — the row settles and auto-increment
-  // IDs are never reused.
+  // Round-8 P2-3 (request 24b0e1c1), broadened by round-9 P2 (finding 2): the
+  // schedule IDs of THIS scheduler's own attempts tracked from the schedule
+  // CLAIM until they COMPLETE. The recovery reconciles a stranded row in this
+  // set regardless of the owner's liveness (the K3 check would skip it forever
+  // under its own live pid). An attempt COMPLETING successfully clears its id;
+  // an UNSUCCESSFUL termination (any throw after the claim — a dispatch
+  // rejection, a preflight settlement failure, or the settlement/chaining
+  // failure) leaves it recorded. Stale IDs are harmless — the row settles and
+  // auto-increment IDs are never reused.
   const knownFailedScheduleIds = new Set<number>();
   const deps: ProcessDueRetriesDeps = {
     ...opts.deps,
     knownFailedScheduleIds: (): readonly number[] => [...knownFailedScheduleIds],
-    onLocalSettlementFailure: (scheduleId: number): void => {
+    onAttemptStarted: (scheduleId: number): void => {
       knownFailedScheduleIds.add(scheduleId);
+    },
+    onAttemptCompleted: (scheduleId: number): void => {
+      knownFailedScheduleIds.delete(scheduleId);
     },
   };
 
@@ -1328,7 +1364,6 @@ async function processOneDueRetry(
   schedule: RetryScheduleRecord,
   deps: ProcessDueRetriesDeps,
 ): Promise<ProcessDueRetryOutcome> {
-  const { runId } = schedule;
   // Claim the schedule FIRST (scheduled -> dispatched, atomic). The claim is
   // the single entry: a concurrent pass finds the row no longer 'scheduled'
   // and the claim is refused -> skip (never double-dispatch). Claiming first
@@ -1349,14 +1384,59 @@ async function processOneDueRetry(
       reason: 'already claimed or cancelled by a concurrent pass',
     };
   }
+  // Round-9 P2 (finding 2): track the ENTIRE attempt after the schedule claim.
+  // The id is recorded as known-failed from the CLAIM; it is CLEARED only when
+  // the attempt COMPLETES successfully. If ANYTHING throws in between — a
+  // dispatch REJECTION (e.g. a finalization transaction failure rolled back the
+  // completion after a fully observed approval), a preflight settlement failure,
+  // or the settlement/chaining failure — the id STAYS recorded so the next
+  // recovery pass reconciles the row stranded `dispatched` under the scheduler's
+  // own live pid (the K3 liveness check would skip it forever otherwise). The
+  // recovery reconciles ONLY attempts the owning pass has stopped: a completed
+  // attempt's row is settled (the recovery's `dispatched` status check skips
+  // it), and a settled row never re-enters the stranded set.
+  deps.onAttemptStarted?.(claimed.id);
+  const outcome = await runClaimedRetryAttempt(app, claimed, deps);
+  deps.onAttemptCompleted?.(claimed.id);
+  return outcome;
+}
+
+/**
+ * The claimed attempt's body (round-9 P2, finding 2): everything AFTER the
+ * schedule claim — the run-state recheck, the candidate + settings rechecks,
+ * the F5-1 re-dispatch and the settlement/chaining. Split out of
+ * `processOneDueRetry` so the WHOLE attempt is tracked as known-failed from the
+ * claim until it completes (any throw here leaves the id recorded — see the
+ * caller). The claim itself stays in the caller (a refused claim leaves no
+ * claim behind, so it is never a known-failed attempt).
+ */
+async function runClaimedRetryAttempt(
+  app: AppDatabase,
+  claimed: RetryScheduleRecord,
+  deps: ProcessDueRetriesDeps,
+): Promise<ProcessDueRetryOutcome> {
+  const { runId } = claimed;
   // Recheck the run state: the retry only proceeds while the run is still
   // `reviewing` (the proposal is still under review). A run that left the
   // review (cancelled/paused/terminal) is never re-dispatched — and needs
   // no pause (the operator/system already moved it).
   const run = getRun(app, runId);
   if (run?.state !== 'reviewing') {
-    settleRetrySchedule(app, schedule.id, 'expired', deps);
-    return { scheduleId: schedule.id, outcome: 'expired', reason: 'run left reviewing' };
+    // Round-9 P2 (finding 1): HONOR an already-terminal schedule state — a
+    // concurrent cancellation may have cancelled this row (cancelRetrySchedules)
+    // before the settle, and settleRetrySchedule on a cancelled row throws a
+    // typed conflict. An unwrapped throw escapes the per-row guard (aborting
+    // the batch). A typed conflict = the row changed under us (cancelled /
+    // settled concurrently) — its terminal state is PRESERVED (no settle). Any
+    // other (storage) error propagates (visible, never masked).
+    try {
+      settleRetrySchedule(app, claimed.id, 'expired', deps);
+    } catch (settleError) {
+      if (!isTypedConflict(settleError)) {
+        throw settleError;
+      }
+    }
+    return { scheduleId: claimed.id, outcome: 'expired', reason: 'run left reviewing' };
   }
   // Recheck the proposal identity: the run's CURRENT candidate must still
   // be the bound proposal (id + digest + plan revision). A new candidate
@@ -1365,9 +1445,9 @@ async function processOneDueRetry(
   const proposals = listProposals(app, { runId });
   const candidate = proposals[proposals.length - 1];
   if (
-    candidate?.id !== schedule.proposalId ||
-    candidate?.proposalDigest !== schedule.proposalDigest ||
-    candidate?.planRevisionId !== schedule.planRevisionId
+    candidate?.id !== claimed.proposalId ||
+    candidate?.proposalDigest !== claimed.proposalDigest ||
+    candidate?.planRevisionId !== claimed.planRevisionId
   ) {
     return settleAndPauseForDrift(
       app,
@@ -1390,7 +1470,7 @@ async function processOneDueRetry(
       deps,
     );
   }
-  if (settings.revision !== schedule.settingsRevision) {
+  if (settings.revision !== claimed.settingsRevision) {
     return settleAndPauseForDrift(
       app,
       claimed,
@@ -1421,7 +1501,7 @@ async function processOneDueRetry(
     app,
     runId,
     {
-      ...(schedule.localOnly ? { localOnly: true } : {}),
+      ...(claimed.localOnly ? { localOnly: true } : {}),
       // F5-3 slice 3 (route-targeted fallback): a FALLBACK re-dispatch
       // binds the schedule's RECORDED target route (never the current
       // resolved reviewer route — a silent re-target). The dispatch's
@@ -1433,19 +1513,19 @@ async function processOneDueRetry(
       // A same-route RETRY rides the current resolved reviewer route
       // (the preflight revision recheck + the claim's binding validation
       // guarantee it is still the bound route).
-      ...(schedule.phase === 'fallback' ? { targetRouteAlias: schedule.routeAlias } : {}),
+      ...(claimed.phase === 'fallback' ? { targetRouteAlias: claimed.routeAlias } : {}),
       expectedBinding: {
-        settingsRevision: schedule.settingsRevision,
-        routeAlias: schedule.routeAlias,
-        proposalId: schedule.proposalId,
-        proposalDigest: schedule.proposalDigest,
-        planRevisionId: schedule.planRevisionId,
+        settingsRevision: claimed.settingsRevision,
+        routeAlias: claimed.routeAlias,
+        proposalId: claimed.proposalId,
+        proposalDigest: claimed.proposalDigest,
+        planRevisionId: claimed.planRevisionId,
       },
       // Round-1 K2 (request 83fdd5e4): the schedule->retry-invocation link
       // rides the claim (recorded ATOMICALLY with it) — a stranded `dispatched`
       // row is reconciled to the EXACT retry invocation this attempt claimed,
       // never the run's current non-terminal invocation.
-      retryScheduleId: schedule.id,
+      retryScheduleId: claimed.id,
     },
     {
       actor: deps.actor,
@@ -1456,21 +1536,13 @@ async function processOneDueRetry(
       ...(deps.privateDataDir === undefined ? {} : { privateDataDir: deps.privateDataDir }),
     },
   );
-  // Settle the schedule with the outcome + chain the next attempt.
-  //
-  // Round-8 P2-3: if the LOCAL settlement/chaining throws AFTER the dispatch
-  // committed the provider outcome, the row is stranded `dispatched` under the
-  // scheduler's own LIVE pid — the K3 liveness check would skip it on every
-  // pass until process exit. Record the schedule id so the OWNING scheduler's
-  // next recovery pass reconciles it (the known-failed-set bypasses the
-  // liveness check for exactly this row), then rethrow (the pass failure is
-  // reported via onError — the settlement rolled back, no partial outcome).
-  try {
-    return settleAndChain(app, claimed, dispatch, deps);
-  } catch (error) {
-    deps.onLocalSettlementFailure?.(claimed.id);
-    throw error;
-  }
+  // Settle the schedule with the outcome + chain the next attempt. Round-9 P2
+  // (finding 2): a settlement/chaining failure here PROPAGATES — the WHOLE
+  // attempt is tracked as known-failed from the claim (the caller's
+  // onAttemptStarted), so the id STAYS recorded (onAttemptCompleted is never
+  // reached) and the next recovery pass reconciles the stranded row under the
+  // scheduler's own live pid. The per-call failure hook is no longer needed.
+  return settleAndChain(app, claimed, dispatch, deps);
 }
 
 /**

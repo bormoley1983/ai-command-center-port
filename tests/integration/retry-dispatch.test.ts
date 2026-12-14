@@ -129,10 +129,32 @@ vi.mock('../../src/server/board/events.js', async (importOriginal) => {
 // is the REAL store operation by default; one test overrides a single call
 // to simulate a concurrent pass having claimed the row first (the race is
 // not reproducible single-threaded; the store's own refusal is what the
-// scheduler's catch handles).
+// scheduler's catch handles). Round-9 P2 (finding 1): the optional `after`
+// hook fires IMMEDIATELY AFTER the real claim returns — deterministically
+// placing a concurrent public cancellation exactly at the "after schedule
+// claim, before the scheduler's run read" boundary (the TOCTOU window the
+// round-9 finding describes; there is no natural yield between the claim and
+// the run read, so real timing cannot reproduce it single-threaded).
+const claimScheduleMock = vi.hoisted(() => ({ after: null as null | (() => void) }));
 vi.mock('../../src/server/review/retry-schedule.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../src/server/review/retry-schedule.js')>();
-  return { ...actual, claimRetrySchedule: vi.fn(actual.claimRetrySchedule) };
+  return {
+    ...actual,
+    claimRetrySchedule: vi.fn(
+      (app: Parameters<typeof actual.claimRetrySchedule>[0], ...rest: unknown[]) => {
+        const claimed = (actual.claimRetrySchedule as (...args: unknown[]) => unknown)(
+          app,
+          ...rest,
+        );
+        if (claimScheduleMock.after !== null) {
+          const after = claimScheduleMock.after;
+          claimScheduleMock.after = null;
+          after();
+        }
+        return claimed;
+      },
+    ),
+  };
 });
 
 // Pass-through mock (round-3 P2, request 97a8997d): the F5-1 invocation
@@ -186,6 +208,14 @@ const settingsDrift = vi.hoisted(() => ({
   armed: false,
   reads: 0,
   drifted: null as ProviderSettings | null,
+  // Round-9 P2 (finding 1): an optional hook fired (ONCE, then cleared) after
+  // a settings read. The scheduler's settings RECHECK read sits in the
+  // "after the scheduler's run read, before the dispatch's run read" window
+  // — firing a concurrent public cancellation there places it exactly at the
+  // dispatch's EARLY state gate (the boundary the round-9 finding describes;
+  // there is no natural yield there, so real timing cannot reproduce it
+  // single-threaded).
+  readHook: null as null | (() => void),
 }));
 vi.mock('../../src/server/provider/settings.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../src/server/provider/settings.js')>();
@@ -193,6 +223,11 @@ vi.mock('../../src/server/provider/settings.js', async (importOriginal) => {
     ...actual,
     loadProviderSettings: vi.fn((app: Parameters<typeof actual.loadProviderSettings>[0]) => {
       const real = actual.loadProviderSettings(app);
+      if (settingsDrift.readHook !== null) {
+        const fire = settingsDrift.readHook;
+        settingsDrift.readHook = null;
+        fire();
+      }
       if (settingsDrift.armed) {
         settingsDrift.reads += 1;
         if (settingsDrift.reads > 1) {
@@ -460,11 +495,15 @@ afterEach(async () => {
   rmSync(sandboxRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
   delete process.env[LITELLM_KEY_ENV_NAME];
   // Reset the round-3/round-4 pass-through mock state so an armed drift (or
-  // an un-applied claim hook) can never leak into the next test.
+  // an un-applied claim hook) can never leak into the next test. Round-9 P2
+  // (finding 1): also reset the schedule-claim `after` hook + the settings
+  // read hook (an un-applied boundary injection must not leak).
   claimMock.before = null;
+  claimScheduleMock.after = null;
   settingsDrift.armed = false;
   settingsDrift.reads = 0;
   settingsDrift.drifted = null;
+  settingsDrift.readHook = null;
 });
 
 describe('scheduleNextOutageAttempt — the chaining hook', () => {
@@ -1598,6 +1637,344 @@ describe('processDueRetries — the scheduler core', () => {
       // A's failure): its row settled + the next attempt chained.
       expect(getRetrySchedule(app, scheduleIdB)?.status).toBe('settled');
       expect(getPendingRetrySchedule(app, runB.id, 'reviewer')).toBeDefined();
+    } finally {
+      await scheduler.stop();
+    }
+  });
+
+  it('a public cancel landing IMMEDIATELY AFTER the schedule claim is honored — the cancelled row stays terminal, no invocation, the batch continues (round-9 P2, boundary 1)', async () => {
+    // Round-9 P2 (finding 1): a public cancel on a second connection landing
+    // after claimRetrySchedule but BEFORE the scheduler's run read cancels the
+    // row + transitions the run. The scheduler's run read sees the cancelled
+    // run -> the run-left-reviewing settle hits the ALREADY-CANCELLED row:
+    // settleRetrySchedule throws a typed conflict that (unwrapped) escapes the
+    // per-row guard (aborting the batch + skipping the remaining due rows). The
+    // settle now HONORS the terminal state (the row stays cancelled); the batch
+    // CONTINUES (the unrelated due row is processed).
+    const fake = await makeFake(reviewerResponse());
+    saveSettings(fake.url);
+    const candidate = seedReviewingRun(); // run A (module-level runId)
+    const runAId = runId;
+    const settings = loadProviderSettings(app)!;
+    // Run A's row is due FIRST (earlier nextAttemptAt -> processed first).
+    const scheduleIdA = seedDueRetry(candidate, settings.revision, NOW_MS - 2000);
+
+    // Run B: an unrelated due row (processed after run A — the batch continues).
+    let runB = createRun(app, { cardId, projectId, goal: 'feature-b' }, DEPS);
+    runB = transitionRun(
+      app,
+      runB.id,
+      { to: 'planning', expectedStateVersion: runB.stateVersion },
+      DEPS,
+    );
+    const revB = savePlanRevision(app, { runId: runB.id, plan: basePlan() }, DEPS);
+    freezePlanRevision(app, runB.id, revB.revision, DEPS);
+    runB = transitionRun(
+      app,
+      runB.id,
+      { to: 'awaiting_plan_approval', expectedStateVersion: runB.stateVersion },
+      DEPS,
+    );
+    runB = transitionRun(
+      app,
+      runB.id,
+      { to: 'executing', expectedStateVersion: runB.stateVersion },
+      DEPS,
+    );
+    const propB = submitRunProposal(
+      app,
+      runB.id,
+      { analysisResult: { summary: 'analysis' } },
+      DEPS,
+    ).proposal;
+    const scheduleIdB = scheduleRetry(
+      app,
+      {
+        runId: runB.id,
+        proposalId: propB.id,
+        proposalDigest: propB.proposalDigest,
+        planRevisionId: revB.id,
+        role: 'reviewer',
+        attemptNumber: 2,
+        phase: 'retry',
+        routeAlias: 'fake-local',
+        routeModel: 'fake-local',
+        routeClassification: 'local',
+        operatorConfirmedLocal: true,
+        localOnly: false,
+        settingsRevision: settings.revision,
+        nextAttemptAt: NOW_MS - 1000, // due, but AFTER run A
+        windowStartAt: NOW_MS - 120_000,
+        failureCode: 'provider_transient',
+      },
+      DEPS,
+    ).id;
+
+    // The PUBLIC CANCEL lands IMMEDIATELY AFTER the schedule claim (before the
+    // scheduler's run read): cancel the schedule + transition the run (the
+    // run-cancel route's effect — a second connection).
+    claimScheduleMock.after = (): void => {
+      cancelRetrySchedules(app, runAId, DEPS);
+      const liveA = getRun(app, runAId)!;
+      transitionRun(
+        app,
+        runAId,
+        {
+          to: 'cancelled',
+          expectedStateVersion: liveA.stateVersion,
+          reason: 'operator cancellation',
+        },
+        DEPS,
+      );
+    };
+
+    const result = await processDueRetries(app, NOW_MS, {
+      ...DEPS,
+      serviceInstance: 'test-instance',
+    });
+
+    // The batch CONSIDERED BOTH rows (the cancel did NOT abort the pass).
+    expect(result.considered).toBe(2);
+    // Run A: the cancelled row is PRESERVED TERMINAL (the settle honored the
+    // terminal state — no expired overwrite); NO invocation (the run-left-
+    // reviewing path settled before any dispatch).
+    expect(getRetrySchedule(app, scheduleIdA)?.status).toBe('cancelled');
+    expect(listReviewerInvocations(app, { runId: runAId })).toHaveLength(0);
+    // Run B: the unrelated due work ADVANCED (the batch continued).
+    expect(getRetrySchedule(app, scheduleIdB)?.status).toBe('settled');
+    expect(getRun(app, runB.id)?.state).toBe('awaiting_acceptance');
+  });
+
+  it('a public cancel landing at the dispatch EARLY state gate is a per-row outcome — the cancelled row stays terminal, no invocation, the batch continues (round-9 P2, boundary 2)', async () => {
+    // Round-9 P2 (finding 1): a public cancel landing AFTER the scheduler's run
+    // read (which saw `reviewing`) but BEFORE the dispatch's run read — the
+    // dispatch's EARLY run-state gate sees the cancelled run. For a claimed
+    // retry (expected binding) the refusal is routed through the typed
+    // ReviewerRetryBindingError the batch guard handles per-row (a cancelled
+    // row preserved terminal; the batch continues) instead of a plain error
+    // that escapes the guard (aborting the batch).
+    const fake = await makeFake(reviewerResponse());
+    saveSettings(fake.url);
+    const candidate = seedReviewingRun(); // run A
+    const runAId = runId;
+    const settings = loadProviderSettings(app)!;
+    const scheduleIdA = seedDueRetry(candidate, settings.revision, NOW_MS - 2000); // due FIRST
+
+    // Run B: an unrelated due row (processed after run A — the batch continues).
+    let runB = createRun(app, { cardId, projectId, goal: 'feature-b' }, DEPS);
+    runB = transitionRun(
+      app,
+      runB.id,
+      { to: 'planning', expectedStateVersion: runB.stateVersion },
+      DEPS,
+    );
+    const revB = savePlanRevision(app, { runId: runB.id, plan: basePlan() }, DEPS);
+    freezePlanRevision(app, runB.id, revB.revision, DEPS);
+    runB = transitionRun(
+      app,
+      runB.id,
+      { to: 'awaiting_plan_approval', expectedStateVersion: runB.stateVersion },
+      DEPS,
+    );
+    runB = transitionRun(
+      app,
+      runB.id,
+      { to: 'executing', expectedStateVersion: runB.stateVersion },
+      DEPS,
+    );
+    const propB = submitRunProposal(
+      app,
+      runB.id,
+      { analysisResult: { summary: 'analysis' } },
+      DEPS,
+    ).proposal;
+    const scheduleIdB = scheduleRetry(
+      app,
+      {
+        runId: runB.id,
+        proposalId: propB.id,
+        proposalDigest: propB.proposalDigest,
+        planRevisionId: revB.id,
+        role: 'reviewer',
+        attemptNumber: 2,
+        phase: 'retry',
+        routeAlias: 'fake-local',
+        routeModel: 'fake-local',
+        routeClassification: 'local',
+        operatorConfirmedLocal: true,
+        localOnly: false,
+        settingsRevision: settings.revision,
+        nextAttemptAt: NOW_MS - 1000, // due, but AFTER run A
+        windowStartAt: NOW_MS - 120_000,
+        failureCode: 'provider_transient',
+      },
+      DEPS,
+    ).id;
+
+    // The PUBLIC CANCEL lands at the scheduler's settings RECHECK read — the
+    // boundary AFTER the scheduler's run read (which saw `reviewing`) and
+    // BEFORE the dispatch's run read. The dispatch's EARLY state gate then
+    // sees the cancelled run.
+    settingsDrift.readHook = (): void => {
+      cancelRetrySchedules(app, runAId, DEPS);
+      const liveA = getRun(app, runAId)!;
+      transitionRun(
+        app,
+        runAId,
+        {
+          to: 'cancelled',
+          expectedStateVersion: liveA.stateVersion,
+          reason: 'operator cancellation',
+        },
+        DEPS,
+      );
+    };
+
+    const result = await processDueRetries(app, NOW_MS, {
+      ...DEPS,
+      serviceInstance: 'test-instance',
+    });
+
+    // The batch CONSIDERED BOTH rows (the refusal did NOT abort the pass).
+    expect(result.considered).toBe(2);
+    // Run A: the cancelled row is PRESERVED TERMINAL (the batch guard resolved
+    // the typed refusal per-row); NO invocation (the dispatch refused at the
+    // EARLY gate — before the claim).
+    expect(getRetrySchedule(app, scheduleIdA)?.status).toBe('cancelled');
+    expect(listReviewerInvocations(app, { runId: runAId })).toHaveLength(0);
+    // Run B: the unrelated due work ADVANCED (the batch continued).
+    expect(getRetrySchedule(app, scheduleIdB)?.status).toBe('settled');
+    expect(getRun(app, runB.id)?.state).toBe('awaiting_acceptance');
+  });
+
+  it('a dispatch FINALIZATION failure after a fully observed approval is tracked as known-failed — the next tick reconciles the stranded row to the EXACT linked invocation, no second provider send, unrelated due work advances (round-9 P2, finding 2)', async () => {
+    // Round-9 P2 (finding 2): a dispatch FINALIZATION failure AFTER the
+    // provider approval was fully observed (the completion event write fails ->
+    // the finalize transaction rolls back -> the dispatch REJECTS) leaves the
+    // schedule + linked invocation claims committed but the row STRANDED
+    // `dispatched` under the scheduler's OWN live pid. The round-8 hook wrapped
+    // only settleAndChain (after the dispatch returned) — a dispatch REJECTION
+    // was never recorded, so every later tick skipped the row (live pid). The
+    // WHOLE attempt is now tracked from the schedule claim: the rejection
+    // leaves the id known-failed, and the next recovery pass reconciles the
+    // stranded row to the EXACT linked invocation (no second provider send).
+    const fake = await makeFake(reviewerResponse());
+    saveSettings(fake.url);
+    const candidate = seedReviewingRun(); // run A (module-level runId)
+    const runAId = runId;
+    const settings = loadProviderSettings(app)!;
+    const scheduleIdA = seedDueRetry(candidate, settings.revision); // due NOW
+
+    // Run B: an unrelated due row — but NOT yet due at the first tick.
+    let runB = createRun(app, { cardId, projectId, goal: 'feature-b' }, DEPS);
+    runB = transitionRun(
+      app,
+      runB.id,
+      { to: 'planning', expectedStateVersion: runB.stateVersion },
+      DEPS,
+    );
+    const revB = savePlanRevision(app, { runId: runB.id, plan: basePlan() }, DEPS);
+    freezePlanRevision(app, runB.id, revB.revision, DEPS);
+    runB = transitionRun(
+      app,
+      runB.id,
+      { to: 'awaiting_plan_approval', expectedStateVersion: runB.stateVersion },
+      DEPS,
+    );
+    runB = transitionRun(
+      app,
+      runB.id,
+      { to: 'executing', expectedStateVersion: runB.stateVersion },
+      DEPS,
+    );
+    const propB = submitRunProposal(
+      app,
+      runB.id,
+      { analysisResult: { summary: 'analysis' } },
+      DEPS,
+    ).proposal;
+    const scheduleIdB = scheduleRetry(
+      app,
+      {
+        runId: runB.id,
+        proposalId: propB.id,
+        proposalDigest: propB.proposalDigest,
+        planRevisionId: revB.id,
+        role: 'reviewer',
+        attemptNumber: 2,
+        phase: 'retry',
+        routeAlias: 'fake-local',
+        routeModel: 'fake-local',
+        routeClassification: 'local',
+        operatorConfirmedLocal: true,
+        localOnly: false,
+        settingsRevision: settings.revision,
+        nextAttemptAt: NOW_MS + 60_000, // NOT due at tick 1
+        windowStartAt: NOW_MS - 120_000,
+        failureCode: 'provider_transient',
+      },
+      DEPS,
+    ).id;
+
+    const clock = createAdvancableClock(NOW_MS);
+    const errors: unknown[] = [];
+    const scheduler = createRetryScheduler({
+      app,
+      now: (): number => clock.nowMs(),
+      intervalMs: 1_000_000, // the interval never fires — the test drives tick()
+      deps: { actor: 'owner' },
+      onError: (err): void => {
+        errors.push(err);
+      },
+    });
+
+    try {
+      // TICK 1: run A's retry is due; the dispatch claims + probes + the role
+      // call OBSERVES the approval, then the completion event write FAILS
+      // (injected) -> the finalize transaction rolls back -> the dispatch
+      // REJECTS. The whole-attempt tracking records the id (the dispatch
+      // rejection is NOT settleAndChain — the round-8 hook would miss it). Run
+      // B is NOT yet due (not processed).
+      eventsMock.failOn = 'review.invocation.completed';
+      try {
+        await scheduler.tick();
+      } finally {
+        eventsMock.failOn = null;
+      }
+      expect(errors).toHaveLength(1); // the pass failure is reported (never crashes)
+      // Run A's row is STRANDED (dispatched) — the K3 liveness check would skip
+      // it (the owner is the scheduler's own LIVE pid); the linked invocation
+      // is barrier-held (dispatched — the finalize rolled back).
+      expect(getRetrySchedule(app, scheduleIdA)?.status).toBe('dispatched');
+
+      // TICK 2: advance past run B's due time. The recovery reconciles run A's
+      // stranded row (the scheduler KNOWS the attempt failed — the known-failed
+      // set bypasses the liveness check); run B's unrelated due work advances.
+      clock.setTime(NOW_MS + 61_000);
+      await scheduler.tick();
+
+      // Run A: the stranded row is RECONCILED (settled expired) — NO second
+      // provider send (the recovery reconciles to the EXACT linked invocation,
+      // never re-dispatching). The reconciliation names the linked invocation
+      // (barrier-held — status 'dispatched').
+      expect(getRetrySchedule(app, scheduleIdA)?.status).toBe('expired');
+      const invocationsA = listReviewerInvocations(app, { runId: runAId });
+      expect(invocationsA).toHaveLength(1); // the tick-1 dispatch's invocation ONLY
+      const reconciled = readEvents(app, { runId: runAId }).events.find(
+        (event) => event.type === 'reviewer.retry.reconciled',
+      );
+      expect(reconciled).toBeDefined();
+      expect((reconciled!.payload as { retryInvocationId?: string }).retryInvocationId).toBe(
+        invocationsA[0]!.id,
+      );
+      // The actionable pause (the run still owned the outage — reviewing).
+      expect(getRun(app, runAId)?.state).toBe('paused');
+      expect(getOpenFlowIssue(app, runAId, 'reviewer_outage')).toBeDefined();
+
+      // Run B: the unrelated due work ADVANCED (processed — not skipped by run
+      // A's failure): its row settled + the review applied.
+      expect(getRetrySchedule(app, scheduleIdB)?.status).toBe('settled');
+      expect(getRun(app, runB.id)?.state).toBe('awaiting_acceptance');
     } finally {
       await scheduler.stop();
     }

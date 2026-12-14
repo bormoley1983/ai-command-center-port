@@ -1073,6 +1073,19 @@ export async function dispatchReviewerReview(
     throw runNotFoundError(runId);
   }
   if (run.state !== 'reviewing') {
+    // Round-9 P2 (finding 1): for an EXPECTED-BINDING retry (a claimed
+    // retry), an EARLY run-state refusal — a concurrent cancellation
+    // transitioned the run AFTER the scheduler's run read, before this
+    // dispatch's read — is a PER-ROW outcome: route it through the typed
+    // ReviewerRetryBindingError the batch guard handles (a cancelled row is
+    // preserved terminal; the batch continues) instead of a plain error that
+    // escapes the guard (aborting the batch). A MANUAL dispatch (no expected
+    // binding) keeps its existing typed error.
+    if (input.expectedBinding !== undefined) {
+      throw new ReviewerRetryBindingError(
+        `the run left reviewing (state: ${run.state}) before the retry claim — the retry is refused; the claimed schedule row is resolved per the batch guard (a cancelled row is preserved terminal)`,
+      );
+    }
     throw invalidRunInputError(
       `the verified review dispatch requires the run to be in reviewing (got ${run.state})`,
     );
