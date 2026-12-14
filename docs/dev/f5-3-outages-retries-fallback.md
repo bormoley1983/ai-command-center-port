@@ -971,13 +971,28 @@ suites. The five P2s + remediation status (same branch `feat/f5-0-baseline-contr
   the link-at-claim test still passes): link-at-claim, terminal-linked
   evidence after restart (no provider send), unrelated active invocation NOT
   misattributed (barrier not weakened).
-- **K3 — OPEN.** Startup treats EVERY `dispatched` schedule row as stranded
-  without checking the owner is still running (a second instance could expire a
-  live retry). Required: durable ownership / a fenced exclusivity rule, re-read
-  under the recovery transaction.
-- Gates at the current remediation head (`bd681f9`): vitest **1665 passed |
+- **K3 — DONE (`00fef1d` schema + `b1e4af6` logic).** The recovery checkpoint
+  treated EVERY stranded `dispatched` row as orphaned — a SECOND service
+  instance on the same database would expire the FIRST instance's LIVE retry.
+  Fixed in two increments, mirroring the F4.1 workspace-reservation ownership
+  model the finding names (`reservations.ts:481`, v9 `owner_pid`, F4 review
+  #9): (1) the **v26 migration** adds `reviewer_retry_schedule.owner_pid` and
+  `claimRetrySchedule` records the OWNER PROCESS (`deps.pid ?? process.pid`);
+  (2) `reconcileOneStrandedSchedule` **re-reads the row under the recovery
+  transaction** and reconciles ONLY when the recorded owner is **provably
+  dead** — live owner → the row is KEPT (a second instance never expires a
+  live retry; counted considered-but-not-reconciled), NULL owner (legacy /
+  unknown) → left alone (conservative: never invalidate what cannot be proven
+  orphaned), dead owner → reconciled via the K2 exact linked invocation. The
+  liveness predicate is injectable (`ProcessDueRetriesDeps.isProcessAlive`,
+  default: the F4.1 real-PID helper `process.kill(pid, 0)` — ESRCH dead,
+  EPERM/indeterminate alive-conservative); `createServer` exposes it
+  (`CreateServerOptions.isProcessAlive`). Regressions **RED-verified**
+  (stashing the logic fails the owner-recording, live-owner and NULL-owner
+  tests while the dead-owner positive path + all existing recovery tests pass).
+- Gates at the current remediation head (`b1e4af6`): vitest **1669 passed |
   1 skipped (76 files)**; tsc + eslint `--max-warnings 0` + prettier clean.
   (Full `npm run test:coverage` + Playwright e2e run at the FINAL remediation
   head before the round-8 review request.)
-- [ ] K3 + K4 parts 2/3 confirmation, then the full gate battery + the
-  round-8 review request.
+- [x] K3 DONE. Remaining: K4 parts 2/3 confirmation, then the full gate
+  battery + the round-8 review request.
