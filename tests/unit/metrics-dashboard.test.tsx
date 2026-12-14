@@ -321,6 +321,52 @@ describe('MetricsDashboard — M0-10 filters (round-1 P2)', () => {
     expect(countOf('metrics-loading')).toBe(0);
   });
 
+  it('Clear on an unfiltered dashboard does not leave Metrics loading (round-4 P2)', async () => {
+    mockedProjection.mockResolvedValue(projectionFixture() as never);
+    mockedIssues.mockResolvedValue({ issues: [] } as never);
+    act(() => root.render(createElement(MetricsDashboard)));
+    await flush();
+    expect(countOf('metrics-loading')).toBe(0);
+    // Clear with an unchanged (empty) query: no refetch, no stuck loading.
+    click('metrics-filters-clear');
+    await flush();
+    expect(countOf('metrics-loading')).toBe(0);
+    expect(countOf('metrics-task-row')).toBeGreaterThanOrEqual(1);
+  });
+
+  it('Apply twice without edits does not leave Metrics loading (round-4 P2)', async () => {
+    mockedProjection.mockResolvedValue(projectionFixture() as never);
+    mockedIssues.mockResolvedValue({ issues: [] } as never);
+    act(() => root.render(createElement(MetricsDashboard)));
+    await flush();
+    fillFilter('metrics-filter-project', '3');
+    click('metrics-filters-apply');
+    await flush();
+    expect(countOf('metrics-loading')).toBe(0);
+    // Repeat Apply with the same (unchanged) query values.
+    click('metrics-filters-apply');
+    await flush();
+    expect(countOf('metrics-loading')).toBe(0);
+    expect(countOf('metrics-task-row')).toBeGreaterThanOrEqual(1);
+  });
+
+  it('a repeated rejected query retries (the error state still re-fetches)', async () => {
+    mockedProjection.mockRejectedValue(new Error('bad request') as never);
+    mockedIssues.mockResolvedValue({ issues: [] } as never);
+    act(() => root.render(createElement(MetricsDashboard)));
+    await flush();
+    fillFilter('metrics-filter-from', 'not-a-date');
+    click('metrics-filters-apply');
+    await flush();
+    expect(countOf('metrics-error')).toBe(1);
+    // Re-apply the SAME rejected query: it retries and succeeds now.
+    mockedProjection.mockResolvedValue(projectionFixture() as never);
+    click('metrics-filters-apply');
+    await flush();
+    expect(countOf('metrics-error')).toBe(0);
+    expect(countOf('metrics-task-row')).toBeGreaterThanOrEqual(1);
+  });
+
   it('a filtered EMPTY result is distinguished from an empty workspace', async () => {
     const emptyProjection = projectionFixture({
       tasks: [],

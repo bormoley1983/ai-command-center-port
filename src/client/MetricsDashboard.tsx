@@ -200,10 +200,28 @@ export function MetricsDashboard(): JSX.Element {
   // below), so the previous response (and its empty-state labels) never
   // renders against a different, still-pending query.
   const [loading, setLoading] = useState(true);
+  // A nonce that guarantees the effect re-runs even when `applied` keeps
+  // its object reference (the retry-the-same-rejected-query path).
+  const [nonce, setNonce] = useState(0);
 
   const applyQuery = (next: FilterState): void => {
+    // Round-4 P2: a no-op query change must NOT set loading — React
+    // bails out when `applied` is unchanged (same values), the effect
+    // never re-runs, and the dashboard would load forever. A repeated
+    // query WITH an outstanding error still retries (the fresh object
+    // reference re-runs the effect).
+    const sameQuery =
+      next.projectId === applied.projectId &&
+      next.from === applied.from &&
+      next.to === applied.to &&
+      next.model === applied.model &&
+      next.outcome === applied.outcome;
+    if (sameQuery && error === null) {
+      return; // the displayed results already correspond to this query
+    }
     setApplied(next);
     setLoading(true);
+    setNonce((n) => n + 1);
   };
 
   useEffect(() => {
@@ -233,7 +251,7 @@ export function MetricsDashboard(): JSX.Element {
     return (): void => {
       cancelled = true;
     };
-  }, [applied]);
+  }, [applied, nonce]);
 
   const anyFilterApplied =
     applied.projectId !== '' ||

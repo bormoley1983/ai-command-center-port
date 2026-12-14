@@ -25,10 +25,13 @@ import { signIn } from './helpers.js';
 let runId = 0;
 const resolutionMarker = `provider recovered ${randomUUID().slice(0, 8)}`;
 
-test.beforeAll(() => {
+function seed(): void {
   const db = new DatabaseSync(E2E_DB_PATH);
   try {
     db.exec('PRAGMA foreign_keys = ON');
+    // Parallel workers seed while the server holds the database — wait
+    // for the writer lock instead of failing with SQLITE_BUSY.
+    db.exec('PRAGMA busy_timeout = 10000');
     const suffix = randomUUID().slice(0, 8);
     const projectId = Number(
       db
@@ -96,6 +99,22 @@ test.beforeAll(() => {
     });
   } finally {
     db.close();
+  }
+}
+
+test.beforeAll(() => {
+  // Retry through transient writer-lock contention (parallel workers).
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      seed();
+      return;
+    } catch (err) {
+      if (attempt >= 5 || !/locked|busy/i.test(String(err))) {
+        throw err;
+      }
+      // Synchronous backoff (beforeAll is sync; node:sqlite is sync).
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 500 * attempt);
+    }
   }
 });
 
