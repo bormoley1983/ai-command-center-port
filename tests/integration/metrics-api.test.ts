@@ -94,7 +94,13 @@ function insertEvent(
     .run(eventId, type, at, runId, typeof payload === 'string' ? payload : JSON.stringify(payload));
 }
 
-function insertInvocation(runId: number, projectId: number, id: string, model: string): void {
+function insertInvocation(
+  runId: number,
+  projectId: number,
+  id: string,
+  model: string,
+  status = 'completed',
+): { proposalId: string; revisionId: number } {
   const plan: PlanRevisionInput = {
     goal: 'g',
     steps: [],
@@ -119,9 +125,18 @@ function insertInvocation(runId: number, projectId: number, id: string, model: s
           route_model, route_classification, operator_confirmed_local, settings_revision,
           probe_evidence, status, failure_code, failure_reason, result, dispatched_at,
           terminal_at, service_instance)
-       VALUES (?, ?, ?, 'digest', ?, 'reviewer', 'fake-local', ?, 'local', 1, 1, NULL, 'completed', NULL, NULL, NULL, '2026-12-14T01:00:00.000Z', '2026-12-14T02:00:00.000Z', 'test')`,
+       VALUES (?, ?, ?, 'digest', ?, 'reviewer', 'fake-local', ?, 'local', 1, 1, NULL, ?, ?, NULL, NULL, '2026-12-14T01:00:00.000Z', ?, 'test')`,
     )
-    .run(id, runId, proposalId, revisionId, model);
+    .run(
+      id,
+      runId,
+      proposalId,
+      revisionId,
+      model,
+      status,
+      status === 'completed' ? '2026-12-14T02:00:00.000Z' : null,
+    );
+  return { proposalId, revisionId };
 }
 
 beforeAll(async () => {
@@ -167,6 +182,22 @@ beforeAll(async () => {
   insertInvocation(runA, p1.projectId, 'inv-a1', 'model-x');
   insertInvocation(runB, p1.projectId, 'inv-b1', 'model-y');
   insertInvocation(runC, p2.projectId, 'inv-c1', 'model-x');
+  // Durable usage evidence (version 27): inv-a1 recorded USD, inv-b1
+  // recorded EUR, inv-c1 NO row (legacy -> missing).
+  app
+    .statement(
+      `INSERT INTO invocation_usage
+         (invocation_id, status, prompt_tokens, completion_tokens, total_tokens, cost, currency, recorded_at)
+       VALUES ('inv-a1', 'recorded', 100, 50, 150, 0.05, 'USD', '2026-12-14T03:00:00.000Z')`,
+    )
+    .run();
+  app
+    .statement(
+      `INSERT INTO invocation_usage
+         (invocation_id, status, prompt_tokens, completion_tokens, total_tokens, cost, currency, recorded_at)
+       VALUES ('inv-b1', 'recorded', 10, 0, 10, 3, 'EUR', '2026-12-14T03:00:00.000Z')`,
+    )
+    .run();
   insertEvent(runA, 'flow_issue.opened', '2026-12-14T10:00:00.000Z', 'ev-f1', {
     runId: runA,
     flowIssueId: 1,
@@ -276,10 +307,18 @@ describe('metrics API — projection + reconciliation through the API', () => {
         0,
       ),
     );
-    // Durable usage is honestly MISSING -> costs unknown, never zero-as-fact.
-    expect(body.global.costs.knownCount).toBe(0);
-    expect(body.global.costs.unknownCount).toBe(3);
-    expect(body.global.costs.currencies).toEqual([]);
+    // Durable usage: inv-a1 (USD) + inv-b1 (EUR) recorded; inv-c1 legacy
+    // -> honestly MISSING (unknown, never zero-as-fact).
+    expect(body.global.costs.knownCount).toBe(2);
+    expect(body.global.costs.unknownCount).toBe(1);
+    expect(body.global.costs.currencies).toEqual([
+      { currency: 'EUR', total: 3, knownCount: 1, unknownCount: 0 },
+      { currency: 'USD', total: 0.05, knownCount: 1, unknownCount: 0 },
+    ]);
+    // Token totals flow through the API (M0-10 over distinct invocations).
+    expect(body.global.tokens.prompt).toEqual({ total: 110, knownCount: 2, unknownCount: 1 });
+    expect(body.global.tokens.completion.total).toBe(50);
+    expect(body.global.tokens.total.total).toBe(160);
   });
 });
 
@@ -311,10 +350,36 @@ describe('metrics API — filters', () => {
     expect(res2.json().tasks).toHaveLength(0); // none failed; no fabrication
   });
 
-  it('model is accepted (durable usage MISSING -> narrowing is unit-covered; the API stays evidence-honest)', async () => {
-    const res = await get('/api/v1/metrics/projection?model=model-x');
-    expect(res.statusCode).toBe(200);
-    expect(res.json().tasks).toHaveLength(3); // runs never dropped by the model filter
+  it('the model filter narrows invocation contributors — costs/tokens narrow to the model; runs/time/events stay intact', async () => {
+    const baseline = (await get('/api/v1/metrics/projection')).json();
+    // model-x: inv-a1 (recorded USD) + inv-c1 (legacy missing).
+    const mx = (await get('/api/v1/metrics/projection?model=model-x')).json();
+    expect(mx.tasks).toHaveLength(3); // runs never dropped by the model filter
+    expect(mx.global.costs.knownCount).toBe(1);
+    expect(mx.global.costs.unknownCount).toBe(1); // inv-c1 legacy missing
+    expect(mx.global.costs.currencies).toEqual([
+      { currency: 'USD', total: 0.05, knownCount: 1, unknownCount: 0 },
+    ]);
+    expect(mx.global.tokens.prompt).toEqual({ total: 100, knownCount: 1, unknownCount: 1 });
+    // model-y: inv-b1 (recorded EUR) only.
+    const my = (await get('/api/v1/metrics/projection?model=model-y')).json();
+    expect(my.global.costs.knownCount).toBe(1);
+    expect(my.global.costs.unknownCount).toBe(0);
+    expect(my.global.costs.currencies).toEqual([
+      { currency: 'EUR', total: 3, knownCount: 1, unknownCount: 0 },
+    ]);
+    // A nonexistent model: NO invocation contributors, but run/time/event
+    // metrics stay intact (they are not invocation evidence).
+    const none = (await get('/api/v1/metrics/projection?model=model-zzz')).json();
+    expect(none.global.costs).toEqual({ currencies: [], knownCount: 0, unknownCount: 0 });
+    expect(none.global.tokens.prompt).toEqual({ total: null, knownCount: 0, unknownCount: 0 });
+    expect(none.tasks).toHaveLength(3);
+    expect(none.global.counts).toEqual(baseline.global.counts);
+    // The real-clock server's open-run times advance between requests;
+    // the filter must not STRUCTURALLY change them (a dropped run would
+    // shift active/elapsed time by minutes, not clock skew).
+    expect(Math.abs(none.global.activeMs - baseline.global.activeMs)).toBeLessThanOrEqual(1000);
+    expect(Math.abs(none.global.elapsedMs - baseline.global.elapsedMs)).toBeLessThanOrEqual(1000);
   });
 
   it('filters combine', async () => {
@@ -408,5 +473,114 @@ describe('metrics API — flow-issues report', () => {
   it('an unparseable bound is a typed 400', async () => {
     const res = await get('/api/v1/metrics/flow-issues?from=soon');
     expect(res.statusCode).toBe(400);
+  });
+});
+
+describe('metrics API — retry-wait exclusion through the API (exact values)', () => {
+  const WAIT_NOW = '2026-12-14T12:00:00.000Z';
+  let waitServer: FastifyInstance;
+  let wProjectId = 0;
+
+  beforeAll(async () => {
+    // Fixtures: two runs on one project, each with a persisted retry
+    // schedule. W1: reviewing open, PENDING wait (open window). W2:
+    // reviewing closed at 09:00 by a manual transition to executing,
+    // DISPATCHED wait bounded at its dispatch moment (08:30).
+    const w = insertProjectCard();
+    wProjectId = w.projectId;
+    const w1 = newRun(w.cardId, w.projectId, 'wait run 1');
+    app
+      .statement('UPDATE runs SET created_at = ? WHERE id = ?')
+      .run('2026-12-14T05:00:00.000Z', w1);
+    insertTransition(w1, 'draft', 'reviewing', '2026-12-14T07:00:00.000Z', 'ev-w1');
+    const w1inv = insertInvocation(w1, w.projectId, 'inv-w1', 'model-x');
+    app
+      .statement(
+        `INSERT INTO reviewer_retry_schedule
+           (run_id, proposal_id, proposal_digest, plan_revision_id, role, attempt_number, phase,
+            route_alias, route_model, route_classification, operator_confirmed_local, settings_revision,
+            next_attempt_at, status, created_at, updated_at, settled_at)
+         VALUES (?, ?, 'digest', ?, 'reviewer', 1, 'retry', 'fake-local', 'model-x', 'local', 1, 1, ?, 'scheduled', '2026-12-14T08:00:00.000Z', '2026-12-14T08:00:00.000Z', NULL)`,
+      )
+      .run(w1, w1inv.proposalId, w1inv.revisionId, Number(Date.parse('2026-12-14T09:00:00.000Z')));
+
+    const w2 = newRun(w.cardId, w.projectId, 'wait run 2');
+    app
+      .statement('UPDATE runs SET created_at = ? WHERE id = ?')
+      .run('2026-12-14T05:00:00.000Z', w2);
+    insertTransition(w2, 'draft', 'reviewing', '2026-12-14T07:00:00.000Z', 'ev-w2a');
+    insertTransition(w2, 'reviewing', 'executing', '2026-12-14T09:00:00.000Z', 'ev-w2b');
+    const w2inv = insertInvocation(w2, w.projectId, 'inv-w2', 'model-x');
+    app
+      .statement(
+        `INSERT INTO reviewer_retry_schedule
+           (run_id, proposal_id, proposal_digest, plan_revision_id, role, attempt_number, phase,
+            route_alias, route_model, route_classification, operator_confirmed_local, settings_revision,
+            next_attempt_at, status, created_at, updated_at, settled_at)
+         VALUES (?, ?, 'digest', ?, 'worker', 1, 'retry', 'fake-local', 'model-x', 'local', 1, 1, ?, 'dispatched', '2026-12-14T08:00:00.000Z', '2026-12-14T08:30:00.000Z', NULL)`,
+      )
+      .run(w2, w2inv.proposalId, w2inv.revisionId, Number(Date.parse('2026-12-14T08:30:00.000Z')));
+
+    waitServer = Fastify();
+    await waitServer.register(cookiePlugin);
+    await waitServer.register(metricsRoutes, {
+      db: app,
+      now: (): Date => new Date(WAIT_NOW),
+    });
+    await waitServer.ready();
+  });
+
+  afterAll(async () => {
+    await waitServer.close();
+  });
+
+  function getWaits(): Promise<{
+    statusCode: number;
+    json: () => {
+      tasks: Array<{
+        runId: string;
+        time: { activeMs: number; elapsedMs: number; partial: boolean };
+      }>;
+      projects: Array<{ projectId: string; activeMs: number; partialRunCount: number }>;
+    };
+  }> {
+    return waitServer.inject({
+      method: 'GET',
+      url: `/api/v1/metrics/projection?projectId=${wProjectId}`,
+      headers: { cookie },
+    }) as never;
+  }
+
+  it('a PENDING wait excludes review active time up to now; the interrupted-style open run is PARTIAL', async () => {
+    const res = await getWaits();
+    expect(res.statusCode).toBe(200);
+    const body = res.json();
+    // W1 (pending wait [08:00, open->now]): review active = 07:00->08:00
+    // = 60m; elapsed = 05:00->12:00 = 420m; PARTIAL (open reviewing run —
+    // no durable interruption evidence exists, so the partial/unknown
+    // treatment is preserved).
+    const w1task = body.tasks.find((t) => t.time.activeMs === 60 * 60 * 1000);
+    expect(w1task).toBeDefined();
+    expect(w1task!.time.elapsedMs).toBe(420 * 60 * 1000);
+    expect(w1task!.time.partial).toBe(true);
+    // W2 (dispatched wait bounded at 08:30): review active = 07:00->08:00
+    // (60m) + 08:30->09:00 (30m) = 90m; executing 09:00->now = 180m
+    // RETAINED (a later phase's time is real work, not backoff); total
+    // 270m; elapsed 420m; PARTIAL (open executing).
+    const w2task = body.tasks.find((t) => t.time.activeMs === 270 * 60 * 1000);
+    expect(w2task).toBeDefined();
+    expect(w2task!.time.elapsedMs).toBe(420 * 60 * 1000);
+    expect(w2task!.time.partial).toBe(true);
+    // Scope reconciliation: project active = sum of tasks; both partial.
+    const project = body.projects[0]!;
+    expect(project.projectId).toBe(String(wProjectId));
+    expect(project.activeMs).toBe(60 * 60 * 1000 + 270 * 60 * 1000);
+    expect(project.partialRunCount).toBe(2);
+    expect(
+      body.tasks.reduce(
+        (sum: number, t: { time: { activeMs: number } }) => sum + t.time.activeMs,
+        0,
+      ),
+    ).toBe(project.activeMs);
   });
 });

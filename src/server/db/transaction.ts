@@ -60,3 +60,45 @@ export function withWriteTransaction<T>(app: AppDatabase, fn: () => T): T {
     throw err;
   }
 }
+
+/**
+ * READ-transaction helper (F5-4 slice 7 review round 1, P2: the metrics
+ * adapter's three reads shared no snapshot — a concurrent commit between
+ * the runs and events SELECTs could mix stale runs with later events
+ * (and a missing run's events used to throw on the orphan guard).
+ *
+ * The whole read unit runs inside ONE deferred transaction: in WAL mode
+ * every SELECT then sees the SAME consistent snapshot, so a multi-query
+ * reader can never mix evidence from two commits. Reads never take the
+ * write lock (BEGIN, not BEGIN IMMEDIATE); nesting follows the same
+ * depth rule as `withWriteTransaction` (a read inside an open write
+ * transaction simply joins it).
+ */
+export function withReadTransaction<T>(app: AppDatabase, fn: () => T): T {
+  const depth = depths.get(app) ?? 0;
+  if (depth > 0) {
+    depths.set(app, depth + 1);
+    try {
+      return fn();
+    } finally {
+      depths.set(app, depth);
+    }
+  }
+  depths.set(app, 1);
+  try {
+    app.db.exec('BEGIN');
+    const result = fn();
+    app.db.exec('COMMIT');
+    depths.set(app, 0);
+    return result;
+  } catch (err) {
+    try {
+      app.db.exec('ROLLBACK');
+    } catch {
+      // The transaction may already be aborted, or BEGIN itself failed
+      // before a transaction existed (a no-op rollback, F0 pattern).
+    }
+    depths.set(app, 0);
+    throw err;
+  }
+}

@@ -5,7 +5,7 @@
  * failure is only reachable cross-process).
  */
 import { describe, expect, it, vi } from 'vitest';
-import { withWriteTransaction } from '../../src/server/db/transaction.js';
+import { withReadTransaction, withWriteTransaction } from '../../src/server/db/transaction.js';
 import type { AppDatabase } from '../../src/server/db/database.js';
 
 function fakeApp(execImpl?: (sql: string) => void): AppDatabase & { calls: string[] } {
@@ -135,5 +135,48 @@ describe('withWriteTransaction', () => {
     const result = withWriteTransaction(app, () => 'recovered');
     expect(result).toBe('recovered');
     expect(app.calls.slice(2)).toEqual(['BEGIN IMMEDIATE', 'COMMIT']);
+  });
+});
+
+describe('withReadTransaction', () => {
+  it('runs the read unit inside ONE deferred transaction (a consistent snapshot)', () => {
+    const app = fakeApp();
+    const result = withReadTransaction(app, () => 'snapshot');
+    expect(result).toBe('snapshot');
+    expect(app.calls).toEqual(['BEGIN', 'COMMIT']);
+  });
+
+  it('a throw rolls back and propagates, and the connection recovers', () => {
+    const app = fakeApp();
+    expect(() =>
+      withReadTransaction(app, () => {
+        throw new Error('read failed');
+      }),
+    ).toThrow('read failed');
+    expect(app.calls).toEqual(['BEGIN', 'ROLLBACK']);
+    // The depth was reset: the NEXT read runs as a fresh transaction.
+    expect(withReadTransaction(app, () => 'again')).toBe('again');
+    expect(app.calls.slice(2)).toEqual(['BEGIN', 'COMMIT']);
+  });
+
+  it('a read inside an open WRITE transaction joins it (no nested BEGIN)', () => {
+    const app = fakeApp();
+    const result = withWriteTransaction(app, () => withReadTransaction(app, () => 'joined'));
+    expect(result).toBe('joined');
+    expect(app.calls).toEqual(['BEGIN IMMEDIATE', 'COMMIT']);
+  });
+
+  it('a BEGIN failure before a transaction existed resets the depth (no phantom nesting)', () => {
+    let beginFails = true;
+    const app = fakeApp((sql) => {
+      if (sql === 'BEGIN' && beginFails) {
+        throw new Error('cannot start a transaction within a transaction');
+      }
+    });
+    expect(() => withReadTransaction(app, () => 'never')).toThrow('cannot start');
+    expect(app.calls).toEqual(['BEGIN', 'ROLLBACK']);
+    beginFails = false;
+    expect(withReadTransaction(app, () => 'recovered')).toBe('recovered');
+    expect(app.calls.slice(2)).toEqual(['BEGIN', 'COMMIT']);
   });
 });

@@ -26,6 +26,7 @@ import { withWriteTransaction } from '../db/transaction.js';
 import { appendEvent, type EventRecord } from '../board/events.js';
 import { getRun } from '../runs/store.js';
 import { runNotFoundError } from '../runs/errors.js';
+import type { InvocationUsage } from '../provider/usage.js';
 import { recordDispatchBridgeClaim, type DispatchBridgeContext } from './dispatch-bridge.js';
 import { getRetrySchedule, linkRetryScheduleInvocation } from './retry-schedule.js';
 import {
@@ -529,7 +530,20 @@ export function claimReviewerInvocationWithEvent(
 export function completeReviewerInvocation(
   app: AppDatabase,
   invocationId: string,
-  input: { result: string; probeEvidence?: string },
+  input: {
+    result: string;
+    probeEvidence?: string;
+    /**
+     * The role call's VALIDATED usage verdict (provider/usage.ts validated
+     * BEFORE recording), persisted atomically with the completion
+     * (F5-4 slice 7 review round 1, P2: M0-10's cost/token metrics need
+     * durable per-invocation usage). Omitted for legacy callers — the
+     * metrics adapter reads the absence as `missing` (unknown, never
+     * zero-as-fact). Invalid usage is recorded AS the invalid verdict
+     * (fields stay null — invalid evidence is never stored as data).
+     */
+    usage?: { status: 'recorded' | 'missing' | 'invalid'; usage: InvocationUsage | null };
+  },
   deps: ReviewerInvocationDeps,
 ): ReviewerInvocationRecord {
   return withWriteTransaction(app, () => {
@@ -546,6 +560,24 @@ export function completeReviewerInvocation(
         'UPDATE reviewer_invocations SET status = ?, result = ?, probe_evidence = ?, terminal_at = ? WHERE id = ?',
       )
       .run('completed', input.result, input.probeEvidence ?? row.probe_evidence, now, invocationId);
+    if (input.usage !== undefined) {
+      app
+        .statement(
+          `INSERT INTO invocation_usage
+             (invocation_id, status, prompt_tokens, completion_tokens, total_tokens, cost, currency, recorded_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          invocationId,
+          input.usage.status,
+          input.usage.usage?.promptTokens ?? null,
+          input.usage.usage?.completionTokens ?? null,
+          input.usage.usage?.totalTokens ?? null,
+          input.usage.usage?.cost ?? null,
+          input.usage.usage?.currency ?? null,
+          now,
+        );
+    }
     return toInvocation(requireInvocation(app, invocationId));
   });
 }

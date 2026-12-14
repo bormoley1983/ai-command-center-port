@@ -1,8 +1,8 @@
 # F5-4 — Metrics and flow issues (task record)
 
 Status: IN PROGRESS — slices 1–7 COMPLETE (slices 4–6 REVIEWER-APPROVED at
-e721aaf / 2415f23 / 54a66ff); slice 7 (filters + routes) implemented with
-tests and under Tech Lead review; slice 8 pending. The deliverable is
+e721aaf / 2415f23 / 54a66ff); slice 7 (filters + routes) round-1 review
+(3xP2 + 1xP3) remediated, fix under Tech Lead re-review; slice 8 pending. The deliverable is
 larger than a single session's budget; this record is the running work order.
 The decomposition below is the plan; each slice is atomic and lands WITH its
 tests (the per-module 90% coverage gate blocks committing an untested module).
@@ -237,12 +237,46 @@ committed head.
      a future mutating metrics route must add both, F0 contract);
      projection re-derived per request (nothing cached); registered in
      index.ts behind the auth db.
+   - Round-1 review remediation (request f0b3d149, 3xP2 + 1xP3):
+     * P2-2 usage persistence: migration v27 `invocation_usage`
+       (invocation_id PK, status recorded|missing|invalid, validated
+       token/price fields, recorded_at); `completeReviewerInvocation`
+       persists the role call's VALIDATED usage verdict atomically with
+       the completion (dispatch.ts success path captures
+       `call.usage`/`call.usageStatus`); the adapter maps rows to the
+       slice-4 vocabulary (recorded->reported, invalid->invalid-cost,
+       missing/NO ROW->missing — legacy invocations stay unknown, never
+       zero-as-fact). Known currency/token totals now flow through the
+       API; survive a database reopen (tested); invalid evidence is
+       stored AS the invalid verdict (fields null).
+     * P2-1 retry waits: the adapter derives bounded `retryWaits` from
+       the durable `reviewer_retry_schedule` lifecycle — pending
+       schedules are OPEN windows (exclude review active time up to now),
+       dispatched bounded at the dispatch moment (`updated_at`),
+       settled/expired/cancelled at `settled_at` (ADR 0009 rule 4: review
+       phase only). No durable interruption evidence exists, so open runs
+       keep the partial/unknown treatment (documented; F6 recovery events
+       will carry interruption evidence when they land).
+     * P2-3 snapshot coherence: all evidence reads (runs, events,
+       invocations, usage, schedules) run inside ONE `withReadTransaction`
+       (new deferred-BEGIN/COMMIT helper, depth-tracked, joins an outer
+       write transaction); the flow-issue route reads events + the
+       run->project map in one snapshot (`readFlowIssueSnapshot`).
+       Two-connection file-backed regression included.
+     * P3 model-filter test strengthened: exact contributor narrowing
+       (known/unknown counts + per-currency totals per model), a
+       nonexistent model yields no contributors while run/time/event
+       metrics stay intact.
    - Tests: auth boundaries (401 no/invalid cookie, 200 with session,
      GET without CSRF token, POST 404), each filter through the API,
      reconciliation THROUGH the API (project = sum of tasks, global = sum
      of projects, costs unknown-count reconcile), strict-query 400s,
      flow-issue rows + filters, injected-clock route contract, adapter
-     mapping + malformed-evidence refusal, filter evidence-only rules.
+     mapping + malformed-evidence refusal, filter evidence-only rules,
+     usage persistence + reopen + invalid/missing verdicts, retry-wait
+     derivation (pending/dispatched/cancelled) + exact active values +
+     reconciliation through the API, snapshot coherence, migration v27
+     count assertions updated across the four migration suites.
 8. **UI — metrics dashboard.** Identify PARTIAL and UNKNOWN values rather than
    presenting zero as fact. Tests: Playwright metrics flow (extend the F5-7
    e2e harness; F5-4 owns its dashboard assertions).

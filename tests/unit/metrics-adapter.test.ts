@@ -26,6 +26,7 @@ import {
   readMetricsInputs,
   readRunProjectMap,
 } from '../../src/server/metrics/adapter.js';
+import { completeReviewerInvocation } from '../../src/server/review/invocations.js';
 
 let app: AppDatabase;
 let dir: string;
@@ -94,7 +95,13 @@ function insertEvent(
     );
 }
 
-function insertInvocation(runId: number, projectId: number, id: string, model: string): void {
+function insertInvocation(
+  runId: number,
+  projectId: number,
+  id: string,
+  model: string,
+  status = 'completed',
+): { proposalId: string; revisionId: number } {
   const plan: PlanRevisionInput = {
     goal: 'g',
     steps: [],
@@ -119,9 +126,18 @@ function insertInvocation(runId: number, projectId: number, id: string, model: s
           route_model, route_classification, operator_confirmed_local, settings_revision,
           probe_evidence, status, failure_code, failure_reason, result, dispatched_at,
           terminal_at, service_instance)
-       VALUES (?, ?, ?, 'digest', ?, 'reviewer', 'fake-local', ?, 'local', 1, 1, NULL, 'completed', NULL, NULL, NULL, '2026-12-14T01:00:00.000Z', '2026-12-14T02:00:00.000Z', 'test')`,
+       VALUES (?, ?, ?, 'digest', ?, 'reviewer', 'fake-local', ?, 'local', 1, 1, NULL, ?, ?, NULL, NULL, '2026-12-14T01:00:00.000Z', ?, 'test')`,
     )
-    .run(id, runId, proposalId, revisionId, model);
+    .run(
+      id,
+      runId,
+      proposalId,
+      revisionId,
+      model,
+      status,
+      status === 'completed' ? '2026-12-14T02:00:00.000Z' : null,
+    );
+  return { proposalId, revisionId };
 }
 
 beforeAll(() => {
@@ -315,6 +331,295 @@ describe('readFlowIssueEvents — durable flow-issue events', () => {
     insertEvent(1, 'flow_issue.opened', '2026-12-14T07:00:00.000Z', 'ev-f5', 'not-json');
     const events = readFlowIssueEvents(app).filter((e) => e.eventId === 'ev-f5');
     expect(events).toEqual([]);
+  });
+});
+
+describe('readMetricsInputs — durable usage (version 27)', () => {
+  function insertUsage(
+    invocationId: string,
+    row: {
+      status: 'recorded' | 'missing' | 'invalid';
+      prompt?: number;
+      completion?: number;
+      total?: number;
+      cost?: number;
+      currency?: string;
+    },
+  ): void {
+    app
+      .statement(
+        `INSERT INTO invocation_usage
+           (invocation_id, status, prompt_tokens, completion_tokens, total_tokens, cost, currency, recorded_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, '2026-12-14T03:00:00.000Z')`,
+      )
+      .run(
+        invocationId,
+        row.status,
+        row.prompt ?? null,
+        row.completion ?? null,
+        row.total ?? null,
+        row.cost ?? null,
+        row.currency ?? null,
+      );
+  }
+
+  it('maps recorded/invalid/missing/legacy usage rows honestly', () => {
+    const { projectId, cardId } = insertProjectCard();
+    const runId = newRun(cardId, projectId, 'usage run');
+    insertInvocation(runId, projectId, 'inv-invalid', 'model-x');
+    insertInvocation(runId, projectId, 'inv-missing', 'model-x');
+    insertInvocation(runId, projectId, 'inv-rec', 'model-x');
+    insertUsage('inv-rec', {
+      status: 'recorded',
+      prompt: 100,
+      completion: 50,
+      total: 150,
+      cost: 0.05,
+      currency: 'USD',
+    });
+    insertUsage('inv-invalid', { status: 'invalid' });
+    insertUsage('inv-missing', { status: 'missing' });
+    // inv-legacy: NO row at all (settled before version 27).
+    const run = readMetricsInputs(app).find((r) => r.runId === String(runId))!;
+    // ORDER BY id (TEXT collation): inv-invalid < inv-missing < inv-rec.
+    expect(run.invocations.map((i) => [i.invocationId, i.usage])).toEqual([
+      [
+        'inv-invalid',
+        {
+          status: 'invalid-cost',
+          cost: null,
+          currency: null,
+          promptTokens: null,
+          completionTokens: null,
+          totalTokens: null,
+        },
+      ],
+      [
+        'inv-missing',
+        {
+          status: 'missing',
+          cost: null,
+          currency: null,
+          promptTokens: null,
+          completionTokens: null,
+          totalTokens: null,
+        },
+      ],
+      [
+        'inv-rec',
+        {
+          status: 'reported',
+          cost: 0.05,
+          currency: 'USD',
+          promptTokens: 100,
+          completionTokens: 50,
+          totalTokens: 150,
+        },
+      ],
+    ]);
+  });
+
+  it('completeReviewerInvocation persists the validated usage verdict atomically', () => {
+    const { projectId, cardId } = insertProjectCard();
+    const runId = newRun(cardId, projectId, 'producer run');
+    // recorded verdict.
+    insertInvocation(runId, projectId, 'inv-live', 'model-x', 'dispatched');
+    completeReviewerInvocation(
+      app,
+      'inv-live',
+      {
+        result: '{"outcome":"approved"}',
+        usage: {
+          status: 'recorded',
+          usage: {
+            promptTokens: 10,
+            completionTokens: 5,
+            totalTokens: 15,
+            cost: 0.01,
+            currency: 'USD',
+          },
+        },
+      },
+      DEPS,
+    );
+    expect(
+      app.statement('SELECT status FROM reviewer_invocations WHERE id = ?').get('inv-live'),
+    ).toMatchObject({ status: 'completed' });
+    expect(
+      app
+        .statement(
+          'SELECT status, cost, currency, prompt_tokens FROM invocation_usage WHERE invocation_id = ?',
+        )
+        .get('inv-live'),
+    ).toMatchObject({ status: 'recorded', cost: 0.01, currency: 'USD', prompt_tokens: 10 });
+    // invalid verdict stored AS invalid (fields stay null — never data).
+    insertInvocation(runId, projectId, 'inv-bad', 'model-x', 'dispatched');
+    completeReviewerInvocation(
+      app,
+      'inv-bad',
+      { result: '{}', usage: { status: 'invalid', usage: null } },
+      DEPS,
+    );
+    expect(
+      app
+        .statement('SELECT status, cost FROM invocation_usage WHERE invocation_id = ?')
+        .get('inv-bad'),
+    ).toMatchObject({ status: 'invalid', cost: null });
+    // no usage input -> NO row (legacy semantics preserved).
+    insertInvocation(runId, projectId, 'inv-legacy2', 'model-x', 'dispatched');
+    completeReviewerInvocation(app, 'inv-legacy2', { result: '{}' }, DEPS);
+    expect(
+      app
+        .statement('SELECT COUNT(*) AS n FROM invocation_usage WHERE invocation_id = ?')
+        .get('inv-legacy2'),
+    ).toMatchObject({ n: 0 });
+  });
+
+  it('usage evidence survives a database reopen', () => {
+    const { projectId, cardId } = insertProjectCard();
+    const runId = newRun(cardId, projectId, 'reopen run');
+    insertInvocation(runId, projectId, 'inv-reopen', 'model-x');
+    insertUsage('inv-reopen', {
+      status: 'recorded',
+      prompt: 7,
+      completion: 3,
+      total: 10,
+      cost: 0.02,
+      currency: 'EUR',
+    });
+    // A SEPARATE connection to the same file database, reopened fresh.
+    const reopened = openDatabase({ path: join(dir, 'test.db') });
+    try {
+      runMigrations(reopened, allMigrations);
+      const run = readMetricsInputs(reopened).find((r) => r.runId === String(runId))!;
+      expect(run.invocations[0]!.usage).toEqual({
+        status: 'reported',
+        cost: 0.02,
+        currency: 'EUR',
+        promptTokens: 7,
+        completionTokens: 3,
+        totalTokens: 10,
+      });
+    } finally {
+      reopened.close();
+    }
+  });
+});
+
+describe('readMetricsInputs — retry-wait windows from the durable schedule', () => {
+  function insertSchedule(
+    runId: number,
+    proposalId: string,
+    revisionId: number,
+    row: {
+      role: string;
+      status: 'scheduled' | 'dispatched' | 'cancelled';
+      created: string;
+      updated: string;
+      settled: string | null;
+    },
+  ): void {
+    app
+      .statement(
+        `INSERT INTO reviewer_retry_schedule
+           (run_id, proposal_id, proposal_digest, plan_revision_id, role, attempt_number, phase,
+            route_alias, route_model, route_classification, operator_confirmed_local, settings_revision,
+            next_attempt_at, status, created_at, updated_at, settled_at)
+         VALUES (?, ?, 'digest', ?, ?, 1, 'retry', 'fake-local', 'model-x', 'local', 1, 1, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        runId,
+        proposalId,
+        revisionId,
+        row.role,
+        Number(Date.parse(row.created)),
+        row.status,
+        row.created,
+        row.updated,
+        row.settled,
+      );
+  }
+
+  it('derives bounded waits: pending OPEN, dispatched bounded at dispatch, cancelled bounded at settle', () => {
+    const { projectId, cardId } = insertProjectCard();
+    const runId = newRun(cardId, projectId, 'waits run');
+    const { proposalId, revisionId } = insertInvocation(runId, projectId, 'inv-w', 'model-x');
+    // Distinct roles: the unique-pending index allows one scheduled/dispatched per (run, role).
+    insertSchedule(runId, proposalId, revisionId, {
+      role: 'reviewer',
+      status: 'scheduled',
+      created: '2026-12-14T09:00:00.000Z',
+      updated: '2026-12-14T09:00:00.000Z',
+      settled: null,
+    });
+    insertSchedule(runId, proposalId, revisionId, {
+      role: 'worker',
+      status: 'dispatched',
+      created: '2026-12-14T09:10:00.000Z',
+      updated: '2026-12-14T09:20:00.000Z',
+      settled: null,
+    });
+    insertSchedule(runId, proposalId, revisionId, {
+      role: 'reviewer',
+      status: 'cancelled',
+      created: '2026-12-14T09:30:00.000Z',
+      updated: '2026-12-14T09:40:00.000Z',
+      settled: '2026-12-14T09:40:00.000Z',
+    });
+    const run = readMetricsInputs(app).find((r) => r.runId === String(runId))!;
+    expect(run.retryWaits).toEqual([
+      { startedAt: '2026-12-14T09:00:00.000Z', endedAt: null },
+      { startedAt: '2026-12-14T09:10:00.000Z', endedAt: '2026-12-14T09:20:00.000Z' },
+      { startedAt: '2026-12-14T09:30:00.000Z', endedAt: '2026-12-14T09:40:00.000Z' },
+    ]);
+  });
+});
+
+describe('readMetricsInputs — snapshot coherence under concurrent commits', () => {
+  it('a concurrent commit yields a coherent projection (no torn evidence, no crash)', () => {
+    const other = openDatabase({ path: join(dir, 'test.db') });
+    try {
+      runMigrations(other, allMigrations);
+      // Connection B commits a COMPLETE run chain.
+      const bProjectId = Number(
+        other
+          .statement(
+            "INSERT INTO projects (alias, root_path, git_detected, registered_at, revision) VALUES ('snap-ws', ?, 0, '2026-12-14T00:00:00.000Z', 1)",
+          )
+          .run(join(sandboxRoot, 'snap-ws')).lastInsertRowid,
+      );
+      const bCardId = Number(
+        other
+          .statement(
+            "INSERT INTO cards (project_id, area, title, details, status, revision, created_at, updated_at) VALUES (?, 'default', 'snap', '', 'open', 1, '2026-12-14T00:00:00.000Z', '2026-12-14T00:00:00.000Z')",
+          )
+          .run(bProjectId).lastInsertRowid,
+      );
+      const bRunId = createRun(
+        other,
+        { cardId: bCardId, projectId: bProjectId, goal: 'snap' },
+        DEPS,
+      ).id;
+      // A reads: the new run appears COMPLETE (run row + created event) —
+      // one consistent snapshot, never a torn half-run.
+      const snapRun = readMetricsInputs(app).find((r) => r.runId === String(bRunId))!;
+      expect(snapRun).toBeDefined();
+      expect(snapRun.projectId).toBe(String(bProjectId));
+      expect(snapRun.createdAt).toBe('2026-12-14T00:00:00.000Z');
+      // B commits a transition afterwards; A's next read includes it.
+      other
+        .statement(
+          `INSERT INTO events (event_id, type, version, occurred_at, actor, causation_id, run_id, payload)
+           VALUES ('ev-snap-1', 'run.transitioned', 1, '2026-12-14T01:00:00.000Z', 'test-owner', NULL, ?, ?)`,
+        )
+        .run(bRunId, JSON.stringify({ runId: bRunId, from: 'draft', to: 'executing' }));
+      const snapRun2 = readMetricsInputs(app).find((r) => r.runId === String(bRunId))!;
+      expect(snapRun2.transitions).toEqual([
+        { from: 'draft', to: 'executing', occurredAt: '2026-12-14T01:00:00.000Z' },
+      ]);
+    } finally {
+      other.close();
+    }
   });
 });
 

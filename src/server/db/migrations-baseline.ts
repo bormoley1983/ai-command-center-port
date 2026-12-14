@@ -30,6 +30,7 @@ import { retryScheduleLocalOnlyMigration } from './migrations-retry-schedule-loc
 import { retryScheduleWindowStartMigration } from './migrations-retry-schedule-window-start.js';
 import { retryScheduleInvocationLinkMigration } from './migrations-retry-schedule-invocation-link.js';
 import { retryScheduleOwnerPidMigration } from './migrations-retry-schedule-owner-pid.js';
+import { invocationUsageMigration } from './migrations-invocation-usage.js';
 import { reviewDispatchRecoveryMigration } from './migrations-review-dispatch-recovery.js';
 import { reviewDispatchBridgeIntentMigration } from './migrations-review-dispatch-bridge-intent.js';
 import { reviewCompletionSnapshotMigration } from './migrations-review-completion-snapshot.js';
@@ -79,4 +80,5 @@ export const allMigrations: readonly Migration[] = [
   reviewCompletionSnapshotMigration,
   retryScheduleInvocationLinkMigration,
   retryScheduleOwnerPidMigration,
+  invocationUsageMigration,
 ];

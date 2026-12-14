@@ -33,20 +33,26 @@
  * deep-equal inputs.
  */
 import type { AppDatabase } from '../db/database.js';
+import { withReadTransaction } from '../db/transaction.js';
 import { isTerminalRunState } from '../runs/lifecycle.js';
 import { PHASE_BY_STATE, type StateTransition } from './intervals.js';
 import type { CountableEvent } from './event-counts.js';
-import type { ProjectedInvocation, ProjectedRunInput, ProjectedUsage } from './projection.js';
+import type {
+  ProjectedInvocation,
+  ProjectedRunInput,
+  ProjectedUsage,
+  RetryWait,
+} from './projection.js';
 import type { FlowIssueEventInput } from './flow-issues.js';
 
 /** The valid run-state vocabulary (the intervals module's exhaustive map). */
 const RUN_STATES: readonly string[] = Object.keys(PHASE_BY_STATE);
 
 /**
- * The usage record every durable invocation carries TODAY: usage is
- * validated at call time (F3) but not persisted per invocation, so the
- * honest status is `missing` — the views show UNKNOWN, never a
- * fabricated zero.
+ * The usage record for invocations with NO durable usage evidence (no
+ * invocation_usage row — every invocation settled before version 27, or
+ * a producer that reported nothing): the honest status is `missing` —
+ * the views show UNKNOWN, never a fabricated zero.
  */
 const MISSING_USAGE: ProjectedUsage = Object.freeze({
   status: 'missing' as const,
@@ -75,11 +81,88 @@ function validState(value: unknown): string | null {
   return typeof value === 'string' && RUN_STATES.includes(value) ? value : null;
 }
 
+interface UsageRow {
+  invocation_id: string;
+  status: 'recorded' | 'missing' | 'invalid';
+  prompt_tokens: number | null;
+  completion_tokens: number | null;
+  total_tokens: number | null;
+  cost: number | null;
+  currency: string | null;
+}
+
 /**
- * Read every run's durable evidence as projection inputs (runs ordered
- * by id; transitions/events/invocations in durable order).
+ * Map a durable usage row to the slice-4 cost-record vocabulary:
+ * 'recorded' -> 'reported' with the validated values (each individually
+ * null when the provider did not report that field); 'invalid' ->
+ * 'invalid-cost' (invalid evidence is never stored as data); 'missing'
+ * or NO ROW (legacy invocations settled before version 27) -> 'missing'
+ * (unknown, never zero-as-fact).
+ */
+function usageFromRow(row: UsageRow | undefined): ProjectedUsage {
+  if (row === undefined || row.status === 'missing') {
+    return MISSING_USAGE;
+  }
+  if (row.status === 'invalid') {
+    return {
+      status: 'invalid-cost',
+      cost: null,
+      currency: null,
+      promptTokens: null,
+      completionTokens: null,
+      totalTokens: null,
+    };
+  }
+  return {
+    status: 'reported',
+    cost: row.cost,
+    currency: row.currency,
+    promptTokens: row.prompt_tokens,
+    completionTokens: row.completion_tokens,
+    totalTokens: row.total_tokens,
+  };
+}
+
+interface ScheduleRow {
+  run_id: number;
+  status: 'scheduled' | 'dispatched' | 'settled' | 'cancelled' | 'expired';
+  created_at: string;
+  updated_at: string;
+  settled_at: string | null;
+}
+
+/**
+ * Derive a bounded retry-wait window from one durable schedule row
+ * (slice-7 round-1 P2-1: the persisted retry schedule's backoff is
+ * excluded from review active time, per ADR 0009 rule 4). The window
+ * starts when the retry was scheduled (`created_at`) and ends at its
+ * dispatch or cancel/settle boundary:
+ * - 'scheduled' (PENDING): still open — excludes review activity up to
+ *   `now` (the slice-5 open-wait semantics);
+ * - 'dispatched': bounded at `updated_at` (the dispatch moment; the
+ *   retry's own execution afterwards is real active review work);
+ * - 'settled'/'expired'/'cancelled': bounded at `settled_at` (set by
+ *   every one of those transitions; `updated_at` as a defensive
+ *   fallback).
+ */
+function retryWaitFromSchedule(row: ScheduleRow): RetryWait {
+  const endedAt = row.status === 'scheduled' ? null : (row.settled_at ?? row.updated_at);
+  return { startedAt: row.created_at, endedAt };
+}
+
+/**
+ * Read every run's durable evidence as projection inputs. The evidence
+ * reads (runs, events, invocations, usage, retry schedules) run inside
+ * ONE read transaction (`withReadTransaction`): in WAL mode every SELECT
+ * then sees the SAME consistent snapshot, so a concurrent commit can
+ * never mix a stale run with later evidence (slice-7 round-1 P2-3).
+ * Runs ordered by id; transitions/events/invocations in durable order.
  */
 export function readMetricsInputs(app: AppDatabase): ProjectedRunInput[] {
+  return withReadTransaction(app, () => readMetricsSnapshot(app));
+}
+
+function readMetricsSnapshot(app: AppDatabase): ProjectedRunInput[] {
   interface RunAccumulator {
     runId: string;
     projectId: string;
@@ -88,6 +171,7 @@ export function readMetricsInputs(app: AppDatabase): ProjectedRunInput[] {
     transitions: StateTransition[];
     events: CountableEvent[];
     invocations: ProjectedInvocation[];
+    retryWaits: RetryWait[];
   }
   const byRun = new Map<string, RunAccumulator>();
 
@@ -107,6 +191,7 @@ export function readMetricsInputs(app: AppDatabase): ProjectedRunInput[] {
       transitions: [],
       events: [],
       invocations: [],
+      retryWaits: [],
     });
   }
 
@@ -150,14 +235,41 @@ export function readMetricsInputs(app: AppDatabase): ProjectedRunInput[] {
   const invocations = app
     .prepare('SELECT run_id, id, route_model FROM reviewer_invocations ORDER BY id')
     .all() as Array<{ run_id: number; id: string; route_model: string }>;
+  // The validated per-invocation usage (version 27+); the absence of a
+  // row is the legacy `missing` verdict (unknown, never zero-as-fact).
+  const usageRows = new Map<string, UsageRow>(
+    (
+      app
+        .prepare(
+          `SELECT invocation_id, status, prompt_tokens, completion_tokens, total_tokens, cost, currency
+             FROM invocation_usage`,
+        )
+        .all() as unknown as UsageRow[]
+    ).map((row) => [row.invocation_id, row]),
+  );
   for (const row of invocations) {
     // The reviewer_invocations.run_id foreign key guarantees attribution.
     const run = byRun.get(String(row.run_id))!;
     run.invocations.push({
       invocationId: row.id,
-      usage: MISSING_USAGE,
+      usage: usageFromRow(usageRows.get(row.id)),
       model: row.route_model,
     });
+  }
+
+  // Persisted retry/outage-backoff schedules -> bounded wait windows
+  // (slice 5 excludes them from the REVIEW phase's active time).
+  const schedules = app
+    .prepare(
+      'SELECT run_id, status, created_at, updated_at, settled_at FROM reviewer_retry_schedule ORDER BY id',
+    )
+    .all() as unknown as ScheduleRow[];
+  for (const row of schedules) {
+    const run = byRun.get(String(row.run_id));
+    if (run === undefined) {
+      continue; // FK-guaranteed unreachable; defensive symmetry
+    }
+    run.retryWaits.push(retryWaitFromSchedule(row));
   }
 
   return [...byRun.values()];
@@ -222,4 +334,19 @@ export function readRunProjectMap(app: AppDatabase): Map<string, string> {
     project_id: number;
   }>;
   return new Map(rows.map((row) => [String(row.id), String(row.project_id)]));
+}
+
+/**
+ * The flow-issue route's evidence in ONE consistent snapshot (events +
+ * the run->project attribution read together — a concurrent commit can
+ * never attribute a row against a stale run set).
+ */
+export function readFlowIssueSnapshot(app: AppDatabase): {
+  events: FlowIssueEventInput[];
+  runProject: Map<string, string>;
+} {
+  return withReadTransaction(app, () => ({
+    events: readFlowIssueEvents(app),
+    runProject: readRunProjectMap(app),
+  }));
 }

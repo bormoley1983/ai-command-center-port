@@ -35,7 +35,7 @@ import type { FastifyInstance } from 'fastify';
 import type { AppDatabase } from '../db/database.js';
 import { requireSession } from './auth.js';
 import type { SessionDeps } from '../auth/sessions.js';
-import { readFlowIssueEvents, readMetricsInputs, readRunProjectMap } from '../metrics/adapter.js';
+import { readFlowIssueSnapshot, readMetricsInputs } from '../metrics/adapter.js';
 import { projectMetrics } from '../metrics/projection.js';
 import { buildFlowIssueView } from '../metrics/flow-issues.js';
 import {
@@ -67,7 +67,9 @@ export async function metricsRoutes(
 
   server.get('/api/v1/metrics/flow-issues', { preHandler: guard }, async (request) => {
     const filters = parseFlowIssueFilters(request.query);
-    const rows = buildFlowIssueView(readFlowIssueEvents(options.db), nowIso());
-    return { issues: filterFlowIssueRows(rows, filters, readRunProjectMap(options.db)) };
+    // One consistent snapshot for the events AND their run attribution.
+    const { events, runProject } = readFlowIssueSnapshot(options.db);
+    const rows = buildFlowIssueView(events, nowIso());
+    return { issues: filterFlowIssueRows(rows, filters, runProject) };
   });
 }

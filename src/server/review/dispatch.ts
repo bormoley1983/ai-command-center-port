@@ -99,6 +99,7 @@ import {
   roleCallFailureKind,
   type RoleCallDeps,
 } from '../provider/client.js';
+import type { InvocationUsage } from '../provider/usage.js';
 import {
   probeProvider,
   type ProbeDeps,
@@ -1385,6 +1386,11 @@ export async function dispatchReviewerReview(
   const controller = new AbortController();
   activeReviewerCallControllers.set(invocation.id, controller);
   let content: string;
+  // The role call's VALIDATED usage verdict (F5-4 slice 7 review round 1,
+  // P2): captured here (the call's scope ends at the try block) and
+  // persisted atomically with the completion below.
+  let callUsage:
+    { status: 'recorded' | 'missing' | 'invalid'; usage: InvocationUsage | null } | undefined;
   try {
     // The LAST point before the request leaves the service: recheck the
     // claim (a cancellation requested during content building stops the
@@ -1413,6 +1419,7 @@ export async function dispatchReviewerReview(
       { ...(deps.providerDeps ?? {}), signal: controller.signal },
     );
     content = call.content;
+    callUsage = { status: call.usageStatus, usage: call.usage };
   } catch (error) {
     const reason = error instanceof Error ? error.message : String(error);
     const failureKind = roleCallFailureKind(error);
@@ -1627,7 +1634,11 @@ export async function dispatchReviewerReview(
     const completed = completeReviewerInvocation(
       app,
       invocation.id,
-      { result: JSON.stringify(response), probeEvidence },
+      {
+        result: JSON.stringify(response),
+        probeEvidence,
+        ...(callUsage === undefined ? {} : { usage: callUsage }),
+      },
       failDeps,
     );
     // Apply the OUTCOME-AWARE routing (ADR 0007).
