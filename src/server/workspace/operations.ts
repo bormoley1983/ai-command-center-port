@@ -529,9 +529,17 @@ function releaseContentClaims(
     return;
   }
   const placeholders = [...digests].map(() => '?').join(', ');
+  // The claim row is NOT deleted — it is the permanent marker that the
+  // digest IS a proposal-content object (the fence below scopes itself to
+  // claim-row digests, so ordinary snapshot identities — hashes of
+  // workspace files, never published — are never fenced). The row stays
+  // with status 'registered'; only 'claimed' rows within the grace window
+  // defer cleanup (activeContentClaim).
   app
-    .statement(`DELETE FROM retention_content_claims WHERE digest IN (${placeholders})`)
-    .run(...digests);
+    .statement(
+      `UPDATE retention_content_claims SET status = 'registered', updated_at = ? WHERE digest IN (${placeholders})`,
+    )
+    .run(new Date().toISOString(), ...digests);
 }
 
 /** The hex content digest inside an identity (object or JSON string). */
@@ -569,6 +577,35 @@ function assertContentBytesPresent(
   app: AppDatabase,
   paths: Array<{ relPath: string; beforeIdentity?: unknown; afterIdentity?: unknown }>,
 ): void {
+  // Scope the fence to identities that ACTUALLY reference proposal-content:
+  // the claim table is the registry of published content digests (a row
+  // exists for every digest storeProposedContent ever published). Ordinary
+  // snapshot identities — hashes of workspace files, never published — have
+  // no claim row and are never fenced (round-4 review P1: a normal snapshot
+  // containing an unpublished file must still register).
+  const digests = new Set<string>();
+  for (const entry of paths) {
+    for (const identity of [entry.beforeIdentity, entry.afterIdentity]) {
+      const digest = identityHexDigest(identity);
+      if (digest !== undefined) {
+        digests.add(digest);
+      }
+    }
+  }
+  if (digests.size === 0) {
+    return;
+  }
+  const placeholders = [...digests].map(() => '?').join(', ');
+  const claimed = new Set(
+    (
+      app
+        .statement(`SELECT digest FROM retention_content_claims WHERE digest IN (${placeholders})`)
+        .all(...digests) as Array<{ digest: string }>
+    ).map((row) => row.digest),
+  );
+  if (claimed.size === 0) {
+    return; // no proposal-content identities: nothing to verify
+  }
   let dir: string;
   try {
     dir = proposedContentDir(app);
@@ -576,12 +613,9 @@ function assertContentBytesPresent(
     return; // no content store (in-memory): nothing to verify
   }
   const missing = new Set<string>();
-  for (const entry of paths) {
-    for (const identity of [entry.beforeIdentity, entry.afterIdentity]) {
-      const digest = identityHexDigest(identity);
-      if (digest !== undefined && !existsSync(join(dir, digest))) {
-        missing.add(digest);
-      }
+  for (const digest of claimed) {
+    if (!existsSync(join(dir, digest))) {
+      missing.add(digest);
     }
   }
   if (missing.size > 0) {

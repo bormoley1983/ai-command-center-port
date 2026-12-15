@@ -118,8 +118,15 @@ recovery categories stay protected until the F6 contract exists.
    SAME write lock cleanup uses; missing bytes reject the registration
    (typed error; republish + retry succeeds). The required
    expire-claim/let-cleanup-run/resume test verifies no dangling
-   reference can commit. Tests now: 16 cleanup + 11 deletion +
-   3 metrics + 1 e2e lifecycle + 2 API.
+   reference can commit.
+   ROUND-4 REMEDIATION (request a070e2b1, 1 P1 — resolved, ADR 0010
+   §7e addendum): the fence + claim release scoped to proposal-content
+   identities only (the claim table is the content registry; snapshot
+   identities — no claim row — register normally); release marks
+   'registered' (the row is the permanent content marker). The required
+   file-backed test (ordinary project file + empty proposal-content
+   store) passes; the expired-claim regression is kept. Tests now:
+   17 cleanup + 11 deletion + 3 metrics + 1 e2e lifecycle + 2 API.
 6. **Connect project controls to settings, preview, confirmation, status** —
    PENDING. User-facing surface; browser coverage (normal flow,
    cancellation, stale confirmation, protected active/unresolved history).

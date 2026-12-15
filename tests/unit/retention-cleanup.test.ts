@@ -22,10 +22,12 @@
  * All fixtures are disposable (temp dirs + file-backed DBs).
  */
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { createHash } from 'node:crypto';
 import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   rmSync,
   symlinkSync,
   utimesSync,
@@ -407,10 +409,12 @@ describe('retention cleanup — the reuse race (round-2 P1)', () => {
           afterIdentity: { kind: 'file', digest, size: 14, mode: 420, executable: false },
         },
       ]);
-      const claims = cleaner
-        .statement('SELECT COUNT(*) AS c FROM retention_content_claims WHERE digest = ?')
-        .get(digest) as { c: number };
-      expect(Number(claims.c)).toBe(0); // the claim is released
+      const claim = cleaner
+        .statement('SELECT status FROM retention_content_claims WHERE digest = ?')
+        .get(digest) as { status: string };
+      // The claim is released (marked 'registered' — the row is the
+      // permanent content-identity marker; the references protect now).
+      expect(claim.status).toBe('registered');
       // The committed reference still resolves to the expected bytes.
       expect(readProposedContent({ path: join(contentDir, digest) }).toString()).toBe(
         'reuse-content',
@@ -481,6 +485,47 @@ describe('retention cleanup — registration fence (round-3 P1)', () => {
     expect(readProposedContent({ path: join(contentDir, digest) }).toString()).toBe(
       'pause-past-grace',
     );
+  });
+});
+
+describe('retention cleanup — snapshot identities are never fenced (round-4 P1)', () => {
+  it('registers ordinary snapshot identities (workspace-file hashes) in a file-backed service with an EMPTY proposal-content store', () => {
+    const projectId = newProject();
+    const runId = seedRunOnly(projectId);
+    // An ordinary project file in the workspace — hashed by a baseline
+    // snapshot, NEVER published to proposal-content (the store stays
+    // empty: no publishContent call).
+    const wsFile = join(root, 'ws-1', 'ordinary.txt');
+    writeFileSync(wsFile, 'ordinary workspace file');
+    const ordinaryDigest = createHash('sha256').update('ordinary workspace file').digest('hex');
+    app
+      .statement(
+        "INSERT INTO operations (id, kind, run_id, project_id, intent_at) VALUES (?, 'baseline_snapshot', ?, ?, ?)",
+      )
+      .run('op-snap', runId, projectId, NOW_ISO);
+    // The snapshot identity shape (a workspace-file hash) — no claim row
+    // exists for it: the fence must NOT apply, registration succeeds.
+    recordOperationPaths(app, 'op-snap', [
+      {
+        relPath: 'ordinary.txt',
+        afterIdentity: {
+          kind: 'file',
+          digest: ordinaryDigest,
+          size: 24,
+          mode: 420,
+          executable: false,
+        },
+      },
+    ]);
+    const paths = app
+      .statement("SELECT COUNT(*) AS c FROM operation_paths WHERE operation_id = 'op-snap'")
+      .get() as { c: number };
+    expect(Number(paths.c)).toBe(1); // registration preserved
+    // The content store is still empty (nothing was published) and the
+    // ordinary file is untouched.
+    const storeFiles = readdirSync(contentDir);
+    expect(storeFiles).toHaveLength(0);
+    expect(existsSync(wsFile)).toBe(true);
   });
 });
 

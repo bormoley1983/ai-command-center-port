@@ -508,6 +508,30 @@ change's first option):
   safe path (republish the bytes, then register) succeeds with the
   reference resolving to the expected bytes.
 
+**Round 4** (request a070e2b1) returned 1 P1: the fence applied to EVERY
+sha256 path identity — including BASELINE SNAPSHOT hashes (ordinary
+workspace-file hashes recorded without publishing to proposal-content) —
+so in a file-backed service a normal snapshot containing an unpublished
+file failed registration and blocked command workspace provisioning.
+Remediated by scoping the fence + claim release to identities that
+ACTUALLY reference proposal-content (your required change):
+
+- **The claim table is the content registry**: a row exists for every
+  digest `storeProposedContent` ever published. The fence checks bytes
+  ONLY for digests with a claim row; ordinary snapshot identities (no
+  claim row) are never fenced — their registration is preserved.
+- **Claim release marks 'registered' instead of deleting** — the row is
+  the permanent content-identity marker (only 'claimed' rows within the
+  grace window defer cleanup). This also fences the deep edge (a
+  previously-registered digest whose bytes vanished, re-registered
+  without republishing: the 'registered' row still marks it as content).
+- **Evidence**: the required file-backed test — an ordinary project file
+  (workspace-file hash identity) registered in a file-backed service with
+  an EMPTY proposal-content store succeeds (no operation_paths failure,
+  store stays empty, file untouched); the expired-claim regression is
+  kept (the stale claim row marks the digest as content -> bytes missing
+  -> registration rejected).
+
 ## 8. Material choices
 
 1. **Conversations/attachments recorded as ABSENT** — the spec names them,
