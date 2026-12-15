@@ -95,7 +95,7 @@ describe('migration v4 (board-state)', () => {
     const marker = app
       .statement<{ value: string }>("SELECT value FROM app_meta WHERE key = 'schema_version'")
       .get()!;
-    expect(marker.value).toBe('27');
+    expect(marker.value).toBe('28');
     const record = app
       .statement<{ version: number; name: string }>(
         'SELECT version, name FROM schema_migrations WHERE version = 4',

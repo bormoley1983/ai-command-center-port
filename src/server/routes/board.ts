@@ -36,6 +36,7 @@ import { loadCredentialByAccountId } from '../auth/account-store.js';
 import { SESSION_COOKIE_NAME, verifySession, type SessionDeps } from '../auth/sessions.js';
 import { requireSession } from './auth.js';
 import { runIdempotent } from '../board/idempotency.js';
+import { getProjectRetention, updateProjectRetention } from '../retention/settings.js';
 import { readEvents } from '../board/events.js';
 import {
   createCard,
@@ -240,6 +241,52 @@ export async function boardRoutes(
           };
         }),
       };
+    },
+  );
+
+  // --- GET /api/v1/projects/:id/retention (F5-5 slice 2) ----------------
+  // Read-only: the project's retention setting (ADR 0010 §7). Session
+  // guard only — reads need no CSRF (the board's read posture).
+  server.get<IdParams>('/api/v1/projects/:id/retention', { preHandler: guard }, async (request) => {
+    const id = parseIdParam(request.params.id);
+    return { retention: getProjectRetention(db, id) };
+  });
+
+  // --- PUT /api/v1/projects/:id/retention (F5-5 slice 2) -----------------
+  // Mutation: CSRF + idempotency like every board mutation. The mode
+  // domain is validated in the store (typed 400); 'retain' is the only
+  // implemented mode — deletion stays an explicit previewed action
+  // (slices 3–4) and is NOT reachable from this setting.
+  server.put<{ Body: { retentionMode: string }; Params: { id: string } }>(
+    '/api/v1/projects/:id/retention',
+    {
+      preHandler: guard,
+      schema: {
+        body: {
+          type: 'object' as const,
+          required: ['retentionMode'] as const,
+          additionalProperties: false,
+          properties: {
+            retentionMode: { type: 'string', minLength: 1, maxLength: 32 },
+          },
+        },
+      },
+    },
+    async (request, reply: FastifyReply) => {
+      assertCsrf(request);
+      const key = idempotencyKeyHeader(request) ?? '';
+      const id = parseIdParam(request.params.id);
+      const outcome = runIdempotent(
+        db,
+        {
+          key,
+          resourceType: 'project.retention.update',
+          intent: { projectId: id, retentionMode: request.body.retentionMode },
+          apply: () => updateProjectRetention(db, id, request.body.retentionMode),
+        },
+        { now: opts.now },
+      );
+      return reply.code(200).send({ retention: outcome.result, duplicate: outcome.duplicate });
     },
   );
 

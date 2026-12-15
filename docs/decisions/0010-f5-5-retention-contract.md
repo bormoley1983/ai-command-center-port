@@ -157,6 +157,49 @@ slice 1). Ownership map:
 - Backups/WAL: deletion does not erase prior backups or WAL frames — erasure
   claims are bounded in slice 7's documentation (verified evidence only).
 
+## 7a. Slice-2 implementation: the persisted setting (migration v28)
+
+- **Migration v28** (`src/server/db/migrations-project-retention.ts`):
+  `ALTER TABLE projects ADD COLUMN retention_mode TEXT NOT NULL DEFAULT
+'retain'` + the marker bump to v28. The ALTER's DEFAULT applies to every
+  EXISTING project row — existing projects keep histories indefinitely
+  with NO backfill (queue scope: "Keep histories indefinitely by default,
+  including existing projects"; proven by a unit test that migrates a
+  database to v27, inserts a project row, applies v28 and reads `retain`).
+- **Store** (`src/server/retention/settings.ts`): `RETENTION_MODES =
+['retain']`; `getProjectRetention` / `updateProjectRetention` (typed 404
+  for unknown projects — the board's `projectNotFoundError`; typed 400 for
+  a mode outside the implemented domain; the update bumps `projects.revision`
+  inside `withWriteTransaction` — a settings change is one logical
+  mutation).
+- **Routes** (board route module): `GET /api/v1/projects/:id/retention`
+  (session guard only — reads need no CSRF) and `PUT
+/api/v1/projects/:id/retention` (session guard + CSRF + idempotency,
+  resourceType `project.retention.update`, like every board mutation).
+  Delete execution remains gated: no deletion behavior is reachable from
+  this setting (queue slice 2).
+- **Material choices:** (1) the domain is exactly `['retain']` this
+  milestone — deletion is an explicit previewed action (slices 3–4), never
+  a setting value; future modes extend the domain via their own migration +
+  this ADR + the inventory pin. (2) No DB CHECK constraint — SQLite cannot
+  alter a CHECK without a table rebuild; the mode domain is validated at
+  the store layer (the board's title/status layering). (3) No event for a
+  settings change — the retention event vocabulary is RESERVED for slice 4
+  (§5/§8.6); a settings write is configuration. (4) Change tracking reuses
+  `projects.revision` (no separate settings table — the approved design
+  needs exactly one setting per project). (5) fastify-5 platform posture
+  (shared by every board mutation, verified empirically): unknown body
+  fields are STRIPPED by the parser before the `additionalProperties:
+false` check, so the effective body contract is "limited to known
+  fields" — an extra field never reaches the store; a missing field or an
+  out-of-domain mode is a typed 400.
+- **Evidence:** tests/unit/project-retention.test.ts (defaults incl. the
+  pre-v28 existing-project case, domain, typed 400/404, revision bump) +
+  tests/integration/project-retention-routes.test.ts (401/403/CSRF/
+  idempotency-replay/validation/isolation/restart persistence); migration
+  evidence: marker v28 + the v28 entry in the migration suites' version
+  lists; the inventory pin tracks the marker at v28.
+
 ## 8. Material choices
 
 1. **Conversations/attachments recorded as ABSENT** — the spec names them,
@@ -187,7 +230,7 @@ slice 1). Ownership map:
 ## 9. Pinned facts (regression test)
 
 `tests/unit/retention-inventory.test.ts` pins the schema facts this contract
-depends on: the 32-table inventory, schema marker v27, FK enforcement, the
+depends on: the 32-table inventory, schema marker v28, FK enforcement, the
 `invocation_usage`→`reviewer_invocations` FK, the `events` attribution
 columns, the retry-schedule/outage-chain tables, and the ABSENCE of
 conversation/attachment storage. If a future slice adds those categories,

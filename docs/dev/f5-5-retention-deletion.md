@@ -35,11 +35,19 @@ recovery categories stay protected until the F6 contract exists.
    event vocabulary RESERVED for slice 4). Recorded checked fixtures,
    transaction/retry requirements and scope/concurrency constraints. NO
    deletion behavior is available from this slice.
-2. **Persist and expose authenticated project retention settings** — PENDING.
-   Defaults retain histories indefinitely (including existing projects);
-   only the migration/setting the approved design needs; test defaults,
-   existing/new projects, validation, restart persistence, isolation,
-   authenticated access; record actual API + migration evidence.
+2. **Persist and expose authenticated project retention settings** — DONE.
+   Migration v28 adds `projects.retention_mode TEXT NOT NULL DEFAULT
+'retain'` (the DEFAULT covers EXISTING projects — no backfill, proven
+   by a v27→v28 upgrade test); store `src/server/retention/settings.ts`
+   (domain `['retain']`, typed 400/404, revision bump in a write
+   transaction); routes `GET/PUT /api/v1/projects/:id/retention` (session
+   guard; PUT = CSRF + idempotency `project.retention.update`). Tests:
+   defaults (new + pre-existing projects), validation (mode domain,
+   missing field, unknown-field stripping per the fastify-5 platform
+   posture), persistence across restart (file-backed close+reopen),
+   project isolation, authenticated access (401/403), idempotent replay.
+   Delete execution remains gated (no deletion behavior reachable).
+   Material choices recorded in ADR 0010 §7a.
 3. **Preview terminal-history scope and bind confirmation** — PENDING.
    Authenticated read-only preview; affected categories + excluded
    unresolved operations; confirmation bound to the previewed scope and
@@ -81,5 +89,6 @@ recovery categories stay protected until the F6 contract exists.
 
 ## Resume point
 
-Slice 1 complete (ADR 0010 + this record + pinning test), under Tech Lead
-review. Next: slice 2 (retention settings) once slice 1 is approved.
+Slices 1–2 complete (slice 1 REVIEWER-APPROVED at 26b9415; slice 2
+implemented with tests and under Tech Lead review). Next: slice 3 (preview
+terminal-history scope + confirmation binding) once slice 2 is approved.
