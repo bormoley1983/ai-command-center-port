@@ -174,7 +174,9 @@ recovery categories stay protected until the F6 contract exists.
    (intents/intentsError) — the status is project-scoped; the required
    pending/failed-switch test verifies A's status stays absent on B.
    Tests now: 23 component + 5 wrapper + 15 e2e.
-7. **Close the F5-5 acceptance and review record** — DONE. Acceptance
+7. **Close the F5-5 acceptance and review record** — AWAITING REVIEW
+   (the acceptance record is committed and under exact-HEAD review; it is
+   not complete until the reviewer approves it). Acceptance
    record: docs/dev/f5-5-acceptance.md (requirements → tests → reviewed
    commits mapping; the seven verification areas with evidence; actual
    gate results at 8c135dd — typecheck/lint/format/build clean, 1998
@@ -208,9 +210,10 @@ recovery categories stay protected until the F6 contract exists.
 
 ## Resume point
 
-F5-5 slices 1–7 complete (slices 1–6 REVIEWER-APPROVED at
-26b9415/aed6877/f0e6cb4/3d99c5c/9a45a54/8c135dd; slice 7 = the acceptance
-record under exact-HEAD review). The F5-5 acceptance record is
+F5-5 slices 1–6 REVIEWER-APPROVED (26b9415/aed6877/f0e6cb4/3d99c5c/
+9a45a54/8c135dd); slice 7 (the acceptance record) is COMMITTED and
+AWAITING REVIEW at exact HEAD — not complete until the reviewer approves
+it. The F5-5 acceptance record is
 docs/dev/f5-5-acceptance.md. Next: F5-6 (project progress log) per the
 F5 development plan — or PR #19 merge approval by the operator, whichever
 the driver schedules. Leave later milestones and merge approval to their

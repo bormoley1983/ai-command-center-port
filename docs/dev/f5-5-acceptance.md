@@ -15,7 +15,7 @@ preserves unresolved recovery evidence; reports reconcile after deletion."_
 | Slice | Requirement (queue)                                                                                                                                                                                   | Implementation                                                                                                                                                                                                  | Observed tests                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        | Review verdict                                                                                            |
 | ----- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------- |
 | 1     | Inventory persisted history; retention contract; task record + exit criteria                                                                                                                          | ADR 0010; `docs/dev/f5-5-retention-deletion.md`                                                                                                                                                                 | `tests/unit/retention-inventory.test.ts`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              | APPROVED at `26b9415`                                                                                     |
-| 2     | Authenticated project retention settings; histories indefinite by default; defaults/persistence/isolation/validation                                                                                  | `src/server/retention/settings.ts`; retention routes in `src/server/routes/board.ts` (v28 migration)                                                                                                            | `tests/integration/project-retention-routes.test.ts` (settings: defaults, existing/new projects, persistence across restart, isolation, 401/403)                                                                                                                                                                                                                                                                                                                                                                                                                      | APPROVED at `aed6877`                                                                                     |
+| 2     | Authenticated project retention settings; histories indefinite by default; defaults/persistence/isolation/validation                                                                                  | `src/server/retention/settings.ts`; retention routes in `src/server/routes/board.ts` (v28 migration)                                                                                                            | `tests/unit/project-retention.test.ts` (6: new-project default; the PRE-V28 UPGRADE fixture "a pre-v28 row defaults to retain with no backfill"; mode domain; validation; persistence + revision; 404s) + `tests/integration/project-retention-routes.test.ts` (settings API: isolation, persistence across restart, 401/403)                                                                                                                                                                                                                                         | APPROVED at `aed6877`                                                                                     |
 | 3     | Read-only scope preview; affected/excluded categories; confirmation bound to previewed scope + current evidence                                                                                       | `src/server/retention/preview.ts` (fingerprint token)                                                                                                                                                           | `tests/unit/retention-preview.test.ts` (17: scope, exclusions with reasons, no mutation, stale, concurrent activity, eligibility changes) + route tests                                                                                                                                                                                                                                                                                                                                                                                                               | APPROVED at `f0e6cb4`                                                                                     |
 | 4     | Confirmed scoped deletion; revalidation at the destructive boundary; durable cleanup intent; transactional failure/idempotency/retries                                                                | `src/server/retention/deletion.ts` (v29 `retention_cleanup_intents`)                                                                                                                                            | `tests/unit/retention-deletion.test.ts` (11: atomic commit + intent, review-FK protection, stale/expired/future/cross-project/malformed rejection, concurrent confirmation, lock failure + retry, real clock) + route tests (23 incl. end-to-end preview→delete→replay)                                                                                                                                                                                                                                                                                               | APPROVED at `3d99c5c`                                                                                     |
 | 5     | Bounded artifact cleanup + shared-content references + retry after interruption; incomplete cleanup surfaced; restart behavior; metrics/flow-issues reconcile after deletion; F6 categories protected | `src/server/retention/cleanup.ts` (v30 `retention_content_claims`; lifecycle wiring in `src/server/index.ts`); `src/server/workspace/content-store.ts` + `operations.ts` + `tools.ts` (claims/fence/provenance) | `tests/unit/retention-cleanup.test.ts` (18: completion+event, shared-content preservation, unsafe digest, junction-redirect containment, publication grace, reuse race, registration fence, collision, retry, bounded failure, stop-at-first-failure, competing-pass skip, restart durability, F6 protection, listing, legacy scope); `tests/unit/retention-metrics.test.ts` (3); `tests/integration/retention-lifecycle.test.ts` (1 e2e restart through the real `createServer` factory); `tests/integration/project-retention-routes.test.ts` (cleanup-intents API) | APPROVED at `9a45a54` after 7 review rounds (lifecycle/identity/race/claims/fence/provenance)             |
@@ -106,24 +106,46 @@ committed rows and rolls back uncommitted ones; repeated crash cycles).
 removes live database rows transactionally (scoped, token-bound,
 protected-record-aware) and removes content-store objects BY REFERENCE
 ONLY (unlink when no retained record references the digest; containment +
-identity guards). What deletion does NOT claim (per the development plan,
-"do not promise secure erasure of prior backups"):
+identity guards). Database backups and private file copies must be
+described SEPARATELY, and the live-visibility guarantee is bounded:
 
-1. **Prior backups retain the data.** A `VACUUM INTO` backup taken before
-   a deletion still contains the deleted rows/objects until that backup is
-   rotated or destroyed. Deletion never reaches into existing backup
-   files; no secure erasure of prior backups is claimed.
-2. **WAL frames.** Deleted pages may persist in the WAL until a
-   checkpoint/truncate; a backup taken AFTER the deletion does not contain
-   the deleted data, earlier ones do.
-3. **Filesystem residue.** Content-object removal is an unlink, not a
+1. **Database backups** (`VACUUM INTO` copies the SQLite database file —
+   it does NOT copy the private content-store files). A pre-deletion
+   database backup therefore still contains the deleted ROWS until that
+   backup is rotated or destroyed; a post-deletion database backup does
+   not. Deleted pages may also persist in the WAL until a
+   checkpoint/truncate.
+2. **Private file copies.** The content-store objects
+   (`<privateDataDir>/proposal-content/<sha256>`) live OUTSIDE the
+   database file — a database backup never contained them. Backup tooling
+   that copies `privateDataDir` captures whichever files exist at copy
+   time; retention deletion unlinks unreferenced objects, so a pre-
+   deletion copy of the store can still contain objects a later deletion
+   removed. Deletion never reaches into existing backup copies.
+3. **Bounded live visibility.** Deletion guarantees that the deleted rows
+   no longer surface in the live application — rows and views over
+   RETAINED state. It does NOT guarantee total absence, because:
+   - **Idempotency replay exception** — the live idempotency ledger
+     deliberately preserves and replays original mutation results
+     (`src/server/board/idempotency.ts`: "Same key, same intent: return
+     the ORIGINAL result"); a retention DELETE's stored result references
+     the deleted scope (run ids, counts). This is an intentional durable
+     record that survives the deletion.
+   - **Cleanup residue** — cleanup can leave content objects PENDING
+     (the intent is not yet processed), FAILED (bounded attempts exhausted
+     — surfaced with attempts + last_error), or RETAINED BY REFERENCE
+     (referenced by retained records — intentionally not deleted).
+4. **Filesystem residue.** Content-object removal is an unlink, not a
    zero-fill — object bytes may persist on the physical medium until
    overwritten.
-4. **Workspace-root files are user data**, never in deletion scope (ADR
+5. **Workspace-root files are user data**, never in deletion scope (ADR
    0010 §3).
 
-Deletion therefore guarantees non-visibility in the live application and
-removal of live artifacts — not media-level erasure.
+Per the development plan, NO secure erasure of prior backups (database or
+private-file copies) is claimed: deletion guarantees non-visibility of
+the deleted rows in live rows/views over retained state and removal of
+unreferenced live artifacts — not media-level erasure, and subject to the
+replay exception and cleanup residue above.
 
 ## 5. F6 dependency boundaries (recorded)
 
@@ -158,9 +180,20 @@ secrets, full transcripts, and model-controlled text.
 
 F5-5 handoff notes for F5-6:
 
-- **No new event/state contract changes** — F5-5 added retention tables
-  (v28–v30) and routes only; the final shared event/state contract F5-6
-  depends on is unchanged by F5-5.
+- **Event-contract additions (recorded)** — F5-5 registered and emits
+  TWO new event types in the shared vocabulary
+  (`src/server/board/events.ts`, the ADR 0010 §8.6 reserved vocabulary):
+  `retention.deletion_started` (emitted by the committed scoped deletion
+  in the SAME transaction — `src/server/retention/deletion.ts`) and
+  `retention.deletion_completed` (emitted by the cleanup reconciler when
+  the file-artifact cleanup finishes; the intent row tracks the
+  transition — `src/server/retention/cleanup.ts`). Handoff implication:
+  the F5-6 progress log projects the authoritative event/state stream, so
+  these events are part of that stream — the log MAY surface retention
+  lifecycle events (open question for F5-6 planning, NOT a dependency),
+  and any consumer must treat them as durable history events like any
+  other. Beyond these two event types, F5-5 added retention tables
+  (v28–v30) and routes only; no other event/state contract changes.
 - **The log projects RETAINED state** — retention deletion removes
   terminal history (scoped, previewed); the progress log must reflect
   post-deletion state. The reconciled metrics/flow-issue projections
@@ -180,6 +213,9 @@ All F5-5 slice reviews ran through the F5 mailbox (reviewer `hc t20`,
 verdict files + `developer-review-journal.jsonl`). Slice verdicts: 1–4
 APPROVED at `26b9415`/`aed6877`/`f0e6cb4`/`3d99c5c`; slice 5 APPROVED at
 `9a45a54` after 7 rounds; slice 6 APPROVED at `8c135dd` after 4 rounds;
-slice 7 (this record) — exact-HEAD review pending. Every failed round's
+slice 7 (this record) — **AWAITING REVIEW**: the exact-HEAD
+review was requested at `f64894a` (round 1 returned 2×P2 + 1×P3
+documentation-accuracy findings — remediated in the follow-up commit;
+the record is NOT labeled complete until the reviewer approves it). Every failed round's
 findings carry dispositions in the slice result records
 (`f5-5-milestone-state/000N/attempt-M/result.json`).
