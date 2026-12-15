@@ -174,7 +174,20 @@ recovery categories stay protected until the F6 contract exists.
    (intents/intentsError) — the status is project-scoped; the required
    pending/failed-switch test verifies A's status stays absent on B.
    Tests now: 23 component + 5 wrapper + 15 e2e.
-7. **Close the F5-5 acceptance and review record** — PENDING. Requirements→
+7. **Close the F5-5 acceptance and review record** — DONE. Acceptance
+   record: docs/dev/f5-5-acceptance.md (requirements → tests → reviewed
+   commits mapping; the seven verification areas with evidence; actual
+   gate results at 8c135dd — typecheck/lint/format/build clean, 1998
+   passed | 1 skipped over 95/95 files, all 128 production modules ≥90%
+   line+branch, e2e 60/60 across 3 engines; platform limitations
+   recorded). SQLite WAL/backup/deletion behavior documented from
+   verified evidence (sqlite-driver/backup-drill/crash-recovery suites)
+   with explicit erasure limits for prior backups (no secure-erasure
+   claim). F6 dependency boundaries recorded (recovery categories
+   protected until the F6 contract; content objects released by reference
+   only; command-safety records never deleted; conversations recorded as
+   absent). F5-6 handoff prepared (no event/state contract changes; the
+   log projects retained state; cleanup-intents status surface available). Requirements→
    tests/commits mapping; all gates; SQLite WAL/backup/deletion behavior
    from verified evidence with bounded erasure claims; F6 dependency
    boundaries; F5-6 handoff.
@@ -195,7 +208,10 @@ recovery categories stay protected until the F6 contract exists.
 
 ## Resume point
 
-Slices 1–6 complete (slices 1–5 REVIEWER-APPROVED at 26b9415/aed6877/
-f0e6cb4/3d99c5c/9a45a54; slice 6 implemented with tests and under Tech
-Lead review). Next: slice 7 (close the F5-5 acceptance and review
-record) once slice 6 is approved.
+F5-5 slices 1–7 complete (slices 1–6 REVIEWER-APPROVED at
+26b9415/aed6877/f0e6cb4/3d99c5c/9a45a54/8c135dd; slice 7 = the acceptance
+record under exact-HEAD review). The F5-5 acceptance record is
+docs/dev/f5-5-acceptance.md. Next: F5-6 (project progress log) per the
+F5 development plan — or PR #19 merge approval by the operator, whichever
+the driver schedules. Leave later milestones and merge approval to their
+own workflow.
