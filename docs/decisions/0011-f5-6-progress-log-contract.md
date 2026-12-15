@@ -150,6 +150,16 @@ authoritative; this log is a projection", format_version }`.
   root or the mutation parent (symlink/junction swap) between validation
   and EACH filesystem operation (temp creation, replacement), and assert
   that NO write lands outside the verified directory.
+  - **Implemented equivalent (slice 2)**: Node's fs is pathname-based for
+    create/rename, so the demonstrated equivalent is: the root identity
+    (dev+ino) is pinned at resolve time and RE-VERIFIED via lstat at every
+    stage (before temp, after the test hook, after temp, before rename,
+    after rename) — a symlink/junction swap or a replaced directory changes
+    the lstat identity and FAILS CLOSED; the replacement is an atomic
+    sibling-temp + rename; any failure cleans up the temp and surfaces a
+    typed error. (`src/server/progress-log/safe-write.ts`; the deterministic
+    swap-race tests are in tests/unit/progress-log.test.ts +
+    tests/integration/progress-log.test.ts.)
 - **Git exclusion — a narrowly scoped service operation**: the reused
   guard REFUSES `.git` under `DEFAULT_EXCLUSIONS`
   (`path-guard.ts` protected-component refusal), so writing the local

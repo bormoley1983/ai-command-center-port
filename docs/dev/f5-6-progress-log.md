@@ -28,7 +28,35 @@ and recoverable; database history remains authoritative.
    the Windows F4 resolver evidence as a verified prerequisite; the
    narrowly scoped Git-exclude service operation with fail-closed linked-
    worktree/redirected-metadata handling + layout tests).
-2. **Implement safe serialized projection** — PENDING.
+2. **Implement safe serialized projection** — DONE (under exact-HEAD
+   review). Implemented `src/server/progress-log/` (types.ts,
+   safe-write.ts, projection.ts, exclude.ts) against ADR 0011:
+   - **projection.ts**: `buildProgressLog` reads the authoritative state
+     (project revision + the project runs' events + retention events) and
+     produces the allowlist content; sanitization BY CONSTRUCTION (summaries
+     from the event type + run id + short validated state labels only — the
+     raw payload is never projected; over-long / invalid-character /
+     non-string labels and malformed JSON fall back to the event type).
+     `publishProgressLog` writes the whole-file projection atomically,
+     serialized per project (in-process per-project lock).
+   - **safe-write.ts**: the staged identity-verified atomic replacement
+     (pinned dev+ino re-verified via lstat at every stage; symlink/junction
+     swap or replaced directory FAILS CLOSED; atomic sibling-temp + rename;
+     temp cleanup + typed error on any failure; injectable hook points for
+     the deterministic swap races).
+   - **exclude.ts**: the narrowly scoped Git-local exclude service operation
+     (normal checkout appends to `.git/info/exclude`, idempotent; linked
+     worktree `.git` FILE / redirected `.git`/`.git/info`/exclude symlink-
+     junction FAIL CLOSED; non-Git reports the limitation; tracked ignore
+     files never touched; realpath-first redirect detection).
+   - **types.ts**: the log types + the typed `ProgressLogError`.
+     Tests (TDD red-first): tests/unit/progress-log.test.ts +
+     tests/integration/progress-log.test.ts +
+     tests/unit/progress-log-coverage.test.ts (sanitization, replacement,
+     serialization, swap races, Git/non-Git exclusion, layout refusals, typed
+     errors). Gates: typecheck 0; lint 0; format clean; build OK; coverage
+     all 131 production modules ≥90% line+branch (2037 passed | 1 skipped,
+     98/98 files); e2e 60/60 x 3 engines.
 3. **Integrate projection lifecycle and failure recovery** — PENDING.
 4. **Acceptance, platform evidence and independent review** — PENDING.
 
@@ -137,8 +165,11 @@ sequence (log write/replacement + Git exclude, incl. race cases).
 
 ## Resume point
 
-Slice 1 (prerequisites + log contract) is committed and under exact-HEAD
-review (ADR 0011 + this record). Next: slice 2 (implement the safe
-serialized projection) once slice 1 is approved — TDD red-first per the
-queue, against the ADR 0011 contract. No production code exists yet for
-the log; the contract is the slice-2/3 specification.
+Slices 1–2 complete (slice 1 APPROVED at f35f21b; slice 2 implemented —
+`src/server/progress-log/` + tests — and under exact-HEAD review). Next:
+slice 3 (integrate the projection lifecycle + failure recovery: connect
+updates to project/task lifecycle events without treating the log as
+authority; surface failures + recoverable replacement; verify
+serialization across concurrent updates, restart, path changes, exclusion
+failures; test redaction + tracked-file integrity) once slice 2 is
+approved.
