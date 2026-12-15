@@ -647,3 +647,65 @@ describe('retention deletion — API (F5-5 slice 4)', () => {
     await server.close();
   });
 });
+
+describe('cleanup-intents status surface — API (F5-5 slice 5)', () => {
+  it('requires a session (401 without one)', async () => {
+    const server = await buildServer(app);
+    const res = (await server.inject({
+      method: 'GET',
+      url: '/api/v1/retention/cleanup-intents',
+    })) as InjectResult;
+    expect(res.statusCode).toBe(401);
+    await server.close();
+  });
+
+  it('surfaces incomplete cleanup (session read-only): pending intents with status/attempts', async () => {
+    const server = await buildServer(app);
+    const jar = await signIn(server);
+    const projectId = register();
+    const runId = seedRun(projectId, 'accepted');
+    app
+      .statement(
+        'INSERT INTO events (event_id, type, version, occurred_at, actor, payload, run_id) VALUES (?, ?, 1, ?, ?, ?, ?)',
+      )
+      .run(`evt-ci-${runId}`, 'run.transitioned', NOW().toISOString(), 'test', '{}', runId);
+    const preview = (await server.inject({
+      method: 'GET',
+      url: `/api/v1/projects/${projectId}/retention/preview`,
+      headers: headersWith(jar),
+    })) as InjectResult;
+    const token = (preview.json().preview as { token: string }).token;
+    const del = (await server.inject({
+      method: 'POST',
+      url: `/api/v1/projects/${projectId}/retention/delete`,
+      payload: { token },
+      headers: mutationHeaders(jar, 'ci-delete'),
+    })) as InjectResult;
+    expect(del.statusCode).toBe(200);
+
+    const list = (await server.inject({
+      method: 'GET',
+      url: '/api/v1/retention/cleanup-intents',
+      headers: headersWith(jar),
+    })) as InjectResult;
+    expect(list.statusCode).toBe(200);
+    const body = list.json() as { intents: Array<Record<string, unknown>> };
+    expect(body.intents).toHaveLength(1);
+    expect(body.intents[0]).toMatchObject({ projectId, status: 'pending', attempts: 0 });
+
+    const scoped = (await server.inject({
+      method: 'GET',
+      url: `/api/v1/retention/cleanup-intents?projectId=${projectId}`,
+      headers: headersWith(jar),
+    })) as InjectResult;
+    expect(scoped.statusCode).toBe(200);
+    expect((scoped.json() as { intents: unknown[] }).intents).toHaveLength(1);
+    const other = (await server.inject({
+      method: 'GET',
+      url: '/api/v1/retention/cleanup-intents?projectId=999999',
+      headers: headersWith(jar),
+    })) as InjectResult;
+    expect((other.json() as { intents: unknown[] }).intents).toHaveLength(0);
+    await server.close();
+  });
+});

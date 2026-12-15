@@ -320,6 +320,74 @@ false` check, so the effective body contract is "limited to known
   defaults, malformed-date token). Migration suites + the inventory pin
   track v29 / 33 tables.
 
+## 7d. Slice-5 implementation: bounded cleanup + post-deletion reconciliation
+
+- **Bounded cleanup path** (`src/server/retention/cleanup.ts`):
+  `reconcileRetentionCleanup` consumes the slice-4 `retention_cleanup_intents`
+  rows — at most `RETENTION_CLEANUP_MAX_INTENTS_PER_PASS` (20) intents per
+  pass, at most `RETENTION_CLEANUP_MAX_ATTEMPTS` (5) attempts per intent;
+  a permanently failing intent becomes 'failed' (surfaced with attempts +
+  last_error, never retried forever). For each intent's recorded
+  `deletedDigests` (the deletion now captures the deleted proposals'
+  content-store digests in the intent's scope evidence):
+  - **Shared-content references**: a digest is unlinked ONLY when no
+    retained record references it (retained proposals' base/proposal
+    digests, retained reviews, retained invocations — reference-counted
+    deletion per §3/§8; identical content hashes to the same object, so a
+    retained reference always preserves the bytes).
+  - **Unsafe paths under project policy**: a non-sha256-hex digest can
+    never address a content-store object — the intent fails immediately
+    and nothing outside the store is touched (the store directory comes
+    from the project's own resolver; registration already rejects
+    project/private-data overlap).
+  - **Retry after interruption + restart**: file work is idempotent (an
+    already-gone object counts as removed); a partial failure leaves the
+    intent 'pending' with attempts + last_error; the next pass — or after
+    a restart, the intent being a durable row — completes it. The status
+    transition + the `retention.deletion_completed` event (the reserved
+    vocabulary, §8.6) commit in one write transaction.
+  - **F6-owned protection**: the sweeper only ever unlinks objects under
+    `<privateDataDir>/proposal-content/` recorded in an intent's
+    digests. Snapshot/worktree artifacts belong to retained
+    command-safety operations and F6-owned categories — untouched until
+    their contract is available.
+- **Surfacing**: incomplete cleanup stays visible — the intent row keeps
+  status/attempts/last_error and `listRetentionCleanupIntents` exposes it
+  via the read-only `GET /api/v1/retention/cleanup-intents` (session
+  guard; optional project filter). The pass summary reports
+  processed/completed/failed/pending + removed/preserved digests.
+- **Post-deletion reconciliation (metrics)**: the F5-4 read models are
+  verified against the RETAINED state after a committed deletion —
+  `readMetricsInputs` + `projectMetrics` (task/project/global views: the
+  deleted run contributes nothing, retained runs project correctly, the
+  retained in-progress run stays PARTIAL, event counters count retained
+  events only) and `readFlowIssueEvents` + `buildFlowIssueView` (the
+  deletable run's resolved issue is gone with its history; the retained
+  open issue and the other project's resolved issue remain, resolution
+  evidence intact). A replay of the projection is stable (no invented
+  zeros); a project with no retained runs projects as absent, never as
+  zeros standing in for deleted fact.
+- **Review-evidence protection fix (found while building the cleanup)**:
+  `reviews.proposal_id` is an FK (NO ACTION) — a terminal run with a
+  review would have made the slice-4 deletion fail on the constraint.
+  The protection fragments now treat review references like the other
+  preserved references: a reviewed proposal survives, and with it its
+  plan revision and the run row (the regression test commits the
+  deletion that previously would have failed).
+- **Material choices:** (1) the cleanup scope is exactly the intents'
+  recorded digests — never a directory sweep. (2) Unsafe digests fail the
+  intent immediately (policy violation, not a retryable error). (3) The
+  completed event is emitted per intent in the same transaction as the
+  status transition (the event IS the completion evidence). (4) The
+  status route is read-only (session guard); the UI connection is slice
+  6's. (5) Review-referenced proposals join the preserved set (the FK
+  chain: reviews → proposals → plan revisions → runs).
+- **Evidence:** tests/unit/retention-cleanup.test.ts (12 tests),
+  tests/unit/retention-metrics.test.ts (3 tests), the review-protection
+  regression in tests/unit/retention-deletion.test.ts, and 2 API tests
+  for the status surface in tests/integration/project-retention-routes
+  .test.ts.
+
 ## 8. Material choices
 
 1. **Conversations/attachments recorded as ABSENT** — the spec names them,

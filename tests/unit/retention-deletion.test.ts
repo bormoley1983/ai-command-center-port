@@ -330,6 +330,37 @@ describe('scoped deletion — the confirmed deletion', () => {
   });
 });
 
+describe('scoped deletion — review evidence protection (slice-5 fix)', () => {
+  it('protects proposals referenced by reviews (the reviews FK) — the deletion succeeds instead of failing on the constraint', () => {
+    const projectId = newProject();
+    const reviewed = newRun(projectId, 'accepted');
+    const reviewedChain = addInvocationChain(reviewed, projectId, 'settled');
+    // A review references the proposal (FK NO ACTION): the review evidence
+    // survives, so the proposal + its plan revision + the run row must too.
+    app
+      .statement(
+        'INSERT INTO reviews (proposal_id, proposal_digest, reviewer_model, outcome, findings, observed_check_ids, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+      )
+      .run(reviewedChain.proposalId, 'digest', 'model-x', 'passed', '[]', '[]', NOW_ISO);
+    const clean = newRun(projectId, 'accepted');
+    const cleanChain = addInvocationChain(clean, projectId, 'settled');
+
+    const token = previewToken(projectId);
+    const result = deleteProjectRetentionHistory(app, projectId, token, {
+      actor: 'test',
+      now: NOW,
+    });
+
+    expect(result.protectedRuns).toEqual([reviewed]);
+    expect(result.deletedRuns).toEqual([clean]);
+    expect(count('proposals', 'id = ?', [reviewedChain.proposalId])).toBe(1);
+    expect(count('plan_revisions', 'id = ?', [reviewedChain.planRevisionId])).toBe(1);
+    expect(count('reviews', 'proposal_id = ?', [reviewedChain.proposalId])).toBe(1);
+    expect(count('proposals', 'id = ?', [cleanChain.proposalId])).toBe(0);
+    expect(count('plan_revisions', 'id = ?', [cleanChain.planRevisionId])).toBe(0);
+  });
+});
+
 describe('scoped deletion — boundary revalidation', () => {
   it('rejects a stale token (concurrent activity) and deletes nothing', () => {
     const projectId = newProject();

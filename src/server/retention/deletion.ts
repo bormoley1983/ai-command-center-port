@@ -149,6 +149,23 @@ export function deleteProjectRetentionHistory(
       `DELETE FROM verification_resources WHERE run_id IN (${ids})`,
       eligible,
     );
+    // Capture the digests of the proposals this deletion removes (the
+    // content-store objects the slice-5 cleanup reconciles). Captured
+    // BEFORE the DELETE — the rows (and their digests) are gone after.
+    const deletedDigestRows = db
+      .statement(
+        `SELECT proposal_digest, base_digest FROM proposals WHERE run_id IN (${ids}) AND ${preservedProposalNotExists(unresolvedSched)}`,
+      )
+      .all(...[...eligible, ...UNRESOLVED_SCHEDULE_STATUSES]) as Array<{
+      proposal_digest: string;
+      base_digest: string;
+    }>;
+    const deletedDigests = [
+      ...new Set(
+        deletedDigestRows.flatMap((row) => [row.proposal_digest, row.base_digest]).filter(Boolean),
+      ),
+    ];
+
     // proposals/plan_revisions referenced by preserved records survive
     // (the SAME NOT EXISTS fragments the preview counts with).
     runDelete(
@@ -173,6 +190,7 @@ export function deleteProjectRetentionHistory(
     //    failure after commit; absent when the transaction fails).
     const nowIso = now.toISOString();
     const scopeEvidence = {
+      deletedDigests,
       eligibleRuns: scope.eligibleRuns,
       deletableRuns: scope.deletableRuns,
       protectedRuns: scope.protectedRuns,

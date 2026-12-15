@@ -39,6 +39,7 @@ import { runIdempotent } from '../board/idempotency.js';
 import { getProjectRetention, updateProjectRetention } from '../retention/settings.js';
 import { previewProjectRetention } from '../retention/preview.js';
 import { deleteProjectRetentionHistory } from '../retention/deletion.js';
+import { listRetentionCleanupIntents } from '../retention/cleanup.js';
 import { readEvents } from '../board/events.js';
 import {
   createCard,
@@ -312,6 +313,20 @@ export async function boardRoutes(
         { now: opts.now },
       );
       return reply.code(200).send({ deletion: outcome.result, duplicate: outcome.duplicate });
+    },
+  );
+
+  // --- GET /api/v1/retention/cleanup-intents (F5-5 slice 5) --------------
+  // Read-only surface for incomplete cleanup (ADR 0010 §7d): cleanup
+  // intent status, attempts and last error; optionally project-scoped.
+  // Session guard only — reads need no CSRF.
+  server.get<{ Querystring: { projectId?: string } }>(
+    '/api/v1/retention/cleanup-intents',
+    { preHandler: guard },
+    async (request) => {
+      const raw = request.query.projectId;
+      const projectId = raw === undefined ? undefined : parseIdParam(raw);
+      return { intents: listRetentionCleanupIntents(db, projectId) };
     },
   );
 

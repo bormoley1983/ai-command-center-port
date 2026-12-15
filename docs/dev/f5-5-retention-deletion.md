@@ -75,12 +75,23 @@ recovery categories stay protected until the F6 contract exists.
    retry succeeds; stale/concurrent/malformed/unknown rejection; out-of-scope
    retention (other projects, idempotency surface, app-level tables).
    Material choices in ADR 0010 §7c.
-5. **Reconcile artifact cleanup and metrics after deletion** — PENDING.
-   Bounded cleanup of file-backed artifacts incl. shared-content references
-   (reference-counted per ADR 0010 §3/§8) + retry after interruption;
-   restart behavior; metrics/flow-issue reconciliation against retained
-   state; partial failure, replay, unsafe paths, isolation. F6-owned
-   categories stay protected.
+5. **Reconcile artifact cleanup and metrics after deletion** — DONE.
+   Bounded cleanup sweeper (`src/server/retention/cleanup.ts`) consumes
+   the slice-4 intents (20/pass, 5 attempts, 'failed' surfaced with
+   attempts + last_error): reference-counted unlink of the recorded
+   content digests (retained proposals/reviews/invocations preserve the
+   bytes), unsafe non-digest values fail the intent (nothing outside the
+   store touched), idempotent retry after interruption, restart-safe
+   (intents are durable rows), `retention.deletion_completed` event per
+   completed intent (same transaction). F6-owned categories untouched.
+   Read-only status surface `GET /api/v1/retention/cleanup-intents`.
+   Metrics + flow-issue views verified against retained state after
+   deletion (task/project/global; PARTIAL retained; no invented zeros;
+   replay-stable). Review-evidence protection fix (reviews FK chain:
+   reviewed proposals + plan revisions + run rows survive; the deletion
+   that previously would have failed on the constraint now commits).
+   Tests: 12 cleanup + 3 metrics + 1 review-protection + 2 API.
+   Material choices in ADR 0010 §7d.
 6. **Connect project controls to settings, preview, confirmation, status** —
    PENDING. User-facing surface; browser coverage (normal flow,
    cancellation, stale confirmation, protected active/unresolved history).
@@ -105,7 +116,7 @@ recovery categories stay protected until the F6 contract exists.
 
 ## Resume point
 
-Slices 1–4 complete (slices 1–2 REVIEWER-APPROVED at 26b9415/aed6877;
-slice 3 REVIEWER-APPROVED at f0e6cb4; slice 4 implemented with tests and
-under Tech Lead review). Next: slice 5 (reconcile artifact cleanup +
-metrics after deletion) once slice 4 is approved.
+Slices 1–5 complete (slices 1–4 REVIEWER-APPROVED at 26b9415/aed6877/
+f0e6cb4/3d99c5c; slice 5 implemented with tests and under Tech Lead
+review). Next: slice 6 (connect project controls to settings, preview,
+confirmation, status) once slice 5 is approved.

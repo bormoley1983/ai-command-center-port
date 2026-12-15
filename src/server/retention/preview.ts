@@ -177,12 +177,14 @@ export const protectedRunNotExists = (
    AND NOT EXISTS (SELECT 1 FROM attempts a WHERE a.run_id = runs.id)
    AND NOT EXISTS (SELECT 1 FROM proposals p WHERE p.run_id = runs.id AND (
      EXISTS (SELECT 1 FROM reviewer_retry_schedule s2 WHERE s2.proposal_id = p.id AND s2.status IN (${unresolvedSchedule}))
-     OR EXISTS (SELECT 1 FROM flow_issues f2 WHERE f2.proposal_id = p.id AND f2.status = 'open')))`;
+     OR EXISTS (SELECT 1 FROM flow_issues f2 WHERE f2.proposal_id = p.id AND f2.status = 'open')
+     OR EXISTS (SELECT 1 FROM reviews r WHERE r.proposal_id = p.id)))`;
 
 /** A proposal is preserved while a pending schedule or open issue refs it. */
 export const preservedProposalNotExists = (unresolvedSchedule: string): string =>
   `NOT EXISTS (SELECT 1 FROM reviewer_retry_schedule s WHERE s.proposal_id = proposals.id AND s.status IN (${unresolvedSchedule}))
-   AND NOT EXISTS (SELECT 1 FROM flow_issues f WHERE f.proposal_id = proposals.id AND f.status = 'open')`;
+   AND NOT EXISTS (SELECT 1 FROM flow_issues f WHERE f.proposal_id = proposals.id AND f.status = 'open')
+   AND NOT EXISTS (SELECT 1 FROM reviews r WHERE r.proposal_id = proposals.id)`;
 
 /**
  * A plan revision is preserved while a preserved proposal or a pending
@@ -191,7 +193,8 @@ export const preservedProposalNotExists = (unresolvedSchedule: string): string =
 export const preservedPlanRevisionNotExists = (unresolvedSchedule: string): string =>
   `NOT EXISTS (SELECT 1 FROM proposals p WHERE p.plan_revision_id = plan_revisions.id AND (
      EXISTS (SELECT 1 FROM reviewer_retry_schedule s WHERE s.proposal_id = p.id AND s.status IN (${unresolvedSchedule}))
-     OR EXISTS (SELECT 1 FROM flow_issues f WHERE f.proposal_id = p.id AND f.status = 'open')))
+     OR EXISTS (SELECT 1 FROM flow_issues f WHERE f.proposal_id = p.id AND f.status = 'open')
+     OR EXISTS (SELECT 1 FROM reviews r WHERE r.proposal_id = p.id)))
    AND NOT EXISTS (SELECT 1 FROM reviewer_retry_schedule s WHERE s.plan_revision_id = plan_revisions.id AND s.status IN (${unresolvedSchedule}))`;
 
 /**
