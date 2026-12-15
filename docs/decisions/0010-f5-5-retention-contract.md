@@ -665,6 +665,21 @@ required base evidence was missing. Remediated (your required change):
   a preview / a deletion is pending; resolve late; the new panel shows
   only its own results).
 
+**Round 2** (request abfcdc4a) returned 1 P2: the round-1 guard compared
+PROJECT IDs, so it accepted obsolete responses after A -> B -> A (the
+project is A again — a late preview from the first visit could replace
+the second visit's preview/confirmation, or an old deletion response
+could clear the current preview and replace its outcome). Remediated
+with the sanctioned selection-generation approach: every project change
+bumps a monotonic `generationRef`; every async request (settings,
+preview, deletion, intents) stamps the current generation; responses are
+discarded unless the stamp is still current — making every selection
+unique regardless of revisits. The busy-state resets are generation-
+guarded too. Coverage: two A -> B -> A delayed-response regressions (the
+first visit's late preview must not overwrite the second visit's panel;
+the first visit's late deletion outcome must not replace the second
+visit's own outcome — asserted via distinct cleanup-intent ids).
+
 ## 8. Material choices
 
 1. **Conversations/attachments recorded as ABSENT** — the spec names them,

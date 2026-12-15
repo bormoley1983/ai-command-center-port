@@ -163,7 +163,13 @@ recovery categories stay protected until the F6 contract exists.
    (DB-level: the protected run's events gone, row + source survive).
    (P2) K3 stale-response guard — every async response is stamped with
    its project and discarded when the selection moved on; two
-   delayed-response tests. Tests now: 20 component + 5 wrapper + 15 e2e.
+   delayed-response tests.
+   ROUND-2 REMEDIATION (request abfcdc4a, 1 P2 — resolved, ADR 0010
+   §7f addendum): the ID guard accepted obsolete responses after A -> B
+   -> A — replaced with a selection GENERATION guard (every project
+   change bumps it; every request stamps it; responses discarded unless
+   current). Two A -> B -> A delayed-response regressions. Tests now:
+   22 component + 5 wrapper + 15 e2e.
 7. **Close the F5-5 acceptance and review record** — PENDING. Requirements→
    tests/commits mapping; all gates; SQLite WAL/backup/deletion behavior
    from verified evidence with bounded erasure claims; F6 dependency

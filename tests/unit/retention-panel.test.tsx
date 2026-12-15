@@ -394,6 +394,115 @@ describe('RetentionPanel — round-1 review regressions (P1/P2)', () => {
   });
 });
 
+describe('RetentionPanel — A -> B -> A selection generation (round-2 P2)', () => {
+  it("discards the FIRST visit's late preview after A -> B -> A", async () => {
+    const release: { fn: ((value: unknown) => void) | null } = { fn: null };
+    mockedPreview.mockReturnValue(
+      new Promise((resolve) => {
+        release.fn = resolve;
+      }) as never,
+    );
+    // Visit 1 (project 7): start a preview — it stays pending.
+    act(() => {
+      root.render(createElement(RetentionPanel, { projectId: 7 }));
+    });
+    await flush();
+    await act(async () => {
+      button('retention-preview-button').click();
+    });
+    // A -> B -> A: the selection moves to 8 and BACK to 7 (the instance
+    // is reused; the project is 7 again — an ID comparison would accept
+    // the first visit's response; the generation must not).
+    act(() => {
+      root.render(createElement(RetentionPanel, { projectId: 8 }));
+    });
+    await flush();
+    act(() => {
+      root.render(createElement(RetentionPanel, { projectId: 7 }));
+    });
+    await flush();
+    // The FIRST visit's preview resolves late — it must NOT overwrite the
+    // second visit's panel state.
+    await act(async () => {
+      release.fn?.({ preview: previewFixture() });
+    });
+    await flush();
+    expect(countOf('retention-preview')).toBe(0);
+    expect(countOf('retention-confirm')).toBe(0);
+    // The second visit's OWN preview still works (a fresh request).
+    mockedPreview.mockResolvedValue({ preview: previewFixture() } as never);
+    await click('retention-preview-button');
+    expect(countOf('retention-preview')).toBe(1);
+    expect(textOf('preview-scope')).toContain('Deletable runs: 1');
+  });
+
+  it("discards the FIRST visit's late deletion outcome after A -> B -> A", async () => {
+    // Visit 1's deletion stays pending; visit 2's resolves with its own
+    // intent id — the late visit-1 response must not replace it.
+    const release: { fn: ((value: unknown) => void) | null } = { fn: null };
+    mockedPreview.mockResolvedValue({ preview: previewFixture() } as never);
+    mockedDelete
+      .mockReturnValueOnce(
+        new Promise((resolve) => {
+          release.fn = resolve;
+        }) as never,
+      )
+      .mockResolvedValue({
+        deletion: {
+          projectId: PROJECT_ID,
+          token: 'tok-1',
+          deleted: { runs: 2, events: 1 },
+          deletedRuns: [21, 22],
+          protectedRuns: [],
+          cleanupIntentId: 42,
+        },
+        duplicate: false,
+      } as never);
+    // Visit 1 (project 7): preview -> confirm (pending).
+    act(() => {
+      root.render(createElement(RetentionPanel, { projectId: 7 }));
+    });
+    await flush();
+    await click('retention-preview-button');
+    await click('retention-delete-button');
+    await act(async () => {
+      button('retention-confirm-yes').click(); // in flight (visit 1)
+    });
+    // A -> B -> A.
+    act(() => {
+      root.render(createElement(RetentionPanel, { projectId: 8 }));
+    });
+    await flush();
+    act(() => {
+      root.render(createElement(RetentionPanel, { projectId: 7 }));
+    });
+    await flush();
+    // Visit 2: its own preview -> confirm (resolves with ITS intent).
+    await click('retention-preview-button');
+    await click('retention-delete-button');
+    await click('retention-confirm-yes');
+    expect(textOf('retention-outcome')).toContain('cleanup intent #42');
+    // The FIRST visit's deletion resolves late — visit 2's outcome must
+    // stand (no replacement, no cleared preview).
+    await act(async () => {
+      release.fn?.({
+        deletion: {
+          projectId: 7,
+          token: 'tok-1',
+          deleted: { runs: 9 },
+          deletedRuns: [99],
+          protectedRuns: [],
+          cleanupIntentId: 1,
+        },
+        duplicate: false,
+      });
+    });
+    await flush();
+    expect(textOf('retention-outcome')).toContain('cleanup intent #42');
+    expect(textOf('retention-outcome')).not.toContain('cleanup intent #1');
+  });
+});
+
 describe('RetentionPanel — defensive payloads and guards', () => {
   it('a malformed preview payload renders the unavailable error', async () => {
     mockedPreview.mockResolvedValue({} as never);

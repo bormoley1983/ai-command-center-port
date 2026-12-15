@@ -19,7 +19,7 @@
  *   PARTIAL cleanup (pending/failed cleanup intents listed with their
  *   attempts + last error — incomplete cleanup is never hidden).
  */
-import { useCallback, useEffect, useRef, useState, type JSX } from 'react';
+import { useEffect, useRef, useState, type JSX } from 'react';
 import {
   BoardApiError,
   deleteRetentionHistory,
@@ -63,14 +63,13 @@ function affectedSummary(preview: RetentionPreviewRecord): string {
 }
 
 export function RetentionPanel({ projectId }: RetentionPanelProps): JSX.Element {
-  // F5-5 slice 6 round-1 (P2): the Board reuses THIS instance across
-  // project selections — every async response is stamped with the project
-  // it was requested for and DISCARDED when the selection has moved on
-  // (the K3 stale-response guard pattern), so a late preview/cleanup/
-  // deletion can never populate the new project's panel with the old
-  // project's scope or intents.
-  const projectIdRef = useRef(projectId);
-  projectIdRef.current = projectId;
+  // F5-5 slice 6 round-1 (P2) + round-2 (P2): the Board reuses THIS
+  // instance across project selections. Every project change bumps a
+  // selection GENERATION; every async request stamps it; responses are
+  // DISCARDED unless the stamp is still current. The ID comparison alone
+  // (round-1's guard) accepted obsolete responses after A -> B -> A (the
+  // project is A again); the generation makes every selection unique.
+  const generationRef = useRef(0);
   const [settingsState, setSettingsState] = useState<SettingsState>({ phase: 'loading' });
   const [preview, setPreview] = useState<RetentionPreviewRecord | null>(null);
   const [previewBusy, setPreviewBusy] = useState(false);
@@ -84,66 +83,74 @@ export function RetentionPanel({ projectId }: RetentionPanelProps): JSX.Element 
   const [intents, setIntents] = useState<CleanupIntentRecord[] | null>(null);
   const [intentsError, setIntentsError] = useState<string | null>(null);
 
-  const loadIntents = useCallback((): void => {
-    listCleanupIntents(projectId)
+  // The intents load stamps the CURRENT selection generation; a late
+  // response (the selection moved on — even back to the same project) is
+  // discarded.
+  const loadIntentsFor = (targetProject: number, generation: number): void => {
+    listCleanupIntents(targetProject)
       .then((page) => {
-        if (projectIdRef.current !== projectId) {
+        if (generationRef.current !== generation) {
           return; // discarded: the selection moved on
         }
         setIntents(Array.isArray(page.intents) ? page.intents : []);
         setIntentsError(null);
       })
       .catch((error: unknown) => {
-        if (projectIdRef.current !== projectId) {
+        if (generationRef.current !== generation) {
           return;
         }
         setIntentsError(error instanceof Error ? error.message : 'Cleanup status unavailable');
       });
-  }, [projectId]);
+  };
 
-  // (Re)load the project-scoped state when the selection changes.
+  // (Re)load the project-scoped state when the selection changes: the
+  // generation bumps FIRST (invalidating every in-flight response of the
+  // previous selection), then the state resets and the loads stamp the
+  // new generation.
   useEffect(() => {
-    let cancelled = false;
+    generationRef.current += 1;
+    const generation = generationRef.current;
     setSettingsState({ phase: 'loading' });
     setPreview(null);
     setPreviewError(null);
+    setPreviewBusy(false);
     setConfirming(false);
     setDeleting(false);
     setOutcome(null);
     setIdempotencyKey(null);
     getRetentionSettings(projectId)
       .then((page) => {
-        if (!cancelled) {
-          // Defensive: a malformed/missing payload is an error state,
-          // never a render crash.
-          setSettingsState(
-            page.retention === undefined
-              ? { phase: 'error', message: 'Retention settings unavailable' }
-              : { phase: 'ready', settings: page.retention },
-          );
+        if (generationRef.current !== generation) {
+          return; // discarded: the selection moved on
         }
+        // Defensive: a malformed/missing payload is an error state,
+        // never a render crash.
+        setSettingsState(
+          page.retention === undefined
+            ? { phase: 'error', message: 'Retention settings unavailable' }
+            : { phase: 'ready', settings: page.retention },
+        );
       })
       .catch((error: unknown) => {
-        if (!cancelled) {
-          setSettingsState({
-            phase: 'error',
-            message: error instanceof Error ? error.message : 'Retention settings unavailable',
-          });
+        if (generationRef.current !== generation) {
+          return;
         }
+        setSettingsState({
+          phase: 'error',
+          message: error instanceof Error ? error.message : 'Retention settings unavailable',
+        });
       });
-    loadIntents();
-    return (): void => {
-      cancelled = true;
-    };
-  }, [projectId, loadIntents]);
+    loadIntentsFor(projectId, generation);
+  }, [projectId]);
 
   const onPreview = (): void => {
+    const generation = generationRef.current;
     setPreviewBusy(true);
     setPreviewError(null);
     setOutcome(null);
     previewRetention(projectId)
       .then((page) => {
-        if (projectIdRef.current !== projectId) {
+        if (generationRef.current !== generation) {
           return; // discarded: the selection moved on
         }
         if (page.preview === undefined) {
@@ -156,13 +163,17 @@ export function RetentionPanel({ projectId }: RetentionPanelProps): JSX.Element 
         setIdempotencyKey(null);
       })
       .catch((error: unknown) => {
-        if (projectIdRef.current !== projectId) {
+        if (generationRef.current !== generation) {
           return;
         }
         setPreview(null);
         setPreviewError(error instanceof Error ? error.message : 'Preview unavailable');
       })
-      .finally(() => setPreviewBusy(false));
+      .finally(() => {
+        if (generationRef.current === generation) {
+          setPreviewBusy(false);
+        }
+      });
   };
 
   const onDelete = (): void => {
@@ -185,6 +196,7 @@ export function RetentionPanel({ projectId }: RetentionPanelProps): JSX.Element 
     if (preview === null || deleting) {
       return;
     }
+    const generation = generationRef.current;
     setDeleting(true);
     // K4: the caller owns the key — generated on the FIRST confirm and
     // reused across retries (a retry re-sends the SAME key).
@@ -192,7 +204,7 @@ export function RetentionPanel({ projectId }: RetentionPanelProps): JSX.Element 
     setIdempotencyKey(key);
     deleteRetentionHistory(key, projectId, preview.token)
       .then((page) => {
-        if (projectIdRef.current !== projectId) {
+        if (generationRef.current !== generation) {
           return; // discarded: the selection moved on
         }
         if (page.deletion === undefined) {
@@ -204,10 +216,10 @@ export function RetentionPanel({ projectId }: RetentionPanelProps): JSX.Element 
         setConfirming(false);
         setPreview(null);
         setIdempotencyKey(null);
-        loadIntents();
+        loadIntentsFor(projectId, generation);
       })
       .catch((error: unknown) => {
-        if (projectIdRef.current !== projectId) {
+        if (generationRef.current !== generation) {
           return; // discarded: the selection moved on
         }
         if (error instanceof BoardApiError && error.status === 409) {
@@ -240,7 +252,11 @@ export function RetentionPanel({ projectId }: RetentionPanelProps): JSX.Element 
           // (stale 409, denied 401/403) close it above.
         }
       })
-      .finally(() => setDeleting(false));
+      .finally(() => {
+        if (generationRef.current === generation) {
+          setDeleting(false);
+        }
+      });
   };
 
   const scopeLine =
