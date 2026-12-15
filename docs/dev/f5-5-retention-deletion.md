@@ -143,8 +143,18 @@ recovery categories stay protected until the F6 contract exists.
    Tests now: 18 cleanup + 11 deletion + 3 metrics + 1 e2e lifecycle +
    2 API + 1 workspace-proposals base-provenance.
 6. **Connect project controls to settings, preview, confirmation, status** —
-   PENDING. User-facing surface; browser coverage (normal flow,
-   cancellation, stale confirmation, protected active/unresolved history).
+   DONE. RetentionPanel (src/client/RetentionPanel.tsx) in the
+   project-scoped board view: setting + retain-by-default contract
+   (defaults preserved), explicit preview (scope + affected + exclusions
+   with reasons), confirmation showing the previewed scope (Cancel = no
+   request; Confirm = preview-bound token + CSRF + caller-owned
+   idempotency key, K4 same-key retry), outcome visibility (success
+   summary, stale 409 -> re-preview, denied 401/403, partial cleanup =
+   pending/failed intents with attempts + last error). board-api typed
+   wrappers (mutate widened for PUT) + defensive payload validation.
+   Access controls preserved (panel inside the session-gated board; no
+   new routes). Tests: 17 component + 5 wrapper + 15 e2e (5 scenarios x
+   3 browsers). Material choices in ADR 0010 §7f.
 7. **Close the F5-5 acceptance and review record** — PENDING. Requirements→
    tests/commits mapping; all gates; SQLite WAL/backup/deletion behavior
    from verified evidence with bounded erasure claims; F6 dependency
@@ -166,7 +176,7 @@ recovery categories stay protected until the F6 contract exists.
 
 ## Resume point
 
-Slices 1–5 complete (slices 1–4 REVIEWER-APPROVED at 26b9415/aed6877/
-f0e6cb4/3d99c5c; slice 5 implemented with tests and under Tech Lead
-review). Next: slice 6 (connect project controls to settings, preview,
-confirmation, status) once slice 5 is approved.
+Slices 1–6 complete (slices 1–5 REVIEWER-APPROVED at 26b9415/aed6877/
+f0e6cb4/3d99c5c/9a45a54; slice 6 implemented with tests and under Tech
+Lead review). Next: slice 7 (close the F5-5 acceptance and review
+record) once slice 6 is approved.

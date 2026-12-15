@@ -581,6 +581,60 @@ required base evidence was missing. Remediated (your required change):
   base object removed): re-registration of the production base identity
   is REJECTED ('missing') and commits nothing.
 
+## 7f. Slice-6 implementation: the project retention surface (UI)
+
+- **RetentionPanel** (`src/client/RetentionPanel.tsx`) mounts inside the
+  project-scoped board view (after the project strip) — the approved
+  user-facing project surface. It lives INSIDE the session-gated board:
+  no new access path, project access controls preserved; the panel adds
+  no route of its own (it drives the slice 2-5 routes).
+- **What it exposes**:
+  - the retention SETTING (read: the current mode + the "retained by
+    default — deletion is an explicit, previewed action" contract). The
+    existing history defaults are preserved: the display shows 'retain';
+    there is no mode editing beyond the single implemented mode (slice
+    2's contract), and deletion stays gated behind the preview +
+    confirmation token (slice 3).
+  - the explicit deletion PREVIEW: the scope line (deletable vs
+    protected vs in-progress runs), the affected categories with counts,
+    and the excluded unresolved operations/recovery artifacts WITH their
+    ADR reasons.
+  - a CONFIRMATION step that shows the PREVIEWED scope before anything
+    destructive happens: Cancel issues NO request (the preview stays for
+    re-confirmation); Confirm posts the preview-bound token with the
+    double-submit CSRF header + a caller-owned idempotency key (K4: the
+    key is generated on the first confirm and REUSED across retries).
+  - outcome visibility: the success summary (deleted run count + the
+    durable cleanup-intent id), STALE (409 — the scope/evidence changed;
+    the preview is discarded, re-preview required, nothing deleted),
+    DENIED (401/403), and PARTIAL cleanup (pending/failed cleanup
+    intents listed with attempts + last error — incomplete cleanup is
+    never hidden; the status reloads after every deletion).
+- **board-api.ts**: typed wrappers (getRetentionSettings,
+  updateRetentionSettings, previewRetention, deleteRetentionHistory,
+  listCleanupIntents); `mutate` widened for PUT. Defensive payload
+  validation: a malformed/missing payload is an error state, never a
+  render crash (found by the board component tests, whose fetch stubs
+  return bodies without retention fields).
+- **Material choices:** (1) the panel is project-scoped inside the board
+  (not a shell-level tab) — retention is a per-project concern and the
+  board already owns the project selection; (2) retryable failures keep
+  the confirmation OPEN (retry with the same key); definitive outcomes
+  (stale/denied) close it; (3) the cleanup-status panel reads the same
+  intent surface the API exposes (no new server code in this slice).
+- **Evidence:** tests/unit/retention-panel.test.tsx (17 jsdom tests:
+  settings + contract note, preview scope/affected/exclusions-with-
+  reasons, confirmation shows the previewed scope, Cancel issues no
+  request, success summary, stale/denied/error outcomes, K4 same-key
+  retry, double-confirm guard, malformed payloads, status error +
+  pending/failed intent surfacing) + tests/unit/board-api.test.ts (5
+  wrapper tests) + tests/e2e/retention.spec.ts (5 scenarios x 3
+  browsers = 15 tests: the normal scoped workflow with DB-level
+  verification that the protected + in-progress runs survive,
+  cancellation, stale confirmation via concurrent DB activity, protected
+  active/unresolved history with exclusion reasons, denied 403 + failed
+  cleanup-intent visibility).
+
 ## 8. Material choices
 
 1. **Conversations/attachments recorded as ABSENT** — the spec names them,
