@@ -484,6 +484,30 @@ sanctioned protection-claim mechanism:
   tool flow registers within the same request; the window is the
   contract's bound).
 
+**Round 3** (request 3b4cc3e0) returned 1 P1: the claim's grace-bounded
+protection still left a window — registration accepted a path identity
+after the claim expired WITHOUT verifying the bytes exist, so a writer
+pausing past the window could commit a reference to missing bytes.
+Remediated with the sanctioned registration fence (your required
+change's first option):
+
+- **`recordOperationPaths` fences registration against missing bytes**:
+  inside the SAME write transaction (the same BEGIN IMMEDIATE lock
+  cleanup uses), every registered before/after identity digest must
+  resolve to bytes present in the content store — a missing digest
+  rejects the registration with a typed error (the reference is never
+  committed; the writer republishes and retries). With the lock shared,
+  the two cannot interleave: either the reference commits (bytes
+  verified present) or cleanup unlinks first and the registration is
+  rejected. The fence is vacuous when the database has no derivable
+  content store (in-memory test databases).
+- **Evidence**: the deterministic two-connection-style test required by
+  the finding — expire the claim, let cleanup run (the object is
+  unlinked), the writer resumes: registration is REJECTED (message
+  names the missing digest), no operation_paths row commits, and the
+  safe path (republish the bytes, then register) succeeds with the
+  reference resolving to the expected bytes.
+
 ## 8. Material choices
 
 1. **Conversations/attachments recorded as ABSENT** — the spec names them,

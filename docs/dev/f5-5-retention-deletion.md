@@ -112,6 +112,14 @@ recovery categories stay protected until the F6 contract exists.
    Tests now: 15 cleanup (incl. the reuse race) + 11 deletion +
    3 metrics + 1 e2e lifecycle + 2 API; migration suites + pin track
    v30 / 34 tables.
+   ROUND-3 REMEDIATION (request 3b4cc3e0, 1 P1 — resolved, ADR 0010
+   §7e addendum): the registration fence — recordOperationPaths verifies
+   every registered identity digest resolves to present bytes under the
+   SAME write lock cleanup uses; missing bytes reject the registration
+   (typed error; republish + retry succeeds). The required
+   expire-claim/let-cleanup-run/resume test verifies no dangling
+   reference can commit. Tests now: 16 cleanup + 11 deletion +
+   3 metrics + 1 e2e lifecycle + 2 API.
 6. **Connect project controls to settings, preview, confirmation, status** —
    PENDING. User-facing surface; browser coverage (normal flow,
    cancellation, stale confirmation, protected active/unresolved history).

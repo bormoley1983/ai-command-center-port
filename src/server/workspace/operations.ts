@@ -32,6 +32,9 @@
  *   documents rather than storing them).
  */
 import { randomUUID } from 'node:crypto';
+import { proposedContentDir } from './content-store.js';
+import { existsSync } from 'node:fs';
+import { join } from 'node:path';
 import type { AppDatabase } from '../db/database.js';
 import { withWriteTransaction } from '../db/transaction.js';
 import { getRun } from '../runs/store.js';
@@ -436,6 +439,15 @@ export function recordOperationPaths(
   paths: Array<{ relPath: string; beforeIdentity?: unknown; afterIdentity?: unknown }>,
 ): OperationPathRecord[] {
   return withWriteTransaction(app, () => {
+    // F5-5 slice 5 round-3 (P1): FENCE registration against missing
+    // bytes — a reference to missing bytes can never be committed. A
+    // writer that paused past the claim's grace window may find the
+    // object already cleaned up; the registration is rejected (typed
+    // error) instead of committing a dangling reference. Under the SAME
+    // write lock as cleanup (BEGIN IMMEDIATE) the two cannot interleave:
+    // either the reference commits (bytes verified present) or cleanup
+    // unlinks first and this registration is rejected.
+    assertContentBytesPresent(app, paths);
     requireOperation(app, operationId);
     for (const entry of paths) {
       if (entry.relPath.trim() === '') {
@@ -520,6 +532,64 @@ function releaseContentClaims(
   app
     .statement(`DELETE FROM retention_content_claims WHERE digest IN (${placeholders})`)
     .run(...digests);
+}
+
+/** The hex content digest inside an identity (object or JSON string). */
+function identityHexDigest(identity: unknown): string | undefined {
+  const hexDigest = /^([0-9a-f]{64})$/;
+  if (identity === null || identity === undefined) {
+    return undefined;
+  }
+  if (typeof identity === 'object') {
+    const digest = (identity as { digest?: unknown }).digest;
+    return typeof digest === 'string' && hexDigest.test(digest) ? digest : undefined;
+  }
+  if (typeof identity === 'string') {
+    try {
+      const parsed: unknown = JSON.parse(identity);
+      if (parsed !== null && typeof parsed === 'object') {
+        const digest = (parsed as { digest?: unknown }).digest;
+        return typeof digest === 'string' && hexDigest.test(digest) ? digest : undefined;
+      }
+    } catch {
+      // malformed identity: no evidence
+    }
+  }
+  return undefined;
+}
+
+/**
+ * F5-5 slice 5 round-3: every registered content digest must resolve to
+ * bytes present in the content store — a dangling reference can never be
+ * committed. When the database has no derivable content store (in-memory
+ * test databases), there are no content objects to reference and the
+ * fence is vacuous.
+ */
+function assertContentBytesPresent(
+  app: AppDatabase,
+  paths: Array<{ relPath: string; beforeIdentity?: unknown; afterIdentity?: unknown }>,
+): void {
+  let dir: string;
+  try {
+    dir = proposedContentDir(app);
+  } catch {
+    return; // no content store (in-memory): nothing to verify
+  }
+  const missing = new Set<string>();
+  for (const entry of paths) {
+    for (const identity of [entry.beforeIdentity, entry.afterIdentity]) {
+      const digest = identityHexDigest(identity);
+      if (digest !== undefined && !existsSync(join(dir, digest))) {
+        missing.add(digest);
+      }
+    }
+  }
+  if (missing.size > 0) {
+    const first = [...missing][0]!;
+    throw new Error(
+      `cannot register operation paths: content bytes missing for ${missing.size} digest(s) (first: ${first.slice(0, 12)}…) — republish the content and retry`,
+    );
+  }
 }
 
 /**

@@ -428,6 +428,62 @@ describe('retention cleanup — the reuse race (round-2 P1)', () => {
   });
 });
 
+describe('retention cleanup — registration fence (round-3 P1)', () => {
+  it('rejects registration of missing bytes after the claim expires and cleanup ran (the pause-past-grace case)', () => {
+    const projectId = newProject();
+    const runId = seedRunOnly(projectId);
+    const digest = publishContent('pause-past-grace');
+    fileAgePast(digest); // age the object + the claim out of the grace window
+    // Cleanup runs (claim expired, no reference): the object is unlinked.
+    insertIntent(projectId, [digest]);
+    const summary = reconcileRetentionCleanup(app, { actor: 'test', now: NOW });
+    expect(summary.completed).toBe(1);
+    expect(summary.digestsRemoved).toEqual([digest]);
+    expect(existsSync(join(contentDir, digest))).toBe(false);
+
+    // The writer resumes: registration CANNOT commit a reference to the
+    // missing bytes — fenced under the same write lock as cleanup.
+    app
+      .statement(
+        "INSERT INTO operations (id, kind, run_id, project_id, intent_at) VALUES (?, 'file_edit', ?, ?, ?)",
+      )
+      .run('op-late', runId, projectId, NOW_ISO);
+    let error: unknown;
+    try {
+      recordOperationPaths(app, 'op-late', [
+        {
+          relPath: 'late.txt',
+          afterIdentity: { kind: 'file', digest, size: 16, mode: 420, executable: false },
+        },
+      ]);
+    } catch (err) {
+      error = err;
+    }
+    expect(error).toBeInstanceOf(Error);
+    expect(String((error as Error).message)).toContain('missing');
+    // No dangling reference committed.
+    const paths = app
+      .statement("SELECT COUNT(*) AS c FROM operation_paths WHERE operation_id = 'op-late'")
+      .get() as { c: number };
+    expect(Number(paths.c)).toBe(0);
+    // The safe path: republish the bytes, then registration succeeds.
+    storeProposedContent(app, 'pause-past-grace');
+    recordOperationPaths(app, 'op-late', [
+      {
+        relPath: 'late.txt',
+        afterIdentity: { kind: 'file', digest, size: 16, mode: 420, executable: false },
+      },
+    ]);
+    const pathsAfter = app
+      .statement("SELECT COUNT(*) AS c FROM operation_paths WHERE operation_id = 'op-late'")
+      .get() as { c: number };
+    expect(Number(pathsAfter.c)).toBe(1);
+    expect(readProposedContent({ path: join(contentDir, digest) }).toString()).toBe(
+      'pause-past-grace',
+    );
+  });
+});
+
 describe('retention cleanup — grace window, retry and bounded failure', () => {
   it('defers objects inside the publication grace window (no attempt burn)', () => {
     const projectId = newProject();
