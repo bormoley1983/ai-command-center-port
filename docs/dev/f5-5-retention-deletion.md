@@ -92,6 +92,16 @@ recovery categories stay protected until the F6 contract exists.
    that previously would have failed on the constraint now commits).
    Tests: 12 cleanup + 3 metrics + 1 review-protection + 2 API.
    Material choices in ADR 0010 §7d.
+   ROUND-1 REMEDIATION (request 509cc046, 3xP1 + 1xP2 — all resolved,
+   ADR 0010 §7e): lifecycle-wired cleanup (startup pass in createServer +
+   60s interval, e2e restart test without a direct reconciler call);
+   production content identities (operation path identities, not binding
+   hashes; references include operation paths incl. other projects);
+   transaction-bound per-intent processing (status revalidation inside
+   the write lock + reference re-check at unlink time + 60s publication
+   grace window); containment/identity guards (junction redirect fails
+   the intent, sentinel survives). Tests now: 14 cleanup + 11 deletion +
+   3 metrics + 1 e2e lifecycle + 2 API.
 6. **Connect project controls to settings, preview, confirmation, status** —
    PENDING. User-facing surface; browser coverage (normal flow,
    cancellation, stale confirmation, protected active/unresolved history).

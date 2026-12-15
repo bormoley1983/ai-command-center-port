@@ -1,47 +1,64 @@
 /**
  * F5-5 slice 5 — bounded artifact cleanup + intent reconciliation
- * (ADR 0010 §6/§7d; queue slice 5: "Reconcile artifact cleanup and
- * metrics after deletion").
+ * (ADR 0010 §6/§7d/§7e; queue slice 5: "Reconcile artifact cleanup and
+ * metrics after deletion"). Round-1 review remediation: production
+ * content identities, lifecycle wiring, transaction-bound serialization
+ * with the publication grace window, and containment/identity guards at
+ * the destructive boundary.
  *
  * The deletion executor (slice 4) commits the scoped database deletion +
- * a durable `retention_cleanup_intents` row recording the deleted
- * proposals' content-store digests. This module is the reviewed BOUNDED
- * cleanup path that reconciles those intents:
+ * a durable `retention_cleanup_intents` row recording the ACTUAL
+ * content-object identities of the deleted scope — the per-file byte
+ * hashes recorded in the operation path identities (before/after) of the
+ * eligible runs' operations. (Proposal base/proposal digests are
+ * canonical BINDING hashes over identity lists — NOT content-object
+ * names; queueing them would unlink nothing while leaving the real
+ * artifacts behind.) This module is the reviewed BOUNDED cleanup path:
  *
  * - Bounded: at most RETENTION_CLEANUP_MAX_INTENTS_PER_PASS intents per
  *   pass; at most RETENTION_CLEANUP_MAX_ATTEMPTS attempts per intent —
- *   an intent that keeps failing becomes 'failed' (surfaced, never
- *   silently retried forever).
+ *   an intent that keeps failing becomes 'failed' (surfaced with
+ *   attempts + last_error, never retried forever).
+ * - Serialized + transaction-bound: each intent is processed INSIDE one
+ *   write transaction (BEGIN IMMEDIATE holds the write lock): the status
+ *   is REVALIDATED inside the transaction (a competing pass that already
+ *   completed it is skipped — completion can never happen twice), and
+ *   references are RE-CHECKED at unlink time under the same lock.
+ * - Publication grace window (ADR 0010 §8.8): an object published or
+ *   updated within RETENTION_PUBLICATION_GRACE_MS is NEVER an unlink
+ *   candidate — a publisher committing a reference to bytes the cleanup
+ *   just removed is impossible; the intent defers (pending, no attempt
+ *   burn) and the next pass re-evaluates once the object ages out.
  * - Shared-content references: a digest is unlinked ONLY when NO retained
- *   record references it (retained proposals' base/proposal digests,
- *   retained reviews, retained invocations — the unresolved-evidence
- *   rule). Identical content hashes to the same object, so a retained
- *   reference always preserves the bytes (ADR 0010 §3/§8: reference-
- *   counted deletion, never directory sweeps).
- * - Unsafe paths under project policy: a digest that is not a sha256 hex
- *   string can never address a content-store object — it fails the
- *   intent immediately (no retry, nothing outside the store is touched).
- *   The store directory itself comes from the project's own resolver
- *   (proposedContentDir — registration already rejects project/private-
- *   data overlap, so content is never reachable through a project root).
- * - Retry after interruption + restart: file work is idempotent (an
- *   already-gone object counts as removed); a partial failure leaves the
- *   intent 'pending' with attempts + last_error, and the NEXT pass (or
- *   after a restart — the intent is a durable DB row) completes it. The
- *   status transition + the `retention.deletion_completed` event commit
- *   in one write transaction.
- * - F6-owned recovery categories stay PROTECTED: this sweeper only ever
+ *   record references it — operation path identities (INCLUDING protected
+ *   operations in other projects), retained proposals/reviews/invocations
+ *   (conservative). Identical content hashes to the same object, so a
+ *   retained reference always preserves the bytes (reference-counted
+ *   deletion, never directory sweeps — ADR 0010 §3/§8).
+ * - Containment + identity at the destructive boundary: the store
+ *   directory and the object are lstat-ed (a symlink/junction redirect —
+ *   at the store directory OR the object — fails the intent, touching
+ *   nothing), the object's realpath must equal its in-store path, and a
+ *   non-sha256-hex digest can never address an object (fails the intent
+ *   immediately). An absent object counts as removed (idempotent retry).
+ * - Retry after interruption + restart: intents are durable rows; a
+ *   partial failure leaves the intent 'pending' with attempts +
+ *   last_error; the service lifecycle (startup pass + interval pass,
+ *   index.ts) re-processes them without a direct caller. The status
+ *   transition + the `retention.deletion_completed` event commit in one
+ *   write transaction.
+ * - F6-owned recovery categories stay PROTECTED: the sweeper only ever
  *   unlinks objects under `<privateDataDir>/proposal-content/` recorded
- *   in an intent's deletedDigests. Snapshot/worktree artifacts belong to
- *   retained command-safety operations and F6-owned categories — they
- *   are never touched here until their contract is available.
+ *   in an intent's digests. Snapshot/worktree artifacts belong to
+ *   retained command-safety operations and F6-owned categories — never
+ *   touched here until their contract is available.
  *
  * Incomplete cleanup is SURFACED, never hidden: the intent row keeps
  * status/attempts/last_error, `listRetentionCleanupIntents` exposes it
- * (read-only route), and the pass summary reports pending/failed counts.
+ * (read-only route), and the pass summary reports the counts.
  */
-import { unlinkSync } from 'node:fs';
-import { join } from 'node:path';
+import { lstatSync, realpathSync, unlinkSync } from 'node:fs';
+import { basename, dirname, join } from 'node:path';
 import type { AppDatabase } from '../db/database.js';
 import { withWriteTransaction } from '../db/transaction.js';
 import { appendEvent } from '../board/events.js';
@@ -55,6 +72,18 @@ import {
 export const RETENTION_CLEANUP_MAX_INTENTS_PER_PASS = 20;
 /** Bounded retries before an intent is surfaced as failed. */
 export const RETENTION_CLEANUP_MAX_ATTEMPTS = 5;
+/**
+ * Publication grace window (ADR 0010 §8.8): objects published/updated
+ * within this window are never unlink candidates.
+ */
+export const RETENTION_PUBLICATION_GRACE_MS = 60_000;
+/**
+ * The service-lifecycle interval pass (index.ts): intents are processed
+ * during the server's whole life, not only at startup (the retry
+ * scheduler's K1 pattern — a single startup pass strands intents that
+ * become due later).
+ */
+export const RETENTION_CLEANUP_INTERVAL_MS = 60_000;
 
 export type RetentionCleanupStatus = 'pending' | 'completed' | 'failed';
 
@@ -85,6 +114,22 @@ export interface CleanupDeps {
   now?: () => Date;
   /** Content-store override (tests isolate the private directory). */
   contentStore?: ContentStoreOptions;
+  /** Grace-window override (tests shrink the window). */
+  graceMs?: number;
+}
+
+/** The outcome of processing one intent (inside its write transaction). */
+export type IntentOutcome =
+  | 'completed'
+  | 'failed'
+  | 'deferred' // grace window or retryable failure — pending, see error
+  | 'skipped'; // no longer pending (a competing pass finished it)
+
+export interface IntentProcessResult {
+  outcome: IntentOutcome;
+  removed: string[];
+  preserved: string[];
+  error?: string;
 }
 
 interface IntentRow {
@@ -103,22 +148,208 @@ function isDigest(value: unknown): value is string {
   return typeof value === 'string' && SHA256_HEX.test(value);
 }
 
+/** A redirect (symlink/junction) or containment escape at the boundary. */
+class UnsafeArtifactError extends Error {}
+
 /**
  * A content object survives while ANY retained record references its
- * digest (reference-counted deletion — ADR 0010 §3/§8). Retained
- * sources: proposals (base + proposal digests), reviews (the review
- * evidence) and invocations (the unresolved-invocation evidence rule).
+ * digest (reference-counted deletion — ADR 0010 §3/§8). The authoritative
+ * source is the OPERATION PATH IDENTITIES (the per-file byte hashes —
+ * including protected operations in OTHER projects); proposals/reviews/
+ * invocations are checked conservatively as well.
  */
 function digestReferencedByRetained(db: AppDatabase, digest: string): boolean {
+  const like = `%"digest":"${digest}"%`;
   const row = db
     .statement(
-      `SELECT 1 AS found FROM proposals WHERE proposal_digest = ? OR base_digest = ?
+      `SELECT 1 AS found FROM operation_paths
+        WHERE after_identity LIKE ? OR before_identity LIKE ?
+       UNION ALL SELECT 1 FROM proposals WHERE proposal_digest = ? OR base_digest = ?
        UNION ALL SELECT 1 FROM reviews WHERE proposal_digest = ?
        UNION ALL SELECT 1 FROM reviewer_invocations WHERE proposal_digest = ?
        LIMIT 1`,
     )
-    .get(digest, digest, digest, digest);
+    .get(like, like, digest, digest, digest, digest);
   return row !== undefined;
+}
+
+/**
+ * Containment + identity guard and the per-artifact decision, all under
+ * the caller's write lock. Returns 'removed' | 'preserved' | 'deferred';
+ * throws UnsafeArtifactError on a redirect/containment escape (the caller
+ * fails the intent — nothing outside the store is touched).
+ */
+function cleanupOneArtifact(
+  db: AppDatabase,
+  digest: string,
+  nowMs: number,
+  deps: CleanupDeps,
+): 'removed' | 'preserved' | 'deferred' {
+  const dir = proposedContentDir(db, deps.contentStore);
+  let dirLstat;
+  try {
+    dirLstat = lstatSync(dir);
+  } catch {
+    // No store directory at all: nothing was ever stored here (or it was
+    // already removed) — the idempotent 'removed' result.
+    return 'removed';
+  }
+  if (dirLstat.isSymbolicLink()) {
+    throw new UnsafeArtifactError(
+      `content store directory is a redirect (symlink/junction): ${dir}`,
+    );
+  }
+  const realDir = realpathSync(dir);
+  // A junction/symlink redirect can resolve consistently (the realpath
+  // containment of the OBJECT would pass) — so also verify the DIRECTORY
+  // itself resolves to its own parent's child (a redirect resolves
+  // elsewhere). This catches junctions even where lstat does not report
+  // them as symlinks.
+  const realParent = realpathSync(dirname(dir));
+  if (realDir !== join(realParent, basename(dir))) {
+    throw new UnsafeArtifactError(`content store directory is a redirect: ${dir}`);
+  }
+  const path = join(dir, digest);
+  let objLstat;
+  try {
+    objLstat = lstatSync(path);
+  } catch {
+    return 'removed'; // absent = idempotent success
+  }
+  if (objLstat.isSymbolicLink()) {
+    throw new UnsafeArtifactError(`content object is a redirect: ${digest.slice(0, 12)}…`);
+  }
+  const realPath = realpathSync(path);
+  if (realPath !== join(realDir, digest)) {
+    throw new UnsafeArtifactError(`content object escapes the store: ${digest.slice(0, 12)}…`);
+  }
+  // Publication grace window (ADR 0010 §8.8): a recently published/updated
+  // object is never a candidate — the publisher's reference commit is safe.
+  const graceMs = deps.graceMs ?? RETENTION_PUBLICATION_GRACE_MS;
+  if (objLstat.mtimeMs > nowMs - graceMs) {
+    return 'deferred';
+  }
+  // Reference re-check at unlink time, under the write lock.
+  if (digestReferencedByRetained(db, digest)) {
+    return 'preserved';
+  }
+  unlinkSync(realPath);
+  return 'removed';
+}
+
+/**
+ * Process ONE cleanup intent inside ONE write transaction: revalidate the
+ * status (competing passes skip), evaluate every recorded digest under the
+ * lock (containment + grace + reference re-check + unlink), then transition
+ * the status + emit the completed event atomically. Exported for the
+ * competing-pass regression coverage; the pass loop calls it per intent.
+ */
+export function processRetentionCleanupIntent(
+  db: AppDatabase,
+  intentId: number,
+  deps: CleanupDeps,
+): IntentProcessResult {
+  return withWriteTransaction(db, () => {
+    const now = deps.now?.() ?? new Date();
+    const nowIso = now.toISOString();
+    // Revalidate INSIDE the write lock (BEGIN IMMEDIATE serializes
+    // competing passes: the second waits, then sees the transition).
+    const fresh = db
+      .statement(
+        'SELECT status, attempts, scope_json, project_id FROM retention_cleanup_intents WHERE id = ?',
+      )
+      .get(intentId) as
+      { status: string; attempts: number; scope_json: string; project_id: number } | undefined;
+    if (fresh?.status !== 'pending' || fresh.attempts >= RETENTION_CLEANUP_MAX_ATTEMPTS) {
+      return { outcome: 'skipped', removed: [], preserved: [] };
+    }
+    let scope: { deletedDigests?: unknown };
+    try {
+      scope = JSON.parse(fresh.scope_json);
+    } catch {
+      scope = {};
+    }
+    const digests = Array.isArray(scope.deletedDigests) ? scope.deletedDigests : [];
+    const removed: string[] = [];
+    const preserved: string[] = [];
+    let failure: string | null = null;
+    let unsafe = false;
+    let deferred = false;
+
+    for (const digest of digests) {
+      if (failure !== null) {
+        break; // bounded: stop at the first failure; the retry redoes the rest
+      }
+      if (!isDigest(digest)) {
+        // Policy violation: a non-digest can never address a content-store
+        // object — fail the intent immediately, touch nothing.
+        failure = `unsafe digest outside the content-store policy: ${String(digest).slice(0, 64)}`;
+        unsafe = true;
+        break;
+      }
+      try {
+        const result = cleanupOneArtifact(db, digest, now.getTime(), deps);
+        if (result === 'removed') {
+          removed.push(digest);
+        } else if (result === 'preserved') {
+          preserved.push(digest);
+        } else {
+          deferred = true; // grace window — not a failure, not a removal
+        }
+      } catch (err) {
+        if (err instanceof UnsafeArtifactError) {
+          failure = err.message;
+          unsafe = true;
+          break;
+        }
+        const code = (err as NodeJS.ErrnoException).code;
+        if (code === 'ENOENT') {
+          removed.push(digest); // already gone — idempotent success
+        } else {
+          failure = `artifact cleanup failed: ${String(err)}`;
+        }
+      }
+    }
+
+    if (failure === null) {
+      if (deferred) {
+        // Grace window: leave pending WITHOUT burning an attempt; the next
+        // pass re-evaluates once the object ages out.
+        return { outcome: 'deferred', removed, preserved };
+      }
+      db.statement(
+        `UPDATE retention_cleanup_intents SET status = 'completed', attempts = attempts + 1, last_error = NULL, updated_at = ? WHERE id = ? AND status = 'pending'`,
+      ).run(nowIso, intentId);
+      appendEvent(
+        db,
+        {
+          type: 'retention.deletion_completed',
+          actor: deps.actor,
+          payload: {
+            projectId: fresh.project_id,
+            cleanupIntentId: intentId,
+            digestsRemoved: removed,
+            digestsPreserved: preserved,
+          },
+        },
+        deps.now === undefined ? {} : { now: deps.now },
+      );
+      return { outcome: 'completed', removed, preserved };
+    }
+
+    const attempts = fresh.attempts + 1;
+    const status: RetentionCleanupStatus =
+      unsafe || attempts >= RETENTION_CLEANUP_MAX_ATTEMPTS ? 'failed' : 'pending';
+    db.statement(
+      `UPDATE retention_cleanup_intents SET status = ?, attempts = ?, last_error = ?, updated_at = ? WHERE id = ? AND status = 'pending'`,
+    ).run(status, attempts, failure, nowIso, intentId);
+    return {
+      outcome: status === 'failed' ? 'failed' : 'deferred',
+      removed,
+      preserved,
+      error: failure,
+    };
+  });
 }
 
 /**
@@ -126,8 +357,6 @@ function digestReferencedByRetained(db: AppDatabase, digest: string): boolean {
  * summary; incomplete work stays visible on the intent rows.
  */
 export function reconcileRetentionCleanup(db: AppDatabase, deps: CleanupDeps): CleanupSummary {
-  const now = deps.now?.() ?? new Date();
-  const nowIso = now.toISOString();
   const intents = db
     .statement(
       `SELECT id, project_id, token, scope_json, status, attempts, last_error, created_at, updated_at
@@ -144,83 +373,14 @@ export function reconcileRetentionCleanup(db: AppDatabase, deps: CleanupDeps): C
   const allPreserved: string[] = [];
 
   for (const intent of intents) {
-    let scope: { deletedDigests?: unknown };
-    try {
-      scope = JSON.parse(intent.scope_json);
-    } catch {
-      scope = {};
+    const result = processRetentionCleanupIntent(db, intent.id, deps);
+    if (result.outcome === 'completed') {
+      completed += 1;
+    } else if (result.outcome === 'failed') {
+      failed += 1;
     }
-    const digests = Array.isArray(scope.deletedDigests) ? scope.deletedDigests : [];
-    const intentRemoved: string[] = [];
-    const intentPreserved: string[] = [];
-    let failure: string | null = null;
-    let unsafe = false;
-
-    for (const digest of digests) {
-      if (failure !== null) {
-        break; // bounded: stop at the first failure; the retry redoes the rest
-      }
-      if (!isDigest(digest)) {
-        // Policy violation: a non-digest can never address a content-store
-        // object — fail the intent immediately, touch nothing.
-        failure = `unsafe digest outside the content-store policy: ${String(digest).slice(0, 64)}`;
-        unsafe = true;
-        break;
-      }
-      if (digestReferencedByRetained(db, digest)) {
-        intentPreserved.push(digest);
-        continue; // shared reference — the bytes survive
-      }
-      const path = join(proposedContentDir(db, deps.contentStore), digest);
-      try {
-        unlinkSync(path);
-        intentRemoved.push(digest);
-      } catch (err) {
-        const code = (err as NodeJS.ErrnoException).code;
-        if (code === 'ENOENT') {
-          // Already gone — an idempotent retry treats absence as success.
-          intentRemoved.push(digest);
-        } else {
-          failure = `artifact cleanup failed: ${String(err)}`;
-        }
-      }
-    }
-
-    // The status transition + the completed event commit atomically.
-    withWriteTransaction(db, () => {
-      if (failure === null) {
-        db.statement(
-          `UPDATE retention_cleanup_intents SET status = 'completed', attempts = attempts + 1, last_error = NULL, updated_at = ? WHERE id = ?`,
-        ).run(nowIso, intent.id);
-        appendEvent(
-          db,
-          {
-            type: 'retention.deletion_completed',
-            actor: deps.actor,
-            payload: {
-              projectId: intent.project_id,
-              cleanupIntentId: intent.id,
-              digestsRemoved: intentRemoved,
-              digestsPreserved: intentPreserved,
-            },
-          },
-          deps.now === undefined ? {} : { now: deps.now },
-        );
-        completed += 1;
-      } else {
-        const attempts = intent.attempts + 1;
-        const status: RetentionCleanupStatus =
-          unsafe || attempts >= RETENTION_CLEANUP_MAX_ATTEMPTS ? 'failed' : 'pending';
-        db.statement(
-          `UPDATE retention_cleanup_intents SET status = ?, attempts = ?, last_error = ?, updated_at = ? WHERE id = ?`,
-        ).run(status, attempts, failure, nowIso, intent.id);
-        if (status === 'failed') {
-          failed += 1;
-        }
-      }
-    });
-    allRemoved.push(...intentRemoved);
-    allPreserved.push(...intentPreserved);
+    allRemoved.push(...result.removed);
+    allPreserved.push(...result.preserved);
   }
 
   const pending = Number(

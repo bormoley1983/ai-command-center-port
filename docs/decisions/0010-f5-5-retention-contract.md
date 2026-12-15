@@ -388,6 +388,68 @@ false` check, so the effective body contract is "limited to known
   for the status surface in tests/integration/project-retention-routes
   .test.ts.
 
+## 7e. Round-1 review remediation (slice 5)
+
+Round 1 (request 509cc046) returned 3xP1 + 1xP2 on the cleanup path. All
+four are remediated in this revision:
+
+- **P1 — no production caller (lifecycle wiring)**: the bounded cleanup
+  is now wired into the service lifecycle (`src/server/index.ts`): a
+  startup pass runs SYNCHRONOUSLY inside `createServer` before the server
+  is returned (stranded intents from a previous lifetime are reconciled
+  before requests — the server-entry contract), plus an interval pass
+  (`RETENTION_CLEANUP_INTERVAL_MS`, 60s) for the server's whole life (the
+  retry scheduler's K1 pattern — a single startup pass strands intents
+  that become due later). Passes are serialized; failures are logged
+  (intents stay pending, the status route surfaces them); the interval is
+  stopped on close and unref'd. The e2e test
+  (`tests/integration/retention-lifecycle.test.ts`) drives the REAL
+  service factory through a real restart (preview -> delete via the HTTP
+  API in lifetime 1; close; a second `createServer` in lifetime 2) and
+  asserts automatic completion — the reconciler is NEVER called directly
+  from the test.
+- **P1 — wrong identities (production content identities)**: proposal
+  base/proposal digests are canonical BINDING hashes over identity lists,
+  NOT content-object names — queueing them unlinked nothing (ENOENT read
+  as success) while leaving the real artifacts behind. The deletion now
+  captures the ACTUAL content-object identities: the per-file byte hashes
+  recorded in the OPERATION PATH IDENTITIES (before/after) of the
+  eligible runs' operations (malformed identity JSON carries no evidence
+  and is skipped; non-hex values are filtered). The retained-reference
+  query now includes OPERATION PATH IDENTITIES — including protected
+  operations in OTHER projects (the data-loss hole). Under the retention
+  contract the deleted scope's own operations are PRESERVED (command
+  safety), so their objects are protected by their own retained
+  references — cleanup reconciles and records PRESERVATION; the removal
+  path is exercised with unreferenced digests (the real orphan case). The
+  regression test uses production content publication
+  (`storeProposedContent`) with a shared object referenced by another
+  project's operation.
+- **P1 — race + double completion (transaction-bound serialization)**:
+  each intent is now processed INSIDE one write transaction
+  (`processRetentionCleanupIntent`): the status is REVALIDATED inside the
+  transaction (BEGIN IMMEDIATE serializes competing passes — the second
+  waits, then sees the transition and skips; completion can never happen
+  twice), references are RE-CHECKED at unlink time under the same lock,
+  and the PUBLICATION GRACE WINDOW (§8.8) is enforced: an object
+  published/updated within `RETENTION_PUBLICATION_GRACE_MS` (60s) is never
+  an unlink candidate — the intent defers (pending, no attempt burn) and
+  the next pass re-evaluates once the object ages out, so a publisher
+  cannot commit a reference to bytes the cleanup just removed. Two-
+  connection-style coverage: the competing-pass test (a stale processing
+  of a completed id skips — one event only) + the grace-window test.
+- **P2 — redirected store directory (containment + identity guards)**:
+  at the destructive boundary the store directory and the object are
+  lstat-ed (a symlink/junction redirect fails the intent, touching
+  nothing), the directory's realpath must resolve to its own parent's
+  child (catches junctions even where lstat does not report them as
+  symlinks), and the object's realpath must equal its in-store path. The
+  disposable test redirects `proposal-content` at an external directory
+  (junction on Windows) holding an aged external sentinel named like a
+  content object: the intent fails and the sentinel survives.
+- The review-evidence protection fix (reviews FK chain) from the initial
+  slice-5 commit stands (§7d).
+
 ## 8. Material choices
 
 1. **Conversations/attachments recorded as ABSENT** — the spec names them,

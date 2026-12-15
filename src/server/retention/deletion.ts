@@ -34,6 +34,7 @@
  * because there is nothing left to delete in that scope.
  */
 import type { AppDatabase } from '../db/database.js';
+import { SHA256_HEX } from '../workspace/content-store.js';
 import { withWriteTransaction } from '../db/transaction.js';
 import { appendEvent } from '../board/events.js';
 import {
@@ -70,6 +71,23 @@ export interface DeletionDeps {
 
 function placeholders(count: number): string {
   return Array.from({ length: count }, () => '?').join(', ');
+}
+
+/** The content-object digest inside a path identity JSON, when evidenced. */
+function identityDigest(identity: string | null): string | undefined {
+  if (identity === null) {
+    return undefined;
+  }
+  try {
+    const parsed: unknown = JSON.parse(identity);
+    if (parsed !== null && typeof parsed === 'object' && 'digest' in parsed) {
+      const digest = (parsed as { digest: unknown }).digest;
+      return typeof digest === 'string' ? digest : undefined;
+    }
+  } catch {
+    // Malformed identity: no evidence, never guessed.
+  }
+  return undefined;
 }
 
 /**
@@ -149,20 +167,30 @@ export function deleteProjectRetentionHistory(
       `DELETE FROM verification_resources WHERE run_id IN (${ids})`,
       eligible,
     );
-    // Capture the digests of the proposals this deletion removes (the
-    // content-store objects the slice-5 cleanup reconciles). Captured
-    // BEFORE the DELETE — the rows (and their digests) are gone after.
-    const deletedDigestRows = db
+    // Capture the ACTUAL content-object identities of the deleted scope:
+    // the per-file byte hashes recorded in the OPERATION PATH IDENTITIES
+    // (before/after) of the eligible runs' operations. Proposal base/
+    // proposal digests are canonical BINDING hashes over identity lists —
+    // NOT content-object names; queueing them would unlink nothing (ENOENT
+    // reads as success) while leaving the real artifacts behind (round-1
+    // review P1). Malformed identity JSON carries no evidence and is
+    // skipped (never guessed); non-hex values are filtered here (the
+    // cleanup fails unsafe values at the destructive boundary).
+    const pathIdentityRows = db
       .statement(
-        `SELECT proposal_digest, base_digest FROM proposals WHERE run_id IN (${ids}) AND ${preservedProposalNotExists(unresolvedSched)}`,
+        `SELECT op.before_identity, op.after_identity FROM operation_paths op JOIN operations o ON o.id = op.operation_id WHERE o.run_id IN (${ids})`,
       )
-      .all(...[...eligible, ...UNRESOLVED_SCHEDULE_STATUSES]) as Array<{
-      proposal_digest: string;
-      base_digest: string;
-    }>;
+      .all(...eligible) as Array<{ before_identity: string | null; after_identity: string | null }>;
     const deletedDigests = [
       ...new Set(
-        deletedDigestRows.flatMap((row) => [row.proposal_digest, row.base_digest]).filter(Boolean),
+        pathIdentityRows
+          .flatMap((row) => [
+            identityDigest(row.before_identity),
+            identityDigest(row.after_identity),
+          ])
+          .filter(
+            (digest): digest is string => typeof digest === 'string' && SHA256_HEX.test(digest),
+          ),
       ),
     ];
 

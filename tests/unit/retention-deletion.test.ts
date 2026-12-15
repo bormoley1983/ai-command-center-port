@@ -361,6 +361,56 @@ describe('scoped deletion — review evidence protection (slice-5 fix)', () => {
   });
 });
 
+describe('scoped deletion — content identity capture', () => {
+  it('records only real hex digests from the path identities (null/malformed/non-string/non-hex are skipped)', () => {
+    const projectId = newProject();
+    const runId = newRun(projectId, 'accepted');
+    // An operation whose path identities carry every edge shape.
+    app
+      .statement(
+        "INSERT INTO operations (id, kind, run_id, project_id, intent_at) VALUES (?, 'file_edit', ?, ?, ?)",
+      )
+      .run('op-edges', runId, projectId, NOW_ISO);
+    const validHex = 'f'.repeat(64);
+    app
+      .statement(
+        'INSERT INTO operation_paths (operation_id, rel_path, before_identity, after_identity) VALUES (?, ?, ?, ?)',
+      )
+      .run(
+        'op-edges',
+        'edges.txt',
+        null, // NULL identity: no evidence
+        JSON.stringify({ kind: 'file', digest: validHex }),
+      );
+    app
+      .statement(
+        'INSERT INTO operation_paths (operation_id, rel_path, before_identity, after_identity) VALUES (?, ?, ?, ?)',
+      )
+      .run('op-edges', 'edges2.txt', 'not-json{{', JSON.stringify({ kind: 'file', digest: 42 }));
+    app
+      .statement(
+        'INSERT INTO operation_paths (operation_id, rel_path, before_identity, after_identity) VALUES (?, ?, ?, ?)',
+      )
+      .run(
+        'op-edges',
+        'edges3.txt',
+        JSON.stringify({ kind: 'file', digest: 'not-hex' }),
+        JSON.stringify({ kind: 'absent' }),
+      );
+
+    const token = previewToken(projectId);
+    deleteProjectRetentionHistory(app, projectId, token, { actor: 'test', now: NOW });
+    const scope = JSON.parse(
+      (
+        app
+          .statement('SELECT scope_json FROM retention_cleanup_intents WHERE project_id = ?')
+          .get(projectId) as { scope_json: string }
+      ).scope_json,
+    );
+    expect(scope.deletedDigests).toEqual([validHex]);
+  });
+});
+
 describe('scoped deletion — boundary revalidation', () => {
   it('rejects a stale token (concurrent activity) and deletes nothing', () => {
     const projectId = newProject();
@@ -393,6 +443,24 @@ describe('scoped deletion — boundary revalidation', () => {
       error = err;
     }
     expect((error as { statusCode?: number }).statusCode).toBe(409);
+    expect(count('runs', 'id = ?', [runId])).toBe(1);
+    expect(rowCount('retention_cleanup_intents')).toBe(0);
+  });
+
+  it('rejects a future issuedAt (409 stale) and deletes nothing', () => {
+    const projectId = newProject();
+    const runId = newRun(projectId, 'accepted');
+    addEvent(runId);
+    const future = (): Date => new Date(Date.parse(NOW_ISO) + 3_600_000);
+    const token = previewProjectRetention(app, projectId, future).token;
+    let error: unknown;
+    try {
+      deleteProjectRetentionHistory(app, projectId, token, { actor: 'test', now: NOW });
+    } catch (err) {
+      error = err;
+    }
+    expect((error as { statusCode?: number }).statusCode).toBe(409);
+    expect(String((error as Error).message)).toContain('future');
     expect(count('runs', 'id = ?', [runId])).toBe(1);
     expect(rowCount('retention_cleanup_intents')).toBe(0);
   });

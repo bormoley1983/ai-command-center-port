@@ -1,20 +1,36 @@
 /**
  * F5-5 slice 5 — bounded artifact cleanup + intent reconciliation (unit).
  *
- * Covers the queue's slice-5 requirements at the storage layer: the
- * bounded cleanup path over the deletion's durable intents (completion +
- * the `retention.deletion_completed` event), shared-content reference
- * preservation (retained proposals/reviews/invocations keep the bytes),
- * unsafe paths under project policy (non-digest values fail the intent
- * and touch nothing outside the store), partial failure + retry after
- * interruption, restart behavior (intents are durable rows), replay
- * (idempotent no-op), bounded failure surfacing, project isolation,
- * F6-owned protection (nothing outside proposal-content is touched) and
- * the read-only intent listing. All fixtures are disposable (temp dirs +
- * file-backed DBs).
+ * Round-1 review remediation: candidates are the ACTUAL content-object
+ * identities (operation path identities), references include operation
+ * path identities (including OTHER projects' protected operations),
+ * processing is transaction-bound with the publication grace window and
+ * containment guards. Under the retention contract the deleted scope's
+ * own operations are PRESERVED (command safety), so their content
+ * objects are protected by their own retained references — cleanup
+ * reconciles and records preservation; the removal path is exercised
+ * with unreferenced digests (the real orphan case).
+ *
+ * Covers: completion + the completed event; shared-content preservation
+ * (another project's operation keeps the bytes); the removal path for
+ * unreferenced digests; unsafe digests failing the intent; containment
+ * guards (junction-redirected store + external sentinel); the publication
+ * grace window; retry after interruption; bounded failure surfacing;
+ * competing passes (a stale processing skips — completion never twice);
+ * restart (intents are durable rows); replay; isolation; F6 protection;
+ * real-clock defaults; malformed legacy scope; the intent listing.
+ * All fixtures are disposable (temp dirs + file-backed DBs).
  */
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  symlinkSync,
+  utimesSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { AppDatabase } from '../../src/server/db/database.js';
@@ -22,19 +38,18 @@ import { openDatabase } from '../../src/server/db/database.js';
 import { runMigrations } from '../../src/server/db/migrations.js';
 import { allMigrations } from '../../src/server/db/migrations-baseline.js';
 import { registerProject } from '../../src/server/workspace/registration.js';
+import { storeProposedContent } from '../../src/server/workspace/content-store.js';
 import { previewProjectRetention } from '../../src/server/retention/preview.js';
 import { deleteProjectRetentionHistory } from '../../src/server/retention/deletion.js';
 import {
   RETENTION_CLEANUP_MAX_ATTEMPTS,
   listRetentionCleanupIntents,
+  processRetentionCleanupIntent,
   reconcileRetentionCleanup,
 } from '../../src/server/retention/cleanup.js';
 
 const NOW_ISO = '2026-12-15T00:00:00.000Z';
 const NOW = (): Date => new Date(NOW_ISO);
-const DIGEST_A = 'a'.repeat(64);
-const DIGEST_B = 'b'.repeat(64);
-const DIGEST_C = 'c'.repeat(64);
 
 let root: string;
 let app: AppDatabase;
@@ -67,13 +82,24 @@ function newProject(): number {
     .id;
 }
 
-function writeContent(digest: string): string {
-  const path = join(contentDir, digest);
-  writeFileSync(path, `bytes-${digest.slice(0, 8)}`);
-  return path;
+/** Production content publication (the real store function); the digest
+ *  is the sha256 of the bytes — never pre-choosable. */
+function publishContent(content: string): string {
+  return storeProposedContent(app, content).digest;
 }
 
-/** A terminal run whose proposal carries the given content digests. */
+function agePath(path: string): void {
+  // Age a path out of the publication grace window deterministically.
+  const past = new Date(Date.parse(NOW_ISO) - 10 * 60_000);
+  utimesSync(path, past, past);
+}
+
+function fileAgePast(digest: string): void {
+  agePath(join(contentDir, digest));
+}
+
+/** A terminal run + plan revision + proposal + the operation path
+ *  identities (the ACTUAL content-object identities) for its file. */
 function seedRunWithProposal(
   projectId: number,
   proposalDigest: string,
@@ -118,7 +144,53 @@ function seedRunWithProposal(
       NOW_ISO,
       NOW_ISO,
     );
+  // The operation + its path identities: the content-object identities the
+  // deletion records as cleanup candidates (production identity shape).
+  const operationId = `op-${seq}`;
+  app
+    .statement(
+      "INSERT INTO operations (id, kind, run_id, project_id, intent_at) VALUES (?, 'file_edit', ?, ?, ?)",
+    )
+    .run(operationId, runId, projectId, NOW_ISO);
+  app
+    .statement(
+      'INSERT INTO operation_paths (operation_id, rel_path, before_identity, after_identity) VALUES (?, ?, ?, ?)',
+    )
+    .run(
+      operationId,
+      `file-${seq}.txt`,
+      JSON.stringify({ kind: 'file', digest: baseDigest, size: 10, mode: 420 }),
+      JSON.stringify({
+        kind: 'file',
+        digest: proposalDigest,
+        size: 20,
+        mode: 420,
+        executable: false,
+      }),
+    );
   return runId;
+}
+
+function insertIntent(projectId: number, digests: unknown[]): number {
+  seq += 1;
+  const scope = JSON.stringify({ deletedDigests: digests });
+  return Number(
+    app
+      .statement(
+        `INSERT INTO retention_cleanup_intents (project_id, token, scope_json, deleted_json, status, created_at, updated_at) VALUES (?, ?, ?, '{}', 'pending', ?, ?)`,
+      )
+      .run(projectId, `intent-${seq}`, scope, NOW_ISO, NOW_ISO).lastInsertRowid,
+  );
+}
+
+function intentIdFor(projectId: number): number {
+  return Number(
+    (
+      app
+        .statement('SELECT id FROM retention_cleanup_intents WHERE project_id = ?')
+        .get(projectId) as { id: number }
+    ).id,
+  );
 }
 
 function previewAndDelete(projectId: number): string {
@@ -127,209 +199,256 @@ function previewAndDelete(projectId: number): string {
   return token;
 }
 
-function intentRow(projectId: number): Record<string, unknown> {
+function intentRow(intentId: number): Record<string, unknown> {
   return app
-    .statement('SELECT * FROM retention_cleanup_intents WHERE project_id = ?')
-    .get(projectId) as Record<string, unknown>;
+    .statement('SELECT * FROM retention_cleanup_intents WHERE id = ?')
+    .get(intentId) as Record<string, unknown>;
 }
 
 // --- the bounded cleanup path --------------------------------------------
 
-describe('retention cleanup — completion', () => {
-  it("unlinks the deleted proposals' content objects, completes the intent and records the completed event", () => {
+describe('retention cleanup — completion and preservation', () => {
+  it("records the ACTUAL content identities and preserves objects referenced by retained operations (including another project's)", () => {
     const projectId = newProject();
-    const pathA = writeContent(DIGEST_A);
-    const pathB = writeContent(DIGEST_B);
-    seedRunWithProposal(projectId, DIGEST_A, DIGEST_B);
+    const retainedProject = newProject();
+    // Production publication of the shared + private objects.
+    const digestA = publishContent('shared-content');
+    const digestB = publishContent('private-content-b');
+    const digestC = publishContent('other-project-content');
+    fileAgePast(digestA);
+    fileAgePast(digestB);
+    fileAgePast(digestC);
+    // The deleted run's operation references A (shared) + B.
+    seedRunWithProposal(projectId, digestA, digestB);
+    // Another project's PROTECTED operation references the shared object.
+    seedRunWithProposal(retainedProject, digestA, digestC);
+
     previewAndDelete(projectId);
-    expect(intentRow(projectId)['status']).toBe('pending');
+    const recorded = JSON.parse(
+      (
+        app
+          .statement('SELECT scope_json FROM retention_cleanup_intents WHERE project_id = ?')
+          .get(projectId) as { scope_json: string }
+      ).scope_json,
+    ).deletedDigests as string[];
+    // The candidates are the real content identities (not binding hashes).
+    expect(recorded.sort()).toEqual([digestA, digestB].sort());
 
     const summary = reconcileRetentionCleanup(app, { actor: 'test', now: NOW });
-    expect(summary.processed).toBe(1);
     expect(summary.completed).toBe(1);
-    expect(summary.digestsRemoved.sort()).toEqual([DIGEST_A, DIGEST_B].sort());
-    expect(existsSync(pathA)).toBe(false);
-    expect(existsSync(pathB)).toBe(false);
-    expect(intentRow(projectId)['status']).toBe('completed');
+    // The deleted scope's own operations are PRESERVED (command safety),
+    // so their objects are protected by their own retained references —
+    // and A is shared with the other project's protected operation.
+    expect(summary.digestsPreserved.sort()).toEqual([digestA, digestB].sort());
+    expect(existsSync(join(contentDir, digestA))).toBe(true);
+    expect(existsSync(join(contentDir, digestB))).toBe(true);
+    expect(intentRow(intentIdFor(projectId))['status']).toBe('completed');
     const completed = app
       .statement("SELECT COUNT(*) AS c FROM events WHERE type = 'retention.deletion_completed'")
       .get() as { c: number };
     expect(Number(completed.c)).toBe(1);
   });
 
-  it('preserves content objects referenced by retained records (shared-content references)', () => {
+  it('removes an unreferenced content object (the real orphan case)', () => {
     const projectId = newProject();
-    const retainedProject = newProject();
-    const pathShared = writeContent(DIGEST_A);
-    const pathGone = writeContent(DIGEST_B);
-    // The deleted run's proposal carries DIGEST_A (shared) + DIGEST_B.
-    seedRunWithProposal(projectId, DIGEST_A, DIGEST_B);
-    // A retained proposal in ANOTHER project references the shared digest.
-    seedRunWithProposal(retainedProject, DIGEST_A, DIGEST_C);
-    previewAndDelete(projectId);
-
+    const digestC = publishContent('orphan-content');
+    fileAgePast(digestC);
+    const intentId = insertIntent(projectId, [digestC]);
     const summary = reconcileRetentionCleanup(app, { actor: 'test', now: NOW });
-    expect(summary.digestsPreserved).toEqual([DIGEST_A]);
-    expect(summary.digestsRemoved).toEqual([DIGEST_B]);
-    expect(existsSync(pathShared)).toBe(true); // the shared bytes survive
-    expect(existsSync(pathGone)).toBe(false);
-    expect(intentRow(projectId)['status']).toBe('completed');
+    expect(summary.completed).toBe(1);
+    expect(summary.digestsRemoved).toEqual([digestC]);
+    expect(existsSync(join(contentDir, digestC))).toBe(false);
+    expect(intentRow(intentId)['status']).toBe('completed');
   });
 
   it('is a no-op replay (completed intents are not re-consumed)', () => {
     const projectId = newProject();
-    const pathA = writeContent(DIGEST_A);
-    seedRunWithProposal(projectId, DIGEST_A, DIGEST_A);
-    previewAndDelete(projectId);
+    const digestC = publishContent('replay-content');
+    fileAgePast(digestC);
+    insertIntent(projectId, [digestC]);
     reconcileRetentionCleanup(app, { actor: 'test', now: NOW });
     const second = reconcileRetentionCleanup(app, { actor: 'test', now: NOW });
     expect(second.processed).toBe(0);
     expect(second.completed).toBe(0);
-    expect(existsSync(pathA)).toBe(false);
+    expect(existsSync(join(contentDir, digestC))).toBe(false);
   });
 });
 
-describe('retention cleanup — unsafe paths and bounded failure', () => {
+describe('retention cleanup — unsafe paths and containment', () => {
   it('fails the intent on an unsafe digest and touches nothing outside the store', () => {
     const projectId = newProject();
     const evilPath = join(root, 'evil.txt');
     writeFileSync(evilPath, 'must survive');
-    // A proposal whose "digest" is a path traversal — the deletion records
-    // it; the cleanup must reject it under project policy.
-    seedRunWithProposal(projectId, '../evil', DIGEST_A);
-    const pathA = writeContent(DIGEST_A);
-    previewAndDelete(projectId);
-
+    const digestC = publishContent('safe-content');
+    fileAgePast(digestC);
+    const intentId = insertIntent(projectId, ['../evil', digestC]);
     const summary = reconcileRetentionCleanup(app, { actor: 'test', now: NOW });
     expect(summary.failed).toBe(1);
-    const row = intentRow(projectId);
+    const row = intentRow(intentId);
     expect(row['status']).toBe('failed');
     expect(String(row['last_error'])).toContain('unsafe digest');
-    expect(existsSync(evilPath)).toBe(true); // nothing outside the store touched
-    expect(existsSync(pathA)).toBe(true); // the pass stopped at the unsafe digest
+    expect(existsSync(evilPath)).toBe(true);
+    expect(existsSync(join(contentDir, digestC))).toBe(true); // the pass stopped
+  });
+
+  it('refuses a junction-redirected store directory and leaves the external sentinel alone', () => {
+    const projectId = newProject();
+    // Redirect proposal-content at an external directory holding a sentinel
+    // named like a content object: the guard must fail the intent, NOT
+    // unlink through the redirect.
+    const external = join(root, 'external');
+    mkdirSync(external);
+    const sentinelDigest = publishContent('sentinel-content');
+    const sentinelPath = join(external, sentinelDigest);
+    writeFileSync(sentinelPath, 'external sentinel — must survive');
+    // Age the sentinel out of the grace window: a guard failure must fail
+    // the test for the RIGHT reason (not hide behind a grace deferral).
+    const past = new Date(Date.parse(NOW_ISO) - 10 * 60_000);
+    utimesSync(sentinelPath, past, past);
+    rmSync(contentDir, { recursive: true, force: true });
+    try {
+      symlinkSync(external, contentDir, process.platform === 'win32' ? 'junction' : 'dir');
+    } catch {
+      // The environment refused the redirect: restore the store and skip
+      // honestly (the guard itself is covered by the digest-policy test).
+      mkdirSync(contentDir, { recursive: true });
+      return;
+    }
+    if (!existsSync(join(contentDir, sentinelDigest))) {
+      mkdirSync(contentDir, { recursive: true });
+      return;
+    }
+    const intentId = insertIntent(projectId, [sentinelDigest]);
+    const summary = reconcileRetentionCleanup(app, { actor: 'test', now: NOW });
+    expect(summary.failed).toBe(1);
+    expect(String(intentRow(intentId)['last_error'])).toMatch(/redirect|escapes/);
+    expect(existsSync(sentinelPath)).toBe(true); // nothing outside the store touched
+  });
+});
+
+describe('retention cleanup — grace window, retry and bounded failure', () => {
+  it('defers objects inside the publication grace window (no attempt burn)', () => {
+    const projectId = newProject();
+    const digestC = publishContent('grace-content'); // fresh mtime — inside the default grace window
+    const intentId = insertIntent(projectId, [digestC]);
+    const summary = reconcileRetentionCleanup(app, { actor: 'test', now: NOW });
+    expect(summary.completed).toBe(0);
+    expect(summary.pending).toBe(1);
+    const row = intentRow(intentId);
+    expect(row['status']).toBe('pending');
+    expect(row['attempts']).toBe(0); // a grace deferral burns no attempt
+    expect(existsSync(join(contentDir, digestC))).toBe(true); // NOT unlinked
+    // Once the object ages out, the same intent completes.
+    fileAgePast(digestC);
+    const second = reconcileRetentionCleanup(app, { actor: 'test', now: NOW });
+    expect(second.completed).toBe(1);
+    expect(existsSync(join(contentDir, digestC))).toBe(false);
   });
 
   it('retries after an interruption and surfaces incomplete cleanup meanwhile', () => {
     const projectId = newProject();
-    const pathA = writeContent(DIGEST_A);
-    seedRunWithProposal(projectId, DIGEST_A, DIGEST_A);
-    previewAndDelete(projectId);
+    const digestC = publishContent('retry-content');
+    fileAgePast(digestC);
+    const intentId = insertIntent(projectId, [digestC]);
     // Block the unlink: a DIRECTORY at the object path (unlink fails).
-    rmSync(pathA);
-    mkdirSync(pathA);
+    rmSync(join(contentDir, digestC));
+    mkdirSync(join(contentDir, digestC));
+    agePath(join(contentDir, digestC)); // the blocker ages out of the grace window
 
     const first = reconcileRetentionCleanup(app, { actor: 'test', now: NOW });
     expect(first.completed).toBe(0);
     expect(first.pending).toBe(1);
-    const mid = intentRow(projectId);
+    const mid = intentRow(intentId);
     expect(mid['status']).toBe('pending');
     expect(mid['attempts']).toBe(1);
     expect(String(mid['last_error'])).toContain('artifact cleanup failed');
 
-    // The interruption clears; the retry completes (idempotent).
-    rmSync(pathA, { recursive: true, force: true });
+    rmSync(join(contentDir, digestC), { recursive: true, force: true });
     const second = reconcileRetentionCleanup(app, { actor: 'test', now: NOW });
     expect(second.completed).toBe(1);
-    expect(intentRow(projectId)['status']).toBe('completed');
+    expect(intentRow(intentId)['status']).toBe('completed');
   });
 
   it('surfaces a permanently failing intent as failed after the bounded attempts', () => {
     const projectId = newProject();
-    const pathA = writeContent(DIGEST_A);
-    seedRunWithProposal(projectId, DIGEST_A, DIGEST_A);
-    previewAndDelete(projectId);
-    rmSync(pathA);
-    mkdirSync(pathA); // keeps failing
+    const digestC = publishContent('bounded-content');
+    fileAgePast(digestC);
+    const intentId = insertIntent(projectId, [digestC]);
+    rmSync(join(contentDir, digestC));
+    mkdirSync(join(contentDir, digestC)); // keeps failing
+    agePath(join(contentDir, digestC));
     for (let i = 0; i < RETENTION_CLEANUP_MAX_ATTEMPTS; i += 1) {
       reconcileRetentionCleanup(app, { actor: 'test', now: NOW });
     }
-    const row = intentRow(projectId);
+    const row = intentRow(intentId);
     expect(row['status']).toBe('failed');
     expect(row['attempts']).toBe(RETENTION_CLEANUP_MAX_ATTEMPTS);
     expect(String(row['last_error']).length).toBeGreaterThan(0);
-    // A further pass does not re-consume a failed intent.
     const extra = reconcileRetentionCleanup(app, { actor: 'test', now: NOW });
     expect(extra.processed).toBe(0);
-  });
-});
-
-describe('retention cleanup — edge fixtures', () => {
-  it('completes an intent on the real clock (no now injected)', () => {
-    const projectId = newProject();
-    const pathA = writeContent(DIGEST_A);
-    seedRunWithProposal(projectId, DIGEST_A, DIGEST_A);
-    previewAndDelete(projectId);
-    const summary = reconcileRetentionCleanup(app, { actor: 'test' });
-    expect(summary.completed).toBe(1);
-    expect(existsSync(pathA)).toBe(false);
-  });
-
-  it('completes a legacy intent with malformed scope evidence (no digests to clean)', () => {
-    const projectId = newProject();
-    app
-      .statement(
-        `INSERT INTO retention_cleanup_intents (project_id, token, scope_json, deleted_json, status, created_at, updated_at) VALUES (?, ?, 'not-json', '{}', 'pending', ?, ?)`,
-      )
-      .run(projectId, 'legacy-token', NOW_ISO, NOW_ISO);
-    const summary = reconcileRetentionCleanup(app, { actor: 'test', now: NOW });
-    expect(summary.completed).toBe(1);
-    expect(intentRow(projectId)['status']).toBe('completed');
   });
 
   it('stops at the first failure (a later digest is untouched until the retry)', () => {
     const projectId = newProject();
-    const pathA = writeContent(DIGEST_A);
-    const pathB = writeContent(DIGEST_B);
-    seedRunWithProposal(projectId, DIGEST_A, DIGEST_B);
-    previewAndDelete(projectId);
-    rmSync(pathA);
-    mkdirSync(pathA); // A's unlink fails
+    const digestC = publishContent('stop-c');
+    const digestD = publishContent('stop-d');
+    fileAgePast(digestC);
+    fileAgePast(digestD);
+    insertIntent(projectId, [digestC, digestD]);
+    rmSync(join(contentDir, digestC));
+    mkdirSync(join(contentDir, digestC)); // C's unlink fails
+    agePath(join(contentDir, digestC));
     const first = reconcileRetentionCleanup(app, { actor: 'test', now: NOW });
     expect(first.completed).toBe(0);
-    expect(existsSync(pathB)).toBe(true); // B untouched — the pass stopped at A
-    rmSync(pathA, { recursive: true, force: true });
+    expect(existsSync(join(contentDir, digestD))).toBe(true); // D untouched
+    rmSync(join(contentDir, digestC), { recursive: true, force: true });
     const second = reconcileRetentionCleanup(app, { actor: 'test', now: NOW });
     expect(second.completed).toBe(1);
-    expect(existsSync(pathB)).toBe(false);
+    expect(existsSync(join(contentDir, digestD))).toBe(false);
   });
 });
 
-describe('retention cleanup — restart, isolation and protection', () => {
+describe('retention cleanup — serialization, restart and protection', () => {
+  it('a competing pass that already completed the intent skips (completion never twice)', () => {
+    const projectId = newProject();
+    const digestC = publishContent('compete-content');
+    fileAgePast(digestC);
+    const intentId = insertIntent(projectId, [digestC]);
+    reconcileRetentionCleanup(app, { actor: 'test', now: NOW }); // pass 1 completes
+    // A stale processing of the SAME id (a competing pass that read it
+    // while pending) skips — no second completion, no duplicate event.
+    const stale = processRetentionCleanupIntent(app, intentId, { actor: 'test', now: NOW });
+    expect(stale.outcome).toBe('skipped');
+    const completedEvents = app
+      .statement("SELECT COUNT(*) AS c FROM events WHERE type = 'retention.deletion_completed'")
+      .get() as { c: number };
+    expect(Number(completedEvents.c)).toBe(1);
+  });
+
   it('survives a restart (the intent is a durable row; cleanup completes after reopening)', () => {
     const projectId = newProject();
-    const pathA = writeContent(DIGEST_A);
-    seedRunWithProposal(projectId, DIGEST_A, DIGEST_A);
-    previewAndDelete(projectId);
-    // "Restart": close the database and reopen the same file.
+    const digestC = publishContent('restart-content');
+    fileAgePast(digestC);
+    insertIntent(projectId, [digestC]);
     const dbPath = app.path;
     app.close();
     app = openDatabase({ path: dbPath });
     const summary = reconcileRetentionCleanup(app, { actor: 'test', now: NOW });
     expect(summary.completed).toBe(1);
-    expect(existsSync(pathA)).toBe(false);
-    expect(
-      (
-        app
-          .statement('SELECT status FROM retention_cleanup_intents WHERE project_id = ?')
-          .get(projectId) as { status: string }
-      ).status,
-    ).toBe('completed');
+    expect(existsSync(join(contentDir, digestC))).toBe(false);
   });
 
   it('never touches files outside the proposal-content store (F6-owned protection)', () => {
     const projectId = newProject();
-    const pathA = writeContent(DIGEST_A);
-    // A snapshot-style artifact elsewhere in the private dir + a workspace
-    // file: F6-owned/recovery categories stay protected until their
-    // contract is available.
+    const digestC = publishContent('f6-content');
+    fileAgePast(digestC);
     const snapshotArtifact = join(root, 'data', 'snapshot-fake.bin');
     writeFileSync(snapshotArtifact, 'f6-owned');
     const wsFile = join(root, 'ws-1', 'user-file.txt');
     writeFileSync(wsFile, 'user data');
-    seedRunWithProposal(projectId, DIGEST_A, DIGEST_A);
-    previewAndDelete(projectId);
+    insertIntent(projectId, [digestC]);
     reconcileRetentionCleanup(app, { actor: 'test', now: NOW });
-    expect(existsSync(pathA)).toBe(false);
+    expect(existsSync(join(contentDir, digestC))).toBe(false);
     expect(existsSync(snapshotArtifact)).toBe(true);
     expect(existsSync(wsFile)).toBe(true);
   });
@@ -337,15 +456,27 @@ describe('retention cleanup — restart, isolation and protection', () => {
   it('lists intents (newest first) with the project filter', () => {
     const projectId = newProject();
     const other = newProject();
-    writeContent(DIGEST_A);
-    seedRunWithProposal(projectId, DIGEST_A, DIGEST_A);
-    previewAndDelete(projectId);
+    insertIntent(projectId, []);
     const all = listRetentionCleanupIntents(app);
     expect(all.length).toBe(1);
     expect(all[0]).toMatchObject({ projectId, status: 'pending', attempts: 0 });
-    expect(all[0]!.token.length).toBeGreaterThan(0);
-    const scoped = listRetentionCleanupIntents(app, projectId);
-    expect(scoped.length).toBe(1);
+    expect(listRetentionCleanupIntents(app, projectId).length).toBe(1);
     expect(listRetentionCleanupIntents(app, other).length).toBe(0);
+  });
+
+  it('completes on the real clock (no now injected) and on malformed legacy scope evidence', () => {
+    const projectId = newProject();
+    const digestC = publishContent('clock-content');
+    fileAgePast(digestC);
+    insertIntent(projectId, [digestC]);
+    seq += 1;
+    app
+      .statement(
+        `INSERT INTO retention_cleanup_intents (project_id, token, scope_json, deleted_json, status, created_at, updated_at) VALUES (?, ?, 'not-json', '{}', 'pending', ?, ?)`,
+      )
+      .run(projectId, 'legacy-token', NOW_ISO, NOW_ISO);
+    const summary = reconcileRetentionCleanup(app, { actor: 'test' });
+    expect(summary.completed).toBe(2);
+    expect(existsSync(join(contentDir, digestC))).toBe(false);
   });
 });

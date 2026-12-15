@@ -19,6 +19,7 @@ import { metricsRoutes } from './routes/metrics.js';
 import { LoginRateLimiter } from './auth/rate-limit.js';
 import type { SessionDeps } from './auth/sessions.js';
 import { reconcileStaleReservations } from './workspace/reservations.js';
+import { reconcileRetentionCleanup, RETENTION_CLEANUP_INTERVAL_MS } from './retention/cleanup.js';
 import { createRetryScheduler } from './review/retry-dispatch.js';
 import { registerStaticAssets, resolveClientDir } from './static-assets.js';
 import { logger, loggerOptions } from './logger.js';
@@ -192,6 +193,44 @@ export async function createServer(options: CreateServerOptions = {}): Promise<F
     if (reconciled.reservations > 0 || reconciled.resources > 0) {
       server.log.info(reconciled, 'Reconciled stale workspace reservation owners at startup');
     }
+    // F5-5 slice 5: the LIFECYCLE-MANAGED bounded retention cleanup. At
+    // startup it reconciles pending intents from a previous lifetime (a
+    // deletion queued work the process may have died before sweeping),
+    // AWAITED-synchronously before the server is returned (the server-entry
+    // contract: stranded durable work is reconciled before requests), and
+    // then on an interval for the server's WHOLE LIFE — so intents never
+    // wait for another restart (the retry scheduler's K1 pattern). Passes
+    // are serialized; a pass failure is logged (never crashes the server —
+    // the intents stay pending and the status route surfaces them); the
+    // interval is stopped on server close and unref'd (never keeps the
+    // process alive). Logs carry operational counts only.
+    const runRetentionCleanupPass = (): void => {
+      try {
+        const cleanup = reconcileRetentionCleanup(authDb, { actor: 'system' });
+        if (cleanup.processed > 0) {
+          server.log.info(
+            {
+              processed: cleanup.processed,
+              completed: cleanup.completed,
+              failed: cleanup.failed,
+              pending: cleanup.pending,
+            },
+            'Reconciled retention cleanup intents',
+          );
+        }
+      } catch (error) {
+        server.log.warn({ err: error }, 'Retention cleanup pass failed (intents stay pending)');
+      }
+    };
+    runRetentionCleanupPass();
+    const retentionCleanupTimer = setInterval(
+      runRetentionCleanupPass,
+      RETENTION_CLEANUP_INTERVAL_MS,
+    );
+    retentionCleanupTimer.unref();
+    server.addHook('onClose', async () => {
+      clearInterval(retentionCleanupTimer);
+    });
     // F5-3 slice 4 + Round-1 K1: the LIFECYCLE-MANAGED production retry
     // scheduler. At startup it runs the recovery + resume pass (AWAITED — the
     // server-entry contract: stranded/due rows are reconciled before the
