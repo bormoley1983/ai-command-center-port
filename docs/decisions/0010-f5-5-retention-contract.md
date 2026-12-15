@@ -635,6 +635,36 @@ required base evidence was missing. Remediated (your required change):
   active/unresolved history with exclusion reasons, denied 403 + failed
   cleanup-intent visibility).
 
+**Round 1** (request 065f6cf5) returned 1 P1 + 1 P2. Both remediated:
+
+- **P1 — the confirmation misstated a destructive operation**: it said
+  "protected and in-progress history is never touched", but the executor
+  retains a protected run's ROW while still deleting that run's eligible
+  CHILD records (events, settled invocations, …), and the success text
+  counted deleted RUN ROWS as "history sets" (showing zero while child
+  history was removed). Fixed: the confirmation now states that the
+  protected run rows and required evidence SURVIVE while eligible child
+  records of protected runs ARE REMOVED (in-progress history never
+  touched); the success message reports the ACTUAL effects — the total
+  deleted-record count across categories (plus run rows / protected runs
+  / the cleanup-intent id). Coverage: the component tests assert the
+  nuance + a protected-run-with-deletable-children success (deletedRuns
+  empty, child events counted), and the e2e protected scenario verifies
+  at the DB level that the protected run's events are gone while its row
+  - preservation source survive (and the in-progress run's events are
+    untouched).
+- **P2 — stale responses across project switches**: the Board reuses the
+  panel instance across selections; late preview/cleanup/deletion
+  responses could populate the NEW project's panel with the OLD project's
+  scope/intents (the server's project-bound token rejects a mismatched
+  delete, but the displayed context was wrong). Fixed with the K3
+  stale-response guard pattern: a `projectIdRef` stamped per request —
+  every async response (settings, preview, deletion, intents) is DISCARDED
+  when the selection moved on; the project-change reset also clears the
+  busy state. Coverage: two delayed-response tests (switch projects while
+  a preview / a deletion is pending; resolve late; the new panel shows
+  only its own results).
+
 ## 8. Material choices
 
 1. **Conversations/attachments recorded as ABSENT** — the spec names them,

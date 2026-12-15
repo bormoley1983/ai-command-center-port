@@ -155,6 +155,15 @@ recovery categories stay protected until the F6 contract exists.
    Access controls preserved (panel inside the session-gated board; no
    new routes). Tests: 17 component + 5 wrapper + 15 e2e (5 scenarios x
    3 browsers). Material choices in ADR 0010 §7f.
+   ROUND-1 REMEDIATION (request 065f6cf5, 1 P1 + 1 P2 — resolved, ADR
+   0010 §7f addendum): (P1) the confirmation now states accurately that
+   protected run ROWS + required evidence survive while their eligible
+   child records are removed; the success message reports the actual
+   deleted-record effects (not just run rows); component + e2e coverage
+   (DB-level: the protected run's events gone, row + source survive).
+   (P2) K3 stale-response guard — every async response is stamped with
+   its project and discarded when the selection moved on; two
+   delayed-response tests. Tests now: 20 component + 5 wrapper + 15 e2e.
 7. **Close the F5-5 acceptance and review record** — PENDING. Requirements→
    tests/commits mapping; all gates; SQLite WAL/backup/deletion behavior
    from verified evidence with bounded erasure claims; F6 dependency

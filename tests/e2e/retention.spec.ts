@@ -95,6 +95,11 @@ function seedProject(label: string): SeedResult {
       db.prepare(
         "INSERT INTO operations (id, kind, run_id, project_id, intent_at) VALUES (?, 'command', ?, ?, ?)",
       ).run(`op-${label}-${suffix}`, protectedRunId, projectId, '2026-12-14T05:10:00.000Z');
+      // The protected run's DELETABLE children (events) — the deletion
+      // removes them even though the protected run ROW survives (round-1
+      // P1: the confirmation + success text must say so accurately).
+      insertEvent(protectedRunId, 'b1');
+      insertEvent(protectedRunId, 'b2');
       // The in-progress run — never in scope.
       const inProgressRunId = insertRun('executing');
       insertEvent(inProgressRunId, 'c1');
@@ -151,8 +156,11 @@ test('the normal scoped workflow: preview -> confirmation shows the scope -> con
   await expect(page.getByTestId('confirm-scope')).toContainText('never touched');
   await page.getByTestId('retention-confirm-yes').click();
 
+  // The actual effects: the deletable run row + its 2 events + the
+  // protected run's 2 event children (5 records, 2 categories) — never
+  // zero-as-fact.
   await expect(page.getByTestId('retention-outcome')).toContainText(
-    'Deleted 1 run history record set(s)',
+    'Deleted 5 records across 2 categories',
     { timeout: 15_000 },
   );
   // The cleanup intent is surfaced (partial cleanup visibility).
@@ -250,16 +258,38 @@ test('protected active/unresolved history: the preview shows the exclusions with
   await expect(page.getByTestId('preview-excluded')).toContainText('never in deletion scope');
 
   await page.getByTestId('retention-delete-button').click();
+  // The confirmation states the nuance accurately (round-1 P1): protected
+  // run ROWS + required evidence survive, but their eligible CHILD records
+  // (events etc.) are removed.
+  await expect(page.getByTestId('confirm-scope')).toContainText('SURVIVE');
+  await expect(page.getByTestId('confirm-scope')).toContainText('ARE REMOVED');
   await page.getByTestId('retention-confirm-yes').click();
+  // The actual effects: the deletable run (1 row + 2 events) AND the
+  // protected run's 2 event children = 5 records across 2 categories.
   await expect(page.getByTestId('retention-outcome')).toContainText(
-    'Deleted 1 run history record set(s)',
+    'Deleted 5 records across 2 categories',
     { timeout: 15_000 },
   );
 
-  // The protected + in-progress runs survive; the deletable run is gone.
+  // The protected + in-progress RUNS survive; the deletable run is gone.
   expect(runExists(seed.protectedRunId)).toBe(true);
   expect(runExists(seed.inProgressRunId)).toBe(true);
   expect(runExists(seed.deletableRunId)).toBe(false);
+  // The protected run's deletable children WERE removed (its row survives).
+  const dbEvents = new DatabaseSync(E2E_DB_PATH);
+  try {
+    dbEvents.exec('PRAGMA busy_timeout = 10000');
+    const protectedEvents = dbEvents
+      .prepare('SELECT COUNT(*) AS c FROM events WHERE run_id = ?')
+      .get(seed.protectedRunId) as { c: number };
+    expect(Number(protectedEvents.c)).toBe(0);
+    const inProgressEvents = dbEvents
+      .prepare('SELECT COUNT(*) AS c FROM events WHERE run_id = ?')
+      .get(seed.inProgressRunId) as { c: number };
+    expect(Number(inProgressEvents.c)).toBe(1); // in-progress history untouched
+  } finally {
+    dbEvents.close();
+  }
   // The preserved operation (the protection source) survives too.
   const db = new DatabaseSync(E2E_DB_PATH);
   try {

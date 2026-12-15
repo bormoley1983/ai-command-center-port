@@ -19,7 +19,7 @@
  *   PARTIAL cleanup (pending/failed cleanup intents listed with their
  *   attempts + last error — incomplete cleanup is never hidden).
  */
-import { useCallback, useEffect, useState, type JSX } from 'react';
+import { useCallback, useEffect, useRef, useState, type JSX } from 'react';
 import {
   BoardApiError,
   deleteRetentionHistory,
@@ -46,6 +46,16 @@ type Outcome =
   | { kind: 'stale' | 'denied' | 'error'; message: string }
   | null;
 
+/** The total deleted-record count across categories (the actual effects). */
+function deletionTotal(deletion: RetentionDeletionRecord): number {
+  return Object.values(deletion.deleted).reduce((sum, count) => sum + count, 0);
+}
+
+/** The number of categories with a nonzero deleted count. */
+function deletionCategories(deletion: RetentionDeletionRecord): number {
+  return Object.values(deletion.deleted).filter((count) => count > 0).length;
+}
+
 function affectedSummary(preview: RetentionPreviewRecord): string {
   return Object.entries(preview.affected)
     .map(([category, count]) => `${category}: ${String(count)}`)
@@ -53,6 +63,14 @@ function affectedSummary(preview: RetentionPreviewRecord): string {
 }
 
 export function RetentionPanel({ projectId }: RetentionPanelProps): JSX.Element {
+  // F5-5 slice 6 round-1 (P2): the Board reuses THIS instance across
+  // project selections — every async response is stamped with the project
+  // it was requested for and DISCARDED when the selection has moved on
+  // (the K3 stale-response guard pattern), so a late preview/cleanup/
+  // deletion can never populate the new project's panel with the old
+  // project's scope or intents.
+  const projectIdRef = useRef(projectId);
+  projectIdRef.current = projectId;
   const [settingsState, setSettingsState] = useState<SettingsState>({ phase: 'loading' });
   const [preview, setPreview] = useState<RetentionPreviewRecord | null>(null);
   const [previewBusy, setPreviewBusy] = useState(false);
@@ -69,10 +87,16 @@ export function RetentionPanel({ projectId }: RetentionPanelProps): JSX.Element 
   const loadIntents = useCallback((): void => {
     listCleanupIntents(projectId)
       .then((page) => {
+        if (projectIdRef.current !== projectId) {
+          return; // discarded: the selection moved on
+        }
         setIntents(Array.isArray(page.intents) ? page.intents : []);
         setIntentsError(null);
       })
       .catch((error: unknown) => {
+        if (projectIdRef.current !== projectId) {
+          return;
+        }
         setIntentsError(error instanceof Error ? error.message : 'Cleanup status unavailable');
       });
   }, [projectId]);
@@ -84,6 +108,7 @@ export function RetentionPanel({ projectId }: RetentionPanelProps): JSX.Element 
     setPreview(null);
     setPreviewError(null);
     setConfirming(false);
+    setDeleting(false);
     setOutcome(null);
     setIdempotencyKey(null);
     getRetentionSettings(projectId)
@@ -118,6 +143,9 @@ export function RetentionPanel({ projectId }: RetentionPanelProps): JSX.Element 
     setOutcome(null);
     previewRetention(projectId)
       .then((page) => {
+        if (projectIdRef.current !== projectId) {
+          return; // discarded: the selection moved on
+        }
         if (page.preview === undefined) {
           setPreview(null);
           setPreviewError('Preview unavailable');
@@ -128,6 +156,9 @@ export function RetentionPanel({ projectId }: RetentionPanelProps): JSX.Element 
         setIdempotencyKey(null);
       })
       .catch((error: unknown) => {
+        if (projectIdRef.current !== projectId) {
+          return;
+        }
         setPreview(null);
         setPreviewError(error instanceof Error ? error.message : 'Preview unavailable');
       })
@@ -161,6 +192,9 @@ export function RetentionPanel({ projectId }: RetentionPanelProps): JSX.Element 
     setIdempotencyKey(key);
     deleteRetentionHistory(key, projectId, preview.token)
       .then((page) => {
+        if (projectIdRef.current !== projectId) {
+          return; // discarded: the selection moved on
+        }
         if (page.deletion === undefined) {
           setOutcome({ kind: 'error', message: 'Deletion failed' });
           setConfirming(false);
@@ -173,6 +207,9 @@ export function RetentionPanel({ projectId }: RetentionPanelProps): JSX.Element 
         loadIntents();
       })
       .catch((error: unknown) => {
+        if (projectIdRef.current !== projectId) {
+          return; // discarded: the selection moved on
+        }
         if (error instanceof BoardApiError && error.status === 409) {
           // Stale confirmation: the previewed scope or current evidence
           // changed (or the preview expired) — nothing was deleted; the
@@ -281,8 +318,10 @@ export function RetentionPanel({ projectId }: RetentionPanelProps): JSX.Element 
           {confirming && (
             <div data-testid="retention-confirm" role="group" aria-label="Confirm deletion">
               <p data-testid="confirm-scope">
-                This permanently deletes the previewed history — {scopeLine}. Protected and
-                in-progress history is never touched. Unresolved operations and recovery evidence
+                This permanently deletes the previewed history — {scopeLine}. The protected run rows
+                and required evidence SURVIVE, but eligible child records (events, settled
+                invocations, and similar) of protected runs ARE REMOVED with this deletion.
+                In-progress history is never touched. Unresolved operations and recovery evidence
                 survive until reconciled.
               </p>
               <div className="retention-actions">
@@ -310,9 +349,17 @@ export function RetentionPanel({ projectId }: RetentionPanelProps): JSX.Element 
 
       {outcome !== null && outcome.kind === 'success' && (
         <p role="status" data-testid="retention-outcome">
-          Deleted {String(outcome.deletion.deletedRuns.length)} run history record set(s) (cleanup
-          intent #{String(outcome.deletion.cleanupIntentId)}). Protected runs:{' '}
-          {String(outcome.deletion.protectedRuns.length)}.
+          {/* F5-5 slice 6 round-1 (P1): report the ACTUAL effects — the
+              deleted-record counts (a protected run's deletable children,
+              e.g. events, are removed even though its row survives), not
+              just the deleted run rows (which can be zero while child
+              history was removed). */}
+          Deleted {String(deletionTotal(outcome.deletion))} records across{' '}
+          {String(deletionCategories(outcome.deletion))} categories (run rows deleted:{' '}
+          {String(outcome.deletion.deletedRuns.length)}; protected runs:{' '}
+          {String(outcome.deletion.protectedRuns.length)}; cleanup intent #
+          {String(outcome.deletion.cleanupIntentId)}). The protected run rows and required evidence
+          survived; eligible child records of protected runs were removed with this deletion.
         </p>
       )}
       {outcome !== null && outcome.kind !== 'success' && (

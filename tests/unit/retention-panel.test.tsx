@@ -108,6 +108,11 @@ function countOf(testId: string): number {
   return container.querySelectorAll(`[data-testid="${testId}"]`).length;
 }
 
+function calls0(mock: { mock: { calls: unknown[][] } }): number {
+  const first = mock.mock.calls[0];
+  return first === undefined ? -1 : (first[0] as number);
+}
+
 function button(testId: string): HTMLButtonElement {
   const el = container.querySelector(`[data-testid="${testId}"]`);
   if (!(el instanceof HTMLButtonElement)) {
@@ -171,6 +176,8 @@ describe('RetentionPanel — confirmation lifecycle', () => {
     await click('retention-delete-button');
     expect(countOf('retention-confirm')).toBe(1);
     expect(textOf('confirm-scope')).toContain('Deletable runs: 1');
+    expect(textOf('confirm-scope')).toContain('SURVIVE');
+    expect(textOf('confirm-scope')).toContain('ARE REMOVED');
     expect(textOf('confirm-scope')).toContain('never touched');
     await click('retention-confirm-no');
     expect(mockedDelete).not.toHaveBeenCalled();
@@ -202,9 +209,13 @@ describe('RetentionPanel — confirmation lifecycle', () => {
     expect((key as string).length).toBeGreaterThan(0);
     expect(projectId).toBe(PROJECT_ID);
     expect(token).toBe('tok-1');
-    expect(textOf('retention-outcome')).toContain('Deleted 1 run history record set(s)');
+    expect(textOf('retention-outcome')).toContain('Deleted 3 records across 2 categories');
+    expect(textOf('retention-outcome')).toContain('run rows deleted: 1');
     expect(textOf('retention-outcome')).toContain('cleanup intent #5');
-    expect(textOf('retention-outcome')).toContain('Protected runs: 1');
+    expect(textOf('retention-outcome')).toContain('protected runs: 1');
+    expect(textOf('retention-outcome')).toContain(
+      'eligible child records of protected runs were removed',
+    );
     // The preview is discarded (the scope changed) and the status reloaded.
     expect(countOf('retention-preview')).toBe(0);
     expect(mockedIntents).toHaveBeenCalledTimes(2); // initial + post-deletion
@@ -271,6 +282,118 @@ describe('RetentionPanel — confirmation lifecycle', () => {
   });
 });
 
+describe('RetentionPanel — round-1 review regressions (P1/P2)', () => {
+  it("the success message reports actual effects when only a protected run's children were removed (P1)", async () => {
+    mockedPreview.mockResolvedValue({
+      preview: {
+        ...previewFixture(),
+        eligibleRuns: [12],
+        protectedRuns: [12],
+        affected: { runs: 0, events: 4 },
+      },
+    } as never);
+    mockedDelete.mockResolvedValue({
+      deletion: {
+        projectId: PROJECT_ID,
+        token: 'tok-1',
+        deleted: { events: 4 },
+        deletedRuns: [],
+        protectedRuns: [12],
+        cleanupIntentId: 7,
+      },
+      duplicate: false,
+    } as never);
+    await renderPanel();
+    await click('retention-preview-button');
+    await click('retention-delete-button');
+    await click('retention-confirm-yes');
+    // The actual effects — NOT "0 deleted" while child history was removed.
+    expect(textOf('retention-outcome')).toContain('Deleted 4 records across 1 categories');
+    expect(textOf('retention-outcome')).toContain('run rows deleted: 0');
+    expect(textOf('retention-outcome')).toContain('protected runs: 1');
+    expect(textOf('retention-outcome')).toContain(
+      'eligible child records of protected runs were removed',
+    );
+  });
+
+  it('discards a late preview when the project selection moved on (P2)', async () => {
+    const release: { fn: ((value: unknown) => void) | null } = { fn: null };
+    mockedPreview.mockReturnValue(
+      new Promise((resolve) => {
+        release.fn = resolve;
+      }) as never,
+    );
+    // Render for project 7 and start a preview (pending).
+    act(() => {
+      root.render(createElement(RetentionPanel, { projectId: 7 }));
+    });
+    await flush();
+    await act(async () => {
+      button('retention-preview-button').click();
+    });
+    expect(calls0(mockedPreview)).toBe(7);
+
+    // The selection moves to project 8 while the preview is pending.
+    act(() => {
+      root.render(createElement(RetentionPanel, { projectId: 8 }));
+    });
+    await flush();
+    // The new project's own settings load.
+    expect(textOf('retention-mode')).toContain('retain');
+    expect(calls0(mockedPreview)).toBe(7); // no preview auto-fires for 8
+
+    // The OLD preview resolves late — it must be discarded.
+    await act(async () => {
+      release.fn?.({ preview: previewFixture() });
+    });
+    await flush();
+    // The new panel shows only ITS OWN state: no stale preview/scope.
+    expect(countOf('retention-preview')).toBe(0);
+    expect(countOf('retention-confirm')).toBe(0);
+  });
+
+  it('discards a late deletion outcome when the project selection moved on (P2)', async () => {
+    mockedPreview.mockResolvedValue({ preview: previewFixture() } as never);
+    const release: { fn: ((value: unknown) => void) | null } = { fn: null };
+    mockedDelete.mockReturnValue(
+      new Promise((resolve) => {
+        release.fn = resolve;
+      }) as never,
+    );
+    act(() => {
+      root.render(createElement(RetentionPanel, { projectId: 7 }));
+    });
+    await flush();
+    await click('retention-preview-button');
+    await click('retention-delete-button');
+    await act(async () => {
+      button('retention-confirm-yes').click(); // in flight
+    });
+    // The selection moves to project 8 mid-deletion.
+    act(() => {
+      root.render(createElement(RetentionPanel, { projectId: 8 }));
+    });
+    await flush();
+    // The old deletion resolves late — its outcome must NOT land on 8's panel.
+    await act(async () => {
+      release.fn?.({
+        deletion: {
+          projectId: 7,
+          token: 'tok-1',
+          deleted: { runs: 1 },
+          deletedRuns: [11],
+          protectedRuns: [],
+          cleanupIntentId: 5,
+        },
+        duplicate: false,
+      });
+    });
+    await flush();
+    expect(countOf('retention-outcome')).toBe(0);
+    expect(countOf('retention-preview')).toBe(0);
+  });
+});
+
 describe('RetentionPanel — defensive payloads and guards', () => {
   it('a malformed preview payload renders the unavailable error', async () => {
     mockedPreview.mockResolvedValue({} as never);
@@ -318,10 +441,10 @@ describe('RetentionPanel — defensive payloads and guards', () => {
 
   it('a double confirm while a deletion is in flight issues ONE request', async () => {
     mockedPreview.mockResolvedValue({ preview: previewFixture() } as never);
-    let releaseDelete: ((value: unknown) => void) | null = null;
+    const release: { fn: ((value: unknown) => void) | null } = { fn: null };
     mockedDelete.mockReturnValue(
       new Promise((resolve) => {
-        releaseDelete = resolve;
+        release.fn = resolve;
       }) as never,
     );
     await renderPanel();
@@ -330,7 +453,7 @@ describe('RetentionPanel — defensive payloads and guards', () => {
     await click('retention-confirm-yes'); // in flight
     await click('retention-confirm-yes'); // guarded — no second request
     expect(mockedDelete).toHaveBeenCalledTimes(1);
-    releaseDelete?.({
+    release.fn?.({
       deletion: {
         projectId: PROJECT_ID,
         token: 'tok-1',
@@ -342,7 +465,7 @@ describe('RetentionPanel — defensive payloads and guards', () => {
       duplicate: false,
     });
     await flush();
-    expect(textOf('retention-outcome')).toContain('Deleted 0 run history record set(s)');
+    expect(textOf('retention-outcome')).toContain('Deleted 0 records across 0 categories');
   });
 });
 
