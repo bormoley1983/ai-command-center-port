@@ -40,6 +40,7 @@ import {
 } from 'node:fs';
 import { isAbsolute, join, relative } from 'node:path';
 import type { AppDatabase } from '../db/database.js';
+import { withWriteTransaction } from '../db/transaction.js';
 import { privateDataDirFor } from './registration.js';
 import { privateDataDirectoryError } from './errors.js';
 
@@ -94,6 +95,15 @@ export function storeProposedContent(
   const bytes = Buffer.isBuffer(content) ? content : Buffer.from(content, 'utf8');
   const digest = createHash('sha256').update(bytes).digest('hex');
   const path = join(dir, digest);
+  // F5-5 slice 5 round-2 (P1 — the reuse race): persist the protection
+  // claim BEFORE the object is visible to cleanup — for the write path
+  // AND the reuse path (content-addressed dedup never rewrites an
+  // existing object, so a reused object's mtime never changes and the
+  // grace window alone could not protect it). The claim is REFRESHED on
+  // conflict (a reuse signals an active publisher). Cleanup defers
+  // actively-claimed digests until registration releases the claim
+  // (recordOperationPaths) or the claim ages out of the grace window.
+  claimContent(app, digest);
   mkdirSync(dir, { recursive: true });
   if (!existsSync(path)) {
     // Atomic: write to a unique temp file, then rename into place. A
@@ -104,6 +114,29 @@ export function storeProposedContent(
     renameSync(tmp, path);
   }
   return { digest, path, size: bytes.byteLength };
+}
+
+/**
+ * Persist (or refresh) the protection claim for a content digest — the
+ * publisher-side half of the reuse-race fix (F5-5 slice 5 round-2). The
+ * claim protects the object from cleanup until registration releases it
+ * or it ages out of the grace window (the reference check always
+ * protects — the claim never un-protects a referenced object).
+ */
+export function claimContent(app: AppDatabase, digest: string): void {
+  const nowIso = new Date().toISOString();
+  withWriteTransaction(app, () => {
+    app
+      .statement(
+        `INSERT INTO retention_content_claims (digest, status, created_at, updated_at)
+         VALUES (?, 'claimed', ?, ?)
+         ON CONFLICT(digest) DO UPDATE SET
+           status = 'claimed',
+           created_at = excluded.created_at,
+           updated_at = excluded.updated_at`,
+      )
+      .run(digest, nowIso, nowIso);
+  });
 }
 
 /**

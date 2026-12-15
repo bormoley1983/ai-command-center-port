@@ -163,7 +163,7 @@ describe('migration runner', () => {
     // + retry-schedule-invocation-link (v25, F5-3 round-1 review K2)
     // + retry-schedule-owner-pid (v26, F5-3 round-1 review K3).
     // Order and identity:
-    expect(result.applied).toHaveLength(29);
+    expect(result.applied).toHaveLength(30);
     expect(result.applied[0]!.version).toBe(1);
     expect(result.applied[0]!.name).toBe('baseline');
     expect(result.applied[1]!.version).toBe(2);
@@ -218,15 +218,16 @@ describe('migration runner', () => {
     expect(result.applied[26]!.version).toBe(27);
     expect(result.applied[27]!.version).toBe(28);
     expect(result.applied[28]!.version).toBe(29);
+    expect(result.applied[29]!.version).toBe(30);
     expect(result.applied[25]!.name).toBe('retry-schedule-owner-pid');
-    expect(appliedMigrations(app)).toHaveLength(29);
+    expect(appliedMigrations(app)).toHaveLength(30);
     // Baseline side effect visible; the latest migration keeps the marker
     // truthful (bumps it to '26') so it never disagrees with
     // schema_migrations.
     const meta = app
       .statement<{ value: string }>("SELECT value FROM app_meta WHERE key = 'schema_version'")
       .get()!;
-    expect(meta.value).toBe('29');
+    expect(meta.value).toBe('30');
   });
 
   it('is idempotent: re-running skips applied migrations', () => {
@@ -234,7 +235,7 @@ describe('migration runner', () => {
     runMigrations(app, allMigrations);
     const second = runMigrations(app, allMigrations);
     expect(second.applied).toHaveLength(0);
-    expect(second.skipped).toBe(29);
+    expect(second.skipped).toBe(30);
   });
 
   it('rolls back a failing migration completely and reports identity', () => {
@@ -383,7 +384,7 @@ describe('backup and restore', () => {
     // retry-schedule-invocation-link + retry-schedule-owner-pid).
     expect(appliedMigrations(restored).map((r) => r.version)).toEqual([
       1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26,
-      27, 28, 29,
+      27, 28, 29, 30,
     ]);
   });
 

@@ -466,8 +466,60 @@ export function recordOperationPaths(
         )
         .run(operationId, entry.relPath, before, after);
     }
+    // F5-5 slice 5 round-2 (P1 — the reuse race): registration RELEASES
+    // the publication protection claims — the committed operation-path
+    // references protect the objects from here on (cleanup's reference
+    // check takes over). Same transaction as the path inserts: the claim
+    // can never be released before the references commit, nor survive
+    // them.
+    releaseContentClaims(app, paths);
     return listOperationPaths(app, operationId);
   });
+}
+
+/**
+ * F5-5 slice 5 round-2: release the publication claims for the digests
+ * registered by a path recording (before + after identities). Identities
+ * arrive as objects (the tool flow) or JSON strings (defensive); a
+ * malformed identity carries no evidence and releases nothing.
+ */
+function releaseContentClaims(
+  app: AppDatabase,
+  paths: Array<{ relPath: string; beforeIdentity?: unknown; afterIdentity?: unknown }>,
+): void {
+  const digests = new Set<string>();
+  const hexDigest = /^([0-9a-f]{64})$/;
+  for (const entry of paths) {
+    for (const identity of [entry.beforeIdentity, entry.afterIdentity]) {
+      if (identity === null || identity === undefined) {
+        continue;
+      }
+      let digest: unknown;
+      if (typeof identity === 'object') {
+        digest = (identity as { digest?: unknown }).digest;
+      } else if (typeof identity === 'string') {
+        try {
+          const parsed: unknown = JSON.parse(identity);
+          digest =
+            parsed !== null && typeof parsed === 'object'
+              ? (parsed as { digest?: unknown }).digest
+              : undefined;
+        } catch {
+          continue; // malformed identity: no evidence, never guessed
+        }
+      }
+      if (typeof digest === 'string' && hexDigest.test(digest)) {
+        digests.add(digest);
+      }
+    }
+  }
+  if (digests.size === 0) {
+    return;
+  }
+  const placeholders = [...digests].map(() => '?').join(', ');
+  app
+    .statement(`DELETE FROM retention_content_claims WHERE digest IN (${placeholders})`)
+    .run(...digests);
 }
 
 /**

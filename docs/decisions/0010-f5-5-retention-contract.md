@@ -450,6 +450,40 @@ four are remediated in this revision:
 - The review-evidence protection fix (reviews FK chain) from the initial
   slice-5 commit stands (§7d).
 
+**Round 2** (request b559a31e) returned 1 P1: the mtime grace window
+left the REUSE race open — a publisher reuses an existing object (content-
+addressed dedup never rewrites, so the mtime never changes), pauses before
+committing the operation-path reference, and a cleanup pass could unlink
+the aged, not-yet-referenced object under it. Remediated with the
+sanctioned protection-claim mechanism:
+
+- **Migration v30** (`retention_content_claims`): digest UNIQUE, status
+  claimed/registered, timestamps.
+- **Publication side** (`storeProposedContent`): persists/REFRESHES the
+  claim before the object is visible to cleanup — for BOTH the write and
+  the REUSE path (ON CONFLICT refresh; a reuse signals an active
+  publisher).
+- **Registration side** (`recordOperationPaths`): releases the claims for
+  the registered before/after identities IN THE SAME write transaction as
+  the path inserts — the claim can never be released before the references
+  commit, nor survive them; the committed references protect from then on
+  (cleanup's reference check takes over).
+- **Cleanup side** (`cleanupOneArtifact`): a digest with an ACTIVE claim
+  (status 'claimed', created within the grace window) is never a candidate
+  — the intent defers (pending, no attempt burn). A claim older than the
+  grace window is stale (publisher presumed dead); the reference check
+  still protects — never a blind unlink of a referenced object.
+- **Evidence**: the deterministic two-connection reuse-race test (aged
+  object; reuse refreshes the claim; PAUSE; a second connection's cleanup
+  pass defers; registration through the production choke point releases
+  the claim + commits the reference atomically; the committed reference
+  still resolves to the expected bytes; a later pass preserves it).
+  Material choice: the claim's protection is bounded by the same grace
+  window as the mtime rule (§8.8) — a publisher that pauses longer than
+  the window between reuse and registration re-opens the residual (the
+  tool flow registers within the same request; the window is the
+  contract's bound).
+
 ## 8. Material choices
 
 1. **Conversations/attachments recorded as ABSENT** — the spec names them,

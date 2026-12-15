@@ -38,7 +38,11 @@ import { openDatabase } from '../../src/server/db/database.js';
 import { runMigrations } from '../../src/server/db/migrations.js';
 import { allMigrations } from '../../src/server/db/migrations-baseline.js';
 import { registerProject } from '../../src/server/workspace/registration.js';
-import { storeProposedContent } from '../../src/server/workspace/content-store.js';
+import {
+  readProposedContent,
+  storeProposedContent,
+} from '../../src/server/workspace/content-store.js';
+import { recordOperationPaths } from '../../src/server/workspace/operations.js';
 import { previewProjectRetention } from '../../src/server/retention/preview.js';
 import { deleteProjectRetentionHistory } from '../../src/server/retention/deletion.js';
 import {
@@ -96,6 +100,15 @@ function agePath(path: string): void {
 
 function fileAgePast(digest: string): void {
   agePath(join(contentDir, digest));
+  // Age the publication claim too — a fresh claim grace-defers (the
+  // reuse-race protection); ageing it models a publisher that finished
+  // long ago (or never registers).
+  const stale = new Date(Date.parse(NOW_ISO) - 10 * 60_000).toISOString();
+  app
+    .statement(
+      'UPDATE retention_content_claims SET created_at = ?, updated_at = ? WHERE digest = ?',
+    )
+    .run(stale, stale, digest);
 }
 
 /** A terminal run + plan revision + proposal + the operation path
@@ -169,6 +182,26 @@ function seedRunWithProposal(
       }),
     );
   return runId;
+}
+
+/** A terminal run WITHOUT any operation/paths (the reference is not
+ *  registered yet — the reuse-race window). */
+function seedRunOnly(projectId: number): number {
+  seq += 1;
+  const cardId = Number(
+    app
+      .statement(
+        "INSERT INTO cards (project_id, title, status, created_at, updated_at) VALUES (?, ?, 'todo', ?, ?)",
+      )
+      .run(projectId, `card-${seq}`, NOW_ISO, NOW_ISO).lastInsertRowid,
+  );
+  return Number(
+    app
+      .statement(
+        'INSERT INTO runs (card_id, project_id, goal, state, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)',
+      )
+      .run(cardId, projectId, `goal-${seq}`, 'accepted', NOW_ISO, NOW_ISO).lastInsertRowid,
+  );
 }
 
 function insertIntent(projectId: number, digests: unknown[]): number {
@@ -323,6 +356,75 @@ describe('retention cleanup — unsafe paths and containment', () => {
     expect(summary.failed).toBe(1);
     expect(String(intentRow(intentId)['last_error'])).toMatch(/redirect|escapes/);
     expect(existsSync(sentinelPath)).toBe(true); // nothing outside the store touched
+  });
+});
+
+describe('retention cleanup — the reuse race (round-2 P1)', () => {
+  it('protects a REUSED aged object until its reference is registered (two connections, pause, bytes resolve)', () => {
+    const projectId = newProject();
+    const runId = seedRunOnly(projectId);
+    // Publisher: publish the object (claim created), then age it out of
+    // the grace window — it sits aged and unreferenced.
+    const digest = publishContent('reuse-content');
+    fileAgePast(digest);
+    // The publisher REUSES the aged object (same bytes): storeProposedContent
+    // REFRESHES the protection claim before the reference is registered.
+    const reused = storeProposedContent(app, 'reuse-content');
+    expect(reused.digest).toBe(digest);
+    // PAUSE: the reference is not registered yet. A SECOND connection
+    // (the cleanup side) must not unlink the aged object under the fresh
+    // claim — the mtime window alone cannot protect a reused object.
+    const cleaner = openDatabase({ path: app.path });
+    try {
+      seq += 1;
+      const intentId = Number(
+        cleaner
+          .statement(
+            `INSERT INTO retention_cleanup_intents (project_id, token, scope_json, deleted_json, status, created_at, updated_at) VALUES (?, ?, ?, '{}', 'pending', ?, ?)`,
+          )
+          .run(
+            projectId,
+            `intent-${seq}`,
+            JSON.stringify({ deletedDigests: [digest] }),
+            NOW_ISO,
+            NOW_ISO,
+          ).lastInsertRowid,
+      );
+      const summary = reconcileRetentionCleanup(cleaner, { actor: 'test', now: NOW });
+      expect(summary.completed).toBe(0); // deferred by the fresh claim
+      expect(existsSync(join(contentDir, digest))).toBe(true); // NOT unlinked
+
+      // The writer resumes: registration through the PRODUCTION choke
+      // point releases the claim and commits the reference atomically.
+      cleaner
+        .statement(
+          "INSERT INTO operations (id, kind, run_id, project_id, intent_at) VALUES (?, 'file_edit', ?, ?, ?)",
+        )
+        .run('op-reuse', runId, projectId, NOW_ISO);
+      recordOperationPaths(cleaner, 'op-reuse', [
+        {
+          relPath: 'reuse.txt',
+          afterIdentity: { kind: 'file', digest, size: 14, mode: 420, executable: false },
+        },
+      ]);
+      const claims = cleaner
+        .statement('SELECT COUNT(*) AS c FROM retention_content_claims WHERE digest = ?')
+        .get(digest) as { c: number };
+      expect(Number(claims.c)).toBe(0); // the claim is released
+      // The committed reference still resolves to the expected bytes.
+      expect(readProposedContent({ path: join(contentDir, digest) }).toString()).toBe(
+        'reuse-content',
+      );
+
+      // A later cleanup pass completes, PRESERVING the referenced object.
+      const second = reconcileRetentionCleanup(cleaner, { actor: 'test', now: NOW });
+      expect(second.completed).toBe(1);
+      expect(second.digestsPreserved).toEqual([digest]);
+      expect(existsSync(join(contentDir, digest))).toBe(true);
+      expect(intentRow(intentId)['status']).toBe('completed');
+    } finally {
+      cleaner.close();
+    }
   });
 });
 

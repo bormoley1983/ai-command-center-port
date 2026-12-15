@@ -174,6 +174,29 @@ function digestReferencedByRetained(db: AppDatabase, digest: string): boolean {
 }
 
 /**
+ * F5-5 slice 5 round-2: an ACTIVE publication claim protects the digest
+ * (published/reused within the grace window, registration not yet
+ * committed). A claim older than the grace window is stale (the publisher
+ * is presumed dead) — the reference check still protects referenced
+ * objects; never a blind unlink of a referenced object.
+ */
+function activeContentClaim(
+  db: AppDatabase,
+  digest: string,
+  nowMs: number,
+  graceMs: number,
+): boolean {
+  const row = db
+    .statement(
+      `SELECT 1 AS found FROM retention_content_claims
+       WHERE digest = ? AND status = 'claimed'
+         AND ? - CAST(strftime('%s', created_at) AS INTEGER) * 1000 < ?`,
+    )
+    .get(digest, nowMs, graceMs);
+  return row !== undefined;
+}
+
+/**
  * Containment + identity guard and the per-artifact decision, all under
  * the caller's write lock. Returns 'removed' | 'preserved' | 'deferred';
  * throws UnsafeArtifactError on a redirect/containment escape (the caller
@@ -223,9 +246,20 @@ function cleanupOneArtifact(
   if (realPath !== join(realDir, digest)) {
     throw new UnsafeArtifactError(`content object escapes the store: ${digest.slice(0, 12)}…`);
   }
+  const graceMs = deps.graceMs ?? RETENTION_PUBLICATION_GRACE_MS;
+  // F5-5 slice 5 round-2 (P1 — the reuse race): an ACTIVE protection
+  // claim — a publisher published or REUSED this object within the grace
+  // window and has not committed its reference yet. The object is never
+  // a candidate until registration releases the claim (recordOperationPaths)
+  // or the claim ages out (publisher presumed dead; the reference check
+  // still protects). This closes the reuse gap the mtime window alone
+  // cannot (content-addressed dedup never rewrites, so a reused object's
+  // mtime never changes).
+  if (activeContentClaim(db, digest, nowMs, graceMs)) {
+    return 'deferred';
+  }
   // Publication grace window (ADR 0010 §8.8): a recently published/updated
   // object is never a candidate — the publisher's reference commit is safe.
-  const graceMs = deps.graceMs ?? RETENTION_PUBLICATION_GRACE_MS;
   if (objLstat.mtimeMs > nowMs - graceMs) {
     return 'deferred';
   }

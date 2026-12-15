@@ -113,6 +113,13 @@ function seedFixture(app: AppDatabase): void {
   const stored = storeProposedContent(app, 'bytes-e2e');
   const past = new Date(Date.parse(NOW_ISO) - 10 * 60_000);
   utimesSync(stored.path, past, past);
+  // Age the publication claim too — a fresh claim grace-defers; the
+  // startup pass must process the object deterministically.
+  app
+    .statement(
+      'UPDATE retention_content_claims SET created_at = ?, updated_at = ? WHERE digest = ?',
+    )
+    .run(past.toISOString(), past.toISOString(), stored.digest);
   app
     .statement(
       'INSERT INTO operation_paths (operation_id, rel_path, before_identity, after_identity) VALUES (?, ?, ?, ?)',

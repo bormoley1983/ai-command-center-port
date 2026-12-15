@@ -102,6 +102,16 @@ recovery categories stay protected until the F6 contract exists.
    grace window); containment/identity guards (junction redirect fails
    the intent, sentinel survives). Tests now: 14 cleanup + 11 deletion +
    3 metrics + 1 e2e lifecycle + 2 API.
+   ROUND-2 REMEDIATION (request b559a31e, 1 P1 — resolved, ADR 0010
+   §7e addendum): the reuse race — protection claims (migration v30
+   `retention_content_claims`): storeProposedContent persists/refreshes
+   the claim before write/reuse; recordOperationPaths releases it in the
+   same transaction as the reference inserts; cleanup defers actively-
+   claimed digests (grace-bounded). The deterministic two-connection
+   reuse-race test verifies the committed reference still resolves.
+   Tests now: 15 cleanup (incl. the reuse race) + 11 deletion +
+   3 metrics + 1 e2e lifecycle + 2 API; migration suites + pin track
+   v30 / 34 tables.
 6. **Connect project controls to settings, preview, confirmation, status** —
    PENDING. User-facing surface; browser coverage (normal flow,
    cancellation, stale confirmation, protected active/unresolved history).
