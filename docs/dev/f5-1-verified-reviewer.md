@@ -228,17 +228,17 @@ were environment-specific and are diagnosed under "QA gate failures".
    - `proposal_content_too_large` — the total proposed content exceeds
      `REVIEW_PROPOSAL_CONTENT_LIMIT_BYTES` (192 KiB; the role-call transport caps
      at 256 KiB — the bound keeps identities/checks/contract inside it).
-   Moves carry no content (the content is unchanged by definition; the source
-   digest is never stored for moves); an 'absent' row whose path is a move source
-   is classified `move-source`; a path without a recorded proposed identity is
-   delivered as `unspecified` with an explicit reason (never silence).
-   **Base-content treatment (recorded decision):** base bytes are NOT held in the
-   private content store (F4.5 stores PROPOSED content content-addressed; base
-   identities are the recorded before-metadata — content digest where computed
-   within the write bound). The reviewer receives the exact digest-verified
-   proposed bytes plus the base identity and change kind, and the context carries
-   an explicit `proposalContentNote` stating this. A verified review therefore
-   always reflects content the reviewer actually received.
+     Moves carry no content (the content is unchanged by definition; the source
+     digest is never stored for moves); an 'absent' row whose path is a move source
+     is classified `move-source`; a path without a recorded proposed identity is
+     delivered as `unspecified` with an explicit reason (never silence).
+     **Base-content treatment (recorded decision):** base bytes are NOT held in the
+     private content store (F4.5 stores PROPOSED content content-addressed; base
+     identities are the recorded before-metadata — content digest where computed
+     within the write bound). The reviewer receives the exact digest-verified
+     proposed bytes plus the base identity and change kind, and the context carries
+     an explicit `proposalContentNote` stating this. A verified review therefore
+     always reflects content the reviewer actually received.
 2. **P1 — Cancellation during capability probing still sends review data and
    permits overlapping external calls** (the probe await was followed directly by
    the role call; probe/provider errors after cancellation called
@@ -380,7 +380,7 @@ slot while the external call was still outstanding** (a replacement could
 overlap an uncertain call):
 
 - New non-terminal status `cancelling` + migration v16 (`reviewer-
-  cancellation`): the partial-unique single-active index now covers
+cancellation`): the partial-unique single-active index now covers
   `status IN ('dispatched', 'cancelling')` — the barrier holds at the
   database level until the previous external call settles.
 - The dispatch registers a per-invocation AbortController BEFORE the
@@ -444,7 +444,7 @@ ownership or external termination, across processes or after a restart):
   service processes and after a restart.
 - The documented, explicitly authorized recovery decision:
   `abandonUncertainReviewerInvocation` (+ `POST /api/v1/runs/:id/review/
-  abandon`, strict body `{ reason }`) — the operator explicitly accepts that
+abandon`, strict body `{ reason }`) — the operator explicitly accepts that
   the provider may have completed the request, that the outcome is NEVER
   applied, and that a fresh invocation may be dispatched; the decision is
   persisted (reason + actor) and recorded (`review.invocation.abandoned`).

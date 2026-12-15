@@ -441,6 +441,27 @@ describe('retention preview — confirmation binding', () => {
     }
   });
 
+  it('uses the real clock when no now is injected (preview + verify)', () => {
+    const projectId = newProject();
+    const terminal = newRun(projectId, 'accepted');
+    addEvent(terminal);
+    // No `now` argument: the default real-clock arrows run.
+    const preview = previewProjectRetention(app, projectId);
+    expect(preview.generatedAt).toBeTruthy();
+    expect(verifyRetentionPreviewToken(app, projectId, preview.token).valid).toBe(true);
+  });
+
+  it('rejects a token with a valid hex digest but an unparseable issuedAt (400)', () => {
+    const projectId = newProject();
+    let error: unknown;
+    try {
+      verifyRetentionPreviewToken(app, projectId, `not-a-date:${'0'.repeat(64)}`, NOW);
+    } catch (err) {
+      error = err;
+    }
+    expect((error as { statusCode?: number }).statusCode).toBe(400);
+  });
+
   it('unknown projects are typed 404s on both paths', () => {
     let previewError: unknown;
     try {

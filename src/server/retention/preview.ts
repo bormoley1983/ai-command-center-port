@@ -1,7 +1,8 @@
 /**
  * F5-5 slice 3 — terminal-history preview + confirmation binding
  * (ADR 0010 §3/§4 + §7b; queue slice 3: "Preview terminal-history scope
- * and bind confirmation").
+ * and bind confirmation"). Slice 4 (§7c) reuses the scope computation +
+ * token binding at the destructive boundary, so the helpers are exported.
  *
  * The preview is READ-ONLY (one consistent read transaction): it lists
  * the project's eligible TERMINAL runs and classifies every run-linked
@@ -10,18 +11,28 @@
  * that survive until reconciled — ADR 0010 §4), so a user understands
  * the scope before confirming. It performs NO mutation of any kind.
  *
+ * Run-row protection (slice 4 refinement, ADR 0010 §7c): a terminal
+ * run's ROW is deletable only when NO preserved record references it
+ * (unresolved invocations, pending retry schedules, open flow issues,
+ * outage chain records, reservations, operations, attempts, or proposals
+ * preserved by pending/open references — all FK-linked with NO ACTION).
+ * Protected runs keep their row; their deletable children are still
+ * deleted. The preview's affected counts and the deletion's scope come
+ * from the SAME function, so the preview never overstates what the
+ * deletion will do.
+ *
  * Confirmation binding: the preview returns a token
  * `${issuedAt}:${sha256Hex}` over a canonical fingerprint of
- * {projectId, eligibleRunIds, inProgressRunIds, affected counts,
- * excluded counts, project-wide event count + max event seq, issuedAt}.
- * `verifyRetentionPreviewToken` RECOMPUTES the fingerprint from the
- * CURRENT state (with the presented issuedAt bound inside the hash, so
- * it cannot be stretched) and rejects on ANY difference: concurrent new
- * activity, an eligibility change (a new terminal run), a state change,
- * or an issuedAt older than RETENTION_PREVIEW_TTL_SECONDS. Slice 4's
- * deletion executor consumes this verification at the destructive
- * boundary; this slice exposes the preview over HTTP and the verification
- * as a store function (delete execution stays gated).
+ * {projectId, eligibleRunIds, deletableRunIds, protectedRunIds,
+ * inProgressRunIds, affected counts, excluded counts, project-wide event
+ * count + max event seq, issuedAt}. `verifyRetentionPreviewToken`
+ * RECOMPUTES the fingerprint from the CURRENT state (with the presented
+ * issuedAt bound inside the hash, so it cannot be stretched) and rejects
+ * on ANY difference: concurrent new activity, an eligibility change (a
+ * new terminal run), a state change, or an issuedAt older than
+ * RETENTION_PREVIEW_TTL_SECONDS. Slice 4's deletion executor re-runs the
+ * same rebinding INSIDE its write transaction (closing the race); delete
+ * execution is gated on a valid confirmation.
  *
  * The binding is a scope/evidence consistency check, NOT an
  * authentication mechanism — authentication is the session guard's job
@@ -43,9 +54,9 @@ import { TERMINAL_RUN_STATES } from '../runs/lifecycle.js';
 export const RETENTION_PREVIEW_TTL_SECONDS = 900;
 
 /** Unresolved invocation statuses — mirrors the DB partial index. */
-const UNRESOLVED_INVOCATION_STATUSES = ['dispatched', 'cancelling', 'uncertain'] as const;
+export const UNRESOLVED_INVOCATION_STATUSES = ['dispatched', 'cancelling', 'uncertain'] as const;
 /** Unresolved retry-schedule statuses — mirrors the DB partial index. */
-const UNRESOLVED_SCHEDULE_STATUSES = ['scheduled', 'dispatched'] as const;
+export const UNRESOLVED_SCHEDULE_STATUSES = ['scheduled', 'dispatched'] as const;
 
 export interface RetentionExclusion {
   category: string;
@@ -61,6 +72,8 @@ export interface RetentionPreview {
   token: string;
   /** Terminal runs whose history is deletable (the eligible scope). */
   eligibleRuns: number[];
+  /** Terminal runs whose ROW survives (preserved records reference it). */
+  protectedRuns: number[];
   /** Non-terminal runs — never in deletion scope. */
   inProgressRuns: number[];
   /** Deletable category -> record count over the eligible scope. */
@@ -85,6 +98,22 @@ export function expiredRetentionTokenError(detail: string): BoardError {
 
 export function malformedRetentionTokenError(): BoardError {
   return new BoardError(400, 'Malformed retention preview token (expected issuedAt:sha256Hex)');
+}
+
+/** Split a token into its issuedAt (throws on malformed tokens). */
+export function extractTokenIssuedAt(token: string): string {
+  // The issuedAt is an ISO timestamp and CONTAINS colons — the digest is
+  // hex, so the LAST colon is the only safe separator.
+  const separator = token.lastIndexOf(':');
+  if (separator <= 0) {
+    throw malformedRetentionTokenError();
+  }
+  const issuedAt = token.slice(0, separator);
+  const digest = token.slice(separator + 1);
+  if (!/^[0-9a-f]{64}$/.test(digest) || Number.isNaN(Date.parse(issuedAt))) {
+    throw malformedRetentionTokenError();
+  }
+  return issuedAt;
 }
 
 /** Stable, key-sorted compact JSON — the fingerprint's canonical form. */
@@ -115,8 +144,10 @@ function countRows(db: AppDatabase, sql: string, params: Array<number | string> 
   return row?.count ?? 0;
 }
 
-interface Scope {
+export interface RetentionScope {
   eligibleRuns: number[];
+  deletableRuns: number[];
+  protectedRuns: number[];
   inProgressRuns: number[];
   affected: Record<string, number>;
   excluded: RetentionExclusion[];
@@ -125,11 +156,51 @@ interface Scope {
 }
 
 /**
+ * SQL fragments shared by the scope computation and the deletion's
+ * protective NOT EXISTS clauses (one source of truth for the protection).
+ * A terminal run's ROW survives while ANY preserved record references it
+ * (FK NO ACTION). Dispatch-bridge rows have NO foreign key by design
+ * (recovery artifacts keyed by idempotency_key), so they never protect a
+ * run row — they are preserved independently and may reference deleted
+ * terminal invocations.
+ */
+export const protectedRunNotExists = (
+  unresolvedInvocation: string,
+  unresolvedSchedule: string,
+): string =>
+  `NOT EXISTS (SELECT 1 FROM reviewer_invocations i WHERE i.run_id = runs.id AND i.status IN (${unresolvedInvocation}))
+   AND NOT EXISTS (SELECT 1 FROM reviewer_retry_schedule s WHERE s.run_id = runs.id AND s.status IN (${unresolvedSchedule}))
+   AND NOT EXISTS (SELECT 1 FROM flow_issues f WHERE f.run_id = runs.id AND f.status = 'open')
+   AND NOT EXISTS (SELECT 1 FROM reviewer_outage_chain_records o WHERE o.run_id = runs.id)
+   AND NOT EXISTS (SELECT 1 FROM reservations r WHERE r.run_id = runs.id)
+   AND NOT EXISTS (SELECT 1 FROM operations op WHERE op.run_id = runs.id)
+   AND NOT EXISTS (SELECT 1 FROM attempts a WHERE a.run_id = runs.id)
+   AND NOT EXISTS (SELECT 1 FROM proposals p WHERE p.run_id = runs.id AND (
+     EXISTS (SELECT 1 FROM reviewer_retry_schedule s2 WHERE s2.proposal_id = p.id AND s2.status IN (${unresolvedSchedule}))
+     OR EXISTS (SELECT 1 FROM flow_issues f2 WHERE f2.proposal_id = p.id AND f2.status = 'open')))`;
+
+/** A proposal is preserved while a pending schedule or open issue refs it. */
+export const preservedProposalNotExists = (unresolvedSchedule: string): string =>
+  `NOT EXISTS (SELECT 1 FROM reviewer_retry_schedule s WHERE s.proposal_id = proposals.id AND s.status IN (${unresolvedSchedule}))
+   AND NOT EXISTS (SELECT 1 FROM flow_issues f WHERE f.proposal_id = proposals.id AND f.status = 'open')`;
+
+/**
+ * A plan revision is preserved while a preserved proposal or a pending
+ * schedule references it.
+ */
+export const preservedPlanRevisionNotExists = (unresolvedSchedule: string): string =>
+  `NOT EXISTS (SELECT 1 FROM proposals p WHERE p.plan_revision_id = plan_revisions.id AND (
+     EXISTS (SELECT 1 FROM reviewer_retry_schedule s WHERE s.proposal_id = p.id AND s.status IN (${unresolvedSchedule}))
+     OR EXISTS (SELECT 1 FROM flow_issues f WHERE f.proposal_id = p.id AND f.status = 'open')))
+   AND NOT EXISTS (SELECT 1 FROM reviewer_retry_schedule s WHERE s.plan_revision_id = plan_revisions.id AND s.status IN (${unresolvedSchedule}))`;
+
+/**
  * Compute the current deletion scope for a project inside ONE read
  * transaction (the classification must be snapshot-coherent). Unknown
- * projects are the typed 404.
+ * projects are the typed 404. Exported for the deletion executor, which
+ * re-runs it INSIDE its write transaction at the destructive boundary.
  */
-function computeScope(db: AppDatabase, projectId: number): Scope {
+export function computeRetentionScope(db: AppDatabase, projectId: number): RetentionScope {
   const project = db.statement('SELECT id FROM projects WHERE id = ?').get(projectId);
   if (project === undefined) {
     throw projectNotFoundError(projectId);
@@ -154,17 +225,32 @@ function computeScope(db: AppDatabase, projectId: number): Scope {
     )
     .get(projectId) as { maxSeq: number };
 
-  if (eligibleRuns.length === 0) {
-    // No deletable history: every category counts zero; only the
-    // in-progress exclusion can be non-zero.
-    affected['runs'] = 0;
+  const pushInProgressExclusion = (): void => {
     excluded.push({
       category: 'in_progress_runs',
       count: inProgressRuns.length,
       reason: 'non-terminal runs are never in deletion scope (in-progress work)',
     });
+  };
+  const pushProtectedExclusion = (count: number): void => {
+    excluded.push({
+      category: 'protected_runs',
+      count,
+      reason:
+        'terminal runs whose rows survive because preserved unresolved-operation/recovery records reference them (FK NO ACTION); their deletable records are still deleted (ADR 0010 §4)',
+    });
+  };
+
+  if (eligibleRuns.length === 0) {
+    // No deletable history: every category counts zero; only the
+    // in-progress exclusion can be non-zero.
+    affected['runs'] = 0;
+    pushInProgressExclusion();
+    pushProtectedExclusion(0);
     return {
       eligibleRuns,
+      deletableRuns: [],
+      protectedRuns: [],
       inProgressRuns,
       affected,
       excluded,
@@ -176,27 +262,49 @@ function computeScope(db: AppDatabase, projectId: number): Scope {
   const ids = inList(eligibleRuns);
   const unresolvedInvocation = inList([...UNRESOLVED_INVOCATION_STATUSES]);
   const unresolvedSchedule = inList([...UNRESOLVED_SCHEDULE_STATUSES]);
+  const stateList = inList([...TERMINAL_RUN_STATES]);
+
+  // --- Deletable vs protected run rows ----------------------------------
+  // Placeholder order: project_id, states, then the NOT EXISTS fragments
+  // in source order (invocations, schedules, proposals-subquery schedules).
+  const deletableRows = db
+    .statement(
+      `SELECT id FROM runs WHERE project_id = ? AND state IN (${stateList}) AND ${protectedRunNotExists(unresolvedInvocation, unresolvedSchedule)} ORDER BY id`,
+    )
+    .all(
+      projectId,
+      ...TERMINAL_RUN_STATES,
+      ...UNRESOLVED_INVOCATION_STATUSES,
+      ...UNRESOLVED_SCHEDULE_STATUSES,
+      ...UNRESOLVED_SCHEDULE_STATUSES,
+    ) as Array<{ id: number }>;
+  const deletableRuns = deletableRows.map((row) => row.id);
+  const protectedRuns = eligibleRuns.filter((id) => !deletableRuns.includes(id));
 
   // --- AFFECTED: deletable with the terminal history -------------------
-  affected['runs'] = eligibleRuns.length;
+  affected['runs'] = deletableRuns.length;
   affected['events'] = countRows(
     db,
     `SELECT COUNT(*) AS count FROM events WHERE run_id IN (${ids})`,
     eligibleRuns,
   );
-  for (const table of [
-    'run_decisions',
-    'run_questions',
-    'plan_revisions',
-    'proposals',
-    'verification_resources',
-  ]) {
+  for (const table of ['run_decisions', 'run_questions', 'verification_resources']) {
     affected[table] = countRows(
       db,
       `SELECT COUNT(*) AS count FROM ${table} WHERE run_id IN (${ids})`,
       eligibleRuns,
     );
   }
+  affected['proposals'] = countRows(
+    db,
+    `SELECT COUNT(*) AS count FROM proposals WHERE run_id IN (${ids}) AND ${preservedProposalNotExists(unresolvedSchedule)}`,
+    [...eligibleRuns, ...UNRESOLVED_SCHEDULE_STATUSES],
+  );
+  affected['plan_revisions'] = countRows(
+    db,
+    `SELECT COUNT(*) AS count FROM plan_revisions WHERE run_id IN (${ids}) AND ${preservedPlanRevisionNotExists(unresolvedSchedule)}`,
+    [...eligibleRuns, ...UNRESOLVED_SCHEDULE_STATUSES, ...UNRESOLVED_SCHEDULE_STATUSES],
+  );
   affected['reviewer_invocations'] = countRows(
     db,
     `SELECT COUNT(*) AS count FROM reviewer_invocations WHERE run_id IN (${ids}) AND status NOT IN (${unresolvedInvocation})`,
@@ -219,11 +327,7 @@ function computeScope(db: AppDatabase, projectId: number): Scope {
   );
 
   // --- EXCLUDED: unresolved operations + recovery artifacts (ADR §4) ---
-  excluded.push({
-    category: 'in_progress_runs',
-    count: inProgressRuns.length,
-    reason: 'non-terminal runs are never in deletion scope (in-progress work)',
-  });
+  pushInProgressExclusion();
   const unresolvedInvocations = countRows(
     db,
     `SELECT COUNT(*) AS count FROM reviewer_invocations WHERE run_id IN (${ids}) AND status IN (${unresolvedInvocation})`,
@@ -297,9 +401,12 @@ function computeScope(db: AppDatabase, projectId: number): Scope {
     count: bridgeRows,
     reason: 'dispatch bridge rows are recovery artifacts (ADR 0010 §4)',
   });
+  pushProtectedExclusion(protectedRuns.length);
 
   return {
     eligibleRuns,
+    deletableRuns,
+    protectedRuns,
     inProgressRuns,
     affected,
     excluded,
@@ -308,10 +415,16 @@ function computeScope(db: AppDatabase, projectId: number): Scope {
   };
 }
 
-function buildToken(scope: Scope, projectId: number, issuedAt: string): string {
+export function buildRetentionToken(
+  scope: RetentionScope,
+  projectId: number,
+  issuedAt: string,
+): string {
   const fingerprint = canonicalJson({
     projectId,
     eligibleRunIds: [...scope.eligibleRuns].sort((a, b) => a - b),
+    deletableRunIds: [...scope.deletableRuns].sort((a, b) => a - b),
+    protectedRunIds: [...scope.protectedRuns].sort((a, b) => a - b),
     inProgressRunIds: [...scope.inProgressRuns].sort((a, b) => a - b),
     affected: scope.affected,
     excluded: scope.excluded.map((entry) => ({ category: entry.category, count: entry.count })),
@@ -324,9 +437,10 @@ function buildToken(scope: Scope, projectId: number, issuedAt: string): string {
 
 /**
  * Build the read-only deletion preview for a project: eligible terminal
- * scope, affected categories, excluded unresolved operations/recovery
- * artifacts with reasons, and the confirmation token bound to the scope
- * + current evidence. One consistent read transaction; NO mutation.
+ * scope (deletable vs protected run rows), affected categories, excluded
+ * unresolved operations/recovery artifacts with reasons, and the
+ * confirmation token bound to the scope + current evidence. One
+ * consistent read transaction; NO mutation.
  */
 export function previewProjectRetention(
   db: AppDatabase,
@@ -334,13 +448,14 @@ export function previewProjectRetention(
   now: () => Date = () => new Date(),
 ): RetentionPreview {
   return withReadTransaction(db, () => {
-    const scope = computeScope(db, projectId);
+    const scope = computeRetentionScope(db, projectId);
     const generatedAt = now().toISOString();
     return {
       projectId,
       generatedAt,
-      token: buildToken(scope, projectId, generatedAt),
+      token: buildRetentionToken(scope, projectId, generatedAt),
       eligibleRuns: scope.eligibleRuns,
+      protectedRuns: scope.protectedRuns,
       inProgressRuns: scope.inProgressRuns,
       affected: scope.affected,
       excluded: scope.excluded,
@@ -350,11 +465,11 @@ export function previewProjectRetention(
 
 /**
  * Verify a confirmation token against the CURRENT state (slice 4's
- * deletion executor calls this at the destructive boundary). The
- * presented issuedAt is bound inside the digest, so it cannot be
- * stretched; ANY scope/evidence difference (concurrent activity,
- * eligibility or state change) is a stale 409, an issuedAt older than
- * the TTL is an expired 409, and a malformed token is a 400.
+ * deletion executor calls the same rebinding at the destructive
+ * boundary). The presented issuedAt is bound inside the digest, so it
+ * cannot be stretched; ANY scope/evidence difference (concurrent
+ * activity, eligibility or state change) is a stale 409, an issuedAt
+ * older than the TTL is an expired 409, and a malformed token is a 400.
  */
 export function verifyRetentionPreviewToken(
   db: AppDatabase,
@@ -362,20 +477,10 @@ export function verifyRetentionPreviewToken(
   token: string,
   now: () => Date = () => new Date(),
 ): RetentionConfirmation {
-  // The issuedAt is an ISO timestamp and CONTAINS colons — the digest is
-  // hex, so the LAST colon is the only safe separator.
-  const separator = token.lastIndexOf(':');
-  if (separator <= 0) {
-    throw malformedRetentionTokenError();
-  }
-  const issuedAt = token.slice(0, separator);
-  const digest = token.slice(separator + 1);
-  if (!/^[0-9a-f]{64}$/.test(digest) || Number.isNaN(Date.parse(issuedAt))) {
-    throw malformedRetentionTokenError();
-  }
+  const issuedAt = extractTokenIssuedAt(token);
   return withReadTransaction(db, () => {
-    const scope = computeScope(db, projectId); // unknown project -> typed 404
-    if (buildToken(scope, projectId, issuedAt) !== token) {
+    const scope = computeRetentionScope(db, projectId); // unknown project -> typed 404
+    if (buildRetentionToken(scope, projectId, issuedAt) !== token) {
       throw staleRetentionTokenError(
         'the previewed scope or current evidence changed (concurrent activity, eligibility or state change) — re-preview before confirming',
       );

@@ -16,16 +16,16 @@ For subsequent starts, `npm start` runs the last build. Run `npm run launch` aga
 
 `npm run launch`, `npm start`, `npm run dev`, and the account commands load `.env` from the repository root if present. Process environment variables take precedence; empty values use the defaults. Restart the server after changes.
 
-| Variable | Default | Purpose |
-| --- | --- | --- |
-| `NODE_ENV` | `development` | `development`, `test`, or `production`. Production requires a non-default session secret. |
-| `HOST` | `127.0.0.1` | Loopback host only; LAN binding is not supported. |
-| `PORT` | `3000` | Server port, 1–65535. |
-| `LOG_LEVEL` | `info` | `debug`, `info`, `warn`, or `error`. |
-| `SESSION_SECRET` | Development-only value in `.env.example` | At least 32 characters; use a unique random value for production. Generate one with `node -e "console.log(require('node:crypto').randomBytes(32).toString('hex'))"` and store it privately. Changing it can invalidate sessions. |
-| `DB_PATH` | `./data/dev.sqlite` | SQLite database path, relative to the working directory unless absolute. Account, board, and provider settings live here. |
-| `ACC_LITELLM_API_KEY` | unset | Optional credential for the separately managed LiteLLM endpoint. Set it privately in the server environment or `.env`; never put it in the endpoint URL or provider settings. |
-| `ACC_CLIENT_DIR` | automatic | Optional path to verified built client assets; normally leave unset. |
+| Variable              | Default                                  | Purpose                                                                                                                                                                                                                          |
+| --------------------- | ---------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `NODE_ENV`            | `development`                            | `development`, `test`, or `production`. Production requires a non-default session secret.                                                                                                                                        |
+| `HOST`                | `127.0.0.1`                              | Loopback host only; LAN binding is not supported.                                                                                                                                                                                |
+| `PORT`                | `3000`                                   | Server port, 1–65535.                                                                                                                                                                                                            |
+| `LOG_LEVEL`           | `info`                                   | `debug`, `info`, `warn`, or `error`.                                                                                                                                                                                             |
+| `SESSION_SECRET`      | Development-only value in `.env.example` | At least 32 characters; use a unique random value for production. Generate one with `node -e "console.log(require('node:crypto').randomBytes(32).toString('hex'))"` and store it privately. Changing it can invalidate sessions. |
+| `DB_PATH`             | `./data/dev.sqlite`                      | SQLite database path, relative to the working directory unless absolute. Account, board, and provider settings live here.                                                                                                        |
+| `ACC_LITELLM_API_KEY` | unset                                    | Optional credential for the separately managed LiteLLM endpoint. Set it privately in the server environment or `.env`; never put it in the endpoint URL or provider settings.                                                    |
+| `ACC_CLIENT_DIR`      | automatic                                | Optional path to verified built client assets; normally leave unset.                                                                                                                                                             |
 
 The app is local-only even with `NODE_ENV=production`. Protect your database, `.env`, and backups; they contain local application data. See [development setup](dev/development.md#database) for SQLite troubleshooting.
 

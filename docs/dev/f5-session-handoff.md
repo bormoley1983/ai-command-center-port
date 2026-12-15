@@ -94,7 +94,7 @@ What the next session does, in order:
 - Gates at the round-4 head (pre-rebase `fc3dcbb`, reviewer-verified): all
   six gates PASS. Round-5 head (`8a815da`, reviewer-verified): all six host
   gates PASS. Round-6 head (`effcec2`, reviewer-verified): all six host gates
-  + an independent byte-boundary probe PASS — REVIEW_PASSED, F5-1 approved.
+  - an independent byte-boundary probe PASS — REVIEW_PASSED, F5-1 approved.
 - Main checkout `D:\DEV\ai-command-center-port` sits on a docs branch —
   do not touch it; all F5 work happens in the `workflows/f5` worktree.
 
@@ -226,7 +226,7 @@ What the next session does, in order:
   durable uncertainty + barrier holds; a multibyte body over the byte cap
   (code units under it) fails closed on bytes; within-bound multibyte decode
   across chunk edges; the restart test combines public cancellation + restart
-  + recovery on a cancelled (non-reviewing) run.
+  - recovery on a cancelled (non-reviewing) run.
 
 ## Gaps and their resolutions (do not reopen without cause)
 

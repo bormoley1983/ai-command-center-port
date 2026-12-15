@@ -83,6 +83,13 @@ export const EVENT_TYPES: Readonly<Record<string, number>> = Object.freeze({
   // the idempotency-ledger replay recovery of a recorded dispatch outcome.
   'reviewer.outage.chain.recorded': 1,
   'review.dispatch.replayed': 1,
+
+  // F5-5 retention (ADR 0010 §8.6 — reserved for slice 4, registered now):
+  // deletion_started is emitted by the committed scoped deletion;
+  // deletion_completed is emitted by the slice-5 cleanup sweeper when the
+  // file-artifact cleanup finishes (the intent row tracks the transition).
+  'retention.deletion_started': 1,
+  'retention.deletion_completed': 1,
 });
 
 export type EventType = keyof typeof EVENT_TYPES;

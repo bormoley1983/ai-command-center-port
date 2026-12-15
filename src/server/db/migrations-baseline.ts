@@ -32,6 +32,7 @@ import { retryScheduleInvocationLinkMigration } from './migrations-retry-schedul
 import { retryScheduleOwnerPidMigration } from './migrations-retry-schedule-owner-pid.js';
 import { invocationUsageMigration } from './migrations-invocation-usage.js';
 import { projectRetentionMigration } from './migrations-project-retention.js';
+import { retentionCleanupIntentsMigration } from './migrations-retention-cleanup-intents.js';
 import { reviewDispatchRecoveryMigration } from './migrations-review-dispatch-recovery.js';
 import { reviewDispatchBridgeIntentMigration } from './migrations-review-dispatch-bridge-intent.js';
 import { reviewCompletionSnapshotMigration } from './migrations-review-completion-snapshot.js';
@@ -83,4 +84,5 @@ export const allMigrations: readonly Migration[] = [
   retryScheduleOwnerPidMigration,
   invocationUsageMigration,
   projectRetentionMigration,
+  retentionCleanupIntentsMigration,
 ];

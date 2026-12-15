@@ -38,6 +38,7 @@ import { requireSession } from './auth.js';
 import { runIdempotent } from '../board/idempotency.js';
 import { getProjectRetention, updateProjectRetention } from '../retention/settings.js';
 import { previewProjectRetention } from '../retention/preview.js';
+import { deleteProjectRetentionHistory } from '../retention/deletion.js';
 import { readEvents } from '../board/events.js';
 import {
   createCard,
@@ -263,7 +264,54 @@ export async function boardRoutes(
     { preHandler: guard },
     async (request) => {
       const id = parseIdParam(request.params.id);
-      return { preview: previewProjectRetention(db, id) };
+      // The server clock (opts.now) — the same clock the delete boundary
+      // validates against; a preview issued on a different clock would
+      // miscompute the confirmation age.
+      return { preview: previewProjectRetention(db, id, opts.now) };
+    },
+  );
+
+  // --- POST /api/v1/projects/:id/retention/delete (F5-5 slice 4) --------
+  // The confirmed scoped deletion (ADR 0010 §7c): CSRF + idempotency
+  // like every board mutation. The store revalidates the confirmation at
+  // the destructive boundary INSIDE its write transaction (unknown
+  // project 404, malformed token 400, stale/expired 409) and commits the
+  // deletion + the durable cleanup intent + the started event atomically.
+  server.post<{ Body: { token: string }; Params: { id: string } }>(
+    '/api/v1/projects/:id/retention/delete',
+    {
+      preHandler: guard,
+      schema: {
+        body: {
+          type: 'object' as const,
+          required: ['token'] as const,
+          additionalProperties: false,
+          properties: {
+            token: { type: 'string', minLength: 1, maxLength: 256 },
+          },
+        },
+      },
+    },
+    async (request, reply: FastifyReply) => {
+      assertCsrf(request);
+      const key = idempotencyKeyHeader(request) ?? '';
+      const actor = actorFor(request);
+      const id = parseIdParam(request.params.id);
+      const outcome = runIdempotent(
+        db,
+        {
+          key,
+          resourceType: 'project.retention.delete',
+          intent: { projectId: id, token: request.body.token },
+          apply: () =>
+            deleteProjectRetentionHistory(db, id, request.body.token, {
+              actor,
+              now: opts.now,
+            }),
+        },
+        { now: opts.now },
+      );
+      return reply.code(200).send({ deletion: outcome.result, duplicate: outcome.duplicate });
     },
   );
 

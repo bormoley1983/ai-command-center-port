@@ -60,11 +60,21 @@ recovery categories stay protected until the F6 contract exists.
    unknown project). Slice 4 consumes the verification at the destructive
    boundary — delete execution stays gated. Tests: 15 unit + 5 API, all
    disposable fixtures. Material choices in ADR 0010 §7b.
-4. **Commit scoped deletion and record pending cleanup durably** — PENDING.
-   Revalidate authorization/project/scope/staleness/unresolved protection
-   at the destructive boundary; durable cleanup intent survives partial
-   failure (same transaction); test transactional failure, stale/concurrent
-   confirmation, retries, idempotency, out-of-scope retention.
+4. **Commit scoped deletion and record pending cleanup durably** — DONE.
+   Migration v29 `retention_cleanup_intents` + `src/server/retention/deletion.ts`
+   (route `POST /api/v1/projects/:id/retention/delete`, CSRF + idempotency):
+   one write transaction — boundary revalidation (scope recompute + token
+   rebinding INSIDE the transaction; 404/400/409-stale/409-expired),
+   FK-safe child→parent deletion of the affected categories with run-row /
+   proposal / plan-revision protection (the preview's NOT EXISTS fragments,
+   one source of truth), the durable cleanup intent + `retention.deletion_started`
+   event committed atomically (vocabulary reserved in ADR 0010 §8.6; the
+   completed event is slice 5's). Clock discipline fixed (preview + delete
+   share the server clock). Tests: 9 unit + 5 API — transactional failure
+   (lock-induced) deletes nothing / records no intent / unchanged-state
+   retry succeeds; stale/concurrent/malformed/unknown rejection; out-of-scope
+   retention (other projects, idempotency surface, app-level tables).
+   Material choices in ADR 0010 §7c.
 5. **Reconcile artifact cleanup and metrics after deletion** — PENDING.
    Bounded cleanup of file-backed artifacts incl. shared-content references
    (reference-counted per ADR 0010 §3/§8) + retry after interruption;
@@ -95,7 +105,7 @@ recovery categories stay protected until the F6 contract exists.
 
 ## Resume point
 
-Slices 1–3 complete (slice 1 REVIEWER-APPROVED at 26b9415; slice 2
-REVIEWER-APPROVED at aed6877; slice 3 implemented with tests and under
-Tech Lead review). Next: slice 4 (commit scoped deletion + durable cleanup
-intent) once slice 3 is approved.
+Slices 1–4 complete (slices 1–2 REVIEWER-APPROVED at 26b9415/aed6877;
+slice 3 REVIEWER-APPROVED at f0e6cb4; slice 4 implemented with tests and
+under Tech Lead review). Next: slice 5 (reconcile artifact cleanup +
+metrics after deletion) once slice 4 is approved.

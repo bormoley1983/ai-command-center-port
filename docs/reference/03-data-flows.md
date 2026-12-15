@@ -54,8 +54,8 @@ Diagram: [flow-team-modes.puml](diagrams/flow-team-modes.puml)
 - **rounds**: plan `[[codex],[claude]] × N` — each step parses a `RoundDecision` JSON
   (agreement/difference/conclusion); loop ends on agreement or last round; the final
   conclusion is shown even on disagreement.
-- **write runs** interleave a *plan* step (read-only, `WritePlan` schema) before the write
-  step and a *verification* step after it (see Flow 4).
+- **write runs** interleave a _plan_ step (read-only, `WritePlan` schema) before the write
+  step and a _verification_ step after it (see Flow 4).
 
 ## Flow 3 — Approvals (permission requests at runtime)
 

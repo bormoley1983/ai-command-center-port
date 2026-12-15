@@ -11,11 +11,11 @@
 
 ## Acceptance
 
-| ID | Observable result |
-| --- | --- |
-| M1-1a.1 | Missing and incompatible adapters produce distinct UI/API states. The existing LiteLLM workflow passes with both CLIs missing (M1-A01, M1-A09). |
+| ID      | Observable result                                                                                                                                                |
+| ------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| M1-1a.1 | Missing and incompatible adapters produce distinct UI/API states. The existing LiteLLM workflow passes with both CLIs missing (M1-A01, M1-A09).                  |
 | M1-1a.2 | Duplicate/stale requests have no repeated decision effect. Unscoped writes or tools are denied, including with a nominally permissive provider profile (M1-A02). |
-| M1-1a.3 | Cancel and restart fixtures distinguish stopped, running and uncertain children. Credentials and native raw output cannot escape redaction boundaries. |
-| M1-1a.4 | Changes in version, role, route or capability invalidate prior assumptions. A local-only task fails closed before any external launch. |
+| M1-1a.3 | Cancel and restart fixtures distinguish stopped, running and uncertain children. Credentials and native raw output cannot escape redaction boundaries.           |
+| M1-1a.4 | Changes in version, role, route or capability invalidate prior assumptions. A local-only task fails closed before any external launch.                           |
 
 **Handoff.** Provide one reusable contract suite and a fake process/provider surface for both adapters. [M1 technical specification](../technical-specification.md)

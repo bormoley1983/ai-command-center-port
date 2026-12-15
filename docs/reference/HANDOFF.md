@@ -13,17 +13,17 @@
 
 ## 1. Project identification
 
-| Field | Value |
-|-------|-------|
-| Repository | `D:\DEV\ai-command-center` (remote: origin/main) |
-| Branch / commit reviewed | `main` @ `91cad1c` — "Add an interface screenshot to the README files" |
-| Working-tree state at handoff | clean except untracked `docs/` (all deliverables are new files; no existing file modified) |
-| Product | **AI Command Center** (internal codename *Buro*), v0.7.29 / build 52, released 2026-12-02 |
-| What it is | Local-first macOS project board that orchestrates **Codex CLI** and **Claude Code CLI** agents inside project folders; phone access via LAN PWA or self-hosted E2E-encrypted relay; Android companion shell |
-| License / author | Apache-2.0, © 2026 Dmitry Novikov |
-| Stack | Swift 5 / SwiftUI + AppKit single binary (`swiftc` build, target `arm64-apple-macos15.0`, no SPM/Xcode project) · Node.js ≥ 22 relay (`node:sqlite`, `ws`, Docker/Caddy) · Java Android shell (WebView + OkHttp + zxing) · vanilla-JS PWA · SQLite 3 (WAL + FTS5) |
-| Scale | ≈ 18,450 code lines / 195 files (Swift 16,494 in 100 files; JS 1,166; Java 176; Bash 179; rest config/docs) |
-| Why this work exists | Two goals: **(1)** port the project to Windows and Linux, **(2)** add local AI functionality (locally-hosted models) |
+| Field                         | Value                                                                                                                                                                                                                                                             |
+| ----------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Repository                    | `D:\DEV\ai-command-center` (remote: origin/main)                                                                                                                                                                                                                  |
+| Branch / commit reviewed      | `main` @ `91cad1c` — "Add an interface screenshot to the README files"                                                                                                                                                                                            |
+| Working-tree state at handoff | clean except untracked `docs/` (all deliverables are new files; no existing file modified)                                                                                                                                                                        |
+| Product                       | **AI Command Center** (internal codename _Buro_), v0.7.29 / build 52, released 2026-12-02                                                                                                                                                                         |
+| What it is                    | Local-first macOS project board that orchestrates **Codex CLI** and **Claude Code CLI** agents inside project folders; phone access via LAN PWA or self-hosted E2E-encrypted relay; Android companion shell                                                       |
+| License / author              | Apache-2.0, © 2026 Dmitry Novikov                                                                                                                                                                                                                                 |
+| Stack                         | Swift 5 / SwiftUI + AppKit single binary (`swiftc` build, target `arm64-apple-macos15.0`, no SPM/Xcode project) · Node.js ≥ 22 relay (`node:sqlite`, `ws`, Docker/Caddy) · Java Android shell (WebView + OkHttp + zxing) · vanilla-JS PWA · SQLite 3 (WAL + FTS5) |
+| Scale                         | ≈ 18,450 code lines / 195 files (Swift 16,494 in 100 files; JS 1,166; Java 176; Bash 179; rest config/docs)                                                                                                                                                       |
+| Why this work exists          | Two goals: **(1)** port the project to Windows and Linux, **(2)** add local AI functionality (locally-hosted models)                                                                                                                                              |
 
 Key source anchors (real paths, verified against the commit above):
 
@@ -41,45 +41,45 @@ Key source anchors (real paths, verified against the commit above):
 
 ### Main documents (5 files; plus this handoff)
 
-| File | Content |
-|------|---------|
-| `docs/README.md` | Index of everything; reading order; diagram index; render instructions |
-| `docs/01-project-review.md` | Project review: product description, repo map, pygount metrics, runtime shape, data/storage inventory, build/test/release pipeline, health assessment (strengths/risks) |
-| `docs/02-architecture.md` | Detailed design & architecture breakdown: style/principles, layer map, domain model, orchestration engine, agent integration (arg matrix, transports), safety model, persistence, mobile LAN, relay remote, MCP tools, crash recovery, cross-cutting concerns, 9 compressed ADRs |
-| `docs/03-data-flows.md` | 9 data flows end-to-end (F1 execution, F2 team modes, F3 approvals, F4 write isolation, F5 handoff, F6 mobile LAN, F7 relay remote, F8 persistence/recovery, F9 project tools) + 5 cross-flow invariants |
+| File                              | Content                                                                                                                                                                                                                                                                                                                                     |
+| --------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `docs/README.md`                  | Index of everything; reading order; diagram index; render instructions                                                                                                                                                                                                                                                                      |
+| `docs/01-project-review.md`       | Project review: product description, repo map, pygount metrics, runtime shape, data/storage inventory, build/test/release pipeline, health assessment (strengths/risks)                                                                                                                                                                     |
+| `docs/02-architecture.md`         | Detailed design & architecture breakdown: style/principles, layer map, domain model, orchestration engine, agent integration (arg matrix, transports), safety model, persistence, mobile LAN, relay remote, MCP tools, crash recovery, cross-cutting concerns, 9 compressed ADRs                                                            |
+| `docs/03-data-flows.md`           | 9 data flows end-to-end (F1 execution, F2 team modes, F3 approvals, F4 write isolation, F5 handoff, F6 mobile LAN, F7 relay remote, F8 persistence/recovery, F9 project tools) + 5 cross-flow invariants                                                                                                                                    |
 | `docs/04-porting-and-local-ai.md` | Port analysis: per-module platform dependency inventory, 3 options + decision matrix, **§3.4 "without touching the core?"**, target architecture (L1/L2/L3), EngineAdapter contract, local AI design (runtimes, routing, tool bridge, offline), data migration, per-platform replacements, packaging, risks, 6-phase plan, 7 open questions |
 
 ### Diagrams (27 files under `docs/diagrams/`)
 
-| File | Format | Content |
-|------|--------|---------|
-| `c4-l1-context.puml` | PlantUML | C4 L1 system context (current) |
-| `c4-l2-containers.puml` | PlantUML | C4 L2 containers (current) |
-| `c4-l3-desktop-components.puml` | PlantUML | C4 L3 desktop app components |
-| `c4-l3-relay-mobile-components.puml` | PlantUML | C4 L3 relay + Android + PWA components |
-| `c4-l4-core-code.puml` | PlantUML | C4 L4 core domain & orchestration classes |
-| `c4-l4-mobile-code.puml` | PlantUML | C4 L4 mobile/network/relay classes |
-| `flow-task-execution.puml` | PlantUML seq | F1 single-engine run, happy + failure paths |
-| `flow-team-modes.puml` | PlantUML seq | F2 automatic/parallel/sequence/peerReview/rounds |
-| `flow-approvals.puml` | PlantUML seq | F3 Codex app-server + Claude stdio approvals |
-| `flow-write-isolation.puml` | PlantUML seq | F4 plan→reserve→stage→3-way merge→verify |
-| `flow-handoff.puml` | PlantUML seq | F5 architect→developer handoff |
-| `flow-mobile-lan.puml` | PlantUML seq | F6 LAN pairing + board session |
-| `flow-relay-remote.puml` | PlantUML seq | F7 registration/pairing/E2E frame path/revocation |
-| `flow-persistence-recovery.puml` | PlantUML seq | F8 transactions, leases, orphan recovery |
-| `flow-project-tools.puml` | PlantUML seq | F9 embedded MCP server + approval gate |
-| `domain-model.puml` | PlantUML class | Domain model (logical breakdown) |
-| `card-state-machine.puml` | PlantUML state | Card stage + run lifecycle + persistence invariants |
-| `target-context.puml` | PlantUML | TARGET C4 L1 (ported system) |
-| `target-containers.puml` | PlantUML | TARGET C4 L2 |
-| `target-components.puml` | PlantUML | TARGET C4 L3 (buro-core daemon) |
-| `target-local-ai.puml` | PlantUML comp | Local AI stack: adapters, runtimes, routing |
-| `c4-current.drawio` | draw.io, 4 pages | L1 · L2 · L3 Desktop · L3 Relay+Phone |
-| `c4-l4-code.drawio` | draw.io, 2 pages | L4 Core · L4 Mobile |
-| `flows-overview.drawio` | draw.io, 1 page | Map of flows F1–F9 |
-| `logical-models.drawio` | draw.io, 4 pages | Domain model · Card lifecycle · Persistence · Relay protocol |
-| `target-architecture.drawio` | draw.io, 4 pages | Target L1 · Target L2 · Target L3 · Local AI |
-| `README.md` | — | Render instructions + "which diagram for which question" table |
+| File                                 | Format           | Content                                                        |
+| ------------------------------------ | ---------------- | -------------------------------------------------------------- |
+| `c4-l1-context.puml`                 | PlantUML         | C4 L1 system context (current)                                 |
+| `c4-l2-containers.puml`              | PlantUML         | C4 L2 containers (current)                                     |
+| `c4-l3-desktop-components.puml`      | PlantUML         | C4 L3 desktop app components                                   |
+| `c4-l3-relay-mobile-components.puml` | PlantUML         | C4 L3 relay + Android + PWA components                         |
+| `c4-l4-core-code.puml`               | PlantUML         | C4 L4 core domain & orchestration classes                      |
+| `c4-l4-mobile-code.puml`             | PlantUML         | C4 L4 mobile/network/relay classes                             |
+| `flow-task-execution.puml`           | PlantUML seq     | F1 single-engine run, happy + failure paths                    |
+| `flow-team-modes.puml`               | PlantUML seq     | F2 automatic/parallel/sequence/peerReview/rounds               |
+| `flow-approvals.puml`                | PlantUML seq     | F3 Codex app-server + Claude stdio approvals                   |
+| `flow-write-isolation.puml`          | PlantUML seq     | F4 plan→reserve→stage→3-way merge→verify                       |
+| `flow-handoff.puml`                  | PlantUML seq     | F5 architect→developer handoff                                 |
+| `flow-mobile-lan.puml`               | PlantUML seq     | F6 LAN pairing + board session                                 |
+| `flow-relay-remote.puml`             | PlantUML seq     | F7 registration/pairing/E2E frame path/revocation              |
+| `flow-persistence-recovery.puml`     | PlantUML seq     | F8 transactions, leases, orphan recovery                       |
+| `flow-project-tools.puml`            | PlantUML seq     | F9 embedded MCP server + approval gate                         |
+| `domain-model.puml`                  | PlantUML class   | Domain model (logical breakdown)                               |
+| `card-state-machine.puml`            | PlantUML state   | Card stage + run lifecycle + persistence invariants            |
+| `target-context.puml`                | PlantUML         | TARGET C4 L1 (ported system)                                   |
+| `target-containers.puml`             | PlantUML         | TARGET C4 L2                                                   |
+| `target-components.puml`             | PlantUML         | TARGET C4 L3 (buro-core daemon)                                |
+| `target-local-ai.puml`               | PlantUML comp    | Local AI stack: adapters, runtimes, routing                    |
+| `c4-current.drawio`                  | draw.io, 4 pages | L1 · L2 · L3 Desktop · L3 Relay+Phone                          |
+| `c4-l4-code.drawio`                  | draw.io, 2 pages | L4 Core · L4 Mobile                                            |
+| `flows-overview.drawio`              | draw.io, 1 page  | Map of flows F1–F9                                             |
+| `logical-models.drawio`              | draw.io, 4 pages | Domain model · Card lifecycle · Persistence · Relay protocol   |
+| `target-architecture.drawio`         | draw.io, 4 pages | Target L1 · Target L2 · Target L3 · Local AI                   |
+| `README.md`                          | —                | Render instructions + "which diagram for which question" table |
 
 Coverage check vs. the ask: C4 levels 1–4 ✓ (both formats) · data flows ✓ (9 sequence
 diagrams + overview map) · main logical breakdowns ✓ (domain model, state machine,
@@ -128,20 +128,21 @@ metrics match, architecture references exact).
 
 **Defects found → all fixed the same day:**
 
-| # | Defect | Fix | Status |
-|---|--------|-----|--------|
-| 1 | Stale `includepath` render comment in `c4-l1-context.puml:3` (recipe silently produced error images) | Comment replaced with verified stdlib-cwd recipe | fixed |
-| 2 | `diagrams/README.md` said "All 17 diagrams" (folder has 21) | corrected to 21 | fixed |
-| 3 | `docs/diagrams/out/` left behind (11 render artifacts) | directory deleted | fixed |
-| 4 | "Relay (Node, 547 LOC)" conflated prod+test | 01-project-review.md now says 407 production + 140 test | fixed |
-| 5 | **Factual error**: "awaitingAnswer is computed, not stored" — wrong; `Runs.swift:1491` persists it on question-finish and `recoverAfterRestart` persists it on recovery | corrected in `card-state-machine.puml`, `02-architecture.md` §3, `logical-models.drawio`, `c4-l4-code.drawio`; both edited .puml re-rendered clean | fixed |
-| 6 | (found during fixes) drawio note labels carried raw newlines inside XML attributes — parsers normalize them to spaces | converted to `<br/>` entities across all 5 .drawio files; XML re-validated | fixed |
+| #   | Defect                                                                                                                                                                  | Fix                                                                                                                                                | Status |
+| --- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------- | ------ |
+| 1   | Stale `includepath` render comment in `c4-l1-context.puml:3` (recipe silently produced error images)                                                                    | Comment replaced with verified stdlib-cwd recipe                                                                                                   | fixed  |
+| 2   | `diagrams/README.md` said "All 17 diagrams" (folder has 21)                                                                                                             | corrected to 21                                                                                                                                    | fixed  |
+| 3   | `docs/diagrams/out/` left behind (11 render artifacts)                                                                                                                  | directory deleted                                                                                                                                  | fixed  |
+| 4   | "Relay (Node, 547 LOC)" conflated prod+test                                                                                                                             | 01-project-review.md now says 407 production + 140 test                                                                                            | fixed  |
+| 5   | **Factual error**: "awaitingAnswer is computed, not stored" — wrong; `Runs.swift:1491` persists it on question-finish and `recoverAfterRestart` persists it on recovery | corrected in `card-state-machine.puml`, `02-architecture.md` §3, `logical-models.drawio`, `c4-l4-code.drawio`; both edited .puml re-rendered clean | fixed  |
+| 6   | (found during fixes) drawio note labels carried raw newlines inside XML attributes — parsers normalize them to spaces                                                   | converted to `<br/>` entities across all 5 .drawio files; XML re-validated                                                                         | fixed  |
 
 Post-fix verification: edited PlantUML files re-rendered (c4-l1-context 60 KB,
 card-state-machine 41 KB, zero errors); all 5 drawio files parse; docs tree back to 32
 files; scratch toolchain directories removed.
 
 **Explicitly NOT verified by anyone so far** (review focus candidates):
+
 - Line-by-line semantic audit of the 4 markdown docs (1,300+ lines) — only spot checks.
 - Semantic accuracy of every L3/L4 diagram member list against current source.
 - drawio **visual** layout (XML validity + page structure only; no rendering engine check).
@@ -193,6 +194,6 @@ client); real decision is core language.
 
 ---
 
-*Handoff generated 2026-12-05 from repository state `main@91cad1c` + untracked `docs/`
+_Handoff generated 2026-12-05 from repository state `main@91cad1c` + untracked `docs/`
 (32 files). All verification claims in §3–§4 were reproduced with the tool versions named
-above; a reviewer re-running them should get identical results.*
+above; a reviewer re-running them should get identical results._

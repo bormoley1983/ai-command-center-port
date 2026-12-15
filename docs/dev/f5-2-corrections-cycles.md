@@ -140,8 +140,8 @@ checkpoint). Spec sources: `docs/first-deliverable-pack/f5-development-plan.md`
 - History and warnings survive restart: decisions, flow issues,
   counters and events are durable (restart/reopen tests).
 - Fake provider/clock (injected `now` closures — the existing pattern)
-  + keyboard-accessible UI tests (jsdom component tests + Playwright
-  e2e for the consent surface).
+  - keyboard-accessible UI tests (jsdom component tests + Playwright
+    e2e for the consent surface).
 
 ## Slices
 
@@ -152,7 +152,7 @@ checkpoint). Spec sources: `docs/first-deliverable-pack/f5-development-plan.md`
    `cycle-decisions` module + routes (GET cycle-cap / POST
    cycle-decisions) + run-detail `fixCycle`.
 3. Client: runs-api + RunsPanel cap-options panel (keyboard-accessible)
-   + jsdom tests.
+   - jsdom tests.
 4. Integration/e2e acceptance + task docs + full gates.
 
 ## Review protocol (operator directive, 2026-12-12)

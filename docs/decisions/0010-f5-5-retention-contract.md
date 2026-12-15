@@ -253,6 +253,73 @@ false` check, so the effective body contract is "limited to known
   tests: 401, shape, read-only over the API, 404, isolation). All
   fixtures disposable (in-memory DB + temp dirs).
 
+## 7c. Slice-4 implementation: the confirmed deletion (migration v29)
+
+- **Migration v29** (`src/server/db/migrations-retention-cleanup-intents.ts`):
+  the `retention_cleanup_intents` table (project_id FK, the confirmed
+  token, canonical scope_json, deleted_json effects, status
+  pending/completed/failed, attempts, last_error, timestamps) + the
+  marker bump. The intent is the durable cleanup record: written in the
+  SAME transaction as the deletion (queue slice 4: "durable cleanup
+  intent must survive a partial failure") — if the process dies after the
+  commit the intent survives for the slice-5 sweeper; if the transaction
+  fails, nothing is recorded and nothing is deleted (atomic).
+- **Deletion executor** (`src/server/retention/deletion.ts`, route `POST
+/api/v1/projects/:id/retention/delete` — session guard + CSRF +
+  idempotency `project.retention.delete`): the whole operation runs
+  inside ONE write transaction:
+  1. **Boundary revalidation** — the scope is recomputed and the
+     confirmation token REBOUND to the current state INSIDE the write
+     transaction (BEGIN IMMEDIATE holds the write lock, closing the race
+     between preview and delete): unknown project 404, malformed token
+     400, scope/evidence difference 409 stale, issuedAt past the TTL 409
+     expired. A second (concurrent) confirmation with the same token is
+     stale — the evidence changed.
+  2. **FK-safe deletion** (child→parent): usage → terminal invocations →
+     settled retry schedules → resolved flow issues → events → decisions →
+     questions → verification resources → proposals → plan revisions →
+     run rows. ONLY the affected categories of the eligible scope.
+     **Run-row protection**: a terminal run's ROW survives while any
+     preserved record references it (unresolved invocations, pending
+     schedules, open flow issues, outage records, reservations,
+     operations, attempts, or proposals preserved by pending/open
+     references — the SAME NOT EXISTS fragments the preview counts with,
+     one source of truth); protected runs keep their row while their
+     deletable records are still deleted. Proposals/plan revisions
+     referenced by preserved records survive. Dispatch-bridge rows have
+     NO foreign key by design (recovery artifacts keyed by
+     idempotency_key) — preserved independently; they may reference
+     deleted terminal invocations.
+  3. **Durable cleanup intent** + **`retention.deletion_started` event**
+     (the ADR 0010 §8.6 reserved vocabulary, registered at version 1
+     together with `retention.deletion_completed` — the completed event
+     is emitted by the slice-5 sweeper when the intent completes).
+- **Clock discipline (found by the e2e test)**: the preview route and the
+  delete boundary must use the SAME clock — the preview route now issues
+  tokens on the server clock (`opts.now`); a preview on a different clock
+  would miscompute the confirmation age (negative age = stale).
+- **Material choices:** (1) protected run rows keep their children's
+  deletable records deleted (only the ROW survives — the FK-referencing
+  preserved records are what survive with it). (2) The token rebinding
+  happens INSIDE the write transaction, not before it (a pre-transaction
+  verify would race the destructive boundary). (3) Idempotency lives at
+  the route layer (runIdempotent on the token): replay returns the stored
+  result; a retry with a NEW key after a committed deletion is stale —
+  correct, nothing is left to delete in that scope. (4) The intent row
+  stores the canonical scope + effects as JSON (evidence for the sweeper
+  and the audit trail, not a fingerprint input).
+- **Evidence:** tests/unit/retention-deletion.test.ts (9 tests: the
+  atomic commit with intent + started event, protected proposals/plan
+  revisions, command-safety + recovery evidence preservation, stale /
+  expired / cross-project / unknown-project / malformed rejection with
+  nothing deleted, concurrent-confirmation rejection, the lock-induced
+  transactional failure deleting nothing + recording no intent with the
+  unchanged-state retry succeeding, real-clock defaults) + 5 API tests
+  (401/403/end-to-end preview→delete with idempotent replay/stale +
+  malformed + unknown/missing-field). Preview tests extended (real-clock
+  defaults, malformed-date token). Migration suites + the inventory pin
+  track v29 / 33 tables.
+
 ## 8. Material choices
 
 1. **Conversations/attachments recorded as ABSENT** — the spec names them,

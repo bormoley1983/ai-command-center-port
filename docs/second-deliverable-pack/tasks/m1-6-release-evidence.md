@@ -12,10 +12,10 @@
 
 ## Acceptance
 
-| ID | Observable result |
-| --- | --- |
+| ID     | Observable result                                                                                                                                  |
+| ------ | -------------------------------------------------------------------------------------------------------------------------------------------------- |
 | M1-6.1 | Required scenarios link to actual automated or smoke evidence on the candidate revision. Required tests and coverage pass on the supported matrix. |
-| M1-6.2 | M1a and M1b each have their own go/no-go evidence. M1b includes the real Windows two-worker demonstration. |
-| M1-6.3 | A teammate can reproduce setup, identify disabled capabilities, recover a failed upgrade or operation, and see the independent review outcome. |
+| M1-6.2 | M1a and M1b each have their own go/no-go evidence. M1b includes the real Windows two-worker demonstration.                                         |
+| M1-6.3 | A teammate can reproduce setup, identify disabled capabilities, recover a failed upgrade or operation, and see the independent review outcome.     |
 
 **Handoff.** Publish the checkpoint summary with test commands, evidence links, known limitations and the next backlog items. [M1 acceptance matrix](../development-plan.md#acceptance-cases) · [Project guidance](../../../AGENTS.md)

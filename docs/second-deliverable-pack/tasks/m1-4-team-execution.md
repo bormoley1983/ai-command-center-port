@@ -16,11 +16,11 @@
 
 ## Acceptance
 
-| ID | Observable result |
-| --- | --- |
+| ID     | Observable result                                                                                                                                             |
+| ------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | M1-4.1 | Invalid graphs and unsupported authority fail before launch. Two disjoint writers run concurrently and an overlapping request or shared check waits (M1-A05). |
-| M1-4.2 | A separate M0 writer cannot bypass the team's reservation. A dependent runs only after the recorded checkpoint includes its predecessors. |
-| M1-4.3 | Concurrent ticks, cancellation and restart do not duplicate a child start. Unknown ownership holds resources and pauses (M1-A06). |
-| M1-4.4 | Workers cannot widen scope or destination. Missing capability evidence leaves the mode unavailable. |
+| M1-4.2 | A separate M0 writer cannot bypass the team's reservation. A dependent runs only after the recorded checkpoint includes its predecessors.                     |
+| M1-4.3 | Concurrent ticks, cancellation and restart do not duplicate a child start. Unknown ownership holds resources and pauses (M1-A06).                             |
+| M1-4.4 | Workers cannot widen scope or destination. Missing capability evidence leaves the mode unavailable.                                                           |
 
 **Handoff.** Provide scheduler traces, process and filesystem evidence for enabled modes, and the checkpoint contract tests shared with M1-5. [M1 technical specification](../technical-specification.md)

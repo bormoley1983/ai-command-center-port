@@ -508,3 +508,142 @@ describe('retention preview — API (F5-5 slice 3)', () => {
     await server.close();
   });
 });
+
+describe('retention deletion — API (F5-5 slice 4)', () => {
+  it('requires a session (401 without one)', async () => {
+    const server = await buildServer(app);
+    const projectId = register();
+    const res = (await server.inject({
+      method: 'POST',
+      url: `/api/v1/projects/${projectId}/retention/delete`,
+      payload: { token: 'x:y' },
+      headers: mutationHeaders(new Map(), 'del-key-1'),
+    })) as InjectResult;
+    expect(res.statusCode).toBe(401);
+    await server.close();
+  });
+
+  it('requires the CSRF pair (403 with a session but no token)', async () => {
+    const server = await buildServer(app);
+    const jar = await signIn(server);
+    const projectId = register();
+    const res = (await server.inject({
+      method: 'POST',
+      url: `/api/v1/projects/${projectId}/retention/delete`,
+      payload: { token: 'x:y' },
+      headers: headersWith(jar, { 'idempotency-key': 'del-csrf' }),
+    })) as InjectResult;
+    expect(res.statusCode).toBe(403);
+    await server.close();
+  });
+
+  it('commits the confirmed deletion end-to-end (preview token -> delete) with an idempotent replay', async () => {
+    const server = await buildServer(app);
+    const jar = await signIn(server);
+    const projectId = register();
+    const runId = seedRun(projectId, 'accepted');
+    app
+      .statement(
+        'INSERT INTO events (event_id, type, version, occurred_at, actor, payload, run_id) VALUES (?, ?, 1, ?, ?, ?, ?)',
+      )
+      .run(`evt-del-${runId}`, 'run.transitioned', NOW().toISOString(), 'test', '{}', runId);
+    // The confirmation comes from the authenticated preview (end-to-end).
+    const preview = (await server.inject({
+      method: 'GET',
+      url: `/api/v1/projects/${projectId}/retention/preview`,
+      headers: headersWith(jar),
+    })) as InjectResult;
+    expect(preview.statusCode).toBe(200);
+    const token = (preview.json().preview as { token: string }).token;
+
+    const del = (await server.inject({
+      method: 'POST',
+      url: `/api/v1/projects/${projectId}/retention/delete`,
+      payload: { token },
+      headers: mutationHeaders(jar, 'del-key-main'),
+    })) as InjectResult;
+    expect(del.statusCode).toBe(200);
+    const body = del.json() as {
+      deletion: { deletedRuns: number[]; cleanupIntentId: number };
+      duplicate: boolean;
+    };
+    expect(body.duplicate).toBe(false);
+    expect(body.deletion.deletedRuns).toEqual([runId]);
+    expect(body.deletion.cleanupIntentId).toBeGreaterThan(0);
+
+    // Replay with the same idempotency key: the stored result, no double-delete.
+    const replay = (await server.inject({
+      method: 'POST',
+      url: `/api/v1/projects/${projectId}/retention/delete`,
+      payload: { token },
+      headers: mutationHeaders(jar, 'del-key-main'),
+    })) as InjectResult;
+    expect(replay.statusCode).toBe(200);
+    expect((replay.json() as { duplicate: boolean }).duplicate).toBe(true);
+    expect(rowCount('retention_cleanup_intents')).toBe(1);
+    expect(rowCount('runs')).toBe(0);
+    await server.close();
+  });
+
+  it('rejects a stale/malformed token (409/400) and an unknown project (404)', async () => {
+    const server = await buildServer(app);
+    const jar = await signIn(server);
+    const projectId = register();
+    const runId = seedRun(projectId, 'accepted');
+    app
+      .statement(
+        'INSERT INTO events (event_id, type, version, occurred_at, actor, payload, run_id) VALUES (?, ?, 1, ?, ?, ?, ?)',
+      )
+      .run(`evt-stale-${runId}`, 'run.transitioned', NOW().toISOString(), 'test', '{}', runId);
+    const preview = (await server.inject({
+      method: 'GET',
+      url: `/api/v1/projects/${projectId}/retention/preview`,
+      headers: headersWith(jar),
+    })) as InjectResult;
+    const token = (preview.json().preview as { token: string }).token;
+    // Concurrent activity invalidates the confirmation.
+    app
+      .statement(
+        'INSERT INTO events (event_id, type, version, occurred_at, actor, payload, run_id) VALUES (?, ?, 1, ?, ?, ?, ?)',
+      )
+      .run(`evt-stale2-${runId}`, 'run.transitioned', NOW().toISOString(), 'test', '{}', runId);
+    const stale = (await server.inject({
+      method: 'POST',
+      url: `/api/v1/projects/${projectId}/retention/delete`,
+      payload: { token },
+      headers: mutationHeaders(jar, 'del-stale'),
+    })) as InjectResult;
+    expect(stale.statusCode).toBe(409);
+    const malformed = (await server.inject({
+      method: 'POST',
+      url: `/api/v1/projects/${projectId}/retention/delete`,
+      payload: { token: 'not-a-token' },
+      headers: mutationHeaders(jar, 'del-malformed'),
+    })) as InjectResult;
+    expect(malformed.statusCode).toBe(400);
+    const unknown = (await server.inject({
+      method: 'POST',
+      url: '/api/v1/projects/999999/retention/delete',
+      payload: { token },
+      headers: mutationHeaders(jar, 'del-unknown'),
+    })) as InjectResult;
+    expect(unknown.statusCode).toBe(404);
+    expect(rowCount('runs')).toBe(1); // nothing deleted
+    expect(rowCount('retention_cleanup_intents')).toBe(0);
+    await server.close();
+  });
+
+  it('rejects a missing token field (schema 400)', async () => {
+    const server = await buildServer(app);
+    const jar = await signIn(server);
+    const projectId = register();
+    const res = (await server.inject({
+      method: 'POST',
+      url: `/api/v1/projects/${projectId}/retention/delete`,
+      payload: {},
+      headers: mutationHeaders(jar, 'del-missing'),
+    })) as InjectResult;
+    expect(res.statusCode).toBe(400);
+    await server.close();
+  });
+});
