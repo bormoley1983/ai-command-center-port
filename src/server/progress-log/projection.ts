@@ -2,19 +2,24 @@
  * F5-6 slice 2 — the progress-log projection (ADR 0011).
  *
  * buildProgressLog reads the AUTHORITATIVE database state (the project
- * revision + its runs' events + retention events) and produces the allowlist
- * log content. Sanitization is BY CONSTRUCTION: summaries are built only from
- * the event type, the run id, and (for transitions) short validated state
- * labels — the raw payload is never projected, so secrets / full transcripts
- * / model-controlled text cannot reach the log.
+ * revision + its runs' events + the project's retention events) and produces
+ * the allowlist log content. Sanitization is BY CONSTRUCTION: summaries are
+ * built only from the event type, the run id, and run-state labels validated
+ * against the CLOSED run-state vocabulary (isRunState) — the raw payload is
+ * never projected, and a token-like or model-controlled identifier that is
+ * not a run state can never reach the log through from/to.
  *
- * publishProgressLog writes the whole-file projection to the project root as
- * an atomic, identity-verified replacement (safe-write.ts), SERIALIZED per
+ * publishProgressLog validates the registered canonical root (refusing an
+ * already-redirected root) and reuses the F4 target guard for the log entry
+ * (refusing a redirected final entry), then writes the whole-file projection
+ * as an atomic, identity-verified replacement (safe-write.ts), SERIALIZED per
  * project (an in-process per-project lock — the service is single-process).
  */
-import { realpathSync } from 'node:fs';
+import { lstatSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
 import type { AppDatabase } from '../db/database.js';
+import { createPathGuard, resolveToolPath } from '../workspace/path-guard.js';
+import { isRunState } from '../runs/lifecycle.js';
 import {
   ProgressLogError,
   LOG_FILE_NAME,
@@ -32,6 +37,9 @@ import {
   type SafeWriteOptions,
 } from './safe-write.js';
 
+export { ProgressLogError };
+export type { ProgressLogEntry };
+
 /** Event types mapped to each log entry kind (allowlist). */
 const RUN_TRANSITION_TYPES = new Set(['run.transitioned']);
 const RETENTION_TYPES = new Set(['retention.deletion_started', 'retention.deletion_completed']);
@@ -46,23 +54,16 @@ const TASK_EVENT_TYPES = new Set([
   'review.recorded',
 ]);
 
-/** Cap a state label so a long transcript cannot ride a transition summary. */
-const MAX_LABEL = 64;
-
-function safeLabel(value: unknown): string | null {
+/**
+ * A transition label is projected ONLY when it is a member of the CLOSED
+ * run-state vocabulary — a short arbitrary string (a token-like secret or a
+ * model-controlled identifier) is NOT a run state and is never projected.
+ */
+function safeStateLabel(value: unknown): string | null {
   if (typeof value !== 'string') {
     return null;
   }
-  const trimmed = value.trim();
-  if (trimmed.length === 0 || trimmed.length > MAX_LABEL) {
-    return null;
-  }
-  // Only short identifier-like labels are projected (no whitespace runs, no
-  // control characters) — a transcript or model sentence is rejected.
-  if (!/^[A-Za-z0-9_.:-]+$/.test(trimmed)) {
-    return null;
-  }
-  return trimmed;
+  return isRunState(value) ? value : null;
 }
 
 interface EventRow {
@@ -97,8 +98,9 @@ function summarize(type: string, kind: ProgressLogEntryKind, payloadText: string
     payload = {};
   }
   if (kind === 'run_transition') {
-    const from = safeLabel(payload['from']);
-    const to = safeLabel(payload['to']);
+    // Project ONLY closed-vocabulary run-state labels (never raw payload).
+    const from = safeStateLabel(payload['from']);
+    const to = safeStateLabel(payload['to']);
     if (from !== null && to !== null) {
       return `${type}: ${from} -> ${to}`;
     }
@@ -109,13 +111,34 @@ function summarize(type: string, kind: ProgressLogEntryKind, payloadText: string
   return type;
 }
 
+/** The retention events belonging to THIS project (validated projectId). */
+function retentionEventsForProject(db: AppDatabase, projectId: number): EventRow[] {
+  const rows = db
+    .statement(
+      "SELECT seq, type, occurred_at, payload, run_id FROM events WHERE run_id IS NULL AND type IN ('retention.deletion_started', 'retention.deletion_completed') ORDER BY seq",
+    )
+    .all() as EventRow[];
+  // Scope to the project using the validated authoritative metadata (the
+  // emitter-stored payload.projectId) — a project never sees another
+  // project's retention activity.
+  return rows.filter((row) => {
+    try {
+      const parsed: unknown = JSON.parse(row.payload);
+      if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        return false;
+      }
+      const pid = (parsed as { projectId?: unknown }).projectId;
+      return typeof pid === 'number' && pid === projectId;
+    } catch {
+      return false;
+    }
+  });
+}
+
 /**
  * Build the projection content (header + allowlist entries) from the
  * authoritative database state. Pure read — no filesystem access.
  */
-export { ProgressLogError };
-export type { ProgressLogEntry };
-
 export function buildProgressLog(db: AppDatabase, projectId: number): BuildProgressLogResult {
   const projectRow = db.statement('SELECT revision FROM projects WHERE id = ?').get(projectId) as
     { revision: number } | undefined;
@@ -129,7 +152,7 @@ export function buildProgressLog(db: AppDatabase, projectId: number): BuildProgr
   }[];
   const runIds = runRows.map((r) => r.id);
 
-  // The project's runs' events + the retention events (run_id NULL).
+  // The project's runs' events (run-scoped) + the project's retention events.
   const placeholders = runIds.map(() => '?').join(',');
   const eventRows: EventRow[] =
     runIds.length > 0
@@ -139,11 +162,7 @@ export function buildProgressLog(db: AppDatabase, projectId: number): BuildProgr
           )
           .all(...runIds) as EventRow[])
       : [];
-  const retentionRows = db
-    .statement(
-      "SELECT seq, type, occurred_at, payload, run_id FROM events WHERE run_id IS NULL AND type IN ('retention.deletion_started', 'retention.deletion_completed') ORDER BY seq",
-    )
-    .all() as EventRow[];
+  const retentionRows = retentionEventsForProject(db, projectId);
 
   const entries: ProgressLogEntry[] = [];
   let seq = 0;
@@ -197,8 +216,13 @@ function withProjectLock<T>(projectId: number, fn: () => Promise<T> | T): Promis
 
 /**
  * Publish the whole-file projection to `<project root>/.ai-progress.log` as
- * an atomic, identity-verified replacement, serialized per project. Surfaces
- * a typed ProgressLogError on any failure (never silent).
+ * an atomic, identity-verified replacement, serialized per project.
+ *
+ * Validation (ADR 0011 §6): the REGISTERED canonical root is validated
+ * BEFORE pinning — an already-redirected (symlink) registered root is
+ * REFUSED, and the F4 target guard refuses a redirected final log entry
+ * (rather than replacing it). Surfaces a typed ProgressLogError on any
+ * failure (never silent).
  */
 export function publishProgressLog(
   db: AppDatabase,
@@ -212,18 +236,59 @@ export function publishProgressLog(
     if (projectRow === undefined) {
       throw new ProgressLogError('project-not-found', `project ${String(projectId)} not found`);
     }
-    // Resolve + pin the root identity (fail closed if the root is missing).
-    let canonicalRoot: string;
+    const rootPath = projectRow.root_path;
+
+    // Validate the REGISTERED root before pinning: it must be a real
+    // directory and its own canonical form (not an already-redirected entry).
+    let rootStat;
     try {
-      canonicalRoot = realpathSync(projectRow.root_path);
+      rootStat = lstatSync(rootPath);
     } catch (err) {
-      throw new ProgressLogError('root-not-found', `project root is not accessible`, {
+      throw new ProgressLogError('root-not-found', 'project root is not accessible', {
         cause: err,
       });
     }
-    const facts = pinDirectoryIdentity(canonicalRoot);
+    // root_path is stored as its realpath identity (registration canonicalizes),
+    // so the registered root must BE its own canonical form: a symlink/junction
+    // redirect resolves elsewhere and is REFUSED (never accepted-and-repinned).
+    // realpath catches BOTH POSIX symlinks and Windows junctions cross-platform
+    // (a junction does not flag under lstat.isSymbolicLink), so this single
+    // check precedes the isDirectory check.
+    const realRoot = realpathSync(rootPath);
+    if (realRoot !== rootPath) {
+      throw new ProgressLogError(
+        'redirected-root',
+        'the registered project root resolves to a different path — refusing',
+      );
+    }
+    if (!rootStat.isDirectory()) {
+      throw new ProgressLogError(
+        'root-not-found',
+        'the registered project root is not a directory',
+      );
+    }
+    const canonicalRoot = realRoot;
 
-    // Build the projection (header + entries + a replacement marker).
+    // Reuse the F4 guard for the TARGET check: a redirected (symlink) final
+    // log entry is REFUSED, not replaced.
+    const guard = createPathGuard(rootPath);
+    const resolved = resolveToolPath(guard, LOG_FILE_NAME, { mustExist: false });
+    if (!resolved.ok) {
+      throw new ProgressLogError('target-refused', `log target refused: ${resolved.detail}`);
+    }
+    // A redirected (symlink) final log entry is REFUSED, not replaced.
+    if (resolved.exists) {
+      const targetStat = lstatSync(resolved.absPath);
+      if (targetStat.isSymbolicLink()) {
+        throw new ProgressLogError(
+          'redirected-target',
+          'the log entry is a symlink redirect — refusing to replace it',
+        );
+      }
+    }
+
+    // Pin the root directory identity and build the projection.
+    const facts = pinDirectoryIdentity(canonicalRoot);
     const built = buildProgressLog(db, projectId);
     const replacement: ProgressLogEntry = {
       seq: built.entries.length + 1,

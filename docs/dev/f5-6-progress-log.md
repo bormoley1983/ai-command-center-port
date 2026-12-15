@@ -52,11 +52,35 @@ and recoverable; database history remains authoritative.
    - **types.ts**: the log types + the typed `ProgressLogError`.
      Tests (TDD red-first): tests/unit/progress-log.test.ts +
      tests/integration/progress-log.test.ts +
-     tests/unit/progress-log-coverage.test.ts (sanitization, replacement,
-     serialization, swap races, Git/non-Git exclusion, layout refusals, typed
-     errors). Gates: typecheck 0; lint 0; format clean; build OK; coverage
-     all 131 production modules ≥90% line+branch (2037 passed | 1 skipped,
-     98/98 files); e2e 60/60 x 3 engines.
+     tests/unit/progress-log-coverage.test.ts +
+     tests/unit/progress-log-exclude-failures.test.ts (sanitization,
+     replacement, serialization, swap races, pre-existing-temp refusal,
+     Git/non-Git exclusion, layout refusals, surfaced filesystem failures,
+     typed errors). Gates: typecheck 0; lint 0; format clean; build OK;
+     coverage all 131 production modules ≥90% line+branch (2051 passed |
+     1 skipped, 99/99 files); e2e 60/60 x 3 engines.
+     ROUND-1 REMEDIATION (request 665262fb, 4×P1 + 1×P2 — resolved, ADR
+     0011 §6 updated): (P1 safe-write) exclusive `wx` temp creation with a
+     UNIQUE name + write-through-the-fd + OWNERSHIP-SAFE cleanup (unlink only
+     when the temp's dev+ino still matches creation) + re-verification after
+     the rename hook — a pre-existing/linked temp entry is never written
+     through and its target untouched; the residual pathname-rename window is
+     documented as the actual guarantee (enablement stays gated, §7).
+     (P1 projection trust anchor) the registered canonical root is validated
+     before pinning (realpath must equal the registered root — a redirected
+     root is refused) and the F4 target guard refuses a redirected final log
+     entry. (P1 exclude identity) metadata traversal/reads/writes are anchored
+     to verified identities (root + .git + info realpath-checked + pinned);
+     ONLY confirmed absence (ENOENT) is missing — permission/read failures are
+     SURFACED (root-unreadable / git-metadata-unreadable / info-unreadable /
+     info-create-failed / exclude-read-failed) and an unreadable existing rule
+     set is never replaced. (P1 sanitization) transition labels project ONLY
+     the closed run-state vocabulary (isRunState) — a token-like or
+     model-controlled identifier is not a run state and never reaches the log.
+     (P2 retention scoping) retention events are scoped to the project via the
+     validated emitter-stored payload.projectId (a project never sees another
+     project's retention activity). POSIX-only isSymbolicLink branches were
+     replaced with cross-platform realpath checks.
 3. **Integrate projection lifecycle and failure recovery** — PENDING.
 4. **Acceptance, platform evidence and independent review** — PENDING.
 

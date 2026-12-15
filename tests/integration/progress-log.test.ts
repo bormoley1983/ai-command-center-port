@@ -24,7 +24,7 @@ import { join } from 'node:path';
 import { openDatabase } from '../../src/server/db/database.js';
 import { runMigrations } from '../../src/server/db/migrations.js';
 import { allMigrations } from '../../src/server/db/migrations-baseline.js';
-import { publishProgressLog } from '../../src/server/progress-log/projection.js';
+import { publishProgressLog, buildProgressLog } from '../../src/server/progress-log/projection.js';
 import { ensureGitExclude } from '../../src/server/progress-log/exclude.js';
 
 let dir: string;
@@ -182,6 +182,74 @@ describe('publishProgressLog — end-to-end over a real database', () => {
     expect(lines[0].kind).toBe('header');
     expect(lines.some((l) => l.kind === 'run_transition' && l.run_id === run.id)).toBe(true);
     expect(result.path).toBe(logPath);
+  });
+
+  it('REFUSES a root redirected before the call (junction/symlink resolves elsewhere)', async () => {
+    const realDir = join(dir, 'real-root');
+    mkdirSync(realDir);
+    const linkPath = join(dir, 'link-root');
+    symlinkSync(realDir, linkPath, process.platform === 'win32' ? 'junction' : 'dir');
+    const projectId = seedProject(linkPath); // root_path is a redirect.
+    await expect(publishProgressLog(db, projectId)).rejects.toMatchObject({
+      code: 'redirected-root',
+    });
+    // Nothing was written into the redirect target.
+    expect(existsSync(join(realDir, '.ai-progress.log'))).toBe(false);
+  });
+
+  it('REFUSES a redirected final log entry (symlink; POSIX/privileged)', async () => {
+    const root = join(dir, 'proj');
+    mkdirSync(root);
+    const outside = join(dir, 'outside-log');
+    writeFileSync(outside, 'PRECIOUS');
+    // A file symlink needs privilege on Windows — skip where unavailable.
+    try {
+      symlinkSync(outside, join(root, '.ai-progress.log'), 'file');
+    } catch {
+      return; // covered on POSIX CI.
+    }
+    const projectId = seedProject(root);
+    await expect(publishProgressLog(db, projectId)).rejects.toMatchObject({
+      code: 'redirected-target',
+    });
+    expect(readFileSync(outside, 'utf-8')).toBe('PRECIOUS'); // the target is untouched.
+  });
+
+  it('scopes retention events to the project (two projects, both retention event kinds)', async () => {
+    const rootA = join(dir, 'projA');
+    mkdirSync(rootA);
+    const rootB = join(dir, 'projB');
+    mkdirSync(rootB);
+    const projA = seedProject(rootA);
+    const projB = seedProject(rootB);
+    const addRetention = (pid: number, type: string, extra: Record<string, unknown>): void => {
+      db.statement(
+        'INSERT INTO events (event_id, type, version, occurred_at, actor, payload, run_id) VALUES (?, ?, 1, ?, ?, ?, NULL)',
+      ).run(
+        `evt-ret-${pid}-${type}-${Math.random().toString(36).slice(2)}`,
+        type,
+        new Date().toISOString(),
+        'test',
+        JSON.stringify({ projectId: pid, ...extra }),
+      );
+    };
+    // Both retention event kinds for BOTH projects.
+    addRetention(projA, 'retention.deletion_started', { token: 'tokA' });
+    addRetention(projA, 'retention.deletion_completed', { cleanupIntentId: 1 });
+    addRetention(projB, 'retention.deletion_started', { token: 'tokB' });
+    addRetention(projB, 'retention.deletion_completed', { cleanupIntentId: 2 });
+
+    const builtA = buildProgressLog(db, projA);
+    const retentionA = builtA.entries.filter((e) => e.kind === 'retention_event');
+    // Project A sees ONLY its own two retention events (not B's).
+    expect(retentionA.length).toBe(2);
+    const builtB = buildProgressLog(db, projB);
+    const retentionB = builtB.entries.filter((e) => e.kind === 'retention_event');
+    expect(retentionB.length).toBe(2);
+    // A's projection carries no trace of B's activity.
+    const serializedA = JSON.stringify(builtA);
+    expect(serializedA).not.toContain('tokB');
+    expect(serializedA).not.toContain('"cleanupIntentId":2');
   });
 
   it('project-level swap race: a root redirected after verification fails closed, nothing outside', async () => {

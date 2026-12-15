@@ -151,15 +151,35 @@ authoritative; this log is a projection", format_version }`.
   and EACH filesystem operation (temp creation, replacement), and assert
   that NO write lands outside the verified directory.
   - **Implemented equivalent (slice 2)**: Node's fs is pathname-based for
-    create/rename, so the demonstrated equivalent is: the root identity
-    (dev+ino) is pinned at resolve time and RE-VERIFIED via lstat at every
-    stage (before temp, after the test hook, after temp, before rename,
-    after rename) — a symlink/junction swap or a replaced directory changes
-    the lstat identity and FAILS CLOSED; the replacement is an atomic
-    sibling-temp + rename; any failure cleans up the temp and surfaces a
-    typed error. (`src/server/progress-log/safe-write.ts`; the deterministic
-    swap-race tests are in tests/unit/progress-log.test.ts +
-    tests/integration/progress-log.test.ts.)
+    create/rename (no openat), so the demonstrated equivalent is:
+    - the root identity (dev+ino) is PINNED at resolve time and RE-VERIFIED
+      via lstat at EVERY stage (before temp, after the test hook, after
+      temp, before rename, after rename, and again after the rename hook) —
+      a symlink/junction swap or a replaced directory changes the lstat
+      identity and FAILS CLOSED;
+    - the temp is created EXCLUSIVELY (`wx` = O_CREAT|O_EXCL) with a UNIQUE
+      name, so a pre-existing (possibly linked) temp entry can never be
+      written THROUGH — the exclusive open fails closed instead, and the
+      pre-existing entry is never modified or deleted;
+    - the content is written THROUGH the opened file descriptor (not a
+      pathname re-resolution);
+    - cleanup is OWNERSHIP-SAFE: the temp is unlinked only when its current
+      dev+ino still matches the identity captured at creation (a swapped-in
+      entry is never deleted);
+    - the replacement is an ATOMIC sibling-temp + rename.
+    - **RESIDUAL LIMIT (the actual guarantee)**: the rename itself is
+      pathname-based, so a directory swap in the window between the final
+      pre-rename verification and the rename syscall is NOT undoable by
+      post-operation detection. This mechanism therefore does NOT claim a
+      zero-window TOCTOU guarantee; runtime ENABLEMENT stays gated on
+      platform-specific F5-6 mutation evidence (§7 — "unsupported writes
+      disabled" until that evidence is recorded). Publication ALSO validates
+      the registered canonical root (refusing an already-redirected root) and
+      reuses the F4 target guard (refusing a redirected final log entry).
+      (`src/server/progress-log/safe-write.ts` + `projection.ts`; the
+      deterministic swap-race + pre-existing-temp tests are in
+      tests/unit/progress-log.test.ts + tests/unit/progress-log-coverage.test.ts
+      - tests/integration/progress-log.test.ts.)
 - **Git exclusion — a narrowly scoped service operation**: the reused
   guard REFUSES `.git` under `DEFAULT_EXCLUSIONS`
   (`path-guard.ts` protected-component refusal), so writing the local

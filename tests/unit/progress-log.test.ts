@@ -108,13 +108,15 @@ describe('buildProgressLog — allowlist fields + sanitization', () => {
     mkdirSync(root);
     const projectId = seedProject(root);
     const runId = seedRun(projectId, 'proposed');
-    addEvent(runId, 'run.transitioned', { from: 'proposed', to: 'accepted' });
+    // 'draft' and 'planning' are members of the CLOSED run-state vocabulary
+    // (RUN_STATES) — the only labels the projection may carry.
+    addEvent(runId, 'run.transitioned', { from: 'draft', to: 'planning' });
     const built = buildProgressLog(db, projectId);
     const transition = built.entries.find((e: ProgressLogEntry) => e.kind === 'run_transition');
     expect(transition).toBeDefined();
     expect(transition!.run_id).toBe(runId);
-    expect(transition!.summary).toContain('proposed');
-    expect(transition!.summary).toContain('accepted');
+    expect(transition!.summary).toContain('draft');
+    expect(transition!.summary).toContain('planning');
     // Allowlist: only the defined fields exist on an entry.
     const keys = Object.keys(transition!).sort();
     expect(keys).toEqual(['kind', 'projection_revision', 'run_id', 'seq', 'summary', 'ts']);

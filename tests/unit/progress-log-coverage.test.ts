@@ -34,6 +34,14 @@ import {
 } from '../../src/server/progress-log/safe-write.js';
 import { ensureGitExclude } from '../../src/server/progress-log/exclude.js';
 
+// Deterministic temp name for the pre-existing-temp regression (the unique
+// name is otherwise unpredictable; the EXCLUSIVE 'wx' open is what fails
+// closed on a pre-existing entry).
+vi.mock('node:crypto', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:crypto')>();
+  return { ...actual, randomUUID: (): string => 'fixed-test-uuid' };
+});
+
 let dir: string;
 let db: ReturnType<typeof openDatabase>;
 
@@ -107,6 +115,54 @@ describe('safe-write.ts — fail-closed identity + write paths', () => {
     }
     expect(threw).toBeInstanceOf(ProgressLogError);
     expect((threw as ProgressLogError).code).toBe('write-failed');
+  });
+
+  it('REFUSES to write through a pre-existing temp entry (exclusive open; entry + target untouched)', () => {
+    const root = join(dir, 'proj');
+    mkdirSync(root);
+    const facts = pinDirectoryIdentity(root);
+    // Pre-create the (deterministic) temp entry. The exclusive 'wx' open must
+    // fail closed instead of writing through it; ownership-safe cleanup leaves
+    // the pre-existing entry untouched, and the target is never written.
+    const tempPath = join(root, 'target.log.fixed-test-uuid.tmp');
+    writeFileSync(tempPath, 'PRE-EXISTING');
+    let threw: unknown;
+    try {
+      safeWriteFileVerified(root, facts, 'target.log', 'NEW CONTENT');
+    } catch (err) {
+      threw = err;
+    }
+    expect(threw).toBeInstanceOf(ProgressLogError);
+    expect((threw as ProgressLogError).code).toBe('write-failed');
+    expect(existsSync(join(root, 'target.log'))).toBe(false);
+    expect(readFileSync(tempPath, 'utf-8')).toBe('PRE-EXISTING');
+  });
+
+  it('refuses to write THROUGH a pre-existing LINKED temp entry (symlink; POSIX/privileged)', () => {
+    // A file symlink needs privilege on Windows — skip where unavailable
+    // (the O_EXCL semantics refuse any existing entry; covered on POSIX CI).
+    const root = join(dir, 'proj');
+    mkdirSync(root);
+    const outside = join(dir, 'outside-target');
+    writeFileSync(outside, 'PRECIOUS');
+    const tempPath = join(root, 'target.log.fixed-test-uuid.tmp');
+    try {
+      symlinkSync(outside, tempPath, 'file');
+    } catch {
+      return; // file symlinks unavailable on this platform — covered on POSIX.
+    }
+    const facts = pinDirectoryIdentity(root);
+    let threw: unknown;
+    try {
+      safeWriteFileVerified(root, facts, 'target.log', 'NEW CONTENT');
+    } catch (err) {
+      threw = err;
+    }
+    expect(threw).toBeInstanceOf(ProgressLogError);
+    expect((threw as ProgressLogError).code).toBe('write-failed');
+    expect(existsSync(join(root, 'target.log'))).toBe(false);
+    expect(readFileSync(outside, 'utf-8')).toBe('PRECIOUS'); // the link target is untouched.
+    expect(existsSync(tempPath)).toBe(true); // the linked entry is NOT deleted.
   });
 
   it('surfaces write-failed + cleans up when the rename cannot complete', () => {
@@ -371,5 +427,54 @@ describe('exclude.ts — typed errors + Git layout refusals', () => {
     expect(result.status).toBe('written');
     const exclude = readFileSync(join(root, '.git', 'info', 'exclude'), 'utf-8');
     expect(exclude).toBe('existing-entry\n.ai-progress.log\n');
+  });
+});
+
+describe('ensureGitExclude — layout refusals (cross-platform)', () => {
+  it('throws root-not-found when the registered root is a file', () => {
+    const rootFile = join(dir, 'a-file');
+    writeFileSync(rootFile, 'not a dir');
+    const projectId = seedProject(rootFile);
+    let threw: unknown;
+    try {
+      ensureGitExclude(db, projectId, '.ai-progress.log');
+    } catch (err) {
+      threw = err;
+    }
+    expect(threw).toBeInstanceOf(ProgressLogError);
+    expect((threw as ProgressLogError).code).toBe('root-not-found');
+  });
+
+  it('REFUSES a .git that resolves outside the canonical root (junction)', () => {
+    const root = join(dir, 'proj');
+    mkdirSync(root);
+    const outsideGit = join(dir, 'outside-git');
+    mkdirSync(join(outsideGit, 'info'), { recursive: true });
+    // .git -> a directory OUTSIDE the root (junction on Windows, symlink on POSIX).
+    symlinkSync(outsideGit, join(root, '.git'), process.platform === 'win32' ? 'junction' : 'dir');
+    const projectId = seedProject(root, 1);
+    const result = ensureGitExclude(db, projectId, '.ai-progress.log');
+    expect(result.status).toBe('refused');
+    expect(result.reason).toBe('redirected-metadata');
+  });
+
+  it('REFUSES when the exclude path is a directory (unexpected-exclude-layout)', () => {
+    const root = join(dir, 'proj');
+    mkdirSync(join(root, '.git', 'info', 'exclude'), { recursive: true });
+    const projectId = seedProject(root, 1);
+    const result = ensureGitExclude(db, projectId, '.ai-progress.log');
+    expect(result.status).toBe('refused');
+    expect(result.reason).toBe('unexpected-exclude-layout');
+  });
+
+  it('REFUSES a redirected root (junction resolves elsewhere)', () => {
+    const realDir = join(dir, 'real-root');
+    mkdirSync(realDir);
+    const linkPath = join(dir, 'link-root');
+    symlinkSync(realDir, linkPath, process.platform === 'win32' ? 'junction' : 'dir');
+    const projectId = seedProject(linkPath, 1);
+    const result = ensureGitExclude(db, projectId, '.ai-progress.log');
+    expect(result.status).toBe('refused');
+    expect(result.reason).toBe('redirected-root');
   });
 });
