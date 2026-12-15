@@ -58,11 +58,14 @@ Full detail in ADR 0011 §2. Summary:
 - **F5-5 emitted event contracts**: `retention.deletion_started` +
   `retention.deletion_completed` registered in `src/server/board/events.ts`
   (ADR 0010 §8.6) — eligible projection entry kinds (metadata only).
-- **Platform support**: Windows — containment PROVEN locally (the F4/F5
-  gate history ran on this host; the path-guard suite passes here).
-  Linux/macOS — mechanism exists (ci.yml matrix + adaptive tests) but no
-  recorded green evidence for the current head at record time (check-runs
-  pending / API unreachable) — BLOCKED per ADR 0011 §7 until recorded.
+- **Platform support**: Windows — the F4 path-guard RESOLVER evidence is
+  VERIFIED locally (the F4/F5 gate history ran on this host; the
+  path-guard suite passes here) — prerequisite evidence for building on
+  the guard. Linux/macOS — mechanism exists (ci.yml matrix + adaptive
+  tests) but no recorded green run for the current head at record time
+  (check-runs pending / API unreachable). Per ADR 0011 §7, enablement is
+  gated on platform-specific F5-6 MUTATION evidence — the projection is
+  DISABLED on EVERY platform until that evidence is recorded (slice 4).
 
 ## Slice 1 — log contract defined (ADR 0011)
 

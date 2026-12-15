@@ -56,13 +56,15 @@ evidence. Material changes to the contract extend this ADR first.
   `src/server/board/events.ts` (ADR 0010 §8.6 vocabulary). They are
   eligible projection entry kinds (metadata — ids/counts — never deleted
   content).
-- **Platform support** — Windows: containment PROVEN locally (the whole
-  F4/F5 gate history ran on this Windows host; the path-guard suite passes
-  here). Linux/macOS: the mechanism exists (ci.yml matrix runs the full
-  suite incl. the adaptive path-guard tests) but NO recorded green evidence
-  for the current head existed at record time (check-runs pending / API
-  unreachable) — per the dispatch rule, platforms with unproven containment
-  are BLOCKED (§7).
+- **Platform support** — Windows: the F4 path-guard RESOLVER evidence is
+  VERIFIED locally (the whole F4/F5 gate history ran on this Windows host;
+  the path-guard suite passes here) — recorded as PREREQUISITE evidence
+  for building on the guard. Linux/macOS: the mechanism exists (ci.yml
+  matrix runs the full suite incl. the adaptive path-guard tests) but no
+  recorded green run for the current head existed at record time (check-
+  runs pending / API unreachable). Per §7, enablement is gated on
+  platform-specific F5-6 MUTATION evidence — the projection is DISABLED
+  on EVERY platform until that evidence is recorded (slice 4).
 
 ## 3. Log location, format, and fields
 
@@ -243,5 +245,7 @@ the task record.
 - "Record material decisions" → §8 (this ADR).
 - "Create docs/dev/f5-6-progress-log.md with acceptance mapping" → the
   task record.
-- "Block any platform whose containment behavior is unproven" → §7
-  (Windows enabled; Linux/macOS blocked pending recorded evidence).
+- "Block any platform whose containment behavior is unproven" → §7:
+  enablement gated on platform-specific F5-6 MUTATION evidence; the
+  Windows F4 resolver evidence is recorded as prerequisite evidence; all
+  platforms are DISABLED pending that evidence (slice 4 records it).
