@@ -37,6 +37,7 @@ import { SESSION_COOKIE_NAME, verifySession, type SessionDeps } from '../auth/se
 import { requireSession } from './auth.js';
 import { runIdempotent } from '../board/idempotency.js';
 import { getProjectRetention, updateProjectRetention } from '../retention/settings.js';
+import { previewProjectRetention } from '../retention/preview.js';
 import { readEvents } from '../board/events.js';
 import {
   createCard,
@@ -251,6 +252,20 @@ export async function boardRoutes(
     const id = parseIdParam(request.params.id);
     return { retention: getProjectRetention(db, id) };
   });
+
+  // --- GET /api/v1/projects/:id/retention/preview (F5-5 slice 3) --------
+  // Read-only deletion preview (ADR 0010 §7b): the eligible terminal
+  // scope, affected categories, excluded unresolved operations/recovery
+  // artifacts with reasons, and the confirmation token bound to the
+  // scope + current evidence. Session guard only — reads need no CSRF.
+  server.get<IdParams>(
+    '/api/v1/projects/:id/retention/preview',
+    { preHandler: guard },
+    async (request) => {
+      const id = parseIdParam(request.params.id);
+      return { preview: previewProjectRetention(db, id) };
+    },
+  );
 
   // --- PUT /api/v1/projects/:id/retention (F5-5 slice 2) -----------------
   // Mutation: CSRF + idempotency like every board mutation. The mode

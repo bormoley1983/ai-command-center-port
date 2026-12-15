@@ -200,6 +200,59 @@ false` check, so the effective body contract is "limited to known
   evidence: marker v28 + the v28 entry in the migration suites' version
   lists; the inventory pin tracks the marker at v28.
 
+## 7b. Slice-3 implementation: the preview + confirmation binding
+
+- **Preview** (`src/server/retention/preview.ts`, route `GET
+/api/v1/projects/:id/retention/preview` — session guard, read-only):
+  computed inside ONE `withReadTransaction` (snapshot-coherent). Eligible
+  scope = the project's TERMINAL runs (`TERMINAL_RUN_STATES`: accepted /
+  failed / cancelled / rejected). Affected categories (deletable with the
+  terminal history): runs, events, run_decisions, run_questions,
+  plan_revisions, proposals, terminal reviewer_invocations + their
+  invocation_usage, settled/cancelled/expired retry schedules, resolved
+  flow issues, verification resources. Excluded categories (unresolved
+  operations + recovery artifacts, each with its ADR 0010 §4 reason):
+  in_progress_runs (non-terminal runs are never in scope),
+  unresolved_invocations (dispatched/cancelling/uncertain — the DB's own
+  partial-index set — hold the remote-settlement barrier),
+  pending_retry_schedules (scheduled/dispatched), open_flow_issues,
+  outage_chain_records (recovery evidence), reservations + operations
+  (command-safety records, reconciled by their owner), dispatch_bridge
+  (recovery artifacts).
+- **Confirmation binding**: the preview returns a token
+  `${issuedAt}:${sha256Hex}` over a canonical fingerprint of
+  {projectId, eligibleRunIds, inProgressRunIds, affected counts, excluded
+  counts, project-wide event count + max event seq, issuedAt}.
+  `verifyRetentionPreviewToken` recomputes the fingerprint from the
+  CURRENT state with the presented issuedAt bound INSIDE the hash (it
+  cannot be stretched) and rejects on ANY difference: concurrent new
+  activity, an eligibility change (new terminal run), a state change, or
+  an issuedAt older than `RETENTION_PREVIEW_TTL_SECONDS` (900s) — stale/expired are typed 409s, malformed tokens 400s, unknown projects 404s.
+  The LAST colon is the separator (ISO timestamps contain colons).
+  Slice 4's deletion executor consumes this at the destructive boundary;
+  this slice exposes the preview over HTTP and the verification as a
+  store function — delete execution stays gated.
+- **Material choices:** (1) the digest is a scope/evidence consistency
+  check, NOT authentication (a local single-user app; the session guard
+  is the authentication; the digest is recomputable by design). (2) The
+  project-wide event count + max seq (not just the eligible scope) enter
+  the fingerprint — concurrent activity on ANY run of the project
+  invalidates the preview (conservative; isolation from OTHER projects
+  is preserved). (3) Command-safety rows (reservations/operations) and
+  recovery artifacts (outage chains, dispatch bridge) are EXCLUDED from
+  the deletable scope even under terminal runs — they are reconciled by
+  their owners, not by history deletion. (4) The preview is strictly
+  read-only (one read transaction; no writes of any kind — proven by a
+  whole-database row-count comparison across two previews).
+- **Evidence:** tests/unit/retention-preview.test.ts (15 tests: scope +
+  categories, in-progress/unresolved exclusions with reasons, the
+  no-mutation guarantee, token verify/stale-on-activity/stale-on-
+  eligibility-change/stale-on-state-change/cross-project-stale/
+  cross-project-isolation/expiry/future-issuedAt/malformed/unknown-
+  project) + tests/integration/project-retention-routes.test.ts (5 API
+  tests: 401, shape, read-only over the API, 404, isolation). All
+  fixtures disposable (in-memory DB + temp dirs).
+
 ## 8. Material choices
 
 1. **Conversations/attachments recorded as ABSENT** — the spec names them,

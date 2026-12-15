@@ -48,12 +48,18 @@ recovery categories stay protected until the F6 contract exists.
    project isolation, authenticated access (401/403), idempotent replay.
    Delete execution remains gated (no deletion behavior reachable).
    Material choices recorded in ADR 0010 §7a.
-3. **Preview terminal-history scope and bind confirmation** — PENDING.
-   Authenticated read-only preview; affected categories + excluded
-   unresolved operations; confirmation bound to the previewed scope and
-   current evidence; test isolation, exclusions, no-mutation, stale
-   confirmation, concurrent activity, eligibility changes; disposable
-   fixtures only.
+3. **Preview terminal-history scope and bind confirmation** — DONE.
+   `GET /api/v1/projects/:id/retention/preview` (session guard, strictly
+   read-only — one read transaction, whole-DB row-count proof): eligible
+   TERMINAL scope + affected categories + excluded unresolved operations/
+   recovery artifacts with ADR 0010 §4 reasons. Confirmation token
+   `${issuedAt}:${sha256Hex}` bound to the scope + current evidence
+   (project-wide event count + max seq in the fingerprint — concurrent
+   activity, eligibility changes and state changes all invalidate;
+   900s TTL; verify = typed 409 stale/expired, 400 malformed, 404
+   unknown project). Slice 4 consumes the verification at the destructive
+   boundary — delete execution stays gated. Tests: 15 unit + 5 API, all
+   disposable fixtures. Material choices in ADR 0010 §7b.
 4. **Commit scoped deletion and record pending cleanup durably** — PENDING.
    Revalidate authorization/project/scope/staleness/unresolved protection
    at the destructive boundary; durable cleanup intent survives partial
@@ -89,6 +95,7 @@ recovery categories stay protected until the F6 contract exists.
 
 ## Resume point
 
-Slices 1–2 complete (slice 1 REVIEWER-APPROVED at 26b9415; slice 2
-implemented with tests and under Tech Lead review). Next: slice 3 (preview
-terminal-history scope + confirmation binding) once slice 2 is approved.
+Slices 1–3 complete (slice 1 REVIEWER-APPROVED at 26b9415; slice 2
+REVIEWER-APPROVED at aed6877; slice 3 implemented with tests and under
+Tech Lead review). Next: slice 4 (commit scoped deletion + durable cleanup
+intent) once slice 3 is approved.

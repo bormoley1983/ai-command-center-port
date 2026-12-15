@@ -82,6 +82,33 @@ function register(): number {
   return project.id;
 }
 
+let runSeq = 0;
+
+/** Disposable fixture: a card + a run in the given state for a project. */
+function seedRun(projectId: number, state: string): number {
+  runSeq += 1;
+  const cardId = Number(
+    app
+      .statement(
+        "INSERT INTO cards (project_id, title, status, created_at, updated_at) VALUES (?, ?, 'todo', ?, ?)",
+      )
+      .run(projectId, `api-card-${runSeq}`, NOW().toISOString(), NOW().toISOString())
+      .lastInsertRowid,
+  );
+  return Number(
+    app
+      .statement(
+        'INSERT INTO runs (card_id, project_id, goal, state, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)',
+      )
+      .run(cardId, projectId, `api-goal-${runSeq}`, state, NOW().toISOString(), NOW().toISOString())
+      .lastInsertRowid,
+  );
+}
+
+function rowCount(table: string): number {
+  return Number((app.statement(`SELECT COUNT(*) AS c FROM ${table}`).get() as { c: number }).c);
+}
+
 async function buildServer(database: AppDatabase): Promise<FastifyInstance> {
   const server = Fastify({ logger: false });
   await server.register(cookie, { secret: 'unit-test-cookie-signing-value' });
@@ -377,5 +404,107 @@ describe('retention settings — persistence across restart', () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe('retention preview — API (F5-5 slice 3)', () => {
+  it('requires a session (401 without one)', async () => {
+    const server = await buildServer(app);
+    const projectId = register();
+    const res = (await server.inject({
+      method: 'GET',
+      url: `/api/v1/projects/${projectId}/retention/preview`,
+    })) as InjectResult;
+    expect(res.statusCode).toBe(401);
+    await server.close();
+  });
+
+  it('returns the eligible scope, affected categories, exclusions and token (session only)', async () => {
+    const server = await buildServer(app);
+    const jar = await signIn(server);
+    const projectId = register();
+    const terminal = seedRun(projectId, 'accepted');
+    const inProgress = seedRun(projectId, 'reviewing');
+    const res = (await server.inject({
+      method: 'GET',
+      url: `/api/v1/projects/${projectId}/retention/preview`,
+      headers: headersWith(jar),
+    })) as InjectResult;
+    expect(res.statusCode).toBe(200);
+    const body = res.json().preview as {
+      projectId: number;
+      generatedAt: string;
+      token: string;
+      eligibleRuns: number[];
+      inProgressRuns: number[];
+      affected: Record<string, number>;
+      excluded: Array<{ category: string; count: number; reason: string }>;
+    };
+    expect(body.projectId).toBe(projectId);
+    expect(body.eligibleRuns).toEqual([terminal]);
+    expect(body.inProgressRuns).toEqual([inProgress]);
+    expect(body.affected['runs']).toBe(1);
+    expect(body.token).toContain(':');
+    expect(body.generatedAt).toBeTruthy();
+    const excluded = Object.fromEntries(body.excluded.map((e) => [e.category, e.count]));
+    expect(excluded['in_progress_runs']).toBe(1);
+    for (const entry of body.excluded) {
+      expect(entry.reason.length).toBeGreaterThan(0);
+    }
+    await server.close();
+  });
+
+  it('is read-only over the API (no row changes anywhere)', async () => {
+    const server = await buildServer(app);
+    const jar = await signIn(server);
+    const projectId = register();
+    const terminal = seedRun(projectId, 'accepted');
+    seedRun(projectId, 'reviewing');
+    const before = ['runs', 'cards', 'events', 'projects', 'idempotency_keys', 'app_meta'].map(
+      rowCount,
+    );
+    const res = (await server.inject({
+      method: 'GET',
+      url: `/api/v1/projects/${projectId}/retention/preview`,
+      headers: headersWith(jar),
+    })) as InjectResult;
+    expect(res.statusCode).toBe(200);
+    const after = ['runs', 'cards', 'events', 'projects', 'idempotency_keys', 'app_meta'].map(
+      rowCount,
+    );
+    expect(after).toEqual(before);
+    expect(terminal).toBeGreaterThan(0);
+    await server.close();
+  });
+
+  it('unknown projects are 404', async () => {
+    const server = await buildServer(app);
+    const jar = await signIn(server);
+    const res = (await server.inject({
+      method: 'GET',
+      url: '/api/v1/projects/999999/retention/preview',
+      headers: headersWith(jar),
+    })) as InjectResult;
+    expect(res.statusCode).toBe(404);
+    await server.close();
+  });
+
+  it("project isolation: another project's runs never appear in the preview", async () => {
+    const server = await buildServer(app);
+    const jar = await signIn(server);
+    const projectA = register();
+    const projectB = register();
+    const runA = seedRun(projectA, 'accepted');
+    seedRun(projectB, 'accepted');
+    const res = (await server.inject({
+      method: 'GET',
+      url: `/api/v1/projects/${projectA}/retention/preview`,
+      headers: headersWith(jar),
+    })) as InjectResult;
+    expect(res.statusCode).toBe(200);
+    const body = res.json().preview as { eligibleRuns: number[]; inProgressRuns: number[] };
+    expect(body.eligibleRuns).toEqual([runA]);
+    expect(body.inProgressRuns).toEqual([]);
+    await server.close();
   });
 });
