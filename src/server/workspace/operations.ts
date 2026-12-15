@@ -500,27 +500,12 @@ function releaseContentClaims(
   paths: Array<{ relPath: string; beforeIdentity?: unknown; afterIdentity?: unknown }>,
 ): void {
   const digests = new Set<string>();
-  const hexDigest = /^([0-9a-f]{64})$/;
   for (const entry of paths) {
     for (const identity of [entry.beforeIdentity, entry.afterIdentity]) {
-      if (identity === null || identity === undefined) {
-        continue;
-      }
-      let digest: unknown;
-      if (typeof identity === 'object') {
-        digest = (identity as { digest?: unknown }).digest;
-      } else if (typeof identity === 'string') {
-        try {
-          const parsed: unknown = JSON.parse(identity);
-          digest =
-            parsed !== null && typeof parsed === 'object'
-              ? (parsed as { digest?: unknown }).digest
-              : undefined;
-        } catch {
-          continue; // malformed identity: no evidence, never guessed
-        }
-      }
-      if (typeof digest === 'string' && hexDigest.test(digest)) {
+      // Round-5 scope: release ONLY the claims of identities that are
+      // actually proposal-content store references (contentStore: true).
+      const digest = contentStoreIdentityDigest(identity);
+      if (digest !== undefined) {
         digests.add(digest);
       }
     }
@@ -542,28 +527,33 @@ function releaseContentClaims(
     .run(new Date().toISOString(), ...digests);
 }
 
-/** The hex content digest inside an identity (object or JSON string). */
-function identityHexDigest(identity: unknown): string | undefined {
+/**
+ * F5-5 slice 5 (round-5 review): the digest of an identity that ACTUALLY
+ * references the proposal-content store — marked with `contentStore: true`
+ * at publication (tools.ts). Ordinary workspace/snapshot identities (no
+ * marker) are never store references — even when their hash coincides with
+ * a published object's digest (content-addressed collision).
+ */
+function contentStoreIdentityDigest(identity: unknown): string | undefined {
   const hexDigest = /^([0-9a-f]{64})$/;
-  if (identity === null || identity === undefined) {
-    return undefined;
-  }
-  if (typeof identity === 'object') {
-    const digest = (identity as { digest?: unknown }).digest;
-    return typeof digest === 'string' && hexDigest.test(digest) ? digest : undefined;
-  }
+  let obj: unknown = identity;
   if (typeof identity === 'string') {
     try {
-      const parsed: unknown = JSON.parse(identity);
-      if (parsed !== null && typeof parsed === 'object') {
-        const digest = (parsed as { digest?: unknown }).digest;
-        return typeof digest === 'string' && hexDigest.test(digest) ? digest : undefined;
-      }
+      obj = JSON.parse(identity);
     } catch {
-      // malformed identity: no evidence
+      return undefined; // malformed identity: no evidence
     }
   }
-  return undefined;
+  if (obj === null || typeof obj !== 'object') {
+    return undefined;
+  }
+  const record = obj as { contentStore?: unknown; digest?: unknown };
+  if (record.contentStore !== true) {
+    return undefined; // not a store reference
+  }
+  return typeof record.digest === 'string' && hexDigest.test(record.digest)
+    ? record.digest
+    : undefined;
 }
 
 /**
@@ -586,14 +576,19 @@ function assertContentBytesPresent(
   const digests = new Set<string>();
   for (const entry of paths) {
     for (const identity of [entry.beforeIdentity, entry.afterIdentity]) {
-      const digest = identityHexDigest(identity);
+      // Round-5 scope: ONLY identities marked as proposal-content store
+      // references (contentStore: true) are fenced. A workspace/snapshot
+      // identity whose hash coincides with a published object's digest is
+      // NOT a store reference — its registration is never blocked by the
+      // store's state.
+      const digest = contentStoreIdentityDigest(identity);
       if (digest !== undefined) {
         digests.add(digest);
       }
     }
   }
   if (digests.size === 0) {
-    return;
+    return; // no store-referencing identities: nothing to verify
   }
   const placeholders = [...digests].map(() => '?').join(', ');
   const claimed = new Set(

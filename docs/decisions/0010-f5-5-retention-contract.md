@@ -532,6 +532,30 @@ ACTUALLY reference proposal-content (your required change):
   kept (the stale claim row marks the digest as content -> bytes missing
   -> registration rejected).
 
+**Round 5** (request 0fc379b5) returned 1 P1: the registry (claim rows)
+records WHICH hashes were published but cannot tell whether a PARTICULAR
+operation path references the store — a normal workspace file can contain
+the same bytes as a previously published object (content-addressed
+collision), and after cleanup removed the object, the permanent registry
+row still made the snapshot registration require the missing bytes,
+blocking workspace provisioning. Remediated with identity-level
+provenance (your required change: "scope using the operation or identity's
+actual content-store ownership"):
+
+- **Provenance marker on store identities**: the afterIdentity built from
+  `storeProposedContent` carries `contentStore: true` (tools.ts). The
+  fence AND the claim release scope to MARKED identities only
+  (`contentStoreIdentityDigest`); ordinary workspace/snapshot identities
+  (no marker) are never store references — even when their hash coincides
+  with a published object's digest — and their registration is never
+  blocked by the store's state.
+- **Evidence**: the required file-backed regression — publish an object,
+  register it (marked; claim 'registered'), reconcile the reference away,
+  let cleanup remove the object (the permanent registry row remains),
+  then register a snapshot identity with the SAME hash but NO marker:
+  registration succeeds. The expired-claim regression is kept (marked
+  identities are still fenced).
+
 ## 8. Material choices
 
 1. **Conversations/attachments recorded as ABSENT** — the spec names them,

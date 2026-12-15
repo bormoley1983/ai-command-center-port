@@ -924,6 +924,13 @@ export function proposeWriteTool(
         size: stored.size,
         mode,
         executable: (mode & 0o111) !== 0,
+        // F5-5 slice 5 (round-5 review): the provenance marker — this
+        // identity references the proposal-content store (the bytes were
+        // published via storeProposedContent). The retention fence + claim
+        // release scope to marked identities: ordinary workspace/snapshot
+        // identities (no marker) are never fenced, even when their hash
+        // coincides with a published object's digest.
+        contentStore: true,
       },
     });
   } else if (input.operation === 'delete') {

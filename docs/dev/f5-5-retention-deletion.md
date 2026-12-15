@@ -125,8 +125,15 @@ recovery categories stay protected until the F6 contract exists.
    identities — no claim row — register normally); release marks
    'registered' (the row is the permanent content marker). The required
    file-backed test (ordinary project file + empty proposal-content
-   store) passes; the expired-claim regression is kept. Tests now:
-   17 cleanup + 11 deletion + 3 metrics + 1 e2e lifecycle + 2 API.
+   store) passes; the expired-claim regression is kept.
+   ROUND-5 REMEDIATION (request 0fc379b5, 1 P1 — resolved, ADR 0010
+   §7e addendum): identity-level provenance — store identities carry
+   `contentStore: true`; the fence + claim release scope to MARKED
+   identities only (a workspace file whose hash collides with a published
+   object is never fenced). The required collision regression passes
+   (registered object removed by cleanup; unmarked same-hash snapshot
+   identity registers normally). Tests now: 18 cleanup + 11 deletion +
+   3 metrics + 1 e2e lifecycle + 2 API.
 6. **Connect project controls to settings, preview, confirmation, status** —
    PENDING. User-facing surface; browser coverage (normal flow,
    cancellation, stale confirmation, protected active/unresolved history).

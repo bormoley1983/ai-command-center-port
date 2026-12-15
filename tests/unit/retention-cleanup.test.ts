@@ -406,7 +406,14 @@ describe('retention cleanup — the reuse race (round-2 P1)', () => {
       recordOperationPaths(cleaner, 'op-reuse', [
         {
           relPath: 'reuse.txt',
-          afterIdentity: { kind: 'file', digest, size: 14, mode: 420, executable: false },
+          afterIdentity: {
+            kind: 'file',
+            digest,
+            size: 14,
+            mode: 420,
+            executable: false,
+            contentStore: true,
+          },
         },
       ]);
       const claim = cleaner
@@ -457,7 +464,14 @@ describe('retention cleanup — registration fence (round-3 P1)', () => {
       recordOperationPaths(app, 'op-late', [
         {
           relPath: 'late.txt',
-          afterIdentity: { kind: 'file', digest, size: 16, mode: 420, executable: false },
+          afterIdentity: {
+            kind: 'file',
+            digest,
+            size: 16,
+            mode: 420,
+            executable: false,
+            contentStore: true,
+          },
         },
       ]);
     } catch (err) {
@@ -475,7 +489,14 @@ describe('retention cleanup — registration fence (round-3 P1)', () => {
     recordOperationPaths(app, 'op-late', [
       {
         relPath: 'late.txt',
-        afterIdentity: { kind: 'file', digest, size: 16, mode: 420, executable: false },
+        afterIdentity: {
+          kind: 'file',
+          digest,
+          size: 16,
+          mode: 420,
+          executable: false,
+          contentStore: true,
+        },
       },
     ]);
     const pathsAfter = app
@@ -526,6 +547,63 @@ describe('retention cleanup — snapshot identities are never fenced (round-4 P1
     const storeFiles = readdirSync(contentDir);
     expect(storeFiles).toHaveLength(0);
     expect(existsSync(wsFile)).toBe(true);
+  });
+});
+
+describe('retention cleanup — content-addressed collision (round-5 P1)', () => {
+  it('registers a snapshot identity whose hash matches a registered object that cleanup removed', () => {
+    const projectId = newProject();
+    const runId = seedRunOnly(projectId);
+    // Publish the content object (claim created) and register it (marked;
+    // the claim is marked 'registered').
+    const digest = publishContent('collision-content');
+    app
+      .statement(
+        "INSERT INTO operations (id, kind, run_id, project_id, intent_at) VALUES (?, 'file_edit', ?, ?, ?)",
+      )
+      .run('op-c1', runId, projectId, NOW_ISO);
+    recordOperationPaths(app, 'op-c1', [
+      {
+        relPath: 'c.txt',
+        afterIdentity: {
+          kind: 'file',
+          digest,
+          size: 17,
+          mode: 420,
+          executable: false,
+          contentStore: true,
+        },
+      },
+    ]);
+    // The reference is reconciled away (F6/owner removes the path row).
+    app.statement("DELETE FROM operation_paths WHERE operation_id = 'op-c1'").run();
+    // Cleanup removes the object (the permanent registry row remains).
+    fileAgePast(digest);
+    insertIntent(projectId, [digest]);
+    const summary = reconcileRetentionCleanup(app, { actor: 'test', now: NOW });
+    expect(summary.completed).toBe(1);
+    expect(summary.digestsRemoved).toEqual([digest]);
+    expect(existsSync(join(contentDir, digest))).toBe(false);
+
+    // A normal workspace file happens to contain the SAME bytes (the same
+    // hash) — a snapshot identity WITHOUT the store marker: its
+    // registration must succeed even though the store object is gone (the
+    // fence applies only to marked store references).
+    app
+      .statement(
+        "INSERT INTO operations (id, kind, run_id, project_id, intent_at) VALUES (?, 'baseline_snapshot', ?, ?, ?)",
+      )
+      .run('op-c2', runId, projectId, NOW_ISO);
+    recordOperationPaths(app, 'op-c2', [
+      {
+        relPath: 'same-bytes.txt',
+        afterIdentity: { kind: 'file', digest, size: 17, mode: 420, executable: false },
+      },
+    ]);
+    const paths = app
+      .statement("SELECT COUNT(*) AS c FROM operation_paths WHERE operation_id = 'op-c2'")
+      .get() as { c: number };
+    expect(Number(paths.c)).toBe(1); // registration preserved
   });
 });
 
