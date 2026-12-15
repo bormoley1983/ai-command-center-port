@@ -11,11 +11,11 @@
 
 ## Acceptance
 
-| ID     | Observable result                                                                                                                                                 |
-| ------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| M1-2.1 | Disposable HTTPS and SSH remotes clone successfully and open as normal M0 projects (M1-A03).                                                                      |
-| M1-2.2 | URL/auth/transport rejection occurs before launch. Duplicate submission has one result. Concurrent destination creation is preserved.                             |
+| ID | Observable result |
+| --- | --- |
+| M1-2.1 | Disposable HTTPS and SSH remotes clone successfully and open as normal M0 projects (M1-A03). |
+| M1-2.2 | URL/auth/transport rejection occurs before launch. Duplicate submission has one result. Concurrent destination creation is preserved. |
 | M1-2.3 | Restart during clone and around publish/registration yields one registered project or a documented pause. No duplicate clone or existing-path replacement occurs. |
-| M1-2.4 | Cancelled or unsuccessful clones produce actionable redacted errors and preserve any path with uncertain ownership.                                               |
+| M1-2.4 | Cancelled or unsuccessful clones produce actionable redacted errors and preserve any path with uncertain ownership. |
 
 **Handoff.** Publish Git, credential and transport compatibility results plus a staged recovery demonstration. [Git clone documentation](https://git-scm.com/docs/git-clone)
