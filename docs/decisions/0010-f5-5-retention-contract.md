@@ -556,6 +556,31 @@ actual content-store ownership"):
   registration succeeds. The expired-claim regression is kept (marked
   identities are still fenced).
 
+**Round 6** (request 1c3a7921) returned 1 P1: the marker covered only
+the newly proposed bytes — the BEFORE-identity builder also publishes
+base bytes for edits/deletes/moves (the verified review reads the base
+FROM the content store) but returned an unmarked identity, so after the
+base claim expired, cleanup could unlink the base object before
+registration and the fence would skip it — committing a proposal whose
+required base evidence was missing. Remediated (your required change):
+
+- **Provenance attaches when base bytes are successfully published**: the
+  before-identity builder marks the identity `contentStore: true` right
+  after `storeProposedContent` succeeds (the identity then relies on that
+  stored object). Snapshot hashes stay unmarked (no store object). The
+  delete/move paths inherit the marked identity (they reuse the builder's
+  result).
+- **The fence resolves the store with the publication options**:
+  `recordOperationPaths` takes an optional `ContentStoreOptions`; the
+  write-tool flow passes the same `privateDataDir` it published with, so
+  the fence verifies against the store the bytes were actually published
+  to (production + test harness alike).
+- **Evidence**: the required production-path regression — a real
+  `proposeWriteTool` edit (the production before-identity is asserted
+  marked), then the hazard (evidence reconciled away, base claim expired,
+  base object removed): re-registration of the production base identity
+  is REJECTED ('missing') and commits nothing.
+
 ## 8. Material choices
 
 1. **Conversations/attachments recorded as ABSENT** — the spec names them,

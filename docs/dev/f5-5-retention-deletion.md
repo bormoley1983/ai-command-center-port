@@ -132,8 +132,16 @@ recovery categories stay protected until the F6 contract exists.
    identities only (a workspace file whose hash collides with a published
    object is never fenced). The required collision regression passes
    (registered object removed by cleanup; unmarked same-hash snapshot
-   identity registers normally). Tests now: 18 cleanup + 11 deletion +
-   3 metrics + 1 e2e lifecycle + 2 API.
+   identity registers normally).
+   ROUND-6 REMEDIATION (request 1c3a7921, 1 P1 — resolved, ADR 0010
+   §7e addendum): base-identity provenance — the before-identity builder
+   marks the identity when the base bytes are published (edits/deletes/
+   moves); recordOperationPaths takes ContentStoreOptions (the write flow
+   passes its publication privateDataDir). The required production-path
+   regression passes (proposeWriteTool edit -> base claim expired +
+   object removed -> re-registration rejects 'missing', commits nothing).
+   Tests now: 18 cleanup + 11 deletion + 3 metrics + 1 e2e lifecycle +
+   2 API + 1 workspace-proposals base-provenance.
 6. **Connect project controls to settings, preview, confirmation, status** —
    PENDING. User-facing surface; browser coverage (normal flow,
    cancellation, stale confirmation, protected active/unresolved history).

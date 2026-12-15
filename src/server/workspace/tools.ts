@@ -835,6 +835,15 @@ function beforeIdentity(
       // here, never recorded without its base evidence. A store failure
       // PROPAGATES — it is never swallowed as a vanished file.
       storeProposedContent(ctx.app, baseContent, { privateDataDir: ctx.privateDataDir });
+      // F5-5 slice 5 (round-6 review): the base bytes are now published to
+      // the content store AND this identity relies on that stored object
+      // (the verified review path reads the base FROM the store —
+      // dispatch.ts). Attach the provenance marker so the registration
+      // fence covers the base evidence too: after the base claim expires,
+      // a removed base object makes registration reject the missing
+      // evidence instead of committing a proposal without its base.
+      // Snapshot hashes stay unmarked (no store object).
+      identity.contentStore = true;
     }
   }
   return identity;
@@ -1002,7 +1011,10 @@ export function proposeWriteTool(
     },
     { now: ctx.now },
   );
-  recordOperationPaths(ctx.app, operation.id, paths);
+  // The fence resolves the store with the SAME options publication used
+  // (ctx.privateDataDir) — the base + proposed identities are verified
+  // against the store the bytes were actually published to.
+  recordOperationPaths(ctx.app, operation.id, paths, { privateDataDir: ctx.privateDataDir });
 
   return {
     operation,

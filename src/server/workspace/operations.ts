@@ -32,7 +32,7 @@
  *   documents rather than storing them).
  */
 import { randomUUID } from 'node:crypto';
-import { proposedContentDir } from './content-store.js';
+import { proposedContentDir, type ContentStoreOptions } from './content-store.js';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import type { AppDatabase } from '../db/database.js';
@@ -437,6 +437,7 @@ export function recordOperationPaths(
   app: AppDatabase,
   operationId: string,
   paths: Array<{ relPath: string; beforeIdentity?: unknown; afterIdentity?: unknown }>,
+  options: ContentStoreOptions = {},
 ): OperationPathRecord[] {
   return withWriteTransaction(app, () => {
     // F5-5 slice 5 round-3 (P1): FENCE registration against missing
@@ -447,7 +448,7 @@ export function recordOperationPaths(
     // write lock as cleanup (BEGIN IMMEDIATE) the two cannot interleave:
     // either the reference commits (bytes verified present) or cleanup
     // unlinks first and this registration is rejected.
-    assertContentBytesPresent(app, paths);
+    assertContentBytesPresent(app, paths, options);
     requireOperation(app, operationId);
     for (const entry of paths) {
       if (entry.relPath.trim() === '') {
@@ -566,6 +567,7 @@ function contentStoreIdentityDigest(identity: unknown): string | undefined {
 function assertContentBytesPresent(
   app: AppDatabase,
   paths: Array<{ relPath: string; beforeIdentity?: unknown; afterIdentity?: unknown }>,
+  options: ContentStoreOptions,
 ): void {
   // Scope the fence to identities that ACTUALLY reference proposal-content:
   // the claim table is the registry of published content digests (a row
@@ -603,9 +605,9 @@ function assertContentBytesPresent(
   }
   let dir: string;
   try {
-    dir = proposedContentDir(app);
+    dir = proposedContentDir(app, options);
   } catch {
-    return; // no content store (in-memory): nothing to verify
+    return; // no content store (in-memory without an override): nothing to verify
   }
   const missing = new Set<string>();
   for (const digest of claimed) {
