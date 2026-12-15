@@ -19,7 +19,15 @@ and recoverable; database history remains authoritative.
 ## Slice status
 
 1. **Verify prerequisites and define log contract** — DONE (this record +
-   ADR 0011; under exact-HEAD review).
+   ADR 0011; under exact-HEAD review). Round-1 review (request 8dd528f3,
+   2×P1 + 1×P2 — TOCTOU validation/use gap, platform-evidence gating,
+   Git-exclude authorization/containment) remediated in the follow-up
+   commit: ADR 0011 §6/§7/§8 amended (handle-backed identity preservation
+   through temp creation + replacement, pinned root checks, fail-closed
+   platforms, deterministic swap tests; F5-6 mutation-evidence gating with
+   the Windows F4 resolver evidence as a verified prerequisite; the
+   narrowly scoped Git-exclude service operation with fail-closed linked-
+   worktree/redirected-metadata handling + layout tests).
 2. **Implement safe serialized projection** — PENDING.
 3. **Integrate projection lifecycle and failure recovery** — PENDING.
 4. **Acceptance, platform evidence and independent review** — PENDING.
@@ -75,14 +83,29 @@ Full detail in ADR 0011 §2. Summary:
   serialized per project (project-scoped writer lock), atomic (sibling
   temp + rename); failures surfaced + recoverable (slice 3); the log is
   never authority.
-- **Path identity / containment**: canonical project-root validation +
-  F4 path-guard reuse (no new containment code); redirected/escaping
-  targets refused (surfaced, never silent).
-- **Git exclusion**: `.git/info/exclude` only (tracked ignore files never
-  modified); non-Git: limitation recorded, nothing fabricated; exclusion
-  failures surfaced (slice 3).
-- **Platform gating**: Windows ENABLED (containment proven); Linux/macOS
-  BLOCKED pending recorded CI evidence (slice 4 records it).
+- **Path identity / containment**: canonical project-root validation
+  PINNED to the registered root + F4 path-guard reuse — AND the
+  validation/use gap (TOCTOU) is closed per the guard's own contract
+  (F4 review #4 P1): the writer preserves the verified directory identity
+  through temp creation AND replacement with handle-backed operations (or
+  a demonstrated equivalent); pathname-only re-resolution is NOT
+  sufficient; fail closed where the platform cannot provide that
+  protection. Deterministic root/parent-swap race tests assert no write
+  lands outside the verified directory.
+- **Git exclusion**: a NARROWLY SCOPED service operation targeting the
+  exact local exclude file (the reused guard refuses `.git` — DEFAULT_
+  EXCLUSIONS — so this is not a general path-guard operation). Supported
+  layout: a normal Git checkout (`.git` directory inside the canonical
+  root); linked worktrees / separate Git directories / redirected or
+  unverifiable metadata: FAIL CLOSED (recorded limitation; ADR extension
+  to support). Tracked ignore files never modified; exclusion failures
+  surfaced (slice 3). Tests: normal checkout, linked-worktree refusal,
+  redirected-metadata refusal, tracked-ignore preservation.
+- **Platform gating**: enablement gated on platform-specific F5-6
+  MUTATION evidence (slice 4 records SHA/command/platform/outcomes/skips
+  per platform); the Windows F4 resolver evidence is a VERIFIED
+  PREREQUISITE, not enablement evidence; the projection is DISABLED on
+  every platform until its F5-6 mutation evidence is recorded.
 
 ## Acceptance mapping (F5-6 queue slices → deliverables)
 
@@ -95,12 +118,19 @@ Full detail in ADR 0011 §2. Summary:
 
 ## Platform evidence status (updated by slice 4)
 
-- **Windows**: ENABLED — containment proven locally (path-guard suite
-  passes on this host; F4/F5 gate history).
-- **Linux**: BLOCKED at record time — ci.yml `ubuntu-latest` matrix exists
-  (adaptive path-guard tests run there) but no recorded green evidence for
-  the current head at record time; unblocked only by recorded CI evidence.
-- **macOS**: BLOCKED at record time — same status (ci.yml `macos-latest`).
+Enablement is gated on platform-specific F5-6 MUTATION evidence (ADR 0011
+§7) — the historical F4 resolver tests do not exercise the F5-6 mutation
+sequence (log write/replacement + Git exclude, incl. race cases).
+
+- **Windows**: F4 resolver prerequisite VERIFIED locally (path-guard suite
+  passes on this host; F4/F5 gate history). F5-6 mutation evidence: PENDING
+  (slice 4) — projection DISABLED until recorded.
+- **Linux**: F4 resolver prerequisite NOT locally verified (ci.yml
+  `ubuntu-latest` matrix exists; adaptive path-guard tests run there; no
+  recorded green run for the current head at record time). F5-6 mutation
+  evidence: PENDING (slice 4) — projection DISABLED.
+- **macOS**: same status as Linux (ci.yml `macos-latest`) — DISABLED
+  pending slice-4 evidence.
 
 ## Resume point
 

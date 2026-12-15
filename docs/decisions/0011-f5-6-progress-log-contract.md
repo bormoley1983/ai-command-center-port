@@ -123,42 +123,86 @@ authoritative; this log is a projection", format_version }`.
 
 ## 6. Path identity, containment, and Git exclusion
 
-- **Path identity**: the write target is validated against the registered
-  project root's canonical path (`identity.ts` `canonicalizePath` +
-  realpath) — the log is written only inside the canonical project root.
-- **Link containment**: symlink/junction redirection is prevented by the
-  F4 path-guard safeguards (REUSE `createPathGuard`/`resolveToolPath` +
-  realpath checks — the proven mechanism; no new containment code). A
-  redirected/escaping target is REFUSED (surfaced, never a silent
-  fallback).
-- **Git workspaces**: the log filename is added to `.git/info/exclude`
-  (Git-local exclude) — tracked ignore files (`.gitignore`) are NEVER
-  modified. An exclusion-setup failure is surfaced (slice 3); the log
-  remains service-generated bookkeeping either way.
+- **Path identity (pinned to the registered root)**: the write target is
+  validated against the registered project root's canonical path
+  (`identity.ts` `canonicalizePath` + realpath). The validated identity
+  is PINNED: the canonical identity established at resolve time must
+  still match at operation time; a mismatch fails closed.
+- **Link containment AND the validation/use gap (TOCTOU)**: the F4
+  path-guard establishes identity facts at RESOLVE time and explicitly
+  requires the caller to protect subsequent access
+  (`src/server/workspace/path-guard.ts` — "the caller must not merely
+  REOPEN the pathname afterwards — a concurrent replacement could swap
+  the target between verification and access"; F4 review #4, P1). The
+  writer therefore MUST preserve the verified directory identity through
+  temp creation AND replacement using handle-backed operations (open
+  once, verify the opened handle's device + inode identity, operate
+  THROUGH the handle) or a demonstrated equivalent — pathname-only
+  re-resolution between validation and the filesystem operation is NOT
+  sufficient. Where the platform cannot provide that protection, the
+  writer FAILS CLOSED (the projection is disabled there and the
+  limitation recorded — development plan: "If required safe mutation is
+  unproven on a platform, disable the projection there and record the
+  limitation").
+- **Deterministic race tests**: slice-2 tests MUST replace the registered
+  root or the mutation parent (symlink/junction swap) between validation
+  and EACH filesystem operation (temp creation, replacement), and assert
+  that NO write lands outside the verified directory.
+- **Git exclusion — a narrowly scoped service operation**: the reused
+  guard REFUSES `.git` under `DEFAULT_EXCLUSIONS`
+  (`path-guard.ts` protected-component refusal), so writing the local
+  exclude is NOT a general path-guard operation — it is a narrowly scoped
+  SERVICE OPERATION targeting the exact local exclude file.
+  - **Supported layout**: a normal Git checkout whose `.git` is a
+    directory inside the registered canonical root.
+  - **Linked worktrees / separate Git directories** (a `.git` FILE
+    pointing elsewhere, or redirected metadata): FAIL CLOSED (refused) in
+    the initial implementation — recorded as a limitation; supporting
+    them requires an ADR extension.
+  - **Redirected or unverifiable metadata**: fail closed.
+  - The operation verifies the exact exclude file (a regular file inside
+    the canonical `.git` directory of the registered root, not redirected)
+    before writing; tracked ignore files (`.gitignore`) are NEVER
+    modified.
+  - **Tests**: a normal Git checkout (the exclude entry is written; the
+    tracked `.gitignore` stays intact), a linked worktree (explicit
+    refusal), redirected metadata / exclude (refusal), and preservation
+    of tracked ignore files.
 - **Non-Git workspaces**: no exclusion applies (no VCS) — recorded as a
   limitation (the log is simply untracked); no fabricated exclusion.
 - **Bookkeeping distinction**: the log (and its exclude entry) is
   service-generated bookkeeping, distinct from patch effects (F6 apply
   work) — disclosed in the header and in this ADR.
 
-## 7. Platform gating (block unproven containment)
+## 7. Platform gating (block unproven safe mutation)
 
-The projection is enabled ONLY on platforms where path/link containment
-behavior is proven:
+Enablement is gated on PROOF OF SAFE MUTATION per platform (development
+plan: "If required safe mutation is unproven on a platform, disable the
+projection there and record the limitation"):
 
-- **Windows — ENABLED**: containment proven locally (the path-guard suite
-  passes on this host; the whole F4/F5 gate history).
-- **Linux — BLOCKED at record time**: the mechanism exists (ci.yml
-  `ubuntu-latest` runs the adaptive path-guard tests) but no recorded
-  green evidence for the current head existed; unblocked only by recorded
-  CI evidence (slice 4).
-- **macOS — BLOCKED at record time**: same status (ci.yml `macos-latest`;
-  no recorded evidence).
+- **Windows F4 resolver evidence — a VERIFIED PREREQUISITE, recorded**:
+  the F4 path-guard resolver tests pass on this Windows host (the whole
+  F4/F5 gate history ran here). This verifies the FOUNDATION the
+  projection builds on — it does NOT by itself enable the projection.
+- **Projection enablement is gated on platform-specific F5-6 MUTATION
+  evidence**: the historical F4 resolver tests do not exercise the F5-6
+  filesystem mutation sequence (the log write/replacement + the Git
+  exclude write, including the race cases of §6). A platform is enabled
+  ONLY with recorded F5-6 mutation evidence for it.
+- **Slice-4 procedure**: Hermes runs the F5-6 integration tests in the
+  exact candidate's Windows, Ubuntu and macOS CI jobs — or locally on
+  each platform — and records the SHA, command, platform, outcomes, and
+  any skipped fixtures BEFORE enabling that platform.
+- **At this record**: NO platform has F5-6 mutation evidence yet (slices
+  2–3 produce the tests; slice 4 runs them per platform) — the projection
+  is DISABLED on every platform until its evidence is recorded. Windows
+  has the verified F4 resolver prerequisite; Linux/macOS additionally
+  lack a recorded green matrix run at record time (the ci.yml mechanism
+  exists; check-runs were pending / the API unreachable at record time).
 
-A platform is unblocked ONLY by recorded test evidence (a green CI run on
-that platform's matrix, or a local run on that platform). The blocking
-rule is part of the contract, not a TODO. Slice 4 records the platform
-evidence in the task record.
+The gating rule is part of the contract, not a TODO. Slice 4 records the
+platform evidence (SHA, command, platform, outcomes, skipped fixtures) in
+the task record.
 
 ## 8. Material choices
 
@@ -171,13 +215,18 @@ evidence in the task record.
 3. **Whole-file replacement, serialized per project + atomic** (temp +
    rename) — consistent with the codebase atomic-write convention;
    replacement keeps the projection consistent after deletions (F5-5).
-4. **Reuse the F4 path-guard** for path identity/containment — the proven
-   mechanism (implementation + platform-adaptive tests); no new
-   containment code.
+4. **Reuse the F4 path-guard** for resolve-time path identity/containment
+   — the proven mechanism (implementation + platform-adaptive tests) —
+   AND require handle-backed protection of the subsequent access (the
+   guard establishes identity at resolve time; the writer must preserve
+   the verified identity through temp creation and replacement, or fail
+   closed); deterministic root/parent-swap race tests.
 5. **Git-local exclude only** (`.git/info/exclude`) — tracked ignore files
    are never modified; non-Git: record the limitation, fabricate nothing.
-6. **Platform gating** — enabled where containment is proven (Windows
-   now; Linux/macOS blocked pending recorded CI evidence).
+6. **Platform gating** — enablement gated on platform-specific F5-6
+   MUTATION evidence (slice 4 records SHA/command/platform/outcomes/skips
+   per platform); the Windows F4 resolver evidence is a verified
+   prerequisite, not enablement evidence; disabled where unproven.
 7. **The log is never authority** — database history is authoritative;
    failures are surfaced and recoverable (slice 3).
 8. **F5-5 retention events are eligible entry kinds** (`retention_event`)
