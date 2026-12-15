@@ -680,6 +680,17 @@ first visit's late preview must not overwrite the second visit's panel;
 the first visit's late deletion outcome must not replace the second
 visit's own outcome — asserted via distinct cleanup-intent ids).
 
+**Round 3** (request df541d6f) returned 1 P2: the generation guard fixed
+late responses, but the selection reset left the PREVIOUS project's
+cleanup-status state (`intents`/`intentsError`) — B displayed A's
+already-loaded intents while B's request was pending, and if B's request
+failed, A's intents stayed visible alongside the error. Remediated (your
+required change): the selection change now clears BOTH cleanup-status
+fields (the status is project-scoped). Coverage: the required test —
+load A's intents, switch to B, verify A's status is absent while B's
+request is pending AND after it fails (B's own error renders, A's intents
+stay absent).
+
 ## 8. Material choices
 
 1. **Conversations/attachments recorded as ABSENT** — the spec names them,

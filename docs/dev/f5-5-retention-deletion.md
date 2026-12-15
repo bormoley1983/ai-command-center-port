@@ -168,8 +168,12 @@ recovery categories stay protected until the F6 contract exists.
    §7f addendum): the ID guard accepted obsolete responses after A -> B
    -> A — replaced with a selection GENERATION guard (every project
    change bumps it; every request stamps it; responses discarded unless
-   current). Two A -> B -> A delayed-response regressions. Tests now:
-   22 component + 5 wrapper + 15 e2e.
+   current). Two A -> B -> A delayed-response regressions.
+   ROUND-3 REMEDIATION (request df541d6f, 1 P2 — resolved, ADR 0010
+   §7f addendum): the selection change clears BOTH cleanup-status fields
+   (intents/intentsError) — the status is project-scoped; the required
+   pending/failed-switch test verifies A's status stays absent on B.
+   Tests now: 23 component + 5 wrapper + 15 e2e.
 7. **Close the F5-5 acceptance and review record** — PENDING. Requirements→
    tests/commits mapping; all gates; SQLite WAL/backup/deletion behavior
    from verified evidence with bounded erasure claims; F6 dependency

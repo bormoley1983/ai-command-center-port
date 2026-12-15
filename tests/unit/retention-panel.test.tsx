@@ -503,6 +503,42 @@ describe('RetentionPanel — A -> B -> A selection generation (round-2 P2)', () 
   });
 });
 
+describe('RetentionPanel — project-scoped cleanup status (round-3 P2)', () => {
+  it("clears the previous project's cleanup status on selection change (pending AND failed)", async () => {
+    // A's intents load (call 1); B's request (call 2) stays pending, then
+    // FAILS.
+    const rejectHolder: { fn: ((err: unknown) => void) | null } = { fn: null };
+    mockedIntents
+      .mockResolvedValueOnce({ intents: [intentFixture({ id: 5 })] } as never)
+      .mockReturnValueOnce(
+        new Promise((_resolve, reject) => {
+          rejectHolder.fn = reject;
+        }) as never,
+      );
+    // Visit A: its intents load.
+    act(() => {
+      root.render(createElement(RetentionPanel, { projectId: 7 }));
+    });
+    await flush();
+    expect(countOf('cleanup-intent')).toBe(1);
+    // Switch to B: B's status request is pending — A's status must be
+    // ABSENT (not displayed while pending).
+    act(() => {
+      root.render(createElement(RetentionPanel, { projectId: 8 }));
+    });
+    await flush();
+    expect(countOf('cleanup-intent')).toBe(0);
+    expect(countOf('cleanup-status-error')).toBe(0);
+    // B's request FAILS — A's intents must stay absent alongside the error.
+    await act(async () => {
+      rejectHolder.fn?.(new Error('B status offline'));
+    });
+    await flush();
+    expect(countOf('cleanup-intent')).toBe(0);
+    expect(textOf('cleanup-status-error')).toContain('B status offline');
+  });
+});
+
 describe('RetentionPanel — defensive payloads and guards', () => {
   it('a malformed preview payload renders the unavailable error', async () => {
     mockedPreview.mockResolvedValue({} as never);

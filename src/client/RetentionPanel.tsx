@@ -118,6 +118,11 @@ export function RetentionPanel({ projectId }: RetentionPanelProps): JSX.Element 
     setDeleting(false);
     setOutcome(null);
     setIdempotencyKey(null);
+    // Round-3 (P2): the cleanup status is PROJECT-SCOPED — clear it too,
+    // so the new project never displays the previous project's intents
+    // (while its request is pending) or its intents alongside an error.
+    setIntents(null);
+    setIntentsError(null);
     getRetentionSettings(projectId)
       .then((page) => {
         if (generationRef.current !== generation) {
