@@ -9,8 +9,8 @@ evidence, the F6 handoff and the independent review.
 
 ## Slice status
 
-1. **Verify F5 integration and map acceptance** — IN PROGRESS (this record).
-2. **Cross-feature tests, coverage and platform evidence** — PENDING.
+1. **Verify F5 integration and map acceptance** — DONE (approved at 045205b).
+2. **Cross-feature tests, coverage and platform evidence** — DONE (this revision; see the cross-feature coverage + platform-evidence sections).
 3. **F6 handoff and independent review** — PENDING.
 
 ## Integration verification (slice 1)
@@ -64,6 +64,68 @@ required by ADR 0011 §6 is unavailable everywhere). The mechanism + fail-closed
 behavior are tested; production writes stay disabled until a verified backend
 exists. This is an F6-adjacent open item, recorded here and in the F6 handoff.
 
+## Cross-feature coverage (slice 2)
+
+The F5-1..F5-6 surfaces are covered by dedicated per-slice tests AND by
+cross-feature integration/e2e tests that span the shared event/state contract.
+Feature -> test map (integration tests reference the features in their headers):
+
+| Feature                 | Integration tests                                                                                               | Browser (e2e) flow |
+| ----------------------- | --------------------------------------------------------------------------------------------------------------- | ------------------ |
+| F5-1 verified review    | review-invocations, review-response, review-acceptance, review-dispatch, command-orchestration, workspace-tools | —                  |
+| F5-2 corrections/cycles | cycle-decisions, cycle-controls, fix-cycle-diff, review-acceptance, f5-round3-regressions                       | —                  |
+| F5-3 outage/fallback    | review-dispatch, retry-dispatch, board-persistence                                                              | —                  |
+| F5-4 metrics            | metrics-api (integration) + metrics-projection/costs/flow-issues/intervals/event-counts/filters/adapter unit    | metrics.spec       |
+| F5-5 retention          | retention-lifecycle, project-retention-routes                                                                   | retention.spec     |
+| F5-6 progress log       | progress-log, progress-log-lifecycle-wiring                                                                     | —                  |
+
+**Cross-feature tests (spanning multiple F5 features):**
+
+- `command-routes`, `sqlite-driver`, `auth-migrations` span **F5-1 + F5-2 + F5-3**
+  (the review/correction/outage surfaces over the shared command + storage stack).
+- `retry-dispatch`, `review-invocations` span **F5-0 + F5-1 + F5-3** (dispatch,
+  verified invocation, retry/fallback/cancellation over the durable store).
+- `review-dispatch` spans **F5-1 + F5-3** (service-owned dispatch + outage/
+  fallback/cancellation/restart against the real role-call transport).
+- `retention.spec` (e2e browser flow) spans **F5-4 + F5-5** (metrics +
+  retention in an integrated browser flow); `metrics.spec` spans **F5-4**.
+- The F5-6 progress-log tests project the **F5-5** retention events + the
+  run/task events, exercising the F5-5 -> F5-6 event contract.
+
+**Integrated flows required by the F5-7 plan** (dev-plan §F5-7) are exercised:
+analysis-only / read-only reviewer (F5-1: review-invocations, workspace-tools);
+cycle caps (F5-2: cycle-decisions, cycle-controls, fix-cycle-diff);
+outage/fallback/cancellation (F5-3: review-dispatch, retry-dispatch);
+acceptance warnings (F5-2: review-acceptance); restart (F5-3: review-dispatch
+restart tests). **Patch attempts (guarded application) are F6-owned** and are
+recorded as open in the F6 handoff (slice 3) — an accepted patch is NOT claimed
+applied until F6 proves guarded application.
+
+## Platform evidence (slice 2)
+
+- **Windows (this host) — VERIFIED locally, fresh run at the slice-2 head**:
+  the full battery is green — `npm run test:coverage` 2084 passed | 1 skipped
+  (105 files), coverage:check all 133 production modules >=90% line AND branch
+  (0 violations); `npm run test:e2e` 60 passed (chromium/firefox/webkit);
+  typecheck 0 / lint 0 / format:check clean / build OK / smoke:dist OK.
+  (Production code is unchanged from the F5-6 reviewed head b959a1d; the
+  F5-7 slice-1/slice-2 commits are documentation-only.)
+- **Linux / macOS — CI matrix GREEN**: the `Test (windows-latest)`,
+  `Test (ubuntu-latest)`, `Test (macos-latest)` and `Coverage gate
+verification (ubuntu)` check-runs are all `success` (runs 49736476402 /
+  49736483276 at b959a1d / c32d32b). The slice-2 head is documentation-only,
+  so the CI test results are identical; the CI run for the slice-2 head is
+  recorded in the slice-2 result.json.
+- **macOS (local) — UNAVAILABLE**: no macOS host on this machine, so no local
+  macOS run was possible; the macOS path is evidenced by the CI
+  `Test (macos-latest)` job (green). This is a narrowly justified limitation
+  (local macOS evidence unavailable; CI macOS evidence recorded).
+- **Recorded limitation (carried)**: the F5-6 projection write path is
+  capability-gated (DISABLED on every platform — Node's node:fs is
+  pathname-only; no verified openat-style backend). Mechanism + fail-closed
+  behavior are tested; production writes stay disabled until a verified backend
+  exists.
+
 ## F5 acceptance mapping (delivery-graph criterion → record → tests → observed output)
 
 The F5 delivery graph (f5-development-plan.md) states the acceptance criterion
@@ -89,7 +151,7 @@ recorded as open in the F6 handoff).
 
 ## Resume point
 
-F5-7 slice 1 (integration verification + F5 acceptance mapping) is recorded
-here at head `c32d32b`. Next: slice 2 (cross-feature tests, coverage and
-platform evidence), then slice 3 (F6 handoff + independent review), then the
+F5-7 slice 1 (integration verification + acceptance mapping, approved 045205b)
+and slice 2 (cross-feature coverage + platform evidence, this revision) are
+recorded here. Next: slice 3 (F6 handoff + independent review), then the
 operator-directed full-scope Tech Lead review of F5-1..F5-7 in PR #19.
