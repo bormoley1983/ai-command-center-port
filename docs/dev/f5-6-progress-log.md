@@ -104,7 +104,32 @@ and recoverable; database history remains authoritative.
      stray temps; root swap at the pre-gate seam rejected with nothing
      outside). Gates: typecheck 0; lint 0; coverage all 132 production
      modules ≥90% (2058 passed | 1 skipped, 100/100 files).
-3. **Integrate projection lifecycle and failure recovery** — PENDING.
+3. **Integrate projection lifecycle and failure recovery** — DONE (under
+   exact-HEAD review). Implemented `src/server/progress-log/lifecycle.ts`:
+   `mapEventsToProjects` (run-scoped events via the run's project; retention
+   events via their validated payload.projectId) + `syncProjectionAfterEvents`
+   (the event-driven lifecycle integration point) + `syncAllProjections`
+   (restart/recovery sweep). The log stays a PROJECTION — the sync only READS
+   the database (history remains authoritative); failures are SURFACED as
+   typed per-project records and are never fatal (a bookkeeping failure never
+   breaks the mutation or the server); replacement is RECOVERABLE (a failed or
+   stale projection is rebuilt from the database on the next sync); updates
+   are SERIALIZED per project (publishProgressLog's lock). The Git-local
+   exclusion is best-effort per project (refusals/failures recorded, never
+   fatal). Server startup (index.ts, following the F4.1/retention startup
+   pattern) runs the awaited sweep — failures logged, never crashing the
+   server; on Node the writers fail closed (capability gate, slice 2).
+   Tests (TDD red-first): tests/unit/progress-log-lifecycle.test.ts (event→
+   project mapping, lifecycle connection, per-project scoping, typed failure
+   surfacing, recovery after fix, concurrent serialization, restart rebuild,
+   path change → new root + old untouched, exclusion refusal recorded,
+   redaction, tracked-file integrity) +
+   tests/unit/progress-log-lifecycle-exclusion.test.ts (thrown exclusion
+   recorded, never fatal) + capability-gate fail-closed lifecycle tests
+   (real capability: sync records mutation-backend-unavailable, nothing
+   written). Gates: typecheck 0; lint 0; format clean; build OK; coverage all
+   133 production modules ≥90% line+branch (2073 passed | 1 skipped,
+   102/102 files); e2e 60/60 x 3 engines.
 4. **Acceptance, platform evidence and independent review** — PENDING.
 
 ## Slice 1 — prerequisites verified (inspection record)
@@ -212,11 +237,11 @@ sequence (log write/replacement + Git exclude, incl. race cases).
 
 ## Resume point
 
-Slices 1–2 complete (slice 1 APPROVED at f35f21b; slice 2 implemented —
-`src/server/progress-log/` + tests — and under exact-HEAD review). Next:
-slice 3 (integrate the projection lifecycle + failure recovery: connect
-updates to project/task lifecycle events without treating the log as
-authority; surface failures + recoverable replacement; verify
-serialization across concurrent updates, restart, path changes, exclusion
-failures; test redaction + tracked-file integrity) once slice 2 is
-approved.
+Slices 1–3 complete (slice 1 APPROVED at f35f21b; slice 2 APPROVED at
+02eae1a — capability-gated fail-closed on Node; slice 3 implemented —
+`src/server/progress-log/lifecycle.ts` + startup wiring + tests — and under
+exact-HEAD review). Next: slice 4 (acceptance, platform evidence and
+independent review) once slice 3 is approved. NOTE: the projection write
+path is capability-gated (DISABLED on Node until a verified identity-
+preserving mutation backend exists) — slice 4 platform evidence cannot
+unblock a platform without such a backend.

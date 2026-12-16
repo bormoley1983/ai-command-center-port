@@ -20,6 +20,7 @@ import { LoginRateLimiter } from './auth/rate-limit.js';
 import type { SessionDeps } from './auth/sessions.js';
 import { reconcileStaleReservations } from './workspace/reservations.js';
 import { reconcileRetentionCleanup, RETENTION_CLEANUP_INTERVAL_MS } from './retention/cleanup.js';
+import { syncAllProjections } from './progress-log/lifecycle.js';
 import { createRetryScheduler } from './review/retry-dispatch.js';
 import { registerStaticAssets, resolveClientDir } from './static-assets.js';
 import { logger, loggerOptions } from './logger.js';
@@ -231,6 +232,24 @@ export async function createServer(options: CreateServerOptions = {}): Promise<F
     server.addHook('onClose', async () => {
       clearInterval(retentionCleanupTimer);
     });
+    // F5-6 slice 3: projection lifecycle — rebuild the progress-log
+    // projections at startup (restart behavior: the log is a PROJECTION of
+    // database state; the database history remains authoritative). Failures
+    // are surfaced (logged) and never crash the server — on runtimes without
+    // a verified mutation backend the writers fail closed (recorded per
+    // project). Event-driven updates go through syncProjectionAfterEvents
+    // (the lifecycle integration point).
+    try {
+      const projectionSync = await syncAllProjections(authDb);
+      if (projectionSync.failed > 0) {
+        server.log.warn(
+          { succeeded: projectionSync.succeeded, failed: projectionSync.failed },
+          'Progress-log projection sync at startup had failures (database remains authoritative)',
+        );
+      }
+    } catch (error) {
+      server.log.warn({ err: error }, 'Progress-log projection sync at startup failed');
+    }
     // F5-3 slice 4 + Round-1 K1: the LIFECYCLE-MANAGED production retry
     // scheduler. At startup it runs the recovery + resume pass (AWAITED — the
     // server-entry contract: stranded/due rows are reconciled before the

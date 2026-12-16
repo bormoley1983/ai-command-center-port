@@ -34,6 +34,11 @@ import {
 } from '../../src/server/progress-log/safe-write.js';
 import { publishProgressLog, ProgressLogError } from '../../src/server/progress-log/projection.js';
 import { ensureGitExclude } from '../../src/server/progress-log/exclude.js';
+import {
+  syncProjectionAfterEvents,
+  syncAllProjections,
+} from '../../src/server/progress-log/lifecycle.js';
+import { appendEvent } from '../../src/server/board/events.js';
 
 let dir: string;
 let db: ReturnType<typeof openDatabase>;
@@ -182,5 +187,60 @@ describe('fail-closed writers (real capability — nothing is touched)', () => {
     expect((threw as ProgressLogError).code).toBe('redirected-root');
     expect(existsSync(join(outside, '.ai-progress.log'))).toBe(false);
     expect(readdirSync(outside)).toEqual([]);
+  });
+});
+
+describe('lifecycle sync fails closed (real capability)', () => {
+  function seedRun(projectId: number): number {
+    db.statement(
+      "INSERT INTO cards (project_id, area, title, details, status, revision, created_at, updated_at) VALUES (?, 'default', 't', '', 'open', 1, ?, ?)",
+    ).run(projectId, new Date().toISOString(), new Date().toISOString());
+    const card = db
+      .statement('SELECT id FROM cards WHERE project_id = ? ORDER BY id DESC LIMIT 1')
+      .get(projectId) as { id: number };
+    db.statement(
+      'INSERT INTO runs (card_id, project_id, goal, state, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)',
+    ).run(card.id, projectId, 'goal', 'draft', new Date().toISOString(), new Date().toISOString());
+    const run = db
+      .statement('SELECT id FROM runs WHERE project_id = ? ORDER BY id DESC LIMIT 1')
+      .get(projectId) as { id: number };
+    return run.id;
+  }
+
+  it('syncProjectionAfterEvents records the typed failure — never throws, nothing written', async () => {
+    const root = join(dir, 'proj');
+    mkdirSync(root);
+    const projectId = seedProject(root);
+    const runId = seedRun(projectId);
+    const record = appendEvent(db, {
+      type: 'run.transitioned',
+      actor: 'test',
+      payload: { from: 'draft', to: 'planning' },
+      runId,
+    });
+    const report = await syncProjectionAfterEvents(db, [record]);
+    expect(report.succeeded).toBe(0);
+    expect(report.failed).toBe(1);
+    expect(report.results[0].published).toBe(false);
+    expect(report.results[0].error?.code).toBe('mutation-backend-unavailable');
+    // Nothing was written.
+    expect(readdirSync(root)).toEqual([]);
+  });
+
+  it('syncAllProjections records failures for every project — nothing written', async () => {
+    const rootA = join(dir, 'a');
+    mkdirSync(rootA);
+    const rootB = join(dir, 'b');
+    mkdirSync(rootB);
+    seedProject(rootA);
+    seedProject(rootB);
+    const report = await syncAllProjections(db);
+    expect(report.results.length).toBe(2);
+    expect(report.failed).toBe(2);
+    expect(report.results.every((r) => r.error?.code === 'mutation-backend-unavailable')).toBe(
+      true,
+    );
+    expect(readdirSync(rootA)).toEqual([]);
+    expect(readdirSync(rootB)).toEqual([]);
   });
 });
