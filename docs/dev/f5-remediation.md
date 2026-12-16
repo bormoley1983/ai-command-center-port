@@ -521,3 +521,68 @@ retention + metrics suites green; `npm run test:coverage` — **all 139
 production modules meet the 90% lines/branches thresholds**
 (correction-handoff 90.3% branches / 95.4% statements; correction-response
 100%/100%). Next: independent re-review at the new SHA.
+
+### Review round 2 — request `d6fa5c94-9dc1-47f2-a234-4cb9e6018a16`, REVIEW_FAILED at `e64a8005c457448e86baa0856670b6d0ebf49008`
+
+The reviewer verified the PR #19 head/base + parent through GitHub/Git,
+`git diff --check` clean, the patch-to-patch route + separate review
+present, P1-2 resolved (the execution-version/current-plan drift checks at
+correction-handoff.ts:893/:910/:1116/:1133), P2-3 resolved (startup counts
+stranded rows, retains the barrier, no completion inference :587), P2-4's
+core SQL present (counts/deletes terminal worker rows, protects dispatched).
+FIVE findings remain (round-2 remediation):
+
+1. **P1 — corrected-operation authorization is path-only and can widen the
+   approved operation** (correction-handoff.ts:1219-1250): any allowed
+   response kind at any path in the union of the old proposal + current plan
+   (including move destinations). The established gate distinguishes
+   approved operation/path/destination (workspace/tools.ts:498, :872-899):
+   an edit-approved path must not become delete; a path found only in a
+   SUPERSEDED proposal must not carry a new intent under the current frozen
+   plan. The direct recording also uses `absent` for any unbound path, gives
+   edits mode 0644 and emits no explicit absent postimage for deletes
+   (:1283-1320) — incorrect identities for supported existing-file
+   edits/deletes + lost executable metadata. Required: enforce the current
+   approved action/path contract using the existing operation authorization
+   + identity rules; preserve the correct base + mode; require explicit
+   approval for structural changes. Tests: wrong-kind on an approved path,
+   old-scope-only paths following a replan, edit/delete base + postimage,
+   executable mode through HTTP. M0-06 cannot claim complete approved-scope
+   validation yet.
+2. **P1 — analysis-only correction can assemble unrelated pending patch
+   intents**: :1198 rejects response operations for an analysis-only input,
+   but :1332 OMITS operationIds when the correction generated none →
+   proposals/store.ts:465-495 collects ALL unconsumed file intents for that
+   plan by default — a pending intent staged independently becomes part of
+   the handoff's result. Required: ALWAYS pass the explicit operation ID
+   set, including []; API regression: a pending intent → the resulting
+   proposal stays analysis-only + the pending intent remains unconsumed.
+3. **P2 — corrected content bypasses the content-store registration fence**:
+   :1290-1311 publishes bytes via storeProposedContent but omits
+   `contentStore: true` on the after identity (operations.ts:507-521,
+   :538-554 + workspace/tools.ts:930-945 convention). Required: reuse the
+   marked identity publication + registration path; correction-specific
+   content claim/reuse + cleanup regression with byte readback.
+4. **P2 — retention preview hides the stranded handoffs it protects**:
+   preview.ts:170-174 excludes every run with a dispatched handoff from
+   eligibleRuns, then :364-372 counts dispatched handoffs only among
+   eligibleRuns → the unresolved_worker_handoffs exclusion always reports
+   zero. Required: compute the exclusion from the scoped history BEFORE the
+   protection filter; authenticated preview/delete tests demonstrating a
+   nonzero protected count + survival of dispatched handoff evidence +
+   terminal handoff/usage cleanup. Correct the M0 evidence attribution until
+   those tests exist.
+5. **P2 — worker usage is persisted only for successful proposal completion**:
+   :1023 captures observed usage, but :1150-1250 + the earlier stale gates
+   can settle the handoff after the provider responds WITHOUT storing it
+   (the only persistence is at :1350). Required: preserve observed usage
+   with the applicable terminal verdict (as the reviewer path does); test
+   observed usage on invalid or refused output. M0-10 tracking has an owner
+   + explicit final acceptance point and SATISFIES the tracking request but
+   does not close the projection gap — require inclusive metrics evidence or
+   recorded scope approval at the final F5 gate; browser/UI evidence remains
+   open.
+
+The reviewer inspected the source + tests, ran no suites, made no project
+edits. Next: round-2 remediation of the five findings, then independent
+re-review at the new SHA.
