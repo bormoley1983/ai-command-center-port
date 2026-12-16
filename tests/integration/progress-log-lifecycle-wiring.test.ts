@@ -229,4 +229,47 @@ describe('event-driven projection sync via a production mutation entry point', (
       warnSpy.mockRestore();
     }
   });
+
+  it('a synchronous mapping lookup failure surfaces event-sync-unexpected; the committed mutation survives', async () => {
+    const root = join(dir, 'proj');
+    mkdirSync(root);
+    const projectId = seedProject(root);
+    const cardId = seedCard(projectId);
+    // Force the project-mapping's runs-by-id lookup to fail SYNCHRONOUSLY (the
+    // producer's own queries still delegate to the real statement). This is the
+    // round-3 P2 path: the mapping throw must land in the async error boundary
+    // (rejected promise -> .catch), NOT escape to the dispatcher's swallow.
+    const realStatement = db.statement.bind(db);
+    const statementSpy = vi
+      .spyOn(db as unknown as { statement: (sql: string) => unknown }, 'statement')
+      .mockImplementation((sql: string) => {
+        if (sql.includes('FROM runs WHERE id')) {
+          throw new Error('forced mapping lookup failure');
+        }
+        return realStatement(sql);
+      });
+    const warnSpy = vi.spyOn(logger, 'warn');
+    try {
+      createRun(db, { cardId, projectId, goal: 'survives' }, { actor: 'test' });
+      // The committed mutation SURVIVES (the run is durably committed) ...
+      const runs = realStatement('SELECT COUNT(*) AS c FROM runs WHERE project_id = ?').get(
+        projectId,
+      ) as { c: number };
+      expect(runs.c).toBe(1);
+      // ... and the mapping failure reaches the reporting boundary as the stable code.
+      await waitFor(() =>
+        warnSpy.mock.calls.some(
+          (c) => (c[0] as { code?: string })?.code === 'event-sync-unexpected',
+        ),
+      );
+      const unexpectedCall = warnSpy.mock.calls.find(
+        (c) => (c[0] as { code?: string })?.code === 'event-sync-unexpected',
+      );
+      // The logger receives ONLY the stable code (no paths, no payloads).
+      expect(unexpectedCall?.[0]).toEqual({ code: 'event-sync-unexpected' });
+    } finally {
+      statementSpy.mockRestore();
+      warnSpy.mockRestore();
+    }
+  });
 });

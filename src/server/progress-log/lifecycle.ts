@@ -140,11 +140,15 @@ async function syncProjects(
  * Sync the projections of the projects affected by the given lifecycle
  * events. Failures are surfaced per project (typed) and never thrown.
  */
-export function syncProjectionAfterEvents(
+export async function syncProjectionAfterEvents(
   db: AppDatabase,
   events: LifecycleEventInput[],
   options: SafeWriteOptions = {},
 ): Promise<SyncReport> {
+  // `async`: the project mapping's SYNCHRONOUS database lookups run inside
+  // this async error boundary — a lookup throw becomes a rejected promise the
+  // caller's .catch observes (it never escapes to the transaction dispatcher's
+  // swallow), so the failure is always reported.
   return syncProjects(db, mapEventsToProjects(db, events), options);
 }
 
@@ -154,10 +158,12 @@ export function syncProjectionAfterEvents(
  * stale projection converges on the next sweep. Failures are surfaced per
  * project (typed) and never thrown.
  */
-export function syncAllProjections(
+export async function syncAllProjections(
   db: AppDatabase,
   options: SafeWriteOptions = {},
 ): Promise<SyncReport> {
+  // `async`: the project query's synchronous throw becomes a rejected promise
+  // (the same error boundary as the mapping), never an escaping synchronous throw.
   const rows = db.statement('SELECT id FROM projects ORDER BY id').all() as { id: number }[];
   return syncProjects(
     db,

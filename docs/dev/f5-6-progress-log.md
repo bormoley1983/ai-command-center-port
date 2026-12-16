@@ -181,6 +181,21 @@ and recoverable; database history remains authoritative.
    Gates after round-2 remediation: typecheck 0; lint 0; format clean; build
    OK; coverage all 133 production modules ≥90% line+branch (2083 passed |
    1 skipped, 105/105 files); e2e 60/60 x 3 engines.
+   ROUND-3 REMEDIATION (request 178986b3, 1×P2 — resolved): the event-driven
+   reporter's project mapping performed SYNCHRONOUS database lookups before
+   returning a promise — a lookup throw escaped the handler's `.catch` and was
+   silently swallowed by the transaction dispatcher, so `event-sync-unexpected`
+   never fired for that path. Fix: `syncProjectionAfterEvents` and
+   `syncAllProjections` are now `async` functions, so the mapping's synchronous
+   lookups run INSIDE the same asynchronous error boundary as the sync — a
+   lookup throw becomes a rejected promise the handler's `.catch` observes
+   (never an escaping synchronous throw). Test: a forced synchronous mapping
+   lookup failure through a committed event (the runs-by-id query made to
+   throw) verifies the committed mutation SURVIVES and the logger receives ONLY
+   the stable `event-sync-unexpected` code (no paths/payloads).
+   Gates after round-3 remediation: typecheck 0; lint 0; format clean; build
+   OK; coverage all 133 production modules ≥90% line+branch (2084 passed |
+   1 skipped, 105/105 files); e2e 60/60 x 3 engines.
 4. **Acceptance, platform evidence and independent review** — PENDING.
 
 ## Slice 1 — prerequisites verified (inspection record)
