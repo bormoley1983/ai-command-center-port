@@ -245,6 +245,31 @@ export function computeRetentionScope(db: AppDatabase, projectId: number): Reten
     });
   };
 
+  // P2-D (round 2): compute the stranded-handoff exclusion from the
+  // project's SCOPED HISTORY (all its runs) BEFORE the terminal/protection
+  // filters — a dispatched handoff lives on an in-progress (executing)
+  // run, which the eligibleRuns (terminal-only) filter excludes (counting
+  // it there always reported zero, hiding the very handoffs the retention
+  // protects). The exclusion documents the dispatched handoffs whose
+  // evidence the retention MUST preserve, independent of the run's
+  // terminal state (the dispatched run is protected from eligibility by
+  // protectedRunNotExists; the explicit cancellation is the recovery).
+  const allRunIds = runs.map((run) => run.id);
+  const unresolvedHandoffs =
+    allRunIds.length === 0
+      ? 0
+      : countRows(
+          db,
+          `SELECT COUNT(*) AS count FROM worker_handoffs WHERE run_id IN (${inList(allRunIds)}) AND status = 'dispatched'`,
+          allRunIds,
+        );
+  excluded.push({
+    category: 'unresolved_worker_handoffs',
+    count: unresolvedHandoffs,
+    reason:
+      'dispatched worker correction handoffs hold the single-active barrier; the handoff, its evidence and its required parent history survive until settlement or the explicit cancellation (ADR 0010 §4 as amended by ADR 0012)',
+  });
+
   if (eligibleRuns.length === 0) {
     // No deletable history: every category counts zero; only the
     // in-progress exclusion can be non-zero.
@@ -360,17 +385,6 @@ export function computeRetentionScope(db: AppDatabase, projectId: number): Reten
     count: unresolvedInvocations,
     reason:
       'dispatched/cancelling/uncertain invocations hold the remote-settlement barrier; the invocation, its evidence and its required parent history survive until settlement or authorized abandonment (ADR 0010 §4)',
-  });
-  const unresolvedHandoffs = countRows(
-    db,
-    `SELECT COUNT(*) AS count FROM worker_handoffs WHERE run_id IN (${ids}) AND status = 'dispatched'`,
-    eligibleRuns,
-  );
-  excluded.push({
-    category: 'unresolved_worker_handoffs',
-    count: unresolvedHandoffs,
-    reason:
-      'dispatched worker correction handoffs hold the single-active barrier; the handoff, its evidence and its required parent history survive until settlement or the explicit cancellation (ADR 0010 §4 as amended by ADR 0012)',
   });
   const pendingSchedules = countRows(
     db,

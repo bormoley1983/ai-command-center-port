@@ -709,3 +709,113 @@ describe('cleanup-intents status surface — API (F5-5 slice 5)', () => {
     await server.close();
   });
 });
+
+describe('retention — worker handoff coverage (P2-D round 2)', () => {
+  /** Seed a worker_handoffs row (+ optional usage) for a run. */
+  function seedHandoff(
+    runId: number,
+    status: 'dispatched' | 'completed',
+    withUsage: boolean,
+  ): string {
+    const id = `handoff-${String(runId)}-${status}`;
+    app
+      .statement(
+        `INSERT INTO worker_handoffs
+           (id, run_id, proposal_id, proposal_digest, plan_revision_id, role,
+            route_alias, route_model, route_classification, operator_confirmed_local,
+            settings_revision, status, dispatched_at, service_instance)
+         VALUES (?, ?, ?, ?, 1, 'worker', 'fake', 'fake', 'local', 1, 0, ?, ?, 'test')`,
+      )
+      .run(id, runId, `proposal-${id}`, `digest-${id}`, status, NOW().toISOString());
+    if (withUsage) {
+      app
+        .statement(
+          `INSERT INTO worker_handoff_usage
+             (handoff_id, status, prompt_tokens, completion_tokens, total_tokens, recorded_at)
+           VALUES (?, 'recorded', 10, 5, 15, ?)`,
+        )
+        .run(id, NOW().toISOString());
+    }
+    return id;
+  }
+
+  it('the preview counts a DISPATCHED handoff from the scoped history (non-zero protected count)', async () => {
+    const server = await buildServer(app);
+    const jar = await signIn(server);
+    const projectId = register();
+    const terminal = seedRun(projectId, 'accepted');
+    const inProgress = seedRun(projectId, 'executing');
+    // P2-D (round 2): a dispatched handoff lives on an IN-PROGRESS (executing)
+    // run — the terminal-only eligibleRuns filter excludes it, so the old
+    // eligibleRuns-scoped count always reported zero. The exclusion is now
+    // computed from the project's SCOPED HISTORY (all its runs).
+    seedHandoff(inProgress, 'dispatched', true);
+    const res = (await server.inject({
+      method: 'GET',
+      url: `/api/v1/projects/${projectId}/retention/preview`,
+      headers: headersWith(jar),
+    })) as InjectResult;
+    expect(res.statusCode).toBe(200);
+    const body = res.json().preview as {
+      excluded: Array<{ category: string; count: number }>;
+    };
+    const excluded = Object.fromEntries(body.excluded.map((e) => [e.category, e.count]));
+    expect(excluded['unresolved_worker_handoffs']).toBe(1);
+    expect(terminal).toBeGreaterThan(0);
+    expect(inProgress).toBeGreaterThan(0);
+    await server.close();
+  });
+
+  it('deletion cleans terminal handoffs/usage and PRESERVES the dispatched handoff evidence', async () => {
+    const server = await buildServer(app);
+    const jar = await signIn(server);
+    const projectId = register();
+    // Run A (terminal) with a TERMINAL handoff + usage: deletable with the
+    // project's terminal history.
+    const runA = seedRun(projectId, 'accepted');
+    const handoffA = seedHandoff(runA, 'completed', true);
+    // Run B (terminal) with a DISPATCHED handoff + usage: protected from
+    // eligibility (the dispatched barrier) — its evidence survives.
+    const runB = seedRun(projectId, 'accepted');
+    const handoffB = seedHandoff(runB, 'dispatched', true);
+
+    const preview = (await server.inject({
+      method: 'GET',
+      url: `/api/v1/projects/${projectId}/retention/preview`,
+      headers: headersWith(jar),
+    })) as InjectResult;
+    expect(preview.statusCode).toBe(200);
+    const token = (preview.json().preview as { token: string }).token;
+
+    const del = (await server.inject({
+      method: 'POST',
+      url: `/api/v1/projects/${projectId}/retention/delete`,
+      payload: { token },
+      headers: mutationHeaders(jar, 'del-handoffs'),
+    })) as InjectResult;
+    expect(del.statusCode).toBe(200);
+
+    // Run A (terminal handoff) is deleted with its handoff + usage.
+    const runARow = app.statement('SELECT id FROM runs WHERE id = ?').get(runA);
+    expect(runARow).toBeUndefined();
+    expect(
+      app.statement('SELECT id FROM worker_handoffs WHERE id = ?').get(handoffA),
+    ).toBeUndefined();
+    expect(
+      app
+        .statement('SELECT handoff_id FROM worker_handoff_usage WHERE handoff_id = ?')
+        .get(handoffA),
+    ).toBeUndefined();
+    // Run B (dispatched handoff) is PROTECTED — its row + handoff + usage survive.
+    expect(app.statement('SELECT id FROM runs WHERE id = ?').get(runB)).toBeDefined();
+    expect(
+      app.statement('SELECT status FROM worker_handoffs WHERE id = ?').get(handoffB),
+    ).toMatchObject({ status: 'dispatched' });
+    expect(
+      app
+        .statement('SELECT handoff_id FROM worker_handoff_usage WHERE handoff_id = ?')
+        .get(handoffB),
+    ).toBeDefined();
+    await server.close();
+  });
+});

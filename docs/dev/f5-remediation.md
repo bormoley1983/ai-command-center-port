@@ -586,3 +586,63 @@ FIVE findings remain (round-2 remediation):
 The reviewer inspected the source + tests, ran no suites, made no project
 edits. Next: round-2 remediation of the five findings, then independent
 re-review at the new SHA.
+
+### Remediation round 2 — implemented (request `d6fa5c94` findings)
+
+**Status: implemented; independent re-review pending.** All five findings +
+the usage follow-up are addressed (ADR 0012 round-2 amendment records the
+contract changes):
+
+- **P1-A (the corrected-operation authorization was path-only):** the
+  handoff now enforces the ESTABLISHED operation-authorization rule
+  (`workspace/tools.ts` requireApprovedChange/matchesChange) — every
+  corrected operation must match an approved change of the CURRENT frozen
+  plan (the change operation AND the folded path). An edit-approved path
+  cannot become delete; a SUPERSEDED-proposal-only path carries no new
+  intent (`operation_not_approved`); structural changes (move) are never
+  authorized by a correction. The identity rules follow the established
+  beforeIdentity/mode conventions: the base = the bound proposal's base or
+  the real workspace file's FACTS (existence + mode — never `absent` for an
+  existing-file edit/delete); an edit PRESERVES the source mode (the
+  executable bit follows); a create uses the default; a delete carries the
+  EXPLICIT `{kind:'absent'}` postimage. The workspace guard is created
+  LAZILY (an analysis-only correction never touches the workspace
+  filesystem).
+- **P1-B (analysis-only corrections could sweep unrelated pending intents):**
+  the submission ALWAYS passes the explicit operation set — including `[]`
+  for an analysis-only correction (the fresh proposal stays analysis-only;
+  the unrelated pending intent remains unconsumed).
+- **P2-C (corrected content bypassed the content-store registration fence):**
+  the proposed after identity carries the `contentStore: true` provenance
+  marker (the retention fence + claim release scope to marked identities).
+- **P2-D (the retention preview hid the stranded handoffs it protects):**
+  the `unresolved_worker_handoffs` exclusion is now computed from the
+  project's SCOPED HISTORY (all its runs) BEFORE the terminal/protection
+  filters — a dispatched handoff on an in-progress run is recognized
+  (non-zero protected count); its evidence survives, terminal handoffs/usage
+  are cleaned with the terminal history.
+- **P2-E (worker usage persisted only on successful completion):** the
+  observed usage verdict is persisted IMMEDIATELY at response time (every
+  terminal path settles with the usage already recorded; a call that threw
+  observed nothing). The METRICS inclusion of non-reviewer usage remains
+  tracked with an owner + acceptance disposition before final F5 (owner =
+  TechLead; acceptance = the final full-head F5 verdict must include it or
+  record an explicit accepted-gap disposition).
+
+Tests (this worktree): the worker suites grow to 62 service + 12 route +
+16 parser tests — the operation-authorization regressions (wrong-kind on an
+approved path, SUPERSEDED-scope-only after a replan, the directory-target
+refusal, the mode preservation + the mode-undefined fallback, the
+absent/real base identities), the P1-B analysis-only no-sweep regression,
+the P2-E usage-on-invalid/refused-output regressions, the abort-controller
+hit, and the P2-D retention preview/delete regressions (non-zero protected
+count + dispatched-evidence survival + terminal cleanup). `npm run test`
+**2197 passed | 1 skipped** (108 files, no regressions);
+`test:coverage` — **all 139 production modules meet the 90% lines/branches
+thresholds** (correction-handoff ≥90% branches; the remaining uncovered
+branches are the documented unreachable defensive paths + the platform-
+specific executable-bit / case-folding sides covered on the Linux CI).
+typecheck 0 / lint 0 / prettier clean / build OK / e2e 81 passed.
+
+Next: independent re-review at the new SHA (the five findings + the
+follow-up dispositions).

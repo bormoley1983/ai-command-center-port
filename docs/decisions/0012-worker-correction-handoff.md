@@ -179,3 +179,75 @@ the fresh immutable proposal, the separate review, the barrier, the
 cancellation/stale gates) is UNCHANGED by this amendment — the round-1
 findings refined the correction CONTENT (P1-1), the plan binding (P1-2), the
 restart disposition (P2-3) and the retention/usage coverage (P2-4 + follow-up).
+
+
+---
+
+## Amendment — review round 2 (request `d6fa5c94`, REVIEW_FAILED at `e64a800`)
+
+The independent re-review confirmed P1-2 (plan/execution-epoch pins), P2-3
+(restart no-fabrication) and the P2-4 core retention SQL, and verified the
+patch-to-patch route + separate review — but returned five findings
+(2×P1, 3×P2), all addressed in this amendment (task record
+`docs/dev/f5-remediation.md`, slice-2 round-2 section):
+
+1. **P1-A — the corrected-operation authorization was path-only and could
+   widen the approved operation.** The old scope check accepted any allowed
+   kind at any path in the union of the old proposal + the current plan.
+   The handoff now enforces the ESTABLISHED operation-authorization rule
+   (`workspace/tools.ts` `requireApprovedChange`/`matchesChange`): every
+   corrected operation must match an approved change of the CURRENT frozen
+   plan — the change operation AND the folded path. An edit-approved path
+   cannot become delete; a path found only in a SUPERSEDED proposal carries
+   no new intent under the current frozen plan (`operation_not_approved`);
+   structural changes (move) are never authorized by a correction (the
+   contract refuses `file_move`). The identity rules follow the established
+   `beforeIdentity`/mode conventions: the base = the bound proposal's base
+   (authoritative) or the real workspace file's FACTS (existence + mode +
+   size + nlink + executable — never `absent` for an existing-file
+   edit/delete); an edit PRESERVES the source mode (the executable bit
+   follows); a create uses the default; a delete carries the EXPLICIT
+   `{kind:'absent'}` postimage; the proposed after identity carries the
+   `contentStore: true` provenance marker (the retention fence + claim
+   release scope to marked identities — P2-C). The workspace guard is
+   created LAZILY (only when corrected operations exist — an analysis-only
+   correction never touches the workspace filesystem, whose root an
+   analysis-only run has never materialized).
+2. **P1-B — an analysis-only correction could assemble unrelated pending
+   patch intents.** The submission OMITTED `operationIds` when the
+   correction generated none, so the assembler's default sweep collected
+   ALL unconsumed file intents of the plan revision into the handoff's
+   result. The handoff now ALWAYS passes the explicit operation set —
+   including `[]` for an analysis-only correction (the fresh proposal stays
+   analysis-only; the unrelated pending intent remains unconsumed).
+3. **P2-C — corrected content bypassed the content-store registration
+   fence.** The proposed after identity now carries the `contentStore: true`
+   provenance marker (the established publication rule — `operations.ts`
+   releases the publication claims scoped to MARKED identities; an ordinary
+   identity whose hash coincides with a published object is never fenced).
+4. **P2-D — the retention preview hid the stranded handoffs it protects.**
+   The dispatched handoffs were excluded from `eligibleRuns` (terminal-only)
+   and then counted only among `eligibleRuns`, so the
+   `unresolved_worker_handoffs` exclusion ALWAYS reported zero. The exclusion
+   is now computed from the project's SCOPED HISTORY (all its runs) BEFORE
+   the terminal/protection filters — a dispatched handoff on an in-progress
+   (executing) run is recognized (non-zero protected count); its evidence
+   survives, terminal handoffs/usage are cleaned with the terminal history.
+5. **P2-E — worker usage was persisted only for successful proposal
+   completion.** The stale gates / invalid / refused-output paths settled
+   AFTER the provider responded without storing the observed usage. The
+   handoff now persists the observed usage verdict IMMEDIATELY at response
+   time (every terminal path — completion, stale gates, invalid/refused
+   output — settles with the usage already recorded; a call that THREW
+   observed nothing). The METRICS inclusion of non-reviewer (planning +
+   worker handoff) usage remains tracked with an owner + acceptance
+   disposition before final F5 (owner = TechLead — the M0-10 metrics model
+   is reviewer-invocation-centric; acceptance = the final full-head F5
+   verdict must include it or record an explicit accepted-gap disposition).
+
+The round-1 contract (the permitted worker provider route, the fresh
+immutable proposal, the separate review, the barrier, the cancellation /
+stale / plan-epoch gates) is UNCHANGED — round 2 tightened the operation
+AUTHORIZATION (P1-A), the intent-selection EXPLICITNESS (P1-B), the content
+provenance (P2-C), the retention visibility (P2-D) and the usage
+persistence timing (P2-E).

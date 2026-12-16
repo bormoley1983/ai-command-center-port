@@ -45,18 +45,25 @@
  *   the pins — a replan/reapproval while a probe or provider response is
  *   outstanding can no longer transmit old-scope context or accept its
  *   result under a different plan (`stale_epoch`/`plan_drifted`).
- * - P1-1 (round 1): the correction response carries machine-validated
- *   CORRECTED OPERATIONS (schema version 2): every relPath is validated
- *   against the APPROVED SCOPE (the bound proposal's recorded paths +
- *   the frozen plan's change paths — out-of-scope output is refused,
- *   `out_of_scope_output`); the corrected intents/content are recorded
- *   through the production operation/content machinery (the workspace
- *   bytes stay UNTOUCHED — the content store holds the proposed bytes
- *   only) and assembled EXACTLY (the assembler's explicit `operationIds`
- *   selection) into the fresh proposal. A patch-bearing candidate MUST
- *   carry corrected operations (a prose-only response would drop the
- *   entire patch); an analysis-only candidate MUST NOT add file
- *   operations.
+ * - P1-1 (round 1) + P1-A (round 2): the correction response carries
+ *   machine-validated CORRECTED OPERATIONS (schema version 2). Each
+ *   operation is authorized against the CURRENT frozen plan through the
+ *   ESTABLISHED operation-authorization rule (workspace/tools.ts
+ *   requireApprovedChange/matchesChange): the change operation AND the
+ *   folded path must match an approved change — an edit-approved path
+ *   cannot become delete, a SUPERSEDED-proposal-only path carries no new
+ *   intent (`operation_not_approved`), and structural changes (move) are
+ *   never authorized by a correction. The corrected intents/content are
+ *   recorded through the production operation/content machinery with the
+ *   established IDENTITY rules (the base = the bound proposal's base or
+ *   the real file's facts; an edit preserves the source mode; a delete
+ *   carries the explicit absent postimage; the proposed after identity
+ *   carries the contentStore provenance marker — the workspace bytes
+ *   stay UNTOUCHED) and assembled EXACTLY (the assembler's explicit
+ *   `operationIds` selection) into the fresh proposal. A patch-bearing
+ *   candidate MUST carry corrected operations (a prose-only response
+ *   would drop the entire patch); an analysis-only candidate MUST NOT
+ *   add file operations.
  * - Cancellation: the run-cancel boundary requests the handoff
  *   cancellation (the in-flight call is aborted after the cancel
  *   transaction commits — the K4 pattern); a late response is NEVER
@@ -90,6 +97,8 @@ import { getProposal, listProposals, type ProposalRecord } from '../proposals/st
 import { buildProposalDiff } from '../workspace/fix-diff.js';
 import { recordOperationIntent, recordOperationPaths } from '../workspace/operations.js';
 import { storeProposedContent } from '../workspace/content-store.js';
+import { createPathGuard, resolveToolPath, type PathGuard } from '../workspace/path-guard.js';
+import { getProject } from '../workspace/registration.js';
 import { submitRunProposal } from '../commands/orchestration.js';
 import {
   loadProviderSettings,
@@ -633,6 +642,91 @@ export function abortActiveWorkerHandoffController(handoffId: string): void {
 /** The infrastructure check ids whose failure is a PROVIDER failure. */
 const INFRASTRUCTURE_CHECK_IDS = new Set(['reachability', 'authentication', 'model-availability']);
 
+// ---------------------------------------------------------------------------
+// P1-A (round 2): the established operation authorization + identity rules
+// ---------------------------------------------------------------------------
+
+/** Mirrors workspace/tools.ts DEFAULT_FILE_MODE (creates use the default). */
+const DEFAULT_FILE_MODE = 0o100644;
+
+/** The correction kinds map to the plan change operations (file_move is
+ *  refused at the contract level — a correction never changes structure). */
+const CORRECTION_KIND_TO_CHANGE_OPERATION: Record<string, 'create' | 'edit' | 'delete'> = {
+  file_create: 'create',
+  file_edit: 'edit',
+  file_delete: 'delete',
+};
+
+/** Case-fold for comparison on case-insensitive filesystems (mirrors
+ *  workspace/tools.ts foldFor). */
+function foldPath(guard: PathGuard, path: string): string {
+  const normalized = path.replace(/\\/g, '/');
+  return guard.caseSensitive ? normalized : normalized.toLowerCase();
+}
+
+/**
+ * P1-A (round 2): the APPROVED ACTION/PATH contract — the correction
+ * operation must match an approved change of the CURRENT frozen plan
+ * (the established requireApprovedChange/matchesChange rule: the change
+ * operation AND the folded path; a move change structurally requires a
+ * destination and never matches a content correction). An edit-approved
+ * path cannot become delete; a path found only in a SUPERSEDED proposal
+ * carries no new intent under the current frozen plan. Returns the
+ * matching change, or undefined when no approved change matches.
+ */
+function findApprovedChange(
+  pinnedPlan: {
+    steps: ReadonlyArray<{
+      changes: ReadonlyArray<{ operation: string; path: string; destination?: string | null }>;
+    }>;
+  },
+  guard: PathGuard,
+  kind: string,
+  relPath: string,
+): { operation: string; path: string; destination?: string | null } | undefined {
+  // The response contract validates the operation kind (file_create /
+  // file_edit / file_delete); an unmapped kind matches no change and the
+  // loop falls through to the refusal (no dead guard needed).
+  const operation = CORRECTION_KIND_TO_CHANGE_OPERATION[kind];
+  const target = foldPath(guard, relPath);
+  for (const step of pinnedPlan.steps) {
+    for (const change of step.changes) {
+      if (change.operation === operation && foldPath(guard, change.path) === target) {
+        return change;
+      }
+    }
+  }
+  return undefined;
+}
+
+/**
+ * P1-A (round 2): the base identity of a path the bound proposal does
+ * not carry — the established beforeIdentity rule resolved through the
+ * workspace guard: the real file's FACTS (kind/size/mode/nlink/
+ * executable), else `absent` when the target does not exist. The base
+ * carries the file facts (existence + mode — the mode-preservation +
+ * existing-file identity the review requires); the corrected CONTENT's
+ * digest is the proposed (after) identity's job (the content store), so
+ * the base never reads the workspace bytes into an unpublished identity.
+ * A non-regular target is a typed refusal (fail closed).
+ */
+function resolveWorkspaceBaseIdentity(guard: PathGuard, relPath: string): unknown {
+  const resolved = resolveToolPath(guard, relPath);
+  if (!resolved.ok || !resolved.exists) {
+    return { kind: 'absent' };
+  }
+  if (!resolved.isFile) {
+    throw workerHandoffError(`the correction target is not a regular file: ${relPath}`);
+  }
+  return {
+    kind: 'file',
+    size: resolved.size,
+    mode: resolved.mode,
+    nlink: resolved.nlink,
+    executable: ((resolved.mode ?? 0) & 0o111) !== 0,
+  };
+}
+
 function workerCorrectionSystemPrompt(): string {
   return [
     'You are the WORKER for a coding-agent proposal in a local-first board application, receiving a correction handoff for your previous proposal.',
@@ -998,13 +1092,6 @@ export async function dispatchWorkerCorrection(
   const controller = new AbortController();
   activeWorkerHandoffControllers.set(claimed.id, controller);
   let content: string;
-  // Usage follow-up (round 1): the provider supplies usage per
-  // invocation — capture the validated state for persistence at
-  // finalize (the absence of a row is the legacy `missing` verdict).
-  let usageState: { status: 'recorded' | 'missing' | 'invalid'; usage: InvocationUsage | null } = {
-    status: 'missing',
-    usage: null,
-  };
   try {
     const call = await callRole(
       settings,
@@ -1020,7 +1107,17 @@ export async function dispatchWorkerCorrection(
       { ...(deps.providerDeps ?? {}), signal: controller.signal },
     );
     content = call.content;
-    usageState = { status: call.usageStatus, usage: call.usage };
+    // P2-E (round 2): the provider consumed the usage AT RESPONSE TIME —
+    // persist the observed verdict NOW, so EVERY terminal path (the
+    // completion, the stale gates, the invalid/refused output) settles
+    // with the usage already recorded (the reviewer path persists
+    // alongside each settlement; a call that THREW observed nothing).
+    persistObservedWorkerUsage(
+      app,
+      claimed.id,
+      { status: call.usageStatus, usage: call.usage },
+      deps,
+    );
   } catch (error) {
     const reason = error instanceof Error ? error.message : String(error);
     const lapsed = getWorkerHandoff(app, claimed.id);
@@ -1218,31 +1315,57 @@ export async function dispatchWorkerCorrection(
     const pinnedPlan = listPlanRevisions(app, runId).find(
       (revision) => revision.id === claimed.expectedPlanRevisionId,
     )!;
-    const scopePaths = new Set<string>(boundOperations.map((row) => row.rel_path));
-    for (const step of pinnedPlan.steps) {
-      for (const change of step.changes) {
-        scopePaths.add(change.path);
-        if (change.destination !== undefined && change.destination !== null) {
-          scopePaths.add(change.destination);
-        }
-      }
-    }
-    for (const operation of operations) {
-      if (!scopePaths.has(operation.relPath)) {
+    // P1-A (round 2): the APPROVED ACTION/PATH contract — every corrected
+    // operation must match an approved change of the CURRENT frozen plan
+    // (the established operation authorization: the change operation AND
+    // the folded path). An edit-approved path cannot become delete; a path
+    // found only in a SUPERSEDED proposal carries no new intent under the
+    // current frozen plan. Structural changes (move) are never authorized
+    // by a correction (the contract refuses file_move).
+    //
+    // The workspace guard is created LAZILY — only when there are corrected
+    // operations to validate/record. An analysis-only correction (no
+    // operations) never touches the workspace filesystem: createPathGuard
+    // realpaths the project root, which an analysis-only run has never
+    // materialized (the guard is a filesystem fact, not a database one).
+    let guard: PathGuard | undefined;
+    if (operations.length > 0) {
+      const project = getProject(app, liveRun.projectId);
+      if (project === undefined) {
         return failedResult(
           failWorkerHandoff(
             app,
             claimed.id,
             {
-              code: 'out_of_scope_output',
-              reason:
-                `the correction relPath "${operation.relPath}" is outside the approved scope ` +
-                "(the bound proposal's paths + the frozen plan's change paths) — nothing was recorded",
+              code: 'plan_drifted',
+              reason: 'the run project vanished — refusing to record corrected operations',
             },
             deps,
           ),
-          'out_of_scope_output',
+          'plan_drifted',
         );
+      }
+      guard = createPathGuard(project.rootPath);
+      for (const operation of operations) {
+        if (
+          findApprovedChange(pinnedPlan, guard, operation.kind, operation.relPath) === undefined
+        ) {
+          return failedResult(
+            failWorkerHandoff(
+              app,
+              claimed.id,
+              {
+                code: 'operation_not_approved',
+                reason:
+                  `the correction ${operation.kind} ${operation.relPath} does not match an approved ` +
+                  'change of the current frozen plan (the established operation authorization: ' +
+                  'operation *** path) — nothing was recorded',
+              },
+              deps,
+            ),
+            'operation_not_approved',
+          );
+        }
       }
     }
     // P1-1 (round 1): record the corrected intents/content through the
@@ -1277,20 +1400,44 @@ export async function dispatchWorkerCorrection(
           runId,
           projectId: liveRun.projectId,
           planRevisionId: claimed.expectedPlanRevisionId,
+          // P1-A (round 2): the authorization provenance (the established
+          // rule records the approving plan revision on the intent).
+          authorizedInputIdentity: {
+            kind: 'plan_revision',
+            revisionId: pinnedPlan.id,
+            revision: pinnedPlan.revision,
+            frozenAt: pinnedPlan.frozenAt,
+          },
         },
         handoffDeps(deps),
       );
-      // The base identity: the bound proposal's recorded base for that
-      // path (the original bytes — unchanged), else `absent` (a create).
+      // P1-A (round 2): the base identity — the bound proposal's recorded
+      // base for that path (the authoritative original base), else the
+      // real workspace file's facts (the established beforeIdentity rule),
+      // else `absent` (the target does not exist — a create).
       const boundRow = boundOperations.find((row) => row.rel_path === operation.relPath);
       const beforeIdentity: unknown =
-        boundRow === undefined || boundRow.base_identity === null
-          ? { kind: 'absent' }
-          : JSON.parse(boundRow.base_identity);
+        boundRow !== undefined && boundRow.base_identity !== null
+          ? JSON.parse(boundRow.base_identity)
+          : // The guard exists whenever there are operations to record (the
+            // lazy creation above is gated on operations.length > 0).
+            resolveWorkspaceBaseIdentity(guard!, operation.relPath);
       const contentOptions =
         deps.privateDataDir === undefined ? {} : { privateDataDir: deps.privateDataDir };
       if (operation.content !== undefined) {
         const stored = storeProposedContent(app, operation.content, contentOptions);
+        // P1-A (round 2): mode preservation — an edit preserves the source
+        // mode (the base's; the executable bit follows), a create uses the
+        // default. P2-C (round 2): the contentStore provenance marker (the
+        // established publication rule — the retention fence + claim
+        // release scope to marked identities).
+        const baseMode =
+          typeof beforeIdentity === 'object' &&
+          beforeIdentity !== null &&
+          (beforeIdentity as { kind?: unknown }).kind === 'file'
+            ? ((beforeIdentity as { mode?: number }).mode ?? DEFAULT_FILE_MODE)
+            : DEFAULT_FILE_MODE;
+        const mode = operation.kind === 'file_edit' ? baseMode : DEFAULT_FILE_MODE;
         recordOperationPaths(
           app,
           intent.id,
@@ -1302,18 +1449,27 @@ export async function dispatchWorkerCorrection(
                 kind: 'file',
                 digest: stored.digest,
                 size: stored.size,
-                mode: 0o644,
-                executable: false,
+                mode,
+                executable: (mode & 0o111) !== 0,
+                contentStore: true,
               },
             },
           ],
           contentOptions,
         );
       } else {
+        // P1-A (round 2): a delete carries the EXPLICIT absent postimage
+        // (the established rule — the after identity is {kind:'absent'}).
         recordOperationPaths(
           app,
           intent.id,
-          [{ relPath: operation.relPath, beforeIdentity }],
+          [
+            {
+              relPath: operation.relPath,
+              beforeIdentity,
+              afterIdentity: { kind: 'absent' },
+            },
+          ],
           contentOptions,
         );
       }
@@ -1329,7 +1485,11 @@ export async function dispatchWorkerCorrection(
       runId,
       {
         analysisResult: parsed.value.analysisResult,
-        ...(intentIds.length === 0 ? {} : { operationIds: intentIds }),
+        // P1-B (round 2): ALWAYS pass the explicit operation set — an
+        // analysis-only correction passes [] (the assembler's default
+        // sweep would otherwise collect unrelated pending intents into
+        // the handoff's result).
+        operationIds: intentIds,
       },
       handoffDeps(deps),
     );
@@ -1343,11 +1503,6 @@ export async function dispatchWorkerCorrection(
       },
       deps,
     );
-    // Usage follow-up (round 1): persist the provider's usage for this
-    // handoff atomically with the completion (the absence of a row is
-    // the legacy `missing` verdict — metrics treat it as unknown, never
-    // zero-as-fact).
-    persistObservedWorkerUsage(app, claimed.id, usageState, deps);
     appendEvent(
       app,
       {

@@ -114,7 +114,7 @@ function basePlan(): PlanRevisionInput {
     steps: [
       {
         kind: 'files',
-        changes: [{ operation: 'create', path: 'src/feature.ts' }],
+        changes: [{ operation: 'create', path: 'src/x.ts' }],
         dependencies: [],
         checkResources: [],
         checkFiles: [],
@@ -169,6 +169,7 @@ function saveLocalSettings(endpoint: string): void {
 function seedFixCycleRun(
   carryPatch: boolean,
   plan: PlanRevisionInput = basePlan(),
+  carryPatchBaseIdentity?: unknown,
 ): {
   proposalId: string;
   proposalDigest: string;
@@ -205,7 +206,12 @@ function seedFixCycleRun(
       projectId,
       planRevisionId: revision.id,
     });
-    recordOperationPaths(app, intent.id, [{ relPath: 'src/x.ts' }]);
+    recordOperationPaths(app, intent.id, [
+      {
+        relPath: 'src/x.ts',
+        ...(carryPatchBaseIdentity === undefined ? {} : { beforeIdentity: carryPatchBaseIdentity }),
+      },
+    ]);
     const targetDir = join(sandboxRoot, 'workspace', 'src');
     mkdirSync(targetDir, { recursive: true });
     targetFile = join(targetDir, 'x.ts');
@@ -363,7 +369,10 @@ describe('the allowed route — delivery through the worker provider route', () 
     const correctedContent = '// corrected bytes\nexport const value = 42;\n';
     const fake = await makeFake(
       correctionResponse('the correction summary', [
-        { kind: 'file_edit', relPath: 'src/x.ts', content: correctedContent },
+        // P1-A (round 2): the correction matches the APPROVED change of the
+        // current frozen plan (create src/x.ts) — the established operation
+        // authorization (operation *** path).
+        { kind: 'file_create', relPath: 'src/x.ts', content: correctedContent },
       ]),
     );
     saveLocalSettings(fake.url);
@@ -1241,6 +1250,28 @@ describe('store + reconciliation edges', () => {
     expect(() => abortActiveWorkerHandoffController('unknown-handoff-id')).not.toThrow();
   });
 
+  it('abortActiveWorkerHandoffController aborts a REGISTERED in-flight controller', async () => {
+    // The cancel boundary aborts the in-flight call AFTER the cancel
+    // transaction commits (the K4 pattern): the registered controller's
+    // abort fires (the registry HIT). The gated fetch makes the
+    // registration deterministic (the controller is registered before the
+    // call enters the gate). The aborted call settles without applying.
+    seedFixCycleRun(false);
+    const fake = await makeFake(correctionResponse());
+    saveLocalSettings(fake.url);
+    const gate = gatedFetch(globalThis.fetch);
+    const inFlight = startGatedDispatch(gate);
+    await gate.entered; // the call is in flight — the controller is registered
+    const active = getActiveWorkerHandoff(app, runId);
+    expect(active).toBeDefined();
+    expect(() => abortActiveWorkerHandoffController(active!.id)).not.toThrow();
+    gate.release();
+    const result = await inFlight;
+    // The aborted call never applied a proposal.
+    expect(result.applied).toBe(false);
+    expect(listProposals(app, { runId })).toHaveLength(1);
+  });
+
   it('reconciliation skips a dispatched row whose run has NO proposal (barrier holds)', () => {
     // A run in `executing` with a frozen plan but NO proposal + a claimed
     // handoff (the crash-simulation pattern): the reconciliation finds no
@@ -1427,11 +1458,14 @@ describe('corrected-intent policy (P1-1 round 1) — scope + the patch-drop guar
     expect(getRun(app, runId)?.state).toBe('executing');
   });
 
-  it('an OUT-OF-SCOPE corrected relPath is refused (out_of_scope_output; nothing recorded)', async () => {
+  it('a corrected relPath outside the current frozen plan is refused (operation_not_approved; nothing recorded)', async () => {
+    // P1-A (round 2): the established operation authorization — a path not
+    // approved by the CURRENT frozen plan carries no new intent (this is
+    // also the SUPERSEDED-scope case: a path only an older proposal touched).
     seedFixCycleRun(true);
     const fake = await makeFake(
       correctionResponse('corrected', [
-        { kind: 'file_edit', relPath: 'src/other.ts', content: '// out of scope\n' },
+        { kind: 'file_create', relPath: 'src/other.ts', content: '// out of scope\n' },
       ]),
     );
     saveLocalSettings(fake.url);
@@ -1446,7 +1480,7 @@ describe('corrected-intent policy (P1-1 round 1) — scope + the patch-drop guar
     const result = await dispatchWorkerCorrection(app, runId, {}, HANDOFF_DEPS);
     expect(result.status).toBe('failed');
     expect(result.handoff.status).toBe('failed');
-    expect(result.handoff.failureCode).toBe('out_of_scope_output');
+    expect(result.handoff.failureCode).toBe('operation_not_approved');
     expect(result.handoff.failureReason).toContain('src/other.ts');
     // NOTHING was recorded (no intent) and no proposal submitted.
     const operationsAfter = Number(
@@ -1498,7 +1532,7 @@ describe('corrected-intent policy (P1-1 round 1) — scope + the patch-drop guar
     seedFixCycleRun(true);
     const fake = await makeFake(
       correctionResponse('corrected', [
-        { kind: 'file_edit', relPath: 'src/x.ts', content: '// corrected\n' },
+        { kind: 'file_create', relPath: 'src/x.ts', content: '// corrected\n' },
       ]),
     );
     saveLocalSettings(fake.url);
@@ -1516,8 +1550,21 @@ describe('corrected-intent policy (P1-1 round 1) — scope + the patch-drop guar
     expect(stranded?.status).toBe('dispatched');
   });
 
-  it('records a file_delete correction (no content) into the fresh patch', async () => {
-    const candidate = seedFixCycleRun(true);
+  it('records a file_delete correction with the EXPLICIT absent postimage + the real base (nothing applied)', async () => {
+    // P1-A (round 2): the plan approves delete src/x.ts (the correction
+    // matches the approved change); the base is the real workspace file's
+    // facts (the established beforeIdentity rule — NOT `absent` for an
+    // existing-file delete); the postimage is the EXPLICIT {kind:'absent'}.
+    const deletePlan: PlanRevisionInput = {
+      ...basePlan(),
+      steps: [
+        {
+          ...basePlan().steps[0]!,
+          changes: [{ operation: 'delete', path: 'src/x.ts' }],
+        },
+      ],
+    };
+    const candidate = seedFixCycleRun(true, deletePlan);
     const fake = await makeFake(
       correctionResponse('deleted', [{ kind: 'file_delete', relPath: 'src/x.ts' }]),
     );
@@ -1526,12 +1573,17 @@ describe('corrected-intent policy (P1-1 round 1) — scope + the patch-drop guar
     const result = await dispatchWorkerCorrection(app, runId, {}, HANDOFF_DEPS);
     expect(result.status).toBe('completed');
     expect(result.applied).toBe(true);
-    // The fresh proposal carries the DELETE intent (no proposed content).
     const { listProposalOperations } = await import('../../src/server/proposals/store.js');
+    const { listOperationPaths } = await import('../../src/server/workspace/operations.js');
     const freshOperations = listProposalOperations(app, result.resultProposal?.id ?? '');
     const deletedRow = freshOperations.find((operation) => operation.relPath === 'src/x.ts');
     expect(deletedRow).toBeDefined();
-    expect(deletedRow?.proposedIdentity).toBeNull();
+    // The EXPLICIT absent postimage (the established delete rule).
+    expect(JSON.parse(deletedRow?.proposedIdentity ?? 'null')).toMatchObject({ kind: 'absent' });
+    // The base is the real workspace file's facts (NOT `absent`).
+    const deletedPaths = listOperationPaths(app, deletedRow?.operationId ?? '');
+    const deletedPath = deletedPaths.find((path) => path.relPath === 'src/x.ts');
+    expect(JSON.parse(deletedPath?.beforeIdentity ?? 'null')).toMatchObject({ kind: 'file' });
     // The workspace bytes stay UNTOUCHED (the handoff never applies).
     if (candidate.targetFile !== undefined) {
       const { readFileSync } = await import('node:fs');
@@ -1540,9 +1592,11 @@ describe('corrected-intent policy (P1-1 round 1) — scope + the patch-drop guar
     expect(getRun(app, runId)?.state).toBe('reviewing');
   });
 
-  it('a correction to a MOVE destination path is within the approved scope', async () => {
-    // A plan whose change carries a move destination: the destination is
-    // part of the approved scope (the scope check adds it).
+  it('a content correction CANNOT authorize a MOVE destination (structural changes need explicit approval)', async () => {
+    // P1-A (round 2): the established operation authorization — the plan
+    // approves a MOVE (src/a.ts -> src/b.ts); a content correction (edit)
+    // at the destination does not match an approved create/edit/delete
+    // change, so it is refused (a correction never changes structure).
     const movePlan: PlanRevisionInput = {
       ...basePlan(),
       steps: [
@@ -1561,11 +1615,10 @@ describe('corrected-intent policy (P1-1 round 1) — scope + the patch-drop guar
     saveLocalSettings(fake.url);
 
     const result = await dispatchWorkerCorrection(app, runId, {}, HANDOFF_DEPS);
-    expect(result.status).toBe('completed');
-    expect(result.applied).toBe(true);
-    const { listProposalOperations } = await import('../../src/server/proposals/store.js');
-    const freshOperations = listProposalOperations(app, result.resultProposal?.id ?? '');
-    expect(freshOperations.some((operation) => operation.relPath === 'src/b.ts')).toBe(true);
+    expect(result.status).toBe('failed');
+    expect(result.handoff.failureCode).toBe('operation_not_approved');
+    expect(listProposals(app, { runId })).toHaveLength(1);
+    expect(getRun(app, runId)?.state).toBe('executing');
   });
 
   it('a path-traversal relPath is a contract rejection (nothing recorded)', async () => {
@@ -1584,6 +1637,332 @@ describe('corrected-intent policy (P1-1 round 1) — scope + the patch-drop guar
     expect(result.handoff.failureCode).toBe('invalid_output');
     expect(result.handoff.failureReason).toContain('safe relative path');
     expect(listProposals(app, { runId })).toHaveLength(1);
+  });
+
+  it('P1-A: a WRONG KIND on an approved path is refused (an edit-approved path cannot become delete/create)', async () => {
+    // The plan approves create src/x.ts; the correction says file_delete at
+    // the SAME path — the established operation authorization requires the
+    // change operation to match (an edit/create-approved path cannot become
+    // delete).
+    seedFixCycleRun(true); // basePlan: create src/x.ts
+    const fake = await makeFake(
+      correctionResponse('wrong kind', [{ kind: 'file_delete', relPath: 'src/x.ts' }]),
+    );
+    saveLocalSettings(fake.url);
+
+    const result = await dispatchWorkerCorrection(app, runId, {}, HANDOFF_DEPS);
+    expect(result.status).toBe('failed');
+    expect(result.handoff.failureCode).toBe('operation_not_approved');
+    expect(result.handoff.failureReason).toContain('src/x.ts');
+    expect(listProposals(app, { runId })).toHaveLength(1);
+    expect(getRun(app, runId)?.state).toBe('executing');
+  });
+
+  it('P1-A: a SUPERSEDED-scope path (only an older proposal touched it) carries no new intent under the current frozen plan', async () => {
+    // Seed the fix window under plan P1 (create src/x.ts), then REPLAN to P2
+    // (create src/y.ts) — the current frozen plan no longer approves src/x.ts.
+    // A correction carrying src/x.ts (superseded scope) is refused.
+    seedFixCycleRun(true); // P1: create src/x.ts + the bound intent
+    const replan = savePlanRevision(
+      app,
+      {
+        runId,
+        plan: {
+          ...basePlan(),
+          steps: [
+            {
+              ...basePlan().steps[0]!,
+              changes: [{ operation: 'create', path: 'src/y.ts' }],
+            },
+          ],
+        },
+      },
+      DEPS,
+    );
+    freezePlanRevision(app, runId, replan.revision, DEPS);
+
+    const fake = await makeFake(
+      correctionResponse('superseded', [
+        { kind: 'file_create', relPath: 'src/x.ts', content: '// x\n' },
+      ]),
+    );
+    saveLocalSettings(fake.url);
+
+    const result = await dispatchWorkerCorrection(app, runId, {}, HANDOFF_DEPS);
+    expect(result.status).toBe('failed');
+    expect(result.handoff.failureCode).toBe('operation_not_approved');
+    expect(result.handoff.failureReason).toContain('src/x.ts');
+    expect(listProposals(app, { runId })).toHaveLength(1);
+    expect(getRun(app, runId)?.state).toBe('executing');
+  });
+
+  it('P1-B: an analysis-only correction NEVER sweeps unrelated pending intents (explicit empty operationIds)', async () => {
+    seedFixCycleRun(false); // analysis-only bound proposal
+    // Stage an UNRELATED pending intent (independent of the handoff) under
+    // the run's current frozen plan revision.
+    const pinned = app
+      .statement<{ id: number }>(
+        'SELECT id FROM plan_revisions WHERE run_id = ? AND frozen = 1 ORDER BY id DESC LIMIT 1',
+      )
+      .get(runId)!;
+    const pendingIntent = recordOperationIntent(app, {
+      kind: 'file_create',
+      runId,
+      projectId,
+      planRevisionId: pinned.id,
+    });
+    recordOperationPaths(app, pendingIntent.id, [{ relPath: 'src/pending.ts' }]);
+
+    const fake = await makeFake(correctionResponse()); // prose-only (no operations)
+    saveLocalSettings(fake.url);
+    const result = await dispatchWorkerCorrection(app, runId, {}, HANDOFF_DEPS);
+    expect(result.status).toBe('completed');
+
+    // The fresh proposal is ANALYSIS-ONLY — the unrelated pending intent was
+    // NOT swept into the handoff's result (the explicit empty operationIds).
+    const { listProposalOperations } = await import('../../src/server/proposals/store.js');
+    const freshOperations = listProposalOperations(app, result.resultProposal?.id ?? '');
+    expect(freshOperations).toHaveLength(0);
+    // The pending intent remains UNCONSUMED (still pending).
+    const consumed = app
+      .statement('SELECT 1 AS one FROM proposal_operations WHERE operation_id = ?')
+      .get(pendingIntent.id);
+    expect(consumed).toBeUndefined();
+  });
+
+  it('P2-E: the observed usage is persisted even when the output is INVALID (not only on completion)', async () => {
+    seedFixCycleRun(false);
+    const fake = await startLitellmFake({ responseText: 'not-json{{', usageMode: 'reported' });
+    liveFakes.push(fake);
+    saveLocalSettings(fake.url);
+
+    const result = await dispatchWorkerCorrection(app, runId, {}, HANDOFF_DEPS);
+    expect(result.handoff.failureCode).toBe('invalid_output');
+    // The usage row exists (the provider consumed it AT RESPONSE TIME — the
+    // terminal failure settles with the usage already recorded).
+    const row = app
+      .statement('SELECT status, prompt_tokens FROM worker_handoff_usage WHERE handoff_id = ?')
+      .get(result.handoff.id) as { status: string; prompt_tokens: number | null } | undefined;
+    expect(row).toBeDefined();
+    expect(row?.status).toBe('recorded');
+  });
+
+  it('P1-A: an edit correction PRESERVES the source mode (the executable bit follows)', async () => {
+    // P1-A (round 2): the established mode rule — an edit preserves the
+    // source mode (the executable bit follows); a create uses the default.
+    // The mode comes from the bound proposal's BASE identity (a JSON fact —
+    // platform-independent; the Windows filesystem does not carry an
+    // executable bit, so the real-file mode is not a reliable fixture here).
+    const editPlan: PlanRevisionInput = {
+      ...basePlan(),
+      steps: [
+        {
+          ...basePlan().steps[0]!,
+          changes: [{ operation: 'edit', path: 'src/x.ts' }],
+        },
+      ],
+    };
+    // The bound candidate's base for src/x.ts carries the executable mode.
+    seedFixCycleRun(true, editPlan, {
+      kind: 'file',
+      mode: 0o100755,
+      executable: true,
+      size: 24,
+      nlink: 1,
+    });
+    const correctedContent = '#!/usr/bin/env node\nconsole.log(2);\n';
+    const fake = await makeFake(
+      correctionResponse('edited', [
+        { kind: 'file_edit', relPath: 'src/x.ts', content: correctedContent },
+      ]),
+    );
+    saveLocalSettings(fake.url);
+
+    const result = await dispatchWorkerCorrection(app, runId, {}, HANDOFF_DEPS);
+    expect(result.status).toBe('completed');
+    const { listProposalOperations } = await import('../../src/server/proposals/store.js');
+    const { listOperationPaths } = await import('../../src/server/workspace/operations.js');
+    const freshOperations = listProposalOperations(app, result.resultProposal?.id ?? '');
+    const editedRow = freshOperations.find((operation) => operation.relPath === 'src/x.ts');
+    expect(editedRow).toBeDefined();
+    const afterIdentity = JSON.parse(editedRow?.proposedIdentity ?? 'null') as {
+      mode: number;
+      executable: boolean;
+      digest: string;
+    };
+    // The source mode is PRESERVED (the executable bit follows the mode).
+    expect(afterIdentity.mode).toBe(0o100755);
+    expect(afterIdentity.executable).toBe(true);
+    const { createHash } = await import('node:crypto');
+    expect(afterIdentity.digest).toBe(createHash('sha256').update(correctedContent).digest('hex'));
+    // The base is the bound base identity (mode preserved, NOT absent).
+    const editedPaths = listOperationPaths(app, editedRow?.operationId ?? '');
+    const editedPath = editedPaths.find((path) => path.relPath === 'src/x.ts');
+    const baseIdentity = JSON.parse(editedPath?.beforeIdentity ?? 'null') as {
+      kind: string;
+      mode: number;
+      executable: boolean;
+    };
+    expect(baseIdentity.kind).toBe('file');
+    expect(baseIdentity.mode).toBe(0o100755);
+    expect(baseIdentity.executable).toBe(true);
+  });
+
+  it('P1-A: a create correction to a NON-EXISTENT unbound path records the absent base + default mode', async () => {
+    // P1-A (round 2): the base identity of a path the bound proposal does
+    // not carry resolves through the workspace guard — a target that does
+    // not exist yields the `absent` base (a create) and the DEFAULT mode.
+    const createPlan: PlanRevisionInput = {
+      ...basePlan(),
+      steps: [
+        {
+          ...basePlan().steps[0]!,
+          changes: [{ operation: 'create', path: 'src/new.ts' }],
+        },
+      ],
+    };
+    seedFixCycleRun(true, createPlan); // bound intent is src/x.ts; src/new.ts is UNBOUND + non-existent
+    const fake = await makeFake(
+      correctionResponse('created', [
+        { kind: 'file_create', relPath: 'src/new.ts', content: '// new file\n' },
+      ]),
+    );
+    saveLocalSettings(fake.url);
+
+    const result = await dispatchWorkerCorrection(app, runId, {}, HANDOFF_DEPS);
+    expect(result.status).toBe('completed');
+    const { listProposalOperations } = await import('../../src/server/proposals/store.js');
+    const { listOperationPaths } = await import('../../src/server/workspace/operations.js');
+    const freshOperations = listProposalOperations(app, result.resultProposal?.id ?? '');
+    const newRow = freshOperations.find((operation) => operation.relPath === 'src/new.ts');
+    expect(newRow).toBeDefined();
+    const afterIdentity = JSON.parse(newRow?.proposedIdentity ?? 'null') as { mode: number };
+    // A create uses the DEFAULT mode (not a preserved source mode).
+    expect(afterIdentity.mode).toBe(0o100644);
+    const createdPaths = listOperationPaths(app, newRow?.operationId ?? '');
+    const createdPath = createdPaths.find((path) => path.relPath === 'src/new.ts');
+    // The base of a non-existent target is `absent`.
+    expect(JSON.parse(createdPath?.beforeIdentity ?? 'null')).toMatchObject({ kind: 'absent' });
+  });
+
+  it('P1-A: a create correction to an EXISTING unbound path records the real base + default mode', async () => {
+    // P1-A (round 2): the real-file base path — an existing workspace file
+    // (unbound by the proposal) yields the file's facts as the base; the
+    // corrected intent is a create (default mode).
+    const { mkdirSync: mkdir, writeFileSync: write } = await import('node:fs');
+    const dir = join(sandboxRoot, 'workspace', 'src');
+    mkdir(dir, { recursive: true });
+    write(join(dir, 'existing.ts'), '// existing\n', 'utf8');
+
+    const createPlan: PlanRevisionInput = {
+      ...basePlan(),
+      steps: [
+        {
+          ...basePlan().steps[0]!,
+          changes: [{ operation: 'create', path: 'src/existing.ts' }],
+        },
+      ],
+    };
+    seedFixCycleRun(true, createPlan);
+    const fake = await makeFake(
+      correctionResponse('created', [
+        { kind: 'file_create', relPath: 'src/existing.ts', content: '// corrected\n' },
+      ]),
+    );
+    saveLocalSettings(fake.url);
+
+    const result = await dispatchWorkerCorrection(app, runId, {}, HANDOFF_DEPS);
+    expect(result.status).toBe('completed');
+    const { listProposalOperations } = await import('../../src/server/proposals/store.js');
+    const { listOperationPaths } = await import('../../src/server/workspace/operations.js');
+    const freshOperations = listProposalOperations(app, result.resultProposal?.id ?? '');
+    const row = freshOperations.find((operation) => operation.relPath === 'src/existing.ts');
+    expect(row).toBeDefined();
+    const paths = listOperationPaths(app, row?.operationId ?? '');
+    const path = paths.find((entry) => entry.relPath === 'src/existing.ts');
+    // The base is the REAL file's facts (kind file, NOT absent).
+    const base = JSON.parse(path?.beforeIdentity ?? 'null') as { kind: string; size: number };
+    expect(base.kind).toBe('file');
+    expect(base.size).toBe('// existing\n'.length);
+  });
+
+  it('P1-A: a correction targeting a DIRECTORY is a typed refusal (fail closed, nothing recorded)', async () => {
+    // P1-A (round 2): the established identity rule — M0 patch operations
+    // are limited to REGULAR files; a correction target that resolves to a
+    // directory is a typed refusal (the finalize transaction rolls back —
+    // the handoff stays dispatched, no proposal, the run unchanged).
+    const { mkdirSync: mkdir } = await import('node:fs');
+    const dirPlan: PlanRevisionInput = {
+      ...basePlan(),
+      steps: [
+        {
+          ...basePlan().steps[0]!,
+          changes: [{ operation: 'create', path: 'src/dir' }],
+        },
+      ],
+    };
+    seedFixCycleRun(true, dirPlan);
+    mkdir(join(sandboxRoot, 'workspace', 'src', 'dir'), { recursive: true });
+    const fake = await makeFake(
+      correctionResponse('dir', [{ kind: 'file_create', relPath: 'src/dir', content: '// x\n' }]),
+    );
+    saveLocalSettings(fake.url);
+
+    await expect(dispatchWorkerCorrection(app, runId, {}, HANDOFF_DEPS)).rejects.toThrow(
+      /not a regular file/,
+    );
+    expect(listProposals(app, { runId })).toHaveLength(1);
+    expect(getRun(app, runId)?.state).toBe('executing');
+  });
+
+  it('P1-A: an edit whose base carries NO mode falls back to the DEFAULT mode', async () => {
+    // P1-A (round 2): the mode-preservation fallback — a bound base identity
+    // of kind 'file' WITHOUT a mode field yields the DEFAULT mode (the
+    // `?? DEFAULT_FILE_MODE` branch), never an undefined mode.
+    const editPlan: PlanRevisionInput = {
+      ...basePlan(),
+      steps: [
+        {
+          ...basePlan().steps[0]!,
+          changes: [{ operation: 'edit', path: 'src/x.ts' }],
+        },
+      ],
+    };
+    // The bound base for src/x.ts is a file WITHOUT a mode.
+    seedFixCycleRun(true, editPlan, { kind: 'file', size: 12, nlink: 1, executable: false });
+    const fake = await makeFake(
+      correctionResponse('edited', [{ kind: 'file_edit', relPath: 'src/x.ts', content: '// x\n' }]),
+    );
+    saveLocalSettings(fake.url);
+
+    const result = await dispatchWorkerCorrection(app, runId, {}, HANDOFF_DEPS);
+    expect(result.status).toBe('completed');
+    const { listProposalOperations } = await import('../../src/server/proposals/store.js');
+    const freshOperations = listProposalOperations(app, result.resultProposal?.id ?? '');
+    const row = freshOperations.find((operation) => operation.relPath === 'src/x.ts');
+    const afterIdentity = JSON.parse(row?.proposedIdentity ?? 'null') as { mode: number };
+    // The base had no mode -> the DEFAULT mode (not undefined).
+    expect(afterIdentity.mode).toBe(0o100644);
+  });
+
+  it('P2-E: the observed usage is persisted even when the output is REFUSED (operation_not_approved)', async () => {
+    seedFixCycleRun(true); // basePlan: create src/x.ts
+    const fake = await startLitellmFake({
+      responseText: correctionResponse('wrong kind', [
+        { kind: 'file_delete', relPath: 'src/x.ts' },
+      ]),
+      usageMode: 'reported',
+    });
+    liveFakes.push(fake);
+    saveLocalSettings(fake.url);
+
+    const result = await dispatchWorkerCorrection(app, runId, {}, HANDOFF_DEPS);
+    expect(result.handoff.failureCode).toBe('operation_not_approved');
+    const row = app
+      .statement('SELECT status FROM worker_handoff_usage WHERE handoff_id = ?')
+      .get(result.handoff.id) as { status: string } | undefined;
+    expect(row).toBeDefined();
+    expect(row?.status).toBe('recorded');
   });
 });
 

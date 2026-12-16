@@ -12,7 +12,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import Fastify, { type FastifyInstance } from 'fastify';
@@ -227,7 +227,7 @@ function basePlan(): PlanRevisionInput {
     steps: [
       {
         kind: 'files',
-        changes: [{ operation: 'create', path: 'src/feature.ts' }],
+        changes: [{ operation: 'create', path: 'src/x.ts' }],
         dependencies: [],
         checkResources: [],
         checkFiles: [],
@@ -327,6 +327,10 @@ let runId: number;
  * fixture).
  */
 function seedPatchFixCycleWindow(): { proposalId: string; proposalDigest: string } {
+  // The registered project root exists (production verifies it at
+  // registration; the handoff's workspace guard realpaths it to resolve the
+  // corrected operations' base identities).
+  mkdirSync(join(sandboxRoot, 'workspace'), { recursive: true });
   let run = createRun(app, { cardId, projectId, goal: 'feature' }, DEPS);
   run = transitionRun(
     app,
@@ -514,7 +518,7 @@ describe('POST /api/v1/runs/:id/worker/correction — the production wiring', ()
       responseText: JSON.stringify({
         schemaVersion: WORKER_CORRECTION_SCHEMA_VERSION,
         analysisResult: { summary: 'corrected', corrections: ['fixed the value'] },
-        operations: [{ kind: 'file_edit', relPath: 'src/x.ts', content: correctedContent }],
+        operations: [{ kind: 'file_create', relPath: 'src/x.ts', content: correctedContent }],
       }),
     });
     liveFakes.push(handoffFake);
