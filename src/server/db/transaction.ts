@@ -22,6 +22,64 @@ import type { AppDatabase } from './database.js';
 
 const depths = new WeakMap<AppDatabase, number>();
 
+/**
+ * F5-6 slice 3: the post-commit lifecycle-event mechanism.
+ *
+ * `appendEvent` runs INSIDE the mutation's write transaction, so a projection
+ * sync scheduled there could publish ROLLED-BACK state. These helpers let a
+ * producer queue the events it appended; the OUTERMOST `withWriteTransaction`
+ * drains the queue only AFTER a successful COMMIT (never after a ROLLBACK),
+ * invoking the registered handlers with each handler's failure isolated from
+ * the mutation result and from the other handlers.
+ */
+export interface CommittedLifecycleEvent {
+  type: string;
+  runId?: number | null;
+  payload?: unknown;
+}
+
+type EventsCommittedHandler = (app: AppDatabase, events: CommittedLifecycleEvent[]) => void;
+
+const pendingEvents = new WeakMap<AppDatabase, CommittedLifecycleEvent[]>();
+const commitHandlers: EventsCommittedHandler[] = [];
+
+/** Queue an appended event for post-commit dispatch (called by appendEvent). */
+export function queueEventForPostCommit(app: AppDatabase, event: CommittedLifecycleEvent): void {
+  const list = pendingEvents.get(app);
+  if (list === undefined) {
+    return; // not inside a tracked transaction — nothing to defer to
+  }
+  list.push(event);
+}
+
+/**
+ * Register a post-commit handler (invoked after the OUTERMEST transaction
+ * commits, with the events appended during it). Idempotent per handler
+ * reference. A handler's throw is isolated (never breaks the mutation or the
+ * other handlers).
+ */
+export function onEventsCommitted(handler: EventsCommittedHandler): void {
+  if (!commitHandlers.includes(handler)) {
+    commitHandlers.push(handler);
+  }
+}
+
+/** Drain + dispatch the queued events after a successful COMMIT (isolated). */
+function dispatchCommittedEvents(app: AppDatabase): void {
+  const list = pendingEvents.get(app) ?? [];
+  pendingEvents.delete(app);
+  if (list.length === 0) {
+    return;
+  }
+  for (const handler of commitHandlers) {
+    try {
+      handler(app, list);
+    } catch {
+      // A bookkeeping handler failure is isolated from the committed mutation.
+    }
+  }
+}
+
 export function withWriteTransaction<T>(app: AppDatabase, fn: () => T): T {
   const depth = depths.get(app) ?? 0;
   if (depth > 0) {
@@ -34,6 +92,8 @@ export function withWriteTransaction<T>(app: AppDatabase, fn: () => T): T {
   }
 
   depths.set(app, 1);
+  // F5-6 slice 3: begin collecting lifecycle events for post-commit dispatch.
+  pendingEvents.set(app, []);
   // NOTE: deliberately NO `finally` here — v8/istanbul cannot count the
   // implicit catch->finally transition branch of a try/catch/finally
   // (it stays at 0 hits and fails the per-module branch gate even though
@@ -47,6 +107,10 @@ export function withWriteTransaction<T>(app: AppDatabase, fn: () => T): T {
     const result = fn();
     app.db.exec('COMMIT');
     depths.set(app, 0);
+    // F5-6 slice 3: dispatch the committed lifecycle events AFTER the commit
+    // (never after a rollback); each handler's failure is isolated from the
+    // mutation result and from the other handlers.
+    dispatchCommittedEvents(app);
     return result;
   } catch (err) {
     try {
@@ -57,6 +121,9 @@ export function withWriteTransaction<T>(app: AppDatabase, fn: () => T): T {
       // non-transaction is a no-op (F0 migration-runner pattern).
     }
     depths.set(app, 0);
+    // F5-6 slice 3: a rollback DISCARDS the queued events — rolled-back
+    // state is never published to the projection.
+    pendingEvents.delete(app);
     throw err;
   }
 }

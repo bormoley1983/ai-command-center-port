@@ -21,6 +21,7 @@ import { publishProgressLog } from './projection.js';
 import { ensureGitExclude } from './exclude.js';
 import { ProgressLogError, LOG_FILE_NAME } from './types.js';
 import type { SafeWriteOptions } from './safe-write.js';
+import { onEventsCommitted } from '../db/transaction.js';
 
 /** A lifecycle event as returned by appendEvent (or a raw equivalent). */
 export interface LifecycleEventInput {
@@ -46,11 +47,12 @@ export interface SyncReport {
   failed: number;
 }
 
-const RETENTION_TYPES = new Set(['retention.deletion_started', 'retention.deletion_completed']);
-
 /**
- * Map lifecycle events to the affected project ids: run-scoped events via
- * the run's project; retention events via their validated payload.projectId.
+ * Map lifecycle events to the affected project ids. Three authoritative
+ * sources: the event's run scope (runId -> the run's project); a payload
+ * projectId (card.created, retention events, project-level events); a payload
+ * cardId (card/attempt-scoped events -> the card's project). Non-number ids
+ * are ignored (fail-safe: an unmappable event syncs nothing).
  */
 export function mapEventsToProjects(db: AppDatabase, events: LifecycleEventInput[]): number[] {
   const projects = new Set<number>();
@@ -62,12 +64,18 @@ export function mapEventsToProjects(db: AppDatabase, events: LifecycleEventInput
         projects.add(row.project_id);
       }
     }
-    if (RETENTION_TYPES.has(event.type)) {
-      const payload = event.payload;
-      if (payload !== null && typeof payload === 'object' && !Array.isArray(payload)) {
-        const pid = (payload as { projectId?: unknown }).projectId;
-        if (typeof pid === 'number') {
-          projects.add(pid);
+    const payload = event.payload;
+    if (payload !== null && typeof payload === 'object' && !Array.isArray(payload)) {
+      const fields = payload as { projectId?: unknown; cardId?: unknown };
+      if (typeof fields.projectId === 'number') {
+        projects.add(fields.projectId);
+      }
+      if (typeof fields.cardId === 'number') {
+        const cardRow = db
+          .statement('SELECT project_id FROM cards WHERE id = ?')
+          .get(fields.cardId) as { project_id: number } | undefined;
+        if (cardRow !== undefined) {
+          projects.add(cardRow.project_id);
         }
       }
     }
@@ -156,3 +164,64 @@ export function syncAllProjections(
     options,
   );
 }
+
+/**
+ * F5-6 slice 3 round-1 P2: the production-boundary startup-sweep log payload.
+ * Surfaces the project IDs and the STABLE publication/exclusion status codes
+ * (no payloads, no host paths — `logPath` is deliberately excluded). Warns
+ * when a publication failed OR an exclusion was refused/errored — even when
+ * publication succeeded (the counts alone would hide an exclusion refusal).
+ * Bookkeeping failures stay nonfatal.
+ */
+export interface StartupSyncLogEntry {
+  projectId: number;
+  published: boolean;
+  publishError?: string;
+  exclusionStatus?: string;
+  exclusionReason?: string;
+}
+
+export interface StartupSyncLog {
+  succeeded: number;
+  failed: number;
+  projects: StartupSyncLogEntry[];
+  shouldWarn: boolean;
+}
+
+export function buildStartupSyncLog(report: SyncReport): StartupSyncLog {
+  const projects: StartupSyncLogEntry[] = report.results.map((r) => ({
+    projectId: r.projectId,
+    published: r.published,
+    ...(r.error === undefined ? {} : { publishError: r.error.code }),
+    ...(r.exclusion === undefined
+      ? {}
+      : {
+          exclusionStatus: r.exclusion.status,
+          ...(r.exclusion.reason === undefined ? {} : { exclusionReason: r.exclusion.reason }),
+        }),
+  }));
+  const exclusionRefused = report.results.some(
+    (r) =>
+      r.exclusion !== undefined &&
+      (r.exclusion.status === 'refused' || r.exclusion.status === 'error'),
+  );
+  return {
+    succeeded: report.succeeded,
+    failed: report.failed,
+    projects,
+    shouldWarn: report.failed > 0 || exclusionRefused,
+  };
+}
+
+// F5-6 slice 3: wire the EVENT-DRIVEN projection sync. Every lifecycle event
+// appended via appendEvent inside a write transaction is queued and dispatched
+// AFTER the enclosing transaction commits (never after a rollback —
+// rolled-back state is never published). The sync is fire-and-forget with the
+// failure isolated: a sync failure never breaks the mutation, and it is
+// recoverable (the next event or the startup sweep rebuilds from the database;
+// the log is a projection, never authority).
+onEventsCommitted((app, events) => {
+  void syncProjectionAfterEvents(app, events).catch(() => {
+    // Isolated bookkeeping failure — the database remains authoritative.
+  });
+});

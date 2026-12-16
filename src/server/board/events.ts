@@ -24,6 +24,7 @@
  */
 import { randomUUID } from 'node:crypto';
 import type { AppDatabase } from '../db/database.js';
+import { queueEventForPostCommit } from '../db/transaction.js';
 
 /**
  * Event-type registry: type -> schema version. Adding a type is a code
@@ -182,6 +183,15 @@ export function appendEvent(
   // The AUTOINCREMENT primary key IS the cursor; read it back so the
   // returned record is complete (callers link causation chains by seq).
   const seqRow = app.statement<{ seq: number }>('SELECT last_insert_rowid() AS seq').get()!;
+  // F5-6 slice 3: queue the event for post-commit projection sync. The
+  // OUTERMEST withWriteTransaction dispatches it AFTER a successful COMMIT
+  // (never after a rollback — rolled-back state is never published), and a
+  // handler's failure is isolated from this mutation's result.
+  queueEventForPostCommit(app, {
+    type: input.type,
+    runId: input.runId ?? null,
+    payload: input.payload,
+  });
   return {
     seq: seqRow.seq,
     eventId,

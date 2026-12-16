@@ -20,7 +20,7 @@ import { LoginRateLimiter } from './auth/rate-limit.js';
 import type { SessionDeps } from './auth/sessions.js';
 import { reconcileStaleReservations } from './workspace/reservations.js';
 import { reconcileRetentionCleanup, RETENTION_CLEANUP_INTERVAL_MS } from './retention/cleanup.js';
-import { syncAllProjections } from './progress-log/lifecycle.js';
+import { syncAllProjections, buildStartupSyncLog } from './progress-log/lifecycle.js';
 import { createRetryScheduler } from './review/retry-dispatch.js';
 import { registerStaticAssets, resolveClientDir } from './static-assets.js';
 import { logger, loggerOptions } from './logger.js';
@@ -241,10 +241,15 @@ export async function createServer(options: CreateServerOptions = {}): Promise<F
     // (the lifecycle integration point).
     try {
       const projectionSync = await syncAllProjections(authDb);
-      if (projectionSync.failed > 0) {
+      // Surface the project IDs and the STABLE publication/exclusion status
+      // codes at the production boundary (no payloads, no host paths). Warns
+      // when a publication failed OR an exclusion was refused/errored — even
+      // when publication succeeded. Bookkeeping failures are never fatal.
+      const startupLog = buildStartupSyncLog(projectionSync);
+      if (startupLog.shouldWarn) {
         server.log.warn(
-          { succeeded: projectionSync.succeeded, failed: projectionSync.failed },
-          'Progress-log projection sync at startup had failures (database remains authoritative)',
+          startupLog,
+          'Progress-log projection sync at startup had failures or exclusion refusals (database remains authoritative)',
         );
       }
     } catch (error) {

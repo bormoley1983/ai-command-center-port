@@ -130,6 +130,34 @@ and recoverable; database history remains authoritative.
    written). Gates: typecheck 0; lint 0; format clean; build OK; coverage all
    133 production modules ≥90% line+branch (2073 passed | 1 skipped,
    102/102 files); e2e 60/60 x 3 engines.
+   ROUND-1 REMEDIATION (request 780e0d17, 1×P1 + 1×P2 — resolved):
+   (P1 no production caller) the event-driven sync is now WIRED through the
+   transaction choke point: `appendEvent` queues each event for post-commit
+   dispatch (db/transaction.ts `queueEventForPostCommit`); the OUTERMEST
+   `withWriteTransaction` dispatches the queue AFTER a successful COMMIT —
+   never after a ROLLBACK (rolled-back state is discarded, never published) —
+   with each handler's failure isolated from the mutation result. lifecycle.ts
+   registers the post-commit handler (fire-and-forget sync, failure isolated +
+   recoverable via the next event/sweep). The event→project mapping was
+   broadened (runId → the run's project; payload.projectId; payload.cardId →
+   the card's project). Wiring tests (tests/integration/
+   progress-log-lifecycle-wiring.test.ts): a production mutation entry point
+   (createRun) observes the sync WITHOUT calling the helper; ROLLBACK never
+   publishes; EVENT-DRIVEN RETRY (a failed sync is recovered by the next
+   event — the projection rebuilds from the database). Handler isolation
+   covered (tests/unit/transaction-postcommit.test.ts).
+   (P2 startup logging) the boundary log payload is extracted into
+   `buildStartupSyncLog` (lifecycle.ts): surfaces project IDs + STABLE
+   publication/exclusion status codes (no payloads, no host paths — logPath
+   excluded); warns when a publication failed OR an exclusion was
+   refused/errored — even when publication succeeded (the counts alone would
+   hide it); bookkeeping failures stay nonfatal. index.ts uses it. Covered by
+   tests/unit/progress-log-startup-log.test.ts (typed publication failure +
+   exclusion refusal with successful publication + benign exclusions +
+   exclusion error; asserts no host paths/payloads surfaced).
+   Gates after remediation: typecheck 0; lint 0; format clean; build OK;
+   coverage all 133 production modules ≥90% line+branch (2081 passed |
+   1 skipped, 105/105 files); e2e 60/60 x 3 engines.
 4. **Acceptance, platform evidence and independent review** — PENDING.
 
 ## Slice 1 — prerequisites verified (inspection record)
