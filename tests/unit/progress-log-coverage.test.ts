@@ -17,6 +17,7 @@ import {
   symlinkSync,
   statSync,
   existsSync,
+  readdirSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -155,18 +156,23 @@ describe('safe-write.ts — fail-closed identity + write paths', () => {
     expect(readFileSync(tempPath, 'utf-8')).toBe('PRE-EXISTING');
   });
 
-  it('refuses to write THROUGH a pre-existing LINKED temp entry (symlink; POSIX/privileged)', () => {
-    // A file symlink needs privilege on Windows — skip where unavailable
-    // (the O_EXCL semantics refuse any existing entry; covered on POSIX CI).
+  it('refuses to write THROUGH a pre-existing LINKED temp entry (symlink/junction)', () => {
+    // The O_EXCL temp semantics refuse ANY pre-existing temp entry. File
+    // symlinks need privilege on Windows — use a junction there so the
+    // assertion runs on every platform (no silent skip).
     const root = join(dir, 'proj');
     mkdirSync(root);
-    const outside = join(dir, 'outside-target');
-    writeFileSync(outside, 'PRECIOUS');
     const tempPath = join(root, 'target.log.fixed-test-uuid.tmp');
-    try {
-      symlinkSync(outside, tempPath, 'file');
-    } catch {
-      return; // file symlinks unavailable on this platform — covered on POSIX.
+    let outsideFile: string | undefined;
+    let outsideDir: string | undefined;
+    if (process.platform === 'win32') {
+      outsideDir = join(dir, 'outside-target-dir');
+      mkdirSync(outsideDir);
+      symlinkSync(outsideDir, tempPath, 'junction');
+    } else {
+      outsideFile = join(dir, 'outside-target');
+      writeFileSync(outsideFile, 'PRECIOUS');
+      symlinkSync(outsideFile, tempPath, 'file');
     }
     const facts = pinDirectoryIdentity(root);
     let threw: unknown;
@@ -178,7 +184,12 @@ describe('safe-write.ts — fail-closed identity + write paths', () => {
     expect(threw).toBeInstanceOf(ProgressLogError);
     expect((threw as ProgressLogError).code).toBe('write-failed');
     expect(existsSync(join(root, 'target.log'))).toBe(false);
-    expect(readFileSync(outside, 'utf-8')).toBe('PRECIOUS'); // the link target is untouched.
+    // The link target is untouched + the linked entry is NOT deleted.
+    if (outsideFile !== undefined) {
+      expect(readFileSync(outsideFile, 'utf-8')).toBe('PRECIOUS');
+    } else {
+      expect(readdirSync(outsideDir as string)).toEqual([]);
+    }
     expect(existsSync(tempPath)).toBe(true); // the linked entry is NOT deleted.
   });
 

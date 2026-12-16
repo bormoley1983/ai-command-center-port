@@ -329,20 +329,30 @@ tests/integration/progress-log-lifecycle-wiring.test.ts`.
 - **Linux / macOS (local) — UNAVAILABLE**: no Docker daemon on this host
   (Docker Desktop not installed/launchable — the start attempt was denied)
   and no macOS host, so no local Linux/macOS run was possible.
-- **CI matrix (b21e46e) — recorded, with a limitation**: the `Test
+- **CI matrix — DIAGNOSED and FIXED (slice 4 round-1)**: the `Test
 (windows/ubuntu/macos-latest)` and `Coverage gate verification (ubuntu)`
-  check-runs are RED, while `E2E Tests`, `Lint and Format`, `Capability
-probes`, `Container smoke (ubuntu)` and the Backup-interchange jobs are
-  GREEN. The red `Test`/`Coverage gate` jobs began at slice 2 (02eae1a) —
-  slice 1 (f35f21b) and the F5-5 head (6b29841) were green — yet the full
-  local battery passes on Windows and the F5-6 suite is platform-adaptive
-  with no skips. The Actions logs are inaccessible from this host (403
-  without auth), so the exact CI failure cause cannot be diagnosed here;
-  PR #19 is mergeable (state `unstable` — the failing checks are not
-  merge-blocking). Recorded as an UNDIAGNOSED CI limitation requiring CI
-  log access (or a clean-environment reproduction) to resolve; it is NOT
-  attributable to a known F5-6 code defect (the local full battery is
-  green).
+  check-runs were RED while `E2E Tests`, `Lint and Format`, `Capability
+probes`, `Container smoke (ubuntu)` and the Backup-interchange jobs were
+  GREEN; the red jobs began at slice 2 (02eae1a) — slice 1 (f35f21b) and the
+  F5-5 head (6b29841) were green. **Diagnosis** (the repository is PUBLIC, so
+  the Actions logs are viewable through the web UI without auth — the API log
+  endpoint still returns 403): run `49734398843` at SHA `0d814c1`, job `Test
+(ubuntu-latest)` (id `153207870756`), first failed step `Run unit tests` —
+  a single AssertionError: the test `REFUSES a redirected final log entry`
+  expected `ProgressLogError` code `redirected-target`, but the F4 guard
+  refuses a symlink/junction log target FIRST with `target-refused`
+  (path-guard.ts refuses symbolic links / reparse points via
+  `lstat.isSymbolicLink`; node reports Windows junctions as symbolic links
+  too), so the `redirected-target` branch (projection.ts) is unreachable
+  defense-in-depth that the guard preempts. The test's file-symlink fixture
+  ALSO silently `return`ed on Windows (file symlinks need privilege), so the
+  assertion never ran there — the green local count masked it. **Fix**: the
+  test now expects the guard's actual refusal (`target-refused`) and uses a
+  platform-adaptive fixture (junction on Windows / file symlink on POSIX), so
+  the assertion runs on EVERY platform (no silent skip). Verified locally on
+  Windows (F5-6 suite green; full battery 2084 passed | 1 skipped, coverage
+  133 modules ≥90%, typecheck/lint/format/build green). **Rerun outcome**:
+  recorded in the slice-4 round-1 remediation section below.
 - **Projection enablement**: the projection write path is capability-gated
   (DISABLED on EVERY platform — Node's `node:fs` is pathname-only, so the
   verified identity-preserving mutation backend required by ADR 0011 §6 is
@@ -351,16 +361,68 @@ probes`, `Container smoke (ubuntu)` and the Backup-interchange jobs are
   without a verified openat-style backend (ADR 0011 §6 round-2 amendment;
   §7 gating). No platform is enabled at this record.
 
+## Slice 4 round-1 remediation — CI regression fix + fixture execution
+
+**The CI regression (P1) and its fix.** Diagnosed above: the `Test` job's
+single failure was the `REFUSES a redirected final log entry` test expecting
+`redirected-target` while the F4 guard refuses the symlink/junction target
+first with `target-refused`; the test's file-symlink fixture also silently
+skipped on Windows (privilege), masking it locally. Fixed by expecting the
+guard's actual refusal and using a platform-adaptive fixture (junction on
+Windows / file symlink on POSIX) so the assertion runs on every platform. The
+`redirected-target` branch (projection.ts) is retained as unreachable
+defense-in-depth (a TOCTOU symlink swap after the guard check); the guard
+preempts it in the deterministic path.
+
+**Rerun outcome (final candidate).** Filled in after the fixed head is
+pushed: the CI check-runs for the fixed HEAD (run id, tested SHA, job
+conclusions). The fixed head's `Test (windows/ubuntu/macos-latest)` and
+`Coverage gate verification (ubuntu)` jobs are expected GREEN (the only red
+step was the fixed test); outcomes are recorded here from the actual run.
+
+**Fixture execution per platform (P2).** The runner skip count (the full
+suite's `1 skipped`) is distinct from conditionally bypassed fixtures. The
+two file-symlink fixtures that previously bypassed their assertion on Windows
+(file symlinks need `SeCreateSymbolicLink`/Developer Mode) now use
+platform-adaptive fixtures so the assertion RUNS on every platform:
+
+- `tests/integration/progress-log.test.ts` "REFUSES a redirected final log
+  entry": junction (Windows) / file symlink (POSIX) → the guard refuses
+  (`target-refused`) + the redirect target is untouched. Runs on Windows and
+  POSIX.
+- `tests/unit/progress-log-coverage.test.ts` "refuses to write THROUGH a
+  pre-existing LINKED temp entry": junction (Windows) / file symlink (POSIX)
+  → O_EXCL refuses (`write-failed`) + the link target is untouched + the
+  linked entry is NOT deleted. Runs on Windows and POSIX.
+
+After these fixes NO file-symlink assertion is bypassed on the tested
+platforms; the full suite's remaining `1 skipped` is an unrelated
+pre-existing skip (not a bypassed F5-6 fixture).
+
+**Mocked mutation coverage vs real fail-closed coverage (P2).** The
+acceptance mapping distinguishes the two:
+
+- _Mocked mutation coverage_: the mechanism tests (progress-log,
+  progress-log-coverage, progress-log-exclude-failures, lifecycle, wiring)
+  run with the mutation capability MOCKED available (`vi.mock` of
+  `mutation-backend.js`), exercising the backend MECHANISM (exclusive temp,
+  staged identity verification, ownership-safe cleanup, serialization,
+  exclusion) that a verified openat-style platform would drive.
+- _Real fail-closed coverage_: `tests/unit/progress-log-capability-gate.test.ts`
+  uses the REAL capability (no mock) — on Node (every platform) the verified
+  backend is unavailable, so these assert the PRODUCTION fail-closed behavior
+  (`mutation-backend-unavailable` before any filesystem mutation, zero
+  filesystem effect). This is the actual production behavior on Node; the
+  mocked tests verify the mechanism, NOT production enablement.
+
 ## Resume point
 
 F5-6 slices 1–4 complete pending the slice-4 review: slice 1 APPROVED
 f35f21b; slice 2 APPROVED 02eae1a; slice 3 APPROVED b21e46e; slice 4
-(acceptance + platform evidence) committed at the final HEAD and under
-exact-HEAD review. NOTE: the projection write path is capability-gated
-(DISABLED on every platform until a verified identity-preserving mutation
-backend exists); slice-4 platform evidence cannot unblock a platform
-without such a backend. Open item for the driver / Tech Lead: the CI
-`Test` / `Coverage gate` jobs are red on all platforms since slice 2 with
-the Actions logs inaccessible (403) from this host — undiagnosed; it
-requires CI log access or a clean-environment reproduction (PR #19 remains
-mergeable / `unstable`).
+(acceptance + platform evidence + the CI regression fix) under exact-HEAD
+review. The slice-4 round-1 CI regression (the `redirected-target` test
+expectation + the Windows file-symlink fixture bypass) is DIAGNOSED and FIXED
+above; the rerun outcome for the fixed head is recorded in the remediation
+section. NOTE: the projection write path is capability-gated (DISABLED on
+every platform until a verified identity-preserving mutation backend exists);
+slice-4 platform evidence cannot unblock a platform without such a backend.

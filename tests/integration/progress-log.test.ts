@@ -18,6 +18,7 @@ import {
   existsSync,
   mkdirSync,
   symlinkSync,
+  readdirSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -214,22 +215,37 @@ describe('publishProgressLog — end-to-end over a real database', () => {
     expect(existsSync(join(realDir, '.ai-progress.log'))).toBe(false);
   });
 
-  it('REFUSES a redirected final log entry (symlink; POSIX/privileged)', async () => {
+  it('REFUSES a redirected final log entry (symlink/junction — guard refusal on every platform)', async () => {
     const root = join(dir, 'proj');
     mkdirSync(root);
-    const outside = join(dir, 'outside-log');
-    writeFileSync(outside, 'PRECIOUS');
-    // A file symlink needs privilege on Windows — skip where unavailable.
-    try {
-      symlinkSync(outside, join(root, '.ai-progress.log'), 'file');
-    } catch {
-      return; // covered on POSIX CI.
+    const linkPath = join(root, '.ai-progress.log');
+    // The F4 guard refuses a symlink/reparse final log entry (lstat
+    // isSymbolicLink — node reports Windows junctions as symbolic links too)
+    // BEFORE any write, surfacing 'target-refused'. File symlinks need
+    // privilege on Windows, so use a junction there — the assertion runs on
+    // every platform (no silent skip, so the refusal is verified everywhere).
+    let redirectedTargetIsDir: boolean;
+    if (process.platform === 'win32') {
+      const outsideDir = join(dir, 'outside-dir');
+      mkdirSync(outsideDir);
+      symlinkSync(outsideDir, linkPath, 'junction');
+      redirectedTargetIsDir = true;
+    } else {
+      const outside = join(dir, 'outside-log');
+      writeFileSync(outside, 'PRECIOUS');
+      symlinkSync(outside, linkPath, 'file');
+      redirectedTargetIsDir = false;
     }
     const projectId = seedProject(root);
     await expect(publishProgressLog(db, projectId)).rejects.toMatchObject({
-      code: 'redirected-target',
+      code: 'target-refused',
     });
-    expect(readFileSync(outside, 'utf-8')).toBe('PRECIOUS'); // the target is untouched.
+    // The redirect target is untouched (nothing was written through it).
+    if (redirectedTargetIsDir) {
+      expect(readdirSync(join(dir, 'outside-dir'))).toEqual([]);
+    } else {
+      expect(readFileSync(join(dir, 'outside-log'), 'utf-8')).toBe('PRECIOUS');
+    }
   });
 
   it('scopes retention events to the project (two projects, both retention event kinds)', async () => {
