@@ -231,14 +231,17 @@ function verifyHandleIdentity(resolved: ResolvedToolPath, stats: Stats): void {
 }
 
 /**
- * Read a file THROUGH ITS HANDLE (F4 review #4, P1): open once, verify
- * the handle's identity against the guard's facts, then read
- * exclusively through the file descriptor — the pathname is never
+ * The verified handle read (F4 review #4, P1): open once, verify the
+ * handle's identity (dev/ino) against the guard's resolved facts, then
+ * read exclusively through the file descriptor — the pathname is never
  * reopened (a concurrent replacement cannot swap the target between
- * verification and access). The actual byte count is bound-checked
- * (the file may have grown between the guard's lstat and the open).
+ * verification and access). The actual byte count is bound-checked (the
+ * file may have grown between the guard's lstat and the open); a bound
+ * error is thrown above `maxBytes`. Exported so the worker correction
+ * handoff (F5 remediation slice 2, round 3) REUSES the production
+ * base-evidence read instead of reimplementing it.
  */
-function readVerifiedFile(resolved: ResolvedToolPath, maxBytes: number): Buffer {
+export function readVerifiedFile(resolved: ResolvedToolPath, maxBytes: number): Buffer {
   const fd = openSync(resolved.absPath, 'r');
   try {
     const stats = fstatSync(fd);

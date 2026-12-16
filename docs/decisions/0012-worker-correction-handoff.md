@@ -251,3 +251,65 @@ stale / plan-epoch gates) is UNCHANGED — round 2 tightened the operation
 AUTHORIZATION (P1-A), the intent-selection EXPLICITNESS (P1-B), the content
 provenance (P2-C), the retention visibility (P2-D) and the usage
 persistence timing (P2-E).
+
+
+---
+
+## Amendment — review round 3 (request `b8d2b461`, REVIEW_FAILED at `719c62a`)
+
+The independent re-review of the round-2 remediation verified P1-B (the
+explicit `operationIds`), P2-C (the `contentStore` marker), P2-D (the
+scoped-history retention exclusion) and P2-E (usage at response time), and
+confirmed P1-A's operation-kind + current-plan path check — but returned two
+new P1 findings, both about the base-evidence / guard path. Both are
+addressed in this amendment (task record `docs/dev/f5-remediation.md`,
+slice-2 round-3 section):
+
+1. **P1 — the existing-file fallback produced edit/delete revisions the
+   verified reviewer could not review.** The round-2 fallback recorded only
+   file METADATA (no base digest / stored bytes) when a current-plan
+   edit/delete targeted a file absent from the bound proposal, but
+   `review/dispatch.ts` requires a valid base SHA-256 digest + corresponding
+   stored bytes for EVERY file base — so the revision failed verified
+   reviewer context construction. The handoff now REUSES the PRODUCTION
+   base-evidence path (`workspace/tools.ts` `beforeIdentity`): a VERIFIED
+   handle read (`readVerifiedFile` — the handle's dev/ino facts are verified
+   against the guard's resolved facts; the pathname is never reopened), the
+   content digest, the base bytes published to the content store
+   (content-addressed) and the `contentStore` provenance marker — so the
+   verified review path can deliver an identity-verified BASE snapshot. A
+   target that is not a regular file, an above-bound base, a vanished /
+   identity-raced file or a content store that fails closed is a typed
+   refusal — the handoff FAILS BEFORE revision submission (never recording
+   an unreviewable revision). Integrated production HTTP coverage proves
+   the path (patch-bearing candidate → approved existing-file edit on a
+   path absent from the bound proposal → separate successful review).
+2. **P1 — guard refusals could become absent preimages, and already-bound
+   paths skipped the guard entirely.** The round-2 fallback conflated
+   `!resolved.ok` (a guard refusal) with `!resolved.exists` (an absence),
+   and bound paths never ran the guard. The handoff now runs the
+   operation-aware path guard (`resolveToolPath` with the per-operation
+   existence requirement) for EVERY corrected target (bound or unbound)
+   BEFORE publishing/recording intents: the guard's refusals (protected
+   paths, link / symlink / hard-link / special-file identities, shape
+   refusals; for edit/delete a MISSING target) propagate SEPARATELY from an
+   absence (a typed `operation_not_approved` refusal — never an `absent`
+   preimage); the create/edit/delete target conditions hold (an edit/delete
+   target MUST exist; a create at an EXISTING target is refused — the
+   established writer rule); the bound-base lookup is FOLDED (case-insensitive
+   guard-canonical comparison); the original base evidence is preserved
+   where applicable WITHOUT treating it as evidence the current path
+   satisfies the guard; the original workspace bytes are never modified.
+
+The round-1 / round-2 contract (the permitted worker provider route, the
+fresh immutable proposal, the separate review, the barrier, the
+cancellation / stale / plan-epoch gates, the explicit `operationIds`, the
+`contentStore` marker, the scoped-history retention exclusion, the
+usage-at-response-time persistence) is UNCHANGED — round 3 completed the
+base-evidence capture (the production verified read + stored base bytes +
+marker) and made the operation-aware guard universal (every target, refusals
+separate from absence, the target conditions, the folded bound-base lookup).
+
+The M0-06 evidence qualification (round 3: the existing-file fallback was
+broken) is LIFTED by this amendment — the fallback now captures the
+production base evidence (verified by the integrated HTTP test).

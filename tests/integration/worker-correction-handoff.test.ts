@@ -170,6 +170,7 @@ function seedFixCycleRun(
   carryPatch: boolean,
   plan: PlanRevisionInput = basePlan(),
   carryPatchBaseIdentity?: unknown,
+  createTargetFile = false,
 ): {
   proposalId: string;
   proposalDigest: string;
@@ -212,11 +213,16 @@ function seedFixCycleRun(
         ...(carryPatchBaseIdentity === undefined ? {} : { beforeIdentity: carryPatchBaseIdentity }),
       },
     ]);
-    const targetDir = join(sandboxRoot, 'workspace', 'src');
-    mkdirSync(targetDir, { recursive: true });
-    targetFile = join(targetDir, 'x.ts');
-    targetOriginal = '// original bytes\nexport const value = 1;\n';
-    writeFileSync(targetFile, targetOriginal, 'utf8');
+    // The workspace directory the guard realpaths (the project root). The
+    // target FILE is created only when the test needs an existing target
+    // (edit/delete) — a create correction requires the target ABSENT (the
+    // round-3 target conditions: a create at an existing target is refused).
+    mkdirSync(join(sandboxRoot, 'workspace', 'src'), { recursive: true });
+    if (createTargetFile) {
+      targetFile = join(sandboxRoot, 'workspace', 'src', 'x.ts');
+      targetOriginal = '// original bytes\nexport const value = 1;\n';
+      writeFileSync(targetFile, targetOriginal, 'utf8');
+    }
   }
   const proposal = submitRunProposal(
     app,
@@ -1564,7 +1570,7 @@ describe('corrected-intent policy (P1-1 round 1) — scope + the patch-drop guar
         },
       ],
     };
-    const candidate = seedFixCycleRun(true, deletePlan);
+    const candidate = seedFixCycleRun(true, deletePlan, undefined, true);
     const fake = await makeFake(
       correctionResponse('deleted', [{ kind: 'file_delete', relPath: 'src/x.ts' }]),
     );
@@ -1762,14 +1768,15 @@ describe('corrected-intent policy (P1-1 round 1) — scope + the patch-drop guar
         },
       ],
     };
-    // The bound candidate's base for src/x.ts carries the executable mode.
-    seedFixCycleRun(true, editPlan, {
-      kind: 'file',
-      mode: 0o100755,
-      executable: true,
-      size: 24,
-      nlink: 1,
-    });
+    // The bound candidate's base for src/x.ts carries the executable mode;
+    // the target file EXISTS (the edit guard requires it — the base comes
+    // from the bound base identity, the real file only needs to be present).
+    seedFixCycleRun(
+      true,
+      editPlan,
+      { kind: 'file', mode: 0o100755, executable: true, size: 24, nlink: 1 },
+      true,
+    );
     const correctedContent = '#!/usr/bin/env node\nconsole.log(2);\n';
     const fake = await makeFake(
       correctionResponse('edited', [
@@ -1845,28 +1852,34 @@ describe('corrected-intent policy (P1-1 round 1) — scope + the patch-drop guar
     expect(JSON.parse(createdPath?.beforeIdentity ?? 'null')).toMatchObject({ kind: 'absent' });
   });
 
-  it('P1-A: a create correction to an EXISTING unbound path records the real base + default mode', async () => {
-    // P1-A (round 2): the real-file base path — an existing workspace file
-    // (unbound by the proposal) yields the file's facts as the base; the
-    // corrected intent is a create (default mode).
+  it('P1-1: an edit correction to an EXISTING unbound path records the PRODUCTION base evidence (digest + stored bytes + marker)', async () => {
+    // P1-1 (round 3): the production base-evidence path — an existing
+    // workspace file UNBOUND by the proposal yields a reviewable base (the
+    // verified handle read + digest + the stored base bytes + the
+    // contentStore marker), NOT metadata-only (the round-2 fallback the
+    // verified reviewer could not review). The correction is an EDIT (the
+    // round-3 target conditions: a create at an existing target is refused;
+    // an edit of an existing unbound target captures the base evidence).
     const { mkdirSync: mkdir, writeFileSync: write } = await import('node:fs');
     const dir = join(sandboxRoot, 'workspace', 'src');
     mkdir(dir, { recursive: true });
-    write(join(dir, 'existing.ts'), '// existing\n', 'utf8');
+    const original = '// existing\n';
+    write(join(dir, 'existing.ts'), original, 'utf8');
 
-    const createPlan: PlanRevisionInput = {
+    const editPlan: PlanRevisionInput = {
       ...basePlan(),
       steps: [
         {
           ...basePlan().steps[0]!,
-          changes: [{ operation: 'create', path: 'src/existing.ts' }],
+          changes: [{ operation: 'edit', path: 'src/existing.ts' }],
         },
       ],
     };
-    seedFixCycleRun(true, createPlan);
+    seedFixCycleRun(true, editPlan);
+    const correctedContent = '// corrected\n';
     const fake = await makeFake(
-      correctionResponse('created', [
-        { kind: 'file_create', relPath: 'src/existing.ts', content: '// corrected\n' },
+      correctionResponse('edited', [
+        { kind: 'file_edit', relPath: 'src/existing.ts', content: correctedContent },
       ]),
     );
     saveLocalSettings(fake.url);
@@ -1880,37 +1893,57 @@ describe('corrected-intent policy (P1-1 round 1) — scope + the patch-drop guar
     expect(row).toBeDefined();
     const paths = listOperationPaths(app, row?.operationId ?? '');
     const path = paths.find((entry) => entry.relPath === 'src/existing.ts');
-    // The base is the REAL file's facts (kind file, NOT absent).
-    const base = JSON.parse(path?.beforeIdentity ?? 'null') as { kind: string; size: number };
+    // The base is the PRODUCTION base evidence: kind file + the content
+    // digest of the ORIGINAL bytes + the contentStore provenance marker
+    // (the verified review path reads the base FROM the store).
+    const { createHash } = await import('node:crypto');
+    const base = JSON.parse(path?.beforeIdentity ?? 'null') as {
+      kind: string;
+      digest?: string;
+      contentStore?: boolean;
+      size: number;
+    };
     expect(base.kind).toBe('file');
-    expect(base.size).toBe('// existing\n'.length);
+    expect(base.size).toBe(original.length);
+    expect(base.digest).toBe(createHash('sha256').update(original).digest('hex'));
+    expect(base.contentStore).toBe(true);
+    // The corrected (after) identity carries the corrected content.
+    const after = JSON.parse(row?.proposedIdentity ?? 'null') as { digest: string };
+    expect(after.digest).toBe(createHash('sha256').update(correctedContent).digest('hex'));
+    // The original workspace bytes are UNCHANGED (the handoff never applies).
+    const { readFileSync } = await import('node:fs');
+    expect(readFileSync(join(dir, 'existing.ts'), 'utf8')).toBe(original);
   });
 
-  it('P1-A: a correction targeting a DIRECTORY is a typed refusal (fail closed, nothing recorded)', async () => {
-    // P1-A (round 2): the established identity rule — M0 patch operations
+  it('P1-1: a correction targeting a DIRECTORY is a typed refusal (fail closed, nothing recorded)', async () => {
+    // P1-1 (round 3): the established identity rule — M0 patch operations
     // are limited to REGULAR files; a correction target that resolves to a
-    // directory is a typed refusal (the finalize transaction rolls back —
-    // the handoff stays dispatched, no proposal, the run unchanged).
+    // DIRECTORY cannot yield reviewable base evidence, so the handoff fails
+    // closed (operation_not_approved — no proposal, the run unchanged).
+    // (An EDIT of the directory: the round-3 target conditions refuse a
+    // create at an existing target, so the non-regular-file refusal is
+    // exercised through an edit of the existing directory.)
     const { mkdirSync: mkdir } = await import('node:fs');
     const dirPlan: PlanRevisionInput = {
       ...basePlan(),
       steps: [
         {
           ...basePlan().steps[0]!,
-          changes: [{ operation: 'create', path: 'src/dir' }],
+          changes: [{ operation: 'edit', path: 'src/dir' }],
         },
       ],
     };
     seedFixCycleRun(true, dirPlan);
     mkdir(join(sandboxRoot, 'workspace', 'src', 'dir'), { recursive: true });
     const fake = await makeFake(
-      correctionResponse('dir', [{ kind: 'file_create', relPath: 'src/dir', content: '// x\n' }]),
+      correctionResponse('dir', [{ kind: 'file_edit', relPath: 'src/dir', content: '// x\n' }]),
     );
     saveLocalSettings(fake.url);
 
-    await expect(dispatchWorkerCorrection(app, runId, {}, HANDOFF_DEPS)).rejects.toThrow(
-      /not a regular file/,
-    );
+    const result = await dispatchWorkerCorrection(app, runId, {}, HANDOFF_DEPS);
+    expect(result.status).toBe('failed');
+    expect(result.handoff.failureCode).toBe('operation_not_approved');
+    expect(result.handoff.failureReason).toContain('not a regular file');
     expect(listProposals(app, { runId })).toHaveLength(1);
     expect(getRun(app, runId)?.state).toBe('executing');
   });
@@ -1928,8 +1961,9 @@ describe('corrected-intent policy (P1-1 round 1) — scope + the patch-drop guar
         },
       ],
     };
-    // The bound base for src/x.ts is a file WITHOUT a mode.
-    seedFixCycleRun(true, editPlan, { kind: 'file', size: 12, nlink: 1, executable: false });
+    // The bound base for src/x.ts is a file WITHOUT a mode; the target
+    // file EXISTS (the edit guard requires it).
+    seedFixCycleRun(true, editPlan, { kind: 'file', size: 12, nlink: 1, executable: false }, true);
     const fake = await makeFake(
       correctionResponse('edited', [{ kind: 'file_edit', relPath: 'src/x.ts', content: '// x\n' }]),
     );
@@ -1943,6 +1977,144 @@ describe('corrected-intent policy (P1-1 round 1) — scope + the patch-drop guar
     const afterIdentity = JSON.parse(row?.proposedIdentity ?? 'null') as { mode: number };
     // The base had no mode -> the DEFAULT mode (not undefined).
     expect(afterIdentity.mode).toBe(0o100644);
+  });
+
+  it('P1-2: a MISSING edit/delete target is a guard refusal (propagated separately from an absent preimage)', async () => {
+    // P1-2 (round 3): the operation-aware guard — an edit/delete target MUST
+    // exist (the established writer rule). A MISSING target is a guard
+    // refusal (operation_not_approved), NOT an absent preimage (the round-2
+    // bug conflated a refusal with absence).
+    const missingPlan: PlanRevisionInput = {
+      ...basePlan(),
+      steps: [
+        {
+          ...basePlan().steps[0]!,
+          changes: [{ operation: 'edit', path: 'src/missing.ts' }],
+        },
+      ],
+    };
+    seedFixCycleRun(true, missingPlan);
+    const fake = await makeFake(
+      correctionResponse('edited', [
+        { kind: 'file_edit', relPath: 'src/missing.ts', content: '// x\n' },
+      ]),
+    );
+    saveLocalSettings(fake.url);
+
+    const result = await dispatchWorkerCorrection(app, runId, {}, HANDOFF_DEPS);
+    expect(result.status).toBe('failed');
+    expect(result.handoff.failureCode).toBe('operation_not_approved');
+    expect(result.handoff.failureReason).toContain('src/missing.ts');
+    expect(listProposals(app, { runId })).toHaveLength(1);
+    expect(getRun(app, runId)?.state).toBe('executing');
+  });
+
+  it('P1-2: an EXISTING create target is refused (the create target condition)', async () => {
+    // P1-2 (round 3): the established writer rule — a create target must NOT
+    // exist. A create at an EXISTING target is refused (operation_not_approved).
+    const createPlan: PlanRevisionInput = {
+      ...basePlan(),
+      steps: [
+        {
+          ...basePlan().steps[0]!,
+          changes: [{ operation: 'create', path: 'src/x.ts' }],
+        },
+      ],
+    };
+    seedFixCycleRun(true, createPlan, undefined, true); // the target file EXISTS
+    const fake = await makeFake(
+      correctionResponse('created', [
+        { kind: 'file_create', relPath: 'src/x.ts', content: '// x\n' },
+      ]),
+    );
+    saveLocalSettings(fake.url);
+
+    const result = await dispatchWorkerCorrection(app, runId, {}, HANDOFF_DEPS);
+    expect(result.status).toBe('failed');
+    expect(result.handoff.failureCode).toBe('operation_not_approved');
+    expect(result.handoff.failureReason).toContain('create target already exists');
+    expect(listProposals(app, { runId })).toHaveLength(1);
+    expect(getRun(app, runId)?.state).toBe('executing');
+  });
+
+  it('P1-1: an existing unbound target whose base CANNOT be published (no private dir) fails the handoff before submission', async () => {
+    // P1-1 (round 3): reviewable base evidence requires the content store.
+    // Without a derivable private directory the base cannot be published, so
+    // the handoff fails BEFORE revision submission (never an unreviewable
+    // revision).
+    const { mkdirSync: mkdir, writeFileSync: write } = await import('node:fs');
+    const dir = join(sandboxRoot, 'workspace', 'src');
+    mkdir(dir, { recursive: true });
+    write(join(dir, 'existing.ts'), '// existing\n', 'utf8');
+    const editPlan: PlanRevisionInput = {
+      ...basePlan(),
+      steps: [
+        {
+          ...basePlan().steps[0]!,
+          changes: [{ operation: 'edit', path: 'src/existing.ts' }],
+        },
+      ],
+    };
+    seedFixCycleRun(true, editPlan);
+    const fake = await makeFake(
+      correctionResponse('edited', [
+        { kind: 'file_edit', relPath: 'src/existing.ts', content: '// x\n' },
+      ]),
+    );
+    saveLocalSettings(fake.url);
+
+    // deps WITHOUT a private data directory (the base cannot be published).
+    const result = await dispatchWorkerCorrection(
+      app,
+      runId,
+      {},
+      {
+        actor: 'owner',
+        now: DEPS.now,
+      },
+    );
+    expect(result.status).toBe('failed');
+    expect(result.handoff.failureCode).toBe('operation_not_approved');
+    expect(result.handoff.failureReason).toContain('src/existing.ts');
+    expect(listProposals(app, { runId })).toHaveLength(1);
+    expect(getRun(app, runId)?.state).toBe('executing');
+  });
+
+  it('P1-1: an existing unbound target ABOVE the write bound fails the handoff (reviewable base evidence cannot be captured)', async () => {
+    // P1-1 (round 3): the production verified handle read bounds the base at
+    // the write bound (an above-bound base throws). A target ABOVE the bound
+    // cannot yield reviewable base evidence, so the handoff fails before
+    // submission (never an unreviewable revision).
+    const { mkdirSync: mkdir, writeFileSync: write } = await import('node:fs');
+    const dir = join(sandboxRoot, 'workspace', 'src');
+    mkdir(dir, { recursive: true });
+    const bigFile = join(dir, 'big.ts');
+    // A buffer above the default write bound (4 MiB).
+    write(bigFile, Buffer.alloc(4 * 1024 * 1024 + 16, 0x61));
+    const editPlan: PlanRevisionInput = {
+      ...basePlan(),
+      steps: [
+        {
+          ...basePlan().steps[0]!,
+          changes: [{ operation: 'edit', path: 'src/big.ts' }],
+        },
+      ],
+    };
+    seedFixCycleRun(true, editPlan);
+    const fake = await makeFake(
+      correctionResponse('edited', [
+        { kind: 'file_edit', relPath: 'src/big.ts', content: '// x\n' },
+      ]),
+    );
+    saveLocalSettings(fake.url);
+
+    const result = await dispatchWorkerCorrection(app, runId, {}, HANDOFF_DEPS);
+    expect(result.status).toBe('failed');
+    expect(result.handoff.failureCode).toBe('operation_not_approved');
+    expect(result.handoff.failureReason).toContain('src/big.ts');
+    expect(result.handoff.failureReason).toContain('reviewable base evidence');
+    expect(listProposals(app, { runId })).toHaveLength(1);
+    expect(getRun(app, runId)?.state).toBe('executing');
   });
 
   it('P2-E: the observed usage is persisted even when the output is REFUSED (operation_not_approved)', async () => {

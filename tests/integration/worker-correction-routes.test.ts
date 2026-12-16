@@ -326,7 +326,10 @@ let runId: number;
  * `executing` (the same production store chain as the analysis-only
  * fixture).
  */
-function seedPatchFixCycleWindow(): { proposalId: string; proposalDigest: string } {
+function seedPatchFixCycleWindow(plan: PlanRevisionInput = basePlan()): {
+  proposalId: string;
+  proposalDigest: string;
+} {
   // The registered project root exists (production verifies it at
   // registration; the handoff's workspace guard realpaths it to resolve the
   // corrected operations' base identities).
@@ -338,7 +341,7 @@ function seedPatchFixCycleWindow(): { proposalId: string; proposalDigest: string
     { to: 'planning', expectedStateVersion: run.stateVersion },
     DEPS,
   );
-  const revision = savePlanRevision(app, { runId: run.id, plan: basePlan() }, DEPS);
+  const revision = savePlanRevision(app, { runId: run.id, plan }, DEPS);
   freezePlanRevision(app, run.id, revision.revision, DEPS);
   run = transitionRun(
     app,
@@ -557,6 +560,112 @@ describe('POST /api/v1/runs/:id/worker/correction — the production wiring', ()
     // The SEPARATE review of that revision: a new reviewer invocation
     // bound to the CORRECTED proposal (its actual corrected diff/digest)
     // — the existing verified dispatch path (plan F5-2).
+    const reviewFake = await startLitellmFake({
+      responseText: JSON.stringify({
+        schemaVersion: 1,
+        outcome: 'approved',
+        findings: [],
+        observedCheckIds: [],
+      }),
+    });
+    liveFakes.push(reviewFake);
+    await saveSettings(server, jar, reviewFake.url);
+    const reviewRes = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/review`,
+      payload: {},
+      headers: postHeaders(jar, randomUUID()),
+    });
+    expect(reviewRes.statusCode).toBe(200);
+    const reviewBody = reviewRes.json() as {
+      status: string;
+      reviewId: string;
+      run?: { state: string };
+    };
+    expect(reviewBody.status).toBe('completed');
+    expect(reviewBody.reviewId).toBeDefined();
+    expect(reviewBody.run?.state).toBe('awaiting_acceptance');
+    const reviews = listReviews(app, body.resultProposal.id);
+    expect(reviews.at(-1)?.outcome).toBe('approved');
+    expect(reviews.at(-1)?.verified).toBe(true);
+  });
+
+  it('P1-1 integrated: a patch-bearing candidate + an approved EXISTING-FILE edit on a path ABSENT from the bound proposal submits a reviewable revision (production base evidence) + a separate successful review', async () => {
+    // P1-1 (round 3) — the reviewer's required integrated HTTP coverage: a
+    // patch-bearing candidate, an approved existing-file EDIT on a path the
+    // bound proposal does NOT carry (UNBOUND), the production base-evidence
+    // path (verified handle read + digest + stored base bytes + marker), and
+    // a SEPARATE successful review of the corrected revision.
+    await makeAccount();
+    const server = await buildServer();
+    const jar = await signIn(server);
+    // The plan approves an edit of src/y.ts — a path the bound patch (src/x.ts)
+    // does NOT carry. The existing file src/y.ts is present in the workspace.
+    const editYPlan: PlanRevisionInput = {
+      ...basePlan(),
+      steps: [
+        {
+          ...basePlan().steps[0]!,
+          changes: [{ operation: 'edit', path: 'src/y.ts' }],
+        },
+      ],
+    };
+    mkdirSync(join(sandboxRoot, 'workspace', 'src'), { recursive: true });
+    const originalY = '// original y\n';
+    const { writeFileSync } = await import('node:fs');
+    writeFileSync(join(sandboxRoot, 'workspace', 'src', 'y.ts'), originalY, 'utf8');
+
+    const correctedContent = '// corrected y\n';
+    const handoffFake = await startLitellmFake({
+      responseText: JSON.stringify({
+        schemaVersion: WORKER_CORRECTION_SCHEMA_VERSION,
+        analysisResult: { summary: 'corrected', corrections: ['fixed y'] },
+        operations: [{ kind: 'file_edit', relPath: 'src/y.ts', content: correctedContent }],
+      }),
+    });
+    liveFakes.push(handoffFake);
+    await saveSettings(server, jar, handoffFake.url);
+    const candidate = seedPatchFixCycleWindow(editYPlan);
+
+    const res = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/worker/correction`,
+      payload: {},
+      headers: postHeaders(jar, randomUUID()),
+    });
+    expect(res.statusCode).toBe(200);
+    const body = res.json() as {
+      status: string;
+      applied: boolean;
+      resultProposal: { id: string; digest: string };
+    };
+    expect(body.status).toBe('completed');
+    expect(body.applied).toBe(true);
+    expect(body.resultProposal.id).not.toBe(candidate.proposalId);
+
+    // The fresh revision carries the UNBOUND path's PRODUCTION base evidence:
+    // the verified handle read + digest of the ORIGINAL bytes + the contentStore
+    // marker (the verified review path reads the base FROM the store) + the
+    // corrected (after) digest.
+    const freshOperations = listProposalOperations(app, body.resultProposal.id);
+    const row = freshOperations.find((operation) => operation.relPath === 'src/y.ts');
+    expect(row).toBeDefined();
+    const base = JSON.parse(row?.baseIdentity ?? 'null') as {
+      kind: string;
+      digest?: string;
+      contentStore?: boolean;
+    };
+    expect(base.kind).toBe('file');
+    expect(base.digest).toBe(createHash('sha256').update(originalY).digest('hex'));
+    expect(base.contentStore).toBe(true);
+    const after = JSON.parse(row?.proposedIdentity ?? 'null') as { digest: string };
+    expect(after.digest).toBe(createHash('sha256').update(correctedContent).digest('hex'));
+    // The original workspace bytes are UNCHANGED (the handoff never applies).
+    const { readFileSync } = await import('node:fs');
+    expect(readFileSync(join(sandboxRoot, 'workspace', 'src', 'y.ts'), 'utf8')).toBe(originalY);
+
+    // The SEPARATE successful review of the corrected revision (the existing
+    // verified dispatch path — a new reviewer invocation for each revision).
     const reviewFake = await startLitellmFake({
       responseText: JSON.stringify({
         schemaVersion: 1,

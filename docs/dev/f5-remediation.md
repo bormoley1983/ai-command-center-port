@@ -710,3 +710,54 @@ operation-aware guard for every target), then the worker-correction /
 workspace-tools / review-dispatch / content-registration suites + the full
 coverage gate at the new SHA, then independent re-review before closing
 slice 2.
+
+### Remediation round 3 — implemented (request `b8d2b461` findings)
+
+**Status: implemented; independent re-review pending.** Both round-3 P1
+findings are addressed (ADR 0012 round-3 amendment):
+
+- **P1 — the existing-file fallback produced unreviewable revisions:** the
+  handoff now REUSES the PRODUCTION base-evidence path (`workspace/tools.ts`
+  `beforeIdentity` — `readVerifiedFile` verified handle read + content
+  digest + the base bytes published to the content store + the `contentStore`
+  marker), so the verified review path can deliver an identity-verified base
+  snapshot (`review/dispatch.ts` requires a valid base digest + stored bytes
+  for every file base). A non-regular target / above-bound base / vanished /
+  identity-raced file / content-store failure is a typed refusal — the
+  handoff FAILS BEFORE submission (never an unreviewable revision).
+  `readVerifiedFile` is EXPORTED from tools.ts for the reuse (no
+  reimplementation of the security-critical verified read).
+- **P1 — guard refusals could become absent preimages + bound paths skipped
+  the guard:** the operation-aware path guard (`resolveToolPath` with the
+  per-operation existence requirement) now runs for EVERY corrected target
+  (bound or unbound) BEFORE recording — the guard's refusals (protected
+  paths, link/symlink/hard-link/special-file identities, shape; for
+  edit/delete a MISSING target) propagate SEPARATELY from an absence (typed
+  `operation_not_approved`, never an `absent` preimage); the create/edit/
+  delete target conditions hold (edit/delete MUST exist; a create at an
+  EXISTING target is refused); the bound-base lookup is FOLDED
+  (case-insensitive); the original base evidence is preserved where
+  applicable without treating it as evidence the current path satisfies the
+  guard; the original workspace bytes are never modified. The recording was
+  restructured into a VALIDATION pass (guard + target conditions + base-
+  evidence capture for every operation — a failure records NO intent) then
+  a RECORDING pass (no orphaned pending intents on a failed operation).
+
+Tests: the worker suites are at 66 service + 12 route + 16 parser tests —
+the round-3 regressions (the production base evidence for an existing
+unbound target — digest + stored bytes + marker; the MISSING edit/delete
+guard refusal; the EXISTING create refusal; the base that cannot be
+published (no private dir) / above the write bound; the DIRECTORY-target
+refusal) + the INTEGRATED HTTP test (patch-bearing candidate → approved
+existing-file edit on a path absent from the bound proposal → separate
+successful review). `npm run test` **2202 passed | 1 skipped** (108 files,
+no regressions); `test:coverage` — **all 139 production modules meet 90%
+lines/branches** (correction-handoff ≥90% — the remaining uncovered branches
+are the documented unreachable defensive paths + the platform-specific
+executable-bit / case-folding sides the Linux CI covers). typecheck 0 / lint
+0 / prettier clean / build OK / e2e 81 passed. The M0-06 evidence
+qualification (the broken fallback) is LIFTED (the fallback now captures the
+production base evidence, verified by the integrated HTTP test).
+
+Next: independent re-review at the new SHA (the two round-3 P1 findings),
+then the final full-head F5 verdict.

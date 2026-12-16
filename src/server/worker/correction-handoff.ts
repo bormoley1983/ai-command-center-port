@@ -86,7 +86,7 @@
  * not approval to omit worker usage from F5 metrics). The absence of a
  * row is the legacy `missing` verdict (unknown, never zero-as-fact).
  */
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import type { AppDatabase } from '../db/database.js';
 import { withWriteTransaction } from '../db/transaction.js';
 import { appendEvent } from '../board/events.js';
@@ -97,8 +97,14 @@ import { getProposal, listProposals, type ProposalRecord } from '../proposals/st
 import { buildProposalDiff } from '../workspace/fix-diff.js';
 import { recordOperationIntent, recordOperationPaths } from '../workspace/operations.js';
 import { storeProposedContent } from '../workspace/content-store.js';
-import { createPathGuard, resolveToolPath, type PathGuard } from '../workspace/path-guard.js';
+import {
+  createPathGuard,
+  resolveToolPath,
+  type PathGuard,
+  type ResolvedToolPath,
+} from '../workspace/path-guard.js';
 import { getProject } from '../workspace/registration.js';
+import { DEFAULT_TOOL_BOUNDS, readVerifiedFile } from '../workspace/tools.js';
 import { submitRunProposal } from '../commands/orchestration.js';
 import {
   loadProviderSettings,
@@ -700,31 +706,103 @@ function findApprovedChange(
 }
 
 /**
- * P1-A (round 2): the base identity of a path the bound proposal does
- * not carry — the established beforeIdentity rule resolved through the
- * workspace guard: the real file's FACTS (kind/size/mode/nlink/
- * executable), else `absent` when the target does not exist. The base
- * carries the file facts (existence + mode — the mode-preservation +
- * existing-file identity the review requires); the corrected CONTENT's
- * digest is the proposed (after) identity's job (the content store), so
- * the base never reads the workspace bytes into an unpublished identity.
- * A non-regular target is a typed refusal (fail closed).
+ * P1-2 (round 3): the operation-aware path guard for a corrected target —
+ * the established writer rule (workspace/tools.ts resolveOrThrow): edit/
+ * delete targets MUST exist (the guard refuses a missing target), a create
+ * target is resolved without the existence requirement (the caller refuses
+ * an EXISTING create target). The guard's refusals (protected paths,
+ * link/symlink/hard-link/special-file identities, shape refusals) are
+ * PROPAGATED SEPARATELY from an absence — a refusal is never collapsed
+ * into an `absent` preimage (the round-2 bug). Returns the resolved target
+ * or the guard's refusal detail.
  */
-function resolveWorkspaceBaseIdentity(guard: PathGuard, relPath: string): unknown {
-  const resolved = resolveToolPath(guard, relPath);
-  if (!resolved.ok || !resolved.exists) {
-    return { kind: 'absent' };
+type CorrectionTarget = { ok: true; resolved: ResolvedToolPath } | { ok: false; detail: string };
+
+function resolveCorrectionTarget(
+  guard: PathGuard,
+  kind: string,
+  relPath: string,
+): CorrectionTarget {
+  const resolved = resolveToolPath(guard, relPath, { mustExist: kind !== 'file_create' });
+  if (!resolved.ok) {
+    return { ok: false, detail: resolved.detail };
   }
+  return { ok: true, resolved };
+}
+
+/**
+ * P1-1 (round 3): the PRODUCTION base-evidence path (the established
+ * `beforeIdentity` rule, workspace/tools.ts) — a VERIFIED handle read
+ * (readVerifiedFile: the handle's dev/ino facts are verified against the
+ * guard's resolved facts; the pathname is never reopened) + the content
+ * digest + the base bytes published to the content store (content-
+ * addressed) + the `contentStore` provenance marker, so the verified
+ * review path can deliver an identity-verified BASE snapshot
+ * (review/dispatch.ts requires a valid base digest + corresponding stored
+ * bytes for EVERY file base — a metadata-only base fails verified
+ * reviewer context construction). A target that is not a regular file, a
+ * base above the write bound, a vanished/identity-raced file, or a content
+ * store that fails closed is a typed REFUSAL — the handoff fails before
+ * revision submission, never recording an unreviewable revision.
+ */
+type BaseEvidenceResult =
+  { ok: true; identity: Record<string, unknown> } | { ok: false; detail: string };
+
+function captureBaseEvidence(
+  app: AppDatabase,
+  resolved: ResolvedToolPath,
+  deps: WorkerHandoffDeps,
+): BaseEvidenceResult {
   if (!resolved.isFile) {
-    throw workerHandoffError(`the correction target is not a regular file: ${relPath}`);
+    return {
+      ok: false,
+      detail: `the correction target is not a regular file: ${resolved.relPath}`,
+    };
   }
-  return {
+  const identity: Record<string, unknown> = {
     kind: 'file',
     size: resolved.size,
     mode: resolved.mode,
     nlink: resolved.nlink,
     executable: ((resolved.mode ?? 0) & 0o111) !== 0,
   };
+  const maxBytes = DEFAULT_TOOL_BOUNDS.maxWriteBytes;
+  let baseContent: Buffer;
+  try {
+    // The production verified handle read — it bound-checks via the handle's
+    // fstat (an above-bound base throws) and verifies the handle identity
+    // against the guard's facts. A vanished file / identity race / above-bound
+    // base: reviewable base evidence cannot be captured — a typed refusal
+    // (the handoff fails before submission; never an unreviewable revision).
+    baseContent = readVerifiedFile(resolved, maxBytes);
+  } catch {
+    return {
+      ok: false,
+      detail: `the correction base cannot be read for reviewable evidence: ${resolved.relPath}`,
+    };
+  }
+  identity.digest = createHash('sha256').update(baseContent).digest('hex');
+  try {
+    // Publish the base bytes to the content store (the same private store;
+    // content-addressed dedup) so the verified review path can deliver the
+    // base snapshot. The store fails closed without a private directory.
+    storeProposedContent(
+      app,
+      baseContent,
+      deps.privateDataDir === undefined ? {} : { privateDataDir: deps.privateDataDir },
+    );
+  } catch (error) {
+    return {
+      ok: false,
+      detail:
+        `the correction base cannot be published to the content store (reviewable evidence): ` +
+        `${resolved.relPath} (${error instanceof Error ? error.message : String(error)})`,
+    };
+  }
+  // The registration fence covers the base evidence too (the established
+  // rule): the marked identity relies on the stored base object.
+  identity.contentStore = true;
+  return { ok: true, identity };
 }
 
 function workerCorrectionSystemPrompt(): string {
@@ -1328,7 +1406,13 @@ export async function dispatchWorkerCorrection(
     // operations) never touches the workspace filesystem: createPathGuard
     // realpaths the project root, which an analysis-only run has never
     // materialized (the guard is a filesystem fact, not a database one).
-    let guard: PathGuard | undefined;
+    // P1-1/P1-2 (round 3): the VALIDATION pass — the operation-aware guard,
+    // the target conditions and the production base-evidence capture run
+    // for EVERY corrected operation BEFORE any intent is recorded (a
+    // failure here records NO intent — the handoff fails cleanly; the base
+    // content an earlier successful capture stored is content-addressed/
+    // claimed, never an orphaned pending intent).
+    const prepared: Array<{ operation: (typeof operations)[number]; beforeIdentity: unknown }> = [];
     if (operations.length > 0) {
       const project = getProject(app, liveRun.projectId);
       if (project === undefined) {
@@ -1345,7 +1429,7 @@ export async function dispatchWorkerCorrection(
           'plan_drifted',
         );
       }
-      guard = createPathGuard(project.rootPath);
+      const guard = createPathGuard(project.rootPath);
       for (const operation of operations) {
         if (
           findApprovedChange(pinnedPlan, guard, operation.kind, operation.relPath) === undefined
@@ -1366,6 +1450,86 @@ export async function dispatchWorkerCorrection(
             'operation_not_approved',
           );
         }
+      }
+      // P1-2 (round 3): the operation-aware path guard + the target
+      // conditions + the production base-evidence capture for EVERY
+      // corrected target (bound or unbound) — the established writer rule
+      // (resolveOrThrow: edit/delete targets MUST exist; a create target
+      // is resolved without the existence requirement and an EXISTING
+      // create target is refused). The guard's refusals (protected paths /
+      // link / symlink / hard-link / special-file identities / shape; for
+      // edit/delete a missing target) propagate as a typed refusal — NEVER
+      // collapsed into an `absent` preimage (the round-2 bug).
+      for (const operation of operations) {
+        const target = resolveCorrectionTarget(guard, operation.kind, operation.relPath);
+        if (!target.ok) {
+          return failedResult(
+            failWorkerHandoff(
+              app,
+              claimed.id,
+              {
+                code: 'operation_not_approved',
+                reason:
+                  `the workspace guard refuses the corrected target ${operation.relPath}: ` +
+                  `${target.detail} — nothing was recorded`,
+              },
+              deps,
+            ),
+            'operation_not_approved',
+          );
+        }
+        if (operation.kind === 'file_create' && target.resolved.exists) {
+          return failedResult(
+            failWorkerHandoff(
+              app,
+              claimed.id,
+              {
+                code: 'operation_not_approved',
+                reason: `create target already exists: ${operation.relPath} — nothing was recorded`,
+              },
+              deps,
+            ),
+            'operation_not_approved',
+          );
+        }
+        // P1-1 (round 3): the base identity — the bound proposal's recorded
+        // base (FOLDED lookup — case-insensitive) where it carries evidence
+        // (the guard has run: the bound base is NOT evidence the current
+        // path satisfies the guard); else the PRODUCTION base-evidence path
+        // for an existing unbound target (the verified handle read + digest
+        // + the stored base bytes + the contentStore marker — the
+        // reviewable base the verified reviewer requires); else `absent`
+        // (a create — the target does not exist). The original workspace
+        // bytes are never modified.
+        const boundRow = boundOperations.find(
+          (row) => foldPath(guard, row.rel_path) === foldPath(guard, operation.relPath),
+        );
+        let beforeIdentity: unknown;
+        if (boundRow !== undefined && boundRow.base_identity !== null) {
+          beforeIdentity = JSON.parse(boundRow.base_identity);
+        } else if (target.resolved.exists) {
+          const captured = captureBaseEvidence(app, target.resolved, deps);
+          if (!captured.ok) {
+            return failedResult(
+              failWorkerHandoff(
+                app,
+                claimed.id,
+                {
+                  code: 'operation_not_approved',
+                  reason:
+                    `reviewable base evidence cannot be captured for ${operation.relPath}: ` +
+                    `${captured.detail} — the handoff fails before submission`,
+                },
+                deps,
+              ),
+              'operation_not_approved',
+            );
+          }
+          beforeIdentity = captured.identity;
+        } else {
+          beforeIdentity = { kind: 'absent' };
+        }
+        prepared.push({ operation, beforeIdentity });
       }
     }
     // P1-1 (round 1): record the corrected intents/content through the
@@ -1392,7 +1556,7 @@ export async function dispatchWorkerCorrection(
       );
     }
     const intentIds: string[] = [];
-    for (const operation of operations) {
+    for (const { operation, beforeIdentity } of prepared) {
       const intent = recordOperationIntent(
         app,
         {
@@ -1411,17 +1575,9 @@ export async function dispatchWorkerCorrection(
         },
         handoffDeps(deps),
       );
-      // P1-A (round 2): the base identity — the bound proposal's recorded
-      // base for that path (the authoritative original base), else the
-      // real workspace file's facts (the established beforeIdentity rule),
-      // else `absent` (the target does not exist — a create).
-      const boundRow = boundOperations.find((row) => row.rel_path === operation.relPath);
-      const beforeIdentity: unknown =
-        boundRow !== undefined && boundRow.base_identity !== null
-          ? JSON.parse(boundRow.base_identity)
-          : // The guard exists whenever there are operations to record (the
-            // lazy creation above is gated on operations.length > 0).
-            resolveWorkspaceBaseIdentity(guard!, operation.relPath);
+      // The base identity was validated + captured in the pass above (the
+      // guard ran for this target; the bound base or the production base
+      // evidence or `absent` is settled).
       const contentOptions =
         deps.privateDataDir === undefined ? {} : { privateDataDir: deps.privateDataDir };
       if (operation.content !== undefined) {
