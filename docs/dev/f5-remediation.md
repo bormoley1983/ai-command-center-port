@@ -194,7 +194,8 @@ final full-head verdict remain open (slices 2-4).
 
 ## Slice 2 — Complete the worker correction handoff (finding 1, P1)
 
-**Status: implementation complete; independent review pending.**
+**Status: review round 1 REVIEW_FAILED at `0f9c98e` — remediation pending
+(2×P1, 2×P2 + follow-ups; see the review round 1 section below).**
 
 ### Original finding
 
@@ -377,3 +378,72 @@ recorded in the developer review journal, per the remediation queue's
 handoff contract. The Tech Lead verifies the production wiring (the
 route + the service + the startup reconciliation) against the original
 report's finding 1 and the M0-06 evidence update.
+
+### Review round 1 — request `9fceff8d-566d-4bf3-8133-bcdcc73ffb55`, REVIEW_FAILED at `0f9c98e1c2e21cabec3673f3efa8e0346a4b5c04`
+
+The reviewer confirmed the route wiring (the authenticated/CSRF-gated
+route reaches `dispatchWorkerCorrection` and `callRole('worker')` with
+the revision-scoped diff, findings, recorded checks and frozen plan;
+GitHub confirms PR #19 at the exact candidate + base; `git diff
+--check` clean) and the analysis-only submission path — but "the
+complete correction loop and M0-06 claim remain open". Findings:
+
+1. **P1 — a patch correction can drop the entire patch.** The
+   correction contract is prose-only; for a patch-bearing candidate
+   with no other pending intents, even a valid answer assembles a new
+   ANALYSIS-ONLY proposal (the proposal assembler excludes the
+   consumed intents and picks up unrelated pending intents or an empty
+   patch) — there are no corrected proposed bytes to review. Required:
+   carry machine-validated corrected intents/content through the
+   approved-scope proposal machinery, bound to this handoff, assembled
+   atomically as those exact intents; workspace bytes untouched; an
+   integrated HTTP test with a patch-bearing input + corrected
+   non-empty immutable output + a separate review of its ACTUAL
+   corrected diff/digest; out-of-scope output refusal. Until then,
+   qualify the M0-06 row as provider delivery + analysis-only revision
+   evidence.
+2. **P1 — the claim binds a plan ID, but send/finalize do not establish
+   that it is still the current approved plan / execution epoch.** A
+   replan + return to executing while the probe or provider response is
+   outstanding can transmit old-scope context or accept its result
+   under a different plan without a new candidate appearing. Required:
+   pin the execution version + current frozen plan at claim; revalidate
+   before transmission AND transactionally at completion; bind the
+   submission to that same plan; replan/reapproval regressions (with
+   the current proposal unchanged) at BOTH boundaries.
+3. **P2 — restart fabricates successful completion from unrelated
+   proposal activity.** The reconciliation marks a dispatched handoff
+   completed using ANY different latest proposal, with no evidence the
+   worker returned or that its response produced that proposal (the
+   current restart test pins the false attribution). Required: preserve
+   the unresolved barrier OR record a distinct SUPERSEDED disposition
+   with no worker-result claim; a restart regression with a pre-send
+   claim + an independent proposal submission (no re-dispatch, no
+   fabricated completion). (Cancellation-after-commit + status-based
+   rejection of late responses: verified in source. Terminal provider
+   settlement uncertainty: acceptable for a tool-less call IF the
+   explicit retry's possible duplicate provider spend is preserved and
+   restart never silently retries.)
+4. **P2 — new worker records bypass retention.** `worker_handoffs`
+   (no-FK table; model output + probe/failure evidence + proposal
+   links) is omitted from the retention preview/count/deletion rules
+   (ADR 0010 categories cover reviewer rows only). Required: extend the
+   ADR 0010 category, preview/count + deletion protection rules, with
+   authenticated deletion + recovery retention regressions.
+
+Follow-ups recorded by the reviewer: usage persistence is REQUIRED
+where the provider supplies usage (technical specification) — the
+reviewer-specific FK explains the work but is not approval to omit
+worker usage from F5 metrics; track an owner + acceptance disposition
+before final F5; test observed + missing worker usage in metrics.
+Browser-driven M0-06 + usable UI triggering remain open for integration
+or explicit scope disposition (the HTTP operator trigger is sufficient
+for reviewing the route wiring in this slice). The M0-06 update
+currently overstates patch correction and treats the metrics gap as
+settled (qualify per finding 1).
+
+After fixes: rerun worker-correction-handoff, worker-correction-routes,
+worker-correction-response, retention routes/lifecycle + metrics suites
+plus the full gate; request independent review against the new SHA.
+(The reviewer ran no suites and edited no project files; the verdict is
+in the mailbox + journal.)
