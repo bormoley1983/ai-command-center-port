@@ -11,7 +11,7 @@ evidence, the F6 handoff and the independent review.
 
 1. **Verify F5 integration and map acceptance** — DONE (approved at 045205b).
 2. **Cross-feature tests, coverage and platform evidence** — DONE (cross-feature coverage + platform evidence; review e0083b9f P1 resolved via the acceptance-boundary browser scenario below, P2 resolved at 0214c93).
-3. **F6 handoff and independent review** — PENDING.
+3. **F6 handoff and independent review** — IN PROGRESS (F6 handoff documented below; Codex review of the final HEAD + the operator-directed full-scope Tech Lead review of F5-1..F5-7 pending).
 
 ## Integration verification (slice 1)
 
@@ -232,6 +232,94 @@ through the production API + store), and the unapplied patch. There is no
 separate browser-rendered acceptance-warning element in this acceptance flow's
 API surface to assert.
 
+## F6 handoff (slice 3)
+
+F5 delivers verified review, decisions, reporting and retention; F6 must consume
+those contracts and provide safe apply and recovery (f6-development-plan.md).
+This section is the F6-0 handoff baseline: the F6-owned open items, the F5
+interfaces/contracts F6 consumes, and the acceptance evidence.
+
+**Governing invariants (carried from the F6 plan + the F5-0 baseline).**
+
+- Original patch-target files change only after a current, authorized acceptance
+  of the exact verified proposal, a held project reservation, full preflight and
+  durable application intent. **Rejection and analysis-only acceptance never
+  apply a patch.**
+- **No F6 path may apply a patch based on an unverified review or claim success
+  based solely on a state transition.** F5 must NOT claim an accepted patch is
+  applied; analysis-only acceptance is the only accepted outcome until F6 proves
+  guarded application.
+
+**F6-owned open items (recorded as OPEN in the acceptance mapping).**
+
+1. **Guarded patch application (F6-2).** The F5 acceptance boundary
+   (`acceptRunProposal`, src/server/commands/orchestration.ts) refuses any
+   proposal carrying file operations with a typed 400 ("patch application is not
+   implemented yet — only analysis-only proposals can be accepted"), checked
+   BEFORE the verified-review gate. F5 records the acceptance DECISION; F6 owns
+   `applying -> accepted` (the actual patch write) under the verified per-OS
+   identity/atomicity contract, per-path checkpoints and safe rollback. The
+   acceptance-boundary browser scenario (tests/e2e/review-acceptance.spec.ts) is
+   the F5-side evidence: a patch-carrying proposal is refused + the workspace is
+   unchanged.
+2. **Conflict and resolution proposals (F6-3).** Any resolved/rebased output with
+   changed base or bytes becomes a NEW immutable proposal that invalidates the
+   prior acceptance and returns through F5 verified review + user acceptance;
+   even a clean automatic merge is not pre-approved. F6 consumes the F5
+   proposal/review interfaces.
+3. **Crash reconciliation (F6-4).** F6 owns crash reconciliation; F5-4 metrics
+   show only the evidence actually available (pre-F5-1 activity is a documented
+   limitation, never a fabricated duration). Startup reconciliation of durable
+   operation records, reservations, pending approvals and process identities.
+4. **F6-owned recovery categories (retention-protected).** Patch-bytes
+   application, changed-base re-review and rollback postimages are F6-owned;
+   their retention contract is NOT yet available, so retention BLOCKS/protects
+   these categories until the F6 contract exists (ADR 0010 section 4; queue
+   slice 5 keeps them protected). Proposal-content objects with retained digests
+   survive while referenced by an F6 application intent (ADR 0010).
+5. **Progress-log projection write path (F5-6 / ADR 0011).** Capability-gated
+   and DISABLED on every platform — Node's node:fs is pathname-only; no verified
+   identity-preserving/openat-style mutation backend exists. F6-0's OS-specific
+   primitive selection (safe replacement, deletion, ancestor/target identity) is
+   the prerequisite for enabling it. Mechanism + fail-closed behavior are tested;
+   production writes stay disabled until a verified backend exists.
+6. **Recovery experience and runbook (F6-5).** Authenticated recovery views +
+   operator runbook, connected to F5 flow issues and retention; unresolved
+   evidence/reservations retained; no blind force-success/overwrite action.
+7. **Process and operation ownership (F6-4).** Verify recorded OS process identity
+   before termination; gated launch persists ownership before release; resume only
+   from committed, replay-safe checkpoints.
+
+**F5 interfaces/contracts F6 consumes.**
+
+- **Verified review:** review invocation (claim -> complete) + `recordVerifiedReview`
+  — a verified review bound to the exact proposal digest. F6 must revalidate the
+  review + digest binding at apply time.
+- **Acceptance:** `acceptRunProposal` (analysis-only acceptance; patch-carrying
+  refused 400). F6 applies the accepted patch under guard; acceptance success is
+  NOT application success.
+- **Proposal/operation:** immutable proposal content + digests, operation intents
+  and paths (`recordOperationIntent` / `recordOperationPaths`, `proposal_operations`),
+  proposal checks.
+- **Decisions:** `applyDecision`, cycle decisions, revision-bound decisions,
+  idempotency keys.
+- **Event/state:** `appendEvent` + post-commit lifecycle dispatch; the run state
+  machine (incl. `awaiting_acceptance`, `applying`, `accepted`,
+  `recovery_required`).
+- **Progress-log projection (ADR 0011):** capability-gated; safe sanitized
+  summaries only (never secrets, full transcripts, raw payloads or host paths).
+- **Retention (ADR 0010):** previewed scoped deletion preserving recovery
+  evidence; F6-owned categories protected until the F6 contract exists.
+- **Metrics (ADR 0009):** projections reconciled from events; F6 owns crash
+  reconciliation.
+
+**Acceptance evidence.** The F5 acceptance mapping (below) maps each F5-1..F5-6
+criterion to its tests + observed outputs and records the F6-owned portions
+(guarded application, conflict resolution, crash reconciliation, the projection
+write-path backend) as OPEN. The acceptance-boundary browser scenario is the
+browser-level evidence that analysis-only acceptance succeeds while a
+patch-carrying proposal is refused and left unapplied.
+
 ## F5 acceptance mapping (delivery-graph criterion → record → tests → observed output)
 
 The F5 delivery graph (f5-development-plan.md) states the acceptance criterion
@@ -257,7 +345,7 @@ recorded as open in the F6 handoff).
 
 ## Resume point
 
-F5-7 slice 1 (integration verification + acceptance mapping, approved 045205b)
-and slice 2 (cross-feature coverage + platform evidence, this revision) are
-recorded here. Next: slice 3 (F6 handoff + independent review), then the
-operator-directed full-scope Tech Lead review of F5-1..F5-7 in PR #19.
+F5-7 slice 1 (approved 045205b), slice 2 (approved cc88140) and the slice-3 F6
+handoff (this section) are recorded here. Next: Codex review of the exact final
+HEAD, then the operator-directed fully independent Tech Lead full-scope review of
+F5-1..F5-7 in PR #19.
