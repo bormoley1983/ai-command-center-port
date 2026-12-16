@@ -841,3 +841,33 @@ every edit/delete target before the base selection).
 
 Next: independent re-review at the new SHA (the round-4 finding), then the
 final full-head F5 verdict.
+
+### Review round 5 — request `bdff95fb-53a1-4a72-a1c6-20b4de16a11b`, REVIEW_PASSED at `3c1e784a60a7cfc448f9ad1849eb6541688c502e` — SLICE 2 CLOSED
+
+The reviewer verified the live PR #19 head `3c1e784` + base `e334d9f`
+(GitHub metadata) + parent `e1dfbc8` (local); `git diff --check` passed.
+**The round-4 P1 is RESOLVED** — `correction-handoff.ts:1499-1559`: the
+operation-aware guard is followed by a regular-file requirement for EVERY
+edit and delete BEFORE the folded bound-base lookup or unbound base capture;
+failure settles the handoff with `operation_not_approved` before creation of
+any correction intent; the guard refusal and the create-target precondition
+remain separate; the guard-normalized relPath is used in the lookup and
+carried into both content and delete recording branches (`:1588-1660`). The
+added bound edit + bound delete directory-replacement regressions + the
+normalized-path regression were reviewed; the prior unbound base-evidence
+HTTP regression + separate verified review remain. **NO BLOCKING FINDINGS
+remain in this slice at the exact SHA.**
+
+**Slice 2 (finding 1 — the worker correction handoff) is CLOSED** (REVIEW_
+PASSED at `3c1e784`; slice 1 closed earlier at `c05674c`). The M0-06
+directory-replacement qualification is lifted (its guard/normalization
+claims match the service evidence; for precision the integrated HTTP
+corrected-revision + distinct reviewer cases live in
+worker-correction-routes.test.ts, the service regressions in
+worker-correction-handoff.test.ts).
+
+**OPEN (tracked, out of slice 2):** the M0-06 browser/usable-UI evidence,
+the M0-10 inclusive usage projection or explicit approved disposition, and
+the guarded application (F6-owned). The verdict closes SLICE 2 only — the
+reviewer directs: continue the remaining remediation (the original review's
+findings 3 and 4) + obtain the final full-head independent F5 verdict.
