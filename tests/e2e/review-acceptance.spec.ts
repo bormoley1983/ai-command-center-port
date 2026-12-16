@@ -28,6 +28,11 @@
  *  3. Fail-closed — a patch proposal WITHOUT a verified approval: the
  *     expected refusal, and neither an acceptance decision nor a
  *     workspace change is recorded.
+ *  4. GENERIC decision endpoint (F5 remediation slice 1 — finding 2,
+ *     P1): the SAME unified acceptance policy — a patch-bearing
+ *     acceptance decision is refused (typed 400, nothing persisted,
+ *     bytes unchanged); an analysis-only acceptance lands on the SAME
+ *     terminal `accepted` state as the dedicated route.
  *
  * Parallel-worker safe: every fixture uses a unique suffix; the shared
  * e2e database is seeded atomically (BEGIN/COMMIT) with a writer-lock
@@ -89,6 +94,8 @@ interface SeededRun {
   runId: number;
   proposalId: string;
   proposalDigest: string;
+  /** The run's state version in awaiting_acceptance (decision binding). */
+  stateVersion: number;
   workspaceRoot: string;
   targetFile: string;
   targetOriginal: string;
@@ -227,7 +234,7 @@ function seedAwaitingAcceptance(
 
     // reviewing -> awaiting_acceptance (the F4 approved edge).
     const current = getRun(app, run.id)!;
-    transitionRun(
+    const awaiting = transitionRun(
       app,
       run.id,
       {
@@ -242,6 +249,7 @@ function seedAwaitingAcceptance(
       runId: run.id,
       proposalId: proposal.id,
       proposalDigest: proposal.proposalDigest,
+      stateVersion: awaiting.stateVersion,
       workspaceRoot,
       targetFile,
       targetOriginal,
@@ -273,6 +281,53 @@ async function postAcceptance(
     body = await response.text();
   }
   return { status: response.status(), body };
+}
+
+/**
+ * Drive the GENERIC decision endpoint (POST /api/v1/runs/:id/decisions)
+ * from the signed-in browser context — the second acceptance entry
+ * point that the unified acceptance policy must cover (F5 remediation
+ * slice 1, finding 2).
+ */
+async function postDecision(
+  page: Page,
+  runId: number,
+  payload: {
+    kind: 'acceptance';
+    decision: string;
+    expectedRunVersion: number;
+    targetDigest?: string;
+  },
+): Promise<{ status: number; body: unknown }> {
+  const cookies = await page.context().cookies();
+  const csrf = cookies.find((c) => c.name === CSRF_COOKIE_NAME)?.value;
+  const response = await page.request.post(`/api/v1/runs/${runId}/decisions`, {
+    data: payload,
+    headers: {
+      [CSRF_HEADER_NAME]: csrf ?? '',
+      'idempotency-key': randomUUID(),
+    },
+  });
+  let body: unknown = null;
+  try {
+    body = await response.json();
+  } catch {
+    body = await response.text();
+  }
+  return { status: response.status(), body };
+}
+
+/** Read the run detail (state + durable decision history) via the API. */
+async function getRunDetail(
+  page: Page,
+  runId: number,
+): Promise<{ status: number; body: Record<string, unknown> }> {
+  const cookies = await page.context().cookies();
+  const csrf = cookies.find((c) => c.name === CSRF_COOKIE_NAME)?.value;
+  const response = await page.request.get(`/api/v1/runs/${runId}`, {
+    headers: { [CSRF_HEADER_NAME]: csrf ?? '' },
+  });
+  return { status: response.status(), body: (await response.json()) as Record<string, unknown> };
 }
 
 const cleanups: Array<() => void> = [];
@@ -392,4 +447,105 @@ test('analysis-only proposal without a verified approval: acceptance is refused 
   // No workspace change.
   const after = readFileSync(seeded.targetFile, 'utf8');
   expect(after).toBe(before);
+});
+
+test('generic decision endpoint: a patch-bearing acceptance is refused by the SAME policy and the patch stays unapplied', async ({
+  page,
+}) => {
+  await signIn(page);
+  const suffix = randomUUID().slice(0, 8);
+  // F5 remediation slice 1 (finding 2, P1): the GENERIC decision
+  // endpoint must enforce the SAME acceptance policy as the dedicated
+  // endpoint — a patch-bearing acceptance decision is refused with the
+  // typed 400 BEFORE persistence or state advancement (the F6
+  // authorization contract does not exist yet).
+  const seeded = seedAwaitingAcceptance(suffix, 'approved', true);
+  cleanups.push(() =>
+    rmSync(seeded.workspaceRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }),
+  );
+
+  expect(readFileSync(seeded.targetFile, 'utf8')).toBe(seeded.targetOriginal);
+
+  const result = await postDecision(page, seeded.runId, {
+    kind: 'acceptance',
+    decision: 'accept',
+    expectedRunVersion: seeded.stateVersion,
+    targetDigest: seeded.proposalDigest,
+  });
+  // The SPECIFIC patch-operation refusal (typed 400) — the same policy
+  // as the dedicated route.
+  expect(result.status).toBe(400);
+  expect(JSON.stringify(result.body)).toContain('file operation');
+
+  // The run detail reads back unchanged: still awaiting_acceptance and
+  // NO acceptance decision recorded (the refusal precedes persistence).
+  const detail = await getRunDetail(page, seeded.runId);
+  expect(detail.status).toBe(200);
+  const run = detail.body.run as { state: string };
+  expect(run.state).toBe('awaiting_acceptance');
+  expect(detail.body.decisions).toEqual([]);
+
+  // The proposal is NOT accepted (read back through the production API).
+  const cookies = await page.context().cookies();
+  const csrf = cookies.find((c) => c.name === CSRF_COOKIE_NAME)?.value;
+  const readBack = await page.request.get(`/api/v1/runs/${seeded.runId}/proposals`, {
+    headers: { [CSRF_HEADER_NAME]: csrf ?? '' },
+  });
+  expect(readBack.status()).toBe(200);
+  const body = (await readBack.json()) as { proposals: Array<Record<string, unknown>> };
+  const proposal = body.proposals.find((p) => p.id === seeded.proposalId);
+  expect(proposal).toBeDefined();
+  expect(proposal?.status).not.toBe('accepted');
+
+  // The workspace bytes are UNCHANGED — the patch was NOT applied.
+  expect(readFileSync(seeded.targetFile, 'utf8')).toBe(seeded.targetOriginal);
+});
+
+test('generic decision endpoint: an analysis-only acceptance lands on the SAME terminal state as the dedicated route', async ({
+  page,
+}) => {
+  await signIn(page);
+  const suffix = randomUUID().slice(0, 8);
+  const seeded = seedAwaitingAcceptance(suffix, 'approved');
+  cleanups.push(() =>
+    rmSync(seeded.workspaceRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }),
+  );
+
+  const result = await postDecision(page, seeded.runId, {
+    kind: 'acceptance',
+    decision: 'accept',
+    expectedRunVersion: seeded.stateVersion,
+    targetDigest: seeded.proposalDigest,
+  });
+  // The unified policy: the analysis-only acceptance succeeds and lands
+  // on the terminal `accepted` state (the lifecycle edge "analysis-only
+  // acceptance (no file application)") — NOT the premature `applying`
+  // state reserved for F6's authorized patch attempt.
+  expect(result.status).toBe(200);
+  const outcome = result.body as {
+    run: { state: string };
+    transition: { from: string; to: string };
+  };
+  expect(outcome.run.state).toBe('accepted');
+  expect(outcome.transition).toEqual({ from: 'awaiting_acceptance', to: 'accepted' });
+
+  // The proposal transitioned alongside the run, and the acceptance
+  // decision reads back from the durable decision history.
+  const cookies = await page.context().cookies();
+  const csrf = cookies.find((c) => c.name === CSRF_COOKIE_NAME)?.value;
+  const readBack = await page.request.get(`/api/v1/runs/${seeded.runId}/proposals`, {
+    headers: { [CSRF_HEADER_NAME]: csrf ?? '' },
+  });
+  expect(readBack.status()).toBe(200);
+  const body = (await readBack.json()) as { proposals: Array<Record<string, unknown>> };
+  const accepted = body.proposals.find((p) => p.id === seeded.proposalId);
+  expect(accepted?.status).toBe('accepted');
+
+  const detail = await getRunDetail(page, seeded.runId);
+  expect(detail.status).toBe(200);
+  const decisions = detail.body.decisions as Array<Record<string, unknown>>;
+  expect(decisions).toHaveLength(1);
+  expect(decisions[0]?.kind).toBe('acceptance');
+  expect(decisions[0]?.decision).toBe('accept');
+  expect(decisions[0]?.targetDigest).toBe(seeded.proposalDigest);
 });

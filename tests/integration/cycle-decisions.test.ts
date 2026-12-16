@@ -20,7 +20,7 @@
  *   reviewer-rejected pause) and concurrent decisions fail safely.
  */
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { openDatabase, type AppDatabase } from '../../src/server/db/database.js';
@@ -36,6 +36,10 @@ import {
 } from '../../src/server/runs/store.js';
 import type { PlanRevisionInput } from '../../src/server/runs/plan-schema.js';
 import { submitRunProposal } from '../../src/server/commands/orchestration.js';
+import {
+  recordOperationIntent,
+  recordOperationPaths,
+} from '../../src/server/workspace/operations.js';
 import {
   listProposals,
   listReviews,
@@ -170,14 +174,30 @@ function seedReviewingRun(): { proposalId: string; proposalDigest: string } {
  * A run PAUSED at the review-cycle cap: the budget is consumed directly
  * (the cap arithmetic is covered by the store tests), then a verified
  * changes_requested review pauses the run and emits cap_reached.
+ *
+ * `carryPatch: true` seeds a PATCH-BEARING current proposal (a real
+ * file-operation intent targeting a real workspace file) instead of an
+ * analysis-only one — the cycle-cap consent path's fixture (the consent
+ * decision must stay WITHOUT application authority: the patch is never
+ * applied on this route either). The dispatch path is NOT used for the
+ * patch fixture: dispatch fails closed on operations WITHOUT complete
+ * recorded identities/content (the correct behavior — a verified review
+ * always reflects the actual change), so the cap pause is built through
+ * the proven direct store chain (the same production stores the
+ * dispatch and the F5-7 e2e seeding use).
  */
 async function seedCapPausedRun(
-  options: { outcome?: 'changes_requested' | 'rejected' } = {},
+  options: { outcome?: 'changes_requested' | 'rejected'; carryPatch?: boolean } = {},
 ): Promise<{
   proposalId: string;
   proposalDigest: string;
+  targetFile?: string;
+  targetOriginal?: string;
 }> {
   const outcome = options.outcome ?? 'changes_requested';
+  if (options.carryPatch === true) {
+    return seedPatchCarryingCapPausedRun();
+  }
   const fake = await makeFake(reviewerResponse({ outcome }));
   saveLocalSettings(fake.url);
   const candidate = seedReviewingRun();
@@ -187,6 +207,130 @@ async function seedCapPausedRun(
   const result = await dispatchReviewerReview(app, runId, {}, DEPS);
   expect(result.status).toBe('completed');
   return candidate;
+}
+
+/**
+ * The patch-bearing cap-pause fixture (direct store chain): a run in
+ * `reviewing` whose proposal CARRIES a real file-operation intent
+ * targeting a real workspace file, a verified changes_requested review,
+ * an exhausted budget, the cap pause and its marker bound to the active
+ * pause. Returns the fixture identity + the workspace file's original
+ * bytes (the consent decision must leave them UNCHANGED).
+ */
+function seedPatchCarryingCapPausedRun(): {
+  proposalId: string;
+  proposalDigest: string;
+  targetFile: string;
+  targetOriginal: string;
+} {
+  let run = createRun(app, { cardId, projectId, goal: 'feature' }, DEPS);
+  run = transitionRun(
+    app,
+    run.id,
+    { to: 'planning', expectedStateVersion: run.stateVersion },
+    DEPS,
+  );
+  const revision = savePlanRevision(app, { runId: run.id, plan: basePlan() }, DEPS);
+  freezePlanRevision(app, run.id, revision.revision, DEPS);
+  run = transitionRun(
+    app,
+    run.id,
+    { to: 'awaiting_plan_approval', expectedStateVersion: run.stateVersion },
+    DEPS,
+  );
+  run = transitionRun(
+    app,
+    run.id,
+    { to: 'executing', expectedStateVersion: run.stateVersion },
+    DEPS,
+  );
+  const intent = recordOperationIntent(app, {
+    kind: 'file_create',
+    runId: run.id,
+    projectId,
+    planRevisionId: revision.id,
+  });
+  recordOperationPaths(app, intent.id, [{ relPath: 'src/x.ts' }]);
+  const proposal = submitRunProposal(app, run.id, {}, DEPS).proposal;
+  runId = run.id;
+  // The real workspace file the operation would target.
+  const targetDir = join(sandboxRoot, 'workspace', 'src');
+  mkdirSync(targetDir, { recursive: true });
+  const targetFile = join(targetDir, 'x.ts');
+  const targetOriginal = '// original bytes\nexport const value = 1;\n';
+  writeFileSync(targetFile, targetOriginal, 'utf8');
+  // The production review chain (claim -> complete -> verified review)
+  // at changes_requested, then the exhausted budget, the cap pause and
+  // its marker bound to the ACTIVE pause (P2-D).
+  transitionProposal(app, proposal.id, { to: 'under_review' }, DEPS);
+  const invocation = claimReviewerInvocation(
+    app,
+    {
+      runId: run.id,
+      proposalId: proposal.id,
+      proposalDigest: proposal.proposalDigest,
+      planRevisionId: proposal.planRevisionId,
+      role: 'reviewer',
+      routeAlias: 'fake-local',
+      routeModel: 'fake-model',
+      routeClassification: 'local',
+      operatorConfirmedLocal: true,
+      settingsRevision: 0,
+      serviceInstance: 'test-instance',
+    },
+    DEPS,
+  );
+  completeReviewerInvocation(
+    app,
+    invocation.id,
+    { result: JSON.stringify({ outcome: 'changes_requested' }) },
+    DEPS,
+  );
+  const review = recordVerifiedReview(
+    app,
+    {
+      proposalId: proposal.id,
+      invocationId: invocation.id,
+      outcome: 'changes_requested',
+      findings: [{ severity: 'warning', message: 'naming could mislead' }],
+      observedCheckIds: [],
+    },
+    DEPS,
+  );
+  app.statement('UPDATE proposals SET cycle_count = 4 WHERE id = ?').run(proposal.id);
+  const reviewing = getRun(app, run.id)!;
+  const paused = transitionRun(
+    app,
+    run.id,
+    {
+      to: 'paused',
+      expectedStateVersion: reviewing.stateVersion,
+      resumeState: 'awaiting_plan_approval',
+      reason: 'review-cycle budget exhausted (4) — paused (cycle-cap choices are F5-2)',
+    },
+    DEPS,
+  );
+  appendEvent(app, {
+    type: 'review.cycle.cap_reached',
+    actor: 'owner',
+    runId,
+    payload: {
+      runId,
+      proposalId: proposal.id,
+      reviewId: review.id,
+      consumed: 4,
+      baseBudget: REVIEW_CYCLE_LIMIT,
+      effectiveBudget: REVIEW_CYCLE_LIMIT,
+      // P2-D: the marker binds to the ACTUAL pause.
+      pausedAtVersion: paused.stateVersion,
+    },
+  });
+  return {
+    proposalId: proposal.id,
+    proposalDigest: proposal.proposalDigest,
+    targetFile,
+    targetOriginal,
+  };
 }
 
 function expectStatus(fn: () => unknown, statusCode: number, part?: string): void {
@@ -526,6 +670,45 @@ describe('accept-unresolved — the explicit consent path', () => {
     expect(decision?.reason).toContain('operator consent');
     // The flow issue resolved on the terminal transition.
     expect(getOpenFlowIssue(app, runId)).toBeUndefined();
+  });
+
+  it('accept-unresolved on a PATCH-BEARING proposal: the consent is recorded and the patch stays UNAPPLIED (no application authority)', async () => {
+    // F5 remediation slice 1 (finding 2): the cycle-cap consent path is
+    // PRESERVED as the separately-authorized explicit-consent decision
+    // (ADR 0008) — it accepts the unresolved outcome WITHOUT application
+    // authority: the unified patch refusal must NOT leak into it, and
+    // the patch is never applied on this route either (guarded
+    // application is F6-owned).
+    const candidate = await seedCapPausedRun({ carryPatch: true });
+    expect(candidate.targetFile).toBeDefined();
+    expect(candidate.targetOriginal).toBeDefined();
+    const run = getRun(app, runId)!;
+    const outcome = applyCycleDecision(
+      app,
+      runId,
+      {
+        decision: 'accept-unresolved',
+        targetDigest: candidate.proposalDigest,
+        expectedRunVersion: run.stateVersion,
+        reason: 'operator consent: the findings are accepted as-is',
+      },
+      DEPS,
+    );
+    // The consent decision accepts the run at the cap (paused -> accepted).
+    expect(outcome.run.state).toBe('accepted');
+    // The consent is persisted, digest-bound.
+    const decision = listDecisions(app, runId).find((entry) => entry.kind === 'cycle');
+    expect(decision?.decision).toBe('accept-unresolved');
+    expect(decision?.targetDigest).toBe(candidate.proposalDigest);
+    expect(decision?.reason).toContain('operator consent');
+    // The proposal is NOT accepted (it stays under_review — the consent
+    // decision confers no proposal acceptance and no application).
+    const proposal = listProposals(app, { runId }).find((row) => row.id === candidate.proposalId)!;
+    expect(proposal.status).toBe('under_review');
+    // NO verified approved review was conferred.
+    expect(findVerifiedApprovedReview(app, candidate.proposalId)).toBeNull();
+    // The workspace bytes are UNCHANGED — the patch was NOT applied.
+    expect(readFileSync(candidate.targetFile!, 'utf8')).toBe(candidate.targetOriginal);
   });
 
   it('fails closed without a verified changes_requested review of the current digest', async () => {

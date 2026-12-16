@@ -68,6 +68,24 @@ invocation, and every acceptance transition is conditioned on such a record.
   consent. That decision is not a review: it does not satisfy this gate, does
   not confer verified-review provenance, and cannot be substituted by, or
   taken in place of, an approved review.
+- **One acceptance policy across the entry points (full-scope review
+  finding 2, P1; F5 remediation slice 1).** Both acceptance entry points —
+  the dedicated acceptance endpoint and the generic acceptance decision —
+  route through ONE policy (`src/server/runs/acceptance-policy.ts`), so no
+  entry point can bypass the gate above: a PATCH-BEARING decision is refused
+  with the typed 400 BEFORE persistence or state advancement (guarded
+  application — authorized patch intent + the full three-way preflight — is
+  F6-1-owned; the run, proposal, decision history and original bytes stay
+  unchanged on refusal); the analysis-only acceptance lands on the SAME
+  terminal `accepted` state on both routes (the generic decision previously
+  advanced a verified current-digest accept into `applying` without checking
+  for operations — the premature apply transition); and the check order is
+  part of the policy (digest binding first, then the patch refusal, then the
+  outcome-aware verified-review gate). The cycle-cap consent path (ADR 0008)
+  stays a SEPARATE explicitly-authorized decision: digest-bound persisted
+  consent at the cap pause accepts the unresolved outcome WITHOUT application
+  authority (it never applies a patch and never confers provenance), and it
+  deliberately does not route through this policy.
 - **Legacy and in-flight records.** Existing review rows keep their data and
   remain visibly unverified (no invocation link). No migration may mark an
   existing record verified, backfill invocation data or delete history. Runs

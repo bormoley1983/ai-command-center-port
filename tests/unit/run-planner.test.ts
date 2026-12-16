@@ -220,7 +220,7 @@ describe('applyDecision — acceptance transitions (F5 orchestration surface)', 
     return { proposalDigest: proposal.proposalDigest };
   }
 
-  it('accept moves awaiting_acceptance -> applying', () => {
+  it('accept moves awaiting_acceptance -> accepted (the unified analysis-only acceptance)', () => {
     const runId = newRun();
     const { proposalDigest } = seedAcceptanceFixture(runId);
     drive(
@@ -242,8 +242,13 @@ describe('applyDecision — acceptance transitions (F5 orchestration surface)', 
       },
       DEPS,
     );
-    expect(outcome.run.state).toBe('applying');
-    expect(outcome.transition).toEqual({ from: 'awaiting_acceptance', to: 'applying' });
+    // F5 remediation slice 1 (finding 2): the generic acceptance
+    // decision routes through the SAME policy as the dedicated
+    // acceptance endpoint — an analysis-only accept lands on the
+    // terminal `accepted` state, NOT the premature `applying` state
+    // (reserved for F6's authorized patch attempt).
+    expect(outcome.run.state).toBe('accepted');
+    expect(outcome.transition).toEqual({ from: 'awaiting_acceptance', to: 'accepted' });
   });
 
   it('reject moves awaiting_acceptance -> executing (new attempt)', () => {

@@ -38,14 +38,11 @@ import { createPathGuard } from '../workspace/path-guard.js';
 import {
   assembleProposal,
   listProposalOperations,
-  listProposals,
   transitionProposal,
   type ProposalRecord,
 } from '../proposals/store.js';
-import { invalidProposalError, proposalConflictError } from '../proposals/errors.js';
 import { appendEvent } from '../board/events.js';
-import { findVerifiedApprovedReview } from '../review/invocations.js';
-import { unverifiedReviewError } from '../review/errors.js';
+import { evaluateAcceptancePolicy } from '../runs/acceptance-policy.js';
 import {
   getRun,
   listCommandApprovals,
@@ -615,44 +612,17 @@ export function acceptRunProposal(
         `the acceptance step requires the run to be in awaiting_acceptance (got ${run.state})`,
       );
     }
-    // The run's latest proposal is the artifact being accepted.
-    const proposals = listProposals(app, { runId });
-    const proposal = proposals[proposals.length - 1];
-    if (proposal === undefined) {
-      throw invalidRunInputError(
-        `run ${String(runId)} is awaiting_acceptance but has no proposal to accept`,
-      );
-    }
-    // Bind acceptance to the exact proposal digest the user reviewed.
-    if (input.proposalDigest !== proposal.proposalDigest) {
-      throw proposalConflictError(
-        `acceptance is bound to proposal digest ${input.proposalDigest}, but the run's current proposal digest is ${proposal.proposalDigest} — re-review the current proposal`,
-      );
-    }
-    // Analysis-only: the proposal must carry NO file operations. The patch
-    // path (applying file operations to the project) is a separate build;
-    // failing closed here keeps an unapplied patch from being "accepted".
-    const operations = listProposalOperations(app, proposal.id);
-    if (operations.length > 0) {
-      throw invalidProposalError(
-        `run ${String(runId)}'s proposal carries ${String(operations.length)} file operation(s); patch application is not implemented yet — only analysis-only proposals can be accepted at this stage`,
-      );
-    }
-    // F5-1 (ADR 0007 outcome-aware gate): ordinary acceptance requires a
-    // VERIFIED review whose outcome is `approved`, bound to the CURRENT
-    // proposal digest. A legacy unverified review, or a verified
-    // changes_requested/rejected review, NEVER authorizes acceptance (the
-    // cycle-cap consent path is F5-2's; until it exists, acceptance
-    // without a verified approved review is refused — no partial
-    // acceptance path).
-    const verifiedReview = findVerifiedApprovedReview(app, proposal.id);
-    if (verifiedReview === null) {
-      throw unverifiedReviewError(
-        `run ${String(runId)} cannot be accepted: acceptance requires a verified review with outcome 'approved' ` +
-          `bound to proposal digest ${proposal.proposalDigest} — request a fresh verified review (POST /api/v1/runs/:id/review), ` +
-          'or use an existing safe transition (an acceptance rejection starts a new attempt; rejecting the run ends it)',
-      );
-    }
+    // The ONE acceptance policy (F5 remediation slice 1 — Tech Lead
+    // finding 2, P1): the SAME policy the generic decision endpoint
+    // (kind `acceptance`) routes through — current-proposal + digest
+    // binding + patch refusal BEFORE persistence or state advancement
+    // (guarded application is F6-1-owned) + the ADR 0007 outcome-aware
+    // verified-review gate. Every refusal is typed and leaves the run,
+    // the proposal and the decision history unchanged.
+    const policy = evaluateAcceptancePolicy(app, runId, {
+      requireDigest: true,
+      targetDigest: input.proposalDigest,
+    });
     // Transition the proposal to `accepted` alongside the run (F4
     // review finding #5): an accepted run must not leave a `proposed`
     // (or `under_review`) proposal in its durable history / detail API.
@@ -660,7 +630,12 @@ export function acceptRunProposal(
     // vocabulary, so the transition is valid; transitionProposal
     // re-validates (fail closed) if the state is somehow unexpected.
     const proposalDeps = deps.now === undefined ? {} : { now: deps.now };
-    const acceptedProposal = transitionProposal(app, proposal.id, { to: 'accepted' }, proposalDeps);
+    const acceptedProposal = transitionProposal(
+      app,
+      policy.proposal.id,
+      { to: 'accepted' },
+      proposalDeps,
+    );
     const transitioned = transitionRun(
       app,
       runId,
