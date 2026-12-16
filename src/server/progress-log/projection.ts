@@ -34,8 +34,10 @@ import {
 import {
   pinDirectoryIdentity,
   safeWriteFileVerified,
+  type IdentityFacts,
   type SafeWriteOptions,
 } from './safe-write.js';
+import { requireMutationBackend } from './mutation-backend.js';
 
 export { ProgressLogError };
 export type { ProgressLogEntry };
@@ -268,6 +270,11 @@ export function publishProgressLog(
       );
     }
     const canonicalRoot = realRoot;
+    // Carry the identity VERIFIED AT VALIDATION TIME (round-2 P1): the
+    // backend receives the identity established by the validation — a
+    // replacement before or during guard setup is rejected by the post-setup
+    // re-verification below.
+    const initialFacts: IdentityFacts = { dev: rootStat.dev, ino: rootStat.ino };
 
     // Reuse the F4 guard for the TARGET check: a redirected (symlink) final
     // log entry is REFUSED, not replaced.
@@ -287,8 +294,25 @@ export function publishProgressLog(
       }
     }
 
-    // Pin the root directory identity and build the projection.
-    const facts = pinDirectoryIdentity(canonicalRoot);
+    // Test seam: deterministic replacement between validation and pinning
+    // (round-2 P1 regression coverage).
+    if (options.hooks?.afterGuardSetup) {
+      options.hooks.afterGuardSetup();
+    }
+    // Re-verify the identity is unchanged through guard setup: a replacement
+    // during setup is rejected (the backend receives the START identity).
+    const setupFacts = pinDirectoryIdentity(canonicalRoot);
+    if (initialFacts.dev !== setupFacts.dev || initialFacts.ino !== setupFacts.ino) {
+      throw new ProgressLogError(
+        'redirected-root',
+        'the project root identity changed during guard setup — refusing',
+      );
+    }
+    // CAPABILITY GATE (ADR 0011 §6): fail BEFORE ANY filesystem mutation when
+    // the verified identity-preserving mutation backend is unavailable (the
+    // current runtime). Nothing is touched.
+    requireMutationBackend();
+    const facts = initialFacts;
     const built = buildProgressLog(db, projectId);
     const replacement: ProgressLogEntry = {
       seq: built.entries.length + 1,

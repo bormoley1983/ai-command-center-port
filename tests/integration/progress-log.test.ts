@@ -8,7 +8,7 @@
  *
  * @vitest-environment node
  */
-import { describe, expect, it, beforeEach, afterEach } from 'vitest';
+import { describe, expect, it, beforeEach, afterEach, vi } from 'vitest';
 import {
   mkdtempSync,
   rmSync,
@@ -26,6 +26,23 @@ import { runMigrations } from '../../src/server/db/migrations.js';
 import { allMigrations } from '../../src/server/db/migrations-baseline.js';
 import { publishProgressLog, buildProgressLog } from '../../src/server/progress-log/projection.js';
 import { ensureGitExclude } from '../../src/server/progress-log/exclude.js';
+
+// MECHANISM TESTS: exercise the mutation backend with the capability
+// AVAILABLE. Production on Node fails closed (the verified identity-preserving
+// backend is unavailable) — that behavior is covered by
+// tests/unit/progress-log-capability-gate.test.ts with the REAL capability.
+vi.mock('../../src/server/progress-log/mutation-backend.js', async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import('../../src/server/progress-log/mutation-backend.js')>();
+  return {
+    ...actual,
+    getMutationCapability: (): { available: boolean; reason: string } => ({
+      available: true,
+      reason: 'test backend (capability mocked for mechanism coverage)',
+    }),
+    requireMutationBackend: (): void => {},
+  };
+});
 
 let dir: string;
 let db: ReturnType<typeof openDatabase>;

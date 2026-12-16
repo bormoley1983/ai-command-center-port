@@ -33,6 +33,7 @@ import {
   safeWriteFileVerified,
   type SafeWriteOptions,
 } from './safe-write.js';
+import { requireMutationBackend } from './mutation-backend.js';
 
 function isUnder(parentCanonical: string, childCanonical: string): boolean {
   return childCanonical === parentCanonical || childCanonical.startsWith(parentCanonical + sep);
@@ -55,6 +56,12 @@ export function ensureGitExclude(
     throw new ProgressLogError('project-not-found', `project ${String(projectId)} not found`);
   }
   const rootPath = projectRow.root_path;
+
+  // CAPABILITY GATE (ADR 0011 §6; round-2 P1): the verified backend covers
+  // metadata traversal, directory creation and exclude reading — fail BEFORE
+  // any filesystem traversal/mutation when it is unavailable (the current
+  // runtime). Nothing is touched.
+  requireMutationBackend();
 
   // Validate the REGISTERED root before traversal: a redirected/symlink root
   // is refused (the exclusion is anchored to the registered canonical root).

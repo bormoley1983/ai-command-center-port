@@ -81,6 +81,29 @@ and recoverable; database history remains authoritative.
      validated emitter-stored payload.projectId (a project never sees another
      project's retention activity). POSIX-only isSymbolicLink branches were
      replaced with cross-platform realpath checks.
+     ROUND-2 REMEDIATION (request 82985080, 3×P1 — resolved): the reviewer
+     determined the staged mechanism is NOT a verified equivalent (the parent
+     can change after the final check and before the pathname-based
+     open/rename). A verified backend requires identity-preserving
+     directory-relative operations (openat-style); Node's fs is
+     pathname-only, so the backend is UNAVAILABLE on this runtime. Per
+     ADR 0011 §6's fail-closed clause + the F4 guard contract,
+     `mutation-backend.ts` now gates the writers: `requireMutationBackend()`
+     fails BEFORE any filesystem traversal/mutation (typed
+     `mutation-backend-unavailable`); the projection + Git exclude are
+     DISABLED on the current runtime (limitation recorded; ADR 0011 §6
+     round-2 amendment). The staged mechanism is retained as the backend a
+     verified platform would drive (capability = single enablement source of
+     truth). Publication carries the identity VERIFIED AT VALIDATION TIME
+     into the backend + re-verifies after guard setup (an `afterGuardSetup`
+     test seam covers the validation→pinning window deterministically).
+     Tests: mechanism tests run with the capability MOCKED available (the
+     backend design stays covered); `progress-log-capability-gate.test.ts`
+     covers the REAL-capability fail-closed behavior (create/replace/cleanup
+     boundaries → zero filesystem effect; existing targets untouched; no
+     stray temps; root swap at the pre-gate seam rejected with nothing
+     outside). Gates: typecheck 0; lint 0; coverage all 132 production
+     modules ≥90% (2058 passed | 1 skipped, 100/100 files).
 3. **Integrate projection lifecycle and failure recovery** — PENDING.
 4. **Acceptance, platform evidence and independent review** — PENDING.
 

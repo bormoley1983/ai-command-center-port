@@ -180,6 +180,29 @@ authoritative; this log is a projection", format_version }`.
       deterministic swap-race + pre-existing-temp tests are in
       tests/unit/progress-log.test.ts + tests/unit/progress-log-coverage.test.ts
       - tests/integration/progress-log.test.ts.)
+  - **Round-2 amendment (verified backend + capability gate)**: the
+    round-2 review determined the staged mechanism above is NOT a verified
+    equivalent — the parent directory can still change after the final
+    check and before the pathname-based open/rename, and post-operation
+    detection cannot undo a redirected mutation. A VERIFIED mutation backend
+    requires identity-preserving directory-relative operations
+    (openat-style: open once, verify the handle's device+inode, operate
+    THROUGH the handle for creation, replacement AND cleanup). Node's
+    `node:fs` is pathname-based (no openat/renameat/unlinkat), so a verified
+    backend is UNAVAILABLE on this runtime — on every platform. Per this
+    ADR's fail-closed clause and the F4 guard contract ("where it is
+    unavailable the operation fails closed"), `src/server/progress-log/
+mutation-backend.ts` now gates the writers: `requireMutationBackend()`
+    fails BEFORE ANY filesystem traversal/mutation with a typed
+    `mutation-backend-unavailable` error. The projection and the Git-exclude
+    operation are therefore DISABLED on the current runtime (limitation
+    recorded here and in the task record); the staged mechanism in
+    safe-write.ts is retained as the backend a verified platform would
+    drive, and the capability is the single source of truth for enablement
+    (slice-4 platform evidence may unblock a platform only when a verified
+    backend exists there). Publication additionally carries the identity
+    VERIFIED AT VALIDATION TIME into the backend and re-verifies it after
+    guard setup (a replacement between validation and pinning is rejected).
 - **Git exclusion — a narrowly scoped service operation**: the reused
   guard REFUSES `.git` under `DEFAULT_EXCLUSIONS`
   (`path-guard.ts` protected-component refusal), so writing the local

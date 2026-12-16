@@ -45,6 +45,7 @@ import {
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { ProgressLogError } from './types.js';
+import { requireMutationBackend } from './mutation-backend.js';
 
 export interface IdentityFacts {
   dev: number;
@@ -54,6 +55,8 @@ export interface IdentityFacts {
 export interface SafeWriteHooks {
   beforeTemp?: () => void | Promise<void>;
   beforeRename?: () => void | Promise<void>;
+  /** Test seam: runs after guard setup, before the post-setup identity re-verification. */
+  afterGuardSetup?: () => void | Promise<void>;
 }
 
 export interface SafeWriteOptions {
@@ -133,6 +136,10 @@ export function safeWriteFileVerified(
   content: string,
   options: SafeWriteOptions = {},
 ): void {
+  // CAPABILITY GATE (ADR 0011 §6): fail BEFORE ANY filesystem mutation when
+  // the verified identity-preserving mutation backend is unavailable (the
+  // current runtime — node:fs is pathname-based). Nothing is touched.
+  requireMutationBackend();
   const { hooks = {} } = options;
   // A UNIQUE temp name: an attacker cannot pre-place a linked temp at a
   // predictable path.

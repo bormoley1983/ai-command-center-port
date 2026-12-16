@@ -21,6 +21,23 @@ import { allMigrations } from '../../src/server/db/migrations-baseline.js';
 import { ensureGitExclude } from '../../src/server/progress-log/exclude.js';
 import { ProgressLogError } from '../../src/server/progress-log/types.js';
 
+// MECHANISM TESTS: exercise the mutation backend with the capability
+// AVAILABLE. Production on Node fails closed (the verified identity-preserving
+// backend is unavailable) — that behavior is covered by
+// tests/unit/progress-log-capability-gate.test.ts with the REAL capability.
+vi.mock('../../src/server/progress-log/mutation-backend.js', async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import('../../src/server/progress-log/mutation-backend.js')>();
+  return {
+    ...actual,
+    getMutationCapability: (): { available: boolean; reason: string } => ({
+      available: true,
+      reason: 'test backend (capability mocked for mechanism coverage)',
+    }),
+    requireMutationBackend: (): void => {},
+  };
+});
+
 // Controllable failure injection: arm a function name to make it throw a
 // non-ENOENT error; null delegates to the real fs.
 const fsControl = vi.hoisted(() => ({
