@@ -91,6 +91,17 @@ export const EVENT_TYPES: Readonly<Record<string, number>> = Object.freeze({
   // file-artifact cleanup finishes (the intent row tracks the transition).
   'retention.deletion_started': 1,
   'retention.deletion_completed': 1,
+
+  // F5 remediation slice 2 (finding 1, P1): the worker correction
+  // handoff lifecycle — the durable claim, the terminal settlements,
+  // the run-cancel request and the restart reconciliation (the handoff
+  // delivers the full findings + scoped diff through the permitted
+  // worker provider route and submits the fresh immutable revision).
+  'worker.handoff.dispatched': 1,
+  'worker.handoff.completed': 1,
+  'worker.handoff.failed': 1,
+  'worker.handoff.cancelled': 1,
+  'worker.handoff.reconciled': 1,
 });
 
 export type EventType = keyof typeof EVENT_TYPES;

@@ -92,7 +92,7 @@ decision history and original bytes:
 - Generic route, stale digest on a patch-bearing proposal: typed 409,
   nothing recorded.
 - Generic route, analysis-only accept: `accepted` + proposal `accepted`
-  + the digest-bound decision recorded (service-level, unit and e2e).
+  - the digest-bound decision recorded (service-level, unit and e2e).
 - Dedicated route, patch-bearing refusal: strengthened — the refusal now
   also pins run/proposal/decision-history/bytes unchanged.
 - Cycle-cap consent on a PATCH-BEARING proposal (new fixture): the
@@ -181,3 +181,199 @@ the remediation SHA; the request ID, verdict and dispositions are
 recorded in the dispatch result and the developer review journal, per
 the remediation queue's handoff contract. The Tech Lead verifies BOTH
 routes at the remediation SHA against the original report's finding 2.
+
+**Verdict: REVIEW_PASSED** — request `5a66e80b-79f6-483f-ac80-923397016ca1`
+at `c05674c0525eaa91f562f6492dc286c2c3d7e529` (round-1 remediation head):
+both endpoints refuse ordinary acceptance outside `awaiting_acceptance`
+BEFORE recording a decision; inside the window both use the same
+patch-refusal policy; analysis-only acceptance and cycle-cap consent
+remain intact (Tech Lead verified the test evidence without rerunning
+the suites; the verdict is in the mailbox + journal; journaled
+REVIEW_PASSED_CONSUMED). Slice 1 closed; findings 1, 3 and 4 + the
+final full-head verdict remain open (slices 2-4).
+
+## Slice 2 — Complete the worker correction handoff (finding 1, P1)
+
+**Status: implementation complete; independent review pending.**
+
+### Original finding
+
+Finding 1 (P1): the correction loop never delivers its inputs to a
+worker invocation. Actionable findings return the run to `executing`;
+the run detail and fix-cycle diff endpoints expose the revision-bound
+inputs to signed-in HTTP callers; production provider calls cover only
+planning and review; the tests validate endpoint fetching and drive
+subsequent revisions via fixtures. The session-endpoint interpretation
+has no identified scope approval. Spec requirement (technical
+specification): "On actionable findings, send the full findings and
+relevant diff to the worker through the permitted provider route,
+constrain fixes to the approved scope and review the next proposal."
+Plan F5-2: "Create a new immutable proposal and a new reviewer
+invocation for each revision."
+
+### Delivered change
+
+- **One policy-gated worker handoff** — new `src/server/worker/`
+  module (`correction-handoff.ts` + `correction-response.ts` +
+  `errors.ts`), migration v31 (`worker_handoffs` durable record),
+  `POST /api/v1/runs/:id/worker/correction` (async claim-then-apply,
+  strict body) + `POST /api/v1/runs/:id/worker/correction/cancel`
+  (the explicit recovery path). ADR 0012 records the contract.
+- **Delivery through the permitted provider route:** the handoff
+  delivers the FULL findings + limitations + suggested corrections,
+  the failed/skipped recorded checks, the bounded revision-scoped diff
+  (the SAME content-verified builder the diff route uses — only the
+  bound proposal's own operations), the approved (frozen) plan and the
+  current-proposal binding through the WORKER provider role — gated
+  exactly like the reviewer dispatch (provider configured, route
+  resolved, local-only policy, capability probe; denials fail closed,
+  probe/capability denials recorded auditable on the handoff).
+- **Fresh immutable revision:** the worker's response is validated as
+  untrusted output (versioned bounded contract); the validated
+  correction becomes the FRESH IMMUTABLE proposal (new digest, run ->
+  `reviewing`) in the SAME transaction as the handoff completion
+  (all-or-nothing). The handoff record carries the result + the new
+  proposal binding. The SEPARATE review of that revision is the
+  existing verified reviewer dispatch (a new reviewer invocation for
+  each revision) — the loop stays operator-driven step by step; no
+  automatic chaining. The handoff NEVER applies file changes (guarded
+  application is F6-owned; the workspace bytes are asserted unchanged).
+- **Barrier + restart + cancellation:** single active handoff per run
+  (partial unique index — the database-level barrier; a second dispatch
+  conflicts); the durable row is the restart evidence — the startup
+  reconciliation (wired into the server entry) NEVER auto-re-dispatches
+  (a dispatched row with a newer proposal was applied through another
+  path — recorded completed; otherwise the barrier holds and the
+  explicit cancellation is the recovery). The run-cancel boundary
+  requests the handoff cancellation atomically; the in-flight call is
+  aborted AFTER the transaction commits (K4); a late response is NEVER
+  applied (the finalize re-checks the claim, the bound candidate and
+  the run state — the stale-completion gates).
+- **Lean failure semantics (documented deviation, ADR 0012):** a local
+  settlement without an observed response records a terminal
+  `provider_settlement_uncertain` failure instead of the reviewer's
+  durable uncertainty barrier — the handoff's only effect is an internal
+  record (no external side effect to reconcile), so releasing the
+  barrier is safe (a retry can never duplicate state).
+- **Run detail:** additive `workerHandoff` field (the barrier holder,
+  visible regardless of run state).
+
+### Changed entry points
+
+- `src/server/worker/correction-handoff.ts` (new — the handoff service
+  - store + reconciliation), `correction-response.ts` (new — the
+    untrusted-output contract), `errors.ts` (new — the typed 409)
+- `src/server/db/migrations-worker-handoffs.ts` (new — v31) +
+  `migrations-baseline.ts` (registered)
+- `src/server/board/events.ts` (the `worker.handoff.*` event types)
+- `src/server/routes/runs.ts` (the two routes; the run-cancel
+  integration; the run-detail field)
+- `src/server/index.ts` (the startup reconciliation)
+- Schema pins updated for v31: `auth-migrations`, `sqlite-driver`,
+  `board-persistence`, `workspace-registration`, `retention-inventory`
+  (the 35-table inventory — `worker_handoffs` added, no retention
+  category of its own)
+- Tests: `tests/integration/worker-correction-handoff.test.ts` (new —
+  33 service-level tests), `tests/integration/worker-correction-routes.test.ts`
+  (new — 11 route tests), `tests/unit/worker-correction-response.test.ts`
+  (new — 16 parser tests)
+- Docs: `docs/decisions/0012-worker-correction-handoff.md` (new),
+  this record, the M0-06 evidence update (f5-7-integration-evidence.md)
+
+### Regressions (derived before the implementation — red first)
+
+The new-feature red was the module-missing import failure + the route
+404s; the behavior regressions then drove the implementation:
+
+- ALLOWED route: the worker role call carries the FULL findings +
+  limitations + suggested corrections + the revision-scoped diff entry
+  (the bound proposal's own path) + the approved frozen plan + the
+  current-proposal binding; the validated correction submits the FRESH
+  immutable proposal (new digest; the original kept; the run ->
+  `reviewing`); the workspace bytes UNCHANGED; the events record the
+  chain. The NEXT revision receives a SEPARATE verified review bound to
+  the NEW digest (a new reviewer invocation — the existing verified
+  path).
+- DENIED routes: local-only denial (403, before the claim), unconfigured
+  provider (409, before the claim), capability denial (recorded on the
+  handoff with probe evidence; run stays usable), outside the fix-cycle
+  window (typed 409/400, no claim), unknown run (404).
+- NO DUPLICATES: a second dispatch while one is active conflicts (the
+  barrier); the claimed row survives a restart; the reconciliation
+  NEVER auto-re-dispatches (a newer proposal -> recorded completed;
+  otherwise the barrier holds); the explicit cancellation is the
+  recovery (a fresh dispatch then proceeds).
+- CANCELLATION: a run cancelled during the handoff terminalizes it;
+  the late response submits NOTHING; a handoff cancelled DURING the
+  call (with or without a transport failure) reports not-applied; the
+  run-cancel boundary cancels the active handoff atomically (post-commit
+  abort).
+- STALE completion: a competing proposal before/during the call blocks
+  the completion (`stale_candidate` pre-send / finalize); a direct run
+  cancellation fails `stale`; a settings change (revision bump or
+  hand-edited same-revision drift: policy revoked / route changed /
+  route unresolvable) fails closed (`settings_drifted` /
+  `policy_revoked`).
+- INVALID worker output: recorded `invalid_output`, never a proposal,
+  never a finding; the run stays usable (the barrier released).
+- Provider failures: observed transient (503) -> `provider_transient`;
+  observed permanent (400) -> `provider_error`; auth-infrastructure
+  probe failure -> `provider_error`; local settlement without an
+  observed response -> `provider_settlement_uncertain` (terminal,
+  barrier released); unreachable endpoint -> `probe_error`.
+- The response contract: every rejection branch + bounds pinned
+  (16 unit tests — unknown fields, schema version, bounds, types).
+- HTTP wiring: the guards (401/403/400/unknown-field), the duplicate
+  replay, the local-only dispatch, the cancel route (no-active refusal,
+  in-flight cancellation, run-cancel integration), the run-detail
+  field.
+
+### Test evidence (this worktree)
+
+- `npx vitest run` (the three new suites): **62 passed**.
+- `npm run test`: **2156 passed | 1 skipped (2157)** (+62 vs the prior
+  2094 — the new handoff suites; no regressions; the schema pins for
+  v31 updated).
+- `npm run test:coverage` + `scripts/check-coverage.mjs`: **all 138
+  production modules meet the 90% lines/branches thresholds** (the new
+  worker modules: correction-handoff 90.7% branches / 96% statements
+  after the defensive-branch cleanup — the remaining uncovered
+  branches are provably unreachable defensive paths documented in the
+  module; correction-response 100%/100%).
+- `npm run test:e2e`: **81 passed** (27 specs x chromium/firefox/webkit —
+  no e2e changes; the handoff is evidenced at the integrated-API level,
+  the provider-less e2e environment cannot drive a provider role call
+  through the UI — recorded in the M0-06 evidence).
+- `npm run typecheck` 0 errors; `npm run lint` (--max-warnings 0) 0;
+  Prettier on all changed files; `npm run build` OK.
+
+### Observations and remaining limitations
+
+- **Usage consumption is NOT persisted for handoffs** in this slice:
+  the `invocation_usage` registry is reviewer_invocations-specific
+  (FK); extending usage recording to handoffs needs a migration +
+  decision (recorded as a follow-up in the M0-06 evidence).
+- **The handoff is operator-triggered** (no UI control yet) — the route
+  surface + the production service wiring are the slice's deliverable;
+  the UI trigger is recorded as a follow-up.
+- The loop stays operator-driven (no automatic chaining of the review
+  dispatch after the handoff) — consistent with the product's
+  approval-heavy design (plan approval, command grants, review dispatch
+  and acceptance are each explicit steps).
+- Current-candidate determination inside the handoff module uses ROWID
+  order (the `(created_at, id)` order has an arbitrary UUID tiebreak
+  under clock ties); under a pathological tie with the reviewed
+  fix-cycle context the handoff fails closed (stale candidate), never
+  applying the wrong revision.
+- Guarded patch application remains F6-1/F6-2-owned; the handoff never
+  applies file changes.
+- Findings 3 and 4 + the final full-head verdict remain separate slices.
+
+### Review linkage
+
+Review requested through the F5 developer mailbox (Tech Lead t20) at
+the remediation SHA; the request ID, verdict and dispositions are
+recorded in the developer review journal, per the remediation queue's
+handoff contract. The Tech Lead verifies the production wiring (the
+route + the service + the startup reconciliation) against the original
+report's finding 1 and the M0-06 evidence update.

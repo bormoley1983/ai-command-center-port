@@ -161,9 +161,11 @@ describe('migration runner', () => {
     // + review-dispatch-bridge-intent (v23, F5-3 slice-3 review round 3 H1/H2)
     // + review-completion-snapshot (v24, F5-3 slice-3 review round 5 J1)
     // + retry-schedule-invocation-link (v25, F5-3 round-1 review K2)
-    // + retry-schedule-owner-pid (v26, F5-3 round-1 review K3).
+    // + retry-schedule-owner-pid (v26, F5-3 round-1 review K3)
+    // + the F5-5 retention migrations (v27-v30) and the F5 remediation
+    // slice-2 worker-handoffs migration (v31).
     // Order and identity:
-    expect(result.applied).toHaveLength(30);
+    expect(result.applied).toHaveLength(31);
     expect(result.applied[0]!.version).toBe(1);
     expect(result.applied[0]!.name).toBe('baseline');
     expect(result.applied[1]!.version).toBe(2);
@@ -219,15 +221,17 @@ describe('migration runner', () => {
     expect(result.applied[27]!.version).toBe(28);
     expect(result.applied[28]!.version).toBe(29);
     expect(result.applied[29]!.version).toBe(30);
+    expect(result.applied[30]!.version).toBe(31);
+    expect(result.applied[30]!.name).toBe('worker-handoffs');
     expect(result.applied[25]!.name).toBe('retry-schedule-owner-pid');
-    expect(appliedMigrations(app)).toHaveLength(30);
+    expect(appliedMigrations(app)).toHaveLength(31);
     // Baseline side effect visible; the latest migration keeps the marker
     // truthful (bumps it to '26') so it never disagrees with
     // schema_migrations.
     const meta = app
       .statement<{ value: string }>("SELECT value FROM app_meta WHERE key = 'schema_version'")
       .get()!;
-    expect(meta.value).toBe('30');
+    expect(meta.value).toBe('31');
   });
 
   it('is idempotent: re-running skips applied migrations', () => {
@@ -235,7 +239,7 @@ describe('migration runner', () => {
     runMigrations(app, allMigrations);
     const second = runMigrations(app, allMigrations);
     expect(second.applied).toHaveLength(0);
-    expect(second.skipped).toBe(30);
+    expect(second.skipped).toBe(31);
   });
 
   it('rolls back a failing migration completely and reports identity', () => {
@@ -384,7 +388,7 @@ describe('backup and restore', () => {
     // retry-schedule-invocation-link + retry-schedule-owner-pid).
     expect(appliedMigrations(restored).map((r) => r.version)).toEqual([
       1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26,
-      27, 28, 29, 30,
+      27, 28, 29, 30, 31,
     ]);
   });
 

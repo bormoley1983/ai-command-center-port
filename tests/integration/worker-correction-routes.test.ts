@@ -1,0 +1,650 @@
+/**
+ * F5 remediation slice 2 (finding 1, P1) — the worker correction
+ * handoff ROUTE wiring (HTTP integration tests).
+ *
+ * The production HTTP surface: POST /api/v1/runs/:id/worker/correction
+ * (the policy-gated worker handoff — "send the full findings and
+ * relevant diff to the worker through the permitted provider route")
+ * and POST /api/v1/runs/:id/worker/correction/cancel (the recovery
+ * path for a stranded handoff). Proves the route WIRING (session +
+ * CSRF + idempotency guards, strict body, 404/409 gating, the async
+ * claim-then-apply ledger replay) over the production service.
+ */
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { randomUUID } from 'node:crypto';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import Fastify, { type FastifyInstance } from 'fastify';
+import cookie from '@fastify/cookie';
+import { openDatabase, type AppDatabase } from '../../src/server/db/database.js';
+import { runMigrations } from '../../src/server/db/migrations.js';
+import { allMigrations } from '../../src/server/db/migrations-baseline.js';
+import { createAccount } from '../../src/server/auth/account-store.js';
+import {
+  CALIBRATION_LADDER,
+  SCRYPT_P,
+  SCRYPT_R,
+  hashPassword,
+} from '../../src/server/auth/credentials.js';
+import { authRoutes } from '../../src/server/routes/auth.js';
+import { providerRoutes } from '../../src/server/routes/provider.js';
+import { runRoutes } from '../../src/server/routes/runs.js';
+import { LoginRateLimiter } from '../../src/server/auth/rate-limit.js';
+import { SESSION_COOKIE_NAME } from '../../src/server/auth/sessions.js';
+import { CSRF_COOKIE_NAME } from '../../src/server/auth/csrf.js';
+import { mapErrorToEnvelope, sendError } from '../../src/server/errors.js';
+import { LITELLM_KEY_ENV_NAME } from '../../src/server/provider/settings.js';
+import { startLitellmFake, type LitellmFake } from '../../src/server/provider/fake.js';
+import {
+  createRun,
+  freezePlanRevision,
+  getRun,
+  savePlanRevision,
+  transitionRun,
+} from '../../src/server/runs/store.js';
+import type { PlanRevisionInput } from '../../src/server/runs/plan-schema.js';
+import { submitRunProposal } from '../../src/server/commands/orchestration.js';
+import { transitionProposal } from '../../src/server/proposals/store.js';
+import {
+  claimReviewerInvocation,
+  completeReviewerInvocation,
+  recordVerifiedReview,
+} from '../../src/server/review/invocations.js';
+import { WORKER_CORRECTION_SCHEMA_VERSION } from '../../src/server/worker/correction-response.js';
+import { getActiveWorkerHandoff } from '../../src/server/worker/correction-handoff.js';
+
+const FLOOR = { n: CALIBRATION_LADDER[0]!, r: SCRYPT_R, p: SCRYPT_P };
+const ACCOUNT_PASS = ['f', '3', '-', 'r', 'o', 'u', 't', 'e', 's', '-', 'p', 'a', 's', 's'].join(
+  '',
+);
+const USERNAME = 'owner';
+
+type Jar = Map<string, string>;
+
+let app: AppDatabase;
+let sandboxRoot: string;
+let projectId: number;
+let cardId: number;
+const liveFakes: LitellmFake[] = [];
+
+// MONOTONIC test clock (the same rationale as the service-level suite:
+// strictly increasing timestamps keep proposal ordering deterministic).
+let clockMs = Date.parse('2026-12-16T18:00:00.000Z');
+const DEPS = {
+  now: (): Date => new Date((clockMs += 1000)),
+  actor: 'owner',
+};
+
+beforeEach(() => {
+  app = openDatabase({ path: ':memory:' });
+  runMigrations(app, allMigrations);
+  sandboxRoot = mkdtempSync(join(tmpdir(), 'acc-worker-handoff-routes-'));
+  projectId = Number(
+    app
+      .statement(
+        "INSERT INTO projects (alias, root_path, git_detected, registered_at, revision) VALUES ('fixture', ?, 0, '2026-12-06T00:00:00.000Z', 1)",
+      )
+      .run(join(sandboxRoot, 'workspace')).lastInsertRowid,
+  );
+  cardId = Number(
+    app
+      .statement(
+        "INSERT INTO cards (project_id, area, title, details, status, revision, created_at, updated_at) VALUES (?, 'default', 'feature', '', 'open', 1, '2026-12-06T00:00:00.000Z', '2026-12-06T00:00:00.000Z')",
+      )
+      .run(projectId).lastInsertRowid,
+  );
+});
+
+afterEach(async () => {
+  for (const instance of liveFakes.splice(0)) {
+    await instance.close();
+  }
+  app.close();
+  rmSync(sandboxRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+  delete process.env[LITELLM_KEY_ENV_NAME];
+});
+
+async function makeAccount(): Promise<void> {
+  const credential = await hashPassword(ACCOUNT_PASS, FLOOR);
+  createAccount(app, { username: USERNAME, credential });
+}
+
+function mergeCookies(jar: Jar, res: { headers: Record<string, unknown> }): void {
+  const raw = res.headers['set-cookie'];
+  const list = raw === undefined ? [] : Array.isArray(raw) ? raw : [raw];
+  for (const entry of list) {
+    const first = String(entry).split(';')[0] ?? '';
+    const eq = first.indexOf('=');
+    if (eq <= 0) {
+      continue;
+    }
+    const name = first.slice(0, eq).trim();
+    const value = first.slice(eq + 1).trim();
+    if (value === '') {
+      jar.delete(name);
+    } else {
+      jar.set(name, value);
+    }
+  }
+}
+
+function headersWith(jar: Jar, extra: Record<string, string> = {}): Record<string, string> {
+  const parts = [...jar.entries()].map(([k, v]) => `${k}=${v}`);
+  return parts.length > 0 ? { cookie: parts.join('; '), ...extra } : extra;
+}
+
+async function buildServer(): Promise<FastifyInstance> {
+  const server = Fastify({ logger: false });
+  await server.register(cookie, { secret: 'unit-test-cookie-signing-value' });
+  server.setErrorHandler((error, _request, reply) => {
+    const mapping = mapErrorToEnvelope(error);
+    return sendError(reply, mapping.statusCode, mapping.code, mapping.message, mapping.retryable);
+  });
+  await server.register(authRoutes, {
+    db: app,
+    rateLimiter: new LoginRateLimiter(),
+    cookieSecure: false,
+  });
+  await server.register(providerRoutes, { db: app });
+  // The monotonic test clock is injected so the handoff's proposal
+  // submissions carry strictly increasing timestamps (deterministic
+  // proposal ordering — the same rationale as the DEPS clock).
+  await server.register(runRoutes, { db: app, now: DEPS.now });
+  await server.ready();
+  return server;
+}
+
+async function signIn(server: FastifyInstance): Promise<Jar> {
+  const jar: Jar = new Map();
+  const status = await server.inject({
+    method: 'GET',
+    url: '/api/v1/session',
+    headers: headersWith(jar),
+  });
+  mergeCookies(jar, status);
+  const login = await server.inject({
+    method: 'POST',
+    url: '/api/v1/session',
+    payload: { username: USERNAME, password: ACCOUNT_PASS },
+    headers: headersWith(jar, { 'x-csrf-token': jar.get(CSRF_COOKIE_NAME) ?? '' }),
+  });
+  mergeCookies(jar, login);
+  if (login.statusCode !== 200 || !jar.has(SESSION_COOKIE_NAME)) {
+    throw new Error(`test sign-in failed: ${login.statusCode}`);
+  }
+  return jar;
+}
+
+async function saveSettings(server: FastifyInstance, jar: Jar, endpoint: string): Promise<void> {
+  const res = await server.inject({
+    method: 'PUT',
+    url: '/api/v1/provider/settings',
+    payload: {
+      endpoint,
+      defaultModel: 'fake-local',
+      models: [{ alias: 'fake-local', classification: 'local', operatorConfirmedLocal: true }],
+      roleOverrides: {},
+      reviewerAlternatives: [],
+      expectedRevision: 0,
+    },
+    headers: headersWith(jar, {
+      'x-csrf-token': jar.get(CSRF_COOKIE_NAME) ?? '',
+      'idempotency-key': randomUUID(),
+    }),
+  });
+  if (res.statusCode !== 200) {
+    throw new Error(`test settings save failed: ${res.statusCode} ${res.body}`);
+  }
+}
+
+function basePlan(): PlanRevisionInput {
+  return {
+    goal: 'feature',
+    steps: [
+      {
+        kind: 'files',
+        changes: [{ operation: 'create', path: 'src/feature.ts' }],
+        dependencies: [],
+        checkResources: [],
+        checkFiles: [],
+        checks: '',
+        reason: 'test',
+      },
+    ],
+    roleAssignments: { coordinator: 'local', worker: 'local', reviewer: 'local' },
+    readScope: ['src'],
+    commands: [],
+  };
+}
+
+/** A run in `executing` with a VERIFIED changes_requested review (the fix window). */
+function seedFixCycleWindow(): { proposalId: string; proposalDigest: string } {
+  let run = createRun(app, { cardId, projectId, goal: 'feature' }, DEPS);
+  run = transitionRun(
+    app,
+    run.id,
+    { to: 'planning', expectedStateVersion: run.stateVersion },
+    DEPS,
+  );
+  const revision = savePlanRevision(app, { runId: run.id, plan: basePlan() }, DEPS);
+  freezePlanRevision(app, run.id, revision.revision, DEPS);
+  run = transitionRun(
+    app,
+    run.id,
+    { to: 'awaiting_plan_approval', expectedStateVersion: run.stateVersion },
+    DEPS,
+  );
+  run = transitionRun(
+    app,
+    run.id,
+    { to: 'executing', expectedStateVersion: run.stateVersion },
+    DEPS,
+  );
+  const proposal = submitRunProposal(
+    app,
+    run.id,
+    { analysisResult: { summary: 'analysis' } },
+    DEPS,
+  ).proposal;
+  runId = run.id;
+  transitionProposal(app, proposal.id, { to: 'under_review' }, DEPS);
+  const invocation = claimReviewerInvocation(
+    app,
+    {
+      runId: run.id,
+      proposalId: proposal.id,
+      proposalDigest: proposal.proposalDigest,
+      planRevisionId: proposal.planRevisionId,
+      role: 'reviewer',
+      routeAlias: 'fake-local',
+      routeModel: 'fake-model',
+      routeClassification: 'local',
+      operatorConfirmedLocal: true,
+      settingsRevision: 0,
+      serviceInstance: 'test-instance',
+    },
+    DEPS,
+  );
+  completeReviewerInvocation(
+    app,
+    invocation.id,
+    { result: JSON.stringify({ outcome: 'changes_requested' }) },
+    DEPS,
+  );
+  recordVerifiedReview(
+    app,
+    {
+      proposalId: proposal.id,
+      invocationId: invocation.id,
+      outcome: 'changes_requested',
+      findings: [{ severity: 'warning', message: 'naming could mislead' }],
+      observedCheckIds: [],
+    },
+    DEPS,
+  );
+  transitionProposal(app, proposal.id, { to: 'changes_requested' }, DEPS);
+  const reviewing = getRun(app, run.id)!;
+  transitionRun(
+    app,
+    run.id,
+    { to: 'executing', expectedStateVersion: reviewing.stateVersion, reason: 'fix cycle' },
+    DEPS,
+  );
+  return { proposalId: proposal.id, proposalDigest: proposal.proposalDigest };
+}
+
+let runId: number;
+
+function correctionResponse(): string {
+  return JSON.stringify({
+    schemaVersion: WORKER_CORRECTION_SCHEMA_VERSION,
+    analysisResult: { summary: 'corrected', corrections: [] },
+  });
+}
+
+function postHeaders(jar: Jar, key: string | null): Record<string, string> {
+  const headers = headersWith(jar, { 'x-csrf-token': jar.get(CSRF_COOKIE_NAME) ?? '' });
+  if (key !== null) {
+    headers['idempotency-key'] = key;
+  }
+  return headers;
+}
+
+describe('POST /api/v1/runs/:id/worker/correction — the production wiring', () => {
+  it('dispatches the handoff through the worker provider route and submits the fresh revision', async () => {
+    await makeAccount();
+    const server = await buildServer();
+    const jar = await signIn(server);
+    const fake = await startLitellmFake({ responseText: correctionResponse() });
+    liveFakes.push(fake);
+    await saveSettings(server, jar, fake.url);
+    const candidate = seedFixCycleWindow();
+
+    const res = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/worker/correction`,
+      payload: {},
+      headers: postHeaders(jar, randomUUID()),
+    });
+    expect(res.statusCode).toBe(200);
+    const body = res.json() as {
+      status: string;
+      applied: boolean;
+      duplicate: boolean;
+      resultProposal: { id: string; digest: string };
+      run: { state: string };
+    };
+    expect(body.status).toBe('completed');
+    expect(body.applied).toBe(true);
+    expect(body.duplicate).toBe(false);
+    expect(body.resultProposal.id).not.toBe(candidate.proposalId);
+    expect(body.resultProposal.digest).not.toBe(candidate.proposalDigest);
+    expect(body.run.state).toBe('reviewing');
+    expect(getRun(app, runId)?.state).toBe('reviewing');
+  });
+
+  it('dispatches with the local-only policy requested (the permitted local route)', async () => {
+    await makeAccount();
+    const server = await buildServer();
+    const jar = await signIn(server);
+    const fake = await startLitellmFake({ responseText: correctionResponse() });
+    liveFakes.push(fake);
+    await saveSettings(server, jar, fake.url);
+    seedFixCycleWindow();
+
+    const res = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/worker/correction`,
+      payload: { localOnly: true },
+      headers: postHeaders(jar, randomUUID()),
+    });
+    expect(res.statusCode).toBe(200);
+    const body = res.json() as { status: string; applied: boolean };
+    expect(body.status).toBe('completed');
+    expect(body.applied).toBe(true);
+    // The run detail exposes the (now released) barrier field additively.
+    const detail = await server.inject({
+      method: 'GET',
+      url: `/api/v1/runs/${String(runId)}`,
+      headers: headersWith(jar),
+    });
+    expect(detail.statusCode).toBe(200);
+    const detailBody = detail.json() as { run: { state: string }; workerHandoff: unknown };
+    expect(detailBody.run.state).toBe('reviewing');
+    expect(detailBody.workerHandoff).toBeUndefined();
+  });
+
+  it('404s an unknown run before anything else', async () => {
+    await makeAccount();
+    const server = await buildServer();
+    const jar = await signIn(server);
+    const res = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/999999/worker/correction',
+      payload: {},
+      headers: postHeaders(jar, randomUUID()),
+    });
+    expect(res.statusCode).toBe(404);
+  });
+
+  it('refuses outside the fix-cycle window (typed 409, no claim)', async () => {
+    await makeAccount();
+    const server = await buildServer();
+    const jar = await signIn(server);
+    const fake = await startLitellmFake({ responseText: correctionResponse() });
+    liveFakes.push(fake);
+    await saveSettings(server, jar, fake.url);
+    // A run in `executing` with a frozen plan but NO proposal (the
+    // normal post-approval state): no fix cycle window.
+    let run = createRun(app, { cardId, projectId, goal: 'feature' }, DEPS);
+    run = transitionRun(
+      app,
+      run.id,
+      { to: 'planning', expectedStateVersion: run.stateVersion },
+      DEPS,
+    );
+    const revision = savePlanRevision(app, { runId: run.id, plan: basePlan() }, DEPS);
+    freezePlanRevision(app, run.id, revision.revision, DEPS);
+    run = transitionRun(
+      app,
+      run.id,
+      { to: 'awaiting_plan_approval', expectedStateVersion: run.stateVersion },
+      DEPS,
+    );
+    run = transitionRun(
+      app,
+      run.id,
+      { to: 'executing', expectedStateVersion: run.stateVersion },
+      DEPS,
+    );
+    runId = run.id;
+
+    const res = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/worker/correction`,
+      payload: {},
+      headers: postHeaders(jar, randomUUID()),
+    });
+    expect(res.statusCode).toBe(409);
+    expect(JSON.stringify(res.json())).toContain('fix cycle');
+  });
+
+  it('replays the original result for a duplicate key with identical intent', async () => {
+    await makeAccount();
+    const server = await buildServer();
+    const jar = await signIn(server);
+    const fake = await startLitellmFake({ responseText: correctionResponse() });
+    liveFakes.push(fake);
+    await saveSettings(server, jar, fake.url);
+    seedFixCycleWindow();
+    const key = randomUUID();
+
+    const first = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/worker/correction`,
+      payload: {},
+      headers: postHeaders(jar, key),
+    });
+    expect(first.statusCode).toBe(200);
+    const second = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/worker/correction`,
+      payload: {},
+      headers: postHeaders(jar, key),
+    });
+    expect(second.statusCode).toBe(200);
+    const body = second.json() as { duplicate: boolean; status: string };
+    expect(body.duplicate).toBe(true);
+    expect(body.status).toBe('completed');
+    // The replay did NOT dispatch a second handoff or a second proposal.
+    const proposals = await server.inject({
+      method: 'GET',
+      url: `/api/v1/runs/${String(runId)}/proposals`,
+      headers: headersWith(jar),
+    });
+    const list = (proposals.json() as { proposals: unknown[] }).proposals;
+    expect(list).toHaveLength(2);
+  });
+
+  it('enforces the guards: 401 without a session, 403 without CSRF, 400 without a key, 400 on unknown fields', async () => {
+    await makeAccount();
+    const server = await buildServer();
+    const jar = await signIn(server);
+    const fake = await startLitellmFake({ responseText: correctionResponse() });
+    liveFakes.push(fake);
+    await saveSettings(server, jar, fake.url);
+    seedFixCycleWindow();
+
+    const noSession = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/worker/correction`,
+      payload: {},
+      headers: { 'idempotency-key': randomUUID() },
+    });
+    expect(noSession.statusCode).toBe(401);
+
+    const noCsrf = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/worker/correction`,
+      payload: {},
+      headers: headersWith(jar, { 'idempotency-key': randomUUID() }),
+    });
+    expect(noCsrf.statusCode).toBe(403);
+
+    const noKey = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/worker/correction`,
+      payload: {},
+      headers: headersWith(jar, { 'x-csrf-token': jar.get(CSRF_COOKIE_NAME) ?? '' }),
+    });
+    expect(noKey.statusCode).toBe(400);
+
+    const unknownFields = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/worker/correction`,
+      payload: { localOnly: true, unexpected: 1 },
+      headers: postHeaders(jar, randomUUID()),
+    });
+    expect(unknownFields.statusCode).toBe(400);
+  });
+});
+
+describe('POST /api/v1/runs/:id/worker/correction/cancel — the recovery path', () => {
+  /** Poll until the run's handoff claim is committed (the dispatch is in flight). */
+  async function waitForActiveHandoff(): Promise<string> {
+    for (let attempt = 0; attempt < 50; attempt += 1) {
+      const active = getActiveWorkerHandoff(app, runId);
+      if (active !== undefined) {
+        return active.id;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    throw new Error('the handoff claim never became active');
+  }
+
+  it('cancels an in-flight handoff (200, terminalized, the late response never applied)', async () => {
+    await makeAccount();
+    const server = await buildServer();
+    const jar = await signIn(server);
+    const fake = await startLitellmFake({ responseText: correctionResponse(), latencyMs: 400 });
+    liveFakes.push(fake);
+    await saveSettings(server, jar, fake.url);
+    seedFixCycleWindow();
+
+    // The dispatch is in flight (the call is gated by the fake latency).
+    const dispatchPromise = server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/worker/correction`,
+      payload: {},
+      headers: postHeaders(jar, randomUUID()),
+    });
+    const activeId = await waitForActiveHandoff();
+
+    const cancelRes = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/worker/correction/cancel`,
+      payload: {},
+      headers: postHeaders(jar, randomUUID()),
+    });
+    expect(cancelRes.statusCode).toBe(200);
+    const cancelBody = cancelRes.json() as { handoff: { id: string; status: string } };
+    expect(cancelBody.handoff.id).toBe(activeId);
+    expect(cancelBody.handoff.status).toBe('cancelled');
+
+    const dispatchRes = await dispatchPromise;
+    expect(dispatchRes.statusCode).toBe(200);
+    const dispatchBody = dispatchRes.json() as {
+      status: string;
+      applied: boolean;
+      handoff: { status: string };
+    };
+    // The late response is NEVER applied: the handoff is cancelled and
+    // no proposal was submitted; the run is untouched by the handoff
+    // cancel (it stays in the fix-cycle window).
+    expect(dispatchBody.status).toBe('not-applied');
+    expect(dispatchBody.applied).toBe(false);
+    expect(dispatchBody.handoff.status).toBe('cancelled');
+    const proposalsRes = await server.inject({
+      method: 'GET',
+      url: `/api/v1/runs/${String(runId)}/proposals`,
+      headers: headersWith(jar),
+    });
+    expect((proposalsRes.json() as { proposals: unknown[] }).proposals).toHaveLength(1);
+    expect(getRun(app, runId)?.state).toBe('executing');
+  });
+
+  it('the run-cancel boundary cancels the active handoff atomically (post-commit abort)', async () => {
+    await makeAccount();
+    const server = await buildServer();
+    const jar = await signIn(server);
+    const fake = await startLitellmFake({ responseText: correctionResponse(), latencyMs: 400 });
+    liveFakes.push(fake);
+    await saveSettings(server, jar, fake.url);
+    seedFixCycleWindow();
+
+    const dispatchPromise = server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/worker/correction`,
+      payload: {},
+      headers: postHeaders(jar, randomUUID()),
+    });
+    const activeId = await waitForActiveHandoff();
+    const live = getRun(app, runId)!;
+
+    const cancelRes = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/cancel`,
+      payload: { expectedStateVersion: live.stateVersion, reason: 'operator cancel' },
+      headers: postHeaders(jar, randomUUID()),
+    });
+    expect(cancelRes.statusCode).toBe(200);
+
+    const dispatchRes = await dispatchPromise;
+    expect(dispatchRes.statusCode).toBe(200);
+    const dispatchBody = dispatchRes.json() as {
+      status: string;
+      applied: boolean;
+      handoff: { id: string; status: string };
+    };
+    expect(dispatchBody.handoff.id).toBe(activeId);
+    expect(dispatchBody.handoff.status).toBe('cancelled');
+    expect(dispatchBody.status).toBe('not-applied');
+    expect(dispatchBody.applied).toBe(false);
+    expect(getRun(app, runId)?.state).toBe('cancelled');
+    const proposalsRes = await server.inject({
+      method: 'GET',
+      url: `/api/v1/runs/${String(runId)}/proposals`,
+      headers: headersWith(jar),
+    });
+    expect((proposalsRes.json() as { proposals: unknown[] }).proposals).toHaveLength(1);
+  });
+
+  it('refuses when the run has no active handoff (typed, nothing recorded)', async () => {
+    await makeAccount();
+    const server = await buildServer();
+    const jar = await signIn(server);
+    seedFixCycleWindow();
+
+    const res = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/worker/correction/cancel`,
+      payload: {},
+      headers: postHeaders(jar, randomUUID()),
+    });
+    expect(res.statusCode).toBe(400);
+  });
+
+  it('404s an unknown run', async () => {
+    await makeAccount();
+    const server = await buildServer();
+    const jar = await signIn(server);
+    const res = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/999999/worker/correction/cancel',
+      payload: {},
+      headers: postHeaders(jar, randomUUID()),
+    });
+    expect(res.statusCode).toBe(404);
+  });
+});

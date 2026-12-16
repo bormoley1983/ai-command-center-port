@@ -80,6 +80,13 @@ import { withWriteTransaction } from '../db/transaction.js';
 import { recordDispatchBridgeOutcome } from '../review/dispatch-bridge.js';
 import { getNonTerminalReviewerInvocation } from '../review/invocations.js';
 import {
+  abortActiveWorkerHandoffController,
+  cancelActiveWorkerHandoff,
+  dispatchWorkerCorrection,
+  getActiveWorkerHandoff,
+  requestActiveWorkerHandoffCancellation,
+} from '../worker/correction-handoff.js';
+import {
   CYCLE_DECISIONS,
   applyCycleDecision,
   getCycleCapOptions,
@@ -330,6 +337,15 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
       // the proposal-detail route (each review carries verified +
       // verifiedInvocationId).
       reviewerInvocation: getNonTerminalReviewerInvocation(db, id),
+      // F5 remediation slice 2 (finding 1, P1): the run's ACTIVE worker
+      // correction handoff (the barrier holder — 'dispatched' is the
+      // only non-terminal handoff status). Exposed REGARDLESS of the run
+      // state (the recovery target must stay visible). Additive; omitted
+      // when the run has no active handoff. The handoff itself delivers
+      // the full findings + scoped diff through the permitted worker
+      // provider route (POST /worker/correction) and submits the fresh
+      // immutable revision.
+      workerHandoff: getActiveWorkerHandoff(db, id),
       // F5-2 (plan: "when there are actionable findings, send the full
       // findings and the relevant diff to the worker through a permitted
       // route, within the approved scope"): the fix-cycle delivery
@@ -767,6 +783,11 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
       // run). The abort runs AFTER runIdempotent returns (below): an
       // in-memory side effect is not rolled back with the ledger transaction.
       let cancellationTargetId: string | undefined;
+      // F5 remediation slice 2 (finding 1, P1): the active worker
+      // correction handoff's terminalization + its post-commit abort
+      // target (the same K4 pattern — a refused cancellation must leave
+      // a live call running).
+      let workerHandoffTargetId: string | undefined;
       const outcome = runIdempotent(
         db,
         {
@@ -790,6 +811,12 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
           // transaction would kill the live call even when the cancellation
           // ROLLS BACK (a stale-version 409 on the run transition) — a refused
           // cancellation must leave the live call running.
+          //
+          // F5 remediation slice 2: the same boundary requests the
+          // cancellation of an ACTIVE worker correction handoff (it
+          // terminalizes 'cancelled' — the handoff's late response is never
+          // applied; the handoff has no external side effect to reconcile),
+          // atomically with the rest of the cancel writes.
           apply: () => {
             const result = withWriteTransaction(db, () => {
               const requested = requestRunReviewerCancellation(db, runId, {
@@ -797,6 +824,11 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
                 ...(opts.now === undefined ? {} : { now: opts.now }),
               });
               cancellationTargetId = requested?.id;
+              const requestedHandoff = requestActiveWorkerHandoffCancellation(db, runId, {
+                actor,
+                ...(opts.now === undefined ? {} : { now: opts.now }),
+              });
+              workerHandoffTargetId = requestedHandoff?.id;
               cancelRetrySchedules(db, runId, {
                 actor,
                 ...(opts.now === undefined ? {} : { now: opts.now }),
@@ -830,6 +862,12 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
       // executes no mutation, so no target is captured.
       if (cancellationTargetId !== undefined) {
         abortActiveReviewerCallController(cancellationTargetId);
+      }
+      // F5 remediation slice 2: the same post-commit abort for the active
+      // worker correction handoff (the handoff's finalize refuses a
+      // cancelled claim — the late response is never applied).
+      if (workerHandoffTargetId !== undefined) {
+        abortActiveWorkerHandoffController(workerHandoffTargetId);
       }
       return reply.code(200).send({ run: outcome.result, duplicate: outcome.duplicate });
     },
@@ -1059,6 +1097,152 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
         { now: opts.now },
       );
       return reply.code(200).send({ ...outcome.result, duplicate: outcome.duplicate });
+    },
+  );
+
+  // --- POST /api/v1/runs/:id/worker/correction ------------------------------
+  // F5 remediation slice 2 (finding 1, P1): the worker correction
+  // handoff — "send the full findings and relevant diff to the worker
+  // through the permitted provider route" (technical specification).
+  // Dispatches ONE policy-gated worker handoff for the run's current
+  // candidate proposal (the fix-cycle window): the service owns the
+  // route resolution, the capability gate, the FULL findings +
+  // limitations + suggested corrections + the bounded revision-scoped
+  // diff + the approved plan + the current-proposal binding, the
+  // untrusted-output validation and the fresh immutable proposal
+  // submission (the run -> reviewing edge; the separate review of that
+  // revision is the existing verified POST /review dispatch — a new
+  // reviewer invocation for each revision). ASYNC (the probe + provider
+  // call cannot run inside the writer transaction) — the ledger uses
+  // the claim-then-apply variant. Old-format bodies are refused (400)
+  // by the strict contract (the same fastify/Node stripping hazard as
+  // the review routes). The single-active handoff barrier: a second
+  // dispatch while one is active is a typed 409 (the durable row is
+  // also the restart evidence — a restart never auto-re-dispatches).
+  server.post<{ Body: { localOnly?: boolean }; Params: { id: string } }>(
+    '/api/v1/runs/:id/worker/correction',
+    {
+      // Strict body contract enforced EXPLICITLY (unknown fields must be
+      // refused, not stripped — the same hazard documented on the review
+      // dispatch route).
+      preValidation: async (request) => {
+        // Session FIRST: an anonymous caller gets the typed 401 (the
+        // guard contract), never the body-strictness 400.
+        await guard(request);
+        const body = request.body as unknown;
+        if (
+          body !== undefined &&
+          body !== null &&
+          typeof body === 'object' &&
+          !Array.isArray(body)
+        ) {
+          const unknownKeys = Object.keys(body as Record<string, unknown>).filter(
+            (key) => key !== 'localOnly',
+          );
+          if (unknownKeys.length > 0) {
+            throw invalidRunInputError(
+              `unsupported worker correction request body: unknown field(s) ${unknownKeys.join(', ')} — ` +
+                'the worker correction handoff takes { localOnly?: boolean }',
+            );
+          }
+        }
+      },
+      preHandler: guard,
+      schema: {
+        body: {
+          type: 'object' as const,
+          additionalProperties: false,
+          properties: {
+            localOnly: { type: 'boolean' },
+          },
+        },
+      },
+    },
+    async (request, reply: FastifyReply) => {
+      assertCsrf(request);
+      const key = idempotencyKeyHeader(request);
+      const actor = actorFor(request);
+      const runId = parseIdParam(request.params.id);
+      // Resource check first: an unknown run 404s before anything else.
+      const existing = getRun(db, runId);
+      if (existing === undefined) {
+        throw runNotFoundError(runId);
+      }
+      const body = request.body;
+      const outcome = await runIdempotentAsync(
+        db,
+        {
+          key,
+          resourceType: 'run.worker.correction',
+          intent: { runId, localOnly: body.localOnly ?? null },
+          apply: () =>
+            dispatchWorkerCorrection(
+              db,
+              runId,
+              body.localOnly === undefined ? {} : { localOnly: body.localOnly },
+              {
+                actor,
+                ...(opts.now === undefined ? {} : { now: opts.now }),
+                ...(opts.providerDeps === undefined ? {} : { providerDeps: opts.providerDeps }),
+                ...(opts.probeDeps === undefined ? {} : { probeDeps: opts.probeDeps }),
+                serviceInstance: `service-${String(process.pid)}`,
+              },
+            ),
+        },
+        { now: opts.now },
+      );
+      return reply.code(200).send({ ...outcome.result, duplicate: outcome.duplicate });
+    },
+  );
+
+  // --- POST /api/v1/runs/:id/worker/correction/cancel -----------------------
+  // F5 remediation slice 2: the EXPLICIT recovery path for the run's
+  // active worker correction handoff (the operator recovery for a
+  // stranded handoff — e.g. the owning process died mid-call; the
+  // run-cancel boundary also requests it). The handoff terminalizes
+  // 'cancelled' (the late response is never applied at the finalize's
+  // claim re-check); a live in-flight call owned by this process is
+  // aborted AFTER the transaction commits (the K4 pattern from the
+  // review cancel route). The run state is NOT changed. A run without
+  // an active handoff is refused (typed 400). SYNCHRONOUS (pure DB
+  // work + the post-commit abort).
+  server.post<{ Params: { id: string } }>(
+    '/api/v1/runs/:id/worker/correction/cancel',
+    { preHandler: guard },
+    async (request, reply: FastifyReply) => {
+      assertCsrf(request);
+      const key = idempotencyKeyHeader(request);
+      const actor = actorFor(request);
+      const runId = parseIdParam(request.params.id);
+      const existing = getRun(db, runId);
+      if (existing === undefined) {
+        throw runNotFoundError(runId);
+      }
+      // K4: the in-flight call's abort is deferred to AFTER this
+      // mutation COMMITS — an aborted call is not rolled back.
+      let handoffTargetId: string | undefined;
+      const outcome = runIdempotent(
+        db,
+        {
+          key,
+          resourceType: 'run.worker.correction.cancel',
+          intent: { runId },
+          apply: () =>
+            withWriteTransaction(db, () => {
+              const cancelled = cancelActiveWorkerHandoff(db, runId, {
+                actor,
+                ...(opts.now === undefined ? {} : { now: opts.now }),
+              });
+              handoffTargetId = cancelled.id;
+              return cancelled;
+            }),
+        },
+        { now: opts.now },
+      );
+      if (handoffTargetId !== undefined) {
+        abortActiveWorkerHandoffController(handoffTargetId);
+      }
+      return reply.code(200).send({ handoff: outcome.result, duplicate: outcome.duplicate });
     },
   );
 

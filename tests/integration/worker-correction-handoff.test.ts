@@ -1,0 +1,1498 @@
+/**
+ * F5 remediation slice 2 (finding 1, P1) — the worker correction
+ * handoff (integration tests, service level).
+ *
+ * Spec (technical specification): "On actionable findings, send the
+ * full findings and relevant diff to the worker through the permitted
+ * provider route, constrain fixes to the approved scope and review the
+ * next proposal." Plan F5-2: "Create a new immutable proposal and a
+ * new reviewer invocation for each revision."
+ *
+ * Covers:
+ * - the ALLOWED route: the handoff delivers the FULL findings +
+ *   limitations + suggested corrections + the bounded revision-scoped
+ *   diff + the approved (frozen) plan + the current-proposal binding
+ *   through the WORKER provider role (the permitted route) — and the
+ *   worker's validated correction response submits the FRESH IMMUTABLE
+ *   proposal (run -> reviewing);
+ * - the SEPARATE review of that revision: a new reviewer invocation
+ *   bound to the NEW proposal digest (the existing verified path);
+ * - DENIED routes: local-only policy denial, unconfigured provider,
+ *   capability denial — each fail closed BEFORE (or recorded at) the
+ *   claim with NO proposal and the run unchanged;
+ * - NO DUPLICATE handoffs: the single-active barrier (a second
+ *   dispatch while one is active conflicts); the durable barrier
+ *   survives a restart (the claimed row persists; reconcile never
+ *   auto-redispach; recovery is the explicit cancellation);
+ * - CANCELLATION: a run cancelled during the handoff terminalizes the
+ *   handoff; the late worker response is NEVER applied (no proposal);
+ * - STALE completion: a competing proposal during the call blocks the
+ *   stale completion (the bound candidate is no longer current);
+ * - an INVALID worker response is a recorded failure — never a
+ *   proposal, never a finding.
+ */
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { openDatabase, type AppDatabase } from '../../src/server/db/database.js';
+import { runMigrations } from '../../src/server/db/migrations.js';
+import { allMigrations } from '../../src/server/db/migrations-baseline.js';
+import {
+  createRun,
+  freezePlanRevision,
+  getRun,
+  savePlanRevision,
+  transitionRun,
+} from '../../src/server/runs/store.js';
+import type { PlanRevisionInput } from '../../src/server/runs/plan-schema.js';
+import { submitRunProposal } from '../../src/server/commands/orchestration.js';
+import { listProposals, transitionProposal } from '../../src/server/proposals/store.js';
+import {
+  recordOperationIntent,
+  recordOperationPaths,
+} from '../../src/server/workspace/operations.js';
+import {
+  claimReviewerInvocation,
+  completeReviewerInvocation,
+  recordVerifiedReview,
+} from '../../src/server/review/invocations.js';
+import { dispatchReviewerReview } from '../../src/server/review/dispatch.js';
+import { getFixCycleContext } from '../../src/server/review/cycle-decisions.js';
+import {
+  abortActiveWorkerHandoffController,
+  cancelActiveWorkerHandoff,
+  claimWorkerHandoff,
+  completeWorkerHandoff,
+  dispatchWorkerCorrection,
+  failWorkerHandoff,
+  getActiveWorkerHandoff,
+  getWorkerHandoff,
+  listWorkerHandoffs,
+  reconcileWorkerHandoffsOnStartup,
+  requestActiveWorkerHandoffCancellation,
+  type WorkerHandoffResult,
+} from '../../src/server/worker/correction-handoff.js';
+import { WORKER_CORRECTION_SCHEMA_VERSION } from '../../src/server/worker/correction-response.js';
+import { saveProviderSettings } from '../../src/server/provider/settings.js';
+import { startLitellmFake, type LitellmFake } from '../../src/server/provider/fake.js';
+import { LITELLM_KEY_ENV_NAME } from '../../src/server/provider/settings.js';
+import { readEvents } from '../../src/server/board/events.js';
+import type { ProviderError } from '../../src/server/provider/errors.js';
+
+let app: AppDatabase;
+let sandboxRoot: string;
+let projectId: number;
+let cardId: number;
+let runId: number;
+const liveFakes: LitellmFake[] = [];
+
+// MONOTONIC test clock: every `now()` advances 1s, so proposal/event
+// timestamps are strictly increasing. (A FIXED clock makes `created_at`
+// ties, and `listProposals`' (created_at, id) UUID tiebreak is then
+// arbitrary — the fix-cycle context / dispatch candidate selection
+// would be non-deterministic. Production uses real clocks, where
+// created_at is monotonic.)
+let clockMs = Date.parse('2026-12-16T18:00:00.000Z');
+const DEPS = {
+  now: (): Date => new Date((clockMs += 1000)),
+  actor: 'owner',
+};
+const HANDOFF_DEPS = {
+  actor: 'owner',
+  now: DEPS.now,
+  serviceInstance: 'test-instance',
+};
+
+function basePlan(): PlanRevisionInput {
+  return {
+    goal: 'feature',
+    steps: [
+      {
+        kind: 'files',
+        changes: [{ operation: 'create', path: 'src/feature.ts' }],
+        dependencies: [],
+        checkResources: [],
+        checkFiles: [],
+        checks: '',
+        reason: 'test',
+      },
+    ],
+    roleAssignments: { coordinator: 'local', worker: 'local', reviewer: 'local' },
+    readScope: ['src'],
+    commands: [],
+  };
+}
+
+async function makeFake(responseText: string, latencyMs?: number): Promise<LitellmFake> {
+  const fake = await startLitellmFake(
+    latencyMs === undefined ? { responseText } : { responseText, latencyMs },
+  );
+  liveFakes.push(fake);
+  return fake;
+}
+
+let settingsRevision = 0;
+function saveLocalSettings(endpoint: string): void {
+  saveProviderSettings(
+    app,
+    {
+      endpoint,
+      defaultModel: 'fake-local',
+      models: [
+        {
+          alias: 'fake-local',
+          classification: 'local',
+          operatorConfirmedLocal: true,
+        },
+      ],
+      roleOverrides: {},
+      reviewerAlternatives: [],
+    },
+    settingsRevision,
+    DEPS,
+  );
+  settingsRevision += 1;
+}
+
+/**
+ * A run in `executing` whose CURRENT proposal CARRIES a VERIFIED
+ * changes_requested review — the fix-cycle window (the dispatch's
+ * below-cap changes_requested outcome, built through the same
+ * production store chain). `carryPatch` adds a real file-operation
+ * intent targeting a real workspace file (the scoped-diff fixture).
+ */
+function seedFixCycleRun(carryPatch: boolean): {
+  proposalId: string;
+  proposalDigest: string;
+  targetFile?: string;
+  targetOriginal?: string;
+} {
+  let run = createRun(app, { cardId, projectId, goal: 'feature' }, DEPS);
+  run = transitionRun(
+    app,
+    run.id,
+    { to: 'planning', expectedStateVersion: run.stateVersion },
+    DEPS,
+  );
+  const revision = savePlanRevision(app, { runId: run.id, plan: basePlan() }, DEPS);
+  freezePlanRevision(app, run.id, revision.revision, DEPS);
+  run = transitionRun(
+    app,
+    run.id,
+    { to: 'awaiting_plan_approval', expectedStateVersion: run.stateVersion },
+    DEPS,
+  );
+  run = transitionRun(
+    app,
+    run.id,
+    { to: 'executing', expectedStateVersion: run.stateVersion },
+    DEPS,
+  );
+  let targetFile: string | undefined;
+  let targetOriginal: string | undefined;
+  if (carryPatch) {
+    const intent = recordOperationIntent(app, {
+      kind: 'file_create',
+      runId: run.id,
+      projectId,
+      planRevisionId: revision.id,
+    });
+    recordOperationPaths(app, intent.id, [{ relPath: 'src/x.ts' }]);
+    const targetDir = join(sandboxRoot, 'workspace', 'src');
+    mkdirSync(targetDir, { recursive: true });
+    targetFile = join(targetDir, 'x.ts');
+    targetOriginal = '// original bytes\nexport const value = 1;\n';
+    writeFileSync(targetFile, targetOriginal, 'utf8');
+  }
+  const proposal = submitRunProposal(
+    app,
+    run.id,
+    carryPatch ? {} : { analysisResult: { summary: 'analysis' } },
+    DEPS,
+  ).proposal;
+  runId = run.id;
+  // The VERIFIED changes_requested review (the production store chain:
+  // claim -> complete -> record).
+  transitionProposal(app, proposal.id, { to: 'under_review' }, DEPS);
+  const invocation = claimReviewerInvocation(
+    app,
+    {
+      runId: run.id,
+      proposalId: proposal.id,
+      proposalDigest: proposal.proposalDigest,
+      planRevisionId: proposal.planRevisionId,
+      role: 'reviewer',
+      routeAlias: 'fake-local',
+      routeModel: 'fake-model',
+      routeClassification: 'local',
+      operatorConfirmedLocal: true,
+      settingsRevision: 0,
+      serviceInstance: 'test-instance',
+    },
+    DEPS,
+  );
+  completeReviewerInvocation(
+    app,
+    invocation.id,
+    { result: JSON.stringify({ outcome: 'changes_requested' }) },
+    DEPS,
+  );
+  recordVerifiedReview(
+    app,
+    {
+      proposalId: proposal.id,
+      invocationId: invocation.id,
+      outcome: 'changes_requested',
+      findings: [{ severity: 'warning', message: 'naming could mislead', evidenceRef: 'check 1' }],
+      observedCheckIds: [],
+      limitations: 'integration checks were not run',
+      suggestedCorrections: 'rename the export and add a guard clause',
+    },
+    DEPS,
+  );
+  transitionProposal(app, proposal.id, { to: 'changes_requested' }, DEPS);
+  // The run back to `executing` — the fix-cycle edge ("actionable
+  // findings go back to the worker"), exactly the dispatch's outcome.
+  const reviewing = getRun(app, run.id)!;
+  transitionRun(
+    app,
+    run.id,
+    { to: 'executing', expectedStateVersion: reviewing.stateVersion, reason: 'fix cycle' },
+    DEPS,
+  );
+  return {
+    proposalId: proposal.id,
+    proposalDigest: proposal.proposalDigest,
+    targetFile,
+    targetOriginal,
+  };
+}
+
+function correctionResponse(summary = 'correction applied'): string {
+  return JSON.stringify({
+    schemaVersion: WORKER_CORRECTION_SCHEMA_VERSION,
+    analysisResult: { summary, corrections: ['renamed the export', 'added the guard clause'] },
+    limitations: 'none',
+  });
+}
+
+async function expectStatusAsync(
+  fn: () => Promise<unknown>,
+  statusCode: number,
+  part?: string,
+): Promise<void> {
+  try {
+    await fn();
+    expect.unreachable('expected a throw');
+  } catch (error) {
+    expect((error as ProviderError).statusCode).toBe(statusCode);
+    if (part !== undefined) {
+      expect((error as Error).message).toContain(part);
+    }
+  }
+}
+
+/** The handoff's role-call request (the completion carrying the context). */
+function workerCallRequest(fake: LitellmFake): { content: string } | undefined {
+  for (const record of fake.requests()) {
+    const body = record.body as
+      { model?: string; messages?: Array<{ role: string; content: string }> } | undefined;
+    if (
+      body?.model === 'fake-local' &&
+      Array.isArray(body.messages) &&
+      body.messages.length === 2 &&
+      body.messages[1]?.role === 'user'
+    ) {
+      return { content: body.messages[1].content };
+    }
+  }
+  return undefined;
+}
+
+beforeEach(() => {
+  app = openDatabase({ path: ':memory:' });
+  runMigrations(app, allMigrations);
+  settingsRevision = 0;
+  sandboxRoot = realpathSync(mkdtempSync(join(tmpdir(), 'acc-worker-handoff-')));
+  projectId = Number(
+    app
+      .statement(
+        "INSERT INTO projects (alias, root_path, git_detected, registered_at, revision) VALUES ('fixture', ?, 0, '2026-12-06T00:00:00.000Z', 1)",
+      )
+      .run(join(sandboxRoot, 'workspace')).lastInsertRowid,
+  );
+  cardId = Number(
+    app
+      .statement(
+        "INSERT INTO cards (project_id, area, title, details, status, revision, created_at, updated_at) VALUES (?, 'default', 'feature', '', 'open', 1, '2026-12-06T00:00:00.000Z', '2026-12-06T00:00:00.000Z')",
+      )
+      .run(projectId).lastInsertRowid,
+  );
+});
+
+afterEach(async () => {
+  for (const fake of liveFakes.splice(0)) {
+    await fake.close();
+  }
+  app.close();
+  rmSync(sandboxRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+  delete process.env[LITELLM_KEY_ENV_NAME];
+});
+
+describe('the allowed route — delivery through the worker provider route', () => {
+  it('delivers the full findings + scoped diff + approved-plan binding and submits the fresh immutable proposal', async () => {
+    const candidate = seedFixCycleRun(true);
+    const fake = await makeFake(correctionResponse('the correction summary'));
+    saveLocalSettings(fake.url);
+
+    const result = await dispatchWorkerCorrection(app, runId, {}, HANDOFF_DEPS);
+
+    // The handoff completed and submitted the fresh revision.
+    expect(result.status).toBe('completed');
+    expect(result.applied).toBe(true);
+    expect(result.handoff.status).toBe('completed');
+    expect(result.handoff.role).toBe('worker');
+    expect(result.handoff.routeAlias).toBe('fake-local');
+    expect(result.resultProposal?.id).not.toBe(candidate.proposalId);
+    expect(result.resultProposal?.digest).not.toBe(candidate.proposalDigest);
+
+    // The fresh proposal is immutable history: the ORIGINAL is kept and
+    // the new one carries the worker's validated correction response.
+    // (Order-independent: listProposals sorts by (created_at, id) — the
+    // fixed test clock makes the id tiebreak arbitrary, so bind by ID.)
+    const proposals = listProposals(app, { runId });
+    expect(proposals).toHaveLength(2);
+    expect(proposals.some((p) => p.id === candidate.proposalId)).toBe(true);
+    const fresh = proposals.find((p) => p.id === result.resultProposal?.id);
+    expect(fresh).toBeDefined();
+    expect(JSON.parse(fresh?.analysisResult ?? 'null')).toMatchObject({
+      summary: 'the correction summary',
+      corrections: ['renamed the export', 'added the guard clause'],
+    });
+    // The run moved to reviewing (the proposal-submission edge) — the
+    // next loop step is the separate review of this revision.
+    expect(getRun(app, runId)?.state).toBe('reviewing');
+    expect(getFixCycleContext(app, runId)).toBeUndefined();
+
+    // DELIVERY: the worker role call carried the FULL findings +
+    // limitations + suggested corrections, the revision-scoped diff
+    // entry (the bound proposal's own path), the approved frozen plan
+    // and the current-proposal binding — through the worker route.
+    const request = workerCallRequest(fake);
+    expect(request).toBeDefined();
+    const context = JSON.parse(request!.content) as Record<string, unknown>;
+    expect(context.binding).toMatchObject({
+      proposalId: candidate.proposalId,
+      proposalDigest: candidate.proposalDigest,
+    });
+    expect(JSON.stringify(context.findings)).toContain('naming could mislead');
+    expect(JSON.stringify(context.findings)).toContain('integration checks were not run');
+    expect(JSON.stringify(context.findings)).toContain('rename the export and add a guard clause');
+    expect(JSON.stringify(context.scopedDiff)).toContain('src/x.ts');
+    expect(JSON.stringify(context.approvedPlan)).toContain('feature');
+    expect(JSON.stringify(context)).toContain('approved scope');
+
+    // The events record the handoff chain.
+    const events = readEvents(app, { runId }).events;
+    expect(events.some((event) => event.type === 'worker.handoff.dispatched')).toBe(true);
+    expect(events.some((event) => event.type === 'worker.handoff.completed')).toBe(true);
+
+    // The target workspace bytes are UNCHANGED — the handoff delivers
+    // evidence + the correction record; it never writes the workspace
+    // (guarded application is F6-owned).
+    if (candidate.targetFile !== undefined) {
+      const { readFileSync } = await import('node:fs');
+      expect(readFileSync(candidate.targetFile, 'utf8')).toBe(candidate.targetOriginal);
+    }
+  });
+
+  it('the next revision receives a SEPARATE verified review bound to the NEW digest', async () => {
+    const candidate = seedFixCycleRun(false);
+    const handoffFake = await makeFake(correctionResponse());
+    saveLocalSettings(handoffFake.url);
+    const handoff = await dispatchWorkerCorrection(app, runId, {}, HANDOFF_DEPS);
+    expect(handoff.status).toBe('completed');
+    const freshDigest = handoff.resultProposal?.digest;
+    expect(freshDigest).toBeDefined();
+
+    // The separate review of the NEW revision: a new reviewer
+    // invocation bound to the new proposal digest (the existing
+    // verified dispatch path — plan F5-2: "a new reviewer invocation
+    // for each revision").
+    const reviewFake = await makeFake(
+      JSON.stringify({
+        schemaVersion: 1,
+        outcome: 'approved',
+        findings: [],
+        observedCheckIds: [],
+      }),
+    );
+    saveLocalSettings(reviewFake.url);
+    const review = await dispatchReviewerReview(app, runId, {}, HANDOFF_DEPS);
+    expect(review.status).toBe('completed');
+    expect(review.run?.state).toBe('awaiting_acceptance');
+    expect(review.reviewId).toBeDefined();
+    // The review is bound to the NEW proposal (not the reviewed one).
+    const reviews = (await import('../../src/server/proposals/store.js')).listReviews(
+      app,
+      freshDigest === undefined ? '' : (handoff.resultProposal?.id ?? ''),
+    );
+    expect(reviews.at(-1)?.outcome).toBe('approved');
+    expect(reviews.at(-1)?.verified).toBe(true);
+    expect(candidate.proposalDigest).not.toBe(freshDigest);
+  });
+});
+
+describe('denied routes — fail closed with no proposal', () => {
+  it('refuses a local-only handoff when the worker route is cloud (403, before the claim)', async () => {
+    seedFixCycleRun(false);
+    const fake = await makeFake(correctionResponse());
+    // A CLOUD default model: the worker role resolves to a non-local
+    // route — the local-only policy denies BEFORE any claim.
+    saveProviderSettings(
+      app,
+      {
+        endpoint: fake.url,
+        defaultModel: 'fake-cloud',
+        models: [{ alias: 'fake-cloud', classification: 'cloud', operatorConfirmedLocal: false }],
+        roleOverrides: {},
+        reviewerAlternatives: [],
+      },
+      settingsRevision,
+      DEPS,
+    );
+    settingsRevision += 1;
+
+    await expectStatusAsync(
+      () => dispatchWorkerCorrection(app, runId, { localOnly: true }, HANDOFF_DEPS),
+      403,
+      'Local-only',
+    );
+    expect(listWorkerHandoffs(app, runId)).toHaveLength(0);
+    expect(getRun(app, runId)?.state).toBe('executing');
+    // No completion request carried the proposal data.
+    expect(workerCallRequest(fake)).toBeUndefined();
+  });
+
+  it('refuses an unconfigured provider (409, before the claim)', async () => {
+    seedFixCycleRun(false);
+    await expectStatusAsync(() => dispatchWorkerCorrection(app, runId, {}, HANDOFF_DEPS), 409);
+    expect(listWorkerHandoffs(app, runId)).toHaveLength(0);
+    expect(getRun(app, runId)?.state).toBe('executing');
+  });
+
+  it('records a capability denial on the handoff (run stays usable, no proposal)', async () => {
+    seedFixCycleRun(false);
+    const fake = await startLitellmFake({
+      responseText: correctionResponse(),
+      missingCapabilities: true,
+    });
+    liveFakes.push(fake);
+    saveLocalSettings(fake.url);
+
+    const result = await dispatchWorkerCorrection(app, runId, {}, HANDOFF_DEPS);
+    expect(result.status).toBe('failed');
+    expect(result.applied).toBe(false);
+    expect(result.handoff.status).toBe('failed');
+    expect(result.handoff.failureCode).toBe('capability_denied');
+    // The denial is auditable (probe evidence recorded) and the run
+    // stays usable (still executing, no proposal submitted).
+    expect(result.handoff.probeEvidence).toBeTruthy();
+    expect(getRun(app, runId)?.state).toBe('executing');
+    expect(listProposals(app, { runId })).toHaveLength(1);
+    // The capability gate stopped the flow BEFORE transmission: no
+    // completion request carried the proposal data.
+    expect(workerCallRequest(fake)).toBeUndefined();
+  });
+
+  it('refuses outside the fix-cycle window (typed, no claim, run unchanged)', async () => {
+    // A run in `executing` with a frozen plan but NO proposal (the
+    // normal post-approval state): no fix cycle window.
+    let run = createRun(app, { cardId, projectId, goal: 'feature' }, DEPS);
+    run = transitionRun(
+      app,
+      run.id,
+      { to: 'planning', expectedStateVersion: run.stateVersion },
+      DEPS,
+    );
+    const revision = savePlanRevision(app, { runId: run.id, plan: basePlan() }, DEPS);
+    freezePlanRevision(app, run.id, revision.revision, DEPS);
+    run = transitionRun(
+      app,
+      run.id,
+      { to: 'awaiting_plan_approval', expectedStateVersion: run.stateVersion },
+      DEPS,
+    );
+    run = transitionRun(
+      app,
+      run.id,
+      { to: 'executing', expectedStateVersion: run.stateVersion },
+      DEPS,
+    );
+    runId = run.id;
+    const fake = await makeFake(correctionResponse());
+    saveLocalSettings(fake.url);
+
+    await expectStatusAsync(
+      () => dispatchWorkerCorrection(app, runId, {}, HANDOFF_DEPS),
+      409,
+      'fix cycle',
+    );
+    expect(listWorkerHandoffs(app, runId)).toHaveLength(0);
+    expect(getRun(app, runId)?.state).toBe('executing');
+
+    // A run in `reviewing` (a proposal without a VERIFIED
+    // changes_requested review): the state gate fires first (400).
+    submitRunProposal(app, runId, { analysisResult: { summary: 'analysis' } }, DEPS);
+    expect(getRun(app, runId)?.state).toBe('reviewing');
+    await expectStatusAsync(
+      () => dispatchWorkerCorrection(app, runId, {}, HANDOFF_DEPS),
+      400,
+      'executing',
+    );
+    expect(listWorkerHandoffs(app, runId)).toHaveLength(0);
+
+    // An unknown run 404s.
+    await expectStatusAsync(() => dispatchWorkerCorrection(app, 999999, {}, HANDOFF_DEPS), 404);
+  });
+});
+
+describe('no duplicate handoffs — the barrier', () => {
+  it('a second dispatch while one is active conflicts (single active per run)', async () => {
+    seedFixCycleRun(false);
+    const fake = await makeFake(correctionResponse(), 250);
+    saveLocalSettings(fake.url);
+
+    const first = dispatchWorkerCorrection(app, runId, {}, HANDOFF_DEPS);
+    // The claim is committed before the first await yields — the second
+    // request hits the barrier while the first is in flight.
+    await expectStatusAsync(
+      () => dispatchWorkerCorrection(app, runId, {}, HANDOFF_DEPS),
+      409,
+      'active',
+    );
+    const result = await first;
+    expect(result.status).toBe('completed');
+    expect(listWorkerHandoffs(app, runId)).toHaveLength(1);
+  });
+});
+
+describe('cancellation and stale completion — the late response is never applied', () => {
+  it('a run cancelled during the handoff terminalizes it; the late response submits nothing', async () => {
+    seedFixCycleRun(false);
+    const fake = await makeFake(correctionResponse(), 250);
+    saveLocalSettings(fake.url);
+
+    const inFlight = dispatchWorkerCorrection(app, runId, {}, HANDOFF_DEPS);
+    // The run-cancel boundary's integration (the same transaction the
+    // cancel route runs): request the handoff cancellation, then move
+    // the run.
+    const { withWriteTransaction } = await import('../../src/server/db/transaction.js');
+    withWriteTransaction(app, () => {
+      requestActiveWorkerHandoffCancellation(app, runId, {
+        actor: 'owner',
+        now: DEPS.now,
+      });
+      const current = getRun(app, runId)!;
+      transitionRun(
+        app,
+        runId,
+        { to: 'cancelled', expectedStateVersion: current.stateVersion },
+        DEPS,
+      );
+    });
+
+    const result = await inFlight;
+    expect(result.applied).toBe(false);
+    expect(result.handoff.status).toBe('cancelled');
+    // NO proposal was submitted for the cancelled handoff.
+    expect(listProposals(app, { runId })).toHaveLength(1);
+    expect(getRun(app, runId)?.state).toBe('cancelled');
+  });
+
+  it('a competing proposal during the call blocks the stale completion (stale candidate, pre-send)', async () => {
+    seedFixCycleRun(false);
+    const fake = await makeFake(correctionResponse(), 250);
+    saveLocalSettings(fake.url);
+
+    const inFlight = dispatchWorkerCorrection(app, runId, {}, HANDOFF_DEPS);
+    // A competing worker-proposal path assembles a new revision while
+    // the handoff is still in its probe (the synchronous action lands
+    // before the pre-transmission rechecks — nothing is transmitted).
+    submitRunProposal(app, runId, { analysisResult: { summary: 'competing' } }, DEPS);
+    expect(getRun(app, runId)?.state).toBe('reviewing');
+
+    const result = await inFlight;
+    expect(result.applied).toBe(false);
+    expect(result.status).toBe('failed');
+    expect(result.handoff.status).toBe('failed');
+    // The precise stale reason: the bound candidate is no longer the
+    // run's current proposal (the candidate check runs first).
+    expect(result.handoff.failureCode).toBe('stale_candidate');
+    // The handoff submitted NOTHING: only the competing revision exists
+    // beyond the original.
+    expect(listProposals(app, { runId })).toHaveLength(2);
+  });
+});
+
+describe('invalid worker output — a recorded failure, never a proposal', () => {
+  it('records invalid_output and submits nothing (the run stays usable)', async () => {
+    seedFixCycleRun(false);
+    const fake = await makeFake('not-json{{');
+    saveLocalSettings(fake.url);
+
+    const result = await dispatchWorkerCorrection(app, runId, {}, HANDOFF_DEPS);
+    expect(result.status).toBe('failed');
+    expect(result.handoff.status).toBe('failed');
+    expect(result.handoff.failureCode).toBe('invalid_output');
+    expect(listProposals(app, { runId })).toHaveLength(1);
+    expect(getRun(app, runId)?.state).toBe('executing');
+    // The barrier is released (the handoff is terminal): a fresh
+    // handoff may be dispatched (the recovery path).
+    expect(getActiveWorkerHandoff(app, runId)).toBeUndefined();
+  });
+});
+
+describe('provider failure paths — observed vs local settlement', () => {
+  it('records an observed transient provider failure as provider_transient', async () => {
+    seedFixCycleRun(false);
+    const fake = await makeFake(correctionResponse());
+    saveLocalSettings(fake.url);
+
+    const result = await dispatchWorkerCorrection(
+      app,
+      runId,
+      {},
+      {
+        actor: 'owner',
+        now: DEPS.now,
+        // The CALL transport answers an observed 503 (the probe stays on
+        // the real fake via the default probeDeps).
+        providerDeps: {
+          fetchImpl: (async () => new Response('', { status: 503 })) as typeof fetch,
+        },
+      },
+    );
+    expect(result.status).toBe('failed');
+    expect(result.handoff.status).toBe('failed');
+    expect(result.handoff.failureCode).toBe('provider_transient');
+    expect(listProposals(app, { runId })).toHaveLength(1);
+    expect(getRun(app, runId)?.state).toBe('executing');
+  });
+
+  it('records an observed permanent provider failure as provider_error', async () => {
+    seedFixCycleRun(false);
+    const fake = await makeFake(correctionResponse());
+    saveLocalSettings(fake.url);
+
+    const result = await dispatchWorkerCorrection(
+      app,
+      runId,
+      {},
+      {
+        actor: 'owner',
+        now: DEPS.now,
+        providerDeps: {
+          fetchImpl: (async () => new Response('', { status: 400 })) as typeof fetch,
+        },
+      },
+    );
+    expect(result.status).toBe('failed');
+    expect(result.handoff.failureCode).toBe('provider_error');
+    expect(listProposals(app, { runId })).toHaveLength(1);
+  });
+
+  it('records a local settlement without an observed response as provider_settlement_uncertain (LEAN semantics: terminal, barrier released)', async () => {
+    seedFixCycleRun(false);
+    const fake = await makeFake(correctionResponse());
+    saveLocalSettings(fake.url);
+
+    const result = await dispatchWorkerCorrection(
+      app,
+      runId,
+      {},
+      {
+        actor: 'owner',
+        now: DEPS.now,
+        providerDeps: {
+          fetchImpl: (() => {
+            throw 'bare string failure';
+          }) as unknown as typeof fetch,
+        },
+      },
+    );
+    expect(result.status).toBe('failed');
+    expect(result.handoff.status).toBe('failed');
+    expect(result.handoff.failureCode).toBe('provider_settlement_uncertain');
+    expect(result.handoff.failureReason).toContain('bare string failure');
+    // LEAN handoff semantics: the barrier is RELEASED (a fresh handoff
+    // may be dispatched — a retry can never duplicate state).
+    expect(getActiveWorkerHandoff(app, runId)).toBeUndefined();
+    expect(listProposals(app, { runId })).toHaveLength(1);
+    expect(getRun(app, runId)?.state).toBe('executing');
+  });
+
+  it('records a capability probe failure as probe_error (unreachable endpoint)', async () => {
+    seedFixCycleRun(false);
+    // An unreachable endpoint: the reachability check fails — the
+    // transient infrastructure outage (the probe report denies the
+    // worker gate; no capability claim is invented).
+    saveLocalSettings('http://127.0.0.1:1');
+
+    const result = await dispatchWorkerCorrection(app, runId, {}, HANDOFF_DEPS);
+    expect(result.status).toBe('failed');
+    expect(result.handoff.status).toBe('failed');
+    expect(result.handoff.failureCode).toBe('probe_error');
+    expect(result.handoff.probeEvidence).toBeTruthy();
+    expect(getRun(app, runId)?.state).toBe('executing');
+    expect(listProposals(app, { runId })).toHaveLength(1);
+  });
+
+  it('records invalid_output with deps WITHOUT a clock (the real-clock fallback)', async () => {
+    seedFixCycleRun(false);
+    const fake = await makeFake('not-json{{');
+    saveLocalSettings(fake.url);
+
+    // Minimal deps (NO clock): the failure record + its event use the
+    // real-clock fallback.
+    const result = await dispatchWorkerCorrection(app, runId, {}, { actor: 'owner' });
+    expect(result.status).toBe('failed');
+    expect(result.handoff.failureCode).toBe('invalid_output');
+    expect(result.handoff.terminalAt).toBeTruthy();
+    expect(listProposals(app, { runId })).toHaveLength(1);
+  });
+
+  it('classifies an authentication-infrastructure probe failure as provider_error', async () => {
+    seedFixCycleRun(false);
+    // The endpoint REQUIRES a key the settings do not carry: the
+    // endpoint answers 401 — the AUTHENTICATION check fails (the
+    // infrastructure failure the classification distinguishes from a
+    // capability denial).
+    const fake = await startLitellmFake({
+      responseText: correctionResponse(),
+      requireApiKey: 'expected-key',
+    });
+    liveFakes.push(fake);
+    saveLocalSettings(fake.url);
+
+    const result = await dispatchWorkerCorrection(app, runId, {}, HANDOFF_DEPS);
+    expect(result.status).toBe('failed');
+    expect(result.handoff.status).toBe('failed');
+    expect(result.handoff.failureCode).toBe('provider_error');
+    expect(result.handoff.probeEvidence).toBeTruthy();
+    expect(getRun(app, runId)?.state).toBe('executing');
+    expect(listProposals(app, { runId })).toHaveLength(1);
+  });
+
+  it('claims a cloud worker route without local-only (operator confirmation recorded false; deps without a clock)', async () => {
+    seedFixCycleRun(false);
+    const fake = await startLitellmFake({
+      responseText: correctionResponse(),
+      models: ['fake-cloud'],
+    });
+    liveFakes.push(fake);
+    saveProviderSettings(
+      app,
+      {
+        endpoint: fake.url,
+        defaultModel: 'fake-cloud',
+        models: [{ alias: 'fake-cloud', classification: 'cloud', operatorConfirmedLocal: false }],
+        roleOverrides: {},
+        reviewerAlternatives: [],
+      },
+      settingsRevision,
+      DEPS,
+    );
+    settingsRevision += 1;
+
+    // MINIMAL deps: NO clock, NO serviceInstance — the claim records the
+    // process-derived default; the real-clock fallback drives the records.
+    const result = await dispatchWorkerCorrection(app, runId, {}, { actor: 'owner' });
+    expect(result.status).toBe('completed');
+    expect(result.handoff.routeClassification).toBe('cloud');
+    expect(result.handoff.operatorConfirmedLocal).toBe(false);
+    expect(result.handoff.serviceInstance).toMatch(/^service-\d+$/);
+    expect(result.handoff.terminalAt).toBeTruthy();
+    expect(listProposals(app, { runId })).toHaveLength(2);
+  });
+});
+
+describe('mid-flight races — the gate fetch makes them deterministic', () => {
+  /**
+   * A fetch gate: the test controls EXACTLY when the role call proceeds,
+   * so mid-flight races (AFTER the pre-transmission rechecks) land in
+   * the finalize deterministically.
+   */
+  function gatedFetch(passThrough: typeof fetch): {
+    fetchImpl: typeof fetch;
+    entered: Promise<void>;
+    release: (outcome?: { error?: unknown }) => void;
+  } {
+    let markEntered!: () => void;
+    const entered = new Promise<void>((resolve) => {
+      markEntered = resolve;
+    });
+    let markReleased!: (outcome: { error?: unknown }) => void;
+    const released = new Promise<{ error?: unknown }>((resolve) => {
+      markReleased = resolve;
+    });
+    const fetchImpl = (async (
+      input: Parameters<typeof fetch>[0],
+      init?: Parameters<typeof fetch>[1],
+    ): Promise<Response> => {
+      markEntered();
+      const outcome = await released;
+      if (outcome.error !== undefined) {
+        throw outcome.error;
+      }
+      return passThrough(input, init);
+    }) as typeof fetch;
+    return { fetchImpl, entered, release: (outcome) => markReleased(outcome ?? {}) };
+  }
+
+  function startGatedDispatch(gate: ReturnType<typeof gatedFetch>): Promise<WorkerHandoffResult> {
+    // NOT awaited by the caller: this returns the IN-FLIGHT promise —
+    // the test drives the gate (entered/release) while it runs.
+    return dispatchWorkerCorrection(
+      app,
+      runId,
+      {},
+      {
+        actor: 'owner',
+        now: DEPS.now,
+        providerDeps: { fetchImpl: gate.fetchImpl },
+      },
+    );
+  }
+
+  it('a competing proposal DURING the call blocks the completion at the finalize (stale_candidate)', async () => {
+    seedFixCycleRun(false);
+    const fake = await makeFake(correctionResponse());
+    saveLocalSettings(fake.url);
+    const gate = gatedFetch(globalThis.fetch);
+    const inFlight = startGatedDispatch(gate);
+    await gate.entered;
+    // The competing proposal lands AFTER the pre-transmission rechecks
+    // (the call is in flight) — the finalize must see the changed
+    // candidate and apply nothing.
+    submitRunProposal(app, runId, { analysisResult: { summary: 'competing' } }, DEPS);
+    gate.release();
+
+    const result = await inFlight;
+    expect(result.applied).toBe(false);
+    expect(result.status).toBe('failed');
+    expect(result.handoff.status).toBe('failed');
+    expect(result.handoff.failureCode).toBe('stale_candidate');
+    expect(listProposals(app, { runId })).toHaveLength(2);
+  });
+
+  it('a direct run cancellation DURING the call (handoff NOT cancelled) fails the finalize stale', async () => {
+    seedFixCycleRun(false);
+    const fake = await makeFake(correctionResponse());
+    saveLocalSettings(fake.url);
+    const gate = gatedFetch(globalThis.fetch);
+    const inFlight = startGatedDispatch(gate);
+    await gate.entered;
+    // The run leaves `executing` WITHOUT the handoff cancellation
+    // (a direct transition) — the candidate is unchanged, so the
+    // run-state check is the precise reason.
+    const live = getRun(app, runId)!;
+    transitionRun(app, runId, { to: 'cancelled', expectedStateVersion: live.stateVersion }, DEPS);
+    gate.release();
+
+    const result = await inFlight;
+    expect(result.applied).toBe(false);
+    expect(result.status).toBe('failed');
+    expect(result.handoff.status).toBe('failed');
+    expect(result.handoff.failureCode).toBe('stale');
+    expect(listProposals(app, { runId })).toHaveLength(1);
+    expect(getRun(app, runId)?.state).toBe('cancelled');
+  });
+
+  it('a settings change DURING the call fails the finalize settings_drifted', async () => {
+    seedFixCycleRun(false);
+    const fake = await makeFake(correctionResponse());
+    saveLocalSettings(fake.url);
+    const gate = gatedFetch(globalThis.fetch);
+    const inFlight = startGatedDispatch(gate);
+    await gate.entered;
+    // The authoritative settings change (revision bump) while the call
+    // is in flight — the late response is never applied.
+    saveProviderSettings(
+      app,
+      {
+        endpoint: fake.url,
+        defaultModel: 'fake-local',
+        models: [{ alias: 'fake-local', classification: 'local', operatorConfirmedLocal: true }],
+        roleOverrides: {},
+        reviewerAlternatives: [],
+      },
+      settingsRevision,
+      DEPS,
+    );
+    settingsRevision += 1;
+    gate.release();
+
+    const result = await inFlight;
+    expect(result.applied).toBe(false);
+    expect(result.status).toBe('failed');
+    expect(result.handoff.status).toBe('failed');
+    expect(result.handoff.failureCode).toBe('settings_drifted');
+    expect(listProposals(app, { runId })).toHaveLength(1);
+  });
+
+  it('a handoff cancellation DURING the call terminalizes not-applied (the late response is never applied)', async () => {
+    seedFixCycleRun(false);
+    const fake = await makeFake(correctionResponse());
+    saveLocalSettings(fake.url);
+    const gate = gatedFetch(globalThis.fetch);
+    const inFlight = startGatedDispatch(gate);
+    await gate.entered;
+    // The handoff is cancelled while the call is in flight (the run
+    // stays executing) — the finalize refuses the cancelled claim.
+    requestActiveWorkerHandoffCancellation(app, runId, { actor: 'owner', now: DEPS.now });
+    gate.release();
+
+    const result = await inFlight;
+    expect(result.applied).toBe(false);
+    expect(result.status).toBe('not-applied');
+    expect(result.handoff.status).toBe('cancelled');
+    expect(listProposals(app, { runId })).toHaveLength(1);
+    expect(getRun(app, runId)?.state).toBe('executing');
+  });
+
+  it('a direct run cancellation during the PROBE fails pre-send stale (nothing transmitted)', async () => {
+    seedFixCycleRun(false);
+    const fake = await makeFake(correctionResponse(), 250);
+    saveLocalSettings(fake.url);
+
+    const inFlight = dispatchWorkerCorrection(app, runId, {}, HANDOFF_DEPS);
+    // The synchronous transition lands during the probe (before the
+    // pre-transmission rechecks) — the candidate is unchanged, so the
+    // run-state check is the precise reason; nothing is transmitted.
+    const live = getRun(app, runId)!;
+    transitionRun(app, runId, { to: 'cancelled', expectedStateVersion: live.stateVersion }, DEPS);
+
+    const result = await inFlight;
+    expect(result.applied).toBe(false);
+    expect(result.status).toBe('failed');
+    expect(result.handoff.failureCode).toBe('stale');
+    expect(result.handoff.failureReason).toContain('no proposal data was transmitted');
+    expect(listProposals(app, { runId })).toHaveLength(1);
+  });
+
+  it('a settings change during the PROBE fails pre-send settings_drifted', async () => {
+    seedFixCycleRun(false);
+    const fake = await makeFake(correctionResponse(), 250);
+    saveLocalSettings(fake.url);
+
+    const inFlight = dispatchWorkerCorrection(app, runId, {}, HANDOFF_DEPS);
+    saveProviderSettings(
+      app,
+      {
+        endpoint: fake.url,
+        defaultModel: 'fake-local',
+        models: [{ alias: 'fake-local', classification: 'local', operatorConfirmedLocal: true }],
+        roleOverrides: {},
+        reviewerAlternatives: [],
+      },
+      settingsRevision,
+      DEPS,
+    );
+    settingsRevision += 1;
+
+    const result = await inFlight;
+    expect(result.applied).toBe(false);
+    expect(result.status).toBe('failed');
+    expect(result.handoff.failureCode).toBe('settings_drifted');
+    expect(result.handoff.failureReason).toContain('before transmission');
+    expect(listProposals(app, { runId })).toHaveLength(1);
+  });
+
+  it('a cancellation DURING the call plus a transport failure reports not-applied (the late response is never applied)', async () => {
+    seedFixCycleRun(false);
+    const fake = await makeFake(correctionResponse());
+    saveLocalSettings(fake.url);
+    const gate = gatedFetch(globalThis.fetch);
+    const inFlight = startGatedDispatch(gate);
+    await gate.entered;
+    // The handoff is cancelled AND the transport then fails — the catch's
+    // lapsed check sees the cancellation: not-applied (never the
+    // settlement-uncertain failure for a cancelled handoff).
+    requestActiveWorkerHandoffCancellation(app, runId, { actor: 'owner', now: DEPS.now });
+    gate.release({ error: new TypeError('network failure') });
+
+    const result = await inFlight;
+    expect(result.applied).toBe(false);
+    expect(result.status).toBe('not-applied');
+    expect(result.handoff.status).toBe('cancelled');
+    expect(listProposals(app, { runId })).toHaveLength(1);
+    expect(getRun(app, runId)?.state).toBe('executing');
+  });
+});
+
+describe('hand-edited settings drift (same revision) — the pre-send rechecks fail closed', () => {
+  it('local-only confirmation revoked during the probe: policy_revoked', async () => {
+    seedFixCycleRun(false);
+    const fake = await makeFake(correctionResponse(), 250);
+    saveLocalSettings(fake.url);
+
+    const inFlight = dispatchWorkerCorrection(app, runId, { localOnly: true }, HANDOFF_DEPS);
+    // Hand-edited drift: the SAME revision, but the alias is no longer
+    // operator-confirmed local.
+    app
+      .statement('UPDATE provider_settings SET models_json = ? WHERE id = 1')
+      .run(
+        JSON.stringify([
+          { alias: 'fake-local', classification: 'cloud', operatorConfirmedLocal: false },
+        ]),
+      );
+
+    const result = await inFlight;
+    expect(result.status).toBe('failed');
+    expect(result.handoff.failureCode).toBe('policy_revoked');
+    expect(listProposals(app, { runId })).toHaveLength(1);
+    expect(getRun(app, runId)?.state).toBe('executing');
+  });
+
+  it('worker route no longer resolves under changed settings (hand-edited): settings_drifted', async () => {
+    seedFixCycleRun(false);
+    const fake = await makeFake(correctionResponse(), 250);
+    saveLocalSettings(fake.url);
+
+    const inFlight = dispatchWorkerCorrection(app, runId, {}, HANDOFF_DEPS);
+    // Hand-edited drift: the override points at an alias that is no
+    // longer configured — route resolution must fail closed.
+    app
+      .statement('UPDATE provider_settings SET role_overrides_json = ? WHERE id = 1')
+      .run(JSON.stringify({ worker: 'ghost' }));
+
+    const result = await inFlight;
+    expect(result.status).toBe('failed');
+    expect(result.handoff.failureCode).toBe('settings_drifted');
+    expect(result.handoff.failureReason).toContain('no longer resolves');
+    expect(listProposals(app, { runId })).toHaveLength(1);
+  });
+
+  it('worker route changed at the same revision (hand-edited): settings_drifted (route changed)', async () => {
+    seedFixCycleRun(false);
+    const fake = await makeFake(correctionResponse(), 250);
+    saveLocalSettings(fake.url);
+    // A second configured alias so the hand-edited override resolves.
+    app.statement('UPDATE provider_settings SET models_json = ? WHERE id = 1').run(
+      JSON.stringify([
+        { alias: 'fake-local', classification: 'local', operatorConfirmedLocal: true },
+        { alias: 'fake-other', classification: 'local', operatorConfirmedLocal: true },
+      ]),
+    );
+
+    const inFlight = dispatchWorkerCorrection(app, runId, {}, HANDOFF_DEPS);
+    // The override now resolves to a DIFFERENT alias than the claimed route.
+    app
+      .statement('UPDATE provider_settings SET role_overrides_json = ? WHERE id = 1')
+      .run(JSON.stringify({ worker: 'fake-other' }));
+
+    const result = await inFlight;
+    expect(result.status).toBe('failed');
+    expect(result.handoff.failureCode).toBe('settings_drifted');
+    expect(result.handoff.failureReason).toContain('route changed');
+    expect(listProposals(app, { runId })).toHaveLength(1);
+  });
+});
+
+describe('store + reconciliation edges', () => {
+  it('cancelActiveWorkerHandoff terminalizes the claim (event + barrier released)', () => {
+    seedFixCycleRun(false);
+    const claimed = claimWorkerHandoff(
+      app,
+      runId,
+      {
+        proposalId: 'bound-proposal',
+        proposalDigest: 'bound-digest',
+        planRevisionId: 1,
+        routeAlias: 'fake-local',
+        routeModel: 'fake-local',
+        routeClassification: 'local',
+        operatorConfirmedLocal: true,
+        settingsRevision: 0,
+      },
+      // No serviceInstance — the claim records the process-derived default.
+      { actor: 'owner', now: DEPS.now },
+    );
+    const cancelled = cancelActiveWorkerHandoff(app, runId, { actor: 'owner', now: DEPS.now });
+    expect(cancelled.id).toBe(claimed.id);
+    expect(cancelled.status).toBe('cancelled');
+    expect(cancelled.terminalAt).toBeTruthy();
+    expect(getActiveWorkerHandoff(app, runId)).toBeUndefined();
+    const events = readEvents(app, { runId }).events;
+    expect(events.some((event) => event.type === 'worker.handoff.cancelled')).toBe(true);
+    // Cancelling again (nothing active) is a typed refusal.
+    expect(() => cancelActiveWorkerHandoff(app, runId, { actor: 'owner', now: DEPS.now })).toThrow(
+      /no active worker correction handoff/,
+    );
+  });
+
+  it('getWorkerHandoff returns undefined for an unknown id', () => {
+    expect(getWorkerHandoff(app, 'nonexistent-id')).toBeUndefined();
+  });
+
+  it('the terminal store functions fail closed on a vanished row', () => {
+    seedFixCycleRun(false);
+    // The row never exists (rows are append-only — never deleted): the
+    // store functions fail closed with the typed error rather than
+    // settling nothing.
+    expect(() =>
+      failWorkerHandoff(app, 'nonexistent-id', { code: 'x', reason: 'y' }, HANDOFF_DEPS),
+    ).toThrow(/vanished before settlement/);
+    expect(() =>
+      completeWorkerHandoff(
+        app,
+        'nonexistent-id',
+        { result: '{}', resultProposalId: 'p', resultProposalDigest: 'd' },
+        HANDOFF_DEPS,
+      ),
+    ).toThrow(/vanished before completion/);
+    expect(() => cancelActiveWorkerHandoff(app, runId, { actor: 'owner' })).toThrow(
+      /no active worker correction handoff/,
+    );
+  });
+
+  it('cancelActiveWorkerHandoff terminalizes WITHOUT a clock (the real-clock fallback)', () => {
+    seedFixCycleRun(false);
+    claimWorkerHandoff(
+      app,
+      runId,
+      {
+        proposalId: 'bound-proposal',
+        proposalDigest: 'bound-digest',
+        planRevisionId: 1,
+        routeAlias: 'fake-local',
+        routeModel: 'fake-local',
+        routeClassification: 'local',
+        operatorConfirmedLocal: true,
+        settingsRevision: 0,
+      },
+      HANDOFF_DEPS,
+    );
+    // Minimal deps (NO clock): the cancellation record + its event use
+    // the real-clock fallback.
+    const cancelled = cancelActiveWorkerHandoff(app, runId, { actor: 'owner' });
+    expect(cancelled.status).toBe('cancelled');
+    expect(cancelled.terminalAt).toBeTruthy();
+    expect(getActiveWorkerHandoff(app, runId)).toBeUndefined();
+  });
+
+  it('abortActiveWorkerHandoffController is a no-op for an unknown handoff', () => {
+    // No in-flight call for the id: the abort is a safe no-op (the
+    // registry miss never throws — the cancel boundary calls it for any
+    // captured target).
+    expect(() => abortActiveWorkerHandoffController('unknown-handoff-id')).not.toThrow();
+  });
+
+  it('reconciliation skips a dispatched row whose run has NO proposal (barrier holds)', () => {
+    // A run in `executing` with a frozen plan but NO proposal + a claimed
+    // handoff (the crash-simulation pattern): the reconciliation finds no
+    // newer proposal — the barrier holds (the explicit cancellation is
+    // the recovery). The claim never auto-re-dispatches.
+    let run = createRun(app, { cardId, projectId, goal: 'feature' }, DEPS);
+    run = transitionRun(
+      app,
+      run.id,
+      { to: 'planning', expectedStateVersion: run.stateVersion },
+      DEPS,
+    );
+    const revision = savePlanRevision(app, { runId: run.id, plan: basePlan() }, DEPS);
+    freezePlanRevision(app, run.id, revision.revision, DEPS);
+    run = transitionRun(
+      app,
+      run.id,
+      { to: 'awaiting_plan_approval', expectedStateVersion: run.stateVersion },
+      DEPS,
+    );
+    run = transitionRun(
+      app,
+      run.id,
+      { to: 'executing', expectedStateVersion: run.stateVersion },
+      DEPS,
+    );
+    runId = run.id;
+    const claimed = claimWorkerHandoff(
+      app,
+      runId,
+      {
+        proposalId: 'bound-proposal',
+        proposalDigest: 'bound-digest',
+        planRevisionId: 1,
+        routeAlias: 'fake-local',
+        routeModel: 'fake-local',
+        routeClassification: 'local',
+        operatorConfirmedLocal: true,
+        settingsRevision: 0,
+      },
+      HANDOFF_DEPS,
+    );
+    const outcome = reconcileWorkerHandoffsOnStartup(app, { actor: 'system' });
+    expect(outcome.considered).toBe(1);
+    expect(outcome.reconciled).toBe(0);
+    const row = app
+      .statement('SELECT status FROM worker_handoffs WHERE id = ?')
+      .get(claimed.id) as { status: string };
+    expect(row.status).toBe('dispatched');
+  });
+});
+
+describe('restart — the durable barrier, no auto re-dispatch, explicit recovery', () => {
+  function fileDb(): AppDatabase {
+    const db = openDatabase({ path: join(sandboxRoot, 'restart-handoff.db') });
+    runMigrations(db, allMigrations);
+    return db;
+  }
+
+  /** The board rows the run fixtures need (the file DB starts empty). */
+  function seedBoardRows(target: AppDatabase): void {
+    projectId = Number(
+      target
+        .statement(
+          "INSERT INTO projects (alias, root_path, git_detected, registered_at, revision) VALUES ('fixture', ?, 0, '2026-12-06T00:00:00.000Z', 1)",
+        )
+        .run(join(sandboxRoot, 'workspace')).lastInsertRowid,
+    );
+    cardId = Number(
+      target
+        .statement(
+          "INSERT INTO cards (project_id, area, title, details, status, revision, created_at, updated_at) VALUES (?, 'default', 'feature', '', 'open', 1, '2026-12-06T00:00:00.000Z', '2026-12-06T00:00:00.000Z')",
+        )
+        .run(projectId).lastInsertRowid,
+    );
+  }
+
+  it('a claimed handoff survives a restart; reconcile never re-dispatches; cancel is the recovery', async () => {
+    // Seed the fix-cycle state on a FILE database (the restart scenario).
+    const db = fileDb();
+    const prevApp = app;
+    app = db;
+    seedBoardRows(db);
+    try {
+      const candidate = seedFixCycleRun(false);
+      const fake = await makeFake(correctionResponse());
+      saveLocalSettings(fake.url);
+      const settings = (await import('../../src/server/provider/settings.js')).loadProviderSettings(
+        db,
+      );
+      expect(settings).not.toBeNull();
+      const route = (
+        await import('../../src/server/provider/settings.js')
+      ).resolveModelRouteForRole(settings!, 'worker');
+
+      // CRASH SIMULATION: the claim is committed (dispatched), the
+      // process died before the transmission/finalize — the row is the
+      // durable evidence.
+      const claimed = claimWorkerHandoff(
+        db,
+        runId,
+        {
+          proposalId: candidate.proposalId,
+          proposalDigest: candidate.proposalDigest,
+          planRevisionId: 1,
+          routeAlias: route.alias,
+          routeModel: route.alias,
+          routeClassification: route.classification,
+          operatorConfirmedLocal: route.operatorConfirmedLocal,
+          settingsRevision: settings!.revision,
+        },
+        HANDOFF_DEPS,
+      );
+      expect(claimed.status).toBe('dispatched');
+
+      // RESTART: reopen the database; the row persists; the startup
+      // reconciliation NEVER auto-re-dispatches (no proposal newer than
+      // the bound candidate -> the barrier holds for the operator).
+      db.close();
+      const reopened = openDatabase({ path: join(sandboxRoot, 'restart-handoff.db') });
+      try {
+        const countBefore = reopened
+          .statement('SELECT COUNT(*) AS c FROM worker_handoffs')
+          .get() as { c: number };
+        expect(countBefore.c).toBe(1);
+        reconcileWorkerHandoffsOnStartup(reopened);
+        const after = reopened.statement('SELECT status FROM worker_handoffs').get() as {
+          status: string;
+        };
+        expect(after.status).toBe('dispatched');
+        // A fresh dispatch while the barrier holds CONFLICTS — no
+        // duplicate handoff on restart.
+        const before = getActiveWorkerHandoff(reopened, runId);
+        expect(before?.id).toBe(claimed.id);
+        await expectStatusAsync(
+          () => dispatchWorkerCorrection(reopened, runId, {}, HANDOFF_DEPS),
+          409,
+          'active',
+        );
+        // The reconciliation created NO second handoff.
+        expect(listWorkerHandoffs(reopened, runId)).toHaveLength(1);
+      } finally {
+        reopened.close();
+      }
+
+      // RECOVERY: the explicit cancellation terminalizes the stranded
+      // handoff; a FRESH dispatch then proceeds and completes.
+      const reopened2 = openDatabase({ path: join(sandboxRoot, 'restart-handoff.db') });
+      try {
+        requestActiveWorkerHandoffCancellation(reopened2, runId, {
+          actor: 'owner',
+          now: DEPS.now,
+        });
+        reconcileWorkerHandoffsOnStartup(reopened2);
+        // The cancellation is terminal and survives reconciliation.
+        const row = reopened2.statement('SELECT status FROM worker_handoffs').get() as {
+          status: string;
+        };
+        expect(row.status).toBe('cancelled');
+
+        const result = await dispatchWorkerCorrection(
+          reopened2,
+          runId,
+          {},
+          {
+            ...HANDOFF_DEPS,
+            now: DEPS.now,
+          },
+        );
+        expect(result.status).toBe('completed');
+        expect(listWorkerHandoffs(reopened2, runId)).toHaveLength(2);
+        expect(result.resultProposal).toBeDefined();
+        expect(candidate.proposalDigest).not.toBe(result.resultProposal?.digest);
+      } finally {
+        reopened2.close();
+      }
+    } finally {
+      app = prevApp;
+      try {
+        db.close();
+      } catch {
+        /* already closed */
+      }
+    }
+  });
+
+  it('reconcile marks a dispatched handoff completed when a newer proposal exists (never re-dispatch)', async () => {
+    const db = fileDb();
+    const prevApp = app;
+    app = db;
+    seedBoardRows(db);
+    try {
+      const candidate = seedFixCycleRun(false);
+      const fake = await makeFake(correctionResponse());
+      saveLocalSettings(fake.url);
+      const settings = (await import('../../src/server/provider/settings.js')).loadProviderSettings(
+        db,
+      );
+      const route = (
+        await import('../../src/server/provider/settings.js')
+      ).resolveModelRouteForRole(settings!, 'worker');
+      claimWorkerHandoff(
+        db,
+        runId,
+        {
+          proposalId: candidate.proposalId,
+          proposalDigest: candidate.proposalDigest,
+          planRevisionId: 1,
+          routeAlias: route.alias,
+          routeModel: route.alias,
+          routeClassification: route.classification,
+          operatorConfirmedLocal: route.operatorConfirmedLocal,
+          settingsRevision: settings!.revision,
+        },
+        HANDOFF_DEPS,
+      );
+      // A NEWER proposal exists (the correction was applied through
+      // another path before the crash).
+      const newer = submitRunProposal(
+        app,
+        runId,
+        { analysisResult: { summary: 'fix' } },
+        DEPS,
+      ).proposal;
+      db.close();
+      const reopened = openDatabase({ path: join(sandboxRoot, 'restart-handoff.db') });
+      try {
+        reconcileWorkerHandoffsOnStartup(reopened);
+        const row = reopened
+          .statement('SELECT status, result_proposal_id FROM worker_handoffs')
+          .get() as { status: string; result_proposal_id: string | null };
+        expect(row.status).toBe('completed');
+        expect(row.result_proposal_id).toBe(newer.id);
+        // The barrier is released and NO re-dispatch happened: exactly
+        // one handoff row, the newer proposal intact.
+        expect(listWorkerHandoffs(reopened, runId)).toHaveLength(1);
+        expect(listProposals(reopened, { runId })).toHaveLength(2);
+      } finally {
+        reopened.close();
+      }
+    } finally {
+      app = prevApp;
+      try {
+        db.close();
+      } catch {
+        /* already closed */
+      }
+    }
+  });
+
+  it('reconcile with an injected clock records the reconciliation (event + binding)', async () => {
+    // The reconciliation event uses the injected clock (the no-clock
+    // real-clock fallback is the production path — covered by the
+    // other reconciliation tests).
+    const db = openDatabase({ path: join(sandboxRoot, 'restart-handoff-clock.db') });
+    runMigrations(db, allMigrations);
+    const prevApp = app;
+    app = db;
+    seedBoardRows(db);
+    try {
+      const candidate = seedFixCycleRun(false);
+      const fake = await makeFake(correctionResponse());
+      saveLocalSettings(fake.url);
+      const settings = (await import('../../src/server/provider/settings.js')).loadProviderSettings(
+        db,
+      );
+      const route = (
+        await import('../../src/server/provider/settings.js')
+      ).resolveModelRouteForRole(settings!, 'worker');
+      claimWorkerHandoff(
+        db,
+        runId,
+        {
+          proposalId: candidate.proposalId,
+          proposalDigest: candidate.proposalDigest,
+          planRevisionId: 1,
+          routeAlias: route.alias,
+          routeModel: route.alias,
+          routeClassification: route.classification,
+          operatorConfirmedLocal: route.operatorConfirmedLocal,
+          settingsRevision: settings!.revision,
+        },
+        HANDOFF_DEPS,
+      );
+      const newer = submitRunProposal(
+        app,
+        runId,
+        { analysisResult: { summary: 'fix' } },
+        DEPS,
+      ).proposal;
+      const fixedClock = (): Date => new Date('2026-12-17T00:00:00.000Z');
+      reconcileWorkerHandoffsOnStartup(db, { actor: 'system', now: fixedClock });
+      const row = db
+        .statement('SELECT status, result_proposal_id, terminal_at FROM worker_handoffs')
+        .get() as { status: string; result_proposal_id: string; terminal_at: string };
+      expect(row.status).toBe('completed');
+      expect(row.result_proposal_id).toBe(newer.id);
+      expect(row.terminal_at).toBe('2026-12-17T00:00:00.000Z');
+      const events = readEvents(db, { runId }).events;
+      expect(events.some((event) => event.type === 'worker.handoff.reconciled')).toBe(true);
+    } finally {
+      app = prevApp;
+      db.close();
+    }
+  });
+});

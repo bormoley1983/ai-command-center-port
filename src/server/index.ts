@@ -20,6 +20,7 @@ import { LoginRateLimiter } from './auth/rate-limit.js';
 import type { SessionDeps } from './auth/sessions.js';
 import { reconcileStaleReservations } from './workspace/reservations.js';
 import { reconcileRetentionCleanup, RETENTION_CLEANUP_INTERVAL_MS } from './retention/cleanup.js';
+import { reconcileWorkerHandoffsOnStartup } from './worker/correction-handoff.js';
 import { syncAllProjections, buildStartupSyncLog } from './progress-log/lifecycle.js';
 import { createRetryScheduler } from './review/retry-dispatch.js';
 import { registerStaticAssets, resolveClientDir } from './static-assets.js';
@@ -193,6 +194,22 @@ export async function createServer(options: CreateServerOptions = {}): Promise<F
     const reconciled = reconcileStaleReservations(authDb);
     if (reconciled.reservations > 0 || reconciled.resources > 0) {
       server.log.info(reconciled, 'Reconciled stale workspace reservation owners at startup');
+    }
+    // F5 remediation slice 2 (finding 1, P1): reconcile STRANDED worker
+    // correction handoffs at startup (the server-entry contract: stranded
+    // durable work is reconciled before the server is returned). A
+    // dispatched handoff whose run has a NEWER proposal was applied
+    // through another path before the crash: it is recorded completed,
+    // bound to the newer proposal — NEVER auto re-dispatched. Any other
+    // dispatched row keeps its barrier (the explicit cancellation — the
+    // /worker/correction/cancel route or the run-cancel boundary — is the
+    // recovery). AWAITED-synchronously before the server is returned.
+    const handoffReconciliation = reconcileWorkerHandoffsOnStartup(authDb, { actor: 'system' });
+    if (handoffReconciliation.reconciled > 0) {
+      server.log.info(
+        handoffReconciliation,
+        'Reconciled stranded worker correction handoffs at startup (never re-dispatched)',
+      );
     }
     // F5-5 slice 5: the LIFECYCLE-MANAGED bounded retention cleanup. At
     // startup it reconciles pending intents from a previous lifetime (a

@@ -34,6 +34,7 @@ import { invocationUsageMigration } from './migrations-invocation-usage.js';
 import { projectRetentionMigration } from './migrations-project-retention.js';
 import { retentionCleanupIntentsMigration } from './migrations-retention-cleanup-intents.js';
 import { retentionContentClaimsMigration } from './migrations-retention-content-claims.js';
+import { workerHandoffsMigration } from './migrations-worker-handoffs.js';
 import { reviewDispatchRecoveryMigration } from './migrations-review-dispatch-recovery.js';
 import { reviewDispatchBridgeIntentMigration } from './migrations-review-dispatch-bridge-intent.js';
 import { reviewCompletionSnapshotMigration } from './migrations-review-completion-snapshot.js';
@@ -87,4 +88,5 @@ export const allMigrations: readonly Migration[] = [
   projectRetentionMigration,
   retentionCleanupIntentsMigration,
   retentionContentClaimsMigration,
+  workerHandoffsMigration,
 ];

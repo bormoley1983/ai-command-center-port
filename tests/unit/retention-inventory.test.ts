@@ -15,7 +15,12 @@ import { openDatabase } from '../../src/server/db/database.js';
 import { runMigrations } from '../../src/server/db/migrations.js';
 import { allMigrations } from '../../src/server/db/migrations-baseline.js';
 
-/** ADR 0010 §2 — the verified 34-table inventory at head 50c2505. */
+/**
+ * ADR 0010 §2 — the verified 34-table inventory at head 50c2505, plus the
+ * worker_handoffs table added by migration v31 (F5 remediation slice 2 —
+ * the worker correction handoff record; no retention category of its own,
+ * it is schema inventory only).
+ */
 const EXPECTED_TABLES = [
   'accounts',
   'app_meta',
@@ -51,6 +56,7 @@ const EXPECTED_TABLES = [
   'schema_migrations',
   'sessions',
   'verification_resources',
+  'worker_handoffs',
 ];
 
 let app: AppDatabase;
@@ -74,15 +80,15 @@ function tableNames(): string[] {
 }
 
 describe('retention contract — pinned schema inventory (ADR 0010 §2)', () => {
-  it('creates exactly the 34 inventoried tables — no more, no less', () => {
+  it('creates exactly the 35 inventoried tables — no more, no less', () => {
     expect(tableNames()).toEqual([...EXPECTED_TABLES].sort());
   });
 
-  it('tracks the schema marker at version 30 (the verified head)', () => {
+  it('tracks the schema marker at version 31 (the verified head)', () => {
     const meta = app.statement("SELECT value FROM app_meta WHERE key = 'schema_version'").get() as {
       value: string;
     };
-    expect(meta.value).toBe('30');
+    expect(meta.value).toBe('31');
   });
 
   it('enforces foreign keys per connection (the reference-counted deletion boundary)', () => {
