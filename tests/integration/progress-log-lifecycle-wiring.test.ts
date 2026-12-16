@@ -15,7 +15,15 @@
  * @vitest-environment node
  */
 import { describe, expect, it, beforeEach, afterEach, vi } from 'vitest';
-import { mkdtempSync, rmSync, realpathSync, existsSync, mkdirSync, readFileSync } from 'node:fs';
+import {
+  mkdtempSync,
+  rmSync,
+  realpathSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { openDatabase } from '../../src/server/db/database.js';
@@ -24,6 +32,9 @@ import { allMigrations } from '../../src/server/db/migrations-baseline.js';
 import { withWriteTransaction } from '../../src/server/db/transaction.js';
 import { appendEvent } from '../../src/server/board/events.js';
 import { createRun } from '../../src/server/runs/store.js';
+import { createCard } from '../../src/server/board/cards.js';
+import { logger } from '../../src/server/logger.js';
+import type { StartupSyncLog } from '../../src/server/progress-log/lifecycle.js';
 // Importing the lifecycle module registers the post-commit sync handler.
 import '../../src/server/progress-log/lifecycle.js';
 
@@ -142,5 +153,80 @@ describe('event-driven projection sync via a production mutation entry point', (
     expect(lines.filter((l) => l.kind === 'task_event' && l.summary === 'run.created').length).toBe(
       2,
     );
+  });
+
+  it('projects card.created for projects with NO runs; scoped per project; sanitized', async () => {
+    const rootA = join(dir, 'a');
+    mkdirSync(rootA);
+    const rootB = join(dir, 'b');
+    mkdirSync(rootB);
+    const projA = seedProject(rootA);
+    const projB = seedProject(rootB);
+    // Neither project has any runs — the card events are project-scoped only.
+    const secret = '***';
+    createCard(db, { projectId: projA, title: `A ${secret}` }, { actor: 'test' });
+    createCard(db, { projectId: projB, title: 'B card' }, { actor: 'test' });
+    await waitFor(
+      () =>
+        existsSync(join(rootA, '.ai-progress.log')) && existsSync(join(rootB, '.ai-progress.log')),
+    );
+    const linesA = logLines(rootA);
+    const linesB = logLines(rootB);
+    // Each project's log carries exactly its OWN card.created (no cross-leak).
+    expect(
+      linesA.filter((l) => l.kind === 'task_event' && l.summary === 'card.created').length,
+    ).toBe(1);
+    expect(
+      linesB.filter((l) => l.kind === 'task_event' && l.summary === 'card.created').length,
+    ).toBe(1);
+    // Sanitized payloads stay excluded (the secret in A's title is not projected).
+    expect(JSON.stringify(linesA)).not.toContain(secret);
+    expect(JSON.stringify(linesB)).not.toContain(secret);
+  });
+
+  it('producer-driven publication failure AND exclusion refusal reach the reporting boundary (nonfatal, no paths/payloads)', async () => {
+    const warnSpy = vi.spyOn(logger, 'warn');
+    try {
+      // Case 1: a typed publication failure (missing root).
+      const missingRoot = join(dir, 'missing');
+      const projA = seedProject(missingRoot);
+      const cardA = seedCard(projA);
+      createRun(db, { cardId: cardA, projectId: projA, goal: 'x' }, { actor: 'test' });
+      await waitFor(() => warnSpy.mock.calls.length > 0);
+      const payload1 = warnSpy.mock.calls[0][0] as StartupSyncLog;
+      expect(payload1.shouldWarn).toBe(true);
+      expect(payload1.failed).toBe(1);
+      expect(payload1.projects[0].projectId).toBe(projA);
+      expect(payload1.projects[0].publishError).toBe('root-not-found');
+      const serialized1 = JSON.stringify(warnSpy.mock.calls[0]);
+      expect(serialized1).not.toContain(missingRoot); // no host path
+      expect(serialized1).not.toContain('logPath');
+      // The committed mutation is NOT altered by the sync failure.
+      const runsA = db
+        .statement('SELECT COUNT(*) AS c FROM runs WHERE project_id = ?')
+        .get(projA) as { c: number };
+      expect(runsA.c).toBe(1);
+
+      // Case 2: exclusion REFUSAL (linked-worktree .git) with a successful publication.
+      warnSpy.mockClear();
+      const rootB = join(dir, 'b');
+      mkdirSync(rootB);
+      writeFileSync(join(rootB, '.git'), 'gitdir: /elsewhere/worktrees/x\n'); // .git FILE
+      const projB = seedProject(rootB);
+      const cardB = seedCard(projB);
+      createRun(db, { cardId: cardB, projectId: projB, goal: 'y' }, { actor: 'test' });
+      await waitFor(() => warnSpy.mock.calls.length > 0);
+      const payload2 = warnSpy.mock.calls[0][0] as StartupSyncLog;
+      expect(payload2.shouldWarn).toBe(true);
+      expect(payload2.succeeded).toBe(1); // publication succeeded ...
+      expect(payload2.failed).toBe(0);
+      expect(payload2.projects[0].exclusionStatus).toBe('refused'); // ... but the exclusion was refused
+      expect(payload2.projects[0].exclusionReason).toBe('linked-worktree');
+      const serialized2 = JSON.stringify(warnSpy.mock.calls[0]);
+      expect(serialized2).not.toContain(rootB); // no host path
+      expect(serialized2).not.toContain('logPath');
+    } finally {
+      warnSpy.mockRestore();
+    }
   });
 });

@@ -158,6 +158,29 @@ and recoverable; database history remains authoritative.
    Gates after remediation: typecheck 0; lint 0; format clean; build OK;
    coverage all 133 production modules ≥90% line+branch (2081 passed |
    1 skipped, 105/105 files); e2e 60/60 x 3 engines.
+   ROUND-2 REMEDIATION (request 8c4caa6b, 1×P1 + 1×P2 — resolved):
+   (P1 projection missed card-scoped task events) buildProgressLog now ALSO
+   projects project/card-scoped TASK events with a NULL run id
+   (`projectScopedTaskEventsForProject`): allowlisted task events whose
+   payload.projectId is the project or whose payload.cardId belongs to one of
+   the project's cards — so the normal card-creation producer's card.created
+   (emitted without a runId) appears in the refreshed log, including for a
+   project with no runs. Sanitization is identical (allowlisted summaries
+   only; payloads never copied). Test: two projects with NO runs each get
+   their own card.created in their own log (no cross-leak) and the secret in
+   a card title stays excluded.
+   (P2 event-driven outcomes were silent) the post-commit handler now reports
+   the resolved SyncReport at the production boundary via the shared logger,
+   reusing `buildStartupSyncLog` (the SAME stable project IDs + status codes
+   as startup; no payloads, no host paths) and warns on publication failures
+   or exclusion refusals; unexpected sync failures surface a stable
+   `event-sync-unexpected` code. Tests assert a producer-driven failed
+   publication (root-not-found) AND an exclusion refusal (linked-worktree,
+   with successful publication) reach the boundary without altering the
+   committed mutation and without disclosing paths/payloads.
+   Gates after round-2 remediation: typecheck 0; lint 0; format clean; build
+   OK; coverage all 133 production modules ≥90% line+branch (2083 passed |
+   1 skipped, 105/105 files); e2e 60/60 x 3 engines.
 4. **Acceptance, platform evidence and independent review** — PENDING.
 
 ## Slice 1 — prerequisites verified (inspection record)

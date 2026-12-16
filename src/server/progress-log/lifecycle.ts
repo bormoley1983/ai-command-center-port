@@ -22,6 +22,7 @@ import { ensureGitExclude } from './exclude.js';
 import { ProgressLogError, LOG_FILE_NAME } from './types.js';
 import type { SafeWriteOptions } from './safe-write.js';
 import { onEventsCommitted } from '../db/transaction.js';
+import { logger } from '../logger.js';
 
 /** A lifecycle event as returned by appendEvent (or a raw equivalent). */
 export interface LifecycleEventInput {
@@ -221,7 +222,22 @@ export function buildStartupSyncLog(report: SyncReport): StartupSyncLog {
 // recoverable (the next event or the startup sweep rebuilds from the database;
 // the log is a projection, never authority).
 onEventsCommitted((app, events) => {
-  void syncProjectionAfterEvents(app, events).catch(() => {
-    // Isolated bookkeeping failure — the database remains authoritative.
-  });
+  void syncProjectionAfterEvents(app, events)
+    .then((report) => {
+      // Report the event-driven outcome at the production boundary using the
+      // SAME stable project IDs + status codes as the startup sweep (no
+      // payloads, no host paths). Nonfatal — bookkeeping never breaks the
+      // committed mutation; the database remains authoritative.
+      const log = buildStartupSyncLog(report);
+      if (log.shouldWarn) {
+        logger.warn(log, 'Progress-log event-driven sync reported failures or exclusion refusals');
+      }
+    })
+    .catch(() => {
+      // Surface unexpected sync failures with a stable code (no paths/payloads).
+      logger.warn(
+        { code: 'event-sync-unexpected' },
+        'Progress-log event-driven sync failed unexpectedly',
+      );
+    });
 });

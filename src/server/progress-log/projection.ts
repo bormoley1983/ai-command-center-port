@@ -138,6 +138,45 @@ function retentionEventsForProject(db: AppDatabase, projectId: number): EventRow
 }
 
 /**
+ * Project-scoped TASK events with a NULL run id (card.created, card.updated,
+ * attempt.*, etc.) — the authoritative project/card scope: events whose
+ * payload.projectId is this project, or whose payload.cardId belongs to one of
+ * this project's cards. Sanitization is identical to the run-scoped path (only
+ * allowlisted summaries are projected; payloads are never copied).
+ */
+function projectScopedTaskEventsForProject(db: AppDatabase, projectId: number): EventRow[] {
+  const cardRows = db.statement('SELECT id FROM cards WHERE project_id = ?').all(projectId) as {
+    id: number;
+  }[];
+  const cardIds = new Set(cardRows.map((c) => c.id));
+  const taskTypes = [...TASK_EVENT_TYPES];
+  const placeholders = taskTypes.map(() => '?').join(',');
+  const rows = db
+    .statement(
+      `SELECT seq, type, occurred_at, payload, run_id FROM events WHERE run_id IS NULL AND type IN (${placeholders}) ORDER BY seq`,
+    )
+    .all(...taskTypes) as EventRow[];
+  return rows.filter((row) => {
+    try {
+      const parsed: unknown = JSON.parse(row.payload);
+      if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        return false;
+      }
+      const fields = parsed as { projectId?: unknown; cardId?: unknown };
+      if (typeof fields.projectId === 'number' && fields.projectId === projectId) {
+        return true;
+      }
+      if (typeof fields.cardId === 'number' && cardIds.has(fields.cardId)) {
+        return true;
+      }
+      return false;
+    } catch {
+      return false;
+    }
+  });
+}
+
+/**
  * Build the projection content (header + allowlist entries) from the
  * authoritative database state. Pure read — no filesystem access.
  */
@@ -165,10 +204,13 @@ export function buildProgressLog(db: AppDatabase, projectId: number): BuildProgr
           .all(...runIds) as EventRow[])
       : [];
   const retentionRows = retentionEventsForProject(db, projectId);
+  // Project-scoped TASK events with a NULL run id (card.created, attempt.*,
+  // etc.) — the authoritative project/card scope (round-2 P1).
+  const taskRows = projectScopedTaskEventsForProject(db, projectId);
 
   const entries: ProgressLogEntry[] = [];
   let seq = 0;
-  const allEvents = [...eventRows, ...retentionRows].sort((a, b) => a.seq - b.seq);
+  const allEvents = [...eventRows, ...taskRows, ...retentionRows].sort((a, b) => a.seq - b.seq);
   for (const row of allEvents) {
     const kind = kindFor(row.type);
     if (kind === null) {
