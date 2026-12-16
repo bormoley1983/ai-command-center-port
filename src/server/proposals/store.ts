@@ -383,6 +383,15 @@ export function assembleProposal(
     planRevisionId?: number;
     snapshotOperationId?: string;
     analysisResult?: unknown;
+    /**
+     * F5 remediation slice 2, round 1 (P1-1): EXPLICIT intent selection —
+     * the worker correction handoff assembles EXACTLY the intents it
+     * recorded (the corrected patch), never an unrelated pending sweep.
+     * Every requested id is validated (exists, belongs to this run, is a
+     * file operation of THIS plan revision, unconsumed) — fail closed.
+     * Undefined = the default pending-intent sweep (unchanged behavior).
+     */
+    operationIds?: string[];
   },
   deps: ProposalDeps = {},
 ): ProposalRecord {
@@ -452,10 +461,41 @@ export function assembleProposal(
     // F4 review #9 (P2): ONLY the intents authorized by THIS proposal's
     // plan revision — a fix cycle never mixes in intents a different
     // (older/superseded) revision authorized.
-    const operations = listOperations(app, { runId: input.runId, status: 'intent' }).filter(
+    let operations = listOperations(app, { runId: input.runId, status: 'intent' }).filter(
       (operation) =>
         FILE_OPERATION_KINDS.has(operation.kind) && operation.planRevisionId === planRevisionId,
     );
+    // F5 remediation slice 2, round 1 (P1-1): the explicit intent
+    // selection — every requested id is validated against the run, the
+    // plan revision and the consumption state; an invalid selection fails
+    // closed (never silently drops or mixes intents).
+    if (input.operationIds !== undefined) {
+      const requested = new Set(input.operationIds);
+      for (const operationId of input.operationIds) {
+        const row = app
+          .statement<{ run_id: number; kind: string; plan_revision_id: number | null }>(
+            'SELECT run_id, kind, plan_revision_id FROM operations WHERE id = ?',
+          )
+          .get(operationId);
+        if (row?.run_id !== input.runId) {
+          throw invalidProposalError(
+            `operation ${operationId} does not belong to run ${String(input.runId)}`,
+          );
+        }
+        if (!FILE_OPERATION_KINDS.has(row.kind) || row.plan_revision_id !== planRevisionId) {
+          throw invalidProposalError(
+            `operation ${operationId} is not a file operation of plan revision ${String(planRevisionId)}`,
+          );
+        }
+        const consumed = app
+          .statement('SELECT 1 AS one FROM proposal_operations WHERE operation_id = ?')
+          .get(operationId);
+        if (consumed !== undefined) {
+          throw invalidProposalError(`operation ${operationId} is already consumed by a proposal`);
+        }
+      }
+      operations = operations.filter((operation) => requested.has(operation.id));
+    }
     const entries: Array<{
       operationId: string;
       relPath: string;

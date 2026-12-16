@@ -447,3 +447,77 @@ worker-correction-response, retention routes/lifecycle + metrics suites
 plus the full gate; request independent review against the new SHA.
 (The reviewer ran no suites and edited no project files; the verdict is
 in the mailbox + journal.)
+
+### Remediation round 1 — implemented (request `9fceff8d` findings)
+
+**Status: implemented; independent re-review pending.** All four findings +
+the usage follow-up are addressed (ADR 0012 amendment + ADR 0010 amendment
+record the contract changes):
+
+- **P1-1 (patch corrections travel through the proposal machinery):** the
+  correction response contract is schema version 2 — an optional `operations`
+  array (`file_create`/`file_edit`/`file_delete`; content corrections only —
+  a move is structural and refused). Every relPath is machine-validated
+  against the APPROVED SCOPE (the bound proposal's recorded paths + the
+  frozen plan's change paths + move destinations) — out-of-scope output is
+  refused (`out_of_scope_output`, nothing recorded). A patch-bearing
+  candidate MUST carry corrected operations (a prose-only response would
+  drop the patch → `invalid_output`); an analysis-only candidate MUST NOT
+  add file operations. The corrected intents/content are recorded through
+  the production machinery (`recordOperationIntent`/`recordOperationPaths`/
+  `storeProposedContent` — workspace bytes UNTOUCHED) and assembled EXACTLY
+  via the assembler's new explicit `operationIds` selection (validated:
+  exists / belongs to the run / file operation of THIS plan revision /
+  unconsumed — fail closed). Bounds: ≤50 ops, ≤256 KiB content each, ≤2 MiB
+  total, safe relative paths.
+- **P1-2 (plan/execution-epoch binding):** the claim PINS the run's
+  `stateVersion` + the current approved (frozen) plan revision (migration
+  v32 columns); the pre-transmission AND the transactional finalize rechecks
+  compare against the pins (`stale_epoch`/`plan_drifted`, BOTH boundaries —
+  regressions: a replan cycle during the probe → stale_epoch; a new frozen
+  revision during the probe → plan_drifted; the same two DURING the call →
+  the finalize fails closed). The context delivers the PINNED current
+  approved plan; the corrected intents are recorded under the pinned
+  revision; the submission assembles under the latest frozen revision (the
+  pin equates them at completion).
+- **P2-3 (restart never fabricates a completion):**
+  `reconcileWorkerHandoffsOnStartup` no longer completes a stranded handoff
+  from unrelated proposal activity — every dispatched row keeps its barrier;
+  the explicit cancellation is the only recovery; a restart never silently
+  re-dispatches. The startup hook recognizes + counts stranded rows.
+  Regression: a pre-send claim + an INDEPENDENT proposal submission → the
+  row stays dispatched (no result-proposal claim), no re-dispatch, the
+  cancellation recovers (the old test pinned the false attribution —
+  rewritten).
+- **P2-4 (retention coverage):** `worker_handoffs` + `worker_handoff_usage`
+  join the ADR 0010 contract — terminal rows are deletable with the
+  project's terminal history (preview counts + deletion rules); dispatched
+  rows are PRESERVED (their runs are protected from eligibility — the
+  `protectedRunNotExists` worker_handoffs clause).
+- **Usage follow-up:** worker usage IS persisted (migration v32
+  `worker_handoff_usage`; the finalize persists the provider's usage verdict
+  atomically with the completion — statuses recorded/missing/invalid; the
+  absence of a row is the legacy `missing` verdict). Regressions: observed
+  (recorded + tokens), missing, invalid-cost. The METRICS inclusion of
+  non-reviewer (planning + worker handoff) usage is tracked with an OWNER +
+  ACCEPTANCE DISPOSITION before final F5: owner = TechLead (the M0-10
+  metrics model is reviewer-invocation-centric — token aggregation/model
+  filters/phase timing key off reviewer invocations); acceptance = the final
+  full-head F5 verdict must either include worker (and planning) usage in
+  the metrics projection or record an explicit accepted-gap disposition.
+  The service-level usage-persistence regressions are the testable part
+  landed now.
+- **Contract/test surface:** the worker system prompt teaches the v2
+  contract (operations + scope rules); the integrated HTTP test covers the
+  reviewer's required scenario (patch-bearing input → corrected non-empty
+  immutable output → separate review of its ACTUAL corrected diff/digest);
+  the parser unit suite covers every operations rejection branch; the
+  `privateDataDir` test-injection pass-through (handoff deps + route opts)
+  isolates the corrected-content recording in the in-memory test
+  databases.
+
+Evidence (this worktree): the worker suites (service + route + parser) +
+retention + metrics suites green; `npm run test:coverage` — **all 139
+production modules meet the 90% lines/branches thresholds**
+(correction-handoff 90.3% branches / 95.4% statements; correction-response
+100%/100%). Next: independent re-review at the new SHA.

@@ -149,6 +149,23 @@ export function deleteProjectRetentionHistory(
       `DELETE FROM reviewer_invocations WHERE run_id IN (${ids}) AND status NOT IN (${unresolvedInv})`,
       [...eligible, ...UNRESOLVED_INVOCATION_STATUSES],
     );
+    // F5 remediation slice 2, round 1 (P2-4): the worker handoff usage
+    // rows of TERMINAL handoffs first (FK -> handoffs), then the terminal
+    // handoffs themselves. Dispatched handoffs hold the single-active
+    // barrier and are PRESERVED — their runs are protected from
+    // eligibility by protectedRunNotExists, so a dispatched handoff's
+    // evidence never dies with the project history before settlement or
+    // the explicit cancellation (ADR 0010 §4 as amended by ADR 0012).
+    runDelete(
+      'worker_handoff_usage',
+      `DELETE FROM worker_handoff_usage WHERE handoff_id IN (SELECT id FROM worker_handoffs WHERE run_id IN (${ids}) AND status IN ('completed', 'failed', 'cancelled'))`,
+      eligible,
+    );
+    runDelete(
+      'worker_handoffs',
+      `DELETE FROM worker_handoffs WHERE run_id IN (${ids}) AND status IN ('completed', 'failed', 'cancelled')`,
+      eligible,
+    );
     runDelete(
       'retry_schedules',
       `DELETE FROM reviewer_retry_schedule WHERE run_id IN (${ids}) AND status NOT IN (${unresolvedSched})`,

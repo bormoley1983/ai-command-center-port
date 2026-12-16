@@ -11,7 +11,7 @@
  * claim-then-apply ledger replay) over the production service.
  */
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -45,7 +45,16 @@ import {
 } from '../../src/server/runs/store.js';
 import type { PlanRevisionInput } from '../../src/server/runs/plan-schema.js';
 import { submitRunProposal } from '../../src/server/commands/orchestration.js';
-import { transitionProposal } from '../../src/server/proposals/store.js';
+import {
+  listProposalOperations,
+  listReviews,
+  transitionProposal,
+} from '../../src/server/proposals/store.js';
+import {
+  recordOperationIntent,
+  recordOperationPaths,
+} from '../../src/server/workspace/operations.js';
+import { storeProposedContent } from '../../src/server/workspace/content-store.js';
 import {
   claimReviewerInvocation,
   completeReviewerInvocation,
@@ -79,6 +88,7 @@ const DEPS = {
 beforeEach(() => {
   app = openDatabase({ path: ':memory:' });
   runMigrations(app, allMigrations);
+  settingsSaveCount = 0;
   sandboxRoot = mkdtempSync(join(tmpdir(), 'acc-worker-handoff-routes-'));
   projectId = Number(
     app
@@ -150,7 +160,13 @@ async function buildServer(): Promise<FastifyInstance> {
   // The monotonic test clock is injected so the handoff's proposal
   // submissions carry strictly increasing timestamps (deterministic
   // proposal ordering — the same rationale as the DEPS clock).
-  await server.register(runRoutes, { db: app, now: DEPS.now });
+  await server.register(runRoutes, {
+    db: app,
+    now: DEPS.now,
+    // The in-memory test database has no persistent private directory —
+    // the corrected-content recording isolates the sandbox.
+    privateDataDir: join(sandboxRoot, 'route-private'),
+  });
   await server.ready();
   return server;
 }
@@ -176,6 +192,12 @@ async function signIn(server: FastifyInstance): Promise<Jar> {
   return jar;
 }
 
+// The settings revision tracker: tests that save settings more than once
+// (the patch-bearing handoff test saves for the handoff fake AND the
+// review fake) must present the CURRENT revision (the PUT is
+// compare-and-swap).
+let settingsSaveCount = 0;
+
 async function saveSettings(server: FastifyInstance, jar: Jar, endpoint: string): Promise<void> {
   const res = await server.inject({
     method: 'PUT',
@@ -186,7 +208,7 @@ async function saveSettings(server: FastifyInstance, jar: Jar, endpoint: string)
       models: [{ alias: 'fake-local', classification: 'local', operatorConfirmedLocal: true }],
       roleOverrides: {},
       reviewerAlternatives: [],
-      expectedRevision: 0,
+      expectedRevision: settingsSaveCount,
     },
     headers: headersWith(jar, {
       'x-csrf-token': jar.get(CSRF_COOKIE_NAME) ?? '',
@@ -196,6 +218,7 @@ async function saveSettings(server: FastifyInstance, jar: Jar, endpoint: string)
   if (res.statusCode !== 200) {
     throw new Error(`test settings save failed: ${res.statusCode} ${res.body}`);
   }
+  settingsSaveCount += 1;
 }
 
 function basePlan(): PlanRevisionInput {
@@ -296,6 +319,110 @@ function seedFixCycleWindow(): { proposalId: string; proposalDigest: string } {
 
 let runId: number;
 
+/**
+ * The PATCH-BEARING fix-cycle window: a real file-operation intent with
+ * recorded content identities (the production shape), a patch-carrying
+ * proposal, then the VERIFIED changes_requested review + the run back to
+ * `executing` (the same production store chain as the analysis-only
+ * fixture).
+ */
+function seedPatchFixCycleWindow(): { proposalId: string; proposalDigest: string } {
+  let run = createRun(app, { cardId, projectId, goal: 'feature' }, DEPS);
+  run = transitionRun(
+    app,
+    run.id,
+    { to: 'planning', expectedStateVersion: run.stateVersion },
+    DEPS,
+  );
+  const revision = savePlanRevision(app, { runId: run.id, plan: basePlan() }, DEPS);
+  freezePlanRevision(app, run.id, revision.revision, DEPS);
+  run = transitionRun(
+    app,
+    run.id,
+    { to: 'awaiting_plan_approval', expectedStateVersion: run.stateVersion },
+    DEPS,
+  );
+  run = transitionRun(
+    app,
+    run.id,
+    { to: 'executing', expectedStateVersion: run.stateVersion },
+    DEPS,
+  );
+  const intent = recordOperationIntent(app, {
+    kind: 'file_create',
+    runId: run.id,
+    projectId,
+    planRevisionId: revision.id,
+  });
+  const stored = storeProposedContent(app, '// original bytes\nexport const value = 1;\n', {
+    privateDataDir: join(sandboxRoot, 'route-private'),
+  });
+  recordOperationPaths(
+    app,
+    intent.id,
+    [
+      {
+        relPath: 'src/x.ts',
+        beforeIdentity: { kind: 'absent' },
+        afterIdentity: {
+          kind: 'file',
+          digest: stored.digest,
+          size: stored.size,
+          mode: 0o644,
+          executable: false,
+        },
+      },
+    ],
+    { privateDataDir: join(sandboxRoot, 'route-private') },
+  );
+  const proposal = submitRunProposal(app, run.id, {}, DEPS).proposal;
+  runId = run.id;
+  transitionProposal(app, proposal.id, { to: 'under_review' }, DEPS);
+  const invocation = claimReviewerInvocation(
+    app,
+    {
+      runId: run.id,
+      proposalId: proposal.id,
+      proposalDigest: proposal.proposalDigest,
+      planRevisionId: proposal.planRevisionId,
+      role: 'reviewer',
+      routeAlias: 'fake-local',
+      routeModel: 'fake-model',
+      routeClassification: 'local',
+      operatorConfirmedLocal: true,
+      settingsRevision: 0,
+      serviceInstance: 'test-instance',
+    },
+    DEPS,
+  );
+  completeReviewerInvocation(
+    app,
+    invocation.id,
+    { result: JSON.stringify({ outcome: 'changes_requested' }) },
+    DEPS,
+  );
+  recordVerifiedReview(
+    app,
+    {
+      proposalId: proposal.id,
+      invocationId: invocation.id,
+      outcome: 'changes_requested',
+      findings: [{ severity: 'warning', message: 'naming could mislead' }],
+      observedCheckIds: [],
+    },
+    DEPS,
+  );
+  transitionProposal(app, proposal.id, { to: 'changes_requested' }, DEPS);
+  const reviewing = getRun(app, run.id)!;
+  transitionRun(
+    app,
+    run.id,
+    { to: 'executing', expectedStateVersion: reviewing.stateVersion, reason: 'fix cycle' },
+    DEPS,
+  );
+  return { proposalId: proposal.id, proposalDigest: proposal.proposalDigest };
+}
+
 function correctionResponse(): string {
   return JSON.stringify({
     schemaVersion: WORKER_CORRECTION_SCHEMA_VERSION,
@@ -373,6 +500,87 @@ describe('POST /api/v1/runs/:id/worker/correction — the production wiring', ()
     const detailBody = detail.json() as { run: { state: string }; workerHandoff: unknown };
     expect(detailBody.run.state).toBe('reviewing');
     expect(detailBody.workerHandoff).toBeUndefined();
+  });
+
+  it('PATCH-BEARING input: the corrected operations submit the corrected immutable revision + a SEPARATE review of its actual corrected diff/digest', async () => {
+    // P1-1 (round 1) — the reviewer's required integrated HTTP test: a
+    // patch-bearing candidate, a corrected non-empty immutable output,
+    // and a separate review of its ACTUAL corrected diff/digest.
+    await makeAccount();
+    const server = await buildServer();
+    const jar = await signIn(server);
+    const correctedContent = '// corrected bytes\nexport const value = 42;\n';
+    const handoffFake = await startLitellmFake({
+      responseText: JSON.stringify({
+        schemaVersion: WORKER_CORRECTION_SCHEMA_VERSION,
+        analysisResult: { summary: 'corrected', corrections: ['fixed the value'] },
+        operations: [{ kind: 'file_edit', relPath: 'src/x.ts', content: correctedContent }],
+      }),
+    });
+    liveFakes.push(handoffFake);
+    await saveSettings(server, jar, handoffFake.url);
+    const candidate = seedPatchFixCycleWindow();
+
+    const res = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/worker/correction`,
+      payload: {},
+      headers: postHeaders(jar, randomUUID()),
+    });
+    expect(res.statusCode).toBe(200);
+    const body = res.json() as {
+      status: string;
+      applied: boolean;
+      resultProposal: { id: string; digest: string };
+    };
+    expect(body.status).toBe('completed');
+    expect(body.applied).toBe(true);
+    expect(body.resultProposal.id).not.toBe(candidate.proposalId);
+    expect(body.resultProposal.digest).not.toBe(candidate.proposalDigest);
+
+    // The fresh revision carries the CORRECTED immutable content (the
+    // content store digest) — a non-empty corrected patch, not a
+    // dropped one.
+    const freshOperations = listProposalOperations(app, body.resultProposal.id);
+    expect(freshOperations.length).toBeGreaterThan(0);
+    const correctedRow = freshOperations.find((operation) => operation.relPath === 'src/x.ts');
+    expect(correctedRow).toBeDefined();
+    expect(JSON.parse(correctedRow?.proposedIdentity ?? 'null')).toMatchObject({
+      kind: 'file',
+      digest: createHash('sha256').update(correctedContent).digest('hex'),
+    });
+
+    // The SEPARATE review of that revision: a new reviewer invocation
+    // bound to the CORRECTED proposal (its actual corrected diff/digest)
+    // — the existing verified dispatch path (plan F5-2).
+    const reviewFake = await startLitellmFake({
+      responseText: JSON.stringify({
+        schemaVersion: 1,
+        outcome: 'approved',
+        findings: [],
+        observedCheckIds: [],
+      }),
+    });
+    liveFakes.push(reviewFake);
+    await saveSettings(server, jar, reviewFake.url);
+    const reviewRes = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/review`,
+      payload: {},
+      headers: postHeaders(jar, randomUUID()),
+    });
+    expect(reviewRes.statusCode).toBe(200);
+    const reviewBody = reviewRes.json() as {
+      status: string;
+      reviewId: string;
+      run?: { state: string };
+    };
+    expect(reviewBody.status).toBe('completed');
+    expect(reviewBody.reviewId).toBeDefined();
+    expect(reviewBody.run?.state).toBe('awaiting_acceptance');
+    const reviews = listReviews(app, body.resultProposal.id);
+    expect(reviews.at(-1)?.outcome).toBe('approved');
+    expect(reviews.at(-1)?.verified).toBe(true);
   });
 
   it('404s an unknown run before anything else', async () => {

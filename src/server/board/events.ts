@@ -101,7 +101,6 @@ export const EVENT_TYPES: Readonly<Record<string, number>> = Object.freeze({
   'worker.handoff.completed': 1,
   'worker.handoff.failed': 1,
   'worker.handoff.cancelled': 1,
-  'worker.handoff.reconciled': 1,
 });
 
 export type EventType = keyof typeof EVENT_TYPES;

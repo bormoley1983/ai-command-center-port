@@ -86,10 +86,18 @@ correction handoff (`src/server/worker/correction-handoff.ts`, migration v31,
   retry may spend provider quota twice but can never duplicate state. The
   reviewer invocation's uncertain/abandon machinery remains the richer
   precedent for calls with external effects.
-- Usage consumption is NOT persisted for handoffs in this slice: the
-  `invocation_usage` registry is reviewer_invocations-specific (FK);
-  extending usage recording to handoffs needs a migration + decision
-  (recorded as a follow-up in the M0-06 evidence).
+- Usage consumption IS persisted for handoffs (round-1 amendment — the
+  bullet above originally deferred it; the review (9fceff8d) held the
+  reviewer-specific FK as an explanation, not approval to omit worker
+  usage): migration v32 adds `worker_handoff_usage` (the invocation_usage
+  pattern for handoff invocations); the finalize persists the provider's
+  usage verdict atomically with the completion (`persistObservedWorkerUsage`
+  — statuses recorded/missing/invalid; the absence of a row is the legacy
+  `missing` verdict — unknown, never zero-as-fact). The METRICS inclusion
+  of non-reviewer (planning + worker handoff) usage is tracked with an
+  owner + acceptance disposition before final F5 (the metrics model is
+  reviewer-invocation-centric — M0-10; see the M0-06 evidence + the task
+  record).
 - The handoff is operator-triggered (no UI control yet); the UI trigger is
   recorded as a follow-up in the M0-06 evidence. The route surface + the
   production service wiring are the slice's deliverable.
@@ -99,3 +107,75 @@ correction handoff (`src/server/worker/correction-handoff.ts`, migration v31,
   fix-cycle context uses the `(created_at, id)` order; under a pathological
   tie the two could disagree — the handoff then fails closed (stale
   candidate), never applying the wrong revision.
+
+---
+
+## Amendment — review round 1 (request `9fceff8d`, REVIEW_FAILED at `0f9c98e`)
+
+The independent full-scope Tech Lead review returned REVIEW_FAILED with 2×P1,
+2×P2 + follow-ups. This amendment records the contract changes implemented in
+the remediation (task record `docs/dev/f5-remediation.md`, slice-2 round-1
+section):
+
+1. **P1-1 — corrected intents travel through the proposal machinery.** The
+   correction response contract is now schema version 2: an optional
+   `operations` array (`file_create`/`file_edit`/`file_delete` — content
+   corrections only; a move is structural and refused — re-issue as
+   delete+create within scope). Every `relPath` is machine-validated against
+   the APPROVED SCOPE (the bound proposal's recorded paths + the frozen
+   plan's change paths + move destinations) — out-of-scope output is refused
+   (`out_of_scope_output`; nothing recorded). A patch-bearing candidate MUST
+   carry corrected operations (a prose-only response would drop the entire
+   patch — the assembler excludes the consumed intents → `invalid_output`);
+   an analysis-only candidate MUST NOT add file operations. The corrected
+   intents/content are recorded through the production operation/content
+   machinery (`recordOperationIntent`/`recordOperationPaths`/
+   `storeProposedContent` — the workspace bytes stay UNTOUCHED; the content
+   store holds the proposed bytes only) and assembled EXACTLY via the
+   assembler's new explicit `operationIds` selection (validated: exists,
+   belongs to the run, file operation of THIS plan revision, unconsumed —
+   fail closed). Bounds: ≤50 operations, ≤256 KiB content each, ≤2 MiB
+   total, ≤1000-char relPaths, safe relative paths only.
+2. **P1-2 — plan/execution-epoch binding.** The claim PINS the execution
+   version (the run's `stateVersion`) + the current approved (frozen) plan
+   revision (migration v32 columns). The pre-transmission AND the
+   transactional finalize rechecks compare against the pins — a
+   replan/reapproval while a probe or provider response is outstanding can
+   no longer transmit old-scope context or accept its result under a
+   different plan (`stale_epoch`/`plan_drifted`, both boundaries). The
+   context delivers the PINNED current approved plan (not a stale
+   proposal's revision); the corrected intents are recorded under the pinned
+   revision; the submission assembles under the latest frozen revision, which
+   the pin equates to the pinned one at completion.
+3. **P2-3 — restart never fabricates a completion.**
+   `reconcileWorkerHandoffsOnStartup` NO LONGER marks a stranded handoff
+   completed from unrelated proposal activity (a proposal from the separate
+   submission path is not evidence the worker returned). Every dispatched
+   row keeps its barrier; the explicit cancellation (the cancel route or the
+   run-cancel boundary) is the only recovery; a restart never silently
+   re-dispatches. The startup hook recognizes + counts stranded rows for the
+   log (the server-entry contract).
+4. **P2-4 — retention coverage.** `worker_handoffs` +
+   `worker_handoff_usage` join the ADR 0010 retention contract: terminal
+   handoff rows (completed/failed/cancelled) are deletable with the
+   project's terminal history (preview counts + deletion rules); DISPATCHED
+   handoffs are PRESERVED (they hold the barrier; their runs are protected
+   from eligibility by `protectedRunNotExists` — the model output, probe/
+   failure evidence and proposal links never die with the project history
+   before settlement or the explicit cancellation). See the ADR 0010
+   amendment.
+5. **Usage follow-up.** Worker usage persistence implemented (see the
+   amended bullet above). The metrics-inclusion owner + acceptance
+   disposition is tracked before final F5.
+6. **Lean failure semantics — conditionally accepted.** The reviewer found
+   the terminal `provider_settlement_uncertain` failure acceptable for a
+   tool-less call AS LONG AS the explicit retry's possible duplicate provider
+   spend is preserved (documented — the failure reason states it) and a
+   restart never silently retries (guaranteed — the barrier holds + no
+   auto-re-dispatch).
+
+The original contract (delivery through the permitted worker provider route,
+the fresh immutable proposal, the separate review, the barrier, the
+cancellation/stale gates) is UNCHANGED by this amendment — the round-1
+findings refined the correction CONTENT (P1-1), the plan binding (P1-2), the
+restart disposition (P2-3) and the retention/usage coverage (P2-4 + follow-up).

@@ -741,3 +741,26 @@ the test fails and the contract must be extended deliberately.
 - [x] Tracked F5-5 task record established with exit criteria
       (`docs/dev/f5-5-retention-deletion.md`).
 - [x] No deletion behavior made available.
+
+---
+
+## Amendment — worker correction handoff records (F5 remediation slice 2, round 1)
+
+The F5 remediation slice-2 worker correction handoff (ADR 0012) adds two
+tables — `worker_handoffs` (v31) + `worker_handoff_usage` (v32). They join
+the retention contract (§2 categories / §4 protection / §8.6 deletion):
+
+- **Terminal handoff rows** (`completed`/`failed`/`cancelled`) are deletable
+  with the project's terminal history: the preview counts them
+  (`worker_handoffs`, `worker_handoff_usage` categories) and the scoped
+  deletion removes them (usage rows first — FK → handoffs).
+- **Dispatched handoffs are PRESERVED** (the §4 recovery-protection
+  principle): a dispatched handoff holds the single-active barrier and its
+  rows carry the model output, probe/failure evidence and proposal links —
+  they never die with the project history before settlement or the explicit
+  cancellation. A run with a dispatched handoff is PROTECTED from retention
+  eligibility (`protectedRunNotExists` gains the worker_handoffs clause —
+  the same mechanism as the unresolved reviewer invocation).
+
+Regressions: the retention routes/lifecycle suites cover the authenticated
+deletion of the terminal rows + the dispatched-row protection.

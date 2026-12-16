@@ -170,6 +170,7 @@ export const protectedRunNotExists = (
 ): string =>
   `NOT EXISTS (SELECT 1 FROM reviewer_invocations i WHERE i.run_id = runs.id AND i.status IN (${unresolvedInvocation}))
    AND NOT EXISTS (SELECT 1 FROM reviewer_retry_schedule s WHERE s.run_id = runs.id AND s.status IN (${unresolvedSchedule}))
+   AND NOT EXISTS (SELECT 1 FROM worker_handoffs w WHERE w.run_id = runs.id AND w.status = 'dispatched')
    AND NOT EXISTS (SELECT 1 FROM flow_issues f WHERE f.run_id = runs.id AND f.status = 'open')
    AND NOT EXISTS (SELECT 1 FROM reviewer_outage_chain_records o WHERE o.run_id = runs.id)
    AND NOT EXISTS (SELECT 1 FROM reservations r WHERE r.run_id = runs.id)
@@ -318,6 +319,24 @@ export function computeRetentionScope(db: AppDatabase, projectId: number): Reten
     `SELECT COUNT(*) AS count FROM invocation_usage WHERE invocation_id IN (SELECT id FROM reviewer_invocations WHERE run_id IN (${ids}) AND status NOT IN (${unresolvedInvocation}))`,
     [...eligibleRuns, ...UNRESOLVED_INVOCATION_STATUSES],
   );
+  // F5 remediation slice 2, round 1 (P2-4): the worker handoff records —
+  // terminal handoffs (completed/failed/cancelled) are deletable with the
+  // project's terminal history; DISPATCHED handoffs hold the single-active
+  // barrier and are PRESERVED (their runs are protected from eligibility
+  // by protectedRunNotExists — a dispatched handoff's model output, probe/
+  // failure evidence and proposal links never die with the project history
+  // before settlement or the explicit cancellation; ADR 0010 §4 as amended
+  // by ADR 0012).
+  affected['worker_handoffs'] = countRows(
+    db,
+    `SELECT COUNT(*) AS count FROM worker_handoffs WHERE run_id IN (${ids}) AND status IN ('completed', 'failed', 'cancelled')`,
+    eligibleRuns,
+  );
+  affected['worker_handoff_usage'] = countRows(
+    db,
+    `SELECT COUNT(*) AS count FROM worker_handoff_usage WHERE handoff_id IN (SELECT id FROM worker_handoffs WHERE run_id IN (${ids}) AND status IN ('completed', 'failed', 'cancelled'))`,
+    eligibleRuns,
+  );
   affected['retry_schedules'] = countRows(
     db,
     `SELECT COUNT(*) AS count FROM reviewer_retry_schedule WHERE run_id IN (${ids}) AND status NOT IN (${unresolvedSchedule})`,
@@ -341,6 +360,17 @@ export function computeRetentionScope(db: AppDatabase, projectId: number): Reten
     count: unresolvedInvocations,
     reason:
       'dispatched/cancelling/uncertain invocations hold the remote-settlement barrier; the invocation, its evidence and its required parent history survive until settlement or authorized abandonment (ADR 0010 §4)',
+  });
+  const unresolvedHandoffs = countRows(
+    db,
+    `SELECT COUNT(*) AS count FROM worker_handoffs WHERE run_id IN (${ids}) AND status = 'dispatched'`,
+    eligibleRuns,
+  );
+  excluded.push({
+    category: 'unresolved_worker_handoffs',
+    count: unresolvedHandoffs,
+    reason:
+      'dispatched worker correction handoffs hold the single-active barrier; the handoff, its evidence and its required parent history survive until settlement or the explicit cancellation (ADR 0010 §4 as amended by ADR 0012)',
   });
   const pendingSchedules = countRows(
     db,

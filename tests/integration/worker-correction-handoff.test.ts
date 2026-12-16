@@ -102,6 +102,10 @@ const HANDOFF_DEPS = {
   actor: 'owner',
   now: DEPS.now,
   serviceInstance: 'test-instance',
+  // The in-memory test database has no persistent private directory —
+  // the corrected-content recording isolates the sandbox (the production
+  // derivation is exercised by the file-database suites elsewhere).
+  privateDataDir: join(tmpdir(), 'acc-worker-handoff-private'),
 };
 
 function basePlan(): PlanRevisionInput {
@@ -162,7 +166,10 @@ function saveLocalSettings(endpoint: string): void {
  * production store chain). `carryPatch` adds a real file-operation
  * intent targeting a real workspace file (the scoped-diff fixture).
  */
-function seedFixCycleRun(carryPatch: boolean): {
+function seedFixCycleRun(
+  carryPatch: boolean,
+  plan: PlanRevisionInput = basePlan(),
+): {
   proposalId: string;
   proposalDigest: string;
   targetFile?: string;
@@ -175,7 +182,7 @@ function seedFixCycleRun(carryPatch: boolean): {
     { to: 'planning', expectedStateVersion: run.stateVersion },
     DEPS,
   );
-  const revision = savePlanRevision(app, { runId: run.id, plan: basePlan() }, DEPS);
+  const revision = savePlanRevision(app, { runId: run.id, plan }, DEPS);
   freezePlanRevision(app, run.id, revision.revision, DEPS);
   run = transitionRun(
     app,
@@ -269,11 +276,19 @@ function seedFixCycleRun(carryPatch: boolean): {
   };
 }
 
-function correctionResponse(summary = 'correction applied'): string {
+function correctionResponse(
+  summary = 'correction applied',
+  operations?: Array<{
+    kind: 'file_create' | 'file_edit' | 'file_delete';
+    relPath: string;
+    content?: string;
+  }>,
+): string {
   return JSON.stringify({
     schemaVersion: WORKER_CORRECTION_SCHEMA_VERSION,
     analysisResult: { summary, corrections: ['renamed the export', 'added the guard clause'] },
     limitations: 'none',
+    ...(operations === undefined ? {} : { operations }),
   });
 }
 
@@ -343,7 +358,14 @@ afterEach(async () => {
 describe('the allowed route — delivery through the worker provider route', () => {
   it('delivers the full findings + scoped diff + approved-plan binding and submits the fresh immutable proposal', async () => {
     const candidate = seedFixCycleRun(true);
-    const fake = await makeFake(correctionResponse('the correction summary'));
+    // P1-1 (round 1): a PATCH-BEARING candidate's correction carries the
+    // corrected operations — a prose-only response would drop the patch.
+    const correctedContent = '// corrected bytes\nexport const value = 42;\n';
+    const fake = await makeFake(
+      correctionResponse('the correction summary', [
+        { kind: 'file_edit', relPath: 'src/x.ts', content: correctedContent },
+      ]),
+    );
     saveLocalSettings(fake.url);
 
     const result = await dispatchWorkerCorrection(app, runId, {}, HANDOFF_DEPS);
@@ -369,6 +391,21 @@ describe('the allowed route — delivery through the worker provider route', () 
     expect(JSON.parse(fresh?.analysisResult ?? 'null')).toMatchObject({
       summary: 'the correction summary',
       corrections: ['renamed the export', 'added the guard clause'],
+    });
+    // P1-1 (round 1): the fresh proposal carries the CORRECTED PATCH —
+    // the corrected immutable content (the content store digest), bound
+    // to the handoff; the workspace bytes stay UNTOUCHED.
+    const { createHash } = await import('node:crypto');
+    const { listProposalOperations } = await import('../../src/server/proposals/store.js');
+    const freshOperations = listProposalOperations(app, result.resultProposal?.id ?? '');
+    expect(freshOperations.length).toBeGreaterThan(0);
+    const correctedRow = freshOperations.find((operation) => operation.relPath === 'src/x.ts');
+    expect(correctedRow).toBeDefined();
+    // The corrected immutable content (the content store digest) — the
+    // identities are stored as JSON text.
+    expect(JSON.parse(correctedRow?.proposedIdentity ?? 'null')).toMatchObject({
+      kind: 'file',
+      digest: createHash('sha256').update(correctedContent).digest('hex'),
     });
     // The run moved to reviewing (the proposal-submission edge) — the
     // next loop step is the separate review of this revision.
@@ -818,54 +855,55 @@ describe('provider failure paths — observed vs local settlement', () => {
   });
 });
 
+/**
+ * A fetch gate: the test controls EXACTLY when the role call proceeds,
+ * so mid-flight races (AFTER the pre-transmission rechecks) land in the
+ * finalize deterministically. (Module level: shared by the mid-flight,
+ * pin and policy suites.)
+ */
+function gatedFetch(passThrough: typeof fetch): {
+  fetchImpl: typeof fetch;
+  entered: Promise<void>;
+  release: (outcome?: { error?: unknown }) => void;
+} {
+  let markEntered!: () => void;
+  const entered = new Promise<void>((resolve) => {
+    markEntered = resolve;
+  });
+  let markReleased!: (outcome: { error?: unknown }) => void;
+  const released = new Promise<{ error?: unknown }>((resolve) => {
+    markReleased = resolve;
+  });
+  const fetchImpl = (async (
+    input: Parameters<typeof fetch>[0],
+    init?: Parameters<typeof fetch>[1],
+  ): Promise<Response> => {
+    markEntered();
+    const outcome = await released;
+    if (outcome.error !== undefined) {
+      throw outcome.error;
+    }
+    return passThrough(input, init);
+  }) as typeof fetch;
+  return { fetchImpl, entered, release: (outcome) => markReleased(outcome ?? {}) };
+}
+
+function startGatedDispatch(gate: ReturnType<typeof gatedFetch>): Promise<WorkerHandoffResult> {
+  // NOT awaited by the caller: this returns the IN-FLIGHT promise —
+  // the test drives the gate (entered/release) while it runs.
+  return dispatchWorkerCorrection(
+    app,
+    runId,
+    {},
+    {
+      actor: 'owner',
+      now: DEPS.now,
+      providerDeps: { fetchImpl: gate.fetchImpl },
+    },
+  );
+}
+
 describe('mid-flight races — the gate fetch makes them deterministic', () => {
-  /**
-   * A fetch gate: the test controls EXACTLY when the role call proceeds,
-   * so mid-flight races (AFTER the pre-transmission rechecks) land in
-   * the finalize deterministically.
-   */
-  function gatedFetch(passThrough: typeof fetch): {
-    fetchImpl: typeof fetch;
-    entered: Promise<void>;
-    release: (outcome?: { error?: unknown }) => void;
-  } {
-    let markEntered!: () => void;
-    const entered = new Promise<void>((resolve) => {
-      markEntered = resolve;
-    });
-    let markReleased!: (outcome: { error?: unknown }) => void;
-    const released = new Promise<{ error?: unknown }>((resolve) => {
-      markReleased = resolve;
-    });
-    const fetchImpl = (async (
-      input: Parameters<typeof fetch>[0],
-      init?: Parameters<typeof fetch>[1],
-    ): Promise<Response> => {
-      markEntered();
-      const outcome = await released;
-      if (outcome.error !== undefined) {
-        throw outcome.error;
-      }
-      return passThrough(input, init);
-    }) as typeof fetch;
-    return { fetchImpl, entered, release: (outcome) => markReleased(outcome ?? {}) };
-  }
-
-  function startGatedDispatch(gate: ReturnType<typeof gatedFetch>): Promise<WorkerHandoffResult> {
-    // NOT awaited by the caller: this returns the IN-FLIGHT promise —
-    // the test drives the gate (entered/release) while it runs.
-    return dispatchWorkerCorrection(
-      app,
-      runId,
-      {},
-      {
-        actor: 'owner',
-        now: DEPS.now,
-        providerDeps: { fetchImpl: gate.fetchImpl },
-      },
-    );
-  }
-
   it('a competing proposal DURING the call blocks the completion at the finalize (stale_candidate)', async () => {
     seedFixCycleRun(false);
     const fake = await makeFake(correctionResponse());
@@ -1116,6 +1154,8 @@ describe('store + reconciliation edges', () => {
         routeClassification: 'local',
         operatorConfirmedLocal: true,
         settingsRevision: 0,
+        expectedStateVersion: getRun(app, runId)!.stateVersion,
+        expectedPlanRevisionId: 1,
       },
       // No serviceInstance — the claim records the process-derived default.
       { actor: 'owner', now: DEPS.now },
@@ -1172,6 +1212,8 @@ describe('store + reconciliation edges', () => {
         routeClassification: 'local',
         operatorConfirmedLocal: true,
         settingsRevision: 0,
+        expectedStateVersion: getRun(app, runId)!.stateVersion,
+        expectedPlanRevisionId: 1,
       },
       HANDOFF_DEPS,
     );
@@ -1181,6 +1223,15 @@ describe('store + reconciliation edges', () => {
     expect(cancelled.status).toBe('cancelled');
     expect(cancelled.terminalAt).toBeTruthy();
     expect(getActiveWorkerHandoff(app, runId)).toBeUndefined();
+  });
+
+  it('requestActiveWorkerHandoffCancellation is idempotent (undefined when nothing is active)', () => {
+    seedFixCycleRun(false);
+    // No active handoff: the run-cancel boundary's request is a no-op
+    // (undefined) — the cancellation itself proceeds.
+    expect(
+      requestActiveWorkerHandoffCancellation(app, runId, { actor: 'owner', now: DEPS.now }),
+    ).toBeUndefined();
   });
 
   it('abortActiveWorkerHandoffController is a no-op for an unknown handoff', () => {
@@ -1229,16 +1280,380 @@ describe('store + reconciliation edges', () => {
         routeClassification: 'local',
         operatorConfirmedLocal: true,
         settingsRevision: 0,
+        expectedStateVersion: getRun(app, runId)!.stateVersion,
+        expectedPlanRevisionId: 1,
       },
       HANDOFF_DEPS,
     );
     const outcome = reconcileWorkerHandoffsOnStartup(app, { actor: 'system' });
+    // P2-3 (round 1): the reconciliation NEVER fabricates a completion —
+    // the stranded row is recognized (counted) and the barrier holds.
     expect(outcome.considered).toBe(1);
-    expect(outcome.reconciled).toBe(0);
+    expect(outcome.stranded).toBe(1);
     const row = app
       .statement('SELECT status FROM worker_handoffs WHERE id = ?')
       .get(claimed.id) as { status: string };
     expect(row.status).toBe('dispatched');
+  });
+});
+
+describe('plan/execution-epoch pins (P1-2 round 1) — replan/reapproval fails closed at BOTH boundaries', () => {
+  it('a replan cycle during the PROBE fails pre-send stale_epoch (candidate unchanged)', async () => {
+    seedFixCycleRun(false);
+    const fake = await makeFake(correctionResponse(), 250);
+    saveLocalSettings(fake.url);
+
+    const inFlight = dispatchWorkerCorrection(app, runId, {}, HANDOFF_DEPS);
+    // A transition cycle that RETURNS to `executing` WITHOUT touching the
+    // candidate or the plan (the command-approval edge) — the execution
+    // version (stateVersion) changed; the pin recheck must fail closed
+    // before anything is transmitted.
+    const live = getRun(app, runId)!;
+    transitionRun(
+      app,
+      runId,
+      { to: 'awaiting_command_approval', expectedStateVersion: live.stateVersion },
+      DEPS,
+    );
+    const resumed = getRun(app, runId)!;
+    transitionRun(
+      app,
+      runId,
+      { to: 'executing', expectedStateVersion: resumed.stateVersion },
+      DEPS,
+    );
+
+    const result = await inFlight;
+    expect(result.applied).toBe(false);
+    expect(result.status).toBe('failed');
+    expect(result.handoff.failureCode).toBe('stale_epoch');
+    expect(result.handoff.failureReason).toContain('before transmission');
+    expect(listProposals(app, { runId })).toHaveLength(1);
+  });
+
+  it('a new frozen plan revision during the PROBE fails pre-send plan_drifted (no transition, candidate unchanged)', async () => {
+    seedFixCycleRun(false);
+    const fake = await makeFake(correctionResponse(), 250);
+    saveLocalSettings(fake.url);
+
+    const inFlight = dispatchWorkerCorrection(app, runId, {}, HANDOFF_DEPS);
+    // A replan/reapproval lands while the probe is outstanding: a NEW
+    // plan revision is frozen (the run stays `executing`, the candidate
+    // unchanged) — the current approved plan no longer matches the pin.
+    const revised = savePlanRevision(app, { runId, plan: basePlan() }, DEPS);
+    freezePlanRevision(app, runId, revised.revision, DEPS);
+
+    const result = await inFlight;
+    expect(result.applied).toBe(false);
+    expect(result.status).toBe('failed');
+    expect(result.handoff.failureCode).toBe('plan_drifted');
+    expect(result.handoff.failureReason).toContain('before transmission');
+    expect(listProposals(app, { runId })).toHaveLength(1);
+  });
+
+  it('a replan cycle DURING the call fails the finalize stale_epoch (transactional)', async () => {
+    seedFixCycleRun(false);
+    const fake = await makeFake(correctionResponse());
+    saveLocalSettings(fake.url);
+    const gate = gatedFetch(globalThis.fetch);
+    const inFlight = startGatedDispatch(gate);
+    await gate.entered;
+    // A transition cycle RETURNING to `executing` lands AFTER the
+    // pre-transmission rechecks (the call is in flight) — the
+    // transactional finalize epoch recheck must fail closed.
+    const live = getRun(app, runId)!;
+    transitionRun(
+      app,
+      runId,
+      { to: 'awaiting_command_approval', expectedStateVersion: live.stateVersion },
+      DEPS,
+    );
+    const resumed = getRun(app, runId)!;
+    transitionRun(
+      app,
+      runId,
+      { to: 'executing', expectedStateVersion: resumed.stateVersion },
+      DEPS,
+    );
+    gate.release();
+
+    const result = await inFlight;
+    expect(result.applied).toBe(false);
+    expect(result.status).toBe('failed');
+    expect(result.handoff.status).toBe('failed');
+    expect(result.handoff.failureCode).toBe('stale_epoch');
+    expect(result.handoff.failureReason).toContain('during the invocation');
+    expect(listProposals(app, { runId })).toHaveLength(1);
+  });
+
+  it('a new frozen plan revision DURING the call fails the finalize plan_drifted (transactional)', async () => {
+    seedFixCycleRun(false);
+    const fake = await makeFake(correctionResponse());
+    saveLocalSettings(fake.url);
+    const gate = gatedFetch(globalThis.fetch);
+    const inFlight = startGatedDispatch(gate);
+    await gate.entered;
+    // The replan/reapproval lands AFTER the pre-transmission rechecks
+    // (the call is in flight) — the TRANSACTIONAL finalize recheck must
+    // fail closed (the submission assembles under the latest frozen
+    // revision, which no longer matches the pin).
+    const revised = savePlanRevision(app, { runId, plan: basePlan() }, DEPS);
+    freezePlanRevision(app, runId, revised.revision, DEPS);
+    gate.release();
+
+    const result = await inFlight;
+    expect(result.applied).toBe(false);
+    expect(result.status).toBe('failed');
+    expect(result.handoff.status).toBe('failed');
+    expect(result.handoff.failureCode).toBe('plan_drifted');
+    expect(result.handoff.failureReason).toContain('during the invocation');
+    expect(listProposals(app, { runId })).toHaveLength(1);
+  });
+});
+
+describe('corrected-intent policy (P1-1 round 1) — scope + the patch-drop guard', () => {
+  it('a patch-bearing candidate with a PROSE-ONLY response is refused (the patch would be dropped)', async () => {
+    seedFixCycleRun(true);
+    const fake = await makeFake(correctionResponse());
+    saveLocalSettings(fake.url);
+
+    const result = await dispatchWorkerCorrection(app, runId, {}, HANDOFF_DEPS);
+    expect(result.status).toBe('failed');
+    expect(result.handoff.status).toBe('failed');
+    expect(result.handoff.failureCode).toBe('invalid_output');
+    expect(result.handoff.failureReason).toContain('patch-bearing');
+    // Nothing was recorded or submitted.
+    expect(listProposals(app, { runId })).toHaveLength(1);
+    expect(getRun(app, runId)?.state).toBe('executing');
+  });
+
+  it('an OUT-OF-SCOPE corrected relPath is refused (out_of_scope_output; nothing recorded)', async () => {
+    seedFixCycleRun(true);
+    const fake = await makeFake(
+      correctionResponse('corrected', [
+        { kind: 'file_edit', relPath: 'src/other.ts', content: '// out of scope\n' },
+      ]),
+    );
+    saveLocalSettings(fake.url);
+    const operationsBefore = Number(
+      (
+        app.statement('SELECT COUNT(*) AS c FROM operations WHERE run_id = ?').get(runId) as {
+          c: number;
+        }
+      ).c,
+    );
+
+    const result = await dispatchWorkerCorrection(app, runId, {}, HANDOFF_DEPS);
+    expect(result.status).toBe('failed');
+    expect(result.handoff.status).toBe('failed');
+    expect(result.handoff.failureCode).toBe('out_of_scope_output');
+    expect(result.handoff.failureReason).toContain('src/other.ts');
+    // NOTHING was recorded (no intent) and no proposal submitted.
+    const operationsAfter = Number(
+      (
+        app.statement('SELECT COUNT(*) AS c FROM operations WHERE run_id = ?').get(runId) as {
+          c: number;
+        }
+      ).c,
+    );
+    expect(operationsAfter).toBe(operationsBefore);
+    expect(listProposals(app, { runId })).toHaveLength(1);
+    expect(getRun(app, runId)?.state).toBe('executing');
+  });
+
+  it('an analysis-only candidate carrying operations is refused (no authorized file-operation scope)', async () => {
+    seedFixCycleRun(false);
+    const fake = await makeFake(
+      correctionResponse('corrected', [
+        { kind: 'file_edit', relPath: 'src/x.ts', content: '// added\n' },
+      ]),
+    );
+    saveLocalSettings(fake.url);
+
+    const result = await dispatchWorkerCorrection(app, runId, {}, HANDOFF_DEPS);
+    expect(result.status).toBe('failed');
+    expect(result.handoff.failureCode).toBe('out_of_scope_output');
+    expect(result.handoff.failureReason).toContain('analysis-only');
+    expect(listProposals(app, { runId })).toHaveLength(1);
+  });
+
+  it('an unsupported operation kind (file_move) is a contract rejection', async () => {
+    seedFixCycleRun(true);
+    const fake = await makeFake(
+      JSON.stringify({
+        schemaVersion: WORKER_CORRECTION_SCHEMA_VERSION,
+        analysisResult: { summary: 'ok', corrections: [] },
+        operations: [{ kind: 'file_move', relPath: 'src/x.ts' }],
+      }),
+    );
+    saveLocalSettings(fake.url);
+
+    const result = await dispatchWorkerCorrection(app, runId, {}, HANDOFF_DEPS);
+    expect(result.status).toBe('failed');
+    expect(result.handoff.failureCode).toBe('invalid_output');
+    expect(listProposals(app, { runId })).toHaveLength(1);
+  });
+
+  it('corrected-content recording without a derivable private dir fails closed (rollback, no proposal)', async () => {
+    seedFixCycleRun(true);
+    const fake = await makeFake(
+      correctionResponse('corrected', [
+        { kind: 'file_edit', relPath: 'src/x.ts', content: '// corrected\n' },
+      ]),
+    );
+    saveLocalSettings(fake.url);
+
+    // Deps WITHOUT a privateDataDir override: the in-memory test database
+    // has no derivable private directory — the content-store throw rolls
+    // the finalize transaction back (the handoff stays dispatched — fail
+    // closed, never a partial completion).
+    await expect(
+      dispatchWorkerCorrection(app, runId, {}, { actor: 'owner', now: DEPS.now }),
+    ).rejects.toThrow();
+    expect(listProposals(app, { runId })).toHaveLength(1);
+    expect(getRun(app, runId)?.state).toBe('executing');
+    const stranded = getActiveWorkerHandoff(app, runId);
+    expect(stranded?.status).toBe('dispatched');
+  });
+
+  it('records a file_delete correction (no content) into the fresh patch', async () => {
+    const candidate = seedFixCycleRun(true);
+    const fake = await makeFake(
+      correctionResponse('deleted', [{ kind: 'file_delete', relPath: 'src/x.ts' }]),
+    );
+    saveLocalSettings(fake.url);
+
+    const result = await dispatchWorkerCorrection(app, runId, {}, HANDOFF_DEPS);
+    expect(result.status).toBe('completed');
+    expect(result.applied).toBe(true);
+    // The fresh proposal carries the DELETE intent (no proposed content).
+    const { listProposalOperations } = await import('../../src/server/proposals/store.js');
+    const freshOperations = listProposalOperations(app, result.resultProposal?.id ?? '');
+    const deletedRow = freshOperations.find((operation) => operation.relPath === 'src/x.ts');
+    expect(deletedRow).toBeDefined();
+    expect(deletedRow?.proposedIdentity).toBeNull();
+    // The workspace bytes stay UNTOUCHED (the handoff never applies).
+    if (candidate.targetFile !== undefined) {
+      const { readFileSync } = await import('node:fs');
+      expect(readFileSync(candidate.targetFile, 'utf8')).toBe(candidate.targetOriginal);
+    }
+    expect(getRun(app, runId)?.state).toBe('reviewing');
+  });
+
+  it('a correction to a MOVE destination path is within the approved scope', async () => {
+    // A plan whose change carries a move destination: the destination is
+    // part of the approved scope (the scope check adds it).
+    const movePlan: PlanRevisionInput = {
+      ...basePlan(),
+      steps: [
+        {
+          ...basePlan().steps[0]!,
+          changes: [{ operation: 'move', path: 'src/a.ts', destination: 'src/b.ts' }],
+        },
+      ],
+    };
+    seedFixCycleRun(true, movePlan);
+    const fake = await makeFake(
+      correctionResponse('moved', [
+        { kind: 'file_edit', relPath: 'src/b.ts', content: '// at destination\n' },
+      ]),
+    );
+    saveLocalSettings(fake.url);
+
+    const result = await dispatchWorkerCorrection(app, runId, {}, HANDOFF_DEPS);
+    expect(result.status).toBe('completed');
+    expect(result.applied).toBe(true);
+    const { listProposalOperations } = await import('../../src/server/proposals/store.js');
+    const freshOperations = listProposalOperations(app, result.resultProposal?.id ?? '');
+    expect(freshOperations.some((operation) => operation.relPath === 'src/b.ts')).toBe(true);
+  });
+
+  it('a path-traversal relPath is a contract rejection (nothing recorded)', async () => {
+    seedFixCycleRun(true);
+    const fake = await makeFake(
+      JSON.stringify({
+        schemaVersion: WORKER_CORRECTION_SCHEMA_VERSION,
+        analysisResult: { summary: 'ok', corrections: [] },
+        operations: [{ kind: 'file_edit', relPath: '../escape.ts', content: '// x\n' }],
+      }),
+    );
+    saveLocalSettings(fake.url);
+
+    const result = await dispatchWorkerCorrection(app, runId, {}, HANDOFF_DEPS);
+    expect(result.status).toBe('failed');
+    expect(result.handoff.failureCode).toBe('invalid_output');
+    expect(result.handoff.failureReason).toContain('safe relative path');
+    expect(listProposals(app, { runId })).toHaveLength(1);
+  });
+});
+
+describe('worker usage persistence (usage follow-up, round 1)', () => {
+  function usageRow(handoffId: string): {
+    status: string;
+    prompt_tokens: number | null;
+    completion_tokens: number | null;
+    total_tokens: number | null;
+  } {
+    return app
+      .statement<{
+        status: string;
+        prompt_tokens: number | null;
+        completion_tokens: number | null;
+        total_tokens: number | null;
+      }>(
+        'SELECT status, prompt_tokens, completion_tokens, total_tokens FROM worker_handoff_usage WHERE handoff_id = ?',
+      )
+      .get(handoffId)!;
+  }
+
+  it('persists the OBSERVED usage with the completion (recorded + tokens)', async () => {
+    seedFixCycleRun(false);
+    const fake = await startLitellmFake({
+      responseText: correctionResponse(),
+      usageMode: 'reported',
+    });
+    liveFakes.push(fake);
+    saveLocalSettings(fake.url);
+
+    const result = await dispatchWorkerCorrection(app, runId, {}, HANDOFF_DEPS);
+    expect(result.status).toBe('completed');
+    const row = usageRow(result.handoff.id);
+    expect(row.status).toBe('recorded');
+    expect(row.prompt_tokens).toBe(10);
+    expect(row.completion_tokens).toBe(5);
+    expect(row.total_tokens).toBe(15);
+  });
+
+  it('persists the MISSING usage verdict (unknown, never zero-as-fact)', async () => {
+    seedFixCycleRun(false);
+    const fake = await startLitellmFake({
+      responseText: correctionResponse(),
+      usageMode: 'missing',
+    });
+    liveFakes.push(fake);
+    saveLocalSettings(fake.url);
+
+    const result = await dispatchWorkerCorrection(app, runId, {}, HANDOFF_DEPS);
+    expect(result.status).toBe('completed');
+    const row = usageRow(result.handoff.id);
+    expect(row.status).toBe('missing');
+    expect(row.prompt_tokens).toBeNull();
+  });
+
+  it('persists the INVALID usage verdict (recorded status invalid, no token claim)', async () => {
+    seedFixCycleRun(false);
+    const fake = await startLitellmFake({
+      responseText: correctionResponse(),
+      usageMode: 'invalid-cost',
+    });
+    liveFakes.push(fake);
+    saveLocalSettings(fake.url);
+
+    const result = await dispatchWorkerCorrection(app, runId, {}, HANDOFF_DEPS);
+    expect(result.status).toBe('completed');
+    const row = usageRow(result.handoff.id);
+    expect(row.status).toBe('invalid');
+    expect(row.prompt_tokens).toBeNull();
   });
 });
 
@@ -1300,6 +1715,8 @@ describe('restart — the durable barrier, no auto re-dispatch, explicit recover
           routeClassification: route.classification,
           operatorConfirmedLocal: route.operatorConfirmedLocal,
           settingsRevision: settings!.revision,
+          expectedStateVersion: getRun(app, runId)!.stateVersion,
+          expectedPlanRevisionId: 1,
         },
         HANDOFF_DEPS,
       );
@@ -1376,7 +1793,12 @@ describe('restart — the durable barrier, no auto re-dispatch, explicit recover
     }
   });
 
-  it('reconcile marks a dispatched handoff completed when a newer proposal exists (never re-dispatch)', async () => {
+  it('restart NEVER fabricates a completion: a pre-send claim + an independent proposal submission keeps the barrier (no re-dispatch, no fabricated completion)', async () => {
+    // P2-3 (round 1): a proposal from the separate submission path is
+    // NOT evidence that the worker returned or that its response
+    // produced that proposal — the reconciliation must NOT mark the
+    // stranded handoff completed. The barrier holds; the explicit
+    // cancellation is the recovery.
     const db = fileDb();
     const prevApp = app;
     app = db;
@@ -1403,30 +1825,46 @@ describe('restart — the durable barrier, no auto re-dispatch, explicit recover
           routeClassification: route.classification,
           operatorConfirmedLocal: route.operatorConfirmedLocal,
           settingsRevision: settings!.revision,
+          expectedStateVersion: getRun(app, runId)!.stateVersion,
+          expectedPlanRevisionId: 1,
         },
         HANDOFF_DEPS,
       );
-      // A NEWER proposal exists (the correction was applied through
-      // another path before the crash).
-      const newer = submitRunProposal(
-        app,
-        runId,
-        { analysisResult: { summary: 'fix' } },
-        DEPS,
-      ).proposal;
+      // An INDEPENDENT proposal submission (the separate worker-proposal
+      // path) — unrelated to the stranded handoff's worker call.
+      submitRunProposal(app, runId, { analysisResult: { summary: 'fix' } }, DEPS);
       db.close();
       const reopened = openDatabase({ path: join(sandboxRoot, 'restart-handoff.db') });
       try {
-        reconcileWorkerHandoffsOnStartup(reopened);
+        const outcome = reconcileWorkerHandoffsOnStartup(reopened);
+        expect(outcome.considered).toBe(1);
+        expect(outcome.stranded).toBe(1);
+        // NO fabricated completion: the row STAYS dispatched with no
+        // result-proposal claim; the independent proposal is intact.
         const row = reopened
           .statement('SELECT status, result_proposal_id FROM worker_handoffs')
           .get() as { status: string; result_proposal_id: string | null };
-        expect(row.status).toBe('completed');
-        expect(row.result_proposal_id).toBe(newer.id);
-        // The barrier is released and NO re-dispatch happened: exactly
-        // one handoff row, the newer proposal intact.
-        expect(listWorkerHandoffs(reopened, runId)).toHaveLength(1);
+        expect(row.status).toBe('dispatched');
+        expect(row.result_proposal_id).toBeNull();
         expect(listProposals(reopened, { runId })).toHaveLength(2);
+        // NO re-dispatch: a fresh dispatch is refused (the run left
+        // `executing` via the independent submission) and creates NO
+        // second handoff — exactly one row, still the stranded one.
+        await expectStatusAsync(
+          () => dispatchWorkerCorrection(reopened, runId, {}, HANDOFF_DEPS),
+          400,
+        );
+        expect(listWorkerHandoffs(reopened, runId)).toHaveLength(1);
+        expect(getActiveWorkerHandoff(reopened, runId)?.id).toBeDefined();
+        // The EXPLICIT cancellation is the recovery.
+        requestActiveWorkerHandoffCancellation(reopened, runId, {
+          actor: 'owner',
+          now: DEPS.now,
+        });
+        const after = reopened.statement('SELECT status FROM worker_handoffs').get() as {
+          status: string;
+        };
+        expect(after.status).toBe('cancelled');
       } finally {
         reopened.close();
       }
@@ -1437,62 +1875,6 @@ describe('restart — the durable barrier, no auto re-dispatch, explicit recover
       } catch {
         /* already closed */
       }
-    }
-  });
-
-  it('reconcile with an injected clock records the reconciliation (event + binding)', async () => {
-    // The reconciliation event uses the injected clock (the no-clock
-    // real-clock fallback is the production path — covered by the
-    // other reconciliation tests).
-    const db = openDatabase({ path: join(sandboxRoot, 'restart-handoff-clock.db') });
-    runMigrations(db, allMigrations);
-    const prevApp = app;
-    app = db;
-    seedBoardRows(db);
-    try {
-      const candidate = seedFixCycleRun(false);
-      const fake = await makeFake(correctionResponse());
-      saveLocalSettings(fake.url);
-      const settings = (await import('../../src/server/provider/settings.js')).loadProviderSettings(
-        db,
-      );
-      const route = (
-        await import('../../src/server/provider/settings.js')
-      ).resolveModelRouteForRole(settings!, 'worker');
-      claimWorkerHandoff(
-        db,
-        runId,
-        {
-          proposalId: candidate.proposalId,
-          proposalDigest: candidate.proposalDigest,
-          planRevisionId: 1,
-          routeAlias: route.alias,
-          routeModel: route.alias,
-          routeClassification: route.classification,
-          operatorConfirmedLocal: route.operatorConfirmedLocal,
-          settingsRevision: settings!.revision,
-        },
-        HANDOFF_DEPS,
-      );
-      const newer = submitRunProposal(
-        app,
-        runId,
-        { analysisResult: { summary: 'fix' } },
-        DEPS,
-      ).proposal;
-      const fixedClock = (): Date => new Date('2026-12-17T00:00:00.000Z');
-      reconcileWorkerHandoffsOnStartup(db, { actor: 'system', now: fixedClock });
-      const row = db
-        .statement('SELECT status, result_proposal_id, terminal_at FROM worker_handoffs')
-        .get() as { status: string; result_proposal_id: string; terminal_at: string };
-      expect(row.status).toBe('completed');
-      expect(row.result_proposal_id).toBe(newer.id);
-      expect(row.terminal_at).toBe('2026-12-17T00:00:00.000Z');
-      const events = readEvents(db, { runId }).events;
-      expect(events.some((event) => event.type === 'worker.handoff.reconciled')).toBe(true);
-    } finally {
-      app = prevApp;
-      db.close();
     }
   });
 });

@@ -484,7 +484,7 @@ export interface ProposalSubmissionResult {
 export function submitRunProposal(
   app: AppDatabase,
   runId: number,
-  input: { analysisResult?: unknown } = {},
+  input: { analysisResult?: unknown; operationIds?: string[] } = {},
   deps: ProposalSubmissionDeps,
 ): ProposalSubmissionResult {
   return withWriteTransaction(app, () => {
@@ -527,6 +527,7 @@ export function submitRunProposal(
       {
         runId,
         ...(input.analysisResult === undefined ? {} : { analysisResult: input.analysisResult }),
+        ...(input.operationIds === undefined ? {} : { operationIds: input.operationIds }),
       },
       deps.now === undefined ? {} : { now: deps.now },
     );

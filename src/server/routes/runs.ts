@@ -130,6 +130,12 @@ export interface RunRoutesOptions {
   providerDeps?: RoleCallDeps;
   /** Injectable capability-probe deps (F5-1 tests: fetchImpl/timeoutMs). */
   probeDeps?: ProbeDeps;
+  /**
+   * Content-store private-data directory override (tests; production
+   * derives it from the database — an in-memory test database has no
+   * persistent private directory).
+   */
+  privateDataDir?: string;
   /** Base directory under which per-run command workspaces are
    *  materialized (F4.6a command execution). Defaults to a
    *  re-materializable temp directory; a configured source is future
@@ -1185,6 +1191,9 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
                 ...(opts.now === undefined ? {} : { now: opts.now }),
                 ...(opts.providerDeps === undefined ? {} : { providerDeps: opts.providerDeps }),
                 ...(opts.probeDeps === undefined ? {} : { probeDeps: opts.probeDeps }),
+                ...(opts.privateDataDir === undefined
+                  ? {}
+                  : { privateDataDir: opts.privateDataDir }),
                 serviceInstance: `service-${String(process.pid)}`,
               },
             ),
@@ -1324,6 +1333,10 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
         ...(opts.now === undefined ? {} : { now: opts.now }),
         ...(opts.providerDeps === undefined ? {} : { providerDeps: opts.providerDeps }),
         ...(opts.probeDeps === undefined ? {} : { probeDeps: opts.probeDeps }),
+        // F5 remediation slice 2 round 1: the proposed-content store
+        // override (tests; production derives it from the database — an
+        // in-memory test database has no persistent private directory).
+        ...(opts.privateDataDir === undefined ? {} : { privateDataDir: opts.privateDataDir }),
         serviceInstance: `service-${String(process.pid)}`,
       };
       // H1 (slice-3 review round 3): the ORIGINAL operation intent — the

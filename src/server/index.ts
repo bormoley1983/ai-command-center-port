@@ -195,20 +195,20 @@ export async function createServer(options: CreateServerOptions = {}): Promise<F
     if (reconciled.reservations > 0 || reconciled.resources > 0) {
       server.log.info(reconciled, 'Reconciled stale workspace reservation owners at startup');
     }
-    // F5 remediation slice 2 (finding 1, P1): reconcile STRANDED worker
-    // correction handoffs at startup (the server-entry contract: stranded
-    // durable work is reconciled before the server is returned). A
-    // dispatched handoff whose run has a NEWER proposal was applied
-    // through another path before the crash: it is recorded completed,
-    // bound to the newer proposal — NEVER auto re-dispatched. Any other
-    // dispatched row keeps its barrier (the explicit cancellation — the
-    // /worker/correction/cancel route or the run-cancel boundary — is the
-    // recovery). AWAITED-synchronously before the server is returned.
+    // F5 remediation slice 2 (finding 1, P1) + round 1 (P2-3): recognize
+    // STRANDED worker correction handoffs at startup (the server-entry
+    // contract: stranded durable work is recognized before the server is
+    // returned). Reconciliation NEVER fabricates a completion (a proposal
+    // from another path is not evidence the worker returned) and NEVER
+    // auto-re-dispatches — every dispatched row keeps its barrier; the
+    // explicit cancellation (the /worker/correction/cancel route or the
+    // run-cancel boundary) is the recovery. The stranded rows are counted
+    // for the log. AWAITED-synchronously before the server is returned.
     const handoffReconciliation = reconcileWorkerHandoffsOnStartup(authDb, { actor: 'system' });
-    if (handoffReconciliation.reconciled > 0) {
+    if (handoffReconciliation.stranded > 0) {
       server.log.info(
         handoffReconciliation,
-        'Reconciled stranded worker correction handoffs at startup (never re-dispatched)',
+        'Stranded worker correction handoffs at startup (barriers preserved — never re-dispatched; the explicit cancellation is the recovery)',
       );
     }
     // F5-5 slice 5: the LIFECYCLE-MANAGED bounded retention cleanup. At
