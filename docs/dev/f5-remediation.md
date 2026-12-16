@@ -803,3 +803,41 @@ remediation (the regular-file validation for every edit/delete + the
 guard-normalized path), then the worker-correction / workspace-tools /
 review-dispatch / content-registration suites + the full coverage gate at
 the new SHA, then independent re-review.
+
+### Remediation round 4 — implemented (request `c59d03c8` finding)
+
+**Status: implemented; independent re-review pending.** The round-4 P1
+(directory replacement at a bound edit/delete target) is addressed (ADR 0012
+round-4 amendment):
+
+- **Regular-file validation for EVERY edit/delete BEFORE the base selection:**
+  the guard resolves directories `ok`, so a previously reviewed regular file
+  REPLACED by a directory before the correction is now refused by a
+  regular-file validation placed BEFORE the base selection (the bound-base
+  branch no longer takes the stored base for a directory target). The
+  refusal is a typed target condition (`operation_not_approved`), separate
+  from the guard's own refusals — never collapsed into an `absent` preimage.
+- **The guard-canonical (normalized) relPath is carried into the bound
+  lookup AND the recording** — the provider's path spelling is no longer
+  retained (the guard normalizes backslashes / `./` / redundant separators;
+  e.g. `src\x.ts` → `src/x.ts`).
+
+The recording remains restructured into the VALIDATION pass (guard + target
+conditions + base-evidence capture for every operation — a failure records
+NO intent) then the RECORDING pass.
+
+Tests: the worker suites are at 69 service + 12 route + 16 parser tests —
+the round-4 regressions (the bound EDIT directory replacement, the bound
+DELETE directory replacement — both typed refusals with no corrected
+intent/proposal + unchanged workspace — and the guard-normalized relPath
+case, the provider's backslash spelling normalizing to the forward-slash
+path); the existing missing/existing-target tests are retained. `npm run
+test` **2205 passed | 1 skipped** (108 files, no regressions);
+`test:coverage` — **all 139 production modules meet 90% lines/branches**
+(correction-handoff ≥90%). typecheck 0 / lint 0 / prettier clean / build OK
+/ e2e 81 passed. The M0-06 evidence qualification (the round-4
+directory-replacement gap) is LIFTED (the regular-file validation now guards
+every edit/delete target before the base selection).
+
+Next: independent re-review at the new SHA (the round-4 finding), then the
+final full-head F5 verdict.

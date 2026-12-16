@@ -2117,6 +2117,117 @@ describe('corrected-intent policy (P1-1 round 1) — scope + the patch-drop guar
     expect(getRun(app, runId)?.state).toBe('executing');
   });
 
+  it('P1 (round 4): a DIRECTORY REPLACEMENT at a BOUND edit target is refused (regular-file validation BEFORE the base selection)', async () => {
+    // P1 (round 4): the guard resolves directories ok, so a previously
+    // reviewed regular file REPLACED by a directory before the correction is
+    // refused by the regular-file validation BEFORE the base selection — the
+    // bound-base branch must NOT take the stored base for a directory target
+    // (the reviewer could otherwise read the old stored file evidence).
+    const { mkdirSync: mkdir } = await import('node:fs');
+    const editPlan: PlanRevisionInput = {
+      ...basePlan(),
+      steps: [
+        {
+          ...basePlan().steps[0]!,
+          changes: [{ operation: 'edit', path: 'src/x.ts' }],
+        },
+      ],
+    };
+    // The bound intent for src/x.ts carries a base; the target file is NOT
+    // created — it is REPLACED by a directory before the correction.
+    seedFixCycleRun(
+      true,
+      editPlan,
+      { kind: 'file', mode: 0o100644, executable: false, size: 24, nlink: 1 },
+      false,
+    );
+    mkdir(join(sandboxRoot, 'workspace', 'src', 'x.ts'), { recursive: true });
+    const fake = await makeFake(
+      correctionResponse('edited', [{ kind: 'file_edit', relPath: 'src/x.ts', content: '// x\n' }]),
+    );
+    saveLocalSettings(fake.url);
+
+    const result = await dispatchWorkerCorrection(app, runId, {}, HANDOFF_DEPS);
+    expect(result.status).toBe('failed');
+    expect(result.handoff.failureCode).toBe('operation_not_approved');
+    expect(result.handoff.failureReason).toContain('not a regular file');
+    // No corrected intent / fresh proposal recorded; the run is unchanged.
+    expect(listProposals(app, { runId })).toHaveLength(1);
+    expect(getRun(app, runId)?.state).toBe('executing');
+  });
+
+  it('P1 (round 4): a DIRECTORY REPLACEMENT at a BOUND delete target is refused (regular-file validation)', async () => {
+    // P1 (round 4): the same regular-file validation guards a bound DELETE —
+    // a directory replacement at a delete target is refused before the base
+    // selection (no corrected intent / proposal recorded).
+    const { mkdirSync: mkdir } = await import('node:fs');
+    const deletePlan: PlanRevisionInput = {
+      ...basePlan(),
+      steps: [
+        {
+          ...basePlan().steps[0]!,
+          changes: [{ operation: 'delete', path: 'src/x.ts' }],
+        },
+      ],
+    };
+    seedFixCycleRun(
+      true,
+      deletePlan,
+      { kind: 'file', mode: 0o100644, executable: false, size: 24, nlink: 1 },
+      false,
+    );
+    mkdir(join(sandboxRoot, 'workspace', 'src', 'x.ts'), { recursive: true });
+    const fake = await makeFake(
+      correctionResponse('deleted', [{ kind: 'file_delete', relPath: 'src/x.ts' }]),
+    );
+    saveLocalSettings(fake.url);
+
+    const result = await dispatchWorkerCorrection(app, runId, {}, HANDOFF_DEPS);
+    expect(result.status).toBe('failed');
+    expect(result.handoff.failureCode).toBe('operation_not_approved');
+    expect(result.handoff.failureReason).toContain('not a regular file');
+    expect(listProposals(app, { runId })).toHaveLength(1);
+    expect(getRun(app, runId)?.state).toBe('executing');
+  });
+
+  it('P1 (round 4): the recording carries the GUARD-NORMALIZED relPath (not the provider spelling)', async () => {
+    // P1 (round 4): the provider may spell the path with backslashes (the
+    // parser accepts it; the guard normalizes 'src\x.ts' -> 'src/x.ts'). The
+    // recorded intent path is the GUARD-NORMALIZED relPath, not the
+    // provider's spelling (the round-4 recording retained the provider path).
+    const createPlan: PlanRevisionInput = {
+      ...basePlan(),
+      steps: [
+        {
+          ...basePlan().steps[0]!,
+          changes: [{ operation: 'create', path: 'src/x.ts' }],
+        },
+      ],
+    };
+    seedFixCycleRun(true, createPlan, undefined, false); // the target is absent (a create)
+    const correctedContent = '// corrected\n';
+    const fake = await makeFake(
+      correctionResponse('created', [
+        // The provider's spelling uses a backslash (accepted by the parser,
+        // normalized by the guard).
+        { kind: 'file_create', relPath: 'src\\x.ts', content: correctedContent },
+      ]),
+    );
+    saveLocalSettings(fake.url);
+
+    const result = await dispatchWorkerCorrection(app, runId, {}, HANDOFF_DEPS);
+    expect(result.status).toBe('completed');
+    const { listProposalOperations } = await import('../../src/server/proposals/store.js');
+    const freshOperations = listProposalOperations(app, result.resultProposal?.id ?? '');
+    expect(freshOperations).toHaveLength(1);
+    // The recorded relPath is the GUARD-NORMALIZED path (forward slash), not
+    // the provider's backslash spelling.
+    expect(freshOperations[0]?.relPath).toBe('src/x.ts');
+    const after = JSON.parse(freshOperations[0]?.proposedIdentity ?? 'null') as { digest: string };
+    const { createHash } = await import('node:crypto');
+    expect(after.digest).toBe(createHash('sha256').update(correctedContent).digest('hex'));
+  });
+
   it('P2-E: the observed usage is persisted even when the output is REFUSED (operation_not_approved)', async () => {
     seedFixCycleRun(true); // basePlan: create src/x.ts
     const fake = await startLitellmFake({

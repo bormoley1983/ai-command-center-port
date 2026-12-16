@@ -313,3 +313,56 @@ separate from absence, the target conditions, the folded bound-base lookup).
 The M0-06 evidence qualification (round 3: the existing-file fallback was
 broken) is LIFTED by this amendment — the fallback now captures the
 production base evidence (verified by the integrated HTTP test).
+
+
+---
+
+## Amendment — review round 4 (request `c59d03c8`, REVIEW_FAILED at `18d882a`)
+
+The independent re-review of the round-3 remediation verified the
+unbound-base finding RESOLVED for the reviewed path (captureBaseEvidence
+reuses the production verified handle reader, publishes bounded base bytes
+with SHA-256 + content-store provenance, refuses failed captures; the
+integrated HTTP test demonstrates a fresh edit on an existing unbound path
++ original bytes unchanged + a separate verified review — the metadata-only
+fallback qualification is lifted for that path) and the second round-3
+finding PARTIAL (the guard runs for bound + unbound targets + handles
+missing edit/delete + occupied create separately; folded lookup exists — but
+guard success alone does not guarantee a regular file). It returned ONE new
+P1, addressed in this amendment (task record `docs/dev/f5-remediation.md`,
+slice-2 round-4 section):
+
+- **A directory replacement at a bound edit/delete target passed the new
+  validation.** `path-guard.ts` returns `ok:true` for directories; the
+  validation checked guard success + create existence, then took a STORED
+  base WITHOUT requiring the current resolved target to be a regular file
+  (only the unbound `captureBaseEvidence` fallback checked isFile). If a
+  previously reviewed regular file was replaced by a directory before a
+  correction, the bound-base branch could record an edit/delete proposal
+  for that directory (the reviewer could still read the old stored file
+  evidence; the original bytes were not mutated, but the proposal violated
+  the regular-file target contract). The handoff now VALIDATES regular-file
+  status for EVERY edit/delete target BEFORE choosing a base (the guard's
+  refusals remain separate — a typed `operation_not_approved` target
+  condition, never an `absent` preimage), and CARRIES the guard-canonical
+  (normalized) relPath into the bound lookup AND the recording (the
+  provider's path spelling is no longer retained). Regressions: bound edit
+  + bound delete directory replacements (typed refusal, no corrected
+  intent/proposal, unchanged workspace) + the guard-normalized relPath case
+  (the provider's backslash spelling normalizes to the forward-slash path);
+  the existing missing/existing-target tests are retained.
+
+The round-1 / round-2 / round-3 contract (the permitted worker provider
+route, the fresh immutable proposal, the separate review, the barrier, the
+cancellation / stale / plan-epoch gates, the explicit `operationIds`, the
+`contentStore` marker, the scoped-history retention exclusion, the
+usage-at-response-time persistence, the production base-evidence path, the
+universal operation-aware guard) is UNCHANGED — round 4 completed the
+target validation (the regular-file condition for every edit/delete, before
+the base selection) and the guard-canonical path propagation.
+
+The M0-06 evidence qualification (round 4: the directory-replacement
+target-validation gap) is LIFTED by this amendment — the regular-file
+validation now guards every edit/delete target (bound and unbound) before
+the base selection, verified by the bound edit/delete directory-replacement
+regressions.

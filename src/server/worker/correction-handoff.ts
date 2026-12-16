@@ -1412,7 +1412,11 @@ export async function dispatchWorkerCorrection(
     // failure here records NO intent — the handoff fails cleanly; the base
     // content an earlier successful capture stored is content-addressed/
     // claimed, never an orphaned pending intent).
-    const prepared: Array<{ operation: (typeof operations)[number]; beforeIdentity: unknown }> = [];
+    const prepared: Array<{
+      operation: (typeof operations)[number];
+      relPath: string;
+      beforeIdentity: unknown;
+    }> = [];
     if (operations.length > 0) {
       const project = getProject(app, liveRun.projectId);
       if (project === undefined) {
@@ -1492,17 +1496,42 @@ export async function dispatchWorkerCorrection(
             'operation_not_approved',
           );
         }
+        // P1 (round 4): an edit/delete target MUST be a REGULAR file — the
+        // guard resolves directories ok (path-guard.ts), so a previously
+        // reviewed regular file REPLACED by a directory before the correction
+        // is refused HERE, BEFORE the base selection (the bound-base branch
+        // must not take the stored base for a directory target — the reviewer
+        // could otherwise read the old stored file evidence for a directory).
+        // This is a typed target condition, separate from the guard's own
+        // refusals above (a refusal is never collapsed into an absent
+        // preimage). The guard-canonical (normalized) relPath is carried into
+        // the bound lookup + the recording below — the provider's path
+        // spelling is NOT retained.
+        if (operation.kind !== 'file_create' && !target.resolved.isFile) {
+          return failedResult(
+            failWorkerHandoff(
+              app,
+              claimed.id,
+              {
+                code: 'operation_not_approved',
+                reason: `the correction target is not a regular file: ${operation.relPath} — nothing was recorded`,
+              },
+              deps,
+            ),
+            'operation_not_approved',
+          );
+        }
         // P1-1 (round 3): the base identity — the bound proposal's recorded
-        // base (FOLDED lookup — case-insensitive) where it carries evidence
-        // (the guard has run: the bound base is NOT evidence the current
-        // path satisfies the guard); else the PRODUCTION base-evidence path
-        // for an existing unbound target (the verified handle read + digest
-        // + the stored base bytes + the contentStore marker — the
-        // reviewable base the verified reviewer requires); else `absent`
-        // (a create — the target does not exist). The original workspace
-        // bytes are never modified.
+        // base (FOLDED lookup — case-insensitive, on the GUARD-NORMALIZED
+        // relPath) where it carries evidence (the guard has run: the bound
+        // base is NOT evidence the current path satisfies the guard); else
+        // the PRODUCTION base-evidence path for an existing unbound target
+        // (the verified handle read + digest + the stored base bytes + the
+        // contentStore marker — the reviewable base the verified reviewer
+        // requires); else `absent` (a create — the target does not exist).
+        // The original workspace bytes are never modified.
         const boundRow = boundOperations.find(
-          (row) => foldPath(guard, row.rel_path) === foldPath(guard, operation.relPath),
+          (row) => foldPath(guard, row.rel_path) === foldPath(guard, target.resolved.relPath),
         );
         let beforeIdentity: unknown;
         if (boundRow !== undefined && boundRow.base_identity !== null) {
@@ -1529,7 +1558,7 @@ export async function dispatchWorkerCorrection(
         } else {
           beforeIdentity = { kind: 'absent' };
         }
-        prepared.push({ operation, beforeIdentity });
+        prepared.push({ operation, relPath: target.resolved.relPath, beforeIdentity });
       }
     }
     // P1-1 (round 1): record the corrected intents/content through the
@@ -1556,7 +1585,7 @@ export async function dispatchWorkerCorrection(
       );
     }
     const intentIds: string[] = [];
-    for (const { operation, beforeIdentity } of prepared) {
+    for (const { operation, relPath, beforeIdentity } of prepared) {
       const intent = recordOperationIntent(
         app,
         {
@@ -1599,7 +1628,9 @@ export async function dispatchWorkerCorrection(
           intent.id,
           [
             {
-              relPath: operation.relPath,
+              // P1 (round 4): the GUARD-NORMALIZED relPath (not the
+              // provider's path spelling).
+              relPath,
               beforeIdentity,
               afterIdentity: {
                 kind: 'file',
@@ -1621,7 +1652,9 @@ export async function dispatchWorkerCorrection(
           intent.id,
           [
             {
-              relPath: operation.relPath,
+              // P1 (round 4): the GUARD-NORMALIZED relPath (not the
+              // provider's path spelling).
+              relPath,
               beforeIdentity,
               afterIdentity: { kind: 'absent' },
             },
