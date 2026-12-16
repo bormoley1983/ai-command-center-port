@@ -50,6 +50,10 @@ import {
 } from '../../src/server/runs/store.js';
 import type { PlanRevisionInput } from '../../src/server/runs/plan-schema.js';
 import { submitRunProposal } from '../../src/server/commands/orchestration.js';
+import {
+  recordOperationIntent,
+  recordOperationPaths,
+} from '../../src/server/workspace/operations.js';
 import { listProposals, recordReview } from '../../src/server/proposals/store.js';
 import {
   claimReviewerInvocation,
@@ -105,6 +109,7 @@ interface SeededRun {
 function seedAwaitingAcceptance(
   suffix: string,
   withReview: 'approved' | 'legacy' | false,
+  carryPatch = false,
 ): SeededRun {
   const workspaceRoot = mkdtempSync(join(tmpdir(), `f5-7-accept-${suffix}-`));
   const srcDir = join(workspaceRoot, 'src');
@@ -150,10 +155,21 @@ function seedAwaitingAcceptance(
       { to: 'executing', expectedStateVersion: run.stateVersion },
       DEPS,
     );
+    if (carryPatch) {
+      // A real file operation targeting the fixture file, so the proposal
+      // CARRIES a patch (the F5 acceptance boundary must refuse it).
+      const intent = recordOperationIntent(app, {
+        kind: 'file_create',
+        runId: run.id,
+        projectId,
+        planRevisionId: revision.id,
+      });
+      recordOperationPaths(app, intent.id, [{ relPath: 'src/feature.ts' }]);
+    }
     const proposal = submitRunProposal(
       app,
       run.id,
-      { analysisResult: { summary: 'analysis' } },
+      carryPatch ? {} : { analysisResult: { summary: 'analysis' } },
       DEPS,
     ).proposal;
 
@@ -300,34 +316,58 @@ test('analysis-only proposal: acceptance succeeds and the decision reads back', 
   expect(accepted?.status).toBe('accepted');
 });
 
-test('valid patch proposal: acceptance succeeds as a decision and the patch stays unapplied', async ({
+test('patch-carrying proposal: acceptance refuses the patch operation and the patch stays unapplied', async ({
   page,
 }) => {
   await signIn(page);
   const suffix = randomUUID().slice(0, 8);
-  const seeded = seedAwaitingAcceptance(suffix, 'approved');
+  // A VERIFIED APPROVED proposal that CARRIES a real file operation targeting
+  // the fixture file. The F5 acceptance boundary (acceptRunProposal) fails
+  // closed on nonempty patch operations, so this must be REFUSED, not accepted.
+  const seeded = seedAwaitingAcceptance(suffix, 'approved', true);
   cleanups.push(() =>
     rmSync(seeded.workspaceRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }),
   );
 
-  const before = readFileSync(seeded.targetFile, 'utf8');
-  expect(before).toBe(seeded.targetOriginal);
+  expect(readFileSync(seeded.targetFile, 'utf8')).toBe(seeded.targetOriginal);
 
   const result = await postAcceptance(page, seeded.runId, seeded.proposalDigest);
-  expect(result.status).toBe(200);
+  // Assertion 2: the SPECIFIC patch-operation refusal (typed 400) — patch
+  // application is not implemented at this boundary; it is not a silent accept.
+  expect(result.status).toBe(400);
+  expect(JSON.stringify(result.body)).toContain('file operation');
 
-  // Assertion 2: the acceptance DECISION is recorded, but the patch is
-  // UNAPPLIED — the target workspace file is unchanged (guarded application
-  // is F6; F5 acceptance must not write the workspace).
-  const after = readFileSync(seeded.targetFile, 'utf8');
-  expect(after).toBe(seeded.targetOriginal);
+  // No acceptance or application recorded: the proposal is NOT accepted (read
+  // back through the production API) and the run is still awaiting_acceptance.
+  const cookies = await page.context().cookies();
+  const csrf = cookies.find((c) => c.name === CSRF_COOKIE_NAME)?.value;
+  const readBack = await page.request.get(`/api/v1/runs/${seeded.runId}/proposals`, {
+    headers: { [CSRF_HEADER_NAME]: csrf ?? '' },
+  });
+  expect(readBack.status()).toBe(200);
+  const body = (await readBack.json()) as { proposals: Array<Record<string, unknown>> };
+  const proposal = body.proposals.find((p) => p.id === seeded.proposalId);
+  expect(proposal).toBeDefined();
+  expect(proposal?.status).not.toBe('accepted');
+  const app = openDatabase({ path: E2E_DB_PATH });
+  try {
+    expect(getRun(app, seeded.runId)?.state).toBe('awaiting_acceptance');
+  } finally {
+    app.close();
+  }
+
+  // The workspace bytes are UNCHANGED — the patch was NOT applied (guarded
+  // application is F6; F5 acceptance must not write the workspace).
+  expect(readFileSync(seeded.targetFile, 'utf8')).toBe(seeded.targetOriginal);
 });
 
-test('fail-closed: a patch proposal without a verified approval is refused with no decision and no workspace change', async ({
+test('analysis-only proposal without a verified approval: acceptance is refused with no decision and no workspace change', async ({
   page,
 }) => {
   await signIn(page);
   const suffix = randomUUID().slice(0, 8);
+  // Fixture: an ANALYSIS-ONLY proposal (no patch operations) WITHOUT any
+  // verified review — the verified-review gate refuses it (typed 409).
   const seeded = seedAwaitingAcceptance(suffix, false);
   cleanups.push(() =>
     rmSync(seeded.workspaceRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }),
@@ -336,8 +376,9 @@ test('fail-closed: a patch proposal without a verified approval is refused with 
   const before = readFileSync(seeded.targetFile, 'utf8');
 
   const result = await postAcceptance(page, seeded.runId, seeded.proposalDigest);
-  // Assertion 3: the expected refusal (no verified review -> typed 409).
+  // Assertion 3: the SPECIFIC verified-review refusal (typed 409).
   expect(result.status).toBe(409);
+  expect(JSON.stringify(result.body)).toContain('verified review');
 
   // No acceptance decision was recorded: the run is still awaiting_acceptance
   // (read back through the production store on the same database).

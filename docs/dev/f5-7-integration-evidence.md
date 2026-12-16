@@ -142,44 +142,67 @@ applied until F6 proves guarded application.
 ## P1 remediation — acceptance-boundary browser scenario (slice 2)
 
 Review e0083b9f (at 1c8e13d) FAILED with P1 (a required browser flow was not
-established) + P2 (CI run attribution). P2 was resolved at 0214c93 (the
-slice-2 head's own observed CI run 49750422758 recorded; the earlier runs
-correctly cited as reused code-equivalent evidence). This section resolves P1.
+established) + P2 (CI run attribution). P2 was resolved at 0214c93 (the slice-2
+head's own observed CI run 49750422758 recorded; the earlier runs correctly
+cited as reused code-equivalent evidence). P1 was first addressed at 4ada8c9;
+the re-review of that commit (request 2d02fd29) then returned a corrected P1,
+which this revision resolves.
 
-**P1 requirement.** Evidence in a BROWSER flow that a patch attempt can reach
-acceptance while the patch remains UNAPPLIED (guarded application is F6). The
-e2e environment is deliberately provider-less (runs.spec asserts the
+**P1 requirement.** Evidence in a BROWSER flow that a patch attempt reaches the
+acceptance boundary while the patch remains UNAPPLIED (guarded application is
+F6). The e2e environment is deliberately provider-less (runs.spec asserts the
 unconfigured-provider 409), so the review/correction lifecycle cannot be driven
 through the UI the way run create/cancel can.
 
-**TechLead clarification (session t20 / f5review, turn 73).** The reviewer
-confirmed option (a): keep the provider-less Playwright setup; seed
-`awaiting_acceptance` via the existing DB fixture pattern; create the verified
-review through the PRODUCTION invocation + review stores (claim -> complete ->
-recordVerifiedReview, NOT a hand-crafted row); and submit the decision through
-the PRODUCTION acceptance API from the signed-in browser context. A fake
-provider is unnecessary. Required assertions:
+**TechLead clarification (session t20 / f5review, turn 73).** Option (a): keep
+the provider-less Playwright setup; seed `awaiting_acceptance` via the existing
+DB fixture pattern; create the verified review through the PRODUCTION invocation
 
-1. Analysis-only proposal — acceptance succeeds AND the browser can read back
-   the persisted accepted decision.
-2. Valid patch proposal — acceptance succeeds as a review decision; the
-   persisted state shows the patch UNAPPLIED and the target workspace file
-   remains unchanged.
-3. Fail-closed — a patch proposal WITHOUT a verified approval: the expected
-   refusal, and neither an acceptance decision nor a workspace change recorded.
+- review stores (claim -> complete -> recordVerifiedReview, NOT a hand-crafted
+  row); submit the decision through the PRODUCTION acceptance API from the
+  signed-in browser context. A fake provider is unnecessary.
 
-**Implementation — `tests/e2e/review-acceptance.spec.ts` (new).** Seeds a run
-in `awaiting_acceptance` through the SAME production store core the API uses
-(`openDatabase` against the e2e database — WAL + busy_timeout serialize it with
-the live service, the second-connection pattern global-setup.ts / metrics.spec /
-retention.spec use); the verified review is produced by the production
-review/invocations store code. The acceptance decision is driven through the
+**Round-2 correction (request 2d02fd29 at 4ada8c9).** The first P1 attempt
+seeded ANALYSIS-ONLY proposals (empty operation lists) in every scenario, so
+the patch boundary was never exercised and the unchanged-file assertion was
+vacuous. The reviewer's corrected requirement — verified against the production
+contract — is decisive: `acceptRunProposal`
+(src/server/commands/orchestration.ts) checks the proposal's file operations
+BEFORE the verified-review gate and fails closed with a typed 400
+(`invalidProposalError`: carries N file operation(s); patch application is not
+implemented yet — only analysis-only proposals can be accepted at this stage).
+So a patch-carrying proposal — EVEN WITH a verified approved review — is REFUSED
+at acceptance; the patch stays unapplied because guarded application is F6. The
+browser scenario must therefore drive a patch-carrying proposal and assert that
+specific refusal.
+
+**Final three assertions (tests/e2e/review-acceptance.spec.ts), each across
+chromium / firefox / webkit against a unique temp workspace:**
+
+1. **Analysis-only + verified approved** — acceptance SUCCEEDS (200) and the
+   browser reads back the persisted accepted decision
+   (`GET /api/v1/runs/:id/proposals` -> status `accepted`).
+2. **Patch-carrying (a real `file_create` operation targeting the fixture file)
+   - verified approved** — acceptance is REFUSED with the specific patch-op
+     refusal (400, body contains "file operation"); the proposal is NOT accepted
+     (read back) and the run stays `awaiting_acceptance` (no acceptance / no
+     application); the target workspace file bytes are UNCHANGED.
+3. **Analysis-only WITHOUT a verified approval** (labeled to its fixture) —
+   acceptance is REFUSED with the specific verified-review refusal (409, body
+   contains "verified review"); the run stays `awaiting_acceptance` and the
+   workspace file is unchanged.
+
+**Implementation.** Seeds a run in `awaiting_acceptance` through the SAME
+production store core the API uses (`openDatabase` against the e2e database —
+WAL + busy_timeout serialize it with the live service, the second-connection
+pattern global-setup.ts / metrics.spec / retention.spec use); the verified
+review is produced by the production review/invocations store code; the
+patch-carrying fixture records a real operation intent + path
+(`recordOperationIntent` / `recordOperationPaths`, relPath `src/feature.ts`)
+before `submitRunProposal`. The acceptance decision is driven through the
 production HTTP API (`POST /api/v1/runs/:id/acceptance`, CSRF double-submit
 `x-csrf-token` + `idempotency-key`) from the signed-in browser context, and the
-accepted decision is read back through the production API
-(`GET /api/v1/runs/:id/proposals`). All three required assertions are covered
-across chromium / firefox / webkit, each against a unique temp workspace whose
-target file is asserted unchanged.
+persisted proposal/run state is read back through the production API + store.
 
 **Observed results.**
 
@@ -202,11 +225,12 @@ the UI (no configured provider), so those outcomes are evidenced at the
 integrated-API level while the acceptance boundary is evidenced in the browser.
 
 **Acceptance warnings (conditional).** The reviewer's warning assertion is
-conditional ("if the browser can display acceptance warnings"). This scenario
-drives the production acceptance API, which returns the accepted decision; the
-scenario asserts that decision, its persisted state (read back through the
-production API), and the unapplied patch. There is no separate browser-rendered
-acceptance-warning element in this acceptance flow's API surface to assert.
+conditional (if the browser can display acceptance warnings). This scenario
+drives the production acceptance API, which returns the accepted/refusal
+decision; the scenario asserts the decision, its persisted state (read back
+through the production API + store), and the unapplied patch. There is no
+separate browser-rendered acceptance-warning element in this acceptance flow's
+API surface to assert.
 
 ## F5 acceptance mapping (delivery-graph criterion → record → tests → observed output)
 
