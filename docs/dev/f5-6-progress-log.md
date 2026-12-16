@@ -374,11 +374,15 @@ Windows / file symlink on POSIX) so the assertion runs on every platform. The
 defense-in-depth (a TOCTOU symlink swap after the guard check); the guard
 preempts it in the deterministic path.
 
-**Rerun outcome (final candidate).** Filled in after the fixed head is
-pushed: the CI check-runs for the fixed HEAD (run id, tested SHA, job
-conclusions). The fixed head's `Test (windows/ubuntu/macos-latest)` and
-`Coverage gate verification (ubuntu)` jobs are expected GREEN (the only red
-step was the fixed test); outcomes are recorded here from the actual run.
+**Rerun outcome (final candidate) — GREEN.** CI re-run at the fixed HEAD
+`b959a1d` is GREEN: `Test (windows-latest)`, `Test (ubuntu-latest)`,
+`Test (macos-latest)` and `Coverage gate verification (ubuntu)` all
+`success` (runs `49736476402` / `49736483276`; e.g. Test ubuntu-latest job
+`153214665136`, Test windows-latest job `153214665034`, Test macos-latest
+job `153214665141`, Coverage gate job `153214665218`). The previously-red
+`Test` / `Coverage gate` jobs now pass on EVERY platform — the regression is
+resolved. (Before-state for reference: the failing diagnosis above — run
+`49734398843` @ `0d814c1`, job `153207870756`, step `Run unit tests`.)
 
 **Fixture execution per platform (P2).** The runner skip count (the full
 suite's `1 skipped`) is distinct from conditionally bypassed fixtures. The
