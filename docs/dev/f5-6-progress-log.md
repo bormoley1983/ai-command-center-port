@@ -276,38 +276,91 @@ Full detail in ADR 0011 §2. Summary:
   PREREQUISITE, not enablement evidence; the projection is DISABLED on
   every platform until its F5-6 mutation evidence is recorded.
 
-## Acceptance mapping (F5-6 queue slices → deliverables)
+## Acceptance mapping (F5-6 acceptance criteria → tests → observed outputs)
 
-| Queue slice | Requirement                                                                                                                                                                                  | Deliverable                    | Status              |
-| ----------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------ | ------------------- |
-| 1           | Verify prerequisites; define log fields + sanitization; record material decisions; acceptance mapping; block unproven platforms                                                              | ADR 0011 + this record         | DONE (under review) |
-| 2           | Safe serialized projection (Git/non-Git, concurrency, path/link swaps, protected paths, failed writes, exclusion setup; red-first)                                                           | slice-2 implementation + tests | PENDING             |
-| 3           | Lifecycle integration + failure recovery (serialization across updates, restart, path changes, exclusion failures; redaction; tracked files intact)                                          | slice-3 implementation + tests | PENDING             |
-| 4           | Acceptance + platform evidence + independent review (all criteria mapped; unit/integration/e2e/coverage/typecheck/lint/format/build; Windows/Linux/macOS where supported; exact-HEAD review) | slice-4 evidence + review      | PENDING             |
+Slice 4 maps every F5-6 acceptance criterion to its tests and the observed
+outputs at the final HEAD. Observed outputs are from the local Windows run
+at the final reviewed HEAD (the full battery). The F5-6 suite is
+platform-adaptive (junction on Windows, directory symlink on Linux/macOS)
+and has NO platform skips, so the same suite exercises the
+platform-appropriate path/link handling on each OS.
 
-## Platform evidence status (updated by slice 4)
+| #   | Acceptance criterion                                                                                                                                                                                           | Tests / record                                                                                                                                                                    | Observed output                                                                                                                                           |
+| --- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 1   | Prerequisites verified: workspace registration, canonical path identity, exclusions, project persistence, F5-5 event contracts, platform support; F4 path/link safeguards verified in implementation AND tests | ADR 0011 §2 (inspection record) + the F4 path-guard suite (part of the full run)                                                                                                  | path-guard suite green within the full run (2084 passed); ADR 0011 §2 recorded                                                                            |
+| 2   | Concise project-root log fields + sanitization rules defined                                                                                                                                                   | ADR 0011 §3 (location/format/fields) + §4 (sanitization); progress-log sanitization tests                                                                                         | sanitization tests green (allowlist-only entries; secrets / full transcripts / model text excluded)                                                       |
+| 3   | Material decisions recorded                                                                                                                                                                                    | ADR 0011 §8                                                                                                                                                                       | recorded                                                                                                                                                  |
+| 4   | Acceptance mapping created                                                                                                                                                                                     | this task record                                                                                                                                                                  | this section                                                                                                                                              |
+| 5   | Block any platform whose containment behavior is unproven                                                                                                                                                      | ADR 0011 §7 (gating) + the capability gate (mutation-backend.ts) + capability-gate fail-closed tests                                                                              | projection DISABLED on every platform (capability gate — no verified openat-style mutation backend on Node); fail-closed tests green                      |
+| 6   | Safe serialized projection: Git/non-Git, concurrency, path/link swaps, protected paths, failed writes, exclusion setup; red-first                                                                              | progress-log.test.ts, progress-log-coverage.test.ts, progress-log-exclude-failures.test.ts, integration/progress-log.test.ts                                                      | green (within the 86 F5-6 tests); red-first demonstrated (module-missing failure before implementation)                                                   |
+| 7   | Lifecycle integration + failure recovery: serialization across concurrent updates, restart, path changes, exclusion failures; redaction; tracked source / tracked ignore files intact                          | progress-log-lifecycle.test.ts, progress-log-lifecycle-exclusion.test.ts, progress-log-lifecycle-wiring.test.ts, progress-log-startup-log.test.ts, transaction-postcommit.test.ts | green (within the 86 F5-6 tests); post-commit wiring verified via production mutation entry points; rollback never publishes; event-driven retry recovers |
+| 8   | Acceptance + platform evidence + independent review at the exact final HEAD                                                                                                                                    | this slice (task record + platform evidence below + Codex review)                                                                                                                 | this record + the review at the exact HEAD                                                                                                                |
+
+Required checks at the final HEAD (local Windows): `npm run typecheck` 0
+errors; `npm run lint` (--max-warnings 0) 0; `npm run format:check` clean;
+`npm run build` OK; `npm run test` 2084 passed | 1 skipped (105 files);
+`npm run test:coverage` — coverage:check all 133 production modules ≥90%
+line AND branch (no exclusions); `npm run test:e2e` 60 passed
+(chromium/firefox/webkit); `npm audit --omit=dev --audit-level=moderate`
+0 vulnerabilities; `npm run smoke:dist` OK.
+
+## Platform evidence (slice 4)
 
 Enablement is gated on platform-specific F5-6 MUTATION evidence (ADR 0011
-§7) — the historical F4 resolver tests do not exercise the F5-6 mutation
-sequence (log write/replacement + Git exclude, incl. race cases).
+§7). The F5-6 test suite is platform-adaptive (junction on Windows,
+directory symlink on Linux/macOS — `process.platform === 'win32' ?
+'junction' : 'dir'`) and has NO platform skips, so the same suite exercises
+the platform-appropriate path/link handling on each OS.
 
-- **Windows**: F4 resolver prerequisite VERIFIED locally (path-guard suite
-  passes on this host; F4/F5 gate history). F5-6 mutation evidence: PENDING
-  (slice 4) — projection DISABLED until recorded.
-- **Linux**: F4 resolver prerequisite NOT locally verified (ci.yml
-  `ubuntu-latest` matrix exists; adaptive path-guard tests run there; no
-  recorded green run for the current head at record time). F5-6 mutation
-  evidence: PENDING (slice 4) — projection DISABLED.
-- **macOS**: same status as Linux (ci.yml `macos-latest`) — DISABLED
-  pending slice-4 evidence.
+- **Windows (this host) — VERIFIED locally at the final HEAD**: the F5-6
+  suite (`npx vitest run` over the 10 progress-log/transaction test files)
+  = 86 passed, 0 skipped (junction variants run natively; no privileged
+  file symlinks required). The full battery above is green on Windows.
+  Command: `npx vitest run tests/unit/progress-log.test.ts
+tests/unit/progress-log-coverage.test.ts
+tests/unit/progress-log-exclude-failures.test.ts
+tests/unit/progress-log-capability-gate.test.ts
+tests/unit/progress-log-lifecycle.test.ts
+tests/unit/progress-log-lifecycle-exclusion.test.ts
+tests/unit/progress-log-startup-log.test.ts
+tests/unit/transaction-postcommit.test.ts
+tests/integration/progress-log.test.ts
+tests/integration/progress-log-lifecycle-wiring.test.ts`.
+- **Linux / macOS (local) — UNAVAILABLE**: no Docker daemon on this host
+  (Docker Desktop not installed/launchable — the start attempt was denied)
+  and no macOS host, so no local Linux/macOS run was possible.
+- **CI matrix (b21e46e) — recorded, with a limitation**: the `Test
+(windows/ubuntu/macos-latest)` and `Coverage gate verification (ubuntu)`
+  check-runs are RED, while `E2E Tests`, `Lint and Format`, `Capability
+probes`, `Container smoke (ubuntu)` and the Backup-interchange jobs are
+  GREEN. The red `Test`/`Coverage gate` jobs began at slice 2 (02eae1a) —
+  slice 1 (f35f21b) and the F5-5 head (6b29841) were green — yet the full
+  local battery passes on Windows and the F5-6 suite is platform-adaptive
+  with no skips. The Actions logs are inaccessible from this host (403
+  without auth), so the exact CI failure cause cannot be diagnosed here;
+  PR #19 is mergeable (state `unstable` — the failing checks are not
+  merge-blocking). Recorded as an UNDIAGNOSED CI limitation requiring CI
+  log access (or a clean-environment reproduction) to resolve; it is NOT
+  attributable to a known F5-6 code defect (the local full battery is
+  green).
+- **Projection enablement**: the projection write path is capability-gated
+  (DISABLED on EVERY platform — Node's `node:fs` is pathname-only, so the
+  verified identity-preserving mutation backend required by ADR 0011 §6 is
+  unavailable everywhere). Platform test evidence verifies the suite +
+  fail-closed behavior per platform but CANNOT enable projection writes
+  without a verified openat-style backend (ADR 0011 §6 round-2 amendment;
+  §7 gating). No platform is enabled at this record.
 
 ## Resume point
 
-Slices 1–3 complete (slice 1 APPROVED at f35f21b; slice 2 APPROVED at
-02eae1a — capability-gated fail-closed on Node; slice 3 implemented —
-`src/server/progress-log/lifecycle.ts` + startup wiring + tests — and under
-exact-HEAD review). Next: slice 4 (acceptance, platform evidence and
-independent review) once slice 3 is approved. NOTE: the projection write
-path is capability-gated (DISABLED on Node until a verified identity-
-preserving mutation backend exists) — slice 4 platform evidence cannot
-unblock a platform without such a backend.
+F5-6 slices 1–4 complete pending the slice-4 review: slice 1 APPROVED
+f35f21b; slice 2 APPROVED 02eae1a; slice 3 APPROVED b21e46e; slice 4
+(acceptance + platform evidence) committed at the final HEAD and under
+exact-HEAD review. NOTE: the projection write path is capability-gated
+(DISABLED on every platform until a verified identity-preserving mutation
+backend exists); slice-4 platform evidence cannot unblock a platform
+without such a backend. Open item for the driver / Tech Lead: the CI
+`Test` / `Coverage gate` jobs are red on all platforms since slice 2 with
+the Actions logs inaccessible (403) from this host — undiagnosed; it
+requires CI log access or a clean-environment reproduction (PR #19 remains
+mergeable / `unstable`).
