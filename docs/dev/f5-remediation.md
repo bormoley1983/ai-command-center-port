@@ -112,15 +112,17 @@ decision history and original bytes:
   failed for the expected reasons — the patch-bearing accept SUCCEEDED
   (no throw), the patch-without-review case returned 409 (review gate
   first, no operations check), and the analysis-only accept landed on
-  `applying`.
-- `npx vitest run tests/integration/review-acceptance.test.ts tests/unit/run-planner.test.ts tests/integration/cycle-decisions.test.ts tests/integration/run-routes.test.ts` — PASS (94 tests).
+  `applying`. Round 1 red: the three state-precondition regressions
+  failed with "expected a throw" (the accept was recorded in `reviewing`).
+- `npx vitest run tests/integration/review-acceptance.test.ts tests/unit/run-planner.test.ts tests/integration/cycle-decisions.test.ts tests/integration/run-routes.test.ts` — PASS (100 tests).
 - `npm run typecheck` — PASS. `npm run lint` — PASS. Prettier on all
   changed files — PASS.
-- `npm run test` — PASS (2091 passed | 1 skipped; +7 vs the prior
-  2084 — the new regressions).
+- `npm run test` — PASS (2094 passed | 1 skipped; +10 vs the prior
+  2084 — the new regressions incl. the round-1 state-precondition set).
 - `npm run build` — PASS.
-- `npm run test:e2e` — PASS (75 passed, 37.7s — 25 specs × chromium/
-  firefox/webkit, incl. the two new generic-route browser scenarios).
+- `npm run test:e2e` — PASS (81 passed, 37.4s — 27 specs × chromium/
+  firefox/webkit, incl. the two generic-route scenarios and the two
+  round-1 invalid-state scenarios).
 - `npm run test:coverage` + `scripts/check-coverage.mjs` — PASS: all
   134 production modules meet the 90% lines/branches thresholds
   (the new `acceptance-policy.ts` module included).
@@ -141,6 +143,36 @@ decision history and original bytes:
 - Findings 1, 3 and 4 of the full-scope review are separate slices
   (worker correction handoff, production retry timing, integration and
   PR evidence) — not addressed here.
+
+### Review round 1 — request `e7ad4791-8136-47bf-a0f4-96afa1cfc9f4`, REVIEW_FAILED at `670a3bdabd637d22d2dc0e0f7cb43ec862a21a4f`
+
+One P1 finding: the generic route still persisted patch-bearing
+acceptance OUTSIDE `awaiting_acceptance` — the pre-persistence policy
+evaluation only ran in that state, and `recordDecision` ran
+unconditionally afterwards (the reviewer's scenario: a patch-bearing
+proposal, the run in `reviewing`, the current run version and the patch
+digest → the decision was recorded with no transition). The dedicated
+route already refuses the wrong state before policy evaluation.
+
+Remediation (red first — the new state-precondition regressions failed
+with "expected a throw"):
+
+- `applyDecision` now fails closed for EVERY ordinary generic accept
+  outside `awaiting_acceptance` BEFORE `recordDecision`, with the SAME
+  state precondition (and message) as the dedicated route. Generic
+  rejection and the ADR 0008 cycle-cap consent semantics are unchanged.
+- Regressions added: service-level (patch-bearing accept in `reviewing`
+  → typed 400, run/version/proposal unchanged, no decision row or
+  `decision.recorded` event, target bytes identical; analysis-only
+  accept in `reviewing` even WITH a verified approved review → 400;
+  the dedicated route's wrong-state refusal pinned) and HTTP-level
+  (the acceptance browser spec, both endpoints, patch-bearing and
+  analysis-only invalid-state fixtures). The former unit test pinning
+  the record-only behavior was replaced by the refusal regression.
+- ADR 0007 bullet extended with the state precondition.
+
+Re-review requested at the remediation SHA (new request ID); verdict
+recorded in the mailbox + journal.
 
 ### Review linkage
 

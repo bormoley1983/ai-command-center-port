@@ -321,18 +321,30 @@ export function applyDecision(
   deps: RunDeps,
 ): ApplyDecisionOutcome {
   return withWriteTransaction(app, () => {
-    // F5 remediation slice 1 (finding 2, P1): the ONE acceptance policy
-    // (runs/acceptance-policy.ts) is evaluated BEFORE the decision is
-    // persisted — a patch-bearing (or otherwise un-acceptable)
-    // acceptance decision is refused BEFORE persistence or state
-    // advancement (the F6 authorization contract does not exist yet):
-    // nothing is recorded, nothing moves. Both acceptance entry points
-    // (the dedicated acceptance endpoint and this generic decision
-    // route) enforce the SAME policy.
+    // F5 remediation slice 1 (finding 2, P1) + review round 1 (P1): the
+    // ONE acceptance policy (runs/acceptance-policy.ts) is evaluated
+    // BEFORE the decision is persisted — under the SAME state
+    // precondition as the dedicated acceptance endpoint. An ordinary
+    // generic accept FAILS CLOSED for EVERY state outside
+    // `awaiting_acceptance` and for every un-acceptable proposal
+    // (patch-bearing, stale digest, unverified review): nothing is
+    // recorded, nothing moves (the F6 authorization contract does not
+    // exist yet). Both acceptance entry points enforce the SAME
+    // policy. Generic REJECT and the ADR 0008 cycle-cap consent path
+    // are separate explicitly-authorized semantics and stay unchanged.
     let acceptancePolicy: AcceptancePolicyOutcome | null = null;
     if (input.kind === 'acceptance' && input.decision === 'accept') {
       const before = getRun(app, input.runId);
-      if (before?.state === 'awaiting_acceptance') {
+      if (before !== undefined) {
+        if (before.state !== 'awaiting_acceptance') {
+          // The dedicated route's state precondition (same message):
+          // acceptance happens only at the acceptance surface — a
+          // decision recorded in ANY other state (e.g. a patch-bearing
+          // proposal still in `reviewing`) can never be persisted.
+          throw invalidRunInputError(
+            `the acceptance step requires the run to be in awaiting_acceptance (got ${before.state})`,
+          );
+        }
         acceptancePolicy = evaluateAcceptancePolicy(app, input.runId, {
           requireDigest: true,
           targetDigest: input.targetDigest,

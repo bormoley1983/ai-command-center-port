@@ -111,12 +111,15 @@ interface SeededRun {
  *
  * `withReview: false` leaves the proposal WITHOUT any verified review (the
  * fail-closed case). `withReview: 'legacy'` records an UNVERIFIED review
- * (also refused — it is not verified).
+ * (also refused — it is not verified). `toAwaiting: false` leaves the run
+ * in `reviewing` (the INVALID-STATE fixture — review round 1 P1: an
+ * ordinary accept outside `awaiting_acceptance` must fail closed).
  */
 function seedAwaitingAcceptance(
   suffix: string,
   withReview: 'approved' | 'legacy' | false,
   carryPatch = false,
+  toAwaiting = true,
 ): SeededRun {
   const workspaceRoot = mkdtempSync(join(tmpdir(), `f5-7-accept-${suffix}-`));
   const srcDir = join(workspaceRoot, 'src');
@@ -232,18 +235,21 @@ function seedAwaitingAcceptance(
       );
     }
 
-    // reviewing -> awaiting_acceptance (the F4 approved edge).
+    // reviewing -> awaiting_acceptance (the F4 approved edge) — unless
+    // the fixture stops at `reviewing` (the invalid-state case).
     const current = getRun(app, run.id)!;
-    const awaiting = transitionRun(
-      app,
-      run.id,
-      {
-        to: 'awaiting_acceptance',
-        expectedStateVersion: current.stateVersion,
-        reason: 'review approved',
-      },
-      DEPS,
-    );
+    const awaiting = toAwaiting
+      ? transitionRun(
+          app,
+          run.id,
+          {
+            to: 'awaiting_acceptance',
+            expectedStateVersion: current.stateVersion,
+            reason: 'review approved',
+          },
+          DEPS,
+        )
+      : current;
 
     return {
       runId: run.id,
@@ -548,4 +554,93 @@ test('generic decision endpoint: an analysis-only acceptance lands on the SAME t
   expect(decisions[0]?.kind).toBe('acceptance');
   expect(decisions[0]?.decision).toBe('accept');
   expect(decisions[0]?.targetDigest).toBe(seeded.proposalDigest);
+});
+
+test('accept outside the acceptance state fails closed on BOTH endpoints (review round 1 P1 — patch-bearing, reviewing)', async ({
+  page,
+}) => {
+  await signIn(page);
+  const suffix = randomUUID().slice(0, 8);
+  // The reviewer's scenario: a REAL patch-bearing proposal with the run
+  // still in `reviewing` (the proposal is not even reviewed yet), the
+  // CURRENT run version and the patch digest. An ordinary accept must
+  // fail closed BEFORE persistence — the SAME state precondition as
+  // the dedicated route — so a patch-bearing accept can never be
+  // recorded outside the acceptance state.
+  const seeded = seedAwaitingAcceptance(suffix, 'approved', true, false);
+  cleanups.push(() =>
+    rmSync(seeded.workspaceRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }),
+  );
+
+  expect(readFileSync(seeded.targetFile, 'utf8')).toBe(seeded.targetOriginal);
+
+  // The GENERIC endpoint: the typed state refusal BEFORE persistence.
+  const decision = await postDecision(page, seeded.runId, {
+    kind: 'acceptance',
+    decision: 'accept',
+    expectedRunVersion: seeded.stateVersion,
+    targetDigest: seeded.proposalDigest,
+  });
+  expect(decision.status).toBe(400);
+  expect(JSON.stringify(decision.body)).toContain('awaiting_acceptance');
+
+  // The DEDICATED endpoint refuses the same wrong state (the shared
+  // precondition, pinned through the production HTTP API).
+  const dedicated = await postAcceptance(page, seeded.runId, seeded.proposalDigest);
+  expect(dedicated.status).toBe(400);
+  expect(JSON.stringify(dedicated.body)).toContain('awaiting_acceptance');
+
+  // The run detail reads back unchanged: still reviewing, NO decision
+  // recorded (no decision row, no decision.recorded event), version
+  // unchanged.
+  const detail = await getRunDetail(page, seeded.runId);
+  expect(detail.status).toBe(200);
+  const run = detail.body.run as { state: string; stateVersion: number };
+  expect(run.state).toBe('reviewing');
+  expect(run.stateVersion).toBe(seeded.stateVersion);
+  expect(detail.body.decisions).toEqual([]);
+
+  // The proposal is NOT accepted (read back through the production API).
+  const cookies = await page.context().cookies();
+  const csrf = cookies.find((c) => c.name === CSRF_COOKIE_NAME)?.value;
+  const readBack = await page.request.get(`/api/v1/runs/${seeded.runId}/proposals`, {
+    headers: { [CSRF_HEADER_NAME]: csrf ?? '' },
+  });
+  expect(readBack.status()).toBe(200);
+  const body = (await readBack.json()) as { proposals: Array<Record<string, unknown>> };
+  const proposal = body.proposals.find((p) => p.id === seeded.proposalId);
+  expect(proposal).toBeDefined();
+  expect(proposal?.status).not.toBe('accepted');
+
+  // The target workspace bytes are IDENTICAL — nothing applied.
+  expect(readFileSync(seeded.targetFile, 'utf8')).toBe(seeded.targetOriginal);
+});
+
+test('an ANALYSIS-ONLY accept outside the acceptance state also fails closed (review round 1 P1)', async ({
+  page,
+}) => {
+  await signIn(page);
+  const suffix = randomUUID().slice(0, 8);
+  // The invalid-state ANALYSIS-ONLY fixture (verified approved review,
+  // run still in `reviewing`): the state precondition precedes the
+  // policy — even a fully verified proposal is not acceptable outside
+  // the acceptance state.
+  const seeded = seedAwaitingAcceptance(suffix, 'approved', false, false);
+  cleanups.push(() =>
+    rmSync(seeded.workspaceRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }),
+  );
+
+  const decision = await postDecision(page, seeded.runId, {
+    kind: 'acceptance',
+    decision: 'accept',
+    expectedRunVersion: seeded.stateVersion,
+    targetDigest: seeded.proposalDigest,
+  });
+  expect(decision.status).toBe(400);
+  expect(JSON.stringify(decision.body)).toContain('awaiting_acceptance');
+
+  const detail = await getRunDetail(page, seeded.runId);
+  expect(detail.status).toBe(200);
+  expect((detail.body.run as { state: string }).state).toBe('reviewing');
+  expect(detail.body.decisions).toEqual([]);
 });

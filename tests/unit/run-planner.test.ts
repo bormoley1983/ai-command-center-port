@@ -26,6 +26,7 @@ import {
   getActiveCommandApproval,
   getPlanRevision,
   getRun,
+  listDecisions,
   recordCommandApproval,
   savePlanRevision,
   transitionRun,
@@ -277,16 +278,25 @@ describe('applyDecision — acceptance transitions (F5 orchestration surface)', 
     expect(outcome.transition).toEqual({ from: 'awaiting_acceptance', to: 'executing' });
   });
 
-  it('records an acceptance decision outside the acceptance state without a transition', () => {
+  it("refuses an ACCEPT decision outside the acceptance state (typed 400 — the dedicated route's state precondition; nothing recorded)", () => {
+    // F5 remediation slice 1 review round 1 (P1): the generic accept
+    // fails closed for EVERY state outside awaiting_acceptance BEFORE
+    // recordDecision — the SAME state precondition as the dedicated
+    // acceptance endpoint. A patch-bearing (or any) accept can never be
+    // persisted outside the acceptance state.
     const runId = newRun();
     drive(runId, 'planning', 'awaiting_plan_approval');
-    const outcome = applyDecision(
-      app,
-      { runId, kind: 'acceptance', decision: 'accept', expectedRunVersion: 3 },
-      DEPS,
+    expectStatus(
+      () =>
+        applyDecision(
+          app,
+          { runId, kind: 'acceptance', decision: 'accept', expectedRunVersion: 3 },
+          DEPS,
+        ),
+      400,
     );
-    expect(outcome.run.state).toBe('awaiting_plan_approval');
-    expect(outcome.transition).toBeNull();
+    expect(getRun(app, runId)?.state).toBe('awaiting_plan_approval');
+    expect(listDecisions(app, runId)).toHaveLength(0);
   });
 
   it('refuses an unknown acceptance decision value (400)', () => {

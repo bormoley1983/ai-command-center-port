@@ -184,14 +184,18 @@ function verifiedReview(
 }
 
 /**
- * A run in `awaiting_acceptance` whose CURRENT proposal CARRIES a real
- * file operation (a patch) targeting a real workspace file, optionally
- * with a verified APPROVED review of the current digest. The workspace
- * file gives the "original bytes unchanged" assertions a concrete
- * target — no acceptance route may apply the patch at this stage
- * (guarded application is F6-owned).
+ * A run whose CURRENT proposal CARRIES a real file operation (a patch)
+ * targeting a real workspace file, optionally with a verified APPROVED
+ * review of the current digest, optionally moved to `awaiting_acceptance`
+ * (left in `reviewing` otherwise — the invalid-state fixture). The
+ * workspace file gives the "original bytes unchanged" assertions a
+ * concrete target — no acceptance route may apply the patch at this
+ * stage (guarded application is F6-owned).
  */
-function seedPatchCarryingAwaitingAcceptance(withVerifiedApproval: boolean): {
+function seedPatchCarryingRun(
+  withVerifiedApproval: boolean,
+  awaitingAcceptance: boolean,
+): {
   proposalId: string;
   proposalDigest: string;
   targetFile: string;
@@ -242,13 +246,25 @@ function seedPatchCarryingAwaitingAcceptance(withVerifiedApproval: boolean): {
       'approved',
     );
   }
-  toAwaitingAcceptance();
+  if (awaitingAcceptance) {
+    toAwaitingAcceptance();
+  }
   return {
     proposalId: proposal.id,
     proposalDigest: proposal.proposalDigest,
     targetFile,
     targetOriginal,
   };
+}
+
+/** The `awaiting_acceptance` variant (the acceptance-boundary fixture). */
+function seedPatchCarryingAwaitingAcceptance(withVerifiedApproval: boolean): {
+  proposalId: string;
+  proposalDigest: string;
+  targetFile: string;
+  targetOriginal: string;
+} {
+  return seedPatchCarryingRun(withVerifiedApproval, true);
 }
 
 beforeEach(() => {
@@ -729,6 +745,95 @@ describe('unified acceptance policy — BOTH routes refuse a run without a propo
       'no proposal to decide on',
     );
     expect(getRun(app, runId)?.state).toBe('awaiting_acceptance');
+    expect(listDecisions(app, runId)).toHaveLength(0);
+  });
+});
+
+describe('unified acceptance policy — generic accept fails closed OUTSIDE the acceptance state (review round 1 P1)', () => {
+  it('refuses a PATCH-BEARING accept while the run is still reviewing (typed 400; run, proposal, decision history and original bytes unchanged)', () => {
+    // The reviewer's scenario: a patch-bearing proposal with the run
+    // still in `reviewing` (the proposal is not even reviewed yet), the
+    // CURRENT run version and the patch digest. The generic route must
+    // fail closed BEFORE recordDecision — the SAME state precondition
+    // as the dedicated route — so a patch-bearing accept can NEVER be
+    // persisted outside the acceptance state.
+    const seeded = seedPatchCarryingRun(true, false);
+    const run = getRun(app, runId)!;
+    expect(run.state).toBe('reviewing');
+
+    expectStatus(
+      () =>
+        applyDecision(
+          app,
+          {
+            runId,
+            kind: 'acceptance',
+            decision: 'accept',
+            expectedRunVersion: run.stateVersion,
+            targetDigest: seeded.proposalDigest,
+          },
+          DEPS,
+        ),
+      400,
+      'awaiting_acceptance',
+    );
+
+    // The run is unchanged (state AND version — nothing advanced).
+    const after = getRun(app, runId)!;
+    expect(after.state).toBe('reviewing');
+    expect(after.stateVersion).toBe(run.stateVersion);
+    // The proposal is unchanged (not accepted, not transitioned).
+    const proposal = listProposals(app, { runId }).find((row) => row.id === seeded.proposalId)!;
+    expect(proposal.status).not.toBe('accepted');
+    // The decision history is unchanged: no decision row, no
+    // decision.recorded event (the refusal precedes persistence).
+    expect(listDecisions(app, runId)).toHaveLength(0);
+    const events = readEvents(app, { runId }).events;
+    expect(events.filter((event) => event.type === 'decision.recorded')).toHaveLength(0);
+    // The original bytes are unchanged — no patch write on this path.
+    expect(readFileSync(seeded.targetFile, 'utf8')).toBe(seeded.targetOriginal);
+  });
+
+  it('refuses an ANALYSIS-ONLY accept outside the acceptance state even WITH a verified approved review (typed 400; nothing recorded)', () => {
+    // The state precondition precedes the policy: even a fully verified
+    // approved analysis-only proposal is not acceptable while the run
+    // is still in `reviewing` (the dedicated route refuses the same
+    // state — this pins BOTH routes' shared precondition).
+    const candidate = seedReviewingRun();
+    verifiedReview(candidate, 'approved');
+    const run = getRun(app, runId)!;
+    expect(run.state).toBe('reviewing');
+
+    expectStatus(
+      () =>
+        applyDecision(
+          app,
+          {
+            runId,
+            kind: 'acceptance',
+            decision: 'accept',
+            expectedRunVersion: run.stateVersion,
+            targetDigest: candidate.proposalDigest,
+          },
+          DEPS,
+        ),
+      400,
+      'awaiting_acceptance',
+    );
+    expect(getRun(app, runId)?.state).toBe('reviewing');
+    expect(listDecisions(app, runId)).toHaveLength(0);
+  });
+
+  it('the DEDICATED route refuses the wrong state before policy evaluation (typed 400 — the shared precondition, pinned)', () => {
+    const candidate = seedReviewingRun();
+    verifiedReview(candidate, 'approved');
+
+    expectStatus(
+      () => acceptRunProposal(app, runId, { proposalDigest: candidate.proposalDigest }, DEPS),
+      400,
+      'awaiting_acceptance',
+    );
+    expect(getRun(app, runId)?.state).toBe('reviewing');
     expect(listDecisions(app, runId)).toHaveLength(0);
   });
 });

@@ -69,10 +69,15 @@ invocation, and every acceptance transition is conditioned on such a record.
   not confer verified-review provenance, and cannot be substituted by, or
   taken in place of, an approved review.
 - **One acceptance policy across the entry points (full-scope review
-  finding 2, P1; F5 remediation slice 1).** Both acceptance entry points —
-  the dedicated acceptance endpoint and the generic acceptance decision —
-  route through ONE policy (`src/server/runs/acceptance-policy.ts`), so no
-  entry point can bypass the gate above: a PATCH-BEARING decision is refused
+  finding 2, P1; F5 remediation slice 1).** Both acceptance entry
+  points — the dedicated acceptance endpoint and the generic acceptance
+  decision — route through ONE policy (`src/server/runs/acceptance-policy.ts`), so no
+  entry point can bypass the gate above. An ordinary generic accept also
+  enforces the dedicated route's state precondition BEFORE recording: the
+  run must be `awaiting_acceptance`, and the accept is refused for every
+  other run state (an acceptance can never be persisted outside the
+  acceptance surface — review round 1, P1). On top of that: a
+  PATCH-BEARING decision is refused
   with the typed 400 BEFORE persistence or state advancement (guarded
   application — authorized patch intent + the full three-way preflight — is
   F6-1-owned; the run, proposal, decision history and original bytes stay
