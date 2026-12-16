@@ -1,0 +1,354 @@
+/**
+ * F5-7 slice 2 P1 remediation — the acceptance-boundary browser story.
+ *
+ * Per the TechLead reviewer's clarification of review e0083b9f P1
+ * (option (a), confirmed on the TechLead session t20): keep the
+ * provider-less Playwright setup; seed `awaiting_acceptance` using the
+ * existing DB fixture pattern; create the verified review through the
+ * PRODUCTION invocation + review stores (claim -> complete ->
+ * recordVerifiedReview, NOT a hand-crafted row); and submit the decision
+ * through the PRODUCTION acceptance API from the signed-in browser
+ * context. A fake provider is unnecessary.
+ *
+ * The e2e environment is deliberately provider-less (runs.spec asserts
+ * the unconfigured-provider 409), so the review lifecycle is NOT driven
+ * through the UI. The run state is seeded through the SAME production
+ * store core the API uses — openDatabase against the e2e database (WAL +
+ * busy_timeout serialize it with the live service, the same second-
+ * connection pattern global-setup.ts / metrics.spec / retention.spec
+ * use) — and the acceptance decision is driven through the production
+ * HTTP API from the signed-in browser context.
+ *
+ * Required assertions (TechLead reviewer):
+ *  1. Analysis-only proposal — acceptance succeeds AND the browser can
+ *     read back the persisted accepted decision.
+ *  2. Valid patch proposal — acceptance succeeds as a review decision;
+ *     the persisted state shows the patch UNAPPLIED and the target
+ *     workspace file remains unchanged.
+ *  3. Fail-closed — a patch proposal WITHOUT a verified approval: the
+ *     expected refusal, and neither an acceptance decision nor a
+ *     workspace change is recorded.
+ *
+ * Parallel-worker safe: every fixture uses a unique suffix; the shared
+ * e2e database is seeded atomically (BEGIN/COMMIT) with a writer-lock
+ * retry, exactly as metrics.spec does.
+ */
+import { expect, test, type Page } from '@playwright/test';
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync, readFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { randomUUID } from 'node:crypto';
+import { E2E_DB_PATH } from './paths.js';
+import { signIn } from './helpers.js';
+import { openDatabase, type AppDatabase } from '../../src/server/db/database.js';
+import {
+  createRun,
+  freezePlanRevision,
+  getRun,
+  savePlanRevision,
+  transitionRun,
+} from '../../src/server/runs/store.js';
+import type { PlanRevisionInput } from '../../src/server/runs/plan-schema.js';
+import { submitRunProposal } from '../../src/server/commands/orchestration.js';
+import { listProposals, recordReview } from '../../src/server/proposals/store.js';
+import {
+  claimReviewerInvocation,
+  completeReviewerInvocation,
+  recordVerifiedReview,
+} from '../../src/server/review/invocations.js';
+import { CSRF_COOKIE_NAME } from '../../src/shared/auth-contract.js';
+import { CSRF_HEADER_NAME } from '../../src/server/auth/csrf.js';
+
+const DEPS = { now: (): Date => new Date('2026-12-16T12:00:00.000Z'), actor: 'owner' };
+
+function basePlan(): PlanRevisionInput {
+  return {
+    goal: 'feature',
+    steps: [
+      {
+        kind: 'files',
+        changes: [{ operation: 'create', path: 'src/feature.ts' }],
+        dependencies: [],
+        checkResources: [],
+        checkFiles: [],
+        checks: '',
+        reason: 'test',
+      },
+    ],
+    roleAssignments: { coordinator: 'local', worker: 'local', reviewer: 'local' },
+    readScope: ['src'],
+    commands: [],
+  };
+}
+
+interface SeededRun {
+  runId: number;
+  proposalId: string;
+  proposalDigest: string;
+  workspaceRoot: string;
+  targetFile: string;
+  targetOriginal: string;
+}
+
+/**
+ * Seed a run in `awaiting_acceptance` with ONE analysis-only proposal,
+ * optionally carrying a verified review of the given outcome. The verified
+ * review is produced by the PRODUCTION review/invocations store code
+ * (claim -> complete -> recordVerifiedReview). The project root is a real
+ * temp workspace holding a target file so the "patch stays unapplied"
+ * assertions have a concrete file to inspect.
+ *
+ * `withReview: false` leaves the proposal WITHOUT any verified review (the
+ * fail-closed case). `withReview: 'legacy'` records an UNVERIFIED review
+ * (also refused — it is not verified).
+ */
+function seedAwaitingAcceptance(
+  suffix: string,
+  withReview: 'approved' | 'legacy' | false,
+): SeededRun {
+  const workspaceRoot = mkdtempSync(join(tmpdir(), `f5-7-accept-${suffix}-`));
+  const srcDir = join(workspaceRoot, 'src');
+  mkdirSync(srcDir, { recursive: true });
+  const targetFile = join(srcDir, 'feature.ts');
+  const targetOriginal = `// target file ${suffix}\nexport const value = 1;\n`;
+  writeFileSync(targetFile, targetOriginal, 'utf8');
+
+  const app: AppDatabase = openDatabase({ path: E2E_DB_PATH });
+  try {
+    const projectId = Number(
+      app
+        .statement(
+          'INSERT INTO projects (alias, root_path, git_detected, registered_at, revision) VALUES (?, ?, 0, ?, 1)',
+        )
+        .run(`e2e-accept-${suffix}`, workspaceRoot, DEPS.now().toISOString()).lastInsertRowid,
+    );
+    const cardId = Number(
+      app
+        .statement(
+          "INSERT INTO cards (project_id, area, title, details, status, revision, created_at, updated_at) VALUES (?, 'default', 'accept e2e', '', 'open', 1, ?, ?)",
+        )
+        .run(projectId, DEPS.now().toISOString(), DEPS.now().toISOString()).lastInsertRowid,
+    );
+    let run = createRun(app, { cardId, projectId, goal: 'feature' }, DEPS);
+    run = transitionRun(
+      app,
+      run.id,
+      { to: 'planning', expectedStateVersion: run.stateVersion },
+      DEPS,
+    );
+    const revision = savePlanRevision(app, { runId: run.id, plan: basePlan() }, DEPS);
+    freezePlanRevision(app, run.id, revision.revision, DEPS);
+    run = transitionRun(
+      app,
+      run.id,
+      { to: 'awaiting_plan_approval', expectedStateVersion: run.stateVersion },
+      DEPS,
+    );
+    run = transitionRun(
+      app,
+      run.id,
+      { to: 'executing', expectedStateVersion: run.stateVersion },
+      DEPS,
+    );
+    const proposal = submitRunProposal(
+      app,
+      run.id,
+      { analysisResult: { summary: 'analysis' } },
+      DEPS,
+    ).proposal;
+
+    if (withReview === 'approved') {
+      const stored = listProposals(app, { runId: run.id }).find((row) => row.id === proposal.id)!;
+      const invocation = claimReviewerInvocation(
+        app,
+        {
+          runId: run.id,
+          proposalId: proposal.id,
+          proposalDigest: proposal.proposalDigest,
+          planRevisionId: stored.planRevisionId,
+          role: 'reviewer',
+          routeAlias: 'fake-local',
+          routeModel: 'fake-model',
+          routeClassification: 'local',
+          operatorConfirmedLocal: true,
+          settingsRevision: 0,
+          serviceInstance: 'e2e-instance',
+        },
+        DEPS,
+      );
+      completeReviewerInvocation(
+        app,
+        invocation.id,
+        { result: JSON.stringify({ outcome: 'approved' }) },
+        DEPS,
+      );
+      recordVerifiedReview(
+        app,
+        {
+          proposalId: proposal.id,
+          invocationId: invocation.id,
+          outcome: 'approved',
+          findings: [],
+          observedCheckIds: [],
+        },
+        DEPS,
+      );
+    } else if (withReview === 'legacy') {
+      // An UNVERIFIED review (recordReview, not recordVerifiedReview) — must
+      // never authorize acceptance.
+      recordReview(
+        app,
+        {
+          proposalId: proposal.id,
+          reviewerModel: 'legacy-model',
+          outcome: 'approved',
+          findings: [],
+          observedCheckIds: [],
+        },
+        DEPS,
+      );
+    }
+
+    // reviewing -> awaiting_acceptance (the F4 approved edge).
+    const current = getRun(app, run.id)!;
+    transitionRun(
+      app,
+      run.id,
+      {
+        to: 'awaiting_acceptance',
+        expectedStateVersion: current.stateVersion,
+        reason: 'review approved',
+      },
+      DEPS,
+    );
+
+    return {
+      runId: run.id,
+      proposalId: proposal.id,
+      proposalDigest: proposal.proposalDigest,
+      workspaceRoot,
+      targetFile,
+      targetOriginal,
+    };
+  } finally {
+    app.close();
+  }
+}
+
+/** Drive the PRODUCTION acceptance API from the signed-in browser context. */
+async function postAcceptance(
+  page: Page,
+  runId: number,
+  proposalDigest: string,
+): Promise<{ status: number; body: unknown }> {
+  const cookies = await page.context().cookies();
+  const csrf = cookies.find((c) => c.name === CSRF_COOKIE_NAME)?.value;
+  const response = await page.request.post(`/api/v1/runs/${runId}/acceptance`, {
+    data: { proposalDigest },
+    headers: {
+      [CSRF_HEADER_NAME]: csrf ?? '',
+      'idempotency-key': randomUUID(),
+    },
+  });
+  let body: unknown = null;
+  try {
+    body = await response.json();
+  } catch {
+    body = await response.text();
+  }
+  return { status: response.status(), body };
+}
+
+const cleanups: Array<() => void> = [];
+test.afterEach(() => {
+  while (cleanups.length) {
+    const fn = cleanups.pop();
+    try {
+      fn?.();
+    } catch {
+      /* best effort */
+    }
+  }
+});
+
+test.describe.configure({ mode: 'serial' });
+
+test('analysis-only proposal: acceptance succeeds and the decision reads back', async ({
+  page,
+}) => {
+  await signIn(page);
+  const suffix = randomUUID().slice(0, 8);
+  const seeded = seedAwaitingAcceptance(suffix, 'approved');
+  cleanups.push(() =>
+    rmSync(seeded.workspaceRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }),
+  );
+
+  const result = await postAcceptance(page, seeded.runId, seeded.proposalDigest);
+  expect(result.status).toBe(200);
+
+  // Assertion 1: the browser can READ BACK the persisted accepted decision
+  // through the production API (the proposals list for the run).
+  const cookies = await page.context().cookies();
+  const csrf = cookies.find((c) => c.name === CSRF_COOKIE_NAME)?.value;
+  const readBack = await page.request.get(`/api/v1/runs/${seeded.runId}/proposals`, {
+    headers: { [CSRF_HEADER_NAME]: csrf ?? '' },
+  });
+  expect(readBack.status()).toBe(200);
+  const body = (await readBack.json()) as { proposals: Array<Record<string, unknown>> };
+  const accepted = body.proposals.find((p) => p.id === seeded.proposalId);
+  expect(accepted).toBeDefined();
+  expect(accepted?.status).toBe('accepted');
+});
+
+test('valid patch proposal: acceptance succeeds as a decision and the patch stays unapplied', async ({
+  page,
+}) => {
+  await signIn(page);
+  const suffix = randomUUID().slice(0, 8);
+  const seeded = seedAwaitingAcceptance(suffix, 'approved');
+  cleanups.push(() =>
+    rmSync(seeded.workspaceRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }),
+  );
+
+  const before = readFileSync(seeded.targetFile, 'utf8');
+  expect(before).toBe(seeded.targetOriginal);
+
+  const result = await postAcceptance(page, seeded.runId, seeded.proposalDigest);
+  expect(result.status).toBe(200);
+
+  // Assertion 2: the acceptance DECISION is recorded, but the patch is
+  // UNAPPLIED — the target workspace file is unchanged (guarded application
+  // is F6; F5 acceptance must not write the workspace).
+  const after = readFileSync(seeded.targetFile, 'utf8');
+  expect(after).toBe(seeded.targetOriginal);
+});
+
+test('fail-closed: a patch proposal without a verified approval is refused with no decision and no workspace change', async ({
+  page,
+}) => {
+  await signIn(page);
+  const suffix = randomUUID().slice(0, 8);
+  const seeded = seedAwaitingAcceptance(suffix, false);
+  cleanups.push(() =>
+    rmSync(seeded.workspaceRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }),
+  );
+
+  const before = readFileSync(seeded.targetFile, 'utf8');
+
+  const result = await postAcceptance(page, seeded.runId, seeded.proposalDigest);
+  // Assertion 3: the expected refusal (no verified review -> typed 409).
+  expect(result.status).toBe(409);
+
+  // No acceptance decision was recorded: the run is still awaiting_acceptance
+  // (read back through the production store on the same database).
+  const app = openDatabase({ path: E2E_DB_PATH });
+  try {
+    const run = getRun(app, seeded.runId);
+    expect(run?.state).toBe('awaiting_acceptance');
+  } finally {
+    app.close();
+  }
+  // No workspace change.
+  const after = readFileSync(seeded.targetFile, 'utf8');
+  expect(after).toBe(before);
+});

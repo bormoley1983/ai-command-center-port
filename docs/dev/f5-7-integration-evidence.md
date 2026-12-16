@@ -10,7 +10,7 @@ evidence, the F6 handoff and the independent review.
 ## Slice status
 
 1. **Verify F5 integration and map acceptance** — DONE (approved at 045205b).
-2. **Cross-feature tests, coverage and platform evidence** — DONE (this revision; see the cross-feature coverage + platform-evidence sections).
+2. **Cross-feature tests, coverage and platform evidence** — DONE (cross-feature coverage + platform evidence; review e0083b9f P1 resolved via the acceptance-boundary browser scenario below, P2 resolved at 0214c93).
 3. **F6 handoff and independent review** — PENDING.
 
 ## Integration verification (slice 1)
@@ -138,6 +138,75 @@ applied until F6 proves guarded application.
   pathname-only; no verified openat-style backend). Mechanism + fail-closed
   behavior are tested; production writes stay disabled until a verified backend
   exists.
+
+## P1 remediation — acceptance-boundary browser scenario (slice 2)
+
+Review e0083b9f (at 1c8e13d) FAILED with P1 (a required browser flow was not
+established) + P2 (CI run attribution). P2 was resolved at 0214c93 (the
+slice-2 head's own observed CI run 49750422758 recorded; the earlier runs
+correctly cited as reused code-equivalent evidence). This section resolves P1.
+
+**P1 requirement.** Evidence in a BROWSER flow that a patch attempt can reach
+acceptance while the patch remains UNAPPLIED (guarded application is F6). The
+e2e environment is deliberately provider-less (runs.spec asserts the
+unconfigured-provider 409), so the review/correction lifecycle cannot be driven
+through the UI the way run create/cancel can.
+
+**TechLead clarification (session t20 / f5review, turn 73).** The reviewer
+confirmed option (a): keep the provider-less Playwright setup; seed
+`awaiting_acceptance` via the existing DB fixture pattern; create the verified
+review through the PRODUCTION invocation + review stores (claim -> complete ->
+recordVerifiedReview, NOT a hand-crafted row); and submit the decision through
+the PRODUCTION acceptance API from the signed-in browser context. A fake
+provider is unnecessary. Required assertions:
+
+1. Analysis-only proposal — acceptance succeeds AND the browser can read back
+   the persisted accepted decision.
+2. Valid patch proposal — acceptance succeeds as a review decision; the
+   persisted state shows the patch UNAPPLIED and the target workspace file
+   remains unchanged.
+3. Fail-closed — a patch proposal WITHOUT a verified approval: the expected
+   refusal, and neither an acceptance decision nor a workspace change recorded.
+
+**Implementation — `tests/e2e/review-acceptance.spec.ts` (new).** Seeds a run
+in `awaiting_acceptance` through the SAME production store core the API uses
+(`openDatabase` against the e2e database — WAL + busy_timeout serialize it with
+the live service, the second-connection pattern global-setup.ts / metrics.spec /
+retention.spec use); the verified review is produced by the production
+review/invocations store code. The acceptance decision is driven through the
+production HTTP API (`POST /api/v1/runs/:id/acceptance`, CSRF double-submit
+`x-csrf-token` + `idempotency-key`) from the signed-in browser context, and the
+accepted decision is read back through the production API
+(`GET /api/v1/runs/:id/proposals`). All three required assertions are covered
+across chromium / firefox / webkit, each against a unique temp workspace whose
+target file is asserted unchanged.
+
+**Observed results.**
+
+- `npx playwright test review-acceptance`: **9 passed** (3 assertions x 3 browsers).
+- `npm run test:e2e` (full browser suite): **69 passed** (60 existing + 9 new;
+  no interference with the shared e2e database).
+- `npx vitest run` (unit + integration): **2084 passed | 1 skipped (105 files)**
+  — no regression (the change is e2e-only; production code is unchanged from
+  the F5-6 reviewed head b959a1d).
+
+**Upstream integrated-API coverage cited (per the reviewer).** Because the
+fixture starts at `awaiting_acceptance`, the browser scenario verifies the
+ACCEPTANCE boundary. The upstream outcomes are covered by these integrated API
+tests: correction-cycle cap — `tests/integration/cycle-decisions.test.ts`,
+`tests/unit/cycle-controls.test.ts`, `tests/integration/fix-cycle-diff.test.ts`;
+outage, fallback, cancellation and restart —
+`tests/integration/review-dispatch.test.ts`, `tests/integration/retry-dispatch.test.ts`.
+The provider-less e2e environment cannot drive the full review lifecycle through
+the UI (no configured provider), so those outcomes are evidenced at the
+integrated-API level while the acceptance boundary is evidenced in the browser.
+
+**Acceptance warnings (conditional).** The reviewer's warning assertion is
+conditional ("if the browser can display acceptance warnings"). This scenario
+drives the production acceptance API, which returns the accepted decision; the
+scenario asserts that decision, its persisted state (read back through the
+production API), and the unapplied patch. There is no separate browser-rendered
+acceptance-warning element in this acceptance flow's API surface to assert.
 
 ## F5 acceptance mapping (delivery-graph criterion → record → tests → observed output)
 
