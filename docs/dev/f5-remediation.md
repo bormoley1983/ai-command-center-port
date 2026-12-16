@@ -646,3 +646,67 @@ typecheck 0 / lint 0 / prettier clean / build OK / e2e 81 passed.
 
 Next: independent re-review at the new SHA (the five findings + the
 follow-up dispositions).
+
+### Review round 3 — request `b8d2b461-f018-4502-a750-8afe7ae7c3b8`, REVIEW_FAILED at `719c62ab02de4acd5388ac4be7dab11ee1792fa6`
+
+The reviewer verified the PR #19 head/base + parent through GitHub/Git and
+`git diff --check` clean. **VERIFIED FIXED:** P1-B (the submit always
+supplies `operationIds` — `correction-handoff.ts:1492`; the test pins an
+empty result alongside an unconsumed pending intent); P2-C (the proposed
+after identity carries `contentStore:true` via `recordOperationPaths`
+`:1453`); P2-D (scoped-history counting precedes the eligible-run early
+return; `project-retention-routes.test.ts:713-821` verifies the nonzero
+protected count + preservation + terminal cleanup); P2-E (usage persisted
+before the stale/output disposition `:1115`, with invalid/refused coverage);
+P1-A's operation-kind + current-plan path check is present; the metrics
+owner + final acceptance checkpoint satisfy the tracking follow-up (actual
+inclusive projection or explicit scope approval remains required at the
+final F5 gate; UI/browser integration remains open).
+
+**TWO new P1 findings remain (round-3 remediation):**
+
+1. **P1 — the new existing-file fallback produces edit/delete revisions the
+   verified reviewer cannot review** (`correction-handoff.ts:713-727`): it
+   records only METADATA when a current-plan edit/delete targets a file
+   absent from the previous proposal, but `review/dispatch.ts:529-564`
+   requires a valid base SHA-256 digest + corresponding stored bytes for
+   every file base — even an ordinary small regular file following the
+   fallback yields a revision that fails verified reviewer context
+   construction. The existing workspace identity path captures a verified
+   handle read + digest + marked private snapshot for a bounded base
+   (`workspace/tools.ts:792-846`). Required: reuse the production
+   base-evidence path (including content-store provenance + the
+   registration fence) OR fail the handoff before revision submission if
+   reviewable evidence cannot be captured; add integrated production HTTP
+   coverage from a patch-bearing candidate through an approved
+   existing-file edit/delete on a path absent from the bound proposal + a
+   separate successful review receiving the correct base bytes + corrected
+   digest. Until then the M0-06 row is QUALIFIED (see
+   `f5-7-integration-evidence.md`) to distinguish the covered bound-base
+   path from the broken fallback.
+2. **P1 — guard refusals can become absent preimages + already-bound paths
+   skip the guard entirely** (`correction-handoff.ts:713-717` conflates
+   `!resolved.ok` with `!resolved.exists`; `:1418-1424` resolves only when
+   no stored base exists). The guard explicitly refuses protected paths +
+   invalid file identities (`path-guard.ts:206+`), while the standard
+   writer resolves every target, requires existence for edit/delete +
+   refuses an existing create target (`tools.ts:872-899`). The new path
+   recognizes the current plan's action/path match but can still record a
+   proposal for an approved edit/delete with an absent or refused target,
+   or a create at an existing target. Required: run the operation-aware
+   path guard for EVERY corrected target before publishing/recording
+   intents, propagate refusals separately from absence, enforce the
+   create/edit/delete target conditions, use the guard-canonical path
+   consistently (incl. folded bound-base lookup on case-insensitive
+   filesystems); preserve the original base evidence where applicable
+   without treating it as evidence the current path satisfies the guard;
+   preserve unchanged original bytes; add regressions for bound + unbound
+   invalid targets (protected/link refusal, missing edit/delete, existing
+   create) + a case-folded base match.
+
+The reviewer inspected the source + tests, ran no suites, edited no tracked
+files. Next: round-3 remediation (the production base-evidence path + the
+operation-aware guard for every target), then the worker-correction /
+workspace-tools / review-dispatch / content-registration suites + the full
+coverage gate at the new SHA, then independent re-review before closing
+slice 2.
