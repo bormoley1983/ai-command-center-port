@@ -33,9 +33,14 @@ is unchanged from `b959a1d`). Worktree clean.
 
 **CI matrix (the Linux/macOS + Windows CI evidence)** — GREEN: the `Test
 (windows-latest)`, `Test (ubuntu-latest)`, `Test (macos-latest)` and
-`Coverage gate verification (ubuntu)` check-runs are all `success` at the fixed
-head `b959a1d` and at `c32d32b` (runs `49736476402` / `49736483276`). The
-slice-4 CI regression (a single test-expectation failure) is resolved.
+`Coverage gate verification (ubuntu)` check-runs are all `success`. The
+observed CI runs `49736476402` and `49736483276` were both tested at head
+`b959a1d` (the F5-6 code-complete head). `c32d32b` (the F5-6 docs commit) and
+the F5-7 slice-1/slice-2 commits are documentation-only (production code
+unchanged from `b959a1d`), so the observed `b959a1d` CI evidence applies to
+them as reused code-equivalent evidence — they are not cited as separately
+observed runs. The slice-4 CI regression (a single test-expectation failure)
+is resolved.
 
 **F5 task records present** (integration artifacts):
 `docs/dev/f5-1-verified-reviewer.md`, `f5-2-corrections-cycles.md`,
@@ -110,12 +115,20 @@ applied until F6 proves guarded application.
   typecheck 0 / lint 0 / format:check clean / build OK / smoke:dist OK.
   (Production code is unchanged from the F5-6 reviewed head b959a1d; the
   F5-7 slice-1/slice-2 commits are documentation-only.)
-- **Linux / macOS — CI matrix GREEN**: the `Test (windows-latest)`,
-  `Test (ubuntu-latest)`, `Test (macos-latest)` and `Coverage gate
-verification (ubuntu)` check-runs are all `success` (runs 49736476402 /
-  49736483276 at b959a1d / c32d32b). The slice-2 head is documentation-only,
-  so the CI test results are identical; the CI run for the slice-2 head is
-  recorded in the slice-2 result.json.
+- **Linux / macOS — CI matrix GREEN, observed at the slice-2 head**: the
+  distinct slice-2 CI workflow run **49750422758** (name "CI", head_sha
+  `1c8e13d25fa884efee1a1ad428b941d1c6be443f`, status completed, conclusion
+  **success**) has every job `success`: `Test (windows-latest)`,
+  `Test (ubuntu-latest)`, `Test (macos-latest)`, `Coverage gate verification
+(ubuntu)`, `E2E Tests (windows/ubuntu/macos-latest)`, `Lint and Format`,
+  `Container smoke (ubuntu)`, `Capability probes (windows/ubuntu/macos)`,
+  `Backup interchange (linux import/export, windows import+export)`. This is
+  the OBSERVED run for the slice-2 head — its own tested SHA and outcomes, not
+  a reused id. The earlier runs 49736476402 / 49736483276 were observed at
+  b959a1d / c32d32b; because the slice-1/slice-2 commits are
+  documentation-only (production code unchanged from b959a1d), those earlier
+  runs are REUSED CODE-EQUIVALENT evidence and are cited as such, never as
+  observed slice-2 results.
 - **macOS (local) — UNAVAILABLE**: no macOS host on this machine, so no local
   macOS run was possible; the macOS path is evidenced by the CI
   `Test (macos-latest)` job (green). This is a narrowly justified limitation
