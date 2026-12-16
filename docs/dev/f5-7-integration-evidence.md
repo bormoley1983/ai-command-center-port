@@ -252,41 +252,52 @@ interfaces/contracts F6 consumes, and the acceptance evidence.
 
 **F6-owned open items (recorded as OPEN in the acceptance mapping).**
 
-1. **Guarded patch application (F6-2).** The F5 acceptance boundary
+1. **Authorized intent + full three-way preflight (F6-1) — open
+   prerequisite.** Before any write, F6 must establish a durable, authorized
+   patch intent: bind the operation ID, run, approved plan, verified review,
+   acceptance decision, proposal digest, reservation owner and effective policy;
+   journal the intent with the expected before/after identity per path; and run
+   the full three-way preflight (saved base, current original, proposed
+   content/metadata) with NO original writes. F5 currently records ANALYSIS-ONLY
+   acceptance — it produces the acceptance decision + verified review that F6
+   binds to, and performs no write.
+2. **Guarded patch application + rollback (F6-2).** The F5 acceptance boundary
    (`acceptRunProposal`, src/server/commands/orchestration.ts) refuses any
    proposal carrying file operations with a typed 400 ("patch application is not
    implemented yet — only analysis-only proposals can be accepted"), checked
-   BEFORE the verified-review gate. F5 records the acceptance DECISION; F6 owns
-   `applying -> accepted` (the actual patch write) under the verified per-OS
-   identity/atomicity contract, per-path checkpoints and safe rollback. The
-   acceptance-boundary browser scenario (tests/e2e/review-acceptance.spec.ts) is
-   the F5-side evidence: a patch-carrying proposal is refused + the workspace is
-   unchanged.
-2. **Conflict and resolution proposals (F6-3).** Any resolved/rebased output with
+   BEFORE the verified-review gate. F5 records the acceptance DECISION; the
+   actual patch write is F6-owned, performed only after the authorized intent
+   (F6-1), under the verified per-OS identity/atomicity contract with per-path
+   checkpoints and safe reverse-order rollback. Completion follows VERIFIED
+   POSTIMAGES for every path — never a subset, a state transition alone, or an
+   unverified review. The acceptance-boundary browser scenario
+   (tests/e2e/review-acceptance.spec.ts) is the F5-side evidence: a patch-carrying
+   proposal is refused + the workspace is unchanged.
+3. **Conflict and resolution proposals (F6-3).** Any resolved/rebased output with
    changed base or bytes becomes a NEW immutable proposal that invalidates the
    prior acceptance and returns through F5 verified review + user acceptance;
    even a clean automatic merge is not pre-approved. F6 consumes the F5
    proposal/review interfaces.
-3. **Crash reconciliation (F6-4).** F6 owns crash reconciliation; F5-4 metrics
+4. **Crash reconciliation (F6-4).** F6 owns crash reconciliation; F5-4 metrics
    show only the evidence actually available (pre-F5-1 activity is a documented
    limitation, never a fabricated duration). Startup reconciliation of durable
    operation records, reservations, pending approvals and process identities.
-4. **F6-owned recovery categories (retention-protected).** Patch-bytes
+5. **F6-owned recovery categories (retention-protected).** Patch-bytes
    application, changed-base re-review and rollback postimages are F6-owned;
    their retention contract is NOT yet available, so retention BLOCKS/protects
    these categories until the F6 contract exists (ADR 0010 section 4; queue
    slice 5 keeps them protected). Proposal-content objects with retained digests
    survive while referenced by an F6 application intent (ADR 0010).
-5. **Progress-log projection write path (F5-6 / ADR 0011).** Capability-gated
+6. **Progress-log projection write path (F5-6 / ADR 0011).** Capability-gated
    and DISABLED on every platform — Node's node:fs is pathname-only; no verified
    identity-preserving/openat-style mutation backend exists. F6-0's OS-specific
    primitive selection (safe replacement, deletion, ancestor/target identity) is
    the prerequisite for enabling it. Mechanism + fail-closed behavior are tested;
    production writes stay disabled until a verified backend exists.
-6. **Recovery experience and runbook (F6-5).** Authenticated recovery views +
+7. **Recovery experience and runbook (F6-5).** Authenticated recovery views +
    operator runbook, connected to F5 flow issues and retention; unresolved
    evidence/reservations retained; no blind force-success/overwrite action.
-7. **Process and operation ownership (F6-4).** Verify recorded OS process identity
+8. **Process and operation ownership (F6-4).** Verify recorded OS process identity
    before termination; gated launch persists ownership before release; resume only
    from committed, replay-safe checkpoints.
 
@@ -342,6 +353,18 @@ the cross-feature tests + the F6 handoff (the F5-owned portions are the
 reviewer-invocation, correction-cycle, retention and progress-log surfaces
 above; the apply/conflict/crash-boundary/recovery portions are F6-owned and are
 recorded as open in the F6 handoff).
+
+### M0 portions covered by F5 (M0-06, M0-07, M0-10)
+
+The F5-7 plan requires mapping the F5 portions of M0-06, M0-07 and M0-10 (M0
+acceptance matrix, development-plan.md) to specific tests/evidence and the
+F6-owned criteria that remain open. Per-M0 mapping (M0 plan + F6 plan):
+
+| M0 criterion                                                                                                                                                                                                                                                   | F5-covered behavior                                                                                                                                                                                                             | Specific tests / existing evidence                                                                                                                                                                                                           | F6-owned open criteria                                                                                                                                                                                 |
+| -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| M0-06 — analysis-only + patch attempt; worker corrections through ordinary/extended review limits; reviewer outage, same-route fallback, denied fallback, user cancellation; reviewer has no write/command tool                                                | Analysis-only attempt + acceptance boundary (F5-1); correction cycles through ordinary + extended limits (F5-2); outage / same-route fallback / denied fallback / cancellation (F5-3); read-only reviewer (F5-1)                | review-invocations, review-acceptance, review-acceptance.spec.ts (browser: analysis-only acceptance + patch refusal); cycle-controls, cycle-decisions, fix-cycle-diff; review-dispatch, retry-dispatch; workspace-tools (read-only reviewer) | The actual patch attempt (guarded application of exact bytes) is F6-2 — F5 refuses patch-carrying proposals (400) and never applies a patch                                                            |
+| M0-07 — accept a current proposal + compare exact resulting bytes; reject another, preserving history + original patch-target files; recheck Git index/branch/user modifications; show warning + record explicit consent for unresolved findings/failed checks | Accept/reject of the current proposal + revision-bound decisions (F5-1/F5-2); history + original patch-target files preserved (analysis-only acceptance applies no patch); acceptance warning + explicit consent (F5-2)         | review-acceptance (accept/reject + warning), cycle-decisions, fix-cycle-diff, review-acceptance.spec.ts (browser); retention preserves history                                                                                               | Exact resulting-byte comparison after apply (F6-2); Git index/branch/user-modification recheck (workspace safety, F6); application-level consent recording — F5 records the decision, applies no patch |
+| M0-10 — task/project/global dashboard totals vs known event fixtures; absent token info, unknown prices, mixed currencies, downtime, retry deduplication; delete expired terminal history, keep unresolved recovery records                                    | Dashboard totals reconciled from events (F5-4); the edge cases (absent tokens, unknown prices, mixed currencies, downtime, retry dedup) (F5-4); expired-terminal-history deletion + unresolved-recovery-record retention (F5-5) | metrics-api, metrics-projection, metrics-costs, metrics-flow-issues, metrics-intervals, metrics-event-counts, metrics-filters, metrics.spec (e2e); retention-lifecycle, project-retention-routes, retention.spec (e2e)                       | Crash reconciliation (F6-4); F6-owned recovery categories (retention-protected until the F6 contract exists, ADR 0010)                                                                                 |
 
 ## Resume point
 
