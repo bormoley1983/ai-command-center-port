@@ -761,3 +761,45 @@ production base evidence, verified by the integrated HTTP test).
 
 Next: independent re-review at the new SHA (the two round-3 P1 findings),
 then the final full-head F5 verdict.
+
+### Review round 4 — request `c59d03c8-4d25-478a-8dcc-a26d2ed31bce`, REVIEW_FAILED at `18d882a240476890f338c3119c67107401f45e2a`
+
+GitHub confirms the exact PR #19 head + base `e334d9f`; local parent
+`eeca614`; `git diff --check` clean. **RESOLVED:** the round-3 unbound-base
+finding is resolved for the reviewed path — `captureBaseEvidence` uses the
+existing verified handle reader, publishes bounded base bytes with SHA-256 +
+content-store provenance, and refuses failed captures; the
+worker-correction-routes HTTP test (:593) demonstrates a fresh edit on an
+existing unbound path + original bytes unchanged + a separate verified
+review. The metadata-only fallback qualification is LIFTED for that path.
+The second round-3 finding is PARTIAL: the guard runs for bound + unbound
+targets + handles missing edit/delete + occupied create separately; folded
+lookup exists — but guard success alone does not guarantee a regular file.
+
+**ONE new P1 remains (round-4 remediation):**
+
+- **A directory replacement at a bound edit/delete target passes the new
+  validation** (`correction-handoff.ts:1463-1532`): `path-guard.ts:346-388`
+  returns `ok:true` for directories; the validation checks guard success +
+  create existence, then takes a STORED base at `:1504-1509` WITHOUT
+  requiring the current resolved target to be a regular file (only
+  `captureBaseEvidence` `:751-760` — the unbound fallback — checks isFile).
+  If a previously reviewed regular file is replaced by a directory before a
+  correction, the bound-base branch can record an edit/delete proposal for
+  that directory (the reviewer can still read the old stored file evidence;
+  the original bytes are not mutated, but the proposal violates the
+  regular-file target contract). Also `:1532` + the recording loop retain
+  the provider's path spelling rather than the guard-normalized relPath.
+  Required: validate regular-file status for EVERY edit/delete BEFORE
+  choosing a base, keep guard refusals separate, and carry the
+  guard-normalized path into lookup + recording. Add bound edit + delete
+  regressions using a directory replacement (typed refusal, no corrected
+  intent/proposal, unchanged workspace) + a supported normalized-path case;
+  retain the existing missing/existing-target tests. **Keep M0-06 qualified
+  for the remaining target-validation gap** (see `f5-7-integration-evidence.md`).
+
+The reviewer ran no suites + edited no project files. Next: round-4
+remediation (the regular-file validation for every edit/delete + the
+guard-normalized path), then the worker-correction / workspace-tools /
+review-dispatch / content-registration suites + the full coverage gate at
+the new SHA, then independent re-review.
