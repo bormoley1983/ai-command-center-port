@@ -552,14 +552,32 @@ describe('PUT /api/v1/provider/settings — retryConfig (finding 3)', () => {
       ['empty retry window', { retryDelaysSeconds: [], fallbackDelaySeconds: 60 }],
       ['negative retry delay', { retryDelaysSeconds: [5, -1], fallbackDelaySeconds: 60 }],
       ['negative fallback delay', { retryDelaysSeconds: [5], fallbackDelaySeconds: -1 }],
-      // NOTE: fastify's default ajv config COERCES numeric strings ('5' ->
-      // 5) and STRIPS unknown object keys app-wide before the handler —
-      // both are framework input leniency shared by the whole settings
-      // surface, and the coerced/normalized value stays VALID. The zod
-      // `.strict()` gate (parseProviderSettingsInput) rejects unknown keys
-      // for every DIRECT caller (unit-level regression); a genuinely
-      // non-numeric entry cannot be coerced and is refused here.
-      ['non-numeric delay entry', { retryDelaysSeconds: ['abc'], fallbackDelaySeconds: 60 }],
+      // Slice-3 review round-1 finding 1: fastify's ajv COERCES numeric
+      // strings/null/booleans and STRIPS unknown object keys app-wide
+      // before the handler — the RAW retryConfig shape gate (the
+      // preValidation hook) now refuses these at the HTTP boundary BEFORE
+      // coercion/stripping, so none of them can be normalized into
+      // something persistable. The zod `.strict()` gate (parseProvider-
+      // SettingsInput) keeps the same rule for every direct caller.
+      ['numeric-string delay entry', { retryDelaysSeconds: ['5'], fallbackDelaySeconds: 60 }],
+      ['null delay entry', { retryDelaysSeconds: [null], fallbackDelaySeconds: 60 }],
+      ['boolean fallback delay', { retryDelaysSeconds: [5], fallbackDelaySeconds: true }],
+      ['null retryConfig', null],
+      [
+        'unknown key inside retryConfig',
+        { retryDelaysSeconds: [5], fallbackDelaySeconds: 60, extra: 1 },
+      ],
+      ['misspelled delay key', { retryDelaysSeconds: [5], fallbackDelaySecs: 60 }],
+      // Slice-3 review round-1 finding 2: the supported precision is WHOLE
+      // seconds and every value times 1000 must be a safe integer —
+      // fractional seconds and overflow-prone magnitudes are refused.
+      ['fractional retry delay', { retryDelaysSeconds: [0.5], fallbackDelaySeconds: 60 }],
+      ['overflowing retry delay', { retryDelaysSeconds: [1e308], fallbackDelaySeconds: 60 }],
+      [
+        'unsafe-millisecond retry delay',
+        { retryDelaysSeconds: [9007199254741], fallbackDelaySeconds: 60 },
+      ],
+      ['overflowing fallback delay', { retryDelaysSeconds: [5], fallbackDelaySeconds: 1e308 }],
       ['missing fallbackDelaySeconds', { retryDelaysSeconds: [5] }],
       ['missing retryDelaysSeconds', { fallbackDelaySeconds: 60 }],
       ['non-object retryConfig', 5],

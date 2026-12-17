@@ -37,6 +37,7 @@ import {
   litellmApiKeyFromEnv,
   loadProviderSettings,
   parseProviderSettingsInput,
+  providerRetryConfigSchema,
   saveProviderSettings,
   validateEndpointUrl,
   MAX_ENDPOINT_LENGTH,
@@ -86,6 +87,32 @@ function csrfHeader(request: FastifyRequest): string | undefined {
   return typeof value === 'string' ? value : undefined;
 }
 
+/**
+ * F5 remediation slice-3 review round-1 (finding 1): fastify's ajv VALIDATES
+ * AND MUTATES the HTTP body BEFORE the zod schema sees it — numeric-string
+ * coercion can turn null/false/true into 0/0/1 and additional-property
+ * removal silently discards misspelled keys. A malformed `retryConfig` could
+ * therefore be persisted in a coerced form (an immediately-due retry) or its
+ * misspelling silently dropped. This preValidation hook runs AFTER body
+ * parsing but BEFORE ajv coercion/stripping: the RAW `retryConfig` is
+ * validated against its strict shape, so a malformed timing is refused with
+ * the typed 400 — never normalized into something persistable.
+ */
+async function assertRawRetryConfigShape(request: FastifyRequest): Promise<void> {
+  const body = request.body as { retryConfig?: unknown } | undefined;
+  if (body?.retryConfig === undefined) {
+    return;
+  }
+  const parsed = providerRetryConfigSchema.safeParse(body.retryConfig);
+  if (!parsed.success) {
+    throw invalidSettingsError(
+      parsed.error.issues
+        .map((issue) => `retryConfig.${issue.path.join('.') || '0'} ${issue.message}`)
+        .join('; '),
+    );
+  }
+}
+
 /** The `idempotency-key` header as a string (arrays/missing -> undefined). */
 function idempotencyKeyHeader(request: FastifyRequest): string | undefined {
   const value = request.headers['idempotency-key'];
@@ -114,6 +141,9 @@ export async function providerRoutes(
   server.put<{ Body: SettingsPutBody }>(
     '/api/v1/provider/settings',
     {
+      // Slice-3 review round-1 (finding 1): the RAW retryConfig shape gate
+      // runs BEFORE fastify's ajv coercion/stripping mutates the body.
+      preValidation: [assertRawRetryConfigShape],
       preHandler: guard,
       schema: {
         body: {

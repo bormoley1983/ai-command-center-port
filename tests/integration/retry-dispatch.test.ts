@@ -4762,10 +4762,11 @@ describe('finding 3 — operator retry timing at the production chain entry', ()
         `UPDATE provider_settings SET retry_config_json = '{"retryDelaysSeconds":[],"fallbackDelaySeconds":9}' WHERE id = 1`,
       )
       .run();
-    expect(loadProviderSettings(app)?.retryConfig).toEqual({
-      retryDelaysSeconds: [],
-      fallbackDelaySeconds: 9,
-    });
+    // The load does NOT throw and does NOT surface the malformed window as a
+    // config: it is decoded/validated at read and the failure is the
+    // explicit marker (slice-3 review round-1 finding 3).
+    expect(loadProviderSettings(app)?.retryConfig).toBeUndefined();
+    expect(loadProviderSettings(app)?.retryConfigDecodeError).toBeDefined();
 
     const result = scheduleNextOutageAttempt(
       app,
@@ -4781,15 +4782,211 @@ describe('finding 3 — operator retry timing at the production chain entry', ()
     );
     // The actionable pause — NEVER a silent fallback to the defaults and
     // never a wedged chain: the operator's recovery surface (the flow issue
-    // + the paused run) names the invalid timing.
+    // + the paused run) names the undecodable/invalid stored timing.
     expect(result.action).toBe('paused');
     if (result.action !== 'paused') {
       return;
     }
-    expect(result.reason).toContain('invalid');
+    expect(result.reason).toContain('could not be decoded');
     expect(getRun(app, runId)?.state).toBe('paused');
     expect(getOpenFlowIssue(app, runId, 'reviewer_outage')).toBeDefined();
     // No pending schedule was created from the malformed window.
     expect(getPendingRetrySchedule(app, runId, 'reviewer')).toBeUndefined();
+  });
+
+  it('a SYNTACTICALLY INVALID stored retry_config_json fails closed too, and a recoverable settings update restores the chain (finding 3)', () => {
+    saveSettings('http://127.0.0.1:1', {
+      retryConfig: { retryDelaysSeconds: [9], fallbackDelaySeconds: 9 },
+    });
+    const candidate = seedReviewingRun();
+    const settings = loadProviderSettings(app)!;
+    // Tamper with SYNTACTICALLY INVALID JSON (not merely an invalid shape):
+    // the plain JSON.parse would THROW from the load before the scheduling
+    // catch — the settings reader must surface the decode marker instead.
+    app
+      .statement(`UPDATE provider_settings SET retry_config_json = '{not-json' WHERE id = 1`)
+      .run();
+    // The load does NOT throw; the document is intact + the marker is set.
+    const loaded = loadProviderSettings(app);
+    expect(loaded?.retryConfig).toBeUndefined();
+    expect(loaded?.retryConfigDecodeError).toBeDefined();
+    expect(loaded?.endpoint).toBe('http://127.0.0.1:1');
+
+    const result = scheduleNextOutageAttempt(
+      app,
+      {
+        invocation: failedInvocationFixture(candidate, settings.revision),
+        failedAttemptNumber: 1,
+        failureCode: 'provider_transient',
+        localOnly: false,
+        windowStartMs: NOW_MS,
+      },
+      getRun(app, runId)!.stateVersion,
+      DEPS,
+    );
+    expect(result.action).toBe('paused');
+    if (result.action !== 'paused') {
+      return;
+    }
+    expect(result.reason).toContain('could not be decoded');
+    expect(getRun(app, runId)?.state).toBe('paused');
+    expect(getPendingRetrySchedule(app, runId, 'reviewer')).toBeUndefined();
+
+    // RECOVERABLE: a valid settings save over the tampered column (the
+    // reader never threw, so the write path works) restores the chain —
+    // the next decision schedules at the stored timing again.
+    saveProviderSettings(
+      app,
+      {
+        endpoint: 'http://127.0.0.1:1',
+        defaultModel: 'fake-local',
+        models: [{ alias: 'fake-local', classification: 'local', operatorConfirmedLocal: true }],
+        roleOverrides: {},
+        reviewerAlternatives: [],
+        retryConfig: { retryDelaysSeconds: [3], fallbackDelaySeconds: 4 },
+      },
+      loadProviderSettings(app)!.revision,
+      DEPS,
+    );
+    const repaired = loadProviderSettings(app)!;
+    expect(repaired.retryConfigDecodeError).toBeUndefined();
+    expect(repaired.retryConfig).toEqual({ retryDelaysSeconds: [3], fallbackDelaySeconds: 4 });
+  });
+
+  it('the DUE-ROW restart path settles into the actionable pause on an undecodable stored timing (finding 3)', async () => {
+    // The due-row path loads the settings document BEFORE reaching the
+    // chain entry — the decode marker must be handled at the preflight too:
+    // the claimed row settles (expired) and the run pauses actionably,
+    // never a wedged retry and never a silent continue.
+    saveSettings('http://127.0.0.1:1', {
+      retryConfig: { retryDelaysSeconds: [9], fallbackDelaySeconds: 9 },
+    });
+    const candidate = seedReviewingRun();
+    const settings = loadProviderSettings(app)!;
+    const scheduleId = seedDueRetry(candidate, settings.revision);
+    // Tamper with SYNTACTICALLY INVALID JSON (the plain load would throw).
+    app
+      .statement(`UPDATE provider_settings SET retry_config_json = '{not-json' WHERE id = 1`)
+      .run();
+
+    const result = await processDueRetries(app, NOW_MS, {
+      ...DEPS,
+      serviceInstance: 'test-instance',
+    });
+    expect(result.outcomes).toHaveLength(1);
+    const outcome = result.outcomes[0]!;
+    expect(outcome.outcome).toBe('expired');
+    expect(getRetrySchedule(app, scheduleId)?.status).toBe('expired');
+    expect(getRun(app, runId)?.state).toBe('paused');
+    const issue = getOpenFlowIssue(app, runId, 'reviewer_outage');
+    expect(issue).toBeDefined();
+    expect(issue?.reason).toContain('could not be decoded');
+    // No role call ever left (the preflight refused before the dispatch).
+  });
+
+  it('a config whose deadline is unschedulable (unsafe integer epoch-ms) fails CLOSED at the chain entry (finding 2)', () => {
+    // A whole-second config that PASSES the write gates (each value times
+    // 1000 is a safe integer) but whose ABSOLUTE deadline (window start +
+    // offset) overflows the safe-integer range — the chain-entry guard.
+    const hugeDelay = 9006000000000; // * 1000 = 9.006e15 — safe on its own
+    expect(Number.isSafeInteger(hugeDelay * 1000)).toBe(true);
+    expect(NOW_MS + hugeDelay * 1000 > Number.MAX_SAFE_INTEGER).toBe(true);
+    saveSettings('http://127.0.0.1:1', {
+      retryConfig: { retryDelaysSeconds: [hugeDelay], fallbackDelaySeconds: 8 },
+    });
+    const candidate = seedReviewingRun();
+    const settings = loadProviderSettings(app)!;
+    expect(settings.retryConfigDecodeError).toBeUndefined();
+
+    const result = scheduleNextOutageAttempt(
+      app,
+      {
+        invocation: failedInvocationFixture(candidate, settings.revision),
+        failedAttemptNumber: 1,
+        failureCode: 'provider_transient',
+        localOnly: false,
+        windowStartMs: NOW_MS,
+      },
+      getRun(app, runId)!.stateVersion,
+      DEPS,
+    );
+    expect(result.action).toBe('paused');
+    if (result.action !== 'paused') {
+      return;
+    }
+    expect(result.reason).toContain('unschedulable');
+    expect(getRun(app, runId)?.state).toBe('paused');
+    // Nothing unschedulable was persisted.
+    expect(getPendingRetrySchedule(app, runId, 'reviewer')).toBeUndefined();
+  });
+
+  it('the FALLBACK deadline gets the same safe-integer guard (finding 2)', () => {
+    const hugeFallback = 9006000000000;
+    saveSettings('http://127.0.0.1:1', {
+      models: [
+        { alias: 'fake-local', classification: 'local', operatorConfirmedLocal: true },
+        { alias: 'fake-alt', classification: 'local', operatorConfirmedLocal: true },
+      ],
+      reviewerAlternatives: ['fake-alt'],
+      retryConfig: { retryDelaysSeconds: [1], fallbackDelaySeconds: hugeFallback },
+    });
+    const candidate = seedReviewingRun();
+    const settings = loadProviderSettings(app)!;
+
+    // A failure AFTER the retry window -> the fallback decision; its
+    // absolute deadline (window start + the huge fallback) is unschedulable.
+    const result = scheduleNextOutageAttempt(
+      app,
+      {
+        invocation: failedInvocationFixture(candidate, settings.revision),
+        failedAttemptNumber: 2,
+        failureCode: 'provider_transient',
+        localOnly: false,
+        windowStartMs: NOW_MS,
+      },
+      getRun(app, runId)!.stateVersion,
+      DEPS,
+    );
+    expect(result.action).toBe('paused');
+    if (result.action !== 'paused') {
+      return;
+    }
+    expect(result.reason).toContain('unschedulable');
+    expect(getPendingRetrySchedule(app, runId, 'reviewer')).toBeUndefined();
+  });
+
+  it('the largest schedulable whole-second config persists its exact absolute deadline (finding 2 boundary)', () => {
+    // The boundary BELOW the overflow: value * 1000 is a safe integer AND
+    // windowStart + value * 1000 stays within the safe-integer range ->
+    // the schedule persists the exact deadline (no rounding, no refusal).
+    const maxSafeDelay = Math.floor((Number.MAX_SAFE_INTEGER - NOW_MS) / 1000);
+    expect(Number.isSafeInteger(maxSafeDelay * 1000)).toBe(true);
+    expect(NOW_MS + maxSafeDelay * 1000).toBeLessThanOrEqual(Number.MAX_SAFE_INTEGER);
+    saveSettings('http://127.0.0.1:1', {
+      retryConfig: { retryDelaysSeconds: [maxSafeDelay], fallbackDelaySeconds: 8 },
+    });
+    const candidate = seedReviewingRun();
+    const settings = loadProviderSettings(app)!;
+
+    const result = scheduleNextOutageAttempt(
+      app,
+      {
+        invocation: failedInvocationFixture(candidate, settings.revision),
+        failedAttemptNumber: 1,
+        failureCode: 'provider_transient',
+        localOnly: false,
+        windowStartMs: NOW_MS,
+      },
+      getRun(app, runId)!.stateVersion,
+      DEPS,
+    );
+    expect(result.action).toBe('scheduled');
+    if (result.action !== 'scheduled') {
+      return;
+    }
+    expect(result.delayMs).toBe(maxSafeDelay * 1000);
+    const pending = getPendingRetrySchedule(app, runId, 'reviewer');
+    expect(pending?.nextAttemptAt).toBe(NOW_MS + maxSafeDelay * 1000);
+    expect(Number.isSafeInteger(pending?.nextAttemptAt)).toBe(true);
   });
 });

@@ -365,26 +365,29 @@ export function scheduleNextOutageAttempt(
   // decision, with no restart needed). The injectable `deps.outageConfig`
   // stays the TEST seam and wins when present. An ABSENT stored field keeps
   // the shipped ADR 0008 defaults (normalizeOutageConfig(undefined)). A
-  // stored value that fails validation can only come from OUTSIDE the
-  // validated write paths (external tampering) — it fails CLOSED as the
-  // actionable pause, never a silent fallback to defaults and never a wedged
-  // chain.
+  // stored value that cannot be decoded/validated (round-1 finding 3:
+  // syntactically invalid JSON throws at the LOAD — the settings reader
+  // surfaces it as the explicit decode marker instead; a malformed shape is
+  // normalized at read) can only come from OUTSIDE the validated write
+  // paths (external tampering) — it fails CLOSED as the actionable pause,
+  // never a silent fallback to defaults and never a wedged chain.
   let config: ReviewerOutageConfig;
   if (deps.outageConfig !== undefined) {
     config = normalizeOutageConfig(deps.outageConfig);
   } else {
-    try {
-      config = normalizeOutageConfig(settings.retryConfig);
-    } catch {
+    if (settings.retryConfigDecodeError !== undefined) {
       return pauseForOutageExhaustion(
         app,
         invocation.runId,
         currentStateVersion,
-        'the configured reviewer retry timing is invalid — fix the provider settings retryConfig ' +
-          '(the outage chain never falls back to the defaults on a malformed stored config)',
+        'the stored reviewer retry timing could not be decoded (' +
+          settings.retryConfigDecodeError +
+          ') — fix the provider settings retryConfig (the outage chain never falls back to the ' +
+          'defaults on an undecodable stored config)',
         deps,
       );
     }
+    config = normalizeOutageConfig(settings.retryConfig);
   }
   // F4 (slice-3 review): the deadlines are ABSOLUTE — measured from the
   // episode's persisted window start (the FIRST failure), never from the
@@ -403,6 +406,23 @@ export function scheduleNextOutageAttempt(
       invocation.runId,
       currentStateVersion,
       decision.reason,
+      deps,
+    );
+  }
+  // Slice-3 review round-1 finding 2: guard the computed ABSOLUTE deadline.
+  // The write gates bound every delay so `delay * 1000` is a safe integer,
+  // but the window START can still push the sum past the safe-integer range
+  // (a contrived whole-second config). An unschedulable deadline fails CLOSED
+  // as the actionable pause — it is never persisted (the schedule store
+  // requires a non-negative epoch-ms INTEGER) and never crashes the chain.
+  if (!Number.isSafeInteger(decision.dueAtMs)) {
+    return pauseForOutageExhaustion(
+      app,
+      invocation.runId,
+      currentStateVersion,
+      'the configured reviewer retry timing produces an unschedulable absolute deadline ' +
+        '(the window start plus the configured offset is not a safe integer epoch-ms) — fix ' +
+        'the provider settings retryConfig',
       deps,
     );
   }
@@ -1496,6 +1516,24 @@ async function runClaimedRetryAttempt(
       app,
       claimed,
       'the provider settings were removed during the outage',
+      deps,
+    );
+  }
+  // Slice-3 review round-1 finding 3: an UNDECODABLE stored retry timing
+  // (syntactically invalid JSON — external tampering) fails CLOSED here too:
+  // the due-row path loads the settings document BEFORE reaching the chain
+  // entry, so the decode marker must be handled at this preflight — the row
+  // settles and the run pauses actionably, never a wedged retry and never a
+  // silent fallback to the defaults. A recoverable settings update (a valid
+  // PUT over the tampered column) restores the chain on the next pass.
+  if (settings.retryConfigDecodeError !== undefined) {
+    return settleAndPauseForDrift(
+      app,
+      claimed,
+      'the stored reviewer retry timing could not be decoded (' +
+        settings.retryConfigDecodeError +
+        ') — fix the provider settings retryConfig (the retry chain never falls back to the ' +
+        'defaults on an undecodable stored config)',
       deps,
     );
   }

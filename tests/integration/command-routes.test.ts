@@ -990,6 +990,64 @@ describe('POST /api/v1/runs/:id/review (F5-1 verified review dispatch)', () => {
     await server.close();
   });
 
+  it('the review route applies the STORED operator retry timing to the first persisted deadline (finding 3 production entry)', async () => {
+    // Slice-3 review round-1 finding 4: the changed-timing regression in
+    // retry-dispatch.test.ts calls the scheduling helper DIRECTLY and the
+    // settings HTTP regression only verifies STORAGE — neither would detect
+    // a review-route regression that bypasses the stored timing. This is
+    // the production review-route path: store changed timing -> drive a
+    // retryable review outage through POST /api/v1/runs/:id/review -> the
+    // FIRST persisted deadline reflects the CONFIGURED delay (1s), not the
+    // shipped default (5s). The lifecycle restart regression (the scheduler
+    // chaining at the stored timing after a file-DB close/reopen) is kept
+    // in retry-scheduler.test.ts.
+    await makeAccount();
+    const runId = setupExecutingRun([]);
+    // The CHANGED operator timing: [1, 2]s retries + 3s fallback — the
+    // shipped defaults [5, 15, 30]s + 60s are unmistakably distinct. The
+    // endpoint is UNREACHABLE: the probe fails with the retryable
+    // probe_error outage (no fake needed — the established pattern).
+    saveProviderSettings(
+      app,
+      {
+        endpoint: 'http://127.0.0.1:1',
+        defaultModel: 'fake-local',
+        models: [{ alias: 'fake-local', classification: 'local', operatorConfirmedLocal: true }],
+        roleOverrides: {},
+        reviewerAlternatives: [],
+        retryConfig: { retryDelaysSeconds: [1, 2], fallbackDelaySeconds: 3 },
+      },
+      0,
+      DEPS,
+    );
+    // The FIXED clock makes the window start (the failed invocation's
+    // recorded terminal time) deterministic.
+    const server = await buildServer({ now: DEPS.now });
+    const jar = await signIn(server);
+    await toReviewing(server, jar, runId);
+    const res = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/review`,
+      payload: {},
+      headers: mutationHeaders(jar, randomUUID()),
+    });
+    expect(res.statusCode).toBe(200);
+    const body = res.json() as { status: string; failureCode?: string; duplicate: boolean };
+    expect(body.status).toBe('failed');
+    expect(body.failureCode).toBe('probe_error');
+    // The FIRST persisted deadline: window start (the fixed clock) + the
+    // CONFIGURED first delay (1s) — never the default 5s.
+    const windowStart = DEPS.now().getTime();
+    const pending = getPendingRetrySchedule(app, runId, 'reviewer');
+    expect(pending).toBeDefined();
+    expect(pending!.phase).toBe('retry');
+    expect(pending!.attemptNumber).toBe(2);
+    expect(pending!.windowStartAt).toBe(windowStart);
+    expect(pending!.nextAttemptAt).toBe(windowStart + 1000);
+    expect(getRun(app, runId)!.state).toBe('reviewing');
+    await server.close();
+  });
+
   it('completes the MISSING retry-window chain from the recorded outcome on a same-key replay — no second provider call (F5-3 slice-3 review F3)', async () => {
     // The ledger-replay guarantee: an initial dispatch that observes a
     // fully-transmitted TRANSIENT 503 commits the failed invocation; the

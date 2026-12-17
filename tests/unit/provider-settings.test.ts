@@ -387,6 +387,18 @@ describe('provider settings retryConfig (finding 3 / remediation slice 3)', () =
       ['missing retryDelaysSeconds', { fallbackDelaySeconds: 60 }],
       ['non-object retryConfig', 5],
       ['null retryConfig', null],
+      // Slice-3 review round-1 finding 2: the supported precision is WHOLE
+      // seconds and every value times 1000 must be a safe integer (a
+      // fractional second produces a fractional epoch-ms deadline; a huge
+      // value overflows to Infinity; both would pass a bare finite check
+      // and then fail the schedule store's integer requirement).
+      ['fractional retry delay', { retryDelaysSeconds: [0.5], fallbackDelaySeconds: 60 }],
+      ['overflowing retry delay', { retryDelaysSeconds: [1e308], fallbackDelaySeconds: 60 }],
+      [
+        'unsafe-millisecond retry delay',
+        { retryDelaysSeconds: [9007199254741], fallbackDelaySeconds: 60 },
+      ],
+      ['overflowing fallback delay', { retryDelaysSeconds: [5], fallbackDelaySeconds: 1e308 }],
     ];
     for (const [label, retryConfig] of malformed) {
       const result = parseProviderSettingsInput({ ...validInput(), retryConfig });

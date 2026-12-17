@@ -82,6 +82,17 @@ export interface ProviderSettingsInput {
 export interface ProviderSettings extends ProviderSettingsInput {
   revision: number;
   updatedAt: string;
+  /**
+   * Slice-3 review round-1 finding 3: set when `retry_config_json` holds a
+   * value that cannot be decoded/validated (syntactically invalid JSON or a
+   * malformed shape — reachable ONLY by external tampering; every write path
+   * validates). The rest of the document is still returned intact (a
+   * tampered retry column never bricks the other settings consumers); the
+   * retry-chain entries ({@link scheduleNextOutageAttempt} and the
+   * scheduler's due-row preflight) fail CLOSED on this marker with the
+   * actionable pause — never a silent fallback to the defaults.
+   */
+  retryConfigDecodeError?: string;
 }
 
 const modelRouteSchema = z.object({
@@ -92,16 +103,42 @@ const modelRouteSchema = z.object({
 
 // F5 remediation slice 3 (finding 3): the retry-timing shape MIRRORS
 // `normalizeOutageConfig` (retry-policy.ts — the single source of truth for
-// the window semantics): a non-empty list of non-negative finite seconds +
-// a non-negative finite fallback delay. The route's JSON-schema body check
-// is the structural first gate; this zod schema + the normalize call in
+// the window semantics): a non-empty list of non-negative WHOLE seconds
+// whose millisecond product is a safe integer + a non-negative whole-second
+// fallback delay with the same bound (slice-3 review round-1 finding 2:
+// fractional seconds produce fractional epoch-ms; huge values overflow —
+// the supported precision is WHOLE seconds and the bound keeps every
+// computed absolute deadline a safe integer). The route's JSON-schema body
+// check is the structural first gate; this zod schema (also applied to the
+// RAW body at the HTTP boundary — slice-3 review round-1 finding 1, BEFORE
+// fastify's ajv coercion/stripping) + the normalize call in
 // `saveProviderSettings` are the semantic gates every write passes.
-const retryConfigSchema = z
+export const providerRetryConfigSchema = z
   .object({
-    retryDelaysSeconds: z.array(z.number().finite().min(0)).min(1),
-    fallbackDelaySeconds: z.number().finite().min(0),
+    retryDelaysSeconds: z
+      .array(
+        z
+          .number()
+          .int()
+          .min(0)
+          .refine((d) => Number.isSafeInteger(d * 1000), {
+            message:
+              'each delay times 1000 must be a safe integer (supported precision: whole seconds)',
+          }),
+      )
+      .min(1),
+    fallbackDelaySeconds: z
+      .number()
+      .int()
+      .min(0)
+      .refine((d) => Number.isSafeInteger(d * 1000), {
+        message:
+          'the fallback delay times 1000 must be a safe integer (supported precision: whole seconds)',
+      }),
   })
   .strict();
+
+const retryConfigSchema = providerRetryConfigSchema;
 
 export const providerSettingsInputSchema = z
   .object({
@@ -331,19 +368,32 @@ const SELECT_SETTINGS_SQL = `
 `;
 
 function rowToSettings(row: ProviderSettingsRow): ProviderSettings {
+  // NULL (or an absent column on a pre-v33 row) = not configured: the field
+  // stays ABSENT and the consumers resolve the shipped ADR 0008 defaults. A
+  // stored value is decoded + validated HERE (slice-3 review round-1
+  // finding 3): a value that cannot be decoded (syntactically invalid JSON —
+  // external tampering; every write path validates) is surfaced as the
+  // explicit `retryConfigDecodeError` marker INSTEAD of throwing from the
+  // load, so both the initial outage chain and the due-row restart path
+  // reach the chain entry and settle into the documented actionable pause.
+  let retryConfig: ReviewerOutageConfig | undefined;
+  let retryConfigDecodeError: string | undefined;
+  if (row.retryConfigJson !== null) {
+    try {
+      retryConfig = normalizeOutageConfig(JSON.parse(row.retryConfigJson) as ReviewerOutageConfig);
+    } catch (error) {
+      retryConfigDecodeError =
+        error instanceof Error ? error.message : 'retry_config_json is not decodable';
+    }
+  }
   return {
     endpoint: row.endpoint,
     defaultModel: row.defaultModel,
     models: JSON.parse(row.modelsJson) as ModelRoute[],
     roleOverrides: JSON.parse(row.roleOverridesJson) as Partial<Record<ProviderRole, string>>,
     reviewerAlternatives: JSON.parse(row.reviewerAlternativesJson) as string[],
-    // NULL (or an absent column on a pre-v33 row) = not configured: the
-    // field stays ABSENT and the consumers resolve the shipped ADR 0008
-    // defaults. A stored value is shape-validated by every write path; the
-    // chain entry re-validates at use and fails closed (tampering).
-    ...(row.retryConfigJson === null
-      ? {}
-      : { retryConfig: JSON.parse(row.retryConfigJson) as ReviewerOutageConfig }),
+    ...(retryConfig === undefined ? {} : { retryConfig }),
+    ...(retryConfigDecodeError === undefined ? {} : { retryConfigDecodeError }),
     revision: row.revision,
     updatedAt: row.updatedAt,
   };

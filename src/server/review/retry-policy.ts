@@ -76,7 +76,19 @@ export const DEFAULT_REVIEWER_OUTAGE_CONFIG: ReviewerOutageConfig = {
   fallbackDelaySeconds: DEFAULT_FALLBACK_DELAY_SECONDS,
 };
 
-/** Validate an injected config (fail closed on a malformed window). */
+/**
+ * Validate an injected config (fail closed on a malformed window).
+ *
+ * Slice-3 review round-1 finding 2: the supported precision is WHOLE
+ * seconds and every value is bounded so `value * 1000` is a SAFE INTEGER —
+ * a fractional second would produce a fractional epoch-ms deadline and a
+ * huge value overflows to Infinity; both would pass a bare finite check and
+ * then fail the schedule store's integer requirement (or worse, persist an
+ * unusable deadline). The computed absolute deadline
+ * (`windowStartMs + value * 1000`) is additionally guarded at the chain
+ * entry (`scheduleNextOutageAttempt`) so the window start cannot push the
+ * sum past the safe-integer range.
+ */
 export function normalizeOutageConfig(
   config: ReviewerOutageConfig | undefined,
 ): ReviewerOutageConfig {
@@ -84,16 +96,19 @@ export function normalizeOutageConfig(
     return DEFAULT_REVIEWER_OUTAGE_CONFIG;
   }
   const delays = config.retryDelaysSeconds;
+  const validDelay = (d: number): boolean =>
+    Number.isFinite(d) && d >= 0 && Number.isInteger(d) && Number.isSafeInteger(d * 1000);
   if (
     !Array.isArray(delays) ||
     delays.length === 0 ||
-    delays.some((d) => !Number.isFinite(d) || d < 0) ||
-    !Number.isFinite(config.fallbackDelaySeconds) ||
-    config.fallbackDelaySeconds < 0
+    delays.some((d) => !validDelay(d)) ||
+    !validDelay(config.fallbackDelaySeconds)
   ) {
     throw new Error(
       'the reviewer outage config is malformed: retryDelaysSeconds must be a non-empty list of ' +
-        'non-negative finite seconds and fallbackDelaySeconds a non-negative finite number',
+        'non-negative WHOLE seconds (each value times 1000 a safe integer) and ' +
+        'fallbackDelaySeconds a non-negative whole second with the same bound — ' +
+        'the supported precision is whole seconds so every computed epoch-ms deadline stays a safe integer',
     );
   }
   return {
