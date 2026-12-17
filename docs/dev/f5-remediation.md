@@ -871,3 +871,19 @@ the M0-10 inclusive usage projection or explicit approved disposition, and
 the guarded application (F6-owned). The verdict closes SLICE 2 only — the
 reviewer directs: continue the remaining remediation (the original review's
 findings 3 and 4) + obtain the final full-head independent F5 verdict.
+
+**SLICE 4 UPDATE (finding 4 + the M0-06/M0-10 reconciliation):** the OPEN
+items tracked above are addressed in `docs/dev/f5-7-integration-evidence.md`
+(the slice-4 section): the CI attribution is corrected (Actions-API-verified),
+the current remediation head CI is green including macOS E2E (the merge-gate
+re-check at the FINAL candidate stays a gate), the evidence is recorded by
+entry point and revision, the merge-sequencing deviation + ADR 0009
+disposition are reconciled, and the F6-owned / platform-limitation /
+unverified buckets are kept distinct. The M0-06 browser/usable-UI evidence and
+the M0-10 inclusive usage projection are SURFACED as criteria requiring an
+explicit scope decision (with recommendations; the operator clarify timed
+out) — dispositions are PENDING OWNER CONFIRMATION, not claimed as approved.
+Slice 3 (finding 3, the production retry timing) is COMPLETE — REVIEW_PASSED
+at `40264ed` (round 2, request `1f848465`; the round-1 findings remediated at
+`3ab8ddc`). The guarded application remains F6-owned. Remaining: the final
+full-head independent F5 verdict (slice 5).

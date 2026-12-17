@@ -11,7 +11,8 @@ evidence, the F6 handoff and the independent review.
 
 1. **Verify F5 integration and map acceptance** — DONE (approved at 045205b).
 2. **Cross-feature tests, coverage and platform evidence** — DONE (cross-feature coverage + platform evidence; review e0083b9f P1 resolved via the acceptance-boundary browser scenario below, P2 resolved at 0214c93).
-3. **F6 handoff and independent review** — IN PROGRESS (F6 handoff documented below; Codex review of the final HEAD + the operator-directed full-scope Tech Lead review of F5-1..F5-7 pending).
+3. **F6 handoff and independent review** — IN PROGRESS (F6 handoff documented below; the operator-directed full-scope remediation is at slice 4 — the final full-head independent verdict remains).
+4. **Remediation slices 1-3 (findings 2, 1, 3)** — COMPLETE (REVIEW_PASSED at c05674c, 3c1e784, 40264ed). **Slice 4 (finding 4 + M0-06/M0-10)** — evidence recorded in the slice-4 section below (AWAITING REVIEW); the surfaced scope-decision criteria await owner confirmation.
 
 ## Integration verification (slice 1)
 
@@ -124,8 +125,12 @@ applied until F6 proves guarded application.
   `Container smoke (ubuntu)`, `Capability probes (windows/ubuntu/macos)`,
   `Backup interchange (linux import/export, windows import+export)`. This is
   the OBSERVED run for the slice-2 head — its own tested SHA and outcomes, not
-  a reused id. The earlier runs 49736476402 / 49736483276 were observed at
-  b959a1d / c32d32b; because the slice-1/slice-2 commits are
+  a reused id. The earlier runs 49736476402 (push event) / 49736483276
+  (pull_request event) were BOTH observed at b959a1d — verified against the
+  GitHub Actions API (both head_sha b959a1df657736cc74941c67f8024cc29b42a17d,
+  both conclusion success; remediation slice 4 corrected an earlier revision
+  of this record that attributed 49736483276 to c32d32b — the attribution
+  finding 4 flagged); because the slice-1/slice-2 commits are
   documentation-only (production code unchanged from b959a1d), those earlier
   runs are REUSED CODE-EQUIVALENT evidence and are cited as such, never as
   observed slice-2 results.
@@ -366,6 +371,150 @@ F6-owned criteria that remain open. Per-M0 mapping (M0 plan + F6 plan):
 | M0-07 — accept a current proposal + compare exact resulting bytes; reject another, preserving history + original patch-target files; recheck Git index/branch/user modifications; show warning + record explicit consent for unresolved findings/failed checks | Accept/reject of the current proposal + revision-bound decisions (F5-1/F5-2); history + original patch-target files preserved (analysis-only acceptance applies no patch); acceptance warning + explicit consent (F5-2)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 | review-acceptance (accept/reject + warning), cycle-decisions, fix-cycle-diff, review-acceptance.spec.ts (browser); retention preserves history                                                                                                                                                                                                                                                                                                                                       | Exact resulting-byte comparison after apply (F6-2); Git index/branch/user-modification recheck (workspace safety, F6); application-level consent recording — F5 records the decision, applies no patch                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
 | M0-10 — task/project/global dashboard totals vs known event fixtures; absent token info, unknown prices, mixed currencies, downtime, retry deduplication; delete expired terminal history, keep unresolved recovery records                                    | Dashboard totals reconciled from events (F5-4); the edge cases (absent tokens, unknown prices, mixed currencies, downtime, retry dedup) (F5-4); expired-terminal-history deletion + unresolved-recovery-record retention (F5-5)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         | metrics-api, metrics-projection, metrics-costs, metrics-flow-issues, metrics-intervals, metrics-event-counts, metrics-filters, metrics.spec (e2e); retention-lifecycle, project-retention-routes, retention.spec (e2e)                                                                                                                                                                                                                                                               | Crash reconciliation (F6-4); F6-owned recovery categories (retention-protected until the F6 contract exists, ADR 0010)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
 
+## Remediation slice 4 — integration and PR evidence (finding 4)
+
+Source verdict: the original full-scope Tech Lead report
+(`f5-full-scope-tech-lead-review-report.md`, REVIEW_FAILED at
+`ee9fa1b90f4ff0ebcbe3d3e538db9db68134d3cc`), finding 4 — plus the M0-06
+browser/usable-UI and M0-10 inclusive-usage open items carried by the slice-2
+verdict (`bdff95fb`, REVIEW_PASSED at `3c1e784`). Operator direction: proceed
+(the operator clarify on the surfaced dispositions timed out — the criteria
+below are recorded SURFACED with recommendations, NOT claimed as approved;
+the final full-head verdict is the confirmation surface).
+
+### 1. CI run attribution — CORRECTED (verified against the Actions API)
+
+- Ground truth (GitHub Actions API, verified): run `49736476402` = push event
+  @ `b959a1d`, conclusion success; run `49736483276` = pull_request event @
+  `b959a1d`, conclusion success. BOTH runs were tested at `b959a1d`.
+- The attribution error finding 4 flagged: an earlier revision of this record
+  (Platform evidence section) attributed `49736483276` to `c32d32b` —
+  corrected above (the Integration verification section's "both at b959a1d"
+  statement was correct).
+- The original review's "PR run failed with macOS E2E cancelled" refers to the
+  ee9fa1b-era candidate's PR-comparison run `49782495621` — superseded by the
+  current remediation head CI below (the merge-gate question is re-answered
+  per revision, not carried).
+
+### 2. Current remediation head CI — GREEN including macOS E2E (merge-gate question answered per revision)
+
+At the reviewed slice-3 head `40264ed9d38b9a2b3962c1e1233495c32f9af32e`
+(PR #19 head; base `e334d9f`), verified against the Actions API:
+
+- push run `49983453070` — completed, conclusion **success**.
+- pull_request run `49983460478` — completed, conclusion **success**; ALL 15
+  jobs success, including `E2E Tests (macos-latest)`, `Test (macos-latest)`,
+  `Coverage gate verification (ubuntu)` and the full Windows/Ubuntu matrices.
+
+The cancelled macOS E2E job of the ee9fa1b-era PR run is RESOLVED at the
+current head in both the push and the PR-comparison runs. GATE (not assumed):
+the final merge gate must re-check the PR-comparison CI — including macOS —
+AT THE FINAL REMEDIATION CANDIDATE (the slice-4 head and any head the final
+verdict reviews); a changed head requires a fresh CI observation.
+
+### 3. Evidence by entry point and revision
+
+| Entry point | Evidence | Observed at | Status |
+| --- | --- | --- | --- |
+| Browser-driven (e2e) — acceptance boundary + generic-decision parity | `tests/e2e/review-acceptance.spec.ts` — 7 tests x 3 browsers = **21 passed** (re-verified locally at `40264ed`); analysis-only acceptance succeeds + reads back; patch-carrying refused (400, patch unapplied, bytes unchanged); unverified acceptance refused (409); generic-endpoint parity + fail-closed outside the acceptance state | slice-2 head `1c8e13d` (first observed, 9 then) → spec grew to 7 tests with the acceptance-policy unification (slice-1 remediation) → re-observed at `40264ed` | OBSERVED browser evidence |
+| Browser-driven (e2e) — full suite | `npm run test:e2e` **81 passed** (chromium/firefox/webkit) | `40264ed` (local, this slice) + CI `E2E Tests (windows/ubuntu/macos)` green in both runs above | OBSERVED |
+| Integrated API — correction cycles (cap, consent, revision-bound decisions) | `tests/integration/cycle-decisions.test.ts`, `tests/unit/cycle-controls.test.ts`, `tests/integration/fix-cycle-diff.test.ts` | green in the full suite at `40264ed` (**2229 passed \| 1 skipped**, 108 files) | OBSERVED (API level) |
+| Integrated API — outage, fallback, cancellation, restart | `tests/integration/review-dispatch.test.ts`, `tests/integration/retry-dispatch.test.ts` (incl. the finding-3 production-timing + restart regressions), `tests/integration/retry-scheduler.test.ts` (file-DB close/reopen restart chaining) | green at `40264ed` | OBSERVED (API level) |
+| Integrated API — worker correction handoff | `tests/integration/worker-correction-handoff.test.ts`, `worker-correction-routes.test.ts` | slice-2 rounds 1-5 at `3c1e784` (REVIEW_PASSED); included in the `40264ed` suite | OBSERVED (API level) |
+| CI (3-OS matrix + coverage gate) | runs above | `b959a1d` (reused code-equivalent), `1c8e13d` (slice-2 observed), `40264ed` (current, both events) | OBSERVED per revision |
+
+The browser-driven acceptance-boundary scenario remains the browser-level
+evidence for the ACCEPTANCE boundary. The integrated correction/outage/
+fallback/cancellation/restart outcomes are evidenced at the integrated-API
+level because the e2e environment is deliberately provider-less (runs.spec
+asserts the unconfigured-provider 409) — a documented platform/test-environment
+limitation, surfaced below as a scope decision, not silently dropped.
+
+### 4. Acceptance-matrix reconciliation
+
+- **Merge-sequencing deviation** (original report, "Delivery sequence"): the
+  plan called for F5-1..F5-6 to be merged before F5-7; they were integrated on
+  the same PR branch before F5-7 began. RECONCILED AS FOLLOWS: the remediation
+  queue (operator-directed) authorizes work on PR #19 as the authorized
+  continuation of the existing F5 task; the slice reviews bind to their exact
+  SHAs (each slice's approval covers its own candidate, never the sequencing);
+  NO slice-level approval claims the sequence is equivalent to the merge
+  prerequisite. The deviation is recorded as OPEN FOR THE FINAL VERDICT: the
+  final full-head independent F5 verdict (slice 5) is the approval surface that
+  decides whether the same-branch integration is accepted as equivalent — it is
+  not pre-judged here.
+- **ADR 0009 disposition**: the ADR's status line said "proposed ...
+  implementation pending" while the F5-4 task record declares slices 1-4
+  COMPLETE with the ADR 0009 interval-model decision in force — the stale
+  status is corrected (ADR status line updated): the DERIVE-from-the-durable-
+  event-stream mechanism is IMPLEMENTED in F5-4 and confirmed by the F5-4 slice
+  reviews; recovery/crash reconciliation of events remains F6-owned (F6-4).
+- **F6-owned vs platform limitation vs unverified** (the original report's
+  three buckets, kept distinct):
+  - F6-OWNED (open by plan): guarded application + rollback with verified
+    postimages, conflict resolution with fresh review, crash/process-ownership
+    reconciliation, recovery UI/runbook, the projection write-path backend
+    (ADR 0011 capability-gated — DISABLED on every platform until a verified
+    openat-style backend exists), F6-owned retention categories.
+  - PLATFORM LIMITATIONS (narrowly justified): no local macOS host (CI macOS
+    evidence recorded instead); provider-less e2e environment (integrated-API
+    evidence for the review lifecycle; browser evidence at the acceptance
+    boundary); Node pathname-only fs (the F5-6 gate).
+  - UNVERIFIED/UNAUDITED (NOT claimed): the full expected-red evidence and the
+    source provenance/license lineage were not independently audited (original
+    report); this record does not claim them as verified.
+
+### 5. Surfaced criteria requiring an explicit scope decision
+
+Operator clarify on these dispositions TIMED OUT (operator unavailable); each
+is recorded SURFACED with the recommendation — dispositions are PENDING OWNER
+CONFIRMATION (at the final full-head verdict or earlier). None is claimed as
+approved.
+
+1. **Integrated correction/outage/fallback/cancellation/restart BROWSER
+   evidence** (original finding 4): the provider-less e2e environment cannot
+   drive the full review lifecycle through the UI. RECOMMENDATION: accept the
+   integrated-API evidence (section 3) for F5 and record provider-backed
+   full-lifecycle browser evidence as an OPEN platform/scope item. Alternative:
+   build provider-backed e2e infrastructure (fake provider in the e2e
+   environment) — a significant scope expansion.
+2. **M0-06 browser/usable-UI triggering** (slice-2 verdict): the worker
+   correction handoff is wired with HTTP-route + integrated evidence; browser/
+   UI triggering needs the same provider-backed lifecycle. RECOMMENDATION:
+   accept the HTTP-route + integrated evidence for F5; record the browser/
+   usable-UI item as open alongside item 1.
+3. **M0-10 inclusive usage projection** (slice-2 verdict; owner = TechLead per
+   the remediation record): the metrics model is reviewer-invocation-centric;
+   worker/planning usage IS persisted at the service level (migration v32 +
+   observed/missing/invalid regressions) but is not aggregated into the
+   dashboard projection. RECOMMENDATION: record an explicit accepted-gap
+   disposition (reviewer-centric projection for F5; inclusive worker/planning
+   usage deferred with tracked ownership — the service-level persistence is the
+   proven part). Alternative: implement inclusive usage in the F5-4 projection
+   (scope expansion).
+4. **Keyboard warning/consent browser e2e** (original finding 4): the
+   RunsPanel UI HAS the keyboard-operable consent surface (cycle-consent-
+   checkbox / cycle-continue-button / cycle-reject-button /
+   cycle-accept-unresolved-button test IDs; the consent binds to the
+   confirmation identity), but seeding a cycle-cap-paused run in the e2e DB
+   fixture (cap-pause marker + proposal binding + the 4-cycle history) is
+   non-trivial. RECOMMENDATION: build it as a FOLLOW-UP iteration (the
+   evidence is buildable; deferring keeps this evidence slice bounded).
+   Alternatives: build within slice 4, or accept the component + API decision
+   coverage with the qualification recorded.
+
+### 6. M0-06 / M0-10 reconciliation status
+
+- **M0-06**: the worker-correction-handoff delivery wiring + evidence are
+  REVIEW_PASSED (slice-2 rounds 1-5, `3c1e784`) and included in the `40264ed`
+  suite; the M0-06 row's remaining open item is the browser/usable-UI
+  triggering — surfaced above (section 5.2).
+- **M0-10**: the dashboard-totals / unknown-usage / mixed-currency / downtime /
+  retry-dedup / recovery-record-retention portions are MET (metrics suites +
+  `metrics.spec` e2e + retention suites, green at `40264ed`); the inclusive
+  usage projection is surfaced above (section 5.3) with the tracked owner +
+  final acceptance point from the remediation record.
+
 ## Resume point
 
 F5-7 slice 1 (approved 045205b), slice 2 (approved cc88140) and the slice-3 F6
@@ -374,6 +523,12 @@ review (REVIEW_FAILED at ee9fa1b) drove the remediation queue
 (`f5-full-scope-remediation-queue.md`, machine-local): slice 1 (unify the
 acceptance policy, finding 2) is COMPLETE — REVIEW_PASSED at c05674c; slice 2
 (the worker correction handoff, finding 1 — the M0-06 "worker corrections"
-delivery wiring, ADR 0012) is implemented at this head with the evidence above
-(`docs/dev/f5-remediation.md` records both slices). Findings 3 and 4 + the final
-full-head verdict remain open slices.
+delivery wiring, ADR 0012) is COMPLETE — REVIEW_PASSED at 3c1e784 (round 5,
+request bdff95fb); slice 3 (the production retry timing, finding 3) is
+COMPLETE — REVIEW_PASSED at 40264ed (round 2, request 1f848465; the round-1
+findings remediated at 3ab8ddc). Slice 4 (the integration/PR evidence, finding
+4 + the M0-06/M0-10 reconciliation) is recorded in the slice-4 section above —
+the surfaced scope-decision criteria await owner confirmation. REMAINING: the
+final full-head independent F5 verdict (slice 5) at the final remediation
+candidate, including the merge-gate CI re-check at that head and the owner
+decisions on the surfaced criteria.

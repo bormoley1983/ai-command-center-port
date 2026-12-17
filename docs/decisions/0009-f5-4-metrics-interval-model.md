@@ -1,12 +1,19 @@
 # 0009. F5-4 metrics interval model — derivation from the durable event stream
 
-Status: proposed for F5-4 (metrics and flow issues); implementation pending.
+Status: ACCEPTED and IMPLEMENTED (F5-4). The interval-model mechanism recorded
+here (DERIVE the projections from the durable event stream rather than
+persisting parallel state) was implemented in F5-4 and confirmed by the F5-4
+slice reviews (the F5-4 task record, docs/dev/f5-4-metrics-flow-issues.md,
+declares slices 1-4 COMPLETE with this decision in force). Recovery/crash
+reconciliation of events remains F6-owned (F6-4). Historical note: the status
+line remained "proposed ... implementation pending" until the F5 remediation
+slice 4 reconciled it with the F5-4 record — the original proposal status is
+superseded.
 Material design choice — recorded per the project guidance before the
 projection is built. Accepted requirements (the interval shape, the elapsed /
 active / partial rules, the per-currency unknown handling, the dedup requirement)
 come from the F5-0 baseline inventory §6.3 and the F5 plan (F5-4) + spec M0-10;
-the MECHANISM chosen here (derive vs. persist) is this ADR's decision and is a
-proposal until the F5-4 review confirms it.
+the MECHANISM chosen here (derive vs. persist) is this ADR's decision.
 
 ## Context
 
