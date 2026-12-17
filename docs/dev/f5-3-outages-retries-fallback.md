@@ -77,6 +77,43 @@ wiring the settings API surface later does NOT change them. This keeps
 F5-3's first slices off the reviewed F3 settings surface while satisfying
 "configurable" (a named, validated, injectable config — not magic numbers).
 
+**Resolution (F5 remediation slice 3 — review finding 3, P2):** the
+documented follow-up is IMPLEMENTED — the operator-editable `retryConfig`
+field now rides the versioned provider settings document:
+
+- **Storage** (migration v33): `provider_settings.retry_config_json`
+  (NULL = not configured). Service-wide, on the single revisioned settings
+  document, exactly as D1 decided — no second source of truth for
+  eligibility; the shipped defaults are NEVER materialized into the row.
+- **Validation** (every write path): the route's JSON-schema body check +
+  the zod `retryConfig` schema (mirroring `normalizeOutageConfig` — a
+  non-empty list of non-negative finite seconds + a non-negative finite
+  fallback delay) + the normalize re-check inside `saveProviderSettings`
+  (typed 400 for direct callers). The timing is part of the idempotency-
+  bound intent (a same-key save with different timing conflicts, never
+  silently replays). A malformed value can only enter OUTSIDE the validated
+  write paths (external tampering).
+- **Resolution at use** (the chain entry): `scheduleNextOutageAttempt` —
+  the function the review route's stage-2 completer AND the scheduler's
+  `settleAndChain` call in production with NO injected config — resolves
+  the effective timing from the CURRENT stored settings on EVERY decision
+  (injection > stored > defaults). A settings save therefore applies to the
+  next decision with no restart; the restart-processing path (the lifecycle
+  scheduler after a file-database close/reopen) reads the same document. A
+  malformed STORED config fails CLOSED as the actionable pause (the
+  `reviewer_outage` flow issue + the paused run naming the invalid timing)
+  — never a silent fallback to the defaults, never a wedged chain.
+- **Defaults preserved**: an absent `retryConfig` (the NULL-column state,
+  including rows predating v33) resolves to the shipped ADR 0008 defaults
+  `[5, 15, 30]`s + `60`s — the pre-wiring behavior is unchanged.
+- **Operational configuration** (operator surface): documented in
+  [running.md](../running.md#configure-litellm) (the settings API `retryConfig`
+  field + the restart semantics); production-entry regressions cover
+  CHANGED settings (the stored timing drives initial scheduling, the
+  fallback timing and the restart-processing chain — `retry-dispatch.test.ts`
+  + `retry-scheduler.test.ts`, finding-3 describes) and INVALID settings
+  (typed 400, stored document unchanged — `provider-settings-routes.test.ts`).
+
 ### D2 — Persisted retry schedule + a `processDueRetries(app, now, deps)` scheduler core
 
 Retries are persisted (ADR 0008: "attempt identity, next-attempt time …
@@ -188,6 +225,7 @@ infrastructure outages.
 | cancellation at each boundary                    | cancel before a retry fires (schedule cancelled, never dispatches); cancel mid-dispatch (invocation cancelled, late response refused)         |
 | late responses                                   | a late/late-settling response from a cancelled or superseded invocation cannot advance state (F5-1 gates preserved)                           |
 | restart                                          | a persisted `scheduled` row survives a restart; the startup tick resumes it (fake-clock)                                                      |
+| configurable retry timing (finding 3 remediation) | the operator `retryConfig` on the settings document drives initial scheduling, the fallback timing and the restart-processing chain (changed settings — production-entry regressions); invalid settings are refused with the typed 400 and leave the stored document unchanged; absent settings keep the shipped ADR 0008 defaults; a malformed stored config (tampering) fails closed as the actionable pause |
 | duplicate triggers                               | duplicate retry triggers / concurrent `processDueRetries` do not double-dispatch (single-active index + atomic settle)                        |
 | provider failure distinguished from findings     | an outage is an invocation FAILURE (retry/fallback), never a finding or unverified claim; a reviewer `changes_requested` is NOT retried       |
 | no local runtime/usage quota silently introduced | no quota field/gate added; review-cycle limits + payload bounds + cancellation remain the only bounds                                         |
@@ -1131,3 +1169,25 @@ sibling paths that bypass the round-8 handlers — both remediated here.
       ran no tests/builds; the post-`e7a33d1` delta verified documentation-only). **F5-3 slices 4+5
       are DONE + REVIEWER-APPROVED at `ef16c8b`** — the approval binds to that SHA; the next scope
       (F5-4..6) starts from the approved head.
+- [ ] **Slice-3 remediation (finding 3, P2 — production retry timing): IMPLEMENTED, AWAITING REVIEW.**
+      The D1 documented follow-up is implemented — the operator-editable `retryConfig` rides the
+      versioned provider settings document (migration v33 `provider-retry-config`; NULL = not
+      configured), validated on every write path (route JSON schema + the zod schema mirroring
+      `normalizeOutageConfig` + the normalize re-check in `saveProviderSettings`; part of the
+      settings idempotency intent), and resolved at the chain entry (`scheduleNextOutageAttempt`)
+      from the CURRENT stored document on EVERY decision — so the initial dispatch chain AND the
+      restart-processing chain (the lifecycle scheduler) apply the validated operator configuration
+      with no restart, a settings save applies to the next decision, and a malformed stored config
+      (external tampering) fails CLOSED as the actionable pause. The ADR 0008 defaults are
+      preserved (absent -> `[5,15,30]`s + `60`s — the consumers' resolution, never materialized).
+      Implementation + tests: commit `ecd72a7`; this record's update + the ADR 0008 storage
+      resolution + the operator surface in `docs/running.md` ride the docs commit on top (the
+      post-`ecd72a7` delta is documentation-only). Production-entry regressions (RED-verified
+      against the pre-fix fixed-default behavior): CHANGED settings (stored timing drives initial
+      scheduling + the fallback timing + the restart-processing chain after a file-DB close/reopen)
+      and INVALID settings (typed 400, stored document unchanged) + default preservation + the
+      injection seam + the malformed-stored-config pause. Gates at `ecd72a7`: typecheck 0 / lint 0
+      / build OK / test **2223 passed | 1 skipped** (108 files) / coverage **all 140 production
+      modules meet the 90% gate** (97.58% lines / 94.86% branches overall) / e2e **81 passed** /
+      prettier clean. The slice-3 review request goes to reviewer t20; the verdict binds to the
+      docs-commit HEAD (the final full SHA including this record).

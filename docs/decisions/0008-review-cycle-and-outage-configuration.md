@@ -1,6 +1,9 @@
 # 0008. Review-cycle limits and reviewer-outage configuration semantics
 
-Status: accepted as configuration semantics for F5-2/F5-3; implementation pending.
+Status: accepted as configuration semantics for F5-2/F5-3; the reviewer-outage
+configuration is implemented — the configurable retry timing is wired into the
+provider settings document by F5 remediation slice 3 (see the storage
+resolution below); the review-cycle limits are implemented by F5-2.
 
 The technical specification proposes review-cycle limits ("two ordinary fix
 cycles followed by up to two additional cycles with an open flow issue. At the
@@ -69,3 +72,19 @@ within these semantics; it must not change the defaults or the eligibility
 rules above. Until F5-2/F5-3 land, the merged F4 flat cap (4) and the absence
 of retry scheduling remain the effective behavior — this ADR does not claim
 they are implemented.
+
+**F5-3 resolution (remediation slice 3 — review finding 3):** the deferred
+storage choice is settled as DECIDED IN F5-3, service-wide: the operator
+retry timing is a `retryConfig` field on the single revisioned provider
+settings document (migration v33, `retry_config_json`, NULL = not
+configured), validated on every write path, resolved at the retry-chain
+entry from the CURRENT stored document on every decision (so a settings save
+applies to the next decision, including the restart-processing path), and
+part of the settings idempotency intent. Absent configuration keeps the
+shipped defaults above (they are the consumers' resolution, never
+materialized into the row); a malformed stored value (only reachable outside
+the validated write paths) fails closed as the actionable pause. The
+defaults and the eligibility rules are unchanged, as required. See
+[docs/dev/f5-3-outages-retries-fallback.md](../dev/f5-3-outages-retries-fallback.md)
+decision D1 (resolution) and the operator surface in
+[docs/running.md](../running.md#configure-litellm).
