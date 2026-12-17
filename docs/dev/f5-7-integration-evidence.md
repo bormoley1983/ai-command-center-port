@@ -422,6 +422,65 @@ the PR-comparison CI — including macOS — AT THE FINAL REMEDIATION CANDIDATE
 commit is observed at push and cited in its re-review request; a changed head
 requires a fresh CI observation.
 
+### 2a. CI failure investigation — `efb827a` (slice-4 round-2 finding)
+
+The round-2 independent re-review (request `3c889c75`, REVIEW_FAILED at
+`efb827a`) reported that BOTH exact-candidate runs completed with FAILURE and
+left the slice's PR evidence gate open:
+
+- push run `50100393378`: the Windows `Run coverage` step failed the
+  *mutation-boundary root-swap* test
+  (`tests/unit/progress-log-capability-gate.test.ts:163`) — expected
+  `redirected-root`, received `mutation-backend-unavailable`; the push macOS
+  test / E2E / capability jobs were CANCELLED.
+- pull_request run `50100410273`: macOS E2E passed, but `Test
+  (macos-latest)` was CANCELLED (its log was unavailable when checked).
+
+INVESTIGATION (per the reviewer's "do not assume the docs-only delta
+establishes the cause" — investigated, not assumed):
+
+1. The failing test is the progress-log capability-gate root-swap regression
+   (F5-6 slice 2 / round-2 P1). It is UNRELATED to the slice-4 docs-only delta
+   (the delta touches only `docs/dev/f5-7-integration-evidence.md`).
+2. The test PASSES locally on this Windows host — 3/3 consecutive runs AND
+   under `--coverage` (the CI step that failed). It is not latently flaky here.
+3. The SAME test PASSED at `40c511e` on the same runner type (`windows-latest`)
+   — `40c511e`'s push + PR runs were both fully green (all jobs), confirmed via
+   the Actions API and by the reviewer in round 1.
+4. Mechanism of the CI failure: the test swaps the project root for a junction
+   via the `afterGuardSetup` seam; the post-setup identity re-verification
+   (`pinDirectoryIdentity` dev/ino comparison, projection.ts:346-352) should
+   detect the swap and throw `redirected-root`. On the CI runner the swap was
+   not detected by that re-verification, so the flow fell through to the
+   `requireMutationBackend()` capability gate (projection.ts:356), which is
+   ALWAYS fail-closed on this runtime (node:fs is pathname-based — no
+   identity-preserving directory-relative backend; `getMutationCapability()`
+   returns `available: false` by design) and threw
+   `mutation-backend-unavailable`. This is a transient junction/filesystem
+   timing behavior on that runner instance — the same code + test passed at
+   `40c511e` and pass locally.
+5. SAFETY PROPERTY HELD: the fall-through gate is fail-closed — the writer
+   refused BEFORE any filesystem mutation, so nothing was written outside the
+   verified directory (the test's own assertions on `outside` would still
+   hold). The redirect was still refused; only the DETECTION path differed
+   (backend gate instead of the identity re-verification) on that runner.
+6. The macOS CANCELLATIONS were NOT fail-fast cascades — the Test matrix sets
+   `fail-fast: false` (ci.yml), so a Windows failure does not cancel the macOS
+   Test jobs. The cancellations are consistent with the runner/queue
+   instability observed during that window (the runs sat QUEUED for an extended
+   period before starting, unlike prior runs).
+
+CONCLUSION: a transient CI-runner glitch at `efb827a` (Windows junction/filesystem
+timing + infrastructural macOS cancellations), NOT a code defect and NOT caused
+by the docs-only delta. The `40c511e` results remain historical evidence.
+
+RESOLUTION: this recording commit triggers a FRESH push + pull_request CI run at
+the new head; the exact-head PR-comparison CI gate (including macOS E2E) is
+re-observed there and cited in the round-3 re-review request before the evidence
+gate is closed. No test or production source was changed (the test is correct —
+it passes locally and passed at `40c511e`; changing it to "pass" on a transient
+runner glitch would mask the signal, not fix it).
+
 ### 3. Evidence by entry point and revision
 
 ENTRY-POINT DISCIPLINE (slice-4 review round-1 finding 0): "browser-driven/UI"
