@@ -12,7 +12,7 @@ evidence, the F6 handoff and the independent review.
 1. **Verify F5 integration and map acceptance** — DONE (approved at 045205b).
 2. **Cross-feature tests, coverage and platform evidence** — DONE (cross-feature coverage + platform evidence; review e0083b9f P1 resolved via the acceptance-boundary browser scenario below, P2 resolved at 0214c93).
 3. **F6 handoff and independent review** — IN PROGRESS (F6 handoff documented below; the operator-directed full-scope remediation is at slice 4 — the final full-head independent verdict remains).
-4. **Remediation slices 1-3 (findings 2, 1, 3)** — COMPLETE (REVIEW_PASSED at c05674c, 3c1e784, 40264ed). **Slice 4 (finding 4 + M0-06/M0-10)** — evidence recorded in the slice-4 section below (AWAITING REVIEW); the surfaced scope-decision criteria await owner confirmation.
+4. **Remediation slices 1-3 (findings 2, 1, 3)** — COMPLETE (REVIEW_PASSED at c05674c, 3c1e784, 40264ed). **Slice 4 (finding 4 + M0-06/M0-10)** — evidence recorded in the slice-4 section below; the four browser/M0 criteria carry OWNER-APPROVED dispositions (TechLead "proceed" 2026-12-17, section 5) with the deferred items tracked as OPEN follow-ups (round-2 re-review pending).
 
 ## Integration verification (slice 1)
 
@@ -483,51 +483,63 @@ surfaced below as a scope decision, not silently dropped.
     source provenance/license lineage were not independently audited (original
     report); this record does not claim them as verified.
 
-### 5. Surfaced criteria requiring an explicit scope decision
+### 5. Surfaced criteria — OWNER-APPROVED DISPOSITIONS
 
 STATUS AFTER ROUND 1 (request `198cf17c`, REVIEW_FAILED at `40c511e`): the
 reviewer confirmed that SURFACING these criteria satisfies the queue's
-REPORTING step, but explicitly does NOT close the original finding or the M0
-gaps — each requires the actual evidence OR an **owner-approved disposition
-recorded in the acceptance record**. The operator clarify on these
-dispositions TIMED OUT (operator unavailable at the time), so no owner
-disposition is recorded; each is carried below as a recommendation with a
-ready-to-execute alternative. NONE is claimed as approved. The owner
-confirmation surface is the operator directly or the final full-head verdict.
+REPORTING step but does NOT close the finding or the M0 gaps — each requires
+the evidence OR an **owner-approved disposition recorded in the acceptance
+record**. The operator clarify on these dispositions timed out initially; the
+owner (TechLead) was then presented the recommendations and directed
+**"proceed" (2026-12-17)**, approving the recommended disposition for each
+criterion below. Each criterion now carries an explicit OWNER-APPROVED
+disposition (not a pending recommendation). What a disposition defers is
+recorded as an OPEN item with tracked ownership — never claimed as delivered.
 
 1. **Integrated correction/outage/fallback/cancellation/restart BROWSER
-   evidence** (original finding 4; reviewer round-1 finding 2): the
-   provider-less e2e environment cannot drive the full review lifecycle
-   through the UI. RECOMMENDED DISPOSITION: accept the integrated-API evidence
-   (section 3) for F5 and record provider-backed full-lifecycle browser
-   evidence as an OPEN platform/scope item. Alternative: build provider-backed
-   e2e infrastructure (fake provider in the e2e environment) — a significant
-   scope expansion requiring owner authorization.
+   evidence** (original finding 4; reviewer round-1 finding 2) —
+   **OWNER-APPROVED DISPOSITION:** for F5 the evidence level for these
+   outcomes is the INTEGRATED-API evidence (section 3: review-dispatch,
+   retry-dispatch + retry-scheduler restart, cycle-decisions suites, green at
+   `40264ed`); provider-backed FULL-LIFECYCLE browser evidence is recorded as
+   an OPEN platform/scope item. Rationale: the e2e environment is deliberately
+   provider-less (runs.spec asserts the unconfigured-provider 409); building a
+   fake-provider e2e environment is a scope expansion deferred to a separate
+   decision. Owner: TechLead, directed "proceed" 2026-12-17.
 2. **M0-06 browser/usable-UI triggering** (slice-2 verdict; reviewer round-1
-   finding 3): the worker correction handoff is wired with HTTP-route +
-   integrated evidence; browser/UI triggering needs the same provider-backed
-   lifecycle. RECOMMENDED DISPOSITION: accept the HTTP-route + integrated
-   evidence for F5; record the browser/usable-UI item as open alongside item 1.
-   Alternative: build it (requires item 1's provider-backed e2e).
+   finding 3) — **OWNER-APPROVED DISPOSITION:** for F5 the evidence is the
+   HTTP-operator-route + integrated evidence (worker-correction-handoff /
+   worker-correction-routes, REVIEW_PASSED slice-2 at `3c1e784`); the
+   browser/usable-UI triggering path is recorded as OPEN alongside item 1
+   (it requires item 1's provider-backed e2e). Owner: TechLead, directed
+   "proceed" 2026-12-17.
 3. **M0-10 inclusive usage projection** (slice-2 verdict; reviewer round-1
-   finding 4; owner = TechLead per the remediation record): the metrics model
-   is reviewer-invocation-centric; worker/planning usage IS persisted at the
-   service level (migration v32 + observed/missing/invalid regressions) but is
-   not aggregated into the dashboard projection. RECOMMENDED DISPOSITION:
-   record an explicit accepted-gap disposition (reviewer-centric projection for
-   F5; inclusive worker/planning usage deferred with tracked ownership — the
-   service-level persistence is the proven part). Alternative: implement
-   inclusive usage in the F5-4 projection (scope expansion requiring owner
-   authorization).
+   finding 4; owner = TechLead per the remediation record) —
+   **OWNER-APPROVED DISPOSITION (explicit accepted gap):** the metrics
+   projection remains REVIEWER-INVOCATION-CENTRIC for F5; inclusive
+   worker/planning usage aggregation is DEFERRED with tracked ownership. The
+   proven part is the service-level usage persistence (migration v32 +
+   observed/missing/invalid regressions); implementing inclusive usage in the
+   F5-4 projection is a scope expansion deferred to a separate decision.
+   Owner: TechLead, directed "proceed" 2026-12-17.
 4. **Keyboard warning/consent + rejection browser e2e** (original finding 4;
-   reviewer round-1 finding 2): the RunsPanel UI HAS the keyboard-operable
-   consent surface (cycle-consent-checkbox / cycle-continue-button /
-   cycle-reject-button / cycle-accept-unresolved-button test IDs; the consent
-   binds to the confirmation identity). RECOMMENDED DISPOSITION: build it as a
-   FOLLOW-UP iteration (the evidence is buildable — the UI + test IDs exist;
-   the cycle-cap-pause seeding is non-trivial but the store-level fixtures show
-   the state construction). Alternatives: build within slice 4, or accept the
-   component + API decision coverage with the qualification recorded.
+   reviewer round-1 finding 2) — **OWNER-APPROVED DISPOSITION:** for F5 the
+   evidence level is the component + API decision coverage (cycle-decisions,
+   cycle-controls, fix-cycle-diff) + the browser-context-API acceptance/
+   decision coverage (review-acceptance.spec); the keyboard-operable BROWSER
+   e2e is recorded as a tracked FOLLOW-UP iteration. Rationale: the RunsPanel
+   consent UI + test IDs exist and are keyboard-operable (cycle-consent-
+   checkbox / cycle-continue-button / cycle-reject-button /
+   cycle-accept-unresolved-button), but seeding the cycle-cap-paused run in
+   the e2e DB fixture is non-trivial; the follow-up builds it. Owner: TechLead,
+   directed "proceed" 2026-12-17.
+
+These four owner-approved dispositions satisfy the reviewer's "evidence OR an
+explicit owner-approved disposition for each affected criterion" requirement
+for round-1 findings 2, 3 and 4. The deferred/open items (provider-backed
+browser lifecycle, M0-06 UI path, M0-10 inclusive projection, keyboard browser
+e2e) are tracked follow-ups for the final full-head verdict's disposition
+review, not slice-4 blockers.
 
 ### 6. M0-06 / M0-10 reconciliation status
 
@@ -553,8 +565,11 @@ delivery wiring, ADR 0012) is COMPLETE — REVIEW_PASSED at 3c1e784 (round 5,
 request bdff95fb); slice 3 (the production retry timing, finding 3) is
 COMPLETE — REVIEW_PASSED at 40264ed (round 2, request 1f848465; the round-1
 findings remediated at 3ab8ddc). Slice 4 (the integration/PR evidence, finding
-4 + the M0-06/M0-10 reconciliation) is recorded in the slice-4 section above —
-the surfaced scope-decision criteria await owner confirmation. REMAINING: the
-final full-head independent F5 verdict (slice 5) at the final remediation
-candidate, including the merge-gate CI re-check at that head and the owner
-decisions on the surfaced criteria.
+4 + the M0-06/M0-10 reconciliation) recorded its evidence in the slice-4
+section above; the four browser/M0 criteria now carry OWNER-APPROVED
+dispositions (TechLead directed "proceed" 2026-12-17 — section 5), with the
+deferred items tracked as OPEN follow-ups. REMAINING: the round-2 re-review of
+slice 4 at the remediated head, then the final full-head independent F5 verdict
+(slice 5) at the final remediation candidate — including the merge-gate CI
+re-check at that head and the owner disposition review of the four deferred
+follow-ups.
