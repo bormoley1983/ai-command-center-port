@@ -84,7 +84,10 @@ part of the settings idempotency intent. Absent configuration keeps the
 shipped defaults above (they are the consumers' resolution, never
 materialized into the row); a malformed stored value (only reachable outside
 the validated write paths) fails closed as the actionable pause. The
-defaults and the eligibility rules are unchanged, as required. See
+supported precision is whole seconds — every value times 1000 must be a safe
+integer, and the computed absolute deadline is guarded at the chain entry —
+so no configured window can produce an unusable epoch-millisecond deadline.
+The defaults and the eligibility rules are unchanged, as required. See
 [docs/dev/f5-3-outages-retries-fallback.md](../dev/f5-3-outages-retries-fallback.md)
 decision D1 (resolution) and the operator surface in
 [docs/running.md](../running.md#configure-litellm).

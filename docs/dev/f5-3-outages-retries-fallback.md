@@ -106,6 +106,27 @@ field now rides the versioned provider settings document:
 - **Defaults preserved**: an absent `retryConfig` (the NULL-column state,
   including rows predating v33) resolves to the shipped ADR 0008 defaults
   `[5, 15, 30]`s + `60`s — the pre-wiring behavior is unchanged.
+- **Supported precision + bounds (round-1 finding 2)**: the supported
+  precision is WHOLE seconds and every value must satisfy
+  `value * 1000` a safe integer (`normalizeOutageConfig` + the zod schema +
+  the route's RAW-body pre-gate); the chain entry additionally guards the
+  computed ABSOLUTE deadline (window start + offset must remain a safe
+  integer epoch-ms) and fails CLOSED as the actionable pause — an
+  unschedulable deadline is never persisted.
+- **Decode-safe read (round-1 finding 3)**: `retry_config_json` is
+  decoded/validated at READ — a syntactically invalid stored value (only
+  reachable by external tampering) surfaces as the explicit
+  `retryConfigDecodeError` marker instead of throwing from the load, and
+  BOTH chain consumers fail closed with the actionable pause: the initial
+  outage chain and the due-row restart preflight. A recoverable settings
+  update (a valid PUT over the tampered column) restores the chain.
+- **Revision-drift rule preserved (round-1 reviewer note)**: the existing
+  rule for already-queued retries is UNCHANGED — a retry row records the
+  settings revision at its claim, and the due-row preflight rechecks it; a
+  settings SAVE during an outage therefore DRIFTS the revision and PAUSES
+  the pending chain actionably (the operator's save takes effect on the
+  next episode, never mid-retry). A settings save can pause a pending
+  chain under that rule — by design.
 - **Operational configuration** (operator surface): documented in
   [running.md](../running.md#configure-litellm) (the settings API `retryConfig`
   field + the restart semantics); production-entry regressions cover
@@ -1191,3 +1212,28 @@ sibling paths that bypass the round-8 handlers — both remediated here.
       modules meet the 90% gate** (97.58% lines / 94.86% branches overall) / e2e **81 passed** /
       prettier clean. The slice-3 review request goes to reviewer t20; the verdict binds to the
       docs-commit HEAD (the final full SHA including this record).
+- [ ] **Slice-3 round 1: REVIEW_FAILED at `2b872c8`** (request `2939fa9a`, 4xP2 — verdict consumed
+      + journaled). The reviewer confirmed the production wiring (route + scheduler reach
+      `scheduleNextOutageAttempt` with production deps; absent timing keeps the defaults; changed
+      timing bound to the idempotency intent) and found: (1) fastify ajv coerces/strips the HTTP
+      body before zod sees `retryConfig` (null/bool/numeric-string could persist coerced; unknown
+      keys silently dropped); (2) finite non-negative seconds that cannot yield a usable integer
+      epoch-ms deadline (fractional, overflow) pass the write gates then fail the schedule store;
+      (3) invalid JSON in `retry_config_json` throws from the load before the scheduling catch (the
+      due-row path loads it pre-chain) — the existing regression used valid JSON with an invalid
+      shape; (4) the changed-timing regression calls the helper directly + the HTTP regression only
+      verifies storage — no review-route timing regression. **Round-2 remediation committed at
+      `3ab8ddc`**: (1) a preValidation RAW-body strict-shape gate (`providerRetryConfigSchema`)
+      refuses malformed timing at the HTTP boundary before coercion/stripping (typed 400 + unchanged
+      settings pinned for null/boolean/numeric-string/unknown-key/misspelled/fractional/overflow);
+      (2) whole-second precision + safe-integer-ms bound in `normalizeOutageConfig` + the zod schema
+      + the boundary gate, and a chain-entry guard on the computed absolute deadline (unschedulable
+      retry + fallback deadlines pause actionably; the largest schedulable config persists its exact
+      deadline); (3) decode-safe read (`retryConfigDecodeError` marker) with BOTH consumers failing
+      closed (initial chain + due-row restart preflight) + a recoverable settings update; (4) a
+      production review-route regression (store changed timing -> retryable outage through POST
+      /api/v1/runs/:id/review -> first persisted deadline = the configured 1s, fixed clock). The
+      revision-drift rule is preserved and the save-can-pause-pending-chain clarification recorded
+      (D1). Gates at `3ab8ddc`: typecheck 0 / lint 0 / test **2229 passed | 1 skipped** (+6) /
+      coverage **all 140 modules >= 90%** / build OK / e2e **81 passed** / prettier clean.
+      **AWAITING REVIEW** at the docs-commit HEAD (round-2 review request to reviewer t20).
