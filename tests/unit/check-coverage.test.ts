@@ -329,3 +329,84 @@ describe('types.ts classification is by content, not filename (final-review find
     expect(inventory).not.toContain('src/shared/types.ts');
   });
 });
+
+// Re-review finding (P2, request 6bbc6fb6): the runtime-keyword BLACKLIST regex
+// misclassified EXECUTABLE types.ts modules as declaration-only — a destructuring
+// value declaration (`export const { value } = …`) and module-level expression
+// statements matched neither `const <ident>` nor any other blacklist arm, so they
+// fell through to "declaration-only" and were excluded from the gate. The fix is
+// a FAIL-CLOSED whitelist driven by the TypeScript parser: a module is
+// declaration-only ONLY when every top-level statement is positively recognized
+// type-level syntax; every unknown/runtime construct defaults to MEASURED. These
+// tests cover BOTH lists.
+describe('types.ts classification is a fail-closed whitelist (re-review 6bbc6fb6)', () => {
+  const MEASURED = false;
+  const DECLARATION_ONLY = true;
+
+  it('measures the reviewer counterexamples the blacklist regex missed', () => {
+    // Destructuring value declaration — `const` + `{` matched neither blacklist arm.
+    expect(isNonProductionSource('a/types.ts', 'export const { value } = { value: 1 };')).toBe(
+      MEASURED,
+    );
+    // Module-level expression statements carry no declaration keyword at all.
+    expect(isNonProductionSource('a/types.ts', 'register();\ndoThing(x);')).toBe(MEASURED);
+    // A plain value declaration with an initializer.
+    expect(isNonProductionSource('a/types.ts', 'export const value = 1;')).toBe(MEASURED);
+  });
+
+  it('measures every runtime construct, not just the blacklisted keywords', () => {
+    expect(isNonProductionSource('a/types.ts', 'export class C {}')).toBe(MEASURED);
+    expect(isNonProductionSource('a/types.ts', 'export enum E { A }')).toBe(MEASURED);
+    expect(isNonProductionSource('a/types.ts', 'export function f(): void {}')).toBe(MEASURED);
+    expect(isNonProductionSource('a/types.ts', 'export default 42;')).toBe(MEASURED);
+    expect(isNonProductionSource('a/types.ts', 'let counter = 0;\nvar x = 1;')).toBe(MEASURED);
+  });
+
+  it('defaults unknown and ambiguous constructs to MEASURED (fail closed)', () => {
+    // A value re-export is not positively type-only => measured.
+    expect(isNonProductionSource('a/types.ts', 'export { Foo };')).toBe(MEASURED);
+    // A plain (non-`type`) import may bind a value => measured.
+    expect(isNonProductionSource('a/types.ts', "import { Foo } from './x';")).toBe(MEASURED);
+    // A side-effect import is runtime => measured.
+    expect(isNonProductionSource('a/types.ts', "import './side-effect';")).toBe(MEASURED);
+    // Unparseable source must not be treated as declaration-only.
+    expect(isNonProductionSource('a/types.ts', 'export interface { broken')).toBe(MEASURED);
+  });
+
+  it('positively recognizes declaration-only modules (the exclusion list)', () => {
+    // Interface with a type parameter — the real parser handles `<T>`.
+    expect(isNonProductionSource('a/types.ts', 'export interface Foo<T> { a: T }')).toBe(
+      DECLARATION_ONLY,
+    );
+    // Type-only import + interface.
+    expect(
+      isNonProductionSource(
+        'a/types.ts',
+        "import type { Foo } from './x';\nexport interface Bar { a: Foo }",
+      ),
+    ).toBe(DECLARATION_ONLY);
+    // Type-only re-export.
+    expect(isNonProductionSource('a/types.ts', 'export type { Foo };')).toBe(DECLARATION_ONLY);
+    // Ambient declarations emit no runtime code.
+    expect(
+      isNonProductionSource('a/types.ts', 'declare const X: number;\ndeclare function f(): void;'),
+    ).toBe(DECLARATION_ONLY);
+    // Empty and comment-only modules carry no runtime code.
+    expect(isNonProductionSource('a/types.ts', '')).toBe(DECLARATION_ONLY);
+    expect(isNonProductionSource('a/types.ts', '// only a comment\n')).toBe(DECLARATION_ONLY);
+  });
+
+  it('keeps the real repository classification intact under the whitelist', () => {
+    const rootDir = fileURLToPath(new URL('../..', import.meta.url));
+    // The declaration-only module stays excluded from instrumentation …
+    expect(collectDeclarationOnlyTypesModules(rootDir)).toContain('src/shared/types.ts');
+    // … the runtime module stays measured …
+    expect(collectDeclarationOnlyTypesModules(rootDir)).not.toContain(
+      'src/server/progress-log/types.ts',
+    );
+    // … and the inventory/gate agree with the instrumentation exclusion.
+    const inventory: string[] = collectProductionSources(rootDir);
+    expect(inventory).toContain('src/server/progress-log/types.ts');
+    expect(inventory).not.toContain('src/shared/types.ts');
+  });
+});

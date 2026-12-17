@@ -34,6 +34,7 @@
 import { readFileSync, readdirSync, realpathSync } from 'node:fs';
 import { join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import ts from 'typescript';
 
 export const DEFAULT_THRESHOLDS = Object.freeze({
   lines: 90,
@@ -48,40 +49,112 @@ const METRIC_KEYS = ['lines', 'branches', 'functions', 'statements'];
 const AGGREGATE_KEYS = new Set(['total', 'TOTAL', 'All files']);
 
 /**
- * Runtime constructs that mark a module as carrying executable statements.
- * Matched only AFTER comment stripping, and each requires the keyword to be
- * followed by an identifier (or `export default`), so a property/type named
- * e.g. `class:` or `const:` inside a declaration does NOT trip it.
+ * Fail-closed `types.ts` classification driven by the TypeScript parser
+ * (re-review finding, request 6bbc6fb6, P2).
+ *
+ * The previous implementation was a runtime-keyword BLACKLIST: a module was
+ * treated as declaration-only unless it matched `class|function|enum|namespace
+ * <ident>` / `const|let|var <ident>` / `export default`. That default is UNSAFE —
+ * runtime constructs the regex did not enumerate (a destructuring value
+ * declaration `export const { value } = …`, module-level expression statements,
+ * a plain `import`/`export`) fell through to "declaration-only" and were
+ * silently excluded from the coverage gate.
+ *
+ * The whitelist inverts the default: a `types.ts` is declaration-only ONLY when
+ * EVERY top-level statement is positively recognized as type-level TypeScript
+ * syntax (interface / type alias / `import type` / `export type` / ambient
+ * `declare`). Anything else — every runtime construct AND every construct this
+ * classifier does not positively recognize — is PRODUCTION and stays measured.
+ * Erring toward "measured" is the safe direction: a declaration-only file
+ * misread as production fails the gate loudly (0 recorded lines), while a
+ * runtime file misread as declaration-only would silently hide uncovered code.
+ *
+ * The real TypeScript parser (a devDependency) recognizes declaration syntax
+ * exactly — including interface type parameters `interface Foo<T> {}`, which a
+ * keyword regex cannot model.
  */
-const RUNTIME_CONSTRUCT =
-  /\b(?:class|function|enum|namespace)\s+[A-Za-z_$]/.source +
-  '|' +
-  /\b(?:const|let|var)\s+[A-Za-z_$]/.source +
-  '|' +
-  /\bexport\s+default\b/.source;
+
+/** True when `node` carries a `declare` modifier (an ambient declaration). */
+function hasDeclareModifier(node) {
+  let modifiers;
+  try {
+    modifiers = ts.canHaveModifiers(node) ? ts.getModifiers(node) : undefined;
+  } catch {
+    modifiers = undefined;
+  }
+  if (!Array.isArray(modifiers)) return false;
+  return modifiers.some((m) => m.kind === ts.SyntaxKind.DeclareKeyword);
+}
 
 /**
- * True when a `types.ts` module is DECLARATION-ONLY: interfaces, type aliases
- * and type-only exports, with no runtime statement. A `types.ts` that carries
- * runtime code (a class, a constant, …) is PRODUCTION and must stay measured —
- * the blanket `types.ts` coverage exclusion once hid
+ * True for a type-only re-export (`export type { … }` / `export type … from …`).
+ * The AST exposes no type-only flag on ExportDeclaration, so the `export type`
+ * prefix is read from the statement's own source text. An inline
+ * `export { type X }` is NOT matched (conservative => measured).
+ */
+function isTypeOnlyExport(node) {
+  let text;
+  try {
+    text = node.getText();
+  } catch {
+    return false;
+  }
+  return /^\s*export\s+type\b/.test(text);
+}
+
+/** True when a top-level statement is positively type-level (declaration-only). */
+function isTypeLevelStatement(node) {
+  switch (node.kind) {
+    case ts.SyntaxKind.InterfaceDeclaration:
+    case ts.SyntaxKind.TypeAliasDeclaration:
+    case ts.SyntaxKind.EmptyStatement:
+      return true;
+    case ts.SyntaxKind.ImportDeclaration:
+      // Only an explicit `import type { … }` is positively type-only.
+      return node.importClause ? node.importClause.isTypeOnly === true : false;
+    case ts.SyntaxKind.ExportDeclaration:
+      return isTypeOnlyExport(node);
+    case ts.SyntaxKind.VariableStatement:
+    case ts.SyntaxKind.FunctionDeclaration:
+    case ts.SyntaxKind.ClassDeclaration:
+    case ts.SyntaxKind.ModuleDeclaration:
+      // Ambient (`declare …`) declarations emit no runtime code; the same
+      // keyword WITHOUT `declare` is a runtime statement.
+      return hasDeclareModifier(node);
+    default:
+      // Everything else — value declarations without `declare`, class / function
+      // / enum / namespace without `declare`, expression statements,
+      // `export default`, plain value import/export, and any parser
+      // error-recovery node — is runtime. Fail closed: measured.
+      return false;
+  }
+}
+
+/**
+ * True when a `types.ts` module is DECLARATION-ONLY: interfaces, type aliases,
+ * type-only imports/exports and ambient declarations, with no runtime statement.
+ * A `types.ts` that carries runtime code (a class, a constant, …) is PRODUCTION
+ * and must stay measured — the blanket `types.ts` coverage exclusion once hid
  * `src/server/progress-log/types.ts`'s `ProgressLogError` + format constants
- * from the gate (final-review finding 1, P2).
- *
- * The check is deliberately CONSERVATIVE: any runtime construct (after comment
- * stripping) classifies the file as production. Erring toward "production" is
- * the safe direction — a declaration-only file misread as production fails the
- * gate loudly (0 recorded lines), while a runtime file misread as
- * declaration-only would silently hide uncovered code (the original bug).
+ * from the gate (final-review finding 1, P2), and the keyword blacklist that
+ * replaced it still misread destructuring value declarations + module-level
+ * expression statements (re-review finding, P2). This whitelist FAILS CLOSED:
+ * any syntax it cannot positively recognize as type-level is measured, never
+ * excluded, so a runtime module can no longer slip out of the gate.
  *
  * @param {string} source the raw file content
  * @returns {boolean} true when the module has no runtime statements
  */
 export function isDeclarationOnlyTypesModule(source) {
-  const code = String(source)
-    .replace(/\/\*[\s\S]*?\*\//g, '')
-    .replace(/^[ \t]*\/\/.*$/gm, '');
-  return !new RegExp(RUNTIME_CONSTRUCT).test(code);
+  let sourceFile;
+  try {
+    sourceFile = ts.createSourceFile('types.ts', String(source), ts.ScriptTarget.Latest, true);
+  } catch {
+    return false; // fail closed: unparseable => production (measured)
+  }
+  const statements = sourceFile.statements;
+  if (statements.length === 0) return true; // empty / comment-only => no runtime code
+  return statements.every(isTypeLevelStatement);
 }
 
 /** Case-insensitive prefix compare on Windows, ordinal elsewhere. */
