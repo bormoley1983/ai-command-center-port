@@ -2,12 +2,11 @@ name: CI
 
 on:
   push:
-    branches: ['**']
+    branches: [develop, main]
   pull_request:
     branches: [develop, main]
 
-# Supersede in-progress runs for the same ref to avoid duplicate work
-# (push + pull_request events for the same branch).
+# A newer commit supersedes the run for the same PR or integration branch.
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
@@ -16,6 +15,7 @@ jobs:
   test:
     name: Test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
     strategy:
       matrix:
         os: [windows-latest, ubuntu-latest, macos-latest]
@@ -51,16 +51,7 @@ jobs:
         # advisories are triaged in docs/backlog.md (vitest major upgrade).
         run: npm audit --omit=dev --audit-level=moderate
 
-      - name: Run linter
-        run: npm run lint
-
-      - name: Run type check
-        run: npm run typecheck
-
-      - name: Run unit tests
-        run: npm run test
-
-      - name: Run coverage
+      - name: Run test suite and enforce coverage
         run: npm run test:coverage
 
       - name: Upload coverage to Codecov
@@ -382,6 +373,7 @@ jobs:
   e2e:
     name: E2E Tests (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
     strategy:
       matrix:
         os: [windows-latest, ubuntu-latest, macos-latest]
@@ -410,9 +402,8 @@ jobs:
         run: npm run test:e2e
 
       - name: Run dev-mode E2E (Vite proxy sign-in)
-        # F1 review finding 3: the dev flow (npm run dev:client -> Vite
-        # proxy -> backend) must sign in successfully; the origin guard
-        # rejects the rewritten-Host shape. Chromium-only by config.
+        # CI Fast runs the Ubuntu instance of this Chromium-only check.
+        if: matrix.os != 'ubuntu-latest'
         run: npm run test:e2e:dev
 
       - name: Upload E2E artifacts
@@ -422,25 +413,3 @@ jobs:
           name: playwright-report-${{ matrix.os }}
           path: playwright-report/
           retention-days: 7
-
-  lint:
-    name: Lint and Format
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version-file: '.nvmrc'
-          cache: 'npm'
-
-      - name: Install dependencies
-        run: npm ci
-
-      - name: Check formatting
-        run: npm run format:check
-
-      - name: Run linter
-        run: npm run lint
