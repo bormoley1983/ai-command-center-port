@@ -14,6 +14,7 @@ import { describe, it, expect } from 'vitest';
 import { fileURLToPath } from 'node:url';
 import {
   checkSummary,
+  collectDeclarationOnlyTypesModules,
   collectProductionSources,
   isNonProductionSource,
   normalizeKey,
@@ -247,5 +248,84 @@ describe('production-source inventory', () => {
     // Sorted and slash-normalized.
     expect(inventory).toEqual([...inventory].sort());
     expect(inventory.every((f) => !f.includes('\\'))).toBe(true);
+  });
+});
+
+// Final-review finding 1 (P2): the blanket `types.ts` coverage exclusion hid
+// src/server/progress-log/types.ts (ProgressLogError + the format constants —
+// RUNTIME code) from the gate. The classification is now by CONTENT: a
+// declaration-only types.ts is non-production; a types.ts carrying runtime
+// code is production and must stay measured.
+describe('types.ts classification is by content, not filename (final-review finding 1)', () => {
+  it('classifies a declaration-only types.ts as non-production', () => {
+    const source = [
+      'export interface HealthResponse {',
+      "  status: 'ok' | 'error';",
+      '}',
+      'export type RunId = string;',
+      '',
+    ].join('\n');
+    expect(isNonProductionSource('shared/types.ts', source)).toBe(true);
+  });
+
+  it('classifies a types.ts with a runtime class or constant as PRODUCTION', () => {
+    // A typed error class (runtime constructor).
+    const withClass = [
+      'export interface ProgressLogEntry { seq: number }',
+      'export class ProgressLogError extends Error {',
+      "  this.name = 'ProgressLogError';",
+      '}',
+    ].join('\n');
+    expect(isNonProductionSource('server/progress-log/types.ts', withClass)).toBe(false);
+    // A runtime constant (no class).
+    const withConst = ["export const LOG_FILE_NAME = '.ai-progress.log';", ''].join('\n');
+    expect(isNonProductionSource('server/progress-log/types.ts', withConst)).toBe(false);
+    // An enum / function / default export are runtime too.
+    expect(isNonProductionSource('a/types.ts', 'export enum E { A }')).toBe(false);
+    expect(isNonProductionSource('a/types.ts', 'export function f(): void {}')).toBe(false);
+    expect(isNonProductionSource('a/types.ts', 'export default class X {}')).toBe(false);
+  });
+
+  it('does not trip on a property or type MEMBER named like a runtime keyword', () => {
+    // `class:` / `const:` as object-type property names are declarations, not
+    // runtime statements — the conservative check must not misfire on them.
+    const source = [
+      'export interface Node {',
+      '  class: string;',
+      '  const: number;',
+      '  function: boolean;',
+      '}',
+      'export type Alias = { kind: "types" };',
+      '',
+    ].join('\n');
+    expect(isNonProductionSource('shared/types.ts', source)).toBe(true);
+  });
+
+  it('keeps the path-only conservative fallback (declaration-only assumption)', () => {
+    // Without content, a types.ts is assumed declaration-only (non-production);
+    // the inventory collector always supplies content for real classification.
+    expect(isNonProductionSource('shared/types.ts')).toBe(true);
+    expect(isNonProductionSource('server/progress-log/types.ts')).toBe(true);
+    expect(isNonProductionSource('server/config.ts')).toBe(false);
+  });
+
+  it('collects the declaration-only types modules for the instrumentation exclusion', () => {
+    const rootDir = fileURLToPath(new URL('../..', import.meta.url));
+    const declarationOnly = collectDeclarationOnlyTypesModules(rootDir);
+    // The real declaration-only module is excluded from instrumentation …
+    expect(declarationOnly).toContain('src/shared/types.ts');
+    // … while the runtime types.ts is NOT (it stays measured).
+    expect(declarationOnly).not.toContain('src/server/progress-log/types.ts');
+    // Every entry really is a declaration-only types.ts.
+    for (const rel of declarationOnly) {
+      expect(rel.endsWith('types.ts')).toBe(true);
+    }
+  });
+
+  it('the real inventory measures progress-log/types.ts and skips shared/types.ts', () => {
+    const rootDir = fileURLToPath(new URL('../..', import.meta.url));
+    const inventory: string[] = collectProductionSources(rootDir);
+    expect(inventory).toContain('src/server/progress-log/types.ts');
+    expect(inventory).not.toContain('src/shared/types.ts');
   });
 });

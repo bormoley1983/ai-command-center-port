@@ -1,8 +1,17 @@
 import { defineConfig } from 'vitest/config';
 import path from 'path';
 import { fileURLToPath } from 'node:url';
+import { collectDeclarationOnlyTypesModules } from './scripts/check-coverage.mjs';
 
 const rootDir = path.dirname(fileURLToPath(import.meta.url));
+
+// Final-review finding 1 (P2): narrow the blanket `types.ts` coverage
+// exclusion to DECLARATION-ONLY types modules. A `types.ts` carrying runtime
+// code (e.g. src/server/progress-log/types.ts's ProgressLogError + format
+// constants) must stay instrumented + measured. The list comes from the SAME
+// content check the per-module inventory gate uses (collectProductionSources),
+// so instrumentation and the gate cannot drift apart.
+const declarationOnlyTypesModules = collectDeclarationOnlyTypesModules(rootDir);
 
 export default defineConfig({
   esbuild: {
@@ -50,7 +59,9 @@ export default defineConfig({
         'src/**/*.spec.tsx',
         // Ambient declarations carry no runtime statements.
         'src/client/vite-env.d.ts',
-        'src/**/types.ts',
+        // Declaration-only types modules ONLY (not every types.ts): a types.ts
+        // with runtime code stays measured (final-review finding 1).
+        ...declarationOnlyTypesModules,
         // The server entry IS measured (F0 review item 7): startup,
         // shutdown and main-module detection are testable injected code
         // (tests/integration/server-entry.test.ts); the only unmeasured

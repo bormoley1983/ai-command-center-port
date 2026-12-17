@@ -4794,6 +4794,56 @@ describe('finding 3 — operator retry timing at the production chain entry', ()
     expect(getPendingRetrySchedule(app, runId, 'reviewer')).toBeUndefined();
   });
 
+  // Final-review finding 2 (P2): the HTTP contract rejects unknown keys
+  // (providerRetryConfigSchema is .strict()), but the DB loader used to pass
+  // the parsed JSON straight to normalizeOutageConfig — which validates ONLY
+  // the two required fields and silently DROPS any extra key. A stored
+  // document the HTTP contract rejects could therefore be acted on, contrary
+  // to ADR 0008 ("a malformed stored value ... fails closed as the actionable
+  // pause"). The loader must apply the SAME strict shape gate.
+  it('an EXTRA-KEY stored retry timing (valid required fields + an unknown key — the shape the strict HTTP schema rejects) fails CLOSED: the actionable pause (final-review finding 2)', () => {
+    saveSettings('http://127.0.0.1:1', {
+      retryConfig: { retryDelaysSeconds: [9], fallbackDelaySeconds: 9 },
+    });
+    const candidate = seedReviewingRun();
+    const settings = loadProviderSettings(app)!;
+    // Tamper OUTSIDE every validated write path with a document whose required
+    // fields are VALID but which carries an unknown key — exactly the shape
+    // the strict HTTP schema (providerRetryConfigSchema .strict()) refuses.
+    app
+      .statement(
+        `UPDATE provider_settings SET retry_config_json = '{"retryDelaysSeconds":[9],"fallbackDelaySeconds":9,"surpriseKey":1}' WHERE id = 1`,
+      )
+      .run();
+    // The load does NOT throw and does NOT surface the stored window as a
+    // config: the strict shape gate fails and the failure is the explicit
+    // marker, so the chain entry pauses instead of acting on it.
+    expect(loadProviderSettings(app)?.retryConfig).toBeUndefined();
+    expect(loadProviderSettings(app)?.retryConfigDecodeError).toBeDefined();
+
+    const result = scheduleNextOutageAttempt(
+      app,
+      {
+        invocation: failedInvocationFixture(candidate, settings.revision),
+        failedAttemptNumber: 1,
+        failureCode: 'provider_transient',
+        localOnly: false,
+        windowStartMs: NOW_MS,
+      },
+      getRun(app, runId)!.stateVersion,
+      DEPS,
+    );
+    // The actionable pause — NEVER a silent continue on a document the HTTP
+    // contract rejects and never a wedged chain.
+    expect(result.action).toBe('paused');
+    if (result.action !== 'paused') {
+      return;
+    }
+    expect(result.reason).toContain('could not be decoded');
+    expect(getRun(app, runId)?.state).toBe('paused');
+    expect(getPendingRetrySchedule(app, runId, 'reviewer')).toBeUndefined();
+  });
+
   it('a SYNTACTICALLY INVALID stored retry_config_json fails closed too, and a recoverable settings update restores the chain (finding 3)', () => {
     saveSettings('http://127.0.0.1:1', {
       retryConfig: { retryDelaysSeconds: [9], fallbackDelaySeconds: 9 },

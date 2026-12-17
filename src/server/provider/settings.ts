@@ -380,7 +380,25 @@ function rowToSettings(row: ProviderSettingsRow): ProviderSettings {
   let retryConfigDecodeError: string | undefined;
   if (row.retryConfigJson !== null) {
     try {
-      retryConfig = normalizeOutageConfig(JSON.parse(row.retryConfigJson) as ReviewerOutageConfig);
+      // Final-review finding 2 (P2): the stored document must clear the SAME
+      // strict shape gate the HTTP contract enforces. `providerRetryConfigSchema`
+      // is `.strict()` (it rejects unknown keys), but `normalizeOutageConfig`
+      // alone validates ONLY the two required fields and silently DROPS extra
+      // keys — so a tampered document the HTTP contract would refuse could
+      // otherwise be acted on, contrary to ADR 0008 ("a malformed stored value
+      // ... fails closed as the actionable pause"). Validate the raw parsed
+      // JSON with the strict schema FIRST; only a schema-valid document is
+      // normalized. A schema failure becomes the explicit decode marker (the
+      // same fail-closed surface as an undecodable value), never a silent drop.
+      const parsed: unknown = JSON.parse(row.retryConfigJson);
+      const strict = providerRetryConfigSchema.safeParse(parsed);
+      if (!strict.success) {
+        retryConfigDecodeError =
+          'the stored retry config is malformed: ' +
+          strict.error.issues.map((issue) => `${issue.path.join('.')} ${issue.message}`).join('; ');
+      } else {
+        retryConfig = normalizeOutageConfig(strict.data);
+      }
     } catch (error) {
       retryConfigDecodeError =
         error instanceof Error ? error.message : 'retry_config_json is not decodable';

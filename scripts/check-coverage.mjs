@@ -47,6 +47,43 @@ const METRIC_KEYS = ['lines', 'branches', 'functions', 'statements'];
 /** Aggregate keys that are not per-file entries (casing varies by reporter). */
 const AGGREGATE_KEYS = new Set(['total', 'TOTAL', 'All files']);
 
+/**
+ * Runtime constructs that mark a module as carrying executable statements.
+ * Matched only AFTER comment stripping, and each requires the keyword to be
+ * followed by an identifier (or `export default`), so a property/type named
+ * e.g. `class:` or `const:` inside a declaration does NOT trip it.
+ */
+const RUNTIME_CONSTRUCT =
+  /\b(?:class|function|enum|namespace)\s+[A-Za-z_$]/.source +
+  '|' +
+  /\b(?:const|let|var)\s+[A-Za-z_$]/.source +
+  '|' +
+  /\bexport\s+default\b/.source;
+
+/**
+ * True when a `types.ts` module is DECLARATION-ONLY: interfaces, type aliases
+ * and type-only exports, with no runtime statement. A `types.ts` that carries
+ * runtime code (a class, a constant, …) is PRODUCTION and must stay measured —
+ * the blanket `types.ts` coverage exclusion once hid
+ * `src/server/progress-log/types.ts`'s `ProgressLogError` + format constants
+ * from the gate (final-review finding 1, P2).
+ *
+ * The check is deliberately CONSERVATIVE: any runtime construct (after comment
+ * stripping) classifies the file as production. Erring toward "production" is
+ * the safe direction — a declaration-only file misread as production fails the
+ * gate loudly (0 recorded lines), while a runtime file misread as
+ * declaration-only would silently hide uncovered code (the original bug).
+ *
+ * @param {string} source the raw file content
+ * @returns {boolean} true when the module has no runtime statements
+ */
+export function isDeclarationOnlyTypesModule(source) {
+  const code = String(source)
+    .replace(/\/\*[\s\S]*?\*\//g, '')
+    .replace(/^[ \t]*\/\/.*$/gm, '');
+  return !new RegExp(RUNTIME_CONSTRUCT).test(code);
+}
+
 /** Case-insensitive prefix compare on Windows, ordinal elsewhere. */
 function comparePaths(a, b) {
   if (process.platform === 'win32') {
@@ -55,19 +92,31 @@ function comparePaths(a, b) {
   return a < b ? -1 : a > b ? 1 : 0;
 }
 
-/** True for test files, ambient declarations and type-only modules. */
-export function isNonProductionSource(relativePath) {
+/**
+ * True for test files, ambient declarations and type-only modules.
+ *
+ * A `types.ts` is non-production ONLY when it is declaration-only. When the
+ * file `source` is supplied the classification is by CONTENT (a types.ts with
+ * runtime code — e.g. progress-log/types.ts's ProgressLogError + constants —
+ * is production and must stay measured; final-review finding 1). Path-only
+ * callers keep the conservative declaration-only assumption.
+ */
+export function isNonProductionSource(relativePath, source) {
   const p = relativePath.replace(/\\/g, '/');
-  return (
+  if (
     p.endsWith('.test.ts') ||
     p.endsWith('.test.tsx') ||
     p.endsWith('.spec.ts') ||
     p.endsWith('.spec.tsx') ||
     p.endsWith('.d.ts') ||
-    p.endsWith('.d.tsx') ||
-    p === 'types.ts' ||
-    p.endsWith('/types.ts')
-  );
+    p.endsWith('.d.tsx')
+  ) {
+    return true;
+  }
+  if (p === 'types.ts' || p.endsWith('/types.ts')) {
+    return source === undefined ? true : isDeclarationOnlyTypesModule(source);
+  }
+  return false;
 }
 
 /**
@@ -90,10 +139,53 @@ export function collectProductionSources(rootDir) {
         continue;
       }
       const rel = relative(srcDir, full).replace(/\\/g, '/');
-      if (isNonProductionSource(rel)) {
+      // A `types.ts` is classified by CONTENT: declaration-only => non-production;
+      // a types.ts carrying runtime code is production and must stay measured
+      // (final-review finding 1). Every other file is classified by path.
+      const source =
+        rel === 'types.ts' || rel.endsWith('/types.ts') ? readFileSync(full, 'utf8') : undefined;
+      if (isNonProductionSource(rel, source)) {
         continue;
       }
       results.push(`src/${rel}`);
+    }
+  };
+
+  walk(srcDir);
+  return results.sort();
+}
+
+/**
+ * Collect the repo-relative slash paths of every DECLARATION-ONLY `types.ts`
+ * under <root>/src (the files the coverage instrumentation may safely skip).
+ * A `types.ts` carrying runtime code is NOT returned — it must stay measured
+ * (final-review finding 1). Vitest's coverage `exclude` is glob-based and
+ * cannot express "declaration-only", so it consumes this list to narrow the
+ * blanket `types.ts` exclusion to the declaration-only files, keeping the
+ * inventory checker (collectProductionSources) and the instrumentation in
+ * lockstep from ONE content check.
+ *
+ * @param {string} rootDir repository root
+ * @returns {string[]} sorted repo-relative slash paths, e.g. ["src/shared/types.ts"]
+ */
+export function collectDeclarationOnlyTypesModules(rootDir) {
+  const srcDir = join(rootDir, 'src');
+  const results = [];
+
+  const walk = (dir) => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const full = join(dir, entry.name);
+      if (entry.isDirectory()) {
+        walk(full);
+        continue;
+      }
+      if (!entry.isFile() || entry.name !== 'types.ts') {
+        continue;
+      }
+      const rel = relative(srcDir, full).replace(/\\/g, '/');
+      if (isDeclarationOnlyTypesModule(readFileSync(full, 'utf8'))) {
+        results.push(`src/${rel}`);
+      }
     }
   };
 
