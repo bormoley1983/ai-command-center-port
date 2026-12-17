@@ -12,7 +12,7 @@ evidence, the F6 handoff and the independent review.
 1. **Verify F5 integration and map acceptance** — DONE (approved at 045205b).
 2. **Cross-feature tests, coverage and platform evidence** — DONE (cross-feature coverage + platform evidence; review e0083b9f P1 resolved via the acceptance-boundary browser scenario below, P2 resolved at 0214c93).
 3. **F6 handoff and independent review** — IN PROGRESS (F6 handoff documented below; the operator-directed full-scope remediation is at slice 4 — the final full-head independent verdict remains).
-4. **Remediation slices 1-3 (findings 2, 1, 3)** — COMPLETE (REVIEW_PASSED at c05674c, 3c1e784, 40264ed). **Slice 4 (finding 4 + M0-06/M0-10)** — evidence recorded in the slice-4 section below; the four browser/M0 criteria carry OWNER-APPROVED dispositions (TechLead "proceed" 2026-12-17, section 5) with the deferred items tracked as OPEN follow-ups (round-2 re-review pending).
+4. **Remediation slices 1-3 (findings 2, 1, 3)** — COMPLETE (REVIEW_PASSED at c05674c, 3c1e784, 40264ed). **Slice 4 (finding 4 + M0-06/M0-10)** — COMPLETE (REVIEW_PASSED at bc95258, round 3, request 7eb93e4b): evidence recorded in the slice-4 section below; the four browser/M0 criteria carry OWNER-APPROVED dispositions (TechLead "proceed" 2026-12-17, section 5) with the deferred items tracked as OPEN follow-ups; the round-2 CI finding was investigated + resolved as a transient runner glitch (section 2a) and the exact-head PR-comparison CI at bc95258 is green (run 50107855493, all 15 jobs incl. macOS). The final full-head verdict (slice 5) remains.
 
 ## Integration verification (slice 1)
 
@@ -481,6 +481,27 @@ gate is closed. No test or production source was changed (the test is correct �
 it passes locally and passed at `40c511e`; changing it to "pass" on a transient
 runner glitch would mask the signal, not fix it).
 
+ROUND-3 OUTCOME (verdict `7eb93e4b`, REVIEW_PASSED at `bc95258`) — the
+evidence gate is CLOSED: the reviewer INDEPENDENTLY verified the exact-SHA
+PR-comparison run `50107855493` (ALL 15 jobs success, incl. `Test
+(windows-latest)`, `Test (macos-latest)`, `Capability probes (macos-latest)`,
+`E2E Tests (macos-latest)`), confirmed the push run `50107842484`'s Test jobs
+all passed (only two macOS Capability-probe/E2E jobs cancelled), confirmed the
+`efb827a` Windows assertion reached the fail-closed mutation-backend gate AFTER
+the identity check and BEFORE the write (the safety property held), and
+accepted the local repetitions + the green jobs at the earlier and current SHAs
+as supporting an intermittent observation. "The PR evidence gate is satisfied."
+
+QUALIFICATION CARRIED INTO THE FINAL EVIDENCE (per the round-3 verdict — the
+final full-head verdict, slice 5, must carry it): the SPECIFIC
+junction/filesystem-timing explanation for the `efb827a` Windows assertion and
+the CAUSES of the macOS job cancellations remain UNVERIFIED. `fail-fast: false`
+rules out ONLY the Test-matrix fail-fast cascade — it does not establish the
+runner/queue-instability cause of the cancellations, and the junction-timing
+account is an inference from the local passes + the green jobs at the adjacent
+SHAs, not a reproduced root cause. This is recorded as an unverified
+mechanism, NOT a confirmed one.
+
 ### 3. Evidence by entry point and revision
 
 ENTRY-POINT DISCIPLINE (slice-4 review round-1 finding 0): "browser-driven/UI"
@@ -624,11 +645,17 @@ delivery wiring, ADR 0012) is COMPLETE — REVIEW_PASSED at 3c1e784 (round 5,
 request bdff95fb); slice 3 (the production retry timing, finding 3) is
 COMPLETE — REVIEW_PASSED at 40264ed (round 2, request 1f848465; the round-1
 findings remediated at 3ab8ddc). Slice 4 (the integration/PR evidence, finding
-4 + the M0-06/M0-10 reconciliation) recorded its evidence in the slice-4
-section above; the four browser/M0 criteria now carry OWNER-APPROVED
-dispositions (TechLead directed "proceed" 2026-12-17 — section 5), with the
-deferred items tracked as OPEN follow-ups. REMAINING: the round-2 re-review of
-slice 4 at the remediated head, then the final full-head independent F5 verdict
-(slice 5) at the final remediation candidate — including the merge-gate CI
-re-check at that head and the owner disposition review of the four deferred
-follow-ups.
+4 + the M0-06/M0-10 reconciliation) is COMPLETE — REVIEW_PASSED at bc95258
+(round 3, request 7eb93e4b); its evidence is recorded in the slice-4 section
+above. The four browser/M0 criteria carry OWNER-APPROVED dispositions (TechLead
+directed "proceed" 2026-12-17 — section 5), with the deferred items tracked as
+OPEN follow-ups. The round-2 CI finding (efb827a) was investigated + resolved
+as a transient runner glitch (section 2a); the reviewer independently verified
+the exact-head PR-comparison CI at bc95258 (run 50107855493, all 15 jobs incl.
+macOS) and closed the evidence gate. QUALIFICATION carried into the final
+evidence (round-3 verdict): the specific junction/filesystem-timing explanation
+and the macOS-cancellation causes remain UNVERIFIED (fail-fast:false rules out
+only the Test-matrix cascade). REMAINING: the final full-head independent F5
+verdict (slice 5) at the final remediation candidate — including the exact-head
+CI gate re-check + merge-gate decision at that head, the owner disposition
+review of the four deferred follow-ups, and carrying the above qualification.

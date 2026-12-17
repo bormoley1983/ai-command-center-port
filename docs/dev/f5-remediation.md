@@ -875,15 +875,23 @@ findings 3 and 4) + obtain the final full-head independent F5 verdict.
 **SLICE 4 UPDATE (finding 4 + the M0-06/M0-10 reconciliation):** the OPEN
 items tracked above are addressed in `docs/dev/f5-7-integration-evidence.md`
 (the slice-4 section): the CI attribution is corrected (Actions-API-verified),
-the current remediation head CI is green including macOS E2E (the merge-gate
-re-check at the FINAL candidate stays a gate), the evidence is recorded by
-entry point and revision, the merge-sequencing deviation + ADR 0009
-disposition are reconciled, and the F6-owned / platform-limitation /
-unverified buckets are kept distinct. The M0-06 browser/usable-UI evidence and
-the M0-10 inclusive usage projection are SURFACED as criteria requiring an
-explicit scope decision (with recommendations; the operator clarify timed
-out) — dispositions are PENDING OWNER CONFIRMATION, not claimed as approved.
-Slice 3 (finding 3, the production retry timing) is COMPLETE — REVIEW_PASSED
-at `40264ed` (round 2, request `1f848465`; the round-1 findings remediated at
-`3ab8ddc`). The guarded application remains F6-owned. Remaining: the final
-full-head independent F5 verdict (slice 5).
+the evidence is recorded by entry point and revision, the merge-sequencing
+deviation + ADR 0009 disposition are reconciled, and the F6-owned /
+platform-limitation / unverified buckets are kept distinct. The M0-06
+browser/usable-UI evidence, the M0-10 inclusive usage projection, and the
+integrated browser lifecycle + keyboard consent e2e were SURFACED as criteria
+requiring an explicit scope decision; the owner (TechLead) directed **"proceed"
+(2026-12-17)**, approving the recommended OWNER-APPROVED DISPOSITION for each
+(deferred items tracked as OPEN follow-ups — f5-7-integration-evidence.md
+section 5; never claimed as delivered). Slice 3 (finding 3, the production
+retry timing) is COMPLETE — REVIEW_PASSED at `40264ed` (round 2, request
+`1f848465`; the round-1 findings remediated at `3ab8ddc`). **Slice 4 (finding
+4 + the M0-06/M0-10 reconciliation) is COMPLETE — REVIEW_PASSED at `bc95258`
+(round 3, request `7eb93e4b`):** the round-2 CI finding (`efb827a`) was
+investigated + resolved as a transient runner glitch (f5-7-integration-evidence.
+md section 2a) and the exact-head PR-comparison CI at `bc95258` is green (run
+`50107855493`, all 15 jobs incl. macOS). QUALIFICATION carried into the final
+evidence: the specific junction/filesystem-timing explanation + the macOS
+cancellation causes remain UNVERIFIED (fail-fast:false rules out only the
+Test-matrix cascade). The guarded application remains F6-owned. Remaining: the
+final full-head independent F5 verdict (slice 5).
