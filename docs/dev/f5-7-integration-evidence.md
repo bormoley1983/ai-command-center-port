@@ -398,37 +398,56 @@ the final full-head verdict is the confirmation surface).
 
 ### 2. Current remediation head CI — GREEN including macOS E2E (merge-gate question answered per revision)
 
-At the reviewed slice-3 head `40264ed9d38b9a2b3962c1e1233495c32f9af32e`
-(PR #19 head; base `e334d9f`), verified against the Actions API:
+CI is recorded PER REVISION (each head's own observed runs; a reused id is
+never cited as separately observed):
 
-- push run `49983453070` — completed, conclusion **success**.
-- pull_request run `49983460478` — completed, conclusion **success**; ALL 15
-  jobs success, including `E2E Tests (macos-latest)`, `Test (macos-latest)`,
-  `Coverage gate verification (ubuntu)` and the full Windows/Ubuntu matrices.
+- slice-3 head `40264ed9d38b9a2b3962c1e1233495c32f9af32e` (PR #19 head; base
+  `e334d9f`), verified against the Actions API: push run `49983453070` —
+  completed, **success**; pull_request run `49983460478` — completed,
+  **success**, ALL 15 jobs incl. `E2E Tests (macos-latest)`,
+  `Test (macos-latest)`, `Coverage gate verification (ubuntu)` + the full
+  Windows/Ubuntu matrices.
+- slice-4 round-1 head `40c511e52f4775abfdfd5b99a2a2c316c5f5315b` (the exact
+  candidate of this round; docs-only over `40264ed`), verified against the
+  Actions API by run id AND independently confirmed by the reviewer: push run
+  `49987268141` — completed, **success**; pull_request run `49987274202` —
+  completed, **success**, including the `E2E Tests (macos-latest)` PR job +
+  `Test (macos-latest)` + `Coverage gate verification (ubuntu)`.
 
-The cancelled macOS E2E job of the ee9fa1b-era PR run is RESOLVED at the
-current head in both the push and the PR-comparison runs. GATE (not assumed):
-the final merge gate must re-check the PR-comparison CI — including macOS —
-AT THE FINAL REMEDIATION CANDIDATE (the slice-4 head and any head the final
-verdict reviews); a changed head requires a fresh CI observation.
+The cancelled macOS E2E job of the ee9fa1b-era PR run (`49782495621`) is
+RESOLVED per revision — macOS E2E is green in the PR-comparison runs at both
+`40264ed` and `40c511e`. GATE (not assumed): the final merge gate must re-check
+the PR-comparison CI — including macOS — AT THE FINAL REMEDIATION CANDIDATE
+(the round-2 head and any head the final verdict reviews); each round's docs
+commit is observed at push and cited in its re-review request; a changed head
+requires a fresh CI observation.
 
 ### 3. Evidence by entry point and revision
 
+ENTRY-POINT DISCIPLINE (slice-4 review round-1 finding 0): "browser-driven/UI"
+evidence is reserved for scenarios that OPERATE the UI (click/type/navigate the
+rendered components). Scenarios that seed state through the production store
+and then drive the PRODUCTION HTTP endpoints from the signed-in browser context
+(`page.request` with the session cookie + CSRF double-submit) are recorded as
+BROWSER-CONTEXT API tests — they prove the authenticated endpoint contract from
+a real signed-in browser session, but they do NOT exercise the rendered UI.
+
 | Entry point | Evidence | Observed at | Status |
 | --- | --- | --- | --- |
-| Browser-driven (e2e) — acceptance boundary + generic-decision parity | `tests/e2e/review-acceptance.spec.ts` — 7 tests x 3 browsers = **21 passed** (re-verified locally at `40264ed`); analysis-only acceptance succeeds + reads back; patch-carrying refused (400, patch unapplied, bytes unchanged); unverified acceptance refused (409); generic-endpoint parity + fail-closed outside the acceptance state | slice-2 head `1c8e13d` (first observed, 9 then) → spec grew to 7 tests with the acceptance-policy unification (slice-1 remediation) → re-observed at `40264ed` | OBSERVED browser evidence |
-| Browser-driven (e2e) — full suite | `npm run test:e2e` **81 passed** (chromium/firefox/webkit) | `40264ed` (local, this slice) + CI `E2E Tests (windows/ubuntu/macos)` green in both runs above | OBSERVED |
+| Browser-context API (e2e) — acceptance boundary + generic-decision parity | `tests/e2e/review-acceptance.spec.ts` — 7 tests x 3 browsers = **21 passed** (re-verified locally at `40264ed`). SEEDED SETUP: each scenario seeds a run (incl. an `awaiting_acceptance` proposal, the verified review via the production review/invocation store, and for the patch case a real recorded operation intent + path) through the production store core against the e2e database. DIRECT ENDPOINT ACTIONS: the signed-in browser context then `page.request.post`s the PRODUCTION endpoints (`/api/v1/runs/:id/acceptance`, `/api/v1/runs/:id/decisions`) with the session cookie + CSRF double-submit + idempotency key, and reads the persisted decision/state back through the production API + store. Asserted: analysis-only acceptance succeeds + reads back; patch-carrying refused (400, patch unapplied, bytes unchanged); unverified acceptance refused (409); generic-endpoint parity + fail-closed outside the acceptance state. This is NOT UI-operated evidence — no rendered component is driven. | slice-2 head `1c8e13d` (first observed, 9 then) → spec grew to 7 tests with the acceptance-policy unification (slice-1 remediation) → re-observed at `40264ed` | OBSERVED (browser-context API) |
+| Browser-driven UI (e2e) — the rendered run/board/auth/retention surfaces | `tests/e2e/runs.spec.ts`, `board.spec.ts`, `auth.spec.ts`, `retention.spec.ts`, `metrics.spec.ts` — these OPERATE the rendered UI (the full `npm run test:e2e` **81 passed**, chromium/firefox/webkit, includes these UI scenarios + the browser-context-API acceptance scenarios above) | `40264ed` (local, this slice) + CI `E2E Tests (windows/ubuntu/macos)` green at `40264ed` + `40c511e` | OBSERVED (UI) |
 | Integrated API — correction cycles (cap, consent, revision-bound decisions) | `tests/integration/cycle-decisions.test.ts`, `tests/unit/cycle-controls.test.ts`, `tests/integration/fix-cycle-diff.test.ts` | green in the full suite at `40264ed` (**2229 passed \| 1 skipped**, 108 files) | OBSERVED (API level) |
 | Integrated API — outage, fallback, cancellation, restart | `tests/integration/review-dispatch.test.ts`, `tests/integration/retry-dispatch.test.ts` (incl. the finding-3 production-timing + restart regressions), `tests/integration/retry-scheduler.test.ts` (file-DB close/reopen restart chaining) | green at `40264ed` | OBSERVED (API level) |
 | Integrated API — worker correction handoff | `tests/integration/worker-correction-handoff.test.ts`, `worker-correction-routes.test.ts` | slice-2 rounds 1-5 at `3c1e784` (REVIEW_PASSED); included in the `40264ed` suite | OBSERVED (API level) |
-| CI (3-OS matrix + coverage gate) | runs above | `b959a1d` (reused code-equivalent), `1c8e13d` (slice-2 observed), `40264ed` (current, both events) | OBSERVED per revision |
+| CI (3-OS matrix + coverage gate) | runs above | `b959a1d` (reused code-equivalent), `1c8e13d` (slice-2 observed), `40264ed` + `40c511e` (both events each) | OBSERVED per revision |
 
-The browser-driven acceptance-boundary scenario remains the browser-level
-evidence for the ACCEPTANCE boundary. The integrated correction/outage/
-fallback/cancellation/restart outcomes are evidenced at the integrated-API
-level because the e2e environment is deliberately provider-less (runs.spec
-asserts the unconfigured-provider 409) — a documented platform/test-environment
-limitation, surfaced below as a scope decision, not silently dropped.
+The browser-context-API acceptance-boundary scenario is the authenticated-
+endpoint evidence for the ACCEPTANCE boundary (it is NOT UI-operated — see the
+entry-point discipline above). The integrated correction/outage/fallback/
+cancellation/restart outcomes are evidenced at the integrated-API level because
+the e2e environment is deliberately provider-less (runs.spec asserts the
+unconfigured-provider 409) — a documented platform/test-environment limitation,
+surfaced below as a scope decision, not silently dropped.
 
 ### 4. Acceptance-matrix reconciliation
 
@@ -466,42 +485,49 @@ limitation, surfaced below as a scope decision, not silently dropped.
 
 ### 5. Surfaced criteria requiring an explicit scope decision
 
-Operator clarify on these dispositions TIMED OUT (operator unavailable); each
-is recorded SURFACED with the recommendation — dispositions are PENDING OWNER
-CONFIRMATION (at the final full-head verdict or earlier). None is claimed as
-approved.
+STATUS AFTER ROUND 1 (request `198cf17c`, REVIEW_FAILED at `40c511e`): the
+reviewer confirmed that SURFACING these criteria satisfies the queue's
+REPORTING step, but explicitly does NOT close the original finding or the M0
+gaps — each requires the actual evidence OR an **owner-approved disposition
+recorded in the acceptance record**. The operator clarify on these
+dispositions TIMED OUT (operator unavailable at the time), so no owner
+disposition is recorded; each is carried below as a recommendation with a
+ready-to-execute alternative. NONE is claimed as approved. The owner
+confirmation surface is the operator directly or the final full-head verdict.
 
 1. **Integrated correction/outage/fallback/cancellation/restart BROWSER
-   evidence** (original finding 4): the provider-less e2e environment cannot
-   drive the full review lifecycle through the UI. RECOMMENDATION: accept the
-   integrated-API evidence (section 3) for F5 and record provider-backed
-   full-lifecycle browser evidence as an OPEN platform/scope item. Alternative:
-   build provider-backed e2e infrastructure (fake provider in the e2e
-   environment) — a significant scope expansion.
-2. **M0-06 browser/usable-UI triggering** (slice-2 verdict): the worker
-   correction handoff is wired with HTTP-route + integrated evidence; browser/
-   UI triggering needs the same provider-backed lifecycle. RECOMMENDATION:
-   accept the HTTP-route + integrated evidence for F5; record the browser/
-   usable-UI item as open alongside item 1.
-3. **M0-10 inclusive usage projection** (slice-2 verdict; owner = TechLead per
-   the remediation record): the metrics model is reviewer-invocation-centric;
-   worker/planning usage IS persisted at the service level (migration v32 +
-   observed/missing/invalid regressions) but is not aggregated into the
-   dashboard projection. RECOMMENDATION: record an explicit accepted-gap
-   disposition (reviewer-centric projection for F5; inclusive worker/planning
-   usage deferred with tracked ownership — the service-level persistence is the
-   proven part). Alternative: implement inclusive usage in the F5-4 projection
-   (scope expansion).
-4. **Keyboard warning/consent browser e2e** (original finding 4): the
-   RunsPanel UI HAS the keyboard-operable consent surface (cycle-consent-
-   checkbox / cycle-continue-button / cycle-reject-button /
-   cycle-accept-unresolved-button test IDs; the consent binds to the
-   confirmation identity), but seeding a cycle-cap-paused run in the e2e DB
-   fixture (cap-pause marker + proposal binding + the 4-cycle history) is
-   non-trivial. RECOMMENDATION: build it as a FOLLOW-UP iteration (the
-   evidence is buildable; deferring keeps this evidence slice bounded).
-   Alternatives: build within slice 4, or accept the component + API decision
-   coverage with the qualification recorded.
+   evidence** (original finding 4; reviewer round-1 finding 2): the
+   provider-less e2e environment cannot drive the full review lifecycle
+   through the UI. RECOMMENDED DISPOSITION: accept the integrated-API evidence
+   (section 3) for F5 and record provider-backed full-lifecycle browser
+   evidence as an OPEN platform/scope item. Alternative: build provider-backed
+   e2e infrastructure (fake provider in the e2e environment) — a significant
+   scope expansion requiring owner authorization.
+2. **M0-06 browser/usable-UI triggering** (slice-2 verdict; reviewer round-1
+   finding 3): the worker correction handoff is wired with HTTP-route +
+   integrated evidence; browser/UI triggering needs the same provider-backed
+   lifecycle. RECOMMENDED DISPOSITION: accept the HTTP-route + integrated
+   evidence for F5; record the browser/usable-UI item as open alongside item 1.
+   Alternative: build it (requires item 1's provider-backed e2e).
+3. **M0-10 inclusive usage projection** (slice-2 verdict; reviewer round-1
+   finding 4; owner = TechLead per the remediation record): the metrics model
+   is reviewer-invocation-centric; worker/planning usage IS persisted at the
+   service level (migration v32 + observed/missing/invalid regressions) but is
+   not aggregated into the dashboard projection. RECOMMENDED DISPOSITION:
+   record an explicit accepted-gap disposition (reviewer-centric projection for
+   F5; inclusive worker/planning usage deferred with tracked ownership — the
+   service-level persistence is the proven part). Alternative: implement
+   inclusive usage in the F5-4 projection (scope expansion requiring owner
+   authorization).
+4. **Keyboard warning/consent + rejection browser e2e** (original finding 4;
+   reviewer round-1 finding 2): the RunsPanel UI HAS the keyboard-operable
+   consent surface (cycle-consent-checkbox / cycle-continue-button /
+   cycle-reject-button / cycle-accept-unresolved-button test IDs; the consent
+   binds to the confirmation identity). RECOMMENDED DISPOSITION: build it as a
+   FOLLOW-UP iteration (the evidence is buildable — the UI + test IDs exist;
+   the cycle-cap-pause seeding is non-trivial but the store-level fixtures show
+   the state construction). Alternatives: build within slice 4, or accept the
+   component + API decision coverage with the qualification recorded.
 
 ### 6. M0-06 / M0-10 reconciliation status
 
