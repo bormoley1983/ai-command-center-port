@@ -13,6 +13,6 @@ data/*.sqlite-wal
 *.tsbuildinfo
 .eslintcache
 .agent-work/
-workflows/
+/workflows/
 docs/dev/done/
 .env.container

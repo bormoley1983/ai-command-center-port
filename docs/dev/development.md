@@ -290,6 +290,20 @@ sqlite3 ./data/dev.sqlite "PRAGMA integrity_check;"
 - CI additionally gates: build, compiled-server smoke (`npm run
 smoke:dist`) and production dependency audit (`npm audit --omit=dev`)
 
+### CI checks
+
+Pull requests targeting `develop` or `main` and direct pushes to those branches
+run both workflows. Open a draft PR for hosted checks on a task branch. Each
+workflow cancels older runs for the same PR or integration branch.
+
+`CI Fast` runs formatting, lint, type checking and the Ubuntu Chromium
+dev-sign-in smoke test. The Ubuntu test and coverage job also reports
+independently in `CI`. Check these job results while platform runners are
+queued. The full `CI` workflow remains part of pre-merge verification and runs
+coverage, built-app browser tests and capability probes on Windows, Linux and
+macOS, plus container smoke, coverage-gate verification and backup interchange.
+Windows and macOS also run the dev-sign-in smoke test.
+
 ### Git Workflow
 
 1. Create feature branch from `develop`
