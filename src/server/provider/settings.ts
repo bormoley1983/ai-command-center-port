@@ -30,6 +30,7 @@ import { promises as dns } from 'node:dns';
 import { z } from 'zod';
 import type { AppDatabase } from '../db/database.js';
 import { withWriteTransaction } from '../db/transaction.js';
+import { normalizeOutageConfig, type ReviewerOutageConfig } from '../review/retry-policy.js';
 import { invalidSettingsError, staleSettingsRevisionError } from './errors.js';
 
 /** The three role invocations the provider serves (spec: coordinator, worker, reviewer). */
@@ -65,6 +66,17 @@ export interface ProviderSettingsInput {
   models: ModelRoute[];
   roleOverrides: Partial<Record<ProviderRole, string>>;
   reviewerAlternatives: string[];
+  /**
+   * F5 remediation slice 3 (finding 3, P2): the operator-configurable
+   * reviewer retry/fallback timing (ADR 0008: "the retry window and each
+   * delay are CONFIGURABLE"). ABSENT keeps the shipped ADR 0008 defaults
+   * ([5, 15, 30] s retries + 60 s fallback) — the defaults are the
+   * CONSUMERS' resolution of an absent field, never materialized into the
+   * stored document (migration v33 stores NULL). The shape is the shared
+   * {@link ReviewerOutageConfig} of the retry-policy module (single source
+   * of truth for the window semantics); every write validates it.
+   */
+  retryConfig?: ReviewerOutageConfig;
 }
 
 export interface ProviderSettings extends ProviderSettingsInput {
@@ -77,6 +89,19 @@ const modelRouteSchema = z.object({
   classification: z.enum(ROUTE_CLASSIFICATIONS),
   operatorConfirmedLocal: z.boolean(),
 });
+
+// F5 remediation slice 3 (finding 3): the retry-timing shape MIRRORS
+// `normalizeOutageConfig` (retry-policy.ts — the single source of truth for
+// the window semantics): a non-empty list of non-negative finite seconds +
+// a non-negative finite fallback delay. The route's JSON-schema body check
+// is the structural first gate; this zod schema + the normalize call in
+// `saveProviderSettings` are the semantic gates every write passes.
+const retryConfigSchema = z
+  .object({
+    retryDelaysSeconds: z.array(z.number().finite().min(0)).min(1),
+    fallbackDelaySeconds: z.number().finite().min(0),
+  })
+  .strict();
 
 export const providerSettingsInputSchema = z
   .object({
@@ -94,6 +119,7 @@ export const providerSettingsInputSchema = z
     reviewerAlternatives: z
       .array(z.string().min(1).max(MAX_MODEL_ALIAS_LENGTH))
       .max(MAX_REVIEWER_ALTERNATIVES),
+    retryConfig: retryConfigSchema.optional(),
   })
   .strict();
 
@@ -285,6 +311,8 @@ interface ProviderSettingsRow {
   modelsJson: string;
   roleOverridesJson: string;
   reviewerAlternativesJson: string;
+  /** Migration v33: the operator retry timing (NULL = not configured — the ADR 0008 defaults are the consumers' resolution). */
+  retryConfigJson: string | null;
   revision: number;
   updatedAt: string;
 }
@@ -295,6 +323,7 @@ const SELECT_SETTINGS_SQL = `
          models_json AS modelsJson,
          role_overrides_json AS roleOverridesJson,
          reviewer_alternatives_json AS reviewerAlternativesJson,
+         retry_config_json AS retryConfigJson,
          revision,
          updated_at AS updatedAt
   FROM provider_settings
@@ -308,6 +337,13 @@ function rowToSettings(row: ProviderSettingsRow): ProviderSettings {
     models: JSON.parse(row.modelsJson) as ModelRoute[],
     roleOverrides: JSON.parse(row.roleOverridesJson) as Partial<Record<ProviderRole, string>>,
     reviewerAlternatives: JSON.parse(row.reviewerAlternativesJson) as string[],
+    // NULL (or an absent column on a pre-v33 row) = not configured: the
+    // field stays ABSENT and the consumers resolve the shipped ADR 0008
+    // defaults. A stored value is shape-validated by every write path; the
+    // chain entry re-validates at use and fails closed (tampering).
+    ...(row.retryConfigJson === null
+      ? {}
+      : { retryConfig: JSON.parse(row.retryConfigJson) as ReviewerOutageConfig }),
     revision: row.revision,
     updatedAt: row.updatedAt,
   };
@@ -343,6 +379,22 @@ export function saveProviderSettings(
   if (problem !== null) {
     throw invalidSettingsError(problem);
   }
+  // F5 remediation slice 3 (finding 3): the retry timing is validated +
+  // NORMALIZED here too — the route already passed the zod schema, but
+  // direct callers (and any future write path) get the same fail-closed
+  // shape gate (the shared retry-policy semantics). The normalized copy is
+  // what gets stored (canonical form; a defensive copy of the caller's
+  // array).
+  let storedRetryConfig: ReviewerOutageConfig | undefined;
+  if (input.retryConfig !== undefined) {
+    try {
+      storedRetryConfig = normalizeOutageConfig(input.retryConfig);
+    } catch (error) {
+      throw invalidSettingsError(
+        error instanceof Error ? error.message : 'the retryConfig is malformed',
+      );
+    }
+  }
   return withWriteTransaction(db, () => {
     const row = db.statement<ProviderSettingsRow>(SELECT_SETTINGS_SQL).get();
     const currentRevision = row?.revision ?? 0;
@@ -354,14 +406,15 @@ export function saveProviderSettings(
     db.statement(
       `INSERT INTO provider_settings
          (id, endpoint, default_model, models_json, role_overrides_json,
-          reviewer_alternatives_json, revision, updated_at)
-       VALUES (1, ?, ?, ?, ?, ?, ?, ?)
+          reviewer_alternatives_json, retry_config_json, revision, updated_at)
+       VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(id) DO UPDATE SET
          endpoint = excluded.endpoint,
          default_model = excluded.default_model,
          models_json = excluded.models_json,
          role_overrides_json = excluded.role_overrides_json,
          reviewer_alternatives_json = excluded.reviewer_alternatives_json,
+         retry_config_json = excluded.retry_config_json,
          revision = excluded.revision,
          updated_at = excluded.updated_at`,
     ).run(
@@ -370,10 +423,16 @@ export function saveProviderSettings(
       JSON.stringify(input.models),
       JSON.stringify(input.roleOverrides),
       JSON.stringify(input.reviewerAlternatives),
+      storedRetryConfig === undefined ? null : JSON.stringify(storedRetryConfig),
       revision,
       updatedAt,
     );
-    return { ...input, revision, updatedAt };
+    return {
+      ...input,
+      ...(storedRetryConfig === undefined ? {} : { retryConfig: storedRetryConfig }),
+      revision,
+      updatedAt,
+    };
   });
 }
 

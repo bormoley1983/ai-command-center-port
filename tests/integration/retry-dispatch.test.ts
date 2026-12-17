@@ -98,6 +98,7 @@ import { createAdvancableClock } from '../fixtures/advancable-clock.js';
 import {
   DEFAULT_REVIEWER_OUTAGE_CONFIG,
   normalizeOutageConfig,
+  type ReviewerOutageConfig,
 } from '../../src/server/review/retry-policy.js';
 
 // Pass-through mock (repo pattern): appendEvent is the REAL event append by
@@ -298,7 +299,13 @@ async function makeFake(
 
 function saveSettings(
   endpoint: string,
-  overrides: { reviewerAlternatives?: string[]; models?: ModelRoute[] } = {},
+  overrides: {
+    reviewerAlternatives?: string[];
+    models?: ModelRoute[];
+    // F5 remediation slice 3 (finding 3): the operator retry timing rides
+    // the stored settings document (absent = the ADR 0008 defaults).
+    retryConfig?: ReviewerOutageConfig;
+  } = {},
 ): void {
   // Read the CURRENT revision so repeated saves within one test work (the
   // first save on a fresh DB still uses expectedRevision 0 — unchanged
@@ -314,6 +321,7 @@ function saveSettings(
       ],
       roleOverrides: {},
       reviewerAlternatives: overrides.reviewerAlternatives ?? [],
+      ...(overrides.retryConfig === undefined ? {} : { retryConfig: overrides.retryConfig }),
     },
     currentRevision,
     DEPS,
@@ -4596,5 +4604,192 @@ describe('round-1 remediation (request 83fdd5e4, commit 26a82ea)', () => {
     } finally {
       await server.close();
     }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// F5 remediation slice 3 (finding 3, P2): the PRODUCTION retry timing.
+//
+// ADR 0008: "the retry window and each delay are CONFIGURABLE". The
+// operator-configured timing rides the versioned provider settings document
+// (migration v33); the chain entry (`scheduleNextOutageAttempt` — the
+// function the review route's stage-2 completer AND the scheduler's
+// settleAndChain call in production, with NO injected config) resolves the
+// effective config from the CURRENT stored settings on EVERY decision:
+// changed settings apply to the next decision, absent settings keep the
+// shipped ADR 0008 defaults, and a malformed stored config (external
+// tampering — every write path validates) fails CLOSED as the actionable
+// pause. The restart-processing side (the lifecycle scheduler reading the
+// stored config after a file-DB close/reopen) is in retry-scheduler.test.ts.
+// ---------------------------------------------------------------------------
+describe('finding 3 — operator retry timing at the production chain entry', () => {
+  it('the initial-scheduling chain applies the STORED changed timing (not the defaults)', () => {
+    saveSettings('http://127.0.0.1:1', {
+      retryConfig: { retryDelaysSeconds: [1, 2], fallbackDelaySeconds: 3 },
+    });
+    const candidate = seedReviewingRun();
+    const settings = loadProviderSettings(app)!;
+    expect(settings.retryConfig).toEqual({ retryDelaysSeconds: [1, 2], fallbackDelaySeconds: 3 });
+
+    // The production shape: NO injected outageConfig — the chain entry
+    // resolves the timing from the stored settings document.
+    const result = scheduleNextOutageAttempt(
+      app,
+      {
+        invocation: failedInvocationFixture(candidate, settings.revision),
+        failedAttemptNumber: 1,
+        failureCode: 'provider_transient',
+        localOnly: false,
+        windowStartMs: NOW_MS,
+      },
+      getRun(app, runId)!.stateVersion,
+      DEPS,
+    );
+    expect(result.action).toBe('scheduled');
+    if (result.action !== 'scheduled') {
+      return;
+    }
+    // The CONFIGURED first delay (1s), never the default 5s.
+    expect(result.phase).toBe('retry');
+    expect(result.delayMs).toBe(1000);
+    const pending = getPendingRetrySchedule(app, runId, 'reviewer');
+    expect(pending?.nextAttemptAt).toBe(NOW_MS + 1000);
+  });
+
+  it('the stored window LENGTH drives the fallback timing (configured fallback delay)', () => {
+    saveSettings('http://127.0.0.1:1', {
+      models: [
+        { alias: 'fake-local', classification: 'local', operatorConfirmedLocal: true },
+        { alias: 'fake-alt', classification: 'local', operatorConfirmedLocal: true },
+      ],
+      reviewerAlternatives: ['fake-alt'],
+      retryConfig: { retryDelaysSeconds: [1, 2], fallbackDelaySeconds: 3 },
+    });
+    const candidate = seedReviewingRun();
+    const settings = loadProviderSettings(app)!;
+
+    // A failure AFTER the configured retry window (attempt 3 of the
+    // [1, 2] window) -> the fallback at the CONFIGURED 3s, never the
+    // default 60s.
+    const result = scheduleNextOutageAttempt(
+      app,
+      {
+        invocation: failedInvocationFixture(candidate, settings.revision),
+        failedAttemptNumber: 3,
+        failureCode: 'provider_transient',
+        localOnly: false,
+        windowStartMs: NOW_MS,
+      },
+      getRun(app, runId)!.stateVersion,
+      DEPS,
+    );
+    expect(result.action).toBe('scheduled');
+    if (result.action !== 'scheduled') {
+      return;
+    }
+    expect(result.phase).toBe('fallback');
+    expect(result.attemptNumber).toBe(4); // len(delays) + 2 with the 2-entry window
+    expect(result.delayMs).toBe(3000);
+    const pending = getPendingRetrySchedule(app, runId, 'reviewer');
+    expect(pending?.nextAttemptAt).toBe(NOW_MS + 3000);
+    expect(pending?.routeAlias).toBe('fake-alt');
+  });
+
+  it('settings WITHOUT retryConfig keep the shipped ADR 0008 defaults (default preservation)', () => {
+    saveSettings('http://127.0.0.1:1'); // no retryConfig — the NULL-column state
+    const candidate = seedReviewingRun();
+    const settings = loadProviderSettings(app)!;
+    expect(settings.retryConfig).toBeUndefined();
+
+    const result = scheduleNextOutageAttempt(
+      app,
+      {
+        invocation: failedInvocationFixture(candidate, settings.revision),
+        failedAttemptNumber: 1,
+        failureCode: 'provider_transient',
+        localOnly: false,
+        windowStartMs: NOW_MS,
+      },
+      getRun(app, runId)!.stateVersion,
+      DEPS,
+    );
+    expect(result.action).toBe('scheduled');
+    if (result.action !== 'scheduled') {
+      return;
+    }
+    // The ADR 0008 default first delay (5s) — the defaults are the
+    // consumers' resolution of the ABSENT field, unchanged.
+    expect(result.delayMs).toBe(5000);
+  });
+
+  it('an injected outageConfig still overrides the stored config (the test seam is preserved)', () => {
+    saveSettings('http://127.0.0.1:1', {
+      retryConfig: { retryDelaysSeconds: [1], fallbackDelaySeconds: 2 },
+    });
+    const candidate = seedReviewingRun();
+    const settings = loadProviderSettings(app)!;
+
+    const result = scheduleNextOutageAttempt(
+      app,
+      {
+        invocation: failedInvocationFixture(candidate, settings.revision),
+        failedAttemptNumber: 1,
+        failureCode: 'provider_transient',
+        localOnly: false,
+        windowStartMs: NOW_MS,
+      },
+      getRun(app, runId)!.stateVersion,
+      { ...DEPS, outageConfig: { retryDelaysSeconds: [7], fallbackDelaySeconds: 8 } },
+    );
+    expect(result.action).toBe('scheduled');
+    if (result.action !== 'scheduled') {
+      return;
+    }
+    // The INJECTED config wins over the stored one (1s stored vs 7s injected).
+    expect(result.delayMs).toBe(7000);
+  });
+
+  it('a malformed STORED retry timing (external tampering) fails CLOSED: the actionable pause', () => {
+    saveSettings('http://127.0.0.1:1', {
+      retryConfig: { retryDelaysSeconds: [9], fallbackDelaySeconds: 9 },
+    });
+    const candidate = seedReviewingRun();
+    const settings = loadProviderSettings(app)!;
+    // Tamper OUTSIDE every validated write path (the shape gate the route +
+    // saveProviderSettings enforce never produced this).
+    app
+      .statement(
+        `UPDATE provider_settings SET retry_config_json = '{"retryDelaysSeconds":[],"fallbackDelaySeconds":9}' WHERE id = 1`,
+      )
+      .run();
+    expect(loadProviderSettings(app)?.retryConfig).toEqual({
+      retryDelaysSeconds: [],
+      fallbackDelaySeconds: 9,
+    });
+
+    const result = scheduleNextOutageAttempt(
+      app,
+      {
+        invocation: failedInvocationFixture(candidate, settings.revision),
+        failedAttemptNumber: 1,
+        failureCode: 'provider_transient',
+        localOnly: false,
+        windowStartMs: NOW_MS,
+      },
+      getRun(app, runId)!.stateVersion,
+      DEPS,
+    );
+    // The actionable pause — NEVER a silent fallback to the defaults and
+    // never a wedged chain: the operator's recovery surface (the flow issue
+    // + the paused run) names the invalid timing.
+    expect(result.action).toBe('paused');
+    if (result.action !== 'paused') {
+      return;
+    }
+    expect(result.reason).toContain('invalid');
+    expect(getRun(app, runId)?.state).toBe('paused');
+    expect(getOpenFlowIssue(app, runId, 'reviewer_outage')).toBeDefined();
+    // No pending schedule was created from the malformed window.
+    expect(getPendingRetrySchedule(app, runId, 'reviewer')).toBeUndefined();
   });
 });

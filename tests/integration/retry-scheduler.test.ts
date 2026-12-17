@@ -476,3 +476,174 @@ describe('K1 — the lifecycle-managed production retry scheduler', () => {
     }
   });
 });
+
+// ---------------------------------------------------------------------------
+// F5 remediation slice 3 (finding 3, P2): the RESTART-PROCESSING side of the
+// production retry timing. ADR 0008: the retry window and each delay are
+// CONFIGURABLE. The operator timing rides the stored settings document
+// (migration v33); the lifecycle scheduler's production deps carry NO
+// injected outageConfig, so every chain decision the scheduler makes —
+// including the one taken while processing a row AFTER a real file-database
+// close/reopen — resolves the effective timing from the CURRENT stored
+// settings. The CHANGED setting below ([2, 4] s retries + 8 s fallback)
+// produces a 4 s chained deadline where the shipped defaults would produce
+// 15 s — the two are unmistakably distinct.
+// ---------------------------------------------------------------------------
+describe('finding 3 — operator retry timing at the restart-processing entry', () => {
+  it('a due row re-dispatched after a restart chains at the STORED operator timing', async () => {
+    const dbPath = join(sandboxRoot, 'k1-retry-config.db');
+    // The probe rides the LIVE fake (the alias evidence resolves); the ROLE
+    // call is the injected 503 transport (the observed transient failure).
+    const fake = await startLitellmFake({ responseText: 'fake-ok' });
+    liveFakes.push(fake);
+
+    // --- Phase 1: seed the run + settings + a DUE retry, then CLOSE. ---
+    const seedDb = openDatabase({ path: dbPath });
+    runMigrations(seedDb, allMigrations);
+    let seededRunId = 0;
+    let settingsRevision = 0;
+    let scheduleId = 0;
+    let candidate: { proposalId: string; proposalDigest: string; planRevisionId: number };
+    {
+      const seedProjectId = Number(
+        seedDb
+          .statement(
+            "INSERT INTO projects (alias, root_path, git_detected, registered_at, revision) VALUES ('fixture', ?, 0, '2026-12-06T00:00:00.000Z', 1)",
+          )
+          .run(join(sandboxRoot, 'ws')).lastInsertRowid,
+      );
+      const seedCardId = Number(
+        seedDb
+          .statement(
+            "INSERT INTO cards (project_id, area, title, details, status, revision, created_at, updated_at) VALUES (?, 'default', 'feature', '', 'open', 1, '2026-12-06T00:00:00.000Z', '2026-12-06T00:00:00.000Z')",
+          )
+          .run(seedProjectId).lastInsertRowid,
+      );
+      let run = createRun(
+        seedDb,
+        { cardId: seedCardId, projectId: seedProjectId, goal: 'feature' },
+        DEPS,
+      );
+      run = transitionRun(
+        seedDb,
+        run.id,
+        { to: 'planning', expectedStateVersion: run.stateVersion },
+        DEPS,
+      );
+      const revision = savePlanRevision(seedDb, { runId: run.id, plan: basePlan() }, DEPS);
+      freezePlanRevision(seedDb, run.id, revision.revision, DEPS);
+      run = transitionRun(
+        seedDb,
+        run.id,
+        { to: 'awaiting_plan_approval', expectedStateVersion: run.stateVersion },
+        DEPS,
+      );
+      run = transitionRun(
+        seedDb,
+        run.id,
+        { to: 'executing', expectedStateVersion: run.stateVersion },
+        DEPS,
+      );
+      const proposal = submitRunProposal(
+        seedDb,
+        run.id,
+        { analysisResult: { summary: 'a' } },
+        DEPS,
+      ).proposal;
+      seededRunId = run.id;
+      candidate = {
+        proposalId: proposal.id,
+        proposalDigest: proposal.proposalDigest,
+        planRevisionId: proposal.planRevisionId,
+      };
+      // The OPERATOR-CONFIGURED timing (changed): [2, 4] s retries + 8 s
+      // fallback — the shipped defaults ([5, 15, 30] + 60) are distinct.
+      saveProviderSettings(
+        seedDb,
+        {
+          endpoint: fake.url,
+          defaultModel: 'fake-local',
+          models: [{ alias: 'fake-local', classification: 'local', operatorConfirmedLocal: true }],
+          roleOverrides: {},
+          reviewerAlternatives: [],
+          retryConfig: { retryDelaysSeconds: [2, 4], fallbackDelaySeconds: 8 },
+        },
+        0,
+        DEPS,
+      );
+      settingsRevision = loadProviderSettings(seedDb)!.revision;
+      expect(loadProviderSettings(seedDb)!.retryConfig).toEqual({
+        retryDelaysSeconds: [2, 4],
+        fallbackDelaySeconds: 8,
+      });
+      // A DUE row (attempt 2 of the chain, deadline already passed at the
+      // scheduler's clock) bound to the run's current candidate.
+      scheduleId = scheduleRetry(
+        seedDb,
+        {
+          runId: seededRunId,
+          proposalId: candidate.proposalId,
+          proposalDigest: candidate.proposalDigest,
+          planRevisionId: candidate.planRevisionId,
+          role: 'reviewer',
+          attemptNumber: 2,
+          phase: 'retry',
+          routeAlias: 'fake-local',
+          routeModel: 'fake-local',
+          routeClassification: 'local',
+          operatorConfirmedLocal: true,
+          localOnly: false,
+          settingsRevision,
+          nextAttemptAt: NOW_MS - 1000,
+          windowStartAt: NOW_MS,
+          failureCode: 'provider_transient',
+        },
+        DEPS,
+      ).id;
+    }
+    seedDb.close(); // the RESTART boundary
+
+    // --- Phase 2: REOPEN + drive the PRODUCTION scheduler (no injected
+    // outageConfig — the production deps shape). The startup pass re-dispatches
+    // the due row; the role call fails with the observed transient 503; the
+    // chain decision resolves the STORED operator timing. ---
+    const db = openDatabase({ path: dbPath });
+    const scheduler = createRetryScheduler({
+      app: db,
+      now: () => NOW_MS,
+      intervalMs: 1000,
+      deps: {
+        actor: 'owner',
+        serviceInstance: 'test-instance',
+        providerDeps: {
+          fetchImpl: (async () =>
+            new Response(JSON.stringify({ error: { message: 'overloaded' } }), {
+              status: 503,
+            })) as unknown as typeof fetch,
+        },
+      },
+    });
+    try {
+      await scheduler.start(); // the startup pass processes the due row
+
+      // The seeded attempt SETTLED (the re-dispatch was made; it failed
+      // retryably; the chain replaced it).
+      expect(getRetrySchedule(db, scheduleId)?.status).toBe('settled');
+
+      // The chained attempt carries the STORED operator timing: attempt 2 of
+      // the [2, 4] s window failed -> retry attempt 3 due at windowStart +
+      // delays[1] = 4 s (the shipped defaults would give 15 s).
+      const chained = getPendingRetrySchedule(db, seededRunId, 'reviewer');
+      expect(chained).toBeDefined();
+      expect(chained!.attemptNumber).toBe(3);
+      expect(chained!.phase).toBe('retry');
+      expect(chained!.windowStartAt).toBe(NOW_MS);
+      expect(chained!.nextAttemptAt).toBe(NOW_MS + 4000);
+      // The chain binds the failed re-dispatch's invocation (not a fixture).
+      expect(chained!.failedInvocationId).not.toBeNull();
+    } finally {
+      await scheduler.stop();
+      db.close();
+    }
+  });
+});

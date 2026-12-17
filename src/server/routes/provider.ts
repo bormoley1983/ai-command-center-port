@@ -69,6 +69,14 @@ interface SettingsPutBody {
   models: Array<{ alias: string; classification: string; operatorConfirmedLocal: boolean }>;
   roleOverrides: Record<string, string>;
   reviewerAlternatives: string[];
+  /**
+   * F5 remediation slice 3 (finding 3): the optional operator retry timing
+   * (ADR 0008 configurable window). Absent = the stored timing is cleared
+   * (the whole document is replaced; the consumers resolve the ADR 0008
+   * defaults). The JSON-schema body check is the structural gate; the zod
+   * schema + normalize in the settings module are the semantic gates.
+   */
+  retryConfig?: { retryDelaysSeconds: number[]; fallbackDelaySeconds: number };
   expectedRevision: number;
 }
 
@@ -151,6 +159,22 @@ export async function providerRoutes(
               maxItems: MAX_REVIEWER_ALTERNATIVES,
               items: { type: 'string', minLength: 1, maxLength: MAX_MODEL_ALIAS_LENGTH },
             },
+            // F5 remediation slice 3 (finding 3): the optional retry timing
+            // (structural check; the semantic window rules live in the
+            // settings module's zod schema + normalizeOutageConfig).
+            retryConfig: {
+              type: 'object' as const,
+              required: ['retryDelaysSeconds', 'fallbackDelaySeconds'] as const,
+              additionalProperties: false,
+              properties: {
+                retryDelaysSeconds: {
+                  type: 'array' as const,
+                  minItems: 1,
+                  items: { type: 'number' as const, minimum: 0 },
+                },
+                fallbackDelaySeconds: { type: 'number' as const, minimum: 0 },
+              },
+            },
             expectedRevision: { type: 'integer', minimum: 0 },
           },
         },
@@ -177,6 +201,7 @@ export async function providerRoutes(
         models: body.models,
         roleOverrides: body.roleOverrides,
         reviewerAlternatives: body.reviewerAlternatives,
+        ...(body.retryConfig === undefined ? {} : { retryConfig: body.retryConfig }),
       });
       if (!parsed.ok) {
         throw invalidSettingsError(parsed.reason);
@@ -187,12 +212,19 @@ export async function providerRoutes(
         {
           key,
           resourceType: 'provider.settings.update',
+          // F5 remediation slice 3 (finding 3): the retry timing is part of
+          // the idempotency-bound intent — two saves of the same key with
+          // DIFFERENT timing are different operations (never a silent
+          // "duplicate" replay of the first).
           intent: {
             endpoint: parsed.value.endpoint,
             defaultModel: parsed.value.defaultModel,
             models: parsed.value.models,
             roleOverrides: parsed.value.roleOverrides,
             reviewerAlternatives: parsed.value.reviewerAlternatives,
+            ...(parsed.value.retryConfig === undefined
+              ? {}
+              : { retryConfig: parsed.value.retryConfig }),
             expectedRevision: body.expectedRevision,
           },
           apply: () =>

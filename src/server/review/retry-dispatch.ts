@@ -356,7 +356,36 @@ export function scheduleNextOutageAttempt(
     (alias) => alias !== invocation.routeAlias,
   );
   const eligibleRouteCount = 1 + eligibleRoutes.length;
-  const config = normalizeOutageConfig(deps.outageConfig);
+  // F5 remediation slice 3 (finding 3, P2): the effective retry timing is
+  // the OPERATOR-CONFIGURED document, resolved at the chain entry on EVERY
+  // decision — the initial dispatch chain (the review route's stage-2
+  // completer) AND the scheduler's restart/re-dispatch chaining
+  // (settleAndChain) call THIS function with no injected config, so both
+  // read the CURRENT stored settings (a settings save applies to the next
+  // decision, with no restart needed). The injectable `deps.outageConfig`
+  // stays the TEST seam and wins when present. An ABSENT stored field keeps
+  // the shipped ADR 0008 defaults (normalizeOutageConfig(undefined)). A
+  // stored value that fails validation can only come from OUTSIDE the
+  // validated write paths (external tampering) — it fails CLOSED as the
+  // actionable pause, never a silent fallback to defaults and never a wedged
+  // chain.
+  let config: ReviewerOutageConfig;
+  if (deps.outageConfig !== undefined) {
+    config = normalizeOutageConfig(deps.outageConfig);
+  } else {
+    try {
+      config = normalizeOutageConfig(settings.retryConfig);
+    } catch {
+      return pauseForOutageExhaustion(
+        app,
+        invocation.runId,
+        currentStateVersion,
+        'the configured reviewer retry timing is invalid — fix the provider settings retryConfig ' +
+          '(the outage chain never falls back to the defaults on a malformed stored config)',
+        deps,
+      );
+    }
+  }
   // F4 (slice-3 review): the deadlines are ABSOLUTE — measured from the
   // episode's persisted window start (the FIRST failure), never from the
   // current failure. Attempt duration never stretches the ADR 0008 window;
