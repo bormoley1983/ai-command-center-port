@@ -193,14 +193,42 @@ describe('F6-2 S3 guarded apply engine', () => {
   function seedPath(
     operationId: string,
     relPath: string,
-    beforeIdentity: string | null = null,
+    beforeIdentity: string | null | undefined = undefined,
   ): void {
+    // Round 11 (F2 strictness): a missing/malformed before_identity now
+    // refuses, so the default seed derives a complete F6-1 record from the
+    // LIVE workspace state — the same shape tools.ts/preflight.ts persist.
+    // Pass an explicit value to seed a specific (e.g. stale or partial)
+    // record for refusal tests.
+    let identity = beforeIdentity;
+    if (identity === undefined) {
+      const abs = join(workspaceRoot, relPath);
+      let st: ReturnType<typeof lstatSync> | null = null;
+      try {
+        st = lstatSync(abs);
+      } catch {
+        st = null;
+      }
+      if (st?.isFile()) {
+        const content = readFileSync(abs);
+        identity = JSON.stringify({
+          kind: 'file',
+          size: st.size,
+          mode: st.mode,
+          nlink: st.nlink,
+          executable: (st.mode & 0o111) !== 0,
+          digest: sha256(content),
+        });
+      } else {
+        identity = JSON.stringify({ kind: 'absent' });
+      }
+    }
     app
       .prepare(
         `INSERT INTO operation_paths (operation_id, rel_path, before_identity, after_identity, state)
          VALUES (?, ?, ?, NULL, 'pending')`,
       )
-      .run(operationId, relPath, beforeIdentity);
+      .run(operationId, relPath, identity);
   }
 
   function pathRow(operationId: string, relPath: string): Record<string, unknown> {
@@ -289,6 +317,8 @@ describe('F6-2 S3 guarded apply engine', () => {
         kind: 'file',
         digest: sha256(original),
         size: original.length,
+        mode: 0o100644,
+        nlink: 1,
         executable: false,
       }),
     );
@@ -328,6 +358,8 @@ describe('F6-2 S3 guarded apply engine', () => {
         kind: 'file',
         digest: sha256(original),
         size: original.length,
+        mode: 0o100644,
+        nlink: 1,
         executable: false,
       }),
     );
@@ -457,6 +489,7 @@ describe('F6-2 S3 guarded apply engine', () => {
         operationType: 'move',
         orderIndex: 0,
         expectedPostimageDigest: sha256(payload),
+        expectedMode: 0o100644,
         sourceRelPath: 'src.txt',
       },
     ]);
@@ -484,6 +517,7 @@ describe('F6-2 S3 guarded apply engine', () => {
         operationType: 'move',
         orderIndex: 0,
         expectedPostimageDigest: sha256(payload),
+        expectedMode: 0o100644,
         sourceRelPath: 'src.txt',
       },
     ]);
@@ -507,6 +541,7 @@ describe('F6-2 S3 guarded apply engine', () => {
         operationType: 'move',
         orderIndex: 0,
         expectedPostimageDigest: sha256('x'),
+        expectedMode: 0o100644,
         sourceRelPath: 'ghost.txt',
       },
     ]);
@@ -877,7 +912,7 @@ describe('F6-2 S3 guarded apply engine', () => {
     expect(backend.calls).toEqual([]);
   });
 
-  it('edit: malformed before_identity JSON is treated as absent and the edit proceeds', () => {
+  it('edit: malformed before_identity JSON refuses without mutation (precondition)', () => {
     const original = Buffer.from('original\n');
     const updated = Buffer.from('updated\n');
     storeProposedContent(app, updated, contentOptions());
@@ -893,13 +928,15 @@ describe('F6-2 S3 guarded apply engine', () => {
         expectedMode: 0o100644,
       },
     ]);
-    const result = applyOperation(app, operationId, {
-      backend: new RecordingBackend(),
-      contentOptions: contentOptions(),
-    });
-    expect(result.paths[0].state).toBe('completed');
-    expect(readFileSync(join(workspaceRoot, 'file.txt'))).toEqual(updated);
-    expect(pathRow(operationId, 'file.txt').preimage_digest).toBe(sha256(original));
+    const backend = new RecordingBackend();
+    // Round 11 (F2 strictness): a malformed recorded preimage refuses —
+    // the engine never falls back to live state for an edit.
+    expect(() =>
+      applyOperation(app, operationId, { backend, contentOptions: contentOptions() }),
+    ).toThrowError(/missing or malformed/);
+    expect(backend.calls).toEqual([]);
+    expect(readFileSync(join(workspaceRoot, 'file.txt'))).toEqual(original);
+    expect(pathRow(operationId, 'file.txt').state).toBe('pending');
   });
 
   it('edit: backend wrong bytes mark the path uncertain (recovery required)', () => {
@@ -915,6 +952,8 @@ describe('F6-2 S3 guarded apply engine', () => {
         kind: 'file',
         digest: sha256(original),
         size: original.length,
+        mode: 0o100644,
+        nlink: 1,
         executable: false,
       }),
     );
@@ -966,6 +1005,8 @@ describe('F6-2 S3 guarded apply engine', () => {
         kind: 'file',
         digest: sha256(original),
         size: original.length,
+        mode: 0o100644,
+        nlink: 1,
         executable: false,
       }),
     );
@@ -996,6 +1037,8 @@ describe('F6-2 S3 guarded apply engine', () => {
         kind: 'file',
         digest: sha256(original),
         size: original.length,
+        mode: 0o100644,
+        nlink: 1,
         executable: false,
       }),
     );
@@ -1024,6 +1067,7 @@ describe('F6-2 S3 guarded apply engine', () => {
         operationType: 'move',
         orderIndex: 0,
         expectedPostimageDigest: sha256(expected),
+        expectedMode: 0o100644,
       },
     ]);
     const backend = new RecordingBackend();
@@ -1045,6 +1089,7 @@ describe('F6-2 S3 guarded apply engine', () => {
         operationType: 'move',
         orderIndex: 0,
         expectedPostimageDigest: sha256(expected),
+        expectedMode: 0o100644,
         sourceRelPath: '../escape.txt',
       },
     ]);
@@ -1066,6 +1111,7 @@ describe('F6-2 S3 guarded apply engine', () => {
         operationType: 'move',
         orderIndex: 0,
         expectedPostimageDigest: sha256(expected),
+        expectedMode: 0o100644,
         sourceRelPath: 'ghost.txt',
       },
     ]);
@@ -1089,6 +1135,7 @@ describe('F6-2 S3 guarded apply engine', () => {
         operationType: 'move',
         orderIndex: 0,
         expectedPostimageDigest: sha256(expected),
+        expectedMode: 0o100644,
         sourceRelPath: 'src.txt',
       },
     ]);
@@ -1098,6 +1145,36 @@ describe('F6-2 S3 guarded apply engine', () => {
     ).toThrowError(WorkspaceError);
     expect(backend.calls).toEqual([]);
     expect(readFileSync(join(workspaceRoot, 'src.txt'))).toEqual(Buffer.from('wrong\n'));
+  });
+
+  it('move: a source whose mode drifted from the planned postimage refuses (precondition)', () => {
+    // Review 7ce2fbf1 F3: the rename carries the source inode, so the source
+    // mode must match the approved postimage mode before any mutation. The
+    // plan expects 0o444 (no write bits); the source is a normal writable
+    // file. Windows compares write bits and POSIX compares permission bits —
+    // the precondition refuses on both platforms.
+    const expected = Buffer.from('moved\n');
+    storeProposedContent(app, expected, contentOptions());
+    const operationId = seedOperation();
+    writeFileSync(join(workspaceRoot, 'src.txt'), expected);
+    seedPath(operationId, 'dst.txt');
+    recordApplyPlan(app, operationId, [
+      {
+        relPath: 'dst.txt',
+        operationType: 'move',
+        orderIndex: 0,
+        expectedPostimageDigest: sha256(expected),
+        expectedMode: 0o100444,
+        sourceRelPath: 'src.txt',
+      },
+    ]);
+    const backend = new RecordingBackend();
+    expect(() =>
+      applyOperation(app, operationId, { backend, contentOptions: contentOptions() }),
+    ).toThrowError(/move source mode differs from the planned postimage mode/);
+    expect(backend.calls).toEqual([]);
+    expect(readFileSync(join(workspaceRoot, 'src.txt'))).toEqual(expected);
+    expect(existsSync(join(workspaceRoot, 'dst.txt'))).toBe(false);
   });
 
   it('move: a destination already holding a file is renamed over (a move is a move)', () => {
@@ -1463,7 +1540,7 @@ describe('F6-2 S3 guarded apply engine', () => {
     chmodSync(join(workspaceRoot, 'file.txt'), 0o644);
   });
 
-  it('edit: an empty before_identity skips the preimage cross-check', () => {
+  it('edit: an empty before_identity refuses without mutation (precondition)', () => {
     const original = Buffer.from('original\n');
     const updated = Buffer.from('updated\n');
     storeProposedContent(app, updated, contentOptions());
@@ -1480,9 +1557,14 @@ describe('F6-2 S3 guarded apply engine', () => {
       },
     ]);
     const backend = new RecordingBackend();
-    const result = applyOperation(app, operationId, { backend, contentOptions: contentOptions() });
-    expect(result.paths[0].state).toBe('completed');
-    expect(readFileSync(join(workspaceRoot, 'file.txt'))).toEqual(updated);
+    // Round 11 (F2 strictness): an empty recorded preimage refuses — the
+    // cross-check is mandatory, never skipped.
+    expect(() =>
+      applyOperation(app, operationId, { backend, contentOptions: contentOptions() }),
+    ).toThrowError(/missing or malformed/);
+    expect(backend.calls).toEqual([]);
+    expect(readFileSync(join(workspaceRoot, 'file.txt'))).toEqual(original);
+    expect(pathRow(operationId, 'file.txt').state).toBe('pending');
   });
 
   it('edit: a backend failure with no effect propagates the original error (preimage intact)', () => {
@@ -1498,6 +1580,8 @@ describe('F6-2 S3 guarded apply engine', () => {
         kind: 'file',
         digest: sha256(original),
         size: original.length,
+        mode: 0o100644,
+        nlink: 1,
         executable: false,
       }),
     );
@@ -1566,6 +1650,8 @@ describe('F6-2 S3 guarded apply engine', () => {
         kind: 'file',
         digest: sha256(destOriginal),
         size: destOriginal.length,
+        mode: 0o100644,
+        nlink: 1,
         executable: false,
       }),
     );
@@ -1610,6 +1696,8 @@ describe('F6-2 S3 guarded apply engine', () => {
         kind: 'file',
         digest: sha256(expected),
         size: expected.length,
+        mode: 0o100644,
+        nlink: 1,
         executable: false,
       }),
     );

@@ -202,14 +202,37 @@ describe('F6-2 S4 rollback engine', () => {
   function seedPath(
     operationId: string,
     relPath: string,
-    beforeIdentity: string | null = null,
+    beforeIdentity: string | null | undefined = undefined,
   ): void {
+    // Round 11 (F2 strictness): bare seeds derive the recorded preimage from
+    // live state so apply-time preconditions pass for tests that are not
+    // themselves about precondition refusals; explicit values pass through.
+    let identity = beforeIdentity;
+    if (identity === undefined) {
+      const abs = join(workspaceRoot, relPath);
+      let st: ReturnType<typeof lstatSync> | null = null;
+      try {
+        st = lstatSync(abs);
+      } catch {
+        st = null;
+      }
+      identity = st?.isFile()
+        ? JSON.stringify({
+            kind: 'file',
+            size: st.size,
+            mode: st.mode,
+            nlink: st.nlink,
+            executable: (st.mode & 0o111) !== 0,
+            digest: sha256(readFileSync(abs)),
+          })
+        : JSON.stringify({ kind: 'absent' });
+    }
     app
       .prepare(
         `INSERT INTO operation_paths (operation_id, rel_path, before_identity, after_identity, state)
          VALUES (?, ?, ?, NULL, 'pending')`,
       )
-      .run(operationId, relPath, beforeIdentity);
+      .run(operationId, relPath, identity);
   }
 
   function pathRow(operationId: string, relPath: string): Record<string, unknown> {
@@ -442,6 +465,7 @@ describe('F6-2 S4 rollback engine', () => {
     const operationId = seedOperation();
     writeFileSync(join(workspaceRoot, 'old.txt'), oldBytes);
     chmodSync(join(workspaceRoot, 'old.txt'), 0o755);
+    const oldSt = lstatSync(join(workspaceRoot, 'old.txt'));
     seedPath(
       operationId,
       'old.txt',
@@ -449,7 +473,11 @@ describe('F6-2 S4 rollback engine', () => {
         kind: 'file',
         digest: sha256(oldBytes),
         size: oldBytes.length,
-        executable: true,
+        nlink: oldSt.nlink,
+        mode: oldSt.mode,
+        // The executable signal is derived from the platform-stored mode
+        // (win32 does not persist execute bits through chmod).
+        executable: (oldSt.mode & 0o111) !== 0,
       }),
     );
     recordApplyPlan(app, operationId, [
@@ -522,6 +550,7 @@ describe('F6-2 S4 rollback engine', () => {
     const operationId = seedOperation();
     writeFileSync(join(workspaceRoot, 'src.txt'), expected);
     writeFileSync(join(workspaceRoot, 'dst.txt'), destOriginal);
+    const dstSt = lstatSync(join(workspaceRoot, 'dst.txt'));
     seedPath(
       operationId,
       'dst.txt',
@@ -529,6 +558,8 @@ describe('F6-2 S4 rollback engine', () => {
         kind: 'file',
         digest: sha256(destOriginal),
         size: destOriginal.length,
+        nlink: dstSt.nlink,
+        mode: dstSt.mode,
         executable: false,
       }),
     );

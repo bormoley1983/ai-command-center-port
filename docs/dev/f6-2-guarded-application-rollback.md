@@ -334,3 +334,38 @@ bumps app_meta schema_version to '36'.
 
 Review round 11 requested at the remediation HEAD (request id in the
 mailbox journal); disposition carry-forward per protocol.
+
+## Round-11 receipt remediation (review 7ce2fbf1, 2026-12-18)
+
+### Finding → remediation map
+
+1. F1 capture-to-application race — RESOLVED: `assertMutationIdentity`
+   compares digest and mode signals (dev/ino/nlink) against the captured
+   base at every boundary; two deterministic unit tests added
+   (in-place rewrite → /content changed since capture/ with same-inode
+   assertion; chmod 0o444 → /mode changed since capture/).
+2. F2 executable-bit divergence — RESOLVED: `recordedPreimage.executable`
+   compared against `liveExecutable(facts)` in both the edit and delete
+   required-record checks; two integration tests added (record
+   executable:true vs live 0o644 file → refuses with
+   /differs from the recorded preimage identity/, backend.calls empty,
+   content untouched). Divergence seeded in the record because Windows
+   cannot set execute bits — the comparison path is platform-identical.
+3. F3 move source mode — RESOLVED: `applyMove` source precondition
+   compares `modeMatches(facts.mode, planned expectedMode)` before any
+   mutation; integration test added (expectedMode 0o100444 vs writable
+   source → /move source mode differs from the planned postimage mode/,
+   backend.calls empty, source intact, destination not created).
+
+### Verification (2026-12-18, round 11)
+
+- F6-2 suites (identity-safety, apply, rollback, fixture-matrix,
+  migration): 107 passed (107).
+- Full suite: 122 files passed, 2512 passed | 6 skipped (2518).
+- Coverage gate: 14 violations — all pre-existing upstream client/gate/
+  review/routes files; none in changed files (apply.ts not listed).
+- `npx tsc --noEmit` clean; `npx eslint --max-warnings 0` on changed
+  files clean.
+
+Review round 12 requested at this remediation HEAD; the round-11
+request (7ce2fbf1) dispositions are carried in the review record.

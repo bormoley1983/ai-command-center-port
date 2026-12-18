@@ -350,7 +350,13 @@ describe('F6-2 identity safety (review round 10)', () => {
     const p = join(workspaceRoot, 'unit.txt');
     writeFileSync(p, 'x');
     const st = lstatSync(p);
-    const identity = { dev: st.dev, ino: st.ino, nlink: st.nlink };
+    const identity: MutationIdentity = {
+      dev: st.dev,
+      ino: st.ino,
+      nlink: st.nlink,
+      digest: sha256('x'),
+      modeBits: st.mode & 0o7777,
+    };
     expect(() => assertMutationIdentity(identity, p)).not.toThrow();
     expect(() => assertMutationIdentity(null, p)).toThrow(/must be absent/);
     // A different file's captured identity must be refused (Windows ino is a
@@ -364,6 +370,43 @@ describe('F6-2 identity safety (review round 10)', () => {
     expect(() => assertMutationIdentity(identity, join(workspaceRoot, 'missing.txt'))).toThrow(
       /is absent/,
     );
+  });
+
+  it('assertMutationIdentity refuses an in-place rewrite after capture (round-11 race)', () => {
+    // Deterministic race (review 7ce2fbf1 F1): an in-place rewrite keeps
+    // dev/ino/nlink but changes the bytes the boundary must still hold.
+    const p = join(workspaceRoot, 'race-content.txt');
+    writeFileSync(p, 'captured');
+    const st = lstatSync(p);
+    const identity: MutationIdentity = {
+      dev: st.dev,
+      ino: st.ino,
+      nlink: st.nlink,
+      digest: sha256('captured'),
+      modeBits: st.mode & 0o7777,
+    };
+    writeFileSync(p, 'tampered!');
+    expect(lstatSync(p).ino).toBe(st.ino); // same inode — the digest must catch it
+    expect(() => assertMutationIdentity(identity, p)).toThrow(/content changed since capture/);
+  });
+
+  it('assertMutationIdentity refuses a chmod after capture (round-11 race)', () => {
+    // Deterministic race (review 7ce2fbf1 F1): a chmod leaves dev/ino/nlink
+    // and the content intact but changes the mode signal the boundary holds.
+    // 0o444 removes every write bit on POSIX and flips win32 to read-only,
+    // so the mode comparison refuses on both platforms.
+    const p = join(workspaceRoot, 'race-mode.txt');
+    writeFileSync(p, 'stable');
+    const st = lstatSync(p);
+    const identity: MutationIdentity = {
+      dev: st.dev,
+      ino: st.ino,
+      nlink: st.nlink,
+      digest: sha256('stable'),
+      modeBits: st.mode & 0o7777,
+    };
+    chmodSync(p, 0o444);
+    expect(() => assertMutationIdentity(identity, p)).toThrow(/mode changed since capture/);
   });
 
   it('parseAppliedIdentity round-trips the record shape and refuses garbage', () => {
@@ -400,6 +443,7 @@ describe('F6-2 identity safety (review round 10)', () => {
         size: original.length,
         nlink: st.nlink,
         mode: st.mode,
+        executable: false,
       }),
     );
     recordApplyPlan(app, operationId, [
@@ -419,6 +463,80 @@ describe('F6-2 identity safety (review round 10)', () => {
     ).toThrowError(/differs from the recorded preimage identity/);
     expect(backend.calls).toEqual([]);
     expect(readFileSync(join(workspaceRoot, 'doomed.txt'))).toEqual(concurrent);
+  });
+
+  it('edit refuses when only the recorded executable bit diverges (F6-1 format)', () => {
+    // Review 7ce2fbf1 F2: the executable bit is part of the approved base.
+    // Digest/size/nlink/mode all match; only the persisted executable flag
+    // disagrees with the live mode signal, so the edit must refuse. Windows
+    // cannot set execute bits, so the divergence is seeded in the record —
+    // the comparison path is identical on every platform.
+    const original = Buffer.from('original\n');
+    const updated = Buffer.from('updated\n');
+    storeProposedContent(app, updated, contentOptions());
+    const operationId = seedOperation();
+    writeFileSync(join(workspaceRoot, 'file.txt'), original);
+    const st = lstatSync(join(workspaceRoot, 'file.txt'));
+    seedPath(
+      operationId,
+      'file.txt',
+      JSON.stringify({
+        kind: 'file',
+        digest: sha256(original),
+        size: original.length,
+        nlink: st.nlink,
+        mode: st.mode,
+        executable: true, // live file has no execute bit on any platform here
+      }),
+    );
+    recordApplyPlan(app, operationId, [
+      {
+        relPath: 'file.txt',
+        operationType: 'edit',
+        orderIndex: 0,
+        expectedPostimageDigest: sha256(updated),
+        expectedMode: 0o100644,
+      },
+    ]);
+    const backend = new EnforcingBackend();
+    expect(() =>
+      applyOperation(app, operationId, { backend, contentOptions: contentOptions() }),
+    ).toThrowError(/differs from the recorded preimage identity/);
+    expect(backend.calls).toEqual([]);
+    expect(readFileSync(join(workspaceRoot, 'file.txt'))).toEqual(original);
+  });
+
+  it('delete refuses when only the recorded executable bit diverges (F6-1 format)', () => {
+    const original = Buffer.from('original\n');
+    const operationId = seedOperation();
+    writeFileSync(join(workspaceRoot, 'doomed2.txt'), original);
+    const st = lstatSync(join(workspaceRoot, 'doomed2.txt'));
+    seedPath(
+      operationId,
+      'doomed2.txt',
+      JSON.stringify({
+        kind: 'file',
+        digest: sha256(original),
+        size: original.length,
+        nlink: st.nlink,
+        mode: st.mode,
+        executable: true,
+      }),
+    );
+    recordApplyPlan(app, operationId, [
+      {
+        relPath: 'doomed2.txt',
+        operationType: 'delete',
+        orderIndex: 0,
+        expectedPostimageDigest: sha256('absent-marker'),
+      },
+    ]);
+    const backend = new EnforcingBackend();
+    expect(() =>
+      applyOperation(app, operationId, { backend, contentOptions: contentOptions() }),
+    ).toThrowError(/differs from the recorded preimage identity/);
+    expect(backend.calls).toEqual([]);
+    expect(readFileSync(join(workspaceRoot, 'doomed2.txt'))).toEqual(original);
   });
 
   it('delete refuses when the recorded preimage is absent but the target appeared', () => {
@@ -515,7 +633,14 @@ describe('F6-2 identity safety (review round 10)', () => {
     seedPath(
       operationId,
       'dst.txt',
-      JSON.stringify({ kind: 'file', digest: sha256('ghost\n'), size: 6, nlink: 1 }),
+      JSON.stringify({
+        kind: 'file',
+        digest: sha256('ghost\n'),
+        size: 6,
+        nlink: 1,
+        mode: 0o100644,
+        executable: false,
+      }),
     );
     recordApplyPlan(app, operationId, [
       {

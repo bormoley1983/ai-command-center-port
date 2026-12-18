@@ -193,11 +193,14 @@ describe.skipIf(!gitAvailable())('F6-2 S5 Git fixture matrix', () => {
 
   function identityOf(absPath: string): string {
     const bytes = readFileSync(absPath);
+    const st = lstatSync(absPath);
     return JSON.stringify({
       kind: 'file',
       digest: sha256(bytes),
       size: bytes.length,
-      executable: false,
+      mode: st.mode,
+      nlink: st.nlink,
+      executable: (st.mode & 0o111) !== 0,
     });
   }
 
@@ -224,7 +227,7 @@ describe.skipIf(!gitAvailable())('F6-2 S5 Git fixture matrix', () => {
     const operationId = seedOperation();
     seedPath(operationId, 'f6-new.txt');
     seedPath(operationId, 'src/lib/core.txt', identityOf(coreAbs));
-    seedPath(operationId, 'docs/overview.txt');
+    seedPath(operationId, 'docs/overview.txt', identityOf(join(fixture.path, 'docs/overview.txt')));
     // The proposal records the destination's preimage as ABSENT (a move
     // target); the engine re-validates that record against live state (F2).
     seedPath(operationId, 'f6-dst.txt', JSON.stringify({ kind: 'absent', moveTo: 'f6-src.txt' }));
@@ -299,10 +302,18 @@ describe.skipIf(!gitAvailable())('F6-2 S5 Git fixture matrix', () => {
     seedPath(operationId, 'f6-created.txt');
     // before_identity deliberately mismatches the live core.txt content:
     // a deterministic precondition failure AFTER the first path applied.
+    const coreSt = lstatSync(coreAbs);
     seedPath(
       operationId,
       'src/lib/core.txt',
-      JSON.stringify({ kind: 'file', digest: sha256('stale base\n'), size: 11, executable: false }),
+      JSON.stringify({
+        kind: 'file',
+        digest: sha256('stale base\n'),
+        size: 11,
+        mode: coreSt.mode,
+        nlink: coreSt.nlink,
+        executable: false,
+      }),
     );
     recordApplyPlan(app, operationId, [
       {
@@ -449,13 +460,18 @@ describe('F6-2 S5 non-Git fixture matrix', () => {
         )
         .run(operationId, relPath, beforeIdentity);
     };
+    const exeSt = lstatSync(exeAbs);
     seed(
       fixture.executableFile ?? 'bin/tool.sh',
       JSON.stringify({
         kind: 'file',
         digest: sha256(exeBefore),
         size: exeBefore.length,
-        executable: true,
+        mode: exeSt.mode,
+        nlink: exeSt.nlink,
+        // The executable signal is derived from the platform-stored mode
+        // (win32 does not persist execute bits through chmod).
+        executable: (exeSt.mode & 0o111) !== 0,
       }),
     );
     seed(fixture.absentMarkers[0] ?? 'deleted/legacy.txt', null);
