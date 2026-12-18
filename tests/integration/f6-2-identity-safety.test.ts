@@ -602,6 +602,80 @@ describe('F6-2 identity safety (review round 10)', () => {
     expect(readFileSync(join(workspaceRoot, 'doomed2.txt'))).toEqual(original);
   });
 
+  // ── Round-13 (review e2d0c922): minimal F6-1 base + intervening chmod ────
+  // F6-1 preflight.ts:265-275 accepts a minimal {kind:file,digest,size} base
+  // and interprets an omitted executable field as false. F6-2 must normalize
+  // the omitted field the same way and re-check it, so a chmod that flips the
+  // exec bit after the plan is recorded refuses instead of slipping past.
+  // Windows cannot set execute bits (lstat mode never carries 0o111), so the
+  // live-chmod regression is POSIX-only; the record-seeded comparison path is
+  // covered cross-platform by the 'recorded executable bit diverges' tests.
+
+  it.skipIf(process.platform === 'win32')(
+    'edit refuses a minimal F6-1 base after an intervening chmod flips the exec bit (round-13)',
+    () => {
+      const original = Buffer.from('original\n');
+      const updated = Buffer.from('updated\n');
+      storeProposedContent(app, updated, contentOptions());
+      const operationId = seedOperation();
+      const target = join(workspaceRoot, 'chmod-edit.txt');
+      writeFileSync(target, original);
+      // Minimal F6-1-accepted base: digest + size only, executable omitted.
+      seedPath(
+        operationId,
+        'chmod-edit.txt',
+        JSON.stringify({ kind: 'file', digest: sha256(original), size: original.length }),
+      );
+      recordApplyPlan(app, operationId, [
+        {
+          relPath: 'chmod-edit.txt',
+          operationType: 'edit',
+          orderIndex: 0,
+          expectedPostimageDigest: sha256(updated),
+          expectedMode: 0o100644,
+        },
+      ]);
+      // The intervening chmod that only flips the exec bit (digest/size unchanged).
+      chmodSync(target, 0o755);
+      const backend = new EnforcingBackend();
+      expect(() =>
+        applyOperation(app, operationId, { backend, contentOptions: contentOptions() }),
+      ).toThrowError(/differs from the recorded preimage identity/);
+      expect(backend.calls).toEqual([]);
+      expect(readFileSync(target)).toEqual(original);
+    },
+  );
+
+  it.skipIf(process.platform === 'win32')(
+    'delete refuses a minimal F6-1 base after an intervening chmod flips the exec bit (round-13)',
+    () => {
+      const original = Buffer.from('original\n');
+      const operationId = seedOperation();
+      const target = join(workspaceRoot, 'chmod-delete.txt');
+      writeFileSync(target, original);
+      seedPath(
+        operationId,
+        'chmod-delete.txt',
+        JSON.stringify({ kind: 'file', digest: sha256(original), size: original.length }),
+      );
+      recordApplyPlan(app, operationId, [
+        {
+          relPath: 'chmod-delete.txt',
+          operationType: 'delete',
+          orderIndex: 0,
+          expectedPostimageDigest: sha256('absent-marker'),
+        },
+      ]);
+      chmodSync(target, 0o755);
+      const backend = new EnforcingBackend();
+      expect(() =>
+        applyOperation(app, operationId, { backend, contentOptions: contentOptions() }),
+      ).toThrowError(/differs from the recorded preimage identity/);
+      expect(backend.calls).toEqual([]);
+      expect(readFileSync(target)).toEqual(original);
+    },
+  );
+
   it('delete refuses when the recorded preimage is absent but the target appeared', () => {
     const operationId = seedOperation();
     writeFileSync(join(workspaceRoot, 'appeared.txt'), Buffer.from('x\n'));
@@ -723,6 +797,43 @@ describe('F6-2 identity safety (review round 10)', () => {
     expect(backend.calls).toEqual([]);
     expect(readFileSync(join(workspaceRoot, 'src.txt'))).toEqual(expected);
   });
+
+  it.skipIf(process.platform === 'win32')(
+    'move refuses a minimal F6-1 destination base after an intervening chmod flips the exec bit (round-13)',
+    () => {
+      const expected = Buffer.from('moved\n');
+      const dstOriginal = Buffer.from('occupied\n');
+      storeProposedContent(app, expected, contentOptions());
+      const operationId = seedOperation();
+      writeFileSync(join(workspaceRoot, 'src.txt'), expected);
+      const dst = join(workspaceRoot, 'chmod-dst.txt');
+      writeFileSync(dst, dstOriginal);
+      // Minimal F6-1-accepted destination base: digest + size only.
+      seedPath(
+        operationId,
+        'chmod-dst.txt',
+        JSON.stringify({ kind: 'file', digest: sha256(dstOriginal), size: dstOriginal.length }),
+      );
+      recordApplyPlan(app, operationId, [
+        {
+          relPath: 'chmod-dst.txt',
+          operationType: 'move',
+          orderIndex: 0,
+          expectedPostimageDigest: sha256(expected),
+          expectedMode: 0o100644,
+          sourceRelPath: 'src.txt',
+        },
+      ]);
+      chmodSync(dst, 0o755);
+      const backend = new EnforcingBackend();
+      expect(() =>
+        applyOperation(app, operationId, { backend, contentOptions: contentOptions() }),
+      ).toThrowError(/differs from the recorded preimage identity/);
+      expect(backend.calls).toEqual([]);
+      expect(readFileSync(dst)).toEqual(dstOriginal);
+      expect(readFileSync(join(workspaceRoot, 'src.txt'))).toEqual(expected);
+    },
+  );
 
   // ── F3: exact preimage mode journaled; fail-closed without it ───────────
 

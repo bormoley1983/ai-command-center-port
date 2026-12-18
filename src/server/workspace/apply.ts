@@ -431,10 +431,14 @@ function parseRecordedIdentity(raw: string | null): RecordedIdentity | null {
  * contract — preflight.ts:135-145 accepts a file base with `digest` (64-hex)
  * and `size` alone (`executable` optional; `mode`/`nlink` are not part of the
  * F6-1 file base), and apply-intent.ts:335 persists that accepted base
- * unchanged. mode, nlink and executable are therefore OPTIONAL here and are
- * only enforced by the comparisons when the approved base actually carries
- * them; otherwise a minimal F6-1-accepted identity would be rejected malformed
- * by F6-2 on every run.
+ * unchanged. mode and nlink are therefore OPTIONAL here and are only
+ * enforced by the comparisons when the approved base actually carries them;
+ * otherwise a minimal F6-1-accepted identity would be rejected malformed by
+ * F6-2 on every run. `executable` is ALSO optional in the record, but
+ * round-13 (review e2d0c922) normalizes an omitted executable to `false`,
+ * matching F6-1 preflight.ts:265-275 which interprets an omitted executable
+ * field as false — so the comparisons always check the exec bit against live
+ * state and a post-plan chmod that flips it is refused instead of skipped.
  */
 type RequiredRecordedIdentity =
   | (RecordedIdentity & {
@@ -791,8 +795,7 @@ function applyEdit(
     recordedPreimage.size !== facts.size ||
     (recordedPreimage.nlink !== undefined && recordedPreimage.nlink !== facts.nlink) ||
     (recordedPreimage.mode !== undefined && !modeMatches(facts.mode, recordedPreimage.mode)) ||
-    (recordedPreimage.executable !== undefined &&
-      recordedPreimage.executable !== liveExecutable(facts))
+    (recordedPreimage.executable ?? false) !== liveExecutable(facts)
   ) {
     throw applyPreconditionError(
       operationId,
@@ -953,7 +956,7 @@ function applyDelete(
     recordedDelete.size !== facts.size ||
     (recordedDelete.nlink !== undefined && recordedDelete.nlink !== facts.nlink) ||
     (recordedDelete.mode !== undefined && !modeMatches(facts.mode, recordedDelete.mode)) ||
-    (recordedDelete.executable !== undefined && recordedDelete.executable !== liveExecutable(facts))
+    (recordedDelete.executable ?? false) !== liveExecutable(facts)
   ) {
     throw applyPreconditionError(
       operationId,
@@ -1135,8 +1138,7 @@ function applyMove(
       recordedDest.size !== destFacts.size ||
       (recordedDest.nlink !== undefined && recordedDest.nlink !== destFacts.nlink) ||
       (recordedDest.mode !== undefined && !modeMatches(destFacts.mode, recordedDest.mode)) ||
-      (recordedDest.executable !== undefined &&
-        recordedDest.executable !== liveExecutable(destFacts))
+      (recordedDest.executable ?? false) !== liveExecutable(destFacts)
     ) {
       throw applyPreconditionError(
         operationId,

@@ -415,3 +415,49 @@ Review 4e8e7566 returned REVIEW_FAILED at cc4c6d3 with two P1 findings.
 
 Review round 13 requested at this remediation HEAD; the round-12
 request (4e8e7566) dispositions are carried in the review record.
+
+## Round-13 review remediation (review e2d0c922, 2026-12-18)
+
+Review e2d0c922-ffed-464a-b416-ba80e8b3b489 returned REVIEW_FAILED at
+f1e6b0227d8ea4006c507e2d9266da9b466af258 with one P1 finding. The reviewer
+independently ran the five targeted F6-2 suites (113 passed) and confirmed the
+validated digest is carried to the boundary and minimal file identities are
+accepted, but flagged that an executable-metadata mismatch remained in that
+compatibility path. Production mutation stays disabled.
+
+### Finding → remediation map
+
+| #   | Finding (review e2d0c922)                                                                                                                                                                                                                                                                                                                                                                                                | Remediation                                                                                                                                                                                                                                                                                                                                                           |
+| --- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| P1  | `apply.ts` edit/delete/move-destination skipped the executable re-validation whenever the accepted base omitted `executable`. F6-1 `preflight.ts:265-275` interprets an omitted executable field as `false`, so a minimal `{kind:file,digest,size}` base passes F6-1 for a non-executable file; an intervening `chmod` then makes it executable and F6-2 accepted the changed metadata (edit / delete / move-overwrite). | Normalize an omitted `executable` to `false` at all three comparison sites — `(recordedPreimage.executable ?? false)`, `(recordedDelete.executable ?? false)`, `(recordedDest.executable ?? false)` each compared against `liveExecutable(facts)` — matching F6-1's interpretation, so the exec bit is always re-checked and a post-plan chmod that flips it refuses. |
+
+This supersedes the round-12 note that `executable` was "only enforced when the
+approved base carries them": `mode`/`nlink` remain optional-skip, but
+`executable` is now always compared (omitted ⇒ `false`).
+
+### Test changes
+
+Three end-to-end minimal-base chmod regressions added to
+tests/integration/f6-2-identity-safety.test.ts, one per affected operation
+(edit, delete, move-destination). Each seeds the minimal F6-1-accepted base
+`{kind:'file',digest,size}` (executable omitted), records the apply plan, then
+`chmodSync(target, 0o755)` flips only the exec bit and asserts the operation
+refuses with `/differs from the recorded preimage identity/`, the backend made
+no writes, and the target bytes are unchanged. Gated
+`it.skipIf(process.platform === 'win32')` — Windows lstat mode never carries
+0o111, so the live-chmod drift is not constructible there; the record-seeded
+comparison path stays covered cross-platform by the 'recorded executable bit
+diverges' tests.
+
+### Verification (2026-12-18, round 13)
+
+- identity-safety suite: 25 passed | 3 skipped (28) — the 3 skips are the
+  POSIX-only chmod regressions on this Windows host.
+- Full suite: 122 files passed, 2518 passed | 9 skipped (2527).
+- Coverage: apply.ts 94.98% stmts / 93.82% branch / 100% funcs (module gate
+  pass; no regression from the round-12 94.98 / 93.78).
+- `npx tsc --noEmit` clean; `npx eslint --max-warnings 0` on changed files
+  clean.
+
+Review round 14 requested at this remediation HEAD; the round-13
+request (e2d0c922) disposition is carried in the review record.
