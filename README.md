@@ -12,6 +12,8 @@ npm run account:setup
 npm run launch
 ```
 
+`.env` is optional; the documented defaults work without it. If `npm ci` reports blocked dependency install scripts, review them before approving. See the [user guide](docs/running.md#npm-install-script-approval) for details.
+
 Open http://127.0.0.1:3000 and sign in. On Windows PowerShell, use `npm.cmd` in place of `npm` if script execution is disabled. For configuration, provider setup, troubleshooting, and the experimental Docker Compose flow, see the [user guide](docs/running.md).
 
 ## Start here

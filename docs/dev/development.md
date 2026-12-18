@@ -48,6 +48,8 @@ This document describes the development environment. For first-run, account, run
    npm ci
    ```
 
+   If npm reports blocked dependency install scripts, review the [install-script guidance](../running.md#npm-install-script-approval) before approving anything.
+
 3. **Set up environment variables (optional)**
 
    ```bash

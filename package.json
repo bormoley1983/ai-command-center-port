@@ -6,7 +6,7 @@
   "main": "dist/server/index.js",
   "engines": {
     "node": ">=26.0.0 <27.0.0",
-    "npm": "11.20.0"
+    "npm": ">=11.20.0"
   },
   "scripts": {
     "dev": "tsx watch --env-file-if-exists=.env src/server/index.ts",
@@ -50,7 +50,7 @@
     "@typescript-eslint/eslint-plugin": "8.74.0",
     "@typescript-eslint/parser": "8.74.0",
     "@vitejs/plugin-react": "4.3.4",
-    "@vitest/coverage-v8": "2.1.9",
+    "@vitest/coverage-v8": "^5.1.2",
     "esbuild": "0.28.2",
     "eslint": "9.39.5",
     "husky": "9.1.7",
@@ -60,7 +60,7 @@
     "tsx": "4.23.15",
     "typescript": "5.9.3",
     "vite": "6.4.6",
-    "vitest": "2.1.9"
+    "vitest": "^5.1.2"
   },
   "lint-staged": {
     "*.{ts,tsx}": [
@@ -70,5 +70,9 @@
     "*.{json,css,md}": [
       "prettier --write"
     ]
+  },
+  "allowScripts": {
+    "esbuild@0.28.2": true,
+    "esbuild@0.25.12": true
   }
 }
