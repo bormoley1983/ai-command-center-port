@@ -1,3 +1,7 @@
+> **DONE — archived 2026-12-18.** F5 was delivered and merged via PR #19 (`725c6f1`);
+> every slice and the final full-head independent verdict are REVIEW_PASSED. Completed
+> task record — kept in the `done/` folder per the development-log policy.
+
 # F5-1 — Verified read-only reviewer: task record
 
 Status: **REVIEW_PASSED — F5-1 APPROVED** for commit
@@ -16,7 +20,7 @@ Branch: `feat/f5-0-baseline-contracts` (same branch/MR as F5-0 — PR #19 carrie
 accumulated F5-0 + F5-1 scope per the operator directive; see Delivery shape).
 Plan: `docs/first-deliverable-pack/f5-development-plan.md` (approved commit `d5289f8`),
 section F5-1. Decisions: ADR 0007 (verified reviewer invocation), ADR 0008 (review
-cycle + outage configuration). Inventory: `docs/dev/f5-0-baseline-inventory.md`
+cycle + outage configuration). Inventory: `docs/dev/done/f5-0-baseline-inventory.md`
 (inventory v2 approved with conditions — reviewer JOB_DONE, request `592275ad`).
 
 ## Scope delivered (one secure deliverable — six slices, no partial acceptance path)
@@ -194,7 +198,7 @@ cycle + outage configuration). Inventory: `docs/dev/f5-0-baseline-inventory.md`
    includes the approved F5-0 docs commit (`8870357`, reviewer-approved
    separately); the F5-1 review covers the delta; the deferred G8 pipe-escape fix
    (dispositioned in the F5-0 review to land in the first F5 commit touching
-   `docs/dev/f5-0-baseline-inventory.md`) is included in this range.
+   `docs/dev/done/f5-0-baseline-inventory.md`) is included in this range.
 4. **Context bound.** The reviewer context is bounded structurally: `callRole`'s
    256 KiB body cap fails closed (a provider-error invocation failure) rather
    than truncating what the reviewer sees. Pathological proposal sizes surface

@@ -1,11 +1,15 @@
+> **DONE — archived 2026-12-18.** F5 was delivered and merged via PR #19 (`725c6f1`);
+> every slice and the final full-head independent verdict are REVIEW_PASSED. Completed
+> task record — kept in the `done/` folder per the development-log policy.
+
 # F5-3 — Reviewer outages, retries and fallback
 
 Status: **scopped + design settled; implementation in progress** (PR #19,
 branch `feat/f5-0-baseline-contracts`). Prerequisites met: F5-1
 (reviewer-approved at `effcec2`) and F5-2 (reviewer-approved at `3b95845`).
 
-Authoritative sources: [f5-development-plan.md](../first-deliverable-pack/f5-development-plan.md)
-(section "F5-3 — Outages, retries and fallback"), [ADR 0008](../decisions/0008-review-cycle-and-outage-configuration.md)
+Authoritative sources: [f5-development-plan.md](../../first-deliverable-pack/f5-development-plan.md)
+(section "F5-3 — Outages, retries and fallback"), [ADR 0008](../../decisions/0008-review-cycle-and-outage-configuration.md)
 (reviewer-outage configuration semantics — accepted), the technical
 specification's reviewer-outage section, and the [F5-0 baseline
 inventory](f5-0-baseline-inventory.md) (gap G7, section 7 fixtures, the
@@ -128,7 +132,7 @@ field now rides the versioned provider settings document:
   next episode, never mid-retry). A settings save can pause a pending
   chain under that rule — by design.
 - **Operational configuration** (operator surface): documented in
-  [running.md](../running.md#configure-litellm) (the settings API `retryConfig`
+  [running.md](../../running.md#configure-litellm) (the settings API `retryConfig`
   field + the restart semantics); production-entry regressions cover
   CHANGED settings (the stored timing drives initial scheduling, the
   fallback timing and the restart-processing chain — `retry-dispatch.test.ts`

@@ -16,7 +16,7 @@ recovery artifacts kept until reconciled; retention applied to events, model
 conversations, proposals and attachments TOGETHER; derived metrics tested
 after deletion; SQLite WAL/backup/deletion behavior documented; sensitive
 data limited to the authenticated user. The F5-0 baseline inventory
-(`docs/dev/f5-0-baseline-inventory.md`) recorded the persistence seams, the
+(`docs/dev/done/f5-0-baseline-inventory.md`) recorded the persistence seams, the
 planned `retention.deletion_started` / `retention.deletion_completed` event
 vocabulary and the G6/G7/G9 gaps. This ADR verifies that baseline against the
 implemented schema at the approved head and fixes the contract F5-5 slices
@@ -739,7 +739,7 @@ the test fails and the contract must be extended deliberately.
 - [x] Checked schema/fixtures, transaction/retry requirements, scope/
       concurrency constraints and material choices recorded (sections 6–8).
 - [x] Tracked F5-5 task record established with exit criteria
-      (`docs/dev/f5-5-retention-deletion.md`).
+      (`docs/dev/done/f5-5-retention-deletion.md`).
 - [x] No deletion behavior made available.
 
 ---

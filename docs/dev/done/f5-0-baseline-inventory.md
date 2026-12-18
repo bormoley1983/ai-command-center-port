@@ -1,9 +1,13 @@
+> **DONE — archived 2026-12-18.** F5 was delivered and merged via PR #19 (`725c6f1`);
+> every slice and the final full-head independent verdict are REVIEW_PASSED. Completed
+> task record — kept in the `done/` folder per the development-log policy.
+
 # F5-0 baseline inventory and contract decisions
 
 Status: F5-0 deliverable (baseline inventory + contract decisions). This is an
 inventory and decision record, NOT evidence that any F5 behavior is implemented.
 F5 completion still requires F5-1 through F5-7 with their independent reviews
-(see the [F5 development plan](../first-deliverable-pack/f5-development-plan.md)).
+(see the [F5 development plan](../../first-deliverable-pack/f5-development-plan.md)).
 
 - Date: 2026-12-11
 - Implementation base: `origin/develop` at `16cd23683a1657dc3f970ab3e152c2dd40d38029`
@@ -17,7 +21,7 @@ F5 completion still requires F5-1 through F5-7 with their independent reviews
 - Verification gates at this base: typecheck + lint + full vitest suite + build
   re-run in the F5 worktree for this task (results recorded in the task/MR
   record; the F4 gate history is in
-  [f4-workspace-evidence.md](../f4-workspace-evidence.md)).
+  [f4-workspace-evidence.md](../../f4-workspace-evidence.md)).
 
 ## 1. Prerequisite verification (per the F5 plan)
 
@@ -32,7 +36,7 @@ F5 completion still requires F5-1 through F5-7 with their independent reviews
 
 F4 completion and review are a prerequisite to claiming its evidence; the F4
 evidence record and its independent-review disposition are in
-[f4-workspace-evidence.md](../f4-workspace-evidence.md) and backlog P4. This
+[f4-workspace-evidence.md](../../f4-workspace-evidence.md) and backlog P4. This
 document inventories the MERGED code, per the plan's "F4 handoff and safety
 gate" section.
 
@@ -127,7 +131,7 @@ analysisResult}` — covers the run + plan revision + file identities + the
   transaction so the request AFTER the cap PAUSES the run instead. The
   ordinary(2)/extended(2) split and the flow-issue distinction are NOT
   implemented yet (gap G5; configuration decision in
-  [ADR 0008](../decisions/0008-review-cycle-and-outage-configuration.md)).
+  [ADR 0008](../../decisions/0008-review-cycle-and-outage-configuration.md)).
 - Command approvals are revision-scoped (`target_plan_revision`, v13) and a
   grant decision links via `granted_decision_id` (v14).
 - Run lifecycle: data-driven transition table
@@ -380,11 +384,11 @@ ended_at|null, interrupted: bool}` persisted with its run; elapsed time =
 ### 6.4 Configuration defaults
 
 Cycle limits and reviewer-outage retry/fallback semantics are settled in
-[ADR 0008](../decisions/0008-review-cycle-and-outage-configuration.md)
+[ADR 0008](../../decisions/0008-review-cycle-and-outage-configuration.md)
 (ordinary=2 + extended=2 defaults; retries 5/15/30 s then fallback 60 s;
 configurable; spec-proposed values, not proven measurements). The verified
 reviewer contract is settled in
-[ADR 0007](../decisions/0007-verified-reviewer-invocation.md).
+[ADR 0007](../../decisions/0007-verified-reviewer-invocation.md).
 
 ## 7. Fixture inventory and test ownership
 
@@ -400,7 +404,7 @@ F5 additions (ownership):
 | Advancable fake clock (deterministic scheduling)                                                                                                                                              | F5-3 (shared with F5-2/F5-4)      | required for retry-window tests; today only fixed closures + `vi.useFakeTimers`                                                                                                  |
 | Reviewer-role fake provider responses (valid/malformed/stale-digest)                                                                                                                          | F5-1                              | via `RoleCallDeps` injection + LitellmFake; sanitized content only                                                                                                               |
 | Acceptance-gate bypass fixtures (unverified review; verified `changes_requested`/`rejected` review; stale digest; cycle-cap consent without cap / without consent / for a `rejected` outcome) | F5-1 (gate) + F5-2 (consent path) | ordinary acceptance requires a verified APPROVED review; every non-approved and bypass attempt must fail closed (typed refusal, no state change) per ADR 0007 outcome-aware gate |
-| Sanitized proposal/check fixtures (no secrets, synthetic identities)                                                                                                                          | F5-1/F5-4                         | derive from `syntheticContent`; adapted upstream scenarios need provenance per [source-reference.md](../source-reference.md)                                                     |
+| Sanitized proposal/check fixtures (no secrets, synthetic identities)                                                                                                                          | F5-1/F5-4                         | derive from `syntheticContent`; adapted upstream scenarios need provenance per [source-reference.md](../../source-reference.md)                                                     |
 | Invocation dispatch doubles (dispatched/completed/failed/cancelled)                                                                                                                           | F5-1/F5-3                         |                                                                                                                                                                                  |
 | Cycle-cap pause-option fixtures                                                                                                                                                               | F5-2                              |                                                                                                                                                                                  |
 | Metrics projection fixtures (duplicate events, partial intervals, missing usage/prices, multiple currencies)                                                                                  | F5-4                              |                                                                                                                                                                                  |
@@ -409,7 +413,7 @@ F5 additions (ownership):
 | Playwright review/acceptance/metrics flows                                                                                                                                                    | F5-7                              | extend `tests/e2e/runs.spec.ts`                                                                                                                                                  |
 
 Source attribution: any adapted upstream fixture or prompt keeps its license/
-provenance notes (AGENTS.md; [source-reference.md](../source-reference.md)).
+provenance notes (AGENTS.md; [source-reference.md](../../source-reference.md)).
 
 ## 8. F6 dependencies and safe disabled states
 

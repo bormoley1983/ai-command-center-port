@@ -1,3 +1,7 @@
+> **DONE — archived 2026-12-18. OBSOLETE.** F5 was delivered and merged via PR #19
+> (`725c6f1`); this resume guide is no longer needed — do not start a new F5 developer
+> session from it. Historical reference only.
+
 # F5 session handoff — developer role (verified 2026-12-12, F5-1 APPROVED)
 
 Authoritative artifact for a fresh F5 developer session. State below was verified
@@ -133,8 +137,8 @@ What the next session does, in order:
   `tests/integration/review-acceptance.test.ts` + updated
   `command-routes.test.ts`, `command-orchestration.test.ts`,
   `run-planner.test.ts`, four migration-assertion files.
-- **Records**: `docs/dev/f5-0-baseline-inventory.md` (contract inventory, gaps
-  G1-G11), `docs/dev/f5-1-verified-reviewer.md` (F5-1 task record: condition
+- **Records**: `docs/dev/done/f5-0-baseline-inventory.md` (contract inventory, gaps
+  G1-G11), `docs/dev/done/f5-1-verified-reviewer.md` (F5-1 task record: condition
   dispositions, findings, design record, review-round-1 remediation),
   ADRs 0007/0008 in `docs/decisions/`.
 - **Review round 1 remediation (do not rebuild):** content delivery in

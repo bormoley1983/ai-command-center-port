@@ -1,3 +1,7 @@
+> **DONE — archived 2026-12-18.** F5 was delivered and merged via PR #19 (`725c6f1`);
+> every slice and the final full-head independent verdict are REVIEW_PASSED. Completed
+> task record — kept in the `done/` folder per the development-log policy.
+
 # F5-4 — Metrics and flow issues (task record)
 
 Status: IN PROGRESS — slices 1–8 COMPLETE (slices 4–7 REVIEWER-APPROVED at
@@ -73,7 +77,7 @@ battery (lint/format/typecheck/test:coverage/build/e2e) is green at every
 committed head.
 
 1. **ADR — interval-model persistence + derivation. DONE** —
-   [ADR 0009](../decisions/0009-f5-4-metrics-interval-model.md): DERIVE the
+   [ADR 0009](../../decisions/0009-f5-4-metrics-interval-model.md): DERIVE the
    phase intervals from the run's durable event stream (`run.created` +
    `run.transitioned`), no separate interval table; the state→phase/activity
    mapping beside the lifecycle; elapsed/active/partial rules; outage-backoff

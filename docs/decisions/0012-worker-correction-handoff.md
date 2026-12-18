@@ -114,7 +114,7 @@ correction handoff (`src/server/worker/correction-handoff.ts`, migration v31,
 
 The independent full-scope Tech Lead review returned REVIEW_FAILED with 2×P1,
 2×P2 + follow-ups. This amendment records the contract changes implemented in
-the remediation (task record `docs/dev/f5-remediation.md`, slice-2 round-1
+the remediation (task record `docs/dev/done/f5-remediation.md`, slice-2 round-1
 section):
 
 1. **P1-1 — corrected intents travel through the proposal machinery.** The
@@ -180,7 +180,6 @@ cancellation/stale gates) is UNCHANGED by this amendment — the round-1
 findings refined the correction CONTENT (P1-1), the plan binding (P1-2), the
 restart disposition (P2-3) and the retention/usage coverage (P2-4 + follow-up).
 
-
 ---
 
 ## Amendment — review round 2 (request `d6fa5c94`, REVIEW_FAILED at `e64a800`)
@@ -189,7 +188,7 @@ The independent re-review confirmed P1-2 (plan/execution-epoch pins), P2-3
 (restart no-fabrication) and the P2-4 core retention SQL, and verified the
 patch-to-patch route + separate review — but returned five findings
 (2×P1, 3×P2), all addressed in this amendment (task record
-`docs/dev/f5-remediation.md`, slice-2 round-2 section):
+`docs/dev/done/f5-remediation.md`, slice-2 round-2 section):
 
 1. **P1-A — the corrected-operation authorization was path-only and could
    widen the approved operation.** The old scope check accepted any allowed
@@ -252,7 +251,6 @@ AUTHORIZATION (P1-A), the intent-selection EXPLICITNESS (P1-B), the content
 provenance (P2-C), the retention visibility (P2-D) and the usage
 persistence timing (P2-E).
 
-
 ---
 
 ## Amendment — review round 3 (request `b8d2b461`, REVIEW_FAILED at `719c62a`)
@@ -262,7 +260,7 @@ explicit `operationIds`), P2-C (the `contentStore` marker), P2-D (the
 scoped-history retention exclusion) and P2-E (usage at response time), and
 confirmed P1-A's operation-kind + current-plan path check — but returned two
 new P1 findings, both about the base-evidence / guard path. Both are
-addressed in this amendment (task record `docs/dev/f5-remediation.md`,
+addressed in this amendment (task record `docs/dev/done/f5-remediation.md`,
 slice-2 round-3 section):
 
 1. **P1 — the existing-file fallback produced edit/delete revisions the
@@ -314,7 +312,6 @@ The M0-06 evidence qualification (round 3: the existing-file fallback was
 broken) is LIFTED by this amendment — the fallback now captures the
 production base evidence (verified by the integrated HTTP test).
 
-
 ---
 
 ## Amendment — review round 4 (request `c59d03c8`, REVIEW_FAILED at `18d882a`)
@@ -324,15 +321,16 @@ unbound-base finding RESOLVED for the reviewed path (captureBaseEvidence
 reuses the production verified handle reader, publishes bounded base bytes
 with SHA-256 + content-store provenance, refuses failed captures; the
 integrated HTTP test demonstrates a fresh edit on an existing unbound path
-+ original bytes unchanged + a separate verified review — the metadata-only
-fallback qualification is lifted for that path) and the second round-3
-finding PARTIAL (the guard runs for bound + unbound targets + handles
-missing edit/delete + occupied create separately; folded lookup exists — but
-guard success alone does not guarantee a regular file). It returned ONE new
-P1, addressed in this amendment (task record `docs/dev/f5-remediation.md`,
-slice-2 round-4 section):
 
-- **A directory replacement at a bound edit/delete target passed the new
+- original bytes unchanged + a separate verified review — the metadata-only
+  fallback qualification is lifted for that path) and the second round-3
+  finding PARTIAL (the guard runs for bound + unbound targets + handles
+  missing edit/delete + occupied create separately; folded lookup exists — but
+  guard success alone does not guarantee a regular file). It returned ONE new
+  P1, addressed in this amendment (task record `docs/dev/done/f5-remediation.md`,
+  slice-2 round-4 section):
+
+* **A directory replacement at a bound edit/delete target passed the new
   validation.** `path-guard.ts` returns `ok:true` for directories; the
   validation checked guard success + create existence, then took a STORED
   base WITHOUT requiring the current resolved target to be a regular file
@@ -347,10 +345,10 @@ slice-2 round-4 section):
   condition, never an `absent` preimage), and CARRIES the guard-canonical
   (normalized) relPath into the bound lookup AND the recording (the
   provider's path spelling is no longer retained). Regressions: bound edit
-  + bound delete directory replacements (typed refusal, no corrected
-  intent/proposal, unchanged workspace) + the guard-normalized relPath case
-  (the provider's backslash spelling normalizes to the forward-slash path);
-  the existing missing/existing-target tests are retained.
+  - bound delete directory replacements (typed refusal, no corrected
+    intent/proposal, unchanged workspace) + the guard-normalized relPath case
+    (the provider's backslash spelling normalizes to the forward-slash path);
+    the existing missing/existing-target tests are retained.
 
 The round-1 / round-2 / round-3 contract (the permitted worker provider
 route, the fresh immutable proposal, the separate review, the barrier, the
