@@ -8,29 +8,48 @@
  * (no operations, no proposals, no history rows) and never mutates the
  * originals — it is the evidence surface that precedes any resolution.
  *
- * The report is bounded: it exposes digests, sizes, executable bits and a
- * per-side byte-availability state, not unbounded inline content. Binary /
- * oversize sides are flagged, never merged.
+ * The report is bounded: it exposes digests, sizes, executable bits, a
+ * per-side byte-availability state and a BOUNDED safe text preview of each
+ * available side — never unbounded inline content. Binary / oversize sides
+ * are flagged and their preview is withheld (an explicit unavailable state),
+ * never merged. The authenticated, keyboard-accessible product presentation
+ * of this report is F6-5 scope (plan lines 33/75).
  */
-import { createHash } from 'node:crypto';
-import { existsSync, readFileSync, statSync } from 'node:fs';
-import { join } from 'node:path';
 import type { AppDatabase } from '../db/database.js';
 import { getRun } from '../runs/store.js';
 import { listProposalOperations } from '../proposals/store.js';
 import { resolutionNotFoundError } from '../proposals/errors.js';
 import { readStoredContent } from './content-store.js';
 import { MERGE_INPUT_MAX_BYTES, gitMergeAvailable } from './text-merge.js';
+import { createPathGuard, type PathGuard } from './path-guard.js';
+import { captureLiveFile } from './safe-read.js';
 
 /** Per-side byte-availability state (bounded exposure, never raw bytes). */
 export type SideState =
   'available' | 'not-stored' | 'binary' | 'too-large' | 'read-error' | 'missing';
+
+/**
+ * Bounded text-preview cap (characters) for each side of the report. The
+ * preview lets an inspector view the three sides BEFORE deciding (the F6-3
+ * "present base/current/proposed versions" requirement) without ever
+ * exposing unbounded raw bytes; the product-level authenticated presentation
+ * is F6-5 scope (plan lines 33/75).
+ */
+export const SIDE_PREVIEW_MAX_CHARS = 4096;
 
 export type SideReport = {
   digest: string | null;
   size: number | null;
   executable: boolean | null;
   state: SideState;
+  /**
+   * Bounded, SAFE text preview of this side's content (valid UTF-8,
+   * truncated to `SIDE_PREVIEW_MAX_CHARS` with an explicit marker). `null`
+   * whenever the content is unavailable, binary, oversize or unreadable —
+   * an explicit unavailable state is carried by `state`, so the report
+   * never exposes unbounded or unsafe raw bytes.
+   */
+  preview: string | null;
 };
 
 export type ConflictClass =
@@ -69,10 +88,6 @@ type IdentityDoc = {
   executable?: boolean;
 };
 
-function sha256Hex(bytes: Buffer): string {
-  return createHash('sha256').update(bytes).digest('hex');
-}
-
 function classifyBytes(bytes: Buffer): Exclude<SideState, 'missing' | 'not-stored' | 'read-error'> {
   if (bytes.byteLength > MERGE_INPUT_MAX_BYTES) {
     return 'too-large';
@@ -86,6 +101,32 @@ function classifyBytes(bytes: Buffer): Exclude<SideState, 'missing' | 'not-store
   } catch {
     return 'binary';
   }
+}
+
+/**
+ * A bounded, SAFE text preview of one side's bytes: valid UTF-8 text only,
+ * truncated to `SIDE_PREVIEW_MAX_CHARS` with an explicit marker. Binary,
+ * oversize or undecodable content yields `null` (the explicit unavailable
+ * state is carried by `SideState`), so the report never exposes unbounded or
+ * unsafe raw bytes.
+ */
+function safePreview(bytes: Buffer | null): string | null {
+  if (bytes === null) {
+    return null;
+  }
+  if (bytes.byteLength > MERGE_INPUT_MAX_BYTES || bytes.includes(0)) {
+    return null; // binary or oversize: unavailable
+  }
+  let text: string;
+  try {
+    text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+  } catch {
+    return null; // not valid UTF-8: unavailable
+  }
+  const excess = text.length - SIDE_PREVIEW_MAX_CHARS;
+  return excess > 0
+    ? `${text.slice(0, SIDE_PREVIEW_MAX_CHARS)}…[truncated ${String(excess)} chars]`
+    : text;
 }
 
 function parseIdentity(json: string | null): IdentityDoc | null {
@@ -127,6 +168,11 @@ export function buildConflictReport(
     .statement<{ root_path: string }>(`SELECT root_path FROM projects WHERE id = ?`)
     .get(proposal.project_id);
   const projectRoot = project?.root_path ?? '';
+  // F6-3 finding 1: guarded, bounded, verified-handle live reads. When the
+  // project root is unreachable (degenerate), the guard is null and every
+  // live side reports an explicit unavailable state — the read-only report
+  // never reads unverified bytes.
+  const guard: PathGuard | null = projectRoot !== '' ? createPathGuard(projectRoot) : null;
   const contentOptions = deps.privateDataDir ? { privateDataDir: deps.privateDataDir } : {};
   const mergeAvailable = gitMergeAvailable().available;
 
@@ -140,26 +186,55 @@ export function buildConflictReport(
     const proposedId = parseIdentity(op.proposedIdentity);
 
     // --- live side (current workspace bytes) ---------------------------
-    const absPath = join(projectRoot, op.relPath);
-    let live: SideReport = { digest: null, size: null, executable: null, state: 'missing' };
+    // F6-3 finding 1: the live side is captured through the guarded,
+    // bounded, verified-handle path (workspace guard + O_NOFOLLOW/O_NONBLOCK
+    // handle + pre-read bound + fail-closed on swaps/links/special files),
+    // never a raw join+existsSync+readFileSync. A guard refusal, special
+    // file, oversized target or resolve→capture race becomes an explicit
+    // unavailable state — never unverified bytes, never a block on a FIFO.
+    let live: SideReport = {
+      digest: null,
+      size: null,
+      executable: null,
+      state: 'missing',
+      preview: null,
+    };
     let liveBytes: Buffer | null = null;
-    if (existsSync(absPath)) {
-      try {
-        liveBytes = readFileSync(absPath);
-        const stat = statSync(absPath);
+    if (guard !== null) {
+      const capture = captureLiveFile(guard, op.relPath);
+      if (capture.status === 'ok') {
+        liveBytes = capture.bytes;
         live = {
-          digest: sha256Hex(liveBytes),
-          size: liveBytes.byteLength,
-          executable: (stat.mode & 0o111) !== 0,
-          state: classifyBytes(liveBytes),
+          digest: capture.digest,
+          size: capture.size,
+          executable: capture.executable,
+          state: classifyBytes(capture.bytes),
+          preview: safePreview(capture.bytes),
         };
-      } catch {
-        live = { digest: null, size: null, executable: null, state: 'read-error' };
+      } else if (capture.status === 'too-large') {
+        live = {
+          digest: null,
+          size: capture.size,
+          executable: null,
+          state: 'too-large',
+          preview: null,
+        };
+      } else if (capture.status === 'absent') {
+        live = { digest: null, size: null, executable: null, state: 'missing', preview: null };
+      } else {
+        // refused / identity-race / uncapturable: explicit unavailable state.
+        live = { digest: null, size: null, executable: null, state: 'read-error', preview: null };
       }
     }
 
     // --- base side (recorded preimage) ---------------------------------
-    let base: SideReport = { digest: null, size: null, executable: null, state: 'missing' };
+    let base: SideReport = {
+      digest: null,
+      size: null,
+      executable: null,
+      state: 'missing',
+      preview: null,
+    };
     if (baseId !== null) {
       const baseDigest = baseId.digest as string;
       if (live.digest !== null && live.digest === baseDigest && live.state === 'available') {
@@ -170,6 +245,7 @@ export function buildConflictReport(
           size: baseId.size ?? live.size,
           executable: baseId.executable ?? null,
           state: 'available',
+          preview: safePreview(liveBytes),
         };
       } else {
         try {
@@ -179,6 +255,7 @@ export function buildConflictReport(
             size: baseId.size ?? stored.byteLength,
             executable: baseId.executable ?? null,
             state: classifyBytes(stored),
+            preview: safePreview(stored),
           };
         } catch {
           base = {
@@ -186,13 +263,20 @@ export function buildConflictReport(
             size: baseId.size ?? null,
             executable: baseId.executable ?? null,
             state: 'not-stored',
+            preview: null,
           };
         }
       }
     }
 
     // --- proposed side (stored postimage) ------------------------------
-    let proposed: SideReport = { digest: null, size: null, executable: null, state: 'missing' };
+    let proposed: SideReport = {
+      digest: null,
+      size: null,
+      executable: null,
+      state: 'missing',
+      preview: null,
+    };
     if (proposedId !== null) {
       const proposedDigest = proposedId.digest as string;
       try {
@@ -202,6 +286,7 @@ export function buildConflictReport(
           size: proposedId.size ?? stored.byteLength,
           executable: proposedId.executable ?? null,
           state: classifyBytes(stored),
+          preview: safePreview(stored),
         };
       } catch {
         proposed = {
@@ -209,6 +294,7 @@ export function buildConflictReport(
           size: proposedId.size ?? null,
           executable: proposedId.executable ?? null,
           state: 'not-stored',
+          preview: null,
         };
       }
     }

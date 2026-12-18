@@ -50,9 +50,18 @@ import {
   recordOperationPaths,
 } from '../../src/server/workspace/operations.js';
 import { acquireReservation } from '../../src/server/workspace/reservations.js';
-import { storeProposedContent } from '../../src/server/workspace/content-store.js';
-import { buildConflictReport } from '../../src/server/workspace/conflict-report.js';
+import {
+  proposedContentDir,
+  storeProposedContent,
+} from '../../src/server/workspace/content-store.js';
+import {
+  buildConflictReport,
+  SIDE_PREVIEW_MAX_CHARS,
+} from '../../src/server/workspace/conflict-report.js';
 import { createResolutionProposal } from '../../src/server/runs/resolution.js';
+import { LIVE_READ_MAX_BYTES } from '../../src/server/workspace/safe-read.js';
+import { preflightProposal } from '../../src/server/workspace/preflight.js';
+import { listProposalOperations } from '../../src/server/proposals/store.js';
 import type { WorkspaceError } from '../../src/server/workspace/errors.js';
 
 let app: AppDatabase;
@@ -890,7 +899,11 @@ describe('createResolutionProposal — guards, fallbacks and history', () => {
     expect(countRows('f6_resolutions')).toBe(0);
   });
 
-  it('records an undefined before-identity when the live file is absent at resolution time', () => {
+  // F6-3 review finding 3: an absent live base is recorded as an EXPLICIT
+  // `{ kind: 'absent' }` identity (never undefined/null), so the fresh
+  // resolution proposal passes the F6-1 acceptance preflight's base check
+  // instead of being refused as `base-unrecorded` (preflight.ts:368).
+  it('records an explicit absent before-identity and passes the acceptance preflight when the live file is absent', () => {
     const seed = seedAwaitingAcceptance({ driftLive: '// drifted\n' });
     rmSync(seed.targetFile, { force: true }); // live file gone => liveBytes null
     const result = createResolutionProposal(
@@ -905,7 +918,7 @@ describe('createResolutionProposal — guards, fallbacks and history', () => {
       DEPS,
     );
     expect(result.kind).toBe('explicit-replace');
-    // The new intent's path row carries NO before-identity (live was absent).
+    // The new intent's path row carries an EXPLICIT absent before-identity.
     const before = app
       .statement<{ before_identity: string | null }>(
         `SELECT operation_paths.before_identity AS before_identity
@@ -916,9 +929,84 @@ describe('createResolutionProposal — guards, fallbacks and history', () => {
           WHERE proposal_operations.proposal_id = ?`,
       )
       .get(result.resolutionProposalId)!;
-    expect(before.before_identity).toBeNull();
+    expect(before.before_identity).toBe('{"kind":"absent"}');
     // Originals still untouched: the deleted live file was NOT recreated on disk.
     expect(existsSync(seed.targetFile)).toBe(false);
+    // THROUGH THE ACTUAL PREFLIGHT: the resolution proposal is no longer
+    // refused as base-unrecorded (the pre-fix null base was).
+    const run = getRun(app, seed.runId)!;
+    const preflight = preflightProposal(app, {
+      projectId: run.projectId,
+      rootPath: workspaceRoot,
+      operations: listProposalOperations(app, result.resolutionProposalId),
+      contentOptions: { privateDataDir: privateDir() },
+      now: DEPS.now,
+    });
+    const unrecorded = preflight.conflicts.filter(
+      (c) => c.relPath === 'src/x.ts' && c.kind === 'base-unrecorded',
+    );
+    expect(unrecorded).toHaveLength(0);
+  });
+
+  // F6-3 review finding 4: the resolved postimage IS a proposal-content
+  // store object, so its identity carries the `contentStore: true`
+  // provenance marker — the actual acceptance preflight then verifies the
+  // object (claim + existence + size + digest), so a missing or corrupted
+  // resolution object cannot pass preflight and authorize an apply intent.
+  it('marks the resolved postimage contentStore and the preflight verifies (and refuses) a missing object', () => {
+    const seed = seedAwaitingAcceptance({ driftLive: '// drifted\n' });
+    const result = createResolutionProposal(
+      app,
+      {
+        runId: seed.runId,
+        sourceProposalId: seed.proposalId,
+        actor: 'owner',
+        expectedRunVersion: seed.stateVersion,
+        resolutions: [{ relPath: 'src/x.ts', mode: 'replace', content: '// resolved bytes\n' }],
+      },
+      DEPS,
+    );
+    const after = app
+      .statement<{ after_identity: string | null }>(
+        `SELECT operation_paths.after_identity AS after_identity
+           FROM proposal_operations
+           JOIN operation_paths
+             ON operation_paths.operation_id = proposal_operations.operation_id
+            AND operation_paths.rel_path = proposal_operations.rel_path
+          WHERE proposal_operations.proposal_id = ?`,
+      )
+      .get(result.resolutionProposalId)!;
+    const afterIdentity = JSON.parse(after.after_identity ?? 'null') as {
+      digest: string;
+      contentStore?: boolean;
+    };
+    // The provenance marker is present (the publication path writes it too).
+    expect(afterIdentity.contentStore).toBe(true);
+
+    const run = getRun(app, seed.runId)!;
+    const input = {
+      projectId: run.projectId,
+      rootPath: workspaceRoot,
+      operations: listProposalOperations(app, result.resolutionProposalId),
+      contentOptions: { privateDataDir: privateDir() },
+      now: DEPS.now,
+    };
+    // Baseline: with the object present, preflight reports no missing-content.
+    const present = preflightProposal(app, input);
+    expect(
+      present.conflicts.filter((c) => c.relPath === 'src/x.ts' && c.kind === 'missing-content'),
+    ).toHaveLength(0);
+    // Remove the stored postimage object; the contentStore marker makes the
+    // preflight fail closed with missing-content (an unmarked identity would
+    // skip verification entirely and wrongly authorize the intent).
+    rmSync(join(proposedContentDir(app, { privateDataDir: privateDir() }), afterIdentity.digest), {
+      force: true,
+    });
+    const removed = preflightProposal(app, input);
+    const missing = removed.conflicts.filter(
+      (c) => c.relPath === 'src/x.ts' && c.kind === 'missing-content',
+    );
+    expect(missing).toHaveLength(1);
   });
 
   it('records expectedExecutable on an explicit replacement', () => {
@@ -1358,6 +1446,395 @@ describe('buildConflictReport — classification + identity fallbacks (coverage 
     const path = report.paths[0]!;
     expect(path.proposed.state).toBe('available');
     expect(path.proposed.size).toBe(Buffer.byteLength(proposed));
+    expect(path.proposed.executable).toBeNull();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// F6-3 review remediation (Codex request b1207384-0c0c-40af-893a-75570a71e21a
+// @ 245d5e0) — findings 1, 2, 5 and 6a. Each test drives ONE remediated
+// guarantee through the public command surface and asserts the fail-closed /
+// state / retention / bounded-exposure behaviour the reviewer required.
+// ---------------------------------------------------------------------------
+
+describe('F6-3 review remediation — findings 1, 2, 5, 6a', () => {
+  it('finding 2: transitions the run back to reviewing and bumps the decision version', () => {
+    const seed = seedAwaitingAcceptance({ driftLive: '// drifted live\n' });
+    const before = getRun(app, seed.runId)!;
+    expect(before.state).toBe('awaiting_acceptance');
+
+    const result = createResolutionProposal(
+      app,
+      {
+        runId: seed.runId,
+        sourceProposalId: seed.proposalId,
+        actor: 'owner',
+        expectedRunVersion: before.stateVersion,
+        resolutions: [{ relPath: seed.relPath, mode: 'replace', content: '// resolved\n' }],
+      },
+      DEPS,
+    );
+
+    const after = getRun(app, seed.runId)!;
+    // The fresh proposal requires verified review, and the reviewer dispatch is
+    // gated on `reviewing` — so the run MUST land back in review.
+    expect(after.state).toBe('reviewing');
+    expect(result.decisionVersionAfter).toBe(after.stateVersion);
+    expect(after.stateVersion).toBe(before.stateVersion + 1);
+    // The transition is recorded as a run.transitioned event (audit trail).
+    const events = app
+      .statement<{ payload: string }>(
+        `SELECT payload FROM events WHERE run_id = ? AND type = 'run.transitioned' ORDER BY seq`,
+      )
+      .all(seed.runId);
+    expect(events.length).toBeGreaterThan(0);
+    expect(JSON.stringify(events[events.length - 1]!.payload)).toContain('reviewing');
+    // The resolution proposal is a fresh, non-terminal proposal (still needs
+    // its own verified review + acceptance).
+    expect(proposalStatus(result.resolutionProposalId)).not.toBe('superseded');
+    expect(proposalStatus(result.resolutionProposalId)).not.toBe('accepted');
+    expect(proposalStatus(result.resolutionProposalId)).not.toBe('rejected');
+  });
+
+  it('finding 1: refuses resolution when the live target is not a regular file', () => {
+    const seed = seedAwaitingAcceptance();
+    // Swap the live file for a DIRECTORY: the guarded capture refuses it, so
+    // the resolution never reads unverified bytes and fails closed.
+    rmSync(seed.targetFile, { force: true });
+    mkdirSync(seed.targetFile, { recursive: true });
+    expectStatus(
+      () =>
+        createResolutionProposal(
+          app,
+          {
+            runId: seed.runId,
+            sourceProposalId: seed.proposalId,
+            actor: 'owner',
+            expectedRunVersion: seed.stateVersion,
+            resolutions: [{ relPath: seed.relPath, mode: 'replace', content: '// resolved\n' }],
+          },
+          DEPS,
+        ),
+      409,
+      'could not be safely captured',
+    );
+    // Fail-closed: no history row, the source proposal is NOT superseded.
+    expect(countRows('f6_resolutions')).toBe(0);
+    expect(proposalStatus(seed.proposalId)).not.toBe('superseded');
+  });
+
+  it('finding 1: refuses resolution when the live target exceeds the safe-read bound', () => {
+    const seed = seedAwaitingAcceptance();
+    // An oversized live target is refused BEFORE its bytes are read.
+    writeFileSync(seed.targetFile, Buffer.alloc(LIVE_READ_MAX_BYTES + 1, 'x'));
+    expectStatus(
+      () =>
+        createResolutionProposal(
+          app,
+          {
+            runId: seed.runId,
+            sourceProposalId: seed.proposalId,
+            actor: 'owner',
+            expectedRunVersion: seed.stateVersion,
+            resolutions: [{ relPath: seed.relPath, mode: 'replace', content: '// resolved\n' }],
+          },
+          DEPS,
+        ),
+      409,
+      'safe-read bound',
+    );
+    expect(countRows('f6_resolutions')).toBe(0);
+  });
+
+  it('finding 1: exposes an oversized live side as too-large without reading it', () => {
+    const seed = seedAwaitingAcceptance();
+    writeFileSync(seed.targetFile, Buffer.alloc(LIVE_READ_MAX_BYTES + 1, 'x'));
+    const report = buildConflictReport(
+      app,
+      { runId: seed.runId, sourceProposalId: seed.proposalId },
+      { privateDataDir: privateDir() },
+    );
+    const path = report.paths[0]!;
+    expect(path.live.state).toBe('too-large');
+    expect(path.live.size).toBe(LIVE_READ_MAX_BYTES + 1);
+    expect(path.live.preview).toBeNull();
+    expect(path.conflictClass).toBe('binary');
+  });
+
+  it('finding 5: retains unresolved source operations with their original identities', () => {
+    const base = 'shared base\n';
+    const proposed = 'shared proposed\n';
+    const { runId, revisionId } = seedExecutingRun();
+    const pathA = 'src/a.ts';
+    const pathB = 'src/b.ts';
+    const fileA = join(workspaceRoot, pathA);
+    const fileB = join(workspaceRoot, pathB);
+    mkdirSync(join(fileA, '..'), { recursive: true });
+    mkdirSync(join(fileB, '..'), { recursive: true });
+    writeFileSync(fileA, base, 'utf8');
+    writeFileSync(fileB, base, 'utf8');
+    const intent = recordOperationIntent(app, {
+      kind: 'file_edit',
+      runId,
+      projectId,
+      planRevisionId: revisionId,
+    });
+    recordOperationPaths(app, intent.id, [
+      {
+        relPath: pathA,
+        beforeIdentity: fileIdentity(base),
+        afterIdentity: fileIdentity(proposed),
+      },
+      {
+        relPath: pathB,
+        beforeIdentity: fileIdentity(base),
+        afterIdentity: fileIdentity(proposed),
+      },
+    ]);
+    submitRunProposal(app, runId, {}, DEPS);
+    transitionRun(
+      app,
+      runId,
+      {
+        to: 'awaiting_acceptance',
+        expectedStateVersion: getRun(app, runId)!.stateVersion,
+        reason: 'review approved',
+      },
+      DEPS,
+    );
+    acquireReservation(app, { projectId, runId }, { now: DEPS.now });
+    storeProposedContent(app, proposed, { privateDataDir: privateDir() });
+    storeProposedContent(app, base, { privateDataDir: privateDir() });
+    const proposalId = app
+      .statement<{ id: string }>(
+        'SELECT id FROM proposals WHERE run_id = ? ORDER BY rowid DESC LIMIT 1',
+      )
+      .get(runId)!.id;
+    const stateVersion = getRun(app, runId)!.stateVersion;
+
+    // Resolve ONLY path A; path B must be RETAINED with its original identity
+    // (the source proposal is superseded, so an unresolved path that vanishes
+    // would silently drop an operation from the current artifact).
+    const result = createResolutionProposal(
+      app,
+      {
+        runId,
+        sourceProposalId: proposalId,
+        actor: 'owner',
+        expectedRunVersion: stateVersion,
+        resolutions: [{ relPath: pathA, mode: 'replace', content: '// resolved a\n' }],
+      },
+      DEPS,
+    );
+
+    const retained = listProposalOperations(app, result.resolutionProposalId);
+    const retainedPaths = retained.map((op) => op.relPath).sort();
+    expect(retainedPaths).toEqual([pathA, pathB]);
+    const pathBRecord = retained.find((op) => op.relPath === pathB)!;
+    // The retained path carries the SOURCE's own recorded identity (unchanged).
+    expect(JSON.parse(pathBRecord.proposedIdentity!).digest).toBe(sha256Hex(proposed));
+    expect(JSON.parse(pathBRecord.baseIdentity!).digest).toBe(sha256Hex(base));
+    // The resolved path carries a FRESH identity (the resolved postimage).
+    const pathARecord = retained.find((op) => op.relPath === pathA)!;
+    expect(JSON.parse(pathARecord.proposedIdentity!).digest).toBe(sha256Hex('// resolved a\n'));
+  });
+
+  it('finding 6a: exposes a bounded truncated preview for an available side', () => {
+    const long = 'a'.repeat(SIDE_PREVIEW_MAX_CHARS + 500);
+    const seed = seedAwaitingAcceptance({ baseContent: long });
+    const report = buildConflictReport(
+      app,
+      { runId: seed.runId, sourceProposalId: seed.proposalId },
+      { privateDataDir: privateDir() },
+    );
+    const path = report.paths[0]!;
+    expect(path.live.state).toBe('available');
+    expect(path.live.preview).not.toBeNull();
+    expect(path.live.preview).toContain(`…[truncated 500 chars]`);
+    // The preview is bounded: at most the cap plus the explicit marker.
+    expect(path.live.preview!.length).toBeLessThanOrEqual(SIDE_PREVIEW_MAX_CHARS + 40);
+    // The unchanged base side is exposed through the live bytes, also bounded.
+    expect(path.base.preview).toContain(`…[truncated 500 chars]`);
+  });
+
+  it('finding 6a: withholds the preview (null) for unavailable sides', () => {
+    const seed = seedAwaitingAcceptance({
+      driftLive: '// drifted\n',
+      storeBase: true,
+      noStoreProposed: true,
+    });
+    const report = buildConflictReport(
+      app,
+      { runId: seed.runId, sourceProposalId: seed.proposalId },
+      { privateDataDir: privateDir() },
+    );
+    const path = report.paths[0]!;
+    // The proposed side is not-stored => its preview is withheld (null).
+    expect(path.proposed.state).toBe('not-stored');
+    expect(path.proposed.preview).toBeNull();
+  });
+
+  it('refuses a source proposal that carries no file paths to resolve', () => {
+    // An analysis-only proposal (empty patch) is legitimate, but resolving
+    // it is a typed refusal: there is no path to resolve. The guard fires
+    // BEFORE any side effect — no intent, no fresh proposal, no history row.
+    const { runId } = seedExecutingRun();
+    const emptyProposal = submitRunProposal(
+      app,
+      runId,
+      { analysisResult: { summary: 'analysis-only acceptance' } },
+      DEPS,
+    ).proposal;
+    transitionRun(
+      app,
+      runId,
+      {
+        to: 'awaiting_acceptance',
+        expectedStateVersion: getRun(app, runId)!.stateVersion,
+        reason: 'review approved',
+      },
+      DEPS,
+    );
+    acquireReservation(app, { projectId, runId }, { now: DEPS.now });
+    const historyBefore = countRows('f6_resolutions');
+    expectStatus(
+      () =>
+        createResolutionProposal(
+          app,
+          {
+            runId,
+            sourceProposalId: emptyProposal.id,
+            actor: 'owner',
+            expectedRunVersion: getRun(app, runId)!.stateVersion,
+            resolutions: [{ relPath: 'src/anything.ts', mode: 'replace', content: 'x' }],
+          },
+          DEPS,
+        ),
+      400,
+      'no file paths',
+    );
+    expect(countRows('f6_resolutions')).toBe(historyBefore);
+  });
+
+  it('retains unresolved operations whose base or proposed identity is null', () => {
+    // A new-file operation (no base preimage) and a delete operation (no
+    // postimage) carry a NULL identity on one side. Retention must carry them
+    // with that side ABSENT (undefined) — never a crash, never a fabricated
+    // identity — so the source's recorded shape is preserved verbatim into the
+    // fresh proposal.
+    const base = 'shared base\n';
+    const { runId, revisionId } = seedExecutingRun();
+    const pathA = 'src/a.ts';
+    const pathB = 'src/b.ts'; // new file: no base identity
+    const pathC = 'src/c.ts'; // delete: no proposed identity
+    for (const p of [pathA, pathB, pathC]) {
+      mkdirSync(join(workspaceRoot, p, '..'), { recursive: true });
+      writeFileSync(join(workspaceRoot, p), base, 'utf8');
+    }
+    const editIntent = recordOperationIntent(app, {
+      kind: 'file_edit',
+      runId,
+      projectId,
+      planRevisionId: revisionId,
+    });
+    recordOperationPaths(app, editIntent.id, [
+      {
+        relPath: pathA,
+        beforeIdentity: fileIdentity(base),
+        afterIdentity: fileIdentity('a proposed\n'),
+      },
+      {
+        relPath: pathB,
+        beforeIdentity: undefined,
+        afterIdentity: fileIdentity('b proposed\n'),
+      },
+    ]);
+    const deleteIntent = recordOperationIntent(app, {
+      kind: 'file_delete',
+      runId,
+      projectId,
+      planRevisionId: revisionId,
+    });
+    recordOperationPaths(app, deleteIntent.id, [
+      { relPath: pathC, beforeIdentity: fileIdentity(base), afterIdentity: undefined },
+    ]);
+    submitRunProposal(app, runId, {}, DEPS);
+    transitionRun(
+      app,
+      runId,
+      {
+        to: 'awaiting_acceptance',
+        expectedStateVersion: getRun(app, runId)!.stateVersion,
+        reason: 'review approved',
+      },
+      DEPS,
+    );
+    acquireReservation(app, { projectId, runId }, { now: DEPS.now });
+    const proposalId = app
+      .statement<{ id: string }>(
+        'SELECT id FROM proposals WHERE run_id = ? ORDER BY rowid DESC LIMIT 1',
+      )
+      .get(runId)!.id;
+    const stateVersion = getRun(app, runId)!.stateVersion;
+
+    // Resolve ONLY path A; path B (null base) and path C (null proposed) are
+    // retained with their absent side left ABSENT.
+    const result = createResolutionProposal(
+      app,
+      {
+        runId,
+        sourceProposalId: proposalId,
+        actor: 'owner',
+        expectedRunVersion: stateVersion,
+        resolutions: [{ relPath: pathA, mode: 'replace', content: '// resolved a\n' }],
+      },
+      DEPS,
+    );
+
+    const byPath = new Map(
+      listProposalOperations(app, result.resolutionProposalId).map((op) => [op.relPath, op]),
+    );
+    expect([...byPath.keys()].sort()).toEqual([pathA, pathB, pathC]);
+    // pathB (new file): base identity carried ABSENT, proposed preserved.
+    const b = byPath.get(pathB)!;
+    expect(b.baseIdentity).toBeNull();
+    expect(JSON.parse(b.proposedIdentity!).digest).toBe(sha256Hex('b proposed\n'));
+    // pathC (delete): proposed identity carried ABSENT, base preserved.
+    const c = byPath.get(pathC)!;
+    expect(c.proposedIdentity).toBeNull();
+    expect(JSON.parse(c.baseIdentity!).digest).toBe(sha256Hex(base));
+  });
+
+  it('exposes null size/executable for not-stored sides whose identity omits them', () => {
+    // A minimal but valid identity carries a digest WITHOUT size/executable.
+    // When the side's bytes are not stored, the bounded report exposes the
+    // missing facts as explicit nulls (the `?? null` guards) — never a crash
+    // and never a fabricated size.
+    const baseContent = '// original bytes\n';
+    const proposedContent = '// proposed bytes\n';
+    const seed = seedAwaitingAcceptance({
+      baseContent,
+      proposedContent,
+      driftLive: '// drifted live\n',
+      beforeIdentityOverride: { kind: 'file', digest: sha256Hex(baseContent) },
+      afterIdentityOverride: { kind: 'file', digest: sha256Hex(proposedContent) },
+      noStoreProposed: true,
+      // no storeBase: the base preimage is not stored either.
+    });
+    const report = buildConflictReport(
+      app,
+      { runId: seed.runId, sourceProposalId: seed.proposalId },
+      { privateDataDir: privateDir() },
+    );
+    const path = report.paths[0]!;
+    // Base side: live drifted, base bytes not stored => not-stored with the
+    // identity's missing size/executable exposed as explicit nulls.
+    expect(path.base.state).toBe('not-stored');
+    expect(path.base.size).toBeNull();
+    expect(path.base.executable).toBeNull();
+    // Proposed side: bytes not stored => not-stored with null size/executable.
+    expect(path.proposed.state).toBe('not-stored');
+    expect(path.proposed.size).toBeNull();
     expect(path.proposed.executable).toBeNull();
   });
 });

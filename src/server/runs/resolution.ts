@@ -21,11 +21,9 @@
  *   requires its own verified review + acceptance (F5 pipeline).
  */
 import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, readFileSync, statSync } from 'node:fs';
-import { join, resolve, sep } from 'node:path';
 import type { AppDatabase } from '../db/database.js';
 import { withWriteTransaction } from '../db/transaction.js';
-import { getRun } from './store.js';
+import { getRun, transitionRun } from './store.js';
 import { runNotFoundError, staleRunVersionError } from './errors.js';
 import {
   assembleProposal,
@@ -41,6 +39,8 @@ import {
 import { recordOperationIntent, recordOperationPaths } from '../workspace/operations.js';
 import { readStoredContent, storeProposedContent } from '../workspace/content-store.js';
 import { classifyConflict, gitMergeAvailable, mergeThreeWay } from '../workspace/text-merge.js';
+import { createPathGuard } from '../workspace/path-guard.js';
+import { captureLiveFile, LIVE_READ_MAX_BYTES } from '../workspace/safe-read.js';
 
 export type ResolutionMode = 'merge' | 'replace';
 
@@ -99,13 +99,6 @@ type IdentityDoc = { kind?: string; digest?: string; size?: number; executable?:
 
 function sha256Hex(bytes: Buffer): string {
   return createHash('sha256').update(bytes).digest('hex');
-}
-
-/** True when `child` is `parent` itself or resolves under it. */
-function isUnder(child: string, parent: string): boolean {
-  const resolvedParent = resolve(parent);
-  const rel = resolve(child).slice(resolvedParent.length);
-  return rel === '' || (rel.startsWith(sep) && !rel.slice(sep.length).startsWith('..'));
 }
 
 function parseIdentity(json: string | null): IdentityDoc | null {
@@ -175,6 +168,10 @@ export function createResolutionProposal(
       throw proposalConflictError(`project ${String(source.project_id)} not found`);
     }
     const projectRoot = project.root_path;
+    // F6-3 finding 1: the guarded, bounded, verified-handle live reads go
+    // through the F4.3a workspace path guard (containment + identity facts),
+    // never a raw join+readFileSync on user-supplied relative paths.
+    const guard = createPathGuard(projectRoot);
 
     // --- 4. source paths -----------------------------------------------
     const operations = listProposalOperations(app, input.sourceProposalId);
@@ -237,19 +234,32 @@ export function createResolutionProposal(
           `path ${resolution.relPath} is a structural operation (${entry.kind}) — it requires explicit re-proposal, not conflict resolution`,
         );
       }
-      const absPath = join(projectRoot, resolution.relPath);
-      if (!isUnder(absPath, projectRoot)) {
-        throw resolutionRefusedError(`path ${resolution.relPath} escapes the project root`);
+      // F6-3 finding 1: capture the LIVE identity (the resolution `before`)
+      // through the guarded, bounded, verified-handle path — never a raw
+      // join+existsSync+readFileSync on a user-supplied relative path. An
+      // escape, ancestor/final link swap, reparse point, hard link, special
+      // file (FIFO), protected path, case collision, oversized target or a
+      // resolve→capture race is a TYPED fail-closed refusal: the resolution
+      // never reads unverified bytes and never blocks on a special file.
+      const liveCapture = captureLiveFile(guard, resolution.relPath);
+      if (liveCapture.status === 'refused' || liveCapture.status === 'uncapturable') {
+        throw resolutionRefusedError(
+          `path ${resolution.relPath} could not be safely captured for resolution: ${liveCapture.reason}`,
+        );
       }
-
-      // Re-capture the LIVE identity (the resolution `before`).
-      let liveBytes: Buffer | null = null;
-      let liveExecutable = false;
-      if (existsSync(absPath)) {
-        liveBytes = readFileSync(absPath);
-        liveExecutable = (statSync(absPath).mode & 0o111) !== 0;
+      if (liveCapture.status === 'too-large') {
+        throw resolutionRefusedError(
+          `path ${resolution.relPath} live content is ${String(liveCapture.size)} bytes, above the ${String(LIVE_READ_MAX_BYTES)}-byte safe-read bound`,
+        );
       }
-      const liveDigest = liveBytes === null ? null : sha256Hex(liveBytes);
+      if (liveCapture.status === 'identity-race') {
+        throw resolutionRefusedError(
+          `path ${resolution.relPath} changed between guard resolution and capture (swap or removal) — fail closed`,
+        );
+      }
+      const liveBytes = liveCapture.status === 'ok' ? liveCapture.bytes : null;
+      const liveExecutable = liveCapture.status === 'ok' ? liveCapture.executable : false;
+      const liveDigest = liveCapture.status === 'ok' ? liveCapture.digest : null;
 
       // Base bytes: live when unchanged, else the stored preimage.
       const baseDigest = entry.baseId?.digest ?? null;
@@ -343,11 +353,28 @@ export function createResolutionProposal(
         size: stored.size,
         executable,
       });
+      // F6-3 review finding 3: an ABSENT live base is recorded as an
+      // EXPLICIT `{ kind: 'absent' }` identity, never `undefined`. A null
+      // base is rejected by the F6-1 acceptance preflight as
+      // `base-unrecorded` (preflight.ts:368), which would make every
+      // create-resolution / deleted-original resolution impossible to
+      // accept. The explicit absent marker preserves create semantics and
+      // satisfies the three-way preflight (base kind equality vs the
+      // captured live absent state).
+      //
+      // F6-3 review finding 4: the resolved postimage IS a proposal-content
+      // store object (storeProposedContent published it), so its identity
+      // carries the `contentStore: true` provenance marker — the SAME
+      // marker the publication path writes (tools.ts:849). Without it the
+      // F6-1 preflight content verification (preflight.ts:475) and the
+      // record-time presence fence (operations.ts assertContentBytesPresent)
+      // both scope OUT this identity, so a missing or corrupted resolution
+      // object could pass acceptance and authorize an apply intent.
       pathRecords.push({
         relPath: resolution.relPath,
         beforeIdentity:
           liveBytes === null
-            ? undefined
+            ? { kind: 'absent' }
             : {
                 kind: 'file',
                 digest: sha256Hex(liveBytes),
@@ -359,7 +386,36 @@ export function createResolutionProposal(
           digest: stored.digest,
           size: stored.size,
           executable,
+          contentStore: true,
         },
+      });
+    }
+
+    // --- 6b. Retain unresolved source operations (F6-3 finding 5) -------
+    // The source proposal is fully superseded, so EVERY source path not
+    // explicitly resolved above MUST be carried into the new proposal with
+    // its ORIGINAL recorded identity — otherwise those operations
+    // (unchanged edits AND structural delete/move) silently disappear from
+    // the current artifact and review scope. Retention preserves the
+    // complete operation set; only explicitly resolved paths receive fresh
+    // identities. The carried identities are the source's own recorded JSON
+    // (objects or strings, both accepted by recordOperationPaths); the
+    // record-time presence fence verifies any contentStore object still
+    // exists, so a carried path whose bytes are gone is a typed refusal
+    // rather than a silent drop.
+    for (const op of operations) {
+      if (seen.has(op.relPath)) {
+        continue; // explicitly resolved above — fresh identity recorded
+      }
+      // The source's recorded identities are stored as canonical JSON strings;
+      // carry them into the fresh proposal as the SAME objects (recordOperationPaths
+      // re-validates + re-stringifies). A null identity stays absent. The
+      // record-time presence fence re-verifies any contentStore object, so a
+      // carried path whose bytes are gone is a typed refusal, not a silent drop.
+      pathRecords.push({
+        relPath: op.relPath,
+        beforeIdentity: op.baseIdentity === null ? undefined : JSON.parse(op.baseIdentity),
+        afterIdentity: op.proposedIdentity === null ? undefined : JSON.parse(op.proposedIdentity),
       });
     }
 
@@ -402,6 +458,25 @@ export function createResolutionProposal(
     // --- 9. supersede the source (invalidates its acceptance) ----------
     transitionProposal(app, input.sourceProposalId, { to: 'superseded' }, { now: deps.now });
 
+    // --- 9b. Safe transition back to review (F6-3 finding 2) ------------
+    // The source proposal is superseded and a fresh immutable resolution
+    // proposal now exists. A fresh proposal requires verified review, and
+    // the service-owned reviewer dispatch is gated on the run being in
+    // `reviewing` (review/dispatch.ts). Transition the run back to review
+    // so the resolution→review→fresh-acceptance flow is reachable. This is
+    // an allowed awaiting_acceptance→reviewing edge (lifecycle.ts); any
+    // unexpected state rolls the whole transaction back (no side effects).
+    const reviewing = transitionRun(
+      app,
+      input.runId,
+      {
+        to: 'reviewing',
+        expectedStateVersion: run.stateVersion,
+        reason: `conflict resolution proposal ${proposal.id} submitted for review (source ${input.sourceProposalId} superseded)`,
+      },
+      { actor: input.actor ?? deps.actor ?? 'unknown', now: deps.now },
+    );
+
     // --- 10. INSERT-ONLY history row -----------------------------------
     const now = (deps.now?.() ?? new Date()).toISOString();
     app
@@ -432,7 +507,7 @@ export function createResolutionProposal(
       resolutionProposalDigest: proposal.proposalDigest,
       supersededProposalIds: [input.sourceProposalId],
       paths: pathResults,
-      decisionVersionAfter: run.stateVersion,
+      decisionVersionAfter: reviewing.stateVersion,
     };
   });
 }

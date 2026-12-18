@@ -1,7 +1,12 @@
 # F6-3 — Conflict and resolution proposals (task record)
 
-Dispatch: `af99e08cec474f65b0856331658820c8` (runs/f6/state/0004/attempt-1)
+Dispatch: `af99e08cec474f65b0856331658820c8` (runs/f6/state/0004/attempt-1); review-remediation dispatch `447a18a8eef3480ebe96a07a4b953678` (runs/f6/state/0004/attempt-2)
 Branch: `feat/f6-integration-recovery` · PR #25 · Base HEAD at dispatch: `2bdffa4f63855b06f4a07b8decb7bab0bb17df17`
+
+First review (request `b1207384-0c0c-40af-893a-75570a71e21a`, reviewer t20)
+returned REVIEW_FAILED with 6 P1 findings at `245d5e0bc0f263936cff28498a656b7e78171ce3`;
+this slice remediates them (see "Review remediation" below). Re-review
+request: `2ecbf2af-a766-4947-ad38-22d2abffaae6`.
 
 ## Scope (plan docs/first-deliverable-pack/f6-development-plan.md §F6-3)
 
@@ -128,13 +133,18 @@ mixed, actor, details_json, created_at)` + run index. Insert-only history.
 
 ## Implementation notes (reconciles the plan sketch above with the shipped code)
 
-- The resolution flow does NOT transition the run. It records a fresh
-  proposal (status `proposed`) via `assembleProposal` and supersedes the
-  source via `transitionProposal(source → superseded)`; the run stays in
-  `awaiting_acceptance` and the NEW proposal must pass its own F5 verified
-  review + acceptance (the plan's "fresh immutable proposal, verified
-  review and acceptance"). `decisionVersionAfter` reports the run's current
-  state version (optimistic-concurrency anchor).
+- The resolution flow transitions the run `awaiting_acceptance → reviewing`
+  (the F6-3 lifecycle edge, trigger "conflict resolution superseded the
+  proposal; a fresh one needs review") so the NEW proposal obtains its own
+  F5 verified review through the service-owned pipeline (`review/dispatch.ts`
+  is gated on `reviewing`). It records the fresh proposal (status `proposed`)
+  via `assembleProposal` and supersedes the source via
+  `transitionProposal(source → superseded)`; the NEW proposal must pass its
+  own F5 verified review + acceptance (the plan's "fresh immutable proposal,
+  verified review and acceptance"). `decisionVersionAfter` reports the
+  post-transition state version (optimistic-concurrency anchor). This
+  supersedes the original "does NOT transition" design note, which review
+  finding 2 correctly identified could never obtain fresh review.
 - A terminal source proposal (`accepted`/`rejected`/`superseded`) is a typed
   `proposalConflictError` (409) refused with NO side effects; supersession is
   therefore only ever applied to a live source.
@@ -146,62 +156,105 @@ mixed, actor, details_json, created_at)` + run index. Insert-only history.
   (`tests/integration/f6-3-resolution-merge-branch.test.ts`); classification
   and the content store stay real.
 
+## Review remediation (attempt-2, dispatch `447a18a8`)
+
+First review (request `b1207384-0c0c-40af-893a-75570a71e21a`, reviewer t20,
+at `245d5e0`) returned REVIEW_FAILED with 6 P1 findings. The reviewer
+independently ran the three F6-3 suites (81 passed) and reviewed the exact
+HEAD. All findings are resolved or explicitly re-scoped in this slice:
+
+| #   | Finding (abridged)                                                                                                                                                                                                                                                                     | Disposition                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| --- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| 1   | Live-path reads in `resolution.ts` / `conflict-report.ts` used bare `existsSync`/`readFileSync`/`statSync` — no workspace guard, size limit, special-file protection, or fail-closed swap handling; a symlinked path could read outside the project and a FIFO could block the server. | RESOLVED — new `src/server/workspace/safe-read.ts` (`captureLiveFile`): guard-resolves against the workspace root (refuses escapes, ancestor/final symlink, hardlink, reparse point, special file, protected path and case collision BEFORE any bytes), opens once with `O_RDONLY                                                                                                                                                                                                                                                                | O_NOFOLLOW`(+ POSIX`O_NONBLOCK`so a swapped-in FIFO cannot block the synchronous server), re-verifies identity via`fstat`(fail-closed`identity-race` on replace-by-rename/symlink swap), enforces an 8 MiB pre-read bound (`too-large`before reading), refuses non-regular files (directory/FIFO/char/block/socket), and closes the fd in`finally`(no leak). Both the`resolution.ts`live-base capture and the`conflict-report.ts` live/proposed reads route through it. Unit-tested (`tests/unit/safe-read.test.ts`: guard escape, directory target, final symlink/reparse, ELOOP substitution, oversized-before-read, identity-race, fd-leak) + integration (`finding 1`: a non-regular-file or oversized live target is refused fail-closed — 409, no history row, source proposal NOT superseded). |
+| 2   | Flow left the run in `awaiting_acceptance` while reviewer dispatch is gated on `reviewing` — the fresh proposal could never obtain verified review.                                                                                                                                    | RESOLVED — added the `awaiting_acceptance → reviewing` lifecycle edge; `createResolutionProposal` transitions the run to `reviewing` (with a `decisionVersionAfter` bump and a `run.transitioned` audit event) so the new proposal flows through the service-owned review pipeline. Integration (`finding 2`) proves the `reviewing` transition + decision-version bump and that the fresh proposal stays non-terminal (not superseded/accepted/rejected — still needs its own verified review + acceptance).                                    |
+| 3   | Absent live file recorded `undefined` base identity → F6-1 preflight refused the fresh proposal as `base-unrecorded`.                                                                                                                                                                  | RESOLVED — absent live base now records an explicit `{ kind: 'absent' }` identity. Tested THROUGH the actual `preflightProposal` (no `base-unrecorded` conflict) with originals untouched.                                                                                                                                                                                                                                                                                                                                                       |
+| 4   | Resolved postimage omitted `contentStore: true`, so a missing/corrupt resolution object could pass preflight and authorize intent.                                                                                                                                                     | RESOLVED — resolved postimage identity persists `contentStore: true`; the actual acceptance preflight verifies the object. Tested through `preflightProposal`: present → no `missing-content`; object removed → exactly one `missing-content` conflict (fail closed).                                                                                                                                                                                                                                                                            |
+| 5   | Resolving a subset of source paths silently dropped the unresolved operations from the superseded proposal.                                                                                                                                                                            | RESOLVED — every non-resolved source operation is retained with its original identities (absent base/proposed sides carried as ABSENT, never fabricated). Tested: multi-path retain with a null base (new file) + null proposed (delete) identity preserved verbatim.                                                                                                                                                                                                                                                                            |
+| 6a  | `SideReport` exposed only digest/size/state, not the base/current/proposed versions F6-3 requires.                                                                                                                                                                                     | RESOLVED — `SideReport` exposes bounded safe content previews (≤ 4096 chars, truncation-marked) with explicit `not-stored`/`binary`/`too-large`/`read-error` states. Tested (`finding-6a`): truncation + withheld preview for not-stored sides.                                                                                                                                                                                                                                                                                                  |
+| 6b  | No production callers / API routes / product presentation / CSRF / E2E.                                                                                                                                                                                                                | RE-SCOPED to F6-5 — §F6-3 requires presenting versions + merge/resolution behavior and does NOT include authenticated routes or UI; §F6-5 explicitly owns "authenticated, keyboard-accessible views of conflict and recovery status," "safe resolution," and "permission … denial." Building the authenticated HTTP surface + product UI + E2E in F6-3 would be the silent scope expansion the project guidance forbids. F6-3 delivers the consumed primitives (report + resolution) at ≥90% coverage; F6-5 wires them into the product surface. |
+
+Net: findings 1, 2, 3, 4, 5, 6a resolved with tests through the real
+preflight/apply and safe-read paths; 6b re-scoped to its owning slice with
+plan-section justification (not silently dropped or expanded).
+
 ## Verification results (actual)
 
 Commands (run from the worktree root `D:\DEV\ai-command-center-port\workflows\f6`):
 
 - `npx tsc --noEmit` → exit 0.
 - `npx eslint --max-warnings 0 <every changed/added source + test file>` → exit 0.
-- F6-3 suites: `npx vitest run tests/unit/f6-3-text-merge.test.ts
-tests/integration/f6-3-conflict-resolution.test.ts
-tests/integration/f6-3-resolution-merge-branch.test.ts` → **81 passed**.
-- Full suite + gate: `npm run test:coverage` → **125 files, 2599 passed |
-  9 skipped (2608), 0 failed**.
+- F6-3 suites (incl. the new `safe-read` unit suite): `npx vitest run
+tests/unit/f6-3-text-merge.test.ts tests/integration/f6-3-conflict-resolution.test.ts
+tests/integration/f6-3-resolution-merge-branch.test.ts tests/unit/safe-read.test.ts`
+  → **4 files, 108 passed**.
+- Full suite + gate: `npm run test:coverage` → **126 files, 2626 passed |
+  9 skipped (2635), 0 failed**.
 
 Per-module coverage (full-suite run, `coverage/coverage-summary.json`);
 gate target is ≥90% lines AND branches (and functions/statements) per
 first-party module:
 
-| Module                                       | Lines  | Branches       | Functions |
-| -------------------------------------------- | ------ | -------------- | --------- |
-| `src/server/workspace/text-merge.ts`         | 100%   | 97.87% (46/47) | 100%      |
-| `src/server/workspace/conflict-report.ts`    | 97.46% | 90.36% (75/83) | 100%      |
-| `src/server/runs/resolution.ts`              | 95.37% | 90.42% (85/94) | 100%      |
-| `src/server/db/migrations-f6-resolutions.ts` | 100%   | 100%           | 100%      |
+| Module                                       | Lines            | Branches        | Functions |
+| -------------------------------------------- | ---------------- | --------------- | --------- |
+| `src/server/workspace/text-merge.ts`         | 100% (53/53)     | 97.87% (46/47)  | 100%      |
+| `src/server/workspace/conflict-report.ts`    | 95.6% (87/91)    | 92.92% (92/99)  | 100%      |
+| `src/server/runs/resolution.ts`              | 96.42% (108/112) | 90.74% (98/108) | 100%      |
+| `src/server/workspace/safe-read.ts`          | 100% (31/31)     | 97.22% (35/36)  | 100%      |
+| `src/server/db/migrations-f6-resolutions.ts` | 100% (1/1)       | 100% (0/0)      | 100%      |
 
-All four F6-3 modules meet the ≥90% lines/branches per-module gate.
+All five F6-3 modules (including `safe-read.ts`, added during remediation)
+meet the ≥90% lines/branches per-module gate.
 
-Remaining uncovered branch paths in `resolution.ts` (lines 165, 181, 188,
-201, 243, 373, 393, 416×2 = 9 of 94) are DEFENSIVE guards unreachable
-through the public API with valid input, recorded here as the narrowly
-justified set (no gate exclusion is used or needed — the module still
-passes at 90.42%):
+Remaining uncovered branch arms are defensive / race / platform guards
+unreachable through the public API with valid input, recorded here as the
+narrowly justified set (no gate exclusion is used or needed — each module
+still passes ≥90% branches):
 
-- 165 `run === undefined`, 181 `project === undefined`, 201 `kindRow?.kind`
-  RHS — FK-constrained rows always exist for a resolved source proposal.
-- 188 `operations.length === 0` — an F6 proposal always carries ≥1 operation
-  path (reachable only from a hand-corrupted DB).
-- 243 `!isUnder(absPath, projectRoot)` — path-traversal guard; upstream
-  `recordOperationPaths` sanitizes relPath, so a valid proposal cannot carry
-  an escaping path.
-- 373/393 `source.plan_revision_id ?? undefined` RHS — F6 runs always freeze
-  a plan revision before `awaiting_acceptance`.
-- 416 `input.actor ?? deps.actor ?? 'unknown'` — `actor` is a required
-  `string` on `ResolutionInput`.
+- `resolution.ts` (98/108 = 90.74%): 151 `run === undefined` and 167
+  `project === undefined` (FK-constrained rows always exist); 196
+  `kindRow?.kind ?? 'file_edit'` RHS (operation rows always carry a kind);
+  255 `liveCapture.status === 'identity-race'` consumer branch (the race
+  detection itself is unit-covered in `safe-read.test.ts` lines 191/242/265;
+  this consumer arm needs a concurrent swap that cannot be deterministically
+  injected here); 432/452 `source.plan_revision_id ?? undefined` RHS (F6 runs
+  always freeze a plan revision); 477×2 / 494×2 `input.actor ?? deps.actor ??
+'unknown'` fallbacks (`actor` is a required `string` on `ResolutionInput`).
+- `conflict-report.ts` (92/99 = 92.92%): 114 `safePreview(bytes === null)`;
+  170 `project?.root_path ?? ''` RHS; 175/203 guard-null conditionals;
+  184 `kindRow?.kind ?? 'file_edit'` RHS; 280 `proposedId !== null`; 365
+  `run?.state ?? 'unknown'` / `deps.now?.() ?? new Date()` RHS.
+- `safe-read.ts` (35/36 = 97.22%): 111 `process.platform === 'win32' ? 0 :
+O_NONBLOCK` — the review/CI host is win32, so the POSIX `O_NONBLOCK` arm is
+  the uncovered one; it is reachable only on non-Windows platforms.
 
 The repo-wide `coverage:check` gate still reports **14 violations**, ALL
 pre-existing and UNRELATED to F6-3 (client LoginForm/RetentionPanel/RunsPanel,
 board-polling, commands/gate, db/transaction, progress-log/mutation-backend,
 provider/client, review/dispatch, review/retry-dispatch, routes/runs,
-runs/planner, worker/correction-handoff, workspace/snapshot). This matches
-the known-red `develop` coverage CI (vitest 5.1.2 upgrade, #26); no F6-3
-module appears in the violation list.
+runs/planner, worker/correction-handoff, workspace/snapshot). No F6-3 module
+appears in the violation list. Provenance (three points):
+
+1. `git diff --name-only origin/develop...HEAD` shows 13 of the 14 violators
+   are byte-identical to `develop`; only `src/server/routes/runs.ts` is
+   branch-modified (two F6 hunks: a 1-line import and the 75-line recovery/
+   acceptance route wiring at ~1825–1905).
+2. For `routes/runs.ts`, all 28 uncovered-branch lines (212–1730, 1961) are
+   pre-existing code; the F6-added region (~1825–1905) has ZERO uncovered
+   branches (verified against `coverage-final.json`).
+3. This branch does not touch `scripts/check-coverage.mjs`, `vitest.config.*`,
+   or `package.json`, so the coverage tooling is unchanged from `develop`.
+
+This matches the known-red `develop` coverage CI (vitest 5.1.2 upgrade, #26).
 
 ## Limits / carried forward
 
-- HTTP exposure of the report (authenticated route) belongs to F6-5
-  (recovery UI consumes this builder); the apply-intent 409 keeps its
-  reviewed F6-1 shape.
+- Product surface for conflict/resolution — authenticated HTTP routes, the
+  recovery UI, CSRF protection and the E2E proof — belongs to F6-5
+  ("authenticated, keyboard-accessible views of conflict and recovery
+  status" / "safe resolution" / "permission and stale action denial"), which
+  consumes this builder; F6-3 deliberately delivers only the consumed
+  primitives to avoid the silent scope expansion AGENTS.md forbids
+  (review finding 6b). The apply-intent 409 keeps its reviewed F6-1 shape.
 - `git merge-file` label cosmetics use staging file names; markers are a
   suggestion only and are never stored as a proposed postimage.
 - Base content for merges must already be in the private content store
