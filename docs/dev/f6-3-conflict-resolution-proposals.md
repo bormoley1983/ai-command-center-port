@@ -6,7 +6,13 @@ Branch: `feat/f6-integration-recovery` · PR #25 · Base HEAD at dispatch: `2bdf
 First review (request `b1207384-0c0c-40af-893a-75570a71e21a`, reviewer t20)
 returned REVIEW_FAILED with 6 P1 findings at `245d5e0bc0f263936cff28498a656b7e78171ce3`;
 this slice remediates them (see "Review remediation" below). Re-review
-request: `2ecbf2af-a766-4947-ad38-22d2abffaae6`.
+request `9bcb65fc-1e3a-49c2-ba9e-477dce04d112` (reviewer t20) at remediation
+HEAD `5e86ef7ff1dd9a1531e6bc1d5c0760e9e7265f2e` returned **REVIEW_FAILED with
+4 new P1 findings**: the prior transition / absent-identity / content-store
+improvements were acknowledged, but the full fresh-review flow, operation-kind
+preservation, bounded store-object reads and the safe-read growth bound remain
+open (see "Re-review results" below). F6-3 is NOT complete; a fresh bounded
+remediation slice is required.
 
 ## Scope (plan docs/first-deliverable-pack/f6-development-plan.md §F6-3)
 
@@ -161,7 +167,8 @@ mixed, actor, details_json, created_at)` + run index. Insert-only history.
 First review (request `b1207384-0c0c-40af-893a-75570a71e21a`, reviewer t20,
 at `245d5e0`) returned REVIEW_FAILED with 6 P1 findings. The reviewer
 independently ran the three F6-3 suites (81 passed) and reviewed the exact
-HEAD. All findings are resolved or explicitly re-scoped in this slice:
+HEAD. All findings are addressed or explicitly re-scoped in this slice (the
+re-review below found three addressed only partially and one remediation bug):
 
 | #   | Finding (abridged)                                                                                                                                                                                                                                                                     | Disposition                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
 | --- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
@@ -173,9 +180,36 @@ HEAD. All findings are resolved or explicitly re-scoped in this slice:
 | 6a  | `SideReport` exposed only digest/size/state, not the base/current/proposed versions F6-3 requires.                                                                                                                                                                                     | RESOLVED — `SideReport` exposes bounded safe content previews (≤ 4096 chars, truncation-marked) with explicit `not-stored`/`binary`/`too-large`/`read-error` states. Tested (`finding-6a`): truncation + withheld preview for not-stored sides.                                                                                                                                                                                                                                                                                                  |
 | 6b  | No production callers / API routes / product presentation / CSRF / E2E.                                                                                                                                                                                                                | RE-SCOPED to F6-5 — §F6-3 requires presenting versions + merge/resolution behavior and does NOT include authenticated routes or UI; §F6-5 explicitly owns "authenticated, keyboard-accessible views of conflict and recovery status," "safe resolution," and "permission … denial." Building the authenticated HTTP surface + product UI + E2E in F6-3 would be the silent scope expansion the project guidance forbids. F6-3 delivers the consumed primitives (report + resolution) at ≥90% coverage; F6-5 wires them into the product surface. |
 
-Net: findings 1, 2, 3, 4, 5, 6a resolved with tests through the real
-preflight/apply and safe-read paths; 6b re-scoped to its owning slice with
-plan-section justification (not silently dropped or expanded).
+Net (as attempted): findings 1, 2, 3, 4, 5, 6a addressed with tests through
+the real preflight/apply and safe-read paths; 6b re-scoped to its owning slice
+with plan-section justification (not silently dropped or expanded). The
+re-review (request `9bcb65fc`, HEAD `5e86ef7`) returned REVIEW_FAILED —
+findings 1, 3 and 5 are addressed only at the live-path / identity level
+(the deeper store-object, base-byte-publication and operation-kind
+requirements remain open as new findings N3, N1, N2), and the safe-read
+remediation itself has a growth-bound bug (N4). See "Re-review results".
+
+## Re-review results (attempt-2, request `9bcb65fc-1e3a-49c2-ba9e-477dce04d112`)
+
+Reviewer t20 reviewed exact HEAD `5e86ef7ff1dd9a1531e6bc1d5c0760e9e7265f2e`
+(diff vs `245d5e0`), independently ran the four F6-3 suites (108 passed), and
+returned **REVIEW_FAILED with 4 P1 findings** (receipt
+`F6-mailbox/9bcb65fc-…-d112.json`, journaled `receipt_verified`; reviewer noted
+HEAD was two local commits ahead of the remote-tracking branch — expected, the
+F6-3 commits are unpushed). All four are OPEN and require a fresh bounded
+remediation slice:
+
+| #   | Location                                               | Finding (abridged — full text in the receipt)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| --- | ------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| N1  | `resolution.ts:238-269,357-381`; `dispatch.ts:529-564` | The new base identity records the captured live digest but never **stores** the captured live bytes. On central drift the digest has no proposal-content object, so service-owned reviewer dispatch (which requires + verifies the exact base object) transitions the proposal to `reviewing` but it can never obtain a verified review. Publish + durably reference the captured base bytes before assembling the proposal; test actual dispatch through fresh verified approval + acceptance with previously-unstored drifted live content. (Deepens original finding 3.)                                                                           |
+| N2  | `resolution.ts:396-454`                                | Carrying unresolved path identities into one new `file_edit` intent changes every retained operation kind and collapses grouping — a carried delete/move becomes `file_edit`; create/delete/move source semantics and paired paths are lost. The test checks only identity JSON and misses that the operation itself changed. Retain original operation kinds + grouping (or refuse partial resolution when not representable); test reviewer/apply semantics for mixed edit/create/delete/move. (Deepens original finding 5.)                                                                                                                        |
+| N3  | `resolution.ts:265-286`; `conflict-report.ts:250-288`  | Base and proposed **store** objects still use `readStoredContent`, which joins an unvalidated digest and calls unbounded pathname `readFileSync`. Corrupt/adversarial store objects can follow symlinks, block on special files, load without limit, or return bytes that do not match the advertised digest; those bytes may appear in previews or be used as merge input. Route through the existing bounded verified content-object reader, validate digest syntax, verify digest/size before exposing or merging; add corruption/link/oversized/special-file tests. (Deepens original finding 1 — the store-object path, not just the live path.) |
+| N4  | `safe-read.ts:126-145`                                 | The `fstat` size check before `readFileSync(fd)` does not bound the read if another process grows the already-open file after `fstat` (`readFileSync` consumes to EOF). The capture can exceed the stated 8 MiB limit and return the size from an earlier snapshot rather than the bytes actually hashed. Read at most `maxBytes`+sentinel through the verified descriptor, refuse growth / inconsistent size+metadata; add a deterministic growth-during-read regression. (Bug in the original finding 1 remediation.)                                                                                                                               |
+
+The verification evidence below was accurate for the code state reviewed at
+`5e86ef7`; it does **not** imply the four findings are resolved. Outcome for
+this slice = `review_remediation` (4 open P1 findings, empty dispositions per
+protocol).
 
 ## Verification results (actual)
 
@@ -248,6 +282,12 @@ This matches the known-red `develop` coverage CI (vitest 5.1.2 upgrade, #26).
 
 ## Limits / carried forward
 
+- **F6-3 is NOT complete.** The attempt-2 re-review (`9bcb65fc`, HEAD `5e86ef7`)
+  returned 4 open P1 findings (N1–N4 above): base-byte publication so reviewer
+  dispatch can verify the base, operation-kind/grouping preservation on partial
+  resolution, bounded verified reads for store objects, and the safe-read
+  growth bound. A fresh bounded remediation slice must resolve all four before
+  F6-3 can be marked reviewed-accepted.
 - Product surface for conflict/resolution — authenticated HTTP routes, the
   recovery UI, CSRF protection and the E2E proof — belongs to F6-5
   ("authenticated, keyboard-accessible views of conflict and recovery
