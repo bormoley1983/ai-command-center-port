@@ -3,7 +3,7 @@ import { defineConfig } from '@playwright/test';
 export default defineConfig({
   testDir: './tests/ui',
   testMatch: '**/*.browser.ts',
-  outputDir: '.agent-work/ui-baseline',
+  outputDir: process.env.UI_CAPTURE_DIR ?? '.agent-work/ui-baseline',
   workers: 1,
   reporter: 'line',
   use: {

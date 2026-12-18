@@ -59,11 +59,53 @@ const metrics: MetricsProjection = {
     tokens: { prompt: unknown, completion: unknown, total: unknown },
   },
 };
+const populatedMetrics: MetricsProjection = {
+  global: { ...metrics.global, runCount: 1, elapsedMs: 9000, activeMs: 5000, partialRunCount: 1 },
+  projects: [
+    {
+      ...metrics.global,
+      projectId: '1',
+      runCount: 1,
+      elapsedMs: 9000,
+      activeMs: 5000,
+      partialRunCount: 1,
+    },
+  ],
+  tasks: [
+    {
+      runId: '21',
+      projectId: '1',
+      time: { elapsedMs: 9000, activeMs: 5000, partial: true },
+      counts: metrics.global.counts,
+      costs: {
+        currencies: [
+          { currency: 'EUR', total: 0.32, knownCount: 1, unknownCount: 0 },
+          { currency: 'USD', total: null, knownCount: 0, unknownCount: 1 },
+        ],
+        knownCount: 1,
+        unknownCount: 1,
+      },
+      tokens: metrics.global.tokens,
+    },
+  ],
+};
+
+const strictAccessibility = process.env.UI_STRICT_AXE === '1';
 
 for (const width of [1440, 768, 390, 320]) {
   test(`current UI at ${width} CSS px`, async ({ page, baseURL }, info) => {
     let session = 'no_account';
+    let sessionUnavailable = false;
+    let releaseSession = (): void => {};
+    const sessionReady = new Promise<void>((resolve) => {
+      releaseSession = resolve;
+    });
+    let releaseRunDetail = (): void => {};
+    const runDetailReady = new Promise<void>((resolve) => {
+      releaseRunDetail = resolve;
+    });
     let populated = false;
+    let showMetricsRecords = false;
     const unexpected: string[] = [];
     const findings: Record<string, unknown> = {};
     await page.setViewportSize({ width, height: 900 });
@@ -78,6 +120,16 @@ for (const width of [1440, 768, 390, 320]) {
       if (!url.pathname.startsWith('/api/')) {
         await route.continue();
         return;
+      }
+      if (url.pathname === '/api/v1/session') {
+        await sessionReady;
+        if (sessionUnavailable) {
+          await route.fulfill({ status: 503, json: {} });
+          return;
+        }
+      }
+      if (url.pathname === '/api/v1/runs/21') {
+        await runDetailReady;
       }
       const responses: Record<string, unknown> = {
         '/api/v1/session': { status: session, username: 'operator' },
@@ -100,7 +152,7 @@ for (const width of [1440, 768, 390, 320]) {
           retention: { projectId: 1, retentionMode: 'retain', revision: 1 },
         },
         '/api/v1/retention/cleanup-intents': { intents: [] },
-        '/api/v1/metrics/projection': metrics,
+        '/api/v1/metrics/projection': showMetricsRecords ? populatedMetrics : metrics,
         '/api/v1/metrics/flow-issues': { issues: [] },
       };
       if (request.method() !== 'GET' || !(url.pathname in responses)) {
@@ -113,6 +165,9 @@ for (const width of [1440, 768, 390, 320]) {
 
     async function capture(name: string, hook: string): Promise<void> {
       await expect(page.getByTestId(hook)).toBeVisible();
+      await page.evaluate(async () => {
+        await document.fonts.ready;
+      });
       const screenshot = await page.screenshot({
         path: info.outputPath(`${name}.png`),
         animations: 'disabled',
@@ -122,20 +177,39 @@ for (const width of [1440, 768, 390, 320]) {
       const { violations } = await new AxeBuilder({ page })
         .withTags(['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22aa'])
         .analyze();
+      const overflow = await page.evaluate(() => document.documentElement.scrollWidth - innerWidth);
       findings[name] = {
-        overflow: await page.evaluate(() => document.documentElement.scrollWidth - innerWidth),
+        overflow,
         violations: violations.map(({ id, impact, nodes }) => ({
           id,
           impact,
           targets: nodes.map((node) => node.target),
         })),
       };
+      expect.soft(overflow, `${name} document overflow at ${width}px`).toBeLessThanOrEqual(0);
+      if (strictAccessibility) {
+        expect.soft(findings[name], `${name} accessibility at ${width}px`).toMatchObject({
+          violations: [],
+        });
+      }
       await info.attach(name, { body: screenshot, contentType: 'image/png' });
     }
 
     await page.goto('/');
+    try {
+      await capture('session-loading', 'session-checking');
+    } finally {
+      releaseSession();
+    }
     await capture('first-run', 'first-run-panel');
+    sessionUnavailable = true;
+    await page.reload();
+    await capture('session-unavailable', 'session-error');
+    sessionUnavailable = false;
     session = 'anonymous';
+    await page.getByTestId('retry-button').focus();
+    await page.getByTestId('retry-button').press('Enter');
+    await expect(page.getByTestId('login-form')).toBeVisible();
     await page.reload();
     await capture('login', 'login-form');
     session = 'authenticated';
@@ -148,11 +222,20 @@ for (const width of [1440, 768, 390, 320]) {
     await expect(page.getByTestId('retention-mode')).toBeVisible();
     await capture('board-with-retention', 'card-11');
     await page.getByTestId('card-11').click();
-    await capture('card', 'run-21');
-    await page.getByTestId('run-21').click();
+    try {
+      await capture('card', 'run-21');
+    } finally {
+      releaseRunDetail();
+    }
     await capture('run', 'run-detail');
     await page.getByTestId('view-metrics').click();
     await capture('metrics', 'metrics-empty');
+    if (strictAccessibility) {
+      await page.getByTestId('view-board').click();
+      showMetricsRecords = true;
+      await page.getByTestId('view-metrics').click();
+      await capture('metrics-populated', 'metrics-task-row');
+    }
     await writeFile(info.outputPath('accessibility.json'), JSON.stringify(findings, null, 2));
     await info.attach('accessibility-and-reflow', {
       body: JSON.stringify(findings, null, 2),

@@ -44,18 +44,6 @@ jobs:
         # F1 review finding 3: exercise sign-in through the real Vite proxy.
         run: npm run test:e2e:dev
 
-      - name: Capture UI baseline and accessibility findings
-        run: npm run test:ui
-
-      - name: Upload UI baseline
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: ui-baseline-chromium-ubuntu
-          path: .agent-work/ui-baseline/
-          include-hidden-files: true
-          retention-days: 14
-
       - name: Upload browser smoke artifacts
         uses: actions/upload-artifact@v4
         if: failure()
@@ -63,3 +51,45 @@ jobs:
           name: playwright-report-dev-ubuntu
           path: playwright-report/
           retention-days: 7
+
+  ui-visual:
+    name: UI capture repeatability
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    container:
+      # Playwright 1.65.2 Noble, including its Chromium build and font packages.
+      image: mcr.microsoft.com/playwright:v1.65.2-noble@sha256:d25b33f3d4d72b7cdc149823ebe8ced8df5d9cd2ceb543cfc92e1bfac071d2e5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: '.nvmrc'
+          cache: 'npm'
+      - run: npm ci
+      - name: Capture the pre-styling UI and axe findings
+        run: npm run test:ui
+      - name: Verify zero screenshot differences across consecutive captures
+        shell: bash
+        run: |
+          UI_CAPTURE_DIR=.agent-work/ui-repeat npm run test:ui
+          (
+            cd .agent-work/ui-baseline
+            find . -name '*.png' -print0 | sort -z | xargs -0 -r sha256sum
+          ) > .agent-work/ui-baseline.sha256
+          (
+            cd .agent-work/ui-repeat
+            find . -name '*.png' -print0 | sort -z | xargs -0 -r sha256sum
+          ) > .agent-work/ui-repeat.sha256
+          test -s .agent-work/ui-baseline.sha256
+          diff -u .agent-work/ui-baseline.sha256 .agent-work/ui-repeat.sha256
+      - name: Upload UI captures and axe results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ui-baseline-chromium-ubuntu
+          path: |
+            .agent-work/ui-baseline/
+            .agent-work/ui-repeat/
+            .agent-work/ui-*.sha256
+          include-hidden-files: true
+          retention-days: 14
