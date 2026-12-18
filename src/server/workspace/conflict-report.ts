@@ -19,7 +19,7 @@ import type { AppDatabase } from '../db/database.js';
 import { getRun } from '../runs/store.js';
 import { listProposalOperations } from '../proposals/store.js';
 import { resolutionNotFoundError } from '../proposals/errors.js';
-import { readStoredContent } from './content-store.js';
+import { readVerifiedStoredContent } from './content-store.js';
 import { MERGE_INPUT_MAX_BYTES, gitMergeAvailable } from './text-merge.js';
 import { createPathGuard, type PathGuard } from './path-guard.js';
 import { captureLiveFile } from './safe-read.js';
@@ -249,7 +249,7 @@ export function buildConflictReport(
         };
       } else {
         try {
-          const stored = readStoredContent(app, baseDigest, contentOptions);
+          const stored = readVerifiedStoredContent(app, baseDigest, contentOptions);
           base = {
             digest: baseDigest,
             size: baseId.size ?? stored.byteLength,
@@ -280,7 +280,7 @@ export function buildConflictReport(
     if (proposedId !== null) {
       const proposedDigest = proposedId.digest as string;
       try {
-        const stored = readStoredContent(app, proposedDigest, contentOptions);
+        const stored = readVerifiedStoredContent(app, proposedDigest, contentOptions);
         proposed = {
           digest: proposedDigest,
           size: proposedId.size ?? stored.byteLength,

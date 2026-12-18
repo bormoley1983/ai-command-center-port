@@ -52,7 +52,9 @@ import {
 import { acquireReservation } from '../../src/server/workspace/reservations.js';
 import {
   proposedContentDir,
+  readVerifiedStoredContent,
   storeProposedContent,
+  DEFAULT_CONTENT_MAX_BYTES,
 } from '../../src/server/workspace/content-store.js';
 import {
   buildConflictReport,
@@ -466,6 +468,165 @@ describe('createResolutionProposal — fresh immutable proposals, originals pres
     );
     // ORIGINALS NEVER MODIFIED: the workspace file still holds the drifted bytes.
     expect(readFileSync(seed.targetFile, 'utf8')).toBe(drifted);
+  });
+
+  it('N1: publishes the captured base so the fresh proposal is dispatch-verifiable', () => {
+    // Finding 2 (deepened): the review dispatch delivers and verifies the BASE
+    // side FROM the content store. When the live base has drifted and its bytes
+    // were never published, a base identity referencing an unpublished digest
+    // would make the fresh proposal unreachable for verified review. The
+    // resolution must PUBLISH the captured (live) base bytes so the base side
+    // resolves to a real, digest-verified store object (the exact precondition
+    // the dispatch base-side read requires).
+    const drifted = '// drifted bytes\nexport const value = 999;\n';
+    const seed = seedAwaitingAcceptance({ driftLive: drifted });
+    const result = createResolutionProposal(
+      app,
+      {
+        runId: seed.runId,
+        sourceProposalId: seed.proposalId,
+        actor: 'owner',
+        expectedRunVersion: seed.stateVersion,
+        resolutions: [{ relPath: 'src/x.ts', mode: 'replace', content: '// resolved bytes\n' }],
+      },
+      DEPS,
+    );
+    const resolved = listProposalOperations(app, result.resolutionProposalId).find(
+      (op) => op.relPath === 'src/x.ts',
+    )!;
+    const baseId = JSON.parse(resolved.baseIdentity!) as {
+      kind: string;
+      digest: string;
+      size: number;
+      contentStore?: boolean;
+    };
+    // The base identity is the CAPTURED (drifted) live bytes, marked as a store
+    // object — not the stale source base and never an unpublished digest.
+    expect(baseId.kind).toBe('file');
+    expect(baseId.contentStore).toBe(true);
+    expect(baseId.digest).toBe(sha256Hex(drifted));
+    expect(baseId.size).toBe(Buffer.byteLength(drifted));
+    // The base object EXISTS in the private store and its bytes hash to the
+    // recorded digest: readVerifiedStoredContent (the verified, bounded reader)
+    // returns them, proving the base side is dispatch-verifiable.
+    const storedBytes = readVerifiedStoredContent(app, baseId.digest, {
+      privateDataDir: privateDir(),
+    });
+    expect(storedBytes.toString('utf8')).toBe(drifted);
+    // ORIGINALS STILL UNTOUCHED: publishing the base never writes the workspace.
+    expect(readFileSync(seed.targetFile, 'utf8')).toBe(drifted);
+  });
+
+  it('N2: retains unresolved operations with their original kind and grouping', () => {
+    // Finding 5 (deepened): the source proposal is fully superseded, so EVERY
+    // unresolved source operation must be carried into the fresh proposal with
+    // its ORIGINAL operation kind + grouping. A retained delete stays a delete
+    // (it must NOT collapse into the resolution's file_edit), and a multi-path
+    // edit stays grouped under ONE retained operation.
+    const base = 'shared base\n';
+    const { runId, revisionId } = seedExecutingRun();
+    const pathA = 'src/a.ts'; // resolved
+    const pathB = 'src/b.ts'; // retained, grouped with pathC
+    const pathC = 'src/c.ts'; // retained, grouped with pathB
+    const pathD = 'src/d.ts'; // retained delete (kind must survive)
+    for (const p of [pathA, pathB, pathC, pathD]) {
+      mkdirSync(join(workspaceRoot, p, '..'), { recursive: true });
+      writeFileSync(join(workspaceRoot, p), base, 'utf8');
+    }
+    const editIntent = recordOperationIntent(app, {
+      kind: 'file_edit',
+      runId,
+      projectId,
+      planRevisionId: revisionId,
+    });
+    recordOperationPaths(app, editIntent.id, [
+      {
+        relPath: pathA,
+        beforeIdentity: fileIdentity(base),
+        afterIdentity: fileIdentity('a proposed\n'),
+      },
+      {
+        relPath: pathB,
+        beforeIdentity: fileIdentity(base),
+        afterIdentity: fileIdentity('b proposed\n'),
+      },
+      {
+        relPath: pathC,
+        beforeIdentity: fileIdentity(base),
+        afterIdentity: fileIdentity('c proposed\n'),
+      },
+    ]);
+    const deleteIntent = recordOperationIntent(app, {
+      kind: 'file_delete',
+      runId,
+      projectId,
+      planRevisionId: revisionId,
+    });
+    recordOperationPaths(app, deleteIntent.id, [
+      { relPath: pathD, beforeIdentity: fileIdentity(base), afterIdentity: undefined },
+    ]);
+    submitRunProposal(app, runId, {}, DEPS);
+    transitionRun(
+      app,
+      runId,
+      {
+        to: 'awaiting_acceptance',
+        expectedStateVersion: getRun(app, runId)!.stateVersion,
+        reason: 'review approved',
+      },
+      DEPS,
+    );
+    acquireReservation(app, { projectId, runId }, { now: DEPS.now });
+    const proposalId = app
+      .statement<{ id: string }>(
+        'SELECT id FROM proposals WHERE run_id = ? ORDER BY rowid DESC LIMIT 1',
+      )
+      .get(runId)!.id;
+    const stateVersion = getRun(app, runId)!.stateVersion;
+
+    // Resolve ONLY path A. pathB + pathC stay grouped under their source edit
+    // operation; pathD stays a delete.
+    const result = createResolutionProposal(
+      app,
+      {
+        runId,
+        sourceProposalId: proposalId,
+        actor: 'owner',
+        expectedRunVersion: stateVersion,
+        resolutions: [{ relPath: pathA, mode: 'replace', content: '// resolved a\n' }],
+      },
+      DEPS,
+    );
+
+    const retained = listProposalOperations(app, result.resolutionProposalId);
+    const byPath = new Map(retained.map((op) => [op.relPath, op]));
+    expect([...byPath.keys()].sort()).toEqual([pathA, pathB, pathC, pathD].sort());
+    const kindByPath = new Map<string, string>();
+    for (const op of retained) {
+      const row = app
+        .statement<{ kind: string }>('SELECT kind FROM operations WHERE id = ?')
+        .get(op.operationId)!;
+      kindByPath.set(op.relPath, row.kind);
+    }
+    // The resolved path carries the fresh resolution identity.
+    expect(JSON.parse(byPath.get(pathA)!.proposedIdentity!).digest).toBe(
+      sha256Hex('// resolved a\n'),
+    );
+    // pathB + pathC are retained TOGETHER (same source operation => the same
+    // fresh operation id, distinct from the resolution intent) with their
+    // original proposed identities.
+    expect(byPath.get(pathB)!.operationId).toBe(byPath.get(pathC)!.operationId);
+    expect(byPath.get(pathB)!.operationId).not.toBe(byPath.get(pathA)!.operationId);
+    expect(JSON.parse(byPath.get(pathB)!.proposedIdentity!).digest).toBe(sha256Hex('b proposed\n'));
+    expect(JSON.parse(byPath.get(pathC)!.proposedIdentity!).digest).toBe(sha256Hex('c proposed\n'));
+    // KINDS are preserved: the retained edit stays file_edit; the retained
+    // delete stays file_delete (it did NOT collapse into file_edit).
+    expect(kindByPath.get(pathB)).toBe('file_edit');
+    expect(kindByPath.get(pathC)).toBe('file_edit');
+    expect(kindByPath.get(pathD)).toBe('file_delete');
+    // The delete's absent postimage is carried ABSENT (never fabricated).
+    expect(byPath.get(pathD)!.proposedIdentity).toBeNull();
+    expect(JSON.parse(byPath.get(pathD)!.baseIdentity!).digest).toBe(sha256Hex(base));
   });
 
   it('clean auto-merge after drift with a stored base produces a merged proposal', () => {
@@ -1836,5 +1997,56 @@ describe('F6-3 review remediation — findings 1, 2, 5, 6a', () => {
     expect(path.proposed.state).toBe('not-stored');
     expect(path.proposed.size).toBeNull();
     expect(path.proposed.executable).toBeNull();
+  });
+});
+
+describe('readVerifiedStoredContent — verified bounded reads (F6-3 N3)', () => {
+  // Finding 1 (deepened): the bytes a conflict report EXPOSES (preview) or a
+  // merge FEDS are read through readVerifiedStoredContent — a bounded reader
+  // that verifies the delivered bytes hash to the recorded digest and REFUSES
+  // oversized / corrupted / linked objects instead of leaking them. These tests
+  // exercise the verified reader's fail-closed branches directly.
+  it('returns the stored bytes when the object matches its digest', () => {
+    const content = '// verified bytes\n';
+    const stored = storeProposedContent(app, content, { privateDataDir: privateDir() });
+    const bytes = readVerifiedStoredContent(app, stored.digest, {
+      privateDataDir: privateDir(),
+    });
+    expect(bytes.toString('utf8')).toBe(content);
+  });
+
+  it('REFUSES an oversized stored object instead of returning a truncated prefix', () => {
+    const content = 'x'.repeat(2048);
+    const stored = storeProposedContent(app, content, { privateDataDir: privateDir() });
+    // A bound below the object size must REFUSE (never return a prefix that
+    // would be mistaken for the whole object).
+    expect(() =>
+      readVerifiedStoredContent(app, stored.digest, { privateDataDir: privateDir() }, 1024),
+    ).toThrow(/exceeds the 1024-byte verified-read bound/);
+  });
+
+  it('REFUSES a corrupted object whose bytes no longer hash to the recorded digest', () => {
+    const content = '// original stored bytes\n';
+    const stored = storeProposedContent(app, content, { privateDataDir: privateDir() });
+    // Corrupt the store object in place (same digest path, different bytes):
+    // the delivered bytes must fail the digest verification, not be exposed.
+    const objectPath = join(
+      proposedContentDir(app, { privateDataDir: privateDir() }),
+      stored.digest,
+    );
+    writeFileSync(objectPath, '// CORRUPTED bytes\n', 'utf8');
+    expect(() =>
+      readVerifiedStoredContent(app, stored.digest, { privateDataDir: privateDir() }),
+    ).toThrow(/does not match its recorded digest/);
+  });
+
+  it('REFUSES an invalid (non-sha256) digest before touching the store', () => {
+    expect(() =>
+      readVerifiedStoredContent(app, 'not-a-digest', { privateDataDir: privateDir() }),
+    ).toThrow(/not a sha256 hex string/);
+  });
+
+  it('exposes the default verified-read bound as 8 MiB', () => {
+    expect(DEFAULT_CONTENT_MAX_BYTES).toBe(8 * 1024 * 1024);
   });
 });

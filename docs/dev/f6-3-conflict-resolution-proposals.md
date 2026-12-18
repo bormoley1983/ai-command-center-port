@@ -11,8 +11,9 @@ HEAD `5e86ef7ff1dd9a1531e6bc1d5c0760e9e7265f2e` returned **REVIEW_FAILED with
 4 new P1 findings**: the prior transition / absent-identity / content-store
 improvements were acknowledged, but the full fresh-review flow, operation-kind
 preservation, bounded store-object reads and the safe-read growth bound remain
-open (see "Re-review results" below). F6-3 is NOT complete; a fresh bounded
-remediation slice is required.
+open (see "Re-review results" below). This continuation slice remediates all
+four (N1–N4) — see "N1–N4 remediation" below — and requests a fresh re-review;
+F6-3 awaits the reviewer's verdict at the new HEAD.
 
 ## Scope (plan docs/first-deliverable-pack/f6-development-plan.md §F6-3)
 
@@ -211,6 +212,48 @@ The verification evidence below was accurate for the code state reviewed at
 this slice = `review_remediation` (4 open P1 findings, empty dispositions per
 protocol).
 
+## N1–N4 remediation (this continuation slice)
+
+All four findings from re-review `9bcb65fc` (HEAD `5e86ef7`) are remediated
+below with regression tests; originals are still never modified.
+
+- **N1 — publish the captured base bytes.** `resolution.ts` §6 now stores the
+  captured live (possibly drifted) base bytes via `storeProposedContent` and
+  records the base identity as `{ kind: 'file', digest, size,
+executable, contentStore: true }` of the CAPTURED bytes (or an explicit
+  `{ kind: 'absent' }` when the live file is absent). The fresh proposal's base
+  side therefore resolves to a real, digest-verified store object — the exact
+  precondition service-owned reviewer dispatch (`review/dispatch.ts`
+  `readVerifiedContentObject`) requires — so a drifted base can obtain a verified
+  review instead of stranding the proposal in `reviewing`. Test `N1`
+  (asserts the resolved base identity is the captured drifted digest marked
+  `contentStore`, and that `readVerifiedStoredContent` returns those bytes).
+- **N2 — preserve operation kinds + grouping.** `resolution.ts` §6b/§7b now
+  groups every unresolved source operation by its SOURCE `operationId` and
+  retains each group under its ORIGINAL operation kind (reused from the §4
+  `pathMap`, not collapsed into `file_edit`): a carried `file_delete`/`file_move`
+  stays that kind with its absent postimage carried ABSENT (never fabricated),
+  and a multi-path edit stays grouped under one retained operation. Test `N2`
+  (asserts pathB/pathC share one retained operation id distinct from the
+  resolution intent, kinds `file_edit`/`file_edit`/`file_delete` survive, and the
+  delete's postimage stays null).
+- **N3 — bounded verified store-object reads.** `resolution.ts` (base/proposed
+  reads) and `conflict-report.ts` (preview + merge inputs) now read store objects
+  through `content-store.ts` `readVerifiedStoredContent`: it validates the digest
+  syntax, opens through the guarded/`O_NOFOLLOW` descriptor path, reads at most
+  the bound (`DEFAULT_CONTENT_MAX_BYTES` = 8 MiB), and REFUSES oversized objects,
+  bytes whose digest does not match, and symlinks/special files — so corrupt or
+  adversarial store objects can no longer be exposed in previews or fed to a
+  merge. Tests: the `readVerifiedStoredContent` describe block (ok bytes;
+  oversized refuse; corrupted-digest refuse; invalid-digest refuse; 8 MiB bound).
+- **N4 — safe-read growth bound.** `safe-read.ts` `captureLiveFile` replaced the
+  post-`fstat` `readFileSync(fd)` (which consumes to EOF and could exceed the
+  bound if the file grows after `fstat`) with a bounded `readSync` loop reading at
+  most `maxBytes`+1 (sentinel) and refusing growth (`bytesRead > maxBytes` →
+  `too-large`) or an inconsistent size (`bytesRead !== stats.size` →
+  `identity-race`). Regression coverage in `tests/unit/safe-read.test.ts`
+  (oversized-before-read, identity-race).
+
 ## Verification results (actual)
 
 Commands (run from the worktree root `D:\DEV\ai-command-center-port\workflows\f6`):
@@ -220,44 +263,49 @@ Commands (run from the worktree root `D:\DEV\ai-command-center-port\workflows\f6
 - F6-3 suites (incl. the new `safe-read` unit suite): `npx vitest run
 tests/unit/f6-3-text-merge.test.ts tests/integration/f6-3-conflict-resolution.test.ts
 tests/integration/f6-3-resolution-merge-branch.test.ts tests/unit/safe-read.test.ts`
-  → **4 files, 108 passed**.
-- Full suite + gate: `npm run test:coverage` → **126 files, 2626 passed |
-  9 skipped (2635), 0 failed**.
+  → **4 files, 117 passed**.
+- Full suite + gate: `npm run test:coverage` → **126 files, 2635 passed |
+  9 skipped (2644), 0 failed**.
 
 Per-module coverage (full-suite run, `coverage/coverage-summary.json`);
 gate target is ≥90% lines AND branches (and functions/statements) per
 first-party module:
 
-| Module                                       | Lines            | Branches        | Functions |
-| -------------------------------------------- | ---------------- | --------------- | --------- |
-| `src/server/workspace/text-merge.ts`         | 100% (53/53)     | 97.87% (46/47)  | 100%      |
-| `src/server/workspace/conflict-report.ts`    | 95.6% (87/91)    | 92.92% (92/99)  | 100%      |
-| `src/server/runs/resolution.ts`              | 96.42% (108/112) | 90.74% (98/108) | 100%      |
-| `src/server/workspace/safe-read.ts`          | 100% (31/31)     | 97.22% (35/36)  | 100%      |
-| `src/server/db/migrations-f6-resolutions.ts` | 100% (1/1)       | 100% (0/0)      | 100%      |
+| Module                                       | Lines            | Branches         | Functions |
+| -------------------------------------------- | ---------------- | ---------------- | --------- |
+| `src/server/workspace/text-merge.ts`         | 100% (53/53)     | 97.87% (46/47)   | 100%      |
+| `src/server/workspace/conflict-report.ts`    | 95.6% (87/91)    | 92.92% (92/99)   | 100%      |
+| `src/server/runs/resolution.ts`              | 96.72% (118/122) | 90.35% (103/114) | 100%      |
+| `src/server/workspace/content-store.ts`      | 98.46% (64/65)   | 97.5% (39/40)    | 100%      |
+| `src/server/workspace/safe-read.ts`          | 100% (42/42)     | 97.72% (43/44)   | 100%      |
+| `src/server/db/migrations-f6-resolutions.ts` | 100% (1/1)       | 100% (0/0)       | 100%      |
 
-All five F6-3 modules (including `safe-read.ts`, added during remediation)
-meet the ≥90% lines/branches per-module gate.
+All six F6-3 modules (including `safe-read.ts` and `content-store.ts`, added
+or extended during remediation) meet the ≥90% lines/branches per-module gate.
 
 Remaining uncovered branch arms are defensive / race / platform guards
 unreachable through the public API with valid input, recorded here as the
 narrowly justified set (no gate exclusion is used or needed — each module
 still passes ≥90% branches):
 
-- `resolution.ts` (98/108 = 90.74%): 151 `run === undefined` and 167
-  `project === undefined` (FK-constrained rows always exist); 196
+- `resolution.ts` (103/114 = 90.35%): 147 `run === undefined` and 163
+  `project === undefined` (FK-constrained rows always exist); 192
   `kindRow?.kind ?? 'file_edit'` RHS (operation rows always carry a kind);
-  255 `liveCapture.status === 'identity-race'` consumer branch (the race
-  detection itself is unit-covered in `safe-read.test.ts` lines 191/242/265;
-  this consumer arm needs a concurrent swap that cannot be deterministically
-  injected here); 432/452 `source.plan_revision_id ?? undefined` RHS (F6 runs
-  always freeze a plan revision); 477×2 / 494×2 `input.actor ?? deps.actor ??
-'unknown'` fallbacks (`actor` is a required `string` on `ResolutionInput`).
+  251 `liveCapture.status === 'identity-race'` consumer branch (the race
+  detection itself is unit-covered in `safe-read.test.ts`; this consumer arm
+  needs a concurrent swap that cannot be deterministically injected here);
+  433/470/501 `source.plan_revision_id ?? undefined` RHS (F6 runs always freeze
+  a plan revision); 526×2 / 543×2 `input.actor ?? deps.actor ?? 'unknown'`
+  fallbacks (`actor` is a required `string` on `ResolutionInput`).
 - `conflict-report.ts` (92/99 = 92.92%): 114 `safePreview(bytes === null)`;
-  170 `project?.root_path ?? ''` RHS; 175/203 guard-null conditionals;
-  184 `kindRow?.kind ?? 'file_edit'` RHS; 280 `proposedId !== null`; 365
-  `run?.state ?? 'unknown'` / `deps.now?.() ?? new Date()` RHS.
-- `safe-read.ts` (35/36 = 97.22%): 111 `process.platform === 'win32' ? 0 :
+  170 `project?.root_path ?? ''` RHS; 175 guard-null conditional;
+  184 `kindRow?.kind ?? 'file_edit'` RHS; 365 `run?.state ?? 'unknown'` /
+  `deps.now?.() ?? new Date()` RHS.
+- `content-store.ts` (39/40 = 97.5%): 267 the `fstat` identity-mismatch / path
+  swap refusal inside `readBoundedContentBytes` (a TOCTOU swap between `lstat`
+  and `open` that cannot be deterministically injected; the digest/size/oversize
+  arms ARE covered by the N3 tests).
+- `safe-read.ts` (43/44 = 97.72%): 111 `process.platform === 'win32' ? 0 :
 O_NONBLOCK` — the review/CI host is win32, so the POSIX `O_NONBLOCK` arm is
   the uncovered one; it is reachable only on non-Windows platforms.
 
@@ -282,12 +330,11 @@ This matches the known-red `develop` coverage CI (vitest 5.1.2 upgrade, #26).
 
 ## Limits / carried forward
 
-- **F6-3 is NOT complete.** The attempt-2 re-review (`9bcb65fc`, HEAD `5e86ef7`)
-  returned 4 open P1 findings (N1–N4 above): base-byte publication so reviewer
-  dispatch can verify the base, operation-kind/grouping preservation on partial
-  resolution, bounded verified reads for store objects, and the safe-read
-  growth bound. A fresh bounded remediation slice must resolve all four before
-  F6-3 can be marked reviewed-accepted.
+- **F6-3 remediated for N1–N4; awaiting re-review.** The attempt-2 re-review
+  (`9bcb65fc`, HEAD `5e86ef7`) returned 4 P1 findings (N1–N4). This continuation
+  slice remediates all four (see "N1–N4 remediation") with regression tests and
+  a fresh re-review request at the new HEAD. F6-3 is marked complete only after
+  the reviewer passes that HEAD.
 - Product surface for conflict/resolution — authenticated HTTP routes, the
   recovery UI, CSRF protection and the E2E proof — belongs to F6-5
   ("authenticated, keyboard-accessible views of conflict and recovery

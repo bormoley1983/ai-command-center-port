@@ -78,6 +78,27 @@ vi.mock('node:fs', async (importOriginal) => {
       }
       return (actual.readFileSync as (...args: unknown[]) => unknown)(fdOrPath, options);
     }) as typeof actual.readFileSync,
+    // N4: the production read is a bounded readSync loop through the verified
+    // fd; mirror the read-failure injection on readSync so the read-side
+    // failure arm stays exercised on any host.
+    readSync: ((
+      fd: unknown,
+      buffer: unknown,
+      offset: unknown,
+      length: unknown,
+      position: unknown,
+    ) => {
+      if (fsMockState.readThrows !== null) {
+        throw fsMockState.readThrows;
+      }
+      return (actual.readSync as (...args: unknown[]) => unknown)(
+        fd,
+        buffer,
+        offset,
+        length,
+        position,
+      );
+    }) as typeof actual.readSync,
   };
 });
 
@@ -258,5 +279,32 @@ describe('captureLiveFile — fail-closed failure injection (mocked handles)', (
     // The identity-race path returns through the finally block; a successful
     // capture also closes. Either way the call must not leak the descriptor.
     expect(expectCapture('src/closecheck.ts').status).toBe('identity-race');
+  });
+
+  it('fails closed as too-large when the file GROWS past the bound after fstat (N4 bounded read)', () => {
+    // The fstat snapshot reports a small size AT the bound, but the real file
+    // has since grown. A plain readFileSync(fd) would consume to EOF (Node
+    // ignores `length` for descriptor reads) and read the whole grown file;
+    // the bounded readSync loop must stop at the sentinel and refuse. The
+    // real file is 64 bytes; fstat is overridden to report 20 (= maxBytes),
+    // so the read is capped at 21 bytes and bytesRead(21) > maxBytes(20).
+    writeReal('src/grow-large.ts', 'x'.repeat(64));
+    fsMockState.fstatOverride = { size: 20 };
+    const capture = expectCapture('src/grow-large.ts', { maxBytes: 20 });
+    expect(capture.status).toBe('too-large');
+    if (capture.status === 'too-large') {
+      expect(capture.size).toBe(21);
+    }
+  });
+
+  it('fails closed as identity-race when the file changes size within the bound after fstat (N4)', () => {
+    // The fstat snapshot reports 10 bytes but the real file is now 20 (grown
+    // within the bound). The bounded read stops at the sentinel (11 bytes),
+    // which no longer matches the snapshot, so the capture fails closed
+    // instead of returning a size/metadata that do not describe the bytes.
+    writeReal('src/grow-small.ts', 'y'.repeat(20));
+    fsMockState.fstatOverride = { size: 10 };
+    const capture = expectCapture('src/grow-small.ts', { maxBytes: 100 });
+    expect(capture.status).toBe('identity-race');
   });
 });

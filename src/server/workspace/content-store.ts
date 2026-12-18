@@ -285,3 +285,54 @@ export function readBoundedContentBytes(
     closeSync(handle);
   }
 }
+
+/**
+ * Default bound for a verified stored-content read (F6-3 N3): the same
+ * 8 MiB ceiling the safe-read capture path uses, so a resolution preview /
+ * merge input can never pull an unbounded object into memory.
+ */
+export const DEFAULT_CONTENT_MAX_BYTES = 8 * 1024 * 1024;
+
+/**
+ * Verified, bounded read of a proposal-content object by digest (F6-3 N3).
+ *
+ * Unlike `readStoredContent` (a raw, UNBOUNDED `readFileSync` that joins the
+ * caller-supplied digest onto the store path), this reader is the fail-closed
+ * path for bytes that are about to be EXPOSED (a conflict-report preview) or
+ * FED TO A MERGE:
+ * - the digest is validated as a sha256 hex string (never an untrusted path
+ *   component that could resolve out of the store);
+ * - symbolic links / reparse points and non-regular files are refused and the
+ *   opened handle is verified against the lstat identity (no check-then-open
+ *   swap race);
+ * - the read is bounded to `maxBytes` and an OVERSIZED object is REFUSED (a
+ *   truncated prefix is never returned as if it were the whole object);
+ * - the delivered bytes are VERIFIED to hash to the recorded digest before
+ *   they are returned, so a corrupted or replaced object fails closed instead
+ *   of leaking out-of-store / wrong bytes.
+ *
+ * Any failure (missing object, invalid digest, link/non-regular, path swap,
+ * oversized, digest mismatch, incomplete read) THROWS — the caller decides the
+ * fail-closed marker (the conflict report maps a throw to a `not-stored` /
+ * unavailable side, never to bytes it could not verify).
+ */
+export function readVerifiedStoredContent(
+  app: AppDatabase,
+  digest: string,
+  options: ContentStoreOptions = {},
+  maxBytes: number = DEFAULT_CONTENT_MAX_BYTES,
+): Buffer {
+  const result = readBoundedContentBytes(app, digest, maxBytes, options);
+  if (result.truncated) {
+    throw new Error(
+      `stored content object exceeds the ${String(maxBytes)}-byte verified-read bound (digest ${digest})`,
+    );
+  }
+  const actual = createHash('sha256').update(result.bytes).digest('hex');
+  if (actual !== digest) {
+    throw new Error(
+      `stored content object does not match its recorded digest (expected ${digest}, found ${actual})`,
+    );
+  }
+  return result.bytes;
+}

@@ -27,7 +27,7 @@
  * blocks on a special file.
  */
 import { createHash } from 'node:crypto';
-import { closeSync, constants, fstatSync, openSync, readFileSync } from 'node:fs';
+import { closeSync, constants, fstatSync, openSync, readSync } from 'node:fs';
 import type { PathGuard } from './path-guard.js';
 import { resolveToolPath } from './path-guard.js';
 
@@ -131,7 +131,41 @@ export function captureLiveFile(
       // full by the synchronous server.
       return { status: 'too-large', size: stats.size };
     }
-    const bytes = readFileSync(fd);
+    // F6-3 N4: BOUNDED read through the verified handle. Node's
+    // readFileSync(fd) consumes to EOF (the `length` option is ignored for
+    // descriptor reads), so a file GROWN by another process after the fstat
+    // above would still be read in full — past the bound — and the reported
+    // size would not match the bytes actually hashed. Read through the
+    // descriptor with an explicit readSync loop capped at `stats.size + 1`
+    // bytes (one sentinel byte past the fstat snapshot; the pre-read check
+    // above guarantees stats.size <= maxBytes, so the read can never exceed
+    // maxBytes + 1 regardless of growth). The sentinel detects any growth,
+    // and the read length is re-checked against the fstat snapshot so an
+    // object that changed between fstat and read (grew or shrank) fails
+    // closed instead of returning a capture whose size/metadata do not
+    // describe the hashed bytes.
+    const buffer = Buffer.allocUnsafe(stats.size + 1);
+    let bytesRead = 0;
+    while (bytesRead < buffer.length) {
+      const chunk = readSync(fd, buffer, bytesRead, buffer.length - bytesRead, null);
+      if (chunk === 0) {
+        // EOF: the object stopped at (or shrank below) the fstat snapshot.
+        break;
+      }
+      bytesRead += chunk;
+    }
+    const bytes = bytesRead === buffer.length ? buffer : buffer.subarray(0, bytesRead);
+    if (bytesRead > maxBytes) {
+      // The file grew past the bound after fstat (the sentinel byte is
+      // present): refuse rather than expose an over-bound capture.
+      return { status: 'too-large', size: bytesRead };
+    }
+    if (bytesRead !== stats.size) {
+      // The object changed between fstat and read (grew or shrank within the
+      // bound): the size/metadata no longer describe the captured bytes, so
+      // fail closed rather than return an inconsistent capture.
+      return { status: 'identity-race' };
+    }
     return {
       status: 'ok',
       bytes,

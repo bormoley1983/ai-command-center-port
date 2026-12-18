@@ -20,7 +20,7 @@
  * - the resolution proposal is a fresh, non-terminal proposal that still
  *   requires its own verified review + acceptance (F5 pipeline).
  */
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import type { AppDatabase } from '../db/database.js';
 import { withWriteTransaction } from '../db/transaction.js';
 import { getRun, transitionRun } from './store.js';
@@ -37,7 +37,7 @@ import {
   resolutionRefusedError,
 } from '../proposals/errors.js';
 import { recordOperationIntent, recordOperationPaths } from '../workspace/operations.js';
-import { readStoredContent, storeProposedContent } from '../workspace/content-store.js';
+import { readVerifiedStoredContent, storeProposedContent } from '../workspace/content-store.js';
 import { classifyConflict, gitMergeAvailable, mergeThreeWay } from '../workspace/text-merge.js';
 import { createPathGuard } from '../workspace/path-guard.js';
 import { captureLiveFile, LIVE_READ_MAX_BYTES } from '../workspace/safe-read.js';
@@ -96,10 +96,6 @@ const TERMINAL_PROPOSAL_STATUSES: ReadonlySet<string> = new Set([
 ]);
 
 type IdentityDoc = { kind?: string; digest?: string; size?: number; executable?: boolean };
-
-function sha256Hex(bytes: Buffer): string {
-  return createHash('sha256').update(bytes).digest('hex');
-}
 
 function parseIdentity(json: string | null): IdentityDoc | null {
   if (json === null || json === undefined || json === '') {
@@ -269,7 +265,7 @@ export function createResolutionProposal(
           baseBytes = liveBytes;
         } else {
           try {
-            baseBytes = readStoredContent(app, baseDigest, contentOptions);
+            baseBytes = readVerifiedStoredContent(app, baseDigest, contentOptions);
           } catch {
             baseBytes = null;
           }
@@ -280,7 +276,7 @@ export function createResolutionProposal(
       let proposedBytes: Buffer | null = null;
       if (proposedDigest !== null) {
         try {
-          proposedBytes = readStoredContent(app, proposedDigest, contentOptions);
+          proposedBytes = readVerifiedStoredContent(app, proposedDigest, contentOptions);
         } catch {
           proposedBytes = null;
         }
@@ -345,6 +341,15 @@ export function createResolutionProposal(
       }
 
       const stored = storeProposedContent(app, resolved, contentOptions);
+      // F6-3 review finding N1: publish the CAPTURED BASE (live) bytes to the
+      // content store so the base identity references a real, dispatch-verifiable
+      // object. The review dispatch path (review/dispatch.ts) delivers and verifies
+      // the base side FROM the content store; a base identity whose digest has no
+      // stored object (e.g. drifted live content that was never published) would
+      // make the fresh proposal unreachable for verified review. Content-addressed
+      // dedup makes this idempotent when the base preimage is already stored.
+      const baseStored =
+        liveBytes === null ? null : storeProposedContent(app, liveBytes, contentOptions);
       kinds.add(resolutionKind);
       pathResults.push({
         relPath: resolution.relPath,
@@ -373,13 +378,14 @@ export function createResolutionProposal(
       pathRecords.push({
         relPath: resolution.relPath,
         beforeIdentity:
-          liveBytes === null
+          baseStored === null
             ? { kind: 'absent' }
             : {
                 kind: 'file',
-                digest: sha256Hex(liveBytes),
-                size: liveBytes.byteLength,
+                digest: baseStored.digest,
+                size: baseStored.size,
                 executable: liveExecutable,
+                contentStore: true,
               },
         afterIdentity: {
           kind: 'file',
@@ -391,32 +397,27 @@ export function createResolutionProposal(
       });
     }
 
-    // --- 6b. Retain unresolved source operations (F6-3 finding 5) -------
-    // The source proposal is fully superseded, so EVERY source path not
-    // explicitly resolved above MUST be carried into the new proposal with
-    // its ORIGINAL recorded identity — otherwise those operations
-    // (unchanged edits AND structural delete/move) silently disappear from
-    // the current artifact and review scope. Retention preserves the
-    // complete operation set; only explicitly resolved paths receive fresh
-    // identities. The carried identities are the source's own recorded JSON
-    // (objects or strings, both accepted by recordOperationPaths); the
-    // record-time presence fence verifies any contentStore object still
-    // exists, so a carried path whose bytes are gone is a typed refusal
-    // rather than a silent drop.
+    // --- 6b. Group unresolved source operations for retention ------------
+    // (F6-3 review finding N2.) The source proposal is fully superseded, so EVERY
+    // source path not explicitly resolved above MUST be carried into the new
+    // proposal with its ORIGINAL recorded identity AND its original operation kind
+    // + grouping — otherwise those operations silently disappear from the current
+    // artifact and review scope, or (the previous bug) get collapsed into the
+    // single file_edit resolution intent, rewriting every retained op's kind and
+    // losing create/delete/move source semantics + paired paths. Unresolved paths
+    // are grouped by their SOURCE operationId here; each group is recorded as its
+    // own fresh intent carrying the source op's kind in §7b.
+    const unresolvedByOp = new Map<string, typeof operations>();
     for (const op of operations) {
       if (seen.has(op.relPath)) {
         continue; // explicitly resolved above — fresh identity recorded
       }
-      // The source's recorded identities are stored as canonical JSON strings;
-      // carry them into the fresh proposal as the SAME objects (recordOperationPaths
-      // re-validates + re-stringifies). A null identity stays absent. The
-      // record-time presence fence re-verifies any contentStore object, so a
-      // carried path whose bytes are gone is a typed refusal, not a silent drop.
-      pathRecords.push({
-        relPath: op.relPath,
-        beforeIdentity: op.baseIdentity === null ? undefined : JSON.parse(op.baseIdentity),
-        afterIdentity: op.proposedIdentity === null ? undefined : JSON.parse(op.proposedIdentity),
-      });
+      const group = unresolvedByOp.get(op.operationId);
+      if (group === undefined) {
+        unresolvedByOp.set(op.operationId, [op]);
+      } else {
+        group.push(op);
+      }
     }
 
     const overallKind: ResolutionKind | 'mixed' =
@@ -444,13 +445,60 @@ export function createResolutionProposal(
     );
     recordOperationPaths(app, intent.id, pathRecords, contentOptions);
 
+    // --- 7b. Record retained (unresolved) source operations --------------
+    // (F6-3 review finding N2.) Each retained source operation becomes its OWN
+    // fresh intent carrying its ORIGINAL kind (create stays create, delete stays
+    // delete, move stays a paired move) and its original recorded per-path
+    // identities, so reviewer/apply semantics for mixed edit/create/delete/move
+    // are preserved. The carried identities are the source's own recorded JSON;
+    // the record-time presence fence re-verifies any contentStore object, so a
+    // retained path whose bytes are gone is a typed refusal, not a silent drop.
+    const retentionOperationIds: string[] = [];
+    for (const [sourceOperationId, opPaths] of unresolvedByOp) {
+      // The retained kind is the SOURCE operation's OWN kind, already resolved
+      // into pathMap in §4 (the same `SELECT kind FROM operations` lookup, keyed
+      // by relPath) — reuse it instead of re-querying, so each retained operation
+      // keeps its original kind (create/delete/move) with no redundant
+      // round-trip. pathMap always contains the group's paths (it is built from
+      // this same `operations` list), so the lookup cannot miss.
+      const retentionIntent = recordOperationIntent(
+        app,
+        {
+          kind: pathMap.get(opPaths[0].relPath)!.kind,
+          runId: input.runId,
+          projectId: source.project_id,
+          planRevisionId: source.plan_revision_id ?? undefined,
+          authorizedInputIdentity: {
+            flow: 'f6',
+            kind: 'resolution-retain',
+            runId: input.runId,
+            sourceProposalId: input.sourceProposalId,
+            sourceOperationId,
+            resolutionId,
+          },
+        },
+        { now: deps.now },
+      );
+      recordOperationPaths(
+        app,
+        retentionIntent.id,
+        opPaths.map((op) => ({
+          relPath: op.relPath,
+          beforeIdentity: op.baseIdentity === null ? undefined : JSON.parse(op.baseIdentity),
+          afterIdentity: op.proposedIdentity === null ? undefined : JSON.parse(op.proposedIdentity),
+        })),
+        contentOptions,
+      );
+      retentionOperationIds.push(retentionIntent.id);
+    }
+
     // --- 8. fresh immutable proposal -----------------------------------
     const proposal = assembleProposal(
       app,
       {
         runId: input.runId,
         planRevisionId: source.plan_revision_id ?? undefined,
-        operationIds: [intent.id],
+        operationIds: [intent.id, ...retentionOperationIds],
       },
       { now: deps.now },
     );
