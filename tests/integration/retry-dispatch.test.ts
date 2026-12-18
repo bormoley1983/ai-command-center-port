@@ -3576,6 +3576,25 @@ describe('slice-3 review round 2 (G1/G2): recorded-outcome recovery + durable st
     expect(getOpenFlowIssue(app, runId, 'reviewer_outage')).toBeDefined();
   });
 
+  it.each([null, 'invalid timestamp'])(
+    'anchors a recovered retry to the service clock when terminalAt is %j',
+    (terminalAt) => {
+      saveSettings('http://127.0.0.1:1');
+      const candidate = seedReviewingRun();
+      const settings = loadProviderSettings(app)!;
+      const fixture = { ...failedInvocationFixture(candidate, settings.revision), terminalAt };
+
+      completeOutageChainFromOutcome(app, runId, {}, failedResult(fixture), DEPS);
+
+      expect(getOutageChainRecord(app, fixture.id)?.disposition).toBe('scheduled');
+      expect(getPendingRetrySchedule(app, runId, 'reviewer')).toMatchObject({
+        windowStartAt: NOW_MS,
+        nextAttemptAt: NOW_MS + 5000,
+        failedInvocationId: fixture.id,
+      });
+    },
+  );
+
   it('records without a detail and reads a missing record as undefined (records module)', () => {
     seedReviewingRun();
     const record = recordOutageChainDisposition(

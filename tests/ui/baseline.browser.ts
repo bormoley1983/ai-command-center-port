@@ -214,6 +214,7 @@ for (const width of [1440, 768, 390, 320]) {
     await capture('login', 'login-form');
     session = 'authenticated';
     await page.reload();
+    await expect(page.getByTestId('api-status')).toContainText('API online');
     await capture('registration', 'registration-panel');
 
     populated = true;

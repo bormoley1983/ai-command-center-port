@@ -735,6 +735,37 @@ describe('runs panel — list + creation', () => {
     expect(text('runs-load-error')).toContain('simulated server failure');
   });
 
+  it.each([
+    ['/api/v1/runs?cardId=10', 'Failed to load runs'],
+    ['/api/v1/runs/50', 'Failed to load the run'],
+  ])('uses a safe fallback when reading %s rejects without an Error', async (target, message) => {
+    seedRun(10, run({ id: 50 }));
+    const fetchRoute = routeFetch();
+    vi.stubGlobal('fetch', (input: unknown, init?: RequestInit): Promise<Response> => {
+      if (String(input) === target) {
+        const response = new Response();
+        vi.spyOn(response, 'json').mockRejectedValue('bad body');
+        return Promise.resolve(response);
+      }
+      return fetchRoute(input, init);
+    });
+
+    await openCard(10);
+
+    expect(text('runs-load-error')).toContain(message);
+    expect(byTestId('run-detail')).toBeNull();
+  });
+
+  it('displays a failed detail load while keeping the run list available', async () => {
+    seedRun(10, run({ id: 50 }));
+    state.failures = { '/api/v1/runs/50': 500 };
+    await openCard(10);
+
+    expect(text('runs-load-error')).toContain('simulated server failure');
+    expect(byTestId('run-50')).not.toBeNull();
+    expect(byTestId('run-detail')).toBeNull();
+  });
+
   it('shows the unreachable message when the network fails', async () => {
     vi.stubGlobal('fetch', (async (input: unknown, init?: RequestInit): Promise<Response> => {
       calls.push({ url: String(input), init });
@@ -1366,6 +1397,16 @@ describe('runs panel — questions, cancel, resume', () => {
     expect(byTestId('run-resume-reason')).toBeNull();
     expect(byTestId('resume-run')).not.toBeNull();
   });
+
+  it('shows the pause reason when a legacy run has no resume destination', async () => {
+    seedRun(
+      10,
+      run({ id: 50, state: 'paused', stateVersion: 6, resumeReason: 'Provider offline' }),
+    );
+    await openCard(10);
+
+    expect(text('run-resume-reason')).toContain('Provider offline (resume to unknown)');
+  });
 });
 
 describe('runs panel — event-driven refresh (A7) + stale guards (K3)', () => {
@@ -1534,6 +1575,8 @@ describe('runs panel — cycle-cap options (F5-2)', () => {
     expect(accept.disabled).toBe(true);
     setCheckbox('cycle-consent-checkbox');
     expect((byTestId('cycle-accept-unresolved-button') as HTMLButtonElement).disabled).toBe(false);
+    setCheckbox('cycle-consent-checkbox');
+    expect((byTestId('cycle-accept-unresolved-button') as HTMLButtonElement).disabled).toBe(true);
   });
 
   it('continue posts the digest-bound decision and resumes the run', async () => {

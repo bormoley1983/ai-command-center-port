@@ -992,6 +992,20 @@ describe('dispatchReviewerReview — context bounds and module-level guards', ()
 });
 
 describe('dispatchReviewerReview — state gates + single active (G2)', () => {
+  it('returns 404 when an abandonment decision targets a run that no longer exists', async () => {
+    await expectStatus(
+      () =>
+        abandonUncertainReviewerReview(
+          app,
+          1,
+          { reason: 'Operator acknowledged the uncertain outcome', invocationId: 'stale-id' },
+          DEPS,
+        ),
+      404,
+    );
+    expect(readEvents(app, { runId: 1 }).events).toEqual([]);
+  });
+
   it('refuses a run that is not reviewing (typed 400, no invocation)', async () => {
     const run = createRun(app, { cardId, projectId, goal: 'feature' }, DEPS);
     await expect(dispatchReviewerReview(app, run.id, {}, DEPS)).rejects.toThrow();
