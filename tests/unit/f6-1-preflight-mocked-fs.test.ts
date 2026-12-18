@@ -1,20 +1,31 @@
 /**
- * F6-1 preflight defensive-branch coverage (mocked node:fs lstat).
+ * F6-1 preflight defensive-branch coverage (mocked node:fs handle calls).
  *
  * The path guard refuses symlinks, hard links and special files BEFORE
- * preflight captures the live identity, and lstat failures on an existing
- * path cannot be produced with real fixtures — so liveIdentity's refused
- * identities and its fail-closed catch, and the content presence check's
- * catch, are only reachable with a controlled lstatSync. This suite
- * simulates the TOCTOU window: the guard's lstat succeeds (real file),
- * the later live capture sees a refused/uncapturable identity.
+ * preflight captures the live identity, and a swap between guard
+ * resolution and capture cannot be produced with real fixtures — so
+ * liveIdentity's refused identities, its verified-handle dev/ino check
+ * and its fail-closed catch, and the content presence check's catch,
+ * are only reachable with controlled openSync/fstatSync/closeSync.
+ *
+ * This suite simulates the TOCTOU window: the guard's lstat succeeds
+ * (real file), then the VERIFIED-HANDLE capture (open once with
+ * O_NOFOLLOW + fstat + read through the fd) sees a swapped/refused/
+ * uncapturable identity (round-7 finding 1).
  *
  * Everything else (DB, guard canonicalization, digests, real reads)
- * stays real; only lstatSync is mocked.
+ * stays real; only openSync/fstatSync/closeSync are mocked.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync, lstatSync } from 'node:fs';
-import { realpathSync } from 'node:fs';
+import {
+  constants,
+  lstatSync,
+  mkdtempSync,
+  mkdirSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -24,12 +35,25 @@ import { allMigrations } from '../../src/server/db/migrations-baseline.js';
 import type { ProposalOperationRecord } from '../../src/server/proposals/store.js';
 import { preflightProposal, type PreflightResult } from '../../src/server/workspace/preflight.js';
 
+/** Holder so tests can delegate back to the REAL fs functions. */
+const fsActual = vi.hoisted(() => ({
+  current: undefined as undefined | typeof import('node:fs'),
+}));
+
 vi.mock('node:fs', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:fs')>();
-  return { ...actual, lstatSync: vi.fn(actual.lstatSync) };
+  fsActual.current = actual;
+  return {
+    ...actual,
+    openSync: vi.fn(actual.openSync),
+    fstatSync: vi.fn(actual.fstatSync),
+    closeSync: vi.fn(actual.closeSync),
+  };
 });
 
-const lstatMock = vi.mocked(lstatSync);
+const openMock = vi.mocked((await import('node:fs')).openSync);
+const fstatMock = vi.mocked((await import('node:fs')).fstatSync);
+const closeMock = vi.mocked((await import('node:fs')).closeSync);
 
 interface FakeStats {
   isSymbolicLink(): boolean;
@@ -38,6 +62,8 @@ interface FakeStats {
   size: number;
   mode: number;
   nlink: number;
+  dev: number;
+  ino: number;
 }
 
 function fakeStats(overrides: Partial<FakeStats> = {}): FakeStats {
@@ -48,12 +74,17 @@ function fakeStats(overrides: Partial<FakeStats> = {}): FakeStats {
     size: 0,
     mode: 0o100644,
     nlink: 1,
+    dev: 0,
+    ino: 0,
     ...overrides,
   };
 }
 
-/** The guard's view of the real fixture file (exists, nlink 1). */
-const guardFileStats = (): FakeStats => fakeStats({ isFile: () => true, size: 9, nlink: 1 });
+function errno(code: string): Error {
+  const err = new Error(`simulated ${code}`) as NodeJS.ErrnoException;
+  err.code = code;
+  return err;
+}
 
 let app: AppDatabase;
 let sandboxRoot: string;
@@ -99,10 +130,18 @@ function run(
   });
 }
 
-const ORIGINAL = 'original\n'; // 9 bytes, matches guardFileStats size
+const ORIGINAL = 'original\n'; // 9 bytes
+// Proposal relPaths are normalized to forward slashes by preflight;
+// the filesystem fixture lives at join(workspaceRoot, 'src', 'target.ts').
+const TARGET = 'src/target.ts';
 
 beforeEach(() => {
   vi.clearAllMocks();
+  // Restore the REAL defaults for every mocked handle call (a previous
+  // test's mockImplementation must never leak into the next test).
+  openMock.mockImplementation(fsActual.current!.openSync as never);
+  fstatMock.mockImplementation(fsActual.current!.fstatSync as never);
+  closeMock.mockImplementation(fsActual.current!.closeSync as never);
   app = openDatabase({ path: ':memory:' });
   runMigrations(app, allMigrations);
   sandboxRoot = realpathSync(mkdtempSync(join(tmpdir(), 'f6-1-preflight-mock-')));
@@ -123,22 +162,16 @@ afterEach(() => {
   rmSync(sandboxRoot, { recursive: true, force: true });
 });
 
-describe('preflight live-identity defensive branches (mocked lstat)', () => {
-  it('records identity-uncapturable when the live capture fails closed', () => {
-    // Guard lstat (call 1) sees the real file; the live capture
-    // (call 2) throws — TOCTOU: the guard passed, lstat failed after.
-    let calls = 0;
-    lstatMock.mockImplementation((() => {
-      calls += 1;
-      if (calls === 1) {
-        return guardFileStats() as unknown as ReturnType<typeof lstatSync>;
-      }
-      throw new Error('simulated lstat failure (TOCTOU)');
-    }) as never);
+describe('preflight verified-handle live capture (mocked open/fstat/close)', () => {
+  it('records identity-uncapturable when the verified handle cannot be opened', () => {
+    // TOCTOU: the guard resolved the real path; the capture open fails.
+    openMock.mockImplementation(() => {
+      throw new Error('simulated open failure (TOCTOU)');
+    });
 
     const result = run([
       op({
-        relPath: 'src/target.ts',
+        relPath: TARGET,
         baseIdentity: fileIdentity(ORIGINAL),
         proposedIdentity: fileIdentity('updated\n'),
       }),
@@ -150,19 +183,16 @@ describe('preflight live-identity defensive branches (mocked lstat)', () => {
     expect(result.identities[0]?.live).toBeNull();
   });
 
-  it('refuses a live identity that resolves to a link after the guard passed', () => {
-    let calls = 0;
-    lstatMock.mockImplementation((() => {
-      calls += 1;
-      if (calls === 1) {
-        return guardFileStats() as unknown as ReturnType<typeof lstatSync>;
-      }
-      return fakeStats({ isSymbolicLink: () => true }) as unknown as ReturnType<typeof lstatSync>;
-    }) as never);
+  it('refuses a symlink substitution observed through the handle (ELOOP)', () => {
+    // O_NOFOLLOW on a path that became a symlink after guard resolution:
+    // open fails with ELOOP -> refused identity 'other', never absent.
+    openMock.mockImplementation(() => {
+      throw errno('ELOOP');
+    });
 
     const result = run([
       op({
-        relPath: 'src/target.ts',
+        relPath: TARGET,
         baseIdentity: fileIdentity(ORIGINAL),
         proposedIdentity: fileIdentity('updated\n'),
       }),
@@ -175,20 +205,46 @@ describe('preflight live-identity defensive branches (mocked lstat)', () => {
     expect(result.identities[0]?.live).toEqual({ kind: 'other' });
   });
 
-  it('refuses a live identity that is a special file after the guard passed', () => {
-    let calls = 0;
-    lstatMock.mockImplementation((() => {
-      calls += 1;
-      if (calls === 1) {
-        return guardFileStats() as unknown as ReturnType<typeof lstatSync>;
-      }
-      // Not a link, not a file, not a directory: special-file identity.
-      return fakeStats() as unknown as ReturnType<typeof lstatSync>;
-    }) as never);
+  it('fails closed when the opened object differs from the guard-resolved dev/ino (deterministic swap)', () => {
+    // The guard's lstat saw the REAL file (real dev/ino). The handle's
+    // fstat reports a DIFFERENT dev/ino: the target was replaced between
+    // guard resolution and capture (replace-by-rename / symlink swap).
+    // The capture must fail closed instead of reading through the swap.
+    const real = lstatSync(join(workspaceRoot, 'src', 'target.ts'));
+    openMock.mockImplementation(() => 987654); // fake fd
+    fstatMock.mockImplementation((() =>
+      fakeStats({
+        isFile: () => true,
+        size: 9,
+        mode: 0o100644,
+        dev: real.dev + 1,
+        ino: real.ino,
+      })) as never);
 
     const result = run([
       op({
-        relPath: 'src/target.ts',
+        relPath: TARGET,
+        baseIdentity: fileIdentity(ORIGINAL),
+        proposedIdentity: fileIdentity('updated\n'),
+      }),
+    ]);
+    expect(result.ok).toBe(false);
+    const uncapturable = result.conflicts.filter((c) => c.kind === 'identity-uncapturable');
+    expect(uncapturable).toHaveLength(1);
+    expect(result.identities[0]?.live).toBeNull();
+  });
+
+  it('refuses a live identity that is a special file observed through the handle', () => {
+    // Not a link, not a file, not a directory: special-file identity.
+    // The fake stats must carry the guard-resolved dev/ino so the swap
+    // check passes and the refused-identity branch is what fails.
+    const real = lstatSync(join(workspaceRoot, 'src', 'target.ts'));
+    openMock.mockImplementation(() => 987654); // fake fd
+    fstatMock.mockImplementation((() => fakeStats({ dev: real.dev, ino: real.ino })) as never);
+
+    const result = run([
+      op({
+        relPath: TARGET,
         baseIdentity: fileIdentity(ORIGINAL),
         proposedIdentity: fileIdentity('updated\n'),
       }),
@@ -201,7 +257,7 @@ describe('preflight live-identity defensive branches (mocked lstat)', () => {
     ).toHaveLength(1);
   });
 
-  it('reports missing-content when the content presence check throws', () => {
+  it('reports missing-content when the content presence check fails through the handle', () => {
     const digest = sha256('stored bytes\n');
     app
       .statement(
@@ -209,17 +265,19 @@ describe('preflight live-identity defensive branches (mocked lstat)', () => {
       )
       .run(digest);
 
-    lstatMock.mockImplementation(((path: Parameters<typeof lstatMock>[0]) => {
+    // Live capture stays REAL (the file matches the base); only the
+    // content-object open fails -> fail-closed missing-content.
+    openMock.mockImplementation(((path: unknown) => {
       if (String(path).endsWith(digest)) {
         throw new Error('simulated content presence failure');
       }
-      return guardFileStats() as unknown as ReturnType<typeof lstatSync>;
+      return fsActual.current!.openSync(path as never, constants.O_RDONLY);
     }) as never);
 
     const result = run(
       [
         op({
-          relPath: 'src/target.ts',
+          relPath: TARGET,
           baseIdentity: fileIdentity(ORIGINAL),
           proposedIdentity: JSON.stringify({ kind: 'file', digest, size: 13, contentStore: true }),
         }),
@@ -236,42 +294,44 @@ describe('preflight live-identity defensive branches (mocked lstat)', () => {
 
   it('reports base-drift when the live file gained the executable bit (finding 2)', () => {
     // Windows cannot set the exec bit, so the drift is simulated via the
-    // mocked lstat: the live capture (call 2) reports mode 0o100755 while
-    // the saved base identity says executable:false. identitiesMatch must
-    // compare the executable bit, not just digest+size.
-    let calls = 0;
-    lstatMock.mockImplementation((() => {
-      calls += 1;
-      if (calls === 1) {
-        return guardFileStats() as unknown as ReturnType<typeof lstatSync>;
-      }
-      return fakeStats({ isFile: () => true, size: 9, mode: 0o100755 }) as never;
-    }) as never);
+    // mocked fstat THROUGH THE VERIFIED HANDLE: the handle's fstat
+    // reports mode 0o100755 (with the guard-matching dev/ino, so the
+    // swap check passes) while the saved base identity says
+    // executable:false. identitiesMatch must compare the executable
+    // bit, not just digest+size.
+    const real = lstatSync(join(workspaceRoot, 'src', 'target.ts'));
+    fstatMock.mockImplementation((() =>
+      fakeStats({
+        isFile: () => true,
+        size: 9,
+        mode: 0o100755,
+        dev: real.dev,
+        ino: real.ino,
+      })) as never);
 
     const result = run([
       op({
-        relPath: 'src/target.ts',
+        relPath: TARGET,
         baseIdentity: fileIdentity(ORIGINAL),
         proposedIdentity: fileIdentity('updated\n'),
       }),
     ]);
     expect(result.ok).toBe(false);
-    const drift = result.conflicts.filter(
-      (c) => c.kind === 'base-drift' && c.relPath === 'src/target.ts',
-    );
+    const drift = result.conflicts.filter((c) => c.kind === 'base-drift' && c.relPath === TARGET);
     expect(drift).toHaveLength(1);
     expect(drift[0]?.detail).toContain('differs from live state');
   });
 
   it('reports base-drift when the live file lost the executable bit (finding 2)', () => {
-    let calls = 0;
-    lstatMock.mockImplementation((() => {
-      calls += 1;
-      if (calls === 1) {
-        return guardFileStats() as unknown as ReturnType<typeof lstatSync>;
-      }
-      return fakeStats({ isFile: () => true, size: 9, mode: 0o100644 }) as never;
-    }) as never);
+    const real = lstatSync(join(workspaceRoot, 'src', 'target.ts'));
+    fstatMock.mockImplementation((() =>
+      fakeStats({
+        isFile: () => true,
+        size: 9,
+        mode: 0o100644,
+        dev: real.dev,
+        ino: real.ino,
+      })) as never);
 
     const base = JSON.stringify({
       kind: 'file',
@@ -281,24 +341,24 @@ describe('preflight live-identity defensive branches (mocked lstat)', () => {
     });
     const result = run([
       op({
-        relPath: 'src/target.ts',
+        relPath: TARGET,
         baseIdentity: base,
         proposedIdentity: fileIdentity('updated\n'),
       }),
     ]);
     expect(result.ok).toBe(false);
     expect(
-      result.conflicts.filter((c) => c.kind === 'base-drift' && c.relPath === 'src/target.ts'),
+      result.conflicts.filter((c) => c.kind === 'base-drift' && c.relPath === TARGET),
     ).toHaveLength(1);
   });
 
   it('defaults checkedAt to the current time when no clock is injected', () => {
-    lstatMock.mockImplementation((() => guardFileStats()) as never);
-
+    // No mock overrides: the REAL verified-handle capture runs against
+    // the real fixture (matches the base) -> preflight passes.
     const before = Date.now();
     const result = run([
       op({
-        relPath: 'src/target.ts',
+        relPath: TARGET,
         baseIdentity: fileIdentity(ORIGINAL),
         proposedIdentity: fileIdentity('updated\n'),
       }),
@@ -308,5 +368,6 @@ describe('preflight live-identity defensive branches (mocked lstat)', () => {
     expect(Number.isNaN(checkedAt)).toBe(false);
     expect(checkedAt).toBeGreaterThanOrEqual(before - 1000);
     expect(checkedAt).toBeLessThanOrEqual(after + 1000);
+    expect(result.ok).toBe(true);
   });
 });

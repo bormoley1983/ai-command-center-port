@@ -65,6 +65,11 @@ import {
   recordVerifiedReview,
 } from '../../src/server/review/invocations.js';
 import {
+  policyDigest,
+  policySnapshot,
+  resolveEffectivePolicy,
+} from '../../src/server/workspace/policy.js';
+import {
   recordOperationIntent,
   recordOperationPaths,
   listOperations,
@@ -371,6 +376,7 @@ describe('applyIntent — the authorized intent (ONE transaction)', () => {
     const preflightStored = JSON.parse(result.operation.preflightResult ?? 'null') as {
       ok: boolean;
       conflicts: unknown[];
+      policyDigest?: string;
     };
     expect(preflightStored.ok).toBe(true);
     expect(preflightStored.conflicts).toEqual([]);
@@ -388,6 +394,8 @@ describe('applyIntent — the authorized intent (ONE transaction)', () => {
       reservationId: number;
       reservationOwnerPid: number;
       policy: string;
+      policyDigest: string;
+      policySnapshot: { digest: string; caseSensitive: boolean; exclusions: string[] };
     };
     expect(authorized.flow).toBe('F6');
     expect(authorized.kind).toBe(FILE_APPLY_OPERATION_KIND);
@@ -395,6 +403,12 @@ describe('applyIntent — the authorized intent (ONE transaction)', () => {
     expect(authorized.decisionId).toBe(result.decision.id);
     expect(authorized.reservationId).toBe(result.reservation.id);
     expect(authorized.policy).toBe('f6-1-acceptance');
+    // Round-7 finding 2: the ACTUAL effective policy is bound by identity
+    // and snapshot — not just a constant label.
+    const effective = resolveEffectivePolicy(app);
+    expect(authorized.policyDigest).toBe(effective.digest);
+    expect(authorized.policySnapshot).toEqual(policySnapshot(effective));
+    expect(preflightStored).toMatchObject({ policyDigest: effective.digest });
     expect(result.operation.projectId).toBe(projectId);
     expect(result.operation.runId).toBe(seed.runId);
 
@@ -437,6 +451,71 @@ describe('applyIntent — the authorized intent (ONE transaction)', () => {
     expect(held?.id).toBe(result.reservation.id);
 
     // NO original patch effect: the worktree bytes are untouched.
+    expect(readFileSync(seed.targetFile, 'utf8')).toBe(seed.targetContent);
+  });
+
+  it('binds the RESOLVED effective policy: a narrowed rule set changes the bound digest (round-7 finding 2)', () => {
+    const seed = seedPatchCarryingAwaitingAcceptance();
+    const narrowedRules = [{ component: 'node_modules', reason: 'narrowed test policy' }];
+    const result = applyIntent(
+      app,
+      {
+        runId: seed.runId,
+        proposalDigest: seed.proposalDigest,
+        expectedRunVersion: seed.stateVersion,
+      },
+      { ...DEPS, policy: { exclusionRules: narrowedRules, caseSensitive: true } },
+    );
+    const authorized = JSON.parse(result.operation.authorizedInputIdentity ?? 'null') as {
+      policyDigest: string;
+      policySnapshot: { digest: string; caseSensitive: boolean; exclusions: string[] };
+    };
+    // The binding follows the RESOLVED policy, not the platform default:
+    // the digest equals the canonical form of exactly the enforced rules.
+    expect(authorized.policyDigest).toBe(policyDigest(narrowedRules, true));
+    expect(authorized.policySnapshot).toEqual({
+      digest: policyDigest(narrowedRules, true),
+      caseSensitive: true,
+      exclusions: ['node_modules'],
+    });
+    // And it DIFFERS from the default-policy digest — a policy narrowed
+    // after review can never masquerade as the reviewed binding.
+    expect(authorized.policyDigest).not.toBe(resolveEffectivePolicy(app).digest);
+    // The persisted preflight evidence carries the same identity.
+    const preflightStored = JSON.parse(result.operation.preflightResult ?? 'null') as {
+      policyDigest?: string;
+    };
+    expect(preflightStored.policyDigest).toBe(authorized.policyDigest);
+  });
+
+  it('enforces the resolved policy BEFORE acceptance: a path protected by narrowing refuses with typed 409 and persists nothing', () => {
+    const seed = seedPatchCarryingAwaitingAcceptance();
+    const operationsBefore = countRows('operations');
+    // Narrow the policy so the patch target's own directory component
+    // becomes protected: the guard must refuse the reviewed path.
+    expectStatus(
+      () =>
+        applyIntent(
+          app,
+          {
+            runId: seed.runId,
+            proposalDigest: seed.proposalDigest,
+            expectedRunVersion: seed.stateVersion,
+          },
+          {
+            ...DEPS,
+            policy: {
+              exclusionRules: [{ component: 'src', reason: 'narrowed test policy' }],
+              caseSensitive: true,
+            },
+          },
+        ),
+      409,
+      'protected',
+    );
+    // NOTHING persisted: no operation row, run state unchanged.
+    expect(countRows('operations')).toBe(operationsBefore);
+    expect(getRun(app, seed.runId)!.state).toBe('awaiting_acceptance');
     expect(readFileSync(seed.targetFile, 'utf8')).toBe(seed.targetContent);
   });
 

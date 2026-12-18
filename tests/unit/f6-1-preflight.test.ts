@@ -62,15 +62,29 @@ function fileIdentity(content: string | Buffer): string {
   });
 }
 
+/** Build an EffectivePolicy fixture for guard-enforcement tests. */
+function policyFixture(
+  exclusionRules: readonly { component: string; reason: string }[],
+  caseSensitive: boolean,
+): import('../../src/server/workspace/policy.js').EffectivePolicy {
+  return {
+    exclusionRules,
+    caseSensitive,
+    digest: sha256(`fixture:${caseSensitive}:${exclusionRules.map((r) => r.component).join(',')}`),
+  };
+}
+
 function run(
   operations: readonly ProposalOperationRecord[],
   contentOptions?: { privateDataDir?: string },
+  policy?: import('../../src/server/workspace/policy.js').EffectivePolicy,
 ): PreflightResult {
   return preflightProposal(app, {
     projectId,
     rootPath: workspaceRoot,
     operations,
     contentOptions,
+    policy,
     now: () => new Date('2026-12-07T12:00:00.000Z'),
   });
 }
@@ -853,5 +867,46 @@ describe('multi-operation results', () => {
     expect(result.results[1]?.ok).toBe(false);
     expect(result.conflicts.map((c) => c.relPath)).toEqual(['src/missing.ts']);
     expect(result.identities.map((i) => i.relPath)).toEqual(['src/a.ts', 'src/missing.ts']);
+  });
+});
+
+describe('caller-resolved effective policy enforcement (round-7 finding 2)', () => {
+  it('the guard enforces the caller-resolved exclusion rules on every reviewed path', () => {
+    writeFileSync(join(workspaceRoot, 'src', 'a.ts'), 'x');
+    // A policy that protects 'src' refuses the reviewed path even though
+    // the platform default would allow it.
+    const result = run(
+      [
+        op({
+          relPath: 'src/a.ts',
+          baseIdentity: fileIdentity('x'),
+          proposedIdentity: fileIdentity('y'),
+        }),
+      ],
+      undefined,
+      policyFixture([{ component: 'src', reason: 'narrowed test policy' }], true),
+    );
+    expect(result.ok).toBe(false);
+    const unsafe = result.conflicts.filter(
+      (c) => c.kind === 'unsafe-path' && c.detail.includes('protected'),
+    );
+    expect(unsafe).toHaveLength(1);
+    expect(unsafe[0]?.relPath).toBe('src/a.ts');
+  });
+
+  it("a caller policy that does NOT protect the path lets it pass (rules are the caller's, not only platform defaults)", () => {
+    writeFileSync(join(workspaceRoot, 'src', 'a.ts'), 'x');
+    const result = run(
+      [
+        op({
+          relPath: 'src/a.ts',
+          baseIdentity: fileIdentity('x'),
+          proposedIdentity: fileIdentity('y'),
+        }),
+      ],
+      undefined,
+      policyFixture([{ component: 'node_modules', reason: 'narrowed test policy' }], true),
+    );
+    expect(result.ok).toBe(true);
   });
 });

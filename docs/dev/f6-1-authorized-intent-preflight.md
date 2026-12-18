@@ -119,6 +119,79 @@ remediation turn:
    path, persist its identity/snapshot in the transaction; cover narrowing
    before acceptance and the unchanged-policy case.
 
+## Review remediation — round 7 (both round-6 P1 findings FIXED)
+
+Both round-6 P1 findings are remediated in this working revision
+(commit recorded in the handoff for this attempt):
+
+### Finding 1 — verified handles / TOCTOU (fixed)
+
+- `src/server/workspace/preflight.ts` — `liveIdentity()` now captures the
+  live identity through a SINGLE verified handle (`openSync` with
+  `O_NOFOLLOW` + `fstatSync(fd)` + `readFileSync(fd)` + best-effort
+  `closeSync`, no pathname re-stat): kind, size, executable bit and the
+  sha256 digest all come from the same opened object. `ENOENT` maps to
+  `absent`; `ELOOP`/`EPERM` (symlink substitution) fail closed as a
+  refused `{kind:'other'}` identity; any other capture failure returns
+  `null`, which the caller records as an `identity-uncapturable`
+  conflict.
+- `resolveToolPath` (`src/server/workspace/path-guard.ts`) returns the
+  observed `dev`/`ino` of the resolved object; `runPreflight` captures
+  that expectation in the SAME branch that produced the path
+  (`expectedIdentity`) and passes it to `liveIdentity`, which re-checks
+  the handle's `fstat` dev/ino against it and refuses (returns `null` →
+  `identity-uncapturable` conflict) when the handle disagrees with the
+  guard-observed expectation — an ancestor swap between guard resolution
+  and capture fails closed instead of racing a pathname re-open.
+- Content-object verification (`proposed.identity.kind === 'file'` with
+  `contentStore === true`) reads the stored object through ONE verified
+  handle (`openSync` + `O_NOFOLLOW`): digest and size are read from the
+  same handle that was opened and stat-checked; the close is best-effort
+  in a `finally`.
+- Deterministic swap tests: `tests/unit/f6-1-preflight-mocked-fs.test.ts`
+  (8 cases) mocks `node:fs` and deterministically swaps the file or an
+  ancestor between guard resolution and identity capture, asserting the
+  fail-closed `identity-uncapturable` / `base-drift` outcomes without any
+  real filesystem race.
+
+### Finding 2 — effective policy bound (fixed)
+
+- New `src/server/workspace/policy.ts`: `resolveEffectivePolicy(app, options)`
+  resolves the CURRENT effective workspace policy (exclusion rules:
+  injected override, else static defaults + the private-data entry for
+  the project's private data dir; case rules: injected or platform
+  default) and `policyDigest(rules, caseSensitive)` hashes the canonical
+  rule set (order-insensitive) into a stable digest; `policySnapshot`
+  produces the persistable `{digest, caseSensitive, exclusions}` binding.
+- `src/server/runs/apply-intent.ts` resolves the effective policy ONCE
+  per transaction BEFORE preflight, passes it into `preflightProposal`
+  (`PreflightInput.policy`), where the guard enforces exactly those
+  exclusion/case rules on EVERY reviewed path — so the enforced rules
+  and the persisted binding cannot drift — and persists
+  `policyDigest` + `policySnapshot` in the `authorizedInputIdentity`
+  recorded inside the SAME transaction as the intent (atomic with the
+  intent row). Policy narrowing after proposal/review changes the bound
+  digest and is detectable, never silent.
+- Test coverage: `tests/unit/f6-1-policy.test.ts` (9 cases) covers
+  digest stability/order-insensitivity, narrowing detectability, case-rule
+  flips, default/injected/private-data resolution and snapshot binding;
+  integration tests in `tests/integration/f6-1-apply-intent.test.ts`
+  cover the transactional binding end-to-end, including "a narrowed rule
+  set changes the bound digest" (round-7 finding 2).
+
+## Verification (round-7 revision)
+
+- `npm run typecheck` — exit 0.
+- `npx eslint src tests scripts` — clean.
+- F6-1 suites (`tests/unit/f6-1-preflight.test.ts`,
+  `tests/unit/f6-1-preflight-mocked-fs.test.ts`,
+  `tests/unit/f6-1-policy.test.ts`,
+  `tests/integration/f6-1-apply-intent.test.ts`) — 88 passed.
+- Full suite `npx vitest run` — 116 files, 2393 passed, 3 skipped.
+- `npm run test:coverage` + `node scripts/check-coverage.mjs` — all 146
+  production modules meet the 90% line/branch thresholds.
+- `npm run build` — OK.
+
 ## Limits / carried forward
 
 - Mutation modes stay disabled pending the platform safety-contract proof

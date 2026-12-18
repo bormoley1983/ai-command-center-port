@@ -93,6 +93,11 @@ import {
   type OperationPathRecord,
 } from '../workspace/operations.js';
 import { preflightProposal, type PreflightResult } from '../workspace/preflight.js';
+import {
+  policySnapshot,
+  resolveEffectivePolicy,
+  type ResolvePolicyOptions,
+} from '../workspace/policy.js';
 import { hasUnresolvedEvidence } from '../workspace/conflicts.js';
 import { invalidProposalError } from '../proposals/errors.js';
 
@@ -108,6 +113,13 @@ export interface ApplyIntentDeps {
   actor: string;
   now?: () => Date;
   contentOptions?: ContentStoreOptions;
+  /**
+   * Effective-policy override for the ONE resolution per transaction
+   * (tests: narrow the exclusion rules to prove enforcement before
+   * acceptance). Production leaves this undefined; the policy resolves
+   * from the current app state + content-store private-data dir.
+   */
+  policy?: ResolvePolicyOptions;
 }
 
 export interface ApplyIntentResult {
@@ -211,11 +223,21 @@ export function applyIntent(
         `run ${String(input.runId)} belongs to unknown project ${String(run.projectId)}`,
       );
     }
+    // Round-7 finding 2: resolve the effective workspace policy ONCE per
+    // transaction; the preflight guard below enforces exactly these rules
+    // on every reviewed path, and their identity + snapshot are persisted
+    // in the authorized input identity — enforced rules and persisted
+    // binding cannot drift.
+    const workspacePolicy = resolveEffectivePolicy(app, {
+      privateDataDir: deps.contentOptions?.privateDataDir,
+      ...(deps.policy ?? {}),
+    });
     const preflight = preflightProposal(app, {
       projectId: run.projectId,
       rootPath: project.rootPath,
       operations,
       contentOptions: deps.contentOptions,
+      policy: workspacePolicy,
       now: deps.now,
     });
     if (!preflight.ok) {
@@ -272,6 +294,12 @@ export function applyIntent(
       reservationId: reservation.id,
       reservationOwnerPid: reservation.ownerPid,
       policy: 'f6-1-acceptance',
+      // Round-7 finding 2: bind the ACTUAL effective policy (exclusion
+      // rules + volume case rules) by identity and snapshot, not just a
+      // constant label. A narrowed/flipped policy after review changes
+      // the digest — the mismatch is detectable, never silent.
+      policyDigest: workspacePolicy.digest,
+      policySnapshot: policySnapshot(workspacePolicy),
     };
     const operation = recordOperationIntent(
       app,
@@ -285,8 +313,13 @@ export function applyIntent(
         proposalDigest: proposal.proposalDigest,
         decisionId: decision.id,
         // Durable preflight evidence (validateIdentity requires a string
-        // `kind`; the evidence document carries the full three-way result).
-        preflightResult: { kind: 'f6-three-way-preflight', ...preflight },
+        // `kind`; the evidence document carries the full three-way result
+        // plus the policy identity the guard enforced).
+        preflightResult: {
+          kind: 'f6-three-way-preflight',
+          ...preflight,
+          policyDigest: workspacePolicy.digest,
+        },
       },
       { now: deps.now },
     );

@@ -28,10 +28,11 @@
  * path guard without revealing the credential).
  */
 import { createHash } from 'node:crypto';
-import { lstatSync, readFileSync } from 'node:fs';
+import { closeSync, constants, fstatSync, openSync, readFileSync } from 'node:fs';
 import type { AppDatabase } from '../db/database.js';
 import type { ContentStoreOptions } from './content-store.js';
 import { proposedContentDir } from './content-store.js';
+import type { EffectivePolicy } from './policy.js';
 import type { ProposalOperationRecord } from '../proposals/store.js';
 import { createPathGuard, resolveToolPath, type PathGuard } from './path-guard.js';
 import { findOverlappingClaims } from './conflicts.js';
@@ -94,6 +95,14 @@ export interface PreflightInput {
   operations: readonly ProposalOperationRecord[];
   /** Content-store options for the proposed-content presence check. */
   contentOptions?: ContentStoreOptions;
+  /**
+   * The effective workspace policy the guard must enforce (round-7
+   * finding 2). When absent, the guard falls back to its own platform
+   * defaults — identical to `resolveEffectivePolicy(app, {})` — but the
+   * apply-intent transaction always passes the resolved policy so the
+   * enforced rules and the persisted binding cannot drift.
+   */
+  policy?: EffectivePolicy;
   now?: () => Date;
 }
 
@@ -144,11 +153,34 @@ function parseIdentity(raw: string | null): {
   }
 }
 
-function liveIdentity(absPath: string): ParsedIdentity | null {
+/**
+ * Capture the live identity through a VERIFIED HANDLE (round-7
+ * finding 1): open once with O_NOFOLLOW and stat/read through the fd.
+ * `expected` carries the dev/ino facts the path guard observed at
+ * resolve time; when present they MUST match the opened object, so a
+ * swap between guard resolution and capture (symlink substitution,
+ * replace-by-rename) fails closed instead of racing a pathname re-open.
+ * Returns null when the identity could not be captured (uncapturable —
+ * caller records an identity-uncapturable conflict).
+ */
+function liveIdentity(
+  absPath: string,
+  expected?: { dev?: number; ino?: number } | null,
+): ParsedIdentity | null {
+  let fd: number | null = null;
   try {
-    const stats = lstatSync(absPath, { throwIfNoEntry: false });
-    if (stats === undefined) {
-      return { kind: 'absent' };
+    fd = openSync(absPath, constants.O_RDONLY | constants.O_NOFOLLOW);
+    const stats = fstatSync(fd);
+    const expectedDev = expected?.dev;
+    const expectedIno = expected?.ino;
+    if (
+      expectedDev !== undefined &&
+      expectedIno !== undefined &&
+      (stats.dev !== expectedDev || stats.ino !== expectedIno)
+    ) {
+      // The target was replaced between guard resolution and capture:
+      // refuse rather than read through a swapped object.
+      return null;
     }
     if (stats.isSymbolicLink()) {
       // Refused identity: reported as 'other' so the comparison fails
@@ -159,7 +191,7 @@ function liveIdentity(absPath: string): ParsedIdentity | null {
     if (stats.isFile()) {
       return {
         kind: 'file',
-        digest: createHash('sha256').update(readFileSync(absPath)).digest('hex'),
+        digest: createHash('sha256').update(readFileSync(fd)).digest('hex'),
         size: stats.size,
         executable: (stats.mode & 0o111) !== 0,
       };
@@ -168,8 +200,26 @@ function liveIdentity(absPath: string): ParsedIdentity | null {
       return { kind: 'directory' };
     }
     return { kind: 'other' };
-  } catch {
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | undefined)?.code;
+    if (code === 'ENOENT') {
+      return { kind: 'absent' };
+    }
+    if (code === 'ELOOP' || code === 'EPERM') {
+      // Symlink substitution (O_NOFOLLOW) or platform refusal: fail
+      // closed as a refused identity, never as an absent/uncapturable
+      // state that could be misread as benign.
+      return { kind: 'other' };
+    }
     return null; // uncapturable — caller records an identity-uncapturable conflict
+  } finally {
+    if (fd !== null) {
+      try {
+        closeSync(fd);
+      } catch {
+        /* best effort close */
+      }
+    }
   }
 }
 
@@ -198,7 +248,16 @@ function identitiesMatch(base: ParsedIdentity, live: ParsedIdentity): boolean {
  * (and records `operation.preflight.passed` only when `ok`).
  */
 export function preflightProposal(app: AppDatabase, input: PreflightInput): PreflightResult {
-  const guard: PathGuard = createPathGuard(input.rootPath);
+  // Round-7 finding 2: the guard enforces the CALLER-RESOLVED effective
+  // policy (exclusion rules + volume case rules) on EVERY reviewed path,
+  // so the enforced rules and the persisted policy binding cannot drift.
+  const guard: PathGuard =
+    input.policy !== undefined
+      ? createPathGuard(input.rootPath, {
+          exclusionRules: input.policy.exclusionRules,
+          caseSensitive: input.policy.caseSensitive,
+        })
+      : createPathGuard(input.rootPath);
   const results: PreflightPathResult[] = [];
   const conflicts: PreflightConflict[] = [];
   const identities: PreflightResult['identities'] = [];
@@ -285,6 +344,11 @@ export function preflightProposal(app: AppDatabase, input: PreflightInput): Pref
     // Guard + unsafe-path refusals (links, hard links, special files,
     // protected paths, escapes, reserved names).
     let absPath: string | null = null;
+    // Verified-handle expectation: the dev/ino facts the guard observed
+    // at resolve time (file/directory only; absent otherwise). Captured
+    // in the SAME branch that produced the path, so capture and guard
+    // can never disagree about which object was resolved.
+    let expectedIdentity: { dev?: number; ino?: number } | undefined;
     const resolved = resolveToolPath(guard, relPath);
     if (!resolved.ok) {
       pathConflicts.push({
@@ -294,6 +358,7 @@ export function preflightProposal(app: AppDatabase, input: PreflightInput): Pref
       });
     } else {
       absPath = resolved.absPath;
+      expectedIdentity = { dev: resolved.dev, ino: resolved.ino };
       if (resolved.nlink !== undefined && resolved.nlink > 1) {
         pathConflicts.push({
           relPath,
@@ -318,12 +383,13 @@ export function preflightProposal(app: AppDatabase, input: PreflightInput): Pref
     // Live identity capture (third way of the three-way comparison).
     let live: ParsedIdentity | null = null;
     if (absPath !== null) {
-      live = liveIdentity(absPath);
+      live = liveIdentity(absPath, expectedIdentity);
       if (live === null) {
         pathConflicts.push({
           relPath,
           kind: 'identity-uncapturable',
-          detail: 'live state could not be captured (lstat/read failed); fail-closed refusal',
+          detail:
+            'live state could not be captured through a verified handle (open/fstat/read failed or the object changed since guard resolution); fail-closed refusal',
         });
       } else if (live.kind === 'other') {
         pathConflicts.push({
@@ -381,24 +447,20 @@ export function preflightProposal(app: AppDatabase, input: PreflightInput): Pref
           });
         } else {
           const dir = proposedContentDir(app, input.contentOptions ?? {});
+          // Fail-closed VERIFICATION through a single verified handle
+          // (round-6 finding 3 + round-7 finding 1): the object must be a
+          // regular file whose size matches the proposed identity and
+          // whose bytes hash to the claimed digest. Opened once with
+          // O_NOFOLLOW and read through the fd — a pathname re-open could
+          // race a substitution between check and read. A corrupted,
+          // truncated, substituted or non-regular object refuses
+          // preflight; any open/read failure fails closed as missing.
+          const objectPath = `${dir}/${digest}`;
+          let objectFd: number | null = null;
           try {
-            // Fail-closed VERIFICATION, not mere presence (round-6
-            // finding 3): the object must be a regular file whose size
-            // matches the proposed identity and whose bytes hash to the
-            // claimed digest. A corrupted, truncated, substituted or
-            // non-regular object refuses preflight. throwIfNoEntry:false
-            // returns undefined for a missing object (it does NOT throw),
-            // so absence must be tested explicitly; the catch covers any
-            // other lstat/read failure (fail-closed).
-            const objectPath = `${dir}/${digest}`;
-            const stats = lstatSync(objectPath, { throwIfNoEntry: false });
-            if (stats === undefined) {
-              pathConflicts.push({
-                relPath,
-                kind: 'missing-content',
-                detail: `proposed content digest ${digest} is not present in the content directory`,
-              });
-            } else if (!stats.isFile()) {
+            objectFd = openSync(objectPath, constants.O_RDONLY | constants.O_NOFOLLOW);
+            const stats = fstatSync(objectFd);
+            if (!stats.isFile()) {
               pathConflicts.push({
                 relPath,
                 kind: 'content-corrupt',
@@ -411,7 +473,7 @@ export function preflightProposal(app: AppDatabase, input: PreflightInput): Pref
                 detail: `proposed content digest ${digest} object size ${stats.size} does not match the proposed size ${size}`,
               });
             } else {
-              const bytes = readFileSync(objectPath);
+              const bytes = readFileSync(objectFd);
               const actual = createHash('sha256').update(bytes).digest('hex');
               if (actual !== digest) {
                 pathConflicts.push({
@@ -422,11 +484,20 @@ export function preflightProposal(app: AppDatabase, input: PreflightInput): Pref
               }
             }
           } catch {
+            // ENOENT (absent) or any other open/read failure: fail closed.
             pathConflicts.push({
               relPath,
               kind: 'missing-content',
               detail: `proposed content digest ${digest} is not present in the content directory`,
             });
+          } finally {
+            if (objectFd !== null) {
+              try {
+                closeSync(objectFd);
+              } catch {
+                /* best effort close */
+              }
+            }
           }
         }
       }
