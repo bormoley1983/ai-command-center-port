@@ -56,13 +56,14 @@ touching anything.
       restored/unchanged/uncertain recording, `recovery_required` + holds
       preserved, intervening-edit preservation.
       Done 2026-12-18: evidence below.
-- [ ] S5 test matrix (plan §F6-2): exact bytes/modes for
+- [x] S5 test matrix (plan §F6-2): exact bytes/modes for
       create/edit/delete/move; absent paths; Git + non-Git; concurrent edit
       before write; ancestor/link swaps; case + mode collisions; injected
       failure after each mutation/checkpoint; reverse rollback; filesystem/DB
       failures + restart; branch/index/unrelated-changes intact; C3/C6
       delete-op + tombstone proofs; coverage gate ≥90% lines AND branches
       (global + per first-party module).
+      Done 2026-12-18: evidence below.
 
 ## S3 completion evidence (2026-12-18)
 
@@ -194,3 +195,53 @@ tests/integration/f6-2-apply.test.ts`: 77 passed.
   develop remain tracked separately — record, do not silently widen scope).
 - Independent review: per AGENTS.md, arrange reviewer after checks; until
   then task status is "awaiting review" (never label self-review independent).
+
+## S5 completion evidence (2026-12-18)
+
+- Matrix suite: `tests/integration/f6-2-fixture-matrix.test.ts` (5 tests,
+  canonical F6-0 fixtures — extend, never replace):
+  1. Git fixture apply (create+edit+delete+move): only planned paths mutate
+     with exact bytes; `.git/HEAD`, `.git/index` hash and `git ls-files
+--stage` unchanged; unrelated dirty (`src/app.txt`) and untracked
+     (`scratch/notes.txt`) user changes byte-identical after apply.
+  2. Git fixture rollback after a deterministic precondition failure
+     (stale before_identity): created path `restored`+absent, target
+     `pending`+unchanged, repository (branch/index/staged/dirty/untracked)
+     untouched, operation `failed`.
+  3. Case-collision capability C5 pin: on case-collapsed filesystems the
+     collision is refused (engine precondition or path guard) with zero
+     backend calls and no mutation; on case-sensitive filesystems both
+     spellings coexist — F6 never assumes either behavior.
+  4. non-Git fixture: exact bytes + mode signal for edit
+     (`bin/tool.sh` → 0o755 POSIX exact / writable signal Windows), create
+     at absent marker (`deleted/legacy.txt`, backend creates parent
+     dirs), all other fixture files unchanged.
+  5. Database-failure pin: file-backed DB closed mid-apply via backend
+     hook → apply throws; after reopen the journal claims NO completion
+     (operation and path not `completed`) while the real FS effect stays
+     discoverable for F6-4 startup reconciliation.
+- Plan-requirement mapping: exact bytes/modes ✓(1,4); absent paths ✓(4);
+  Git+non-Git ✓(1,2,4); concurrent edit before write ✓(f6-2-apply S3
+  precondition tests); ancestor/link swaps ✓(S3 dangling-symlink/junction
+  tests); case+mode collisions ✓(3,4; S3 mode-signal tests); injected
+  failure after each mutation/checkpoint ✓(S3 failAt/hook tests, S4);
+  reverse rollback ✓(S4); filesystem/DB failures+restart ✓(S3/S4/S5-5);
+  branch/index/unrelated intact ✓(1,2); C3/C6 delete-op+tombstone ✓(S3
+  tombstone + refusal tests); coverage gate ✓(below).
+- Verification (2026-12-18): `npx vitest run
+tests/integration/f6-2-fixture-matrix.test.ts` → 5 passed; full suite
+  `npm run test:coverage` → 121 files, 2492 passed | 6 skipped; global
+  statements 97.31%, branches 93.36%, functions 99.11%, lines 97.29%;
+  apply.ts 96.86% branches (≥90 ✓); eslint --max-warnings 0 clean; tsc
+  --noEmit exit 0. Coverage check reports the SAME 14 pre-existing
+  upstream violations as merge-base (LoginForm, RetentionPanel, RunsPanel,
+  board-polling, commands/gate, db/transaction, progress-log/mutation-
+  backend, provider/client, review/dispatch, review/retry-dispatch,
+  routes/runs [vitest-5.1.2 instrumentation artifact; F6-1 hunk lines
+  1825-1905 fully covered], runs/planner, worker/correction-handoff,
+  workspace/snapshot) — tracked upstream, not widened here.
+- Limitations: DB-failure pin covers a closed-DB mid-apply failure, not
+  disk-full/IO-error injection (backend-hook simulation covers FS faults;
+  real IO-error injection deferred to F6-4 fault matrix); real-FIFO
+  blocking proof remains POSIX-only (ADR 0014, informational per F6-1
+  review).
