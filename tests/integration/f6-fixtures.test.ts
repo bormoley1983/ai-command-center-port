@@ -135,9 +135,59 @@ describe('F6 fault-injection harness', () => {
       'beforeCheckpoint',
       'afterCheckpoint',
       'beforeChildRelease',
+      'afterChildRelease',
       'beforeRollback',
+      'duringRollback',
       'beforeStartupReconciliation',
+      'duringStartupReconciliation',
     ]);
+  });
+
+  it('can target one path so a later path still runs independently', () => {
+    // Review round 2 finding 5: a fault keyed only by point fires on the
+    // FIRST invocation and cannot select the second path after the first
+    // was written. The path selector makes per-path faults expressible.
+    const injector = createFaultInjector([
+      { point: 'afterMutation', message: 'crash on second path', path: 'src/b.txt' },
+    ]);
+    expect(() => injector.fire('afterMutation', { path: 'src/a.txt' })).not.toThrow();
+    expect(() => injector.fire('afterMutation', { path: 'src/b.txt' })).toThrow(
+      'crash on second path',
+    );
+    // The first path can still complete on a later attempt.
+    expect(() => injector.fire('afterMutation', { path: 'src/a.txt' })).not.toThrow();
+    expect(injector.fired).toEqual(['afterMutation']);
+  });
+
+  it('can target a specific occurrence of a point', () => {
+    const injector = createFaultInjector([
+      { point: 'beforeCheckpoint', message: 'crash on second checkpoint', occurrence: 2 },
+    ]);
+    expect(() => injector.fire('beforeCheckpoint', { path: 'p1' })).not.toThrow();
+    expect(() => injector.fire('beforeCheckpoint', { path: 'p2' })).toThrow(
+      'crash on second checkpoint',
+    );
+    // Third invocation passes again (occurrence selector is exact).
+    expect(() => injector.fire('beforeCheckpoint', { path: 'p3' })).not.toThrow();
+  });
+
+  it('rejects duplicate registrations for the same point+path+occurrence selector', () => {
+    expect(
+      () =>
+        createFaultInjector([
+          { point: 'afterMutation', message: 'a', path: 'x' },
+          { point: 'afterMutation', message: 'b', path: 'x' },
+        ]),
+    ).toThrow(/duplicate fault registration/);
+    // Different selectors for the same point are allowed.
+    expect(
+      () =>
+        createFaultInjector([
+          { point: 'afterMutation', message: 'a', path: 'x' },
+          { point: 'afterMutation', message: 'b', path: 'y' },
+          { point: 'afterMutation', message: 'c', occurrence: 3 },
+        ]),
+    ).not.toThrow();
   });
 
   it('fires deterministically at the registered point and records firing order', () => {
@@ -149,7 +199,7 @@ describe('F6 fault-injection harness', () => {
     expect(() => injector.fire('afterCheckpoint')).toThrow('crash after checkpoint');
     expect(injector.fired).toEqual(['beforeMutation', 'afterCheckpoint']);
     // Points without a registered fault pass through.
-    expect(() => injector.fire('beforeRollback')).not.toThrow();
+    expect(() => injector.fire('duringRollback')).not.toThrow();
     expect(injector.fired).toEqual(['beforeMutation', 'afterCheckpoint']);
   });
 

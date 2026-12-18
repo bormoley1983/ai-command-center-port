@@ -257,8 +257,11 @@ export const FAULT_POINTS = [
   'beforeCheckpoint',
   'afterCheckpoint',
   'beforeChildRelease',
+  'afterChildRelease',
   'beforeRollback',
+  'duringRollback',
   'beforeStartupReconciliation',
+  'duringStartupReconciliation',
 ] as const;
 
 export type FaultPoint = (typeof FAULT_POINTS)[number];
@@ -266,11 +269,27 @@ export type FaultPoint = (typeof FAULT_POINTS)[number];
 export interface InjectedFault {
   point: FaultPoint;
   message: string;
+  /**
+   * Fire only when the invocation carries this path (undefined = any path).
+   * Lets a suite crash on the SECOND path after the first completed, instead
+   * of on the first invocation at that point.
+   */
+  path?: string;
+  /**
+   * Fire only on the Nth invocation of this point, counting every `fire`
+   * call for the point regardless of selector (undefined = every match).
+   */
+  occurrence?: number;
+}
+
+export interface FaultInjectionContext {
+  /** The path the operation is mutating, when the call site knows it. */
+  path?: string;
 }
 
 export interface FaultInjector {
   /** Throw the registered fault for `point`, if any; record firing order. */
-  fire(point: FaultPoint): void;
+  fire(point: FaultPoint, context?: FaultInjectionContext): void;
   /** Points at which a fault has fired, in order. */
   readonly fired: FaultPoint[];
   /** Clear faults and firing history (suite independence). */
@@ -293,20 +312,36 @@ export class InjectedFaultError extends Error {
  * through. No randomness, no timing — suites reproduce exactly.
  */
 export function createFaultInjector(faults: readonly InjectedFault[] = []): FaultInjector {
-  const byPoint = new Map<FaultPoint, string>();
+  const byPoint = new Map<FaultPoint, InjectedFault[]>();
+  const seenSelectors = new Set<string>();
   for (const fault of faults) {
-    if (byPoint.has(fault.point)) {
-      throw new Error(`duplicate fault registration for point ${fault.point}`);
+    const selector = `${fault.point}\u0000${fault.path ?? ''}\u0000${fault.occurrence ?? ''}`;
+    if (seenSelectors.has(selector)) {
+      throw new Error(
+        `duplicate fault registration for point ${fault.point}` +
+          (fault.path !== undefined ? ` path ${fault.path}` : '') +
+          (fault.occurrence !== undefined ? ` occurrence ${fault.occurrence}` : ''),
+      );
     }
-    byPoint.set(fault.point, fault.message);
+    seenSelectors.add(selector);
+    const list = byPoint.get(fault.point) ?? [];
+    list.push(fault);
+    byPoint.set(fault.point, list);
   }
   const fired: FaultPoint[] = [];
+  const invocations = new Map<FaultPoint, number>();
   return {
-    fire(point: FaultPoint): void {
-      const message = byPoint.get(point);
-      if (message !== undefined) {
+    fire(point: FaultPoint, context?: FaultInjectionContext): void {
+      const invocation = (invocations.get(point) ?? 0) + 1;
+      invocations.set(point, invocation);
+      const match = (byPoint.get(point) ?? []).find(
+        (fault) =>
+          (fault.path === undefined || fault.path === context?.path) &&
+          (fault.occurrence === undefined || fault.occurrence === invocation),
+      );
+      if (match !== undefined) {
         fired.push(point);
-        throw new InjectedFaultError(point, message);
+        throw new InjectedFaultError(point, match.message);
       }
     },
     get fired(): FaultPoint[] {
@@ -314,7 +349,9 @@ export function createFaultInjector(faults: readonly InjectedFault[] = []): Faul
     },
     reset(): void {
       byPoint.clear();
+      seenSelectors.clear();
       fired.length = 0;
+      invocations.clear();
     },
   };
 }
