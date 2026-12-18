@@ -50,7 +50,6 @@ export default defineConfig({
       // Instrument every production source file, including ones no test
       // imports yet (F0 review item 7): unimported files surface in the
       // report at 0% and fail the per-module gate instead of hiding.
-      all: true,
       include: ['src/**/*.ts', 'src/**/*.tsx'],
       exclude: [
         'src/**/*.test.ts',

@@ -10,6 +10,10 @@ The app runs on your computer and listens only on loopback. The current release 
 4. Run `npm run account:setup` in an interactive terminal. Follow the prompts; password entry is hidden. This creates the account in the configured database. Use `npm run account:reset` to change its password later; this invalidates existing sessions without deleting project data. Both commands must use the same `DB_PATH` and configuration as the server.
 5. Run `npm run launch`. This builds the server and client, then starts the server. Open http://127.0.0.1:3000, or the address matching your configured host and port, and sign in. Keep the terminal open; press Ctrl+C to stop.
 
+### npm install-script approval
+
+`npm ci` may warn about dependency install scripts not covered by the `allowScripts` list. This is separate from `npm audit`: a clean vulnerability report does not mean install scripts have been approved. Inspect the package and script with `npm install-scripts ls`; approve only scripts you trust with `npm install-scripts approve <pkg>` (this records the approval in `package.json`). For example, esbuild's `postinstall` installs its platform-specific binary, which is needed for builds. Check that the reported version is expected before approving it. Use `npm install-scripts deny <pkg>` to deny a package's scripts.
+
 For subsequent starts, `npm start` runs the last build. Run `npm run launch` again after code changes to rebuild first. For development with server reload, use `npm run build` once and `npm run dev`; the built client must be rebuilt after client changes. Alternatively run `npm run dev` and `npm run dev:client` in separate terminals and open http://localhost:5173 for client hot reload. See [development setup](dev/development.md) for tests and other commands.
 
 ## Runtime settings
