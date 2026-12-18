@@ -12,7 +12,10 @@ Branch: `feat/f6-integration-recovery` · PR #25 · Base HEAD at dispatch: `2bdf
 > needed `npm install` (develop added `@axe-core/playwright`, used by
 > `tests/ui/baseline.browser.ts`); `tsc --noEmit` is exit 0 and the full suite +
 > coverage gate are green (0 violations). Pre-rebase HEAD is backed up at tag
-> `f6-3-pre-rebase-backup` (`1320308`).
+> `f6-3-pre-rebase-backup` (`1320308`). The rebased branch was force-pushed with
+> `--force-with-lease` (lease = dispatch base `2bdffa4`) so PR #25 now reflects
+> the full rebased F6-0…F6-3 work at the review HEAD; no external work was
+> overwritten (`2bdffa4` is an ancestor of the pre-rebase backup).
 
 First review (request `b1207384-0c0c-40af-893a-75570a71e21a`, reviewer t20)
 returned REVIEW_FAILED with 6 P1 findings at `245d5e0bc0f263936cff28498a656b7e78171ce3`;
