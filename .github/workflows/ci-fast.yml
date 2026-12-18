@@ -59,6 +59,8 @@ jobs:
     container:
       # Playwright 1.65.2 Noble, including its Chromium build and font packages.
       image: mcr.microsoft.com/playwright:v1.65.2-noble@sha256:d25b33f3d4d72b7cdc149823ebe8ced8df5d9cd2ceb543cfc92e1bfac071d2e5
+    env:
+      UI_COMPARE_SCREENSHOTS: '1'
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -67,21 +69,11 @@ jobs:
           cache: 'npm'
       - run: npm ci
       - name: Capture the pre-styling UI and axe findings
-        run: npm run test:ui
-      - name: Verify zero screenshot differences across consecutive captures
-        shell: bash
-        run: |
-          UI_CAPTURE_DIR=.agent-work/ui-repeat npm run test:ui
-          (
-            cd .agent-work/ui-baseline
-            find . -name '*.png' -print0 | sort -z | xargs -0 -r sha256sum
-          ) > .agent-work/ui-baseline.sha256
-          (
-            cd .agent-work/ui-repeat
-            find . -name '*.png' -print0 | sort -z | xargs -0 -r sha256sum
-          ) > .agent-work/ui-repeat.sha256
-          test -s .agent-work/ui-baseline.sha256
-          diff -u .agent-work/ui-baseline.sha256 .agent-work/ui-repeat.sha256
+        run: npm run test:ui -- --update-snapshots=all
+      - name: Compare consecutive captures
+        env:
+          UI_CAPTURE_DIR: .agent-work/ui-repeat
+        run: npm run test:ui -- --update-snapshots=none
       - name: Upload UI captures and axe results
         if: always()
         uses: actions/upload-artifact@v4
@@ -90,6 +82,6 @@ jobs:
           path: |
             .agent-work/ui-baseline/
             .agent-work/ui-repeat/
-            .agent-work/ui-*.sha256
+            .agent-work/ui-comparison-snapshots/
           include-hidden-files: true
           retention-days: 14

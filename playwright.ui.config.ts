@@ -4,6 +4,8 @@ export default defineConfig({
   testDir: './tests/ui',
   testMatch: '**/*.browser.ts',
   outputDir: process.env.UI_CAPTURE_DIR ?? '.agent-work/ui-baseline',
+  snapshotPathTemplate:
+    '{testDir}/../../.agent-work/ui-comparison-snapshots/{testFilePath}/{testName}/{arg}{ext}',
   workers: 1,
   reporter: 'line',
   use: {

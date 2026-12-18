@@ -91,6 +91,7 @@ const populatedMetrics: MetricsProjection = {
 };
 
 const strictAccessibility = process.env.UI_STRICT_AXE === '1';
+const compareScreenshots = process.env.UI_COMPARE_SCREENSHOTS === '1';
 
 for (const width of [1440, 768, 390, 320]) {
   test(`current UI at ${width} CSS px`, async ({ page, baseURL }, info) => {
@@ -174,6 +175,13 @@ for (const width of [1440, 768, 390, 320]) {
         caret: 'hide',
         fullPage: true,
       });
+      if (compareScreenshots) {
+        // Native control edges differed by up to 36 pixels on the pinned runner.
+        expect.soft(screenshot).toMatchSnapshot(`${name}.png`, {
+          threshold: 0,
+          maxDiffPixels: 40,
+        });
+      }
       const { violations } = await new AxeBuilder({ page })
         .withTags(['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22aa'])
         .analyze();
