@@ -14,6 +14,7 @@ import { describe, it, expect } from 'vitest';
 import { fileURLToPath } from 'node:url';
 import {
   checkSummary,
+  collectDeclarationOnlyTypesModules,
   collectProductionSources,
   isNonProductionSource,
   normalizeKey,
@@ -247,5 +248,198 @@ describe('production-source inventory', () => {
     // Sorted and slash-normalized.
     expect(inventory).toEqual([...inventory].sort());
     expect(inventory.every((f) => !f.includes('\\'))).toBe(true);
+  });
+});
+
+// Final-review finding 1 (P2): the blanket `types.ts` coverage exclusion hid
+// src/server/progress-log/types.ts (ProgressLogError + the format constants —
+// RUNTIME code) from the gate. The classification is now by CONTENT: a
+// declaration-only types.ts is non-production; a types.ts carrying runtime
+// code is production and must stay measured.
+describe('types.ts classification is by content, not filename (final-review finding 1)', () => {
+  it('classifies a declaration-only types.ts as non-production', () => {
+    const source = [
+      'export interface HealthResponse {',
+      "  status: 'ok' | 'error';",
+      '}',
+      'export type RunId = string;',
+      '',
+    ].join('\n');
+    expect(isNonProductionSource('shared/types.ts', source)).toBe(true);
+  });
+
+  it('classifies a types.ts with a runtime class or constant as PRODUCTION', () => {
+    // A typed error class (runtime constructor).
+    const withClass = [
+      'export interface ProgressLogEntry { seq: number }',
+      'export class ProgressLogError extends Error {',
+      "  this.name = 'ProgressLogError';",
+      '}',
+    ].join('\n');
+    expect(isNonProductionSource('server/progress-log/types.ts', withClass)).toBe(false);
+    // A runtime constant (no class).
+    const withConst = ["export const LOG_FILE_NAME = '.ai-progress.log';", ''].join('\n');
+    expect(isNonProductionSource('server/progress-log/types.ts', withConst)).toBe(false);
+    // An enum / function / default export are runtime too.
+    expect(isNonProductionSource('a/types.ts', 'export enum E { A }')).toBe(false);
+    expect(isNonProductionSource('a/types.ts', 'export function f(): void {}')).toBe(false);
+    expect(isNonProductionSource('a/types.ts', 'export default class X {}')).toBe(false);
+  });
+
+  it('does not trip on a property or type MEMBER named like a runtime keyword', () => {
+    // `class:` / `const:` as object-type property names are declarations, not
+    // runtime statements — the conservative check must not misfire on them.
+    const source = [
+      'export interface Node {',
+      '  class: string;',
+      '  const: number;',
+      '  function: boolean;',
+      '}',
+      'export type Alias = { kind: "types" };',
+      '',
+    ].join('\n');
+    expect(isNonProductionSource('shared/types.ts', source)).toBe(true);
+  });
+
+  it('keeps the path-only conservative fallback (declaration-only assumption)', () => {
+    // Without content, a types.ts is assumed declaration-only (non-production);
+    // the inventory collector always supplies content for real classification.
+    expect(isNonProductionSource('shared/types.ts')).toBe(true);
+    expect(isNonProductionSource('server/progress-log/types.ts')).toBe(true);
+    expect(isNonProductionSource('server/config.ts')).toBe(false);
+  });
+
+  it('collects the declaration-only types modules for the instrumentation exclusion', () => {
+    const rootDir = fileURLToPath(new URL('../..', import.meta.url));
+    const declarationOnly = collectDeclarationOnlyTypesModules(rootDir);
+    // The real declaration-only module is excluded from instrumentation …
+    expect(declarationOnly).toContain('src/shared/types.ts');
+    // … while the runtime types.ts is NOT (it stays measured).
+    expect(declarationOnly).not.toContain('src/server/progress-log/types.ts');
+    // Every entry really is a declaration-only types.ts.
+    for (const rel of declarationOnly) {
+      expect(rel.endsWith('types.ts')).toBe(true);
+    }
+  });
+
+  it('the real inventory measures progress-log/types.ts and skips shared/types.ts', () => {
+    const rootDir = fileURLToPath(new URL('../..', import.meta.url));
+    const inventory: string[] = collectProductionSources(rootDir);
+    expect(inventory).toContain('src/server/progress-log/types.ts');
+    expect(inventory).not.toContain('src/shared/types.ts');
+  });
+});
+
+// Re-review finding (P2, request 6bbc6fb6): the runtime-keyword BLACKLIST regex
+// misclassified EXECUTABLE types.ts modules as declaration-only — a destructuring
+// value declaration (`export const { value } = …`) and module-level expression
+// statements matched neither `const <ident>` nor any other blacklist arm, so they
+// fell through to "declaration-only" and were excluded from the gate. The fix is
+// a FAIL-CLOSED whitelist driven by the TypeScript parser: a module is
+// declaration-only ONLY when every top-level statement is positively recognized
+// type-level syntax; every unknown/runtime construct defaults to MEASURED. These
+// tests cover BOTH lists.
+describe('types.ts classification is a fail-closed whitelist (re-review 6bbc6fb6)', () => {
+  const MEASURED = false;
+  const DECLARATION_ONLY = true;
+
+  it('measures the reviewer counterexamples the blacklist regex missed', () => {
+    // Destructuring value declaration — `const` + `{` matched neither blacklist arm.
+    expect(isNonProductionSource('a/types.ts', 'export const { value } = { value: 1 };')).toBe(
+      MEASURED,
+    );
+    // Module-level expression statements carry no declaration keyword at all.
+    expect(isNonProductionSource('a/types.ts', 'register();\ndoThing(x);')).toBe(MEASURED);
+    // A plain value declaration with an initializer.
+    expect(isNonProductionSource('a/types.ts', 'export const value = 1;')).toBe(MEASURED);
+  });
+
+  it('measures every runtime construct, not just the blacklisted keywords', () => {
+    expect(isNonProductionSource('a/types.ts', 'export class C {}')).toBe(MEASURED);
+    expect(isNonProductionSource('a/types.ts', 'export enum E { A }')).toBe(MEASURED);
+    expect(isNonProductionSource('a/types.ts', 'export function f(): void {}')).toBe(MEASURED);
+    expect(isNonProductionSource('a/types.ts', 'export default 42;')).toBe(MEASURED);
+    expect(isNonProductionSource('a/types.ts', 'let counter = 0;\nvar x = 1;')).toBe(MEASURED);
+  });
+
+  it('defaults unknown and ambiguous constructs to MEASURED (fail closed)', () => {
+    // A value re-export is not positively type-only => measured.
+    expect(isNonProductionSource('a/types.ts', 'export { Foo };')).toBe(MEASURED);
+    // A plain (non-`type`) import may bind a value => measured.
+    expect(isNonProductionSource('a/types.ts', "import { Foo } from './x';")).toBe(MEASURED);
+    // A side-effect import is runtime => measured.
+    expect(isNonProductionSource('a/types.ts', "import './side-effect';")).toBe(MEASURED);
+    // Unparseable source must not be treated as declaration-only.
+    expect(isNonProductionSource('a/types.ts', 'export interface { broken')).toBe(MEASURED);
+  });
+
+  it('positively recognizes declaration-only modules (the exclusion list)', () => {
+    // Interface with a type parameter — the real parser handles `<T>`.
+    expect(isNonProductionSource('a/types.ts', 'export interface Foo<T> { a: T }')).toBe(
+      DECLARATION_ONLY,
+    );
+    // Type-only import + interface.
+    expect(
+      isNonProductionSource(
+        'a/types.ts',
+        "import type { Foo } from './x';\nexport interface Bar { a: Foo }",
+      ),
+    ).toBe(DECLARATION_ONLY);
+    // Type-only re-export.
+    expect(isNonProductionSource('a/types.ts', 'export type { Foo };')).toBe(DECLARATION_ONLY);
+    // Ambient declarations emit no runtime code.
+    expect(
+      isNonProductionSource('a/types.ts', 'declare const X: number;\ndeclare function f(): void;'),
+    ).toBe(DECLARATION_ONLY);
+    // Empty and comment-only modules carry no runtime code.
+    expect(isNonProductionSource('a/types.ts', '')).toBe(DECLARATION_ONLY);
+    expect(isNonProductionSource('a/types.ts', '// only a comment\n')).toBe(DECLARATION_ONLY);
+  });
+
+  it('keeps the real repository classification intact under the whitelist', () => {
+    const rootDir = fileURLToPath(new URL('../..', import.meta.url));
+    // The declaration-only module stays excluded from instrumentation …
+    expect(collectDeclarationOnlyTypesModules(rootDir)).toContain('src/shared/types.ts');
+    // … the runtime module stays measured …
+    expect(collectDeclarationOnlyTypesModules(rootDir)).not.toContain(
+      'src/server/progress-log/types.ts',
+    );
+    // … and the inventory/gate agree with the instrumentation exclusion.
+    const inventory: string[] = collectProductionSources(rootDir);
+    expect(inventory).toContain('src/server/progress-log/types.ts');
+    expect(inventory).not.toContain('src/shared/types.ts');
+  });
+});
+
+// Re-review round 2 finding (P2, request 7513a89f): the TypeScript-parser
+// whitelist never checked `sourceFile.parseDiagnostics`. `ts.createSourceFile`
+// RECOVERS from syntax errors instead of throwing, so malformed input can
+// produce a partial AST that the whitelist reads as declaration-only (or, with
+// zero statements, as an empty module) and EXCLUDES from the gate — a
+// coverage-gap hole the try/catch (which only catches throws) did not close.
+describe('types.ts classification fails closed on parser diagnostics (re-review 7513a89f)', () => {
+  it('measures a recovered whitelisted node: `interface Broken {` (TS1005)', () => {
+    // The parser recovers to an InterfaceDeclaration-looking node, but the
+    // TS1005 diagnostic must force it to MEASURED, never declaration-only.
+    expect(isNonProductionSource('a/types.ts', 'interface Broken {')).toBe(false);
+  });
+
+  it('measures malformed input with zero statements: an unterminated block comment (TS1010)', () => {
+    // Zero statements must NOT trip the empty-file shortcut into
+    // declaration-only; the TS1010 diagnostic forces MEASURED.
+    expect(isNonProductionSource('a/types.ts', '/* unterminated')).toBe(false);
+  });
+
+  it('measures an unclosed interface body', () => {
+    expect(isNonProductionSource('a/types.ts', 'export interface Foo { a: number ')).toBe(false);
+  });
+
+  it('still recognizes valid empty / comment-only / terminated-block-comment modules', () => {
+    // The parseDiagnostics check must not break the legitimately empty cases
+    // (they carry no diagnostics): empty, line-comment-only, and a TERMINATED
+    // block comment are all declaration-only.
+    expect(isNonProductionSource('a/types.ts', '')).toBe(true);
+    expect(isNonProductionSource('a/types.ts', '// only a comment\n')).toBe(true);
+    expect(isNonProductionSource('a/types.ts', '/* terminated */\n')).toBe(true);
   });
 });

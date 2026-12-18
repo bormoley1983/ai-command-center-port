@@ -231,14 +231,17 @@ function verifyHandleIdentity(resolved: ResolvedToolPath, stats: Stats): void {
 }
 
 /**
- * Read a file THROUGH ITS HANDLE (F4 review #4, P1): open once, verify
- * the handle's identity against the guard's facts, then read
- * exclusively through the file descriptor — the pathname is never
+ * The verified handle read (F4 review #4, P1): open once, verify the
+ * handle's identity (dev/ino) against the guard's resolved facts, then
+ * read exclusively through the file descriptor — the pathname is never
  * reopened (a concurrent replacement cannot swap the target between
- * verification and access). The actual byte count is bound-checked
- * (the file may have grown between the guard's lstat and the open).
+ * verification and access). The actual byte count is bound-checked (the
+ * file may have grown between the guard's lstat and the open); a bound
+ * error is thrown above `maxBytes`. Exported so the worker correction
+ * handoff (F5 remediation slice 2, round 3) REUSES the production
+ * base-evidence read instead of reimplementing it.
  */
-function readVerifiedFile(resolved: ResolvedToolPath, maxBytes: number): Buffer {
+export function readVerifiedFile(resolved: ResolvedToolPath, maxBytes: number): Buffer {
   const fd = openSync(resolved.absPath, 'r');
   try {
     const stats = fstatSync(fd);
@@ -812,9 +815,9 @@ function beforeIdentity(
   // THE HANDLE verified against the guard's identity facts (F4 review
   // #4, P1 — the pathname is never reopened).
   if ((resolved.size ?? 0) <= bounds.maxWriteBytes) {
+    let baseContent: Buffer | undefined;
     try {
-      const content = readVerifiedFile(resolved, bounds.maxWriteBytes);
-      identity.digest = createHash('sha256').update(content).digest('hex');
+      baseContent = readVerifiedFile(resolved, bounds.maxWriteBytes);
     } catch (error) {
       // A VANISHED file mid-proposal: the size/mode facts stand. An
       // identity-race refusal is NOT a vanished file — it propagates
@@ -822,6 +825,28 @@ function beforeIdentity(
       if (!isEnoent(error)) {
         throw error;
       }
+    }
+    if (baseContent !== undefined) {
+      identity.digest = createHash('sha256').update(baseContent).digest('hex');
+      // F5-1 review round 2 (P1-A): store the BASE bytes content-addressed
+      // (the same private store; content-addressed dedup) so the verified
+      // review path can deliver an identity-verified base snapshot for
+      // edit/delete/move — the reviewer must be able to inspect what is
+      // removed or changed, not just the proposed side. The store fails
+      // closed without a private directory (same rule as the proposed
+      // content): an intent whose base cannot be snapshotted is refused
+      // here, never recorded without its base evidence. A store failure
+      // PROPAGATES — it is never swallowed as a vanished file.
+      storeProposedContent(ctx.app, baseContent, { privateDataDir: ctx.privateDataDir });
+      // F5-5 slice 5 (round-6 review): the base bytes are now published to
+      // the content store AND this identity relies on that stored object
+      // (the verified review path reads the base FROM the store —
+      // dispatch.ts). Attach the provenance marker so the registration
+      // fence covers the base evidence too: after the base claim expires,
+      // a removed base object makes registration reject the missing
+      // evidence instead of committing a proposal without its base.
+      // Snapshot hashes stay unmarked (no store object).
+      identity.contentStore = true;
     }
   }
   return identity;
@@ -911,6 +936,13 @@ export function proposeWriteTool(
         size: stored.size,
         mode,
         executable: (mode & 0o111) !== 0,
+        // F5-5 slice 5 (round-5 review): the provenance marker — this
+        // identity references the proposal-content store (the bytes were
+        // published via storeProposedContent). The retention fence + claim
+        // release scope to marked identities: ordinary workspace/snapshot
+        // identities (no marker) are never fenced, even when their hash
+        // coincides with a published object's digest.
+        contentStore: true,
       },
     });
   } else if (input.operation === 'delete') {
@@ -982,7 +1014,10 @@ export function proposeWriteTool(
     },
     { now: ctx.now },
   );
-  recordOperationPaths(ctx.app, operation.id, paths);
+  // The fence resolves the store with the SAME options publication used
+  // (ctx.privateDataDir) — the base + proposed identities are verified
+  // against the store the bytes were actually published to.
+  recordOperationPaths(ctx.app, operation.id, paths, { privateDataDir: ctx.privateDataDir });
 
   return {
     operation,

@@ -32,6 +32,9 @@
  *   documents rather than storing them).
  */
 import { randomUUID } from 'node:crypto';
+import { proposedContentDir, type ContentStoreOptions } from './content-store.js';
+import { existsSync } from 'node:fs';
+import { join } from 'node:path';
 import type { AppDatabase } from '../db/database.js';
 import { withWriteTransaction } from '../db/transaction.js';
 import { getRun } from '../runs/store.js';
@@ -434,8 +437,18 @@ export function recordOperationPaths(
   app: AppDatabase,
   operationId: string,
   paths: Array<{ relPath: string; beforeIdentity?: unknown; afterIdentity?: unknown }>,
+  options: ContentStoreOptions = {},
 ): OperationPathRecord[] {
   return withWriteTransaction(app, () => {
+    // F5-5 slice 5 round-3 (P1): FENCE registration against missing
+    // bytes — a reference to missing bytes can never be committed. A
+    // writer that paused past the claim's grace window may find the
+    // object already cleaned up; the registration is rejected (typed
+    // error) instead of committing a dangling reference. Under the SAME
+    // write lock as cleanup (BEGIN IMMEDIATE) the two cannot interleave:
+    // either the reference commits (bytes verified present) or cleanup
+    // unlinks first and this registration is rejected.
+    assertContentBytesPresent(app, paths, options);
     requireOperation(app, operationId);
     for (const entry of paths) {
       if (entry.relPath.trim() === '') {
@@ -466,8 +479,148 @@ export function recordOperationPaths(
         )
         .run(operationId, entry.relPath, before, after);
     }
+    // F5-5 slice 5 round-2 (P1 — the reuse race): registration RELEASES
+    // the publication protection claims — the committed operation-path
+    // references protect the objects from here on (cleanup's reference
+    // check takes over). Same transaction as the path inserts: the claim
+    // can never be released before the references commit, nor survive
+    // them.
+    releaseContentClaims(app, paths);
     return listOperationPaths(app, operationId);
   });
+}
+
+/**
+ * F5-5 slice 5 round-2: release the publication claims for the digests
+ * registered by a path recording (before + after identities). Identities
+ * arrive as objects (the tool flow) or JSON strings (defensive); a
+ * malformed identity carries no evidence and releases nothing.
+ */
+function releaseContentClaims(
+  app: AppDatabase,
+  paths: Array<{ relPath: string; beforeIdentity?: unknown; afterIdentity?: unknown }>,
+): void {
+  const digests = new Set<string>();
+  for (const entry of paths) {
+    for (const identity of [entry.beforeIdentity, entry.afterIdentity]) {
+      // Round-5 scope: release ONLY the claims of identities that are
+      // actually proposal-content store references (contentStore: true).
+      const digest = contentStoreIdentityDigest(identity);
+      if (digest !== undefined) {
+        digests.add(digest);
+      }
+    }
+  }
+  if (digests.size === 0) {
+    return;
+  }
+  const placeholders = [...digests].map(() => '?').join(', ');
+  // The claim row is NOT deleted — it is the permanent marker that the
+  // digest IS a proposal-content object (the fence below scopes itself to
+  // claim-row digests, so ordinary snapshot identities — hashes of
+  // workspace files, never published — are never fenced). The row stays
+  // with status 'registered'; only 'claimed' rows within the grace window
+  // defer cleanup (activeContentClaim).
+  app
+    .statement(
+      `UPDATE retention_content_claims SET status = 'registered', updated_at = ? WHERE digest IN (${placeholders})`,
+    )
+    .run(new Date().toISOString(), ...digests);
+}
+
+/**
+ * F5-5 slice 5 (round-5 review): the digest of an identity that ACTUALLY
+ * references the proposal-content store — marked with `contentStore: true`
+ * at publication (tools.ts). Ordinary workspace/snapshot identities (no
+ * marker) are never store references — even when their hash coincides with
+ * a published object's digest (content-addressed collision).
+ */
+function contentStoreIdentityDigest(identity: unknown): string | undefined {
+  const hexDigest = /^([0-9a-f]{64})$/;
+  let obj: unknown = identity;
+  if (typeof identity === 'string') {
+    try {
+      obj = JSON.parse(identity);
+    } catch {
+      return undefined; // malformed identity: no evidence
+    }
+  }
+  if (obj === null || typeof obj !== 'object') {
+    return undefined;
+  }
+  const record = obj as { contentStore?: unknown; digest?: unknown };
+  if (record.contentStore !== true) {
+    return undefined; // not a store reference
+  }
+  return typeof record.digest === 'string' && hexDigest.test(record.digest)
+    ? record.digest
+    : undefined;
+}
+
+/**
+ * F5-5 slice 5 round-3: every registered content digest must resolve to
+ * bytes present in the content store — a dangling reference can never be
+ * committed. When the database has no derivable content store (in-memory
+ * test databases), there are no content objects to reference and the
+ * fence is vacuous.
+ */
+function assertContentBytesPresent(
+  app: AppDatabase,
+  paths: Array<{ relPath: string; beforeIdentity?: unknown; afterIdentity?: unknown }>,
+  options: ContentStoreOptions,
+): void {
+  // Scope the fence to identities that ACTUALLY reference proposal-content:
+  // the claim table is the registry of published content digests (a row
+  // exists for every digest storeProposedContent ever published). Ordinary
+  // snapshot identities — hashes of workspace files, never published — have
+  // no claim row and are never fenced (round-4 review P1: a normal snapshot
+  // containing an unpublished file must still register).
+  const digests = new Set<string>();
+  for (const entry of paths) {
+    for (const identity of [entry.beforeIdentity, entry.afterIdentity]) {
+      // Round-5 scope: ONLY identities marked as proposal-content store
+      // references (contentStore: true) are fenced. A workspace/snapshot
+      // identity whose hash coincides with a published object's digest is
+      // NOT a store reference — its registration is never blocked by the
+      // store's state.
+      const digest = contentStoreIdentityDigest(identity);
+      if (digest !== undefined) {
+        digests.add(digest);
+      }
+    }
+  }
+  if (digests.size === 0) {
+    return; // no store-referencing identities: nothing to verify
+  }
+  const placeholders = [...digests].map(() => '?').join(', ');
+  const claimed = new Set(
+    (
+      app
+        .statement(`SELECT digest FROM retention_content_claims WHERE digest IN (${placeholders})`)
+        .all(...digests) as Array<{ digest: string }>
+    ).map((row) => row.digest),
+  );
+  if (claimed.size === 0) {
+    return; // no proposal-content identities: nothing to verify
+  }
+  let dir: string;
+  try {
+    dir = proposedContentDir(app, options);
+  } catch {
+    return; // no content store (in-memory without an override): nothing to verify
+  }
+  const missing = new Set<string>();
+  for (const digest of claimed) {
+    if (!existsSync(join(dir, digest))) {
+      missing.add(digest);
+    }
+  }
+  if (missing.size > 0) {
+    const first = [...missing][0]!;
+    throw new Error(
+      `cannot register operation paths: content bytes missing for ${missing.size} digest(s) (first: ${first.slice(0, 12)}…) — republish the content and retry`,
+    );
+  }
 }
 
 /**

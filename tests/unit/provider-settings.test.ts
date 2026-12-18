@@ -24,7 +24,9 @@ import { runMigrations } from '../../src/server/db/migrations.js';
 import { allMigrations } from '../../src/server/db/migrations-baseline.js';
 import {
   LITELLM_KEY_ENV_NAME,
+  evaluateLocalOnlyModel,
   evaluateLocalOnlyRoute,
+  findModelRoute,
   litellmApiKeyFromEnv,
   loadProviderSettings,
   parseProviderSettingsInput,
@@ -337,6 +339,145 @@ describe('provider settings storage', () => {
   });
 });
 
+// F5 remediation slice 3 (finding 3, P2): the operator-editable retry
+// timing rides the versioned provider settings document (ADR 0008: "the
+// retry window and each delay are CONFIGURABLE"). The settings surface
+// validates the shape; the ABSENCE of the field keeps the shipped ADR 0008
+// defaults (the consumers resolve absent -> defaults — nothing here
+// rewrites the defaults).
+describe('provider settings retryConfig (finding 3 / remediation slice 3)', () => {
+  it('parses a valid retryConfig through unchanged', () => {
+    const result = parseProviderSettingsInput(
+      validInput({ retryConfig: { retryDelaysSeconds: [1, 2, 3], fallbackDelaySeconds: 4 } }),
+    );
+    expect(result.ok).toBe(true);
+    if (!result.ok) {
+      return;
+    }
+    expect(result.value.retryConfig).toEqual({
+      retryDelaysSeconds: [1, 2, 3],
+      fallbackDelaySeconds: 4,
+    });
+  });
+
+  it('parses settings WITHOUT retryConfig (absent keeps the shipped defaults)', () => {
+    const result = parseProviderSettingsInput(validInput());
+    expect(result.ok).toBe(true);
+    if (!result.ok) {
+      return;
+    }
+    expect(result.value.retryConfig).toBeUndefined();
+  });
+
+  it('rejects malformed retryConfig shapes (schema level)', () => {
+    const malformed: Array<readonly [string, unknown]> = [
+      ['empty retry window', { retryDelaysSeconds: [], fallbackDelaySeconds: 60 }],
+      ['negative retry delay', { retryDelaysSeconds: [5, -1], fallbackDelaySeconds: 60 }],
+      ['negative fallback delay', { retryDelaysSeconds: [5], fallbackDelaySeconds: -1 }],
+      ['non-finite fallback delay', { retryDelaysSeconds: [5], fallbackDelaySeconds: Infinity }],
+      ['non-finite retry delay', { retryDelaysSeconds: [Number.NaN], fallbackDelaySeconds: 60 }],
+      ['non-array retry delays', { retryDelaysSeconds: '5', fallbackDelaySeconds: 60 }],
+      ['non-numeric delay entry', { retryDelaysSeconds: ['5'], fallbackDelaySeconds: 60 }],
+      ['null delay entry', { retryDelaysSeconds: [null], fallbackDelaySeconds: 60 }],
+      [
+        'unknown key inside retryConfig',
+        { retryDelaysSeconds: [5], fallbackDelaySeconds: 60, extra: 1 },
+      ],
+      ['missing fallbackDelaySeconds', { retryDelaysSeconds: [5] }],
+      ['missing retryDelaysSeconds', { fallbackDelaySeconds: 60 }],
+      ['non-object retryConfig', 5],
+      ['null retryConfig', null],
+      // Slice-3 review round-1 finding 2: the supported precision is WHOLE
+      // seconds and every value times 1000 must be a safe integer (a
+      // fractional second produces a fractional epoch-ms deadline; a huge
+      // value overflows to Infinity; both would pass a bare finite check
+      // and then fail the schedule store's integer requirement).
+      ['fractional retry delay', { retryDelaysSeconds: [0.5], fallbackDelaySeconds: 60 }],
+      ['overflowing retry delay', { retryDelaysSeconds: [1e308], fallbackDelaySeconds: 60 }],
+      [
+        'unsafe-millisecond retry delay',
+        { retryDelaysSeconds: [9007199254741], fallbackDelaySeconds: 60 },
+      ],
+      ['overflowing fallback delay', { retryDelaysSeconds: [5], fallbackDelaySeconds: 1e308 }],
+    ];
+    for (const [label, retryConfig] of malformed) {
+      const result = parseProviderSettingsInput({ ...validInput(), retryConfig });
+      expect(result.ok, `expected rejection: ${label}`).toBe(false);
+      if (!result.ok) {
+        expect(result.reason).toContain('retryConfig');
+      }
+    }
+  });
+
+  it('round-trips a stored retryConfig', () => {
+    saveProviderSettings(
+      app,
+      validInput({ retryConfig: { retryDelaysSeconds: [1, 2], fallbackDelaySeconds: 3 } }),
+      0,
+    );
+    expect(loadProviderSettings(app)?.retryConfig).toEqual({
+      retryDelaysSeconds: [1, 2],
+      fallbackDelaySeconds: 3,
+    });
+  });
+
+  it("stores retry timing as ABSENT (NULL column) when not configured — the defaults stay the consumers' resolution", () => {
+    saveProviderSettings(app, validInput(), 0);
+    const row = app
+      .statement<{ retryConfigJson: string | null }>(
+        'SELECT retry_config_json AS retryConfigJson FROM provider_settings WHERE id = 1',
+      )
+      .get()!;
+    expect(row.retryConfigJson).toBeNull();
+    expect(loadProviderSettings(app)?.retryConfig).toBeUndefined();
+  });
+
+  it('refuses a malformed retryConfig for direct callers (typed 400) and leaves the stored document unchanged', () => {
+    saveProviderSettings(
+      app,
+      validInput({ retryConfig: { retryDelaysSeconds: [9], fallbackDelaySeconds: 9 } }),
+      0,
+    );
+    try {
+      saveProviderSettings(
+        app,
+        validInput({ retryConfig: { retryDelaysSeconds: [], fallbackDelaySeconds: 9 } }),
+        1,
+      );
+      expect.unreachable('a malformed retryConfig save should throw');
+    } catch (error) {
+      expect(error).toBeInstanceOf(ProviderError);
+      expect((error as ProviderError).statusCode).toBe(400);
+    }
+    // The refused write left the stored document untouched (revision + value).
+    const loaded = loadProviderSettings(app);
+    expect(loaded?.revision).toBe(1);
+    expect(loaded?.retryConfig).toEqual({ retryDelaysSeconds: [9], fallbackDelaySeconds: 9 });
+  });
+
+  it('persists retryConfig across a database reopen (restart)', () => {
+    const dbPath = join(sandboxRoot, 'provider-retry-config.sqlite');
+    const first = openDatabase({ path: dbPath });
+    runMigrations(first, allMigrations);
+    saveProviderSettings(
+      first,
+      validInput({ retryConfig: { retryDelaysSeconds: [2, 4], fallbackDelaySeconds: 8 } }),
+      0,
+    );
+    first.close();
+
+    const second = openDatabase({ path: dbPath });
+    try {
+      expect(loadProviderSettings(second)?.retryConfig).toEqual({
+        retryDelaysSeconds: [2, 4],
+        fallbackDelaySeconds: 8,
+      });
+    } finally {
+      second.close();
+    }
+  });
+});
+
 describe('role resolution + local-only policy', () => {
   function storedSettings(): ProviderSettings {
     return { ...validInput(), revision: 1, updatedAt: '2026-12-06T00:00:00.000Z' };
@@ -409,5 +550,65 @@ describe('provider error factories', () => {
     expect(denial.statusCode).toBe(403);
     expect(denial.message).toContain('my-alias');
     expect(denial.message).toContain('cloud');
+  });
+});
+
+// --- F5-3 slice 3: route-targeted fallback helpers --------------------------
+// The fallback re-dispatch targets a SPECIFIC configured route (the
+// schedule's recorded alternative), not the role-resolved route: the
+// alias lookup + the model-level local-only evaluation are the policy
+// primitives it (and the claim/call backstops) recheck against.
+describe('findModelRoute + evaluateLocalOnlyModel (F5-3 slice 3)', () => {
+  const settings: ProviderSettings = {
+    endpoint: 'http://127.0.0.1:1',
+    defaultModel: 'local-main',
+    models: [
+      { alias: 'local-main', classification: 'local', operatorConfirmedLocal: true },
+      { alias: 'local-alt', classification: 'local', operatorConfirmedLocal: true },
+      { alias: 'local-unconfirmed', classification: 'local', operatorConfirmedLocal: false },
+      { alias: 'cloud-alt', classification: 'cloud', operatorConfirmedLocal: false },
+      { alias: 'mystery', classification: 'unknown', operatorConfirmedLocal: false },
+    ],
+    roleOverrides: {},
+    reviewerAlternatives: ['local-alt', 'cloud-alt'],
+    revision: 1,
+    updatedAt: '2026-12-06T00:00:00.000Z',
+  };
+
+  it('findModelRoute resolves a CONFIGURED alias and nothing else', () => {
+    expect(findModelRoute(settings, 'local-alt')?.alias).toBe('local-alt');
+    expect(findModelRoute(settings, 'local-alt')?.classification).toBe('local');
+    expect(findModelRoute(settings, 'local-alt')?.operatorConfirmedLocal).toBe(true);
+    // An alias the settings no longer offer (removed model) is NOT found —
+    // the fallback recheck treats it as impermissible, never re-targets.
+    expect(findModelRoute(settings, 'removed-alt')).toBeUndefined();
+  });
+
+  it('evaluateLocalOnlyModel enforces local + operator-confirmed per model', () => {
+    const local = evaluateLocalOnlyModel(findModelRoute(settings, 'local-alt')!);
+    expect(local.allowed).toBe(true);
+    expect(local.alias).toBe('local-alt');
+
+    const unconfirmed = evaluateLocalOnlyModel(findModelRoute(settings, 'local-unconfirmed')!);
+    expect(unconfirmed.allowed).toBe(false);
+    expect(unconfirmed.reason).toContain('lacks operator confirmation');
+
+    const cloud = evaluateLocalOnlyModel(findModelRoute(settings, 'cloud-alt')!);
+    expect(cloud.allowed).toBe(false);
+    expect(cloud.classification).toBe('cloud');
+    expect(cloud.reason).toContain('classified cloud');
+
+    const unknown = evaluateLocalOnlyModel(findModelRoute(settings, 'mystery')!);
+    expect(unknown.allowed).toBe(false);
+    expect(unknown.classification).toBe('unknown');
+  });
+
+  it('evaluateLocalOnlyRoute stays consistent with the model-level evaluation', () => {
+    // The role-based evaluation resolves the role route and defers to the
+    // SAME model-level check (no behavior change from the refactor).
+    const viaRole = evaluateLocalOnlyRoute(settings, 'reviewer');
+    const viaModel = evaluateLocalOnlyModel(findModelRoute(settings, 'local-main')!);
+    expect(viaRole.allowed).toBe(viaModel.allowed);
+    expect(viaRole.alias).toBe(viaModel.alias);
   });
 });

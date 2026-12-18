@@ -24,6 +24,7 @@
  */
 import { randomUUID } from 'node:crypto';
 import type { AppDatabase } from '../db/database.js';
+import { queueEventForPostCommit } from '../db/transaction.js';
 
 /**
  * Event-type registry: type -> schema version. Adding a type is a code
@@ -44,6 +45,62 @@ export const EVENT_TYPES: Readonly<Record<string, number>> = Object.freeze({
   'question.asked': 1,
   'question.answered': 1,
   'decision.recorded': 1,
+  // F5-1 verified review chain (proposal/check creation + service-owned
+  // reviewer invocations). Versioned payloads; stable event identities;
+  // causation links. The PRE-F5-1 gap is documented in the F5-1 task
+  // record: proposals/checks/reviews recorded before F5-1 have no events
+  // (F5-4 owns the explicit reconciliation/backfill decision).
+  'proposal.assembled': 1,
+  'check.recorded': 1,
+  'review.recorded': 1,
+  'review.invocation.dispatched': 1,
+  'review.invocation.cancelling': 1,
+  'review.invocation.uncertain': 1,
+  'review.invocation.completed': 1,
+  'review.invocation.failed': 1,
+  'review.invocation.cancelled': 1,
+  'review.invocation.abandoned': 1,
+  // F5-2 cycle controls (ADR 0008 + F5-0 inventory §6.3 identities):
+  // the cap pause marker, the flow-issue lifecycle (extended cycles /
+  // outage types F5-3 consumes / the F5-4 flow-issues report).
+  'review.cycle.cap_reached': 1,
+  'flow_issue.opened': 1,
+  'flow_issue.resolved': 1,
+  // F5-3 reviewer outages, retries and fallback (ADR 0008 reviewer-outage
+  // section): the persisted retry/fallback schedule lifecycle + the
+  // exhaustion pause. F5-4 metrics count retries from these events.
+  'reviewer.retry.scheduled': 1,
+  'reviewer.retry.dispatched': 1,
+  'reviewer.retry.settled': 1,
+  'reviewer.retry.cancelled': 1,
+  'reviewer.outage.exhausted': 1,
+  // F5-3 slice-4 (P2-c recovery checkpoint): a stranded `dispatched`
+  // schedule row reconciled at the restart/recovery tick — the row settles
+  // `expired` + the run pauses actionably WITHOUT another provider send
+  // (the barrier-owned retry invocation stays under the F5-1 barrier).
+  'reviewer.retry.reconciled': 1,
+  // F5-3 slice-3 review round 2 (G1/G2): the durable stage-2 completion
+  // record per initial invocation (scheduled / paused / superseded) +
+  // the idempotency-ledger replay recovery of a recorded dispatch outcome.
+  'reviewer.outage.chain.recorded': 1,
+  'review.dispatch.replayed': 1,
+
+  // F5-5 retention (ADR 0010 §8.6 — reserved for slice 4, registered now):
+  // deletion_started is emitted by the committed scoped deletion;
+  // deletion_completed is emitted by the slice-5 cleanup sweeper when the
+  // file-artifact cleanup finishes (the intent row tracks the transition).
+  'retention.deletion_started': 1,
+  'retention.deletion_completed': 1,
+
+  // F5 remediation slice 2 (finding 1, P1): the worker correction
+  // handoff lifecycle — the durable claim, the terminal settlements,
+  // the run-cancel request and the restart reconciliation (the handoff
+  // delivers the full findings + scoped diff through the permitted
+  // worker provider route and submits the fresh immutable revision).
+  'worker.handoff.dispatched': 1,
+  'worker.handoff.completed': 1,
+  'worker.handoff.failed': 1,
+  'worker.handoff.cancelled': 1,
 });
 
 export type EventType = keyof typeof EVENT_TYPES;
@@ -136,6 +193,15 @@ export function appendEvent(
   // The AUTOINCREMENT primary key IS the cursor; read it back so the
   // returned record is complete (callers link causation chains by seq).
   const seqRow = app.statement<{ seq: number }>('SELECT last_insert_rowid() AS seq').get()!;
+  // F5-6 slice 3: queue the event for post-commit projection sync. The
+  // OUTERMEST withWriteTransaction dispatches it AFTER a successful COMMIT
+  // (never after a rollback — rolled-back state is never published), and a
+  // handler's failure is isolated from this mutation's result.
+  queueEventForPostCommit(app, {
+    type: input.type,
+    runId: input.runId ?? null,
+    payload: input.payload,
+  });
   return {
     seq: seqRow.seq,
     eventId,

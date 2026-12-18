@@ -22,14 +22,22 @@ import type { ProviderError } from '../../src/server/provider/errors.js';
 import {
   addQuestion,
   createRun,
+  freezePlanRevision,
   getActiveCommandApproval,
   getPlanRevision,
   getRun,
+  listDecisions,
   recordCommandApproval,
   savePlanRevision,
   transitionRun,
   type RunRecord,
 } from '../../src/server/runs/store.js';
+import { assembleProposal } from '../../src/server/proposals/store.js';
+import {
+  claimReviewerInvocation,
+  completeReviewerInvocation,
+  recordVerifiedReview,
+} from '../../src/server/review/invocations.js';
 import type { ResolvedCommandDisplay } from '../../src/server/commands/gate.js';
 import {
   answerRunQuestion,
@@ -153,8 +161,69 @@ function expectStatus(fn: () => unknown, statusCode: number): void {
 }
 
 describe('applyDecision — acceptance transitions (F5 orchestration surface)', () => {
-  it('accept moves awaiting_acceptance -> applying', () => {
+  /** F5-1: the acceptance decision is gated — it needs a proposal, and
+   *  `accept` requires the targetDigest + a VERIFIED approved review.
+   *  Build the frozen plan, the analysis-only proposal and the verified
+   *  chain at the store level (exactly what the dispatch module
+   *  produces). None of these steps transitions the run, so the drive
+   *  version counts below stay unchanged. */
+  function seedAcceptanceFixture(runId: number): { proposalDigest: string } {
+    const revision = savePlanRevision(
+      app,
+      {
+        runId,
+        plan: {
+          goal: 'feature',
+          steps: [],
+          roleAssignments: { coordinator: 'local', worker: 'local', reviewer: 'local' },
+          readScope: [],
+          commands: [],
+        },
+      },
+      DEPS,
+    );
+    freezePlanRevision(app, runId, revision.revision, DEPS);
+    const proposal = assembleProposal(app, { runId, analysisResult: { summary: 'done' } }, DEPS);
+    const invocation = claimReviewerInvocation(
+      app,
+      {
+        runId,
+        proposalId: proposal.id,
+        proposalDigest: proposal.proposalDigest,
+        planRevisionId: revision.id,
+        role: 'reviewer',
+        routeAlias: 'fake-local',
+        routeModel: 'fake-model',
+        routeClassification: 'local',
+        operatorConfirmedLocal: true,
+        settingsRevision: 0,
+        serviceInstance: 'test-instance',
+      },
+      DEPS,
+    );
+    completeReviewerInvocation(
+      app,
+      invocation.id,
+      { result: JSON.stringify({ outcome: 'approved' }) },
+      DEPS,
+    );
+    recordVerifiedReview(
+      app,
+      {
+        proposalId: proposal.id,
+        invocationId: invocation.id,
+        outcome: 'approved',
+        findings: [],
+        observedCheckIds: [],
+      },
+      DEPS,
+    );
+    return { proposalDigest: proposal.proposalDigest };
+  }
+
+  it('accept moves awaiting_acceptance -> accepted (the unified analysis-only acceptance)', () => {
     const runId = newRun();
+    const { proposalDigest } = seedAcceptanceFixture(runId);
     drive(
       runId,
       'planning',
@@ -165,15 +234,27 @@ describe('applyDecision — acceptance transitions (F5 orchestration surface)', 
     );
     const outcome = applyDecision(
       app,
-      { runId, kind: 'acceptance', decision: 'accept', expectedRunVersion: 6 },
+      {
+        runId,
+        kind: 'acceptance',
+        decision: 'accept',
+        expectedRunVersion: 6,
+        targetDigest: proposalDigest,
+      },
       DEPS,
     );
-    expect(outcome.run.state).toBe('applying');
-    expect(outcome.transition).toEqual({ from: 'awaiting_acceptance', to: 'applying' });
+    // F5 remediation slice 1 (finding 2): the generic acceptance
+    // decision routes through the SAME policy as the dedicated
+    // acceptance endpoint — an analysis-only accept lands on the
+    // terminal `accepted` state, NOT the premature `applying` state
+    // (reserved for F6's authorized patch attempt).
+    expect(outcome.run.state).toBe('accepted');
+    expect(outcome.transition).toEqual({ from: 'awaiting_acceptance', to: 'accepted' });
   });
 
   it('reject moves awaiting_acceptance -> executing (new attempt)', () => {
     const runId = newRun();
+    seedAcceptanceFixture(runId);
     drive(
       runId,
       'planning',
@@ -197,16 +278,25 @@ describe('applyDecision — acceptance transitions (F5 orchestration surface)', 
     expect(outcome.transition).toEqual({ from: 'awaiting_acceptance', to: 'executing' });
   });
 
-  it('records an acceptance decision outside the acceptance state without a transition', () => {
+  it("refuses an ACCEPT decision outside the acceptance state (typed 400 — the dedicated route's state precondition; nothing recorded)", () => {
+    // F5 remediation slice 1 review round 1 (P1): the generic accept
+    // fails closed for EVERY state outside awaiting_acceptance BEFORE
+    // recordDecision — the SAME state precondition as the dedicated
+    // acceptance endpoint. A patch-bearing (or any) accept can never be
+    // persisted outside the acceptance state.
     const runId = newRun();
     drive(runId, 'planning', 'awaiting_plan_approval');
-    const outcome = applyDecision(
-      app,
-      { runId, kind: 'acceptance', decision: 'accept', expectedRunVersion: 3 },
-      DEPS,
+    expectStatus(
+      () =>
+        applyDecision(
+          app,
+          { runId, kind: 'acceptance', decision: 'accept', expectedRunVersion: 3 },
+          DEPS,
+        ),
+      400,
     );
-    expect(outcome.run.state).toBe('awaiting_plan_approval');
-    expect(outcome.transition).toBeNull();
+    expect(getRun(app, runId)?.state).toBe('awaiting_plan_approval');
+    expect(listDecisions(app, runId)).toHaveLength(0);
   });
 
   it('refuses an unknown acceptance decision value (400)', () => {

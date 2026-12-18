@@ -347,6 +347,83 @@ describe('structured-output + role-override probing (F3 review P2)', () => {
     expect(reviewer?.denialReason).toContain('provider check');
     expect(report.allRolesPermitted).toBe(false);
   });
+
+  it('exposes the ALIAS-OWN capability evidence on each role gate (F5-1 review P2-4)', async () => {
+    // The persisted evidence behind a role decision must be the role
+    // ALIAS's own probe results — the report's headline checks reflect
+    // the DEFAULT model and never substantiate an override.
+    const report = await probeProvider(
+      settings('https://example.invalid', {
+        models: [
+          { alias: 'fake-local', classification: 'local', operatorConfirmedLocal: true },
+          { alias: 'weak-model', classification: 'local', operatorConfirmedLocal: true },
+        ],
+        roleOverrides: { reviewer: 'weak-model' },
+      }),
+      {
+        fetchImpl: routedFetch(['fake-local', 'weak-model'], (model, wantsJson) =>
+          model === 'weak-model' && wantsJson
+            ? completion('plain text from the weak model')
+            : completion(wantsJson ? '{"ok":true}' : 'ok'),
+        ),
+      },
+    );
+    // The default-model gates carry the DEFAULT alias's own results...
+    const coordinator = gateOf(report, 'coordinator');
+    expect(coordinator?.aliasCapabilities?.toolCalling.status).toBe('supported');
+    expect(coordinator?.aliasCapabilities?.structuredOutput.status).toBe('supported');
+    // ...the reviewer gate carries the OVERRIDE alias's own results —
+    // structured-output unsupported (it ignores JSON mode), which is
+    // exactly why the gate denies.
+    const reviewer = gateOf(report, 'reviewer');
+    expect(reviewer?.aliasCapabilities?.toolCalling.status).toBe('supported');
+    expect(reviewer?.aliasCapabilities?.structuredOutput.status).toBe('unsupported');
+    expect(reviewer?.aliasCapabilities?.structuredOutput.detail).toContain('plain text');
+  });
+
+  it('the headline checks stay the DEFAULT model even when an override is permitted', async () => {
+    // Mirror scenario: the DEFAULT model fails the capability probes but
+    // the reviewer override is capable — the reviewer gate permits on its
+    // OWN evidence while the headline checks report the default's failure.
+    const report = await probeProvider(
+      settings('https://example.invalid', {
+        models: [
+          { alias: 'fake-local', classification: 'local', operatorConfirmedLocal: true },
+          { alias: 'strong-reviewer', classification: 'local', operatorConfirmedLocal: true },
+        ],
+        roleOverrides: { reviewer: 'strong-reviewer' },
+      }),
+      {
+        fetchImpl: routedFetch(['fake-local', 'strong-reviewer'], (model, wantsJson) =>
+          model === 'fake-local'
+            ? completion('plain text from the weak default')
+            : completion(wantsJson ? '{"ok":true}' : 'ok'),
+        ),
+      },
+    );
+    // Headline capability checks = the DEFAULT model: its tool probe
+    // passes but its JSON-mode probe fails (plain text) — the headline
+    // never claims the override's capabilities.
+    expect(checkOf(report, 'tool-calling')?.status).toBe('supported');
+    expect(checkOf(report, 'structured-output')?.status).toBe('unsupported');
+    // The reviewer gate is permitted on the OVERRIDE's own evidence...
+    const reviewer = gateOf(report, 'reviewer');
+    expect(reviewer?.permitted).toBe(true);
+    expect(reviewer?.aliasCapabilities?.toolCalling.status).toBe('supported');
+    expect(reviewer?.aliasCapabilities?.structuredOutput.status).toBe('supported');
+    // ...and the default-model roles deny on their own.
+    expect(gateOf(report, 'coordinator')?.permitted).toBe(false);
+  });
+
+  it('aliasCapabilities is absent when capabilities were not probed', async () => {
+    // The models stage fails: no capability results exist for ANY alias.
+    const report = await probeProvider(settings('https://example.invalid'), {
+      fetchImpl: routedFetch([], () => completion('never reached')),
+    });
+    for (const gate of report.roles) {
+      expect(gate.aliasCapabilities).toBeUndefined();
+    }
+  });
 });
 
 describe('parseInvocationUsage', () => {
@@ -517,5 +594,73 @@ describe('provider error factories (F3.2 additions)', () => {
 
   it('localOnlyDenialError stays a typed 403', () => {
     expect(localOnlyDenialError('a', 'b').statusCode).toBe(403);
+  });
+});
+
+// --- F5-3 slice 3: route-targeted fallback capability evidence --------------
+// The fallback re-dispatch capability-verifies the TARGET alternative's OWN
+// alias (never inheriting the default model's results — the gap-8 rule):
+// probeProvider takes optional extraAliases to probe and reports their
+// own availability + capability evidence.
+describe('probeProvider extraAliases (F5-3 slice 3 route-targeted fallback)', () => {
+  const multiSettings = (endpoint: string): ProviderSettings =>
+    settings(endpoint, {
+      models: [
+        { alias: 'fake-local', classification: 'local', operatorConfirmedLocal: true },
+        { alias: 'fake-alt', classification: 'local', operatorConfirmedLocal: true },
+      ],
+      reviewerAlternatives: ['fake-alt'],
+    });
+
+  function completionModels(report_: LitellmFake): string[] {
+    return report_
+      .requests()
+      .filter((r) => r.url === '/v1/chat/completions')
+      .map((r) => ((r.body ?? {}) as { model?: string }).model ?? '');
+  }
+
+  it('probes the extra alias ITSELF and reports its availability + capabilities', async () => {
+    const f = await fake({ models: ['fake-local', 'fake-alt'] });
+    const report = await probeProvider(multiSettings(f.url), {}, { extraAliases: ['fake-alt'] });
+    const gate = report.extraAliasGates.find((g) => g.alias === 'fake-alt');
+    expect(gate).toBeDefined();
+    expect(gate?.aliasAvailable).toBe(true);
+    expect(gate?.capabilities?.toolCalling.status).toBe('supported');
+    expect(gate?.capabilities?.structuredOutput.status).toBe('supported');
+    // The endpoint capability-probed the extra alias ITSELF (tool-calling
+    // + JSON mode) — never inheriting the default model's results.
+    expect(completionModels(f).filter((m) => m === 'fake-alt')).toHaveLength(2);
+  });
+
+  it('reports aliasAvailable=false for an extra alias the endpoint does not offer', async () => {
+    const f = await fake({ models: ['fake-local'] });
+    const report = await probeProvider(multiSettings(f.url), {}, { extraAliases: ['fake-alt'] });
+    const gate = report.extraAliasGates.find((g) => g.alias === 'fake-alt');
+    expect(gate?.aliasAvailable).toBe(false);
+  });
+
+  it('does not capability-probe an extra alias already probed as a role alias (dedup)', async () => {
+    const f = await fake({ models: ['fake-local', 'fake-alt'] });
+    await probeProvider(multiSettings(f.url), {}, { extraAliases: ['fake-local'] });
+    // 'fake-local' is the default model: probed ONCE (2 capability
+    // requests), never a second time just because it was named extra.
+    expect(completionModels(f).filter((m) => m === 'fake-local')).toHaveLength(2);
+  });
+
+  it('reports the extra gates (unavailable, no capabilities) when the models stage failed', async () => {
+    const f = await fake();
+    await f.close(); // the unavailable scenario
+    const report = await probeProvider(multiSettings(f.url), {}, { extraAliases: ['fake-alt'] });
+    expect(report.extraAliasGates).toHaveLength(1);
+    const gate = report.extraAliasGates[0]!;
+    expect(gate.alias).toBe('fake-alt');
+    expect(gate.aliasAvailable).toBe(false);
+    expect(gate.capabilities).toBeUndefined();
+  });
+
+  it('reports an empty extraAliasGates when no extra aliases were requested', async () => {
+    const f = await fake({ models: ['fake-local'] });
+    const report = await probeProvider(multiSettings(f.url));
+    expect(report.extraAliasGates).toEqual([]);
   });
 });

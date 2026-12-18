@@ -16,11 +16,30 @@ import { boardProjectsMigration, boardStateMigration } from './migrations-board.
 import { commandApprovalGrantedDecisionMigration } from './migrations-command-approval-granted-decision.js';
 import { commandApprovalRevisionMigration } from './migrations-command-approval-revision.js';
 import { commandApprovalsMigration } from './migrations-command-approvals.js';
+import { cycleControlsMigration } from './migrations-cycle-controls.js';
 import { grantBindingMigration } from './migrations-grant-binding.js';
 import { grantClaimsMigration } from './migrations-grant-claims.js';
 import { providerSettingsMigration } from './migrations-provider.js';
 import { proposalsMigration } from './migrations-proposals.js';
 import { reservationOwnerMigration } from './migrations-reservation-owner.js';
+import { reviewerInvocationsMigration } from './migrations-reviewer-invocations.js';
+import { reviewerCancellationMigration } from './migrations-reviewer-cancellation.js';
+import { reviewerUncertainMigration } from './migrations-reviewer-uncertain.js';
+import { retryScheduleMigration } from './migrations-retry-schedule.js';
+import { retryScheduleLocalOnlyMigration } from './migrations-retry-schedule-local-only.js';
+import { retryScheduleWindowStartMigration } from './migrations-retry-schedule-window-start.js';
+import { retryScheduleInvocationLinkMigration } from './migrations-retry-schedule-invocation-link.js';
+import { retryScheduleOwnerPidMigration } from './migrations-retry-schedule-owner-pid.js';
+import { invocationUsageMigration } from './migrations-invocation-usage.js';
+import { projectRetentionMigration } from './migrations-project-retention.js';
+import { retentionCleanupIntentsMigration } from './migrations-retention-cleanup-intents.js';
+import { retentionContentClaimsMigration } from './migrations-retention-content-claims.js';
+import { workerHandoffsMigration } from './migrations-worker-handoffs.js';
+import { workerHandoffRemediationMigration } from './migrations-worker-handoff-remediation.js';
+import { providerRetryConfigMigration } from './migrations-retry-config.js';
+import { reviewDispatchRecoveryMigration } from './migrations-review-dispatch-recovery.js';
+import { reviewDispatchBridgeIntentMigration } from './migrations-review-dispatch-bridge-intent.js';
+import { reviewCompletionSnapshotMigration } from './migrations-review-completion-snapshot.js';
 import { runsMigration } from './migrations-runs.js';
 import { workspaceMigration } from './migrations-workspace.js';
 
@@ -55,4 +74,23 @@ export const allMigrations: readonly Migration[] = [
   commandApprovalsMigration,
   commandApprovalRevisionMigration,
   commandApprovalGrantedDecisionMigration,
+  reviewerInvocationsMigration,
+  reviewerCancellationMigration,
+  reviewerUncertainMigration,
+  cycleControlsMigration,
+  retryScheduleMigration,
+  retryScheduleLocalOnlyMigration,
+  retryScheduleWindowStartMigration,
+  reviewDispatchRecoveryMigration,
+  reviewDispatchBridgeIntentMigration,
+  reviewCompletionSnapshotMigration,
+  retryScheduleInvocationLinkMigration,
+  retryScheduleOwnerPidMigration,
+  invocationUsageMigration,
+  projectRetentionMigration,
+  retentionCleanupIntentsMigration,
+  retentionContentClaimsMigration,
+  workerHandoffsMigration,
+  workerHandoffRemediationMigration,
+  providerRetryConfigMigration,
 ];

@@ -197,7 +197,7 @@ async function request<T>(url: string, init: RequestInit): Promise<T> {
  */
 async function mutate<T>(
   url: string,
-  method: 'POST' | 'PATCH',
+  method: 'POST' | 'PATCH' | 'PUT',
   key: string,
   body: unknown,
 ): Promise<T> {
@@ -278,4 +278,87 @@ export function finishAttempt(
   input: { status: AttemptFinishStatus; resultSummary?: string },
 ): Promise<{ attempt: AttemptRecord; duplicate: boolean }> {
   return mutate(`/api/v1/attempts/${String(attemptId)}/finish`, 'POST', key, input);
+}
+
+// --- Retention (F5-5 slice 6) ----------------------------------------------
+// Typed wrappers for the F5-5 retention surface (settings, preview, the
+// confirmed deletion, and the cleanup-intent status). Mutations keep the
+// caller-owned idempotency key (K4: a retry re-sends the SAME key).
+
+export interface RetentionSettingsRecord {
+  projectId: ProjectId;
+  retentionMode: string;
+  revision: number;
+}
+
+export interface RetentionExclusionRecord {
+  category: string;
+  count: number;
+  reason: string;
+}
+
+export interface RetentionPreviewRecord {
+  projectId: ProjectId;
+  generatedAt: string;
+  token: string;
+  eligibleRuns: number[];
+  protectedRuns: number[];
+  inProgressRuns: number[];
+  affected: Record<string, number>;
+  excluded: RetentionExclusionRecord[];
+}
+
+export interface RetentionDeletionRecord {
+  projectId: ProjectId;
+  token: string;
+  deleted: Record<string, number>;
+  deletedRuns: number[];
+  protectedRuns: number[];
+  cleanupIntentId: number;
+}
+
+export interface CleanupIntentRecord {
+  id: number;
+  projectId: ProjectId;
+  token: string;
+  status: 'pending' | 'completed' | 'failed';
+  attempts: number;
+  lastError: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export function getRetentionSettings(
+  projectId: ProjectId,
+): Promise<{ retention: RetentionSettingsRecord }> {
+  return request(`/api/v1/projects/${String(projectId)}/retention`, { method: 'GET' });
+}
+
+export function updateRetentionSettings(
+  key: string,
+  projectId: ProjectId,
+  input: { mode: string },
+): Promise<{ retention: RetentionSettingsRecord; duplicate: boolean }> {
+  return mutate(`/api/v1/projects/${String(projectId)}/retention`, 'PUT', key, input);
+}
+
+export function previewRetention(
+  projectId: ProjectId,
+): Promise<{ preview: RetentionPreviewRecord }> {
+  return request(`/api/v1/projects/${String(projectId)}/retention/preview`, { method: 'GET' });
+}
+
+export function deleteRetentionHistory(
+  key: string,
+  projectId: ProjectId,
+  token: string,
+): Promise<{ deletion: RetentionDeletionRecord; duplicate: boolean }> {
+  return mutate(`/api/v1/projects/${String(projectId)}/retention/delete`, 'POST', key, { token });
+}
+
+export function listCleanupIntents(
+  projectId?: ProjectId,
+): Promise<{ intents: CleanupIntentRecord[] }> {
+  const query = projectId === undefined ? '' : `?projectId=${String(projectId)}`;
+  return request(`/api/v1/retention/cleanup-intents${query}`, { method: 'GET' });
 }

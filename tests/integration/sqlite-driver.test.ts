@@ -149,9 +149,25 @@ describe('migration runner', () => {
     // (v9, F4 review #9) + grant-claims (v10, F4 review #2) +
     // grant-binding (v11, F4 review #2) + command-approvals (v12, F4.7a)
     // + command-approval-revision (v13, F4 review remediation)
-    // + command-approval-granted-decision (v14, F4 Codex remediation).
+    // + command-approval-granted-decision (v14, F4 Codex remediation)
+    // + reviewer-invocations (v15, F5-1)
+    // + reviewer-cancellation (v16, F5-1 review round 2)
+    // + reviewer-uncertain (v17, F5-1 review round 3)
+    // + cycle-controls (v18, F5-2)
+    // + retry-schedule (v19, F5-3)
+    // + retry-schedule-local-only (v20, F5-3 round 1 P1)
+    // + retry-schedule-window-start (v21, F5-3 slice-3 review F4)
+    // + review-dispatch-recovery (v22, F5-3 slice-3 review round 2 G1/G2)
+    // + review-dispatch-bridge-intent (v23, F5-3 slice-3 review round 3 H1/H2)
+    // + review-completion-snapshot (v24, F5-3 slice-3 review round 5 J1)
+    // + retry-schedule-invocation-link (v25, F5-3 round-1 review K2)
+    // + retry-schedule-owner-pid (v26, F5-3 round-1 review K3)
+    // + the F5-5 retention migrations (v27-v30), the F5 remediation
+    // slice-2 worker-handoffs migration (v31), its round-1 remediation
+    // migration (v32) and the slice-3 provider-retry-config migration
+    // (v33).
     // Order and identity:
-    expect(result.applied).toHaveLength(14);
+    expect(result.applied).toHaveLength(33);
     expect(result.applied[0]!.version).toBe(1);
     expect(result.applied[0]!.name).toBe('baseline');
     expect(result.applied[1]!.version).toBe(2);
@@ -180,14 +196,48 @@ describe('migration runner', () => {
     expect(result.applied[12]!.name).toBe('command-approval-revision');
     expect(result.applied[13]!.version).toBe(14);
     expect(result.applied[13]!.name).toBe('command-approval-granted-decision');
-    expect(appliedMigrations(app)).toHaveLength(14);
+    expect(result.applied[14]!.version).toBe(15);
+    expect(result.applied[14]!.name).toBe('reviewer-invocations');
+    expect(result.applied[15]!.version).toBe(16);
+    expect(result.applied[15]!.name).toBe('reviewer-cancellation');
+    expect(result.applied[16]!.version).toBe(17);
+    expect(result.applied[16]!.name).toBe('reviewer-uncertain');
+    expect(result.applied[17]!.version).toBe(18);
+    expect(result.applied[17]!.name).toBe('cycle-controls');
+    expect(result.applied[18]!.version).toBe(19);
+    expect(result.applied[18]!.name).toBe('retry-schedule');
+    expect(result.applied[19]!.version).toBe(20);
+    expect(result.applied[19]!.name).toBe('retry-schedule-local-only');
+    expect(result.applied[20]!.version).toBe(21);
+    expect(result.applied[20]!.name).toBe('retry-schedule-window-start');
+    expect(result.applied[21]!.version).toBe(22);
+    expect(result.applied[21]!.name).toBe('review-dispatch-recovery');
+    expect(result.applied[22]!.version).toBe(23);
+    expect(result.applied[22]!.name).toBe('review-dispatch-bridge-intent');
+    expect(result.applied[23]!.version).toBe(24);
+    expect(result.applied[23]!.name).toBe('review-completion-snapshot');
+    expect(result.applied[24]!.version).toBe(25);
+    expect(result.applied[24]!.name).toBe('retry-schedule-invocation-link');
+    expect(result.applied[25]!.version).toBe(26);
+    expect(result.applied[26]!.version).toBe(27);
+    expect(result.applied[27]!.version).toBe(28);
+    expect(result.applied[28]!.version).toBe(29);
+    expect(result.applied[29]!.version).toBe(30);
+    expect(result.applied[30]!.version).toBe(31);
+    expect(result.applied[30]!.name).toBe('worker-handoffs');
+    expect(result.applied[31]!.version).toBe(32);
+    expect(result.applied[31]!.name).toBe('worker-handoff-remediation');
+    expect(result.applied[32]!.version).toBe(33);
+    expect(result.applied[32]!.name).toBe('provider-retry-config');
+    expect(result.applied[25]!.name).toBe('retry-schedule-owner-pid');
+    expect(appliedMigrations(app)).toHaveLength(33);
     // Baseline side effect visible; the latest migration keeps the marker
-    // truthful (bumps it to '14') so it never disagrees with
+    // truthful (bumps it to '33') so it never disagrees with
     // schema_migrations.
     const meta = app
       .statement<{ value: string }>("SELECT value FROM app_meta WHERE key = 'schema_version'")
       .get()!;
-    expect(meta.value).toBe('14');
+    expect(meta.value).toBe('33');
   });
 
   it('is idempotent: re-running skips applied migrations', () => {
@@ -195,7 +245,7 @@ describe('migration runner', () => {
     runMigrations(app, allMigrations);
     const second = runMigrations(app, allMigrations);
     expect(second.applied).toHaveLength(0);
-    expect(second.skipped).toBe(14);
+    expect(second.skipped).toBe(33);
   });
 
   it('rolls back a failing migration completely and reports identity', () => {
@@ -336,9 +386,16 @@ describe('backup and restore', () => {
     // board-projects + board-state + provider-settings + runs + workspace
     // + proposals + reservation-owner + grant-claims + grant-binding +
     // command-approvals + command-approval-revision +
-    // command-approval-granted-decision).
+    // command-approval-granted-decision + reviewer-invocations +
+    // reviewer-cancellation + reviewer-uncertain + cycle-controls +
+    // retry-schedule + retry-schedule-local-only +
+    // retry-schedule-window-start + review-dispatch-recovery +
+    // review-dispatch-bridge-intent + review-completion-snapshot +
+    // retry-schedule-invocation-link + retry-schedule-owner-pid +
+    // provider-retry-config).
     expect(appliedMigrations(restored).map((r) => r.version)).toEqual([
-      1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14,
+      1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26,
+      27, 28, 29, 30, 31, 32, 33,
     ]);
   });
 

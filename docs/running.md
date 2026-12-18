@@ -80,6 +80,27 @@ To check connectivity and capabilities, run this in the same signed-in console:
 
 The report covers reachability, authentication, model availability, tool calling and structured output. Unsupported or unproven capabilities block dependent roles. A real Windows LiteLLM demonstration remains outstanding; see [provider evidence](f3-provider-evidence.md).
 
+### Reviewer retry timing (optional)
+
+After a retryable reviewer outage the service retries the review and then falls back to a configured eligible reviewer. The shipped defaults are retries at 5, 15 and 30 seconds after the first failure and a fallback at 60 seconds (the spec-proposed values in [ADR 0008](decisions/0008-review-cycle-and-outage-configuration.md)). The window and each delay are configurable operator settings — add an optional `retryConfig` field to the same settings `PUT` request from the section above (the settings document is replaced whole, so include every field you want to keep):
+
+```js
+body: JSON.stringify({
+  endpoint,
+  defaultModel: model,
+  models: [{ alias: model, classification: 'unknown', operatorConfirmedLocal: false }],
+  roleOverrides: {},
+  reviewerAlternatives: [],
+  // Optional: retry delays in seconds (non-empty, non-negative) and the
+  // fallback delay in seconds (non-negative). Omit the field entirely to
+  // keep the shipped defaults.
+  retryConfig: { retryDelaysSeconds: [5, 15, 30], fallbackDelaySeconds: 60 },
+  expectedRevision: current.settings?.revision ?? 0,
+}),
+```
+
+A save is validated before it is stored: a malformed window (an empty delay list, a negative or non-finite delay, a fractional or overflow-prone magnitude, a null/boolean/numeric-string value, or an unknown key) is refused with HTTP 400 and the stored settings are left unchanged. The supported precision is whole seconds: every value must be a non-negative whole number whose millisecond product is a safe integer, and the computed absolute deadline (window start plus the configured offset) must remain a safe integer — an unschedulable deadline is never scheduled; the run pauses with an actionable `reviewer_outage` issue instead. The timing is part of the request's idempotency intent: reusing an idempotency key with different timing conflicts (HTTP 409) instead of silently replaying. The effective timing is read from the stored settings at every scheduling decision, so a save applies to the next retry decision without a restart; rows already persisted keep their absolute deadlines. Note: a retry already queued against a settings revision pauses actionably if you save settings during the outage (the revision-drift rule) — your save takes effect on the next episode. Because the settings document is replaced whole, a `PUT` that omits `retryConfig` clears a previously configured window and resumes the shipped defaults. When the fallback exhausts the available routes, or the stored timing cannot be decoded (only possible by writing the database directly), the run pauses with an actionable `reviewer_outage` issue rather than retrying silently; a valid settings save restores the chain.
+
 ## Troubleshooting
 
 - **No account or login fails:** run account setup in an interactive terminal, and verify the account command and server use the same `DB_PATH`. Use reset if necessary.

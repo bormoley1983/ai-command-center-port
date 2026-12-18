@@ -55,6 +55,17 @@ export interface ProbeCheck {
   id: ProbeCheckId;
   status: ProbeCheckStatus;
   detail: string;
+  /**
+   * Round-2 P2-d (request d1347051): the DISCOVERY transport/HTTP
+   * disposition for a reachability failure — 'transient' (connection
+   * refused / timeout / a transient HTTP status: the infrastructure
+   * outage the reviewer retry window exists for) vs 'permanent' (the
+   * endpoint answered with a permanent HTTP rejection, e.g. 404/400 on
+   * /v1/models — a retry must not chase it). Absent for successes and
+   * for the non-reachability checks (authentication / model-availability
+   * are permanent by nature and handled separately).
+   */
+  disposition?: 'transient' | 'permanent';
 }
 
 export interface ProbeRoleGate {
@@ -72,6 +83,15 @@ export interface ProbeRoleGate {
   permitted: boolean;
   /** Why the role is not permitted (absent when permitted). */
   denialReason?: string;
+  /**
+   * The role ALIAS's OWN capability probe results (F5-1 review P2-4).
+   * The report's headline `checks` reflect the DEFAULT model; a role
+   * override is gated on ITS OWN alias's probes — the persisted evidence
+   * behind a role decision must be this alias's results, never the
+   * default model's headline. Absent when capabilities were not probed
+   * (e.g. the models stage failed or the alias failed resolution).
+   */
+  aliasCapabilities?: { toolCalling: ProbeCheck; structuredOutput: ProbeCheck };
 }
 
 export interface ProbeReport {
@@ -81,6 +101,29 @@ export interface ProbeReport {
   roles: ProbeRoleGate[];
   /** True when every role gate is permitted (the headline verdict). */
   allRolesPermitted: boolean;
+  /**
+   * F5-3 slice 3 (route-targeted fallback): the capability evidence for
+   * the EXTRA aliases the caller named (`probeProvider` options) — each
+   * probed ITSELF (the gap-8 rule: an alias that may serve the reviewer
+   * never inherits the default model's results), with the endpoint's
+   * availability. Empty when no extra aliases were requested. The
+   * route-targeted dispatch gates the target on `aliasAvailable` AND
+   * both capabilities being supported.
+   */
+  extraAliasGates: ProbeExtraAliasGate[];
+}
+
+/** One extra alias's availability + OWN capability evidence (F5-3 slice 3). */
+export interface ProbeExtraAliasGate {
+  alias: string;
+  /** The endpoint offers the alias (false when the models stage failed). */
+  aliasAvailable: boolean;
+  /**
+   * The alias's OWN capability probe results. Absent when capabilities
+   * were not probed (the models stage failed — the report's headline
+   * checks already record why).
+   */
+  capabilities?: { toolCalling: ProbeCheck; structuredOutput: ProbeCheck };
 }
 
 export interface ProbeDeps {
@@ -128,6 +171,17 @@ function joinUrl(endpoint: string, path: string): string {
   return `${endpoint.replace(/\/+$/, '')}${path}`;
 }
 
+/**
+ * Round-2 P2-d (request d1347051): the discovery HTTP statuses that are a
+ * TRANSIENT infrastructure outage (the retry window exists for them) — the
+ * same vocabulary as the role-call classification (408 / 429 / 5xx). Every
+ * other non-OK discovery status (e.g. 404 / 400 on /v1/models) is a
+ * PERMANENT rejection a retry must not chase.
+ */
+function isTransientDiscoveryStatus(status: number): boolean {
+  return status === 408 || status === 429 || status >= 500;
+}
+
 /** Best-effort error message extraction (never includes credentials). */
 async function errorDetail(response: Response): Promise<string> {
   try {
@@ -157,6 +211,11 @@ interface ProbeTransport {
         reached: boolean;
         check: ProbeCheckId;
         detail: string;
+        /** Round-2 P2-d: the discovery disposition (transient vs permanent
+         *  HTTP) — carried for the reachability check so the dispatch can
+         *  classify a discovery failure's retryability. Absent for the
+         *  authentication / model-availability checks. */
+        disposition?: 'transient' | 'permanent';
       };
 }
 
@@ -189,6 +248,9 @@ async function probeModels(
       ok: false,
       reached: false,
       check: 'reachability',
+      // Round-2 P2-d: no response at all (connection refused / timeout) is
+      // the TRANSIENT infrastructure outage the retry window exists for.
+      disposition: 'transient',
       detail: timedOut
         ? 'endpoint timed out (no response within the probe budget)'
         : `endpoint unreachable: ${message}`,
@@ -207,6 +269,10 @@ async function probeModels(
       ok: false,
       reached: true,
       check: 'reachability',
+      // Round-2 P2-d: the endpoint ANSWERED, so the disposition is the
+      // HTTP status's — a transient status (408/429/5xx) is retryable, a
+      // permanent rejection (e.g. 404/400) is not.
+      disposition: isTransientDiscoveryStatus(response.status) ? 'transient' : 'permanent',
       detail: `unexpected status — ${await errorDetail(response)}`,
     };
   }
@@ -337,10 +403,21 @@ function collectRoleAliases(settings: ProviderSettings): string[] {
  * the report is safe to render (no credential values, no request
  * bodies). Local-only eligibility is reported per role; enforcement
  * for local-only tasks lives in the role-call layer.
+ *
+ * F5-3 slice 3 (route-targeted fallback): `options.extraAliases` names
+ * additional aliases to capability-probe THEMSELVES (the gap-8 rule —
+ * a fallback target never inherits the default model's results) and
+ * report in `extraAliasGates` with the endpoint's availability. An
+ * alias already probed as a role alias is not probed twice. When
+ * discovery SUCCEEDS but a headline check fails (typically a missing
+ * default), the target aliases are STILL probed themselves — the
+ * default's failure must never suppress the target's own evidence
+ * (slice-3 review F0).
  */
 export async function probeProvider(
   settings: ProviderSettings,
   deps: ProbeDeps = {},
+  options: { extraAliases?: string[] } = {},
 ): Promise<ProbeReport> {
   const timeoutMs = deps.timeoutMs ?? PROBE_TIMEOUT_MS;
   const checks: ProbeCheck[] = [];
@@ -367,7 +444,16 @@ export async function probeProvider(
         });
       }
     }
-    checks.push({ id: failedId, status: 'unproven', detail: modelsResult.detail });
+    checks.push({
+      id: failedId,
+      status: 'unproven',
+      detail: modelsResult.detail,
+      // Round-2 P2-d: carry the discovery disposition (transient vs
+      // permanent) for the reachability failure so the dispatch classifies
+      // its retryability (a permanent /v1/models 404/400 must not consume
+      // the retry budget).
+      ...(modelsResult.disposition === undefined ? {} : { disposition: modelsResult.disposition }),
+    });
     // Dependent checks cannot run: report them unproven (fail closed).
     for (const id of PROBE_CHECK_IDS) {
       if (id !== failedId && !checks.some((check) => check.id === id)) {
@@ -413,8 +499,16 @@ export async function probeProvider(
     string,
     { toolCalling: ProbeCheck; structuredOutput: ProbeCheck }
   >();
+  // F5-3 slice 3: the capability-probed alias set is the union of the
+  // role aliases and the caller's extra aliases (a fallback target is
+  // probed ITSELF); an alias already covered is never probed twice.
+  const capabilityProbeAliases = new Set<string>(collectRoleAliases(settings));
+  const extraAliases = [...new Set(options.extraAliases ?? [])];
+  for (const extra of extraAliases) {
+    capabilityProbeAliases.add(extra);
+  }
   if (capabilityReady) {
-    for (const alias of collectRoleAliases(settings)) {
+    for (const alias of capabilityProbeAliases) {
       const toolCheck = await probeCapability(
         settings,
         deps,
@@ -452,10 +546,59 @@ export async function probeProvider(
     if (defaultCaps !== undefined) {
       checks.push(defaultCaps.toolCalling, defaultCaps.structuredOutput);
     }
+  } else if (modelsResult.ok) {
+    // F0 (slice-3 review): the models stage SUCCEEDED — the endpoint is
+    // reachable, authenticated, and discovery listed models — but a
+    // headline check failed (typically: the DEFAULT model is not offered
+    // by the endpoint). The default's OWN headline capability checks stay
+    // unproven (its failed availability is recorded above) — but the
+    // caller's TARGET aliases (options.extraAliases — fallback targets)
+    // must still be capability-probed THEMSELVES: the target's OWN
+    // availability (in the discovery list) + the target's OWN capability
+    // probes. A missing default must never suppress the target's evidence
+    // — an available fallback has to be able to recover it.
+    for (const extra of extraAliases) {
+      const toolCheck = await probeCapability(
+        settings,
+        deps,
+        AbortSignal.timeout(timeoutMs),
+        extra,
+        {
+          messages: [{ role: 'user', content: 'probe' }],
+          tools: [
+            { type: 'function', function: { name: 'probe_tool', parameters: { type: 'object' } } },
+          ],
+          tool_choice: 'auto',
+          max_tokens: 1,
+        },
+        { requireJsonContent: false },
+      );
+      const jsonCheck = await probeCapability(
+        settings,
+        deps,
+        AbortSignal.timeout(timeoutMs),
+        extra,
+        {
+          messages: [{ role: 'user', content: 'probe' }],
+          response_format: { type: 'json_object' },
+          max_tokens: 1,
+        },
+        { requireJsonContent: true },
+      );
+      capabilityByAlias.set(extra, {
+        toolCalling: { ...toolCheck, id: 'tool-calling' },
+        structuredOutput: { ...jsonCheck, id: 'structured-output' },
+      });
+    }
+    for (const id of ['tool-calling', 'structured-output'] as const) {
+      if (!checks.some((check) => check.id === id)) {
+        checks.push({ id, status: 'unproven', detail: 'not probed — an earlier check failed' });
+      }
+    }
   } else {
-    // The models stage already failed (or the default model is not
-    // offered): capability requests cannot mean anything — report them
-    // unproven so the report always carries every check (skipping ids
+    // The models stage already FAILED (unreachable / unauthenticated /
+    // discovery failed): capability requests cannot mean anything — report
+    // them unproven so the report always carries every check (skipping ids
     // an earlier branch already filled in).
     for (const id of ['tool-calling', 'structured-output'] as const) {
       if (!checks.some((check) => check.id === id)) {
@@ -506,6 +649,35 @@ export async function probeProvider(
       localOnlyAllowed,
       permitted,
       ...(denialReason === undefined ? {} : { denialReason }),
+      ...(aliasCaps === undefined
+        ? {}
+        : {
+            aliasCapabilities: {
+              toolCalling: aliasCaps.toolCalling,
+              structuredOutput: aliasCaps.structuredOutput,
+            },
+          }),
+    };
+  });
+
+  // F5-3 slice 3: the extra aliases' OWN availability + capability
+  // evidence (capabilities absent when the models stage FAILED — the
+  // headline checks already record why; the alias is unavailable. When
+  // discovery SUCCEEDED but the default is missing, the target aliases
+  // are still probed THEMSELVES — slice-3 review F0).
+  const extraAliasGates: ProbeExtraAliasGate[] = extraAliases.map((alias) => {
+    const caps = capabilityByAlias.get(alias);
+    return {
+      alias,
+      aliasAvailable: offeredAliases.includes(alias),
+      ...(caps === undefined
+        ? {}
+        : {
+            capabilities: {
+              toolCalling: caps.toolCalling,
+              structuredOutput: caps.structuredOutput,
+            },
+          }),
     };
   });
 
@@ -515,5 +687,6 @@ export async function probeProvider(
     checks,
     roles,
     allRolesPermitted: roles.every((gate) => gate.permitted),
+    extraAliasGates,
   };
 }

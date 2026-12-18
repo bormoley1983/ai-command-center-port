@@ -58,6 +58,7 @@ import {
 } from './board-api.js';
 import { useEventPolling, type PollingStatus } from './board-polling.js';
 import { RunsPanel } from './RunsPanel.js';
+import { RetentionPanel } from './RetentionPanel.js';
 import './board.css';
 
 /** The card lifecycle transitions mirrored from the server
@@ -606,6 +607,12 @@ export function Board(): JSX.Element {
                       .join(' · ')}
                   </p>
                 </section>
+
+                {/* F5-5 slice 6: the project retention surface (settings,
+                    preview, confirmation, cleanup status) — project-scoped,
+                    inside the session-gated board (access controls preserved;
+                    the panel adds no new access path). */}
+                <RetentionPanel projectId={selectedProjectId} />
 
                 <section aria-label="Default area" data-testid="default-area">
                   <h3>Default area</h3>

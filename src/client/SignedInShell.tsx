@@ -13,6 +13,7 @@
  */
 import { useEffect, useState, type JSX } from 'react';
 import { Board } from './Board.js';
+import { MetricsDashboard } from './MetricsDashboard.js';
 import { logout } from './auth.js';
 
 type ApiStatus =
@@ -36,6 +37,8 @@ export function SignedInShell({ username, onSignedOut }: SignedInShellProps): JS
   const [status, setStatus] = useState<ApiStatus>({ state: 'connecting' });
   const [signingOut, setSigningOut] = useState(false);
   const [logoutError, setLogoutError] = useState<string | null>(null);
+  // F5-4 slice 8: the shell hosts the board AND the metrics dashboard.
+  const [view, setView] = useState<'board' | 'metrics'>('board');
 
   useEffect(() => {
     let cancelled = false;
@@ -99,6 +102,24 @@ export function SignedInShell({ username, onSignedOut }: SignedInShellProps): JS
     <section>
       <header className="shell-header" data-testid="shell-header">
         <span data-testid="signed-in-as">Signed in as {username}</span>
+        <nav aria-label="views">
+          <button
+            type="button"
+            aria-pressed={view === 'board'}
+            onClick={() => setView('board')}
+            data-testid="view-board"
+          >
+            Board
+          </button>
+          <button
+            type="button"
+            aria-pressed={view === 'metrics'}
+            onClick={() => setView('metrics')}
+            data-testid="view-metrics"
+          >
+            Metrics
+          </button>
+        </nav>
         <button
           type="button"
           disabled={signingOut}
@@ -118,7 +139,15 @@ export function SignedInShell({ username, onSignedOut }: SignedInShellProps): JS
         {status.state === 'connecting' && 'Connecting to API…'}
         {status.state === 'offline' && `API offline: ${status.message}`}
       </p>
-      <Board />
+      {/* Round-1 P2: the Board stays MOUNTED across view switches
+          (hidden, not unmounted) — its project/card selection and draft
+          values live only in Board state and must survive a Metrics
+          visit. The read-only dashboard mounts fresh (its GETs
+          re-derive on every visit). */}
+      <div data-testid="board-view" hidden={view !== 'board'}>
+        <Board />
+      </div>
+      {view === 'metrics' && <MetricsDashboard />}
     </section>
   );
 }

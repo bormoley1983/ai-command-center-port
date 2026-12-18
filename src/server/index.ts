@@ -15,9 +15,14 @@ import { authRoutes } from './routes/auth.js';
 import { boardRoutes } from './routes/board.js';
 import { providerRoutes } from './routes/provider.js';
 import { runRoutes } from './routes/runs.js';
+import { metricsRoutes } from './routes/metrics.js';
 import { LoginRateLimiter } from './auth/rate-limit.js';
 import type { SessionDeps } from './auth/sessions.js';
 import { reconcileStaleReservations } from './workspace/reservations.js';
+import { reconcileRetentionCleanup, RETENTION_CLEANUP_INTERVAL_MS } from './retention/cleanup.js';
+import { reconcileWorkerHandoffsOnStartup } from './worker/correction-handoff.js';
+import { syncAllProjections, buildStartupSyncLog } from './progress-log/lifecycle.js';
+import { createRetryScheduler } from './review/retry-dispatch.js';
 import { registerStaticAssets, resolveClientDir } from './static-assets.js';
 import { logger, loggerOptions } from './logger.js';
 import { isLoopbackHostname, parseHostHeader, explicitBindAddress } from './loopback.js';
@@ -76,6 +81,15 @@ export interface CreateServerOptions {
   cookieSecure?: boolean;
   /** Injectable session clock (tests). */
   sessionDeps?: SessionDeps;
+  /**
+   * Round-1 K3 (request 83fdd5e4): override the retry scheduler's
+   * owner-process liveness predicate. Production uses real PID liveness
+   * (the F4.1 reservation helper) — a stranded retry row is reconciled ONLY
+   * when its recorded owner is provably dead, so a second service instance
+   * never expires a live retry. Tests inject a predicate to simulate a dead
+   * (crashed) owner without a real process.
+   */
+  isProcessAlive?: (pid: number) => boolean;
 }
 
 export async function createServer(options: CreateServerOptions = {}): Promise<FastifyInstance> {
@@ -152,7 +166,16 @@ export async function createServer(options: CreateServerOptions = {}): Promise<F
   } else {
     authDb = options.db;
   }
+  // Round-8 P2-4: the scheduler drain handle (set when the scheduler is
+  // created below). The owned-db close AWAITS it — an in-flight scheduler pass
+  // is drained (settled) BEFORE the database closes, so an orderly shutdown
+  // never strands durable work (the pass's settlement would otherwise fail
+  // against a closed database). A no-op when there is no scheduler (no auth
+  // db). Fastify runs onClose hooks in registration order, so this drain runs
+  // before the db closes regardless of the scheduler's own stop hook below.
+  let drainRetryScheduler: () => Promise<void> = async () => {};
   server.addHook('onClose', async () => {
+    await drainRetryScheduler();
     if (ownedDb !== null) {
       ownedDb.close();
     }
@@ -172,6 +195,134 @@ export async function createServer(options: CreateServerOptions = {}): Promise<F
     if (reconciled.reservations > 0 || reconciled.resources > 0) {
       server.log.info(reconciled, 'Reconciled stale workspace reservation owners at startup');
     }
+    // F5 remediation slice 2 (finding 1, P1) + round 1 (P2-3): recognize
+    // STRANDED worker correction handoffs at startup (the server-entry
+    // contract: stranded durable work is recognized before the server is
+    // returned). Reconciliation NEVER fabricates a completion (a proposal
+    // from another path is not evidence the worker returned) and NEVER
+    // auto-re-dispatches — every dispatched row keeps its barrier; the
+    // explicit cancellation (the /worker/correction/cancel route or the
+    // run-cancel boundary) is the recovery. The stranded rows are counted
+    // for the log. AWAITED-synchronously before the server is returned.
+    const handoffReconciliation = reconcileWorkerHandoffsOnStartup(authDb, { actor: 'system' });
+    if (handoffReconciliation.stranded > 0) {
+      server.log.info(
+        handoffReconciliation,
+        'Stranded worker correction handoffs at startup (barriers preserved — never re-dispatched; the explicit cancellation is the recovery)',
+      );
+    }
+    // F5-5 slice 5: the LIFECYCLE-MANAGED bounded retention cleanup. At
+    // startup it reconciles pending intents from a previous lifetime (a
+    // deletion queued work the process may have died before sweeping),
+    // AWAITED-synchronously before the server is returned (the server-entry
+    // contract: stranded durable work is reconciled before requests), and
+    // then on an interval for the server's WHOLE LIFE — so intents never
+    // wait for another restart (the retry scheduler's K1 pattern). Passes
+    // are serialized; a pass failure is logged (never crashes the server —
+    // the intents stay pending and the status route surfaces them); the
+    // interval is stopped on server close and unref'd (never keeps the
+    // process alive). Logs carry operational counts only.
+    const runRetentionCleanupPass = (): void => {
+      try {
+        const cleanup = reconcileRetentionCleanup(authDb, { actor: 'system' });
+        if (cleanup.processed > 0) {
+          server.log.info(
+            {
+              processed: cleanup.processed,
+              completed: cleanup.completed,
+              failed: cleanup.failed,
+              pending: cleanup.pending,
+            },
+            'Reconciled retention cleanup intents',
+          );
+        }
+      } catch (error) {
+        server.log.warn({ err: error }, 'Retention cleanup pass failed (intents stay pending)');
+      }
+    };
+    runRetentionCleanupPass();
+    const retentionCleanupTimer = setInterval(
+      runRetentionCleanupPass,
+      RETENTION_CLEANUP_INTERVAL_MS,
+    );
+    retentionCleanupTimer.unref();
+    server.addHook('onClose', async () => {
+      clearInterval(retentionCleanupTimer);
+    });
+    // F5-6 slice 3: projection lifecycle — rebuild the progress-log
+    // projections at startup (restart behavior: the log is a PROJECTION of
+    // database state; the database history remains authoritative). Failures
+    // are surfaced (logged) and never crash the server — on runtimes without
+    // a verified mutation backend the writers fail closed (recorded per
+    // project). Event-driven updates go through syncProjectionAfterEvents
+    // (the lifecycle integration point).
+    try {
+      const projectionSync = await syncAllProjections(authDb);
+      // Surface the project IDs and the STABLE publication/exclusion status
+      // codes at the production boundary (no payloads, no host paths). Warns
+      // when a publication failed OR an exclusion was refused/errored — even
+      // when publication succeeded. Bookkeeping failures are never fatal.
+      const startupLog = buildStartupSyncLog(projectionSync);
+      if (startupLog.shouldWarn) {
+        server.log.warn(
+          startupLog,
+          'Progress-log projection sync at startup had failures or exclusion refusals (database remains authoritative)',
+        );
+      }
+    } catch (error) {
+      server.log.warn({ err: error }, 'Progress-log projection sync at startup failed');
+    }
+    // F5-3 slice 4 + Round-1 K1: the LIFECYCLE-MANAGED production retry
+    // scheduler. At startup it runs the recovery + resume pass (AWAITED — the
+    // server-entry contract: stranded/due rows are reconciled before the
+    // server is returned), and then on an interval for the server's WHOLE LIFE
+    // — so a review that fails after startup, a row that becomes due shortly
+    // after startup, and every follow-up chained during a pass are processed
+    // without waiting for another restart (the pre-K1 code ran a SINGLE startup
+    // pass only). Passes are SERIALIZED; a pass failure is logged (never
+    // crashes the scheduler — the next pass retries, the pass is idempotent);
+    // the interval is stopped on server close (shutdown handling) and unref'd
+    // (it never keeps the process alive).
+    const retryScheduler = createRetryScheduler({
+      app: authDb,
+      deps: {
+        actor: 'system',
+        // Round-1 K3: the owner-liveness predicate (tests override it to
+        // simulate a dead owner; production uses real PID liveness).
+        ...(options.isProcessAlive === undefined ? {} : { isProcessAlive: options.isProcessAlive }),
+      },
+      onPass: (resumed) => {
+        // Round-1 K5: log ONLY operational counts + safe identifiers — NEVER
+        // the raw result. Each redispatched outcome embeds the full
+        // ReviewDispatchResult (the invocation's raw reviewer result with
+        // findings + the run snapshot); serializing it here would leak review
+        // content into the logs. Review content stays in its access-controlled
+        // stores; the log carries the operational summary only.
+        if (resumed.recovered.reconciled > 0 || resumed.resumed.considered > 0) {
+          server.log.info(
+            {
+              recoveredConsidered: resumed.recovered.considered,
+              recoveredReconciled: resumed.recovered.reconciled,
+              resumedConsidered: resumed.resumed.considered,
+            },
+            'Resumed the persisted reviewer retry schedule',
+          );
+        }
+      },
+      onError: (err) => {
+        server.log.error(
+          { err },
+          'The retry scheduler pass failed (the pass is idempotent; the next pass retries)',
+        );
+      },
+    });
+    await retryScheduler.start();
+    // Round-8 P2-4: the owned-db close hook (above) AWAITS this drain — stop()
+    // stops new ticks and awaits the in-flight pass before the database closes.
+    drainRetryScheduler = (): Promise<void> => retryScheduler.stop();
+    server.addHook('onClose', async () => {
+      await retryScheduler.stop();
+    });
     await server.register(authRoutes, {
       db: authDb,
       rateLimiter: options.rateLimiter ?? new LoginRateLimiter(),
@@ -192,6 +343,12 @@ export async function createServer(options: CreateServerOptions = {}): Promise<F
     // F3 runs: the run lifecycle surface (plan/decisions/questions/
     // cancel/resume) — same session-guarded shape.
     await server.register(runRoutes, {
+      db: authDb,
+      sessionDeps: options.sessionDeps,
+    });
+    // F5-4 metrics API (read-only): the durable-state projections
+    // behind the session guard (slice 7).
+    await server.register(metricsRoutes, {
       db: authDb,
       sessionDeps: options.sessionDeps,
     });

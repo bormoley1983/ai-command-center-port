@@ -243,6 +243,57 @@ describe('propose-write intended after identities', () => {
     expect(after.mode).toBe(base.mode);
   });
 
+  it('base provenance: an edit whose base claim expires and whose base object is removed rejects registration (production path, round-6 P1)', () => {
+    seedPlan();
+    const proposed = proposeWriteTool(makeToolCtx(), {
+      role: 'worker',
+      operation: 'edit',
+      relPath: 'src/main.txt',
+      content: 'updated main',
+    });
+    // The production before-identity carries the provenance marker (the
+    // base bytes were published to the content store; the verified review
+    // reads them from there).
+    const recorded = listOperationPaths(app, proposed.operation.id);
+    const base = JSON.parse(recorded[0]!.beforeIdentity ?? '{}') as {
+      digest: string;
+      contentStore?: boolean;
+    };
+    expect(base.contentStore).toBe(true);
+
+    // Hazard: the proposal's evidence is reconciled away, the base claim
+    // expires, and cleanup removes the base object.
+    app.statement('DELETE FROM operation_paths').run();
+    const stale = new Date(Date.now() - 10 * 60_000).toISOString();
+    app
+      .statement(
+        'UPDATE retention_content_claims SET created_at = ?, updated_at = ? WHERE digest = ?',
+      )
+      .run(stale, stale, base.digest);
+    rmSync(join(privateDir, 'proposal-content', base.digest), { force: true });
+
+    // Registration of the production base identity REJECTS the missing
+    // evidence — the fence covers marked (store-referencing) identities;
+    // a proposal whose required base evidence is missing can never commit.
+    let error: unknown;
+    try {
+      recordOperationPaths(
+        app,
+        proposed.operation.id,
+        [{ relPath: 'src/main.txt', beforeIdentity: base }],
+        { privateDataDir: privateDir },
+      );
+    } catch (err) {
+      error = err;
+    }
+    expect(error).toBeInstanceOf(Error);
+    expect(String((error as Error).message)).toContain('missing');
+    const count = app
+      .statement('SELECT COUNT(*) AS c FROM operation_paths WHERE operation_id = ?')
+      .get(proposed.operation.id) as { c: number };
+    expect(Number(count.c)).toBe(0); // nothing committed
+  });
+
   it('delete: records the absent postimage', () => {
     seedPlan([
       {

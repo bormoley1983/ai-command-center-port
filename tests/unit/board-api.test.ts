@@ -22,6 +22,11 @@ import {
   setUnauthorizedHandler,
   startAttempt,
   updateCard,
+  getRetentionSettings,
+  updateRetentionSettings,
+  previewRetention,
+  deleteRetentionHistory,
+  listCleanupIntents,
 } from '../../src/client/board-api.js';
 
 interface RecordedCall {
@@ -245,5 +250,61 @@ describe('unauthorized handling (F2 review finding 7)', () => {
     } finally {
       setUnauthorizedHandler(null);
     }
+  });
+});
+
+describe('retention (F5-5 slice 6)', () => {
+  it('getRetentionSettings GETs the project retention setting', async () => {
+    stubFetch(okResponse({ retention: { projectId: 7, retentionMode: 'retain', revision: 2 } }));
+    const page = await getRetentionSettings(7);
+    expect(page.retention.retentionMode).toBe('retain');
+    expect(calls[0]!.url).toBe('/api/v1/projects/7/retention');
+    expect(calls[0]!.init?.method).toBe('GET');
+  });
+
+  it('updateRetentionSettings PUTs the mode with CSRF + idempotency headers', async () => {
+    setCsrfCookie();
+    stubFetch(
+      okResponse({
+        retention: { projectId: 7, retentionMode: 'retain', revision: 3 },
+        duplicate: false,
+      }),
+    );
+    await updateRetentionSettings('key-ret-1', 7, { mode: 'retain' });
+    expect(calls[0]!.url).toBe('/api/v1/projects/7/retention');
+    expect(calls[0]!.init?.method).toBe('PUT');
+    const headers = calls[0]!.init?.headers as Record<string, string>;
+    expect(headers['x-csrf-token']).toBe('csrf-token-value');
+    expect(headers['idempotency-key']).toBe('key-ret-1');
+    expect(JSON.parse(String(calls[0]!.init?.body))).toEqual({ mode: 'retain' });
+  });
+
+  it('previewRetention GETs the deletion preview', async () => {
+    stubFetch(okResponse({ preview: { projectId: 7, token: 'tok' } }));
+    const page = await previewRetention(7);
+    expect(page.preview.token).toBe('tok');
+    expect(calls[0]!.url).toBe('/api/v1/projects/7/retention/preview');
+    expect(calls[0]!.init?.method).toBe('GET');
+  });
+
+  it('deleteRetentionHistory POSTs the token with CSRF + idempotency headers', async () => {
+    setCsrfCookie();
+    stubFetch(okResponse({ deletion: { projectId: 7, cleanupIntentId: 3 }, duplicate: false }));
+    await deleteRetentionHistory('key-del-1', 7, 'tok-abc');
+    expect(calls[0]!.url).toBe('/api/v1/projects/7/retention/delete');
+    expect(calls[0]!.init?.method).toBe('POST');
+    const headers = calls[0]!.init?.headers as Record<string, string>;
+    expect(headers['x-csrf-token']).toBe('csrf-token-value');
+    expect(headers['idempotency-key']).toBe('key-del-1');
+    expect(JSON.parse(String(calls[0]!.init?.body))).toEqual({ token: 'tok-abc' });
+  });
+
+  it('listCleanupIntents builds the optional projectId filter', async () => {
+    stubFetch(okResponse({ intents: [] }));
+    await listCleanupIntents();
+    expect(calls[0]!.url).toBe('/api/v1/retention/cleanup-intents');
+    await listCleanupIntents(7);
+    expect(calls[1]!.url).toBe('/api/v1/retention/cleanup-intents?projectId=7');
+    expect(calls[1]!.init?.method).toBe('GET');
   });
 });

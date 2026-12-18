@@ -15,8 +15,10 @@
  * - `applyDecision`: one write transaction recording the decision AND
  *   applying its lifecycle effect (plan approve freezes the revision
  *   and moves to executing; reject returns to planning or terminates;
- *   command grant/deny resolves the command blocker; acceptance
- *   accept/reject moves applying/new-attempt). The expected RUN
+ *   command grant/deny resolves the command blocker; acceptance accept
+ *   records the analysis-only acceptance (accepted) through the ONE
+ *   acceptance policy — a patch-bearing decision is refused BEFORE
+ *   persistence — and reject moves new-attempt). The expected RUN
  *   version is checked before anything is recorded — "approvals for
  *   old revisions do not start extra work" (M0-03).
  * - `askRunQuestion` / `answerRunQuestion`: the blocked-question
@@ -58,6 +60,9 @@ import {
   runNotFoundError,
   staleRunVersionError,
 } from './errors.js';
+import { listProposals, transitionProposal } from '../proposals/store.js';
+import { proposalConflictError } from '../proposals/errors.js';
+import { evaluateAcceptancePolicy, type AcceptancePolicyOutcome } from './acceptance-policy.js';
 
 export interface PlanRunInput {
   runId: number;
@@ -301,9 +306,12 @@ export interface ApplyDecisionOutcome {
  * - command: `grant` (bindings required) / `deny`; when the run is in
  *   `awaiting_command_approval`, either outcome resolves the blocker
  *   back to `executing`.
- * - acceptance: `accept` (awaiting_acceptance -> applying) / `reject`
- *   (-> executing — "patch rejection ends the attempt and supports a
- *   new attempt").
+ * - acceptance: `accept` (awaiting_acceptance -> accepted — the
+ *   analysis-only acceptance under the ONE acceptance policy
+ *   (runs/acceptance-policy.ts): a patch-bearing decision is refused
+ *   BEFORE persistence or state advancement until F6-1 authorizes the
+ *   transition) / `reject` (-> executing — "patch rejection ends the
+ *   attempt and supports a new attempt").
  * - question: refused here — question answers flow through
  *   `answerRunQuestion` (the question IS the decision target).
  */
@@ -313,6 +321,36 @@ export function applyDecision(
   deps: RunDeps,
 ): ApplyDecisionOutcome {
   return withWriteTransaction(app, () => {
+    // F5 remediation slice 1 (finding 2, P1) + review round 1 (P1): the
+    // ONE acceptance policy (runs/acceptance-policy.ts) is evaluated
+    // BEFORE the decision is persisted — under the SAME state
+    // precondition as the dedicated acceptance endpoint. An ordinary
+    // generic accept FAILS CLOSED for EVERY state outside
+    // `awaiting_acceptance` and for every un-acceptable proposal
+    // (patch-bearing, stale digest, unverified review): nothing is
+    // recorded, nothing moves (the F6 authorization contract does not
+    // exist yet). Both acceptance entry points enforce the SAME
+    // policy. Generic REJECT and the ADR 0008 cycle-cap consent path
+    // are separate explicitly-authorized semantics and stay unchanged.
+    let acceptancePolicy: AcceptancePolicyOutcome | null = null;
+    if (input.kind === 'acceptance' && input.decision === 'accept') {
+      const before = getRun(app, input.runId);
+      if (before !== undefined) {
+        if (before.state !== 'awaiting_acceptance') {
+          // The dedicated route's state precondition (same message):
+          // acceptance happens only at the acceptance surface — a
+          // decision recorded in ANY other state (e.g. a patch-bearing
+          // proposal still in `reviewing`) can never be persisted.
+          throw invalidRunInputError(
+            `the acceptance step requires the run to be in awaiting_acceptance (got ${before.state})`,
+          );
+        }
+        acceptancePolicy = evaluateAcceptancePolicy(app, input.runId, {
+          requireDigest: true,
+          targetDigest: input.targetDigest,
+        });
+      }
+    }
     // The expected-run-version check happens inside recordDecision —
     // a stale decision is refused BEFORE anything is recorded or any
     // transition is applied (one transaction: all-or-nothing).
@@ -446,21 +484,85 @@ export function applyDecision(
         );
       }
       if (runBefore.state === 'awaiting_acceptance') {
-        const to = input.decision === 'accept' ? 'applying' : 'executing';
-        transition = { from: runBefore.state, to };
-        run = transitionRun(
-          app,
-          input.runId,
-          {
-            to,
-            expectedStateVersion: input.expectedRunVersion,
-            reason:
-              input.decision === 'accept'
-                ? 'acceptance recorded (bound to the proposal digest)'
-                : 'patch rejection ends the attempt — new attempt',
-          },
-          deps,
-        );
+        // F5-1 (closes the F5-0 G4 gap; ADR 0007) + F5 remediation
+        // slice 1 (finding 2, P1): the decision stays digest-bound AND
+        // routes through the ONE acceptance policy (runs/acceptance-
+        // policy.ts) — the SAME policy the dedicated acceptance
+        // endpoint enforces. The accept decision's policy evaluation
+        // (digest binding, patch refusal, outcome-aware verified-review
+        // gate) ran BEFORE recordDecision above: a patch-bearing
+        // decision is refused BEFORE persistence or state advancement
+        // until F6-1 authorizes the transition (nothing is recorded,
+        // nothing moves, the original bytes are untouched).
+        if (input.decision === 'accept') {
+          const policy = acceptancePolicy;
+          if (policy === null) {
+            // Defense in depth: the pre-persistence evaluation above
+            // covers exactly this case (kind acceptance + accept +
+            // awaiting_acceptance).
+            throw invalidDecisionError(
+              'the acceptance policy was not evaluated for this acceptance decision',
+            );
+          }
+          // Analysis-only acceptance lands on the TERMINAL `accepted`
+          // state — the lifecycle edge "analysis-only acceptance (no
+          // file application)" — the SAME outcome as the dedicated
+          // acceptance endpoint. The `applying` state is reserved for
+          // F6's authorized patch attempt (its trigger: "acceptance
+          // bound to the proposal digest (patch attempt)"), which this
+          // policy refuses until the F6 authorization contract exists.
+          // The proposal transitions alongside the run (the dedicated
+          // route's F4 review finding #5 behavior: an accepted run must
+          // not leave a `proposed`/`under_review` proposal behind).
+          transitionProposal(
+            app,
+            policy.proposal.id,
+            { to: 'accepted' },
+            deps.now === undefined ? {} : { now: deps.now },
+          );
+          transition = { from: runBefore.state, to: 'accepted' };
+          run = transitionRun(
+            app,
+            input.runId,
+            {
+              to: 'accepted',
+              expectedStateVersion: input.expectedRunVersion,
+              reason:
+                'acceptance recorded (analysis-only acceptance — no file application; bound to proposal digest ' +
+                `${policy.proposal.proposalDigest}; verified review ${String(policy.verifiedReviewId)})`,
+            },
+            deps,
+          );
+        } else {
+          // reject: the patch rejection ends the attempt and supports a
+          // new attempt. The decision stays digest-bound: a mismatched
+          // digest — on reject OR accept — is a typed conflict (F5-1
+          // G4); a rejection WITHOUT a digest remains the usable safe
+          // path.
+          const proposals = listProposals(app, { runId: input.runId });
+          const proposal = proposals[proposals.length - 1];
+          if (proposal === undefined) {
+            throw invalidDecisionError(
+              `run ${String(input.runId)} is awaiting_acceptance but has no proposal to decide on`,
+            );
+          }
+          if (input.targetDigest !== undefined && input.targetDigest !== proposal.proposalDigest) {
+            throw proposalConflictError(
+              `acceptance decision is bound to proposal digest ${input.targetDigest}, but the run's current proposal digest is ${proposal.proposalDigest} — re-review the current proposal`,
+            );
+          }
+          transition = { from: runBefore.state, to: 'executing' };
+          run = transitionRun(
+            app,
+            input.runId,
+            {
+              to: 'executing',
+              expectedStateVersion: input.expectedRunVersion,
+              reason: 'patch rejection ends the attempt — new attempt',
+            },
+            deps,
+          );
+        }
       }
     } else {
       throw invalidDecisionError(

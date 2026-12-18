@@ -38,17 +38,11 @@ import { createPathGuard } from '../workspace/path-guard.js';
 import {
   assembleProposal,
   listProposalOperations,
-  listProposals,
-  recordReview,
-  reviewLimitReached,
   transitionProposal,
-  REVIEW_CYCLE_LIMIT,
   type ProposalRecord,
-  type ReviewOutcome,
-  type ReviewRecord,
 } from '../proposals/store.js';
-import { invalidProposalError, proposalConflictError } from '../proposals/errors.js';
-import type { RunState } from '../runs/lifecycle.js';
+import { appendEvent } from '../board/events.js';
+import { evaluateAcceptancePolicy } from '../runs/acceptance-policy.js';
 import {
   getRun,
   listCommandApprovals,
@@ -490,7 +484,7 @@ export interface ProposalSubmissionResult {
 export function submitRunProposal(
   app: AppDatabase,
   runId: number,
-  input: { analysisResult?: unknown } = {},
+  input: { analysisResult?: unknown; operationIds?: string[] } = {},
   deps: ProposalSubmissionDeps,
 ): ProposalSubmissionResult {
   return withWriteTransaction(app, () => {
@@ -533,6 +527,29 @@ export function submitRunProposal(
       {
         runId,
         ...(input.analysisResult === undefined ? {} : { analysisResult: input.analysisResult }),
+        ...(input.operationIds === undefined ? {} : { operationIds: input.operationIds }),
+      },
+      deps.now === undefined ? {} : { now: deps.now },
+    );
+    // F5-1 (G7): the durable creation point of a proposal emits its
+    // event atomically with the assembly — bounded payload, no
+    // unbounded proposal content embedded.
+    const operationCount = listProposalOperations(app, proposal.id).length;
+    appendEvent(
+      app,
+      {
+        type: 'proposal.assembled',
+        actor: deps.actor,
+        runId,
+        payload: {
+          proposalId: proposal.id,
+          runId,
+          projectId: proposal.projectId,
+          planRevisionId: proposal.planRevisionId,
+          proposalDigest: proposal.proposalDigest,
+          operationCount,
+          analysisOnly: operationCount === 0,
+        },
       },
       deps.now === undefined ? {} : { now: deps.now },
     );
@@ -543,153 +560,6 @@ export function submitRunProposal(
       { actor: deps.actor, ...(deps.now === undefined ? {} : { now: deps.now }) },
     );
     return { proposal, run: transitioned };
-  });
-}
-
-export interface RunReviewInput {
-  /** The reviewing model/agent identity (non-empty). */
-  reviewerModel: string;
-  /** Optional invocation ID (ties the review to a specific worker run). */
-  reviewerInvocationId?: string;
-  /** approved | changes_requested | rejected. */
-  outcome: ReviewOutcome;
-  /** Findings (each: non-empty severity + message; empty = clean approval). */
-  findings: Array<{ severity: string; message: string; evidenceRef?: string }>;
-  /** Check IDs the reviewer observed (must belong to the proposal). */
-  observedCheckIds: number[];
-  /** Optional reviewer limitations. */
-  limitations?: unknown;
-  /** Optional suggested corrections. */
-  suggestedCorrections?: unknown;
-}
-
-export interface RunReviewResult {
-  /** The recorded review. */
-  review: ReviewRecord;
-  /** The run AFTER the review transition. */
-  run: RunRecord;
-  /** The proposal that was reviewed. */
-  proposal: ProposalRecord;
-}
-
-/**
- * The worker loop's review step: a run in `reviewing` gets its latest
- * proposal reviewed (recordReview) + the run advances on the lifecycle's
- * `reviewing` edges. The proposal's OWN status is transitioned alongside
- * (transitionProposal), and the review-cycle budget is consumed here:
- *
- * - approved -> the run advances to awaiting_acceptance (the proposal is
- *   left as-is; acceptance is a separate step).
- * - changes_requested -> the proposal moves under_review -> changes_requested
- *   (CONSUMING one unit of the run's cycle budget). Below the cap the run
- *   returns to executing (the fix cycle); AT the cap (REVIEW_CYCLE_LIMIT)
- *   the run PAUSES instead of looping.
- * - rejected -> the proposal is marked rejected + the run PAUSES.
- *
- * The pause is the fail-closed, conservative resolution of the
- * rejection/pause flow: BOTH the `rejected` outcome and cycle-cap
- * exhaustion use the EXISTING `reviewing -> paused` lifecycle edge with
- * resumeState=awaiting_plan_approval — a human resumes into plan revision
- * via the resume route (which transitions to the RECORDED resume state).
- * No lifecycle-table change is needed (`reviewing -> paused` already
- * exists for "review-cycle cap / reviewer outage"); the terminal `rejected`
- * run state stays reachable only from the plan-approval / acceptance edges
- * (the orchestrator does not guess a new terminal `reviewing` edge).
- *
- * Atomic: the review record + the proposal transitions + the run
- * transition share one transaction.
- */
-export function recordRunReview(
-  app: AppDatabase,
-  runId: number,
-  input: RunReviewInput,
-  deps: ProposalSubmissionDeps,
-): RunReviewResult {
-  return withWriteTransaction(app, () => {
-    const run = getRun(app, runId);
-    if (run === undefined) {
-      throw runNotFoundError(runId);
-    }
-    if (run.state !== 'reviewing') {
-      throw invalidRunInputError(
-        `the review step requires the run to be in reviewing (got ${run.state})`,
-      );
-    }
-    // The run's latest proposal is the artifact under review.
-    const proposals = listProposals(app, { runId });
-    const proposal = proposals[proposals.length - 1];
-    if (proposal === undefined) {
-      throw invalidRunInputError(`run ${String(runId)} is reviewing but has no proposal to review`);
-    }
-    const review = recordReview(
-      app,
-      {
-        proposalId: proposal.id,
-        reviewerModel: input.reviewerModel,
-        ...(input.reviewerInvocationId === undefined
-          ? {}
-          : { reviewerInvocationId: input.reviewerInvocationId }),
-        outcome: input.outcome,
-        findings: input.findings,
-        observedCheckIds: input.observedCheckIds,
-        ...(input.limitations === undefined ? {} : { limitations: input.limitations }),
-        ...(input.suggestedCorrections === undefined
-          ? {}
-          : { suggestedCorrections: input.suggestedCorrections }),
-      },
-      deps.now === undefined ? {} : { now: deps.now },
-    );
-    const proposalDeps = deps.now === undefined ? {} : { now: deps.now };
-    // Outcome -> the run's next state (+ the proposal's own status + the
-    // cycle budget). A `paused` outcome carries the recorded resume target.
-    let to: RunState;
-    let reason: string;
-    let resumeState: RunState | undefined;
-    if (input.outcome === 'approved') {
-      to = 'awaiting_acceptance';
-      reason = 'review approved';
-    } else if (input.outcome === 'rejected') {
-      // The reviewer rejected the proposal outright: mark the proposal
-      // rejected + PAUSE the run for human intervention (fail closed —
-      // never auto-continue, never guess a terminal `reviewing -> rejected`
-      // edge). Resume goes to plan revision.
-      transitionProposal(app, proposal.id, { to: 'rejected' }, proposalDeps);
-      to = 'paused';
-      reason = 'review rejected — paused for human intervention';
-      resumeState = 'awaiting_plan_approval';
-    } else {
-      // changes_requested: the review happened (the proposal is under
-      // review), then the cycle budget is consumed. REVIEW_CYCLE_LIMIT (4)
-      // is the total number of changes_requested transitions the run may
-      // make: the data layer's transitionProposal refuses changes_requested
-      // once consumed >= LIMIT, so FOUR fix cycles execute and the request
-      // AFTER the cap pauses here. The pre-check mirrors that refusal —
-      // both run inside one transaction, so the budget cannot move between
-      // them — converting the would-be 409 into the pause. Below the cap
-      // the run returns to executing (the fix cycle).
-      transitionProposal(app, proposal.id, { to: 'under_review' }, proposalDeps);
-      if (reviewLimitReached(app, proposal.id)) {
-        to = 'paused';
-        reason = `review-cycle budget exhausted (${String(REVIEW_CYCLE_LIMIT)} fix cycles) — paused for human intervention`;
-        resumeState = 'awaiting_plan_approval';
-      } else {
-        transitionProposal(app, proposal.id, { to: 'changes_requested' }, proposalDeps);
-        to = 'executing';
-        reason = 'review changes_requested (fix cycle)';
-      }
-    }
-    const transitioned = transitionRun(
-      app,
-      runId,
-      {
-        to,
-        expectedStateVersion: run.stateVersion,
-        reason,
-        ...(resumeState === undefined ? {} : { resumeState }),
-      },
-      { actor: deps.actor, ...(deps.now === undefined ? {} : { now: deps.now }) },
-    );
-    return { review, run: transitioned, proposal };
   });
 }
 
@@ -743,29 +613,17 @@ export function acceptRunProposal(
         `the acceptance step requires the run to be in awaiting_acceptance (got ${run.state})`,
       );
     }
-    // The run's latest proposal is the artifact being accepted.
-    const proposals = listProposals(app, { runId });
-    const proposal = proposals[proposals.length - 1];
-    if (proposal === undefined) {
-      throw invalidRunInputError(
-        `run ${String(runId)} is awaiting_acceptance but has no proposal to accept`,
-      );
-    }
-    // Bind acceptance to the exact proposal digest the user reviewed.
-    if (input.proposalDigest !== proposal.proposalDigest) {
-      throw proposalConflictError(
-        `acceptance is bound to proposal digest ${input.proposalDigest}, but the run's current proposal digest is ${proposal.proposalDigest} — re-review the current proposal`,
-      );
-    }
-    // Analysis-only: the proposal must carry NO file operations. The patch
-    // path (applying file operations to the project) is a separate build;
-    // failing closed here keeps an unapplied patch from being "accepted".
-    const operations = listProposalOperations(app, proposal.id);
-    if (operations.length > 0) {
-      throw invalidProposalError(
-        `run ${String(runId)}'s proposal carries ${String(operations.length)} file operation(s); patch application is not implemented yet — only analysis-only proposals can be accepted at this stage`,
-      );
-    }
+    // The ONE acceptance policy (F5 remediation slice 1 — Tech Lead
+    // finding 2, P1): the SAME policy the generic decision endpoint
+    // (kind `acceptance`) routes through — current-proposal + digest
+    // binding + patch refusal BEFORE persistence or state advancement
+    // (guarded application is F6-1-owned) + the ADR 0007 outcome-aware
+    // verified-review gate. Every refusal is typed and leaves the run,
+    // the proposal and the decision history unchanged.
+    const policy = evaluateAcceptancePolicy(app, runId, {
+      requireDigest: true,
+      targetDigest: input.proposalDigest,
+    });
     // Transition the proposal to `accepted` alongside the run (F4
     // review finding #5): an accepted run must not leave a `proposed`
     // (or `under_review`) proposal in its durable history / detail API.
@@ -773,7 +631,12 @@ export function acceptRunProposal(
     // vocabulary, so the transition is valid; transitionProposal
     // re-validates (fail closed) if the state is somehow unexpected.
     const proposalDeps = deps.now === undefined ? {} : { now: deps.now };
-    const acceptedProposal = transitionProposal(app, proposal.id, { to: 'accepted' }, proposalDeps);
+    const acceptedProposal = transitionProposal(
+      app,
+      policy.proposal.id,
+      { to: 'accepted' },
+      proposalDeps,
+    );
     const transitioned = transitionRun(
       app,
       runId,

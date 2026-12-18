@@ -30,6 +30,7 @@ import { promises as dns } from 'node:dns';
 import { z } from 'zod';
 import type { AppDatabase } from '../db/database.js';
 import { withWriteTransaction } from '../db/transaction.js';
+import { normalizeOutageConfig, type ReviewerOutageConfig } from '../review/retry-policy.js';
 import { invalidSettingsError, staleSettingsRevisionError } from './errors.js';
 
 /** The three role invocations the provider serves (spec: coordinator, worker, reviewer). */
@@ -65,11 +66,33 @@ export interface ProviderSettingsInput {
   models: ModelRoute[];
   roleOverrides: Partial<Record<ProviderRole, string>>;
   reviewerAlternatives: string[];
+  /**
+   * F5 remediation slice 3 (finding 3, P2): the operator-configurable
+   * reviewer retry/fallback timing (ADR 0008: "the retry window and each
+   * delay are CONFIGURABLE"). ABSENT keeps the shipped ADR 0008 defaults
+   * ([5, 15, 30] s retries + 60 s fallback) — the defaults are the
+   * CONSUMERS' resolution of an absent field, never materialized into the
+   * stored document (migration v33 stores NULL). The shape is the shared
+   * {@link ReviewerOutageConfig} of the retry-policy module (single source
+   * of truth for the window semantics); every write validates it.
+   */
+  retryConfig?: ReviewerOutageConfig;
 }
 
 export interface ProviderSettings extends ProviderSettingsInput {
   revision: number;
   updatedAt: string;
+  /**
+   * Slice-3 review round-1 finding 3: set when `retry_config_json` holds a
+   * value that cannot be decoded/validated (syntactically invalid JSON or a
+   * malformed shape — reachable ONLY by external tampering; every write path
+   * validates). The rest of the document is still returned intact (a
+   * tampered retry column never bricks the other settings consumers); the
+   * retry-chain entries ({@link scheduleNextOutageAttempt} and the
+   * scheduler's due-row preflight) fail CLOSED on this marker with the
+   * actionable pause — never a silent fallback to the defaults.
+   */
+  retryConfigDecodeError?: string;
 }
 
 const modelRouteSchema = z.object({
@@ -77,6 +100,45 @@ const modelRouteSchema = z.object({
   classification: z.enum(ROUTE_CLASSIFICATIONS),
   operatorConfirmedLocal: z.boolean(),
 });
+
+// F5 remediation slice 3 (finding 3): the retry-timing shape MIRRORS
+// `normalizeOutageConfig` (retry-policy.ts — the single source of truth for
+// the window semantics): a non-empty list of non-negative WHOLE seconds
+// whose millisecond product is a safe integer + a non-negative whole-second
+// fallback delay with the same bound (slice-3 review round-1 finding 2:
+// fractional seconds produce fractional epoch-ms; huge values overflow —
+// the supported precision is WHOLE seconds and the bound keeps every
+// computed absolute deadline a safe integer). The route's JSON-schema body
+// check is the structural first gate; this zod schema (also applied to the
+// RAW body at the HTTP boundary — slice-3 review round-1 finding 1, BEFORE
+// fastify's ajv coercion/stripping) + the normalize call in
+// `saveProviderSettings` are the semantic gates every write passes.
+export const providerRetryConfigSchema = z
+  .object({
+    retryDelaysSeconds: z
+      .array(
+        z
+          .number()
+          .int()
+          .min(0)
+          .refine((d) => Number.isSafeInteger(d * 1000), {
+            message:
+              'each delay times 1000 must be a safe integer (supported precision: whole seconds)',
+          }),
+      )
+      .min(1),
+    fallbackDelaySeconds: z
+      .number()
+      .int()
+      .min(0)
+      .refine((d) => Number.isSafeInteger(d * 1000), {
+        message:
+          'the fallback delay times 1000 must be a safe integer (supported precision: whole seconds)',
+      }),
+  })
+  .strict();
+
+const retryConfigSchema = providerRetryConfigSchema;
 
 export const providerSettingsInputSchema = z
   .object({
@@ -94,6 +156,7 @@ export const providerSettingsInputSchema = z
     reviewerAlternatives: z
       .array(z.string().min(1).max(MAX_MODEL_ALIAS_LENGTH))
       .max(MAX_REVIEWER_ALTERNATIVES),
+    retryConfig: retryConfigSchema.optional(),
   })
   .strict();
 
@@ -285,6 +348,8 @@ interface ProviderSettingsRow {
   modelsJson: string;
   roleOverridesJson: string;
   reviewerAlternativesJson: string;
+  /** Migration v33: the operator retry timing (NULL = not configured — the ADR 0008 defaults are the consumers' resolution). */
+  retryConfigJson: string | null;
   revision: number;
   updatedAt: string;
 }
@@ -295,6 +360,7 @@ const SELECT_SETTINGS_SQL = `
          models_json AS modelsJson,
          role_overrides_json AS roleOverridesJson,
          reviewer_alternatives_json AS reviewerAlternativesJson,
+         retry_config_json AS retryConfigJson,
          revision,
          updated_at AS updatedAt
   FROM provider_settings
@@ -302,12 +368,50 @@ const SELECT_SETTINGS_SQL = `
 `;
 
 function rowToSettings(row: ProviderSettingsRow): ProviderSettings {
+  // NULL (or an absent column on a pre-v33 row) = not configured: the field
+  // stays ABSENT and the consumers resolve the shipped ADR 0008 defaults. A
+  // stored value is decoded + validated HERE (slice-3 review round-1
+  // finding 3): a value that cannot be decoded (syntactically invalid JSON —
+  // external tampering; every write path validates) is surfaced as the
+  // explicit `retryConfigDecodeError` marker INSTEAD of throwing from the
+  // load, so both the initial outage chain and the due-row restart path
+  // reach the chain entry and settle into the documented actionable pause.
+  let retryConfig: ReviewerOutageConfig | undefined;
+  let retryConfigDecodeError: string | undefined;
+  if (row.retryConfigJson !== null) {
+    try {
+      // Final-review finding 2 (P2): the stored document must clear the SAME
+      // strict shape gate the HTTP contract enforces. `providerRetryConfigSchema`
+      // is `.strict()` (it rejects unknown keys), but `normalizeOutageConfig`
+      // alone validates ONLY the two required fields and silently DROPS extra
+      // keys — so a tampered document the HTTP contract would refuse could
+      // otherwise be acted on, contrary to ADR 0008 ("a malformed stored value
+      // ... fails closed as the actionable pause"). Validate the raw parsed
+      // JSON with the strict schema FIRST; only a schema-valid document is
+      // normalized. A schema failure becomes the explicit decode marker (the
+      // same fail-closed surface as an undecodable value), never a silent drop.
+      const parsed: unknown = JSON.parse(row.retryConfigJson);
+      const strict = providerRetryConfigSchema.safeParse(parsed);
+      if (!strict.success) {
+        retryConfigDecodeError =
+          'the stored retry config is malformed: ' +
+          strict.error.issues.map((issue) => `${issue.path.join('.')} ${issue.message}`).join('; ');
+      } else {
+        retryConfig = normalizeOutageConfig(strict.data);
+      }
+    } catch (error) {
+      retryConfigDecodeError =
+        error instanceof Error ? error.message : 'retry_config_json is not decodable';
+    }
+  }
   return {
     endpoint: row.endpoint,
     defaultModel: row.defaultModel,
     models: JSON.parse(row.modelsJson) as ModelRoute[],
     roleOverrides: JSON.parse(row.roleOverridesJson) as Partial<Record<ProviderRole, string>>,
     reviewerAlternatives: JSON.parse(row.reviewerAlternativesJson) as string[],
+    ...(retryConfig === undefined ? {} : { retryConfig }),
+    ...(retryConfigDecodeError === undefined ? {} : { retryConfigDecodeError }),
     revision: row.revision,
     updatedAt: row.updatedAt,
   };
@@ -343,6 +447,22 @@ export function saveProviderSettings(
   if (problem !== null) {
     throw invalidSettingsError(problem);
   }
+  // F5 remediation slice 3 (finding 3): the retry timing is validated +
+  // NORMALIZED here too — the route already passed the zod schema, but
+  // direct callers (and any future write path) get the same fail-closed
+  // shape gate (the shared retry-policy semantics). The normalized copy is
+  // what gets stored (canonical form; a defensive copy of the caller's
+  // array).
+  let storedRetryConfig: ReviewerOutageConfig | undefined;
+  if (input.retryConfig !== undefined) {
+    try {
+      storedRetryConfig = normalizeOutageConfig(input.retryConfig);
+    } catch (error) {
+      throw invalidSettingsError(
+        error instanceof Error ? error.message : 'the retryConfig is malformed',
+      );
+    }
+  }
   return withWriteTransaction(db, () => {
     const row = db.statement<ProviderSettingsRow>(SELECT_SETTINGS_SQL).get();
     const currentRevision = row?.revision ?? 0;
@@ -354,14 +474,15 @@ export function saveProviderSettings(
     db.statement(
       `INSERT INTO provider_settings
          (id, endpoint, default_model, models_json, role_overrides_json,
-          reviewer_alternatives_json, revision, updated_at)
-       VALUES (1, ?, ?, ?, ?, ?, ?, ?)
+          reviewer_alternatives_json, retry_config_json, revision, updated_at)
+       VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(id) DO UPDATE SET
          endpoint = excluded.endpoint,
          default_model = excluded.default_model,
          models_json = excluded.models_json,
          role_overrides_json = excluded.role_overrides_json,
          reviewer_alternatives_json = excluded.reviewer_alternatives_json,
+         retry_config_json = excluded.retry_config_json,
          revision = excluded.revision,
          updated_at = excluded.updated_at`,
     ).run(
@@ -370,10 +491,16 @@ export function saveProviderSettings(
       JSON.stringify(input.models),
       JSON.stringify(input.roleOverrides),
       JSON.stringify(input.reviewerAlternatives),
+      storedRetryConfig === undefined ? null : JSON.stringify(storedRetryConfig),
       revision,
       updatedAt,
     );
-    return { ...input, revision, updatedAt };
+    return {
+      ...input,
+      ...(storedRetryConfig === undefined ? {} : { retryConfig: storedRetryConfig }),
+      revision,
+      updatedAt,
+    };
   });
 }
 
@@ -413,15 +540,25 @@ export interface LocalOnlyEvaluation {
 }
 
 /**
- * Local-only routing policy: the resolved alias must be classified
- * `local` AND operator-confirmed; unknown/cloud are prohibited (spec).
- * The caller turns a denial into localOnlyDenialError (typed 403).
+ * F5-3 slice 3 (route-targeted fallback): the configured model route for
+ * an EXPLICIT alias, or undefined when the settings no longer offer it.
+ * The fallback re-dispatch targets the schedule's recorded alternative —
+ * this is the lookup its policy recheck (and the claim/call backstops)
+ * perform; an alias the settings dropped is NOT found (impermissible —
+ * never re-targeted onto another route).
  */
-export function evaluateLocalOnlyRoute(
-  settings: ProviderSettings,
-  role: ProviderRole,
-): LocalOnlyEvaluation {
-  const model = resolveModelRouteForRole(settings, role);
+export function findModelRoute(settings: ProviderSettings, alias: string): ModelRoute | undefined {
+  return settings.models.find((model) => model.alias === alias);
+}
+
+/**
+ * Local-only routing policy for an EXPLICIT model route: the alias must
+ * be classified `local` AND operator-confirmed; unknown/cloud are
+ * prohibited (spec). The caller turns a denial into a typed refusal.
+ * The role-based evaluation below resolves the role route and defers to
+ * this same check (one policy, two entry points).
+ */
+export function evaluateLocalOnlyModel(model: ModelRoute): LocalOnlyEvaluation {
   if (model.classification !== 'local') {
     return {
       allowed: false,
@@ -439,4 +576,16 @@ export function evaluateLocalOnlyRoute(
     };
   }
   return { allowed: true, alias: model.alias, classification: model.classification };
+}
+
+/**
+ * Local-only routing policy: the resolved alias must be classified
+ * `local` AND operator-confirmed; unknown/cloud are prohibited (spec).
+ * The caller turns a denial into localOnlyDenialError (typed 403).
+ */
+export function evaluateLocalOnlyRoute(
+  settings: ProviderSettings,
+  role: ProviderRole,
+): LocalOnlyEvaluation {
+  return evaluateLocalOnlyModel(resolveModelRouteForRole(settings, role));
 }

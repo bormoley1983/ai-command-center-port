@@ -194,9 +194,10 @@ describe('paused (dynamic resume)', () => {
   it('cancellation is always allowed from paused', () => {
     expect(canRunTransition('paused', 'cancelled', { resumeState: 'executing' })).toBe(true);
     expect(canRunTransition('paused', 'cancelled', {})).toBe(true);
-    // ...but the static edge list documents only the cancellation; the
-    // resume target is dynamic.
-    expect(allowedRunTransitions('paused')).toEqual(['cancelled']);
+    // The static edge list documents the cancellation + the F5-2
+    // cycle-cap explicit-consent acceptance (the decision path's
+    // exclusive target); the resume target is dynamic.
+    expect(allowedRunTransitions('paused')).toEqual(['accepted', 'cancelled']);
   });
 });
 
@@ -211,8 +212,10 @@ describe('fail closed', () => {
 
   it('no state transitions into a terminal state except the spec edges', () => {
     // accepted: only from applying + awaiting_acceptance (analysis-only)
+    // + paused (the F5-2 cycle-cap explicit-consent acceptance — the
+    // decision path's exclusive target, gated by applyCycleDecision).
     const intoAccepted = RUN_TRANSITIONS.filter((t) => t.to === 'accepted').map((t) => t.from);
-    expect(intoAccepted.sort()).toEqual(['applying', 'awaiting_acceptance']);
+    expect(intoAccepted.sort()).toEqual(['applying', 'awaiting_acceptance', 'paused']);
     // rejected: only from awaiting_plan_approval + awaiting_acceptance
     const intoRejected = RUN_TRANSITIONS.filter((t) => t.to === 'rejected').map((t) => t.from);
     expect(intoRejected.sort()).toEqual(['awaiting_acceptance', 'awaiting_plan_approval']);
