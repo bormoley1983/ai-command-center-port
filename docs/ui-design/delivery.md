@@ -12,10 +12,11 @@ Status: proposed; review and approval pending. Implementation remains open.
    navigation destinations are invented.
 3. Approve a pinned screenshot platform, browser, font environment and diff
    threshold during UI-0. No universal cross-platform pixel threshold is assumed.
-4. Confirm Figma destination and editing capability when mockups are produced.
-   The repository sheets are the durable source of requirements; Figma is a
-   visual companion. Starter-plan capacity and edit permissions must be checked
-   before relying on shared libraries, extra pages or publishing.
+4. Review the [Figma Board sketch](https://www.figma.com/design/ZVDfz5ckQdLc9vFE6bK1Fz)
+   and confirm the working destination. Creating and editing the sketch via the
+   connected Starter account succeeded. The repository sheets are the durable
+   source of requirements; Figma is a visual companion. Check Starter-plan
+   capacity and permissions before relying on shared libraries or publishing.
 
 ## Current inventory
 

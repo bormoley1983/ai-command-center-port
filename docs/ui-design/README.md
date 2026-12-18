@@ -11,6 +11,13 @@ defines the UI-0–UI-5 implementation slices and remains in force.
 3. [Screen sheets](screens.md): all current surfaces, states and responsive behavior.
 4. [Screen template](screen-template.md): copy for every new screen or substantial state.
 
+The [Figma Board sketch](https://www.figma.com/design/ZVDfz5ckQdLc9vFE6bK1Fz) is
+an editable, illustrative desktop concept for S03. It is a visual companion,
+not an interactive prototype or an approved component library. The Figma file
+is external to this repository and pull request; its contents can change
+independently of this revision. Owner approval and visual/accessibility review
+remain open.
+
 ## Direction: “Quiet control”
 
 A dark graphite workspace with a restrained violet signal, crisp typography,
