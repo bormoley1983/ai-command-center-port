@@ -87,7 +87,10 @@ function identityOf(absPath: string): AncestorIdentity {
 function recordAncestorChain(root: string, target: string): AncestorIdentity[] {
   const chain: AncestorIdentity[] = [];
   let dir = root;
-  const segments = target.slice(root.length + 1).split(/[\\/]/).slice(0, -1);
+  const segments = target
+    .slice(root.length + 1)
+    .split(/[\\/]/)
+    .slice(0, -1);
   for (const segment of segments) {
     dir = join(dir, segment);
     chain.push(identityOf(dir));

@@ -15,12 +15,7 @@
 import { describe, it, expect, afterEach, beforeEach } from 'vitest';
 import { lstatSync, statSync } from 'node:fs';
 import { join } from 'node:path';
-import {
-  createSandbox,
-  gitAvailable,
-  gitStatus,
-  type Sandbox,
-} from '../fixtures/harness.js';
+import { createSandbox, gitAvailable, gitStatus, type Sandbox } from '../fixtures/harness.js';
 import {
   createF6GitFixture,
   createF6NonGitFixture,
@@ -172,21 +167,19 @@ describe('F6 fault-injection harness', () => {
   });
 
   it('rejects duplicate registrations for the same point+path+occurrence selector', () => {
-    expect(
-      () =>
-        createFaultInjector([
-          { point: 'afterMutation', message: 'a', path: 'x' },
-          { point: 'afterMutation', message: 'b', path: 'x' },
-        ]),
+    expect(() =>
+      createFaultInjector([
+        { point: 'afterMutation', message: 'a', path: 'x' },
+        { point: 'afterMutation', message: 'b', path: 'x' },
+      ]),
     ).toThrow(/duplicate fault registration/);
     // Different selectors for the same point are allowed.
-    expect(
-      () =>
-        createFaultInjector([
-          { point: 'afterMutation', message: 'a', path: 'x' },
-          { point: 'afterMutation', message: 'b', path: 'y' },
-          { point: 'afterMutation', message: 'c', occurrence: 3 },
-        ]),
+    expect(() =>
+      createFaultInjector([
+        { point: 'afterMutation', message: 'a', path: 'x' },
+        { point: 'afterMutation', message: 'b', path: 'y' },
+        { point: 'afterMutation', message: 'c', occurrence: 3 },
+      ]),
     ).not.toThrow();
   });
 
