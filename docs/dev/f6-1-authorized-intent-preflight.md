@@ -1,8 +1,8 @@
 # F6-1 — Authorized intent and preflight (task record)
 
-Status: implementation complete; independent review pending at the commit
-recorded below. Branch `feat/f6-integration-recovery`, base `a656975`
-(F6-0, REVIEW_PASSED receipt `5d8b9b98-…`).
+Status: round-5 review remediation complete; independent review requested at
+the commit recorded in `result.json`. Branch `feat/f6-integration-recovery`,
+base `a656975` (F6-0, REVIEW_PASSED receipt `5d8b9b98-…`).
 
 ## Scope (plan F6-1)
 
@@ -42,16 +42,44 @@ with full three-way preflight — WITHOUT writing originals.
 - ADR 0013 (durable intent storage) and ADR 0015 (event vocabulary and
   recovery contract) in `docs/decisions/`.
 
+## Review remediation — round 5 findings (REVIEW_FAILED at `e9f760e`)
+
+1. **Collision semantics ignored path-component relationships**
+   (`src/server/workspace/conflicts.ts`). `findOverlappingClaims` compared
+   normalized path strings only, so an incoming path UNDER a claimed
+   directory (or an ancestor of a claimed file) was not reported. Fixed:
+   overlap is now `pathsOverlap(claimPath, requestedPath)` (component-wise
+   prefix-or-equal, either direction), one claim per overlapping
+   (claim, requested) pair, and each claim carries `requestedPath` so the
+   preflight conflict names the path that was actually requested.
+   Blocking reason is evaluated per claim row (active-claim wins, then
+   unresolved-evidence).
+2. **Executable-bit drift not compared** (`src/server/workspace/preflight.ts`).
+   `identitiesMatch` compared digest and size only, so a file that gained
+   or lost the executable bit after capture did not produce base-drift.
+   Fixed: the file/file branch now also requires
+   `(base.executable ?? false) === (live.executable ?? false)`, mirroring
+   the snapshot comparison precedent (`src/server/workspace/snapshot.ts`).
+3. **Content-store objects trusted on presence alone**
+   (`src/server/workspace/preflight.ts`). A claimed digest was accepted if
+   the object existed, even when the bytes were corrupted or the object was
+   not a regular file. Fixed: the fence now requires a regular file whose
+   size matches the proposal AND whose sha-256 matches the digest; any
+   mismatch yields the new `content-corrupt` conflict kind and blocks
+   before any intent is recorded. Presence failures stay `missing-content`
+   (fail-closed).
+
 ## Verification (this revision)
 
-- `npx vitest run`: 115 files, 2369 passed, 3 skipped (recorded platform
+- `npx vitest run`: 115 files, 2379 passed, 3 skipped (recorded platform
   skips: symlink EPERM on this Windows host).
-- New suites: `tests/unit/f6-1-conflicts.test.ts` (30),
-  `tests/unit/f6-1-preflight.test.ts` (34),
-  `tests/unit/f6-1-preflight-mocked-fs.test.ts` (5 — defensive
+- New suites: `tests/unit/f6-1-conflicts.test.ts` (35),
+  `tests/unit/f6-1-preflight.test.ts` (37),
+  `tests/unit/f6-1-preflight-mocked-fs.test.ts` (7 — defensive
   live-identity branches driven with a controlled `lstatSync`; the path
   guard refuses links/hard links/special files before live capture, so
-  those branches are unreachable with real fixtures on every platform),
+  those branches are unreachable with real fixtures on every platform;
+  includes the round-5 executable-drift and content-corruption proofs),
   `tests/integration/f6-1-apply-intent.test.ts` (30),
   `tests/integration/f6-1-apply-intent-routes.test.ts`.
 - `npm run test:coverage` + `node scripts/check-coverage.mjs`: all 145

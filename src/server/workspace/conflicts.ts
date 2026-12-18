@@ -28,6 +28,7 @@
  * pre-claim overlap check.
  */
 import type { AppDatabase } from '../db/database.js';
+import { pathsOverlap } from './identity.js';
 
 /** Path states that hold an ACTIVE claim on the path (baseline §4.4). */
 export const ACTIVE_CLAIM_PATH_STATES = ['pending', 'applied', 'restoring'] as const;
@@ -57,6 +58,14 @@ export interface BlockingOperation {
 export interface OverlapClaim extends OperationClaimRow {
   /** The blocking reason: an active claim or unresolved evidence. */
   blocking: 'active-claim' | 'unresolved-evidence';
+  /**
+   * The INCOMING (requested) path this claim overlaps. Collision is
+   * component-wise (ancestor containment or equality), so one blocking
+   * claim can overlap several requested paths (`src` blocks `src/a.ts`
+   * and `src/b.ts`), and each overlapping pair is reported once with the
+   * requested path it collides with (round-6 finding 1).
+   */
+  requestedPath: string;
 }
 
 function normalizeRelPath(relPath: string): string {
@@ -162,10 +171,17 @@ export function listBlockingOperations(app: AppDatabase, projectId: number): Blo
  * evidence operations alike. The collision set is defined by active
  * claims plus unresolved evidence, NEVER by the status flag alone.
  *
- * Matching is on the normalized relative path (forward slashes); case
- * collisions WITHIN the incoming proposal are a preflight concern
- * (preflight.ts, C5 rules), while case collisions BETWEEN operations
- * rely on the platform-normalized stored paths.
+ * Matching uses the project's collision semantics (`pathsOverlap` in
+ * identity.ts): component-wise equality OR ancestor containment in
+ * either direction, with platform-aware case folding (case-insensitive
+ * on Windows, case-sensitive elsewhere). A blocking claim on a directory
+ * therefore blocks an incoming file under it, a claim on a file blocks an
+ * incoming ancestor directory, and `Foo` blocks `foo` on a
+ * case-insensitive file system (round-6 finding 1). Each returned claim
+ * carries the `requestedPath` it collides with, so callers attach the
+ * conflict to the INCOMING path, not the stored claim path. Case
+ * collisions WITHIN the incoming proposal remain a preflight concern
+ * (preflight.ts, C5 rules).
  */
 export function findOverlappingClaims(
   app: AppDatabase,
@@ -175,7 +191,9 @@ export function findOverlappingClaims(
   if (relPaths.length === 0) {
     return [];
   }
-  const wanted = new Set(relPaths.map(normalizeRelPath));
+  // Normalize separators and deduplicate the incoming paths; matching
+  // itself is component-wise via pathsOverlap (not set membership).
+  const wanted = [...new Set(relPaths.map(normalizeRelPath))];
   const rows = app
     .statement<{ operation_id: string; rel_path: string; state: string; status: string }>(
       `SELECT p.operation_id AS operation_id, p.rel_path AS rel_path, p.state AS state,
@@ -193,29 +211,37 @@ export function findOverlappingClaims(
     byOperation.set(row.operation_id, bucket);
   }
   for (const [operationId, operationRows] of byOperation) {
-    const overlapping = operationRows.filter((row) => wanted.has(normalizeRelPath(row.rel_path)));
-    if (overlapping.length === 0) {
-      continue;
-    }
     // The predicate is status-independent: evaluate it on the operation.
     if (!blocksConflictingWork(app, operationId)) {
       continue;
     }
+    const overlapping = operationRows.filter((row) => {
+      const claimPath = normalizeRelPath(row.rel_path);
+      return wanted.some((requested) => pathsOverlap(claimPath, requested));
+    });
+    if (overlapping.length === 0) {
+      continue;
+    }
     const hasUnresolved = hasUnresolvedEvidence(app, operationId);
-    const hasActiveClaim = overlapping.some((row) =>
-      (ACTIVE_CLAIM_PATH_STATES as readonly string[]).includes(row.state),
-    );
     for (const row of overlapping) {
-      claims.push({
-        operationId,
-        relPath: normalizeRelPath(row.rel_path),
-        state: row.state,
-        blocking: hasActiveClaim
-          ? 'active-claim'
-          : hasUnresolved
-            ? 'unresolved-evidence'
-            : 'active-claim',
-      });
+      const relPath = normalizeRelPath(row.rel_path);
+      const rowActive = (ACTIVE_CLAIM_PATH_STATES as readonly string[]).includes(row.state);
+      const blocking = rowActive
+        ? 'active-claim'
+        : hasUnresolved
+          ? 'unresolved-evidence'
+          : 'active-claim';
+      for (const requested of wanted) {
+        if (pathsOverlap(relPath, requested)) {
+          claims.push({
+            operationId,
+            relPath,
+            state: row.state,
+            blocking,
+            requestedPath: requested,
+          });
+        }
+      }
     }
   }
   return claims;

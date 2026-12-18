@@ -19,8 +19,8 @@
  *   refusals with no side effects;
  * - the UNIQUE (run_id, proposal_digest) index is the storage backstop;
  * - preflight conflict kinds: base-drift, base-unrecorded, collision,
- *   overlap, missing-content, unsupported-metadata, unsafe-path,
- *   identity-uncapturable — ALL collected before any write;
+ *   overlap, missing-content, content-corrupt, unsupported-metadata,
+ *   unsafe-path, identity-uncapturable — ALL collected before any write;
  * - Git staged/unstaged/untracked fixtures: recording an intent never
  *   touches the source Git index or worktree bytes;
  * - non-Git fixtures behave identically (no Git dependency);

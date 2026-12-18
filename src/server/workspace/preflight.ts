@@ -56,6 +56,7 @@ export type PreflightConflictKind =
   | 'base-unrecorded' // proposal operation carries no base identity
   | 'unsupported-metadata' // identity unparsable or outside the applicable vocabulary
   | 'missing-content' // proposed store digest absent from claims/content dir
+  | 'content-corrupt' // store object present but not a regular file, or size/digest mismatch
   | 'identity-uncapturable'; // live state could not be captured (fail-closed)
 
 export interface PreflightConflict {
@@ -177,7 +178,15 @@ function identitiesMatch(base: ParsedIdentity, live: ParsedIdentity): boolean {
     return false;
   }
   if (base.kind === 'file' && live.kind === 'file') {
-    return base.digest === live.digest && base.size === live.size;
+    // Executable metadata IS part of the identity comparison (round-6
+    // finding 2): a chmod-only change after review must register as
+    // base-drift, not pass preflight. Undefined normalizes to false,
+    // matching the capture side and the snapshot comparison precedent.
+    return (
+      base.digest === live.digest &&
+      base.size === live.size &&
+      (base.executable ?? false) === (live.executable ?? false)
+    );
   }
   return true; // directory/absent/other: kind equality is the comparison
 }
@@ -223,13 +232,17 @@ export function preflightProposal(app: AppDatabase, input: PreflightInput): Pref
   const overlaps = findOverlappingClaims(app, input.projectId, relPaths).filter(
     (claim) => !ownOperationIds.has(claim.operationId),
   );
+  // Overlaps are indexed by the INCOMING (requested) path: collision is
+  // component-wise, so a claim on `src` must attach to a request for
+  // `src/a.ts` and vice versa (round-6 finding 1). The detail names both
+  // paths so ancestor/descendant claims are diagnosable.
   const overlapByPath = new Map<string, string[]>();
   for (const claim of overlaps) {
-    const bucket = overlapByPath.get(claim.relPath) ?? [];
+    const bucket = overlapByPath.get(claim.requestedPath) ?? [];
     bucket.push(
-      `operation ${claim.operationId} holds path in state ${claim.state} (${claim.blocking})`,
+      `operation ${claim.operationId} holds path ${claim.relPath} in state ${claim.state} (${claim.blocking})`,
     );
-    overlapByPath.set(claim.relPath, bucket);
+    overlapByPath.set(claim.requestedPath, bucket);
   }
 
   for (let index = 0; index < input.operations.length; index += 1) {
@@ -369,17 +382,44 @@ export function preflightProposal(app: AppDatabase, input: PreflightInput): Pref
         } else {
           const dir = proposedContentDir(app, input.contentOptions ?? {});
           try {
-            // Presence check only — bytes are never read into this module.
-            // throwIfNoEntry:false returns undefined for a missing object
-            // (it does NOT throw), so absence must be tested explicitly;
-            // the catch covers other lstat failures (fail-closed).
-            const stats = lstatSync(`${dir}/${digest}`, { throwIfNoEntry: false });
+            // Fail-closed VERIFICATION, not mere presence (round-6
+            // finding 3): the object must be a regular file whose size
+            // matches the proposed identity and whose bytes hash to the
+            // claimed digest. A corrupted, truncated, substituted or
+            // non-regular object refuses preflight. throwIfNoEntry:false
+            // returns undefined for a missing object (it does NOT throw),
+            // so absence must be tested explicitly; the catch covers any
+            // other lstat/read failure (fail-closed).
+            const objectPath = `${dir}/${digest}`;
+            const stats = lstatSync(objectPath, { throwIfNoEntry: false });
             if (stats === undefined) {
               pathConflicts.push({
                 relPath,
                 kind: 'missing-content',
                 detail: `proposed content digest ${digest} is not present in the content directory`,
               });
+            } else if (!stats.isFile()) {
+              pathConflicts.push({
+                relPath,
+                kind: 'content-corrupt',
+                detail: `proposed content digest ${digest} is not a regular file in the content directory`,
+              });
+            } else if (stats.size !== size) {
+              pathConflicts.push({
+                relPath,
+                kind: 'content-corrupt',
+                detail: `proposed content digest ${digest} object size ${stats.size} does not match the proposed size ${size}`,
+              });
+            } else {
+              const bytes = readFileSync(objectPath);
+              const actual = createHash('sha256').update(bytes).digest('hex');
+              if (actual !== digest) {
+                pathConflicts.push({
+                  relPath,
+                  kind: 'content-corrupt',
+                  detail: `proposed content digest ${digest} object hashes to ${actual}`,
+                });
+              }
             }
           } catch {
             pathConflicts.push({

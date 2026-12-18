@@ -234,6 +234,64 @@ describe('preflight live-identity defensive branches (mocked lstat)', () => {
     expect(missing).toHaveLength(1);
   });
 
+  it('reports base-drift when the live file gained the executable bit (finding 2)', () => {
+    // Windows cannot set the exec bit, so the drift is simulated via the
+    // mocked lstat: the live capture (call 2) reports mode 0o100755 while
+    // the saved base identity says executable:false. identitiesMatch must
+    // compare the executable bit, not just digest+size.
+    let calls = 0;
+    lstatMock.mockImplementation((() => {
+      calls += 1;
+      if (calls === 1) {
+        return guardFileStats() as unknown as ReturnType<typeof lstatSync>;
+      }
+      return fakeStats({ isFile: () => true, size: 9, mode: 0o100755 }) as never;
+    }) as never);
+
+    const result = run([
+      op({
+        relPath: 'src/target.ts',
+        baseIdentity: fileIdentity(ORIGINAL),
+        proposedIdentity: fileIdentity('updated\n'),
+      }),
+    ]);
+    expect(result.ok).toBe(false);
+    const drift = result.conflicts.filter(
+      (c) => c.kind === 'base-drift' && c.relPath === 'src/target.ts',
+    );
+    expect(drift).toHaveLength(1);
+    expect(drift[0]?.detail).toContain('differs from live state');
+  });
+
+  it('reports base-drift when the live file lost the executable bit (finding 2)', () => {
+    let calls = 0;
+    lstatMock.mockImplementation((() => {
+      calls += 1;
+      if (calls === 1) {
+        return guardFileStats() as unknown as ReturnType<typeof lstatSync>;
+      }
+      return fakeStats({ isFile: () => true, size: 9, mode: 0o100644 }) as never;
+    }) as never);
+
+    const base = JSON.stringify({
+      kind: 'file',
+      digest: sha256(ORIGINAL),
+      size: 9,
+      executable: true,
+    });
+    const result = run([
+      op({
+        relPath: 'src/target.ts',
+        baseIdentity: base,
+        proposedIdentity: fileIdentity('updated\n'),
+      }),
+    ]);
+    expect(result.ok).toBe(false);
+    expect(
+      result.conflicts.filter((c) => c.kind === 'base-drift' && c.relPath === 'src/target.ts'),
+    ).toHaveLength(1);
+  });
+
   it('defaults checkedAt to the current time when no clock is injected', () => {
     lstatMock.mockImplementation((() => guardFileStats()) as never);
 

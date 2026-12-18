@@ -538,7 +538,7 @@ describe('overlap conflicts (durable blocking claims)', () => {
     expect(result.conflicts).toContainEqual({
       relPath: 'src/a.ts',
       kind: 'overlap',
-      detail: 'operation op-blocking holds path in state pending (active-claim)',
+      detail: 'operation op-blocking holds path src/a.ts in state pending (active-claim)',
     });
   });
 
@@ -555,7 +555,7 @@ describe('overlap conflicts (durable blocking claims)', () => {
     expect(result.conflicts).toContainEqual({
       relPath: 'src/a.ts',
       kind: 'overlap',
-      detail: 'operation op-evidence holds path in state uncertain (unresolved-evidence)',
+      detail: 'operation op-evidence holds path src/a.ts in state uncertain (unresolved-evidence)',
     });
   });
 
@@ -718,6 +718,108 @@ describe('missing-content conflicts (content-store fence)', () => {
       { privateDataDir: sandboxRoot },
     );
     expect(result.conflicts.filter((c) => c.kind === 'missing-content')).toEqual([]);
+  });
+
+  it('refuses a claimed digest whose object hashes to different bytes (finding 3)', () => {
+    writeFileSync(join(workspaceRoot, 'src', 'a.ts'), 'x');
+    app
+      .statement(
+        `INSERT INTO retention_content_claims (digest, status, created_at, updated_at) VALUES (?, 'claimed', '2026-12-06T00:00:00.000Z', '2026-12-06T00:00:00.000Z')`,
+      )
+      .run(digest);
+    const contentDir = join(sandboxRoot, 'proposal-content');
+    mkdirSync(contentDir, { recursive: true });
+    // Same size as the proposal (12 bytes) so the SIZE check passes and the
+    // DIGEST check is the one that fails — same length, different bytes.
+    writeFileSync(join(contentDir, digest), 'corrupted!!!'); // exactly 12 bytes
+    const result = run(
+      [
+        op({
+          relPath: 'src/a.ts',
+          baseIdentity: fileIdentity('x'),
+          proposedIdentity: JSON.stringify({
+            kind: 'file',
+            digest,
+            size: Buffer.byteLength('stored bytes'),
+            contentStore: true,
+          }),
+        }),
+      ],
+      { privateDataDir: sandboxRoot },
+    );
+    expect(result.ok).toBe(false);
+    const corrupt = result.conflicts.filter(
+      (c) => c.kind === 'content-corrupt' && c.relPath === 'src/a.ts',
+    );
+    expect(corrupt).toHaveLength(1);
+    expect(corrupt[0]?.detail).toContain('object hashes to');
+    expect(corrupt[0]?.detail).toContain(digest);
+  });
+
+  it('refuses a claimed digest whose object size does not match the proposal (finding 3)', () => {
+    writeFileSync(join(workspaceRoot, 'src', 'a.ts'), 'x');
+    app
+      .statement(
+        `INSERT INTO retention_content_claims (digest, status, created_at, updated_at) VALUES (?, 'claimed', '2026-12-06T00:00:00.000Z', '2026-12-06T00:00:00.000Z')`,
+      )
+      .run(digest);
+    const contentDir = join(sandboxRoot, 'proposal-content');
+    mkdirSync(contentDir, { recursive: true });
+    // Correct bytes, but the proposal claims a different size.
+    writeFileSync(join(contentDir, digest), 'stored bytes');
+    const result = run(
+      [
+        op({
+          relPath: 'src/a.ts',
+          baseIdentity: fileIdentity('x'),
+          proposedIdentity: JSON.stringify({
+            kind: 'file',
+            digest,
+            size: Buffer.byteLength('stored bytes') + 1,
+            contentStore: true,
+          }),
+        }),
+      ],
+      { privateDataDir: sandboxRoot },
+    );
+    expect(result.ok).toBe(false);
+    const corrupt = result.conflicts.filter(
+      (c) => c.kind === 'content-corrupt' && c.detail.includes('does not match the proposed size'),
+    );
+    expect(corrupt).toHaveLength(1);
+  });
+
+  it('refuses a claimed digest path that is not a regular file (finding 3)', () => {
+    writeFileSync(join(workspaceRoot, 'src', 'a.ts'), 'x');
+    app
+      .statement(
+        `INSERT INTO retention_content_claims (digest, status, created_at, updated_at) VALUES (?, 'claimed', '2026-12-06T00:00:00.000Z', '2026-12-06T00:00:00.000Z')`,
+      )
+      .run(digest);
+    // A directory stands where the content object should be.
+    mkdirSync(join(sandboxRoot, 'proposal-content', digest), { recursive: true });
+    const result = run(
+      [
+        op({
+          relPath: 'src/a.ts',
+          baseIdentity: fileIdentity('x'),
+          proposedIdentity: JSON.stringify({
+            kind: 'file',
+            digest,
+            size: Buffer.byteLength('stored bytes'),
+            contentStore: true,
+          }),
+        }),
+      ],
+      { privateDataDir: sandboxRoot },
+    );
+    expect(result.ok).toBe(false);
+    const corrupt = result.conflicts.filter(
+      (c) =>
+        c.kind === 'content-corrupt' &&
+        c.detail.includes('not a regular file in the content directory'),
+    );
+    expect(corrupt).toHaveLength(1);
   });
 
   it('does not consult the content store for plain (non-store) proposed identities', () => {

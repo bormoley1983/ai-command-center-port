@@ -241,7 +241,13 @@ describe('findOverlappingClaims', () => {
     seedPath(op, 'src/b.ts', 'applied');
     const claims = findOverlappingClaims(app, projectId, ['src/a.ts']);
     expect(claims).toEqual([
-      { operationId: op, relPath: 'src/a.ts', state: 'pending', blocking: 'active-claim' },
+      {
+        operationId: op,
+        relPath: 'src/a.ts',
+        state: 'pending',
+        blocking: 'active-claim',
+        requestedPath: 'src/a.ts',
+      },
     ]);
   });
 
@@ -254,7 +260,13 @@ describe('findOverlappingClaims', () => {
     seedPath(op, 'src/b.ts', 'uncertain');
     const claims = findOverlappingClaims(app, projectId, ['src/a.ts']);
     expect(claims).toEqual([
-      { operationId: op, relPath: 'src/a.ts', state: 'completed', blocking: 'unresolved-evidence' },
+      {
+        operationId: op,
+        relPath: 'src/a.ts',
+        state: 'completed',
+        blocking: 'unresolved-evidence',
+        requestedPath: 'src/a.ts',
+      },
     ]);
   });
 
@@ -289,13 +301,99 @@ describe('findOverlappingClaims', () => {
     seedPath(third, 'src/c.ts', 'completed');
     const claims = findOverlappingClaims(app, projectId, ['src/a.ts', 'src/b.ts', 'src/c.ts']);
     expect(claims).toEqual([
-      { operationId: first, relPath: 'src/a.ts', state: 'pending', blocking: 'active-claim' },
+      {
+        operationId: first,
+        relPath: 'src/a.ts',
+        state: 'pending',
+        blocking: 'active-claim',
+        requestedPath: 'src/a.ts',
+      },
       {
         operationId: second,
         relPath: 'src/b.ts',
         state: 'uncertain',
         blocking: 'unresolved-evidence',
+        requestedPath: 'src/b.ts',
       },
     ]);
+  });
+
+  // --- Round-6 finding 1: collision semantics (ancestor/descendant/case) ---
+
+  it('blocks an incoming file under a claimed directory (ancestor claim)', () => {
+    const op = seedOperation('intent');
+    seedPath(op, 'src', 'pending');
+    const claims = findOverlappingClaims(app, projectId, ['src/a.ts', 'src/deep/b.ts']);
+    expect(claims).toEqual([
+      {
+        operationId: op,
+        relPath: 'src',
+        state: 'pending',
+        blocking: 'active-claim',
+        requestedPath: 'src/a.ts',
+      },
+      {
+        operationId: op,
+        relPath: 'src',
+        state: 'pending',
+        blocking: 'active-claim',
+        requestedPath: 'src/deep/b.ts',
+      },
+    ]);
+  });
+
+  it('blocks an incoming ancestor directory of a claimed file (descendant claim)', () => {
+    const op = seedOperation('intent');
+    seedPath(op, 'src/a.ts', 'pending');
+    const claims = findOverlappingClaims(app, projectId, ['src']);
+    expect(claims).toEqual([
+      {
+        operationId: op,
+        relPath: 'src/a.ts',
+        state: 'pending',
+        blocking: 'active-claim',
+        requestedPath: 'src',
+      },
+    ]);
+  });
+
+  it('does not overlap sibling paths under a common directory', () => {
+    const op = seedOperation('intent');
+    seedPath(op, 'src/a.ts', 'pending');
+    expect(findOverlappingClaims(app, projectId, ['src/b.ts'])).toEqual([]);
+  });
+
+  it('folds case per the platform rule: Foo vs foo overlaps only where case is not significant', () => {
+    const op = seedOperation('intent');
+    seedPath(op, 'Foo', 'pending');
+    const claims = findOverlappingClaims(app, projectId, ['foo']);
+    const caseSignificant = process.platform !== 'win32';
+    if (caseSignificant) {
+      // POSIX: 'Foo' and 'foo' are distinct paths — no overlap.
+      expect(claims).toEqual([]);
+    } else {
+      // Windows: case-insensitive — the claim blocks the differently-cased
+      // incoming path, and the conflict names the REQUESTED path.
+      expect(claims).toEqual([
+        {
+          operationId: op,
+          relPath: 'Foo',
+          state: 'pending',
+          blocking: 'active-claim',
+          requestedPath: 'foo',
+        },
+      ]);
+    }
+  });
+
+  it('reports one claim per overlapping (claim, requested) pair', () => {
+    const op = seedOperation('intent');
+    seedPath(op, 'src', 'applied');
+    // The claim 'src' overlaps BOTH requested paths — one entry each,
+    // each naming its own requestedPath.
+    const claims = findOverlappingClaims(app, projectId, ['src/a.ts', 'src']);
+    expect(claims).toHaveLength(2);
+    expect(claims.map((c) => c.requestedPath).sort()).toEqual(['src', 'src/a.ts']);
+    expect(claims.every((c) => c.relPath === 'src' && c.state === 'applied')).toBe(true);
   });
 });
