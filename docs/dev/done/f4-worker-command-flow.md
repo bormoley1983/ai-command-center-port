@@ -1,4 +1,7 @@
-# F4 worker-loop command flow — design proposal
+> **DONE - archived 2026-12-18.** F4 was delivered and merged via PR #14
+> (`16cd236`); this design record is retained as historical implementation context.
+
+# F4 worker-loop command flow - design proposal
 
 **Status:** implemented — the command-approval → grant → execute flow this document designs is
 built (`CommandApprovals` + `PendingExecution` + the worker-loop routes); original design rationale

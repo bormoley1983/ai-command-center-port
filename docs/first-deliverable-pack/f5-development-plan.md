@@ -2,7 +2,7 @@
 
 ## Status and scope
 
-**Status: DELIVERED — F5 merged via PR #19 (`725c6f1`, 2026-12-18); every slice and the final full-head independent verdict are REVIEW_PASSED. Task records: `docs/dev/done/` (the F5-7 integration evidence record is the entry point); the four owner-approved deferred follow-ups stay open in the [backlog](../backlog.md) (V5). F6 is next in line.**
+**Status: DELIVERED — F5 merged via PR #19 (`725c6f1`, 2026-12-18); every slice and the final full-head independent verdict are REVIEW_PASSED. Task records: `docs/dev/done/` (the F5-7 integration evidence record is the entry point); the four owner-approved deferred follow-ups stay open in the [backlog](../backlog.md) (V5). F6-0 baseline and fixture work is in progress on open PR #25.**
 
 This is an implementation plan, not evidence that F5 is complete. It decomposes F5 in the [M0 development plan](development-plan.md) and implements the accepted behavior in the [technical specification](technical-specification.md), [first-deliverable scope](../first-deliverable-spec.md), and backlog V5/P4. F6 owns safe application, conflict resolution and full crash reconciliation. M0 release still requires F6 and the complete acceptance matrix.
 
