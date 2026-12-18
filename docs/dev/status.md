@@ -25,4 +25,6 @@ Development setup lives in [development.md](development.md). Completed milestone
 
 Archive completed task logs and delivery handoffs, not accepted plans or specifications. The [F5 development plan](../first-deliverable-pack/f5-development-plan.md) remains in the first-deliverable pack because it is a durable implementation plan and contract for delivered F5 behavior; [done](done/) holds the corresponding execution logs and review records. Likewise, [F0 acceptance checklist](../f0-acceptance-checklist.md) remains active evidence because V1 independent verification is still open, and [upstream test triage](../upstream-test-triage.md) remains source-reuse evidence and a scenario-owner map for later milestones.
 
+The sequencing plan for closing pending backlog work is in [board cleanup](board-cleanup.md).
+
 Keep durable acceptance evidence, decisions, specifications and review records tracked. Store temporary machine-local development logs in `.agent-work/`, which is already Git-ignored; `*.log` is also ignored. Task worktrees live in the Git-ignored `workflows/` directory in the project root (one subdirectory per task, e.g. `workflows/f5`). Do not broadly ignore `docs/dev/` or its Markdown records: that would hide reviewable project history and outstanding evidence. Never put secrets or private data in logs.

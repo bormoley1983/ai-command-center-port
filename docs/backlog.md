@@ -74,3 +74,5 @@ Workspace import; existing PWA/relay compatibility; headless deployment; externa
 ## Development status and documentation organization
 
 F0-F5 are implemented and merged (F5 via PR #19, `725c6f1`). F6-0 baseline and fixture work is in progress on open PR #25. Completion of a patch does not close acceptance evidence shared with later work: V1 independent verification, the real Windows LiteLLM demonstration for V3 and the four owner-approved F5 deferred follow-ups (V5) remain open. See [development status](dev/status.md) for evidence, branch context and the documentation/log policy. On F5 completion the F5 task records, the remediation record and the session handoff moved to docs/dev/done/ (references updated). The completed F4 command-flow design record is also archived under docs/dev/done/; F4 acceptance items remain open in the backlog.
+
+The sequencing for closing all pending items is recorded in [board cleanup](dev/board-cleanup.md).
