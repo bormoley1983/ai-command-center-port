@@ -762,3 +762,225 @@ export function listOperations(
     .all(...params)
     .map(toOperation);
 }
+
+/** Migration-35 apply-plan + checkpoint view of an operation path. */
+export interface OperationPlanRecord extends OperationPathRecord {
+  operationType: string | null;
+  orderIndex: number | null;
+  expectedPostimageDigest: string | null;
+  expectedMode: number | null;
+  sourceRelPath: string | null;
+  preimageDigest: string | null;
+  preimageContentRef: string | null;
+  appliedDigest: string | null;
+  appliedMode: number | null;
+  appliedAt: string | null;
+}
+
+interface OperationPlanRow extends OperationPathRow {
+  operationType: string | null;
+  orderIndex: number | null;
+  expectedPostimageDigest: string | null;
+  expectedMode: number | null;
+  sourceRelPath: string | null;
+  preimageDigest: string | null;
+  preimageContentRef: string | null;
+  appliedDigest: string | null;
+  appliedMode: number | null;
+  appliedAt: string | null;
+}
+
+const PLAN_COLUMNS = `${PATH_COLUMNS}, operation_type AS operationType, order_index AS orderIndex,
+  expected_postimage_digest AS expectedPostimageDigest, expected_mode AS expectedMode,
+  source_rel_path AS sourceRelPath, preimage_digest AS preimageDigest,
+  preimage_content_ref AS preimageContentRef, applied_digest AS appliedDigest,
+  applied_mode AS appliedMode, applied_at AS appliedAt`;
+
+function toPlan(row: OperationPlanRow): OperationPlanRecord {
+  return {
+    ...toPath(row),
+    operationType: row.operationType,
+    orderIndex: row.orderIndex,
+    expectedPostimageDigest: row.expectedPostimageDigest,
+    expectedMode: row.expectedMode,
+    sourceRelPath: row.sourceRelPath,
+    preimageDigest: row.preimageDigest,
+    preimageContentRef: row.preimageContentRef,
+    appliedDigest: row.appliedDigest,
+    appliedMode: row.appliedMode,
+    appliedAt: row.appliedAt,
+  };
+}
+
+const APPLY_OPERATION_TYPES = ['create', 'edit', 'delete', 'move'] as const;
+
+/**
+ * Record the ordered apply plan columns (migration 35) on existing
+ * operation_paths rows (F6-2 S3). Fails closed on unknown operation types,
+ * invalid order indexes, or paths that were never recorded.
+ */
+export function recordApplyPlan(
+  app: AppDatabase,
+  operationId: string,
+  plan: Array<{
+    relPath: string;
+    operationType: string;
+    orderIndex: number;
+    expectedPostimageDigest?: string | null;
+    expectedMode?: number | null;
+    sourceRelPath?: string | null;
+  }>,
+): void {
+  withWriteTransaction(app, () => {
+    requireOperation(app, operationId);
+    for (const entry of plan) {
+      if (
+        !APPLY_OPERATION_TYPES.includes(
+          entry.operationType as (typeof APPLY_OPERATION_TYPES)[number],
+        )
+      ) {
+        throw invalidOperationError(`unknown apply operation type: ${entry.operationType}`);
+      }
+      if (!Number.isInteger(entry.orderIndex) || entry.orderIndex < 0) {
+        throw invalidOperationError(
+          `order_index must be a non-negative integer for path ${entry.relPath}`,
+        );
+      }
+      const result = app
+        .statement(
+          `UPDATE operation_paths
+              SET operation_type = ?, order_index = ?, expected_postimage_digest = ?,
+                  expected_mode = ?, source_rel_path = ?
+            WHERE operation_id = ? AND rel_path = ?`,
+        )
+        .run(
+          entry.operationType,
+          entry.orderIndex,
+          entry.expectedPostimageDigest ?? null,
+          entry.expectedMode ?? null,
+          entry.sourceRelPath ?? null,
+          operationId,
+          entry.relPath,
+        );
+      if (result.changes === 0) {
+        throw invalidOperationError(
+          `operation ${operationId} has no recorded path ${entry.relPath}`,
+        );
+      }
+    }
+  });
+}
+
+/** The operation's plan rows in application order (order_index, then id). */
+export function listOperationPlans(app: AppDatabase, operationId: string): OperationPlanRecord[] {
+  return app
+    .statement<OperationPlanRow>(
+      `SELECT ${PLAN_COLUMNS} FROM operation_paths WHERE operation_id = ?
+       ORDER BY (order_index IS NULL), order_index, id`,
+    )
+    .all(operationId)
+    .map(toPlan);
+}
+
+/**
+ * Journal a checkpoint on one operation path (F6-2 S3/S4): state and/or
+ * preimage/applied facts. Identity columns are never touched here — they
+ * belong to the recorded plan (recordOperationPaths).
+ */
+export function checkpointOperationPath(
+  app: AppDatabase,
+  operationId: string,
+  relPath: string,
+  patch: {
+    state?: OperationPathState;
+    preimageDigest?: string | null;
+    preimageContentRef?: string | null;
+    appliedDigest?: string | null;
+    appliedMode?: number | null;
+    appliedAt?: string | null;
+  },
+): void {
+  const assignments: string[] = [];
+  const params: Array<string | number | null> = [];
+  if (patch.state !== undefined) {
+    assignments.push('state = ?');
+    params.push(patch.state);
+  }
+  if (patch.preimageDigest !== undefined) {
+    assignments.push('preimage_digest = ?');
+    params.push(patch.preimageDigest);
+  }
+  if (patch.preimageContentRef !== undefined) {
+    assignments.push('preimage_content_ref = ?');
+    params.push(patch.preimageContentRef);
+  }
+  if (patch.appliedDigest !== undefined) {
+    assignments.push('applied_digest = ?');
+    params.push(patch.appliedDigest);
+  }
+  if (patch.appliedMode !== undefined) {
+    assignments.push('applied_mode = ?');
+    params.push(patch.appliedMode);
+  }
+  if (patch.appliedAt !== undefined) {
+    assignments.push('applied_at = ?');
+    params.push(patch.appliedAt);
+  }
+  if (assignments.length === 0) {
+    return;
+  }
+  withWriteTransaction(app, () => {
+    const result = app
+      .statement(
+        `UPDATE operation_paths SET ${assignments.join(', ')}
+         WHERE operation_id = ? AND rel_path = ?`,
+      )
+      .run(...params, operationId, relPath);
+    if (result.changes === 0) {
+      throw invalidOperationError(`operation ${operationId} has no recorded path ${relPath}`);
+    }
+  });
+}
+
+/**
+ * Transition a started operation to recovery_required (F6-2 S3): a
+ * mutation attempt could not be verified. Blocking — no automatic retry;
+ * reservation and content holds remain intact (ADR 0015).
+ */
+export function markOperationRecoveryRequired(
+  app: AppDatabase,
+  operationId: string,
+  input: { reason?: string } = {},
+  deps: OperationDeps = {},
+): OperationRecord {
+  const now = (deps.now?.() ?? new Date()).toISOString();
+  return withWriteTransaction(app, () => {
+    const row = requireOperation(app, operationId);
+    if (row.status !== 'started') {
+      throw invalidOperationError(
+        `operation ${operationId} is ${row.status}; only a started operation can enter recovery_required`,
+      );
+    }
+    let priorOwner: Record<string, unknown> = {};
+    if (row.owner_evidence !== null) {
+      try {
+        priorOwner = JSON.parse(row.owner_evidence) as Record<string, unknown>;
+      } catch {
+        priorOwner = {};
+      }
+    }
+    app
+      .statement(
+        `UPDATE operations SET status = 'recovery_required', owner_evidence = ? WHERE id = ?`,
+      )
+      .run(
+        JSON.stringify({
+          ...priorOwner,
+          recoveryRequiredAt: now,
+          recoveryReason: input.reason ?? 'unverifiable postimage',
+        }),
+        operationId,
+      );
+    return toOperation(requireOperation(app, operationId));
+  });
+}

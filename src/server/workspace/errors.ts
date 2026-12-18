@@ -37,6 +37,34 @@ export class WorkspaceError extends Error {
   }
 }
 
+/**
+ * The guarded-apply backend is unavailable: no identity-preserving
+ * mutation primitive has been demonstrated on this runtime yet (ADR
+ * 0014). The engine refuses BEFORE any journal or filesystem mutation.
+ */
+export function applyBackendUnavailableError(reason: string): WorkspaceError {
+  return new WorkspaceError(
+    409,
+    `Guarded apply backend unavailable — refusing to mutate: ${reason}`,
+  );
+}
+
+/**
+ * A recorded precondition no longer holds at mutation time (concurrent
+ * edit, absent move source, multi-link or symlinked target). The engine
+ * refuses WITHOUT mutating and leaves the journal state untouched.
+ */
+export function applyPreconditionError(
+  operationId: string,
+  relPath: string,
+  reason: string,
+): WorkspaceError {
+  return new WorkspaceError(
+    409,
+    `Apply precondition failed for operation ${operationId} path ${relPath}: ${reason}`,
+  );
+}
+
 /** The path does not exist on this filesystem. */
 export function pathNotFoundError(path: string): WorkspaceError {
   return new WorkspaceError(400, `Path does not exist: ${path}`);

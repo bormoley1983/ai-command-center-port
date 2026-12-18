@@ -42,14 +42,16 @@ touching anything.
 ## Sub-slices (each verified before commit)
 
 - [x] S1 ADR 0014 + this record.
-- [ ] S2 migration 35 (`operation_paths` plan/checkpoint columns) + registry
+- [x] S2 migration 35 (`operation_paths` plan/checkpoint columns) + registry
       (`src/server/db/migrations-baseline.ts`) + TS vocabulary extension in
       `src/server/workspace/operations.ts` (full migration-34 DB state list;
       `recovery_required` operation status) + red→green schema tests.
-- [ ] S3 apply engine (`src/server/workspace/apply.ts`): backend seam
+      Done 2026-12-18: commits b2426fe (migration 35) + f5eb040 (pins → head 35).
+- [x] S3 apply engine (`src/server/workspace/apply.ts`): backend seam
       (bytes+mode, hooks at mutation boundaries), ancestor revalidation,
       pre-image capture+staging (C10 owner record), post-image verification,
       checkpointing, completion rule; typed production refusal.
+      Done 2026-12-18: evidence below.
 - [ ] S4 rollback engine: reverse order, ownership+content verified,
       restored/unchanged/uncertain recording, `recovery_required` + holds
       preserved, intervening-edit preservation.
@@ -60,6 +62,52 @@ touching anything.
       failures + restart; branch/index/unrelated-changes intact; C3/C6
       delete-op + tombstone proofs; coverage gate ≥90% lines AND branches
       (global + per first-party module).
+
+## S3 completion evidence (2026-12-18)
+
+- Engine: `src/server/workspace/apply.ts` — `applyOperation(app, operationId, deps)`;
+  backend resolution FIRST (`requireApplyBackend` → typed
+  `applyBackendUnavailableError` 409 before any journal/FS mutation; production
+  refuses until ADR 0014 §3 platform proof); `deps.backend` seam
+  (`ApplyBackend`: writeFile/removeFile/moveFile with `MutationBoundaryHooks`
+  beforeMutation/afterMutation); `deps.now` clock injection; per-plan dispatch
+  create/edit/delete/move in `order_index` order; ancestor walk
+  (`assertNoSymlinkedAncestors`, dangling-link refusal C3/C6) + guard
+  realpath containment; preimage capture+staging before mutation (C10 owner
+  records); post-mutation verification is truth (backend hook failure after a
+  verified mutation still completes); deterministic no-effect failures surface
+  the original error with the path pending; unverifiable effects →
+  `markUncertain` → operation `recovery_required` (blocking, no auto-retry,
+  ADR 0015); completion only after EVERY path verified.
+- Mode policy: `modeSignalIsPlatformExact()` — Windows verifies only the
+  writable/read-only signal (ADR 0014 C2), POSIX exact perm bits; requested
+  mode always journaled (`applied_mode`).
+- Tests: `tests/integration/f6-2-apply.test.ts` — 54 contract tests (real temp
+  filesystems + migrations stack; `RecordingBackend` failure injection at
+  every mutation/hook boundary, garbage-content, silent no-op, missing
+  backend; precondition refusals; order; reopen persistence; ancestor
+  dangling-link + in-root junction resolution pins; no-effect propagation;
+  uncertain/recovery paths; custom clock; default content options).
+  `tests/unit/workspace-errors.test.ts` — typed error constructors/codes.
+- Verification (this HEAD):
+  - `npx vitest run tests/integration/f6-2-apply.test.ts`: 54 passed.
+  - Full suite `npx vitest run`: 119 files passed, 2464 passed | 6 skipped.
+  - `npx tsc --noEmit`: exit 0. `npx eslint --max-warnings 0` on all changed
+    files: exit 0. `npm run build`: OK.
+  - Coverage: `src/server/workspace/apply.ts` branches 154/159 = 96.86%,
+    statements 95.73% — clears the ≥90% global+per-module gate.
+    Remaining 5 uncovered branches are defensive and unreachable through the
+    public API: nlink>1 double-check in delete (path guard refuses nlink>1
+    first at `src/server/workspace/path-guard.ts:340`), `lstatOrNull` non-ENOENT
+    rethrow (needs EPERM-on-lstat, not portable), backend-resolution/mode-signal
+    ternaries (no-line locations), `assertNoSymlinkedAncestors` root break.
+  - Coverage gate state: 14 violations remain, ALL pre-existing upstream
+    (develop CI red since the vitest 5.1.2 upgrade 949a695; violating files
+    untouched by F6 since merge-base 418eb45, per merge recon). F6 adds no
+    violations. `src/server/routes/runs.ts` (87.17%): proven instrumentation
+    artifact — every uncovered branch lies outside F6-1's added route code
+    (ab3685b hunk = lines 1825-1905, fully covered); recorded, not silently
+    fixed (scope rule above).
 
 ## Key existing contracts (do not re-derive)
 

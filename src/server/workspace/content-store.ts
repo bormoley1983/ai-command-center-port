@@ -58,6 +58,19 @@ export interface ContentStoreOptions {
   privateDataDir?: string;
 }
 
+/**
+ * Read stored content by digest (F6-2 S3: the engine resolves planned
+ * postimage bytes and re-verifies staged preimages through this). Absence
+ * means private storage damage and fails closed inside readProposedContent.
+ */
+export function readStoredContent(
+  app: AppDatabase,
+  digest: string,
+  options: ContentStoreOptions = {},
+): Buffer {
+  return readProposedContent({ path: join(proposedContentDir(app, options), digest) });
+}
+
 function privateBase(app: AppDatabase, options: ContentStoreOptions): string {
   const base = options.privateDataDir ?? privateDataDirFor(app) ?? undefined;
   if (base === undefined) {
