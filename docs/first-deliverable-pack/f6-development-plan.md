@@ -2,7 +2,7 @@
 
 ## Status, scope and baseline
 
-**Status: NEXT IN LINE — F5 is complete (PR #19 merged, `725c6f1`, 2026-12-18); F6 has not started. The F6-0 handoff baseline (F6-owned open items + the F5 interfaces/contracts consumed) is recorded in the archived [F5-7 integration evidence](../dev/done/f5-7-integration-evidence.md) ("F6 handoff" section).**
+**Status: F6-0 IN PROGRESS — F5 is complete (PR #19 merged, `725c6f1`, 2026-12-18); open PR #25 contains the F6-0 baseline, fault model and fixture work but is not merged. The F6-0 handoff baseline (F6-owned open items + the F5 interfaces/contracts consumed) is recorded in the archived [F5-7 integration evidence](../dev/done/f5-7-integration-evidence.md) ("F6 handoff" section).**
 
 This is a proposed implementation plan, not evidence that F6 or M0 is complete. It decomposes F6 from the [M0 development plan](development-plan.md), [technical specification](technical-specification.md), [first-deliverable scope](../first-deliverable-spec.md), [backlog](../backlog.md) V5/V6 and P2/P5, and [ADR 0002](../decisions/0002-first-deliverable.md). The [F5 plan](f5-development-plan.md) owns verified review, decisions, reporting and retention; F6 must consume those contracts and provide safe apply and recovery evidence. Any material design choice or gap in accepted requirements requires a specification update and, when appropriate, an ADR before implementation.
 

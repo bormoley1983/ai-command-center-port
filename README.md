@@ -34,4 +34,4 @@ The original project remains independently usable. Preserve attribution and appl
 
 ## Development status
 
-The agreed direction is a Node.js/TypeScript service with a browser UI and a separately managed LiteLLM endpoint. F0-F3 have been implemented and merged; F4 is in progress on a separate branch. Acceptance evidence remains open for F0 and F3. See the [development status](docs/dev/status.md), [product specification](docs/specification.md), and [backlog](docs/backlog.md).
+The agreed direction is a Node.js/TypeScript service with a browser UI and a separately managed LiteLLM endpoint. F0-F5 are implemented and merged. F6-0 baseline and fixture work is in progress on open PR #25. Acceptance evidence remains open for M0 items tracked in the [backlog](docs/backlog.md). See the [development status](docs/dev/status.md), [product specification](docs/specification.md), and [backlog](docs/backlog.md).
