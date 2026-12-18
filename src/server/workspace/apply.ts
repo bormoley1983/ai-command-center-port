@@ -74,6 +74,18 @@ export interface MutationBoundaryHooks {
 }
 
 /**
+ * The device/inode/link identity a backend MUST verify at each mutation
+ * boundary (review e432841b F1). The engine captures this immediately
+ * before calling the backend; the backend MUST re-verify it against the
+ * live target at the true syscall boundary and refuse on any mismatch.
+ */
+export interface MutationIdentity {
+  dev: number;
+  ino: number;
+  nlink: number;
+}
+
+/**
  * The identity-preserving mutation primitive contract (ADR 0014). A
  * production backend MUST verify target identity (dev/ino/links) at each
  * boundary and MUST NOT follow symlinked components; until a platform
@@ -86,13 +98,28 @@ export interface ApplyBackend {
     relPath: string;
     content: Buffer;
     mode: number;
+    /**
+     * Identity the target must still hold at the syscall boundary (F1).
+     * NULL means the engine verified the target is ABSENT (create); the
+     * backend must then refuse if anything is there.
+     */
+    expectedIdentity: MutationIdentity | null;
     hooks: MutationBoundaryHooks;
   }): void;
-  removeFile(input: { rootDir: string; relPath: string; hooks: MutationBoundaryHooks }): void;
+  removeFile(input: {
+    rootDir: string;
+    relPath: string;
+    expectedIdentity: MutationIdentity;
+    hooks: MutationBoundaryHooks;
+  }): void;
   moveFile(input: {
     rootDir: string;
     fromRelPath: string;
     toRelPath: string;
+    /** Source identity the engine captured (F1); NULL destination identity
+     *  means the engine verified the destination is ABSENT. */
+    sourceIdentity: MutationIdentity;
+    destIdentity: MutationIdentity | null;
     hooks: MutationBoundaryHooks;
   }): void;
 }
@@ -144,6 +171,8 @@ interface TargetFacts {
   mode: number;
   size: number;
   nlink: number;
+  dev: number;
+  ino: number;
 }
 
 /** Bounded-read cap for whole-file digests in the engine (S3 scope). */
@@ -159,6 +188,8 @@ function lstatOrNull(absPath: string): TargetFacts | null {
       mode: stats.mode,
       size: stats.size,
       nlink: stats.nlink,
+      dev: stats.dev,
+      ino: stats.ino,
     };
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
@@ -214,6 +245,138 @@ function modeMatches(actualMode: number | null, expectedMode: number | null): bo
     return expectedWritable === actualWritable;
   }
   return permBits(actualMode) === permBits(expectedMode);
+}
+
+/** Capture the boundary identity a backend must re-verify (F1). */
+function captureMutationIdentity(facts: TargetFacts): MutationIdentity {
+  return { dev: facts.dev, ino: facts.ino, nlink: facts.nlink };
+}
+
+/**
+ * Verify a captured mutation identity against the live target at the backend
+ * boundary. Throws when the presence expectation is violated or when
+ * dev/ino/nlink changed since capture (substitution / hardlink change).
+ * Shared by production and fixture backends so the boundary rule is single.
+ */
+export function assertMutationIdentity(expected: MutationIdentity | null, absPath: string): void {
+  const facts = lstatOrNull(absPath);
+  if (expected === null) {
+    if (facts !== null) {
+      throw new Error(`identity expectation violated: ${absPath} must be absent`);
+    }
+    return;
+  }
+  if (facts === null) {
+    throw new Error(`identity expectation violated: ${absPath} is absent`);
+  }
+  if (facts.dev !== expected.dev || facts.ino !== expected.ino || facts.nlink !== expected.nlink) {
+    throw new Error(
+      `identity expectation violated: ${absPath} dev/ino/nlink changed since capture`,
+    );
+  }
+}
+
+/** The journaled applied_identity record (migration 36). */
+export interface AppliedIdentityRecord {
+  dev: number;
+  ino: number;
+  nlink: number;
+  size: number;
+  modeBits: number;
+  modeExact: boolean;
+  platform: string;
+}
+
+/** Journal the observed post-mutation identity as a compact JSON record. */
+function identityRecord(facts: TargetFacts): string {
+  const record: AppliedIdentityRecord = {
+    dev: facts.dev,
+    ino: facts.ino,
+    nlink: facts.nlink,
+    size: facts.size,
+    modeBits: permBits(facts.mode),
+    modeExact: modeSignalIsPlatformExact(),
+    platform: process.platform,
+  };
+  return JSON.stringify(record);
+}
+
+/**
+ * Parse a journaled applied_identity record. Returns null when the record is
+ * missing or unusable — rollback then FAILS CLOSED (uncertain) instead of
+ * trusting the applied digest alone (review e432841b F1).
+ */
+export function parseAppliedIdentity(raw: string | null): AppliedIdentityRecord | null {
+  if (raw === null || raw === '') {
+    return null;
+  }
+  try {
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (
+      typeof parsed.dev !== 'number' ||
+      typeof parsed.ino !== 'number' ||
+      typeof parsed.nlink !== 'number' ||
+      typeof parsed.modeBits !== 'number'
+    ) {
+      return null;
+    }
+    return {
+      dev: parsed.dev,
+      ino: parsed.ino,
+      nlink: parsed.nlink,
+      size: typeof parsed.size === 'number' ? parsed.size : 0,
+      modeBits: parsed.modeBits,
+      modeExact: parsed.modeExact === true,
+      platform: typeof parsed.platform === 'string' ? parsed.platform : '',
+    };
+  } catch {
+    return null;
+  }
+}
+
+/** A parsed before_identity payload (fields present only when recorded). */
+interface RecordedIdentity {
+  kind?: string;
+  digest?: string;
+  size?: number;
+  nlink?: number;
+  mode?: number;
+}
+
+/**
+ * Parse a recorded before_identity JSON payload. Returns null when the
+ * payload is missing or unusable — legacy rows stay tolerant (the engine
+ * falls back to its live-state checks) instead of refusing.
+ */
+function parseRecordedIdentity(raw: string | null): RecordedIdentity | null {
+  if (raw === null || raw === '') {
+    return null;
+  }
+  try {
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return null;
+    }
+    const identity: RecordedIdentity = {};
+    if (typeof parsed.kind === 'string') {
+      identity.kind = parsed.kind;
+    }
+    if (typeof parsed.digest === 'string') {
+      identity.digest = parsed.digest;
+    }
+    if (typeof parsed.size === 'number') {
+      identity.size = parsed.size;
+    }
+    if (typeof parsed.nlink === 'number') {
+      identity.nlink = parsed.nlink;
+    }
+    if (typeof parsed.mode === 'number') {
+      identity.mode = parsed.mode;
+    }
+    return identity;
+  } catch {
+    return null;
+  }
 }
 
 /** Refuse mutation through any symlinked ancestor directory (C3/C6). */
@@ -406,6 +569,7 @@ function applyCreate(
         state: 'unchanged',
         appliedDigest: currentDigest,
         appliedMode: permBits(facts.mode),
+        appliedIdentity: identityRecord(facts),
         appliedAt: nowIso,
       });
       return { relPath, state: 'unchanged', appliedDigest: currentDigest };
@@ -430,6 +594,9 @@ function applyCreate(
       relPath,
       content: expectedBytes,
       mode: plan.expectedMode ?? 0o100644,
+      // F1: the engine verified the target is ABSENT; the backend must
+      // re-verify absence at the syscall boundary.
+      expectedIdentity: null,
       hooks: NOOP_HOOKS,
     });
   } catch (error) {
@@ -442,11 +609,14 @@ function applyCreate(
     after.isFile &&
     fileDigest(absPath, after.size) === expectedDigest &&
     modeMatches(after.mode, plan.expectedMode);
-  if (verified) {
+  if (verified && after !== null) {
     checkpointOperationPath(app, operationId, relPath, {
       state: 'completed',
       appliedDigest: expectedDigest,
-      appliedMode: plan.expectedMode ?? null,
+      // F1: journal the OBSERVED post-mutation mode + identity, not the
+      // planned values — rollback re-verifies against what was observed.
+      appliedMode: permBits(after.mode),
+      appliedIdentity: identityRecord(after),
       appliedAt: nowIso,
     });
     return { relPath, state: 'completed', appliedDigest: expectedDigest };
@@ -489,19 +659,20 @@ function applyEdit(
 
   const currentDigest = fileDigest(absPath, facts.size);
 
-  // Cross-check the recorded preimage identity when the plan carries one.
-  if (plan.beforeIdentity !== null && plan.beforeIdentity !== '') {
-    let recorded: { digest?: unknown; size?: unknown };
-    try {
-      recorded = JSON.parse(plan.beforeIdentity) as { digest?: unknown; size?: unknown };
-    } catch {
-      recorded = {};
-    }
-    if (
-      typeof recorded.digest === 'string' &&
-      (recorded.digest !== currentDigest ||
-        (typeof recorded.size === 'number' && recorded.size !== facts.size))
-    ) {
+  // Cross-check the recorded preimage identity when the plan carries one
+  // (F2: digest, size, nlink AND mode — a concurrent edit, link change or
+  // permission change since the proposal refuses without mutation).
+  const recordedPreimage = parseRecordedIdentity(plan.beforeIdentity);
+  if (recordedPreimage !== null) {
+    const digestMismatch =
+      recordedPreimage.digest !== undefined && recordedPreimage.digest !== currentDigest;
+    const sizeMismatch =
+      recordedPreimage.size !== undefined && recordedPreimage.size !== facts.size;
+    const nlinkMismatch =
+      recordedPreimage.nlink !== undefined && recordedPreimage.nlink !== facts.nlink;
+    const modeMismatch =
+      recordedPreimage.mode !== undefined && !modeMatches(facts.mode, recordedPreimage.mode);
+    if (digestMismatch || sizeMismatch || nlinkMismatch || modeMismatch) {
       throw applyPreconditionError(
         operationId,
         relPath,
@@ -529,6 +700,9 @@ function applyEdit(
   checkpointOperationPath(app, operationId, relPath, {
     preimageDigest,
     preimageContentRef: staged.digest,
+    // F3: journal the OBSERVED pre-mutation mode so rollback recreates the
+    // file with the exact mode the platform stores (fail-closed when NULL).
+    preimageMode: permBits(facts.mode),
   });
 
   assertNoSymlinkedAncestors(rootDir, absPath, operationId, relPath);
@@ -540,6 +714,8 @@ function applyEdit(
       relPath,
       content: expectedBytes,
       mode: plan.expectedMode ?? 0o100644,
+      // F1: the target must still hold the identity captured above.
+      expectedIdentity: captureMutationIdentity(facts),
       hooks: NOOP_HOOKS,
     });
   } catch (error) {
@@ -552,11 +728,13 @@ function applyEdit(
     after.isFile &&
     fileDigest(absPath, after.size) === expectedDigest &&
     modeMatches(after.mode, plan.expectedMode);
-  if (verified) {
+  if (verified && after !== null) {
     checkpointOperationPath(app, operationId, relPath, {
       state: 'completed',
       appliedDigest: expectedDigest,
-      appliedMode: plan.expectedMode ?? null,
+      // F1: journal the OBSERVED post-mutation mode + identity.
+      appliedMode: permBits(after.mode),
+      appliedIdentity: identityRecord(after),
       appliedAt: nowIso,
     });
     return { relPath, state: 'completed', appliedDigest: expectedDigest };
@@ -616,6 +794,44 @@ function applyDelete(
   }
   void guard; // the guard already refused unsafe components at resolve time
 
+  // F2: re-validate the proposal-time record before removing. A record that
+  // no longer matches the live target (concurrent edit, appearance, kind
+  // change) refuses without mutation; legacy rows (no usable record) fall
+  // back to the live-state checks above.
+  const recordedDelete = parseRecordedIdentity(plan.beforeIdentity);
+  if (recordedDelete !== null) {
+    if (recordedDelete.kind === 'absent') {
+      throw applyPreconditionError(
+        operationId,
+        relPath,
+        'delete target appeared after the plan was recorded',
+      );
+    }
+    if (recordedDelete.kind !== undefined && recordedDelete.kind !== 'file') {
+      throw applyPreconditionError(
+        operationId,
+        relPath,
+        'delete target kind differs from the recorded preimage identity',
+      );
+    }
+    const deleteDigestMismatch =
+      recordedDelete.digest !== undefined &&
+      recordedDelete.digest !== fileDigest(absPath, facts.size);
+    const deleteSizeMismatch =
+      recordedDelete.size !== undefined && recordedDelete.size !== facts.size;
+    const deleteNlinkMismatch =
+      recordedDelete.nlink !== undefined && recordedDelete.nlink !== facts.nlink;
+    const deleteModeMismatch =
+      recordedDelete.mode !== undefined && !modeMatches(facts.mode, recordedDelete.mode);
+    if (deleteDigestMismatch || deleteSizeMismatch || deleteNlinkMismatch || deleteModeMismatch) {
+      throw applyPreconditionError(
+        operationId,
+        relPath,
+        'delete target differs from the recorded preimage identity (concurrent edit?)',
+      );
+    }
+  }
+
   // C10 owner record: capture + stage + journal the preimage BEFORE removing.
   const preimageBytes = readFileSync(absPath);
   const preimageDigest = createHash('sha256').update(preimageBytes).digest('hex');
@@ -623,6 +839,9 @@ function applyDelete(
   checkpointOperationPath(app, operationId, relPath, {
     preimageDigest,
     preimageContentRef: staged.digest,
+    // F3: journal the OBSERVED pre-mutation mode so rollback recreates the
+    // file with the exact mode the platform stores (fail-closed when NULL).
+    preimageMode: permBits(facts.mode),
   });
 
   assertNoSymlinkedAncestors(rootDir, absPath, operationId, relPath);
@@ -632,6 +851,8 @@ function applyDelete(
     backend.removeFile({
       rootDir,
       relPath,
+      // F1: the target must still hold the identity captured above.
+      expectedIdentity: captureMutationIdentity(facts),
       hooks: NOOP_HOOKS,
     });
   } catch (error) {
@@ -704,19 +925,63 @@ function applyMove(
   }
 
   const destFacts = lstatOrNull(absPath);
-  if (
-    destFacts !== null &&
-    destFacts.isFile &&
-    fileDigest(absPath, destFacts.size) === expectedDigest &&
-    modeMatches(destFacts.mode, plan.expectedMode)
-  ) {
-    checkpointOperationPath(app, operationId, relPath, {
-      state: 'unchanged',
-      appliedDigest: expectedDigest,
-      appliedMode: permBits(destFacts.mode),
-      appliedAt: nowIso,
-    });
-    return { relPath, state: 'unchanged', appliedDigest: expectedDigest };
+
+  // F2/F4: re-validate the proposal-time destination record. The old
+  // 'unchanged' shortcut is gone: a destination that already holds the
+  // postimage while the source is present is NOT a verified move postimage —
+  // the engine performs the real rename-over (the destination preimage is
+  // captured and journaled, so it stays reversible). A destination that
+  // appeared or changed since the proposal refuses without mutation.
+  const recordedDest = parseRecordedIdentity(plan.beforeIdentity);
+  if (recordedDest !== null) {
+    if (recordedDest.kind === 'absent') {
+      // An absent recorded destination that is STILL absent is the normal
+      // move-to-new-location path: there is nothing to verify, proceed.
+      if (destFacts !== null) {
+        throw applyPreconditionError(
+          operationId,
+          relPath,
+          'move destination appeared after the plan was recorded',
+        );
+      }
+    } else if (recordedDest.kind === 'file') {
+      if (destFacts === null) {
+        throw applyPreconditionError(
+          operationId,
+          relPath,
+          'move destination is absent; the recorded preimage cannot be verified',
+        );
+      }
+      if (!destFacts.isFile) {
+        throw applyPreconditionError(
+          operationId,
+          relPath,
+          'move destination kind differs from the recorded preimage identity',
+        );
+      }
+      const destDigestMismatch =
+        recordedDest.digest !== undefined &&
+        recordedDest.digest !== fileDigest(absPath, destFacts.size);
+      const destSizeMismatch =
+        recordedDest.size !== undefined && recordedDest.size !== destFacts.size;
+      const destNlinkMismatch =
+        recordedDest.nlink !== undefined && recordedDest.nlink !== destFacts.nlink;
+      const destModeMismatch =
+        recordedDest.mode !== undefined && !modeMatches(destFacts.mode, recordedDest.mode);
+      if (destDigestMismatch || destSizeMismatch || destNlinkMismatch || destModeMismatch) {
+        throw applyPreconditionError(
+          operationId,
+          relPath,
+          'move destination differs from the recorded preimage identity (concurrent edit?)',
+        );
+      }
+    } else if (recordedDest.kind !== undefined) {
+      throw applyPreconditionError(
+        operationId,
+        relPath,
+        'unsupported recorded destination identity for move',
+      );
+    }
   }
 
   // C10 owner record: capture + stage the destination preimage (rename-over)
@@ -729,6 +994,8 @@ function applyMove(
     checkpointOperationPath(app, operationId, relPath, {
       preimageDigest: destPreimageDigest,
       preimageContentRef: staged.digest,
+      // F3: journal the OBSERVED destination pre-mutation mode.
+      preimageMode: permBits(destFacts.mode),
     });
   }
 
@@ -741,6 +1008,10 @@ function applyMove(
       rootDir,
       fromRelPath: plan.sourceRelPath,
       toRelPath: relPath,
+      // F1: the engine captured both endpoints; the backend must re-verify
+      // them at the syscall boundary (destIdentity NULL = verified absent).
+      sourceIdentity: captureMutationIdentity(sourceFacts),
+      destIdentity: destFacts !== null ? captureMutationIdentity(destFacts) : null,
       hooks: NOOP_HOOKS,
     });
   } catch (error) {
@@ -754,11 +1025,13 @@ function applyMove(
     destAfter.isFile &&
     fileDigest(absPath, destAfter.size) === expectedDigest &&
     sourceAfter === null;
-  if (verified) {
+  if (verified && destAfter !== null) {
     checkpointOperationPath(app, operationId, relPath, {
       state: 'completed',
       appliedDigest: expectedDigest,
-      appliedMode: plan.expectedMode ?? null,
+      // F1: journal the OBSERVED post-mutation mode + identity.
+      appliedMode: permBits(destAfter.mode),
+      appliedIdentity: identityRecord(destAfter),
       appliedAt: nowIso,
     });
     return { relPath, state: 'completed', appliedDigest: expectedDigest };
@@ -807,6 +1080,7 @@ function markUncertain(
     state: 'uncertain',
     appliedDigest: observedDigest,
     appliedMode: after?.isFile ? permBits(after.mode) : null,
+    appliedIdentity: after?.isFile ? identityRecord(after) : null,
     appliedAt: nowIso,
   });
   markOperationRecoveryRequired(app, operationId, { reason: `${reason} (${relPath})` });
@@ -982,26 +1256,6 @@ function markRestored(
 }
 
 /**
- * The preimage MODE bits are not journaled (migration 35 records the
- * preimage identity/digest only); derive the best available mode signal from
- * the F6-1 base identity's executable flag. Documented limitation in the
- * F6-2 task record; exact preimage mode requires a future schema addition.
- */
-function derivedPreimageMode(plan: OperationPlanRecord): number {
-  if (plan.beforeIdentity !== null && plan.beforeIdentity !== '') {
-    try {
-      const recorded = JSON.parse(plan.beforeIdentity) as { executable?: unknown };
-      if (recorded.executable === true) {
-        return 0o755;
-      }
-    } catch {
-      // fall through to the default
-    }
-  }
-  return 0o644;
-}
-
-/**
  * Restore one app-owned path iff its current identity AND content still
  * match the recorded postimage (the rollback verification contract).
  * Anything else is preserved untouched and recorded 'uncertain'.
@@ -1019,12 +1273,22 @@ function restorePath(
 ): RollbackPathResult {
   const relPath = plan.relPath;
   const facts = lstatOrNull(absPath);
+  // F1: rollback trusts the applied digest ONLY together with the journaled
+  // observed identity (dev/ino/nlink/mode). A missing, unparsable or
+  // mismatching record fails closed (uncertain) — the target may have been
+  // substituted, relinked or re-permissioned since the mutation.
+  const applied = parseAppliedIdentity(plan.appliedIdentity);
   const postimageVerified =
     facts !== null &&
     facts.isFile &&
     facts.nlink === 1 &&
     plan.appliedDigest !== null &&
-    fileDigest(absPath, facts.size) === plan.appliedDigest;
+    fileDigest(absPath, facts.size) === plan.appliedDigest &&
+    applied !== null &&
+    facts.dev === applied.dev &&
+    facts.ino === applied.ino &&
+    facts.nlink === applied.nlink &&
+    modeMatches(facts.mode, applied.modeBits);
 
   switch (plan.operationType) {
     case 'create': {
@@ -1032,10 +1296,16 @@ function restorePath(
       if (facts === null) {
         return markRestored(app, operationId, relPath, nowIso); // idempotent retry
       }
-      if (!postimageVerified) {
+      if (applied === null || !postimageVerified) {
         return checkpointRollbackUncertain(app, operationId, relPath, nowIso);
       }
-      backend.removeFile({ rootDir, relPath, hooks: NOOP_HOOKS });
+      // F1: the backend re-verifies the observed identity at the boundary.
+      backend.removeFile({
+        rootDir,
+        relPath,
+        expectedIdentity: { dev: applied.dev, ino: applied.ino, nlink: applied.nlink },
+        hooks: NOOP_HOOKS,
+      });
       if (!existsSync(absPath)) {
         return markRestored(app, operationId, relPath, nowIso);
       }
@@ -1043,7 +1313,9 @@ function restorePath(
     }
     case 'edit': {
       const preimageRef = plan.preimageContentRef ?? plan.preimageDigest;
-      if (preimageRef === null || !postimageVerified) {
+      // F3: fail closed when the preimage mode was never journaled (legacy
+      // rows) instead of guessing a mode; F1: the observed identity gates.
+      if (preimageRef === null || plan.preimageMode === null || !postimageVerified) {
         return checkpointRollbackUncertain(app, operationId, relPath, nowIso);
       }
       const preimageBytes = readStoredContent(app, preimageRef, contentOptions);
@@ -1051,7 +1323,8 @@ function restorePath(
         rootDir,
         relPath,
         content: preimageBytes,
-        mode: derivedPreimageMode(plan),
+        mode: plan.preimageMode,
+        expectedIdentity: { dev: applied.dev, ino: applied.ino, nlink: applied.nlink },
         hooks: NOOP_HOOKS,
       });
       const after = lstatOrNull(absPath);
@@ -1059,7 +1332,8 @@ function restorePath(
         after !== null &&
         after.isFile &&
         plan.preimageDigest !== null &&
-        fileDigest(absPath, after.size) === plan.preimageDigest
+        fileDigest(absPath, after.size) === plan.preimageDigest &&
+        modeMatches(after.mode, plan.preimageMode)
       ) {
         return markRestored(app, operationId, relPath, nowIso);
       }
@@ -1067,17 +1341,20 @@ function restorePath(
     }
     case 'delete': {
       const preimageRef = plan.preimageContentRef ?? plan.preimageDigest;
-      if (preimageRef === null) {
+      // F3: fail closed when the preimage mode was never journaled.
+      if (preimageRef === null || plan.preimageMode === null) {
         return checkpointRollbackUncertain(app, operationId, relPath, nowIso);
       }
       if (facts === null) {
-        // Postimage = absent: recreate the exact preimage bytes.
+        // Postimage = absent: recreate the exact preimage bytes AND mode.
         const preimageBytes = readStoredContent(app, preimageRef, contentOptions);
         backend.writeFile({
           rootDir,
           relPath,
           content: preimageBytes,
-          mode: derivedPreimageMode(plan),
+          mode: plan.preimageMode,
+          // Preimage = absent: the backend must verify absence.
+          expectedIdentity: null,
           hooks: NOOP_HOOKS,
         });
         const after = lstatOrNull(absPath);
@@ -1085,7 +1362,8 @@ function restorePath(
           after !== null &&
           after.isFile &&
           plan.preimageDigest !== null &&
-          fileDigest(absPath, after.size) === plan.preimageDigest
+          fileDigest(absPath, after.size) === plan.preimageDigest &&
+          modeMatches(after.mode, plan.preimageMode)
         ) {
           return markRestored(app, operationId, relPath, nowIso);
         }
@@ -1095,7 +1373,8 @@ function restorePath(
         facts.isFile &&
         facts.nlink === 1 &&
         plan.preimageDigest !== null &&
-        fileDigest(absPath, facts.size) === plan.preimageDigest
+        fileDigest(absPath, facts.size) === plan.preimageDigest &&
+        modeMatches(facts.mode, plan.preimageMode)
       ) {
         return markRestored(app, operationId, relPath, nowIso); // idempotent retry
       }
@@ -1111,14 +1390,18 @@ function restorePath(
       }
       const srcAbs = srcResolved.absPath;
       const srcFacts = lstatOrNull(srcAbs);
-      if (!postimageVerified || srcFacts !== null) {
+      if (applied === null || !postimageVerified || srcFacts !== null) {
         return checkpointRollbackUncertain(app, operationId, relPath, nowIso);
       }
       // Inverse rename: the postimage bytes ARE the source's pre-apply bytes.
+      // F1: the backend re-verifies the observed destination identity; the
+      // source path must still be absent (verified above).
       backend.moveFile({
         rootDir,
         fromRelPath: relPath,
         toRelPath: plan.sourceRelPath,
+        sourceIdentity: { dev: applied.dev, ino: applied.ino, nlink: applied.nlink },
+        destIdentity: null,
         hooks: NOOP_HOOKS,
       });
       const srcAfter = lstatOrNull(srcAbs);
@@ -1132,6 +1415,10 @@ function restorePath(
       }
       if (plan.preimageDigest !== null) {
         // The destination held content before the move: restore it too.
+        // F3: fail closed when the destination preimage mode was never journaled.
+        if (plan.preimageMode === null) {
+          return checkpointRollbackUncertain(app, operationId, relPath, nowIso);
+        }
         const preimageBytes = readStoredContent(
           app,
           plan.preimageContentRef ?? plan.preimageDigest,
@@ -1141,14 +1428,17 @@ function restorePath(
           rootDir,
           relPath,
           content: preimageBytes,
-          mode: derivedPreimageMode(plan),
+          mode: plan.preimageMode,
+          // Preimage = absent: the backend must verify absence.
+          expectedIdentity: null,
           hooks: NOOP_HOOKS,
         });
         const dstAfter = lstatOrNull(absPath);
         if (
           dstAfter !== null &&
           dstAfter.isFile &&
-          fileDigest(absPath, dstAfter.size) === plan.preimageDigest
+          fileDigest(absPath, dstAfter.size) === plan.preimageDigest &&
+          modeMatches(dstAfter.mode, plan.preimageMode)
         ) {
           return markRestored(app, operationId, relPath, nowIso);
         }

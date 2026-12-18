@@ -50,10 +50,12 @@ import {
 import { recordApplyPlan } from '../../src/server/workspace/operations.js';
 import {
   applyOperation,
+  assertMutationIdentity,
   MAX_TARGET_BYTES,
   modeSignalIsPlatformExact,
   type ApplyBackend,
   type MutationBoundaryHooks,
+  type MutationIdentity,
 } from '../../src/server/workspace/apply.js';
 import { WorkspaceError } from '../../src/server/workspace/errors.js';
 
@@ -79,6 +81,7 @@ class RecordingBackend implements ApplyBackend {
     relPath: string;
     content: Buffer;
     mode: number;
+    expectedIdentity: MutationIdentity | null;
     hooks: MutationBoundaryHooks;
   }): void {
     this.calls.push(`write:${input.relPath}`);
@@ -92,6 +95,7 @@ class RecordingBackend implements ApplyBackend {
     if (this.failAt === 'beforeMutation') {
       throw new Error('injected beforeMutation failure');
     }
+    assertMutationIdentity(input.expectedIdentity, this.abs(input.rootDir, input.relPath));
     writeFileSync(this.abs(input.rootDir, input.relPath), this.garbageContent ?? input.content);
     chmodSync(this.abs(input.rootDir, input.relPath), input.mode & 0o7777);
     input.hooks.afterMutation?.({ relPath: input.relPath });
@@ -100,7 +104,12 @@ class RecordingBackend implements ApplyBackend {
     }
   }
 
-  removeFile(input: { rootDir: string; relPath: string; hooks: MutationBoundaryHooks }): void {
+  removeFile(input: {
+    rootDir: string;
+    relPath: string;
+    expectedIdentity: MutationIdentity;
+    hooks: MutationBoundaryHooks;
+  }): void {
     this.calls.push(`remove:${input.relPath}`);
     if (this.noOp) {
       return;
@@ -112,6 +121,7 @@ class RecordingBackend implements ApplyBackend {
     if (this.failAt === 'beforeMutation') {
       throw new Error('injected beforeMutation failure');
     }
+    assertMutationIdentity(input.expectedIdentity, this.abs(input.rootDir, input.relPath));
     rmSync(this.abs(input.rootDir, input.relPath));
     input.hooks.afterMutation?.({ relPath: input.relPath });
     if (this.failAt === 'afterMutation') {
@@ -123,6 +133,8 @@ class RecordingBackend implements ApplyBackend {
     rootDir: string;
     fromRelPath: string;
     toRelPath: string;
+    sourceIdentity: MutationIdentity;
+    destIdentity: MutationIdentity | null;
     hooks: MutationBoundaryHooks;
   }): void {
     this.calls.push(`move:${input.fromRelPath}->${input.toRelPath}`);
@@ -136,6 +148,8 @@ class RecordingBackend implements ApplyBackend {
     if (this.failAt === 'beforeMutation') {
       throw new Error('injected beforeMutation failure');
     }
+    assertMutationIdentity(input.sourceIdentity, this.abs(input.rootDir, input.fromRelPath));
+    assertMutationIdentity(input.destIdentity, this.abs(input.rootDir, input.toRelPath));
     renameSync(
       this.abs(input.rootDir, input.fromRelPath),
       this.abs(input.rootDir, input.toRelPath),
@@ -767,7 +781,10 @@ describe('F6-2 S3 guarded apply engine', () => {
     ]);
     const row = pathRow(operationId, 'file.txt');
     expect(row.state).toBe('completed');
-    expect(row.applied_mode).toBeNull();
+    // F1 (round 10): the journal pins the OBSERVED post-mutation mode, not
+    // the planned value — null expectedMode journals what the platform gave.
+    const st = lstatSync(join(workspaceRoot, 'file.txt'));
+    expect(row.applied_mode).toBe(st.mode & 0o7777);
   });
 
   it('create: a backend failure with no effect propagates the original error', () => {
@@ -1083,12 +1100,12 @@ describe('F6-2 S3 guarded apply engine', () => {
     expect(readFileSync(join(workspaceRoot, 'src.txt'))).toEqual(Buffer.from('wrong\n'));
   });
 
-  it('move: a destination already holding the exact postimage is unchanged', () => {
+  it('move: a destination already holding a file is renamed over (a move is a move)', () => {
     const expected = Buffer.from('moved content\n');
     storeProposedContent(app, expected, contentOptions());
     const operationId = seedOperation();
     writeFileSync(join(workspaceRoot, 'src.txt'), expected);
-    writeFileSync(join(workspaceRoot, 'dst.txt'), expected);
+    writeFileSync(join(workspaceRoot, 'dst.txt'), Buffer.from('pre-existing\n'));
     chmodSync(join(workspaceRoot, 'dst.txt'), 0o644);
     seedPath(operationId, 'dst.txt');
     recordApplyPlan(app, operationId, [
@@ -1103,12 +1120,15 @@ describe('F6-2 S3 guarded apply engine', () => {
     ]);
     const backend = new RecordingBackend();
     const result = applyOperation(app, operationId, { backend, contentOptions: contentOptions() });
+    // F4: no digest-only "unchanged" shortcut — the plan is a move, so the
+    // rename-over happens and the destination preimage is journaled.
     expect(result.paths).toEqual([
-      { relPath: 'dst.txt', state: 'unchanged', appliedDigest: sha256(expected) },
+      { relPath: 'dst.txt', state: 'completed', appliedDigest: sha256(expected) },
     ]);
-    expect(backend.calls).toEqual([]);
-    expect(existsSync(join(workspaceRoot, 'src.txt'))).toBe(true);
-    expect(pathRow(operationId, 'dst.txt').state).toBe('unchanged');
+    expect(backend.calls).toEqual(['move:src.txt->dst.txt']);
+    expect(existsSync(join(workspaceRoot, 'src.txt'))).toBe(false);
+    expect(readFileSync(join(workspaceRoot, 'dst.txt'))).toEqual(expected);
+    expect(pathRow(operationId, 'dst.txt').state).toBe('completed');
   });
 
   it('move: a backend failure before the rename propagates with the source intact', () => {
@@ -1526,7 +1546,9 @@ describe('F6-2 S3 guarded apply engine', () => {
     const result = applyOperation(app, operationId, { backend, contentOptions: contentOptions() });
     expect(result.paths[0].state).toBe('completed');
     expect(backend.calls).toEqual(['write:file.txt']);
-    expect(pathRow(operationId, 'file.txt').applied_mode).toBeNull();
+    // F1 (round 10): journals the observed post-mutation mode.
+    const st = lstatSync(join(workspaceRoot, 'file.txt'));
+    expect(pathRow(operationId, 'file.txt').applied_mode).toBe(st.mode & 0o7777);
     expect(readFileSync(join(workspaceRoot, 'file.txt'))).toEqual(updated);
   });
 

@@ -245,3 +245,92 @@ tests/integration/f6-2-fixture-matrix.test.ts` → 5 passed; full suite
   real IO-error injection deferred to F6-4 fault matrix); real-FIFO
   blocking proof remains POSIX-only (ADR 0014, informational per F6-1
   review).
+
+## Round-10 identity-safety remediation (review e432841b, 2026-12-18)
+
+Review e432841b-1b72-4f51-8bb0-07079a4ea63d returned REVIEW_FAILED at
+695546c9db852405605318a7a2b4326e8d96c9c8 with 4 P1 findings. All four
+are remediated below; migration 36 (`f6-apply-identity`) adds
+`operation_paths.applied_identity TEXT` + `preimage_mode INTEGER` and
+bumps app_meta schema_version to '36'.
+
+### Finding → remediation map
+
+- **F1 (ownership identity at the mutation boundary; apply.ts:1004-1010
+  old)**: completed rows now journal the OBSERVED post-mutation identity
+  (`applied_identity`: dev/ino/nlink/size/modeBits/modeExact/platform via
+  `identityRecord`). `parseAppliedIdentity` gates rollback: a missing,
+  unparsable or mismatching record fails closed (uncertain). The backend
+  seam carries identity-bound expectations (`expectedIdentity` /
+  `sourceIdentity` / `destIdentity`) and `assertMutationIdentity`
+  re-verifies dev/ino/nlink at the syscall boundary; ambiguous
+  replacements stay uncertain. Rollback `postimageVerified` now requires
+  digest + nlink===1 + dev/ino/nlink/modeBits agreement.
+- **F2 (delete/move preimage revalidation; apply.ts:584-623, 692-728
+  old)**: delete re-validates the recorded `before_identity` against live
+  state before removal (kind/digest/size/nlink/mode; absent-recorded but
+  appeared → refuse; concurrent edit → refuse). Move re-validates the
+  recorded destination preimage before rename-over (appeared / absent /
+  kind / digest / size / nlink / mode mismatches → refuse without
+  mutation). Edit re-checks the recorded preimage digest.
+- **F3 (exact preimage mode; apply.ts:967-983, 1040-1089 old)**: the
+  exact observed pre-mutation mode is journaled (`preimage_mode`) at
+  every mutation and destination-preimage capture. Rollback restores the
+  journaled mode and fails closed (uncertain) when it was never journaled
+  (legacy rows) — no more 0755/0644 guessing, no digest-only "restored".
+- **F4 (move unchanged-while-source-exists; apply.ts:704-719 old)**: the
+  'unchanged' shortcut is gone. A destination already holding the
+  postimage while the source exists is NOT a verified move: the engine
+  performs the real rename-over, capturing and journaling the destination
+  preimage first (stays reversible). Pinned by the rewritten
+  'rename-over' test in f6-2-apply.test.ts.
+
+### Test changes
+
+- NEW tests/integration/f6-2-identity-safety.test.ts — 15 tests: F1
+  (legacy no-identity → uncertain; tampered ino → uncertain; post-apply
+  hardlink divergence → uncertain; positive control restored; unit
+  assertMutationIdentity + parseAppliedIdentity), F2 (delete digest
+  mismatch / appeared-after-recording; edit concurrent digest; move dest
+  appeared / dest absent), F3 (edit+delete rollback fail closed without
+  preimage_mode; exact mode restore 0o755; delete recreation mode).
+- RecordingBackend / FixtureBackend / EnforcingBackend all enforce the
+  identity-bound expectations (single shared `assertMutationIdentity`).
+- Null-expectedMode tests updated: the journal now pins the OBSERVED
+  post-mutation mode (F1), not the planned value.
+- Migration pins bumped 35→36 in 7 test files plus count/array pins
+  (auth-migrations version array + toHaveLength(34→35); sqlite-driver
+  toHaveLength(35→36) ×2, skipped 35→36, backup/restore version array).
+- Windows lesson (pinned in test comments): `st.ino + 1 === st.ino` on
+  Windows (large file-index floats) — tamper tests use a DIFFERENT real
+  file's ino, never arithmetic.
+
+### Verification (2026-12-18, round 10)
+
+- F6-2 suites (identity-safety, apply, rollback, fixture-matrix,
+  migration): 102 passed.
+- auth-migrations + sqlite-driver: 50 passed.
+- Full suite `npm run test:coverage`: vitest green (vitest run --coverage
+  exited 0; ~2507 passed | 6 skipped).
+- `npx tsc --noEmit` exit 0; `npx eslint --max-warnings 0` clean on all
+  edited files (post --fix curly normalization in apply.ts).
+- Coverage gate: SAME 14 pre-existing upstream violations (tracked at
+  merge; none in F6-2 files; apply.ts ≥90% branches).
+
+### Dispositions (mailbox order)
+
+1. F1 ownership identity — RESOLVED: applied_identity journal +
+   assertMutationIdentity boundary enforcement + fail-closed rollback
+   gate (identity-safety F1 tests).
+2. F2 delete/move preimage revalidation — RESOLVED: revalidation blocks
+   refuse changed/appeared/absent originals before any mutation
+   (identity-safety F2 tests; backend.calls empty on refusal).
+3. F3 exact preimage mode — RESOLVED: preimage_mode journaled at every
+   mutation, restored exactly, fail-closed when absent (identity-safety
+   F3 tests).
+4. F4 move unchanged-while-source-exists — RESOLVED: shortcut removed;
+   real rename-over with journaled destination preimage (rewritten move
+   test + move F2 tests).
+
+Review round 11 requested at the remediation HEAD (request id in the
+mailbox journal); disposition carry-forward per protocol.

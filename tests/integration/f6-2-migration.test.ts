@@ -38,6 +38,8 @@ const F6_2_COLUMNS = [
   'applied_mode',
   'applied_at',
   'source_rel_path',
+  'applied_identity',
+  'preimage_mode',
 ] as const;
 
 /** The migration-34 CHECK vocabulary the F6-2 engine writes. */
@@ -65,11 +67,11 @@ function schemaVersion(app: AppDatabase): string | undefined {
   return rows[0]?.value;
 }
 
-describe('F6-2 migration 35 — guarded-apply journal extension', () => {
-  it('openDatabase applies migration 35 and records schema_version 35', () => {
+describe('F6-2 migrations 35–36 — guarded-apply journal extension', () => {
+  it('openDatabase applies migrations 35 and 36 and records schema_version 36', () => {
     const app = openDatabase({ path: ':memory:' });
     runMigrations(app, allMigrations);
-    expect(schemaVersion(app)).toBe('35');
+    expect(schemaVersion(app)).toBe('36');
   });
 
   it('operation_paths carries the F6-2 plan and checkpoint columns', () => {
@@ -96,7 +98,7 @@ describe('F6-2 migration 35 — guarded-apply journal extension', () => {
       .prepare(
         `SELECT operation_type, order_index, expected_postimage_digest, expected_mode,
                 preimage_digest, preimage_content_ref, applied_digest, applied_mode,
-                applied_at, source_rel_path
+                applied_at, source_rel_path, applied_identity, preimage_mode
          FROM operation_paths WHERE id = 1`,
       )
       .all() as Record<string, unknown>[];
@@ -152,7 +154,7 @@ describe('F6-2 migration 35 — guarded-apply journal extension', () => {
       const second = openDatabase({ path: dbPath });
       runMigrations(second, allMigrations);
       try {
-        expect(schemaVersion(second)).toBe('35');
+        expect(schemaVersion(second)).toBe('36');
         const rows = second
           .prepare(
             `SELECT state, operation_type, order_index, expected_postimage_digest, expected_mode

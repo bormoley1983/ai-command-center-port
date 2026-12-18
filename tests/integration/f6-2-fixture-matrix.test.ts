@@ -43,8 +43,10 @@ import {
 import { recordApplyPlan } from '../../src/server/workspace/operations.js';
 import {
   applyOperation,
+  assertMutationIdentity,
   type ApplyBackend,
   type MutationBoundaryHooks,
+  type MutationIdentity,
 } from '../../src/server/workspace/apply.js';
 import { WorkspaceError } from '../../src/server/workspace/errors.js';
 
@@ -73,6 +75,7 @@ class FixtureBackend implements ApplyBackend {
     relPath: string;
     content: Buffer;
     mode: number;
+    expectedIdentity: MutationIdentity | null;
     hooks: MutationBoundaryHooks;
   }): void {
     this.calls.push(`write:${input.relPath}`);
@@ -81,15 +84,22 @@ class FixtureBackend implements ApplyBackend {
       this.onFirstWrite?.();
     }
     input.hooks.beforeMutation?.({ relPath: input.relPath });
+    assertMutationIdentity(input.expectedIdentity, join(input.rootDir, input.relPath));
     mkdirSync(dirname(join(input.rootDir, input.relPath)), { recursive: true });
     writeFileSync(join(input.rootDir, input.relPath), input.content);
     chmodSync(join(input.rootDir, input.relPath), input.mode & 0o7777);
     input.hooks.afterMutation?.({ relPath: input.relPath });
   }
 
-  removeFile(input: { rootDir: string; relPath: string; hooks: MutationBoundaryHooks }): void {
+  removeFile(input: {
+    rootDir: string;
+    relPath: string;
+    expectedIdentity: MutationIdentity;
+    hooks: MutationBoundaryHooks;
+  }): void {
     this.calls.push(`remove:${input.relPath}`);
     input.hooks.beforeMutation?.({ relPath: input.relPath });
+    assertMutationIdentity(input.expectedIdentity, join(input.rootDir, input.relPath));
     rmSync(join(input.rootDir, input.relPath));
     input.hooks.afterMutation?.({ relPath: input.relPath });
   }
@@ -98,10 +108,14 @@ class FixtureBackend implements ApplyBackend {
     rootDir: string;
     fromRelPath: string;
     toRelPath: string;
+    sourceIdentity: MutationIdentity;
+    destIdentity: MutationIdentity | null;
     hooks: MutationBoundaryHooks;
   }): void {
     this.calls.push(`move:${input.fromRelPath}->${input.toRelPath}`);
     input.hooks.beforeMutation?.({ relPath: input.toRelPath });
+    assertMutationIdentity(input.sourceIdentity, join(input.rootDir, input.fromRelPath));
+    assertMutationIdentity(input.destIdentity, join(input.rootDir, input.toRelPath));
     mkdirSync(dirname(join(input.rootDir, input.toRelPath)), { recursive: true });
     renameSync(join(input.rootDir, input.fromRelPath), join(input.rootDir, input.toRelPath));
     input.hooks.afterMutation?.({ relPath: input.toRelPath });
@@ -211,7 +225,9 @@ describe.skipIf(!gitAvailable())('F6-2 S5 Git fixture matrix', () => {
     seedPath(operationId, 'f6-new.txt');
     seedPath(operationId, 'src/lib/core.txt', identityOf(coreAbs));
     seedPath(operationId, 'docs/overview.txt');
-    seedPath(operationId, 'f6-dst.txt', identityOf(moveSrcAbs));
+    // The proposal records the destination's preimage as ABSENT (a move
+    // target); the engine re-validates that record against live state (F2).
+    seedPath(operationId, 'f6-dst.txt', JSON.stringify({ kind: 'absent', moveTo: 'f6-src.txt' }));
     recordApplyPlan(app, operationId, [
       {
         relPath: 'f6-new.txt',

@@ -69,7 +69,7 @@ describe('auth migration (version 2)', () => {
     const result = runMigrations(app, allMigrations);
     expect(result.applied.map((m) => m.version)).toEqual([
       1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26,
-      27, 28, 29, 30, 31, 32, 33, 34, 35,
+      27, 28, 29, 30, 31, 32, 33, 34, 35, 36,
     ]);
 
     expect(tableColumns('accounts')).toEqual(['id', 'username', 'created_at']);
@@ -115,7 +115,7 @@ describe('auth migration (version 2)', () => {
     const meta = app
       .statement<{ value: string }>("SELECT value FROM app_meta WHERE key = 'schema_version'")
       .get()!;
-    expect(meta.value).toBe('35');
+    expect(meta.value).toBe('36');
   });
 
   it('upgrades a version-1 database cleanly, preserving existing data', () => {
@@ -143,10 +143,11 @@ describe('auth migration (version 2)', () => {
     // G1/G2 review-dispatch-recovery migration, the F5-3 slice-3
     // review round-3 H1/H2 review-dispatch-bridge-intent migration and
     // the F5 remediation slice-3 provider-retry-config migration (v33)
-    // the F6-1 durable apply-intent migration (v34, ADR 0013) and the
-    // F6-2 guarded-apply journal migration (v35, ADR 0014) are all
+    // the F6-1 durable apply-intent migration (v34, ADR 0013), the
+    // F6-2 guarded-apply journal migration (v35, ADR 0014) and the F6-2
+    // identity-safety journal extension (v36, review e432841b) are all
     // pending on a version-1 database and apply in version order.
-    expect(result.applied).toHaveLength(34);
+    expect(result.applied).toHaveLength(35);
     expect(result.applied[0]!.version).toBe(2);
     expect(result.applied[1]!.version).toBe(3);
     expect(result.applied[2]!.version).toBe(4);
@@ -191,7 +192,7 @@ describe('auth migration (version 2)', () => {
     const meta = app
       .statement<{ value: string }>("SELECT value FROM app_meta WHERE key = 'schema_version'")
       .get()!;
-    expect(meta.value).toBe('35');
+    expect(meta.value).toBe('36');
 
     // The new tables are usable on the upgraded database.
     const accountId = insertAccount('owner');

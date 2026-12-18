@@ -775,6 +775,10 @@ export interface OperationPlanRecord extends OperationPathRecord {
   appliedDigest: string | null;
   appliedMode: number | null;
   appliedAt: string | null;
+  /** Round-10 (migration 36): observed post-mutation target identity (JSON). */
+  appliedIdentity: string | null;
+  /** Round-10 (migration 36): observed pre-mutation mode bits. */
+  preimageMode: number | null;
 }
 
 interface OperationPlanRow extends OperationPathRow {
@@ -788,13 +792,16 @@ interface OperationPlanRow extends OperationPathRow {
   appliedDigest: string | null;
   appliedMode: number | null;
   appliedAt: string | null;
+  appliedIdentity: string | null;
+  preimageMode: number | null;
 }
 
 const PLAN_COLUMNS = `${PATH_COLUMNS}, operation_type AS operationType, order_index AS orderIndex,
   expected_postimage_digest AS expectedPostimageDigest, expected_mode AS expectedMode,
   source_rel_path AS sourceRelPath, preimage_digest AS preimageDigest,
   preimage_content_ref AS preimageContentRef, applied_digest AS appliedDigest,
-  applied_mode AS appliedMode, applied_at AS appliedAt`;
+  applied_mode AS appliedMode, applied_at AS appliedAt,
+  applied_identity AS appliedIdentity, preimage_mode AS preimageMode`;
 
 function toPlan(row: OperationPlanRow): OperationPlanRecord {
   return {
@@ -809,6 +816,8 @@ function toPlan(row: OperationPlanRow): OperationPlanRecord {
     appliedDigest: row.appliedDigest,
     appliedMode: row.appliedMode,
     appliedAt: row.appliedAt,
+    appliedIdentity: row.appliedIdentity,
+    preimageMode: row.preimageMode,
   };
 }
 
@@ -898,6 +907,8 @@ export function checkpointOperationPath(
     appliedDigest?: string | null;
     appliedMode?: number | null;
     appliedAt?: string | null;
+    appliedIdentity?: string | null;
+    preimageMode?: number | null;
   },
 ): void {
   const assignments: string[] = [];
@@ -925,6 +936,14 @@ export function checkpointOperationPath(
   if (patch.appliedAt !== undefined) {
     assignments.push('applied_at = ?');
     params.push(patch.appliedAt);
+  }
+  if (patch.appliedIdentity !== undefined) {
+    assignments.push('applied_identity = ?');
+    params.push(patch.appliedIdentity);
+  }
+  if (patch.preimageMode !== undefined) {
+    assignments.push('preimage_mode = ?');
+    params.push(patch.preimageMode);
   }
   if (assignments.length === 0) {
     return;

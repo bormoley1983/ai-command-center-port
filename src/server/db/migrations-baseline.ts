@@ -37,6 +37,7 @@ import { retentionContentClaimsMigration } from './migrations-retention-content-
 import { workerHandoffsMigration } from './migrations-worker-handoffs.js';
 import { workerHandoffRemediationMigration } from './migrations-worker-handoff-remediation.js';
 import { providerRetryConfigMigration } from './migrations-retry-config.js';
+import { f6ApplyIdentityMigration } from './migrations-f6-apply-identity.js';
 import { f6ApplyMigration } from './migrations-f6-apply.js';
 import { f6IntentMigration } from './migrations-f6-intent.js';
 import { reviewDispatchRecoveryMigration } from './migrations-review-dispatch-recovery.js';
@@ -97,4 +98,5 @@ export const allMigrations: readonly Migration[] = [
   providerRetryConfigMigration,
   f6IntentMigration,
   f6ApplyMigration,
+  f6ApplyIdentityMigration,
 ];

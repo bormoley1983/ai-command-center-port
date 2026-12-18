@@ -45,9 +45,11 @@ import {
 import { recordApplyPlan } from '../../src/server/workspace/operations.js';
 import {
   applyOperation,
+  assertMutationIdentity,
   rollbackOperation,
   type ApplyBackend,
   type MutationBoundaryHooks,
+  type MutationIdentity,
 } from '../../src/server/workspace/apply.js';
 import { WorkspaceError } from '../../src/server/workspace/errors.js';
 
@@ -76,6 +78,7 @@ class RecordingBackend implements ApplyBackend {
     relPath: string;
     content: Buffer;
     mode: number;
+    expectedIdentity: MutationIdentity | null;
     hooks: MutationBoundaryHooks;
   }): void {
     this.calls.push(`write:${input.relPath}`);
@@ -89,6 +92,7 @@ class RecordingBackend implements ApplyBackend {
     if (this.failAt === 'beforeMutation') {
       throw new Error('injected beforeMutation failure');
     }
+    assertMutationIdentity(input.expectedIdentity, this.abs(input.rootDir, input.relPath));
     const bytes =
       this.garbageRelPath === input.relPath
         ? Buffer.from('garbage\n')
@@ -109,7 +113,12 @@ class RecordingBackend implements ApplyBackend {
     }
   }
 
-  removeFile(input: { rootDir: string; relPath: string; hooks: MutationBoundaryHooks }): void {
+  removeFile(input: {
+    rootDir: string;
+    relPath: string;
+    expectedIdentity: MutationIdentity;
+    hooks: MutationBoundaryHooks;
+  }): void {
     this.calls.push(`remove:${input.relPath}`);
     if (this.noOp) {
       return;
@@ -121,6 +130,7 @@ class RecordingBackend implements ApplyBackend {
     if (this.failAt === 'beforeMutation') {
       throw new Error('injected beforeMutation failure');
     }
+    assertMutationIdentity(input.expectedIdentity, this.abs(input.rootDir, input.relPath));
     rmSync(this.abs(input.rootDir, input.relPath));
     input.hooks.afterMutation?.({ relPath: input.relPath });
     if (this.failAt === 'afterMutation') {
@@ -132,6 +142,8 @@ class RecordingBackend implements ApplyBackend {
     rootDir: string;
     fromRelPath: string;
     toRelPath: string;
+    sourceIdentity: MutationIdentity;
+    destIdentity: MutationIdentity | null;
     hooks: MutationBoundaryHooks;
   }): void {
     this.calls.push(`move:${input.fromRelPath}->${input.toRelPath}`);
@@ -145,6 +157,8 @@ class RecordingBackend implements ApplyBackend {
     if (this.failAt === 'beforeMutation') {
       throw new Error('injected beforeMutation failure');
     }
+    assertMutationIdentity(input.sourceIdentity, this.abs(input.rootDir, input.fromRelPath));
+    assertMutationIdentity(input.destIdentity, this.abs(input.rootDir, input.toRelPath));
     renameSync(
       this.abs(input.rootDir, input.fromRelPath),
       this.abs(input.rootDir, input.toRelPath),
@@ -660,12 +674,26 @@ describe('F6-2 S4 rollback engine', () => {
         expectedMode: 0o100644,
       },
     ]);
+    const st = lstatSync(join(workspaceRoot, 'new.txt'));
     app
       .prepare(
-        `UPDATE operation_paths SET state = 'completed', applied_digest = ?, applied_at = '2026-01-01T00:00:00.000Z'
+        `UPDATE operation_paths SET state = 'completed', applied_digest = ?, applied_at = '2026-01-01T00:00:00.000Z', applied_identity = ?
                 WHERE operation_id = ? AND rel_path = ?`,
       )
-      .run(sha256(expected), operationId, 'new.txt');
+      .run(
+        sha256(expected),
+        JSON.stringify({
+          dev: st.dev,
+          ino: st.ino,
+          nlink: st.nlink,
+          size: st.size,
+          modeBits: st.mode & 0o7777,
+          modeExact: false,
+          platform: process.platform,
+        }),
+        operationId,
+        'new.txt',
+      );
 
     const backend = new RecordingBackend();
     const result = rollbackOperation(app, operationId, {
@@ -685,15 +713,44 @@ describe('F6-2 S4 rollback engine', () => {
     appliedDigest: string | null,
     preimageDigest: string | null,
     preimageContentRef: string | null,
+    preimageMode: number | null = 0o644,
   ): void {
+    // F1: the applied identity gates rollback verification; journal the live
+    // observed identity of the postimage (null when the target is absent).
+    let appliedIdentity: string | null = null;
+    try {
+      const st = lstatSync(join(workspaceRoot, relPath));
+      if (st.isFile()) {
+        appliedIdentity = JSON.stringify({
+          dev: st.dev,
+          ino: st.ino,
+          nlink: st.nlink,
+          size: st.size,
+          modeBits: st.mode & 0o7777,
+          modeExact: false,
+          platform: process.platform,
+        });
+      }
+    } catch {
+      // absent target: nothing to journal
+    }
     app
       .prepare(
         `UPDATE operation_paths
-            SET state = 'completed', applied_digest = ?, applied_mode = ?, applied_at = '2026-01-01T00:00:00.000Z',
-                preimage_digest = ?, preimage_content_ref = ?
+            SET state = 'completed', applied_digest = ?, applied_mode = ?, applied_identity = ?,
+                preimage_digest = ?, preimage_content_ref = ?, preimage_mode = ?
           WHERE operation_id = ? AND rel_path = ?`,
       )
-      .run(appliedDigest, 0o644, preimageDigest, preimageContentRef, operationId, relPath);
+      .run(
+        appliedDigest,
+        0o644,
+        appliedIdentity,
+        preimageDigest,
+        preimageContentRef,
+        preimageMode,
+        operationId,
+        relPath,
+      );
   }
 
   it('edit rollback restores the exact preimage bytes (content-ref and digest-only staging)', () => {
@@ -994,11 +1051,14 @@ describe('F6-2 S4 rollback engine', () => {
         expectedMode: 0o100644,
       },
     ]);
+    // The created files exist BEFORE journaling so the completed rows carry
+    // the observed applied_identity (F1 gate). already-gone.txt stays absent
+    // (crash-orphan retry: applied_identity NULL, restored via the absent path).
+    writeFileSync(join(workspaceRoot, 'residual.txt'), expected);
+    writeFileSync(join(workspaceRoot, 'null-order.txt'), expected);
     completeRow(operationId, 'already-gone.txt', sha256(expected), null, null);
     completeRow(operationId, 'residual.txt', sha256(expected), null, null);
     completeRow(operationId, 'null-order.txt', sha256(expected), null, null);
-    writeFileSync(join(workspaceRoot, 'residual.txt'), expected);
-    writeFileSync(join(workspaceRoot, 'null-order.txt'), expected);
     app
       .prepare(
         'UPDATE operation_paths SET order_index = NULL WHERE operation_id = ? AND rel_path = ?',

@@ -1,0 +1,662 @@
+/**
+ * F6-2 review remediation (round 10; review e432841b) — identity-safety pins.
+ *
+ * Pins the four remediation findings:
+ * F1 applied_identity gates rollback verification: a completed row without
+ *    a usable applied identity (legacy) or with a diverged live identity
+ *    refuses to roll back (uncertain) instead of trusting the digest alone;
+ * F2 proposal-time records (before_identity) are re-validated against live
+ *    state before any mutation: concurrent edits, appearances and kind
+ *    changes refuse without mutation;
+ * F3 the exact pre-mutation mode is journaled (preimage_mode) and rollback
+ *    fails closed when it was never journaled;
+ * F4 move-over is a real rename (pinned in f6-2-apply.test.ts).
+ *
+ * Real temporary filesystems; the journal is the real migrations stack.
+ */
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import {
+  chmodSync,
+  existsSync,
+  linkSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { randomUUID, createHash } from 'node:crypto';
+import type { AppDatabase } from '../../src/server/db/database.js';
+import { openDatabase } from '../../src/server/db/database.js';
+import { runMigrations } from '../../src/server/db/migrations.js';
+import { allMigrations } from '../../src/server/db/migrations-baseline.js';
+import {
+  storeProposedContent,
+  type ContentStoreOptions,
+} from '../../src/server/workspace/content-store.js';
+import { recordApplyPlan } from '../../src/server/workspace/operations.js';
+import {
+  applyOperation,
+  assertMutationIdentity,
+  modeSignalIsPlatformExact,
+  parseAppliedIdentity,
+  rollbackOperation,
+  type ApplyBackend,
+  type MutationBoundaryHooks,
+  type MutationIdentity,
+} from '../../src/server/workspace/apply.js';
+import { WorkspaceError } from '../../src/server/workspace/errors.js';
+
+function sha256(bytes: Buffer | string): string {
+  return createHash('sha256').update(bytes).digest('hex');
+}
+
+/** Minimal enforcing backend (mirrors the production F1 contract). */
+class EnforcingBackend implements ApplyBackend {
+  readonly id = 'enforcing-test-backend';
+  readonly calls: string[] = [];
+
+  private abs(rootDir: string, relPath: string): string {
+    return join(rootDir, relPath);
+  }
+
+  writeFile(input: {
+    rootDir: string;
+    relPath: string;
+    content: Buffer;
+    mode: number;
+    expectedIdentity: MutationIdentity | null;
+    hooks: MutationBoundaryHooks;
+  }): void {
+    this.calls.push(`write:${input.relPath}`);
+    input.hooks.beforeMutation?.({ relPath: input.relPath });
+    assertMutationIdentity(input.expectedIdentity, this.abs(input.rootDir, input.relPath));
+    writeFileSync(this.abs(input.rootDir, input.relPath), input.content);
+    chmodSync(this.abs(input.rootDir, input.relPath), input.mode & 0o7777);
+    input.hooks.afterMutation?.({ relPath: input.relPath });
+  }
+
+  removeFile(input: {
+    rootDir: string;
+    relPath: string;
+    expectedIdentity: MutationIdentity;
+    hooks: MutationBoundaryHooks;
+  }): void {
+    this.calls.push(`remove:${input.relPath}`);
+    input.hooks.beforeMutation?.({ relPath: input.relPath });
+    assertMutationIdentity(input.expectedIdentity, this.abs(input.rootDir, input.relPath));
+    rmSync(this.abs(input.rootDir, input.relPath));
+  }
+
+  moveFile(input: {
+    rootDir: string;
+    fromRelPath: string;
+    toRelPath: string;
+    sourceIdentity: MutationIdentity;
+    destIdentity: MutationIdentity | null;
+    hooks: MutationBoundaryHooks;
+  }): void {
+    this.calls.push(`move:${input.fromRelPath}->${input.toRelPath}`);
+    input.hooks.beforeMutation?.({ relPath: input.toRelPath });
+    assertMutationIdentity(input.sourceIdentity, this.abs(input.rootDir, input.fromRelPath));
+    assertMutationIdentity(input.destIdentity, this.abs(input.rootDir, input.toRelPath));
+    renameSync(
+      this.abs(input.rootDir, input.fromRelPath),
+      this.abs(input.rootDir, input.toRelPath),
+    );
+    input.hooks.afterMutation?.({ relPath: input.toRelPath });
+  }
+}
+
+describe('F6-2 identity safety (review round 10)', () => {
+  let app: AppDatabase;
+  let sandboxRoot: string;
+  let workspaceRoot: string;
+  let privateDataDir: string;
+  let projectId: number;
+
+  const contentOptions = (): ContentStoreOptions => ({ privateDataDir });
+
+  function seedProject(): void {
+    app
+      .prepare(
+        `INSERT INTO projects (alias, root_path, git_detected, registered_at, revision)
+         VALUES (?, ?, 0, '2026-01-01T00:00:00.000Z', 1)`,
+      )
+      .run('test-project', workspaceRoot);
+    const row = app.prepare('SELECT last_insert_rowid() AS id').get() as { id: number };
+    projectId = row.id;
+  }
+
+  function seedOperation(status = 'intent'): string {
+    const id = randomUUID();
+    app
+      .prepare(
+        `INSERT INTO operations (id, kind, run_id, project_id, status, intent_at)
+         VALUES (?, 'file_apply', 1, ?, ?, '2026-01-01T00:00:00.000Z')`,
+      )
+      .run(id, projectId, status);
+    return id;
+  }
+
+  function seedPath(
+    operationId: string,
+    relPath: string,
+    beforeIdentity: string | null = null,
+  ): void {
+    app
+      .prepare(
+        `INSERT INTO operation_paths (operation_id, rel_path, before_identity, after_identity, state)
+         VALUES (?, ?, ?, NULL, 'pending')`,
+      )
+      .run(operationId, relPath, beforeIdentity);
+  }
+
+  function pathRow(operationId: string, relPath: string): Record<string, unknown> {
+    return app
+      .prepare('SELECT * FROM operation_paths WHERE operation_id = ? AND rel_path = ?')
+      .get(operationId, relPath) as Record<string, unknown>;
+  }
+
+  /** The live observed identity record of a workspace target (F1 shape). */
+  function liveIdentity(relPath: string): string | null {
+    try {
+      const st = lstatSync(join(workspaceRoot, relPath));
+      if (!st.isFile()) {
+        return null;
+      }
+      return JSON.stringify({
+        dev: st.dev,
+        ino: st.ino,
+        nlink: st.nlink,
+        size: st.size,
+        modeBits: st.mode & 0o7777,
+        modeExact: false,
+        platform: process.platform,
+      });
+    } catch {
+      return null;
+    }
+  }
+
+  /** Journal an apply-completed row directly (standalone rollback seeds). */
+  function completeRow(
+    operationId: string,
+    relPath: string,
+    appliedDigest: string | null,
+    preimageDigest: string | null,
+    preimageContentRef: string | null,
+    preimageMode: number | null = 0o644,
+    appliedIdentity: string | null = liveIdentity(relPath),
+  ): void {
+    app
+      .prepare(
+        `UPDATE operation_paths
+            SET state = 'completed', applied_digest = ?, applied_mode = ?, applied_identity = ?,
+                preimage_digest = ?, preimage_content_ref = ?, preimage_mode = ?
+          WHERE operation_id = ? AND rel_path = ?`,
+      )
+      .run(
+        appliedDigest,
+        0o644,
+        appliedIdentity,
+        preimageDigest,
+        preimageContentRef,
+        preimageMode,
+        operationId,
+        relPath,
+      );
+  }
+
+  beforeEach(() => {
+    app = openDatabase({ path: ':memory:' });
+    runMigrations(app, allMigrations);
+    app.exec('PRAGMA foreign_keys = OFF');
+    sandboxRoot = realpathSync(mkdtempSync(join(tmpdir(), 'f6-2-identity-')));
+    workspaceRoot = join(sandboxRoot, 'workspace');
+    mkdirSync(workspaceRoot, { recursive: true });
+    privateDataDir = join(sandboxRoot, 'private');
+    mkdirSync(privateDataDir, { recursive: true });
+    seedProject();
+  });
+
+  afterEach(() => {
+    app.close();
+    rmSync(sandboxRoot, { recursive: true, force: true });
+  });
+
+  // ── F1: applied_identity gates rollback verification ────────────────────
+
+  it('rollback refuses a completed row without applied_identity (legacy) as uncertain', () => {
+    const expected = Buffer.from('created\n');
+    storeProposedContent(app, expected, contentOptions());
+    const operationId = seedOperation('recovery_required');
+    writeFileSync(join(workspaceRoot, 'new.txt'), expected);
+    seedPath(operationId, 'new.txt');
+    recordApplyPlan(app, operationId, [
+      {
+        relPath: 'new.txt',
+        operationType: 'create',
+        orderIndex: 0,
+        expectedPostimageDigest: sha256(expected),
+        expectedMode: 0o100644,
+      },
+    ]);
+    completeRow(operationId, 'new.txt', sha256(expected), null, null, 0o644, null);
+
+    const result = rollbackOperation(app, operationId, {
+      backend: new EnforcingBackend(),
+      contentOptions: contentOptions(),
+    });
+    expect(result.paths).toEqual([{ relPath: 'new.txt', rollbackState: 'uncertain' }]);
+    expect(pathRow(operationId, 'new.txt').state).toBe('uncertain');
+    // The target is untouched: a digest-only match is no longer trusted.
+    expect(readFileSync(join(workspaceRoot, 'new.txt'))).toEqual(expected);
+  });
+
+  it('rollback refuses a tampered applied_identity (wrong ino) as uncertain', () => {
+    const expected = Buffer.from('created\n');
+    storeProposedContent(app, expected, contentOptions());
+    const operationId = seedOperation('recovery_required');
+    writeFileSync(join(workspaceRoot, 'new.txt'), expected);
+    seedPath(operationId, 'new.txt');
+    recordApplyPlan(app, operationId, [
+      {
+        relPath: 'new.txt',
+        operationType: 'create',
+        orderIndex: 0,
+        expectedPostimageDigest: sha256(expected),
+        expectedMode: 0o100644,
+      },
+    ]);
+    // Windows ino values are large file-index floats where `ino + 1 === ino`,
+    // so tamper with a DIFFERENT real file's ino — never with arithmetic.
+    const decoy = join(workspaceRoot, 'decoy.txt');
+    writeFileSync(decoy, 'decoy\n');
+    const live = JSON.parse(liveIdentity('new.txt') ?? '{}') as Record<string, unknown>;
+    const tampered = JSON.stringify({ ...live, ino: lstatSync(decoy).ino });
+    completeRow(operationId, 'new.txt', sha256(expected), null, null, 0o644, tampered);
+
+    const result = rollbackOperation(app, operationId, {
+      backend: new EnforcingBackend(),
+      contentOptions: contentOptions(),
+    });
+    expect(result.paths).toEqual([{ relPath: 'new.txt', rollbackState: 'uncertain' }]);
+    expect(readFileSync(join(workspaceRoot, 'new.txt'))).toEqual(expected);
+  });
+
+  it('rollback refuses when the target gained a second link after apply (nlink divergence)', () => {
+    const original = Buffer.from('original\n');
+    const updated = Buffer.from('updated\n');
+    storeProposedContent(app, updated, contentOptions());
+    storeProposedContent(app, original, contentOptions());
+    const operationId = seedOperation('recovery_required');
+    writeFileSync(join(workspaceRoot, 'file.txt'), updated);
+    seedPath(operationId, 'file.txt');
+    recordApplyPlan(app, operationId, [
+      {
+        relPath: 'file.txt',
+        operationType: 'edit',
+        orderIndex: 0,
+        expectedPostimageDigest: sha256(updated),
+        expectedMode: 0o100644,
+      },
+    ]);
+    completeRow(operationId, 'file.txt', sha256(updated), sha256(original), sha256(original));
+    linkSync(join(workspaceRoot, 'file.txt'), join(workspaceRoot, 'file.link'));
+
+    const result = rollbackOperation(app, operationId, {
+      backend: new EnforcingBackend(),
+      contentOptions: contentOptions(),
+    });
+    expect(result.paths).toEqual([{ relPath: 'file.txt', rollbackState: 'uncertain' }]);
+    expect(readFileSync(join(workspaceRoot, 'file.txt'))).toEqual(updated);
+    rmSync(join(workspaceRoot, 'file.link'));
+  });
+
+  it('rollback with the journaled applied_identity restores the exact bytes (positive control)', () => {
+    const original = Buffer.from('original\n');
+    const updated = Buffer.from('updated\n');
+    storeProposedContent(app, updated, contentOptions());
+    storeProposedContent(app, original, contentOptions());
+    const operationId = seedOperation('recovery_required');
+    writeFileSync(join(workspaceRoot, 'file.txt'), updated);
+    seedPath(operationId, 'file.txt');
+    recordApplyPlan(app, operationId, [
+      {
+        relPath: 'file.txt',
+        operationType: 'edit',
+        orderIndex: 0,
+        expectedPostimageDigest: sha256(updated),
+        expectedMode: 0o100644,
+      },
+    ]);
+    completeRow(operationId, 'file.txt', sha256(updated), sha256(original), sha256(original));
+
+    const result = rollbackOperation(app, operationId, {
+      backend: new EnforcingBackend(),
+      contentOptions: contentOptions(),
+    });
+    expect(result.paths).toEqual([{ relPath: 'file.txt', rollbackState: 'restored' }]);
+    expect(readFileSync(join(workspaceRoot, 'file.txt'))).toEqual(original);
+  });
+
+  it('assertMutationIdentity enforces absence and identity (unit)', () => {
+    const p = join(workspaceRoot, 'unit.txt');
+    writeFileSync(p, 'x');
+    const st = lstatSync(p);
+    const identity = { dev: st.dev, ino: st.ino, nlink: st.nlink };
+    expect(() => assertMutationIdentity(identity, p)).not.toThrow();
+    expect(() => assertMutationIdentity(null, p)).toThrow(/must be absent/);
+    // A different file's captured identity must be refused (Windows ino is a
+    // large float where `ino + 1 === ino` — never rely on arithmetic).
+    const other = join(workspaceRoot, 'unit2.txt');
+    writeFileSync(other, 'y');
+    expect(() => assertMutationIdentity(identity, other)).toThrow(/dev\/ino\/nlink changed/);
+    expect(() => assertMutationIdentity({ ...identity, nlink: st.nlink + 1 }, p)).toThrow(
+      /nlink changed/,
+    );
+    expect(() => assertMutationIdentity(identity, join(workspaceRoot, 'missing.txt'))).toThrow(
+      /is absent/,
+    );
+  });
+
+  it('parseAppliedIdentity round-trips the record shape and refuses garbage', () => {
+    const good = JSON.stringify({
+      dev: 1,
+      ino: 2,
+      nlink: 1,
+      size: 3,
+      modeBits: 0o644,
+      modeExact: false,
+      platform: 'linux',
+    });
+    const parsed = parseAppliedIdentity(good);
+    expect(parsed).toMatchObject({ dev: 1, ino: 2, nlink: 1, size: 3, modeBits: 0o644 });
+    expect(parseAppliedIdentity(null)).toBeNull();
+    expect(parseAppliedIdentity('not-json')).toBeNull();
+    expect(parseAppliedIdentity(JSON.stringify({ dev: 'x' }))).toBeNull();
+  });
+
+  // ── F2: proposal records re-validated against live state ────────────────
+
+  it('delete refuses when the live target digest differs from the recorded preimage identity', () => {
+    const original = Buffer.from('original\n');
+    const concurrent = Buffer.from('concurrent edit\n');
+    const operationId = seedOperation();
+    writeFileSync(join(workspaceRoot, 'doomed.txt'), original);
+    const st = lstatSync(join(workspaceRoot, 'doomed.txt'));
+    seedPath(
+      operationId,
+      'doomed.txt',
+      JSON.stringify({
+        kind: 'file',
+        digest: sha256(original),
+        size: original.length,
+        nlink: st.nlink,
+        mode: st.mode,
+      }),
+    );
+    recordApplyPlan(app, operationId, [
+      {
+        relPath: 'doomed.txt',
+        operationType: 'delete',
+        orderIndex: 0,
+        expectedPostimageDigest: sha256('absent-marker'),
+      },
+    ]);
+    // Concurrent edit between proposal and apply.
+    writeFileSync(join(workspaceRoot, 'doomed.txt'), concurrent);
+
+    const backend = new EnforcingBackend();
+    expect(() =>
+      applyOperation(app, operationId, { backend, contentOptions: contentOptions() }),
+    ).toThrowError(/differs from the recorded preimage identity/);
+    expect(backend.calls).toEqual([]);
+    expect(readFileSync(join(workspaceRoot, 'doomed.txt'))).toEqual(concurrent);
+  });
+
+  it('delete refuses when the recorded preimage is absent but the target appeared', () => {
+    const operationId = seedOperation();
+    writeFileSync(join(workspaceRoot, 'appeared.txt'), Buffer.from('x\n'));
+    seedPath(operationId, 'appeared.txt', JSON.stringify({ kind: 'absent' }));
+    recordApplyPlan(app, operationId, [
+      {
+        relPath: 'appeared.txt',
+        operationType: 'delete',
+        orderIndex: 0,
+        expectedPostimageDigest: sha256('absent-marker'),
+      },
+    ]);
+
+    const backend = new EnforcingBackend();
+    expect(() =>
+      applyOperation(app, operationId, { backend, contentOptions: contentOptions() }),
+    ).toThrowError(/appeared after the plan was recorded/);
+    expect(backend.calls).toEqual([]);
+    expect(existsSync(join(workspaceRoot, 'appeared.txt'))).toBe(true);
+  });
+
+  it('edit refuses when the recorded preimage digest no longer matches (concurrent edit)', () => {
+    const original = Buffer.from('original\n');
+    const concurrent = Buffer.from('concurrent\n');
+    const updated = Buffer.from('updated\n');
+    storeProposedContent(app, updated, contentOptions());
+    const operationId = seedOperation();
+    writeFileSync(join(workspaceRoot, 'file.txt'), original);
+    const st = lstatSync(join(workspaceRoot, 'file.txt'));
+    seedPath(
+      operationId,
+      'file.txt',
+      JSON.stringify({
+        kind: 'file',
+        digest: sha256(original),
+        size: original.length,
+        nlink: st.nlink,
+        mode: st.mode,
+      }),
+    );
+    recordApplyPlan(app, operationId, [
+      {
+        relPath: 'file.txt',
+        operationType: 'edit',
+        orderIndex: 0,
+        expectedPostimageDigest: sha256(updated),
+        expectedMode: 0o100644,
+      },
+    ]);
+    writeFileSync(join(workspaceRoot, 'file.txt'), concurrent);
+
+    const backend = new EnforcingBackend();
+    expect(() =>
+      applyOperation(app, operationId, { backend, contentOptions: contentOptions() }),
+    ).toThrowError(WorkspaceError);
+    expect(backend.calls).toEqual([]);
+    expect(readFileSync(join(workspaceRoot, 'file.txt'))).toEqual(concurrent);
+  });
+
+  it('move refuses when the recorded destination is absent but the destination appeared', () => {
+    const expected = Buffer.from('moved\n');
+    storeProposedContent(app, expected, contentOptions());
+    const operationId = seedOperation();
+    writeFileSync(join(workspaceRoot, 'src.txt'), expected);
+    writeFileSync(join(workspaceRoot, 'dst.txt'), Buffer.from('occupied\n'));
+    seedPath(operationId, 'dst.txt', JSON.stringify({ kind: 'absent', moveTo: 'src.txt' }));
+    recordApplyPlan(app, operationId, [
+      {
+        relPath: 'dst.txt',
+        operationType: 'move',
+        orderIndex: 0,
+        expectedPostimageDigest: sha256(expected),
+        expectedMode: 0o100644,
+        sourceRelPath: 'src.txt',
+      },
+    ]);
+
+    const backend = new EnforcingBackend();
+    expect(() =>
+      applyOperation(app, operationId, { backend, contentOptions: contentOptions() }),
+    ).toThrowError(/destination appeared after the plan was recorded/);
+    expect(backend.calls).toEqual([]);
+    expect(readFileSync(join(workspaceRoot, 'dst.txt'))).toEqual(Buffer.from('occupied\n'));
+    expect(existsSync(join(workspaceRoot, 'src.txt'))).toBe(true);
+  });
+
+  it('move refuses when the recorded destination file cannot be verified (destination absent)', () => {
+    const expected = Buffer.from('moved\n');
+    storeProposedContent(app, expected, contentOptions());
+    const operationId = seedOperation();
+    writeFileSync(join(workspaceRoot, 'src.txt'), expected);
+    seedPath(
+      operationId,
+      'dst.txt',
+      JSON.stringify({ kind: 'file', digest: sha256('ghost\n'), size: 6, nlink: 1 }),
+    );
+    recordApplyPlan(app, operationId, [
+      {
+        relPath: 'dst.txt',
+        operationType: 'move',
+        orderIndex: 0,
+        expectedPostimageDigest: sha256(expected),
+        expectedMode: 0o100644,
+        sourceRelPath: 'src.txt',
+      },
+    ]);
+
+    const backend = new EnforcingBackend();
+    expect(() =>
+      applyOperation(app, operationId, { backend, contentOptions: contentOptions() }),
+    ).toThrowError(/destination is absent/);
+    expect(backend.calls).toEqual([]);
+    expect(readFileSync(join(workspaceRoot, 'src.txt'))).toEqual(expected);
+  });
+
+  // ── F3: exact preimage mode journaled; fail-closed without it ───────────
+
+  it('edit rollback fails closed when the preimage mode was never journaled', () => {
+    const original = Buffer.from('original\n');
+    const updated = Buffer.from('updated\n');
+    storeProposedContent(app, updated, contentOptions());
+    storeProposedContent(app, original, contentOptions());
+    const operationId = seedOperation('recovery_required');
+    writeFileSync(join(workspaceRoot, 'file.txt'), updated);
+    seedPath(operationId, 'file.txt');
+    recordApplyPlan(app, operationId, [
+      {
+        relPath: 'file.txt',
+        operationType: 'edit',
+        orderIndex: 0,
+        expectedPostimageDigest: sha256(updated),
+        expectedMode: 0o100644,
+      },
+    ]);
+    // Legacy completed row: preimage facts journaled, mode never journaled.
+    completeRow(operationId, 'file.txt', sha256(updated), sha256(original), sha256(original), null);
+
+    const result = rollbackOperation(app, operationId, {
+      backend: new EnforcingBackend(),
+      contentOptions: contentOptions(),
+    });
+    expect(result.paths).toEqual([{ relPath: 'file.txt', rollbackState: 'uncertain' }]);
+    expect(readFileSync(join(workspaceRoot, 'file.txt'))).toEqual(updated);
+  });
+
+  it('delete rollback fails closed when the preimage mode was never journaled', () => {
+    const original = Buffer.from('original\n');
+    storeProposedContent(app, original, contentOptions());
+    const operationId = seedOperation('recovery_required');
+    seedPath(operationId, 'gone.txt');
+    recordApplyPlan(app, operationId, [
+      {
+        relPath: 'gone.txt',
+        operationType: 'delete',
+        orderIndex: 0,
+        expectedPostimageDigest: sha256('absent-marker'),
+      },
+    ]);
+    // Completed delete row: target absent, preimage digest journaled, mode not.
+    completeRow(operationId, 'gone.txt', null, sha256(original), sha256(original), null);
+
+    const result = rollbackOperation(app, operationId, {
+      backend: new EnforcingBackend(),
+      contentOptions: contentOptions(),
+    });
+    expect(result.paths).toEqual([{ relPath: 'gone.txt', rollbackState: 'uncertain' }]);
+    expect(existsSync(join(workspaceRoot, 'gone.txt'))).toBe(false);
+  });
+
+  it('edit rollback restores the exact journaled preimage mode', () => {
+    const original = Buffer.from('original\n');
+    const updated = Buffer.from('updated\n');
+    storeProposedContent(app, updated, contentOptions());
+    storeProposedContent(app, original, contentOptions());
+    const operationId = seedOperation('recovery_required');
+    writeFileSync(join(workspaceRoot, 'file.txt'), updated);
+    seedPath(operationId, 'file.txt');
+    recordApplyPlan(app, operationId, [
+      {
+        relPath: 'file.txt',
+        operationType: 'edit',
+        orderIndex: 0,
+        expectedPostimageDigest: sha256(updated),
+        expectedMode: 0o100644,
+      },
+    ]);
+    completeRow(
+      operationId,
+      'file.txt',
+      sha256(updated),
+      sha256(original),
+      sha256(original),
+      0o755,
+    );
+
+    const result = rollbackOperation(app, operationId, {
+      backend: new EnforcingBackend(),
+      contentOptions: contentOptions(),
+    });
+    expect(result.paths).toEqual([{ relPath: 'file.txt', rollbackState: 'restored' }]);
+    expect(readFileSync(join(workspaceRoot, 'file.txt'))).toEqual(original);
+    const mode = lstatSync(join(workspaceRoot, 'file.txt')).mode & 0o7777;
+    if (modeSignalIsPlatformExact()) {
+      expect(mode).toBe(0o755);
+    } else {
+      // Windows stores only the writable signal; the journaled mode was applied.
+      expect(mode & 0o222).not.toBe(0);
+    }
+  });
+
+  it('delete rollback recreation uses the journaled preimage mode', () => {
+    const original = Buffer.from('original\n');
+    storeProposedContent(app, original, contentOptions());
+    const operationId = seedOperation('recovery_required');
+    seedPath(operationId, 'gone.txt');
+    recordApplyPlan(app, operationId, [
+      {
+        relPath: 'gone.txt',
+        operationType: 'delete',
+        orderIndex: 0,
+        expectedPostimageDigest: sha256('absent-marker'),
+      },
+    ]);
+    completeRow(operationId, 'gone.txt', null, sha256(original), sha256(original), 0o755);
+
+    const result = rollbackOperation(app, operationId, {
+      backend: new EnforcingBackend(),
+      contentOptions: contentOptions(),
+    });
+    expect(result.paths).toEqual([{ relPath: 'gone.txt', rollbackState: 'restored' }]);
+    expect(readFileSync(join(workspaceRoot, 'gone.txt'))).toEqual(original);
+    const mode = lstatSync(join(workspaceRoot, 'gone.txt')).mode & 0o7777;
+    if (modeSignalIsPlatformExact()) {
+      expect(mode).toBe(0o755);
+    } else {
+      expect(mode & 0o222).not.toBe(0);
+    }
+  });
+});
