@@ -221,6 +221,68 @@ Both round-6 P1 findings are remediated in this working revision
 - Full suite `npx vitest run` — 116 files passed.
 - `npm run build` — OK (re-verified after commit).
 
+## Round-9 remediation (review b7f741a5 — P1: unbounded special-file open)
+
+The round-8 review (request
+`b7f741a5-2c7b-4cbd-aa61-0fbacbf99366`, `REVIEW_FAILED` at `1711bb4`)
+confirmed the guard-existence remediation and the four targeted suites
+(91 tests), with one remaining P1: the synchronous capture open
+`openSync(path, O_RDONLY | O_NOFOLLOW)` (preflight.ts:173-174 at the
+reviewed revision) blocks indefinitely on POSIX when a FIFO is
+substituted for the final path after `resolveToolPath` returns —
+O_NOFOLLOW does not prevent the wait-for-writer block. The call runs
+inside the apply-intent write transaction on the event loop, so an
+untrusted workspace race could hang the server and hold the
+transaction instead of failing closed. The reviewer flagged the same
+pattern for the content-object open (then preflight.ts:478).
+
+### Fix
+
+- **Bounded opens at both sites.** The capture open (`liveIdentity`)
+  and the content-object open now pass `constants.O_NONBLOCK` on POSIX
+  (`process.platform === 'win32' ? 0 : constants.O_NONBLOCK`; Windows
+  has no FIFOs). A FIFO substituted after the guard walk now returns
+  immediately from the open; the `fstatSync` special-file branch then
+  refuses the identity (identity-uncapturable / content-corrupt) and
+  no bytes are read through the handle.
+- **Deterministic mocked-fs regressions**
+  (`tests/unit/f6-1-preflight-mocked-fs.test.ts`, +6 cases):
+  FIFO/socket/character-device/block-device substitution over an
+  existing target (it.each) — refused uncapturable, `live` null, zero
+  reads through the handle; FIFO substituted for a guard-ABSENT target
+  — refused uncapturable (never reported as `other`, which could match
+  an `other` base); capture-open flag assertion — O_NONBLOCK set on
+  POSIX, intentionally absent on win32; symlink observed through the
+  capture handle — reported as refused `other` (fail-closed against
+  any recorded base, not uncapturable, zero reads).
+- **Bounded real-FIFO regression on supported POSIX platforms**
+  (`tests/unit/f6-1-preflight.test.ts`, `describe.skipIf(win32)`,
+  3 cases via `mkfifo`): capture open with the exact flags
+  (O_RDONLY|O_NOFOLLOW|O_NONBLOCK) returns <2000 ms and stats
+  `isFIFO()`; FIFO planted at the workspace target — preflight
+  completes <4000 ms with the `unsafe-path` guard refusal; FIFO
+  planted as the content object — completes <4000 ms with the exact
+  `content-corrupt` detail. On Windows these skip by design; the flag
+  contract and the special-file identity branches stay covered
+  cross-platform by the mocked-fs suite.
+
+### Verification (round-9 revision)
+
+- `npm run typecheck` — exit 0.
+- `npx eslint src/server/workspace/preflight.ts
+tests/unit/f6-1-preflight.test.ts
+tests/unit/f6-1-preflight-mocked-fs.test.ts --max-warnings 0` —
+  clean.
+- F6-1 suites (6 files: preflight, preflight-mocked-fs, apply-intent,
+  policy, conflicts, apply-intent-routes) — 101 passed, 3 skipped
+  (POSIX-only FIFO cases on win32).
+- `npm run test:coverage` — full suite green; all 146 production
+  modules meet the 90% line/branch thresholds. preflight.ts branch
+  coverage 117/129 = 90.70%; the remaining uncovered branches are the
+  win32 flag ternaries (OS-specific by design) and defensive branches
+  unreachable behind parseIdentity/guard refusals.
+- `npm run build` — OK.
+
 ## Limits / carried forward
 
 - Mutation modes stay disabled pending the platform safety-contract proof

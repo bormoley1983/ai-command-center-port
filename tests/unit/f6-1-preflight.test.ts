@@ -9,10 +9,15 @@
  * record. Read-only guarantee is asserted by content comparison.
  */
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { execFileSync } from 'node:child_process';
 import {
+  closeSync,
+  constants,
+  fstatSync,
   linkSync,
   mkdirSync,
   mkdtempSync,
+  openSync,
   readFileSync,
   rmSync,
   symlinkSync,
@@ -910,3 +915,86 @@ describe('caller-resolved effective policy enforcement (round-7 finding 2)', () 
     expect(result.ok).toBe(true);
   });
 });
+
+describe.skipIf(process.platform === 'win32')(
+  'bounded special-file handling (round-9 review finding)',
+  () => {
+    // POSIX-only: mkfifo is unavailable on Windows and the Windows branch
+    // of both opens uses flag 0 for O_NONBLOCK. The special-file IDENTITY
+    // logic is covered cross-platform by the mocked-fs suite; these tests
+    // pin the real-filesystem guarantee that a planted FIFO can never hang
+    // the preflight transaction: opens return immediately under O_NONBLOCK
+    // and the comparison fails closed.
+
+    function makeFifo(path: string): void {
+      execFileSync('mkfifo', [path]);
+    }
+
+    it('opens a real FIFO with the capture flags without blocking', () => {
+      const fifoPath = join(sandboxRoot, 'swap-fifo');
+      makeFifo(fifoPath);
+      const started = Date.now();
+      const fd = openSync(
+        fifoPath,
+        constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+      );
+      const elapsed = Date.now() - started;
+      const stats = fstatSync(fd);
+      closeSync(fd);
+      expect(elapsed).toBeLessThan(2000);
+      expect(stats.isFIFO()).toBe(true);
+    });
+
+    it('refuses a FIFO planted at the workspace target without hanging', () => {
+      makeFifo(join(workspaceRoot, 'src', 'a.ts'));
+      const started = Date.now();
+      const result = run([
+        op({
+          relPath: 'src/a.ts',
+          baseIdentity: fileIdentity('x'),
+          proposedIdentity: fileIdentity('y'),
+        }),
+      ]);
+      expect(Date.now() - started).toBeLessThan(4000);
+      expect(result.ok).toBe(false);
+      expect(
+        result.conflicts.some((c) => c.kind === 'unsafe-path' && c.relPath === 'src/a.ts'),
+      ).toBe(true);
+    });
+
+    it('refuses a FIFO planted as the content object without hanging (content-corrupt)', () => {
+      writeFileSync(join(workspaceRoot, 'src', 'a.ts'), 'x');
+      const digest = sha256('stored bytes');
+      app
+        .statement(
+          `INSERT INTO retention_content_claims (digest, status, created_at, updated_at) VALUES (?, 'claimed', '2026-12-06T00:00:00.000Z', '2026-12-06T00:00:00.000Z')`,
+        )
+        .run(digest);
+      const contentDir = join(sandboxRoot, 'proposal-content');
+      mkdirSync(contentDir, { recursive: true });
+      makeFifo(join(contentDir, digest));
+      const started = Date.now();
+      const result = run(
+        [
+          op({
+            relPath: 'src/a.ts',
+            baseIdentity: fileIdentity('x'),
+            proposedIdentity: JSON.stringify({
+              kind: 'file',
+              digest,
+              size: Buffer.byteLength('stored bytes'),
+              contentStore: true,
+            }),
+          }),
+        ],
+        { privateDataDir: sandboxRoot },
+      );
+      expect(Date.now() - started).toBeLessThan(4000);
+      expect(result.conflicts).toContainEqual({
+        relPath: 'src/a.ts',
+        kind: 'content-corrupt',
+        detail: `proposed content digest ${digest} is not a regular file in the content directory`,
+      });
+    });
+  },
+);

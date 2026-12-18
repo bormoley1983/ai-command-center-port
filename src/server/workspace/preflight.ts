@@ -169,7 +169,19 @@ function liveIdentity(
 ): ParsedIdentity | null {
   let fd: number | null = null;
   try {
-    fd = openSync(absPath, constants.O_RDONLY | constants.O_NOFOLLOW);
+    // O_NONBLOCK (round-9 finding): on POSIX a FIFO substituted for the
+    // final path AFTER the guard walk would otherwise block a plain
+    // O_RDONLY open indefinitely waiting for a writer (O_NOFOLLOW does
+    // not prevent this), hanging the event loop inside the apply-intent
+    // transaction. With O_NONBLOCK the open returns immediately and the
+    // fstat below refuses the special file. Windows has no FIFOs and
+    // ignores the flag for regular files, so it is applied POSIX-only.
+    fd = openSync(
+      absPath,
+      constants.O_RDONLY |
+        constants.O_NOFOLLOW |
+        (process.platform === 'win32' ? 0 : constants.O_NONBLOCK),
+    );
     const stats = fstatSync(fd);
     const expectedDev = expected?.dev;
     const expectedIno = expected?.ino;
@@ -207,6 +219,14 @@ function liveIdentity(
     }
     if (stats.isDirectory()) {
       return { kind: 'directory' };
+    }
+    if (stats.isFIFO() || stats.isSocket() || stats.isCharacterDevice() || stats.isBlockDevice()) {
+      // Round-9 finding: special files are refused OUT of the identity
+      // vocabulary entirely — 'other' would match a base of 'other' and
+      // pass, so an opened special file fails closed as
+      // identity-uncapturable (the guard refuses special files at
+      // resolve time; this closes the post-resolve substitution window).
+      return null;
     }
     return { kind: 'other' };
   } catch (err) {
@@ -477,7 +497,16 @@ export function preflightProposal(app: AppDatabase, input: PreflightInput): Pref
           const objectPath = `${dir}/${digest}`;
           let objectFd: number | null = null;
           try {
-            objectFd = openSync(objectPath, constants.O_RDONLY | constants.O_NOFOLLOW);
+            // Round-9 finding: same nonblocking treatment as the live
+            // capture — a substituted special file in the content
+            // directory must refuse (via the !isFile check below), never
+            // block the open.
+            objectFd = openSync(
+              objectPath,
+              constants.O_RDONLY |
+                constants.O_NOFOLLOW |
+                (process.platform === 'win32' ? 0 : constants.O_NONBLOCK),
+            );
             const stats = fstatSync(objectFd);
             if (!stats.isFile()) {
               pathConflicts.push({

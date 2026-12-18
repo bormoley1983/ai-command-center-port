@@ -61,6 +61,10 @@ interface FakeStats {
   isSymbolicLink(): boolean;
   isFile(): boolean;
   isDirectory(): boolean;
+  isFIFO(): boolean;
+  isSocket(): boolean;
+  isCharacterDevice(): boolean;
+  isBlockDevice(): boolean;
   size: number;
   mode: number;
   nlink: number;
@@ -73,6 +77,10 @@ function fakeStats(overrides: Partial<FakeStats> = {}): FakeStats {
     isSymbolicLink: () => false,
     isFile: () => false,
     isDirectory: () => false,
+    isFIFO: () => false,
+    isSocket: () => false,
+    isCharacterDevice: () => false,
+    isBlockDevice: () => false,
     size: 0,
     mode: 0o100644,
     nlink: 1,
@@ -437,6 +445,119 @@ describe('preflight verified-handle live capture (mocked open/fstat/close)', () 
     expect(result.identities[0]?.live).toBeNull();
     // No bytes were read through the uncontained handle.
     expect(readMock).not.toHaveBeenCalledWith(987654);
+  });
+
+  it('refuses a FIFO substituted for a guard-absent target without blocking (round-9)', () => {
+    // The guard observed the target absent; a FIFO was substituted at
+    // the path before capture. O_NONBLOCK makes the open return
+    // immediately instead of waiting for a writer; the fstat special-file
+    // check then refuses the identity as uncapturable — it must NOT be
+    // reported as 'other' (which could match a base of 'other') and no
+    // bytes may be read.
+    rmSync(join(workspaceRoot, 'src', 'target.ts'));
+    openMock.mockImplementation(() => 987654); // fake handle
+    fstatMock.mockImplementation((() =>
+      fakeStats({ isFIFO: () => true, dev: 3, ino: 4 })) as never);
+
+    const result = run([
+      op({
+        relPath: TARGET,
+        baseIdentity: JSON.stringify({ kind: 'absent' }),
+        proposedIdentity: fileIdentity('created\n'),
+      }),
+    ]);
+    expect(result.ok).toBe(false);
+    const uncapturable = result.conflicts.filter(
+      (conflict) => conflict.kind === 'identity-uncapturable',
+    );
+    expect(uncapturable).toHaveLength(1);
+    expect(result.identities[0]?.live).toBeNull();
+    expect(readMock).not.toHaveBeenCalledWith(987654);
+  });
+
+  it.each([
+    ['FIFO', { isFIFO: (): boolean => true }],
+    ['socket', { isSocket: (): boolean => true }],
+    ['character device', { isCharacterDevice: (): boolean => true }],
+    ['block device', { isBlockDevice: (): boolean => true }],
+  ])(
+    'refuses a %s swapped in over an existing file target (round-9)',
+    (_label, special: Partial<FakeStats>) => {
+      // Guard resolved the REAL fixture file; a special file replaced it
+      // before capture. The handle opens with O_NONBLOCK (no writer
+      // needed), the fake stats carry the guard-resolved dev/ino so the
+      // swap check passes, and the special-file branch refuses the
+      // identity as uncapturable. It must NOT be reported as 'other'
+      // (which could match a base of 'other'), and no bytes may be read.
+      const real = lstatSync(join(workspaceRoot, 'src', 'target.ts'));
+      openMock.mockImplementation(() => 987654); // fake handle
+      fstatMock.mockImplementation((() =>
+        fakeStats({ ...special, dev: real.dev, ino: real.ino })) as never);
+
+      const result = run([
+        op({
+          relPath: TARGET,
+          baseIdentity: fileIdentity(ORIGINAL),
+          proposedIdentity: fileIdentity('updated\n'),
+        }),
+      ]);
+      expect(result.ok).toBe(false);
+      const uncapturable = result.conflicts.filter(
+        (conflict) => conflict.kind === 'identity-uncapturable',
+      );
+      expect(uncapturable).toHaveLength(1);
+      expect(result.identities[0]?.live).toBeNull();
+      expect(readMock).not.toHaveBeenCalledWith(987654);
+    },
+  );
+
+  it('reports a symlinked capture identity as refused "other", failing closed against any base (round-9)', () => {
+    // The guard refuses links before capture in real flows; this belt-and-
+    // braces branch covers a symlink observed THROUGH the capture handle:
+    // the identity is reported as 'other' (never a file digest), so the
+    // comparison fails closed against any recorded file/directory base and
+    // no bytes are read through the unrefused handle.
+    const real = lstatSync(join(workspaceRoot, 'src', 'target.ts'));
+    openMock.mockImplementation(() => 987654); // fake handle
+    fstatMock.mockImplementation((() =>
+      fakeStats({ isSymbolicLink: () => true, dev: real.dev, ino: real.ino })) as never);
+
+    const result = run([
+      op({
+        relPath: TARGET,
+        baseIdentity: fileIdentity(ORIGINAL),
+        proposedIdentity: fileIdentity('updated\n'),
+      }),
+    ]);
+    expect(result.ok).toBe(false);
+    expect(result.identities[0]?.live).toEqual({ kind: 'other' });
+    expect(result.conflicts.some((conflict) => conflict.kind === 'identity-uncapturable')).toBe(
+      false,
+    );
+    expect(readMock).not.toHaveBeenCalledWith(987654);
+  });
+
+  it('opens the capture handle with O_NONBLOCK on POSIX (round-9)', () => {
+    const result = run([
+      op({
+        relPath: TARGET,
+        baseIdentity: fileIdentity(ORIGINAL),
+        proposedIdentity: fileIdentity('updated\n'),
+      }),
+    ]);
+    expect(result.ok).toBe(true);
+    const flags = openMock.mock.calls
+      .map((call) => call[1])
+      .filter((flag): flag is number => typeof flag === 'number');
+    expect(flags.length).toBeGreaterThan(0);
+    for (const flag of flags) {
+      if (process.platform === 'win32') {
+        // Windows has no FIFOs; the flag is intentionally POSIX-only.
+        expect(flag & constants.O_NONBLOCK).toBe(0);
+      } else {
+        expect(flag & constants.O_NONBLOCK).not.toBe(0);
+      }
+    }
   });
 
   it('keeps the legitimate creation flow: guard-absent target with ENOENT stays absent (round-8)', () => {
