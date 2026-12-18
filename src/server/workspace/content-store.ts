@@ -27,6 +27,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import {
   closeSync,
+  constants,
   existsSync,
   fstatSync,
   lstatSync,
@@ -56,6 +57,19 @@ export interface StoredContent {
 export interface ContentStoreOptions {
   /** Explicit private-data directory override (tests; production derives it). */
   privateDataDir?: string;
+}
+
+/**
+ * Read stored content by digest (F6-2 S3: the engine resolves planned
+ * postimage bytes and re-verifies staged preimages through this). Absence
+ * means private storage damage and fails closed inside readProposedContent.
+ */
+export function readStoredContent(
+  app: AppDatabase,
+  digest: string,
+  options: ContentStoreOptions = {},
+): Buffer {
+  return readProposedContent({ path: join(proposedContentDir(app, options), digest) });
 }
 
 function privateBase(app: AppDatabase, options: ContentStoreOptions): string {
@@ -248,7 +262,21 @@ export function readBoundedContentBytes(
   if (!lstats.isFile()) {
     throw new Error(`content object is not a regular file (refused): ${digest}`);
   }
-  const handle = openSync(path, 'r');
+  // F6-3 P1-A: open the leaf with O_NOFOLLOW and (on POSIX) O_NONBLOCK so a
+  // FIFO / socket / symlink swapped in BETWEEN the lstat above and this open
+  // can never block the synchronous event loop (a FIFO open without
+  // O_NONBLOCK blocks until a writer appears) or be followed (a symlink open
+  // without O_NOFOLLOW resolves through the link). The open fails closed
+  // (ELOOP / ENXIO) on such a swap, and the fstat identity check below still
+  // refuses a regular-file swap that somehow succeeds. This mirrors the
+  // safe-read capture guard (workspace/safe-read.ts). O_NONBLOCK is a no-op
+  // on a regular file, so the normal path is unaffected.
+  const handle = openSync(
+    path,
+    constants.O_RDONLY |
+      constants.O_NOFOLLOW |
+      (process.platform === 'win32' ? 0 : constants.O_NONBLOCK),
+  );
   try {
     const stats = fstatSync(handle);
     if (!stats.isFile() || stats.dev !== lstats.dev || stats.ino !== lstats.ino) {
@@ -271,4 +299,55 @@ export function readBoundedContentBytes(
   } finally {
     closeSync(handle);
   }
+}
+
+/**
+ * Default bound for a verified stored-content read (F6-3 N3): the same
+ * 8 MiB ceiling the safe-read capture path uses, so a resolution preview /
+ * merge input can never pull an unbounded object into memory.
+ */
+export const DEFAULT_CONTENT_MAX_BYTES = 8 * 1024 * 1024;
+
+/**
+ * Verified, bounded read of a proposal-content object by digest (F6-3 N3).
+ *
+ * Unlike `readStoredContent` (a raw, UNBOUNDED `readFileSync` that joins the
+ * caller-supplied digest onto the store path), this reader is the fail-closed
+ * path for bytes that are about to be EXPOSED (a conflict-report preview) or
+ * FED TO A MERGE:
+ * - the digest is validated as a sha256 hex string (never an untrusted path
+ *   component that could resolve out of the store);
+ * - symbolic links / reparse points and non-regular files are refused and the
+ *   opened handle is verified against the lstat identity (no check-then-open
+ *   swap race);
+ * - the read is bounded to `maxBytes` and an OVERSIZED object is REFUSED (a
+ *   truncated prefix is never returned as if it were the whole object);
+ * - the delivered bytes are VERIFIED to hash to the recorded digest before
+ *   they are returned, so a corrupted or replaced object fails closed instead
+ *   of leaking out-of-store / wrong bytes.
+ *
+ * Any failure (missing object, invalid digest, link/non-regular, path swap,
+ * oversized, digest mismatch, incomplete read) THROWS — the caller decides the
+ * fail-closed marker (the conflict report maps a throw to a `not-stored` /
+ * unavailable side, never to bytes it could not verify).
+ */
+export function readVerifiedStoredContent(
+  app: AppDatabase,
+  digest: string,
+  options: ContentStoreOptions = {},
+  maxBytes: number = DEFAULT_CONTENT_MAX_BYTES,
+): Buffer {
+  const result = readBoundedContentBytes(app, digest, maxBytes, options);
+  if (result.truncated) {
+    throw new Error(
+      `stored content object exceeds the ${String(maxBytes)}-byte verified-read bound (digest ${digest})`,
+    );
+  }
+  const actual = createHash('sha256').update(result.bytes).digest('hex');
+  if (actual !== digest) {
+    throw new Error(
+      `stored content object does not match its recorded digest (expected ${digest}, found ${actual})`,
+    );
+  }
+  return result.bytes;
 }

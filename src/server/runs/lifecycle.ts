@@ -131,6 +131,16 @@ export const RUN_TRANSITIONS: readonly RunTransition[] = Object.freeze([
     to: 'rejected',
     trigger: 'user rejects the run at acceptance',
   },
+  // F6-3 (conflict resolution): superseding a conflicted proposal and
+  // submitting a fresh resolution proposal returns the run to review so the
+  // new proposal obtains its own verified review (review/dispatch.ts is
+  // gated on `reviewing`). Without this edge a resolution proposal could
+  // never be reviewed/accepted through the service-owned pipeline.
+  {
+    from: 'awaiting_acceptance',
+    to: 'reviewing',
+    trigger: 'conflict resolution superseded the proposal; a fresh one needs review',
+  },
   // --- review fix cycles / review limits ---------------------------------
   {
     from: 'reviewing',

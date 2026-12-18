@@ -32,6 +32,7 @@ const EXPECTED_TABLES = [
   'command_grant_claims',
   'credentials',
   'events',
+  'f6_resolutions',
   'flow_issues',
   'idempotency_keys',
   'invocation_usage',
@@ -83,15 +84,15 @@ function tableNames(): string[] {
 }
 
 describe('retention contract — pinned schema inventory (ADR 0010 §2)', () => {
-  it('creates exactly the 36 inventoried tables — no more, no less', () => {
+  it('creates exactly the 37 inventoried tables — no more, no less', () => {
     expect(tableNames()).toEqual([...EXPECTED_TABLES].sort());
   });
 
-  it('tracks the schema marker at version 33 (the verified head)', () => {
+  it('tracks the schema marker at version 37 (the verified head)', () => {
     const meta = app.statement("SELECT value FROM app_meta WHERE key = 'schema_version'").get() as {
       value: string;
     };
-    expect(meta.value).toBe('33');
+    expect(meta.value).toBe('37');
   });
 
   it('enforces foreign keys per connection (the reference-counted deletion boundary)', () => {

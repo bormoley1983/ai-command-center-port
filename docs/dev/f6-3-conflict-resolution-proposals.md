@@ -1,0 +1,419 @@
+# F6-3 — Conflict and resolution proposals (task record)
+
+Dispatch: `af99e08cec474f65b0856331658820c8` (runs/f6/state/0004/attempt-1); review-remediation dispatch `447a18a8eef3480ebe96a07a4b953678` (runs/f6/state/0004/attempt-2)
+Branch: `feat/f6-integration-recovery` · PR #25 · Base HEAD at dispatch: `2bdffa4f63855b06f4a07b8decb7bab0bb17df17`
+
+> **Rebase onto `develop` (2026-12-18).** Per operator direction this branch was
+> rebased onto `origin/develop` `ac078144a2a22cb6a4bfed62e3e3077a8b21a940`
+> (UI #28/#29/#30). The rebase rewrote every branch commit, so the historical
+> review HEADs cited below (`245d5e0`, `5e86ef7`, `9592b34`) no longer exist on
+> the branch — same content, new SHAs. No F6 source/test file overlaps the UI
+> commits, so the F6-3 diff is unchanged by the rebase. Post-rebase the worktree
+> needed `npm install` (develop added `@axe-core/playwright`, used by
+> `tests/ui/baseline.browser.ts`); `tsc --noEmit` is exit 0 and the full suite +
+> coverage gate are green (0 violations). Pre-rebase HEAD is backed up at tag
+> `f6-3-pre-rebase-backup` (`1320308`). The rebased branch was force-pushed with
+> `--force-with-lease` (lease = dispatch base `2bdffa4`) so PR #25 now reflects
+> the full rebased F6-0…F6-3 work at the review HEAD; no external work was
+> overwritten (`2bdffa4` is an ancestor of the pre-rebase backup).
+
+First review (request `b1207384-0c0c-40af-893a-75570a71e21a`, reviewer t20)
+returned REVIEW_FAILED with 6 P1 findings at `245d5e0bc0f263936cff28498a656b7e78171ce3`;
+this slice remediates them (see "Review remediation" below). Re-review
+request `9bcb65fc-1e3a-49c2-ba9e-477dce04d112` (reviewer t20) at remediation
+HEAD `5e86ef7ff1dd9a1531e6bc1d5c0760e9e7265f2e` returned **REVIEW_FAILED with
+4 new P1 findings**: the prior transition / absent-identity / content-store
+improvements were acknowledged, but the full fresh-review flow, operation-kind
+preservation, bounded store-object reads and the safe-read growth bound remain
+open (see "Re-review results" below). This continuation slice remediates all
+four (N1–N4) — see "N1–N4 remediation" below — and requests a fresh re-review;
+F6-3 awaits the reviewer's verdict at the new HEAD.
+
+## Scope (plan docs/first-deliverable-pack/f6-development-plan.md §F6-3)
+
+Present base/current/proposed versions and the conflict reason BEFORE any
+write. Resolution must never mutate originals; every resolved or rebased
+output is a NEW immutable proposal that invalidates the prior acceptance
+and must pass F5 verified review + user acceptance again.
+
+## Design
+
+### New modules
+
+1. `src/server/workspace/text-merge.ts`
+   - `isEligibleUtf8Text(buffer)` — size ≤ `MERGE_INPUT_MAX_BYTES` (2 MiB),
+     no NUL byte, fatal UTF-8 decode. Binary/oversize/invalid → ineligible.
+   - `classifyConflict({base,live,proposed,baseExecutable,liveExecutable,
+proposedExecutable,operationKind})` → `explicit-intent` (file_delete /
+     file_move — structural), `binary` (any side ineligible), `mode-conflict`
+     (executable bits diverge), else `text-merge-eligible`.
+   - `gitMergeAvailable()` — `git --version` under `minimalGitEnv()`;
+     spawn failure → unavailable (never throws into callers).
+   - `mergeThreeWay({base,live,proposed}, deps?)` — inputs are written to
+     UNIQUE staging files under a fresh `mkdtemp` system-temp dir (NEVER the
+     workspace), merged with `git merge-file -p <live> <base> <proposed>`
+     (direct args, no shell), staging removed in `finally`. Env is exactly
+     `minimalGitEnv()` (snapshot.ts) — caller `GIT_*`/credential vars can
+     never inherit. Outcomes: `clean` (exit 0, merged bytes), `conflicted`
+     (exit >0 = conflict count, marker bytes returned as SUGGESTION only —
+     never auto-approved), `unavailable` (spawn error / negative exit).
+     `deps.spawn` injection for deterministic tests.
+   - A clean automatic merge is NOT pre-approved: it still becomes a new
+     proposal requiring F5 review + acceptance.
+
+2. `src/server/workspace/conflict-report.ts`
+   - `buildConflictReport(app, {projectId, rootPath, proposalId,
+contentOptions?, policy?}, {now})` — READ-ONLY. Runs the existing
+     F6-1 three-way preflight (`preflightProposal`) for identities +
+     conflict reasons, then per path attaches: classification, merge
+     availability, and a `VersionView` for base/live/proposed
+     (`identity`, `content`, `contentState: available|not-stored|binary|
+too-large|read-error`). Content exposure is bounded (same cap), never
+     writes the original, and degrades to identity-only when bytes are not
+     stored (e.g. base content not in the private content store).
+   - The F6-1 apply-intent 409 keeps its exact reviewed shape (reasons per
+     path); this builder is the version-presenting producer consumed by the
+     resolution flow and the F6-5 recovery UI (F6-5 owns the HTTP surface).
+
+3. `src/server/runs/resolution.ts`
+   - `createResolutionProposal(app, {runId, sourceProposalId, actor,
+resolutions[]}, deps)` — the resolution flow:
+     - Run must be `awaiting_acceptance` (the state a conflict refusal
+       leaves it in — the 409 records nothing).
+     - Scope guard: every resolution `relPath` must be a path of the SOURCE
+       proposal (no scope expansion — typed 400 otherwise).
+     - Source operation kind must be `file_edit`/`file_create`;
+       `file_delete`/`file_move` conflicts are refused → explicit
+       re-proposal through the normal flow (typed 409).
+     - `explicit-replace`: resolved bytes supplied by the actor (utf8 or
+       base64), digest-bound, stored via `storeProposedContent` +
+       `claimContent` (private store; originals untouched).
+     - `auto-merge`: requires `file_edit`, all three sides eligible UTF-8
+       text, matching executable bits, stored base + proposed content and
+       a readable live file, and Git available → `mergeThreeWay`; `clean`
+       only (conflicted/unavailable → typed refusal pointing at
+       explicit-replace). Merged bytes are stored like any resolved output.
+     - Per resolved path a NEW operation intent is recorded
+       (`file_edit`/`file_create`, status `intent`, bound to the source's
+       frozen plan revision, `authorizedInputIdentity` carrying
+       flow/kind/runId/sourceProposalId/sourceProposalDigest/
+       resolutionId/resolutionKind) with `before_identity` = the live
+       identity RE-CAPTURED at resolution time (the new base the resolution
+       is bound to — a changed base therefore changes the proposal) and
+       `after_identity` = the resolved identity (`contentStore: true`).
+     - Run transition `awaiting_acceptance → executing` (the existing
+       patch-rejection edge) preceded by an `acceptance`/`reject` decision
+       bound to the exact state version, then `submitRunProposal` with the
+       new intent ids → the NEW proposal (status `proposed`, fresh
+       `proposalDigest`).
+     - Source supersession: `transitionProposal → superseded` when the
+       transition is valid; a terminal source (`accepted`/`rejected`)
+       cannot transition — supersession is then recorded in the history
+       row and the prior acceptance is invalidated by DIGEST BINDING
+       (`evaluateAcceptancePolicy` accepts only the run's LATEST proposal;
+       a decision against the old digest fails `proposalConflictError`).
+     - History: an insert-only `f6_resolutions` row (migration 37) with the
+       per-path resolution detail (kinds, digests, sizes, source operation
+       ids, base/live digests, merge outcome, supersession state). No
+       UPDATE/DELETE path exists in code.
+     - Everything after resolution recording is ONE transaction
+       (reentrant `withWriteTransaction`); merge/read work happens before
+       it, so a refusal mid-flow records nothing.
+   - Nothing in this flow writes to the workspace originals: reads are
+     bounded fs reads + content-store reads; merge staging is system-temp;
+     resolved bytes land only in the private content store.
+
+### Errors (proposals/errors.ts additions)
+
+- `invalidResolutionError` (400), `resolutionNotFoundError` (404),
+  `resolutionRefusedError` (409) — same WorkspaceError contract.
+
+### Migration 37 — `f6-resolutions`
+
+`f6_resolutions(id PK, run_id FK, source_proposal_id FK,
+resolution_proposal_id FK UNIQUE, kind CHECK IN auto-merge|explicit-replace|
+mixed, actor, details_json, created_at)` + run index. Insert-only history.
+
+## Acceptance criteria mapping (plan §F6-3 + test list)
+
+| Spec test requirement                         | Where covered                                                                                              |
+| --------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
+| stale preimages before apply                  | f6-1 preflight base-drift (existing) + resolution re-captures live base; apply-time preflight re-validates |
+| race after preflight                          | f6-3-resolution: base changes between resolution and apply-intent → apply refuses again (fail closed)      |
+| clean text merge                              | unit f6-3-text-merge (fake spawn + real git), integration auto-merge                                       |
+| conflicting text merge                        | unit (markers + count), integration (refusal → explicit-replace)                                           |
+| Git unavailable                               | unit (spawn error → unavailable), integration (refusal path)                                               |
+| binary conflicts                              | unit classification, integration explicit-replace only                                                     |
+| operation-type conflicts (delete/move)        | unit classification `explicit-intent`, integration refusal                                                 |
+| stale resolution                              | resolution records live base; apply preflight base-drift refuses a since-staled resolution                 |
+| concurrent user edits                         | live re-capture at resolution + apply-time preflight (existing F6-1 coverage)                              |
+| no mutation before renewed approval           | integration: originals + Git index hashed before/after resolution; new proposal status `proposed`          |
+| exact digest binding                          | integration: new proposalDigest differs; old-digest acceptance → `proposalConflictError`                   |
+| no credential / unsafe git config inheritance | unit: captured env carries only the minimalGitEnv allow-list                                               |
+| rejection leaves originals intact             | integration: refusal paths leave workspace hashes unchanged                                                |
+
+## Implementation notes (reconciles the plan sketch above with the shipped code)
+
+- The resolution flow transitions the run `awaiting_acceptance → reviewing`
+  (the F6-3 lifecycle edge, trigger "conflict resolution superseded the
+  proposal; a fresh one needs review") so the NEW proposal obtains its own
+  F5 verified review through the service-owned pipeline (`review/dispatch.ts`
+  is gated on `reviewing`). It records the fresh proposal (status `proposed`)
+  via `assembleProposal` and supersedes the source via
+  `transitionProposal(source → superseded)`; the NEW proposal must pass its
+  own F5 verified review + acceptance (the plan's "fresh immutable proposal,
+  verified review and acceptance"). `decisionVersionAfter` reports the
+  post-transition state version (optimistic-concurrency anchor). This
+  supersedes the original "does NOT transition" design note, which review
+  finding 2 correctly identified could never obtain fresh review.
+- A terminal source proposal (`accepted`/`rejected`/`superseded`) is a typed
+  `proposalConflictError` (409) refused with NO side effects; supersession is
+  therefore only ever applied to a live source.
+- Resolved bytes are UTF-8 (`ResolutionPathInput.content`); there is no
+  base64 path in the shipped flow.
+- `git merge-file` unavailability and the merge `unavailable` outcome have no
+  dependency seam in `resolution.ts`, so they are covered by a narrow,
+  file-scoped `vi.mock` of `text-merge.js` with an injected `spawn`
+  (`tests/integration/f6-3-resolution-merge-branch.test.ts`); classification
+  and the content store stay real.
+
+## Review remediation (attempt-2, dispatch `447a18a8`)
+
+First review (request `b1207384-0c0c-40af-893a-75570a71e21a`, reviewer t20,
+at `245d5e0`) returned REVIEW_FAILED with 6 P1 findings. The reviewer
+independently ran the three F6-3 suites (81 passed) and reviewed the exact
+HEAD. All findings are addressed or explicitly re-scoped in this slice (the
+re-review below found three addressed only partially and one remediation bug):
+
+| #   | Finding (abridged)                                                                                                                                                                                                                                                                     | Disposition                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| --- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| 1   | Live-path reads in `resolution.ts` / `conflict-report.ts` used bare `existsSync`/`readFileSync`/`statSync` — no workspace guard, size limit, special-file protection, or fail-closed swap handling; a symlinked path could read outside the project and a FIFO could block the server. | RESOLVED — new `src/server/workspace/safe-read.ts` (`captureLiveFile`): guard-resolves against the workspace root (refuses escapes, ancestor/final symlink, hardlink, reparse point, special file, protected path and case collision BEFORE any bytes), opens once with `O_RDONLY                                                                                                                                                                                                                                                                | O_NOFOLLOW`(+ POSIX`O_NONBLOCK`so a swapped-in FIFO cannot block the synchronous server), re-verifies identity via`fstat`(fail-closed`identity-race` on replace-by-rename/symlink swap), enforces an 8 MiB pre-read bound (`too-large`before reading), refuses non-regular files (directory/FIFO/char/block/socket), and closes the fd in`finally`(no leak). Both the`resolution.ts`live-base capture and the`conflict-report.ts` live/proposed reads route through it. Unit-tested (`tests/unit/safe-read.test.ts`: guard escape, directory target, final symlink/reparse, ELOOP substitution, oversized-before-read, identity-race, fd-leak) + integration (`finding 1`: a non-regular-file or oversized live target is refused fail-closed — 409, no history row, source proposal NOT superseded). |
+| 2   | Flow left the run in `awaiting_acceptance` while reviewer dispatch is gated on `reviewing` — the fresh proposal could never obtain verified review.                                                                                                                                    | RESOLVED — added the `awaiting_acceptance → reviewing` lifecycle edge; `createResolutionProposal` transitions the run to `reviewing` (with a `decisionVersionAfter` bump and a `run.transitioned` audit event) so the new proposal flows through the service-owned review pipeline. Integration (`finding 2`) proves the `reviewing` transition + decision-version bump and that the fresh proposal stays non-terminal (not superseded/accepted/rejected — still needs its own verified review + acceptance).                                    |
+| 3   | Absent live file recorded `undefined` base identity → F6-1 preflight refused the fresh proposal as `base-unrecorded`.                                                                                                                                                                  | RESOLVED — absent live base now records an explicit `{ kind: 'absent' }` identity. Tested THROUGH the actual `preflightProposal` (no `base-unrecorded` conflict) with originals untouched.                                                                                                                                                                                                                                                                                                                                                       |
+| 4   | Resolved postimage omitted `contentStore: true`, so a missing/corrupt resolution object could pass preflight and authorize intent.                                                                                                                                                     | RESOLVED — resolved postimage identity persists `contentStore: true`; the actual acceptance preflight verifies the object. Tested through `preflightProposal`: present → no `missing-content`; object removed → exactly one `missing-content` conflict (fail closed).                                                                                                                                                                                                                                                                            |
+| 5   | Resolving a subset of source paths silently dropped the unresolved operations from the superseded proposal.                                                                                                                                                                            | RESOLVED — every non-resolved source operation is retained with its original identities (absent base/proposed sides carried as ABSENT, never fabricated). Tested: multi-path retain with a null base (new file) + null proposed (delete) identity preserved verbatim.                                                                                                                                                                                                                                                                            |
+| 6a  | `SideReport` exposed only digest/size/state, not the base/current/proposed versions F6-3 requires.                                                                                                                                                                                     | RESOLVED — `SideReport` exposes bounded safe content previews (≤ 4096 chars, truncation-marked) with explicit `not-stored`/`binary`/`too-large`/`read-error` states. Tested (`finding-6a`): truncation + withheld preview for not-stored sides.                                                                                                                                                                                                                                                                                                  |
+| 6b  | No production callers / API routes / product presentation / CSRF / E2E.                                                                                                                                                                                                                | RE-SCOPED to F6-5 — §F6-3 requires presenting versions + merge/resolution behavior and does NOT include authenticated routes or UI; §F6-5 explicitly owns "authenticated, keyboard-accessible views of conflict and recovery status," "safe resolution," and "permission … denial." Building the authenticated HTTP surface + product UI + E2E in F6-3 would be the silent scope expansion the project guidance forbids. F6-3 delivers the consumed primitives (report + resolution) at ≥90% coverage; F6-5 wires them into the product surface. |
+
+Net (as attempted): findings 1, 2, 3, 4, 5, 6a addressed with tests through
+the real preflight/apply and safe-read paths; 6b re-scoped to its owning slice
+with plan-section justification (not silently dropped or expanded). The
+re-review (request `9bcb65fc`, HEAD `5e86ef7`) returned REVIEW_FAILED —
+findings 1, 3 and 5 are addressed only at the live-path / identity level
+(the deeper store-object, base-byte-publication and operation-kind
+requirements remain open as new findings N3, N1, N2), and the safe-read
+remediation itself has a growth-bound bug (N4). See "Re-review results".
+
+## Re-review results (attempt-2, request `9bcb65fc-1e3a-49c2-ba9e-477dce04d112`)
+
+Reviewer t20 reviewed exact HEAD `5e86ef7ff1dd9a1531e6bc1d5c0760e9e7265f2e`
+(diff vs `245d5e0`), independently ran the four F6-3 suites (108 passed), and
+returned **REVIEW_FAILED with 4 P1 findings** (receipt
+`F6-mailbox/9bcb65fc-…-d112.json`, journaled `receipt_verified`; reviewer noted
+HEAD was two local commits ahead of the remote-tracking branch — expected, the
+F6-3 commits are unpushed). All four are OPEN and require a fresh bounded
+remediation slice:
+
+| #   | Location                                               | Finding (abridged — full text in the receipt)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| --- | ------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| N1  | `resolution.ts:238-269,357-381`; `dispatch.ts:529-564` | The new base identity records the captured live digest but never **stores** the captured live bytes. On central drift the digest has no proposal-content object, so service-owned reviewer dispatch (which requires + verifies the exact base object) transitions the proposal to `reviewing` but it can never obtain a verified review. Publish + durably reference the captured base bytes before assembling the proposal; test actual dispatch through fresh verified approval + acceptance with previously-unstored drifted live content. (Deepens original finding 3.)                                                                           |
+| N2  | `resolution.ts:396-454`                                | Carrying unresolved path identities into one new `file_edit` intent changes every retained operation kind and collapses grouping — a carried delete/move becomes `file_edit`; create/delete/move source semantics and paired paths are lost. The test checks only identity JSON and misses that the operation itself changed. Retain original operation kinds + grouping (or refuse partial resolution when not representable); test reviewer/apply semantics for mixed edit/create/delete/move. (Deepens original finding 5.)                                                                                                                        |
+| N3  | `resolution.ts:265-286`; `conflict-report.ts:250-288`  | Base and proposed **store** objects still use `readStoredContent`, which joins an unvalidated digest and calls unbounded pathname `readFileSync`. Corrupt/adversarial store objects can follow symlinks, block on special files, load without limit, or return bytes that do not match the advertised digest; those bytes may appear in previews or be used as merge input. Route through the existing bounded verified content-object reader, validate digest syntax, verify digest/size before exposing or merging; add corruption/link/oversized/special-file tests. (Deepens original finding 1 — the store-object path, not just the live path.) |
+| N4  | `safe-read.ts:126-145`                                 | The `fstat` size check before `readFileSync(fd)` does not bound the read if another process grows the already-open file after `fstat` (`readFileSync` consumes to EOF). The capture can exceed the stated 8 MiB limit and return the size from an earlier snapshot rather than the bytes actually hashed. Read at most `maxBytes`+sentinel through the verified descriptor, refuse growth / inconsistent size+metadata; add a deterministic growth-during-read regression. (Bug in the original finding 1 remediation.)                                                                                                                               |
+
+The verification evidence below was accurate for the code state reviewed at
+`5e86ef7`; it does **not** imply the four findings are resolved. Outcome for
+this slice = `review_remediation` (4 open P1 findings, empty dispositions per
+protocol).
+
+## N1–N4 remediation (this continuation slice)
+
+All four findings from re-review `9bcb65fc` (HEAD `5e86ef7`) are remediated
+below with regression tests; originals are still never modified.
+
+- **N1 — publish the captured base bytes.** `resolution.ts` §6 now stores the
+  captured live (possibly drifted) base bytes via `storeProposedContent` and
+  records the base identity as `{ kind: 'file', digest, size,
+executable, contentStore: true }` of the CAPTURED bytes (or an explicit
+  `{ kind: 'absent' }` when the live file is absent). The fresh proposal's base
+  side therefore resolves to a real, digest-verified store object — the exact
+  precondition service-owned reviewer dispatch (`review/dispatch.ts`
+  `readVerifiedContentObject`) requires — so a drifted base can obtain a verified
+  review instead of stranding the proposal in `reviewing`. Test `N1`
+  (asserts the resolved base identity is the captured drifted digest marked
+  `contentStore`, and that `readVerifiedStoredContent` returns those bytes).
+- **N2 — preserve operation kinds + grouping.** `resolution.ts` §6b/§7b now
+  groups every unresolved source operation by its SOURCE `operationId` and
+  retains each group under its ORIGINAL operation kind (reused from the §4
+  `pathMap`, not collapsed into `file_edit`): a carried `file_delete`/`file_move`
+  stays that kind with its absent postimage carried ABSENT (never fabricated),
+  and a multi-path edit stays grouped under one retained operation. Test `N2`
+  (asserts pathB/pathC share one retained operation id distinct from the
+  resolution intent, kinds `file_edit`/`file_edit`/`file_delete` survive, and the
+  delete's postimage stays null).
+- **N3 — bounded verified store-object reads.** `resolution.ts` (base/proposed
+  reads) and `conflict-report.ts` (preview + merge inputs) now read store objects
+  through `content-store.ts` `readVerifiedStoredContent`: it validates the digest
+  syntax, opens through the guarded/`O_NOFOLLOW` descriptor path, reads at most
+  the bound (`DEFAULT_CONTENT_MAX_BYTES` = 8 MiB), and REFUSES oversized objects,
+  bytes whose digest does not match, and symlinks/special files — so corrupt or
+  adversarial store objects can no longer be exposed in previews or fed to a
+  merge. Tests: the `readVerifiedStoredContent` describe block (ok bytes;
+  oversized refuse; corrupted-digest refuse; invalid-digest refuse; 8 MiB bound).
+- **N4 — safe-read growth bound.** `safe-read.ts` `captureLiveFile` replaced the
+  post-`fstat` `readFileSync(fd)` (which consumes to EOF and could exceed the
+  bound if the file grows after `fstat`) with a bounded `readSync` loop reading at
+  most `maxBytes`+1 (sentinel) and refusing growth (`bytesRead > maxBytes` →
+  `too-large`) or an inconsistent size (`bytesRead !== stats.size` →
+  `identity-race`). Regression coverage in `tests/unit/safe-read.test.ts`
+  (oversized-before-read, identity-race).
+
+## Finding #1–#2 remediation (re-review `5d0ba0fe`, HEAD `9592b34`)
+
+The follow-up re-review `5d0ba0fe-9647-4c04-8c48-022bc1d48a75` at HEAD `9592b34`
+(the N1–N4 remediation commit) returned REVIEW_FAILED with two further P1
+findings. Both are remediated below with regression tests; originals are still
+never modified.
+
+- **Finding #1 — unbounded / followable content-leaf open
+  (`content-store.ts` `readBoundedContentBytes`).** The bounded reader
+  `lstat`-checked a regular file and then opened the _pathname_ with
+  `openSync(path, 'r')` — no `O_NONBLOCK`, no `O_NOFOLLOW`. On POSIX an attacker
+  swapping the leaf for a FIFO between `lstat` and `open` blocks the synchronous
+  event loop indefinitely (a FIFO open without `O_NONBLOCK` blocks until a writer
+  appears) before `fstat` can reject it; both conflict reporting and resolution
+  call this reader, including inside the resolution write transaction. Fix: open
+  the leaf with `O_RDONLY | O_NOFOLLOW | (win32 ? 0 : O_NONBLOCK)` so a
+  symlink/FIFO/socket swap fails closed (`ELOOP`/`ENXIO`) and can never block,
+  while the existing `fstat` dev/ino identity check still refuses a regular-file
+  swap that succeeds. `O_NONBLOCK` is a no-op on a regular file, so the normal
+  path is unaffected; this mirrors the F6-1 safe-read capture guard. Regression
+  tests (`content-store.test.ts`): (a) a controlled special-file swap at the
+  content leaf is refused fail-closed (runs on every host — Windows has no FIFOs,
+  so a controlled `fstatSync` swap stands in for the `lstat`→`open` race);
+  (b) the open carries `O_NOFOLLOW` and (POSIX) `O_NONBLOCK`, asserted by
+  capturing the `openSync` flags, `skipIf(win32)`.
+- **Finding #2 — multi-path source-operation split / reorder (`resolution.ts`).**
+  Partially resolving a path from a multi-path source operation (i) placed
+  resolved paths in a new shared `file_edit` intent and the remaining paths in a
+  _different_ retained intent — splitting the source grouping — and (ii) placed
+  all resolved paths ahead of all retained operations — reordering the source
+  plan, so a mixed multi-path or order-dependent change could have different
+  semantics after resolution even though unresolved paths were carried. Fix:
+  emit exactly one fresh intent per SOURCE `operationId`, in SOURCE order; each
+  intent carries ALL of that source operation's paths, with resolved paths taking
+  the new postimage and retained/unresolved paths keeping their original
+  identities (an absent postimage stays absent, never fabricated). The intent's
+  kind is the source operation's kind (a carried `file_delete`/`file_move` stays
+  that kind), and the `resolution` / `resolution-retain` authorized input is
+  attached to an intent only when that source operation actually carries a
+  resolution. `assembleProposal` then sees one intent per source operation in
+  source order, so the assembled proposal and apply plan preserve the source
+  grouping and ordering. Regression tests
+  (`f6-3-conflict-resolution.test.ts`): (a) a partially-resolved multi-path
+  operation keeps the resolved and retained paths of the SAME source operation
+  under one fresh operation id (the resolved path is no longer split from its
+  retained siblings) while a distinct source operation (the delete) stays
+  separate and its kind survives; (b) a new "preserves SOURCE operation order"
+  test resolves only the middle of three single-path edits and asserts the
+  assembled proposal lists the paths in source order (X, Y, Z — the resolved Y is
+  not hoisted ahead), with three distinct operation ids, correct per-path
+  postimages, and the original workspace file Y untouched.
+
+## Verification results (actual)
+
+Commands (run from the worktree root `D:\DEV\ai-command-center-port\workflows\f6`):
+
+- `npx tsc --noEmit` → exit 0.
+- `npx eslint --max-warnings 0 <every changed/added source + test file>` → exit 0.
+- F6-3 suites (incl. the `safe-read` and `content-store` unit suites): `npx
+vitest run tests/unit/f6-3-text-merge.test.ts
+tests/integration/f6-3-conflict-resolution.test.ts
+tests/integration/f6-3-resolution-merge-branch.test.ts tests/unit/safe-read.test.ts
+tests/unit/content-store.test.ts`
+  → **5 files, 124 passed | 1 skipped (125)** (the single skip is the POSIX-only
+  `O_NONBLOCK`/`O_NOFOLLOW` flag assertion, `skipIf(win32)` on this host).
+- Full suite + gate: `npm run test:coverage` → **126 files, 2666 passed |
+  10 skipped (2676), 0 failed**; `coverage:check` → **all 154 production
+  modules meet the ≥90% thresholds (0 violations)**.
+
+Per-module coverage (full-suite run, `coverage/coverage-summary.json`);
+gate target is ≥90% lines AND branches (and functions/statements) per
+first-party module:
+
+| Module                                       | Lines            | Branches         | Functions |
+| -------------------------------------------- | ---------------- | ---------------- | --------- |
+| `src/server/workspace/text-merge.ts`         | 100% (53/53)     | 97.87% (46/47)   | 100%      |
+| `src/server/workspace/conflict-report.ts`    | 95.6% (87/91)    | 92.92% (92/99)   | 100%      |
+| `src/server/runs/resolution.ts`              | 96.87% (124/128) | 91.22% (104/114) | 100%      |
+| `src/server/workspace/content-store.ts`      | 100% (65/65)     | 97.61% (41/42)   | 100%      |
+| `src/server/workspace/safe-read.ts`          | 100% (42/42)     | 97.72% (43/44)   | 100%      |
+| `src/server/db/migrations-f6-resolutions.ts` | 100% (1/1)       | 100% (0/0)       | 100%      |
+
+All six F6-3 modules (including `safe-read.ts` and `content-store.ts`, added
+or extended during remediation) meet the ≥90% lines/branches per-module gate.
+
+Remaining uncovered branch arms are defensive / race / platform guards
+unreachable through the public API with valid input, recorded here as the
+narrowly justified set (no gate exclusion is used or needed — each module
+still passes ≥90% branches):
+
+- `resolution.ts` (104/114 = 91.22% branches; 10 uncovered): the same
+  defensive / race / platform guards as before the Finding #2 refactor —
+  `run === undefined` and `project === undefined` (FK-constrained rows always
+  exist); `kindRow?.kind ?? 'file_edit'` RHS (operation rows always carry a
+  kind); the `liveCapture.status === 'identity-race'` consumer branch (race
+  detection itself is unit-covered in `safe-read.test.ts`; this consumer arm
+  needs a concurrent swap that cannot be deterministically injected here);
+  `source.plan_revision_id ?? undefined` RHS (F6 runs always freeze a plan
+  revision); and `input.actor ?? deps.actor ?? 'unknown'` fallbacks (`actor` is
+  a required `string` on `ResolutionInput`). Exact line numbers shifted with the
+  §6b–§8 source-ordering rewrite; the uncovered arms are unchanged in kind.
+- `conflict-report.ts` (92/99 = 92.92%): 114 `safePreview(bytes === null)`;
+  170 `project?.root_path ?? ''` RHS; 175 guard-null conditional;
+  184 `kindRow?.kind ?? 'file_edit'` RHS; 365 `run?.state ?? 'unknown'` /
+  `deps.now?.() ?? new Date()` RHS.
+- `content-store.ts` (41/42 = 97.61%): 278 the `fstat` dev/ino identity-mismatch
+  refusal inside `readBoundedContentBytes` (a TOCTOU swap between `lstat` and
+  `open` that cannot be deterministically injected; the digest/size/oversize arms
+  ARE covered by the N3 tests, and the new P1-A controlled-swap test covers the
+  fail-closed refusal at the `open` flags and the non-regular `fstat` arm).
+- `safe-read.ts` (43/44 = 97.72%): 111 `process.platform === 'win32' ? 0 :
+O_NONBLOCK` — the review/CI host is win32, so the POSIX `O_NONBLOCK` arm is
+  the uncovered one; it is reachable only on non-Windows platforms.
+
+The repo-wide `coverage:check` gate now reports **0 violations** — all 154
+production modules meet the ≥90% lines/branches/functions/statements thresholds
+(`inventory complete, metrics valid`). The 14 pre-existing violations recorded
+before the rebase (client LoginForm/RetentionPanel/RunsPanel, board-polling,
+commands/gate, db/transaction, progress-log/mutation-backend, provider/client,
+review/dispatch, review/retry-dispatch, routes/runs, runs/planner,
+worker/correction-handoff, workspace/snapshot) were resolved by the `develop`
+changes incorporated via the rebase onto `origin/develop` `ac07814`; no F6-3
+module was ever in the violation list, and the six F6-3 modules' coverage in the
+table above is unchanged by the rebase. This supersedes the earlier "known-red
+`develop` coverage CI (vitest 5.1.2, #26)" note, which no longer applies at the
+rebased HEAD.
+
+## Limits / carried forward
+
+- **F6-3 remediated for N1–N4 and Finding #1–#2; awaiting re-review.** The
+  attempt-2 re-review (`9bcb65fc`, HEAD `5e86ef7`) returned 4 P1 findings
+  (N1–N4), remediated in commit `9592b34`. The follow-up re-review (`5d0ba0fe`,
+  HEAD `9592b34`) returned 2 P1 findings (content-leaf unbounded/followable open;
+  multi-path source-operation split/reorder), remediated in this slice (see
+  "Finding #1–#2 remediation") with regression tests and a fresh re-review
+  request at the new HEAD. F6-3 is marked complete only after the reviewer passes
+  that HEAD.
+- Product surface for conflict/resolution — authenticated HTTP routes, the
+  recovery UI, CSRF protection and the E2E proof — belongs to F6-5
+  ("authenticated, keyboard-accessible views of conflict and recovery
+  status" / "safe resolution" / "permission and stale action denial"), which
+  consumes this builder; F6-3 deliberately delivers only the consumed
+  primitives to avoid the silent scope expansion AGENTS.md forbids
+  (review finding 6b). The apply-intent 409 keeps its reviewed F6-1 shape.
+- `git merge-file` label cosmetics use staging file names; markers are a
+  suggestion only and are never stored as a proposed postimage.
+- Base content for merges must already be in the private content store
+  (F5 propose flow stores postimages; base side degrades to identity-only
+  exposure and explicit-replace when absent).

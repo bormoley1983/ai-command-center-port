@@ -27,3 +27,26 @@ export function proposalConflictError(reason: string): WorkspaceError {
 export function reviewNotFoundError(id: number): WorkspaceError {
   return new WorkspaceError(404, `review ${String(id)} not found`);
 }
+
+/**
+ * F6-3 conflict resolution: invalid input (scope expansion beyond the
+ * source proposal, missing resolved bytes, duplicate path).
+ */
+export function invalidResolutionError(reason: string): WorkspaceError {
+  return new WorkspaceError(400, reason);
+}
+
+/** F6-3: the resolution flow references an unknown source proposal. */
+export function resolutionNotFoundError(id: string): WorkspaceError {
+  return new WorkspaceError(404, `source proposal ${id} not found`);
+}
+
+/**
+ * F6-3: the conflict class cannot be resolved through this flow —
+ * structural conflicts (delete/move) require explicit re-proposal;
+ * an unavailable merge or a conflicted merge points at explicit-replace.
+ * A refusal records NOTHING (no intent, no proposal, no history row).
+ */
+export function resolutionRefusedError(reason: string): WorkspaceError {
+  return new WorkspaceError(409, reason);
+}
