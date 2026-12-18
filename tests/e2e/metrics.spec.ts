@@ -23,7 +23,7 @@ import { E2E_DB_PATH } from './paths.js';
 import { signIn } from './helpers.js';
 
 let runId = 0;
-const resolutionMarker = `provider recovered ${randomUUID().slice(0, 8)}`;
+const resolutionMarker = `provider recovered ${randomUUID()}-${'evidence'.repeat(12)}`;
 
 function seed(): void {
   const db = new DatabaseSync(E2E_DB_PATH);
@@ -179,6 +179,25 @@ test('the metrics dashboard identifies PARTIAL and UNKNOWN values (never zero-as
     page.locator(`[data-testid="metrics-task-row"][data-runid="${runId}"]`),
   ).toBeVisible();
   await expect(page.getByTestId('metrics-filtered-empty')).toHaveCount(0);
+
+  await page.setViewportSize({ width: 320, height: 900 });
+  const taskTable = page.getByTestId('metrics-tasks');
+  await expect(taskTable.getByRole('columnheader', { name: 'tokens', exact: true })).toHaveCount(1);
+  await expect(taskRow.getByRole('cell')).toHaveCount(6);
+  await expect(taskRow.locator('.metrics-cell-label').last()).toBeVisible();
+  const firstCell = await taskRow.getByRole('cell').first().boundingBox();
+  const lastCell = await taskRow.getByRole('cell').last().boundingBox();
+  expect(lastCell!.y).toBeGreaterThanOrEqual(firstCell!.y + firstCell!.height);
+  const resolved = myIssues.filter({ hasText: resolutionMarker });
+  await expect(resolved.getByTestId('metrics-issue-resolution')).toContainText(resolutionMarker);
+  const overflow = await page.evaluate(() => {
+    const regions = document.querySelectorAll('.metrics-dashboard .table-scroll');
+    return [
+      document.documentElement.scrollWidth - innerWidth,
+      ...Array.from(regions, (region) => region.scrollWidth - region.clientWidth),
+    ].filter((pixels) => pixels > 0);
+  });
+  expect(overflow).toEqual([]);
 });
 
 test('a rejected filter keeps the form available (round-2 P2 regression)', async ({ page }) => {

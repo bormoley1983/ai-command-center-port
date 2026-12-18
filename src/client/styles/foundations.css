@@ -1,0 +1,117 @@
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html {
+  color-scheme: dark;
+}
+
+body {
+  margin: 0;
+  background: var(--color-canvas);
+  color: var(--color-text);
+  font: 1rem / 1.5 var(--font-interface);
+}
+
+.app-shell {
+  width: min(100%, 90rem);
+  margin-inline: auto;
+  padding: clamp(1rem, 3vw, 2rem);
+  overflow-wrap: anywhere;
+}
+
+h1,
+h2,
+h3,
+h4,
+h5 {
+  line-height: 1.25;
+}
+
+.app-shell > h1 {
+  margin: 0 0 1rem;
+  color: var(--color-accent);
+  font-size: 1rem;
+}
+
+button,
+input,
+select,
+textarea {
+  color: inherit;
+  font: inherit;
+  max-inline-size: 100%;
+  min-inline-size: 0;
+}
+
+button,
+input:not([type='checkbox']),
+select,
+textarea {
+  min-block-size: 2.75rem;
+  padding: 0.5rem 0.75rem;
+  border: 1px solid var(--color-control-border);
+  border-radius: var(--radius-control);
+  background: var(--color-surface-raised);
+}
+
+button {
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+
+button:hover:enabled {
+  border-color: var(--color-accent);
+}
+
+button:disabled {
+  opacity: 0.65;
+  cursor: default;
+}
+
+button[aria-pressed='true'] {
+  border-color: var(--color-accent);
+  color: var(--color-accent);
+  font-weight: 700;
+}
+
+:focus-visible {
+  outline: 2px solid var(--color-focus);
+  outline-offset: 2px;
+}
+
+input[type='checkbox'] {
+  accent-color: var(--color-accent);
+}
+
+a {
+  color: var(--color-accent);
+}
+
+pre,
+code {
+  font-family: var(--font-code);
+}
+
+pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+[role='alert'] {
+  color: var(--color-danger);
+}
+
+[hidden] {
+  display: none !important;
+}
+
+.login-form button[type='submit'],
+.registration button[type='submit'],
+.metrics-filters button[type='submit'] {
+  background: var(--color-primary);
+  border-color: var(--color-accent);
+  font-weight: 650;
+}

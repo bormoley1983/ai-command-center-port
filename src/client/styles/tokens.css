@@ -1,0 +1,19 @@
+:root {
+  --color-canvas: #101116;
+  --color-surface: #191b23;
+  --color-surface-raised: #222530;
+  --color-border: #454a5a;
+  --color-text: #f2f3f8;
+  --color-text-muted: #b8becd;
+  --color-accent: #bba9ff;
+  --color-control-border: #70788f;
+  --color-focus: #d3c7ff;
+  --color-primary: #7055d8;
+  --color-success: #75d9ab;
+  --color-warning: #f1c46b;
+  --color-danger: #ff9b9e;
+  --font-interface: system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+  --font-code: ui-monospace, Consolas, monospace;
+  --radius-panel: 0.625rem;
+  --radius-control: 0.375rem;
+}

@@ -134,15 +134,26 @@ function CountsCell({
 
 function FlowIssueCell({ issue }: { issue: FlowIssueRow }): JSX.Element {
   return (
-    <tr data-testid="metrics-flow-issue" data-runid={issue.runId}>
-      <td>{issue.runId}</td>
-      <td data-testid="metrics-issue-type">{issue.type}</td>
-      <td>{issue.openedAt ?? UNKNOWN}</td>
-      <td data-testid="metrics-issue-status">
+    <tr role="row" data-testid="metrics-flow-issue" data-runid={issue.runId}>
+      <td role="cell">
+        <span className="metrics-cell-label" aria-hidden="true" data-label="run" />
+        {issue.runId}
+      </td>
+      <td role="cell" data-testid="metrics-issue-type">
+        <span className="metrics-cell-label" aria-hidden="true" data-label="type" />
+        {issue.type}
+      </td>
+      <td role="cell">
+        <span className="metrics-cell-label" aria-hidden="true" data-label="opened" />
+        {issue.openedAt ?? UNKNOWN}
+      </td>
+      <td role="cell" data-testid="metrics-issue-status">
+        <span className="metrics-cell-label" aria-hidden="true" data-label="status" />
         {issue.status === 'open' ? 'OPEN' : 'RESOLVED'}
         {issue.status === 'open' && <strong data-testid="metrics-issue-open"> OPEN</strong>}
       </td>
-      <td data-testid="metrics-issue-resolution">
+      <td role="cell" data-testid="metrics-issue-resolution">
+        <span className="metrics-cell-label" aria-hidden="true" data-label="resolution" />
         {issue.status === 'resolved' ? (issue.resolution ?? UNKNOWN) : '—'}
       </td>
     </tr>
@@ -262,6 +273,7 @@ export function MetricsDashboard(): JSX.Element {
 
   const filterForm = (
     <form
+      className="metrics-filters"
       data-testid="metrics-filters"
       onSubmit={(event) => {
         event.preventDefault();
@@ -329,7 +341,7 @@ export function MetricsDashboard(): JSX.Element {
     // rejected (e.g. an invalid from/to bound) — the user can correct
     // or clear the query without leaving and reopening the view.
     return (
-      <section data-testid="metrics-dashboard">
+      <section className="metrics-dashboard" data-testid="metrics-dashboard">
         <h2>Metrics</h2>
         {filterForm}
         <p role="alert" data-testid="metrics-error">
@@ -340,7 +352,7 @@ export function MetricsDashboard(): JSX.Element {
   }
   if (loading || projection === null || issues === null) {
     return (
-      <section data-testid="metrics-dashboard">
+      <section className="metrics-dashboard" data-testid="metrics-dashboard">
         <h2>Metrics</h2>
         {filterForm}
         <p data-testid="metrics-loading">Loading metrics…</p>
@@ -352,7 +364,7 @@ export function MetricsDashboard(): JSX.Element {
   const empty = tasks.length === 0 && projects.length === 0 && global.runCount === 0;
 
   return (
-    <section data-testid="metrics-dashboard">
+    <section className="metrics-dashboard" data-testid="metrics-dashboard">
       <h2>Metrics</h2>
       {filterForm}
       {empty && anyFilterApplied && (
@@ -368,7 +380,7 @@ export function MetricsDashboard(): JSX.Element {
       )}
 
       <h3 data-testid="metrics-global-heading">Global</h3>
-      <div data-testid="metrics-global">
+      <div className="metrics-summary" data-testid="metrics-global">
         <p>
           runs {global.runCount} / partial{' '}
           {global.partialRunCount > 0 ? (
@@ -390,106 +402,137 @@ export function MetricsDashboard(): JSX.Element {
       </div>
 
       <h3 data-testid="metrics-projects-heading">Projects</h3>
-      <table data-testid="metrics-projects">
-        <thead>
-          <tr>
-            <th>project</th>
-            <th>runs</th>
-            <th>time</th>
-            <th>counts</th>
-            <th>costs</th>
-            <th>tokens</th>
-          </tr>
-        </thead>
-        <tbody>
-          {projects.map((project) => (
-            <tr key={project.projectId} data-testid="metrics-project-row">
-              <td>{project.projectId ?? UNKNOWN}</td>
-              <td>
-                {project.runCount}
-                {project.partialRunCount > 0 && (
-                  <span data-testid="metrics-partial"> ({project.partialRunCount} PARTIAL)</span>
-                )}
-              </td>
-              <td>
-                <TimeCell
-                  time={{
-                    elapsedMs: project.elapsedMs,
-                    activeMs: project.activeMs,
-                    partial: project.partialRunCount > 0,
-                  }}
-                />
-              </td>
-              <td>
-                <CountsCell counts={project.counts} />
-              </td>
-              <td>
-                <CostCell costs={project.costs} />
-              </td>
-              <td>
-                <TokenCell tokens={project.tokens} />
-              </td>
+      <div className="table-scroll" role="region" aria-label="Project metrics" tabIndex={0}>
+        <table role="table" data-testid="metrics-projects">
+          <thead role="rowgroup">
+            <tr role="row">
+              <th role="columnheader">project</th>
+              <th role="columnheader">runs</th>
+              <th role="columnheader">time</th>
+              <th role="columnheader">counts</th>
+              <th role="columnheader">costs</th>
+              <th role="columnheader">tokens</th>
             </tr>
-          ))}
-        </tbody>
-      </table>
+          </thead>
+          <tbody role="rowgroup">
+            {projects.map((project) => (
+              <tr role="row" key={project.projectId} data-testid="metrics-project-row">
+                <td role="cell">
+                  <span className="metrics-cell-label" aria-hidden="true" data-label="project" />
+                  {project.projectId ?? UNKNOWN}
+                </td>
+                <td role="cell">
+                  <span className="metrics-cell-label" aria-hidden="true" data-label="runs" />
+                  {project.runCount}
+                  {project.partialRunCount > 0 && (
+                    <span data-testid="metrics-partial"> ({project.partialRunCount} PARTIAL)</span>
+                  )}
+                </td>
+                <td role="cell">
+                  <span className="metrics-cell-label" aria-hidden="true" data-label="time" />
+                  <TimeCell
+                    time={{
+                      elapsedMs: project.elapsedMs,
+                      activeMs: project.activeMs,
+                      partial: project.partialRunCount > 0,
+                    }}
+                  />
+                </td>
+                <td role="cell">
+                  <span className="metrics-cell-label" aria-hidden="true" data-label="counts" />
+                  <CountsCell counts={project.counts} />
+                </td>
+                <td role="cell">
+                  <span className="metrics-cell-label" aria-hidden="true" data-label="costs" />
+                  <CostCell costs={project.costs} />
+                </td>
+                <td role="cell">
+                  <span className="metrics-cell-label" aria-hidden="true" data-label="tokens" />
+                  <TokenCell tokens={project.tokens} />
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
 
       <h3 data-testid="metrics-tasks-heading">Tasks (runs)</h3>
-      <table data-testid="metrics-tasks">
-        <thead>
-          <tr>
-            <th>run</th>
-            <th>project</th>
-            <th>time</th>
-            <th>counts</th>
-            <th>costs</th>
-            <th>tokens</th>
-          </tr>
-        </thead>
-        <tbody>
-          {tasks.map((task) => (
-            <tr key={task.runId} data-testid="metrics-task-row" data-runid={task.runId}>
-              <td data-testid="metrics-task-runid">{task.runId}</td>
-              <td>{task.projectId}</td>
-              <td>
-                <TimeCell time={task.time} />
-              </td>
-              <td>
-                <CountsCell counts={task.counts} />
-              </td>
-              <td>
-                <CostCell costs={task.costs} />
-              </td>
-              <td>
-                <TokenCell tokens={task.tokens} />
-              </td>
+      <div className="table-scroll" role="region" aria-label="Run metrics" tabIndex={0}>
+        <table role="table" data-testid="metrics-tasks">
+          <thead role="rowgroup">
+            <tr role="row">
+              <th role="columnheader">run</th>
+              <th role="columnheader">project</th>
+              <th role="columnheader">time</th>
+              <th role="columnheader">counts</th>
+              <th role="columnheader">costs</th>
+              <th role="columnheader">tokens</th>
             </tr>
-          ))}
-        </tbody>
-      </table>
+          </thead>
+          <tbody role="rowgroup">
+            {tasks.map((task) => (
+              <tr
+                role="row"
+                key={task.runId}
+                data-testid="metrics-task-row"
+                data-runid={task.runId}
+              >
+                <td role="cell" data-testid="metrics-task-runid">
+                  <span className="metrics-cell-label" aria-hidden="true" data-label="run" />
+                  {task.runId}
+                </td>
+                <td role="cell">
+                  <span className="metrics-cell-label" aria-hidden="true" data-label="project" />
+                  {task.projectId}
+                </td>
+                <td role="cell">
+                  <span className="metrics-cell-label" aria-hidden="true" data-label="time" />
+                  <TimeCell time={task.time} />
+                </td>
+                <td role="cell">
+                  <span className="metrics-cell-label" aria-hidden="true" data-label="counts" />
+                  <CountsCell counts={task.counts} />
+                </td>
+                <td role="cell">
+                  <span className="metrics-cell-label" aria-hidden="true" data-label="costs" />
+                  <CostCell costs={task.costs} />
+                </td>
+                <td role="cell">
+                  <span className="metrics-cell-label" aria-hidden="true" data-label="tokens" />
+                  <TokenCell tokens={task.tokens} />
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
 
       <h3 data-testid="metrics-flow-issues-heading">Flow issues</h3>
-      <table data-testid="metrics-flow-issues">
-        <thead>
-          <tr>
-            <th>run</th>
-            <th>type</th>
-            <th>opened</th>
-            <th>status</th>
-            <th>resolution</th>
-          </tr>
-        </thead>
-        <tbody>
-          {issues.length === 0 && (
-            <tr data-testid="metrics-flow-issues-empty">
-              <td colSpan={5}>No flow issues recorded.</td>
+      <div className="table-scroll" role="region" aria-label="Flow issues" tabIndex={0}>
+        <table role="table" data-testid="metrics-flow-issues">
+          <thead role="rowgroup">
+            <tr role="row">
+              <th role="columnheader">run</th>
+              <th role="columnheader">type</th>
+              <th role="columnheader">opened</th>
+              <th role="columnheader">status</th>
+              <th role="columnheader">resolution</th>
             </tr>
-          )}
-          {issues.map((issue, index) => (
-            <FlowIssueCell key={`${issue.runId}-${issue.issueId ?? index}`} issue={issue} />
-          ))}
-        </tbody>
-      </table>
+          </thead>
+          <tbody role="rowgroup">
+            {issues.length === 0 && (
+              <tr role="row" data-testid="metrics-flow-issues-empty">
+                <td role="cell" colSpan={5}>
+                  No flow issues recorded.
+                </td>
+              </tr>
+            )}
+            {issues.map((issue, index) => (
+              <FlowIssueCell key={`${issue.runId}-${issue.issueId ?? index}`} issue={issue} />
+            ))}
+          </tbody>
+        </table>
+      </div>
     </section>
   );
 }

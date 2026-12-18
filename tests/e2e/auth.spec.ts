@@ -96,3 +96,16 @@ test('signs out back to the login form and stays signed out', async ({ page }) =
   await page.reload();
   await expect(page.getByTestId('login-form')).toBeVisible({ timeout: 15_000 });
 });
+
+test('first-run setup is styled and reflows at 320 CSS pixels', async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 560 });
+  await page.route('**/api/v1/session', (route) =>
+    route.fulfill({ json: { status: 'no_account' } }),
+  );
+  await page.goto('/');
+  const panel = page.getByRole('region', { name: 'No account yet' });
+  await expect(panel.getByText('npm run account:setup', { exact: true })).toBeVisible();
+  await expect(panel).toHaveCSS('background-color', 'rgb(25, 27, 35)');
+  await expect(page.locator('body')).toHaveCSS('background-color', 'rgb(16, 17, 22)');
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(320);
+});

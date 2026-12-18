@@ -445,7 +445,7 @@ export function RunsPanel(props: RunsPanelProps): JSX.Element {
   const failureReason = detailMatches && detail !== null ? detail.failureReason : null;
 
   return (
-    <section aria-label="Runs" data-testid="runs-panel">
+    <section className="runs-panel" aria-label="Runs" data-testid="runs-panel">
       <h4>Runs</h4>
 
       {loadError !== null && (
