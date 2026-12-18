@@ -260,13 +260,20 @@ function modeMatches(actualMode: number | null, expectedMode: number | null): bo
 
 /** Capture the boundary identity a backend must re-verify (F1; round-11 F1
  *  binds content + mode so an in-place edit/chmod between engine capture and
- *  the syscall boundary is refused). */
-function captureMutationIdentity(absPath: string, facts: TargetFacts): MutationIdentity {
+ *  the syscall boundary is refused). Round-13 F1 (review 4e8e7566): the
+ *  digest is the ALREADY-VALIDATED snapshot digest carried in by the caller —
+ *  it is never re-read here. An in-place edit between precondition validation
+ *  and capture would otherwise become the new boundary expectation and let
+ *  the backend overwrite or delete unapproved bytes. */
+function captureMutationIdentity(
+  facts: TargetFacts,
+  validatedDigest: string | null,
+): MutationIdentity {
   return {
     dev: facts.dev,
     ino: facts.ino,
     nlink: facts.nlink,
-    digest: facts.size <= MAX_TARGET_BYTES ? fileDigest(absPath, facts.size) : null,
+    digest: validatedDigest,
     modeBits: permBits(facts.mode),
   };
 }
@@ -418,19 +425,21 @@ function parseRecordedIdentity(raw: string | null): RecordedIdentity | null {
 
 /**
  * Strict parse for the operations that REQUIRE a proposal-time preimage
- * record (round-11 F2, review 7ce2fbf1). Missing, malformed or
- * field-incomplete payloads are rejected instead of silently falling back
- * to live state. The F6-1 identity format (tools.ts beforeIdentity) always
- * carries kind, size, mode, nlink and executable; digest is optional above
- * the bounded-read cap (size proxies identity there, as documented).
+ * record (round-11 F2, review 7ce2fbf1). Missing or malformed payloads are
+ * rejected instead of silently falling back to live state. Round-13 F2
+ * (review 4e8e7566): align the required core with the F6-1 ACCEPTED identity
+ * contract — preflight.ts:135-145 accepts a file base with `digest` (64-hex)
+ * and `size` alone (`executable` optional; `mode`/`nlink` are not part of the
+ * F6-1 file base), and apply-intent.ts:335 persists that accepted base
+ * unchanged. mode, nlink and executable are therefore OPTIONAL here and are
+ * only enforced by the comparisons when the approved base actually carries
+ * them; otherwise a minimal F6-1-accepted identity would be rejected malformed
+ * by F6-2 on every run.
  */
 type RequiredRecordedIdentity =
   | (RecordedIdentity & {
       kind: 'file';
       size: number;
-      mode: number;
-      nlink: number;
-      executable: boolean;
     })
   | (RecordedIdentity & { kind: 'absent' });
 
@@ -445,13 +454,7 @@ function parseRequiredRecordedIdentity(raw: string | null): RequiredRecordedIden
     // size/mode/nlink/executable do not exist for an absent preimage.
     return { kind, digest: identity.digest };
   }
-  if (
-    kind !== 'file' ||
-    typeof size !== 'number' ||
-    typeof mode !== 'number' ||
-    typeof nlink !== 'number' ||
-    typeof executable !== 'boolean'
-  ) {
+  if (kind !== 'file' || typeof size !== 'number') {
     return null;
   }
   return { kind, size, mode, nlink, executable, digest: identity.digest };
@@ -786,9 +789,10 @@ function applyEdit(
   if (
     digestMismatch ||
     recordedPreimage.size !== facts.size ||
-    recordedPreimage.nlink !== facts.nlink ||
-    !modeMatches(facts.mode, recordedPreimage.mode) ||
-    recordedPreimage.executable !== liveExecutable(facts)
+    (recordedPreimage.nlink !== undefined && recordedPreimage.nlink !== facts.nlink) ||
+    (recordedPreimage.mode !== undefined && !modeMatches(facts.mode, recordedPreimage.mode)) ||
+    (recordedPreimage.executable !== undefined &&
+      recordedPreimage.executable !== liveExecutable(facts))
   ) {
     throw applyPreconditionError(
       operationId,
@@ -812,6 +816,16 @@ function applyEdit(
   // C10 owner record: capture + stage + journal the preimage BEFORE mutating.
   const preimageBytes = readFileSync(absPath);
   const preimageDigest = createHash('sha256').update(preimageBytes).digest('hex');
+  // Round-13 F1 (review 4e8e7566): the staged preimage MUST be the validated
+  // snapshot itself — an in-place edit between validation and staging would
+  // otherwise journal unapproved bytes as the rollback base.
+  if (preimageDigest !== currentDigest) {
+    throw applyPreconditionError(
+      operationId,
+      relPath,
+      'target changed between validation and preimage staging',
+    );
+  }
   const staged = storeProposedContent(app, preimageBytes, contentOptions);
   checkpointOperationPath(app, operationId, relPath, {
     preimageDigest,
@@ -830,9 +844,9 @@ function applyEdit(
       relPath,
       content: expectedBytes,
       mode: plan.expectedMode ?? 0o100644,
-      // F1 (round-11: binds content + mode): the target must still hold the
-      // identity captured above at the syscall boundary.
-      expectedIdentity: captureMutationIdentity(absPath, facts),
+      // F1 (round-13: the expectation carries the VALIDATED digest, so an
+      // in-place edit since validation fails the boundary check closed).
+      expectedIdentity: captureMutationIdentity(facts, currentDigest),
       hooks: NOOP_HOOKS,
     });
   } catch (error) {
@@ -931,15 +945,15 @@ function applyDelete(
     );
   }
   // The union is exhausted: kind is 'file' here.
+  const deleteDigest = fileDigest(absPath, facts.size);
   const deleteDigestMismatch =
-    recordedDelete.digest !== undefined &&
-    recordedDelete.digest !== fileDigest(absPath, facts.size);
+    recordedDelete.digest !== undefined && recordedDelete.digest !== deleteDigest;
   if (
     deleteDigestMismatch ||
     recordedDelete.size !== facts.size ||
-    recordedDelete.nlink !== facts.nlink ||
-    !modeMatches(facts.mode, recordedDelete.mode) ||
-    recordedDelete.executable !== liveExecutable(facts)
+    (recordedDelete.nlink !== undefined && recordedDelete.nlink !== facts.nlink) ||
+    (recordedDelete.mode !== undefined && !modeMatches(facts.mode, recordedDelete.mode)) ||
+    (recordedDelete.executable !== undefined && recordedDelete.executable !== liveExecutable(facts))
   ) {
     throw applyPreconditionError(
       operationId,
@@ -951,6 +965,16 @@ function applyDelete(
   // C10 owner record: capture + stage + journal the preimage BEFORE removing.
   const preimageBytes = readFileSync(absPath);
   const preimageDigest = createHash('sha256').update(preimageBytes).digest('hex');
+  // Round-13 F1 (review 4e8e7566): the staged preimage MUST be the validated
+  // snapshot itself — an in-place edit between validation and staging would
+  // otherwise journal unapproved bytes as the rollback base.
+  if (preimageDigest !== deleteDigest) {
+    throw applyPreconditionError(
+      operationId,
+      relPath,
+      'target changed between validation and preimage staging',
+    );
+  }
   const staged = storeProposedContent(app, preimageBytes, contentOptions);
   checkpointOperationPath(app, operationId, relPath, {
     preimageDigest,
@@ -967,9 +991,9 @@ function applyDelete(
     backend.removeFile({
       rootDir,
       relPath,
-      // F1 (round-11: binds content + mode): the target must still hold the
-      // identity captured above at the syscall boundary.
-      expectedIdentity: captureMutationIdentity(absPath, facts),
+      // F1 (round-13: the expectation carries the VALIDATED digest, so an
+      // in-place edit since validation fails the boundary check closed).
+      expectedIdentity: captureMutationIdentity(facts, deleteDigest),
       hooks: NOOP_HOOKS,
     });
   } catch (error) {
@@ -1054,6 +1078,11 @@ function applyMove(
   }
 
   const destFacts = lstatOrNull(absPath);
+  // Round-13 F1 (review 4e8e7566): compute the validated destination digest
+  // ONCE and reuse it for the boundary expectation — never re-read at capture
+  // time (an in-place edit in between would otherwise become the new
+  // expectation and let the backend move unapproved bytes).
+  const destDigest = destFacts?.isFile ? fileDigest(absPath, destFacts.size) : null;
 
   // F2/F4: re-validate the proposal-time destination record. The old
   // 'unchanged' shortcut is gone: a destination that already holds the
@@ -1100,14 +1129,14 @@ function applyMove(
       );
     }
     const destDigestMismatch =
-      recordedDest.digest !== undefined &&
-      recordedDest.digest !== fileDigest(absPath, destFacts.size);
+      recordedDest.digest !== undefined && recordedDest.digest !== destDigest;
     if (
       destDigestMismatch ||
       recordedDest.size !== destFacts.size ||
-      recordedDest.nlink !== destFacts.nlink ||
-      !modeMatches(destFacts.mode, recordedDest.mode) ||
-      recordedDest.executable !== liveExecutable(destFacts)
+      (recordedDest.nlink !== undefined && recordedDest.nlink !== destFacts.nlink) ||
+      (recordedDest.mode !== undefined && !modeMatches(destFacts.mode, recordedDest.mode)) ||
+      (recordedDest.executable !== undefined &&
+        recordedDest.executable !== liveExecutable(destFacts))
     ) {
       throw applyPreconditionError(
         operationId,
@@ -1123,6 +1152,15 @@ function applyMove(
   if (destFacts?.isFile) {
     const destPreimageBytes = readFileSync(absPath);
     destPreimageDigest = createHash('sha256').update(destPreimageBytes).digest('hex');
+    // Round-13 F1 (review 4e8e7566): the staged destination preimage MUST be
+    // the validated snapshot itself.
+    if (destDigest !== null && destPreimageDigest !== destDigest) {
+      throw applyPreconditionError(
+        operationId,
+        relPath,
+        'move destination changed between validation and preimage staging',
+      );
+    }
     const staged = storeProposedContent(app, destPreimageBytes, contentOptions);
     checkpointOperationPath(app, operationId, relPath, {
       preimageDigest: destPreimageDigest,
@@ -1144,8 +1182,8 @@ function applyMove(
       // F1 (round-11: binds content + mode): the engine captured both
       // endpoints; the backend must re-verify them at the syscall boundary
       // (destIdentity NULL = verified absent).
-      sourceIdentity: captureMutationIdentity(sourceAbs, sourceFacts),
-      destIdentity: destFacts !== null ? captureMutationIdentity(absPath, destFacts) : null,
+      sourceIdentity: captureMutationIdentity(sourceFacts, sourceDigest),
+      destIdentity: destFacts !== null ? captureMutationIdentity(destFacts, destDigest) : null,
       hooks: NOOP_HOOKS,
     });
   } catch (error) {

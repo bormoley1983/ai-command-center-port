@@ -113,6 +113,69 @@ class EnforcingBackend implements ApplyBackend {
   }
 }
 
+/** Round-13 (review 4e8e7566 F1): a backend that simulates an in-place edit in
+ *  the validation→capture→boundary window. It rewrites the target's bytes
+ *  (same inode; dev/nlink/mode unchanged) BEFORE running the production F1
+ *  identity check. Because the round-13 fix carries the ALREADY-VALIDATED
+ *  digest into the boundary expectation (capture no longer re-reads the live
+ *  file), the check must fail closed instead of overwriting the unapproved
+ *  bytes with the planned postimage. */
+class RacingBackend implements ApplyBackend {
+  readonly id = 'racing-test-backend';
+  readonly calls: string[] = [];
+
+  private abs(rootDir: string, relPath: string): string {
+    return join(rootDir, relPath);
+  }
+
+  writeFile(input: {
+    rootDir: string;
+    relPath: string;
+    content: Buffer;
+    mode: number;
+    expectedIdentity: MutationIdentity | null;
+    hooks: MutationBoundaryHooks;
+  }): void {
+    this.calls.push(`write:${input.relPath}`);
+    writeFileSync(this.abs(input.rootDir, input.relPath), Buffer.from('RACE-TAMPER'));
+    assertMutationIdentity(input.expectedIdentity, this.abs(input.rootDir, input.relPath));
+    writeFileSync(this.abs(input.rootDir, input.relPath), input.content);
+    chmodSync(this.abs(input.rootDir, input.relPath), input.mode & 0o7777);
+  }
+
+  removeFile(input: {
+    rootDir: string;
+    relPath: string;
+    expectedIdentity: MutationIdentity;
+    hooks: MutationBoundaryHooks;
+  }): void {
+    this.calls.push(`remove:${input.relPath}`);
+    writeFileSync(this.abs(input.rootDir, input.relPath), Buffer.from('RACE-TAMPER'));
+    assertMutationIdentity(input.expectedIdentity, this.abs(input.rootDir, input.relPath));
+    rmSync(this.abs(input.rootDir, input.relPath));
+  }
+
+  moveFile(input: {
+    rootDir: string;
+    fromRelPath: string;
+    toRelPath: string;
+    sourceIdentity: MutationIdentity;
+    destIdentity: MutationIdentity | null;
+    hooks: MutationBoundaryHooks;
+  }): void {
+    this.calls.push(`move:${input.fromRelPath}->${input.toRelPath}`);
+    writeFileSync(this.abs(input.rootDir, input.fromRelPath), Buffer.from('RACE-TAMPER'));
+    assertMutationIdentity(input.sourceIdentity, this.abs(input.rootDir, input.fromRelPath));
+    if (input.destIdentity !== null) {
+      assertMutationIdentity(input.destIdentity, this.abs(input.rootDir, input.toRelPath));
+    }
+    renameSync(
+      this.abs(input.rootDir, input.fromRelPath),
+      this.abs(input.rootDir, input.toRelPath),
+    );
+  }
+}
+
 describe('F6-2 identity safety (review round 10)', () => {
   let app: AppDatabase;
   let sandboxRoot: string;
@@ -783,5 +846,191 @@ describe('F6-2 identity safety (review round 10)', () => {
     } else {
       expect(mode & 0o222).not.toBe(0);
     }
+  });
+
+  // ── Round-13 F1 (review 4e8e7566): the boundary expectation carries the
+  //    VALIDATED digest, so an in-place rewrite at the boundary fails closed
+  //    instead of overwriting/deleting unapproved bytes ──────────────────────
+
+  it('edit fails closed when the target is rewritten in place at the boundary (round-13 race)', () => {
+    const original = Buffer.from('original\n');
+    const updated = Buffer.from('updated\n');
+    storeProposedContent(app, updated, contentOptions());
+    const operationId = seedOperation();
+    writeFileSync(join(workspaceRoot, 'file.txt'), original);
+    const st = lstatSync(join(workspaceRoot, 'file.txt'));
+    seedPath(
+      operationId,
+      'file.txt',
+      JSON.stringify({
+        kind: 'file',
+        digest: sha256(original),
+        size: original.length,
+        nlink: st.nlink,
+        mode: st.mode,
+        executable: false,
+      }),
+    );
+    recordApplyPlan(app, operationId, [
+      {
+        relPath: 'file.txt',
+        operationType: 'edit',
+        orderIndex: 0,
+        expectedPostimageDigest: sha256(updated),
+        expectedMode: 0o100644,
+      },
+    ]);
+    const backend = new RacingBackend();
+    // The boundary rewrite diverges from the validated snapshot; the operation
+    // must fail closed and NOT commit the approved content over the race.
+    expect(() =>
+      applyOperation(app, operationId, { backend, contentOptions: contentOptions() }),
+    ).toThrow();
+    expect(readFileSync(join(workspaceRoot, 'file.txt')).toString()).not.toBe('updated\n');
+  });
+
+  it('delete fails closed when the target is rewritten in place at the boundary (round-13 race)', () => {
+    const original = Buffer.from('original\n');
+    const operationId = seedOperation();
+    writeFileSync(join(workspaceRoot, 'doomed.txt'), original);
+    const st = lstatSync(join(workspaceRoot, 'doomed.txt'));
+    seedPath(
+      operationId,
+      'doomed.txt',
+      JSON.stringify({
+        kind: 'file',
+        digest: sha256(original),
+        size: original.length,
+        nlink: st.nlink,
+        mode: st.mode,
+        executable: false,
+      }),
+    );
+    recordApplyPlan(app, operationId, [
+      {
+        relPath: 'doomed.txt',
+        operationType: 'delete',
+        orderIndex: 0,
+        expectedPostimageDigest: sha256('absent-marker'),
+      },
+    ]);
+    const backend = new RacingBackend();
+    expect(() =>
+      applyOperation(app, operationId, { backend, contentOptions: contentOptions() }),
+    ).toThrow();
+    // The delete must NOT have completed: the (raced) target is still present.
+    expect(existsSync(join(workspaceRoot, 'doomed.txt'))).toBe(true);
+  });
+
+  it('move fails closed when the source is rewritten in place at the boundary (round-13 race)', () => {
+    const expected = Buffer.from('moved\n');
+    storeProposedContent(app, expected, contentOptions());
+    const operationId = seedOperation();
+    writeFileSync(join(workspaceRoot, 'src.txt'), expected);
+    seedPath(operationId, 'dst.txt', JSON.stringify({ kind: 'absent' }));
+    recordApplyPlan(app, operationId, [
+      {
+        relPath: 'dst.txt',
+        operationType: 'move',
+        orderIndex: 0,
+        expectedPostimageDigest: sha256(expected),
+        expectedMode: 0o100644,
+        sourceRelPath: 'src.txt',
+      },
+    ]);
+    const backend = new RacingBackend();
+    expect(() =>
+      applyOperation(app, operationId, { backend, contentOptions: contentOptions() }),
+    ).toThrow();
+    // The move must NOT have completed: source still present, dest absent.
+    expect(existsSync(join(workspaceRoot, 'src.txt'))).toBe(true);
+    expect(existsSync(join(workspaceRoot, 'dst.txt'))).toBe(false);
+  });
+
+  // ── Round-13 F2 (review 4e8e7566): the accepted F6-1 identity contract is
+  //    digest+size; mode/nlink/executable are optional and only enforced when
+  //    the approved base carries them ────────────────────────────────────────
+
+  it('edit accepts the minimal F6-1 identity (digest+size) and applies (round-13 contract)', () => {
+    const original = Buffer.from('original\n');
+    const updated = Buffer.from('updated\n');
+    storeProposedContent(app, updated, contentOptions());
+    const operationId = seedOperation();
+    writeFileSync(join(workspaceRoot, 'file.txt'), original);
+    // The F6-1 preflight accepts a file base with digest+size alone; apply-intent
+    // persists it unchanged, so F6-2 must accept it (not reject as malformed).
+    seedPath(
+      operationId,
+      'file.txt',
+      JSON.stringify({ kind: 'file', digest: sha256(original), size: original.length }),
+    );
+    recordApplyPlan(app, operationId, [
+      {
+        relPath: 'file.txt',
+        operationType: 'edit',
+        orderIndex: 0,
+        expectedPostimageDigest: sha256(updated),
+        expectedMode: 0o100644,
+      },
+    ]);
+    const backend = new EnforcingBackend();
+    expect(() =>
+      applyOperation(app, operationId, { backend, contentOptions: contentOptions() }),
+    ).not.toThrow();
+    expect(readFileSync(join(workspaceRoot, 'file.txt'))).toEqual(updated);
+  });
+
+  it('delete accepts the minimal F6-1 identity (digest+size) and removes (round-13 contract)', () => {
+    const original = Buffer.from('original\n');
+    const operationId = seedOperation();
+    writeFileSync(join(workspaceRoot, 'doomed.txt'), original);
+    seedPath(
+      operationId,
+      'doomed.txt',
+      JSON.stringify({ kind: 'file', digest: sha256(original), size: original.length }),
+    );
+    recordApplyPlan(app, operationId, [
+      {
+        relPath: 'doomed.txt',
+        operationType: 'delete',
+        orderIndex: 0,
+        expectedPostimageDigest: sha256('absent-marker'),
+      },
+    ]);
+    const backend = new EnforcingBackend();
+    expect(() =>
+      applyOperation(app, operationId, { backend, contentOptions: contentOptions() }),
+    ).not.toThrow();
+    expect(existsSync(join(workspaceRoot, 'doomed.txt'))).toBe(false);
+  });
+
+  it('move accepts the minimal F6-1 destination identity (digest+size) (round-13 contract)', () => {
+    const expected = Buffer.from('moved\n');
+    const destOriginal = Buffer.from('old dest\n');
+    storeProposedContent(app, expected, contentOptions());
+    const operationId = seedOperation();
+    writeFileSync(join(workspaceRoot, 'src.txt'), expected);
+    writeFileSync(join(workspaceRoot, 'dst.txt'), destOriginal);
+    seedPath(
+      operationId,
+      'dst.txt',
+      JSON.stringify({ kind: 'file', digest: sha256(destOriginal), size: destOriginal.length }),
+    );
+    recordApplyPlan(app, operationId, [
+      {
+        relPath: 'dst.txt',
+        operationType: 'move',
+        orderIndex: 0,
+        expectedPostimageDigest: sha256(expected),
+        expectedMode: 0o100644,
+        sourceRelPath: 'src.txt',
+      },
+    ]);
+    const backend = new EnforcingBackend();
+    expect(() =>
+      applyOperation(app, operationId, { backend, contentOptions: contentOptions() }),
+    ).not.toThrow();
+    expect(readFileSync(join(workspaceRoot, 'dst.txt'))).toEqual(expected);
+    expect(existsSync(join(workspaceRoot, 'src.txt'))).toBe(false);
   });
 });

@@ -369,3 +369,49 @@ mailbox journal); disposition carry-forward per protocol.
 
 Review round 12 requested at this remediation HEAD; the round-11
 request (7ce2fbf1) dispositions are carried in the review record.
+
+## Round-12 review remediation (review 4e8e7566, 2026-12-18)
+
+Review 4e8e7566 returned REVIEW_FAILED at cc4c6d3 with two P1 findings.
+
+### Finding → remediation map
+
+1. F1 capture race — validated snapshot not carried to the boundary —
+   RESOLVED: `captureMutationIdentity` no longer re-reads the live digest;
+   it carries the ALREADY-VALIDATED snapshot digest (`currentDigest` /
+   `deleteDigest` / `sourceDigest` / `destDigest`) into the boundary
+   expectation. Each staging site now asserts the staged preimage equals the
+   validated digest (`preimageDigest !== currentDigest` → refuse) so an
+   in-place edit between validation and staging can no longer journal
+   unapproved bytes as the rollback base. Three deterministic boundary-race
+   tests added (a `RacingBackend` rewrites the target in place — same inode —
+   before the production F1 check): edit → fails closed and the approved
+   content is NOT committed; delete → fails closed and the target is still
+   present; move (source race) → fails closed, source present + dest absent.
+2. F2 accepted-vs-required identity contract mismatch — RESOLVED:
+   `parseRequiredRecordedIdentity` required mode/nlink/executable on every
+   file, but F6-1 preflight (preflight.ts:135-145) accepts a file base with
+   digest+size alone (`executable` optional) and apply-intent.ts:335 persists
+   that accepted base unchanged — so a minimal F6-1-accepted identity was
+   rejected malformed by F6-2 on every run. The required core is now
+   kind='file'+size; mode/nlink/executable are OPTIONAL and only enforced
+   when the approved base carries them (the edit, delete and move-destination
+   comparisons each guard with `!== undefined`). Three contract tests added:
+   edit/delete/move accept the minimal `{kind:'file',digest,size}` identity
+   and apply (EnforcingBackend: content committed / target removed /
+   rename-over completed). F6-1's acceptance of digest+size is the
+   pre-existing preflight contract this aligns F6-2 to.
+
+### Verification (2026-12-18, round 12)
+
+- F6-2 suites (identity-safety, apply, rollback, fixture-matrix,
+  migration): 113 passed (113).
+- Full suite: 122 files passed, 2518 passed | 6 skipped (2524).
+- Coverage: apply.ts 94.98% stmts / 93.78% branch / 100% funcs (module gate
+  pass); 14 coverage violations — all pre-existing upstream files (last
+  touched by F4 #14 / the develop merge); none in changed files.
+- `npx tsc --noEmit` clean; `npx eslint --max-warnings 0` on changed files
+  clean.
+
+Review round 13 requested at this remediation HEAD; the round-12
+request (4e8e7566) dispositions are carried in the review record.
