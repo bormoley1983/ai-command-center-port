@@ -1,3 +1,7 @@
+> **DONE — archived 2026-12-18.** F5 was delivered and merged via PR #19 (`725c6f1`);
+> every slice and the final full-head independent verdict are REVIEW_PASSED. Completed
+> task record — kept in the `done/` folder per the development-log policy.
+
 # F5 full-scope remediation (PR #19)
 
 Source verdict: the independent full-scope Tech Lead review
@@ -873,7 +877,7 @@ reviewer directs: continue the remaining remediation (the original review's
 findings 3 and 4) + obtain the final full-head independent F5 verdict.
 
 **SLICE 4 UPDATE (finding 4 + the M0-06/M0-10 reconciliation):** the OPEN
-items tracked above are addressed in `docs/dev/f5-7-integration-evidence.md`
+items tracked above are addressed in `docs/dev/done/f5-7-integration-evidence.md`
 (the slice-4 section): the CI attribution is corrected (Actions-API-verified),
 the evidence is recorded by entry point and revision, the merge-sequencing
 deviation + ADR 0009 disposition are reconciled, and the F6-owned /

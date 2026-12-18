@@ -1,9 +1,13 @@
+> **DONE — archived 2026-12-18.** F5 was delivered and merged via PR #19 (`725c6f1`);
+> every slice and the final full-head independent verdict are REVIEW_PASSED. Completed
+> task record — kept in the `done/` folder per the development-log policy.
+
 # F5-2 — Corrections, cycle limits and user decisions (task record)
 
 Branch: `feat/f5-0-baseline-contracts` (PR #19, same-branch accumulation).
 Base head when F5-2 started: `489d1ff` (F5-1 approved at `effcec2`, docs
 checkpoint). Spec sources: `docs/first-deliverable-pack/f5-development-plan.md`
-(F5-2 section), [ADR 0008](../decisions/0008-review-cycle-and-outage-configuration.md)
+(F5-2 section), [ADR 0008](../../decisions/0008-review-cycle-and-outage-configuration.md)
 (cycle configuration), [F5-0 baseline inventory](f5-0-baseline-inventory.md)
 (gaps G2/G3/G4/G5, sections 4/6.1/6.3).
 

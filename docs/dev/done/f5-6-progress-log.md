@@ -1,3 +1,7 @@
+> **DONE — archived 2026-12-18.** F5 was delivered and merged via PR #19 (`725c6f1`);
+> every slice and the final full-head independent verdict are REVIEW_PASSED. Completed
+> task record — kept in the `done/` folder per the development-log policy.
+
 # F5-6 project progress log — task record
 
 Milestone: F5-6 (project progress log). Branch:
@@ -6,7 +10,7 @@ Milestone: F5-6 (project progress log). Branch:
 F5 mailbox). Contract: ADR 0011
 (`docs/decisions/0011-f5-6-progress-log-contract.md`). Sources: the F5-6
 queue, the F5 development plan (F5-6 section), `docs/specification.md`,
-and the F5-5 acceptance record (`docs/dev/f5-5-acceptance.md`).
+and the F5-5 acceptance record (`docs/dev/done/f5-5-acceptance.md`).
 
 F5-6 acceptance criterion (development plan): a concise app-managed
 project-root log, projected from authoritative database state, with

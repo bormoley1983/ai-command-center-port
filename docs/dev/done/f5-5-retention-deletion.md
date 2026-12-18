@@ -1,3 +1,7 @@
+> **DONE — archived 2026-12-18.** F5 was delivered and merged via PR #19 (`725c6f1`);
+> every slice and the final full-head independent verdict are REVIEW_PASSED. Completed
+> task record — kept in the `done/` folder per the development-log policy.
+
 # F5-5 — Retention and deletion: task record
 
 Milestone: F5-5 (retention and deletion execution plan; the local queue at
@@ -5,7 +9,7 @@ Milestone: F5-5 (retention and deletion execution plan; the local queue at
 input — this tracked record is authoritative for implementation decisions,
 record ownership, acceptance evidence and the resume point, per the queue).
 
-Contract: [ADR 0010 — F5-5 retention contract](../decisions/0010-f5-5-retention-contract.md)
+Contract: [ADR 0010 — F5-5 retention contract](../../decisions/0010-f5-5-retention-contract.md)
 (verified at head `50c2505b762dc2ce60db782ea1b6b2786bd793e9`). Requirements:
 specification §9 (persistence, retention and recovery) and the technical
 specification "Metrics and retention" section.
@@ -177,7 +181,7 @@ recovery categories stay protected until the F6 contract exists.
 7. **Close the F5-5 acceptance and review record** — AWAITING REVIEW
    (the acceptance record is committed and under exact-HEAD review; it is
    not complete until the reviewer approves it). Acceptance
-   record: docs/dev/f5-5-acceptance.md (requirements → tests → reviewed
+   record: docs/dev/done/f5-5-acceptance.md (requirements → tests → reviewed
    commits mapping; the seven verification areas with evidence; actual
    gate results at 8c135dd — typecheck/lint/format/build clean, 1998
    passed | 1 skipped over 95/95 files, all 128 production modules ≥90%
@@ -214,7 +218,7 @@ F5-5 slices 1–6 REVIEWER-APPROVED (26b9415/aed6877/f0e6cb4/3d99c5c/
 9a45a54/8c135dd); slice 7 (the acceptance record) is COMMITTED and
 AWAITING REVIEW at exact HEAD — not complete until the reviewer approves
 it. The F5-5 acceptance record is
-docs/dev/f5-5-acceptance.md. Next: F5-6 (project progress log) per the
+docs/dev/done/f5-5-acceptance.md. Next: F5-6 (project progress log) per the
 F5 development plan — or PR #19 merge approval by the operator, whichever
 the driver schedules. Leave later milestones and merge approval to their
 own workflow.

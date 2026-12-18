@@ -2,6 +2,8 @@
 
 ## Status and scope
 
+**Status: DELIVERED — F5 merged via PR #19 (`725c6f1`, 2026-12-18); every slice and the final full-head independent verdict are REVIEW_PASSED. Task records: `docs/dev/done/` (the F5-7 integration evidence record is the entry point); the four owner-approved deferred follow-ups stay open in the [backlog](../backlog.md) (V5). F6 is next in line.**
+
 This is an implementation plan, not evidence that F5 is complete. It decomposes F5 in the [M0 development plan](development-plan.md) and implements the accepted behavior in the [technical specification](technical-specification.md), [first-deliverable scope](../first-deliverable-spec.md), and backlog V5/P4. F6 owns safe application, conflict resolution and full crash reconciliation. M0 release still requires F6 and the complete acceptance matrix.
 
 Planning baseline: `origin/develop` at `89a8e895` (F0–F3 merged); F4 is being finalized separately. The F4 branch observed during planning was `bd03cf7a`. Its [evidence record at that revision](https://github.com/bormoley1983/ai-command-center-port/blob/bd03cf7a/docs/f4-workspace-evidence.md) is not necessarily on the planning baseline. Treat branch details as provisional until F4 merges. Before each dependent patch, compare this plan with the merged F4 contracts, migration numbers and evidence; update the plan and fixtures for any changes. Do not assume a branch commit, endpoint or implementation below has shipped.
