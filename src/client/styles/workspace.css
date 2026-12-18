@@ -143,6 +143,54 @@
   color: var(--color-text-muted);
 }
 
+.metrics-cell-label {
+  display: none;
+}
+
+@media (max-width: 63.99rem) {
+  .metrics-dashboard table,
+  .metrics-dashboard tbody {
+    display: block;
+  }
+
+  .metrics-dashboard thead {
+    position: absolute;
+    inline-size: 1px;
+    block-size: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
+
+  .metrics-dashboard tbody tr {
+    display: grid;
+    padding: 0.75rem;
+    border-block-end: 1px solid var(--color-border);
+  }
+
+  .metrics-dashboard tbody tr:last-child {
+    border-block-end: 0;
+  }
+
+  .metrics-dashboard td {
+    display: block;
+    min-inline-size: 0;
+    padding: 0.375rem;
+    border: 0;
+    overflow-wrap: anywhere;
+  }
+
+  .metrics-cell-label {
+    display: block;
+    color: var(--color-text-muted);
+    font-weight: 600;
+  }
+
+  .metrics-cell-label::before {
+    content: attr(data-label);
+  }
+}
+
 @media (min-width: 64rem) {
   .board .runs-panel:has(.run-detail) {
     display: grid;

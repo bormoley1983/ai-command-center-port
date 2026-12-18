@@ -26,9 +26,10 @@ shell. The implementation follows the design sheets in this order:
 5. Re-run the browser stories and the UI-0 capture matrix, then submit the
    visual pass for independent review.
 
-The proposed responsive stacked metrics records, actual browser zoom,
-and the complete manual keyboard and screen-reader matrices remain
-separate acceptance work. The pass adds no route or recovery action.
+Metrics stacks project, run and flow-issue records below 64 rem. The
+same cells and column headers remain in the accessibility tree at
+narrow widths. Actual browser zoom and the complete manual keyboard
+and screen-reader matrices remain open.
 
 ## Visual verification
 
@@ -48,3 +49,9 @@ with one skip. Global coverage was 97.31% lines and 93.20% branches.
 The existing per-file gate still reported 15 violations. After moving
 the retention panel below the card controls, all 58 targeted Board
 and retention unit tests passed.
+
+The Windows compiled-server suite passed all 84 tests across Chromium,
+Firefox and WebKit with no retries, including the populated Metrics
+scenario at 320 CSS px. It checked column headers, stacked cells and
+reflow for long resolution evidence. The prior Firefox sign-in timeout
+did not recur. All 23 Metrics Dashboard unit tests passed.
