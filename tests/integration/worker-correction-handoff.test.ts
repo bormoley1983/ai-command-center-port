@@ -801,6 +801,89 @@ describe('provider failure paths — observed vs local settlement', () => {
     expect(listProposals(app, { runId })).toHaveLength(1);
   });
 
+  it.each([false, true])('settles a thrown probe after cancellation = %s', async (cancelled) => {
+    seedFixCycleRun(false);
+    const fake = await makeFake(correctionResponse());
+    saveLocalSettings(fake.url);
+    const result = await dispatchWorkerCorrection(
+      app,
+      runId,
+      {},
+      {
+        ...HANDOFF_DEPS,
+        probeDeps: {
+          get timeoutMs(): number {
+            if (cancelled) {
+              cancelActiveWorkerHandoff(app, runId, DEPS);
+              throw 'probe stopped';
+            }
+            throw new Error('probe stopped');
+          },
+        },
+      },
+    );
+    expect(result.applied).toBe(false);
+    expect(result.handoff.failureCode).toBe(cancelled ? 'cancelled' : 'probe_error');
+    expect(getActiveWorkerHandoff(app, runId)).toBeUndefined();
+    expect(listProposals(app, { runId })).toHaveLength(1);
+    expect(fake.requests()).toHaveLength(0);
+  });
+
+  it('keeps the explicit cancellation when a denial arrives during the probe', async () => {
+    seedFixCycleRun(false);
+    const fake = await makeFake(correctionResponse());
+    saveLocalSettings(fake.url);
+    const result = await dispatchWorkerCorrection(
+      app,
+      runId,
+      {},
+      {
+        ...HANDOFF_DEPS,
+        probeDeps: {
+          fetchImpl: async () => {
+            cancelActiveWorkerHandoff(app, runId, DEPS);
+            return new Response('', { status: 401 });
+          },
+        },
+      },
+    );
+    expect(result.applied).toBe(false);
+    expect(result.handoff.status).toBe('cancelled');
+    expect(listProposals(app, { runId })).toHaveLength(1);
+    expect(fake.requests()).toHaveLength(0);
+  });
+
+  it.each(['probe', 'provider'] as const)(
+    'refuses a correction if the frozen plan disappears during the %s call',
+    async (phase) => {
+      seedFixCycleRun(false);
+      const fake = await makeFake(correctionResponse());
+      saveLocalSettings(fake.url);
+      const gate = gatedFetch(globalThis.fetch);
+      const inFlight = dispatchWorkerCorrection(
+        app,
+        runId,
+        {},
+        {
+          ...HANDOFF_DEPS,
+          ...(phase === 'probe'
+            ? { probeDeps: { fetchImpl: gate.fetchImpl } }
+            : { providerDeps: { fetchImpl: gate.fetchImpl } }),
+        },
+      );
+      await gate.entered;
+      app
+        .statement('UPDATE plan_revisions SET frozen = 0, frozen_at = NULL WHERE run_id = ?')
+        .run(runId);
+      gate.release();
+      const result = await inFlight;
+      expect(result.applied).toBe(false);
+      expect(result.handoff.failureCode).toBe('plan_drifted');
+      expect(result.handoff.failureReason).toContain('now none');
+      expect(listProposals(app, { runId })).toHaveLength(1);
+    },
+  );
+
   it('records invalid_output with deps WITHOUT a clock (the real-clock fallback)', async () => {
     seedFixCycleRun(false);
     const fake = await makeFake('not-json{{');
