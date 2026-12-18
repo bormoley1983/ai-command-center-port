@@ -138,9 +138,12 @@ function isTypeLevelStatement(node) {
  * `src/server/progress-log/types.ts`'s `ProgressLogError` + format constants
  * from the gate (final-review finding 1, P2), and the keyword blacklist that
  * replaced it still misread destructuring value declarations + module-level
- * expression statements (re-review finding, P2). This whitelist FAILS CLOSED:
- * any syntax it cannot positively recognize as type-level is measured, never
- * excluded, so a runtime module can no longer slip out of the gate.
+ * expression statements (re-review finding, P2). This whitelist FAILS CLOSED on
+ * three fronts: any parser diagnostic (createSourceFile recovers from syntax
+ * errors instead of throwing, so malformed input can look type-level or empty),
+ * any runtime statement, and any syntax not positively recognized as type-level
+ * is measured — never excluded — so a runtime module or a malformed file can no
+ * longer slip out of the gate.
  *
  * @param {string} source the raw file content
  * @returns {boolean} true when the module has no runtime statements
@@ -151,6 +154,18 @@ export function isDeclarationOnlyTypesModule(source) {
     sourceFile = ts.createSourceFile('types.ts', String(source), ts.ScriptTarget.Latest, true);
   } catch {
     return false; // fail closed: unparseable => production (measured)
+  }
+  // FAIL-CLOSED on parser diagnostics (re-review 7513a89f, P2): createSourceFile
+  // RECOVERS from syntax errors instead of throwing, so a malformed module can
+  // yield a partial AST whose recovered nodes look type-level (`interface
+  // Broken {` -> TS1005) or leave zero statements (an unterminated block
+  // comment -> TS1010) — either would otherwise be misread as declaration-only
+  // and excluded from the gate. ANY parser diagnostic => the module is not a
+  // clean declaration-only file => measured. Checked BEFORE the empty-file and
+  // whitelist shortcuts so neither can bypass it.
+  const diagnostics = sourceFile.parseDiagnostics;
+  if (Array.isArray(diagnostics) && diagnostics.length > 0) {
+    return false;
   }
   const statements = sourceFile.statements;
   if (statements.length === 0) return true; // empty / comment-only => no runtime code

@@ -410,3 +410,36 @@ describe('types.ts classification is a fail-closed whitelist (re-review 6bbc6fb6
     expect(inventory).not.toContain('src/shared/types.ts');
   });
 });
+
+// Re-review round 2 finding (P2, request 7513a89f): the TypeScript-parser
+// whitelist never checked `sourceFile.parseDiagnostics`. `ts.createSourceFile`
+// RECOVERS from syntax errors instead of throwing, so malformed input can
+// produce a partial AST that the whitelist reads as declaration-only (or, with
+// zero statements, as an empty module) and EXCLUDES from the gate — a
+// coverage-gap hole the try/catch (which only catches throws) did not close.
+describe('types.ts classification fails closed on parser diagnostics (re-review 7513a89f)', () => {
+  it('measures a recovered whitelisted node: `interface Broken {` (TS1005)', () => {
+    // The parser recovers to an InterfaceDeclaration-looking node, but the
+    // TS1005 diagnostic must force it to MEASURED, never declaration-only.
+    expect(isNonProductionSource('a/types.ts', 'interface Broken {')).toBe(false);
+  });
+
+  it('measures malformed input with zero statements: an unterminated block comment (TS1010)', () => {
+    // Zero statements must NOT trip the empty-file shortcut into
+    // declaration-only; the TS1010 diagnostic forces MEASURED.
+    expect(isNonProductionSource('a/types.ts', '/* unterminated')).toBe(false);
+  });
+
+  it('measures an unclosed interface body', () => {
+    expect(isNonProductionSource('a/types.ts', 'export interface Foo { a: number ')).toBe(false);
+  });
+
+  it('still recognizes valid empty / comment-only / terminated-block-comment modules', () => {
+    // The parseDiagnostics check must not break the legitimately empty cases
+    // (they carry no diagnostics): empty, line-comment-only, and a TERMINATED
+    // block comment are all declaration-only.
+    expect(isNonProductionSource('a/types.ts', '')).toBe(true);
+    expect(isNonProductionSource('a/types.ts', '// only a comment\n')).toBe(true);
+    expect(isNonProductionSource('a/types.ts', '/* terminated */\n')).toBe(true);
+  });
+});
