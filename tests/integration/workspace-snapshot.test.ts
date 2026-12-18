@@ -982,7 +982,7 @@ describe('materializeBaseline — reported private copy', () => {
     // Simulate what lstat/readlink report after materialization, including
     // on Windows hosts whose test process cannot create real symlinks.
     snapshotFsMock.materializedLink = { path: join(targetDir, relPath), target, replaced };
-      const materialize = (): ReturnType<typeof materializeBaseline> =>
+    const materialize = (): ReturnType<typeof materializeBaseline> =>
       materializeBaseline(
         fixture.path,
         [{ relPath, identity: { kind: 'link', target: 'src/main.txt' } }],
