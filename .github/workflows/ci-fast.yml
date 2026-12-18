@@ -44,6 +44,18 @@ jobs:
         # F1 review finding 3: exercise sign-in through the real Vite proxy.
         run: npm run test:e2e:dev
 
+      - name: Capture UI baseline and accessibility findings
+        run: npm run test:ui
+
+      - name: Upload UI baseline
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ui-baseline-chromium-ubuntu
+          path: .agent-work/ui-baseline/
+          include-hidden-files: true
+          retention-days: 14
+
       - name: Upload browser smoke artifacts
         uses: actions/upload-artifact@v4
         if: failure()
