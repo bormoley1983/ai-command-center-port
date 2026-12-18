@@ -28,8 +28,8 @@ shell. The implementation follows the design sheets in this order:
 
 Metrics stacks project, run and flow-issue records below 64 rem. The
 same cells and column headers remain in the accessibility tree at
-narrow widths. Actual browser zoom and the complete manual keyboard
-and screen-reader matrices remain open.
+narrow widths. The complete keyboard, screen-reader and browser-zoom
+matrices remain open.
 
 ## Visual verification
 
@@ -55,3 +55,10 @@ Firefox and WebKit with no retries, including the populated Metrics
 scenario at 320 CSS px. It checked column headers, stacked cells and
 reflow for long resolution evidence. The prior Firefox sign-in timeout
 did not recur. All 23 Metrics Dashboard unit tests passed.
+
+Chromium's browser zoom control was set to 200% and 400% in an
+isolated Windows profile. The first-run setup command remained visible
+and the document matched the viewport width at 712 and 356 CSS px.
+The strict Chromium axe harness also passed at 1440, 768, 390 and 320
+CSS px, including the mixed-currency Metrics fixture and the session
+loading and retry states.
