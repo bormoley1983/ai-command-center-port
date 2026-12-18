@@ -231,3 +231,58 @@ export function pathRefusalError(reason: string, detail: string): WorkspaceError
   const statusCode = shapeReasons.has(reason) ? 400 : 403;
   return new WorkspaceError(statusCode, `${reason}: ${detail}`);
 }
+
+// --- F6-1: apply-intent authorization, preflight and recovery vocabulary ----
+//
+// The F6-0 baseline §4.1/§4.4 concurrency rules and the ADR 0015 typed
+// recovery-required error contract. Every error below is a typed 409:
+// the apply-intent route refuses BEFORE any original mutation, and the
+// envelope maps 409 -> conflict without special cases (F0 error
+// contract).
+
+/**
+ * A durable operation already exists for this (run, proposal digest)
+ * pair — the UNIQUE (run_id, proposal_digest) index is the storage
+ * invariant behind it. A DIFFERENT request key targeting the same
+ * accepted digest is REFUSED with this typed error carrying the existing
+ * operation id: it never starts a second operation and never silently
+ * returns success (baseline §4.4). Same-key replays are handled by the
+ * idempotency ledger (recorded result), not by this error.
+ */
+export function operationExistsError(operationId: string, proposalDigest: string): WorkspaceError {
+  return new WorkspaceError(
+    409,
+    `Operation ${operationId} already exists for run proposal digest ${proposalDigest}; a second apply intent for the same accepted digest is refused (the durable unique key (run_id, proposal_digest) rejects duplicates). Re-rereview the proposal (new digest) to authorize a new operation.`,
+  );
+}
+
+/**
+ * ADR 0015 typed recovery-required error: the operation (or one of its
+ * paths) carries unresolved evidence — `uncertain`/`recovery_required`
+ * states, a failed/reconciled operation whose paths lack verified
+ * outcomes, or a digest mismatch discovered at apply time. The
+ * reservation and content holds stay INTACT (baseline §4.4 release
+ * rule); resolution requires explicit operator action recorded in the
+ * durable journal (F6-4/F6-5 own the resolution surface). Never
+ * synthesized as a silent success.
+ */
+export function recoveryRequiredError(operationId: string, reason: string): WorkspaceError {
+  return new WorkspaceError(
+    409,
+    `Operation ${operationId} requires operator recovery: ${reason}. The reservation and content holds remain intact until an explicit resolution is recorded (ADR 0015 recovery-required contract).`,
+  );
+}
+
+/**
+ * The full three-way preflight found conflicts BEFORE any original
+ * mutation (baseline §4.1/F6-1: "all target conflicts found before
+ * writes"). ALL conflicts are collected and reported together (never
+ * fail-fast on the first) so one review resolves every target; details
+ * carry paths/kind/digests only — never file content or secrets.
+ */
+export function preflightConflictError(details: readonly string[]): WorkspaceError {
+  return new WorkspaceError(
+    409,
+    `Preflight refused the apply intent: ${String(details.length)} conflict(s) found before any write — ${details.join('; ')}. Fix every listed conflict and submit a new intent (a reduced patch requires a new proposal + verified review + acceptance).`,
+  );
+}

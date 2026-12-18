@@ -62,6 +62,12 @@ export interface OperationRecord {
   ownerEvidence: string | null;
   output: string | null;
   reconciliationStatus: string | null;
+  /** F6-1 (migration 34): the accepted proposal digest this intent binds. */
+  proposalDigest: string | null;
+  /** F6-1 (migration 34): the acceptance decision id recorded in the SAME transaction. */
+  decisionId: string | null;
+  /** F6-1 (migration 34): the durable three-way preflight evidence document. */
+  preflightResult: string | null;
 }
 
 export interface OperationPathRecord {
@@ -93,6 +99,9 @@ interface OperationRow {
   owner_evidence: string | null;
   output_json: string | null;
   reconciliation_status: string | null;
+  proposal_digest: string | null;
+  decision_id: string | null;
+  preflight_result: string | null;
 }
 
 interface OperationPathRow {
@@ -106,7 +115,8 @@ interface OperationPathRow {
 
 const OPERATION_COLUMNS = `id, kind, run_id, project_id, reservation_id, plan_revision_id,
   status, authorized_input_identity, intent_at, started_at, completed_at,
-  owner_evidence, output_json, reconciliation_status`;
+  owner_evidence, output_json, reconciliation_status,
+  proposal_digest, decision_id, preflight_result`;
 const PATH_COLUMNS = 'id, operation_id, rel_path, before_identity, after_identity, state';
 
 function toOperation(row: OperationRow): OperationRecord {
@@ -125,6 +135,9 @@ function toOperation(row: OperationRow): OperationRecord {
     ownerEvidence: row.owner_evidence,
     output: row.output_json,
     reconciliationStatus: row.reconciliation_status,
+    proposalDigest: row.proposal_digest,
+    decisionId: row.decision_id,
+    preflightResult: row.preflight_result,
   };
 }
 
@@ -183,6 +196,18 @@ export function recordOperationIntent(
     reservationId?: number;
     planRevisionId?: number;
     authorizedInputIdentity?: unknown;
+    /**
+     * F6-1 (migration 34, ADR 0013): the apply-intent extension. These
+     * three fields are ONLY set by the F6 apply-intent route (the sole
+     * intent writer, baseline §4.1); they persist the accepted proposal
+     * digest, the acceptance decision recorded in the SAME transaction,
+     * and the durable three-way preflight evidence. The UNIQUE
+     * (run_id, proposal_digest) index enforces one operation per
+     * accepted digest per run at the storage level.
+     */
+    proposalDigest?: string;
+    decisionId?: string;
+    preflightResult?: unknown;
   },
   deps: OperationDeps = {},
 ): OperationRecord {
@@ -192,6 +217,10 @@ export function recordOperationIntent(
     input.authorizedInputIdentity === undefined
       ? null
       : validateIdentity(input.authorizedInputIdentity, 'authorized_input_identity');
+  const preflight =
+    input.preflightResult === undefined
+      ? null
+      : validateIdentity(input.preflightResult, 'preflight_result');
   return withWriteTransaction(app, () => {
     const run = getRun(app, input.runId);
     if (run === undefined) {
@@ -246,8 +275,8 @@ export function recordOperationIntent(
       .statement(
         `INSERT INTO operations
            (id, kind, run_id, project_id, reservation_id, plan_revision_id, status,
-            authorized_input_identity, intent_at)
-         VALUES (?, ?, ?, ?, ?, ?, 'intent', ?, ?)`,
+            authorized_input_identity, intent_at, proposal_digest, decision_id, preflight_result)
+         VALUES (?, ?, ?, ?, ?, ?, 'intent', ?, ?, ?, ?, ?)`,
       )
       .run(
         id,
@@ -258,6 +287,9 @@ export function recordOperationIntent(
         input.planRevisionId ?? null,
         authorized,
         now,
+        input.proposalDigest ?? null,
+        input.decisionId ?? null,
+        preflight,
       );
     return toOperation(requireOperation(app, id));
   });

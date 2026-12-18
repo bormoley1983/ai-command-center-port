@@ -63,6 +63,7 @@ import {
   acceptRunProposal,
   executeRunCommand,
 } from '../commands/orchestration.js';
+import { applyIntent } from '../runs/apply-intent.js';
 import {
   cancelActiveReviewerReview,
   abandonUncertainReviewerReview,
@@ -1815,6 +1816,81 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
               db,
               runId,
               { proposalDigest: body.proposalDigest },
+              { actor, now: opts.now },
+            ),
+        },
+        { now: opts.now },
+      );
+      return reply.code(200).send({ ...outcome.result, duplicate: outcome.duplicate });
+    },
+  );
+
+  // --- POST /api/v1/runs/:id/apply-intent ----------------------------------
+  // F6-1 authorized apply intent (F6-0 baseline §4.1, ADR 0013) — the
+  // SOLE intent writer. A run in awaiting_acceptance with a
+  // PATCH-BEARING proposal is accepted AND its guarded apply intent is
+  // recorded in ONE transaction (decision + intent + per-path journal +
+  // causation-chained events), bound to the exact reviewed digest,
+  // frozen plan revision, verified review, held reservation and owner.
+  // The full three-way preflight runs BEFORE anything is recorded: any
+  // conflict is a typed 409 listing ALL conflicts, with no intent, no
+  // decision, no state change and no original patch effect. Stale
+  // expectedRunVersion, missing reservation, duplicate intent (UNIQUE
+  // (run_id, proposal_digest)) and unresolved evidence are typed 409s.
+  // Idempotency-Key is REQUIRED (invalidIdempotencyKeyError otherwise);
+  // a repeated key with identical intent returns the recorded result
+  // without starting another operation; a different intent hash gets
+  // idempotencyConflictError. SYNCHRONOUS (pure DB work), so the ledger
+  // uses the synchronous variant — stale-claim reclamation is never a
+  // safety net here (baseline §4.4).
+  server.post<{
+    Body: { proposalDigest: string; expectedRunVersion: number };
+    Params: { id: string };
+  }>(
+    '/api/v1/runs/:id/apply-intent',
+    {
+      preHandler: guard,
+      schema: {
+        body: {
+          type: 'object' as const,
+          additionalProperties: false,
+          required: ['proposalDigest', 'expectedRunVersion'],
+          properties: {
+            proposalDigest: { type: 'string', minLength: 1 },
+            expectedRunVersion: { type: 'integer', minimum: 1 },
+          },
+        },
+      },
+    },
+    async (request, reply: FastifyReply) => {
+      assertCsrf(request);
+      const key = idempotencyKeyHeader(request);
+      const actor = actorFor(request);
+      const runId = parseIdParam(request.params.id);
+      // Resource check first: an unknown run 404s before anything else.
+      const existing = getRun(db, runId);
+      if (existing === undefined) {
+        throw runNotFoundError(runId);
+      }
+      const body = request.body;
+      const outcome = runIdempotent(
+        db,
+        {
+          key,
+          resourceType: 'run.apply-intent',
+          intent: {
+            runId,
+            proposalDigest: body.proposalDigest,
+            expectedRunVersion: body.expectedRunVersion,
+          },
+          apply: () =>
+            applyIntent(
+              db,
+              {
+                runId,
+                proposalDigest: body.proposalDigest,
+                expectedRunVersion: body.expectedRunVersion,
+              },
               { actor, now: opts.now },
             ),
         },
