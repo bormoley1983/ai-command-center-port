@@ -27,6 +27,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import {
   closeSync,
+  constants,
   existsSync,
   fstatSync,
   lstatSync,
@@ -261,7 +262,21 @@ export function readBoundedContentBytes(
   if (!lstats.isFile()) {
     throw new Error(`content object is not a regular file (refused): ${digest}`);
   }
-  const handle = openSync(path, 'r');
+  // F6-3 P1-A: open the leaf with O_NOFOLLOW and (on POSIX) O_NONBLOCK so a
+  // FIFO / socket / symlink swapped in BETWEEN the lstat above and this open
+  // can never block the synchronous event loop (a FIFO open without
+  // O_NONBLOCK blocks until a writer appears) or be followed (a symlink open
+  // without O_NOFOLLOW resolves through the link). The open fails closed
+  // (ELOOP / ENXIO) on such a swap, and the fstat identity check below still
+  // refuses a regular-file swap that somehow succeeds. This mirrors the
+  // safe-read capture guard (workspace/safe-read.ts). O_NONBLOCK is a no-op
+  // on a regular file, so the normal path is unaffected.
+  const handle = openSync(
+    path,
+    constants.O_RDONLY |
+      constants.O_NOFOLLOW |
+      (process.platform === 'win32' ? 0 : constants.O_NONBLOCK),
+  );
   try {
     const stats = fstatSync(handle);
     if (!stats.isFile() || stats.dev !== lstats.dev || stats.ino !== lstats.ino) {

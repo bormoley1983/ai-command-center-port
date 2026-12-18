@@ -397,108 +397,110 @@ export function createResolutionProposal(
       });
     }
 
-    // --- 6b. Group unresolved source operations for retention ------------
-    // (F6-3 review finding N2.) The source proposal is fully superseded, so EVERY
-    // source path not explicitly resolved above MUST be carried into the new
-    // proposal with its ORIGINAL recorded identity AND its original operation kind
-    // + grouping — otherwise those operations silently disappear from the current
-    // artifact and review scope, or (the previous bug) get collapsed into the
-    // single file_edit resolution intent, rewriting every retained op's kind and
-    // losing create/delete/move source semantics + paired paths. Unresolved paths
-    // are grouped by their SOURCE operationId here; each group is recorded as its
-    // own fresh intent carrying the source op's kind in §7b.
-    const unresolvedByOp = new Map<string, typeof operations>();
+    // --- 6b. Group EVERY source operation by its SOURCE operationId, in SOURCE
+    // order --------------------------------------------------------------
+    // (F6-3 review finding #2 / 5d0ba0fe.) The previous design recorded all
+    // resolved paths in ONE shared file_edit intent placed AHEAD of the retained
+    // intents. That (a) SPLIT a partially-resolved multi-path source operation
+    // apart — the resolved path no longer shared its source operation/grouping
+    // with its retained siblings — and (b) REORDERED the source plan (every
+    // resolved path first, then the retained ops), so a mixed multi-path or
+    // order-dependent change could resolve to DIFFERENT semantics even though
+    // the unresolved paths were carried. The fix emits exactly ONE fresh intent
+    // per SOURCE operation, in SOURCE order, carrying ALL of that operation's
+    // paths: a resolved path gets its fresh resolution identity, an unresolved
+    // path keeps the source's OWN recorded identity, and every intent keeps the
+    // source operation's OWN kind. Source grouping AND ordering are therefore
+    // preserved while the selected identities are replaced.
+    const resolvedByPath = new Map(pathRecords.map((record) => [record.relPath, record]));
+    const sourceOpsByOp = new Map<string, typeof operations>();
+    const sourceOrder: string[] = [];
     for (const op of operations) {
-      if (seen.has(op.relPath)) {
-        continue; // explicitly resolved above — fresh identity recorded
-      }
-      const group = unresolvedByOp.get(op.operationId);
+      let group = sourceOpsByOp.get(op.operationId);
       if (group === undefined) {
-        unresolvedByOp.set(op.operationId, [op]);
-      } else {
-        group.push(op);
+        group = [];
+        sourceOpsByOp.set(op.operationId, group);
+        sourceOrder.push(op.operationId);
       }
+      group.push(op);
     }
 
     const overallKind: ResolutionKind | 'mixed' =
       kinds.size === 1 ? (kinds.values().next().value as ResolutionKind) : 'mixed';
 
-    // --- 7. record the resolution intent + paths -----------------------
-    const intent = recordOperationIntent(
-      app,
-      {
-        kind: 'file_edit',
-        runId: input.runId,
-        projectId: source.project_id,
-        planRevisionId: source.plan_revision_id ?? undefined,
-        authorizedInputIdentity: {
-          flow: 'f6',
-          kind: 'resolution',
-          runId: input.runId,
-          sourceProposalId: input.sourceProposalId,
-          sourceProposalDigest: source.proposal_digest,
-          resolutionId,
-          resolutionKind: overallKind,
-        },
-      },
-      { now: deps.now },
-    );
-    recordOperationPaths(app, intent.id, pathRecords, contentOptions);
-
-    // --- 7b. Record retained (unresolved) source operations --------------
-    // (F6-3 review finding N2.) Each retained source operation becomes its OWN
-    // fresh intent carrying its ORIGINAL kind (create stays create, delete stays
-    // delete, move stays a paired move) and its original recorded per-path
-    // identities, so reviewer/apply semantics for mixed edit/create/delete/move
-    // are preserved. The carried identities are the source's own recorded JSON;
-    // the record-time presence fence re-verifies any contentStore object, so a
-    // retained path whose bytes are gone is a typed refusal, not a silent drop.
-    const retentionOperationIds: string[] = [];
-    for (const [sourceOperationId, opPaths] of unresolvedByOp) {
-      // The retained kind is the SOURCE operation's OWN kind, already resolved
-      // into pathMap in §4 (the same `SELECT kind FROM operations` lookup, keyed
-      // by relPath) — reuse it instead of re-querying, so each retained operation
-      // keeps its original kind (create/delete/move) with no redundant
-      // round-trip. pathMap always contains the group's paths (it is built from
-      // this same `operations` list), so the lookup cannot miss.
-      const retentionIntent = recordOperationIntent(
-        app,
-        {
-          kind: pathMap.get(opPaths[0].relPath)!.kind,
-          runId: input.runId,
-          projectId: source.project_id,
-          planRevisionId: source.plan_revision_id ?? undefined,
-          authorizedInputIdentity: {
-            flow: 'f6',
-            kind: 'resolution-retain',
-            runId: input.runId,
-            sourceProposalId: input.sourceProposalId,
-            sourceOperationId,
-            resolutionId,
-          },
-        },
-        { now: deps.now },
-      );
-      recordOperationPaths(
-        app,
-        retentionIntent.id,
-        opPaths.map((op) => ({
+    // --- 7. Record ONE fresh intent per source operation, in SOURCE order --
+    // Each intent carries the source operation's OWN kind (create stays create,
+    // edit stays edit, delete stays delete, move stays a paired move) and ALL of
+    // the source operation's paths. A path explicitly resolved in §6 gets its
+    // fresh resolution identity; every other path keeps the source's OWN recorded
+    // per-path identity. The record-time presence fence re-verifies any
+    // contentStore object, so a retained path whose bytes are gone is a typed
+    // refusal, not a silent drop. Structural ops (delete/move) can never be
+    // resolved (§6 refuses them), so they are always carried with their source
+    // kind and original identities.
+    const newOperationIds: string[] = [];
+    for (const sourceOperationId of sourceOrder) {
+      const opPaths = sourceOpsByOp.get(sourceOperationId)!;
+      // The intent kind is the SOURCE operation's OWN kind, already resolved into
+      // pathMap in §4 (the same `SELECT kind FROM operations` lookup, keyed by
+      // relPath). Every path of one source operationId shares that kind, so the
+      // first path's kind is the operation's kind and the lookup cannot miss.
+      const sourceKind = pathMap.get(opPaths[0]!.relPath)!.kind;
+      // A source operation is a "resolution" operation when at least one of its
+      // paths was explicitly resolved; otherwise it is carried untouched.
+      const carriesResolution = opPaths.some((op) => seen.has(op.relPath));
+      const intentPaths = opPaths.map((op) => {
+        if (seen.has(op.relPath)) {
+          // Resolved path: the fresh resolution identity recorded in §6.
+          return resolvedByPath.get(op.relPath)!;
+        }
+        // Retained path: the source's OWN recorded identity, carried verbatim.
+        return {
           relPath: op.relPath,
           beforeIdentity: op.baseIdentity === null ? undefined : JSON.parse(op.baseIdentity),
           afterIdentity: op.proposedIdentity === null ? undefined : JSON.parse(op.proposedIdentity),
-        })),
-        contentOptions,
+        };
+      });
+      const intent = recordOperationIntent(
+        app,
+        {
+          kind: sourceKind,
+          runId: input.runId,
+          projectId: source.project_id,
+          planRevisionId: source.plan_revision_id ?? undefined,
+          authorizedInputIdentity: carriesResolution
+            ? {
+                flow: 'f6',
+                kind: 'resolution',
+                runId: input.runId,
+                sourceProposalId: input.sourceProposalId,
+                sourceProposalDigest: source.proposal_digest,
+                sourceOperationId,
+                resolutionId,
+                resolutionKind: overallKind,
+              }
+            : {
+                flow: 'f6',
+                kind: 'resolution-retain',
+                runId: input.runId,
+                sourceProposalId: input.sourceProposalId,
+                sourceOperationId,
+                resolutionId,
+              },
+        },
+        { now: deps.now },
       );
-      retentionOperationIds.push(retentionIntent.id);
+      recordOperationPaths(app, intent.id, intentPaths, contentOptions);
+      newOperationIds.push(intent.id);
     }
 
-    // --- 8. fresh immutable proposal -----------------------------------
+    // --- 8. fresh immutable proposal (source operation order) ----------
     const proposal = assembleProposal(
       app,
       {
         runId: input.runId,
         planRevisionId: source.plan_revision_id ?? undefined,
-        operationIds: [intent.id, ...retentionOperationIds],
+        operationIds: newOperationIds,
       },
       { now: deps.now },
     );

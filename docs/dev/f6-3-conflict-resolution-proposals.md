@@ -254,18 +254,73 @@ executable, contentStore: true }` of the CAPTURED bytes (or an explicit
   `identity-race`). Regression coverage in `tests/unit/safe-read.test.ts`
   (oversized-before-read, identity-race).
 
+## Finding #1–#2 remediation (re-review `5d0ba0fe`, HEAD `9592b34`)
+
+The follow-up re-review `5d0ba0fe-9647-4c04-8c48-022bc1d48a75` at HEAD `9592b34`
+(the N1–N4 remediation commit) returned REVIEW_FAILED with two further P1
+findings. Both are remediated below with regression tests; originals are still
+never modified.
+
+- **Finding #1 — unbounded / followable content-leaf open
+  (`content-store.ts` `readBoundedContentBytes`).** The bounded reader
+  `lstat`-checked a regular file and then opened the _pathname_ with
+  `openSync(path, 'r')` — no `O_NONBLOCK`, no `O_NOFOLLOW`. On POSIX an attacker
+  swapping the leaf for a FIFO between `lstat` and `open` blocks the synchronous
+  event loop indefinitely (a FIFO open without `O_NONBLOCK` blocks until a writer
+  appears) before `fstat` can reject it; both conflict reporting and resolution
+  call this reader, including inside the resolution write transaction. Fix: open
+  the leaf with `O_RDONLY | O_NOFOLLOW | (win32 ? 0 : O_NONBLOCK)` so a
+  symlink/FIFO/socket swap fails closed (`ELOOP`/`ENXIO`) and can never block,
+  while the existing `fstat` dev/ino identity check still refuses a regular-file
+  swap that succeeds. `O_NONBLOCK` is a no-op on a regular file, so the normal
+  path is unaffected; this mirrors the F6-1 safe-read capture guard. Regression
+  tests (`content-store.test.ts`): (a) a controlled special-file swap at the
+  content leaf is refused fail-closed (runs on every host — Windows has no FIFOs,
+  so a controlled `fstatSync` swap stands in for the `lstat`→`open` race);
+  (b) the open carries `O_NOFOLLOW` and (POSIX) `O_NONBLOCK`, asserted by
+  capturing the `openSync` flags, `skipIf(win32)`.
+- **Finding #2 — multi-path source-operation split / reorder (`resolution.ts`).**
+  Partially resolving a path from a multi-path source operation (i) placed
+  resolved paths in a new shared `file_edit` intent and the remaining paths in a
+  _different_ retained intent — splitting the source grouping — and (ii) placed
+  all resolved paths ahead of all retained operations — reordering the source
+  plan, so a mixed multi-path or order-dependent change could have different
+  semantics after resolution even though unresolved paths were carried. Fix:
+  emit exactly one fresh intent per SOURCE `operationId`, in SOURCE order; each
+  intent carries ALL of that source operation's paths, with resolved paths taking
+  the new postimage and retained/unresolved paths keeping their original
+  identities (an absent postimage stays absent, never fabricated). The intent's
+  kind is the source operation's kind (a carried `file_delete`/`file_move` stays
+  that kind), and the `resolution` / `resolution-retain` authorized input is
+  attached to an intent only when that source operation actually carries a
+  resolution. `assembleProposal` then sees one intent per source operation in
+  source order, so the assembled proposal and apply plan preserve the source
+  grouping and ordering. Regression tests
+  (`f6-3-conflict-resolution.test.ts`): (a) a partially-resolved multi-path
+  operation keeps the resolved and retained paths of the SAME source operation
+  under one fresh operation id (the resolved path is no longer split from its
+  retained siblings) while a distinct source operation (the delete) stays
+  separate and its kind survives; (b) a new "preserves SOURCE operation order"
+  test resolves only the middle of three single-path edits and asserts the
+  assembled proposal lists the paths in source order (X, Y, Z — the resolved Y is
+  not hoisted ahead), with three distinct operation ids, correct per-path
+  postimages, and the original workspace file Y untouched.
+
 ## Verification results (actual)
 
 Commands (run from the worktree root `D:\DEV\ai-command-center-port\workflows\f6`):
 
 - `npx tsc --noEmit` → exit 0.
 - `npx eslint --max-warnings 0 <every changed/added source + test file>` → exit 0.
-- F6-3 suites (incl. the new `safe-read` unit suite): `npx vitest run
-tests/unit/f6-3-text-merge.test.ts tests/integration/f6-3-conflict-resolution.test.ts
-tests/integration/f6-3-resolution-merge-branch.test.ts tests/unit/safe-read.test.ts`
-  → **4 files, 117 passed**.
-- Full suite + gate: `npm run test:coverage` → **126 files, 2635 passed |
-  9 skipped (2644), 0 failed**.
+- F6-3 suites (incl. the `safe-read` and `content-store` unit suites): `npx
+vitest run tests/unit/f6-3-text-merge.test.ts
+tests/integration/f6-3-conflict-resolution.test.ts
+tests/integration/f6-3-resolution-merge-branch.test.ts tests/unit/safe-read.test.ts
+tests/unit/content-store.test.ts`
+  → **5 files, 124 passed | 1 skipped (125)** (the single skip is the POSIX-only
+  `O_NONBLOCK`/`O_NOFOLLOW` flag assertion, `skipIf(win32)` on this host).
+- Full suite + gate: `npm run test:coverage` → **126 files, 2637 passed |
+  10 skipped (2647), 0 failed**.
 
 Per-module coverage (full-suite run, `coverage/coverage-summary.json`);
 gate target is ≥90% lines AND branches (and functions/statements) per
@@ -275,8 +330,8 @@ first-party module:
 | -------------------------------------------- | ---------------- | ---------------- | --------- |
 | `src/server/workspace/text-merge.ts`         | 100% (53/53)     | 97.87% (46/47)   | 100%      |
 | `src/server/workspace/conflict-report.ts`    | 95.6% (87/91)    | 92.92% (92/99)   | 100%      |
-| `src/server/runs/resolution.ts`              | 96.72% (118/122) | 90.35% (103/114) | 100%      |
-| `src/server/workspace/content-store.ts`      | 98.46% (64/65)   | 97.5% (39/40)    | 100%      |
+| `src/server/runs/resolution.ts`              | 96.87% (124/128) | 91.22% (104/114) | 100%      |
+| `src/server/workspace/content-store.ts`      | 100% (65/65)     | 97.61% (41/42)   | 100%      |
 | `src/server/workspace/safe-read.ts`          | 100% (42/42)     | 97.72% (43/44)   | 100%      |
 | `src/server/db/migrations-f6-resolutions.ts` | 100% (1/1)       | 100% (0/0)       | 100%      |
 
@@ -288,23 +343,26 @@ unreachable through the public API with valid input, recorded here as the
 narrowly justified set (no gate exclusion is used or needed — each module
 still passes ≥90% branches):
 
-- `resolution.ts` (103/114 = 90.35%): 147 `run === undefined` and 163
-  `project === undefined` (FK-constrained rows always exist); 192
-  `kindRow?.kind ?? 'file_edit'` RHS (operation rows always carry a kind);
-  251 `liveCapture.status === 'identity-race'` consumer branch (the race
+- `resolution.ts` (104/114 = 91.22% branches; 10 uncovered): the same
+  defensive / race / platform guards as before the Finding #2 refactor —
+  `run === undefined` and `project === undefined` (FK-constrained rows always
+  exist); `kindRow?.kind ?? 'file_edit'` RHS (operation rows always carry a
+  kind); the `liveCapture.status === 'identity-race'` consumer branch (race
   detection itself is unit-covered in `safe-read.test.ts`; this consumer arm
   needs a concurrent swap that cannot be deterministically injected here);
-  433/470/501 `source.plan_revision_id ?? undefined` RHS (F6 runs always freeze
-  a plan revision); 526×2 / 543×2 `input.actor ?? deps.actor ?? 'unknown'`
-  fallbacks (`actor` is a required `string` on `ResolutionInput`).
+  `source.plan_revision_id ?? undefined` RHS (F6 runs always freeze a plan
+  revision); and `input.actor ?? deps.actor ?? 'unknown'` fallbacks (`actor` is
+  a required `string` on `ResolutionInput`). Exact line numbers shifted with the
+  §6b–§8 source-ordering rewrite; the uncovered arms are unchanged in kind.
 - `conflict-report.ts` (92/99 = 92.92%): 114 `safePreview(bytes === null)`;
   170 `project?.root_path ?? ''` RHS; 175 guard-null conditional;
   184 `kindRow?.kind ?? 'file_edit'` RHS; 365 `run?.state ?? 'unknown'` /
   `deps.now?.() ?? new Date()` RHS.
-- `content-store.ts` (39/40 = 97.5%): 267 the `fstat` identity-mismatch / path
-  swap refusal inside `readBoundedContentBytes` (a TOCTOU swap between `lstat`
-  and `open` that cannot be deterministically injected; the digest/size/oversize
-  arms ARE covered by the N3 tests).
+- `content-store.ts` (41/42 = 97.61%): 278 the `fstat` dev/ino identity-mismatch
+  refusal inside `readBoundedContentBytes` (a TOCTOU swap between `lstat` and
+  `open` that cannot be deterministically injected; the digest/size/oversize arms
+  ARE covered by the N3 tests, and the new P1-A controlled-swap test covers the
+  fail-closed refusal at the `open` flags and the non-regular `fstat` arm).
 - `safe-read.ts` (43/44 = 97.72%): 111 `process.platform === 'win32' ? 0 :
 O_NONBLOCK` — the review/CI host is win32, so the POSIX `O_NONBLOCK` arm is
   the uncovered one; it is reachable only on non-Windows platforms.
@@ -330,11 +388,14 @@ This matches the known-red `develop` coverage CI (vitest 5.1.2 upgrade, #26).
 
 ## Limits / carried forward
 
-- **F6-3 remediated for N1–N4; awaiting re-review.** The attempt-2 re-review
-  (`9bcb65fc`, HEAD `5e86ef7`) returned 4 P1 findings (N1–N4). This continuation
-  slice remediates all four (see "N1–N4 remediation") with regression tests and
-  a fresh re-review request at the new HEAD. F6-3 is marked complete only after
-  the reviewer passes that HEAD.
+- **F6-3 remediated for N1–N4 and Finding #1–#2; awaiting re-review.** The
+  attempt-2 re-review (`9bcb65fc`, HEAD `5e86ef7`) returned 4 P1 findings
+  (N1–N4), remediated in commit `9592b34`. The follow-up re-review (`5d0ba0fe`,
+  HEAD `9592b34`) returned 2 P1 findings (content-leaf unbounded/followable open;
+  multi-path source-operation split/reorder), remediated in this slice (see
+  "Finding #1–#2 remediation") with regression tests and a fresh re-review
+  request at the new HEAD. F6-3 is marked complete only after the reviewer passes
+  that HEAD.
 - Product surface for conflict/resolution — authenticated HTTP routes, the
   recovery UI, CSRF protection and the E2E proof — belongs to F6-5
   ("authenticated, keyboard-accessible views of conflict and recovery

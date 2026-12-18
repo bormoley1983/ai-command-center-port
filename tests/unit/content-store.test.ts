@@ -6,15 +6,63 @@
  * and the defensive short-read/incomplete-read paths (exercised
  * deterministically through the injectable read seam).
  */
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createHash } from 'node:crypto';
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { constants, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { openDatabase, type AppDatabase } from '../../src/server/db/database.js';
 import { runMigrations } from '../../src/server/db/migrations.js';
 import { allMigrations } from '../../src/server/db/migrations-baseline.js';
 import { readBoundedContentBytes } from '../../src/server/workspace/content-store.js';
+
+// --- F6-3 P1-A regression: conditional node:fs mock -------------------------
+// The bounded reader opens the content leaf with O_NOFOLLOW (+ POSIX
+// O_NONBLOCK). The openSync wrapper captures those flags so the hardening is
+// asserted directly (POSIX); the fstatSync wrapper can report a swapped-in
+// non-regular inode so the fail-closed identity guard is exercised on any host
+// (Windows has no FIFOs — the controlled swap stands in for the lstat→open
+// race). Both wrappers delegate to the real module by default, so the existing
+// F5-2 bounded-read tests are unaffected.
+const fsMockState = vi.hoisted(() => ({
+  openFlags: [] as Array<{ target: string; flags: number }>,
+  fstatOverride: null as null | {
+    dev?: number;
+    ino?: number;
+    isFile?: boolean;
+    size?: number;
+  },
+}));
+
+vi.mock('node:fs', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs')>();
+  return {
+    ...actual,
+    openSync: ((target: unknown, flags: unknown) => {
+      fsMockState.openFlags.push({
+        target: String(target).replaceAll('\\', '/'),
+        flags: Number(flags),
+      });
+      return (actual.openSync as (...args: unknown[]) => unknown)(target, flags);
+    }) as typeof actual.openSync,
+    fstatSync: ((fd: unknown) => {
+      const real = actual.fstatSync(fd as number);
+      const override = fsMockState.fstatOverride;
+      if (override === null) {
+        return real;
+      }
+      return {
+        dev: override.dev ?? real.dev,
+        ino: override.ino ?? real.ino,
+        size: override.size ?? real.size,
+        mode: real.mode,
+        isFile: (): boolean => override.isFile ?? real.isFile(),
+        isDirectory: (): boolean => real.isDirectory(),
+        isSymbolicLink: (): boolean => real.isSymbolicLink(),
+      };
+    }) as typeof actual.fstatSync,
+  };
+});
 
 let app: AppDatabase;
 let sandboxRoot: string;
@@ -30,6 +78,8 @@ beforeEach(() => {
   privateDir = join(sandboxRoot, 'private');
   storeDir = join(privateDir, 'proposal-content');
   mkdirSync(storeDir, { recursive: true });
+  fsMockState.openFlags.length = 0;
+  fsMockState.fstatOverride = null;
 });
 
 afterEach(() => {
@@ -81,4 +131,38 @@ describe('readBoundedContentBytes (P2-A bounded read + P2-B containment)', () =>
       readBoundedContentBytes(app, DIGEST, 1024, { privateDataDir: privateDir }, () => 0),
     ).toThrow(/could not be read completely/);
   });
+});
+
+describe('readBoundedContentBytes — F6-3 P1-A special-file swap hardening', () => {
+  it('refuses a swapped-in non-regular inode at the content leaf (fail closed)', () => {
+    // Controlled FIFO/special-file swap: the leaf is a regular file at lstat
+    // time, but the post-open fstat reveals a non-regular inode — the identity
+    // guard must refuse rather than hand back unverified bytes. Runs on every
+    // host (Windows has no FIFOs; the controlled swap stands in for the race).
+    writeFileSync(join(storeDir, DIGEST), 'hello world');
+    fsMockState.fstatOverride = { isFile: false };
+    expect(() =>
+      readBoundedContentBytes(app, DIGEST, 1024, { privateDataDir: privateDir }),
+    ).toThrow(/identity mismatch|path swap/);
+  });
+
+  it.skipIf(process.platform === 'win32')(
+    'opens the content leaf with O_NOFOLLOW and O_NONBLOCK',
+    () => {
+      // Direct verification of the P1-A hardening on POSIX: the guarded open
+      // must carry O_NOFOLLOW (never follow a symlink swapped onto the leaf)
+      // and O_NONBLOCK (never block on a FIFO swapped onto the leaf). On win32
+      // these constants are undefined and the flag expression is a documented
+      // no-op (flags 0 = read-only) — the lstat isSymbolicLink/isFile checks are
+      // the Windows defense — so the assertion is skipped there.
+      writeFileSync(join(storeDir, DIGEST), 'hello world');
+      fsMockState.openFlags.length = 0;
+      readBoundedContentBytes(app, DIGEST, 1024, { privateDataDir: privateDir });
+      const open = fsMockState.openFlags.find((entry) => entry.target.endsWith(DIGEST));
+      expect(open).toBeDefined();
+      const flags = open?.flags ?? 0;
+      expect(flags & constants.O_NOFOLLOW).toBeTruthy();
+      expect(flags & constants.O_NONBLOCK).toBeTruthy();
+    },
+  );
 });

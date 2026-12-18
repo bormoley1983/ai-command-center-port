@@ -612,11 +612,15 @@ describe('createResolutionProposal — fresh immutable proposals, originals pres
     expect(JSON.parse(byPath.get(pathA)!.proposedIdentity!).digest).toBe(
       sha256Hex('// resolved a\n'),
     );
-    // pathB + pathC are retained TOGETHER (same source operation => the same
-    // fresh operation id, distinct from the resolution intent) with their
-    // original proposed identities.
+    // pathA (resolved) + pathB + pathC are ONE multi-path SOURCE operation, so
+    // they stay GROUPED under the SAME fresh operation id — the resolved path is
+    // NOT split away from its retained siblings (F6-3 finding #2). pathB/pathC
+    // keep their original proposed identities; pathA carries the fresh
+    // resolution identity (asserted above). The retained delete stays a separate
+    // operation.
     expect(byPath.get(pathB)!.operationId).toBe(byPath.get(pathC)!.operationId);
-    expect(byPath.get(pathB)!.operationId).not.toBe(byPath.get(pathA)!.operationId);
+    expect(byPath.get(pathA)!.operationId).toBe(byPath.get(pathB)!.operationId);
+    expect(byPath.get(pathD)!.operationId).not.toBe(byPath.get(pathB)!.operationId);
     expect(JSON.parse(byPath.get(pathB)!.proposedIdentity!).digest).toBe(sha256Hex('b proposed\n'));
     expect(JSON.parse(byPath.get(pathC)!.proposedIdentity!).digest).toBe(sha256Hex('c proposed\n'));
     // KINDS are preserved: the retained edit stays file_edit; the retained
@@ -627,6 +631,88 @@ describe('createResolutionProposal — fresh immutable proposals, originals pres
     // The delete's absent postimage is carried ABSENT (never fabricated).
     expect(byPath.get(pathD)!.proposedIdentity).toBeNull();
     expect(JSON.parse(byPath.get(pathD)!.baseIdentity!).digest).toBe(sha256Hex(base));
+  });
+
+  it('preserves SOURCE operation order through the assembled proposal (F6-3 finding #2)', () => {
+    // Interleaved source operations: three SINGLE-path file_edit ops recorded in
+    // source order X, Y, Z. Only the MIDDLE one (Y) is resolved. The fresh
+    // proposal must carry the operations in SOURCE order [X, Y, Z] — it must NOT
+    // hoist the resolved Y ahead of the retained X/Z (the previous reordering
+    // bug placed every resolved path first). Each source op stays its own
+    // operation; Y carries the fresh resolution identity, X/Z their originals.
+    const base = 'shared base\n';
+    const { runId, revisionId } = seedExecutingRun();
+    const pathX = 'src/x.ts';
+    const pathY = 'src/y.ts';
+    const pathZ = 'src/z.ts';
+    for (const p of [pathX, pathY, pathZ]) {
+      mkdirSync(join(workspaceRoot, p, '..'), { recursive: true });
+      writeFileSync(join(workspaceRoot, p), base, 'utf8');
+    }
+    // Three separate single-path file_edit operations, recorded in source order.
+    const ops: Array<[string, string]> = [
+      [pathX, 'x proposed\n'],
+      [pathY, 'y proposed\n'],
+      [pathZ, 'z proposed\n'],
+    ];
+    for (const [relPath, proposed] of ops) {
+      const intent = recordOperationIntent(app, {
+        kind: 'file_edit',
+        runId,
+        projectId,
+        planRevisionId: revisionId,
+      });
+      recordOperationPaths(app, intent.id, [
+        { relPath, beforeIdentity: fileIdentity(base), afterIdentity: fileIdentity(proposed) },
+      ]);
+    }
+    submitRunProposal(app, runId, {}, DEPS);
+    transitionRun(
+      app,
+      runId,
+      {
+        to: 'awaiting_acceptance',
+        expectedStateVersion: getRun(app, runId)!.stateVersion,
+        reason: 'review approved',
+      },
+      DEPS,
+    );
+    acquireReservation(app, { projectId, runId }, { now: DEPS.now });
+    const proposalId = app
+      .statement<{ id: string }>(
+        'SELECT id FROM proposals WHERE run_id = ? ORDER BY rowid DESC LIMIT 1',
+      )
+      .get(runId)!.id;
+    const stateVersion = getRun(app, runId)!.stateVersion;
+
+    // Resolve ONLY the middle operation's path.
+    const result = createResolutionProposal(
+      app,
+      {
+        runId,
+        sourceProposalId: proposalId,
+        actor: 'owner',
+        expectedRunVersion: stateVersion,
+        resolutions: [{ relPath: pathY, mode: 'replace', content: '// resolved y\n' }],
+      },
+      DEPS,
+    );
+
+    const retained = listProposalOperations(app, result.resolutionProposalId);
+    // SOURCE order is preserved: X, Y, Z — the resolved Y is NOT hoisted first.
+    expect(retained.map((op) => op.relPath)).toEqual([pathX, pathY, pathZ]);
+    const byPath = new Map(retained.map((op) => [op.relPath, op]));
+    // Each source operation stays its OWN operation (three distinct ids).
+    const opIds = retained.map((op) => op.operationId);
+    expect(new Set(opIds).size).toBe(3);
+    // Y carries the fresh resolution identity; X/Z keep their original proposals.
+    expect(JSON.parse(byPath.get(pathY)!.proposedIdentity!).digest).toBe(
+      sha256Hex('// resolved y\n'),
+    );
+    expect(JSON.parse(byPath.get(pathX)!.proposedIdentity!).digest).toBe(sha256Hex('x proposed\n'));
+    expect(JSON.parse(byPath.get(pathZ)!.proposedIdentity!).digest).toBe(sha256Hex('z proposed\n'));
+    // ORIGINALS untouched: resolving never writes the workspace.
+    expect(readFileSync(join(workspaceRoot, pathY), 'utf8')).toBe(base);
   });
 
   it('clean auto-merge after drift with a stored base produces a merged proposal', () => {
