@@ -24,7 +24,7 @@
  *   'started'; the original error propagates.
  */
 import { createHash } from 'node:crypto';
-import { lstatSync, readFileSync } from 'node:fs';
+import { existsSync, lstatSync, readFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import type { AppDatabase } from '../db/database.js';
 import {
@@ -43,11 +43,16 @@ import { createPathGuard, resolveToolPath } from './path-guard.js';
 import {
   checkpointOperationPath,
   getOperation,
+  listOperationPaths,
   listOperationPlans,
   markOperationCompleted,
+  markOperationFailed,
   markOperationRecoveryRequired,
   markOperationStarted,
   type OperationPlanRecord,
+  type OperationPathState,
+  type OperationRecord,
+  type OperationStatus,
 } from './operations.js';
 
 /** Context handed to a backend at true mutation boundaries. */
@@ -295,10 +300,19 @@ export function applyOperation(
   }
 
   const outcomes: AppliedPathOutcome[] = [];
-  for (const plan of plans) {
-    outcomes.push(
-      applyPlanEntry(app, operationId, plan, backend, rootDir, guard, contentOptions, nowIso),
-    );
+  try {
+    for (const plan of plans) {
+      outcomes.push(
+        applyPlanEntry(app, operationId, plan, backend, rootDir, guard, contentOptions, nowIso),
+      );
+    }
+  } catch (error) {
+    // S4: any mid-operation failure triggers a best-effort reverse-order
+    // rollback of app-owned postimages whose identity AND content are still
+    // verified (plan §F6-2; ADR 0015 holds remain intact). Rollback errors
+    // never replace the original failure.
+    attemptRollback(app, operationId, backend, rootDir, guard, contentOptions, nowIso);
+    throw error;
   }
 
   markOperationCompleted(app, operationId, { output: { paths: outcomes } });
@@ -797,4 +811,393 @@ function markUncertain(
   });
   markOperationRecoveryRequired(app, operationId, { reason: `${reason} (${relPath})` });
   throw recoveryRequiredError(operationId, reason);
+}
+
+// ---------------------------------------------------------------------------
+// S4 — rollback engine (plan §F6-2; ADR 0015)
+// ---------------------------------------------------------------------------
+
+/** Per-path outcome of a rollback attempt. */
+export interface RollbackPathResult {
+  relPath: string;
+  rollbackState: OperationPathState;
+}
+
+export interface RollbackResult {
+  operationId: string;
+  status: OperationStatus;
+  paths: RollbackPathResult[];
+}
+
+/**
+ * Reverse-order rollback of the app-owned postimages (path rows in
+ * 'completed' or crash-orphaned 'restoring') of a started or
+ * recovery_required operation. Only paths whose identity AND content still
+ * match the recorded postimage are mutated; divergent state is preserved and
+ * recorded 'uncertain'. Never releases reservation or content holds (ADR
+ * 0015: holds remain intact until an explicit resolution is recorded).
+ */
+export function rollbackOperation(
+  app: AppDatabase,
+  operationId: string,
+  deps: ApplyOperationDeps = {},
+): RollbackResult {
+  const backend = deps.backend ?? requireApplyBackend();
+  const contentOptions = deps.contentOptions ?? {};
+  const nowIso = (deps.now ? deps.now() : new Date()).toISOString();
+  const operation = getOperation(app, operationId);
+  if (operation.status !== 'started' && operation.status !== 'recovery_required') {
+    throw invalidOperationError(
+      `operation ${operationId} is ${operation.status}; only a started or recovery_required operation can roll back`,
+    );
+  }
+  const project = app
+    .prepare('SELECT root_path AS rootPath FROM projects WHERE id = ?')
+    .get(operation.projectId) as { rootPath: string } | undefined;
+  if (project === undefined) {
+    throw invalidOperationError(
+      `operation ${operationId} references a missing project ${operation.projectId}`,
+    );
+  }
+  const rootDir = canonicalizePath(project.rootPath);
+  const guard = createPathGuard(rootDir);
+  const results = rollbackCompletedPaths(
+    app,
+    operationId,
+    backend,
+    rootDir,
+    guard,
+    contentOptions,
+    nowIso,
+  );
+  finishRollback(app, operation, results);
+  const fresh = getOperation(app, operationId);
+  return { operationId, status: fresh.status, paths: results };
+}
+
+/** Best-effort rollback from the applyOperation failure path; never throws. */
+function attemptRollback(
+  app: AppDatabase,
+  operationId: string,
+  backend: ApplyBackend,
+  rootDir: string,
+  guard: ReturnType<typeof createPathGuard>,
+  contentOptions: ContentStoreOptions,
+  nowIso: string,
+): void {
+  try {
+    const operation = getOperation(app, operationId);
+    if (operation.status !== 'started' && operation.status !== 'recovery_required') {
+      return;
+    }
+    const results = rollbackCompletedPaths(
+      app,
+      operationId,
+      backend,
+      rootDir,
+      guard,
+      contentOptions,
+      nowIso,
+    );
+    finishRollback(app, operation, results);
+  } catch {
+    // The original error must propagate; any state left behind is journaled
+    // ('restoring' rows are re-drivable via rollbackOperation / F6-4).
+  }
+}
+
+function rollbackCompletedPaths(
+  app: AppDatabase,
+  operationId: string,
+  backend: ApplyBackend,
+  rootDir: string,
+  guard: ReturnType<typeof createPathGuard>,
+  contentOptions: ContentStoreOptions,
+  nowIso: string,
+): RollbackPathResult[] {
+  const plans = listOperationPlans(app, operationId);
+  const targets = plans
+    .filter((plan) => plan.state === 'completed' || plan.state === 'restoring')
+    .sort((a, b) => (b.orderIndex ?? 0) - (a.orderIndex ?? 0));
+  const results: RollbackPathResult[] = [];
+  for (const plan of targets) {
+    results.push(
+      rollbackPath(app, operationId, plan, backend, rootDir, guard, contentOptions, nowIso),
+    );
+  }
+  return results;
+}
+
+function rollbackPath(
+  app: AppDatabase,
+  operationId: string,
+  plan: OperationPlanRecord,
+  backend: ApplyBackend,
+  rootDir: string,
+  guard: ReturnType<typeof createPathGuard>,
+  contentOptions: ContentStoreOptions,
+  nowIso: string,
+): RollbackPathResult {
+  const relPath = plan.relPath;
+  checkpointOperationPath(app, operationId, relPath, { state: 'restoring' });
+  try {
+    const resolved = resolveToolPath(guard, relPath);
+    if (!resolved.ok) {
+      return checkpointRollbackUncertain(app, operationId, relPath, nowIso);
+    }
+    return restorePath(
+      app,
+      operationId,
+      plan,
+      backend,
+      rootDir,
+      guard,
+      resolved.absPath,
+      contentOptions,
+      nowIso,
+    );
+  } catch {
+    return checkpointRollbackUncertain(app, operationId, relPath, nowIso);
+  }
+}
+
+function checkpointRollbackUncertain(
+  app: AppDatabase,
+  operationId: string,
+  relPath: string,
+  nowIso: string,
+): RollbackPathResult {
+  checkpointOperationPath(app, operationId, relPath, { state: 'uncertain', appliedAt: nowIso });
+  return { relPath, rollbackState: 'uncertain' };
+}
+
+function markRestored(
+  app: AppDatabase,
+  operationId: string,
+  relPath: string,
+  nowIso: string,
+): RollbackPathResult {
+  checkpointOperationPath(app, operationId, relPath, { state: 'restored', appliedAt: nowIso });
+  return { relPath, rollbackState: 'restored' };
+}
+
+/**
+ * The preimage MODE bits are not journaled (migration 35 records the
+ * preimage identity/digest only); derive the best available mode signal from
+ * the F6-1 base identity's executable flag. Documented limitation in the
+ * F6-2 task record; exact preimage mode requires a future schema addition.
+ */
+function derivedPreimageMode(plan: OperationPlanRecord): number {
+  if (plan.beforeIdentity !== null && plan.beforeIdentity !== '') {
+    try {
+      const recorded = JSON.parse(plan.beforeIdentity) as { executable?: unknown };
+      if (recorded.executable === true) {
+        return 0o755;
+      }
+    } catch {
+      // fall through to the default
+    }
+  }
+  return 0o644;
+}
+
+/**
+ * Restore one app-owned path iff its current identity AND content still
+ * match the recorded postimage (the rollback verification contract).
+ * Anything else is preserved untouched and recorded 'uncertain'.
+ */
+function restorePath(
+  app: AppDatabase,
+  operationId: string,
+  plan: OperationPlanRecord,
+  backend: ApplyBackend,
+  rootDir: string,
+  guard: ReturnType<typeof createPathGuard>,
+  absPath: string,
+  contentOptions: ContentStoreOptions,
+  nowIso: string,
+): RollbackPathResult {
+  const relPath = plan.relPath;
+  const facts = lstatOrNull(absPath);
+  const postimageVerified =
+    facts !== null &&
+    facts.isFile &&
+    facts.nlink === 1 &&
+    plan.appliedDigest !== null &&
+    fileDigest(absPath, facts.size) === plan.appliedDigest;
+
+  switch (plan.operationType) {
+    case 'create': {
+      // Preimage = absent.
+      if (facts === null) {
+        return markRestored(app, operationId, relPath, nowIso); // idempotent retry
+      }
+      if (!postimageVerified) {
+        return checkpointRollbackUncertain(app, operationId, relPath, nowIso);
+      }
+      backend.removeFile({ rootDir, relPath, hooks: NOOP_HOOKS });
+      if (!existsSync(absPath)) {
+        return markRestored(app, operationId, relPath, nowIso);
+      }
+      return checkpointRollbackUncertain(app, operationId, relPath, nowIso);
+    }
+    case 'edit': {
+      const preimageRef = plan.preimageContentRef ?? plan.preimageDigest;
+      if (preimageRef === null || !postimageVerified) {
+        return checkpointRollbackUncertain(app, operationId, relPath, nowIso);
+      }
+      const preimageBytes = readStoredContent(app, preimageRef, contentOptions);
+      backend.writeFile({
+        rootDir,
+        relPath,
+        content: preimageBytes,
+        mode: derivedPreimageMode(plan),
+        hooks: NOOP_HOOKS,
+      });
+      const after = lstatOrNull(absPath);
+      if (
+        after !== null &&
+        after.isFile &&
+        plan.preimageDigest !== null &&
+        fileDigest(absPath, after.size) === plan.preimageDigest
+      ) {
+        return markRestored(app, operationId, relPath, nowIso);
+      }
+      return checkpointRollbackUncertain(app, operationId, relPath, nowIso);
+    }
+    case 'delete': {
+      const preimageRef = plan.preimageContentRef ?? plan.preimageDigest;
+      if (preimageRef === null) {
+        return checkpointRollbackUncertain(app, operationId, relPath, nowIso);
+      }
+      if (facts === null) {
+        // Postimage = absent: recreate the exact preimage bytes.
+        const preimageBytes = readStoredContent(app, preimageRef, contentOptions);
+        backend.writeFile({
+          rootDir,
+          relPath,
+          content: preimageBytes,
+          mode: derivedPreimageMode(plan),
+          hooks: NOOP_HOOKS,
+        });
+        const after = lstatOrNull(absPath);
+        if (
+          after !== null &&
+          after.isFile &&
+          plan.preimageDigest !== null &&
+          fileDigest(absPath, after.size) === plan.preimageDigest
+        ) {
+          return markRestored(app, operationId, relPath, nowIso);
+        }
+        return checkpointRollbackUncertain(app, operationId, relPath, nowIso);
+      }
+      if (
+        facts.isFile &&
+        facts.nlink === 1 &&
+        plan.preimageDigest !== null &&
+        fileDigest(absPath, facts.size) === plan.preimageDigest
+      ) {
+        return markRestored(app, operationId, relPath, nowIso); // idempotent retry
+      }
+      return checkpointRollbackUncertain(app, operationId, relPath, nowIso);
+    }
+    case 'move': {
+      if (plan.sourceRelPath === null || plan.sourceRelPath === '') {
+        return checkpointRollbackUncertain(app, operationId, relPath, nowIso);
+      }
+      const srcResolved = resolveToolPath(guard, plan.sourceRelPath);
+      if (!srcResolved.ok) {
+        return checkpointRollbackUncertain(app, operationId, relPath, nowIso);
+      }
+      const srcAbs = srcResolved.absPath;
+      const srcFacts = lstatOrNull(srcAbs);
+      if (!postimageVerified || srcFacts !== null) {
+        return checkpointRollbackUncertain(app, operationId, relPath, nowIso);
+      }
+      // Inverse rename: the postimage bytes ARE the source's pre-apply bytes.
+      backend.moveFile({
+        rootDir,
+        fromRelPath: relPath,
+        toRelPath: plan.sourceRelPath,
+        hooks: NOOP_HOOKS,
+      });
+      const srcAfter = lstatOrNull(srcAbs);
+      if (
+        srcAfter === null ||
+        !srcAfter.isFile ||
+        plan.expectedPostimageDigest === null ||
+        fileDigest(srcAbs, srcAfter.size) !== plan.expectedPostimageDigest
+      ) {
+        return checkpointRollbackUncertain(app, operationId, relPath, nowIso);
+      }
+      if (plan.preimageDigest !== null) {
+        // The destination held content before the move: restore it too.
+        const preimageBytes = readStoredContent(
+          app,
+          plan.preimageContentRef ?? plan.preimageDigest,
+          contentOptions,
+        );
+        backend.writeFile({
+          rootDir,
+          relPath,
+          content: preimageBytes,
+          mode: derivedPreimageMode(plan),
+          hooks: NOOP_HOOKS,
+        });
+        const dstAfter = lstatOrNull(absPath);
+        if (
+          dstAfter !== null &&
+          dstAfter.isFile &&
+          fileDigest(absPath, dstAfter.size) === plan.preimageDigest
+        ) {
+          return markRestored(app, operationId, relPath, nowIso);
+        }
+        return checkpointRollbackUncertain(app, operationId, relPath, nowIso);
+      }
+      if (!existsSync(absPath)) {
+        return markRestored(app, operationId, relPath, nowIso);
+      }
+      return checkpointRollbackUncertain(app, operationId, relPath, nowIso);
+    }
+    default:
+      return checkpointRollbackUncertain(app, operationId, relPath, nowIso);
+  }
+}
+
+/**
+ * Terminal state after a rollback attempt: any unresolved row (uncertain,
+ * recovery_required, crash-orphaned restoring) holds the operation in
+ * 'recovery_required' with reservations/holds intact (ADR 0015). A clean
+ * full rollback of a started operation ends 'failed' (never 'completed'
+ * from a subset); nothing applied leaves the operation retryable ('started').
+ */
+function finishRollback(
+  app: AppDatabase,
+  operation: OperationRecord,
+  results: RollbackPathResult[],
+): void {
+  const rows = listOperationPaths(app, operation.id);
+  const unresolved = rows.some(
+    (row) =>
+      row.state === 'uncertain' || row.state === 'recovery_required' || row.state === 'restoring',
+  );
+  if (unresolved) {
+    if (operation.status === 'started') {
+      markOperationRecoveryRequired(app, operation.id, {
+        reason: 'rollback incomplete or ambiguous effect',
+      });
+    }
+    return;
+  }
+  if (operation.status !== 'started') {
+    // recovery_required holds until an explicit resolution is recorded.
+    return;
+  }
+  if (results.length === 0) {
+    // Nothing app-owned was applied; the operation stays retryable.
+    return;
+  }
+  markOperationFailed(app, operation.id, {
+    output: { rollback: 'complete', restored: results.map((result) => result.relPath) },
+  });
 }

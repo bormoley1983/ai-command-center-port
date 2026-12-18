@@ -52,9 +52,10 @@ touching anything.
       pre-image capture+staging (C10 owner record), post-image verification,
       checkpointing, completion rule; typed production refusal.
       Done 2026-12-18: evidence below.
-- [ ] S4 rollback engine: reverse order, ownership+content verified,
+- [x] S4 rollback engine: reverse order, ownership+content verified,
       restored/unchanged/uncertain recording, `recovery_required` + holds
       preserved, intervening-edit preservation.
+      Done 2026-12-18: evidence below.
 - [ ] S5 test matrix (plan §F6-2): exact bytes/modes for
       create/edit/delete/move; absent paths; Git + non-Git; concurrent edit
       before write; ancestor/link swaps; case + mode collisions; injected
@@ -108,6 +109,57 @@ touching anything.
     artifact — every uncovered branch lies outside F6-1's added route code
     (ab3685b hunk = lines 1825-1905, fully covered); recorded, not silently
     fixed (scope rule above).
+
+## S4 completion evidence (2026-12-18)
+
+- Engine: exported `rollbackOperation(app, operationId, deps)` plus automatic
+  best-effort `attemptRollback` inside `applyOperation`'s failure path (the
+  original error always propagates). Targets = path rows in `completed` or
+  crash-orphaned `restoring`, rolled back in reverse `order_index` order.
+  Verification gate per path: current identity AND content must still match
+  the recorded postimage (`isFile`, `nlink === 1`, digest ===
+  `applied_digest`); anything else is preserved untouched and recorded
+  `uncertain`. Per-type restoration: create → remove + absence verify; edit →
+  rewrite the staged preimage bytes + digest verify; delete → recreate the
+  staged preimage bytes + digest verify; move → inverse rename + source digest
+  verify (+ destination preimage restore when one was captured). Each
+  restoration checkpoints `restoring` first (crash-orphan rows are
+  re-drivable); idempotent retries mark `restored` without re-mutating.
+- Holds: rollback never releases reservation or content holds (ADR 0015).
+  Terminal state: any unresolved row (`uncertain`/`recovery_required`/
+  `restoring`) holds the operation in `recovery_required`; a clean full
+  rollback of a `started` operation ends `failed` (never `completed` from a
+  subset); nothing applied leaves the operation retryable (`started`).
+- Documented limitation (recorded, not silently widened): preimage MODE bits
+  are not journaled (migration 35 records preimage identity/digest only), so
+  `derivedPreimageMode` restores the best available mode signal from the F6-1
+  base identity's `executable` flag (POSIX 0o755/0o644; Windows writable
+  signal). Exact preimage-mode restoration requires a future schema addition
+  — tracked as follow-up, out of S4 scope.
+- Tests: `tests/integration/f6-2-rollback.test.ts` — 23 contract tests: reverse-order
+  rollback; uncertain-path rollback + `recovery_required`; intervening-edit
+  preservation (edit and create; diverged postimages never clobbered, zero
+  backend calls); delete recreation with exact bytes + mode signal; move
+  inverse rename (with and without destination preimage); rollback backend
+  failure → uncertain + recovery_required; unchanged paths not rolled back;
+  reopen persistence; standalone entry points (recovery_required hold,
+  backend-unavailable refusal, terminal refusal, missing project, unknown
+  operation type, idempotent absence, silent-removal residual, NULL order
+  index, garbage-write verification failure, NULL expected digest).
+- Verification (this HEAD):
+  - `npx vitest run tests/integration/f6-2-rollback.test.ts
+tests/integration/f6-2-apply.test.ts`: 77 passed.
+  - Full suite: 120 files passed, 2487 passed | 6 skipped.
+  - `npx tsc --noEmit`: exit 0; `npx eslint --max-warnings 0` changed files:
+    exit 0.
+  - Coverage: `src/server/workspace/apply.ts` branches 265/274 = 96.72%,
+    statements 97.29% — gate ≥90% met; the coverage gate is back to the 14
+    pre-existing upstream violations (apply.ts off the list).
+  - Remaining 9 uncovered branches are defensive/unreachable through the
+    public API (backend/mode ternaries, `modeMatches` null-actual guard,
+    ancestor-walk root break, delete nlink double-check — the path guard
+    refuses nlink>1 first — `attemptRollback` status guard, `?? 0` sort
+    fallbacks).
 
 ## Key existing contracts (do not re-derive)
 
