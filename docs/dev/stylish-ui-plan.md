@@ -3,6 +3,11 @@
 Status: proposed implementation plan.
 Snapshot: 2026-12-18.
 
+Detailed proposed design contracts, screen sheets, delivery checkpoints and a
+reusable screen template are in [UI design specifications](../ui-design/README.md).
+They are design proposals awaiting owner and independent review; they do not
+represent implemented behavior or completion of UI-0.
+
 ## Problem
 
 The application currently uses React for behavior, but the browser presentation
