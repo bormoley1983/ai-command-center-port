@@ -58,3 +58,10 @@ The fixture suite also captures session loading and an unavailable session servi
 The failed test jobs on PRs #29 and #30 reached coverage enforcement after passing all 108 test files. The coverage verification's injected fixtures failed as expected, and the follow-up without fixtures still failed on repository coverage. An isolated Windows host run of origin/develop at 4930876 reproduced all 15 per-file violations with 2,245 passing tests and one skip. The cancelled #29 macOS browser job had no available log. The #30 macOS test, browser and capability jobs were cancelled before reporting any steps. GitHub had no submitted reviews or PR comments for either draft when checked. Review findings and independent verification are still pending.
 
 With the added regression cases and simplified fail-closed mutation capability, the UI-0 Windows host run passed 2,260 tests with one skip and reached 97.41% lines and 93.54% branches. Three per-file branch violations remain in routes/runs (87.06%), worker/correction-handoff (86.28%) and workspace/snapshot (85.92%). The compiled-server suite passed all 81 browser tests across Chromium, Firefox and WebKit.
+
+The Windows host coverage run with the shared regression cases passed
+2,273 tests with one skip. All 141 production modules met the 90% line
+and branch thresholds, with 97.64% line and 94.10% branch coverage
+overall. A subsequent Ubuntu and macOS run exposed an additional
+command-resolution branch gap. Both branches add a regression test for
+a bare command when PATH is unset.

@@ -96,7 +96,7 @@ vi.mock('node:fs', async (importOriginal) => {
       const link = snapshotFsMock.materializedLink;
       if (link !== null && target === link.path) {
         const stats = actual.lstatSync(link.path);
-        stats.isSymbolicLink = () => !link.replaced;
+        stats.isSymbolicLink = (): boolean => !link.replaced;
         return stats;
       }
       const thrower = snapshotFsMock.lstatThrow;
@@ -982,7 +982,7 @@ describe('materializeBaseline — reported private copy', () => {
     // Simulate what lstat/readlink report after materialization, including
     // on Windows hosts whose test process cannot create real symlinks.
     snapshotFsMock.materializedLink = { path: join(targetDir, relPath), target, replaced };
-    const materialize = () =>
+      const materialize = (): ReturnType<typeof materializeBaseline> =>
       materializeBaseline(
         fixture.path,
         [{ relPath, identity: { kind: 'link', target: 'src/main.txt' } }],

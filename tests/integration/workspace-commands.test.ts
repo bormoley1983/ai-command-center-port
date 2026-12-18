@@ -1571,6 +1571,22 @@ describe('executable resolution before approval (F4 review #2)', () => {
     expectStatus(() => resolveCommandExecutable('', workspaceRoot), 409, 'must not be empty');
   });
 
+  it('does not search the working directory for a bare name when PATH is absent', () => {
+    const name = 'acc-workspace-only-command';
+    const executable = join(workspaceRoot, name);
+    writeFileSync(executable, 'echo fixture', { mode: 0o755 });
+    vi.stubEnv('PATH', undefined);
+    if (process.platform !== 'win32') {
+      vi.stubEnv('Path', undefined);
+    }
+    try {
+      expectStatus(() => resolveCommandExecutable(name, workspaceRoot), 409, 'cannot be resolved');
+      expect(resolveCommandExecutable(`./${name}`, workspaceRoot)).toBe(resolve(executable));
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it('display shows the resolved executable + the planned string', () => {
     seedPlan([{ id: CMD_A }]);
     const display = resolveCommandDisplay(makeCtx(), CMD_A);
