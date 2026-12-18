@@ -42,10 +42,33 @@ import { runNotFoundError } from '../runs/errors.js';
 import { invalidOperationError, operationNotFoundError } from './errors.js';
 
 /** Operation lifecycle (migration v7 `operations.status`). */
-export type OperationStatus = 'intent' | 'started' | 'completed' | 'failed' | 'reconciled';
+/**
+ * Operation status. `recovery_required` (ADR 0015 §3) is the durable row
+ * state for an operation whose effect could not be verified — the
+ * `operations.status` column has no CHECK constraint
+ * (migrations-workspace.ts), so it persists without a table rebuild.
+ */
+export type OperationStatus =
+  'intent' | 'started' | 'completed' | 'failed' | 'reconciled' | 'recovery_required';
 
-/** Per-path lifecycle (migration v7 `operation_paths.state`). */
-export type OperationPathState = 'pending' | 'applied' | 'restored' | 'unchanged' | 'uncertain';
+/**
+ * Per-path lifecycle — the full `operation_paths.state` CHECK vocabulary
+ * (rebuilt by migration 34) the F6-2 guarded-apply/rollback engine writes:
+ * pending → applied → completed (postimage verified) or restoring →
+ * restored (preimage verified) / unchanged (expected-outcome verification
+ * recorded) / uncertain / recovery_required / skipped. Intermediate
+ * `restoring` never releases a blocking claim (baseline §4).
+ */
+export type OperationPathState =
+  | 'pending'
+  | 'applied'
+  | 'completed'
+  | 'restoring'
+  | 'restored'
+  | 'unchanged'
+  | 'uncertain'
+  | 'recovery_required'
+  | 'skipped';
 
 export interface OperationRecord {
   id: string;
