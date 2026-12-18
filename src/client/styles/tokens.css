@@ -1,0 +1,13 @@
+:root {
+  --color-canvas: #101116;
+  --color-surface: #191b23;
+  --color-surface-raised: #222530;
+  --color-border: #454a5a;
+  --color-text: #f2f3f8;
+  --color-text-muted: #b8becd;
+  --color-accent: #bba9ff;
+  --font-interface: system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+  --font-code: ui-monospace, Consolas, monospace;
+  --radius-panel: 0.625rem;
+  --radius-control: 0.375rem;
+}

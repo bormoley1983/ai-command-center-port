@@ -22,6 +22,8 @@ import { fetchSessionStatus } from './auth.js';
 import { setUnauthorizedHandler } from './board-api.js';
 import { LoginForm } from './LoginForm.js';
 import { SignedInShell } from './SignedInShell.js';
+import './styles/tokens.css';
+import './styles/first-run.css';
 
 type SessionPhase =
   | { phase: 'checking' }
@@ -32,8 +34,12 @@ type SessionPhase =
 
 function FirstRunPanel(): JSX.Element {
   return (
-    <section data-testid="first-run-panel">
-      <h2>No account yet</h2>
+    <section
+      className="first-run-panel"
+      aria-labelledby="first-run-heading"
+      data-testid="first-run-panel"
+    >
+      <h2 id="first-run-heading">No account yet</h2>
       <p>Create the local account with the host command:</p>
       <pre>
         <code>npm run account:setup</code>
