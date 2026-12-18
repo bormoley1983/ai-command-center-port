@@ -1,11 +1,4 @@
-body:has(.first-run-panel) {
-  margin: 0;
-  background: var(--color-canvas);
-  color-scheme: dark;
-}
-
-.app-shell:has(> .first-run-panel) {
-  box-sizing: border-box;
+.session-shell {
   display: grid;
   align-content: center;
   justify-content: center;
@@ -13,19 +6,15 @@ body:has(.first-run-panel) {
   gap: 1rem;
   min-block-size: 100vh;
   padding: 1rem;
-  color: var(--color-text);
-  font: 1rem / 1.5 var(--font-interface);
-  overflow-wrap: anywhere;
 }
 
-.app-shell:has(> .first-run-panel) > h1 {
+.session-shell > h1 {
   margin: 0;
-  color: var(--color-accent);
-  font-size: 1rem;
-  font-weight: 650;
 }
 
-.first-run-panel {
+.first-run-panel,
+.session-panel,
+.login-form {
   display: grid;
   gap: 1rem;
   padding: clamp(1rem, 4vw, 1.5rem);
@@ -34,15 +23,12 @@ body:has(.first-run-panel) {
   background: var(--color-surface);
 }
 
-.first-run-panel h2,
-.first-run-panel p,
-.first-run-panel pre {
+.session-shell :is(h2, p, pre) {
   margin: 0;
 }
 
-.first-run-panel h2 {
+.session-shell h2 {
   font-size: 1.75rem;
-  line-height: 1.28;
 }
 
 .first-run-panel p {
@@ -54,9 +40,9 @@ body:has(.first-run-panel) {
   border: 1px solid var(--color-border);
   border-radius: var(--radius-control);
   background: var(--color-surface-raised);
-  white-space: pre-wrap;
 }
 
-.first-run-panel code {
-  font-family: var(--font-code);
+.login-form label {
+  display: grid;
+  gap: 0.375rem;
 }

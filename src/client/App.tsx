@@ -23,7 +23,9 @@ import { setUnauthorizedHandler } from './board-api.js';
 import { LoginForm } from './LoginForm.js';
 import { SignedInShell } from './SignedInShell.js';
 import './styles/tokens.css';
+import './styles/foundations.css';
 import './styles/first-run.css';
+import './styles/workspace.css';
 
 type SessionPhase =
   | { phase: 'checking' }
@@ -56,7 +58,7 @@ interface ErrorPanelProps {
 
 function ErrorPanel({ message, onRetry }: ErrorPanelProps): JSX.Element {
   return (
-    <section data-testid="session-error">
+    <section className="session-panel" data-testid="session-error">
       <p role="alert">Cannot reach the account service: {message}</p>
       <button type="button" onClick={onRetry} data-testid="retry-button">
         Retry
@@ -104,7 +106,7 @@ export function App(): JSX.Element {
   }, [refresh]);
 
   return (
-    <main className="app-shell">
+    <main className={session.phase === 'authenticated' ? 'app-shell' : 'app-shell session-shell'}>
       <h1>AI Command Center</h1>
       {session.phase === 'checking' && (
         <p data-testid="session-checking" aria-live="polite">

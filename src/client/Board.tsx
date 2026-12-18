@@ -59,7 +59,7 @@ import {
 import { useEventPolling, type PollingStatus } from './board-polling.js';
 import { RunsPanel } from './RunsPanel.js';
 import { RetentionPanel } from './RetentionPanel.js';
-import './board.css';
+import './styles/board.css';
 
 /** The card lifecycle transitions mirrored from the server
  * (src/server/board/cards.ts CARD_TRANSITIONS — pinned by the route
@@ -608,12 +608,6 @@ export function Board(): JSX.Element {
                   </p>
                 </section>
 
-                {/* F5-5 slice 6: the project retention surface (settings,
-                    preview, confirmation, cleanup status) — project-scoped,
-                    inside the session-gated board (access controls preserved;
-                    the panel adds no new access path). */}
-                <RetentionPanel projectId={selectedProjectId} />
-
                 <section aria-label="Default area" data-testid="default-area">
                   <h3>Default area</h3>
                   {cards.length === 0 && (
@@ -686,6 +680,12 @@ export function Board(): JSX.Element {
                     {mutation.busy ? 'Adding…' : 'Add card'}
                   </button>
                 </section>
+
+                {/* F5-5 slice 6: the project retention surface (settings,
+                    preview, confirmation, cleanup status) — project-scoped,
+                    inside the session-gated board (access controls preserved;
+                    the panel adds no new access path). */}
+                <RetentionPanel projectId={selectedProjectId} />
               </>
             )}
 

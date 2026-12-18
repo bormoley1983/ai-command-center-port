@@ -26,7 +26,7 @@
 
 .polling-status {
   font-size: 0.85rem;
-  color: #4a7;
+  color: var(--color-success);
 }
 
 .polling-status,
@@ -37,10 +37,10 @@
 
 /* K8: inline error strip. */
 .error-strip {
-  border: 1px solid #c33;
+  border: 1px solid var(--color-danger);
   border-radius: 6px;
   padding: 0.5rem 0.75rem;
-  background: #fee;
+  background: var(--color-surface-raised);
 }
 
 .error-strip p {
@@ -48,7 +48,7 @@
 }
 
 .error-code {
-  color: #900;
+  color: var(--color-danger);
   font-size: 0.85rem;
 }
 
@@ -71,7 +71,7 @@ section[aria-label='New card'] input,
 section[aria-label='New card'] textarea {
   font: inherit;
   padding: 0.35rem 0.5rem;
-  border: 1px solid #999;
+  border: 1px solid var(--color-control-border);
   border-radius: 4px;
 }
 
@@ -95,7 +95,7 @@ section[aria-label='New card'] textarea {
 }
 
 .project-strip {
-  border: 1px solid #ddd;
+  border: 1px solid var(--color-border);
   border-radius: 6px;
   padding: 0.6rem 0.8rem;
   display: flex;
@@ -110,52 +110,52 @@ section[aria-label='New card'] textarea {
 
 .badge {
   display: inline-block;
-  border: 1px solid #999;
+  border: 1px solid var(--color-control-border);
   border-radius: 999px;
   padding: 0.05rem 0.6rem;
   font-size: 0.8rem;
-  background: #f4f4f4;
+  background: var(--color-surface-raised);
 }
 
 .badge.status-open {
-  border-color: #888;
+  border-color: var(--color-control-border);
 }
 
 .badge.status-in_progress {
-  border-color: #28c;
-  color: #28c;
+  border-color: var(--color-accent);
+  color: var(--color-accent);
 }
 
 .badge.status-done {
-  border-color: #4a7;
-  color: #2a5;
+  border-color: var(--color-success);
+  color: var(--color-success);
 }
 
 .badge.attempt-running {
-  border-color: #28c;
-  color: #28c;
+  border-color: var(--color-accent);
+  color: var(--color-accent);
 }
 
 .badge.attempt-succeeded {
-  border-color: #4a7;
-  color: #2a5;
+  border-color: var(--color-success);
+  color: var(--color-success);
 }
 
 .badge.attempt-failed {
-  border-color: #c33;
-  color: #c33;
+  border-color: var(--color-danger);
+  color: var(--color-danger);
 }
 
 .exclusions,
 .capabilities {
   font-size: 0.85rem;
-  color: #555;
+  color: var(--color-text-muted);
 }
 
 /* K5/K6: the default-area card grid. */
 .card-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(15rem, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 15rem), 1fr));
   gap: 0.75rem;
 }
 
@@ -167,24 +167,14 @@ section[aria-label='New card'] textarea {
   text-align: left;
   font: inherit;
   padding: 0.6rem 0.75rem;
-  border: 1px solid #bbb;
+  border: 1px solid var(--color-control-border);
   border-radius: 6px;
-  background: #fff;
+  background: var(--color-surface);
   cursor: pointer;
 }
 
 .card-button:hover {
-  border-color: #666;
-}
-
-/* Keyboard accessibility (K6): visible focus everywhere. */
-.card-button:focus-visible,
-button:focus-visible,
-select:focus-visible,
-input:focus-visible,
-textarea:focus-visible {
-  outline: 2px solid #28c;
-  outline-offset: 2px;
+  border-color: var(--color-text-muted);
 }
 
 .card-title {
@@ -194,11 +184,11 @@ textarea:focus-visible {
 .card-outcome,
 .card-time {
   font-size: 0.82rem;
-  color: #555;
+  color: var(--color-text-muted);
 }
 
 .empty-hint {
-  color: #666;
+  color: var(--color-text-muted);
   font-style: italic;
 }
 
@@ -207,7 +197,7 @@ section[aria-label='Card details'] {
   display: flex;
   flex-direction: column;
   gap: 0.6rem;
-  max-width: 44rem;
+  max-width: 100%;
 }
 
 .card-details-text {
@@ -244,20 +234,6 @@ section[aria-label='Card details'] {
   gap: 0.5rem;
 }
 
-button {
-  font: inherit;
-  padding: 0.35rem 0.8rem;
-  border: 1px solid #888;
-  border-radius: 4px;
-  background: #f8f8f8;
-  cursor: pointer;
-}
-
-button:disabled {
-  opacity: 0.55;
-  cursor: default;
-}
-
 /* Narrow viewport: single-column cards, stacked controls (exit criterion). */
 @media (max-width: 40rem) {
   .card-grid {
@@ -276,15 +252,15 @@ section[aria-label='Runs'] {
   display: flex;
   flex-direction: column;
   gap: 0.5rem;
-  border-top: 1px solid #ddd;
+  border-top: 1px solid var(--color-border);
   padding-top: 0.6rem;
 }
 
 .runs-load-error {
-  border: 1px solid #c90;
+  border: 1px solid var(--color-warning);
   border-radius: 6px;
   padding: 0.4rem 0.6rem;
-  background: #fff6e6;
+  background: var(--color-surface-raised);
   margin: 0;
 }
 
@@ -306,19 +282,19 @@ section[aria-label='Runs'] {
   text-align: left;
   font: inherit;
   padding: 0.45rem 0.6rem;
-  border: 1px solid #bbb;
+  border: 1px solid var(--color-control-border);
   border-radius: 6px;
-  background: #fff;
+  background: var(--color-surface);
   cursor: pointer;
 }
 
 .run-button:hover {
-  border-color: #666;
+  border-color: var(--color-text-muted);
 }
 
 .run-button.run-selected {
-  border-color: #28c;
-  box-shadow: 0 0 0 1px #28c;
+  border-color: var(--color-accent);
+  box-shadow: 0 0 0 1px var(--color-accent);
 }
 
 .run-id {
@@ -326,20 +302,20 @@ section[aria-label='Runs'] {
 }
 
 .run-goal {
-  color: #555;
+  color: var(--color-text-muted);
   font-size: 0.85rem;
 }
 
 .badge.run-state {
-  border-color: #888;
+  border-color: var(--color-control-border);
 }
 
 .badge.run-state-executing,
 .badge.run-state-planning,
 .badge.run-state-reviewing,
 .badge.run-state-applying {
-  border-color: #28c;
-  color: #28c;
+  border-color: var(--color-accent);
+  color: var(--color-accent);
 }
 
 .badge.run-state-awaiting_plan_approval,
@@ -349,24 +325,24 @@ section[aria-label='Runs'] {
 .badge.run-state-paused,
 .badge.run-state-conflicted,
 .badge.run-state-recovery_required {
-  border-color: #c90;
-  color: #a60;
+  border-color: var(--color-warning);
+  color: var(--color-warning);
 }
 
 .badge.run-state-accepted {
-  border-color: #4a7;
-  color: #2a5;
+  border-color: var(--color-success);
+  color: var(--color-success);
 }
 
 .badge.run-state-failed,
 .badge.run-state-rejected {
-  border-color: #c33;
-  color: #c33;
+  border-color: var(--color-danger);
+  color: var(--color-danger);
 }
 
 .badge.frozen {
-  border-color: #4a7;
-  color: #2a5;
+  border-color: var(--color-success);
+  color: var(--color-success);
   margin-left: 0.5rem;
 }
 
@@ -385,7 +361,7 @@ section[aria-label='Runs'] {
 .question-controls input {
   font: inherit;
   padding: 0.35rem 0.5rem;
-  border: 1px solid #999;
+  border: 1px solid var(--color-control-border);
   border-radius: 4px;
 }
 
@@ -393,7 +369,7 @@ section[aria-label='Runs'] {
   display: flex;
   flex-direction: column;
   gap: 0.5rem;
-  border: 1px solid #ddd;
+  border: 1px solid var(--color-border);
   border-radius: 6px;
   padding: 0.6rem 0.8rem;
 }
@@ -401,22 +377,22 @@ section[aria-label='Runs'] {
 .run-resume-reason {
   margin: 0;
   font-size: 0.85rem;
-  color: #a60;
+  color: var(--color-warning);
 }
 
 .run-provider-failure {
-  border: 1px solid #c33;
+  border: 1px solid var(--color-danger);
   border-radius: 6px;
   padding: 0.4rem 0.6rem;
-  background: #fee;
+  background: var(--color-surface-raised);
   margin: 0;
 }
 
 .plan-revision {
-  border: 1px solid #eee;
+  border: 1px solid var(--color-border);
   border-radius: 6px;
   padding: 0.5rem 0.7rem;
-  background: #fafafa;
+  background: var(--color-surface-raised);
 }
 
 .plan-revision h5 {
@@ -440,13 +416,13 @@ section[aria-label='Runs'] {
   font-weight: 600;
   text-transform: uppercase;
   font-size: 0.78rem;
-  color: #555;
+  color: var(--color-text-muted);
 }
 
 .plan-commands {
   margin: 0.4rem 0 0;
   font-size: 0.85rem;
-  color: #555;
+  color: var(--color-text-muted);
 }
 
 .run-controls {

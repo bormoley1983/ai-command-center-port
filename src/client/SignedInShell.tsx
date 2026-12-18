@@ -99,7 +99,7 @@ export function SignedInShell({ username, onSignedOut }: SignedInShellProps): JS
   };
 
   return (
-    <section>
+    <section className="workspace">
       <header className="shell-header" data-testid="shell-header">
         <span data-testid="signed-in-as">Signed in as {username}</span>
         <nav aria-label="views">
@@ -134,7 +134,12 @@ export function SignedInShell({ username, onSignedOut }: SignedInShellProps): JS
           {logoutError}
         </p>
       )}
-      <p data-testid="api-status" aria-live="polite">
+      <p
+        className="api-status"
+        data-state={status.state}
+        data-testid="api-status"
+        aria-live="polite"
+      >
         {status.state === 'online' && `API online (v${status.version})`}
         {status.state === 'connecting' && 'Connecting to API…'}
         {status.state === 'offline' && `API offline: ${status.message}`}

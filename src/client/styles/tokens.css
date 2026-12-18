@@ -6,6 +6,12 @@
   --color-text: #f2f3f8;
   --color-text-muted: #b8becd;
   --color-accent: #bba9ff;
+  --color-control-border: #70788f;
+  --color-focus: #d3c7ff;
+  --color-primary: #7055d8;
+  --color-success: #75d9ab;
+  --color-warning: #f1c46b;
+  --color-danger: #ff9b9e;
   --font-interface: system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
   --font-code: ui-monospace, Consolas, monospace;
   --radius-panel: 0.625rem;
