@@ -48,12 +48,14 @@ vi.mock('node:fs', async (importOriginal) => {
     openSync: vi.fn(actual.openSync),
     fstatSync: vi.fn(actual.fstatSync),
     closeSync: vi.fn(actual.closeSync),
+    readFileSync: vi.fn(actual.readFileSync),
   };
 });
 
 const openMock = vi.mocked((await import('node:fs')).openSync);
 const fstatMock = vi.mocked((await import('node:fs')).fstatSync);
 const closeMock = vi.mocked((await import('node:fs')).closeSync);
+const readMock = vi.mocked((await import('node:fs')).readFileSync);
 
 interface FakeStats {
   isSymbolicLink(): boolean;
@@ -142,6 +144,7 @@ beforeEach(() => {
   openMock.mockImplementation(fsActual.current!.openSync as never);
   fstatMock.mockImplementation(fsActual.current!.fstatSync as never);
   closeMock.mockImplementation(fsActual.current!.closeSync as never);
+  readMock.mockImplementation(fsActual.current!.readFileSync as never);
   app = openDatabase({ path: ':memory:' });
   runMigrations(app, allMigrations);
   sandboxRoot = realpathSync(mkdtempSync(join(tmpdir(), 'f6-1-preflight-mock-')));
@@ -369,5 +372,91 @@ describe('preflight verified-handle live capture (mocked open/fstat/close)', () 
     expect(checkedAt).toBeGreaterThanOrEqual(before - 1000);
     expect(checkedAt).toBeLessThanOrEqual(after + 1000);
     expect(result.ok).toBe(true);
+  });
+
+  it('fails closed when the guard observed an existing target but the handle open returns ENOENT (round-8)', () => {
+    // The guard resolved the REAL fixture file (exists:true, dev/ino
+    // present), but the capture open reports ENOENT: the object was
+    // deleted or an ancestor swapped between resolution and capture.
+    // This must fail closed as identity-uncapturable — never as a
+    // benign 'absent' that could be accepted against a base.
+    openMock.mockImplementation(() => {
+      throw errno('ENOENT');
+    });
+
+    const result = run([
+      op({
+        relPath: TARGET,
+        baseIdentity: fileIdentity(ORIGINAL),
+        proposedIdentity: fileIdentity('updated\n'),
+      }),
+    ]);
+    expect(result.ok).toBe(false);
+    const uncapturable = result.conflicts.filter(
+      (conflict) => conflict.kind === 'identity-uncapturable',
+    );
+    expect(uncapturable).toHaveLength(1);
+    expect(uncapturable[0]?.detail).toContain('could not be captured');
+    // The removal must NOT surface as an absent live identity.
+    expect(result.identities[0]?.live).toBeNull();
+  });
+
+  it('fails closed without reading bytes when a guard-absent target opens through a swapped ancestor (round-8)', () => {
+    // Deterministic ancestor swap: remove the fixture so the guard
+    // observes exists:false, then make the pathname "open" (a swapped
+    // ancestor links to an outside directory whose file matches the
+    // saved base). O_NOFOLLOW protects only the final component, so
+    // containment of the opened object cannot be established:
+    // preflight must fail closed as identity-uncapturable and must NOT
+    // read the outside bytes through the uncontained handle.
+    rmSync(join(workspaceRoot, 'src', 'target.ts'));
+    openMock.mockImplementation(() => 987654); // fake handle
+    fstatMock.mockImplementation((() =>
+      fakeStats({ isFile: () => true, size: 9, mode: 0o100644, dev: 1, ino: 2 })) as never);
+    // Simulate the outside bytes matching the saved base IF anything
+    // reads through the handle; the fix must never get there.
+    readMock.mockImplementation(((fd: unknown) => {
+      if (fd === 987654) {
+        return Buffer.from(ORIGINAL, 'utf8');
+      }
+      return fsActual.current!.readFileSync(fd as never);
+    }) as never);
+
+    const result = run([
+      op({
+        relPath: TARGET,
+        baseIdentity: fileIdentity(ORIGINAL),
+        proposedIdentity: fileIdentity('updated\n'),
+      }),
+    ]);
+    expect(result.ok).toBe(false);
+    const uncapturable = result.conflicts.filter(
+      (conflict) => conflict.kind === 'identity-uncapturable',
+    );
+    expect(uncapturable).toHaveLength(1);
+    expect(result.identities[0]?.live).toBeNull();
+    // No bytes were read through the uncontained handle.
+    expect(readMock).not.toHaveBeenCalledWith(987654);
+  });
+
+  it('keeps the legitimate creation flow: guard-absent target with ENOENT stays absent (round-8)', () => {
+    // The mirror of the unit suite's creation-proposal case, driven
+    // through the mocked handle layer: the guard observes the target
+    // absent and the handle open reports ENOENT -> live absent, and a
+    // creation proposal against an absent base passes. The ENOENT ->
+    // absent transition must fire ONLY for a guard-absent target.
+    rmSync(join(workspaceRoot, 'src', 'target.ts'));
+    openMock.mockImplementation(fsActual.current!.openSync as never);
+
+    const result = run([
+      op({
+        relPath: TARGET,
+        baseIdentity: JSON.stringify({ kind: 'absent' }),
+        proposedIdentity: fileIdentity('new file\n'),
+      }),
+    ]);
+    expect(result.ok).toBe(true);
+    expect(result.identities[0]?.live).toEqual({ kind: 'absent' });
+    expect(result.conflicts).toHaveLength(0);
   });
 });

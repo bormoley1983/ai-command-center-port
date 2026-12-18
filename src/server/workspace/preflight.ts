@@ -165,7 +165,7 @@ function parseIdentity(raw: string | null): {
  */
 function liveIdentity(
   absPath: string,
-  expected?: { dev?: number; ino?: number } | null,
+  expected?: { dev?: number; ino?: number; exists?: boolean } | null,
 ): ParsedIdentity | null {
   let fd: number | null = null;
   try {
@@ -180,6 +180,15 @@ function liveIdentity(
     ) {
       // The target was replaced between guard resolution and capture:
       // refuse rather than read through a swapped object.
+      return null;
+    }
+    if (expected?.exists === false) {
+      // Round-8 finding: the guard observed the target ABSENT, but the
+      // pathname now opens. An ancestor may have been swapped for a link
+      // to an outside directory since the guard walk — O_NOFOLLOW
+      // protects only the FINAL component — so the containment of the
+      // opened object cannot be established. Fail closed WITHOUT reading
+      // its bytes; a legitimate creation proposal stays absent here.
       return null;
     }
     if (stats.isSymbolicLink()) {
@@ -203,6 +212,14 @@ function liveIdentity(
   } catch (err) {
     const code = (err as NodeJS.ErrnoException | undefined)?.code;
     if (code === 'ENOENT') {
+      if (expected?.exists === true) {
+        // Round-8 finding: the guard observed an EXISTING target, but the
+        // pathname is gone at capture time. The object changed (or an
+        // ancestor was swapped) between resolution and capture: fail
+        // closed as uncapturable — never accept an observed
+        // replacement/removal as a benign absent state.
+        return null;
+      }
       return { kind: 'absent' };
     }
     if (code === 'ELOOP' || code === 'EPERM') {
@@ -344,11 +361,13 @@ export function preflightProposal(app: AppDatabase, input: PreflightInput): Pref
     // Guard + unsafe-path refusals (links, hard links, special files,
     // protected paths, escapes, reserved names).
     let absPath: string | null = null;
-    // Verified-handle expectation: the dev/ino facts the guard observed
-    // at resolve time (file/directory only; absent otherwise). Captured
-    // in the SAME branch that produced the path, so capture and guard
-    // can never disagree about which object was resolved.
-    let expectedIdentity: { dev?: number; ino?: number } | undefined;
+    // Verified-handle expectation: the existence state + dev/ino facts
+    // the guard observed at resolve time (dev/ino for file/directory
+    // only). Captured in the SAME branch that produced the path, so
+    // capture and guard can never disagree about which object was
+    // resolved; the existence state lets capture VALIDATE that the
+    // object it meets is the one the guard walked (round-8 finding).
+    let expectedIdentity: { dev?: number; ino?: number; exists?: boolean } | undefined;
     const resolved = resolveToolPath(guard, relPath);
     if (!resolved.ok) {
       pathConflicts.push({
@@ -358,7 +377,7 @@ export function preflightProposal(app: AppDatabase, input: PreflightInput): Pref
       });
     } else {
       absPath = resolved.absPath;
-      expectedIdentity = { dev: resolved.dev, ino: resolved.ino };
+      expectedIdentity = { dev: resolved.dev, ino: resolved.ino, exists: resolved.exists };
       if (resolved.nlink !== undefined && resolved.nlink > 1) {
         pathConflicts.push({
           relPath,
@@ -389,7 +408,7 @@ export function preflightProposal(app: AppDatabase, input: PreflightInput): Pref
           relPath,
           kind: 'identity-uncapturable',
           detail:
-            'live state could not be captured through a verified handle (open/fstat/read failed or the object changed since guard resolution); fail-closed refusal',
+            'live state could not be captured through a verified handle (open/fstat/read failed, the object changed since guard resolution, or a guard-absent target appeared without verifiable containment); fail-closed refusal',
         });
       } else if (live.kind === 'other') {
         pathConflicts.push({

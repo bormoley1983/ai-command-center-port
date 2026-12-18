@@ -179,18 +179,47 @@ Both round-6 P1 findings are remediated in this working revision
   cover the transactional binding end-to-end, including "a narrowed rule
   set changes the bound digest" (round-7 finding 2).
 
-## Verification (round-7 revision)
+## Round-8 remediation (REVIEW_FAILED request 6f570398-4a9e-40a4-93a2-f0f0e8d75c57, P1-B)
+
+- `src/server/workspace/preflight.ts` now captures the guard-observed
+  existence state alongside dev/ino
+  (`expectedIdentity.exists`), and the live-handle capture validates it
+  against the handle it opens through:
+  - guard-observed ABSENT target but the pathname opens at capture time:
+    refused as `identity-uncapturable` WITHOUT reading bytes — an
+    ancestor may have been swapped for a link to an outside directory
+    since the guard walk (O_NOFOLLOW protects only the final component),
+    so containment of the opened object cannot be established. The
+    legitimate creation flow is unaffected: the guard still observes
+    absence and the handle open reports ENOENT, which stays a benign
+    `absent` (new regression test asserts this).
+  - guard-observed EXISTING target but the handle open reports ENOENT at
+    capture time: refused as `identity-uncapturable` — the object
+    changed or an ancestor was swapped between resolution and capture;
+    an observed replacement/removal is never accepted as a benign
+    absent state. This closes the residual window where an out-of-policy
+    file swapped in after the guard walk could otherwise be read through
+    a same-directory O_NOFOLLOW handle and match a saved base.
+- Tests (`tests/unit/f6-1-preflight-mocked-fs.test.ts`, +3 cases):
+  deterministic ENOENT-on-open against a guard-observed-existing target
+  (fail closed, no absent transition); deterministic ancestor-swap
+  scenario (guard-absent target opens; refused uncapturable, zero
+  reads through the uncontained handle asserted); and the creation-flow
+  mirror (guard-absent + ENOENT stays `absent`, creation proposal
+  passes).
+
+## Verification (round-8 revision)
 
 - `npm run typecheck` — exit 0.
 - `npx eslint src tests scripts` — clean.
 - F6-1 suites (`tests/unit/f6-1-preflight.test.ts`,
   `tests/unit/f6-1-preflight-mocked-fs.test.ts`,
   `tests/unit/f6-1-policy.test.ts`,
-  `tests/integration/f6-1-apply-intent.test.ts`) — 88 passed.
-- Full suite `npx vitest run` — 116 files, 2393 passed, 3 skipped.
-- `npm run test:coverage` + `node scripts/check-coverage.mjs` — all 146
+  `tests/integration/f6-1-apply-intent.test.ts`) — 91 passed.
+- Full suite + `npm run test:coverage` — 116 files passed; all 146
   production modules meet the 90% line/branch thresholds.
-- `npm run build` — OK.
+- Full suite `npx vitest run` — 116 files passed.
+- `npm run build` — OK (re-verified after commit).
 
 ## Limits / carried forward
 
