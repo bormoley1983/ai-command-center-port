@@ -212,6 +212,19 @@ describe('project reservations', () => {
     expect(listHeldReservations(app)).toHaveLength(1);
   });
 
+  it('refuses to re-acquire a legacy reservation whose owner is unknown', () => {
+    const runId = newRun(projectId, cardId);
+    const held = acquireReservation(app, { projectId, runId }, DEPS);
+    app.statement('UPDATE reservations SET owner_pid = NULL WHERE id = ?').run(held.id);
+
+    expectStatus(
+      () => acquireReservation(app, { projectId, runId }, DEPS),
+      409,
+      'an unknown (pre-v9) owner',
+    );
+    expect(listHeldReservations(app)).toMatchObject([{ id: held.id, ownerPid: null }]);
+  });
+
   it('reconcileReservationOwnership: the explicit transfer step moves ownership (F4 review #8)', () => {
     const runId = newRun(projectId, cardId);
     const held = acquireReservation(app, { projectId, runId }, { now: DEPS.now, pid: 111 });

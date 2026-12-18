@@ -438,6 +438,36 @@ describe('planRun — orchestration branches', () => {
     ).rejects.toMatchObject({ statusCode: 400 });
   });
 
+  it.each([
+    ['  Use the existing release checklist.  ', 'Context: Use the existing release checklist.'],
+    ['   ', null],
+  ])(
+    'passes only meaningful context to a local-only planner (%j)',
+    async (planContext, context) => {
+      const endpoint = await startLitellmFake({ responseText: JSON.stringify(validPlan()) });
+      liveFakes.push(endpoint);
+      const runId = newRun();
+
+      const outcome = await planRun(
+        app,
+        coordinatorSettings(endpoint.url),
+        { runId, expectedStateVersion: 1, localOnly: true },
+        { ...DEPS, planContext },
+      );
+
+      expect(outcome.outcome).toBe('plan-submitted');
+      const request = endpoint.requests().find(({ method }) => method === 'POST');
+      const body = request?.body as { messages: { role: string; content: string }[] };
+      const prompt = body.messages.find(({ role }) => role === 'user')?.content;
+      expect(prompt).toContain('Goal:');
+      if (context === null) {
+        expect(prompt).not.toContain('Context:');
+      } else {
+        expect(prompt?.split('\n')).toContain(context);
+      }
+    },
+  );
+
   it('404s an unknown run', async () => {
     const endpoint = await startLitellmFake({ responseText: JSON.stringify(validPlan()) });
     liveFakes.push(endpoint);

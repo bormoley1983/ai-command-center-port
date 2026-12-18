@@ -34,6 +34,9 @@ export interface MutationCapability {
   reason: string;
 }
 
+const unavailableReason =
+  'no identity-preserving directory-relative mutation backend on this runtime (node:fs is pathname-based; openat/renameat/unlinkat are unavailable)';
+
 /**
  * The verified mutation backend capability of the current runtime.
  *
@@ -44,8 +47,7 @@ export interface MutationCapability {
 export function getMutationCapability(): MutationCapability {
   return {
     available: false,
-    reason:
-      'no identity-preserving directory-relative mutation backend on this runtime (node:fs is pathname-based; openat/renameat/unlinkat are unavailable)',
+    reason: unavailableReason,
   };
 }
 
@@ -55,11 +57,8 @@ export function getMutationCapability(): MutationCapability {
  * this before touching the filesystem and surface the typed error.
  */
 export function requireMutationBackend(): void {
-  const capability = getMutationCapability();
-  if (!capability.available) {
-    throw new ProgressLogError(
-      'mutation-backend-unavailable',
-      `verified mutation backend unavailable — refusing to mutate: ${capability.reason}`,
-    );
-  }
+  throw new ProgressLogError(
+    'mutation-backend-unavailable',
+    `verified mutation backend unavailable — refusing to mutate: ${unavailableReason}`,
+  );
 }

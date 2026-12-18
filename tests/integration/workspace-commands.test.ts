@@ -604,11 +604,12 @@ describe('executeApprovedCommand — fresh explicit approval (M0-04)', () => {
     expect(listOperations(app, { runId })).toHaveLength(0);
   });
 
-  it('refuses an unresolvable executable BEFORE approval (F4 review #2)', async () => {
+  it.each(['missing', 'directory'])('refuses a %s executable before approval', async (kind) => {
     // F4 review #2 (P1): the executable is resolved BEFORE approval —
     // a missing executable is a 409 precondition refusal (never a
     // launch that fails), and NO operation is recorded.
-    const missing = join(sandboxRoot, 'definitely-not-a-binary-xyz');
+    const executable =
+      kind === 'directory' ? sandboxRoot : join(sandboxRoot, 'definitely-not-a-binary-xyz');
     runId = createRun(app, { cardId, projectId, goal: 'feature-2' }, DEPS).id;
     const revision = savePlanRevision(
       app,
@@ -619,7 +620,7 @@ describe('executeApprovedCommand — fresh explicit approval (M0-04)', () => {
           commands: [
             {
               id: CMD_A,
-              executable: missing,
+              executable,
               arguments: [],
               workingDirectory: '.',
               purpose: 'test',
@@ -630,7 +631,7 @@ describe('executeApprovedCommand — fresh explicit approval (M0-04)', () => {
       DEPS,
     );
     freezePlanRevision(app, runId, revision.revision, DEPS);
-    seedGrant({ executable: missing, args: [], wd: '.' });
+    seedGrant({ executable, args: [], wd: '.' });
 
     await expectStatusAsync(
       () => executeApprovedCommand(makeCtx(), { commandId: CMD_A }),
