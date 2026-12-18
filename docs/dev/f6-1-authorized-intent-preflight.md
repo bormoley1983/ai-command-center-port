@@ -87,6 +87,38 @@ with full three-way preflight — WITHOUT writing originals.
   statements per-module gate (AGENTS.md).
 - `npm run typecheck` and `npx eslint src tests scripts`: clean.
 
+## Review round 6 (REVIEW_FAILED at 88f9f74 — findings OPEN)
+
+Request `4f5a6e3f-47b9-451f-bce4-d2247bb77930` (superseding round 5
+`c04ded8c-…`). The reviewer verified the three round-5 findings are
+remediated and independently reran the four F6-1 suites (109 passed);
+the broader full-suite/coverage claims were not independently rerun.
+Two NEW P1 findings block approval — carried forward to the next
+remediation turn:
+
+1. **P1 — unverified handles / TOCTOU**
+   (`src/server/workspace/preflight.ts:150-165`, `:277-318`,
+   `:393-416`). A guarded path is resolved, then lstat/readFileSync the
+   pathname AGAIN without verifying an opened handle against the guard
+   identity; a concurrent replacement of the file or an ancestor with a
+   symlink between checks can make preflight read an outside file and
+   accept its digest as the live preimage, even though links and
+   unverifiable identities must fail closed. The content-object integrity
+   check reopens the object after lstat the same way. Required: verified
+   handles + ancestor containment, or fail closed when the platform
+   guarantee is unavailable; deterministic swap tests.
+2. **P1 — effective policy not bound**
+   (`src/server/runs/apply-intent.ts:151-156`, `:259-275`; `preflight.ts:195`).
+   Acceptance eligibility is evaluated but only the constant policy label
+   `f6-1-acceptance` is persisted; the actual effective workspace policy
+   (exclusion rules / case rules per plan F6-1 line 51-53
+   "…reservation owner and effective policy") is not loaded, rechecked,
+   enforced for every reviewed path, or persisted with the intent. Policy
+   narrowing after proposal/review is therefore undetectable. Required:
+   resolve the current effective policy, enforce it for every reviewed
+   path, persist its identity/snapshot in the transaction; cover narrowing
+   before acceptance and the unchanged-policy case.
+
 ## Limits / carried forward
 
 - Mutation modes stay disabled pending the platform safety-contract proof
