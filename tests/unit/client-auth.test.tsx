@@ -358,6 +358,26 @@ describe('login flow', () => {
     expect(container.querySelector('[data-testid="login-form"]')).not.toBeNull();
   });
 
+  it('shows a generic error and re-enables sign-in when the server omits its error message', async () => {
+    stubRouting({
+      [GET_SESSION]: () => jsonResponse({ status: 'anonymous' }),
+      [POST_SESSION]: () => jsonResponse({}, false, 503),
+    });
+    renderApp();
+    await flush();
+    setInput('login-username', 'operator');
+    setInput('login-password', 'test-password');
+    submitForm();
+    await flush();
+
+    expect(container.querySelector('[data-testid="login-error"]')?.textContent).toBe(
+      'Sign-in failed',
+    );
+    expect(container.querySelector('[data-testid="login-submit"]')?.hasAttribute('disabled')).toBe(
+      false,
+    );
+  });
+
   it('shows the rate-limit message on 429', async () => {
     document.cookie = `${CSRF_COOKIE_NAME}=csrf-token-abc`;
     stubRouting({

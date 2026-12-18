@@ -179,9 +179,12 @@ describe('useEventPolling', () => {
   });
 
   it('backs off while the tab is hidden and resumes immediately when visible (K1)', async () => {
-    setHidden(true);
     const poll = vi.fn(async () => page([], 0));
     render({ poll, isActive: () => false, onEvents: vi.fn(), onStatus: vi.fn() });
+    setHidden(true);
+    act(() => {
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
 
     // First tick runs on mount; the NEXT schedule uses the hidden backoff.
     expect(poll).toHaveBeenCalledTimes(1);
@@ -342,6 +345,31 @@ describe('useEventPolling', () => {
     });
     expect(poll).toHaveBeenLastCalledWith(1, 100);
     expect(onEvents).toHaveBeenCalledTimes(3);
+  });
+
+  it('does not retry an event application that fails after unmount', async () => {
+    let rejectApplication = (_error: Error): void => {};
+    const onEvents = vi.fn(
+      () =>
+        new Promise<void>((_resolve, reject) => {
+          rejectApplication = reject;
+        }),
+    );
+    const poll = vi.fn(async () => page([event(1)], 1));
+    const onStatus = vi.fn();
+    render({ poll, isActive: () => false, onEvents, onStatus });
+    await settleTick();
+    expect(onEvents).toHaveBeenCalledTimes(1);
+
+    act(() => root?.unmount());
+    root = undefined;
+    await act(async () => {
+      rejectApplication(new Error('refresh failed after unmount'));
+      await vi.advanceTimersByTimeAsync(HIDDEN_POLL_MS);
+    });
+
+    expect(poll).toHaveBeenCalledTimes(1);
+    expect(onStatus).not.toHaveBeenCalled();
   });
 
   it('keeps a single poll in flight (F2 review finding 4)', async () => {

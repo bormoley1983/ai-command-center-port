@@ -58,12 +58,27 @@ const snapshotFsMock = vi.hoisted(() => ({
    */
   lstatThrow: null as null | { suffix: string; afterSwap: boolean; times: number },
   readThrow: null as null | { suffix: string; afterSwap: boolean; times: number },
+  materializedLink: null as null | { path: string; target: string; replaced: boolean },
 }));
 
 vi.mock('node:fs', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:fs')>();
   return {
     ...actual,
+    symlinkSync: ((target: string, path: string) => {
+      if (snapshotFsMock.materializedLink?.path === path) {
+        actual.writeFileSync(path, target);
+        return;
+      }
+      actual.symlinkSync(target, path);
+    }) as typeof actual.symlinkSync,
+    readlinkSync: ((path: unknown, options?: unknown) => {
+      const link = snapshotFsMock.materializedLink;
+      if (link !== null && path === link.path) {
+        return link.target;
+      }
+      return (actual.readlinkSync as (...args: unknown[]) => unknown)(path, options);
+    }) as typeof actual.readlinkSync,
     readdirSync: ((target: unknown, options?: unknown) => {
       const fixture = snapshotFsMock.swap;
       if (fixture !== null && String(target) === fixture.root) {
@@ -78,6 +93,12 @@ vi.mock('node:fs', async (importOriginal) => {
       return (actual.readdirSync as (...args: unknown[]) => unknown)(target, options);
     }) as typeof actual.readdirSync,
     lstatSync: ((target: unknown, options?: unknown) => {
+      const link = snapshotFsMock.materializedLink;
+      if (link !== null && target === link.path) {
+        const stats = actual.lstatSync(link.path);
+        stats.isSymbolicLink = (): boolean => !link.replaced;
+        return stats;
+      }
       const thrower = snapshotFsMock.lstatThrow;
       if (
         thrower !== null &&
@@ -256,6 +277,7 @@ beforeEach(() => {
   snapshotFsMock.lstatOverride = null;
   snapshotFsMock.lstatThrow = null;
   snapshotFsMock.readThrow = null;
+  snapshotFsMock.materializedLink = null;
   projectId = Number(
     app
       .statement(
@@ -911,6 +933,84 @@ describe('materializeBaseline — reported private copy', () => {
     });
     expect(result.verified).toBe(true);
     expect(lstatSync(join(targetDir, 'link.txt')).isSymbolicLink()).toBe(true);
+  });
+
+  it.each([
+    ['absent', 'expected absent but present'],
+    ['file', 'expected a file'],
+  ] as const)('rejects a conflicting materialized %s identity', (kind, reason) => {
+    const fixture = createNonGitProject(sandbox);
+    const targetDir = join(sandbox.root, 'materialized');
+    const entries: SnapshotEntry[] =
+      kind === 'file'
+        ? [
+            { relPath: 'missing', identity: { kind: 'directory' } },
+            { relPath: 'missing', identity: { kind: 'file' } },
+          ]
+        : [
+            entryFor(captureBaseline(fixture.path).entries, 'README.md')!,
+            { relPath: 'README.md', identity: { kind } },
+          ];
+    const options = { targetDir, gitDetected: false };
+    expectStatus(() => materializeBaseline(fixture.path, entries, options), 409, reason);
+  });
+
+  it('materializes older file identities without optional metadata', () => {
+    const fixture = createNonGitProject(sandbox);
+    const entry = entryFor(captureBaseline(fixture.path).entries, 'README.md')!;
+    const { digest } = entry.identity;
+    const legacyEntry: SnapshotEntry = {
+      relPath: entry.relPath,
+      identity: { kind: 'file', digest: digest! },
+    };
+    expect(
+      materializeBaseline(fixture.path, [legacyEntry], {
+        targetDir: join(sandbox.root, 'materialized'),
+        gitDetected: false,
+      }).verified,
+    ).toBe(true);
+  });
+
+  it.each([
+    { target: 'src/main.txt', replaced: false, reason: undefined },
+    { target: 'different.txt', replaced: false, reason: 'link target mismatch' },
+    { target: 'src/main.txt', replaced: true, reason: 'expected a symlink' },
+  ])('verifies the materialized link identity ($reason)', ({ target, replaced, reason }) => {
+    const fixture = createNonGitProject(sandbox);
+    const targetDir = join(sandbox.root, 'materialized');
+    const relPath = 'link.txt';
+    // Simulate what lstat/readlink report after materialization, including
+    // on Windows hosts whose test process cannot create real symlinks.
+    snapshotFsMock.materializedLink = { path: join(targetDir, relPath), target, replaced };
+    const materialize = (): ReturnType<typeof materializeBaseline> =>
+      materializeBaseline(
+        fixture.path,
+        [{ relPath, identity: { kind: 'link', target: 'src/main.txt' } }],
+        { targetDir, gitDetected: false },
+      );
+    if (reason === undefined) {
+      expect(materialize().verified).toBe(true);
+    } else {
+      expectStatus(materialize, 409, reason);
+    }
+  });
+
+  it('keeps an absent marker unchanged in a case-insensitive comparison', () => {
+    const fixture = createNonGitProject(sandbox);
+    const captured = captureBaseline(fixture.path, { expectedPaths: ['src/future.txt'] });
+    const snapshot = recordSnapshot(app, {
+      runId,
+      projectId,
+      entries: captured.entries,
+      capturedAt: captured.capturedAt,
+      mode: 'copy',
+      path: join(sandbox.root, 'materialized'),
+    });
+    expect(
+      compareSnapshotToLive(app, snapshot.id, fixture.path, {
+        caseSensitive: false,
+      }),
+    ).toMatchObject({ changed: [], added: [], removed: [] });
   });
 });
 

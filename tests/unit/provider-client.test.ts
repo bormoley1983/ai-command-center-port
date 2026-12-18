@@ -285,11 +285,16 @@ describe('callRole provider failures (typed 502s)', () => {
     // before end-of-body, the local stream is closed, and the outcome is
     // 'response_incomplete' (durable uncertainty) — never unbounded
     // buffering of an over-cap body.
+    let cancelled = false;
     const fetchImpl = (async () =>
       new Response(
         new ReadableStream<Uint8Array>({
           pull(controller): void {
             controller.enqueue(new Uint8Array(1024 * 1024).fill(120));
+          },
+          cancel(): never {
+            cancelled = true;
+            throw new Error('stream cancellation failed');
           },
         }),
         { status: 200 },
@@ -305,6 +310,7 @@ describe('callRole provider failures (typed 502s)', () => {
       'exceeds the',
     );
     expect(roleCallFailureKind(error)).toBe('response_incomplete');
+    expect(cancelled).toBe(true);
   });
 
   it('maps an HTTP error status', async () => {

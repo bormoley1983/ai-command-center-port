@@ -497,7 +497,7 @@ describe('GET /api/v1/runs/:id + events', () => {
 });
 
 describe('POST /api/v1/runs/:id/plan', () => {
-  it('runs the planner flow: draft -> awaiting_plan_approval with a stored revision', async () => {
+  it.each([undefined, true])('stores a plan revision with local-only = %s', async (localOnly) => {
     await makeAccount();
     const endpoint = await createFake();
     const server = await buildServer();
@@ -515,7 +515,7 @@ describe('POST /api/v1/runs/:id/plan', () => {
     const plan = await server.inject({
       method: 'POST',
       url: `/api/v1/runs/${String(runId)}/plan`,
-      payload: { expectedStateVersion: 1 },
+      payload: { expectedStateVersion: 1, localOnly },
       headers: mutationHeaders(jar, randomUUID()),
     });
     expect(plan.statusCode).toBe(200);

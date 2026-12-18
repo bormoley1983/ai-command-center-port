@@ -166,6 +166,27 @@ describe('RetentionPanel — settings and preview', () => {
     expect(textOf('retention-preview-error')).toContain('preview exploded');
     expect(countOf('retention-preview')).toBe(0);
   });
+
+  it('ignores a rejected cleanup status request from the previous project', async () => {
+    let rejectPrevious = (_error: Error): void => {};
+    mockedIntents.mockImplementationOnce(
+      () =>
+        new Promise((_resolve, reject) => {
+          rejectPrevious = reject;
+        }),
+    );
+    await renderPanel();
+    act(() => {
+      root.render(createElement(RetentionPanel, { projectId: 8 }));
+    });
+    await flush();
+    await act(async () => {
+      rejectPrevious(new Error('Cleanup status for project 7 is unavailable'));
+    });
+
+    expect(mockedIntents).toHaveBeenLastCalledWith(8);
+    expect(container.textContent).not.toContain('Cleanup status for project 7 is unavailable');
+  });
 });
 
 describe('RetentionPanel — confirmation lifecycle', () => {

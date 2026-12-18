@@ -144,7 +144,7 @@ function headersWith(jar: Jar, extra: Record<string, string> = {}): Record<strin
   return parts.length > 0 ? { cookie: parts.join('; '), ...extra } : extra;
 }
 
-async function buildServer(): Promise<FastifyInstance> {
+async function buildServer(customDependencies = false): Promise<FastifyInstance> {
   const server = Fastify({ logger: false });
   await server.register(cookie, { secret: 'unit-test-cookie-signing-value' });
   server.setErrorHandler((error, _request, reply) => {
@@ -162,10 +162,13 @@ async function buildServer(): Promise<FastifyInstance> {
   // proposal ordering — the same rationale as the DEPS clock).
   await server.register(runRoutes, {
     db: app,
-    now: DEPS.now,
+    ...(customDependencies ? {} : { now: DEPS.now }),
     // The in-memory test database has no persistent private directory —
     // the corrected-content recording isolates the sandbox.
     privateDataDir: join(sandboxRoot, 'route-private'),
+    ...(customDependencies
+      ? { providerDeps: { fetchImpl: fetch }, probeDeps: { fetchImpl: fetch } }
+      : {}),
   });
   await server.ready();
   return server;
@@ -448,7 +451,7 @@ function postHeaders(jar: Jar, key: string | null): Record<string, string> {
 describe('POST /api/v1/runs/:id/worker/correction — the production wiring', () => {
   it('dispatches the handoff through the worker provider route and submits the fresh revision', async () => {
     await makeAccount();
-    const server = await buildServer();
+    const server = await buildServer(true);
     const jar = await signIn(server);
     const fake = await startLitellmFake({ responseText: correctionResponse() });
     liveFakes.push(fake);
@@ -828,6 +831,13 @@ describe('POST /api/v1/runs/:id/worker/correction — the production wiring', ()
       headers: postHeaders(jar, randomUUID()),
     });
     expect(unknownFields.statusCode).toBe(400);
+    const malformedBody = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${String(runId)}/worker/correction`,
+      payload: [],
+      headers: postHeaders(jar, randomUUID()),
+    });
+    expect(malformedBody.statusCode).toBe(400);
   });
 });
 

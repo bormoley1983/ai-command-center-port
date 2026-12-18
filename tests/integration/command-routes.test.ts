@@ -3872,6 +3872,20 @@ describe('F5-2 cycle-cap routes (GET cycle-cap / POST cycle-decisions)', () => {
       headers: mutationHeaders(jar, randomUUID()),
     });
     expect(unknownField.statusCode).toBe(400);
+    const malformedBody = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/cycle-decisions',
+      payload: [],
+      headers: mutationHeaders(jar, randomUUID()),
+    });
+    expect(malformedBody.statusCode).toBe(400);
+    const missingRun = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/999999/cycle-decisions',
+      payload: { decision: 'continue', targetDigest: 'x', expectedRunVersion: 1 },
+      headers: mutationHeaders(jar, randomUUID()),
+    });
+    expect(missingRun.statusCode).toBe(404);
     await server.close();
   });
 
