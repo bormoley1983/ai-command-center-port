@@ -89,12 +89,12 @@ afterEach(() => {
 
 describe('migration v4 (board-state)', () => {
   it('applies the board-state migration and bumps the schema marker', () => {
-    // The marker reflects the LATEST applied migration: v34
-    // (f6-intent, F6-1 — ADR 0013) follows v4 in the registry.
+    // The marker reflects the LATEST applied migration: v37
+    // (f6-resolutions, F6-3) follows v4 in the registry.
     const marker = app
       .statement<{ value: string }>("SELECT value FROM app_meta WHERE key = 'schema_version'")
       .get()!;
-    expect(marker.value).toBe('36');
+    expect(marker.value).toBe('37');
     const record = app
       .statement<{ version: number; name: string }>(
         'SELECT version, name FROM schema_migrations WHERE version = 4',
