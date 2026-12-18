@@ -27,4 +27,6 @@ Archive completed task logs and delivery handoffs, not accepted plans or specifi
 
 The sequencing plan for closing pending backlog work is in [board cleanup](board-cleanup.md).
 
+The immediate UI modernization plan is in [stylish UI](stylish-ui-plan.md). It is presentation-only work and must preserve existing state, security and approval behavior.
+
 Keep durable acceptance evidence, decisions, specifications and review records tracked. Store temporary machine-local development logs in `.agent-work/`, which is already Git-ignored; `*.log` is also ignored. Task worktrees live in the Git-ignored `workflows/` directory in the project root (one subdirectory per task, e.g. `workflows/f5`). Do not broadly ignore `docs/dev/` or its Markdown records: that would hide reviewable project history and outstanding evidence. Never put secrets or private data in logs.

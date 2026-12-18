@@ -27,6 +27,7 @@ The backlog is not one implementation queue. It contains:
 - M1-M3 feature milestones.
 - Later roadmap work.
 - Tooling and migration follow-ups.
+- Immediate UI modernization work.
 
 ## Closure rules
 
@@ -43,6 +44,25 @@ The backlog is not one implementation queue. It contains:
    its backlog checkbox open.
 
 ## Work packages
+
+### BC-0: Deliver the stylish UI as an immediate quality track
+
+Follow [the stylish UI plan](stylish-ui-plan.md) as a separate delivery track:
+
+| Slice | Scope                                                             | Evidence                                                                               |
+| ----- | ----------------------------------------------------------------- | -------------------------------------------------------------------------------------- |
+| UI-0  | Baseline captures, token system and visual contract               | 1440/768/390 inventories and accessibility contract                                    |
+| UI-1  | App shell, login and shared CSS foundations                       | Existing session tests plus visual and keyboard evidence                               |
+| UI-2  | Board/project/card experience                                     | Existing board E2E/jsdom behavior remains green                                        |
+| UI-3  | Existing F4/F5 run, plan, command and cycle-cap approval surfaces | Existing run/command/cycle tests remain green; F6-only recovery surfaces wait for F6-0 |
+| UI-4  | Metrics/retention experience                                      | Existing dashboard/retention tests remain green                                        |
+| UI-5  | Visual/accessibility QA                                           | Viewport, keyboard, screenshot and build evidence                                      |
+
+The UI work can start and merge before F6/M1 work if shared CSS boundaries
+are owned and no server behavior is changed. It must not hide an unresolved
+security or approval state. Close each UI slice through its own PR; close
+backlog item UI1 only after UI-0 through UI-5 are merged and independently
+reviewed.
 
 ### BC-1: Close M0 and F6
 
@@ -210,17 +230,21 @@ task.
 ## PR and merge sequence
 
 1. PR #27 - merge documentation cleanup and resolve/freshen its CI.
-2. PR #25 - merge F6-0 after lint and independent-review gates pass.
-3. F6-1 and F6-2 - intent, preflight and guarded mutation.
-4. F6-3 and F6-4 - conflict/replay and process reconciliation.
-5. F6-5 - recovery UI/runbook.
-6. F6-6 - M0 release matrix and independent review.
-7. M0 independent/evidence follow-ups - V1, V2/V3 evidence and V5 deferred items.
-8. U3/U4/U5 closeout, Docker optional-flow closeout.
-9. M1-0 through M1-6.
-10. M2 and M3 as dependencies permit.
-11. Roadmap/tooling dispositions.
-12. Final release and board cleanup.
+2. UI-0 and UI-1 - baseline, shell and design foundations.
+3. UI-2 through UI-4 - board, existing F4/F5 run/approval and metrics/retention surfaces.
+4. PR #25 - merge F6-0 after lint and independent-review gates pass.
+5. UI-3 follow-up - freeze and style F6 recovery surfaces.
+6. UI-5 - visual/accessibility QA and independent review.
+7. F6-1 and F6-2 - intent, preflight and guarded mutation.
+8. F6-3 and F6-4 - conflict/replay and process reconciliation.
+9. F6-5 - recovery UI/runbook.
+10. F6-6 - M0 release matrix and independent review.
+11. M0 independent/evidence follow-ups - V1, V2/V3 evidence and V5 deferred items.
+12. U3/U4/U5 closeout, Docker optional-flow closeout.
+13. M1-0 through M1-6.
+14. M2 and M3 as dependencies permit.
+15. Roadmap/tooling dispositions.
+16. Final release and board cleanup.
 
 Each merge must update:
 
