@@ -30,6 +30,8 @@ Use the [first deliverable pack](first-deliverable-pack/README.md) for the techn
 
 ## Source-informed acceptance tasks
 
+The [current-surface styling pass](ui-design/first-run-evidence.md) covers the existing app, including narrow stacked Metrics records. The 84-test Windows browser run passed. The styling acceptance matrix and independent review remain open.
+
 These refine the milestones below; see [source comparison](source-comparison.md) for evidence, constraints and tests.
 
 - [ ] **P1 Write planning and reservations (V4 initially conservative; A4/S2 before parallel writes):** structured paths, operations, dependencies and shared verification resources; canonical validation, overlap/queue/replan and stale-plan handling. Test conflicting and disjoint work and dependency cycles.

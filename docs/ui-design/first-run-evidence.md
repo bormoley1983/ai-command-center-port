@@ -62,3 +62,19 @@ and the document matched the viewport width at 712 and 356 CSS px.
 The strict Chromium axe harness also passed at 1440, 768, 390 and 320
 CSS px, including the mixed-currency Metrics fixture and the session
 loading and retry states.
+
+The Windows host coverage run with the shared regression cases passed
+2,273 tests with one skip. All 141 production modules met the 90% line
+and branch thresholds, with 97.64% line and 94.11% branch coverage
+overall. A subsequent Ubuntu and macOS run exposed an additional
+command-resolution branch gap. Both branches add a regression test for
+a bare command when PATH is unset.
+
+The [Figma project file](https://www.figma.com/design/ZVDfz5ckQdLc9vFE6bK1Fz)
+contains editable 1440 px and 390 px frames for setup, sign-in, session
+loading and failure, project registration, Board with retention, card
+detail, run detail and empty Metrics. The Figma account's Starter plan
+tool limit blocked the populated Metrics, command approval and retention
+confirmation frames. The styled browser fixture rendered those three
+states and passed strict axe and document reflow checks at 1440, 768,
+390 and 320 CSS px.
