@@ -3,6 +3,17 @@
 Dispatch: `af99e08cec474f65b0856331658820c8` (runs/f6/state/0004/attempt-1); review-remediation dispatch `447a18a8eef3480ebe96a07a4b953678` (runs/f6/state/0004/attempt-2)
 Branch: `feat/f6-integration-recovery` · PR #25 · Base HEAD at dispatch: `2bdffa4f63855b06f4a07b8decb7bab0bb17df17`
 
+> **Rebase onto `develop` (2026-12-18).** Per operator direction this branch was
+> rebased onto `origin/develop` `ac078144a2a22cb6a4bfed62e3e3077a8b21a940`
+> (UI #28/#29/#30). The rebase rewrote every branch commit, so the historical
+> review HEADs cited below (`245d5e0`, `5e86ef7`, `9592b34`) no longer exist on
+> the branch — same content, new SHAs. No F6 source/test file overlaps the UI
+> commits, so the F6-3 diff is unchanged by the rebase. Post-rebase the worktree
+> needed `npm install` (develop added `@axe-core/playwright`, used by
+> `tests/ui/baseline.browser.ts`); `tsc --noEmit` is exit 0 and the full suite +
+> coverage gate are green (0 violations). Pre-rebase HEAD is backed up at tag
+> `f6-3-pre-rebase-backup` (`1320308`).
+
 First review (request `b1207384-0c0c-40af-893a-75570a71e21a`, reviewer t20)
 returned REVIEW_FAILED with 6 P1 findings at `245d5e0bc0f263936cff28498a656b7e78171ce3`;
 this slice remediates them (see "Review remediation" below). Re-review
@@ -319,8 +330,9 @@ tests/integration/f6-3-resolution-merge-branch.test.ts tests/unit/safe-read.test
 tests/unit/content-store.test.ts`
   → **5 files, 124 passed | 1 skipped (125)** (the single skip is the POSIX-only
   `O_NONBLOCK`/`O_NOFOLLOW` flag assertion, `skipIf(win32)` on this host).
-- Full suite + gate: `npm run test:coverage` → **126 files, 2637 passed |
-  10 skipped (2647), 0 failed**.
+- Full suite + gate: `npm run test:coverage` → **126 files, 2666 passed |
+  10 skipped (2676), 0 failed**; `coverage:check` → **all 154 production
+  modules meet the ≥90% thresholds (0 violations)**.
 
 Per-module coverage (full-suite run, `coverage/coverage-summary.json`);
 gate target is ≥90% lines AND branches (and functions/statements) per
@@ -367,24 +379,18 @@ still passes ≥90% branches):
 O_NONBLOCK` — the review/CI host is win32, so the POSIX `O_NONBLOCK` arm is
   the uncovered one; it is reachable only on non-Windows platforms.
 
-The repo-wide `coverage:check` gate still reports **14 violations**, ALL
-pre-existing and UNRELATED to F6-3 (client LoginForm/RetentionPanel/RunsPanel,
-board-polling, commands/gate, db/transaction, progress-log/mutation-backend,
-provider/client, review/dispatch, review/retry-dispatch, routes/runs,
-runs/planner, worker/correction-handoff, workspace/snapshot). No F6-3 module
-appears in the violation list. Provenance (three points):
-
-1. `git diff --name-only origin/develop...HEAD` shows 13 of the 14 violators
-   are byte-identical to `develop`; only `src/server/routes/runs.ts` is
-   branch-modified (two F6 hunks: a 1-line import and the 75-line recovery/
-   acceptance route wiring at ~1825–1905).
-2. For `routes/runs.ts`, all 28 uncovered-branch lines (212–1730, 1961) are
-   pre-existing code; the F6-added region (~1825–1905) has ZERO uncovered
-   branches (verified against `coverage-final.json`).
-3. This branch does not touch `scripts/check-coverage.mjs`, `vitest.config.*`,
-   or `package.json`, so the coverage tooling is unchanged from `develop`.
-
-This matches the known-red `develop` coverage CI (vitest 5.1.2 upgrade, #26).
+The repo-wide `coverage:check` gate now reports **0 violations** — all 154
+production modules meet the ≥90% lines/branches/functions/statements thresholds
+(`inventory complete, metrics valid`). The 14 pre-existing violations recorded
+before the rebase (client LoginForm/RetentionPanel/RunsPanel, board-polling,
+commands/gate, db/transaction, progress-log/mutation-backend, provider/client,
+review/dispatch, review/retry-dispatch, routes/runs, runs/planner,
+worker/correction-handoff, workspace/snapshot) were resolved by the `develop`
+changes incorporated via the rebase onto `origin/develop` `ac07814`; no F6-3
+module was ever in the violation list, and the six F6-3 modules' coverage in the
+table above is unchanged by the rebase. This supersedes the earlier "known-red
+`develop` coverage CI (vitest 5.1.2, #26)" note, which no longer applies at the
+rebased HEAD.
 
 ## Limits / carried forward
 
