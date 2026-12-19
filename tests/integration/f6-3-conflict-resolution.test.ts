@@ -26,6 +26,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   realpathSync,
   rmSync,
@@ -61,6 +62,7 @@ import {
   SIDE_PREVIEW_MAX_CHARS,
 } from '../../src/server/workspace/conflict-report.js';
 import { createResolutionProposal } from '../../src/server/runs/resolution.js';
+import { REVIEW_PROPOSAL_CONTENT_LIMIT_BYTES } from '../../src/server/review/dispatch.js';
 import { LIVE_READ_MAX_BYTES } from '../../src/server/workspace/safe-read.js';
 import { preflightProposal } from '../../src/server/workspace/preflight.js';
 import { listProposalOperations } from '../../src/server/proposals/store.js';
@@ -2324,5 +2326,309 @@ describe('readVerifiedStoredContent — verified bounded reads (F6-3 N3)', () =>
 
   it('exposes the default verified-read bound as 8 MiB', () => {
     expect(DEFAULT_CONTENT_MAX_BYTES).toBe(8 * 1024 * 1024);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// F6-3 review c03fdf6e remediation — the four findings from the fresh
+// independent review of the complete slice:
+//   P1-1 operation kind derived only from selected paths (partial multi-path);
+//   P1-2 filesystem content objects orphaned when a resolution is refused;
+//   P1-3 oversize / non-UTF-8 / base+replacement content supersedes a source
+//         but is then rejected by reviewer delivery (unreviewable fresh proposal);
+//   P2-4 clean-three-way ignores an unavailable (missing / not-stored) postimage.
+// ---------------------------------------------------------------------------
+describe('createResolutionProposal — c03fdf6e remediation', () => {
+  // Seed ONE two-path file_edit SOURCE operation (pathA + pathB) over a shared
+  // base, in awaiting_acceptance. The caller manipulates the live files (e.g.
+  // deletes one path) before resolving, so the recaptured kinds can diverge.
+  const seedTwoPathEdit = (
+    pathA: string,
+    pathB: string,
+    base: string,
+  ): { runId: number; proposalId: string; stateVersion: number } => {
+    const { runId, revisionId } = seedExecutingRun();
+    for (const p of [pathA, pathB]) {
+      mkdirSync(join(workspaceRoot, p, '..'), { recursive: true });
+      writeFileSync(join(workspaceRoot, p), base, 'utf8');
+    }
+    const editIntent = recordOperationIntent(app, {
+      kind: 'file_edit',
+      runId,
+      projectId,
+      planRevisionId: revisionId,
+    });
+    recordOperationPaths(app, editIntent.id, [
+      {
+        relPath: pathA,
+        beforeIdentity: fileIdentity(base),
+        afterIdentity: fileIdentity(`${pathA} proposed\n`),
+      },
+      {
+        relPath: pathB,
+        beforeIdentity: fileIdentity(base),
+        afterIdentity: fileIdentity(`${pathB} proposed\n`),
+      },
+    ]);
+    submitRunProposal(app, runId, {}, DEPS);
+    transitionRun(
+      app,
+      runId,
+      {
+        to: 'awaiting_acceptance',
+        expectedStateVersion: getRun(app, runId)!.stateVersion,
+        reason: 'review approved',
+      },
+      DEPS,
+    );
+    acquireReservation(app, { projectId, runId }, { now: DEPS.now });
+    const proposalId = app
+      .statement<{ id: string }>(
+        'SELECT id FROM proposals WHERE run_id = ? ORDER BY rowid DESC LIMIT 1',
+      )
+      .get(runId)!.id;
+    return { runId, proposalId, stateVersion: getRun(app, runId)!.stateVersion };
+  };
+
+  const contentStoreDir = (): string => proposedContentDir(app, { privateDataDir: privateDir() });
+  const listContentDir = (): string[] =>
+    existsSync(contentStoreDir()) ? readdirSync(contentStoreDir()).sort() : [];
+
+  // P1-1: a PARTIALLY resolved multi-path operation. Resolve ONLY the deleted
+  // path (recaptures to file_create) while RETAINING a sibling whose recorded
+  // file base is still present (source kind file_edit). The emitted intent kind
+  // is validated against the COMPLETE operation — including retained identities
+  // — so the contradictory {file_create, file_edit} set is REFUSED rather than
+  // collapsing both paths into file_create (the prior contradiction).
+  it('P1-1: refuses a partial resolution whose deleted path recaptures to file_create while a retained sibling keeps file_edit', () => {
+    const base = 'shared base\n';
+    const pathA = 'src/a.ts'; // retained, live base stays present => file_edit
+    const pathB = 'src/b.ts'; // resolved, live base deleted => recaptures file_create
+    const { runId, proposalId, stateVersion } = seedTwoPathEdit(pathA, pathB, base);
+    rmSync(join(workspaceRoot, pathB), { force: true });
+
+    expectStatus(
+      () =>
+        createResolutionProposal(
+          app,
+          {
+            runId,
+            sourceProposalId: proposalId,
+            actor: 'owner',
+            expectedRunVersion: stateVersion,
+            resolutions: [{ relPath: pathB, mode: 'replace', content: '// recreated b\n' }],
+          },
+          DEPS,
+        ),
+      409,
+      'conflicting operation kinds',
+    );
+    // No side effects: the source proposal is untouched and no history row.
+    expect(proposalStatus(proposalId)).toBe('proposed');
+    expect(countRows('f6_resolutions')).toBe(0);
+  });
+
+  // P1-2: the conflicting-kind refusal happens AFTER the replacement and
+  // recaptured-base objects are published to the content store. SQLite rolls
+  // back the claims/history, so the filesystem objects must be
+  // compensating-cleaned — a refusal leaves NO orphaned digest bytes.
+  it('P1-2: rolls back content-store objects when a resolution is refused after publishing (kind conflict)', () => {
+    const base = 'shared base\n';
+    const pathA = 'src/a.ts';
+    const pathB = 'src/b.ts';
+    const { runId, proposalId, stateVersion } = seedTwoPathEdit(pathA, pathB, base);
+    rmSync(join(workspaceRoot, pathB), { force: true });
+
+    const dir = contentStoreDir();
+    const beforeFiles = listContentDir();
+
+    expectStatus(
+      () =>
+        createResolutionProposal(
+          app,
+          {
+            runId,
+            sourceProposalId: proposalId,
+            actor: 'owner',
+            expectedRunVersion: stateVersion,
+            resolutions: [
+              { relPath: pathA, mode: 'replace', content: '// resolved a\n' },
+              { relPath: pathB, mode: 'replace', content: '// recreated b\n' },
+            ],
+          },
+          DEPS,
+        ),
+      409,
+      'conflicting operation kinds',
+    );
+
+    // Full filesystem rollback: the published postimages and the recaptured
+    // base leave no orphaned digest files behind the rolled-back transaction.
+    expect(listContentDir()).toEqual(beforeFiles);
+    expect(existsSync(join(dir, sha256Hex('// resolved a\n')))).toBe(false);
+    expect(existsSync(join(dir, sha256Hex('// recreated b\n')))).toBe(false);
+    expect(existsSync(join(dir, sha256Hex(base)))).toBe(false);
+  });
+
+  // P1-2 (invariant): compensating cleanup must delete ONLY objects THIS call
+  // newly created. A content-addressed dedup REUSE (created=false) is never
+  // tracked, so a shared object another committed proposal references is not
+  // stranded by a rollback here.
+  it('P1-2: preserves a dedup-reused content object when a later path is refused', () => {
+    const base = 'shared base\n';
+    const pathA = 'src/a.ts';
+    const pathB = 'src/b.ts';
+    const { runId, proposalId, stateVersion } = seedTwoPathEdit(pathA, pathB, base);
+    rmSync(join(workspaceRoot, pathB), { force: true });
+
+    // Pre-publish the shared postimage so pathA's resolution REUSES it.
+    const shared = '// pre-stored shared bytes\n';
+    storeProposedContent(app, shared, { privateDataDir: privateDir() });
+    const dir = contentStoreDir();
+    const sharedDigest = sha256Hex(shared);
+    expect(existsSync(join(dir, sharedDigest))).toBe(true);
+
+    expectStatus(
+      () =>
+        createResolutionProposal(
+          app,
+          {
+            runId,
+            sourceProposalId: proposalId,
+            actor: 'owner',
+            expectedRunVersion: stateVersion,
+            resolutions: [
+              { relPath: pathA, mode: 'replace', content: shared },
+              { relPath: pathB, mode: 'replace', content: '// recreated b\n' },
+            ],
+          },
+          DEPS,
+        ),
+      409,
+      'conflicting operation kinds',
+    );
+
+    // The reused (created=false) object survives; the freshly created one is
+    // cleaned up.
+    expect(existsSync(join(dir, sharedDigest))).toBe(true);
+    expect(existsSync(join(dir, sha256Hex('// recreated b\n')))).toBe(false);
+  });
+
+  // P1-3: an explicit replacement above the reviewer delivery bound is refused
+  // BEFORE the source is superseded, so the reviewable source stays intact and
+  // no unreviewable fresh proposal is created.
+  it('P1-3: refuses an oversize replacement above the reviewer delivery bound before superseding', () => {
+    const seed = seedAwaitingAcceptance();
+    const oversize = 'x'.repeat(REVIEW_PROPOSAL_CONTENT_LIMIT_BYTES + 1);
+
+    expectStatus(
+      () =>
+        createResolutionProposal(
+          app,
+          {
+            runId: seed.runId,
+            sourceProposalId: seed.proposalId,
+            actor: 'owner',
+            expectedRunVersion: seed.stateVersion,
+            resolutions: [{ relPath: seed.relPath, mode: 'replace', content: oversize }],
+          },
+          DEPS,
+        ),
+      409,
+      'reviewer delivery bound',
+    );
+    // Source NOT superseded, no history row.
+    expect(proposalStatus(seed.proposalId)).toBe('proposed');
+    expect(countRows('f6_resolutions')).toBe(0);
+  });
+
+  // P1-3: a recaptured base and replacement whose COMBINED size exceeds the
+  // bound (each individually under it) is refused before superseding.
+  it('P1-3: refuses a base+replacement pair above the reviewer delivery bound before superseding', () => {
+    const base = 'b'.repeat(150 * 1024); // recaptured live base, under the bound
+    const seed = seedAwaitingAcceptance({ baseContent: base });
+    const replacement = 'r'.repeat(100 * 1024); // under the bound alone
+
+    expectStatus(
+      () =>
+        createResolutionProposal(
+          app,
+          {
+            runId: seed.runId,
+            sourceProposalId: seed.proposalId,
+            actor: 'owner',
+            expectedRunVersion: seed.stateVersion,
+            resolutions: [{ relPath: seed.relPath, mode: 'replace', content: replacement }],
+          },
+          DEPS,
+        ),
+      409,
+      'together are',
+    );
+    expect(proposalStatus(seed.proposalId)).toBe('proposed');
+    expect(countRows('f6_resolutions')).toBe(0);
+  });
+
+  // P1-3: a binary (non-UTF-8) recaptured base cannot be delivered to the
+  // reviewer (dispatch requires valid UTF-8), so it is refused before it can
+  // supersede the source and strand an unreviewable fresh proposal.
+  it('P1-3: refuses a binary recaptured base before superseding', () => {
+    const seed = seedAwaitingAcceptance();
+    // Overwrite the live file with invalid UTF-8 bytes; the recaptured base is
+    // then not deliverable text.
+    writeFileSync(seed.targetFile, Buffer.from([0xff, 0xfe, 0x00, 0x80, 0xc0, 0x0a]));
+
+    expectStatus(
+      () =>
+        createResolutionProposal(
+          app,
+          {
+            runId: seed.runId,
+            sourceProposalId: seed.proposalId,
+            actor: 'owner',
+            expectedRunVersion: seed.stateVersion,
+            resolutions: [{ relPath: seed.relPath, mode: 'replace', content: '// resolved\n' }],
+          },
+          DEPS,
+        ),
+      409,
+      'not valid UTF-8 text (binary)',
+    );
+    expect(proposalStatus(seed.proposalId)).toBe('proposed');
+    expect(countRows('f6_resolutions')).toBe(0);
+  });
+
+  // P2-4: an unchanged live base with a MISSING / not-stored proposed postimage
+  // must NOT report clean-three-way ("the proposal applies cleanly"). The report
+  // surfaces the unavailable postimage as a content-conflict so the operator
+  // knows to re-record before deciding.
+  it('P2-4: reports a content-conflict (not clean-three-way) when the live base is unchanged but the postimage is not stored', () => {
+    const seed = seedAwaitingAcceptance({ noStoreProposed: true });
+    const report = buildConflictReport(
+      app,
+      { runId: seed.runId, sourceProposalId: seed.proposalId },
+      { privateDataDir: privateDir() },
+    );
+    expect(report.paths).toHaveLength(1);
+    const path = report.paths[0]!;
+    expect(path.conflictClass).toBe('content-conflict');
+    expect(path.reason).toMatch(/postimage is unavailable/);
+    expect(path.proposed.state).toBe('not-stored');
+    // The live file is genuinely unchanged from the recorded base.
+    expect(path.live.digest).toBe(path.base.digest);
+  });
+
+  // P2-4 (control): when the postimage IS stored and the live base is unchanged,
+  // the report still classifies clean-three-way (the fix is narrow).
+  it('P2-4: still classifies clean-three-way when the live base is unchanged and the postimage is stored', () => {
+    const seed = seedAwaitingAcceptance(); // stores the postimage by default
+    const report = buildConflictReport(
+      app,
+      { runId: seed.runId, sourceProposalId: seed.proposalId },
+      { privateDataDir: privateDir() },
+    );
+    const path = report.paths[0]!;
+    expect(path.conflictClass).toBe('clean-three-way');
+    expect(path.proposed.state).toBe('available');
   });
 });

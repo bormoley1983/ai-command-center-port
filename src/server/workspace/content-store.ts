@@ -52,6 +52,14 @@ export interface StoredContent {
   path: string;
   /** Size in bytes. */
   size: number;
+  /**
+   * True when THIS call wrote the object. Content-addressed dedup reuse of an
+   * already-present object is false. F6-3 review c03fdf6e P1-2: a caller that
+   * publishes inside a SQLite write transaction uses this to compensating-clean
+   * the files it created if the transaction later rolls back (the filesystem is
+   * not covered by the DB transaction).
+   */
+  created: boolean;
 }
 
 export interface ContentStoreOptions {
@@ -119,7 +127,12 @@ export function storeProposedContent(
   // (recordOperationPaths) or the claim ages out of the grace window.
   claimContent(app, digest);
   mkdirSync(dir, { recursive: true });
-  if (!existsSync(path)) {
+  // F6-3 review c03fdf6e P1-2: track whether THIS call created the object so a
+  // caller inside a write transaction can compensating-clean it on rollback.
+  // Computed under the BEGIN IMMEDIATE write lock, so no concurrent publisher
+  // can interleave between the check and the write.
+  const created = !existsSync(path);
+  if (created) {
     // Atomic: write to a unique temp file, then rename into place. A
     // crash mid-write leaves the previous object (or nothing) intact —
     // never a half-written content object.
@@ -127,7 +140,7 @@ export function storeProposedContent(
     writeFileSync(tmp, bytes, { flag: 'wx' });
     renameSync(tmp, path);
   }
-  return { digest, path, size: bytes.byteLength };
+  return { digest, path, size: bytes.byteLength, created };
 }
 
 /**

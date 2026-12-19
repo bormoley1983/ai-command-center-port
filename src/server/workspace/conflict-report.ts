@@ -335,8 +335,24 @@ export function buildConflictReport(
         conflictClass = 'content-conflict';
         reason = 'a new file whose live state diverges from the proposal';
       } else if (live.digest !== null && live.digest === base.digest) {
-        conflictClass = 'clean-three-way';
-        reason = 'the live file is unchanged since the recorded base; the proposal applies cleanly';
+        // F6-3 review c03fdf6e P2: an unchanged live base is only "clean" when
+        // the proposal's POSTIMAGE is actually available to apply. A missing or
+        // unreadable proposed object (not-stored / no recorded identity) means
+        // the three-way merge has no postimage to take — the proposal cannot be
+        // applied as-is. Surface the unavailable postimage as a fresh-proposal
+        // conflict so the operator knows to re-record, instead of claiming the
+        // proposal "applies cleanly" while its postimage is unreadable.
+        if (proposed.state === 'not-stored' || proposed.state === 'missing') {
+          conflictClass = 'content-conflict';
+          reason =
+            'the live file is unchanged since the recorded base, but the proposed postimage is ' +
+            `unavailable (${proposed.state}) — the proposal cannot be applied; re-record it so the ` +
+            'postimage is stored and reviewable';
+        } else {
+          conflictClass = 'clean-three-way';
+          reason =
+            'the live file is unchanged since the recorded base; the proposal applies cleanly';
+        }
       } else {
         conflictClass = 'content-conflict';
         reason =

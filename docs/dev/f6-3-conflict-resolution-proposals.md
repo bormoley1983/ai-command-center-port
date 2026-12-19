@@ -370,6 +370,72 @@ operation whose resolved paths recapture to conflicting kinds (`file_edit` +
 `file_create`) is refused with an actionable "conflicting operation kinds"
 conflict and leaves the source proposal unsuperseded with no history row.
 
+## c03fdf6e remediation (fresh review @ HEAD `014e699`; iteration 0004 attempt-4)
+
+The fresh independent review of the complete F6-3 slice at exact HEAD `014e699`
+(request `c03fdf6e-fd15-4513-b134-a2431ba3a316`, reviewer t20) returned
+REVIEW_FAILED with 4 findings (3 P1 + 1 P2). The reviewer confirmed the slice's
+positive contracts (guarded bounded live/stored reads, explicit absent-base and
+content-store identities, source operation order/grouping, the fresh immutable
+proposal + reviewing transition, bounded previews, single-path create/edit
+remapping and refusal when both conflicting paths are explicitly selected, and
+workspace originals preserved) and re-ran the four F6-3 Vitest suites (121
+passed) plus the coverage gate from the existing report (154 modules ≥90%). The
+4 findings are remediated in this slice on top of `014e699`:
+
+- **P1-1 — partial multi-path operation kind** (`src/server/runs/resolution.ts`):
+  the re-derived `intentKind` was computed only from the selected/resolved paths
+  and then applied to retained siblings carrying their original bases, so a
+  two-path `file_edit` resolving only the deleted path emitted `file_create` for
+  both. The emitted kind is now validated against the **complete** operation
+  including retained identities; a resolved path whose re-derived kind conflicts
+  with a retained sibling's kind is refused (`resolutionRefusedError`, 409)
+  before any publish.
+- **P1-2 — filesystem rollback on refusal** (`resolution.ts`,
+  `src/server/workspace/content-store.ts`): the conflicting-kind refusal happened
+  **after** content-store publication, orphaning digest files (SQLite cannot roll
+  back filesystem side effects). `storeProposedContent` now reports `created`, the
+  command tracks every freshly created object and **compensating-cleans** them on
+  rollback (best-effort; never masks the original error); dedup-reused objects are
+  never tracked, so rollback cannot strand a shared reference. Design recorded in
+  **ADR 0016** (`docs/decisions/0016-f6-3-resolution-content-rollback-and-reviewability.md`);
+  publish-after-commit and temporary staging were rejected because the record-time
+  fence `assertContentBytesPresent` requires the objects during the transaction.
+- **P1-3 — reviewer-delivery reviewability** (`resolution.ts`): a resolution could
+  supersede a reviewable source and leave the fresh proposal ineligible for
+  verified review (an explicit replacement >192 KiB, a base+replacement pair
+  > 192 KiB, or a binary recaptured base). `assertReviewableResolvedContent` now
+  > validates the resolved postimage and each recaptured base against the **actual**
+  > reviewer-delivery contract (`REVIEW_PROPOSAL_CONTENT_LIMIT_BYTES` = 192 KiB,
+  > strict UTF-8 round-trip, and the aggregate bound) **before** publishing or
+  > superseding, raising a 409 that leaves the reviewable source intact.
+- **P2-4 — unavailable postimage reporting**
+  (`src/server/workspace/conflict-report.ts`): an unchanged live base with a
+  missing/unreadable proposed object reported `clean-three-way` / "applies
+  cleanly". The clean branch now checks postimage availability first and reports a
+  `content-conflict` with the reason "the proposed postimage is unavailable
+  (STATE)…" before the operator decides.
+
+**Tests (red-first, derived from each finding):** 8 regression tests appended to
+`tests/integration/f6-3-conflict-resolution.test.ts` in a new describe
+`createResolutionProposal — c03fdf6e remediation`: P1-1 partial multi-path kind
+conflict refusal (proposal stays `proposed`, no `f6_resolutions` row); P1-2
+rollback leaves **no** orphaned digest files (and a dedup-reused object survives
+rollback); P1-3 oversize replacement / oversize base+replacement pair / binary
+recaptured base each refused 409 before supersede; P2-4 unchanged-base + missing
+postimage reports `content-conflict` (control: stored postimage reports
+`clean-three-way`).
+
+**Verification (this slice):** `npx tsc --noEmit` clean; `eslint --max-warnings 0`
+clean on all changed files; prettier clean; F6-3 four-suite run **126 passed /
+1 skipped**; full `npm run test:coverage` **passed** — vitest exited 0 (whole
+suite green) and `node scripts/check-coverage.mjs` printed "all 154 production
+modules meet 90% thresholds (inventory complete, metrics valid)" (Statements
+97.51%, Branches 94.05%, Functions 99.19%, Lines 97.49%). The `c03fdf6e`
+re-review verdict is **PENDING** — F6-3 is marked complete only after a fresh
+independent review passes the resulting new HEAD (older reviews do not approve a
+new HEAD).
+
 ## Verification results (actual)
 
 Commands (run from the worktree root `D:\DEV\ai-command-center-port\workflows\f6`):
@@ -451,18 +517,23 @@ rebased HEAD.
 
 ## Limits / carried forward
 
-- **F6-3 remediated for N1–N4, Finding #1–#2 and the efc9fd61 P1; the re-review
-  verdict is PENDING.** The attempt-2 re-review (`9bcb65fc`, HEAD `5e86ef7`)
+- **F6-3 remediated for N1–N4, Finding #1–#2, the efc9fd61 P1 and the c03fdf6e
+  findings (P1-1..P1-3, P2-4); the fresh re-review verdict is PENDING.** The
+  c03fdf6e remediation (see the section above) is committed on top of `014e699`
+  with ADR 0016 and 8 regression tests; the full suite and the 90% coverage gate
+  are green at the remediation HEAD. F6-3 is marked complete only after a fresh
+  independent review passes that HEAD. The attempt-2 re-review (`9bcb65fc`, HEAD `5e86ef7`)
   returned 4 P1 findings (N1–N4), remediated in commit `9592b34`. The follow-up
   re-review (`5d0ba0fe`, HEAD `9592b34`) returned 2 P1 findings (content-leaf
   unbounded/followable open; multi-path source-operation split/reorder),
   remediated in commit `93ee438` (see "Finding #1–#2 remediation"). The
   follow-up re-review (`efc9fd61`, HEAD `93ee438`) returned 1 P1 (operation kind
   retained across an existence change), remediated in commit `9decfe1` (see
-  "efc9fd61 remediation") with three regression tests. The current HEAD is
-  `9decfe18ad8ad943413e3a84d55b567bf127371d`; the branch is one commit ahead of
-  `origin/feat/f6-integration-recovery` (the `9decfe1` fix is UNPUSHED). F6-3 is
-  marked complete only after the reviewer passes the final HEAD.
+  "efc9fd61 remediation") with three regression tests. (Historical: at that point
+  the HEAD was `9decfe1`, one commit ahead of `origin/feat/f6-integration-recovery`.)
+  The branch has since advanced through `014e699` and the c03fdf6e remediation
+  recorded above; F6-3 is marked complete only after a fresh review passes the
+  final remediation HEAD.
 - **Dispatch-record anomaly (carried forward, not resolvable from the developer
   pane).** The remediation turn for `9decfe1` was dispatched as iteration 0004
   attempt-3 with `dispatch_id` `5d08c7d92ef346c684a8a4755d406fea`, but
