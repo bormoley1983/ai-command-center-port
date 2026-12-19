@@ -1350,12 +1350,21 @@ describe('F6-4 startup reconciliation and process ownership', () => {
 
         // Fresh SERVER PROCESS: production createServer startup runs
         // reconcileStartupOperations. Boot twice for idempotency.
+        let cleanupFailure: string | undefined;
         for (const suffix of ['first', 'second']) {
           const marker = join(sandboxRoot, `recovered-${suffix}.json`);
-          const recovery = spawn(process.execPath, [tsxCli, recoveryFixture, dbPath, marker], {
-            stdio: ['ignore', 'pipe', 'pipe'],
-            cwd: process.cwd(),
-          });
+          // Spawn via `node --import tsx` so the child IS the fixture
+          // process (no tsx launcher intermediary): killing
+          // recovery.pid kills the fixture itself, unlike a `tsx`
+          // launcher, whose Node child could survive a launcher kill.
+          const recovery = spawn(
+            process.execPath,
+            ['--import', 'tsx', recoveryFixture, dbPath, marker],
+            {
+              stdio: ['ignore', 'pipe', 'pipe'],
+              cwd: process.cwd(),
+            },
+          );
           const recErr: string[] = [];
           recovery.stderr?.on('data', (chunk: Buffer) => recErr.push(chunk.toString()));
           try {
@@ -1380,10 +1389,24 @@ describe('F6-4 startup reconciliation and process ownership', () => {
             }
           } finally {
             // Never leak a recovery subprocess when a marker wait or
-            // exit check times out.
+            // exit check times out: SIGKILL the fixture process and
+            // wait (bounded) for it to actually exit before teardown.
+            // Defer the failure: throwing in finally would mask a
+            // primary assertion failure.
             if (recovery.exitCode === null && recovery.signalCode === null) {
               recovery.kill('SIGKILL');
+              const exitDeadline = Date.now() + 10_000;
+              while (recovery.exitCode === null && recovery.signalCode === null) {
+                if (Date.now() >= exitDeadline) {
+                  cleanupFailure ??= `recovery boot (${suffix}) did not exit after SIGKILL`;
+                  break;
+                }
+                await new Promise((resolve) => setTimeout(resolve, 50));
+              }
             }
+          }
+          if (cleanupFailure !== undefined) {
+            throw new Error(cleanupFailure);
           }
         }
 
