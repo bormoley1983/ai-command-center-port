@@ -1,24 +1,30 @@
 /**
- * F6-4 P2 harness child (run via tsx by the restart test).
+ * F6-4 P2 harness: the PRE-CRASH server process (run via tsx).
  *
- * Simulates the SERVER PROCESS at crash time: it opens a file-backed DB,
- * runs migrations, registers a project, spawns a benign gated child,
- * persists ownership (owner_evidence) BEFORE release, registers the
- * in-memory ownership handle, and records a pending approval bound to a
- * plan revision + payload digest. It then writes a ready marker and stays
- * alive until the test SIGKILLs it — the crash. The gated child is
- * spawned detached so it survives the crash as an orphan, exactly as a
+ * Exercises the production launch bookkeeping — not raw SQL inserts:
+ * recordOperationIntent -> markOperationStarted (owner evidence) -> spawn
+ * detached gated child -> recordOperationChildIdentity -> registerOwnership
+ * (in-memory handle) -> recordCommandApproval (revision-bound). Then it
+ * writes a ready marker and stays alive until the test SIGKILLs it.
+ * The detached gated child survives the crash as an orphan, exactly as a
  * real server crash would leave it.
  *
  * Usage: tsx tests/fixtures/f6-4-restart-child.ts <dbPath> <workspaceRoot> <readyMarkerPath>
  */
 import { spawn } from 'node:child_process';
 import { mkdirSync, writeFileSync } from 'node:fs';
-import { randomUUID } from 'node:crypto';
+import { join } from 'node:path';
 import { openDatabase } from '../../src/server/db/database.js';
 import { runMigrations } from '../../src/server/db/migrations.js';
 import { allMigrations } from '../../src/server/db/migrations-baseline.js';
 import { registerOwnership } from '../../src/server/commands/process.js';
+import {
+  recordOperationIntent,
+  markOperationStarted,
+  recordOperationChildIdentity,
+} from '../../src/server/workspace/operations.js';
+import { recordCommandApproval } from '../../src/server/runs/store.js';
+import type { ResolvedCommandDisplay } from '../../src/server/commands/gate.js';
 
 const [dbPath, workspaceRoot, readyMarker] = process.argv.slice(2);
 if (dbPath === undefined || workspaceRoot === undefined || readyMarker === undefined) {
@@ -37,6 +43,32 @@ const projectId = (
     )
     .run(workspaceRoot) as unknown as { lastInsertRowid: number }
 ).lastInsertRowid;
+const cardId = (
+  app
+    .prepare(
+      `INSERT INTO cards (project_id, area, title, status, revision, created_at, updated_at)
+       VALUES (?, 'default', 'restart fixture', 'open', 1, '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')`,
+    )
+    .run(projectId) as unknown as { lastInsertRowid: number }
+).lastInsertRowid;
+const runId = (
+  app
+    .prepare(
+      `INSERT INTO runs (card_id, project_id, goal, state, state_version, created_at, updated_at)
+       VALUES (?, ?, 'restart fixture goal', 'draft', 1, '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')`,
+    )
+    .run(cardId, projectId) as unknown as { lastInsertRowid: number }
+).lastInsertRowid;
+
+const intent = recordOperationIntent(app, { kind: 'command', runId, projectId });
+markOperationStarted(app, intent.id, {
+  ownerEvidence: {
+    kind: 'service_instance',
+    serviceInstance: 'svc-restart',
+    launchToken: 'tok-restart',
+    serverPid: process.pid,
+  },
+});
 
 const gated = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], {
   stdio: 'ignore',
@@ -44,40 +76,37 @@ const gated = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], {
 });
 gated.unref();
 const childPid = gated.pid ?? -1;
-const operationId = randomUUID();
-const ownerEvidence = JSON.stringify({
-  kind: 'service_instance',
+recordOperationChildIdentity(app, intent.id, {
+  pid: childPid,
   serviceInstance: 'svc-restart',
   launchToken: 'tok-restart',
-  serverPid: process.pid,
-  child: {
-    pid: childPid,
-    serviceInstance: 'svc-restart',
-    launchToken: 'tok-restart',
-    verifiedAt: '2026-01-01T00:00:00.000Z',
-  },
+  verifiedAt: '2026-01-01T00:00:00.000Z',
 });
-// Persist ownership BEFORE release (gated-launch contract), then register
-// the in-memory handle — the only proof a live PID is ours.
-app
-  .prepare(
-    `INSERT INTO operations (id, kind, run_id, project_id, status, intent_at, owner_evidence)
-     VALUES (?, 'command', 1, ?, 'started', '2026-01-01T00:00:00.000Z', ?)`,
-  )
-  .run(operationId, projectId, ownerEvidence);
-registerOwnership(operationId, gated, 'svc-restart', '2026-01-01T00:00:00.000Z');
+registerOwnership(intent.id, gated, 'svc-restart', '2026-01-01T00:00:00.000Z');
 
-// Pending approval bound to an exact plan revision + payload digest.
-app
-  .prepare(
-    `INSERT INTO command_approvals (run_id, command_id, status, display_json, requested_at, target_plan_revision)
-     VALUES (1, ?, 'pending', ?, '2026-01-01T00:00:00.000Z', 3)`,
-  )
-  .run(
-    'cmd-restart-1',
-    JSON.stringify({ commandId: 'cmd-restart-1', payloadDigest: 'digest-abc', policy: 'strict' }),
-  );
+const display: ResolvedCommandDisplay = {
+  commandId: 'cmd-restart-1',
+  executable: process.execPath,
+  plannedExecutable: 'node',
+  arguments: ['-e', 'setInterval(() => {}, 1000)'],
+  workingDirectory: workspaceRoot,
+  plannedWorkingDirectory: '.',
+  purpose: 'F6-4 restart fixture gated child',
+  containment: 'contained',
+  accessEffects: [],
+  containmentStatus: { mode: 'contained', available: false, reason: 'fixture', capabilities: [] },
+};
+recordCommandApproval(
+  app,
+  { runId, commandId: 'cmd-restart-1', display, targetPlanRevision: 3 },
+  { actor: 'f6-4-fixture', now: () => new Date('2026-01-01T00:00:00.000Z') },
+);
 
-writeFileSync(readyMarker, JSON.stringify({ operationId, childPid, projectId }), 'utf8');
+writeFileSync(
+  readyMarker,
+  JSON.stringify({ operationId: intent.id, childPid, runId, projectId }),
+  'utf8',
+);
 // Stay alive (the "server") until SIGKILLed by the test.
 setInterval(() => {}, 1000);
+void join;

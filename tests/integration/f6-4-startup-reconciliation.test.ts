@@ -45,6 +45,10 @@ import { createHash, randomUUID } from 'node:crypto';
 import { plantSymlink } from '../fixtures/f6-workspace.js';
 import type { AppDatabase } from '../../src/server/db/database.js';
 import { openDatabase } from '../../src/server/db/database.js';
+import {
+  getActiveCommandApproval,
+  listIncompleteRevisionCommands,
+} from '../../src/server/runs/store.js';
 import { runMigrations } from '../../src/server/db/migrations.js';
 import { allMigrations } from '../../src/server/db/migrations-baseline.js';
 import {
@@ -1249,81 +1253,110 @@ describe('F6-4 startup reconciliation and process ownership', () => {
   // and a fresh process reconciles. No same-process registry survives.
   // -------------------------------------------------------------------------
   describe('P2 real multi-process restart', () => {
-    it('SIGKILLed server leaves orphan gated child live-unowned and approval binding intact', async () => {
+    const tsxCli = join(process.cwd(), 'node_modules', 'tsx', 'dist', 'cli.mjs');
+    const launchFixture = join(process.cwd(), 'tests', 'fixtures', 'f6-4-restart-child.ts');
+    const recoveryFixture = join(process.cwd(), 'tests', 'fixtures', 'f6-4-restart-recovery.ts');
+
+    async function waitForMarker(
+      marker: string,
+      child: ChildProcess,
+      stderr: string[],
+      timeoutMs: number,
+    ): Promise<Record<string, unknown> | null> {
+      const deadline = Date.now() + timeoutMs;
+      while (Date.now() < deadline) {
+        if (child.exitCode !== null || child.signalCode !== null) {
+          throw new Error(
+            `fixture process exited early (code=${child.exitCode}, signal=${child.signalCode}): ${stderr.join('')}`,
+          );
+        }
+        if (existsSync(marker)) {
+          return JSON.parse(readFileSync(marker, 'utf8')) as Record<string, unknown>;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      }
+      return null;
+    }
+
+    it('SIGKILLed server (production launch bookkeeping) leaves orphan gated child paused; fresh createServer restart reconciles and preserves approval binding', async () => {
       const dbPath = join(sandboxRoot, 'crash-restart.sqlite');
       const readyMarker = join(sandboxRoot, 'ready.json');
+      const stderr: string[] = [];
       const server = spawn(
         process.execPath,
-        [
-          join(process.cwd(), 'node_modules', 'tsx', 'dist', 'cli.mjs'),
-          join(process.cwd(), 'tests', 'fixtures', 'f6-4-restart-child.ts'),
-          dbPath,
-          workspaceRoot,
-          readyMarker,
-        ],
-        { stdio: ['ignore', 'pipe', 'pipe'], cwd: process.cwd() },
+        [tsxCli, launchFixture, dbPath, workspaceRoot, readyMarker],
+        {
+          stdio: ['ignore', 'pipe', 'pipe'],
+          cwd: process.cwd(),
+        },
       );
+      server.stderr?.on('data', (chunk: Buffer) => stderr.push(chunk.toString()));
+      interface ReadyInfo {
+        operationId: string;
+        childPid: number;
+        runId: number;
+      }
+      let ready: ReadyInfo | null = null;
       try {
-        const deadline = Date.now() + 20_000;
-        let ready: { operationId: string; childPid: number; projectId: number } | null = null;
-        while (Date.now() < deadline && ready === null) {
-          if (existsSync(readyMarker)) {
-            ready = JSON.parse(readFileSync(readyMarker, 'utf8')) as {
-              operationId: string;
-              childPid: number;
-              projectId: number;
-            };
-          } else {
-            await new Promise((resolve) => setTimeout(resolve, 100));
-          }
-        }
-        expect(ready, 'harness child did not write ready marker').not.toBeNull();
+        ready = (await waitForMarker(readyMarker, server, stderr, 25_000)) as ReadyInfo | null;
         if (ready === null) {
-          return;
+          throw new Error('harness child did not write ready marker');
         }
         // CRASH: kill the server process only; the detached gated child
         // survives as an orphan.
         process.kill(server.pid!, 'SIGKILL');
         await new Promise((resolve) => server.once('exit', resolve));
-        // Fresh process view: no in-memory ownership handle exists.
+
+        // Fresh SERVER PROCESS: production createServer startup runs
+        // reconcileStartupOperations. Boot twice for idempotency.
+        for (const suffix of ['first', 'second']) {
+          const marker = join(sandboxRoot, `recovered-${suffix}.json`);
+          const recovery = spawn(process.execPath, [tsxCli, recoveryFixture, dbPath, marker], {
+            stdio: ['ignore', 'pipe', 'pipe'],
+            cwd: process.cwd(),
+          });
+          const recErr: string[] = [];
+          recovery.stderr?.on('data', (chunk: Buffer) => recErr.push(chunk.toString()));
+          const recovered = await waitForMarker(marker, recovery, recErr, 25_000);
+          expect(recovered, `recovery boot (${suffix}) did not complete`).not.toBeNull();
+          await new Promise((resolve) => recovery.once('exit', resolve));
+        }
+
         const fresh = openDatabase({ path: dbPath });
         try {
           fresh.exec('PRAGMA foreign_keys = OFF');
-          const result = reconcileStartupOperations(fresh);
-          const op = classificationOf(result, ready.operationId);
-          expect(op.processOwnership).toBe('live-unowned-reused-pid');
-          expect(op.classification).toBe('unverifiable'); // no path rows: ownership alone drives the pause
-          expect(result.pausedOperationIds).toContain(ready.operationId);
-          expect(result.resumableOperationIds).not.toContain(ready.operationId);
-          // Idempotent on a second restart pass — no duplicate, no mutation.
-          const again = reconcileStartupOperations(fresh);
-          expect(again.pausedOperationIds).toEqual(result.pausedOperationIds);
-          expect(again.resumableOperationIds).toEqual(result.resumableOperationIds);
-          // The orphaned gated child was never terminated by reconciliation.
+          const op = fresh
+            .prepare('SELECT status, reconciliation_status FROM operations WHERE id = ?')
+            .get(ready.operationId) as { status: string; reconciliation_status: string };
+          expect(op.status).toBe('started');
+          // Durable evidence persisted by the production startup pass:
+          // pathless started operation is unverifiable (never resumable).
+          expect(op.reconciliation_status).toBe('unverifiable');
+          // Ownership, classified conservatively from the persisted
+          // owner evidence with no in-memory handle surviving the crash:
+          expect(classifyProcessOwnership(fresh, ready.operationId)).toBe(
+            'live-unowned-reused-pid',
+          );
+          // The orphaned gated child was never terminated by either restart.
           expect(() => process.kill(ready!.childPid, 0)).not.toThrow();
-          // Approval binding survives restart untouched: startup neither
-          // grants, expires, nor rebinds it.
-          const approval = fresh
-            .prepare('SELECT status, target_plan_revision, display_json FROM command_approvals')
-            .get() as { status: string; target_plan_revision: number; display_json: string };
-          expect(approval.status).toBe('pending');
-          expect(approval.target_plan_revision).toBe(3);
-          expect(JSON.parse(approval.display_json)).toEqual({
-            commandId: 'cmd-restart-1',
-            payloadDigest: 'digest-abc',
-            policy: 'strict',
-          });
+          // Approval binding survives restart untouched (production read):
+          // still pending, still bound to plan revision 3.
+          const approval = getActiveCommandApproval(fresh, ready.runId);
+          expect(approval?.status).toBe('pending');
+          expect(approval?.targetPlanRevision).toBe(3);
+          expect(approval?.commandId).toBe('cmd-restart-1');
+          // Stale binding: revision 4 does not treat revision 3's pending
+          // approval as resolved, so a revised plan re-asks.
+          expect(listIncompleteRevisionCommands(fresh, ready.runId, 4, ['cmd-restart-1'])).toEqual([
+            'cmd-restart-1',
+          ]);
         } finally {
           fresh.close();
         }
       } finally {
-        // Clean up the fixture's orphaned gated child (test-owned).
-        if (existsSync(readyMarker)) {
+        if (ready !== null) {
           try {
-            const { childPid } = JSON.parse(readFileSync(readyMarker, 'utf8')) as {
-              childPid: number;
-            };
-            process.kill(childPid, 'SIGKILL');
+            process.kill(ready.childPid, 'SIGKILL');
           } catch {
             /* already exited */
           }
@@ -1332,6 +1365,6 @@ describe('F6-4 startup reconciliation and process ownership', () => {
           server.kill('SIGKILL');
         }
       }
-    });
+    }, 60_000);
   });
 });
