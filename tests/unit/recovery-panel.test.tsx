@@ -206,6 +206,49 @@ describe('RecoveryPanel', () => {
     expect(document.activeElement).toBe(button);
   });
 
+  it('opens the run through onSelectRun instead of a dead-end /runs URL', async () => {
+    mockedGet.mockResolvedValue({
+      operations: [
+        {
+          operationId: 'op-1',
+          kind: 'file_apply',
+          runId: 42,
+          projectId: 7,
+          status: 'started',
+          reconciliationStatus: null,
+          classification: 'preimage-verified',
+          disposition: 'resumable',
+          processOwnership: 'absent',
+          safeNextSteps: [],
+          blocksConflictingWork: false,
+          hasUnresolvedEvidence: false,
+          paths: [],
+        },
+      ],
+      heldReservations: 0,
+      pendingApprovals: 0,
+      generatedAt: '2026-12-19T20:00:00.000Z',
+    });
+    const onSelectRun = vi.fn();
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    act(() => {
+      root.render(createElement(RecoveryPanel, { projectId: 7, onSelectRun }));
+    });
+    await flush();
+    expect(container.querySelector('a[href="/runs/42"]')).toBeNull();
+    const button = container.querySelector(
+      '[data-testid="recovery-open-run"]',
+    ) as HTMLButtonElement;
+    button.focus();
+    expect(document.activeElement).toBe(button);
+    await act(async () => {
+      button.click();
+    });
+    expect(onSelectRun).toHaveBeenCalledWith(42);
+  });
+
   it('refetches when Refresh is activated', async () => {
     mockedGet.mockResolvedValue({
       operations: [],

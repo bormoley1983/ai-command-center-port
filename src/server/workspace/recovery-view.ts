@@ -101,6 +101,21 @@ function describeOperation(app: AppDatabase, row: OperationRow): RecoveryOperati
     PAUSING_CLASSIFICATIONS.includes(classification) ||
     ownership === 'live-unowned-reused-pid' ||
     (childCapable && ownership === 'unknown');
+  // Disposition derives from LIFECYCLE, not file evidence alone: only
+  // an in-flight operation may be resumable. A terminal operation
+  // (failed / reconciled / completed) is never a replay candidate,
+  // even when its live paths happen to verify as preimage — and a row
+  // carrying unresolved evidence is never presented as resumable.
+  const inFlight = ['intent', 'started', 'recovery_required'].includes(row.status);
+  const disposition: RecoveryDisposition = !inFlight
+    ? classification === 'postimage-verified'
+      ? 'applied-verify'
+      : 'paused'
+    : pausing
+      ? 'paused'
+      : classification === 'postimage-verified'
+        ? 'applied-verify'
+        : 'resumable';
   return {
     operationId: row.id,
     kind: row.kind,
@@ -109,13 +124,9 @@ function describeOperation(app: AppDatabase, row: OperationRow): RecoveryOperati
     status: row.status,
     reconciliationStatus: row.reconciliation_status,
     classification,
-    disposition: pausing
-      ? 'paused'
-      : classification === 'postimage-verified'
-        ? 'applied-verify'
-        : 'resumable',
+    disposition,
     processOwnership: ownership,
-    safeNextSteps: safeNextStepsFor(classification, ownership, pausing),
+    safeNextSteps: safeNextStepsFor(classification, ownership, disposition === 'paused', !inFlight),
     blocksConflictingWork: blocksConflictingWork(app, row.id),
     hasUnresolvedEvidence: hasUnresolvedEvidence(app, row.id),
     paths,

@@ -867,6 +867,116 @@ describe('polling status indicator (K8)', () => {
   });
 });
 
+describe('recovery panel refresh on reconnect (F6-5)', () => {
+  it('re-fetches recovery evidence when polling reconnects', async () => {
+    state = {
+      projects: [projectA],
+      cardsByProject: {},
+      detailByProject: { 1: detailA },
+      cardById: {},
+    };
+    let eventsFail = true;
+    let recoveryCalls = 0;
+    vi.stubGlobal('fetch', (async (input: unknown, init?: RequestInit): Promise<Response> => {
+      calls.push({ url: String(input), init });
+      if (String(input).startsWith('/api/v1/events')) {
+        if (eventsFail) {
+          throw new Error('network down');
+        }
+        return ok({ events: [], nextCursor: 0 });
+      }
+      if (String(input).startsWith('/api/v1/recovery')) {
+        recoveryCalls += 1;
+      }
+      return routeFetch()(input, init);
+    }) as unknown as typeof fetch);
+    renderBoard();
+    await settle();
+    const select = byTestId('project-select') as HTMLSelectElement;
+    expect(select).not.toBeNull();
+    act(() => {
+      select.value = '1';
+      select.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    await settle();
+    const before = recoveryCalls;
+    expect(before).toBeGreaterThan(0);
+    eventsFail = false;
+    act(() => {
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    });
+    await settle();
+    expect(text('polling-status')).toBe('Live');
+    expect(recoveryCalls).toBeGreaterThan(before);
+  });
+
+  it('opens the recovery run in RunsPanel via its card (no /runs route)', async () => {
+    state = {
+      projects: [projectA],
+      cardsByProject: { 1: [card({ id: 10, title: 'Card Ten' })] },
+      detailByProject: { 1: detailA },
+      cardById: { 10: { card: { ...card({ id: 10, title: 'Card Ten' }) }, attempts: [] } },
+    };
+    vi.stubGlobal('fetch', (async (input: unknown, init?: RequestInit): Promise<Response> => {
+      const url = String(input);
+      calls.push({ url, init });
+      if (url.startsWith('/api/v1/recovery')) {
+        return ok({
+          operations: [
+            {
+              operationId: 'op-1',
+              kind: 'file_apply',
+              runId: 9,
+              projectId: 1,
+              status: 'started',
+              reconciliationStatus: null,
+              classification: 'preimage-verified',
+              disposition: 'resumable',
+              processOwnership: 'absent',
+              safeNextSteps: [],
+              blocksConflictingWork: false,
+              hasUnresolvedEvidence: false,
+              paths: [],
+            },
+          ],
+          heldReservations: 0,
+          pendingApprovals: 0,
+          generatedAt: '2026-12-19T20:00:00.000Z',
+        });
+      }
+      if (url === '/api/v1/runs/9') {
+        return ok({
+          run: { id: 9, cardId: 10 },
+          planRevisions: [],
+          questions: [],
+          decisions: [],
+          failureReason: null,
+        });
+      }
+      return routeFetch()(input, init);
+    }) as unknown as typeof fetch);
+    renderBoard();
+    await settle();
+    const select = byTestId('project-select') as HTMLSelectElement;
+    act(() => {
+      select.value = '1';
+      select.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    await settle();
+    const button = byTestId('recovery-open-run') as HTMLButtonElement;
+    expect(button).not.toBeNull();
+    await act(async () => {
+      button.click();
+    });
+    await settle();
+    expect(text('card-detail-title')).toBe('Card Ten');
+    expect(calls.some((call) => call.url === '/api/v1/runs/9')).toBe(true);
+  });
+});
+
 describe('stale-response guard (K3)', () => {
   it('discards a slow project-1 card list when the user switched to project 2', async () => {
     state = {

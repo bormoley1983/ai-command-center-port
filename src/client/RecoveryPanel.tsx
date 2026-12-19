@@ -21,6 +21,8 @@ import { BoardApiError, getRecoveryView, type RecoveryViewRecord } from './board
 interface RecoveryPanelProps {
   projectId: number;
   refreshSignal?: number;
+  /** Open the run in the RunsPanel (card view) instead of a dead-end URL. */
+  onSelectRun?: (runId: number) => void;
 }
 
 type ViewState =
@@ -34,7 +36,11 @@ const DISPOSITION_LABEL: Record<RecoveryViewRecord['operations'][number]['dispos
   'applied-verify': 'applied — verify at operation level before completing',
 };
 
-export function RecoveryPanel({ projectId, refreshSignal = 0 }: RecoveryPanelProps): JSX.Element {
+export function RecoveryPanel({
+  projectId,
+  refreshSignal = 0,
+  onSelectRun,
+}: RecoveryPanelProps): JSX.Element {
   const [state, setState] = useState<ViewState>({ phase: 'loading' });
   const requestSeq = useRef(0);
 
@@ -110,7 +116,20 @@ export function RecoveryPanel({ projectId, refreshSignal = 0 }: RecoveryPanelPro
                       child-process ownership: {operation.processOwnership}
                     </span>{' '}
                     <span>
-                      run <a href={`/runs/${operation.runId}`}>#{operation.runId}</a>
+                      run{' '}
+                      {onSelectRun !== undefined ? (
+                        <button
+                          type="button"
+                          data-testid="recovery-open-run"
+                          onClick={() => {
+                            onSelectRun(operation.runId);
+                          }}
+                        >
+                          #{operation.runId}
+                        </button>
+                      ) : (
+                        <a href={`/runs/${operation.runId}`}>#{operation.runId}</a>
+                      )}
                     </span>
                     {operation.hasUnresolvedEvidence && (
                       <span data-testid="recovery-unresolved">

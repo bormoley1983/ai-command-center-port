@@ -58,6 +58,7 @@ import {
 } from './board-api.js';
 import { useEventPolling, type PollingStatus } from './board-polling.js';
 import { RunsPanel } from './RunsPanel.js';
+import { getRun } from './runs-api.js';
 import { RetentionPanel } from './RetentionPanel.js';
 import { RecoveryPanel } from './RecoveryPanel.js';
 import './styles/board.css';
@@ -127,6 +128,22 @@ export function Board(): JSX.Element {
   // Bumped on every event batch and on reconnect so the read-only
   // RecoveryPanel re-fetches evidence that may have changed.
   const [recoveryRefresh, setRecoveryRefresh] = useState(0);
+  const [focusedRunId, setFocusedRunId] = useState<number | null>(null);
+
+  // Recovery deep-link: resolve the run's card, open the card view,
+  // and let RunsPanel select the run (no /runs/:id route exists).
+  const openRun = useCallback((runId: number) => {
+    void (async (): Promise<void> => {
+      try {
+        const detail = await getRun(runId);
+        setFocusedRunId(runId);
+        setView({ name: 'card', cardId: detail.run.cardId });
+      } catch {
+        // Leave the board where it is; the error strip belongs to
+        // mutations, and recovery remains readable here.
+      }
+    })();
+  }, []);
   const [cardDetail, setCardDetail] = useState<{
     card: CardRecord;
     attempts: AttemptRecord[];
@@ -695,7 +712,11 @@ export function Board(): JSX.Element {
                 {/* F6-5: read-only recovery status (in-flight operations,
                     held reservations, pending approvals); actions stay on
                     their guarded endpoints. */}
-                <RecoveryPanel projectId={selectedProjectId} refreshSignal={recoveryRefresh} />
+                <RecoveryPanel
+                  projectId={selectedProjectId}
+                  refreshSignal={recoveryRefresh}
+                  onSelectRun={openRun}
+                />
               </>
             )}
 
@@ -815,6 +836,7 @@ export function Board(): JSX.Element {
                 busy={mutation.busy}
                 onSubmit={submitMutation}
                 refreshTick={runsTick}
+                focusedRunId={focusedRunId}
               />
             </section>
           )}

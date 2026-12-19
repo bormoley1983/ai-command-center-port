@@ -580,9 +580,18 @@ export function safeNextStepsFor(
   classification: OperationClassification,
   ownership: ProcessOwnershipClassification,
   paused = false,
+  terminal = false,
 ): string[] {
   const steps: string[] = [];
+  if (terminal) {
+    // Terminal operations are historical evidence, not replay
+    // candidates: never advise resuming application from scratch.
+    steps.push(
+      'Terminal operation: inspect this evidence read-only. Do NOT re-apply or replay; the guarded entry points refuse duplicate intents for this operation.',
+    );
+  }
   if (
+    !terminal &&
     paused &&
     (classification === 'intent-only' ||
       classification === 'preimage-verified' ||
@@ -593,7 +602,7 @@ export function safeNextStepsFor(
         ? 'PAUSE: all paths verify as postimage, but child-process ownership is indeterminate (live unowned or unknown). Do NOT complete the operation or release the reservation until ownership is resolved by an operator.'
         : 'PAUSE: file evidence looks resumable, but child-process ownership is indeterminate, so this child-capable operation must NOT be replayed. Operator resolution of ownership is required first.',
     );
-  } else {
+  } else if (!terminal) {
     switch (classification) {
       case 'intent-only':
         steps.push(

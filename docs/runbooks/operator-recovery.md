@@ -71,13 +71,19 @@ Verified against `src/server/routes/runs.ts` (generic resume) and
 `src/server/workspace/reconciliation.ts` (startup). Be precise about
 what each action does:
 
-- _Resumable (intent-only / preimage-verified, no unsafe ownership):_
-  the generic Run Resume endpoint moves a **paused run** to its
-  recorded resume state — it does not itself re-apply the operation.
-  After the run is resumed, the normal plan flow re-executes the
-  operation; the apply engine is idempotent, so effects are not
-  duplicated. If the run is not paused, Run Resume is refused — use
-  the normal plan flow, not a force action.
+- _Resumable (intent-only / preimage-verified, no unsafe ownership,
+  in-flight status only):_ the generic Run Resume endpoint moves a
+  **paused run** to its recorded resume state — it does not itself
+  re-apply the operation, and it does not clear held conflicts or
+  unresolved evidence. To continue the work, raise a **fresh
+  immutable proposal** through the normal plan flow: re-submitting
+  the existing run/proposal digest is rejected (duplicate-intent
+  guard — `recovery_required` when the prior operation carries
+  unresolved evidence, operation-exists otherwise). A fresh proposal
+  by itself does not resolve or clear a held conflict: overlapping
+  work stays blocked while evidence is unresolved. If the run is not
+  paused, Run Resume is refused — use the normal plan flow, not a
+  force action.
 - _Paused (partial-application / uncertain / unverifiable, or unsafe
   process ownership such as `live-unowned-reused-pid` / `unknown` for
   child-capable operations):_ **no supported resolution path exists in
@@ -88,10 +94,15 @@ what each action does:
   Do not replay file, model, command or external effects, do not
   terminate by raw PID, and do not edit state directly. Inspect the
   per-path classifications and evidence in the Recovery status panel
-  and leave the reservation and evidence held; recovery means raising
-  a fresh immutable proposal through the normal flow (below), not
-  resuming this operation. Repeated restarts are idempotent — they
-  re-record the same classification and duplicate nothing.
+  and leave the reservation and evidence held. Operator
+  _investigation_ (reading the per-path evidence, recording findings
+  off-system) is the only supported action for this class in this
+  build; it is not a _resolution_: no supported path clears the
+  pause, releases the reservation or admits overlapping work, and a
+  fresh proposal through the normal flow does not by itself resolve
+  the held conflict. Do not resume this operation. Repeated restarts
+  are idempotent — they re-record the same classification and
+  duplicate nothing.
 - _Applied (postimage-verified):_ the paths are fully applied. Do not
   re-apply. A known file state alone does not establish completion:
   complete the operation only after operation-level verification, then
