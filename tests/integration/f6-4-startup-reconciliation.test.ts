@@ -48,7 +48,12 @@ import { openDatabase } from '../../src/server/db/database.js';
 import {
   getActiveCommandApproval,
   listIncompleteRevisionCommands,
+  freezePlanRevision,
+  recordDecision,
+  savePlanRevision,
 } from '../../src/server/runs/store.js';
+import { executeApprovedCommand, type CommandGateContext } from '../../src/server/commands/gate.js';
+import { createPathGuard } from '../../src/server/workspace/path-guard.js';
 import { runMigrations } from '../../src/server/db/migrations.js';
 import { allMigrations } from '../../src/server/db/migrations-baseline.js';
 import {
@@ -1366,5 +1371,119 @@ describe('F6-4 startup reconciliation and process ownership', () => {
         }
       }
     }, 60_000);
+
+    it('production gate refuses stale-revision and policy-mismatched grants after restart', async () => {
+      const cardId = (
+        app
+          .prepare(
+            `INSERT INTO cards (project_id, area, title, status, revision, created_at, updated_at)
+             VALUES (?, 'default', 'gate fixture', 'open', 1, '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')`,
+          )
+          .run(projectId) as unknown as { lastInsertRowid: number }
+      ).lastInsertRowid;
+      const runId = (
+        app
+          .prepare(
+            `INSERT INTO runs (card_id, project_id, goal, state, state_version, created_at, updated_at)
+             VALUES (?, ?, 'gate fixture goal', 'draft', 1, '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')`,
+          )
+          .run(cardId, projectId) as unknown as { lastInsertRowid: number }
+      ).lastInsertRowid;
+      const deps: { actor: string; now: () => Date } = {
+        actor: 'tester',
+        now: () => new Date('2026-01-01T00:00:00.000Z'),
+      };
+      const plan = (cmdId: string): Record<string, unknown> =>
+        ({
+          goal: 'feature',
+          steps: [
+            {
+              kind: 'files',
+              changes: [{ operation: 'create', path: 'src/new.txt' }],
+              dependencies: [],
+              checkResources: [],
+              checkFiles: [],
+              checks: '',
+              reason: 'test',
+            },
+          ],
+          roleAssignments: { coordinator: 'local', worker: 'local', reviewer: 'local' },
+          readScope: ['src'],
+          commands: [
+            {
+              id: cmdId,
+              executable: process.execPath,
+              arguments: ['-e', 'process.exit(0)'],
+              workingDirectory: '.',
+              purpose: 'test',
+            },
+          ],
+        }) as never;
+      const cmdId = randomUUID();
+      const rev1 = savePlanRevision(app, { runId, plan: plan(cmdId) }, deps);
+      freezePlanRevision(app, runId, rev1.revision, deps);
+      recordDecision(
+        app,
+        {
+          runId,
+          kind: 'command',
+          decision: 'grant',
+          expectedRunVersion: 1,
+          reason: 'explicit approval',
+          targetPlanRevision: rev1.revision,
+          grant: {
+            commandId: cmdId,
+            executable: process.execPath,
+            arguments: ['-e', 'process.exit(0)'],
+            workingDirectory: workspaceRoot,
+            effectivePolicy: 'contained',
+          },
+        },
+        deps,
+      );
+      // Supersede with a revised plan (revision 2): the revision-1 grant
+      // must no longer authorize execution.
+      const rev2 = savePlanRevision(app, { runId, plan: plan(cmdId) }, deps);
+      freezePlanRevision(app, runId, rev2.revision, deps);
+      const ctx: CommandGateContext = {
+        app,
+        root: workspaceRoot,
+        guard: createPathGuard(workspaceRoot),
+        runId,
+        actor: 'tester',
+        now: deps.now,
+        serviceInstance: 'test-instance',
+        capabilities: {
+          platform: process.platform,
+          arch: process.arch,
+          probedAt: '2026-01-01T00:00:00.000Z',
+          results: [],
+          isSupported: () => true,
+        },
+        containmentAdapter: {
+          id: 'test-fake',
+          verified: true,
+          description: 'test double',
+          launch: (req) =>
+            spawn(req.executable, [...req.args], { cwd: req.cwd, env: req.env, windowsHide: true }),
+        },
+        suspendedStartAdapter: {
+          id: 'test-fake-suspended',
+          verified: true,
+          description: 'test double',
+          launchSuspended: (req): { child: ChildProcess; release: () => void } => ({
+            child: spawn(req.executable, [...req.args], {
+              cwd: req.cwd,
+              env: req.env,
+              windowsHide: true,
+            }),
+            release: (): void => {},
+          }),
+        },
+      };
+      await expect(executeApprovedCommand(ctx, { commandId: cmdId })).rejects.toThrow(
+        /approval|revision|payload|not in the CURRENT/i,
+      );
+    });
   });
 });

@@ -12,7 +12,7 @@
  * Usage: tsx tests/fixtures/f6-4-restart-child.ts <dbPath> <workspaceRoot> <readyMarkerPath>
  */
 import { spawn } from 'node:child_process';
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { openDatabase } from '../../src/server/db/database.js';
 import { runMigrations } from '../../src/server/db/migrations.js';
@@ -70,10 +70,22 @@ markOperationStarted(app, intent.id, {
   },
 });
 
-const gated = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], {
-  stdio: 'ignore',
-  detached: true,
-});
+// LAUNCH BARRIER: the gated child waits for a release marker before
+// doing any work. Child identity is persisted + ownership registered
+// FIRST; only then is the child released — the crash boundary this
+// harness exercises is after persistence, before release completes.
+const releaseMarker = `${readyMarker}.release`;
+const runningMarker = `${readyMarker}.running`;
+const gated = spawn(
+  process.execPath,
+  [
+    '-e',
+    `const fs=require('node:fs');const t=Date.now();
+     const iv=setInterval(()=>{ if(fs.existsSync(${JSON.stringify(releaseMarker)})){clearInterval(iv);
+       fs.writeFileSync(${JSON.stringify(runningMarker)},'ok'); setInterval(()=>{},1000);} },50);`,
+  ],
+  { stdio: 'ignore', detached: true },
+);
 gated.unref();
 const childPid = gated.pid ?? -1;
 recordOperationChildIdentity(app, intent.id, {
@@ -83,6 +95,14 @@ recordOperationChildIdentity(app, intent.id, {
   verifiedAt: '2026-01-01T00:00:00.000Z',
 });
 registerOwnership(intent.id, gated, 'svc-restart', '2026-01-01T00:00:00.000Z');
+writeFileSync(releaseMarker, 'go', 'utf8');
+const releaseDeadline = Date.now() + 10_000;
+while (!existsSync(runningMarker)) {
+  if (Date.now() > releaseDeadline) {
+    throw new Error('gated child did not acknowledge release');
+  }
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
+}
 
 const display: ResolvedCommandDisplay = {
   commandId: 'cmd-restart-1',
@@ -104,7 +124,7 @@ recordCommandApproval(
 
 writeFileSync(
   readyMarker,
-  JSON.stringify({ operationId: intent.id, childPid, runId, projectId }),
+  JSON.stringify({ operationId: intent.id, childPid, runId, projectId, serverPid: process.pid }),
   'utf8',
 );
 // Stay alive (the "server") until SIGKILLed by the test.
