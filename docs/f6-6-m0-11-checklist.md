@@ -32,15 +32,31 @@ and acceptance after restart.
       payload executes (unapproved/expanded scope refused).
 - [ ] Review the proposal; accept a current proposal and verify the exact
       resulting bytes on disk.
-- [ ] Restart the service; history, run state and acceptance persist and
-      resume exactly once.
-- [ ] After restart, confirm no duplicate effects from the completed run.
+- [ ] Restart the service; persisted history and acceptance of the completed
+      run remain intact, and no duplicate effects from the completed run occur.
+      (This is completed-run persistence, not proof of executing a recovery
+      continuation once — that continuation path is covered separately below.)
+- [ ] Recovery continuation: interrupt a run at a documented crash boundary
+      (e.g. after ownership recorded / after file mutation), restart, and
+      confirm a supported continuation executes exactly once; unknown external
+      effects pause for investigation instead of resuming blindly. Record
+      which boundaries were actually exercised — unexercised boundaries stay
+      gaps (see M0-09 row).
+- [ ] Recovery panel in a real browser: keyboard-only navigation through
+      recovery status, per-path evidence and pending decisions (Tab order,
+      focus visible, Enter/Space activates); narrow viewport (e.g. 360px
+      wide) with no horizontal overflow or obscured actions. Capture
+      screenshots/keyboard trace as evidence — jsdom tests are interim only
+      (ADR 0020 deferred this verification to M0-11).
 
 ## Evidence to attach
 
 - [ ] Full commit SHA, OS build, LiteLLM/model versions, offline proof
       (e.g. blocked-network log or firewall screenshot redacted).
-- [ ] Redacted run/proposal/acceptance records and restart recovery log.
+- [ ] Redacted run/proposal/acceptance records and restart recovery log,
+      including the crash-boundary continuation result.
+- [ ] Recovery-panel browser captures: keyboard trace and narrow-width
+      screenshots.
 - [ ] Fixture manifest (benign, disposable) — no secrets or real data.
 
 ## Sign-off
