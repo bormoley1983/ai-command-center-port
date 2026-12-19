@@ -30,7 +30,6 @@ import type {
 import type { CapabilityReport } from '../../src/server/capabilities/index.js';
 import {
   freezePlanRevision,
-  getRun,
   recordCommandApproval,
   recordDecision,
   savePlanRevision,
@@ -175,6 +174,39 @@ const suspendedStartAdapter: SuspendedStartAdapter = {
     return {
       child,
       release: (): void => {
+        // The production gate calls release() ONLY AFTER it persisted the
+        // durable child identity (onChildSpawned). Verify the identity
+        // right here and signal readiness from inside the release hook —
+        // this is the crash boundary the test kills through.
+        const deadline = Date.now() + 10_000;
+        let row: { id: string; owner_evidence: string | null } | undefined;
+        while (Date.now() < deadline) {
+          row = app
+            .prepare(
+              `SELECT id, owner_evidence FROM operations WHERE run_id = ? AND status = 'started'`,
+            )
+            .get(runId) as { id: string; owner_evidence: string | null } | undefined;
+          if (row?.owner_evidence?.includes('"pid"')) {
+            break;
+          }
+          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
+        }
+        if (!row?.owner_evidence?.includes('"pid"')) {
+          throw new Error('release entered before durable child identity was persisted');
+        }
+        writeFileSync(
+          readyMarker,
+          JSON.stringify({
+            operationId: row.id,
+            childPid: spawnedChild!.pid,
+            runId,
+            projectId,
+            serverPid: process.pid,
+            revision: revision.revision,
+            releaseEntered: true,
+          }),
+          'utf8',
+        );
         // Block until an authorization marker appears. The test
         // SIGKILLs this owner while release() is blocked, so the
         // gated child never executes the target in the crash case.
@@ -207,45 +239,17 @@ recordCommandApproval(
   deps,
 );
 
-// Fire the production gate WITHOUT awaiting: it blocks in the launch
-// barrier until release(). Wait until the child identity is durable,
-// then hand control to the test (which SIGKILLs this owner pre-release).
+// Fire the production gate WITHOUT awaiting: it blocks inside the launch
+// barrier until release() is called and release() blocks. The gate
+// persists the durable child identity and then invokes release(), which
+// writes the ready marker — the test kills the owner at that instant.
 const launch = executeApprovedCommand(ctx, {
   commandId: 'cmd-restart-1',
   unrestricted: true,
   riskAcknowledgment: 'fixture acknowledges unrestricted risk',
 });
 launch.catch((err) => {
-  process.stderr.write(`fixture gate rejected before durable identity: ${String(err)}\n`);
+  process.stderr.write(`fixture gate rejected before release: ${String(err)}\n`);
 });
-const deadline = Date.now() + 20_000;
-let operationId: string | undefined;
-while (Date.now() < deadline) {
-  const row = app
-    .prepare(`SELECT id, owner_evidence FROM operations WHERE run_id = ? AND status = 'started'`)
-    .get(runId) as { id: string; owner_evidence: string | null } | undefined;
-  if (row?.owner_evidence?.includes('"pid"')) {
-    operationId = row.id;
-    break;
-  }
-  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
-}
-if (operationId === undefined || spawnedChild?.pid === undefined) {
-  throw new Error('gate did not persist child identity before deadline');
-}
-writeFileSync(
-  readyMarker,
-  JSON.stringify({
-    operationId,
-    childPid: spawnedChild.pid,
-    runId,
-    projectId,
-    serverPid: process.pid,
-    revision: revision.revision,
-  }),
-  'utf8',
-);
-// Stay alive (the "server") until SIGKILLed by the test, pre-release.
+// Stay alive (the "server") until SIGKILLed by the test.
 setInterval(() => {}, 1000);
-void getRun;
-void existsSync;

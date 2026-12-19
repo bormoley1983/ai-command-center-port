@@ -1318,6 +1318,7 @@ describe('F6-4 startup reconciliation and process ownership', () => {
         runId: number;
         serverPid: number;
         revision: number;
+        releaseEntered: boolean;
       }
       let ready: ReadyInfo | null = null;
       try {
@@ -1409,9 +1410,15 @@ describe('F6-4 startup reconciliation and process ownership', () => {
             throw new Error('restart fixture ready marker missing');
           }
           const readyInfo: ReadyInfo = ready;
-          // POST-RESTART EXECUTION DECISIONS (fresh connection): the
-          // crashed launch consumed the single-use grant claim, so a
-          // retry must refuse and create NO second operation.
+          // The ready marker is written INSIDE the release hook, so the
+          // crash boundary is: durable identity persisted, release()
+          // entered and blocked, gated child not yet released.
+          expect(readyInfo.releaseEntered).toBe(true);
+
+          // POST-RESTART EXECUTION DECISIONS (fresh connection). The
+          // crashed launch consumed the single-use grant claim, so the
+          // crashed grant now refuses with the exact consumed-claim error
+          // and creates NO second operation.
           const postDeps = {
             actor: 'tester',
             now: (): Date => new Date('2026-01-01T00:00:00.000Z'),
@@ -1457,23 +1464,57 @@ describe('F6-4 startup reconciliation and process ownership', () => {
                 .prepare('SELECT COUNT(*) AS n FROM operations WHERE run_id = ?')
                 .get(readyInfo.runId) as { n: number }
             ).n;
-          expect(opCount()).toBe(1);
-          await expect(
-            executeApprovedCommand(postCtx, {
-              commandId: 'cmd-restart-1',
-              unrestricted: true,
-              riskAcknowledgment: 'fixture acknowledges unrestricted risk',
-            }),
-          ).rejects.toThrow(/approval|payload|claim|already/i);
-          expect(opCount()).toBe(1);
-
-          // Expired approval: a later denial bound to the exact payload
-          // invalidates the surviving grant — execution still refuses.
+          const grantGrant = (args: string[]): unknown =>
+            recordDecision(
+              fresh,
+              {
+                runId: readyInfo.runId,
+                kind: 'command',
+                decision: 'grant',
+                expectedRunVersion: (
+                  fresh
+                    .prepare('SELECT state_version FROM runs WHERE id = ?')
+                    .get(readyInfo.runId) as { state_version: number }
+                ).state_version,
+                reason: 'fresh explicit approval after restart',
+                targetPlanRevision: readyInfo.revision,
+                grant: {
+                  commandId: 'cmd-restart-1',
+                  executable: process.execPath,
+                  arguments: args,
+                  workingDirectory: workspaceRoot,
+                  effectivePolicy: 'unrestricted',
+                },
+              },
+              postDeps,
+            );
+          const gateInput = {
+            commandId: 'cmd-restart-1',
+            unrestricted: true,
+            riskAcknowledgment: 'fixture acknowledges unrestricted risk',
+          } as const;
           const revRow = fresh
             .prepare('SELECT commands_json FROM plan_revisions WHERE run_id = ? AND revision = ?')
             .get(readyInfo.runId, readyInfo.revision) as { commands_json: string };
           const rev1Args = (JSON.parse(revRow.commands_json) as Array<{ arguments: string[] }>)[0]!
             .arguments;
+          expect(opCount()).toBe(1);
+
+          // Case A (consumed claim): the crashed launch already consumed
+          // the single-use grant; retry refuses with the exact
+          // consumed-claim error and creates NO second operation.
+          await expect(executeApprovedCommand(postCtx, gateInput)).rejects.toThrow(
+            /already authorizes a launch/i,
+          );
+          expect(opCount()).toBe(1);
+
+          // Case B (approval expiry/revocation): an independent, fresh
+          // grant bound to the exact payload is recorded after restart; a
+          // later exact-payload denial revokes it. There is no expiry
+          // column on command_approvals, so expiry is represented as
+          // revocation/supersession — the exact refusal reason is the
+          // later-denial error.
+          grantGrant(rev1Args);
           const runNow = fresh
             .prepare('SELECT state_version FROM runs WHERE id = ?')
             .get(readyInfo.runId) as { state_version: number };
@@ -1484,7 +1525,7 @@ describe('F6-4 startup reconciliation and process ownership', () => {
               kind: 'command',
               decision: 'deny',
               expectedRunVersion: runNow.state_version,
-              reason: 'approval expired after restart',
+              reason: 'approval revoked after restart',
               targetPlanRevision: readyInfo.revision,
               grant: {
                 commandId: 'cmd-restart-1',
@@ -1496,17 +1537,76 @@ describe('F6-4 startup reconciliation and process ownership', () => {
             },
             postDeps,
           );
+          await expect(executeApprovedCommand(postCtx, gateInput)).rejects.toThrow(
+            /invalidated by a later denial/i,
+          );
+          expect(opCount()).toBe(1);
+
+          // Case C (stale binding): an INDEPENDENT fixture — a second run
+          // with its own frozen revision and a grant bound to a DIFFERENT
+          // payload — never authorizes the frozen command. This path is
+          // isolated from the crashed run's consumed/denied grant.
+          const staleRunId = (
+            fresh
+              .prepare(
+                `INSERT INTO runs (card_id, project_id, goal, state, state_version, created_at, updated_at)
+                 VALUES ((SELECT id FROM cards WHERE project_id = (SELECT id FROM projects WHERE alias = 'restart-project') LIMIT 1), (SELECT id FROM projects WHERE alias = 'restart-project'), 'stale fixture goal', 'draft', 1, '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')`,
+              )
+              .run() as unknown as { lastInsertRowid: number }
+          ).lastInsertRowid;
+          const staleRevision = savePlanRevision(
+            fresh,
+            {
+              runId: staleRunId,
+              plan: {
+                goal: 'stale fixture',
+                steps: [],
+                roleAssignments: { coordinator: 'local', worker: 'local', reviewer: 'local' },
+                readScope: [],
+                commands: [
+                  {
+                    id: 'cmd-stale-1',
+                    executable: process.execPath,
+                    arguments: ['-e', 'process.exit(0)'],
+                    workingDirectory: '.',
+                    purpose: 'stale fixture',
+                  },
+                ],
+              } as never,
+            },
+            postDeps,
+          );
+          freezePlanRevision(fresh, staleRunId, staleRevision.revision, postDeps);
+          recordDecision(
+            fresh,
+            {
+              runId: staleRunId,
+              kind: 'command',
+              decision: 'grant',
+              expectedRunVersion: 1,
+              reason: 'stale binding fixture grant',
+              targetPlanRevision: staleRevision.revision,
+              grant: {
+                commandId: 'cmd-stale-1',
+                executable: process.execPath,
+                arguments: ['-e', 'process.exit(1)'],
+                workingDirectory: workspaceRoot,
+                effectivePolicy: 'unrestricted',
+              },
+            },
+            postDeps,
+          );
+          const staleCtx: CommandGateContext = { ...postCtx, runId: staleRunId };
           await expect(
-            executeApprovedCommand(postCtx, {
-              commandId: 'cmd-restart-1',
+            executeApprovedCommand(staleCtx, {
+              commandId: 'cmd-stale-1',
               unrestricted: true,
               riskAcknowledgment: 'fixture acknowledges unrestricted risk',
             }),
-          ).rejects.toThrow(/denial|approval|payload/i);
-          expect(opCount()).toBe(1);
+          ).rejects.toThrow(/do not bind the exact resolved payload/i);
 
-          // Changed payload after restart: a new frozen revision with
-          // different arguments never authorizes the old grant.
+          // Case D (changed revision): a new frozen revision with changed
+          // arguments never authorizes the old grant.
           const rev2 = savePlanRevision(
             fresh,
             {
@@ -1526,27 +1626,15 @@ describe('F6-4 startup reconciliation and process ownership', () => {
                 ],
                 roleAssignments: { coordinator: 'local', worker: 'local', reviewer: 'local' },
                 readScope: ['src'],
-                commands: [
-                  {
-                    id: 'cmd-restart-1',
-                    executable: process.execPath,
-                    arguments: ['-e', 'process.exit(0)'],
-                    workingDirectory: '.',
-                    purpose: 'changed payload',
-                  },
-                ],
+                commands: [],
               } as never,
             },
             postDeps,
           );
           freezePlanRevision(fresh, readyInfo.runId, rev2.revision, postDeps);
-          await expect(
-            executeApprovedCommand(postCtx, {
-              commandId: 'cmd-restart-1',
-              unrestricted: true,
-              riskAcknowledgment: 'fixture acknowledges unrestricted risk',
-            }),
-          ).rejects.toThrow(/approval|payload|revision/i);
+          await expect(executeApprovedCommand(postCtx, gateInput)).rejects.toThrow(
+            /not in the CURRENT approved \(frozen\) plan revision/i,
+          );
           expect(opCount()).toBe(1);
         } finally {
           fresh.close();

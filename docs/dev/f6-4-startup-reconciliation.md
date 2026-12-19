@@ -196,6 +196,26 @@ counts.
   harness remains an M0-11/platform-evidence item; fault states remain
   simulated by arranging durable rows/files in the other matrix tests.
 
+## P2 closure (review ec7f46e3, attempt-4)
+
+- The crash harness now writes its ready marker from INSIDE the production
+  release hook: the gate persists the durable child identity (onChildSpawned),
+  then calls release(), which verifies the durable identity, writes the
+  ready marker, and blocks until the test SIGKILLs the owner. The child never
+  executes in the crash case.
+- Post-restart execution decisions on a fresh connection now run as four
+  independent cases with exact gate errors: (A) consumed single-use claim
+  refusal ("already authorizes a launch"); (B) revocation — fresh exact-payload
+  grant followed by a later exact-payload denial ("invalidated by a later
+  denial"); (C) stale binding — an independent second run with a grant bound
+  to a different payload ("do not bind the exact resolved payload"); (D)
+  changed revision — a new frozen revision with the command absent ("not in
+  the CURRENT approved (frozen) plan revision"). Operation count stays 1
+  throughout. There is no expiry column on `command_approvals`; "expiry" at
+  startup is therefore proved as preservation of the durable binding (pending
+  status + revision) across restart, and at execution time as revocation/
+  supersession (Case B/D).
+
 ## P2 closure (review c5c1d432, attempt-3)
 
 - Real multi-process restart evidence added:
