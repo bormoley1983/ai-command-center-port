@@ -21,7 +21,8 @@ tests/integration/retention-lifecycle.test.ts
 tests/integration/project-retention-routes.test.ts
 tests/integration/metrics-api.test.ts tests/unit/metrics-adapter.test.ts`
   — 7 files, 148 passed. This slice changed no production code.
-- Real multi-process restart evidence is platform-gated: the real-restart
+- Linux/macOS restart and browser-UI evidence was **not collected** in this
+  turn. Real multi-process restart evidence is platform-gated: the real-restart
   suites in `crash-recovery.test.ts` and
   `f6-4-startup-reconciliation.test.ts` exercise durable-store reopen and
   process ownership on this Windows host; a Linux/macOS restart run was not
