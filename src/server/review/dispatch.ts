@@ -351,7 +351,7 @@ function parseIdentityDoc(raw: string | null): IdentityDoc | 'corrupt' | null {
 const SHA256_HEX = /^[0-9a-f]{64}$/;
 
 /** The typed content-delivery failure (P1-1 fail-closed outcomes). */
-type ContentDeliveryFailure = {
+export type ContentDeliveryFailure = {
   code: 'proposal_content_unavailable' | 'proposal_content_tampered' | 'proposal_content_too_large';
   reason: string;
 };
@@ -471,25 +471,24 @@ function isEnoent(error: unknown): boolean {
 }
 
 /**
- * Build the reviewer context INCLUDING the digest-verified proposed
- * content (F5-1 review P1-1). A missing/unreadable content object, a
- * digest or size mismatch, non-UTF-8 bytes, an unavailable private
- * content store, a corrupt identity record or an over-bound total are
- * typed failures — the caller records the invocation failed and NOTHING
- * is transmitted. Identities alone are never sufficient: a verified
- * review must reflect content the reviewer actually received.
+ * Verify a proposal's COMPLETE candidate delivery with dispatch's ACTUAL
+ * fail-closed identity + content + budget rules (F6-3 review 5417278f P1-A).
+ * This is the EXACT validator the reviewer delivery path uses, extracted so
+ * the conflict-resolution path (runs/resolution.ts) can validate the assembled
+ * candidate BEFORE superseding the source — a missing/unreadable content
+ * object, a digest or size mismatch, non-UTF-8 bytes, an unavailable private
+ * content store, a corrupt identity record or an over-bound aggregate are typed
+ * failures. Identities alone are never sufficient: a verified review must
+ * reflect content the reviewer actually received, so a resolution must never
+ * supersede a source into a candidate this would reject.
  */
-function buildReviewerContext(
+export function verifyCandidateDelivery(
   app: AppDatabase,
-  run: RunRecord,
-  proposal: ProposalRecord,
-  checks: ReturnType<typeof listChecks>,
   operations: ReturnType<typeof listProposalOperations>,
   privateDataDir: string | undefined,
-): { ok: true; context: string } | ({ ok: false } & ContentDeliveryFailure) {
-  const analysis =
-    proposal.analysisResult === null ? null : (JSON.parse(proposal.analysisResult) as unknown);
-
+):
+  | { ok: true; operationEntries: Array<Record<string, unknown>> }
+  | ({ ok: false } & ContentDeliveryFailure) {
   // The move destinations: an 'absent' row whose path is a move source
   // is classified as a move SOURCE (the content continues at the
   // destination), never as a plain deletion.
@@ -702,6 +701,32 @@ function buildReviewerContext(
     operationEntries.push(entry);
   }
 
+  return { ok: true, operationEntries };
+}
+
+/**
+ * Build the reviewer context INCLUDING the digest-verified proposed
+ * content (F5-1 review P1-1). A missing/unreadable content object, a
+ * digest or size mismatch, non-UTF-8 bytes, an unavailable private
+ * content store, a corrupt identity record or an over-bound total are
+ * typed failures — the caller records the invocation failed and NOTHING
+ * is transmitted. Identities alone are never sufficient: a verified
+ * review must reflect content the reviewer actually received.
+ */
+function buildReviewerContext(
+  app: AppDatabase,
+  run: RunRecord,
+  proposal: ProposalRecord,
+  checks: ReturnType<typeof listChecks>,
+  operations: ReturnType<typeof listProposalOperations>,
+  privateDataDir: string | undefined,
+): { ok: true; context: string } | ({ ok: false } & ContentDeliveryFailure) {
+  const verified = verifyCandidateDelivery(app, operations, privateDataDir);
+  if (!verified.ok) {
+    return verified;
+  }
+  const analysis =
+    proposal.analysisResult === null ? null : (JSON.parse(proposal.analysisResult) as unknown);
   return {
     ok: true,
     context: JSON.stringify({
@@ -715,7 +740,7 @@ function buildReviewerContext(
         analysisResult: analysis,
       },
       proposalContentNote: PROPOSAL_CONTENT_NOTE,
-      operations: operationEntries,
+      operations: verified.operationEntries,
       recordedChecks: checks.map((check) => ({
         id: check.id,
         checkKind: check.checkKind,

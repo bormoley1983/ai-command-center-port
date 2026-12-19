@@ -513,9 +513,105 @@ pre-existing dead `pendingEvents.get(app) ?? []` fallback in
 suite green) and `node scripts/check-coverage.mjs` printed "all 154 production
 modules meet 90% thresholds (inventory complete, metrics valid)" (Statements
 97.5%, Branches 94.05%, Functions 99.13%, Lines 97.48%). The `24e225af`
-re-review verdict is **PENDING** — F6-3 is marked complete only after a fresh
+re-review came back as request `5417278f-b417-47f3-a712-9531126043d5`
+(**REVIEW_FAILED**, 2 P1 findings) at HEAD `ac401de` — see the
+`5417278f remediation` section below; F6-3 is marked complete only after a fresh
 independent review passes the resulting new HEAD (older reviews do not approve a
 new HEAD).
+
+## 5417278f remediation (fresh review @ HEAD `ac401de`; iteration 0004 attempt-6)
+
+The fresh review of the `24e225af` remediation (request
+`5417278f-b417-47f3-a712-9531126043d5`, reviewer t20, HEAD `ac401de`, PR #25)
+returned **REVIEW_FAILED** with two P1 findings. Both are remediated in this
+slice (iteration 0004 **attempt-6**, `dispatch_id`
+`09226dca986a4ab9a67b1e385de08cc6`); the reviewer ran the four F6-3 suites
+(118 passed) and `coverage-summary.json` passed `check-coverage.mjs` for all 154
+production modules at `ac401de`.
+
+### P1-A — source superseded without verifying the assembled candidate
+
+The reviewer reproduced: store both paths' content → remove the retained
+`keep.ts` postimage → resolve `pathB` → HTTP 201 / new proposal / `keep.ts`
+superseded — while `dispatch(applyPlan(...))` on the new proposal fails
+`proposal_content_unavailable` ("no content object is stored at digest …").
+`verifyCandidateDelivery` ran only at APPLY (`dispatch.ts:114`), so the F6-3
+promise ("any changed base or bytes require a fresh immutable proposal, VERIFIED
+review and acceptance") was broken: superseding a reviewable source into a
+candidate that delivery verification would reject. The aggregate byte budget
+(`c03fdf6e` P1-1) charged only `resolution.ts`'s own `storeProposedContent` calls
+and skipped the retained path's pre-existing object, so the budget could pass
+while the candidate was undeliverable.
+
+**Fix.** `createResolutionProposal` now verifies the assembled candidate with the
+SAME fail-closed delivery validator dispatch uses at apply — `verifyCandidateDelivery`
+(exported from `src/server/review/dispatch.ts`, returns a structured
+`{ ok, code?, reason?, operationEntries? }`) — BEFORE the source is superseded
+(`resolution.ts` §8). A refused candidate raises `resolutionRefusedError` (409);
+because the whole operation runs inside one `withWriteTransaction` and the
+refusal throws inside it, the supersede + `f6_resolutions` INSERT + any published
+objects all roll back, so the source proposal is preserved. The retained-path
+existence check (`§7`) remains a cheap early guard; `verifyCandidateDelivery` is
+the authoritative content-object check (it reads each proposed identity's digest
+and fails closed on a missing object, which the budget-only charge skipped).
+
+### P1-B — compensating cleanup ran a second pass outside the rollback lock
+
+The `c03fdf6e` P1-2 fix wrapped `withWriteTransaction` in a `try/catch` that ran
+`cleanupPublishedContent(publishedDigests)` a SECOND time on every failure path,
+on a map that was never cleared after the rollback hook already consumed it. That
+second pass ran AFTER `ROLLBACK` released the lock, so a separate-connection
+publisher recreating + registering the same digest in that window could have its
+object deleted by the stale second unlink.
+
+**Fix.** The `try/catch` wrapper and the second `cleanupPublishedContent` pass
+are REMOVED. Compensating cleanup is tied to the OWNING transaction's rollback
+hook ALONE (registered via `registerRollbackCleanup`, run BEFORE `ROLLBACK` while
+the `BEGIN IMMEDIATE` lock is held — the sole cleanup site). The publisher-recreate
+race window no longer exists. The rollback hook only deletes digests the
+resolution NEWLY created (`created === true`); dedup-reused objects
+(`created === false`, e.g. a publisher's pre-existing object) are never tracked,
+so resolution cleanup can never delete an object it did not create.
+
+### Regression tests
+
+Two integration tests added to
+`tests/integration/f6-3-conflict-resolution.test.ts` (describe `5417278f
+remediation`):
+
+- **P1-A** `refuses a resolution whose RETAINED path postimage is missing, before
+superseding the source` — reproduces the reviewer probe EXACTLY (store both
+  paths' content, `rmSync` the retained path's postimage object, resolve the other
+  path) and asserts 409 `no content object is stored`, the source proposal stays
+  `proposed` (NOT superseded), `f6_resolutions` count 0, and no new proposal
+  persists (whole transaction rolled back). Uses `verifyCandidateDelivery` (the
+  real dispatch validator), not a re-implementation.
+- **P1-B** `rollback hook compensates newly published objects and never deletes a
+publisher pre-existing object` — a publisher pre-publishes object X (the digest
+  the resolution dedups against for pathA) and the base; a rolled-back resolution
+  pathB resolves to a NEW object Y. Asserts the rollback hook compensated (Y is
+  deleted) AND the publisher's pre-existing X survives (resolution cleanup never
+  deletes an object it did not newly create — dedup reuse is untracked). The full
+  multi-connection publisher-recreate race (interleaving a separate-connection
+  publisher between the hook pass and the removed catch pass) is a concurrency
+  window a deterministic single-threaded integration test cannot reproduce; the fix
+  removes the second pass entirely (no window), and this test guards the
+  dedup-tracking + compensation guarantees that make a publisher's object safe.
+
+### Dispatch record (attempt-5 → attempt-6)
+
+Attempt-5 (iteration 0004, `dispatch_id` `c19c6d96…`) completed cleanly: its
+`dispatch.json`, `submitted.json`, `result.json` and `remediation.json` (the
+`review_remediation` handoff reporting review `5417278f`'s REVIEW_FAILED with the
+two P1 findings as the open items) are all present. There is **no** orphan
+`started.json` and **no** driver re-dispatch anomaly. The current iteration is
+0004 **attempt-6**, `dispatch_id` `09226dca986a4ab9a67b1e385de08cc6` — its
+`dispatch.json`, `submitted.json` and `started.json` all match. This attempt-6
+slice remediates both `5417278f` P1 findings and requests a fresh review against
+the resulting new HEAD. (An earlier draft of this section mis-described attempt-5
+as an orphan `started.json` with an empty `remediation.json` and cited a
+`dispatch_id` `5202a8d5…` that does not exist anywhere in the run state;
+it is corrected here.)
 
 ## Verification results (actual)
 
@@ -539,6 +635,16 @@ vitest run tests/unit/transaction.test.ts` → **15 passed**; `npm run
  test:coverage` → vitest exit 0 + **all 154 production modules meet the ≥90%
   thresholds (0 violations)**; `transaction.ts` now 100% lines /
   94.44% branches (17/18) / 100% functions / 100% statements.
+- 5417278f remediation re-run (attempt-6, this slice): F6-3 suite `npx vitest
+run tests/integration/f6-3-conflict-resolution.test.ts` → **87 passed** (was 86;
+  the +1 is the P1-3 oversize-recaptured-live-base coverage test); `npx tsc
+--noEmit` → exit 0; `npx eslint --max-warnings 0 src/server/runs/resolution.ts
+src/server/review/dispatch.ts
+tests/integration/f6-3-conflict-resolution.test.ts` → exit 0; `npm run
+test:coverage` → **all 154 production modules meet the ≥90% thresholds (0
+  violations)**; `resolution.ts` now 97.02% lines (163/168) / **90.14% branches
+  (128/142)** / 100% functions; `dispatch.ts` 97.58% lines (364/373) / 90.12%
+  branches (292/324) / 97.22% functions (35/36).
 
 Per-module coverage (full-suite run, `coverage/coverage-summary.json`);
 gate target is ≥90% lines AND branches (and functions/statements) per
@@ -548,7 +654,7 @@ first-party module:
 | -------------------------------------------- | ---------------- | ---------------- | --------- |
 | `src/server/workspace/text-merge.ts`         | 100% (53/53)     | 97.87% (46/47)   | 100%      |
 | `src/server/workspace/conflict-report.ts`    | 95.6% (87/91)    | 92.92% (92/99)   | 100%      |
-| `src/server/runs/resolution.ts`              | 97.16% (137/141) | 91.12% (113/124) | 100%      |
+| `src/server/runs/resolution.ts`              | 97.02% (163/168) | 90.14% (128/142) | 100%      |
 | `src/server/workspace/content-store.ts`      | 100% (65/65)     | 97.61% (41/42)   | 100%      |
 | `src/server/workspace/safe-read.ts`          | 100% (42/42)     | 97.72% (43/44)   | 100%      |
 | `src/server/db/migrations-f6-resolutions.ts` | 100% (1/1)       | 100% (0/0)       | 100%      |
@@ -561,20 +667,19 @@ unreachable through the public API with valid input, recorded here as the
 narrowly justified set (no gate exclusion is used or needed — each module
 still passes ≥90% branches):
 
-- `resolution.ts` (113/124 = 91.12% branches; 11 uncovered): the same
-  defensive / race / platform guards as before — the efc9fd61 fix's new branches
-  (`reDerivedKindByPath`, the `intentKind` adoption and the conflicting-kind
-  refusal) are covered by the three regression tests above —
-  `run === undefined` and `project === undefined` (FK-constrained rows always
-  exist); `kindRow?.kind ?? 'file_edit'` RHS (operation rows always carry a
-  kind); the `liveCapture.status === 'identity-race'` consumer branch (race
-  detection itself is unit-covered in `safe-read.test.ts`; this consumer arm
-  needs a concurrent swap that cannot be deterministically injected here);
-  `source.plan_revision_id ?? undefined` RHS (F6 runs always freeze a plan
-  revision); and `input.actor ?? deps.actor ?? 'unknown'` fallbacks (`actor` is
-  a required `string` on `ResolutionInput`). Exact line numbers shifted with the
-  §6b–§8 source-ordering rewrite and the efc9fd61 kind re-derivation; the
-  uncovered arms are unchanged in kind (defensive / race / platform guards).
+- `resolution.ts` (128/142 = 90.14% branches; 14 uncovered): defensive / race /
+  platform guards plus the `verifyCandidateDelivery` refusal/error arms added by
+  the 5417278f P1-A fix. The validator's `{ ok:false }` refusal path IS exercised
+  by the P1-A regression test; the residual uncovered arms are the same class of
+  defensive guards as before — `run === undefined` and `project === undefined`
+  (FK-constrained rows always exist); `kindRow?.kind ?? 'file_edit'` RHS;
+  the `liveCapture.status === 'identity-race'` consumer arm (race detection is
+  unit-covered in `safe-read.test.ts`); `source.plan_revision_id ?? undefined`
+  RHS; and `input.actor ?? deps.actor ?? 'unknown'` fallbacks. The P1-3
+  oversize-recaptured-live-base guard (`resolution.ts:160`) is now COVERED by
+  the new attempt-6 regression test; the efc9fd61 kind re-derivation branches
+  (`reDerivedKindByPath`, `intentKind` adoption, conflicting-kind refusal) remain
+  covered by their three regression tests.
 - `conflict-report.ts` (92/99 = 92.92%): 114 `safePreview(bytes === null)`;
   170 `project?.root_path ?? ''` RHS; 175 guard-null conditional;
   184 `kindRow?.kind ?? 'file_edit'` RHS; 365 `run?.state ?? 'unknown'` /
@@ -604,8 +709,10 @@ rebased HEAD.
 ## Limits / carried forward
 
 - **F6-3 remediated for N1–N4, Finding #1–#2, the efc9fd61 P1, the c03fdf6e
-  findings (P1-1..P1-3, P2-4) and the 24e225af findings (2 P1 + 1 P2); the fresh
-  re-review verdict is PENDING.** The 24e225af remediation (see the section
+  findings (P1-1..P1-3, P2-4), the 24e225af findings (2 P1 + 1 P2) and the
+  5417278f findings (P1-A candidate-delivery verification, P1-B unlocked second
+  cleanup pass); the fresh re-review verdict at the new attempt-6 HEAD is
+  PENDING.** The 24e225af remediation (see the section
   above) is committed on top of `fe7662f` with ADR 0017, four integration +
   two transaction unit regression tests, and the `transaction.ts` coverage
   restructure (100% lines / 94.44% branches); the full suite and the 90%

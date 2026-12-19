@@ -566,8 +566,18 @@ describe('createResolutionProposal — fresh immutable proposals, originals pres
       planRevisionId: revisionId,
     });
     recordOperationPaths(app, deleteIntent.id, [
-      { relPath: pathD, beforeIdentity: fileIdentity(base), afterIdentity: undefined },
+      { relPath: pathD, beforeIdentity: fileIdentity(base), afterIdentity: { kind: 'absent' } },
     ]);
+    // F6-3 review 5417278f P1-A: the retained paths' base/postimage bytes are
+    // proposal-content objects the delivery contract (verifyCandidateDelivery,
+    // copied from dispatch's buildReviewerContext) verifies BY DIGEST. Store the
+    // retained bytes so the assembled candidate is dispatch-verifiable, exactly
+    // as the real publication path does (tools.ts records contentStore identities
+    // against published objects). Content-addressed dedup makes the base store
+    // idempotent with the resolution's own recaptured-base store.
+    storeProposedContent(app, base, { privateDataDir: privateDir() });
+    storeProposedContent(app, 'b proposed\n', { privateDataDir: privateDir() });
+    storeProposedContent(app, 'c proposed\n', { privateDataDir: privateDir() });
     submitRunProposal(app, runId, {}, DEPS);
     transitionRun(
       app,
@@ -631,8 +641,10 @@ describe('createResolutionProposal — fresh immutable proposals, originals pres
     expect(kindByPath.get(pathB)).toBe('file_edit');
     expect(kindByPath.get(pathC)).toBe('file_edit');
     expect(kindByPath.get(pathD)).toBe('file_delete');
-    // The delete's absent postimage is carried ABSENT (never fabricated).
-    expect(byPath.get(pathD)!.proposedIdentity).toBeNull();
+    // The delete's absent postimage is carried as an EXPLICIT absent marker
+    // (F6-3 review 5417278f P1-A): SQL-NULL identities are refused by the
+    // delivery contract, so a retained delete records { kind: 'absent' }.
+    expect(JSON.parse(byPath.get(pathD)!.proposedIdentity!).kind).toBe('absent');
     expect(JSON.parse(byPath.get(pathD)!.baseIdentity!).digest).toBe(sha256Hex(base));
   });
 
@@ -669,6 +681,13 @@ describe('createResolutionProposal — fresh immutable proposals, originals pres
         { relPath, beforeIdentity: fileIdentity(base), afterIdentity: fileIdentity(proposed) },
       ]);
     }
+    // F6-3 review 5417278f P1-A: store the retained paths' (X/Z) bytes so the
+    // assembled candidate is dispatch-verifiable (verifyCandidateDelivery reads
+    // content BY DIGEST). The resolution stores Y's recaptured base; the base
+    // store here is idempotent (content-addressed dedup).
+    storeProposedContent(app, base, { privateDataDir: privateDir() });
+    storeProposedContent(app, 'x proposed\n', { privateDataDir: privateDir() });
+    storeProposedContent(app, 'z proposed\n', { privateDataDir: privateDir() });
     submitRunProposal(app, runId, {}, DEPS);
     transitionRun(
       app,
@@ -2156,17 +2175,20 @@ describe('F6-3 review remediation — findings 1, 2, 5, 6a', () => {
     expect(countRows('f6_resolutions')).toBe(historyBefore);
   });
 
-  it('retains unresolved operations whose base or proposed identity is null', () => {
-    // A new-file operation (no base preimage) and a delete operation (no
-    // postimage) carry a NULL identity on one side. Retention must carry them
-    // with that side ABSENT (undefined) — never a crash, never a fabricated
-    // identity — so the source's recorded shape is preserved verbatim into the
-    // fresh proposal.
+  it('retains unresolved create/delete operations with explicit absent identities', () => {
+    // F6-3 review 5417278f P1-A: a retained CREATE records an EXPLICIT
+    // { kind: 'absent' } base and a retained DELETE an EXPLICIT { kind:
+    // 'absent' } postimage — the SAME representation the real publication path
+    // writes (tools.ts:800 / :955). SQL-NULL identities are incomplete identity
+    // combinations the delivery contract REFUSES (fail closed), so retention
+    // must carry the explicit absent markers verbatim — never a crash, never a
+    // fabricated identity — so the source's recorded shape survives into the
+    // fresh proposal dispatch-verifiably.
     const base = 'shared base\n';
     const { runId, revisionId } = seedExecutingRun();
-    const pathA = 'src/a.ts';
-    const pathB = 'src/b.ts'; // new file: no base identity
-    const pathC = 'src/c.ts'; // delete: no proposed identity
+    const pathA = 'src/a.ts'; // resolved edit
+    const pathB = 'src/b.ts'; // retained create: absent base
+    const pathC = 'src/c.ts'; // retained delete: absent postimage
     for (const p of [pathA, pathB, pathC]) {
       mkdirSync(join(workspaceRoot, p, '..'), { recursive: true });
       writeFileSync(join(workspaceRoot, p), base, 'utf8');
@@ -2183,9 +2205,17 @@ describe('F6-3 review remediation — findings 1, 2, 5, 6a', () => {
         beforeIdentity: fileIdentity(base),
         afterIdentity: fileIdentity('a proposed\n'),
       },
+    ]);
+    const createIntent = recordOperationIntent(app, {
+      kind: 'file_create',
+      runId,
+      projectId,
+      planRevisionId: revisionId,
+    });
+    recordOperationPaths(app, createIntent.id, [
       {
         relPath: pathB,
-        beforeIdentity: undefined,
+        beforeIdentity: { kind: 'absent' },
         afterIdentity: fileIdentity('b proposed\n'),
       },
     ]);
@@ -2196,8 +2226,14 @@ describe('F6-3 review remediation — findings 1, 2, 5, 6a', () => {
       planRevisionId: revisionId,
     });
     recordOperationPaths(app, deleteIntent.id, [
-      { relPath: pathC, beforeIdentity: fileIdentity(base), afterIdentity: undefined },
+      { relPath: pathC, beforeIdentity: fileIdentity(base), afterIdentity: { kind: 'absent' } },
     ]);
+    // F6-3 review 5417278f P1-A: store the retained bytes so the assembled
+    // candidate is dispatch-verifiable (verifyCandidateDelivery reads content BY
+    // DIGEST). The resolution stores pathA's recaptured base; the base store
+    // here is idempotent (content-addressed dedup).
+    storeProposedContent(app, base, { privateDataDir: privateDir() });
+    storeProposedContent(app, 'b proposed\n', { privateDataDir: privateDir() });
     submitRunProposal(app, runId, {}, DEPS);
     transitionRun(
       app,
@@ -2217,8 +2253,8 @@ describe('F6-3 review remediation — findings 1, 2, 5, 6a', () => {
       .get(runId)!.id;
     const stateVersion = getRun(app, runId)!.stateVersion;
 
-    // Resolve ONLY path A; path B (null base) and path C (null proposed) are
-    // retained with their absent side left ABSENT.
+    // Resolve ONLY path A; path B (create) and path C (delete) are retained with
+    // their explicit absent markers carried verbatim.
     const result = createResolutionProposal(
       app,
       {
@@ -2235,14 +2271,14 @@ describe('F6-3 review remediation — findings 1, 2, 5, 6a', () => {
       listProposalOperations(app, result.resolutionProposalId).map((op) => [op.relPath, op]),
     );
     expect([...byPath.keys()].sort()).toEqual([pathA, pathB, pathC]);
-    // pathB (new file): base identity carried ABSENT, proposed preserved.
+    // pathB (create): explicit absent base carried, proposed preserved.
     const b = byPath.get(pathB)!;
-    expect(b.baseIdentity).toBeNull();
+    expect(JSON.parse(b.baseIdentity!).kind).toBe('absent');
     expect(JSON.parse(b.proposedIdentity!).digest).toBe(sha256Hex('b proposed\n'));
-    // pathC (delete): proposed identity carried ABSENT, base preserved.
+    // pathC (delete): base preserved, explicit absent postimage carried.
     const c = byPath.get(pathC)!;
-    expect(c.proposedIdentity).toBeNull();
     expect(JSON.parse(c.baseIdentity!).digest).toBe(sha256Hex(base));
+    expect(JSON.parse(c.proposedIdentity!).kind).toBe('absent');
   });
 
   it('exposes null size/executable for not-stored sides whose identity omits them', () => {
@@ -2599,6 +2635,37 @@ describe('createResolutionProposal — c03fdf6e remediation', () => {
     expect(countRows('f6_resolutions')).toBe(0);
   });
 
+  // P1-3 (5417278f coverage): a recaptured live base ABOVE the reviewer delivery
+  // bound cannot be delivered to the reviewer (dispatch charges the base bytes
+  // against the same bound), so it is refused before superseding — the fresh
+  // proposal would be unreviewable. Mirrors the binary-base guard, for size.
+  it('P1-3: refuses an oversize recaptured live base above the reviewer delivery bound before superseding', () => {
+    const seed = seedAwaitingAcceptance();
+    // Grow the live file past the reviewer delivery bound (still under the 8 MiB
+    // safe-read bound, so captureLiveFile succeeds and the BASE side is what
+    // assertReviewableResolvedContent rejects).
+    writeFileSync(seed.targetFile, 'y'.repeat(REVIEW_PROPOSAL_CONTENT_LIMIT_BYTES + 4096), 'utf8');
+
+    expectStatus(
+      () =>
+        createResolutionProposal(
+          app,
+          {
+            runId: seed.runId,
+            sourceProposalId: seed.proposalId,
+            actor: 'owner',
+            expectedRunVersion: seed.stateVersion,
+            resolutions: [{ relPath: seed.relPath, mode: 'replace', content: '// resolved\n' }],
+          },
+          DEPS,
+        ),
+      409,
+      'recaptured live base is',
+    );
+    expect(proposalStatus(seed.proposalId)).toBe('proposed');
+    expect(countRows('f6_resolutions')).toBe(0);
+  });
+
   // P2-4: an unchanged live base with a MISSING / not-stored proposed postimage
   // must NOT report clean-three-way ("the proposal applies cleanly"). The report
   // surfaces the unavailable postimage as a content-conflict so the operator
@@ -2811,5 +2878,203 @@ describe('createResolutionProposal + buildConflictReport — 24e225af remediatio
     expect(path.conflictClass).toBe('clean-three-way');
     expect(path.proposed.state).toBe('available');
     expect(path.live.state).toBe('missing');
+  });
+});
+
+describe('createResolutionProposal — 5417278f remediation (P1-A candidate delivery, P1-B rollback compensation)', () => {
+  // Seed ONE two-path file_edit SOURCE (pathKeep retained + pathResolve
+  // resolved) over a shared base, in awaiting_acceptance, and STORE the base
+  // plus both proposed postimages in the content store so the assembled
+  // candidate's delivery verification reads real bytes (mirrors the reviewer
+  // 5417278f P1-A probe, which stores both paths' content). Local to keep this
+  // describe self-contained.
+  const seedTwoPathStored = (
+    pathKeep: string,
+    pathResolve: string,
+    base: string,
+    keepProposed: string,
+    resolveProposed: string,
+  ): { runId: number; proposalId: string; stateVersion: number } => {
+    const { runId, revisionId } = seedExecutingRun();
+    for (const p of [pathKeep, pathResolve]) {
+      mkdirSync(join(workspaceRoot, p, '..'), { recursive: true });
+      writeFileSync(join(workspaceRoot, p), base, 'utf8');
+    }
+    const editIntent = recordOperationIntent(app, {
+      kind: 'file_edit',
+      runId,
+      projectId,
+      planRevisionId: revisionId,
+    });
+    recordOperationPaths(app, editIntent.id, [
+      {
+        relPath: pathKeep,
+        beforeIdentity: fileIdentity(base),
+        afterIdentity: fileIdentity(keepProposed),
+      },
+      {
+        relPath: pathResolve,
+        beforeIdentity: fileIdentity(base),
+        afterIdentity: fileIdentity(resolveProposed),
+      },
+    ]);
+    submitRunProposal(app, runId, {}, DEPS);
+    transitionRun(
+      app,
+      runId,
+      {
+        to: 'awaiting_acceptance',
+        expectedStateVersion: getRun(app, runId)!.stateVersion,
+        reason: 'review approved',
+      },
+      DEPS,
+    );
+    acquireReservation(app, { projectId, runId }, { now: DEPS.now });
+    // Store the base and both proposed postimages so the delivery validator
+    // reads real bytes (the reviewer probe stores both paths' content).
+    storeProposedContent(app, base, { privateDataDir: privateDir() });
+    storeProposedContent(app, keepProposed, { privateDataDir: privateDir() });
+    storeProposedContent(app, resolveProposed, { privateDataDir: privateDir() });
+    const proposalId = app
+      .statement<{ id: string }>(
+        'SELECT id FROM proposals WHERE run_id = ? ORDER BY rowid DESC LIMIT 1',
+      )
+      .get(runId)!.id;
+    return { runId, proposalId, stateVersion: getRun(app, runId)!.stateVersion };
+  };
+
+  const contentStoreDir = (): string => proposedContentDir(app, { privateDataDir: privateDir() });
+  const proposalCount = (runId: number): number =>
+    app.statement<{ n: number }>('SELECT COUNT(*) AS n FROM proposals WHERE run_id = ?').get(runId)!
+      .n;
+
+  // P1-A (review 5417278f): reproduce the reviewer probe EXACTLY — store both
+  // paths' content, remove the RETAINED path's postimage content object, then
+  // resolve the other path. The assembled candidate (retained path included) is
+  // validated with dispatch's ACTUAL fail-closed delivery validator
+  // (verifyCandidateDelivery) BEFORE the source is superseded, so the resolution
+  // must REFUSE: the source proposal is NOT superseded, no f6_resolutions row is
+  // written, and no new proposal persists (the whole transaction rolls back).
+  // Before the fix, the budget-only charge skipped unreadable objects, so this
+  // returned success and superseded a reviewable source into a candidate that
+  // verified delivery would reject.
+  it('P1-A: refuses a resolution whose RETAINED path postimage is missing, before superseding the source', () => {
+    const base = 'shared base\n';
+    const pathKeep = 'src/keep.ts';
+    const pathResolve = 'src/resolve.ts';
+    const { runId, proposalId, stateVersion } = seedTwoPathStored(
+      pathKeep,
+      pathResolve,
+      base,
+      'keep proposed\n',
+      'resolve proposed\n',
+    );
+    // The retained path's postimage IS stored, then removed (a race/corruption
+    // where the stored bytes disappear before the resolution reads them).
+    const keepPostimage = join(contentStoreDir(), sha256Hex('keep proposed\n'));
+    expect(existsSync(keepPostimage)).toBe(true);
+    rmSync(keepPostimage);
+    const beforeProposals = proposalCount(runId);
+
+    expectStatus(
+      () =>
+        createResolutionProposal(
+          app,
+          {
+            runId,
+            sourceProposalId: proposalId,
+            actor: 'owner',
+            expectedRunVersion: stateVersion,
+            resolutions: [{ relPath: pathResolve, mode: 'replace', content: '// resolved\n' }],
+          },
+          DEPS,
+        ),
+      409,
+      'no content object is stored',
+    );
+
+    // Source NOT superseded (still 'proposed'), no history row, no new proposal
+    // — the whole transaction rolled back, preserving the reviewable source.
+    expect(proposalStatus(proposalId)).toBe('proposed');
+    expect(countRows('f6_resolutions')).toBe(0);
+    expect(proposalCount(runId)).toBe(beforeProposals);
+  });
+
+  // P1-B (review 5417278f): compensating cleanup is tied to the OWNING
+  // transaction's rollback hook (the SOLE cleanup site, run BEFORE ROLLBACK
+  // while the BEGIN IMMEDIATE lock is held). The earlier SECOND
+  // cleanupPublishedContent pass ran AFTER ROLLBACK released the lock on this
+  // same never-cleared map, so a separate-connection publisher could
+  // recreate+register the same digest in that window and the stale second
+  // unlink would delete the publisher's object. That pass (and the whole catch
+  // wrapper) is removed, so the race window no longer exists.
+  //
+  // This test locks in the two guarantees the hook-only design rests on:
+  //   (1) the rollback hook ALONE compensates — a resolution rolled back by an
+  //       outer transaction has its NEWLY published objects cleaned up; and
+  //   (2) the resolution NEVER deletes an object it did not newly create — a
+  //       publisher's pre-existing object (which the resolution dedups against,
+  //       created=false) SURVIVES the rollback, so a publisher's bytes are never
+  //       deleted by resolution cleanup.
+  // NOTE: the full multi-connection publisher-recreate race (interleaving a
+  // separate-connection publisher between the hook pass and the removed catch
+  // pass) is a concurrency window a deterministic single-threaded integration
+  // test cannot reproduce — both passes were synchronous inside
+  // createResolutionProposal. The fix removes the second pass entirely (no
+  // window); this test guards the dedup-tracking + compensation guarantees that
+  // make a publisher's object safe from resolution cleanup.
+  it('P1-B: rollback hook compensates newly published objects and never deletes a publisher pre-existing object', () => {
+    const base = 'shared base\n';
+    const pathA = 'src/a.ts';
+    const pathB = 'src/b.ts';
+    const dir = contentStoreDir();
+    // A publisher pre-publishes object X (the digest the resolution will dedup
+    // against for pathA) and the base. The publisher OWNS X.
+    const xContent = 'publisher pre-existing content\n';
+    storeProposedContent(app, xContent, { privateDataDir: privateDir() });
+    storeProposedContent(app, base, { privateDataDir: privateDir() });
+    const xPath = join(dir, sha256Hex(xContent));
+    expect(existsSync(xPath)).toBe(true);
+
+    const { runId, proposalId, stateVersion } = seedTwoPathStored(
+      pathA,
+      pathB,
+      base,
+      'a proposed\n',
+      'b proposed\n',
+    );
+    // pathA resolves to the publisher's X (dedup → created=false → NOT tracked);
+    // pathB resolves to a NEW object Y (created=true → tracked).
+    const yContent = '// resolved b\n';
+    const yPath = join(dir, sha256Hex(yContent));
+
+    expect(() =>
+      withWriteTransaction(app, () => {
+        createResolutionProposal(
+          app,
+          {
+            runId,
+            sourceProposalId: proposalId,
+            actor: 'owner',
+            expectedRunVersion: stateVersion,
+            resolutions: [
+              { relPath: pathA, mode: 'replace', content: xContent },
+              { relPath: pathB, mode: 'replace', content: yContent },
+            ],
+          },
+          DEPS,
+        );
+        throw new Error('outer abort after nested resolution');
+      }),
+    ).toThrow('outer abort after nested resolution');
+
+    // (1) The rollback hook compensated: the resolution's NEW object Y is gone.
+    expect(existsSync(yPath)).toBe(false);
+    // (2) The publisher's pre-existing X SURVIVES — resolution cleanup never
+    //     deletes an object it did not newly create (dedup reuse is untracked).
+    expect(existsSync(xPath)).toBe(true);
+    // The seed-stored base also survives (dedup, not newly created by the
+    // resolution's base re-capture).
+    expect(existsSync(join(dir, sha256Hex(base)))).toBe(true);
   });
 });
