@@ -1500,22 +1500,22 @@ describe('F6-4 startup reconciliation and process ownership', () => {
     });
 
     it('production gate refuses a policy-mismatched grant on the current revision', async () => {
-      const cardId = (
-        app
-          .prepare(
-            `INSERT INTO cards (project_id, area, title, status, revision, created_at, updated_at)
-             VALUES (?, 'default', 'gate policy fixture', 'open', 1, '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')`,
-          )
-          .run(projectId) as unknown as { lastInsertRowid: number }
-      ).lastInsertRowid;
-      const runId = (
+      app
+        .prepare(
+          `INSERT INTO cards (project_id, area, title, status, revision, created_at, updated_at)
+           VALUES (?, 'default', 'gate policy fixture', 'open', 1, '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')`,
+        )
+        .run(projectId);
+      const cardId = (app.prepare('SELECT last_insert_rowid() AS id').get() as { id: number }).id;
+      const runId: number = ((): number => {
         app
           .prepare(
             `INSERT INTO runs (card_id, project_id, goal, state, state_version, created_at, updated_at)
              VALUES (?, ?, 'gate policy goal', 'draft', 1, '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')`,
           )
-          .run(cardId, projectId) as unknown as { lastInsertRowid: number }
-      ).lastInsertRowid;
+          .run(cardId, projectId);
+        return (app.prepare('SELECT last_insert_rowid() AS id').get() as { id: number }).id;
+      })();
       const deps: { actor: string; now: () => Date } = {
         actor: 'tester',
         now: () => new Date('2026-01-01T00:00:00.000Z'),
