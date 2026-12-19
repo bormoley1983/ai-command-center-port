@@ -195,3 +195,18 @@ counts.
   preservation across reconciliation. A true multi-process server restart
   harness remains an M0-11/platform-evidence item; fault states remain
   simulated by arranging durable rows/files in the other matrix tests.
+
+## P2 closure (review c5c1d432, attempt-3)
+
+- Real multi-process restart evidence added:
+  `tests/fixtures/f6-4-restart-child.ts` runs in a separate tsx process,
+  owns a file-backed DB, persists gated ownership before release, registers
+  an in-memory handle, records a pending approval bound to
+  `target_plan_revision` + payload digest, and spawns a detached gated
+  child. The test SIGKILLs the harness process only, then reconciles in a
+  fresh process: orphan child is `live-unowned-reused-pid`, paused,
+  idempotent on re-run, never terminated, and the approval's status and
+  binding survive untouched. There is no expiry column on
+  `command_approvals`; "expiry" at startup is therefore proved as
+  non-mutation/preservation of the durable binding, while execute-time
+  revision/digest binding remains the gate's responsibility.
