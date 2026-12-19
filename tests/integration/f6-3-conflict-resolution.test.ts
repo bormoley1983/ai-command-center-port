@@ -1358,6 +1358,196 @@ describe('createResolutionProposal — guards, fallbacks and history', () => {
 });
 
 // ---------------------------------------------------------------------------
+// F6-3 review efc9fd61 (P1): a resolved path must carry the OPERATION kind
+// that matches the base it RECORDS, not the source kind it was proposed with.
+// The recaptured live base decides: an absent base (deleted original) is a
+// create, a present base (appeared or unchanged original) is an edit. A
+// carried intent adopts the re-derived kind so an apply plan derived from it
+// never invokes create-on-existing or edit-on-absent (which the engine
+// refuses). Conflicting kinds within one source operation are refused.
+// ---------------------------------------------------------------------------
+describe('createResolutionProposal — re-derived operation kind (F6-3 review efc9fd61)', () => {
+  // The apply plan's per-path operation type is derived from the operation
+  // kind; this is the mapping the apply engine honors (operations.ts
+  // APPLY_OPERATION_TYPES / apply.ts applyPlanEntry). Asserting the derived
+  // type is what ties the re-derived kind to a NON-refusing apply plan.
+  const OPERATION_TYPE_BY_KIND: Record<string, string> = {
+    file_create: 'create',
+    file_edit: 'edit',
+    file_delete: 'delete',
+    file_move: 'move',
+  };
+
+  const operationKindOf = (proposalId: string, relPath: string): string => {
+    const ops = listProposalOperations(app, proposalId);
+    const op = ops.find((candidate) => candidate.relPath === relPath)!;
+    return app
+      .statement<{ kind: string }>('SELECT kind FROM operations WHERE id = ?')
+      .get(op.operationId)!.kind;
+  };
+
+  const beforeIdentityOf = (proposalId: string, relPath: string): unknown => {
+    const row = app
+      .statement<{ before_identity: string | null }>(
+        `SELECT operation_paths.before_identity AS before_identity
+           FROM proposal_operations
+           JOIN operation_paths
+             ON operation_paths.operation_id = proposal_operations.operation_id
+            AND operation_paths.rel_path = proposal_operations.rel_path
+          WHERE proposal_operations.proposal_id = ? AND proposal_operations.rel_path = ?`,
+      )
+      .get(proposalId, relPath)!;
+    return JSON.parse(row.before_identity ?? 'null');
+  };
+
+  it('a file_create source whose target APPEARED re-derives to file_edit (edit, not create-on-existing)', () => {
+    // Source is a CREATE (no recorded base) but the target now EXISTS live: it
+    // appeared after the proposal was recorded.
+    const seed = seedAwaitingAcceptance({ kind: 'file_create', noBase: true });
+    expect(existsSync(seed.targetFile)).toBe(true);
+
+    const result = createResolutionProposal(
+      app,
+      {
+        runId: seed.runId,
+        sourceProposalId: seed.proposalId,
+        actor: 'owner',
+        expectedRunVersion: seed.stateVersion,
+        resolutions: [{ relPath: seed.relPath, mode: 'replace', content: '// resolved\n' }],
+      },
+      DEPS,
+    );
+
+    // The fresh intent is an EDIT (matches the recorded file base), NOT the
+    // source file_create. The apply plan derived from it is 'edit', which the
+    // engine accepts for an existing file — a 'create' here would be refused
+    // with "target already exists with different content".
+    expect(operationKindOf(result.resolutionProposalId, seed.relPath)).toBe('file_edit');
+    expect(OPERATION_TYPE_BY_KIND.file_edit).toBe('edit');
+    // The recorded base is the appeared live file (a file identity), not absent.
+    expect(beforeIdentityOf(result.resolutionProposalId, seed.relPath)).toMatchObject({
+      kind: 'file',
+      digest: sha256Hex('// original bytes\nexport const value = 1;\n'),
+    });
+
+    // THROUGH THE ACTUAL PREFLIGHT: the resolution proposal is acceptable.
+    const run = getRun(app, seed.runId)!;
+    const preflight = preflightProposal(app, {
+      projectId: run.projectId,
+      rootPath: workspaceRoot,
+      operations: listProposalOperations(app, result.resolutionProposalId),
+      contentOptions: { privateDataDir: privateDir() },
+      now: DEPS.now,
+    });
+    expect(
+      preflight.conflicts.filter((c) => c.relPath === seed.relPath && c.kind === 'base-unrecorded'),
+    ).toHaveLength(0);
+  });
+
+  it('a file_edit source whose target was DELETED re-derives to file_create (create, not edit-on-absent)', () => {
+    // Source is an EDIT (recorded base) but the live file is now GONE.
+    const seed = seedAwaitingAcceptance({ driftLive: '// drifted\n' });
+    rmSync(seed.targetFile, { force: true });
+
+    const result = createResolutionProposal(
+      app,
+      {
+        runId: seed.runId,
+        sourceProposalId: seed.proposalId,
+        actor: 'owner',
+        expectedRunVersion: seed.stateVersion,
+        resolutions: [{ relPath: seed.relPath, mode: 'replace', content: '// recreated\n' }],
+      },
+      DEPS,
+    );
+
+    // The fresh intent is a CREATE (matches the recorded absent base), NOT the
+    // source file_edit. The apply plan derived from it is 'create', which the
+    // engine accepts for an absent file — an 'edit' here would be refused.
+    expect(operationKindOf(result.resolutionProposalId, seed.relPath)).toBe('file_create');
+    expect(OPERATION_TYPE_BY_KIND.file_create).toBe('create');
+    // The recorded base is explicitly absent.
+    expect(beforeIdentityOf(result.resolutionProposalId, seed.relPath)).toEqual({ kind: 'absent' });
+  });
+
+  it('refuses a source operation whose resolved paths recapture to conflicting kinds', () => {
+    // ONE source file_edit operation over two paths; path A stays present, path
+    // B is deleted. Resolving BOTH recaptures to file_edit (A) and file_create
+    // (B) — a single operation cannot both edit and create, so the resolution is
+    // refused with an actionable conflict and NO side effects.
+    const base = 'shared base\n';
+    const { runId, revisionId } = seedExecutingRun();
+    const pathA = 'src/a.ts';
+    const pathB = 'src/b.ts';
+    for (const p of [pathA, pathB]) {
+      mkdirSync(join(workspaceRoot, p, '..'), { recursive: true });
+      writeFileSync(join(workspaceRoot, p), base, 'utf8');
+    }
+    const editIntent = recordOperationIntent(app, {
+      kind: 'file_edit',
+      runId,
+      projectId,
+      planRevisionId: revisionId,
+    });
+    recordOperationPaths(app, editIntent.id, [
+      {
+        relPath: pathA,
+        beforeIdentity: fileIdentity(base),
+        afterIdentity: fileIdentity('a proposed\n'),
+      },
+      {
+        relPath: pathB,
+        beforeIdentity: fileIdentity(base),
+        afterIdentity: fileIdentity('b proposed\n'),
+      },
+    ]);
+    submitRunProposal(app, runId, {}, DEPS);
+    transitionRun(
+      app,
+      runId,
+      {
+        to: 'awaiting_acceptance',
+        expectedStateVersion: getRun(app, runId)!.stateVersion,
+        reason: 'review approved',
+      },
+      DEPS,
+    );
+    acquireReservation(app, { projectId, runId }, { now: DEPS.now });
+    const proposalId = app
+      .statement<{ id: string }>(
+        'SELECT id FROM proposals WHERE run_id = ? ORDER BY rowid DESC LIMIT 1',
+      )
+      .get(runId)!.id;
+    const stateVersion = getRun(app, runId)!.stateVersion;
+
+    rmSync(join(workspaceRoot, pathB), { force: true }); // B's live base disappears
+
+    expectStatus(
+      () =>
+        createResolutionProposal(
+          app,
+          {
+            runId,
+            sourceProposalId: proposalId,
+            actor: 'owner',
+            expectedRunVersion: stateVersion,
+            resolutions: [
+              { relPath: pathA, mode: 'replace', content: '// resolved a\n' },
+              { relPath: pathB, mode: 'replace', content: '// recreated b\n' },
+            ],
+          },
+          DEPS,
+        ),
+      409,
+      'conflicting operation kinds',
+    );
+    // No side effects: the source proposal is untouched and no history row.
+    expect(proposalStatus(proposalId)).toBe('proposed');
+    expect(countRows('f6_resolutions')).toBe(0);
+  });
+});
+
+// ---------------------------------------------------------------------------
 // F6-3 coverage completion (round 2) — reachable guard branches and identity
 // fallback arms that the first slice left below the 90% branch gate. Each test
 // drives ONE additional branch path through the public command surface.

@@ -222,6 +222,12 @@ export function createResolutionProposal(
       afterIdentity: unknown;
     }> = [];
     const kinds = new Set<ResolutionKind>();
+    // F6-3 review efc9fd61: per-path re-derived OPERATION kind, keyed by
+    // relPath. A resolved path must carry the kind that matches the base it
+    // RECORDS, not the source kind it was proposed with. Populated in the §6
+    // loop (from the recaptured live base) and consumed in §7 to set each
+    // fresh intent's kind.
+    const reDerivedKindByPath = new Map<string, string>();
 
     for (const resolution of input.resolutions) {
       const entry = pathMap.get(resolution.relPath)!;
@@ -350,6 +356,17 @@ export function createResolutionProposal(
       // dedup makes this idempotent when the base preimage is already stored.
       const baseStored =
         liveBytes === null ? null : storeProposedContent(app, liveBytes, contentOptions);
+      // F6-3 review efc9fd61: the operation kind that matches the base this
+      // resolution RECORDS. An absent live base (deleted original) records an
+      // explicit absent before-identity, so the operation is a CREATE; a
+      // present live base (appeared or unchanged original) records a file
+      // before-identity, so the operation is an EDIT. This is the kind §7
+      // adopts for the fresh intent, so the proposal never carries a kind that
+      // contradicts its own recorded base.
+      reDerivedKindByPath.set(
+        resolution.relPath,
+        baseStored === null ? 'file_create' : 'file_edit',
+      );
       kinds.add(resolutionKind);
       pathResults.push({
         relPath: resolution.relPath,
@@ -409,9 +426,12 @@ export function createResolutionProposal(
     // the unresolved paths were carried. The fix emits exactly ONE fresh intent
     // per SOURCE operation, in SOURCE order, carrying ALL of that operation's
     // paths: a resolved path gets its fresh resolution identity, an unresolved
-    // path keeps the source's OWN recorded identity, and every intent keeps the
-    // source operation's OWN kind. Source grouping AND ordering are therefore
-    // preserved while the selected identities are replaced.
+    // path keeps the source's OWN recorded identity, and a carried intent keeps
+    // the source operation's kind UNLESS a resolved path recaptured to a
+    // different kind (F6-3 review efc9fd61 — then the intent adopts the
+    // re-derived kind so it matches the base it records; see §7). Source
+    // grouping AND ordering are therefore preserved while the selected
+    // identities (and, when existence changed, the kind) are corrected.
     const resolvedByPath = new Map(pathRecords.map((record) => [record.relPath, record]));
     const sourceOpsByOp = new Map<string, typeof operations>();
     const sourceOrder: string[] = [];
@@ -429,11 +449,13 @@ export function createResolutionProposal(
       kinds.size === 1 ? (kinds.values().next().value as ResolutionKind) : 'mixed';
 
     // --- 7. Record ONE fresh intent per source operation, in SOURCE order --
-    // Each intent carries the source operation's OWN kind (create stays create,
-    // edit stays edit, delete stays delete, move stays a paired move) and ALL of
-    // the source operation's paths. A path explicitly resolved in §6 gets its
-    // fresh resolution identity; every other path keeps the source's OWN recorded
-    // per-path identity. The record-time presence fence re-verifies any
+    // Each intent carries ALL of the source operation's paths. A carried
+    // (unresolved) intent keeps the source operation's OWN kind (create stays
+    // create, edit stays edit, delete stays delete, move stays a paired move);
+    // a carried intent that resolves a path adopts the RE-DERIVED kind of that
+    // path (F6-3 review efc9fd61) so the kind matches the recorded base. A path
+    // explicitly resolved in §6 gets its fresh resolution identity; every other
+    // path keeps the source's OWN recorded per-path identity. The record-time presence fence re-verifies any
     // contentStore object, so a retained path whose bytes are gone is a typed
     // refusal, not a silent drop. Structural ops (delete/move) can never be
     // resolved (§6 refuses them), so they are always carried with their source
@@ -441,14 +463,42 @@ export function createResolutionProposal(
     const newOperationIds: string[] = [];
     for (const sourceOperationId of sourceOrder) {
       const opPaths = sourceOpsByOp.get(sourceOperationId)!;
-      // The intent kind is the SOURCE operation's OWN kind, already resolved into
-      // pathMap in §4 (the same `SELECT kind FROM operations` lookup, keyed by
-      // relPath). Every path of one source operationId shares that kind, so the
-      // first path's kind is the operation's kind and the lookup cannot miss.
+      // The SOURCE operation's OWN kind, already resolved into pathMap in §4
+      // (the same `SELECT kind FROM operations` lookup, keyed by relPath). Every
+      // path of one source operationId shares that kind, so the first path's kind
+      // is the operation's kind and the lookup cannot miss. This is the kind a
+      // CARRIED (unresolved) intent keeps; a carried intent that resolves a path
+      // adopts the re-derived kind computed below instead.
       const sourceKind = pathMap.get(opPaths[0]!.relPath)!.kind;
       // A source operation is a "resolution" operation when at least one of its
       // paths was explicitly resolved; otherwise it is carried untouched.
       const carriesResolution = opPaths.some((op) => seen.has(op.relPath));
+      // F6-3 review efc9fd61: a carried operation adopts the RE-DERIVED kind of
+      // its resolved path(s) — the kind that matches the base the resolution
+      // records — instead of the source kind. If the resolved paths of ONE
+      // source operation recapture to CONFLICTING kinds (one deleted, one
+      // present), a single operation cannot both create and edit; refuse with
+      // an actionable conflict (typed refusal rolls the whole transaction back,
+      // no side effects) rather than emit a self-contradictory plan.
+      let intentKind = sourceKind;
+      if (carriesResolution) {
+        const resolvedKinds = new Set<string>();
+        for (const op of opPaths) {
+          if (seen.has(op.relPath)) {
+            resolvedKinds.add(reDerivedKindByPath.get(op.relPath)!);
+          }
+        }
+        if (resolvedKinds.size > 1) {
+          throw resolutionRefusedError(
+            `operation ${sourceOperationId} resolves paths whose recaptured live existence implies conflicting operation kinds ` +
+              `(${[...resolvedKinds].sort().join(', ')}): a single operation cannot both create and edit — resolve each path in its own proposal`,
+          );
+        }
+        const only = resolvedKinds.values().next().value;
+        if (only !== undefined) {
+          intentKind = only;
+        }
+      }
       const intentPaths = opPaths.map((op) => {
         if (seen.has(op.relPath)) {
           // Resolved path: the fresh resolution identity recorded in §6.
@@ -464,7 +514,7 @@ export function createResolutionProposal(
       const intent = recordOperationIntent(
         app,
         {
-          kind: sourceKind,
+          kind: intentKind,
           runId: input.runId,
           projectId: source.project_id,
           planRevisionId: source.plan_revision_id ?? undefined,
