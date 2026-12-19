@@ -1358,22 +1358,32 @@ describe('F6-4 startup reconciliation and process ownership', () => {
           });
           const recErr: string[] = [];
           recovery.stderr?.on('data', (chunk: Buffer) => recErr.push(chunk.toString()));
-          const recovered = await waitForMarker(marker, recovery, recErr, 60_000);
-          expect(recovered, `recovery boot (${suffix}) did not complete`).not.toBeNull();
-          if (recovery.exitCode === null && recovery.signalCode === null) {
-            await new Promise<void>((resolve, reject) => {
-              const timer = setTimeout(
-                () =>
-                  reject(
-                    new Error(`recovery boot (${suffix}) did not exit; stderr: ${recErr.join('')}`),
-                  ),
-                15_000,
-              );
-              recovery.once('exit', () => {
-                clearTimeout(timer);
-                resolve();
+          try {
+            const recovered = await waitForMarker(marker, recovery, recErr, 60_000);
+            expect(recovered, `recovery boot (${suffix}) did not complete`).not.toBeNull();
+            if (recovery.exitCode === null && recovery.signalCode === null) {
+              await new Promise<void>((resolve, reject) => {
+                const timer = setTimeout(
+                  () =>
+                    reject(
+                      new Error(
+                        `recovery boot (${suffix}) did not exit; stderr: ${recErr.join('')}`,
+                      ),
+                    ),
+                  15_000,
+                );
+                recovery.once('exit', () => {
+                  clearTimeout(timer);
+                  resolve();
+                });
               });
-            });
+            }
+          } finally {
+            // Never leak a recovery subprocess when a marker wait or
+            // exit check times out.
+            if (recovery.exitCode === null && recovery.signalCode === null) {
+              recovery.kill('SIGKILL');
+            }
           }
         }
 
@@ -1674,7 +1684,10 @@ describe('F6-4 startup reconciliation and process ownership', () => {
           });
         }
       }
-    }, 120_000);
+    }, 240_000);
+    // Overall budget = 3 sequential 60s marker waits + 2×15s exit
+    // checks + 10s owner-kill/exit allowances + margin; the previous
+    // 120s could fire inside an allowed 60s phase wait.
 
     it('production gate refuses stale-revision and policy-mismatched grants after restart', async () => {
       const cardId = (
