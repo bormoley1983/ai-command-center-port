@@ -78,6 +78,8 @@ F6-3 and process reconciliation design may proceed against stable fake contracts
 - Write an operator runbook for installation, startup, credentials reset, capability status, safe resume, held reservations, conflict handling, backups/restores, retention and limitations. Clearly label unrestricted execution and unavailable capabilities; avoid secrets in diagnostics.
 - **Tests:** permission and stale action denial, event reconnect/restart, partial rollback/unknown process display, safe resolution, retention interaction and keyboard/narrow viewport. Verify instructions against actual supported entry points and fault fixtures.
 
+> **Status note (F6-5, 2026-12-19):** read-only recovery surface implemented — `GET /api/v1/recovery` (`src/server/routes/recovery.ts`, `src/server/workspace/recovery-view.ts`) behind the session guard, plus the session-gated, keyboard-accessible `RecoveryPanel` in the board. No mutating recovery actions were added; resume/approval/resolution stay on their guarded endpoints. Operator runbook at [docs/runbooks/operator-recovery.md](../runbooks/operator-recovery.md), verified against `docs/running.md` entry points. Covered by `tests/unit/recovery-view.test.ts`, `tests/integration/f6-5-recovery-routes.test.ts` and `tests/unit/recovery-panel.test.tsx`.
+
 ## F6-6 — M0 acceptance and release handoff
 
 Build a revision-pinned evidence matrix for every M0-01–11 case in the [M0 plan](development-plan.md#acceptance-matrix). In particular:

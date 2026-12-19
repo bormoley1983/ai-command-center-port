@@ -560,6 +560,16 @@ function routeFetch(): (input: unknown, init?: RequestInit) => Promise<Response>
         attempts: [],
       });
     }
+    // F6-5 recovery view: empty so the read-only panel renders its
+    // empty state in these runs-panel tests.
+    if (url.startsWith('/api/v1/recovery')) {
+      return ok({
+        operations: [],
+        heldReservations: 0,
+        pendingApprovals: 0,
+        generatedAt: '2026-12-19T20:00:00.000Z',
+      });
+    }
     if (url.startsWith('/api/v1/events')) {
       const pages = state.eventPages;
       if (pages === undefined || pages.length === 0) {

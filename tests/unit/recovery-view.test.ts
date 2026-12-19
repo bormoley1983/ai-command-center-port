@@ -1,0 +1,144 @@
+/**
+ * F6-5 — recovery view builder (read-only).
+ *
+ * The view must surface in-flight/reconciled operations with per-path
+ * recorded states, held reservations and pending approvals, without
+ * mutating anything and without leaking raw owner evidence.
+ */
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { openDatabase, type AppDatabase } from '../../src/server/db/database.js';
+import { runMigrations } from '../../src/server/db/migrations.js';
+import { allMigrations } from '../../src/server/db/migrations-baseline.js';
+import { buildRecoveryView } from '../../src/server/workspace/recovery-view.js';
+
+let app: AppDatabase;
+let projectId: number;
+let runId: number;
+
+beforeEach(() => {
+  app = openDatabase({ path: ':memory:' });
+  runMigrations(app, allMigrations);
+  projectId = Number(
+    app
+      .statement(
+        "INSERT INTO projects (alias, root_path, git_detected, registered_at, revision) VALUES ('fixture', '/tmp/fixture', 0, '2026-12-06T00:00:00.000Z', 1)",
+      )
+      .run().lastInsertRowid,
+  );
+  const cardId = Number(
+    app
+      .statement(
+        "INSERT INTO cards (project_id, area, title, details, status, revision, created_at, updated_at) VALUES (?, 'default', 'feature', '', 'open', 1, '2026-12-06T00:00:00.000Z', '2026-12-06T00:00:00.000Z')",
+      )
+      .run(projectId).lastInsertRowid,
+  );
+  runId = Number(
+    app
+      .statement(
+        "INSERT INTO runs (card_id, project_id, goal, state, created_at, updated_at) VALUES (?, ?, 'goal', 'running', '2026-12-06T00:00:00.000Z', '2026-12-06T00:00:00.000Z')",
+      )
+      .run(cardId, projectId).lastInsertRowid,
+  );
+});
+
+afterEach(() => {
+  app.close();
+});
+
+function insertOperation(id: string, status: string, reconciliationStatus: string | null): void {
+  app
+    .statement(
+      'INSERT INTO operations (id, kind, run_id, project_id, status, intent_at, owner_evidence, reconciliation_status) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+    )
+    .run(
+      id,
+      'file_apply',
+      runId,
+      projectId,
+      status,
+      '2026-12-06T00:00:00.000Z',
+      'SECRET-EVIDENCE',
+      reconciliationStatus,
+    );
+}
+
+describe('buildRecoveryView', () => {
+  it('returns an empty view for a clean database', () => {
+    expect(buildRecoveryView(app)).toEqual({
+      operations: [],
+      heldReservations: 0,
+      pendingApprovals: 0,
+      generatedAt: expect.any(String),
+    });
+  });
+
+  it('surfaces in-flight operations with per-path states and hides raw owner evidence', () => {
+    insertOperation('op-1', 'started', 'uncertain');
+    app
+      .statement(
+        "INSERT INTO operation_paths (operation_id, rel_path, state) VALUES ('op-1', 'src/a.ts', 'pending'), ('op-1', 'src/b.ts', 'applied')",
+      )
+      .run();
+    const view = buildRecoveryView(app);
+    expect(view.operations).toHaveLength(1);
+    expect(view.operations[0]).toMatchObject({
+      operationId: 'op-1',
+      kind: 'file_apply',
+      runId,
+      projectId,
+      status: 'started',
+      reconciliationStatus: 'uncertain',
+    });
+    expect(view.operations[0]?.paths).toEqual([
+      { relPath: 'src/a.ts', recordedState: 'pending' },
+      { relPath: 'src/b.ts', recordedState: 'applied' },
+    ]);
+    expect(JSON.stringify(view)).not.toContain('SECRET-EVIDENCE');
+  });
+
+  it('includes reconciled terminal operations and excludes plain completed ones', () => {
+    insertOperation('op-done-reconciled', 'completed', 'preimage-verified');
+    insertOperation('op-done-plain', 'completed', null);
+    insertOperation('op-intent', 'intent', null);
+    expect(buildRecoveryView(app).operations.map((o) => o.operationId)).toEqual([
+      'op-done-reconciled',
+      'op-intent',
+    ]);
+  });
+
+  it('counts held reservations and pending approvals, filtered by project', () => {
+    app
+      .statement(
+        "INSERT INTO reservations (project_id, run_id, root_path, state, acquired_at) VALUES (?, ?, '/tmp/fixture', 'held', '2026-12-06T00:00:00.000Z'), (?, ?, '/tmp/fixture', 'released', '2026-12-06T00:00:00.000Z')",
+      )
+      .run(projectId, runId, projectId, runId);
+    app
+      .statement(
+        "INSERT INTO command_approvals (run_id, command_id, status, display_json, requested_at) VALUES (?, 'c1', 'pending', '{}', '2026-12-06T00:00:00.000Z'), (?, 'c2', 'granted', '{}', '2026-12-06T00:00:00.000Z')",
+      )
+      .run(runId, runId);
+    expect(buildRecoveryView(app)).toMatchObject({ heldReservations: 1, pendingApprovals: 1 });
+    expect(buildRecoveryView(app, { projectId: 999 })).toMatchObject({
+      operations: [],
+      heldReservations: 0,
+      pendingApprovals: 0,
+    });
+  });
+
+  it('honours an injected clock for generatedAt', () => {
+    const view = buildRecoveryView(app, { now: () => new Date('2026-12-19T20:00:00.000Z') });
+    expect(view.generatedAt).toBe('2026-12-19T20:00:00.000Z');
+  });
+
+  it('is read-only: repeated calls do not change reconciliation_status or counts', () => {
+    insertOperation('op-1', 'started', null);
+    buildRecoveryView(app);
+    buildRecoveryView(app);
+    const row = app
+      .statement<{ reconciliation_status: string | null }>(
+        "SELECT reconciliation_status FROM operations WHERE id = 'op-1'",
+      )
+      .get();
+    expect(row?.reconciliation_status).toBeNull();
+  });
+});

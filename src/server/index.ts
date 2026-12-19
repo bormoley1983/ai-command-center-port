@@ -16,6 +16,7 @@ import { boardRoutes } from './routes/board.js';
 import { providerRoutes } from './routes/provider.js';
 import { runRoutes } from './routes/runs.js';
 import { metricsRoutes } from './routes/metrics.js';
+import { recoveryRoutes } from './routes/recovery.js';
 import { LoginRateLimiter } from './auth/rate-limit.js';
 import type { SessionDeps } from './auth/sessions.js';
 import { reconcileStaleReservations } from './workspace/reservations.js';
@@ -384,6 +385,12 @@ export async function createServer(options: CreateServerOptions = {}): Promise<F
     // F5-4 metrics API (read-only): the durable-state projections
     // behind the session guard (slice 7).
     await server.register(metricsRoutes, {
+      db: authDb,
+      sessionDeps: options.sessionDeps,
+    });
+    // F6-5 recovery view (read-only): durable recovery status behind
+    // the session guard; recovery actions stay on their guarded routes.
+    await server.register(recoveryRoutes, {
       db: authDb,
       sessionDeps: options.sessionDeps,
     });

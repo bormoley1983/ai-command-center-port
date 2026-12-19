@@ -59,6 +59,7 @@ import {
 import { useEventPolling, type PollingStatus } from './board-polling.js';
 import { RunsPanel } from './RunsPanel.js';
 import { RetentionPanel } from './RetentionPanel.js';
+import { RecoveryPanel } from './RecoveryPanel.js';
 import './styles/board.css';
 
 /** The card lifecycle transitions mirrored from the server
@@ -686,6 +687,10 @@ export function Board(): JSX.Element {
                     inside the session-gated board (access controls preserved;
                     the panel adds no new access path). */}
                 <RetentionPanel projectId={selectedProjectId} />
+                {/* F6-5: read-only recovery status (in-flight operations,
+                    held reservations, pending approvals); actions stay on
+                    their guarded endpoints. */}
+                <RecoveryPanel projectId={selectedProjectId} />
               </>
             )}
 

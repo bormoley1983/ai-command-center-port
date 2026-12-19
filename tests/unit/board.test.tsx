@@ -222,6 +222,16 @@ function routeFetch(): (input: unknown, init?: RequestInit) => Promise<Response>
     // F3.5 runs endpoints: these board tests predate the runs panel, so
     // the panel's loads resolve to an empty list (its "No runs yet"
     // state) — the card screen must keep rendering without runs data.
+    // F6-5 recovery view: empty (no in-flight operations) so the
+    // read-only panel renders its empty state in board tests.
+    if (url.startsWith('/api/v1/recovery')) {
+      return ok({
+        operations: [],
+        heldReservations: 0,
+        pendingApprovals: 0,
+        generatedAt: '2026-12-19T20:00:00.000Z',
+      });
+    }
     if (url.startsWith('/api/v1/runs?')) {
       return ok({ runs: [] });
     }
