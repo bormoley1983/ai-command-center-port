@@ -29,7 +29,15 @@
  */
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { spawn, type ChildProcess } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
@@ -1233,5 +1241,97 @@ describe('F6-4 startup reconciliation and process ownership', () => {
     const joined = op.safeNextSteps.join(' ');
     expect(joined).toContain('PAUSE');
     expect(joined).not.toContain('complete the operation only after operation-level verification');
+  });
+
+  // -------------------------------------------------------------------------
+  // P2 (c5c1d432): REAL multi-process server restart across a gated-child
+  // crash boundary — a separate process owns + persists, crashes (SIGKILL),
+  // and a fresh process reconciles. No same-process registry survives.
+  // -------------------------------------------------------------------------
+  describe('P2 real multi-process restart', () => {
+    it('SIGKILLed server leaves orphan gated child live-unowned and approval binding intact', async () => {
+      const dbPath = join(sandboxRoot, 'crash-restart.sqlite');
+      const readyMarker = join(sandboxRoot, 'ready.json');
+      const server = spawn(
+        process.execPath,
+        [
+          join(process.cwd(), 'node_modules', 'tsx', 'dist', 'cli.mjs'),
+          join(process.cwd(), 'tests', 'fixtures', 'f6-4-restart-child.ts'),
+          dbPath,
+          workspaceRoot,
+          readyMarker,
+        ],
+        { stdio: ['ignore', 'pipe', 'pipe'], cwd: process.cwd() },
+      );
+      try {
+        const deadline = Date.now() + 20_000;
+        let ready: { operationId: string; childPid: number; projectId: number } | null = null;
+        while (Date.now() < deadline && ready === null) {
+          if (existsSync(readyMarker)) {
+            ready = JSON.parse(readFileSync(readyMarker, 'utf8')) as {
+              operationId: string;
+              childPid: number;
+              projectId: number;
+            };
+          } else {
+            await new Promise((resolve) => setTimeout(resolve, 100));
+          }
+        }
+        expect(ready, 'harness child did not write ready marker').not.toBeNull();
+        if (ready === null) {
+          return;
+        }
+        // CRASH: kill the server process only; the detached gated child
+        // survives as an orphan.
+        process.kill(server.pid!, 'SIGKILL');
+        await new Promise((resolve) => server.once('exit', resolve));
+        // Fresh process view: no in-memory ownership handle exists.
+        const fresh = openDatabase({ path: dbPath });
+        try {
+          fresh.exec('PRAGMA foreign_keys = OFF');
+          const result = reconcileStartupOperations(fresh);
+          const op = classificationOf(result, ready.operationId);
+          expect(op.processOwnership).toBe('live-unowned-reused-pid');
+          expect(op.classification).toBe('unverifiable'); // no path rows: ownership alone drives the pause
+          expect(result.pausedOperationIds).toContain(ready.operationId);
+          expect(result.resumableOperationIds).not.toContain(ready.operationId);
+          // Idempotent on a second restart pass — no duplicate, no mutation.
+          const again = reconcileStartupOperations(fresh);
+          expect(again.pausedOperationIds).toEqual(result.pausedOperationIds);
+          expect(again.resumableOperationIds).toEqual(result.resumableOperationIds);
+          // The orphaned gated child was never terminated by reconciliation.
+          expect(() => process.kill(ready!.childPid, 0)).not.toThrow();
+          // Approval binding survives restart untouched: startup neither
+          // grants, expires, nor rebinds it.
+          const approval = fresh
+            .prepare('SELECT status, target_plan_revision, display_json FROM command_approvals')
+            .get() as { status: string; target_plan_revision: number; display_json: string };
+          expect(approval.status).toBe('pending');
+          expect(approval.target_plan_revision).toBe(3);
+          expect(JSON.parse(approval.display_json)).toEqual({
+            commandId: 'cmd-restart-1',
+            payloadDigest: 'digest-abc',
+            policy: 'strict',
+          });
+        } finally {
+          fresh.close();
+        }
+      } finally {
+        // Clean up the fixture's orphaned gated child (test-owned).
+        if (existsSync(readyMarker)) {
+          try {
+            const { childPid } = JSON.parse(readFileSync(readyMarker, 'utf8')) as {
+              childPid: number;
+            };
+            process.kill(childPid, 'SIGKILL');
+          } catch {
+            /* already exited */
+          }
+        }
+        if (server.exitCode === null && server.signalCode === null) {
+          server.kill('SIGKILL');
+        }
+      }
+    });
   });
 });
