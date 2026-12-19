@@ -36,6 +36,7 @@ import {
 } from '../../src/server/auth/credentials.js';
 import { authRoutes } from '../../src/server/routes/auth.js';
 import { recoveryRoutes } from '../../src/server/routes/recovery.js';
+import { reconcileStartupOperations } from '../../src/server/workspace/reconciliation.js';
 import { LoginRateLimiter } from '../../src/server/auth/rate-limit.js';
 import { SESSION_COOKIE_NAME } from '../../src/server/auth/sessions.js';
 import { CSRF_COOKIE_NAME } from '../../src/server/auth/csrf.js';
@@ -170,6 +171,69 @@ describe('GET /api/v1/recovery', () => {
       headers: headersWith(jar),
     });
     expect(emptyRes.statusCode).toBe(400);
+  });
+
+  it('surfaces a paused, unknown-ownership operation after restart reconciliation, idempotently', async () => {
+    // Seed a crashed started operation (no recorded plans => unverifiable
+    // file evidence, unparseable owner evidence => unknown ownership).
+    const projectId = Number(app.statement<{ id: number }>('SELECT id FROM projects').get()!.id);
+    const cardId = Number(
+      app
+        .statement(
+          "INSERT INTO cards (project_id, area, title, details, status, revision, created_at, updated_at) VALUES (?, 'default', 'feature', '', 'open', 1, '2026-12-06T00:00:00.000Z', '2026-12-06T00:00:00.000Z')",
+        )
+        .run(projectId).lastInsertRowid,
+    );
+    const runId = Number(
+      app
+        .statement(
+          "INSERT INTO runs (card_id, project_id, goal, state, created_at, updated_at) VALUES (?, ?, 'goal', 'paused', '2026-12-06T00:00:00.000Z', '2026-12-06T00:00:00.000Z')",
+        )
+        .run(cardId, projectId).lastInsertRowid,
+    );
+    app
+      .statement(
+        'INSERT INTO operations (id, kind, run_id, project_id, status, intent_at, owner_evidence, reconciliation_status) VALUES (?, ?, ?, ?, ?, ?, ?, NULL)',
+      )
+      .run(
+        'op-crashed',
+        'command',
+        runId,
+        projectId,
+        'started',
+        '2026-12-06T00:00:00.000Z',
+        'opaque',
+      );
+    // Startup reconciliation (restart): records the classification.
+    const first = reconcileStartupOperations(app);
+    expect(first.pausedOperationIds).toContain('op-crashed');
+    await makeAccount();
+    const server = await buildServer();
+    const jar = await signIn(server);
+    const res = await server.inject({
+      method: 'GET',
+      url: `/api/v1/recovery?projectId=${projectId}`,
+      headers: headersWith(jar),
+    });
+    expect(res.statusCode).toBe(200);
+    const op = res.json().operations[0];
+    expect(op).toMatchObject({
+      operationId: 'op-crashed',
+      disposition: 'paused',
+      processOwnership: 'unknown',
+      hasUnresolvedEvidence: false,
+    });
+    expect(op.classification).toBe('unverifiable');
+    expect(op.safeNextSteps.length).toBeGreaterThan(0);
+    // A second restart re-records the same classification (idempotent).
+    const second = reconcileStartupOperations(app);
+    expect(second.operations[0]?.classification).toBe('unverifiable');
+    const res2 = await server.inject({
+      method: 'GET',
+      url: `/api/v1/recovery?projectId=${projectId}`,
+      headers: headersWith(jar),
+    });
+    expect(res2.json().operations[0].classification).toBe('unverifiable');
   });
 
   it('rejects a non-numeric projectId with 400', async () => {

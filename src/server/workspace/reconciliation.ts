@@ -550,7 +550,7 @@ export function classifyPath(
 // Operation classification
 // ---------------------------------------------------------------------------
 
-function classifyOperation(
+export function classifyOperation(
   status: OperationStatus,
   paths: PathReconciliation[],
 ): OperationClassification {
@@ -576,7 +576,7 @@ function classifyOperation(
   return 'partial-application';
 }
 
-function safeNextStepsFor(
+export function safeNextStepsFor(
   classification: OperationClassification,
   ownership: ProcessOwnershipClassification,
   paused = false,
@@ -652,7 +652,7 @@ function safeNextStepsFor(
   return steps;
 }
 
-const PAUSING_CLASSIFICATIONS: readonly OperationClassification[] = [
+export const PAUSING_CLASSIFICATIONS: readonly OperationClassification[] = [
   'partial-application',
   'uncertain',
   'unverifiable',

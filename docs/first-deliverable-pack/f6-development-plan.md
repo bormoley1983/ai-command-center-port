@@ -79,6 +79,8 @@ F6-3 and process reconciliation design may proceed against stable fake contracts
 - **Tests:** permission and stale action denial, event reconnect/restart, partial rollback/unknown process display, safe resolution, retention interaction and keyboard/narrow viewport. Verify instructions against actual supported entry points and fault fixtures.
 
 > **Status note (F6-5, 2026-12-19):** read-only recovery surface implemented — `GET /api/v1/recovery` (`src/server/routes/recovery.ts`, `src/server/workspace/recovery-view.ts`) behind the session guard, plus the session-gated, keyboard-accessible `RecoveryPanel` in the board. No mutating recovery actions were added; resume/approval/resolution stay on their guarded endpoints. Operator runbook at [docs/runbooks/operator-recovery.md](../runbooks/operator-recovery.md), verified against `docs/running.md` entry points. Covered by `tests/unit/recovery-view.test.ts`, `tests/integration/f6-5-recovery-routes.test.ts` and `tests/unit/recovery-panel.test.tsx`.
+>
+> **Remediation note (attempt 2):** the view now re-derives per-path classifications, operation classification, sanitized ownership, pause/resume disposition and safe next steps read-only (reusing the startup-reconciliation classifiers), and surfaces failed/reconciled operations with unresolved evidence; the panel uses latest-request semantics and refreshes on event batches/reconnects; the runbook documents verified resume semantics by outcome (generic resume only moves a paused run to its recorded resume state and does not resolve/replay paused operations — no supported resolution path exists for partial/uncertain/unverifiable operations in this build).
 
 ## F6-6 — M0 acceptance and release handoff
 

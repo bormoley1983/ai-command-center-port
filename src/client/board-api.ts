@@ -331,6 +331,8 @@ export interface CleanupIntentRecord {
 export interface RecoveryPathRecord {
   relPath: string;
   recordedState: string;
+  classification: 'confirmed-preimage' | 'confirmed-postimage' | 'uncertain';
+  evidence: string;
 }
 
 export interface RecoveryOperationRecord {
@@ -340,6 +342,12 @@ export interface RecoveryOperationRecord {
   projectId: number;
   status: string;
   reconciliationStatus: string | null;
+  classification: string;
+  disposition: 'paused' | 'resumable' | 'applied-verify';
+  processOwnership: 'absent' | 'live-owned' | 'live-unowned-reused-pid' | 'unknown';
+  safeNextSteps: string[];
+  blocksConflictingWork: boolean;
+  hasUnresolvedEvidence: boolean;
   paths: RecoveryPathRecord[];
 }
 

@@ -67,14 +67,35 @@ data is available at `GET /api/v1/recovery[?projectId=<number>]`
 
 **Supported recovery paths**
 
-- _Resumable (intent-only / preimage-verified):_ resume through the
-  normal run resume action; the operation replays once, idempotently.
-- _Paused (partial / uncertain / unverifiable, or unsafe process
-  ownership):_ do not replay file, model, command or external effects.
-  Inspect the per-path evidence in the Recovery status panel, resolve
-  the underlying conflict (below), then resume through the guarded
-  action. Repeated restarts are idempotent — restarting again will not
-  duplicate effects.
+Verified against `src/server/routes/runs.ts` (generic resume) and
+`src/server/workspace/reconciliation.ts` (startup). Be precise about
+what each action does:
+
+- _Resumable (intent-only / preimage-verified, no unsafe ownership):_
+  the generic Run Resume endpoint moves a **paused run** to its
+  recorded resume state — it does not itself re-apply the operation.
+  After the run is resumed, the normal plan flow re-executes the
+  operation; the apply engine is idempotent, so effects are not
+  duplicated. If the run is not paused, Run Resume is refused — use
+  the normal plan flow, not a force action.
+- _Paused (partial-application / uncertain / unverifiable, or unsafe
+  process ownership such as `live-unowned-reused-pid` / `unknown` for
+  child-capable operations):_ **no supported resolution path exists in
+  this build.** Startup reconciliation only _records_ the
+  classification and pauses; it does not repair, roll back or replay.
+  The generic Run Resume does not resolve the operation either (and
+  the cycle-cap pause exits only through its digest-bound decision).
+  Do not replay file, model, command or external effects, do not
+  terminate by raw PID, and do not edit state directly. Inspect the
+  per-path classifications and evidence in the Recovery status panel
+  and leave the reservation and evidence held; recovery means raising
+  a fresh immutable proposal through the normal flow (below), not
+  resuming this operation. Repeated restarts are idempotent — they
+  re-record the same classification and duplicate nothing.
+- _Applied (postimage-verified):_ the paths are fully applied. Do not
+  re-apply. A known file state alone does not establish completion:
+  complete the operation only after operation-level verification, then
+  the reservation can be released by the normal terminal path.
 - _Pending approvals:_ approvals stay bound to their exact payload,
   policy and plan revision across restarts. A later exact-payload
   denial invalidates the grant; a new frozen revision supersedes the

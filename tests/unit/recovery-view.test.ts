@@ -5,6 +5,10 @@
  * recorded states, held reservations and pending approvals, without
  * mutating anything and without leaking raw owner evidence.
  */
+import { createHash } from 'node:crypto';
+import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { openDatabase, type AppDatabase } from '../../src/server/db/database.js';
 import { runMigrations } from '../../src/server/db/migrations.js';
@@ -89,10 +93,20 @@ describe('buildRecoveryView', () => {
       status: 'started',
       reconciliationStatus: 'uncertain',
     });
-    expect(view.operations[0]?.paths).toEqual([
-      { relPath: 'src/a.ts', recordedState: 'pending' },
-      { relPath: 'src/b.ts', recordedState: 'applied' },
-    ]);
+    expect(view.operations[0]?.paths.map((p) => p.relPath)).toEqual(['src/a.ts', 'src/b.ts']);
+    expect(view.operations[0]?.paths.map((p) => p.recordedState)).toEqual(['pending', 'applied']);
+    expect(view.operations[0]).toMatchObject({
+      classification: 'uncertain',
+      disposition: 'paused',
+      processOwnership: 'unknown',
+      blocksConflictingWork: true,
+    });
+    expect(view.operations[0]?.safeNextSteps.length).toBeGreaterThan(0);
+    expect(
+      view.operations[0]?.paths.every(
+        (p) => p.classification !== undefined && p.evidence.length > 0,
+      ),
+    ).toBe(true);
     expect(JSON.stringify(view)).not.toContain('SECRET-EVIDENCE');
   });
 
@@ -104,6 +118,83 @@ describe('buildRecoveryView', () => {
       'op-done-reconciled',
       'op-intent',
     ]);
+  });
+
+  it('surfaces failed operations with unresolved path evidence but not fully verified ones', () => {
+    insertOperation('op-failed-unresolved', 'failed', null);
+    app
+      .statement(
+        "INSERT INTO operation_paths (operation_id, rel_path, state) VALUES ('op-failed-unresolved', 'src/a.ts', 'pending')",
+      )
+      .run();
+    insertOperation('op-failed-verified', 'failed', null);
+    app
+      .statement(
+        "INSERT INTO operation_paths (operation_id, rel_path, state) VALUES ('op-failed-verified', 'src/a.ts', 'completed')",
+      )
+      .run();
+    insertOperation('op-reconciled-unresolved', 'reconciled', null);
+    app
+      .statement(
+        "INSERT INTO operation_paths (operation_id, rel_path, state) VALUES ('op-reconciled-unresolved', 'src/a.ts', 'uncertain')",
+      )
+      .run();
+    const ids = buildRecoveryView(app).operations.map((o) => o.operationId);
+    expect(ids).toContain('op-failed-unresolved');
+    expect(ids).not.toContain('op-failed-verified');
+    expect(ids).toContain('op-reconciled-unresolved');
+  });
+
+  it('marks paths uncertain when the identity read fails (oversized file)', () => {
+    const rootDir = fileURLToPath(new URL('./recovery-view-root-fixture', import.meta.url));
+    mkdirSync(rootDir, { recursive: true });
+    const bigFile = join(rootDir, 'src/a.ts');
+    mkdirSync(join(rootDir, 'src'), { recursive: true });
+    writeFileSync(bigFile, Buffer.alloc(8 * 1024 * 1024 + 1));
+    app.statement('UPDATE projects SET root_path = ? WHERE id = ?').run(rootDir, projectId);
+    try {
+      insertOperation('op-no-root', 'started', null);
+      app
+        .statement(
+          "INSERT INTO operation_paths (operation_id, rel_path, state) VALUES ('op-no-root', 'src/a.ts', 'pending')",
+        )
+        .run();
+      const op = buildRecoveryView(app).operations.find((o) => o.operationId === 'op-no-root');
+      expect(op?.paths).toEqual([
+        {
+          relPath: 'src/a.ts',
+          recordedState: 'pending',
+          classification: 'uncertain',
+          evidence: 'identity read failed; state unverifiable',
+        },
+      ]);
+      expect(op?.classification).toBe('uncertain');
+      expect(op?.disposition).toBe('paused');
+    } finally {
+      rmSync(rootDir, { recursive: true, force: true });
+    }
+  });
+
+  it('classifies a path confirmed-preimage when live content matches the recorded preimage', () => {
+    const rootDir = fileURLToPath(new URL('./recovery-view-preimage-fixture', import.meta.url));
+    mkdirSync(join(rootDir, 'src'), { recursive: true });
+    writeFileSync(join(rootDir, 'src/a.ts'), 'hello');
+    app.statement('UPDATE projects SET root_path = ? WHERE id = ?').run(rootDir, projectId);
+    try {
+      insertOperation('op-preimage', 'started', null);
+      const preimageDigest = createHash('sha256').update('hello').digest('hex');
+      app
+        .statement(
+          "INSERT INTO operation_paths (operation_id, rel_path, state, preimage_digest) VALUES ('op-preimage', 'src/a.ts', 'pending', ?)",
+        )
+        .run(preimageDigest);
+      const op = buildRecoveryView(app).operations.find((o) => o.operationId === 'op-preimage');
+      expect(op?.paths[0]?.classification).toBe('confirmed-preimage');
+      expect(op?.classification).toBe('preimage-verified');
+      expect(op?.disposition).toBe('resumable');
+    } finally {
+      rmSync(rootDir, { recursive: true, force: true });
+    }
   });
 
   it('counts held reservations and pending approvals, filtered by project', () => {

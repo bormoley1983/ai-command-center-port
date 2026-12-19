@@ -124,6 +124,9 @@ export function Board(): JSX.Element {
   const [detail, setDetail] = useState<ProjectDetail | null>(null);
   const [cards, setCards] = useState<CardWithLatest[] | null>(null);
   const [view, setView] = useState<View>({ name: 'board' });
+  // Bumped on every event batch and on reconnect so the read-only
+  // RecoveryPanel re-fetches evidence that may have changed.
+  const [recoveryRefresh, setRecoveryRefresh] = useState(0);
   const [cardDetail, setCardDetail] = useState<{
     card: CardRecord;
     attempts: AttemptRecord[];
@@ -306,6 +309,7 @@ export function Board(): JSX.Element {
         });
       }
       await refreshCurrentViewStrict();
+      setRecoveryRefresh((current) => current + 1);
     },
     [refreshCurrentViewStrict],
   );
@@ -321,6 +325,7 @@ export function Board(): JSX.Element {
     (status: PollingStatus): void => {
       if (status === 'connected' && pollingStatusRef.current === 'disconnected') {
         void loadProjects();
+        setRecoveryRefresh((current) => current + 1);
       }
       pollingStatusRef.current = status;
       setPollingStatus(status);
@@ -690,7 +695,7 @@ export function Board(): JSX.Element {
                 {/* F6-5: read-only recovery status (in-flight operations,
                     held reservations, pending approvals); actions stay on
                     their guarded endpoints. */}
-                <RecoveryPanel projectId={selectedProjectId} />
+                <RecoveryPanel projectId={selectedProjectId} refreshSignal={recoveryRefresh} />
               </>
             )}
 
