@@ -986,34 +986,30 @@ describe('F6-4 startup reconciliation and process ownership', () => {
   describe('readLiveIdentity', () => {
     it('reads a regular file with its digest and size', () => {
       writeWorkspace('f.txt', 'hello');
-      const id = readLiveIdentity(join(workspaceRoot, 'f.txt'));
+      const id = readLiveIdentity(workspaceRoot, 'f.txt');
       expect(id.kind).toBe('file');
       expect(id.digest).toBe(sha256('hello'));
       expect(id.size).toBe(5);
     });
 
     it('reports an absent path', () => {
-      const id = readLiveIdentity(join(workspaceRoot, 'nope.txt'));
+      const id = readLiveIdentity(workspaceRoot, 'nope.txt');
       expect(id.kind).toBe('absent');
     });
 
-    it('reports a directory', () => {
+    it('refuses a directory (fail closed via the path guard)', () => {
       mkdirSync(join(workspaceRoot, 'dir'), { recursive: true });
-      const id = readLiveIdentity(join(workspaceRoot, 'dir'));
-      expect(id.kind).toBe('directory');
+      expect(() => readLiveIdentity(workspaceRoot, 'dir')).toThrow(/refused/);
     });
 
-    it('reports a symbolic link with its target (never followed)', () => {
+    it('refuses a symbolic link (never followed)', () => {
       writeWorkspace('real.txt', 'x');
       const linkPath = join(workspaceRoot, 'link.txt');
       const allowed = plantSymlink('real.txt', linkPath);
       if (!allowed) {
-        // Windows without symlink privilege: recorded skip, NOT a pass
-        // (the plantSymlink platform contract; matches f6-primitives).
         return;
       }
-      const id = readLiveIdentity(linkPath);
-      expect(id.kind).toBe('link');
+      expect(() => readLiveIdentity(workspaceRoot, 'link.txt')).toThrow(/refused/);
     });
 
     it('a read failure during reconciliation is conservative uncertainty (not a crash)', () => {
@@ -1075,6 +1071,119 @@ describe('F6-4 startup reconciliation and process ownership', () => {
       // The divergent file is untouched (no replay, no overwrite).
       expect(readFileSync(join(workspaceRoot, 'a.txt'), 'utf8')).toBe(before);
       expect(classificationOf(reconcile(), opId).classification).toBe('uncertain');
+    });
+  });
+
+  // -------------------------------------------------------------------------
+  // F6-4 review 50a13de5 remediation
+  // -------------------------------------------------------------------------
+  describe('remediation 50a13de5', () => {
+    it('contradictory observed applied digest defeats intended-only postimage', () => {
+      const plan = mkPlan({
+        beforeIdentity: identityJson('PRE'),
+        afterIdentity: identityJson('POST'),
+        expectedPostimageDigest: sha256('POST'),
+        appliedDigest: sha256('OTHER'),
+      });
+      expect(classifyPath(plan, fileIdentity('POST')).classification).toBe('uncertain');
+      expect(classifyPath(plan, fileIdentity('OTHER')).classification).toBe('confirmed-postimage');
+    });
+
+    it('observed preimage digest takes precedence over intended before_identity', () => {
+      const plan = mkPlan({
+        beforeIdentity: identityJson('PRE'),
+        afterIdentity: identityJson('POST'),
+        preimageDigest: sha256('OBSERVED'),
+      });
+      expect(classifyPath(plan, fileIdentity('PRE')).classification).toBe('uncertain');
+      expect(classifyPath(plan, fileIdentity('OBSERVED')).classification).toBe(
+        'confirmed-preimage',
+      );
+    });
+
+    it('executable-mode drift makes a digest match uncertain', () => {
+      const plan = mkPlan({
+        beforeIdentity: identityJson('PRE'),
+        afterIdentity: identityJson('POST'),
+        preimageMode: 0o644,
+        appliedMode: 0o755,
+      });
+      const cur = fileIdentity('POST');
+      expect(classifyPath(plan, { ...cur, executable: true }).classification).toBe(
+        'confirmed-postimage',
+      );
+      expect(classifyPath(plan, { ...cur, executable: false }).classification).toBe('uncertain');
+    });
+
+    it('handle with mismatched serviceInstance is not live-owned', () => {
+      const child = spawnBenign();
+      const opId = seedOperation('started', childEvidence(child.pid ?? -1));
+      registerOwnership(opId, child, 'svc-other', '2026-01-01T00:00:00.000Z');
+      expect(classifyProcessOwnership(app, opId)).toBe('unknown');
+    });
+
+    it('recovery_required ownership is probed, not skipped', () => {
+      const opId = seedOperation('recovery_required', childEvidence(999999));
+      expect(classifyProcessOwnership(app, opId, { probeOwnership: () => 'absent' })).toBe(
+        'absent',
+      );
+    });
+
+    it('child-capable unknown ownership pauses; file_apply unknown does not', () => {
+      const cmdOp = seedOperation('started', childEvidence(424242));
+      app.prepare("UPDATE operations SET kind='command' WHERE id=?").run(cmdOp);
+      const fileOp = seedOperation('started', null);
+      writeWorkspace('a.txt', 'PRE');
+      seedPath(fileOp, 'a.txt', identityJson('PRE'), identityJson('POST'));
+      seedDigests(fileOp, 'a.txt', { preimage: sha256('PRE'), expectedPost: sha256('POST') });
+      const result = reconcile({ probeOwnership: () => 'indeterminate' });
+      expect(result.pausedOperationIds).toContain(cmdOp);
+      expect(result.resumableOperationIds).toContain(fileOp);
+    });
+
+    it('real restart: file-backed DB reopen loses handle -> live-unowned, no termination', () => {
+      const dbPath = join(sandboxRoot, 'restart.sqlite');
+      const db1 = openDatabase({ path: dbPath });
+      runMigrations(db1, allMigrations);
+      db1.exec('PRAGMA foreign_keys = OFF');
+      const proj = db1
+        .prepare(
+          `INSERT INTO projects (alias, root_path, git_detected, registered_at, revision)
+           VALUES ('p', ?, 0, '2026-01-01T00:00:00.000Z', 1)`,
+        )
+        .run(workspaceRoot);
+      const pid = (proj as unknown as { lastInsertRowid: number }).lastInsertRowid;
+      const child = spawnBenign();
+      const opId = randomUUID();
+      db1
+        .prepare(
+          `INSERT INTO operations (id, kind, run_id, project_id, status, intent_at, owner_evidence)
+           VALUES (?, 'command', 1, ?, 'started', '2026-01-01T00:00:00.000Z', ?)`,
+        )
+        .run(opId, pid, childEvidence(child.pid ?? -1));
+      registerOwnership(opId, child, 'svc-1', '2026-01-01T00:00:00.000Z');
+      db1.close();
+      // Restart: fresh DB handle, ownership registry cleared (new process).
+      clearOwnershipRegistry();
+      const db2 = openDatabase({ path: dbPath });
+      db2.exec('PRAGMA foreign_keys = OFF');
+      const result = reconcileStartupOperations(db2);
+      expect(classificationOf(result, opId).processOwnership).toBe('live-unowned-reused-pid');
+      expect(result.pausedOperationIds).toContain(opId);
+      expect(result.resumableOperationIds).not.toContain(opId);
+      expect(child.exitCode).toBeNull();
+      db2.close();
+    });
+
+    it('pending approvals survive reconciliation unchanged (no expiry/grant by startup)', () => {
+      seedPendingApproval();
+      const before = app.prepare('SELECT status FROM command_approvals').get() as {
+        status: string;
+      };
+      reconcile();
+      const after = app.prepare('SELECT status FROM command_approvals').get() as { status: string };
+      expect(after.status).toBe(before.status);
+      expect(reconcile().pendingApprovals).toBe(1);
     });
   });
 });

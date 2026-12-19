@@ -37,9 +37,8 @@
  * reservation owners were already reconciled by reconcileStaleReservations
  * (F4.1) before this runs.
  */
-import { createHash } from 'node:crypto';
-import { lstatSync, readFileSync, readlinkSync } from 'node:fs';
-import { join } from 'node:path';
+import { createPathGuard } from './path-guard.js';
+import { captureLiveFile } from './safe-read.js';
 
 import type { AppDatabase } from '../db/database.js';
 import { withWriteTransaction } from '../db/transaction.js';
@@ -142,10 +141,11 @@ export interface StartupReconciliationDeps {
    */
   resolveProjectRoot?: (projectId: number) => string | undefined;
   /**
-   * Read the live identity of an absolute path. Default: lstat +
-   * bounded whole-file digest. Injected in tests to avoid real I/O.
+   * Read the live identity of `relPath` under `rootPath` through the
+   * guarded, verified-handle capture primitive. Default: path guard +
+   * captureLiveFile. Injected in tests to avoid real I/O.
    */
-  readCurrentIdentity?: (absPath: string) => FileIdentity;
+  readCurrentIdentity?: (rootPath: string, relPath: string) => FileIdentity;
 }
 
 // ---------------------------------------------------------------------------
@@ -233,7 +233,10 @@ export function parseChildIdentity(ownerEvidence: string | null): ChildIdentity 
 /**
  * Classify the recorded child-process ownership of an operation.
  *
- * - status !== 'started'        -> 'unknown' (not a launched operation).
+ * - status 'intent'              -> 'unknown' (not a launched operation).
+ * - status 'started' / 'recovery_required' with a recorded child identity
+ *   is probed/verified like a started operation (ownership is never
+ *   skipped for recovery_required).
  * - missing/malformed child pid -> 'unknown'.
  * - in-memory handle present AND handle.pid === recorded pid
  *                               -> 'live-owned' (the handle is the
@@ -254,7 +257,12 @@ export function classifyProcessOwnership(
   deps: StartupReconciliationDeps = {},
 ): ProcessOwnershipClassification {
   const operation = getOperation(app, operationId);
-  if (operation.status !== 'started') {
+  if (operation.status === 'intent') {
+    return 'unknown';
+  }
+  // 'started' and 'recovery_required' both carry a recorded child that
+  // must be verified before any termination or resume decision.
+  if (operation.status !== 'started' && operation.status !== 'recovery_required') {
     return 'unknown';
   }
   const child = parseChildIdentity(operation.ownerEvidence);
@@ -263,7 +271,9 @@ export function classifyProcessOwnership(
   }
   const handle = getOwnership(operationId);
   if (handle !== undefined) {
-    return handle.pid === child.pid ? 'live-owned' : 'unknown';
+    const instanceMatches =
+      child.serviceInstance === null || handle.serviceInstance === child.serviceInstance;
+    return handle.pid === child.pid && instanceMatches ? 'live-owned' : 'unknown';
   }
   const probe = deps.probeOwnership ?? probeProcessOwnership;
   switch (probe(child.pid)) {
@@ -282,51 +292,42 @@ export function classifyProcessOwnership(
 // Live identity reading
 // ---------------------------------------------------------------------------
 
-/** Bounded whole-file digest cap (mirrors apply.ts MAX_TARGET_BYTES). */
-export const MAX_IDENTITY_BYTES = 256 * 1024 * 1024;
+/** Pre-read size bound for live identity reads (guarded capture). */
+export const MAX_IDENTITY_BYTES = 8 * 1024 * 1024;
 
 /**
- * The default live-identity reader: lstat, then a bounded whole-file
- * digest for regular files. Throws when the file exceeds the cap (the
- * path classifier turns any read failure into `uncertain`).
+ * Default live-identity reader: workspace path guard + verified-handle
+ * bounded capture (captureLiveFile). Never follows symlinks, refuses
+ * escapes/special files, enforces the pre-read bound through the fd and
+ * verifies dev/ino against the guard-resolved facts. Every unsafe,
+ * oversized, swapped or unreadable outcome THROWS; the caller turns any
+ * read failure into `uncertain` (fail closed).
  */
-export function readLiveIdentity(absPath: string): FileIdentity {
-  let stats;
-  try {
-    stats = lstatSync(absPath);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+export function readLiveIdentity(rootPath: string, relPath: string): FileIdentity {
+  const capture = captureLiveFile(createPathGuard(rootPath), relPath, {
+    maxBytes: MAX_IDENTITY_BYTES,
+  });
+  switch (capture.status) {
+    case 'ok':
+      return {
+        kind: 'file',
+        digest: capture.digest,
+        size: capture.size,
+        executable: capture.executable,
+      };
+    case 'absent':
       return { kind: 'absent' };
-    }
-    throw error;
-  }
-  if (stats.isSymbolicLink()) {
-    let target: string | undefined;
-    try {
-      target = readlinkSync(absPath);
-    } catch {
-      target = undefined;
-    }
-    return { kind: 'link', target };
-  }
-  if (stats.isDirectory()) {
-    return { kind: 'directory' };
-  }
-  if (stats.isFile()) {
-    if (stats.size > MAX_IDENTITY_BYTES) {
+    case 'refused':
+      throw new Error(`live identity read refused: ${capture.reason}`);
+    case 'too-large':
       throw new Error(
-        `bounded identity read refused: ${absPath} exceeds ${MAX_IDENTITY_BYTES} bytes`,
+        `bounded identity read refused: ${relPath} is ${capture.size} bytes, exceeds ${MAX_IDENTITY_BYTES}`,
       );
-    }
-    const digest = createHash('sha256').update(readFileSync(absPath)).digest('hex');
-    return {
-      kind: 'file',
-      digest,
-      size: stats.size,
-      executable: (stats.mode & 0o111) !== 0,
-    };
+    case 'identity-race':
+      throw new Error(`live identity read failed: identity race on ${relPath}`);
+    case 'uncapturable':
+      throw new Error(`live identity read failed: ${capture.reason}`);
   }
-  return { kind: 'other' };
 }
 
 // ---------------------------------------------------------------------------
@@ -339,9 +340,32 @@ interface IdentityEvidence {
   preImageAbsent: boolean;
   postImageAbsent: boolean;
   hasAnyEvidence: boolean;
+  /** Observed checkpoint mode bits (preimage/applied), when recorded. */
+  preImageMode: number | null;
+  postImageMode: number | null;
+  /** Intended mode bits (expected_mode / identity executable flags). */
+  expectedMode: number | null;
+  preImageExecutable: boolean | undefined;
+  postImageExecutable: boolean | undefined;
 }
 
-/** Parse a journaled identity document, keeping only kind + digest. */
+/** Extract the executable bit from recorded mode bits, if any. */
+function executableFromMode(mode: number | null): boolean | undefined {
+  return mode === null ? undefined : (mode & 0o111) !== 0;
+}
+
+/**
+ * Gather the pre/post image evidence for one path. OBSERVED checkpoint
+ * facts take precedence over intended identities: when `preimage_digest`
+ * is recorded the preimage set contains ONLY that observed digest (the
+ * intended before_identity digest is not a substitute); likewise
+ * `applied_digest` / `applied_identity` alone define the postimage set
+ * when present, so intended-only bytes can never confirm a postimage
+ * against a contradictory observed checkpoint. Mode/identity evidence
+ * (preimage_mode, applied_mode, expected_mode, executable flags) is
+ * retained for drift detection in classifyPath.
+ */
+/** Parse a journaled identity document, keeping kind + digest + executable. */
 function parseIdentity(raw: string | null): FileIdentity | null {
   if (raw === null || raw === '') {
     return null;
@@ -362,19 +386,14 @@ function parseIdentity(raw: string | null): FileIdentity | null {
   }
   const digest = typeof record.digest === 'string' ? record.digest : undefined;
   const size = typeof record.size === 'number' ? record.size : undefined;
-  return { kind: kind as FileIdentity['kind'], digest, size };
+  const executable = typeof record.executable === 'boolean' ? record.executable : undefined;
+  return { kind: kind as FileIdentity['kind'], digest, size, executable };
 }
 
-/**
- * Gather the pre/post image evidence for one path. Observed checkpoint
- * facts (preimage_digest / applied_digest) take precedence, then the
- * intended identities recorded at intent time (before_identity /
- * after_identity), then the expected postimage digest. Absence markers
- * (kind 'absent') are honoured for create/delete operations.
- */
 function gatherEvidence(plan: OperationPlanRecord): IdentityEvidence {
   const before = parseIdentity(plan.beforeIdentity);
   const after = parseIdentity(plan.afterIdentity);
+  const applied = parseIdentity(plan.appliedIdentity);
   const preImageDigests: string[] = [];
   const postImageDigests: string[] = [];
   if (plan.preimageDigest !== null && plan.preimageDigest !== '') {
@@ -384,13 +403,20 @@ function gatherEvidence(plan: OperationPlanRecord): IdentityEvidence {
   }
   if (plan.appliedDigest !== null && plan.appliedDigest !== '') {
     postImageDigests.push(plan.appliedDigest);
+  } else if (applied?.digest !== undefined) {
+    postImageDigests.push(applied.digest);
+  } else {
+    if (plan.expectedPostimageDigest !== null && plan.expectedPostimageDigest !== '') {
+      postImageDigests.push(plan.expectedPostimageDigest);
+    }
+    if (after?.digest !== undefined) {
+      postImageDigests.push(after.digest);
+    }
   }
-  if (plan.expectedPostimageDigest !== null && plan.expectedPostimageDigest !== '') {
-    postImageDigests.push(plan.expectedPostimageDigest);
-  }
-  if (after?.digest !== undefined) {
-    postImageDigests.push(after.digest);
-  }
+  const preImageExecutable =
+    executableFromMode(plan.preimageMode) ?? before?.executable ?? undefined;
+  const postImageExecutable =
+    executableFromMode(plan.appliedMode) ?? applied?.executable ?? undefined;
   return {
     preImageDigests,
     postImageDigests,
@@ -401,6 +427,11 @@ function gatherEvidence(plan: OperationPlanRecord): IdentityEvidence {
       postImageDigests.length > 0 ||
       before?.kind === 'absent' ||
       after?.kind === 'absent',
+    preImageMode: plan.preimageMode,
+    postImageMode: plan.appliedMode,
+    expectedMode: plan.expectedMode,
+    preImageExecutable,
+    postImageExecutable,
   };
 }
 
@@ -460,13 +491,29 @@ export function classifyPath(
   const matchesPost = evidence.postImageDigests.includes(currentDigest);
   const matchesPre = evidence.preImageDigests.includes(currentDigest);
 
+  // Mode/executable drift: a digest match with a contradictory recorded
+  // mode is NOT confirmation — checkpoint mode evidence is retained and
+  // a mismatch is uncertain (never confirmed-pre/postimage).
+  const modeDrift = (expected: boolean | undefined): string | null =>
+    current.executable !== undefined && expected !== undefined && current.executable !== expected
+      ? `current executable bit (${current.executable}) contradicts recorded evidence (${expected})`
+      : null;
+
   if (matchesPost && !matchesPre) {
+    const drift = modeDrift(evidence.postImageExecutable);
+    if (drift !== null) {
+      return { classification: 'uncertain', evidence: drift };
+    }
     return {
       classification: 'confirmed-postimage',
       evidence: `current digest matches the recorded postimage (applied and verified)`,
     };
   }
   if (matchesPre && !matchesPost) {
+    const drift = modeDrift(evidence.preImageExecutable);
+    if (drift !== null) {
+      return { classification: 'uncertain', evidence: drift };
+    }
     return {
       classification: 'confirmed-preimage',
       evidence: `current digest matches the recorded preimage (never applied)`,
@@ -475,6 +522,10 @@ export function classifyPath(
   if (matchesPre && matchesPost) {
     // Preimage digest === postimage digest: the path is a no-op (the
     // intended postimage equals the original). Safe — treat as preimage.
+    const drift = modeDrift(evidence.preImageExecutable);
+    if (drift !== null) {
+      return { classification: 'uncertain', evidence: drift };
+    }
     return {
       classification: 'confirmed-preimage',
       evidence: 'preimage digest equals postimage digest (no-op); safe preimage state',
@@ -651,8 +702,10 @@ export function reconcileStartupOperations(
     for (const plan of plans) {
       let current: FileIdentity;
       try {
-        current =
-          rootPath === undefined ? { kind: 'other' } : readIdentity(join(rootPath, plan.relPath));
+        if (rootPath === undefined) {
+          throw new Error(`project root unresolved for project ${row.project_id}`);
+        }
+        current = readIdentity(rootPath, plan.relPath);
       } catch (error) {
         // Any read failure (oversized, I/O) is conservative uncertainty.
         current = { kind: 'other' };
@@ -677,14 +730,18 @@ export function reconcileStartupOperations(
     const ownership = classifyProcessOwnership(app, row.id, deps);
     const reconciliationStatus = classification;
     const safeNextSteps = safeNextStepsFor(classification, ownership);
-    // Ownership pauses ONLY the dangerous case: a LIVE child PID with no
-    // held handle (possibly reused) that must never be terminated by raw
-    // PID. `unknown` ownership (a file_apply operation launches NO child,
-    // or liveness is indeterminate) does NOT by itself pause — the file
-    // evidence (classification) governs resumption; ownership is recorded
-    // as evidence and drives the safe-next-steps text.
+    // A child-capable operation (kind !== 'file_apply', i.e. a `command`
+    // launch) with indeterminate or inconsistent ownership must NOT be
+    // advertised as safe to replay: unknown ownership pauses it. A
+    // file_apply operation launches no child, so unknown ownership there
+    // does not by itself pause — the file evidence governs resumption.
+    // A LIVE child PID with no held handle (possibly reused) pauses for
+    // every kind.
+    const childCapable = row.kind !== 'file_apply';
     const pausing =
-      PAUSING_CLASSIFICATIONS.includes(classification) || ownership === 'live-unowned-reused-pid';
+      PAUSING_CLASSIFICATIONS.includes(classification) ||
+      ownership === 'live-unowned-reused-pid' ||
+      (childCapable && ownership === 'unknown');
 
     if (pausing) {
       pausedOperationIds.push(row.id);

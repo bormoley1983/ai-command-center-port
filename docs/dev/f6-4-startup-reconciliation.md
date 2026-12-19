@@ -170,3 +170,28 @@ counts.
 - Liveness is signal-0 PID liveness; ownership **cannot** be proven across a
   restart from a PID alone, so a live PID with no held handle is conservatively
   `live-unowned-reused-pid` (never terminated).
+
+## Remediation of review 50a13de5 (attempt-2)
+
+- **Finding 1 (guarded reads):** `readLiveIdentity(rootPath, relPath)` now uses
+  the workspace path guard + `captureLiveFile` verified-handle capture
+  (pre-read size bound, dev/ino verification, symlink/special-file refusal);
+  every unsafe outcome throws and is classified `uncertain`.
+- **Finding 2 (observed evidence):** `gatherEvidence` prefers observed
+  checkpoint facts — `preimage_digest` / `applied_digest` (or
+  `applied_identity`) alone define their image sets, so intended-only bytes
+  cannot confirm a postimage against a contradictory checkpoint. Recorded
+  mode/identity executable evidence (`preimage_mode`, `applied_mode`,
+  identity `executable`) is retained; digest match with executable drift is
+  `uncertain`.
+- **Finding 3 (ownership):** handle proof now also requires
+  `serviceInstance` agreement with the durable child identity;
+  `recovery_required` operations are probed like `started`; child-capable
+  operations (`kind !== 'file_apply'`) with `unknown` ownership pause and are
+  never advertised resumable.
+- **Finding 4 (crash-boundary proof):** added a file-backed DB close/reopen
+  restart test with a real spawned child (registry cleared on restart →
+  `live-unowned-reused-pid`, paused, child still alive), plus approval
+  preservation across reconciliation. A true multi-process server restart
+  harness remains an M0-11/platform-evidence item; fault states remain
+  simulated by arranging durable rows/files in the other matrix tests.
