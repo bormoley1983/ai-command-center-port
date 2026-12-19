@@ -1186,4 +1186,37 @@ describe('F6-4 startup reconciliation and process ownership', () => {
       expect(reconcile().pendingApprovals).toBe(1);
     });
   });
+
+  it('intended executable postimage without applied checkpoint is uncertain when bit missing', () => {
+    const plan = mkPlan({
+      beforeIdentity: identityJson('PRE'),
+      afterIdentity: identityJson('POST'),
+      expectedMode: 0o755,
+    });
+    const cur = fileIdentity('POST');
+    expect(classifyPath(plan, { ...cur, executable: true }).classification).toBe(
+      'confirmed-postimage',
+    );
+    expect(classifyPath(plan, { ...cur, executable: false }).classification).toBe('uncertain');
+  });
+
+  it('missing durable serviceInstance never yields live-owned', () => {
+    const child = spawnBenign();
+    const evidence = JSON.stringify({
+      child: { pid: child.pid, launchToken: 'tok-1', verifiedAt: '2026-01-01T00:00:00.000Z' },
+    });
+    const opId = seedOperation('started', evidence);
+    registerOwnership(opId, child, 'svc-1', '2026-01-01T00:00:00.000Z');
+    expect(classifyProcessOwnership(app, opId)).toBe('unknown');
+  });
+
+  it('paused child-capable op is not told it is safe to resume', () => {
+    const cmdOp = seedOperation('started', childEvidence(424242));
+    app.prepare("UPDATE operations SET kind='command' WHERE id=?").run(cmdOp);
+    const result = reconcile({ probeOwnership: () => 'indeterminate' });
+    const op = classificationOf(result, cmdOp);
+    expect(result.pausedOperationIds).toContain(cmdOp);
+    expect(op.safeNextSteps.join(' ')).not.toContain('Safe to resume');
+    expect(op.safeNextSteps.join(' ')).toContain('PAUSE');
+  });
 });

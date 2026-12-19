@@ -271,8 +271,10 @@ export function classifyProcessOwnership(
   }
   const handle = getOwnership(operationId);
   if (handle !== undefined) {
+    // Missing durable serviceInstance is INCOMPLETE evidence: a PID match
+    // alone is never sufficient for live-owned.
     const instanceMatches =
-      child.serviceInstance === null || handle.serviceInstance === child.serviceInstance;
+      child.serviceInstance !== null && handle.serviceInstance === child.serviceInstance;
     return handle.pid === child.pid && instanceMatches ? 'live-owned' : 'unknown';
   }
   const probe = deps.probeOwnership ?? probeProcessOwnership;
@@ -415,8 +417,14 @@ function gatherEvidence(plan: OperationPlanRecord): IdentityEvidence {
   }
   const preImageExecutable =
     executableFromMode(plan.preimageMode) ?? before?.executable ?? undefined;
+  // Intended mode evidence (expected_mode / after_identity executable)
+  // applies when no authoritative observed applied-mode checkpoint exists.
   const postImageExecutable =
-    executableFromMode(plan.appliedMode) ?? applied?.executable ?? undefined;
+    executableFromMode(plan.appliedMode) ??
+    applied?.executable ??
+    executableFromMode(plan.expectedMode) ??
+    after?.executable ??
+    undefined;
   return {
     preImageDigests,
     postImageDigests,
@@ -571,39 +579,46 @@ function classifyOperation(
 function safeNextStepsFor(
   classification: OperationClassification,
   ownership: ProcessOwnershipClassification,
+  paused = false,
 ): string[] {
   const steps: string[] = [];
-  switch (classification) {
-    case 'intent-only':
-      steps.push(
-        'Operation recorded an intent but applied no effects. Safe to resume application from scratch; the apply engine is idempotent and will not duplicate work.',
-      );
-      break;
-    case 'preimage-verified':
-      steps.push(
-        'All paths verified in their recorded preimage state (never applied). Safe to resume application from scratch; no partial effects to preserve.',
-      );
-      break;
-    case 'postimage-verified':
-      steps.push(
-        'All paths verified in their recorded postimage state (fully applied). Do NOT re-apply. A known file state does not by itself establish completion: complete the operation only after operation-level verification, then release the reservation.',
-      );
-      break;
-    case 'partial-application':
-      steps.push(
-        'PAUSE: partial application detected (some paths preimage, some postimage). This is an ambiguous crash state. Do NOT resume or replay. Operator review required; the reservation and per-path evidence are preserved. Resolution may require rollback or a fresh proposal.',
-      );
-      break;
-    case 'uncertain':
-      steps.push(
-        'PAUSE: one or more paths are uncertain (divergent from the recorded pre/post images, or missing/unreadable). Do NOT replay ambiguous file/model/command/external effects. Operator review required; evidence preserved and competing work stays blocked.',
-      );
-      break;
-    case 'unverifiable':
-      steps.push(
-        'PAUSE: the operation state cannot be verified (no recorded paths or malformed identity evidence). Do NOT resume. Operator review required.',
-      );
-      break;
+  if (paused && (classification === 'intent-only' || classification === 'preimage-verified')) {
+    steps.push(
+      'PAUSE: file evidence looks resumable, but child-process ownership is indeterminate, so this child-capable operation must NOT be replayed. Operator resolution of ownership is required first.',
+    );
+  } else {
+    switch (classification) {
+      case 'intent-only':
+        steps.push(
+          'Operation recorded an intent but applied no effects. Safe to resume application from scratch; the apply engine is idempotent and will not duplicate work.',
+        );
+        break;
+      case 'preimage-verified':
+        steps.push(
+          'All paths verified in their recorded preimage state (never applied). Safe to resume application from scratch; no partial effects to preserve.',
+        );
+        break;
+      case 'postimage-verified':
+        steps.push(
+          'All paths verified in their recorded postimage state (fully applied). Do NOT re-apply. A known file state does not by itself establish completion: complete the operation only after operation-level verification, then release the reservation.',
+        );
+        break;
+      case 'partial-application':
+        steps.push(
+          'PAUSE: partial application detected (some paths preimage, some postimage). This is an ambiguous crash state. Do NOT resume or replay. Operator review required; the reservation and per-path evidence are preserved. Resolution may require rollback or a fresh proposal.',
+        );
+        break;
+      case 'uncertain':
+        steps.push(
+          'PAUSE: one or more paths are uncertain (divergent from the recorded pre/post images, or missing/unreadable). Do NOT replay ambiguous file/model/command/external effects. Operator review required; evidence preserved and competing work stays blocked.',
+        );
+        break;
+      case 'unverifiable':
+        steps.push(
+          'PAUSE: the operation state cannot be verified (no recorded paths or malformed identity evidence). Do NOT resume. Operator review required.',
+        );
+        break;
+    }
   }
   switch (ownership) {
     case 'live-unowned-reused-pid':
@@ -729,7 +744,6 @@ export function reconcileStartupOperations(
     const classification = classifyOperation(status, pathReconciliations);
     const ownership = classifyProcessOwnership(app, row.id, deps);
     const reconciliationStatus = classification;
-    const safeNextSteps = safeNextStepsFor(classification, ownership);
     // A child-capable operation (kind !== 'file_apply', i.e. a `command`
     // launch) with indeterminate or inconsistent ownership must NOT be
     // advertised as safe to replay: unknown ownership pauses it. A
@@ -742,6 +756,7 @@ export function reconcileStartupOperations(
       PAUSING_CLASSIFICATIONS.includes(classification) ||
       ownership === 'live-unowned-reused-pid' ||
       (childCapable && ownership === 'unknown');
+    const safeNextSteps = safeNextStepsFor(classification, ownership, pausing);
 
     if (pausing) {
       pausedOperationIds.push(row.id);
