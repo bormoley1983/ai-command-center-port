@@ -913,6 +913,85 @@ describe('recovery panel refresh on reconnect (F6-5)', () => {
     expect(recoveryCalls).toBeGreaterThan(before);
   });
 
+  it('discards a deferred recovery lookup after a manual card selection', async () => {
+    state = {
+      projects: [projectA],
+      cardsByProject: {
+        1: [card({ id: 10, title: 'Card Ten' }), card({ id: 11, title: 'Card Eleven' })],
+      },
+      detailByProject: { 1: detailA },
+      cardById: {
+        10: { card: { ...card({ id: 10, title: 'Card Ten' }) }, attempts: [] },
+        11: { card: { ...card({ id: 11, title: 'Card Eleven' }) }, attempts: [] },
+      },
+    };
+    let resolveRun!: (value: Response) => void;
+    const runPromise = new Promise<Response>((resolve) => {
+      resolveRun = resolve;
+    });
+    vi.stubGlobal('fetch', (async (input: unknown, init?: RequestInit): Promise<Response> => {
+      const url = String(input);
+      calls.push({ url, init });
+      if (url.startsWith('/api/v1/recovery')) {
+        return ok({
+          operations: [
+            {
+              operationId: 'op-1',
+              kind: 'file_apply',
+              runId: 9,
+              projectId: 1,
+              status: 'started',
+              reconciliationStatus: null,
+              classification: 'preimage-verified',
+              disposition: 'resumable',
+              processOwnership: 'absent',
+              safeNextSteps: [],
+              blocksConflictingWork: false,
+              hasUnresolvedEvidence: false,
+              paths: [],
+            },
+          ],
+          heldReservations: 0,
+          pendingApprovals: 0,
+          generatedAt: '2026-12-19T20:00:00.000Z',
+        });
+      }
+      if (url === '/api/v1/runs/9') {
+        return runPromise;
+      }
+      return routeFetch()(input, init);
+    }) as unknown as typeof fetch);
+    renderBoard();
+    await settle();
+    const select = byTestId('project-select') as HTMLSelectElement;
+    act(() => {
+      select.value = '1';
+      select.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    await settle();
+    const button = byTestId('recovery-open-run') as HTMLButtonElement;
+    await act(async () => {
+      button.click();
+    });
+    await settle();
+    // Manual selection while the deep-link lookup is still pending.
+    click('card-11');
+    await settle();
+    expect(text('card-detail-title')).toBe('Card Eleven');
+    // The deferred response must be discarded, not replace the selection.
+    resolveRun(
+      ok({
+        run: { id: 9, cardId: 10 },
+        planRevisions: [],
+        questions: [],
+        decisions: [],
+        failureReason: null,
+      }),
+    );
+    await settle();
+    expect(text('card-detail-title')).toBe('Card Eleven');
+  });
+
   it('opens the recovery run in RunsPanel via its card (no /runs route)', async () => {
     state = {
       projects: [projectA],

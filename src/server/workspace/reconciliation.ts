@@ -581,6 +581,7 @@ export function safeNextStepsFor(
   ownership: ProcessOwnershipClassification,
   paused = false,
   terminal = false,
+  unresolvedEvidence = false,
 ): string[] {
   const steps: string[] = [];
   if (terminal) {
@@ -591,6 +592,16 @@ export function safeNextStepsFor(
     );
   }
   if (
+    !terminal &&
+    unresolvedEvidence &&
+    (classification === 'intent-only' ||
+      classification === 'preimage-verified' ||
+      classification === 'postimage-verified')
+  ) {
+    steps.push(
+      'PAUSE: durable unresolved evidence constrains this operation even though the live file evidence looks resumable. Do NOT replay or resume until the unresolved evidence is resolved by an operator; the reservation and evidence stay held.',
+    );
+  } else if (
     !terminal &&
     paused &&
     (classification === 'intent-only' ||

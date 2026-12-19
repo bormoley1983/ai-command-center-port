@@ -583,6 +583,11 @@ export function Board(): JSX.Element {
                 // cardDetail.card.id === view.cardId) hide controls of
                 // any record that does not match the selection while the
                 // new record loads (or fails to load).
+                // Ordinary navigation invalidates any pending recovery
+                // deep-link lookup, so its late response cannot replace
+                // the newer selection (possibly from another project).
+                openRunSeqRef.current++;
+                setFocusedRun(null);
                 setView({ name: 'board' });
                 setSelectedProjectId(next);
               }}
@@ -657,6 +662,8 @@ export function Board(): JSX.Element {
                           // the render gate (cardDetail.card.id ===
                           // view.cardId) hides the previous card's controls
                           // while this one loads.
+                          openRunSeqRef.current++;
+                          setFocusedRun(null);
                           setView({ name: 'card', cardId: card.id });
                         }}
                         data-testid={`card-${card.id}`}
@@ -739,6 +746,8 @@ export function Board(): JSX.Element {
               <button
                 type="button"
                 onClick={() => {
+                  openRunSeqRef.current++;
+                  setFocusedRun(null);
                   setCardDetail(null);
                   setView({ name: 'board' });
                 }}
