@@ -916,9 +916,14 @@ describe('recovery panel refresh on reconnect (F6-5)', () => {
   it('opens the recovery run in RunsPanel via its card (no /runs route)', async () => {
     state = {
       projects: [projectA],
-      cardsByProject: { 1: [card({ id: 10, title: 'Card Ten' })] },
+      cardsByProject: {
+        1: [card({ id: 10, title: 'Card Ten' }), card({ id: 11, title: 'Card Eleven' })],
+      },
       detailByProject: { 1: detailA },
-      cardById: { 10: { card: { ...card({ id: 10, title: 'Card Ten' }) }, attempts: [] } },
+      cardById: {
+        10: { card: { ...card({ id: 10, title: 'Card Ten' }) }, attempts: [] },
+        11: { card: { ...card({ id: 11, title: 'Card Eleven' }) }, attempts: [] },
+      },
     };
     vi.stubGlobal('fetch', (async (input: unknown, init?: RequestInit): Promise<Response> => {
       const url = String(input);
@@ -973,7 +978,16 @@ describe('recovery panel refresh on reconnect (F6-5)', () => {
     });
     await settle();
     expect(text('card-detail-title')).toBe('Card Ten');
-    expect(calls.some((call) => call.url === '/api/v1/runs/9')).toBe(true);
+    const runFetchesAfterOpen = calls.filter((call) => call.url === '/api/v1/runs/9').length;
+    expect(runFetchesAfterOpen).toBeGreaterThan(0);
+    // The deep-link is scoped to its card: opening an unrelated card
+    // must not re-fetch or select the previous run.
+    click('back-to-board');
+    await settle();
+    click('card-11');
+    await settle();
+    expect(text('card-detail-title')).toBe('Card Eleven');
+    expect(calls.filter((call) => call.url === '/api/v1/runs/9')).toHaveLength(runFetchesAfterOpen);
   });
 });
 

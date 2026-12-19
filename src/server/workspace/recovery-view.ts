@@ -107,11 +107,16 @@ function describeOperation(app: AppDatabase, row: OperationRow): RecoveryOperati
   // even when its live paths happen to verify as preimage — and a row
   // carrying unresolved evidence is never presented as resumable.
   const inFlight = ['intent', 'started', 'recovery_required'].includes(row.status);
+  // Durable unresolved evidence constrains disposition independently
+  // of live file evidence: e.g. a recovery_required operation is
+  // unresolved by definition, even when every live path matches its
+  // recorded preimage.
+  const unresolved = hasUnresolvedEvidence(app, row.id);
   const disposition: RecoveryDisposition = !inFlight
     ? classification === 'postimage-verified'
       ? 'applied-verify'
       : 'paused'
-    : pausing
+    : pausing || unresolved
       ? 'paused'
       : classification === 'postimage-verified'
         ? 'applied-verify'
@@ -128,7 +133,7 @@ function describeOperation(app: AppDatabase, row: OperationRow): RecoveryOperati
     processOwnership: ownership,
     safeNextSteps: safeNextStepsFor(classification, ownership, disposition === 'paused', !inFlight),
     blocksConflictingWork: blocksConflictingWork(app, row.id),
-    hasUnresolvedEvidence: hasUnresolvedEvidence(app, row.id),
+    hasUnresolvedEvidence: unresolved,
     paths,
   };
 }

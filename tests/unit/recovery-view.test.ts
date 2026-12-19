@@ -242,6 +242,33 @@ describe('buildRecoveryView', () => {
     }
   });
 
+  it('pauses a recovery_required operation even when all live paths match the preimage', () => {
+    const rootDir = fileURLToPath(
+      new URL('./recovery-view-recovery-required-fixture', import.meta.url),
+    );
+    mkdirSync(join(rootDir, 'src'), { recursive: true });
+    writeFileSync(join(rootDir, 'src/a.ts'), 'hello');
+    app.statement('UPDATE projects SET root_path = ? WHERE id = ?').run(rootDir, projectId);
+    try {
+      insertOperation('op-recovery-required', 'recovery_required', 'preimage-verified');
+      const preimageDigest = createHash('sha256').update('hello').digest('hex');
+      app
+        .statement(
+          "INSERT INTO operation_paths (operation_id, rel_path, state, preimage_digest) VALUES ('op-recovery-required', 'src/a.ts', 'pending', ?)",
+        )
+        .run(preimageDigest);
+      const op = buildRecoveryView(app).operations.find(
+        (o) => o.operationId === 'op-recovery-required',
+      );
+      expect(op?.classification).toBe('preimage-verified');
+      expect(op?.hasUnresolvedEvidence).toBe(true);
+      expect(op?.disposition).toBe('paused');
+      expect(op?.safeNextSteps.join(' ')).not.toMatch(/Safe to resume/);
+    } finally {
+      rmSync(rootDir, { recursive: true, force: true });
+    }
+  });
+
   it('counts held reservations and pending approvals, filtered by project', () => {
     app
       .statement(

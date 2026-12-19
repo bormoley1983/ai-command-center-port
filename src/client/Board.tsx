@@ -128,15 +128,23 @@ export function Board(): JSX.Element {
   // Bumped on every event batch and on reconnect so the read-only
   // RecoveryPanel re-fetches evidence that may have changed.
   const [recoveryRefresh, setRecoveryRefresh] = useState(0);
-  const [focusedRunId, setFocusedRunId] = useState<number | null>(null);
+  // Recovery deep-link target, SCOPED to its card: RunsPanel only
+  // receives it while viewing that card, so a stale request can
+  // never initialize an unrelated card's selection.
+  const [focusedRun, setFocusedRun] = useState<{ runId: number; cardId: number } | null>(null);
+  const openRunSeqRef = useRef(0);
 
   // Recovery deep-link: resolve the run's card, open the card view,
   // and let RunsPanel select the run (no /runs/:id route exists).
   const openRun = useCallback((runId: number) => {
+    const seq = ++openRunSeqRef.current;
     void (async (): Promise<void> => {
       try {
         const detail = await getRun(runId);
-        setFocusedRunId(runId);
+        if (openRunSeqRef.current !== seq) {
+          return; // a newer navigation superseded this response
+        }
+        setFocusedRun({ runId, cardId: detail.run.cardId });
         setView({ name: 'card', cardId: detail.run.cardId });
       } catch {
         // Leave the board where it is; the error strip belongs to
@@ -836,7 +844,11 @@ export function Board(): JSX.Element {
                 busy={mutation.busy}
                 onSubmit={submitMutation}
                 refreshTick={runsTick}
-                focusedRunId={focusedRunId}
+                focusedRunId={
+                  focusedRun !== null && focusedRun.cardId === cardDetail.card.id
+                    ? focusedRun.runId
+                    : null
+                }
               />
             </section>
           )}
