@@ -23,7 +23,7 @@
 import { randomUUID } from 'node:crypto';
 import { unlinkSync } from 'node:fs';
 import type { AppDatabase } from '../db/database.js';
-import { withWriteTransaction } from '../db/transaction.js';
+import { withWriteTransaction, registerRollbackCleanup } from '../db/transaction.js';
 import { getRun, transitionRun } from './store.js';
 import { runNotFoundError, staleRunVersionError } from './errors.js';
 import {
@@ -39,7 +39,11 @@ import {
 } from '../proposals/errors.js';
 import { recordOperationIntent, recordOperationPaths } from '../workspace/operations.js';
 import { readVerifiedStoredContent, storeProposedContent } from '../workspace/content-store.js';
-import { REVIEW_PROPOSAL_CONTENT_LIMIT_BYTES } from '../review/dispatch.js';
+import {
+  REVIEW_PROPOSAL_CONTENT_LIMIT_BYTES,
+  createContentBudget,
+  type ContentBudget,
+} from '../review/dispatch.js';
 import { classifyConflict, gitMergeAvailable, mergeThreeWay } from '../workspace/text-merge.js';
 import { createPathGuard } from '../workspace/path-guard.js';
 import { captureLiveFile, LIVE_READ_MAX_BYTES } from '../workspace/safe-read.js';
@@ -97,7 +101,12 @@ const TERMINAL_PROPOSAL_STATUSES: ReadonlySet<string> = new Set([
   'superseded',
 ]);
 
-type IdentityDoc = { kind?: string; digest?: string; size?: number; executable?: boolean };
+type IdentityDoc = {
+  kind?: string;
+  digest?: string;
+  size?: number;
+  executable?: boolean;
+};
 
 function parseIdentity(json: string | null): IdentityDoc | null {
   if (json === null || json === undefined || json === '') {
@@ -192,6 +201,84 @@ function cleanupPublishedContent(published: Map<string, string>): void {
 }
 
 /**
+ * F6-3 review 24e225af P1 (F1): charge ONE candidate operation's delivered
+ * content against the shared aggregate budget, mirroring review/dispatch.ts
+ * `buildReviewerContext`'s per-operation charge. A base/proposed object that
+ * cannot be read or verified here is dispatch's fail-closed identity concern
+ * (not a budget violation), so it is skipped; an aggregate over-budget is a
+ * typed refusal that rolls the whole resolution back BEFORE the source is
+ * superseded.
+ */
+function chargeCandidateContent(
+  app: AppDatabase,
+  budget: ContentBudget,
+  identity: IdentityDoc | null,
+  contentOptions: { privateDataDir?: string },
+  label: string,
+): void {
+  if (identity === null) {
+    return;
+  }
+  if (identity.kind !== 'file' || typeof identity.digest !== 'string') {
+    return;
+  }
+  let size: number;
+  try {
+    size = readVerifiedStoredContent(app, identity.digest, contentOptions).byteLength;
+  } catch {
+    // Unreadable/unstored object: dispatch fails closed on the identity at
+    // delivery time; that is not an aggregate-budget violation here.
+    return;
+  }
+  const over = budget.charge(size, label);
+  if (over !== undefined) {
+    throw resolutionRefusedError(over);
+  }
+}
+
+/**
+ * F6-3 review 24e225af P1 (F1): charge the COMPLETE assembled candidate
+ * proposal's delivered content (base + proposed/moved bytes across ALL
+ * operations, retained paths included) against the same aggregate
+ * reviewer-delivery bound dispatch.ts enforces, using the shared
+ * `createContentBudget` accumulator. Throws a typed `resolutionRefusedError`
+ * when the aggregate exceeds the bound — BEFORE the source proposal is
+ * superseded — so a resolution can never create a proposal verified delivery
+ * would reject merely because each path was individually within the bound.
+ */
+function assertCandidateReviewableBudget(
+  app: AppDatabase,
+  proposalId: string,
+  contentOptions: { privateDataDir?: string },
+): void {
+  const budget = createContentBudget(REVIEW_PROPOSAL_CONTENT_LIMIT_BYTES);
+  for (const op of listProposalOperations(app, proposalId)) {
+    const label = `operation ${String(op.ordinal)} (${op.relPath})`;
+    // Mirror review/dispatch.ts buildReviewerContext's aggregate charge: the
+    // base bytes (when the base is a file) plus the proposed side. A file
+    // (or a move destination, which carries file content) charges its
+    // postimage bytes; an 'absent' side (delete / move source) charges
+    // nothing. chargeCandidateContent skips any non-file identity, so this
+    // single proposed charge mirrors dispatch's base + moved/proposed
+    // charging for every valid identity — no separate move branch needed.
+    chargeCandidateContent(
+      app,
+      budget,
+      parseIdentity(op.baseIdentity),
+      contentOptions,
+      `${label} base`,
+    );
+    chargeCandidateContent(
+      app,
+      budget,
+      parseIdentity(op.proposedIdentity),
+      contentOptions,
+      `${label} content`,
+    );
+  }
+}
+
+/**
  * Create a fresh resolution proposal for a conflicted source proposal.
  * Runs in ONE reentrant write transaction: any refusal throws and rolls
  * back every write (no partial history, no dangling intent). Content-store
@@ -210,6 +297,15 @@ export function createResolutionProposal(
   const publishedDigests = new Map<string, string>();
   try {
     return withWriteTransaction(app, () => {
+      // F6-3 review 24e225af P1 (F2): tie compensating cleanup to the OUTERMOST
+      // write transaction's rollback, not this call's catch. A nested resolution
+      // that SUCCEEDS but is later rolled back by an outer transaction never runs
+      // this call's catch, so the published objects would be orphaned; the
+      // rollback hook runs them on the owning transaction's rollback — BEFORE
+      // ROLLBACK, while the IMMEDIATE write lock is still held, so no concurrent
+      // publisher can reuse a digest in the window (the prior catch ran only
+      // after the lock was released). Best-effort + idempotent.
+      registerRollbackCleanup(app, () => cleanupPublishedContent(publishedDigests));
       // --- 1. source proposal (404 when unknown or foreign) --------------
       const source = app
         .statement<{
@@ -678,6 +774,15 @@ export function createResolutionProposal(
         { now: deps.now },
       );
 
+      // F6-3 review 24e225af P1 (F1): validate the COMPLETE candidate proposal
+      // against the same aggregate reviewer-delivery budget dispatch enforces,
+      // BEFORE superseding the source. The per-path assertReviewableResolvedContent
+      // above bounds each side individually; dispatch bounds the SUM across ALL
+      // operations (base + proposed/moved bytes, retained paths included). Without
+      // this, two within-bound replacements could supersede a reviewable source
+      // into a proposal verified delivery rejects as unreviewable.
+      assertCandidateReviewableBudget(app, proposal.id, contentOptions);
+
       // --- 9. supersede the source (invalidates its acceptance) ----------
       transitionProposal(app, input.sourceProposalId, { to: 'superseded' }, { now: deps.now });
 
@@ -734,9 +839,13 @@ export function createResolutionProposal(
       };
     });
   } catch (err) {
-    // F6-3 review c03fdf6e P1-2: compensating cleanup — the transaction rolled
-    // back (claims + history + the fresh proposal), so delete the content-store
-    // objects THIS resolution newly published. Best-effort; never masks the error.
+    // F6-3 review 24e225af P1 (F2): SAFETY NET. The primary compensating cleanup
+    // is the rollback hook registered above (it runs on the OWNING transaction's
+    // rollback, covering a nested success + outer rollback, and runs BEFORE
+    // ROLLBACK while the write lock is held). This catch only runs when THIS call
+    // throws; the hook has usually already cleaned up, so the second pass is an
+    // idempotent no-op. It remains so the objects are never orphaned even if the
+    // hook registration was skipped. Best-effort; never masks the error.
     cleanupPublishedContent(publishedDigests);
     throw err;
   }

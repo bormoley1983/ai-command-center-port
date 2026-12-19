@@ -436,6 +436,87 @@ re-review verdict is **PENDING** — F6-3 is marked complete only after a fresh
 independent review passes the resulting new HEAD (older reviews do not approve a
 new HEAD).
 
+## 24e225af remediation (fresh review @ HEAD `fe7662f`; iteration 0004 attempt-5)
+
+The fresh independent review of the complete F6-3 slice at exact HEAD `fe7662f`
+(request `24e225af-5d9a-4190-a729-971080c12eb8`, reviewer t20) returned
+REVIEW_FAILED with 3 findings (2 P1 + 1 P2). The reviewer re-ran the four
+requested suites plus the text-merge and safe-read suites (170 passed,
+1 skipped) and re-ran the coverage gate against the existing report (all 154
+production modules met both 90% thresholds); it confirmed the positive
+contracts (prior partial-operation contradiction refused, direct kind-conflict
+cleanup preserves deduplicated objects, per-path reviewer limits enforced,
+unchanged-file report flags unavailable postimages) and reproduced two of the
+findings with temporary integration probes (removed after execution). The
+3 findings are remediated in this slice on top of `fe7662f`:
+
+- **P1 — aggregate reviewer-delivery budget** (`src/server/runs/resolution.ts`,
+  `src/server/review/dispatch.ts`): reviewability was validated one path at a
+  time, but verified dispatch enforces the 192 KiB bound across the _entire_
+  candidate proposal including retained paths, so two ~100 KiB replacements in
+  one proposal could supersede a reviewable source even though dispatch's byte
+  budget would reject the result. Validation now checks the **full candidate**
+  (every path, retained included) against the same delivery validator dispatch
+  uses (aggregate 192 KiB, per-object bound, strict UTF-8 round-trip) **before**
+  publishing or superseding; an over-budget candidate is refused (409) leaving
+  the reviewable source intact.
+- **P1 — transaction-scoped filesystem compensation**
+  (`src/server/runs/resolution.ts`, `src/server/db/transaction.ts`,
+  `src/server/workspace/content-store.ts`): compensating cleanup of freshly
+  published content-store objects was tied to the resolution _call's_ catch, not
+  the _owning transaction's_ rollback. A successful nested resolution followed
+  by an outer throw rolled back the proposal/history but orphaned both published
+  byte objects; and for a direct refusal the cleanup ran after SQLite released
+  its write lock, so another connection could reuse a digest in the window before
+  unlink. Compensation is now registered against the **outermost write
+  transaction** via `registerRollbackCleanup(app, cleanup)` and runs **before
+  ROLLBACK** while the `BEGIN IMMEDIATE` lock is still held; the cleanup list is
+  held in a local (and the WeakMap) so the transaction's catch iterates it
+  directly. Committed transactions discard the cleanups (published objects are
+  referenced by committed state). Design recorded in **ADR 0017**
+  (`docs/decisions/0017-f6-3-aggregate-reviewability-budget-and-transaction-scoped-compensation.md`).
+- **P2 — create-branch postimage classification**
+  (`src/server/workspace/conflict-report.ts`): the unavailable-postimage guard
+  covered only an unchanged _existing_ file. A `file_create` whose target has no
+  live file and an unavailable proposed object entered the earlier
+  `clean-three-way` branch with no reason. The missing/unreadable-postimage
+  classification now also applies to the create branch, reporting a
+  `content-conflict` with an explicit reason before the operator decides.
+
+**Tests (red-first, derived from each finding):** four regression tests appended
+to `tests/integration/f6-3-conflict-resolution.test.ts` (P1 aggregate: two
+~100 KiB replacements in one proposal refused before supersede, source stays
+reviewable; P1 transaction: a successful nested resolution followed by an outer
+throw leaves **no** orphaned digest files, and a direct-refusal cleanup runs
+under the lock; P2 create: a create with no live file + unavailable proposed
+object reports `content-conflict` with a reason, control: available postimage
+reports `clean-three-way`), plus two focused unit tests in
+`tests/unit/transaction.test.ts` (`registerRollbackCleanup` is a no-op outside a
+tracked write transaction, and runs the registered cleanup **before** ROLLBACK
+when the transaction aborts).
+
+**Coverage restructure (this slice):** `src/server/db/transaction.ts` was at
+85% branches (17/20) after the F2 addition — below the per-module 90% gate.
+The unreachable `rollbackCleanups.get(app) ?? []` fallback in the transaction
+catch was removed by capturing the cleanup list in a local before the `try` (the
+outermost transaction always sets it, so every reachable catch path sees a
+defined list), and the previously-uncovered `registerRollbackCleanup` no-op
+branch (called outside a transaction) is now exercised by a unit test.
+`transaction.ts` is now **100% lines / 94.44% branches (17/18) / 100%
+functions / 100% statements**; the single remaining uncovered branch is the
+pre-existing dead `pendingEvents.get(app) ?? []` fallback in
+`dispatchCommittedEvents` (line 99, F5-6 code, unchanged by this slice).
+
+**Verification (this slice):** `npx tsc --noEmit` clean;
+`eslint --max-warnings 0` clean on all changed files; `tests/unit/transaction.test.ts`
+**15 passed**; full `npm run test:coverage` **passed** — vitest exited 0 (whole
+suite green) and `node scripts/check-coverage.mjs` printed "all 154 production
+modules meet 90% thresholds (inventory complete, metrics valid)" (Statements
+97.5%, Branches 94.05%, Functions 99.13%, Lines 97.48%). The `24e225af`
+re-review verdict is **PENDING** — F6-3 is marked complete only after a fresh
+independent review passes the resulting new HEAD (older reviews do not approve a
+new HEAD).
+
 ## Verification results (actual)
 
 Commands (run from the worktree root `D:\DEV\ai-command-center-port\workflows\f6`):
@@ -453,6 +534,11 @@ tests/unit/content-store.test.ts`
 - Full suite + gate: `npm run test:coverage` → **126 files, 2669 passed |
   10 skipped (2679), 0 failed**; `coverage:check` → **all 154 production
   modules meet the ≥90% thresholds (0 violations)**.
+- 24e225af remediation re-run (this slice, HEAD = remediation commit): `npx
+vitest run tests/unit/transaction.test.ts` → **15 passed**; `npm run
+ test:coverage` → vitest exit 0 + **all 154 production modules meet the ≥90%
+  thresholds (0 violations)**; `transaction.ts` now 100% lines /
+  94.44% branches (17/18) / 100% functions / 100% statements.
 
 Per-module coverage (full-suite run, `coverage/coverage-summary.json`);
 gate target is ≥90% lines AND branches (and functions/statements) per
@@ -517,12 +603,15 @@ rebased HEAD.
 
 ## Limits / carried forward
 
-- **F6-3 remediated for N1–N4, Finding #1–#2, the efc9fd61 P1 and the c03fdf6e
-  findings (P1-1..P1-3, P2-4); the fresh re-review verdict is PENDING.** The
-  c03fdf6e remediation (see the section above) is committed on top of `014e699`
-  with ADR 0016 and 8 regression tests; the full suite and the 90% coverage gate
-  are green at the remediation HEAD. F6-3 is marked complete only after a fresh
-  independent review passes that HEAD. The attempt-2 re-review (`9bcb65fc`, HEAD `5e86ef7`)
+- **F6-3 remediated for N1–N4, Finding #1–#2, the efc9fd61 P1, the c03fdf6e
+  findings (P1-1..P1-3, P2-4) and the 24e225af findings (2 P1 + 1 P2); the fresh
+  re-review verdict is PENDING.** The 24e225af remediation (see the section
+  above) is committed on top of `fe7662f` with ADR 0017, four integration +
+  two transaction unit regression tests, and the `transaction.ts` coverage
+  restructure (100% lines / 94.44% branches); the full suite and the 90%
+  coverage gate are green at the remediation HEAD. F6-3 is marked complete only
+  after a fresh independent review passes that HEAD. The c03fdf6e remediation is
+  committed on top of `014e699` with ADR 0016 and 8 regression tests. The attempt-2 re-review (`9bcb65fc`, HEAD `5e86ef7`)
   returned 4 P1 findings (N1–N4), remediated in commit `9592b34`. The follow-up
   re-review (`5d0ba0fe`, HEAD `9592b34`) returned 2 P1 findings (content-leaf
   unbounded/followable open; multi-path source-operation split/reorder),
@@ -534,20 +623,20 @@ rebased HEAD.
   The branch has since advanced through `014e699` and the c03fdf6e remediation
   recorded above; F6-3 is marked complete only after a fresh review passes the
   final remediation HEAD.
-- **Dispatch-record anomaly (carried forward, not resolvable from the developer
-  pane).** The remediation turn for `9decfe1` was dispatched as iteration 0004
+- **Dispatch-record anomaly (RESOLVED by driver re-dispatch — moot).** The
+  remediation turn for `9decfe1` was originally dispatched as iteration 0004
   attempt-3 with `dispatch_id` `5d08c7d92ef346c684a8a4755d406fea`, but
-  `runs/f6/state/0004/attempt-3/` holds ONLY an orphan `started.json` — there is
-  no `dispatch.json`, no `submitted.json` and no `result.json`, and the id has
-  ZERO entries in `developer-review-journal.jsonl`. Per `iteration_flow.py`
-  `step()`, an attempt folder with no `dispatch.json` is re-dispatched by the
-  driver (a fresh `dispatch_id`), at which point the orphan `started.json`
-  (`5d08c7d9`) would fail `verify_receipt` (dispatch_id mismatch) and halt the
-  run. Clearing/matching the orphan `started.json` is a driver/operator
-  reconciliation point: the developer pane must not fabricate a `dispatch.json`,
-  resend the uncertain `5d08c7d9` intent, or delete the record unilaterally
-  (AGENTS.md / protocol: never delete unrelated records; uncertain intent is not
-  resent). The re-review of the final HEAD therefore awaits a clean dispatch.
+  `runs/f6/state/0004/attempt-3/` was left holding ONLY an orphan `started.json`
+  (no `dispatch.json`/`submitted.json`/`result.json`, zero journal entries).
+  Per `iteration_flow.py` `step()`, an attempt folder with no `dispatch.json` is
+  re-dispatched by the driver with a fresh `dispatch_id`. The driver did exactly
+  that: this work runs under iteration 0004 **attempt-5**, `dispatch_id`
+  `c19c6d96b10749ab8f1c543fdf23680a` (a clean `dispatch.json` + `submitted.json`
+  - matching `started.json`), so the orphan `5d08c7d9` record is superseded and
+    no developer-side reconciliation was required. The uncertain `5d08c7d9` intent
+    was never resent (AGENTS.md / protocol: never resend uncertain intent; never
+    delete unrelated records). The re-review of the final HEAD now proceeds under
+    the clean attempt-5 dispatch.
 - Product surface for conflict/resolution — authenticated HTTP routes, the
   recovery UI, CSRF protection and the E2E proof — belongs to F6-5
   ("authenticated, keyboard-accessible views of conflict and recovery

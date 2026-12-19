@@ -5,7 +5,11 @@
  * failure is only reachable cross-process).
  */
 import { describe, expect, it, vi } from 'vitest';
-import { withReadTransaction, withWriteTransaction } from '../../src/server/db/transaction.js';
+import {
+  registerRollbackCleanup,
+  withReadTransaction,
+  withWriteTransaction,
+} from '../../src/server/db/transaction.js';
 import type { AppDatabase } from '../../src/server/db/database.js';
 
 function fakeApp(execImpl?: (sql: string) => void): AppDatabase & { calls: string[] } {
@@ -135,6 +139,31 @@ describe('withWriteTransaction', () => {
     const result = withWriteTransaction(app, () => 'recovered');
     expect(result).toBe('recovered');
     expect(app.calls.slice(2)).toEqual(['BEGIN IMMEDIATE', 'COMMIT']);
+  });
+});
+
+describe('registerRollbackCleanup', () => {
+  it('is a no-op outside a tracked write transaction (no throw, cleanup never runs)', () => {
+    const app = fakeApp();
+    const cleanup = vi.fn();
+    expect(() => registerRollbackCleanup(app, cleanup)).not.toThrow();
+    expect(cleanup).not.toHaveBeenCalled();
+  });
+
+  it('runs the registered cleanup BEFORE ROLLBACK when the transaction aborts', () => {
+    const order: string[] = [];
+    const app = fakeApp((sql) => {
+      if (sql === 'ROLLBACK') {
+        order.push('ROLLBACK');
+      }
+    });
+    expect(() =>
+      withWriteTransaction(app, () => {
+        registerRollbackCleanup(app, () => order.push('cleanup'));
+        throw new Error('abort');
+      }),
+    ).toThrow('abort');
+    expect(order).toEqual(['cleanup', 'ROLLBACK']);
   });
 });
 

@@ -63,6 +63,7 @@ import {
 } from '../../src/server/workspace/conflict-report.js';
 import { createResolutionProposal } from '../../src/server/runs/resolution.js';
 import { REVIEW_PROPOSAL_CONTENT_LIMIT_BYTES } from '../../src/server/review/dispatch.js';
+import { withWriteTransaction } from '../../src/server/db/transaction.js';
 import { LIVE_READ_MAX_BYTES } from '../../src/server/workspace/safe-read.js';
 import { preflightProposal } from '../../src/server/workspace/preflight.js';
 import { listProposalOperations } from '../../src/server/proposals/store.js';
@@ -2630,5 +2631,185 @@ describe('createResolutionProposal — c03fdf6e remediation', () => {
     const path = report.paths[0]!;
     expect(path.conflictClass).toBe('clean-three-way');
     expect(path.proposed.state).toBe('available');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// F6-3 review 24e225af remediation (attempt-5): aggregate reviewer-delivery
+// budget (F1), transaction-scoped content-store compensation (F2), and the
+// create-branch unavailable-postimage classification (F3). Red-first.
+// ---------------------------------------------------------------------------
+describe('createResolutionProposal + buildConflictReport — 24e225af remediation', () => {
+  // Seed ONE two-path file_edit SOURCE operation (pathA + pathB) over a shared
+  // base, in awaiting_acceptance. Mirrors the c03fdf6e helper (local to keep
+  // this describe self-contained).
+  const seedTwoPath = (
+    pathA: string,
+    pathB: string,
+    base: string,
+  ): { runId: number; proposalId: string; stateVersion: number } => {
+    const { runId, revisionId } = seedExecutingRun();
+    for (const p of [pathA, pathB]) {
+      mkdirSync(join(workspaceRoot, p, '..'), { recursive: true });
+      writeFileSync(join(workspaceRoot, p), base, 'utf8');
+    }
+    const editIntent = recordOperationIntent(app, {
+      kind: 'file_edit',
+      runId,
+      projectId,
+      planRevisionId: revisionId,
+    });
+    recordOperationPaths(app, editIntent.id, [
+      {
+        relPath: pathA,
+        beforeIdentity: fileIdentity(base),
+        afterIdentity: fileIdentity(`${pathA} proposed\n`),
+      },
+      {
+        relPath: pathB,
+        beforeIdentity: fileIdentity(base),
+        afterIdentity: fileIdentity(`${pathB} proposed\n`),
+      },
+    ]);
+    submitRunProposal(app, runId, {}, DEPS);
+    transitionRun(
+      app,
+      runId,
+      {
+        to: 'awaiting_acceptance',
+        expectedStateVersion: getRun(app, runId)!.stateVersion,
+        reason: 'review approved',
+      },
+      DEPS,
+    );
+    acquireReservation(app, { projectId, runId }, { now: DEPS.now });
+    const proposalId = app
+      .statement<{ id: string }>(
+        'SELECT id FROM proposals WHERE run_id = ? ORDER BY rowid DESC LIMIT 1',
+      )
+      .get(runId)!.id;
+    return { runId, proposalId, stateVersion: getRun(app, runId)!.stateVersion };
+  };
+
+  const contentStoreDir = (): string => proposedContentDir(app, { privateDataDir: privateDir() });
+  const listContentDir = (): string[] =>
+    existsSync(contentStoreDir()) ? readdirSync(contentStoreDir()).sort() : [];
+
+  // F1 (P1): the aggregate reviewer-delivery budget. Each replacement is under
+  // the 192 KiB bound individually, but TWO of them in one proposal exceed the
+  // bound dispatch enforces ACROSS the whole proposal (base + proposed bytes,
+  // every operation). The resolution must refuse BEFORE superseding — the
+  // per-path check alone let this through and would strand an unreviewable
+  // proposal that verified delivery rejects.
+  it('F1: refuses two within-bound replacements whose AGGREGATE exceeds the delivery bound, before superseding', () => {
+    const base = 'shared base\n';
+    const pathA = 'src/a.ts';
+    const pathB = 'src/b.ts';
+    const { runId, proposalId, stateVersion } = seedTwoPath(pathA, pathB, base);
+    const beforeFiles = listContentDir();
+    // 100 KiB each: individually < 192 KiB; 200 KiB combined > 192 KiB.
+    const contentA = 'a'.repeat(100 * 1024);
+    const contentB = 'b'.repeat(100 * 1024);
+
+    expectStatus(
+      () =>
+        createResolutionProposal(
+          app,
+          {
+            runId,
+            sourceProposalId: proposalId,
+            actor: 'owner',
+            expectedRunVersion: stateVersion,
+            resolutions: [
+              { relPath: pathA, mode: 'replace', content: contentA },
+              { relPath: pathB, mode: 'replace', content: contentB },
+            ],
+          },
+          DEPS,
+        ),
+      409,
+      'delivery bound',
+    );
+    // Source NOT superseded, no history row, no orphaned bytes.
+    expect(proposalStatus(proposalId)).toBe('proposed');
+    expect(countRows('f6_resolutions')).toBe(0);
+    expect(listContentDir()).toEqual(beforeFiles);
+  });
+
+  // F2 (P1): compensation tied to the OWNING transaction. A resolution nested
+  // in an outer write transaction that succeeds but is later rolled back must
+  // still have its published content-store objects cleaned up — the prior
+  // resolution-call catch never ran on a nested success, orphaning the bytes.
+  it('F2: cleans up content-store objects when an OUTER transaction rolls back after a nested resolution succeeds', () => {
+    const base = 'shared base\n';
+    const pathA = 'src/a.ts';
+    const pathB = 'src/b.ts';
+    const { runId, proposalId, stateVersion } = seedTwoPath(pathA, pathB, base);
+    const dir = contentStoreDir();
+    const beforeFiles = listContentDir();
+
+    expect(() =>
+      withWriteTransaction(app, () => {
+        createResolutionProposal(
+          app,
+          {
+            runId,
+            sourceProposalId: proposalId,
+            actor: 'owner',
+            expectedRunVersion: stateVersion,
+            resolutions: [
+              { relPath: pathA, mode: 'replace', content: '// resolved a\n' },
+              { relPath: pathB, mode: 'replace', content: '// resolved b\n' },
+            ],
+          },
+          DEPS,
+        );
+        throw new Error('outer abort after nested resolution');
+      }),
+    ).toThrow('outer abort after nested resolution');
+
+    // The resolution's published postimages AND the recaptured base leave no
+    // orphaned digest bytes behind the rolled-back outer transaction.
+    expect(listContentDir()).toEqual(beforeFiles);
+    expect(existsSync(join(dir, sha256Hex('// resolved a\n')))).toBe(false);
+    expect(existsSync(join(dir, sha256Hex('// resolved b\n')))).toBe(false);
+    expect(existsSync(join(dir, sha256Hex(base)))).toBe(false);
+  });
+
+  // F3 (P2): a CREATE (recorded base absent) whose live file is missing AND
+  // whose proposed postimage is unavailable must NOT report clean-three-way.
+  // The prior guard covered only an unchanged EXISTING base; the create branch
+  // claimed "applies cleanly" with no postimage to apply.
+  it('F3: reports a content-conflict (not clean-three-way) when a CREATE has an unavailable postimage', () => {
+    const seed = seedAwaitingAcceptance({ noBase: true, noStoreProposed: true });
+    rmSync(seed.targetFile, { force: true }); // live file missing => create scenario
+    const report = buildConflictReport(
+      app,
+      { runId: seed.runId, sourceProposalId: seed.proposalId },
+      { privateDataDir: privateDir() },
+    );
+    expect(report.paths).toHaveLength(1);
+    const path = report.paths[0]!;
+    expect(path.conflictClass).toBe('content-conflict');
+    expect(path.reason).toMatch(/postimage is unavailable/);
+    expect(path.proposed.state).toBe('not-stored');
+    expect(path.live.state).toBe('missing');
+  });
+
+  // F3 (control): the fix is narrow — a CREATE with a STORED postimage and a
+  // missing live file is still a clean three-way (the new file simply has not
+  // been created in the workspace yet).
+  it('F3: still classifies clean-three-way when a CREATE has a stored postimage', () => {
+    const seed = seedAwaitingAcceptance({ noBase: true }); // postimage stored by default
+    rmSync(seed.targetFile, { force: true });
+    const report = buildConflictReport(
+      app,
+      { runId: seed.runId, sourceProposalId: seed.proposalId },
+      { privateDataDir: privateDir() },
+    );
+    const path = report.paths[0]!;
+    expect(path.conflictClass).toBe('clean-three-way');
+    expect(path.proposed.state).toBe('available');
+    expect(path.live.state).toBe('missing');
   });
 });

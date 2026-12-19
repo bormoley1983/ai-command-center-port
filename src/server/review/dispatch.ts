@@ -272,6 +272,47 @@ function reviewerSystemPrompt(): string {
  */
 export const REVIEW_PROPOSAL_CONTENT_LIMIT_BYTES = 192 * 1024;
 
+/**
+ * F6-3 review 24e225af P1 (F1): the aggregate content-budget accounting SHARED
+ * by the verified delivery path (`buildReviewerContext` below) and the
+ * conflict-resolution path (`runs/resolution.ts`). Tracks the running total of
+ * delivered content bytes (base + proposed/moved across EVERY operation,
+ * retained paths included) and returns the typed over-budget reason once the
+ * total exceeds the bound. Extracted verbatim from `buildReviewerContext`'s
+ * former inline closure so the resolution path enforces EXACTLY the same bound,
+ * accumulation, and message dispatch enforces — a resolution can never supersede
+ * a reviewable source into a proposal verified delivery would reject as
+ * unreviewable merely because each path was individually within the bound.
+ */
+export interface ContentBudget {
+  /** Charge a byte count against the bound; returns the over-budget reason, or undefined. */
+  charge(byteLength: number, label: string): string | undefined;
+  /** The running total charged so far. */
+  totalBytes(): number;
+}
+
+export function createContentBudget(
+  limitBytes: number = REVIEW_PROPOSAL_CONTENT_LIMIT_BYTES,
+): ContentBudget {
+  let totalBytes = 0;
+  return {
+    charge(byteLength: number, label: string): string | undefined {
+      totalBytes += byteLength;
+      if (totalBytes > limitBytes) {
+        return (
+          `the change content exceeds the ${String(limitBytes)}-byte delivery bound ` +
+          `(${label}: ${String(byteLength)} bytes; running total ${String(totalBytes)}) — ` +
+          'split the proposal so the reviewer receives the complete, bounded change'
+        );
+      }
+      return undefined;
+    },
+    totalBytes(): number {
+      return totalBytes;
+    },
+  };
+}
+
 /** The note embedded in every content-bearing reviewer context. */
 const PROPOSAL_CONTENT_NOTE =
   'operations[].proposedContent is the exact proposed bytes the application step would write; ' +
@@ -460,19 +501,14 @@ function buildReviewerContext(
     }
   }
 
-  let contentTotalBytes = 0;
-  /** Charge the running content total against the delivery bound. */
-  const chargeContent = (byteLength: number, label: string): string | undefined => {
-    contentTotalBytes += byteLength;
-    if (contentTotalBytes > REVIEW_PROPOSAL_CONTENT_LIMIT_BYTES) {
-      return (
-        `the change content exceeds the ${String(REVIEW_PROPOSAL_CONTENT_LIMIT_BYTES)}-byte delivery bound ` +
-        `(${label}: ${String(byteLength)} bytes; running total ${String(contentTotalBytes)}) — ` +
-        'split the proposal so the reviewer receives the complete, bounded change'
-      );
-    }
-    return undefined;
-  };
+  // F6-3 review 24e225af P1 (F1): the aggregate delivery-budget accounting lives
+  // in the shared createContentBudget helper so the conflict-resolution path
+  // (runs/resolution.ts) enforces EXACTLY the same bound, accumulation, and
+  // message. Behavior is unchanged here — `chargeContent` keeps its signature
+  // and the call sites below are untouched.
+  const budget = createContentBudget(REVIEW_PROPOSAL_CONTENT_LIMIT_BYTES);
+  const chargeContent = (byteLength: number, label: string): string | undefined =>
+    budget.charge(byteLength, label);
   const operationEntries: Array<Record<string, unknown>> = [];
   for (const operation of operations) {
     const label = `operation ${String(operation.ordinal)} (${operation.relPath})`;

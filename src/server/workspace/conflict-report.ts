@@ -325,11 +325,27 @@ export function buildConflictReport(
         reason =
           'the executable bit diverges across the three sides; a mode change must not ride an automatic merge';
       } else if (live.state === 'missing') {
-        conflictClass = baseId === null ? 'clean-three-way' : 'content-conflict';
-        reason =
-          baseId === null
-            ? 'a new file that has not been created in the workspace yet'
-            : 'the live file is missing although the source proposal recorded a base';
+        // F6-3 review 24e225af P2 (F3): mirror the unavailable-postimage guard
+        // for the CREATE branch (recorded base absent). A create whose proposed
+        // postimage is unavailable (not stored / missing) has no bytes to apply,
+        // so it must NOT report clean-three-way ("applies cleanly"). An unchanged
+        // EXISTING base with an available postimage stays clean; a missing live
+        // file with a recorded base stays a content-conflict (base drift).
+        if (baseId === null) {
+          if (proposed.state === 'not-stored' || proposed.state === 'missing') {
+            conflictClass = 'content-conflict';
+            reason =
+              'the proposal is a new file but the proposed postimage is unavailable ' +
+              `(${proposed.state}) — there are no bytes to apply; re-record it so the ` +
+              'postimage is stored and reviewable';
+          } else {
+            conflictClass = 'clean-three-way';
+            reason = 'a new file that has not been created in the workspace yet';
+          }
+        } else {
+          conflictClass = 'content-conflict';
+          reason = 'the live file is missing although the source proposal recorded a base';
+        }
       } else if (baseId === null) {
         // live.state is guaranteed non-missing here (handled above).
         conflictClass = 'content-conflict';

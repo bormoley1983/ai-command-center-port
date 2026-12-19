@@ -64,6 +64,36 @@ export function onEventsCommitted(handler: EventsCommittedHandler): void {
   }
 }
 
+/**
+ * F6-3 review 24e225af P1 (F2): compensating-cleanup registry for content-store
+ * objects published inside a write transaction that may roll back. A nested
+ * participant (e.g. `createResolutionProposal`) registers a cleanup with the
+ * OUTERMOST transaction; the outermost `withWriteTransaction` runs the registered
+ * cleanups BEFORE issuing ROLLBACK — while the BEGIN IMMEDIATE write lock is
+ * STILL held — so a concurrent publisher's `claimContent` (BEGIN IMMEDIATE)
+ * blocks instead of reusing a digest that is about to be deleted. Running the
+ * cleanup on the owning transaction's rollback (rather than a nested call's own
+ * catch) also covers a nested SUCCESS followed by an outer throw, which the
+ * nested catch never sees. Best-effort: each cleanup's failure is isolated and
+ * never masks the original error. Registering outside a tracked write
+ * transaction is a no-op.
+ */
+const rollbackCleanups = new WeakMap<AppDatabase, Array<() => void>>();
+
+/**
+ * Register a compensating cleanup to run if the OUTERMOST write transaction
+ * rolls back. Idempotent per the caller (each registration runs once). The
+ * cleanup runs BEFORE ROLLBACK so the IMMEDIATE write lock is still held.
+ * No-op when called outside a tracked write transaction.
+ */
+export function registerRollbackCleanup(app: AppDatabase, cleanup: () => void): void {
+  const list = rollbackCleanups.get(app);
+  if (list === undefined) {
+    return; // not inside a tracked write transaction — nothing to register with
+  }
+  list.push(cleanup);
+}
+
 /** Drain + dispatch the queued events after a successful COMMIT (isolated). */
 function dispatchCommittedEvents(app: AppDatabase): void {
   const list = pendingEvents.get(app) ?? [];
@@ -94,6 +124,15 @@ export function withWriteTransaction<T>(app: AppDatabase, fn: () => T): T {
   depths.set(app, 1);
   // F5-6 slice 3: begin collecting lifecycle events for post-commit dispatch.
   pendingEvents.set(app, []);
+  // F6-3 review 24e225af P1 (F2): begin collecting compensating cleanups to run
+  // (before ROLLBACK) if this transaction aborts. Held in a LOCAL as well as
+  // the WeakMap so the catch block can iterate it directly without a second
+  // WeakMap.get (and without an unreachable `?? []` fallback): the outermost
+  // transaction always sets this before the try, so the list is defined on
+  // every reachable catch path. `registerRollbackCleanup` pushes into the same
+  // array via the WeakMap.
+  const cleanups: Array<() => void> = [];
+  rollbackCleanups.set(app, cleanups);
   // NOTE: deliberately NO `finally` here — v8/istanbul cannot count the
   // implicit catch->finally transition branch of a try/catch/finally
   // (it stays at 0 hits and fails the per-module branch gate even though
@@ -107,12 +146,29 @@ export function withWriteTransaction<T>(app: AppDatabase, fn: () => T): T {
     const result = fn();
     app.db.exec('COMMIT');
     depths.set(app, 0);
+    // F6-3 review 24e225af P1 (F2): the committed transaction's compensating
+    // cleanups are DISCARDED — the published objects are now referenced by
+    // committed state and must survive.
+    rollbackCleanups.delete(app);
     // F5-6 slice 3: dispatch the committed lifecycle events AFTER the commit
     // (never after a rollback); each handler's failure is isolated from the
     // mutation result and from the other handlers.
     dispatchCommittedEvents(app);
     return result;
   } catch (err) {
+    // F6-3 review 24e225af P1 (F2): run the registered compensating cleanups
+    // BEFORE ROLLBACK so the BEGIN IMMEDIATE write lock is STILL held — a
+    // concurrent publisher's claimContent (BEGIN IMMEDIATE) blocks instead of
+    // reusing a digest this transaction is about to delete. Best-effort: each
+    // cleanup's failure is isolated and never masks the original error.
+    rollbackCleanups.delete(app);
+    for (const cleanup of cleanups) {
+      try {
+        cleanup();
+      } catch {
+        // A compensating cleanup failure is isolated from the rollback.
+      }
+    }
     try {
       app.db.exec('ROLLBACK');
     } catch {
