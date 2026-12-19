@@ -1,6 +1,6 @@
 # 0019 — F6-4 approval expiry: revocation/supersession as the supported alternative
 
-**Status: proposed — pending maintainer acceptance.**
+**Status: provisionally accepted** — Tech Lead preliminary technical approval received (request 6a4b2d41-22bc-45ec-a3b7-2e80e1901cb5, commit 09943a3cc51a1551af3749b431ec68848204f18f). Final maintainer acceptance pending; the F6-4 expiry finding closes on final acceptance.
 
 ## Context
 
@@ -24,6 +24,12 @@ old one ("not in the CURRENT approved (frozen) plan revision"). Both paths
 are evidenced in `tests/integration/f6-4-startup-reconciliation.test.ts`
 (Cases B/C/D). Time-based expiry remains a candidate for a future M0 item
 if the product requires it.
+
+## Final acceptance note (Tech Lead, preliminary)
+
+On final maintainer acceptance, align the F6-4 fault matrix line
+(docs/first-deliverable-pack/f6-development-plan.md:73) with these explicit
+semantics and retain the restart binding assertions.
 
 ## Consequences
 
