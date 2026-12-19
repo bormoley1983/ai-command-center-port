@@ -36,12 +36,14 @@ and acceptance after restart.
       run remain intact, and no duplicate effects from the completed run occur.
       (This is completed-run persistence, not proof of executing a recovery
       continuation once — that continuation path is covered separately below.)
-- [ ] Recovery continuation: interrupt a run at a documented crash boundary
-      (e.g. after ownership recorded / after file mutation), restart, and
-      confirm a supported continuation executes exactly once; unknown external
-      effects pause for investigation instead of resuming blindly. Record
-      which boundaries were actually exercised — unexercised boundaries stay
-      gaps (see M0-09 row).
+- [ ] OPTIONAL cross-case exercise (does **not** block M0-11 sign-off):
+      interrupt a run at a documented crash boundary (e.g. after ownership
+      recorded / after file mutation), restart, and confirm a supported
+      continuation executes exactly once; unknown external effects pause for
+      investigation instead of resuming blindly. Crash-boundary continuation
+      is owned by M0-09 and remains an open gap there — record which
+      boundaries were actually exercised, if any; absence of this exercise
+      leaves M0-09 open without blocking M0-11.
 - [ ] Recovery panel in a real browser: keyboard-only navigation through
       recovery status, per-path evidence and pending decisions (Tab order,
       focus visible, Enter/Space activates); narrow viewport (e.g. 360px
@@ -53,8 +55,8 @@ and acceptance after restart.
 
 - [ ] Full commit SHA, OS build, LiteLLM/model versions, offline proof
       (e.g. blocked-network log or firewall screenshot redacted).
-- [ ] Redacted run/proposal/acceptance records and restart recovery log,
-      including the crash-boundary continuation result.
+- [ ] Redacted run/proposal/acceptance records and restart recovery log
+      (plus the optional crash-boundary continuation result, if exercised).
 - [ ] Recovery-panel browser captures: keyboard trace and narrow-width
       screenshots.
 - [ ] Fixture manifest (benign, disposable) — no secrets or real data.

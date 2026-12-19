@@ -29,5 +29,7 @@ describe('F6-6 slice 3 evidence matrix (M0-09..M0-10) and M0-11 checklist', () =
     expect(checklist).toMatch(/keyboard-only navigation/i);
     expect(checklist).toMatch(/narrow viewport/i);
     expect(doc).toContain('Classification and idempotency only');
+    expect(checklist).toMatch(/OPTIONAL cross-case exercise/i);
+    expect(checklist).toMatch(/does \*\*not\*\* block M0-11 sign-off/i);
   });
 });
