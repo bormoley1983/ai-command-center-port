@@ -1,6 +1,6 @@
 # 0019 — F6-4 approval expiry: revocation/supersession as the supported alternative
 
-**Status: provisionally accepted** — Tech Lead preliminary technical approval received (request 6a4b2d41-22bc-45ec-a3b7-2e80e1901cb5, commit 09943a3cc51a1551af3749b431ec68848204f18f). Final maintainer acceptance pending; the F6-4 expiry finding closes on final acceptance.
+**Status: provisionally accepted — provisional wording, final maintainer acceptance pending** — Tech Lead preliminary technical approval received (request 6a4b2d41-22bc-45ec-a3b7-2e80e1901cb5, commit 09943a3cc51a1551af3749b431ec68848204f18f). Final maintainer acceptance pending; the F6-4 expiry finding closes on final acceptance.
 
 ## Context
 
