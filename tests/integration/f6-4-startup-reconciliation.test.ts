@@ -1219,4 +1219,19 @@ describe('F6-4 startup reconciliation and process ownership', () => {
     expect(op.safeNextSteps.join(' ')).not.toContain('Safe to resume');
     expect(op.safeNextSteps.join(' ')).toContain('PAUSE');
   });
+
+  it('paused postimage-verified op is not told to complete or release', () => {
+    writeWorkspace('done.txt', 'POST');
+    const opId = seedOperation('started', childEvidence(424242));
+    app.prepare("UPDATE operations SET kind='command' WHERE id=?").run(opId);
+    seedPath(opId, 'done.txt', identityJson('PRE'), identityJson('POST'));
+    seedDigests(opId, 'done.txt', { preimage: sha256('PRE'), expectedPost: sha256('POST') });
+    const result = reconcile({ probeOwnership: () => 'alive-signallable' });
+    const op = classificationOf(result, opId);
+    expect(op.classification).toBe('postimage-verified');
+    expect(result.pausedOperationIds).toContain(opId);
+    const joined = op.safeNextSteps.join(' ');
+    expect(joined).toContain('PAUSE');
+    expect(joined).not.toContain('complete the operation only after operation-level verification');
+  });
 });

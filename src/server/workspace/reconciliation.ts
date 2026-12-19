@@ -582,9 +582,16 @@ function safeNextStepsFor(
   paused = false,
 ): string[] {
   const steps: string[] = [];
-  if (paused && (classification === 'intent-only' || classification === 'preimage-verified')) {
+  if (
+    paused &&
+    (classification === 'intent-only' ||
+      classification === 'preimage-verified' ||
+      classification === 'postimage-verified')
+  ) {
     steps.push(
-      'PAUSE: file evidence looks resumable, but child-process ownership is indeterminate, so this child-capable operation must NOT be replayed. Operator resolution of ownership is required first.',
+      classification === 'postimage-verified'
+        ? 'PAUSE: all paths verify as postimage, but child-process ownership is indeterminate (live unowned or unknown). Do NOT complete the operation or release the reservation until ownership is resolved by an operator.'
+        : 'PAUSE: file evidence looks resumable, but child-process ownership is indeterminate, so this child-capable operation must NOT be replayed. Operator resolution of ownership is required first.',
     );
   } else {
     switch (classification) {
