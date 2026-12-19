@@ -7,8 +7,13 @@ the items below are the ones that need a **human** (the operator / a maintainer
 / a real Windows host) because they are external prerequisites, safety
 boundaries, or manual demonstrations that automated CI cannot substitute for.
 
-Recorded 2026-12-19 against `feat/f6-integration-recovery` HEAD
-`2820b34687bc49ea98b00c61ae395bf64bc39159` (worktree clean). Companion records:
+Recorded 2026-12-19 against `feat/f6-integration-recovery` (worktree clean).
+The F6-3 **code** fix is `9decfe1`, its task record `2820b34`, and this guide +
+ledger refresh `e04b490` — so the branch HEAD is
+`e04b4909a250c85338d7934fe16e92d68c05b3bc` (**3 commits ahead** of `origin`,
+all unpushed until the F6-3 verdict). The re-review is obtained at the **branch
+HEAD when it is sent** — re-read it with `git rev-parse HEAD` at send time and
+use that exact SHA. Companion records:
 [F6-3 task record](f6-3-conflict-resolution-proposals.md) and the
 [status ledger](status.md).
 
@@ -36,8 +41,8 @@ Recorded 2026-12-19 against `feat/f6-integration-recovery` HEAD
   - Full suite + gate: `npm run test:coverage` → **2669 passed | 10 skipped,
     0 failed**; `coverage:check` → **all 154 production modules ≥ 90% lines &
     branches (0 violations)**.
-- **Unpushed commits:** `9decfe1` (fix) and `2820b34` (docs) are **2 commits
-  ahead** of `origin/feat/f6-integration-recovery`. They are intentionally
+- **Unpushed commits:** `9decfe1` (fix), `2820b34` (F6-3 docs) and `e04b490`
+  (this guide + ledger) are **3 commits ahead** of `origin/feat/f6-integration-recovery`. They are intentionally
   **not pushed** until the F6-3 re-review verdict is in (the review must be
   obtained at the exact HEAD; pushing mid-review would move the branch under
   the reviewer — see Gap C).
@@ -147,7 +152,8 @@ intent is never resent_). Therefore this is an **operator** action.
 ## Gap B — Send the F6-3 remediation re-review (after Gap A)
 
 Once Gap A is done and `attempt-3` has a clean dispatch `X`, the F6-3 remediation
-re-review is sent to the Tech Lead (reviewer pane **t20**) at HEAD `2820b34`.
+re-review is sent to the Tech Lead (reviewer pane **t20**) at the branch HEAD
+(`git rev-parse HEAD` at send time — now `e04b490`; the F6-3 code is `9decfe1`).
 
 ### Steps (developer pane, or operator driving the flow)
 
@@ -163,15 +169,17 @@ re-review is sent to the Tech Lead (reviewer pane **t20**) at HEAD `2820b34`.
      "request_id": "<request_id>",
      "role": "reviewer",
      "type": "REVIEW_PASSED",
-     "commit_sha": "2820b34687bc49ea98b00c61ae395bf64bc39159",
+     "commit_sha": "<git rev-parse HEAD at send time>",
      "detail": "<review summary + test evidence>",
      "findings": []
    }
    ```
 
    For a fail, `type` is `REVIEW_FAILED` and `findings` is a non-empty array of
-   `{"detail": "…"}`. The request body should: name the branch
-   (`feat/f6-integration-recovery`) and exact commit (`2820b34…`); summarize the
+   `{"detail": "…"}`. Set `commit_sha` to `git rev-parse HEAD` **at send time**
+   (the F6-3 code is unchanged since `9decfe1`; the HEAD now also carries the
+   task record `2820b34` and this guide `e04b490`). The request body should:
+   name the branch (`feat/f6-integration-recovery`) and that exact commit; summarize the
    `efc9fd61` remediation (re-derived operation kind + conflicting-kind refusal,
    3 regression tests); cite the test evidence (F6-3 suites 127 passed / full
    2669 passed / coverage 0 violations); and **ask the reviewer to author
@@ -194,8 +202,8 @@ re-review is sent to the Tech Lead (reviewer pane **t20**) at HEAD `2820b34`.
 
 4. **Verify the receipt** before consuming it: the reviewer-authored
    `<mailbox>\<request_id>.json` must match `flow`/`request_id`/`role`/`type`
-   and `commit_sha == 2820b34…` (the exact HEAD). Only then is the reference
-   usable.
+   and `commit_sha ==` the exact HEAD the review was sent at. Only then is the
+   reference usable.
 
 5. **Publish `result.json`** beside the dispatch record (atomic: UTF-8 sibling
    temp file + rename) with `outcome` = `complete` (review passed) carrying an
@@ -297,8 +305,8 @@ loop, dispatched by the driver.
 | -------------------------- | ------------------------------------------------------------------------------------------- |
 | Worktree                   | `D:\DEV\ai-command-center-port\workflows\f6`                                                |
 | Branch                     | `feat/f6-integration-recovery`                                                              |
-| Review HEAD                | `2820b34687bc49ea98b00c61ae395bf64bc39159`                                                  |
-| Unpushed commits           | `9decfe1` (fix), `2820b34` (docs)                                                           |
+| Review HEAD                | branch HEAD at send time — `git rev-parse HEAD` (now `e04b490…`; F6-3 code `9decfe1`)       |
+| Unpushed commits           | `9decfe1` (fix), `2820b34` (F6-3 docs), `e04b490` (guide + ledger) — **3 ahead**            |
 | PR                         | #25 (`bormoley1983/ai-command-center-port`)                                                 |
 | Mailbox                    | `C:\Users\localadmin\AppData\Local\HerdrFlows\F6-mailbox`                                   |
 | Runs state                 | `C:\Users\localadmin\AppData\Local\HerdrFlows\runs\f6\state`                                |
