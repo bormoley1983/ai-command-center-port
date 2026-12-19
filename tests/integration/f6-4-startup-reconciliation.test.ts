@@ -248,7 +248,7 @@ describe('F6-4 startup reconciliation and process ownership', () => {
     projectId = (app.prepare('SELECT last_insert_rowid() AS id').get() as { id: number }).id;
   });
 
-  afterEach(() => {
+  afterEach(async () => {
     clearOwnershipRegistry();
     for (const child of spawned) {
       try {
@@ -259,7 +259,22 @@ describe('F6-4 startup reconciliation and process ownership', () => {
     }
     spawned.length = 0;
     app.close();
-    rmSync(sandboxRoot, { recursive: true, force: true });
+    // Windows can report EPERM while an orphaned child still releases
+    // its cwd / file handles after SIGKILL; retry briefly before failing.
+    let lastError: unknown;
+    for (let attempt = 0; attempt < 10; attempt += 1) {
+      try {
+        rmSync(sandboxRoot, { recursive: true, force: true });
+        lastError = undefined;
+        break;
+      } catch (err) {
+        lastError = err;
+        await new Promise((resolve) => setTimeout(resolve, 200));
+      }
+    }
+    if (lastError !== undefined) {
+      throw lastError;
+    }
   });
 
   // -------------------------------------------------------------------------
@@ -1302,6 +1317,7 @@ describe('F6-4 startup reconciliation and process ownership', () => {
         childPid: number;
         runId: number;
         serverPid: number;
+        revision: number;
       }
       let ready: ReadyInfo | null = null;
       try {
@@ -1370,19 +1386,168 @@ describe('F6-4 startup reconciliation and process ownership', () => {
           expect(classifyProcessOwnership(fresh, ready.operationId)).toBe(
             'live-unowned-reused-pid',
           );
-          // The orphaned gated child was never terminated by either restart.
+          // The orphaned gated child was never terminated by either restart,
+          // and — because the owner crashed BEFORE release — it never
+          // executed the target: no running marker exists.
           expect(() => process.kill(ready!.childPid, 0)).not.toThrow();
+          expect(existsSync(`${readyMarker}.running`)).toBe(false);
           // Approval binding survives restart untouched (production read):
-          // still pending, still bound to plan revision 3.
+          // still pending, still bound to the frozen revision.
           const approval = getActiveCommandApproval(fresh, ready.runId);
           expect(approval?.status).toBe('pending');
-          expect(approval?.targetPlanRevision).toBe(3);
+          expect(approval?.targetPlanRevision).toBe(ready.revision);
           expect(approval?.commandId).toBe('cmd-restart-1');
-          // Stale binding: revision 4 does not treat revision 3's pending
+          // Stale binding: a later revision does not treat this pending
           // approval as resolved, so a revised plan re-asks.
-          expect(listIncompleteRevisionCommands(fresh, ready.runId, 4, ['cmd-restart-1'])).toEqual([
-            'cmd-restart-1',
-          ]);
+          expect(
+            listIncompleteRevisionCommands(fresh, ready.runId, ready.revision + 1, [
+              'cmd-restart-1',
+            ]),
+          ).toEqual(['cmd-restart-1']);
+
+          if (ready === null) {
+            throw new Error('restart fixture ready marker missing');
+          }
+          const readyInfo: ReadyInfo = ready;
+          // POST-RESTART EXECUTION DECISIONS (fresh connection): the
+          // crashed launch consumed the single-use grant claim, so a
+          // retry must refuse and create NO second operation.
+          const postDeps = {
+            actor: 'tester',
+            now: (): Date => new Date('2026-01-01T00:00:00.000Z'),
+          };
+          const postCtx: CommandGateContext = {
+            app: fresh,
+            root: workspaceRoot,
+            guard: createPathGuard(workspaceRoot),
+            runId: readyInfo.runId,
+            actor: 'tester',
+            now: postDeps.now,
+            serviceInstance: 'svc-after-restart',
+            capabilities: {
+              platform: process.platform,
+              arch: process.arch,
+              probedAt: '2026-01-01T00:00:00.000Z',
+              results: ['process.spawn', 'process.termination'].map((id) => ({
+                id,
+                category: 'process' as const,
+                status: 'supported' as const,
+                detail: 'test fake',
+              })),
+              isSupported: (id: string): boolean =>
+                id === 'process.spawn' || id === 'process.termination',
+            },
+            suspendedStartAdapter: {
+              id: 'test-fake-suspended',
+              verified: true,
+              description: 'test double (must never release in refusal paths)',
+              launchSuspended: (req) => ({
+                child: spawn(req.executable, [...req.args], {
+                  cwd: req.cwd,
+                  env: req.env,
+                  windowsHide: true,
+                }),
+                release: (): void => {},
+              }),
+            },
+          };
+          const opCount = (): number =>
+            (
+              fresh
+                .prepare('SELECT COUNT(*) AS n FROM operations WHERE run_id = ?')
+                .get(readyInfo.runId) as { n: number }
+            ).n;
+          expect(opCount()).toBe(1);
+          await expect(
+            executeApprovedCommand(postCtx, {
+              commandId: 'cmd-restart-1',
+              unrestricted: true,
+              riskAcknowledgment: 'fixture acknowledges unrestricted risk',
+            }),
+          ).rejects.toThrow(/approval|payload|claim|already/i);
+          expect(opCount()).toBe(1);
+
+          // Expired approval: a later denial bound to the exact payload
+          // invalidates the surviving grant — execution still refuses.
+          const revRow = fresh
+            .prepare('SELECT commands_json FROM plan_revisions WHERE run_id = ? AND revision = ?')
+            .get(readyInfo.runId, readyInfo.revision) as { commands_json: string };
+          const rev1Args = (JSON.parse(revRow.commands_json) as Array<{ arguments: string[] }>)[0]!
+            .arguments;
+          const runNow = fresh
+            .prepare('SELECT state_version FROM runs WHERE id = ?')
+            .get(readyInfo.runId) as { state_version: number };
+          recordDecision(
+            fresh,
+            {
+              runId: readyInfo.runId,
+              kind: 'command',
+              decision: 'deny',
+              expectedRunVersion: runNow.state_version,
+              reason: 'approval expired after restart',
+              targetPlanRevision: readyInfo.revision,
+              grant: {
+                commandId: 'cmd-restart-1',
+                executable: process.execPath,
+                arguments: rev1Args,
+                workingDirectory: workspaceRoot,
+                effectivePolicy: 'unrestricted',
+              },
+            },
+            postDeps,
+          );
+          await expect(
+            executeApprovedCommand(postCtx, {
+              commandId: 'cmd-restart-1',
+              unrestricted: true,
+              riskAcknowledgment: 'fixture acknowledges unrestricted risk',
+            }),
+          ).rejects.toThrow(/denial|approval|payload/i);
+          expect(opCount()).toBe(1);
+
+          // Changed payload after restart: a new frozen revision with
+          // different arguments never authorizes the old grant.
+          const rev2 = savePlanRevision(
+            fresh,
+            {
+              runId: readyInfo.runId,
+              plan: {
+                goal: 'restart fixture revised',
+                steps: [
+                  {
+                    kind: 'files',
+                    changes: [{ operation: 'create', path: 'src/new.txt' }],
+                    dependencies: [],
+                    checkResources: [],
+                    checkFiles: [],
+                    checks: '',
+                    reason: 'test',
+                  },
+                ],
+                roleAssignments: { coordinator: 'local', worker: 'local', reviewer: 'local' },
+                readScope: ['src'],
+                commands: [
+                  {
+                    id: 'cmd-restart-1',
+                    executable: process.execPath,
+                    arguments: ['-e', 'process.exit(0)'],
+                    workingDirectory: '.',
+                    purpose: 'changed payload',
+                  },
+                ],
+              } as never,
+            },
+            postDeps,
+          );
+          freezePlanRevision(fresh, readyInfo.runId, rev2.revision, postDeps);
+          await expect(
+            executeApprovedCommand(postCtx, {
+              commandId: 'cmd-restart-1',
+              unrestricted: true,
+              riskAcknowledgment: 'fixture acknowledges unrestricted risk',
+            }),
+          ).rejects.toThrow(/approval|payload|revision/i);
+          expect(opCount()).toBe(1);
         } finally {
           fresh.close();
         }
@@ -1393,9 +1558,27 @@ describe('F6-4 startup reconciliation and process ownership', () => {
           } catch {
             /* already exited */
           }
+          // Wait until the orphan is actually gone before teardown
+          // removes the sandbox it holds its cwd in.
+          const killDeadline = Date.now() + 10_000;
+          while (Date.now() < killDeadline) {
+            try {
+              process.kill(ready.childPid, 0);
+            } catch {
+              break;
+            }
+            await new Promise((resolve) => setTimeout(resolve, 50));
+          }
         }
         if (server.exitCode === null && server.signalCode === null) {
           server.kill('SIGKILL');
+          await new Promise<void>((resolve) => {
+            const timer = setTimeout(resolve, 10_000);
+            server.once('exit', () => {
+              clearTimeout(timer);
+              resolve();
+            });
+          });
         }
       }
     }, 120_000);
@@ -1419,7 +1602,7 @@ describe('F6-4 startup reconciliation and process ownership', () => {
       ).lastInsertRowid;
       const deps: { actor: string; now: () => Date } = {
         actor: 'tester',
-        now: () => new Date('2026-01-01T00:00:00.000Z'),
+        now: (): Date => new Date('2026-01-01T00:00:00.000Z'),
       };
       const plan = (cmdId: string): never =>
         ({
@@ -1533,7 +1716,7 @@ describe('F6-4 startup reconciliation and process ownership', () => {
       })();
       const deps: { actor: string; now: () => Date } = {
         actor: 'tester',
-        now: () => new Date('2026-01-01T00:00:00.000Z'),
+        now: (): Date => new Date('2026-01-01T00:00:00.000Z'),
       };
       const cmdId = randomUUID();
       const rev = savePlanRevision(

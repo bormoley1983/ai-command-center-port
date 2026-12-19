@@ -1,35 +1,50 @@
 /**
  * F6-4 P2 harness: the PRE-CRASH server process (run via tsx).
  *
- * Exercises the production launch bookkeeping — not raw SQL inserts:
- * recordOperationIntent -> markOperationStarted (owner evidence) -> spawn
- * detached gated child -> recordOperationChildIdentity -> registerOwnership
- * (in-memory handle) -> recordCommandApproval (revision-bound). Then it
- * writes a ready marker and stays alive until the test SIGKILLs it.
- * The detached gated child survives the crash as an orphan, exactly as a
- * real server crash would leave it.
+ * Drives the PRODUCTION launch gate (`executeApprovedCommand`) with a
+ * verified suspended-start adapter whose `release()` writes a release
+ * marker. The gate persists intent + owner evidence, spawns the child
+ * SUSPENDED, persists the durable child identity via `onChildSpawned`,
+ * and only then calls `release()`. This fixture starts the gate call,
+ * waits until the child identity is durable in the DB, writes a ready
+ * marker, and stays alive — the test then SIGKILLs this owner while
+ * the gated child is still unreleased (it has executed nothing).
  *
  * Usage: tsx tests/fixtures/f6-4-restart-child.ts <dbPath> <workspaceRoot> <readyMarkerPath>
  */
-import { spawn } from 'node:child_process';
+import { spawn, type ChildProcess } from 'node:child_process';
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
 import { openDatabase } from '../../src/server/db/database.js';
 import { runMigrations } from '../../src/server/db/migrations.js';
 import { allMigrations } from '../../src/server/db/migrations-baseline.js';
-import { registerOwnership } from '../../src/server/commands/process.js';
+import { createPathGuard } from '../../src/server/workspace/path-guard.js';
 import {
-  recordOperationIntent,
-  markOperationStarted,
-  recordOperationChildIdentity,
-} from '../../src/server/workspace/operations.js';
-import { recordCommandApproval } from '../../src/server/runs/store.js';
-import type { ResolvedCommandDisplay } from '../../src/server/commands/gate.js';
+  executeApprovedCommand,
+  resolveCommandDisplay,
+  type CommandGateContext,
+} from '../../src/server/commands/gate.js';
+import type {
+  ContainedLaunchRequest,
+  SuspendedStartAdapter,
+} from '../../src/server/commands/containment.js';
+import type { CapabilityReport } from '../../src/server/capabilities/index.js';
+import {
+  freezePlanRevision,
+  getRun,
+  recordCommandApproval,
+  recordDecision,
+  savePlanRevision,
+} from '../../src/server/runs/store.js';
 
 const [dbPath, workspaceRoot, readyMarker] = process.argv.slice(2);
 if (dbPath === undefined || workspaceRoot === undefined || readyMarker === undefined) {
   throw new Error('usage: f6-4-restart-child <dbPath> <workspaceRoot> <readyMarker>');
 }
+
+const releaseMarker = `${readyMarker}.release`;
+const runningMarker = `${readyMarker}.running`;
+const FIXED_NOW = new Date('2026-01-01T00:00:00.000Z');
+const deps = { actor: 'f6-4-fixture', now: (): Date => FIXED_NOW };
 
 mkdirSync(workspaceRoot, { recursive: true });
 const app = openDatabase({ path: dbPath });
@@ -60,73 +75,177 @@ const runId = (
     .run(cardId, projectId) as unknown as { lastInsertRowid: number }
 ).lastInsertRowid;
 
-const intent = recordOperationIntent(app, { kind: 'command', runId, projectId });
-markOperationStarted(app, intent.id, {
-  ownerEvidence: {
-    kind: 'service_instance',
-    serviceInstance: 'svc-restart',
-    launchToken: 'tok-restart',
-    serverPid: process.pid,
-  },
-});
+// Gated command: polls for the release marker, then proves it ran.
+const childScript =
+  `const fs=require('node:fs');` +
+  `const iv=setInterval(()=>{ if(fs.existsSync(${JSON.stringify(releaseMarker)})){` +
+  `clearInterval(iv); fs.writeFileSync(${JSON.stringify(runningMarker)},'ok');` +
+  `setInterval(()=>{},1000);} },50);`;
+const commandArgs = ['-e', childScript];
 
-// LAUNCH BARRIER: the gated child waits for a release marker before
-// doing any work. Child identity is persisted + ownership registered
-// FIRST; only then is the child released — the crash boundary this
-// harness exercises is after persistence, before release completes.
-const releaseMarker = `${readyMarker}.release`;
-const runningMarker = `${readyMarker}.running`;
-const gated = spawn(
-  process.execPath,
-  [
-    '-e',
-    `const fs=require('node:fs');const t=Date.now();
-     const iv=setInterval(()=>{ if(fs.existsSync(${JSON.stringify(releaseMarker)})){clearInterval(iv);
-       fs.writeFileSync(${JSON.stringify(runningMarker)},'ok'); setInterval(()=>{},1000);} },50);`,
-  ],
-  { stdio: 'ignore', detached: true },
+const revision = savePlanRevision(
+  app,
+  {
+    runId,
+    plan: {
+      goal: 'restart fixture',
+      steps: [
+        {
+          kind: 'files',
+          changes: [{ operation: 'create', path: 'src/new.txt' }],
+          dependencies: [],
+          checkResources: [],
+          checkFiles: [],
+          checks: '',
+          reason: 'test',
+        },
+      ],
+      roleAssignments: { coordinator: 'local', worker: 'local', reviewer: 'local' },
+      readScope: ['src'],
+      commands: [
+        {
+          id: 'cmd-restart-1',
+          executable: process.execPath,
+          arguments: commandArgs,
+          workingDirectory: '.',
+          purpose: 'F6-4 restart fixture gated child',
+        },
+      ],
+    } as never,
+  },
+  deps,
 );
-gated.unref();
-const childPid = gated.pid ?? -1;
-recordOperationChildIdentity(app, intent.id, {
-  pid: childPid,
+freezePlanRevision(app, runId, revision.revision, deps);
+
+// Exact-payload grant bound to the frozen revision (production gate input).
+recordDecision(
+  app,
+  {
+    runId,
+    kind: 'command',
+    decision: 'grant',
+    expectedRunVersion: 1,
+    reason: 'explicit approval',
+    targetPlanRevision: revision.revision,
+    grant: {
+      commandId: 'cmd-restart-1',
+      executable: process.execPath,
+      arguments: commandArgs,
+      workingDirectory: workspaceRoot,
+      effectivePolicy: 'unrestricted',
+    },
+  },
+  deps,
+);
+
+const capabilities: CapabilityReport = {
+  platform: process.platform,
+  arch: process.arch,
+  probedAt: FIXED_NOW.toISOString(),
+  results: ['process.spawn', 'process.termination'].map((id) => ({
+    id,
+    category: 'process' as const,
+    status: 'supported' as const,
+    detail: 'fixture',
+  })),
+  isSupported: (id: string): boolean => id === 'process.spawn' || id === 'process.termination',
+};
+
+// Suspended-start adapter: spawns the child but it cannot run the
+// target until release() writes the release marker. The gate calls
+// release() only after persisting the durable child identity.
+let spawnedChild: ChildProcess | undefined;
+const suspendedStartAdapter: SuspendedStartAdapter = {
+  id: 'f6-4-fixture-suspended',
+  verified: true,
+  description: 'test double: marker-gated suspension',
+  launchSuspended(request: ContainedLaunchRequest): {
+    child: ChildProcess;
+    release: () => void;
+  } {
+    const child = spawn(request.executable, [...request.args], {
+      cwd: request.cwd,
+      env: request.env,
+      stdio: 'ignore',
+      detached: true,
+      windowsHide: true,
+    });
+    child.unref();
+    spawnedChild = child;
+    return {
+      child,
+      release: (): void => {
+        // Block until an authorization marker appears. The test
+        // SIGKILLs this owner while release() is blocked, so the
+        // gated child never executes the target in the crash case.
+        while (!existsSync(releaseMarker)) {
+          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
+        }
+        writeFileSync(`${releaseMarker}.consumed`, 'go', 'utf8');
+      },
+    };
+  },
+};
+
+const ctx: CommandGateContext = {
+  app,
+  root: workspaceRoot,
+  guard: createPathGuard(workspaceRoot),
+  runId,
+  actor: 'f6-4-fixture',
+  now: (): Date => FIXED_NOW,
   serviceInstance: 'svc-restart',
-  launchToken: 'tok-restart',
-  verifiedAt: '2026-01-01T00:00:00.000Z',
+  capabilities,
+  suspendedStartAdapter,
+};
+
+// Pending approval evidence (revision-bound), as before the crash.
+const display = resolveCommandDisplay(ctx, 'cmd-restart-1', 'unrestricted');
+recordCommandApproval(
+  app,
+  { runId, commandId: 'cmd-restart-1', display, targetPlanRevision: revision.revision },
+  deps,
+);
+
+// Fire the production gate WITHOUT awaiting: it blocks in the launch
+// barrier until release(). Wait until the child identity is durable,
+// then hand control to the test (which SIGKILLs this owner pre-release).
+const launch = executeApprovedCommand(ctx, {
+  commandId: 'cmd-restart-1',
+  unrestricted: true,
+  riskAcknowledgment: 'fixture acknowledges unrestricted risk',
 });
-registerOwnership(intent.id, gated, 'svc-restart', '2026-01-01T00:00:00.000Z');
-writeFileSync(releaseMarker, 'go', 'utf8');
-const releaseDeadline = Date.now() + 10_000;
-while (!existsSync(runningMarker)) {
-  if (Date.now() > releaseDeadline) {
-    throw new Error('gated child did not acknowledge release');
+launch.catch((err) => {
+  process.stderr.write(`fixture gate rejected before durable identity: ${String(err)}\n`);
+});
+const deadline = Date.now() + 20_000;
+let operationId: string | undefined;
+while (Date.now() < deadline) {
+  const row = app
+    .prepare(`SELECT id, owner_evidence FROM operations WHERE run_id = ? AND status = 'started'`)
+    .get(runId) as { id: string; owner_evidence: string | null } | undefined;
+  if (row?.owner_evidence?.includes('"pid"')) {
+    operationId = row.id;
+    break;
   }
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
 }
-
-const display: ResolvedCommandDisplay = {
-  commandId: 'cmd-restart-1',
-  executable: process.execPath,
-  plannedExecutable: 'node',
-  arguments: ['-e', 'setInterval(() => {}, 1000)'],
-  workingDirectory: workspaceRoot,
-  plannedWorkingDirectory: '.',
-  purpose: 'F6-4 restart fixture gated child',
-  containment: 'contained',
-  accessEffects: [],
-  containmentStatus: { mode: 'contained', available: false, reason: 'fixture', capabilities: [] },
-};
-recordCommandApproval(
-  app,
-  { runId, commandId: 'cmd-restart-1', display, targetPlanRevision: 3 },
-  { actor: 'f6-4-fixture', now: () => new Date('2026-01-01T00:00:00.000Z') },
-);
-
+if (operationId === undefined || spawnedChild?.pid === undefined) {
+  throw new Error('gate did not persist child identity before deadline');
+}
 writeFileSync(
   readyMarker,
-  JSON.stringify({ operationId: intent.id, childPid, runId, projectId, serverPid: process.pid }),
+  JSON.stringify({
+    operationId,
+    childPid: spawnedChild.pid,
+    runId,
+    projectId,
+    serverPid: process.pid,
+    revision: revision.revision,
+  }),
   'utf8',
 );
-// Stay alive (the "server") until SIGKILLed by the test.
+// Stay alive (the "server") until SIGKILLed by the test, pre-release.
 setInterval(() => {}, 1000);
-void join;
+void getRun;
+void existsSync;
