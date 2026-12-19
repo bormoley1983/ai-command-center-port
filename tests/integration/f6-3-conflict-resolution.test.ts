@@ -3077,4 +3077,83 @@ describe('createResolutionProposal — 5417278f remediation (P1-A candidate deli
     // resolution's base re-capture).
     expect(existsSync(join(dir, sha256Hex(base)))).toBe(true);
   });
+
+  // P1 (review 1d8aba8d): transaction reentrancy. createResolutionProposal is a
+  // NESTED withWriteTransaction participant. When an OWNING transaction CATCHES
+  // its 409 refusal and returns normally, the reentrant helper must NOT COMMIT
+  // the failed command's partial writes (an orphan candidate proposal + orphan
+  // published bytes) nor discard the rollback compensation. The owning
+  // transaction is marked rollback-only, so the outermost ROLLBACKs (compensating
+  // the freshly published postimage while the BEGIN IMMEDIATE lock is still held)
+  // and re-throws the participant's error. Before the fix the outermost COMMITted,
+  // persisting TWO proposals instead of one and leaving the refused candidate's
+  // new digest on disk outside the resolution history.
+  it('P1: a caught nested refusal cannot commit partial writes or orphan published bytes', () => {
+    const base = 'shared base\n';
+    const pathKeep = 'src/keep.ts';
+    const pathResolve = 'src/resolve.ts';
+    const { runId, proposalId, stateVersion } = seedTwoPathStored(
+      pathKeep,
+      pathResolve,
+      base,
+      'keep proposed\n',
+      'resolve proposed\n',
+    );
+    // Remove the RETAINED path's postimage so verifyCandidateDelivery refuses the
+    // assembled candidate AFTER the resolution has published pathResolve's content.
+    const keepPostimage = join(contentStoreDir(), sha256Hex('keep proposed\n'));
+    expect(existsSync(keepPostimage)).toBe(true);
+    rmSync(keepPostimage);
+    // The resolved postimage the nested resolution publishes before refusing.
+    const resolvedPostimage = join(contentStoreDir(), sha256Hex('// resolved\n'));
+    const beforeProposals = proposalCount(runId);
+    const statusBefore = proposalStatus(proposalId);
+
+    // The OWNING transaction swallows the nested refusal and returns normally.
+    let innerRefusal: unknown = null;
+    let outerError: unknown = null;
+    let outerReturnedNormally = false;
+    try {
+      withWriteTransaction(app, () => {
+        try {
+          createResolutionProposal(
+            app,
+            {
+              runId,
+              sourceProposalId: proposalId,
+              actor: 'owner',
+              expectedRunVersion: stateVersion,
+              resolutions: [{ relPath: pathResolve, mode: 'replace', content: '// resolved\n' }],
+            },
+            DEPS,
+          );
+        } catch (err) {
+          innerRefusal = err; // swallow the nested 409 — fn() continues
+        }
+        outerReturnedNormally = true;
+      });
+    } catch (err) {
+      outerError = err; // the fix: the outermost re-throws after ROLLBACK
+    }
+
+    // The nested refusal was raised (missing retained postimage) with a 409.
+    expect(innerRefusal).not.toBeNull();
+    expect((innerRefusal as WorkspaceError).statusCode).toBe(409);
+    // fn() ran to completion (the caller swallowed the refusal)...
+    expect(outerReturnedNormally).toBe(true);
+    // ...but the owning transaction is rollback-only, so the outermost does NOT
+    // return normally — it re-throws the participant's error after ROLLBACK.
+    expect(outerError).toBe(innerRefusal);
+
+    // No orphan candidate proposal: only the source proposal exists.
+    expect(proposalCount(runId)).toBe(beforeProposals);
+    // The source is NOT superseded and no partial history row was committed.
+    expect(proposalStatus(proposalId)).toBe(statusBefore);
+    expect(countRows('f6_resolutions')).toBe(0);
+    // No orphan published bytes: the resolution's freshly published postimage was
+    // compensated on the rollback (cleanup ran while the lock was held).
+    expect(existsSync(resolvedPostimage)).toBe(false);
+    // The seed-stored base survives (dedup reuse is never tracked/deleted).
+    expect(existsSync(join(contentStoreDir(), sha256Hex(base)))).toBe(true);
+  });
 });
