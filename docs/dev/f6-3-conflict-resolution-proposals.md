@@ -320,6 +320,56 @@ never modified.
   not hoisted ahead), with three distinct operation ids, correct per-path
   postimages, and the original workspace file Y untouched.
 
+## efc9fd61 remediation (re-review `efc9fd61`, HEAD `93ee438`)
+
+The follow-up re-review `efc9fd61-…` at HEAD `93ee438` (the Finding #1–#2
+remediation commit) returned REVIEW_FAILED with **one remaining P1**:
+
+> `resolution.ts:234-257,378-390,443-467` — a resolved path always retains its
+> SOURCE operation kind even when the recaptured LIVE existence changes (a
+> `file_create` whose target APPEARED keeps `file_create` with a file base;
+> a `file_edit` whose target was DELETED keeps `file_edit` with an absent
+> base). The proposal then carries contradictory semantics and the derived
+> apply plan invokes create-on-existing / edit-on-absent, which the plan
+> REFUSES — so those resolutions can never safely complete. Fix: re-propose
+> with the correct explicit operation kind preserving grouping/order, OR
+> refuse unsupported existence-changing resolutions with an actionable
+> conflict; add F6-1 resolution→review→apply-plan tests for both cases.
+
+This slice remediates it in commit `9decfe1` by doing BOTH the reviewer's
+preferred options — re-derive the kind AND refuse the unrepresentable case:
+
+- **Re-derive the operation kind from the recaptured live base**
+  (`resolution.ts` §6). A per-path `reDerivedKindByPath` map records, for each
+  resolved path, the kind that matches the base the resolution actually
+  RECORDS: an ABSENT live base (deleted original) records an explicit absent
+  before-identity → the operation is a **`file_create`**; a PRESENT live base
+  (appeared or unchanged original) records a file before-identity → the
+  operation is a **`file_edit`**. The carried intent (§7) adopts this re-derived
+  kind instead of the source kind, so the proposal never carries a kind that
+  contradicts its own recorded base and the derived apply plan is non-refusing.
+- **Refuse unrepresentable existence changes.** When the resolved paths of ONE
+  source operation recapture to CONFLICTING kinds (one deleted, one present — a
+  single operation cannot both create and edit), the resolution is REFUSED with
+  an actionable typed conflict (`resolutionRefusedError`) naming the operation
+  and the conflicting kinds, with NO side effects (the refusal rolls the whole
+  write transaction back: source untouched, no history row). The actor must
+  resolve each path in its own proposal.
+- Grouping and order are preserved unchanged from the Finding #2 remediation
+  (one fresh intent per source `operationId`, in source order); only the KIND
+  of a resolution-carrying intent is re-derived.
+
+Regression tests (`tests/integration/f6-3-conflict-resolution.test.ts`,
+describe block "createResolutionProposal — re-derived operation kind (F6-3
+review efc9fd61)") cover BOTH reviewer cases plus the refusal, each asserted
+through the recorded base identity AND the derived apply-plan kind:
+(a) a `file_create` source whose target APPEARED re-derives to `file_edit`
+(edit, not create-on-existing); (b) a `file_edit` source whose target was
+DELETED re-derives to `file_create` (create, not edit-on-absent); (c) a source
+operation whose resolved paths recapture to conflicting kinds (`file_edit` +
+`file_create`) is refused with an actionable "conflicting operation kinds"
+conflict and leaves the source proposal unsuperseded with no history row.
+
 ## Verification results (actual)
 
 Commands (run from the worktree root `D:\DEV\ai-command-center-port\workflows\f6`):
@@ -331,10 +381,11 @@ vitest run tests/unit/f6-3-text-merge.test.ts
 tests/integration/f6-3-conflict-resolution.test.ts
 tests/integration/f6-3-resolution-merge-branch.test.ts tests/unit/safe-read.test.ts
 tests/unit/content-store.test.ts`
-  → **5 files, 124 passed | 1 skipped (125)** (the single skip is the POSIX-only
-  `O_NONBLOCK`/`O_NOFOLLOW` flag assertion, `skipIf(win32)` on this host).
-- Full suite + gate: `npm run test:coverage` → **126 files, 2666 passed |
-  10 skipped (2676), 0 failed**; `coverage:check` → **all 154 production
+  → **5 files, 127 passed | 1 skipped (128)** (the single skip is the POSIX-only
+  `O_NONBLOCK`/`O_NOFOLLOW` flag assertion, `skipIf(win32)` on this host). The
+  three added tests are the efc9fd61 re-derived-operation-kind regressions.
+- Full suite + gate: `npm run test:coverage` → **126 files, 2669 passed |
+  10 skipped (2679), 0 failed**; `coverage:check` → **all 154 production
   modules meet the ≥90% thresholds (0 violations)**.
 
 Per-module coverage (full-suite run, `coverage/coverage-summary.json`);
@@ -345,7 +396,7 @@ first-party module:
 | -------------------------------------------- | ---------------- | ---------------- | --------- |
 | `src/server/workspace/text-merge.ts`         | 100% (53/53)     | 97.87% (46/47)   | 100%      |
 | `src/server/workspace/conflict-report.ts`    | 95.6% (87/91)    | 92.92% (92/99)   | 100%      |
-| `src/server/runs/resolution.ts`              | 96.87% (124/128) | 91.22% (104/114) | 100%      |
+| `src/server/runs/resolution.ts`              | 97.16% (137/141) | 91.12% (113/124) | 100%      |
 | `src/server/workspace/content-store.ts`      | 100% (65/65)     | 97.61% (41/42)   | 100%      |
 | `src/server/workspace/safe-read.ts`          | 100% (42/42)     | 97.72% (43/44)   | 100%      |
 | `src/server/db/migrations-f6-resolutions.ts` | 100% (1/1)       | 100% (0/0)       | 100%      |
@@ -358,8 +409,10 @@ unreachable through the public API with valid input, recorded here as the
 narrowly justified set (no gate exclusion is used or needed — each module
 still passes ≥90% branches):
 
-- `resolution.ts` (104/114 = 91.22% branches; 10 uncovered): the same
-  defensive / race / platform guards as before the Finding #2 refactor —
+- `resolution.ts` (113/124 = 91.12% branches; 11 uncovered): the same
+  defensive / race / platform guards as before — the efc9fd61 fix's new branches
+  (`reDerivedKindByPath`, the `intentKind` adoption and the conflicting-kind
+  refusal) are covered by the three regression tests above —
   `run === undefined` and `project === undefined` (FK-constrained rows always
   exist); `kindRow?.kind ?? 'file_edit'` RHS (operation rows always carry a
   kind); the `liveCapture.status === 'identity-race'` consumer branch (race
@@ -368,7 +421,8 @@ still passes ≥90% branches):
   `source.plan_revision_id ?? undefined` RHS (F6 runs always freeze a plan
   revision); and `input.actor ?? deps.actor ?? 'unknown'` fallbacks (`actor` is
   a required `string` on `ResolutionInput`). Exact line numbers shifted with the
-  §6b–§8 source-ordering rewrite; the uncovered arms are unchanged in kind.
+  §6b–§8 source-ordering rewrite and the efc9fd61 kind re-derivation; the
+  uncovered arms are unchanged in kind (defensive / race / platform guards).
 - `conflict-report.ts` (92/99 = 92.92%): 114 `safePreview(bytes === null)`;
   170 `project?.root_path ?? ''` RHS; 175 guard-null conditional;
   184 `kindRow?.kind ?? 'file_edit'` RHS; 365 `run?.state ?? 'unknown'` /
@@ -397,14 +451,32 @@ rebased HEAD.
 
 ## Limits / carried forward
 
-- **F6-3 remediated for N1–N4 and Finding #1–#2; awaiting re-review.** The
-  attempt-2 re-review (`9bcb65fc`, HEAD `5e86ef7`) returned 4 P1 findings
-  (N1–N4), remediated in commit `9592b34`. The follow-up re-review (`5d0ba0fe`,
-  HEAD `9592b34`) returned 2 P1 findings (content-leaf unbounded/followable open;
-  multi-path source-operation split/reorder), remediated in this slice (see
-  "Finding #1–#2 remediation") with regression tests and a fresh re-review
-  request at the new HEAD. F6-3 is marked complete only after the reviewer passes
-  that HEAD.
+- **F6-3 remediated for N1–N4, Finding #1–#2 and the efc9fd61 P1; the re-review
+  verdict is PENDING.** The attempt-2 re-review (`9bcb65fc`, HEAD `5e86ef7`)
+  returned 4 P1 findings (N1–N4), remediated in commit `9592b34`. The follow-up
+  re-review (`5d0ba0fe`, HEAD `9592b34`) returned 2 P1 findings (content-leaf
+  unbounded/followable open; multi-path source-operation split/reorder),
+  remediated in commit `93ee438` (see "Finding #1–#2 remediation"). The
+  follow-up re-review (`efc9fd61`, HEAD `93ee438`) returned 1 P1 (operation kind
+  retained across an existence change), remediated in commit `9decfe1` (see
+  "efc9fd61 remediation") with three regression tests. The current HEAD is
+  `9decfe18ad8ad943413e3a84d55b567bf127371d`; the branch is one commit ahead of
+  `origin/feat/f6-integration-recovery` (the `9decfe1` fix is UNPUSHED). F6-3 is
+  marked complete only after the reviewer passes the final HEAD.
+- **Dispatch-record anomaly (carried forward, not resolvable from the developer
+  pane).** The remediation turn for `9decfe1` was dispatched as iteration 0004
+  attempt-3 with `dispatch_id` `5d08c7d92ef346c684a8a4755d406fea`, but
+  `runs/f6/state/0004/attempt-3/` holds ONLY an orphan `started.json` — there is
+  no `dispatch.json`, no `submitted.json` and no `result.json`, and the id has
+  ZERO entries in `developer-review-journal.jsonl`. Per `iteration_flow.py`
+  `step()`, an attempt folder with no `dispatch.json` is re-dispatched by the
+  driver (a fresh `dispatch_id`), at which point the orphan `started.json`
+  (`5d08c7d9`) would fail `verify_receipt` (dispatch_id mismatch) and halt the
+  run. Clearing/matching the orphan `started.json` is a driver/operator
+  reconciliation point: the developer pane must not fabricate a `dispatch.json`,
+  resend the uncertain `5d08c7d9` intent, or delete the record unilaterally
+  (AGENTS.md / protocol: never delete unrelated records; uncertain intent is not
+  resent). The re-review of the final HEAD therefore awaits a clean dispatch.
 - Product surface for conflict/resolution — authenticated HTTP routes, the
   recovery UI, CSRF protection and the E2E proof — belongs to F6-5
   ("authenticated, keyboard-accessible views of conflict and recovery
