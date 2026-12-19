@@ -139,8 +139,12 @@ export function withWriteTransaction<T>(app: AppDatabase, fn: () => T): T {
       // throw and returns normally. Mark the owning transaction rollback-only
       // (first error wins) so the outermost handler ROLLBACKs — running the
       // compensating cleanups while the IMMEDIATE lock is held — instead of
-      // COMMITting the failed participant's partial writes.
-      if (!rollbackOnly.get(app)) {
+      // COMMITting the failed participant's partial writes. The marker's
+      // PRESENCE (WeakMap.has), not the thrown value's truthiness, decides:
+      // a participant may throw `undefined` or another falsy value (F6-3
+      // review d38f5048 P1), and first-error-wins must not let a later
+      // failure replace an earlier falsy one.
+      if (!rollbackOnly.has(app)) {
         rollbackOnly.set(app, err);
       }
       throw err;
@@ -180,8 +184,12 @@ export function withWriteTransaction<T>(app: AppDatabase, fn: () => T): T {
     // is still held) and re-throw the participant's error instead of COMMITting
     // partial writes. A participant whose throw PROPAGATED never reaches here
     // (the catch handles it), so this only guards the caught-and-continued case.
-    const nestedFailure = rollbackOnly.get(app);
-    if (nestedFailure !== undefined) {
+    // The marker's PRESENCE (WeakMap.has) — not `get() !== undefined` — decides:
+    // a nested participant may throw `undefined`/another falsy value (F6-3
+    // review d38f5048 P1), which a value check would mistake for "no failure"
+    // and COMMIT the partial writes.
+    if (rollbackOnly.has(app)) {
+      const nestedFailure = rollbackOnly.get(app);
       rollbackOnly.delete(app);
       throw nestedFailure;
     }

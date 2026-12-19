@@ -63,7 +63,7 @@ import {
 } from '../../src/server/workspace/conflict-report.js';
 import { createResolutionProposal } from '../../src/server/runs/resolution.js';
 import { REVIEW_PROPOSAL_CONTENT_LIMIT_BYTES } from '../../src/server/review/dispatch.js';
-import { withWriteTransaction } from '../../src/server/db/transaction.js';
+import { registerRollbackCleanup, withWriteTransaction } from '../../src/server/db/transaction.js';
 import { LIVE_READ_MAX_BYTES } from '../../src/server/workspace/safe-read.js';
 import { preflightProposal } from '../../src/server/workspace/preflight.js';
 import { listProposalOperations } from '../../src/server/proposals/store.js';
@@ -3155,5 +3155,61 @@ describe('createResolutionProposal — 5417278f remediation (P1-A candidate deli
     expect(existsSync(resolvedPostimage)).toBe(false);
     // The seed-stored base survives (dedup reuse is never tracked/deleted).
     expect(existsSync(join(contentStoreDir(), sha256Hex(base)))).toBe(true);
+  });
+});
+
+// F6-3 review d38f5048 P1: the rollback-only marker must be detected by
+// PRESENCE (WeakMap.has), not by the thrown value's truthiness. A nested
+// participant may throw `undefined` (or null/0) — a falsy value. Before the fix
+// the owner's check `get() !== undefined` mistook a stored falsy value for "no
+// failure" and COMMITted the failed participant's partial writes — the content
+// claim row plus its published object — while discarding the registered
+// compensating cleanup. The owner must ROLLBACK the whole unit (running the
+// cleanup while the BEGIN IMMEDIATE lock is still held, and rolling back the
+// claim) and re-throw the falsy error. This mirrors the reviewer's independent
+// integration probe ("the owner return normally and commit both a content claim
+// and its published file after the nested failure was caught").
+describe('withWriteTransaction — d38f5048 falsy nested throw cannot commit partial writes', () => {
+  it('rolls back a content claim and compensates published bytes when a nested participant throws undefined', () => {
+    const published = '// probe published\n';
+    const claimsBefore = countRows('retention_content_claims');
+    let publishedPath = '';
+    let ownerReturnedNormally = false;
+    let ownerError: unknown = null;
+
+    try {
+      withWriteTransaction(app, () => {
+        try {
+          // A NESTED participant publishes a content object (DB claim + file),
+          // registers a compensating cleanup, then throws `undefined` (falsy).
+          withWriteTransaction(app, () => {
+            const stored = storeProposedContent(app, published, { privateDataDir: privateDir() });
+            publishedPath = stored.path;
+            registerRollbackCleanup(app, () => rmSync(stored.path, { force: true }));
+            throw undefined; // a falsy nested failure
+          });
+        } catch {
+          // an intermediate caller swallows the falsy throw and continues
+        }
+        ownerReturnedNormally = true;
+      });
+    } catch (err) {
+      ownerError = err; // the fix: the outermost re-throws after ROLLBACK
+    }
+
+    // The intermediate caller swallowed the nested `undefined` and fn() ran to
+    // completion...
+    expect(ownerReturnedNormally).toBe(true);
+    // ...but the owning transaction is rollback-only (marker PRESENCE, not the
+    // thrown value's truthiness), so the outermost does NOT return normally — it
+    // re-throws the `undefined` it caught. (Before the fix the owner COMMITted
+    // and returned normally, leaving ownerError === null.)
+    expect(ownerError).toBe(undefined);
+    // No orphan published bytes: the compensating cleanup ran while the lock was
+    // held (before the fix the owner COMMITted and discarded it).
+    expect(publishedPath).not.toBe('');
+    expect(existsSync(publishedPath)).toBe(false);
+    // The content claim was rolled back with the transaction, not committed.
+    expect(countRows('retention_content_claims')).toBe(claimsBefore);
   });
 });

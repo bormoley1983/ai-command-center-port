@@ -140,6 +140,121 @@ describe('withWriteTransaction', () => {
     expect(result).toBe('recovered');
     expect(app.calls.slice(2)).toEqual(['BEGIN IMMEDIATE', 'COMMIT']);
   });
+
+  // F6-3 review d38f5048 P1: the rollback-only marker must be detected by
+  // PRESENCE (WeakMap.has), not by the thrown value's truthiness, and must be
+  // first-error-wins even when the first error is falsy. A nested participant
+  // may throw `undefined` (or null/0/''); a value check would mistake the stored
+  // falsy value for "no failure" and let the owner COMMIT partial writes.
+  it('a caught nested throw of undefined still rolls back the whole unit and re-throws it', () => {
+    const app = fakeApp();
+    const NOT_THROWN = Symbol('not-thrown');
+    let returned: unknown = NOT_THROWN;
+    let rethrown: unknown = NOT_THROWN;
+    let caughtByIntermediate: unknown = NOT_THROWN;
+    try {
+      returned = withWriteTransaction(app, () => {
+        try {
+          withWriteTransaction(app, () => {
+            throw undefined;
+          });
+        } catch (err) {
+          caughtByIntermediate = err;
+        }
+        return 'committed-value';
+      });
+    } catch (err) {
+      rethrown = err;
+    }
+    // The intermediate caller caught the nested `undefined` and continued...
+    expect(caughtByIntermediate).toBe(undefined);
+    // ...but the owner did NOT return normally: it re-threw the undefined.
+    expect(returned).toBe(NOT_THROWN);
+    expect(rethrown).toBe(undefined);
+    // The unit ROLLED BACK (cleanups would run before this), never COMMITted.
+    expect(app.calls).toEqual(['BEGIN IMMEDIATE', 'ROLLBACK']);
+  });
+
+  it('first-error-wins keeps an earlier falsy nested throw over a later truthy one', () => {
+    const app = fakeApp();
+    const NOT_THROWN = Symbol('not-thrown');
+    const second = new Error('second');
+    let rethrown: unknown = NOT_THROWN;
+    try {
+      withWriteTransaction(app, () => {
+        try {
+          withWriteTransaction(app, () => {
+            throw undefined; // first nested failure (falsy) — must win
+          });
+        } catch {
+          // caught and continued
+        }
+        try {
+          withWriteTransaction(app, () => {
+            throw second; // second nested failure (truthy) — must NOT replace
+          });
+        } catch {
+          // caught and continued
+        }
+        return 'committed-value';
+      });
+    } catch (err) {
+      rethrown = err;
+    }
+    // The FIRST (falsy) error wins: the owner re-throws `undefined`, not `second`.
+    expect(rethrown).toBe(undefined);
+    expect(app.calls).toEqual(['BEGIN IMMEDIATE', 'ROLLBACK']);
+  });
+
+  it('a caught nested throw of null still rolls back (falsy non-undefined value)', () => {
+    const app = fakeApp();
+    const NOT_THROWN = Symbol('not-thrown');
+    let rethrown: unknown = NOT_THROWN;
+    try {
+      withWriteTransaction(app, () => {
+        try {
+          withWriteTransaction(app, () => {
+            throw null;
+          });
+        } catch {
+          // caught and continued
+        }
+        return 'committed-value';
+      });
+    } catch (err) {
+      rethrown = err;
+    }
+    expect(rethrown).toBe(null);
+    expect(app.calls).toEqual(['BEGIN IMMEDIATE', 'ROLLBACK']);
+  });
+
+  it('runs the registered cleanup before ROLLBACK when a caught nested falsy throw aborts', () => {
+    const order: string[] = [];
+    const app = fakeApp((sql) => {
+      if (sql === 'ROLLBACK') {
+        order.push('ROLLBACK');
+      }
+    });
+    let rethrown: unknown = null;
+    try {
+      withWriteTransaction(app, () => {
+        registerRollbackCleanup(app, () => order.push('cleanup'));
+        try {
+          withWriteTransaction(app, () => {
+            throw undefined;
+          });
+        } catch {
+          // caught and continued — but the unit is rollback-only
+        }
+        return 'committed-value';
+      });
+    } catch (err) {
+      rethrown = err;
+    }
+    expect(rethrown).toBe(undefined);
+    // The cleanup ran BEFORE ROLLBACK while the lock was still held.
+    expect(order).toEqual(['cleanup', 'ROLLBACK']);
+  });
 });
 
 describe('registerRollbackCleanup', () => {
