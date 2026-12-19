@@ -1270,13 +1270,14 @@ describe('F6-4 startup reconciliation and process ownership', () => {
     ): Promise<Record<string, unknown> | null> {
       const deadline = Date.now() + timeoutMs;
       while (Date.now() < deadline) {
+        // Marker first: a fast successful boot writes it and exits.
+        if (existsSync(marker)) {
+          return JSON.parse(readFileSync(marker, 'utf8')) as Record<string, unknown>;
+        }
         if (child.exitCode !== null || child.signalCode !== null) {
           throw new Error(
             `fixture process exited early (code=${child.exitCode}, signal=${child.signalCode}): ${stderr.join('')}`,
           );
-        }
-        if (existsSync(marker)) {
-          return JSON.parse(readFileSync(marker, 'utf8')) as Record<string, unknown>;
         }
         await new Promise((resolve) => setTimeout(resolve, 100));
       }
@@ -1337,7 +1338,21 @@ describe('F6-4 startup reconciliation and process ownership', () => {
           recovery.stderr?.on('data', (chunk: Buffer) => recErr.push(chunk.toString()));
           const recovered = await waitForMarker(marker, recovery, recErr, 25_000);
           expect(recovered, `recovery boot (${suffix}) did not complete`).not.toBeNull();
-          await new Promise((resolve) => recovery.once('exit', resolve));
+          if (recovery.exitCode === null && recovery.signalCode === null) {
+            await new Promise<void>((resolve, reject) => {
+              const timer = setTimeout(
+                () =>
+                  reject(
+                    new Error(`recovery boot (${suffix}) did not exit; stderr: ${recErr.join('')}`),
+                  ),
+                15_000,
+              );
+              recovery.once('exit', () => {
+                clearTimeout(timer);
+                resolve();
+              });
+            });
+          }
         }
 
         const fresh = openDatabase({ path: dbPath });
@@ -1383,7 +1398,7 @@ describe('F6-4 startup reconciliation and process ownership', () => {
           server.kill('SIGKILL');
         }
       }
-    }, 60_000);
+    }, 120_000);
 
     it('production gate refuses stale-revision and policy-mismatched grants after restart', async () => {
       const cardId = (
@@ -1524,30 +1539,33 @@ describe('F6-4 startup reconciliation and process ownership', () => {
       const rev = savePlanRevision(
         app,
         {
-          goal: 'feature',
-          steps: [
-            {
-              kind: 'files',
-              changes: [{ operation: 'create', path: 'src/new.txt' }],
-              dependencies: [],
-              checkResources: [],
-              checkFiles: [],
-              checks: '',
-              reason: 'test',
-            },
-          ],
-          roleAssignments: { coordinator: 'local', worker: 'local', reviewer: 'local' },
-          readScope: ['src'],
-          commands: [
-            {
-              id: cmdId,
-              executable: process.execPath,
-              arguments: ['-e', 'process.exit(0)'],
-              workingDirectory: '.',
-              purpose: 'test',
-            },
-          ],
-        } as never,
+          runId,
+          plan: {
+            goal: 'feature',
+            steps: [
+              {
+                kind: 'files',
+                changes: [{ operation: 'create', path: 'src/new.txt' }],
+                dependencies: [],
+                checkResources: [],
+                checkFiles: [],
+                checks: '',
+                reason: 'test',
+              },
+            ],
+            roleAssignments: { coordinator: 'local', worker: 'local', reviewer: 'local' },
+            readScope: ['src'],
+            commands: [
+              {
+                id: cmdId,
+                executable: process.execPath,
+                arguments: ['-e', 'process.exit(0)'],
+                workingDirectory: '.',
+                purpose: 'test',
+              },
+            ],
+          } as never,
+        },
         deps,
       );
       freezePlanRevision(app, runId, rev.revision, deps);
