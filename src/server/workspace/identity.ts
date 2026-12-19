@@ -51,16 +51,19 @@ export function canonicalizePath(input: string): string {
  * normalizing backslashes there would compare distinct paths as equal.
  * Case folding stays tied to the platform rule below.
  */
-function normalized(path: string): string {
-  if (!caseInsensitive()) {
+function normalized(path: string, caseSensitive?: boolean): string {
+  // `caseSensitive` pins the volume rule explicitly (caller-resolved
+  // effective policy, e.g. preflight's guard); undefined keeps the
+  // platform default.
+  if (caseSensitive ?? !caseInsensitive()) {
     return path;
   }
   return path.replace(/\\/g, '/').toLowerCase();
 }
 
 /** Split a normalized path into its components (drops empty segments). */
-function components(path: string): string[] {
-  return normalized(path)
+function components(path: string, caseSensitive?: boolean): string[] {
+  return normalized(path, caseSensitive)
     .split('/')
     .filter((part) => part !== '');
 }
@@ -69,9 +72,9 @@ function components(path: string): string[] {
  * True when `a` and `b` denote the same directory (component-wise equality
  * under the platform's case rules).
  */
-export function pathsEqual(a: string, b: string): boolean {
-  const ca = components(a);
-  const cb = components(b);
+export function pathsEqual(a: string, b: string, caseSensitive?: boolean): boolean {
+  const ca = components(a, caseSensitive);
+  const cb = components(b, caseSensitive);
   if (ca.length !== cb.length) {
     return false;
   }
@@ -91,8 +94,8 @@ function isPrefixOrEqual(shorter: string[], longer: string[]): boolean {
  * (the containment case is what makes registering a parent or child of an
  * already-registered root an overlap).
  */
-export function pathsOverlap(a: string, b: string): boolean {
-  const ca = components(a);
-  const cb = components(b);
+export function pathsOverlap(a: string, b: string, caseSensitive?: boolean): boolean {
+  const ca = components(a, caseSensitive);
+  const cb = components(b, caseSensitive);
   return isPrefixOrEqual(ca, cb) || isPrefixOrEqual(cb, ca);
 }

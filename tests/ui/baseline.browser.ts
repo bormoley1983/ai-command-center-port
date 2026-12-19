@@ -155,6 +155,13 @@ for (const width of [1440, 768, 390, 320]) {
         '/api/v1/retention/cleanup-intents': { intents: [] },
         '/api/v1/metrics/projection': showMetricsRecords ? populatedMetrics : metrics,
         '/api/v1/metrics/flow-issues': { issues: [] },
+        // F6-5 RecoveryPanel polls this when a project is populated.
+        '/api/v1/recovery': {
+          operations: [],
+          heldReservations: 0,
+          pendingApprovals: 0,
+          generatedAt: '2026-12-19T00:00:00.000Z',
+        },
       };
       if (request.method() !== 'GET' || !(url.pathname in responses)) {
         unexpected.push(`${request.method()} ${url.pathname}`);

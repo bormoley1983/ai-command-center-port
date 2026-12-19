@@ -88,6 +88,22 @@ describe('pathsEqual / pathsOverlap (host-independent rules)', () => {
   });
 });
 
+describe('pathsEqual / pathsOverlap (explicit caseSensitive override)', () => {
+  it('pins case-insensitive comparison on any platform', () => {
+    withPlatform('linux', () => {
+      expect(pathsEqual('/A/B', '/a/b', false)).toBe(true);
+      expect(pathsOverlap('/A/B/c', '/a/b', false)).toBe(true);
+    });
+  });
+
+  it('pins case-sensitive comparison on any platform', () => {
+    withPlatform('win32', () => {
+      expect(pathsEqual('/A/B', '/a/b', true)).toBe(false);
+      expect(pathsOverlap('/A/B/c', '/a/b', true)).toBe(false);
+    });
+  });
+});
+
 describe('pathsEqual / pathsOverlap (platform rules)', () => {
   it('POSIX: comparison is case-sensitive', () => {
     withPlatform('linux', () => {

@@ -464,32 +464,43 @@ describe('unsafe-path conflicts', () => {
       }),
     ]);
     expect(result.ok).toBe(false);
-    expect(result.conflicts).toContainEqual({
-      relPath: 'src/linked.ts',
-      kind: 'unsafe-path',
-      detail: 'live path is a special file or link identity; refused',
-    });
+    // The guard refuses the link at resolve time (detail: `path guard
+    // refusal (...)`) on platforms where symlink creation succeeds; the
+    // live-capture belt-and-braces refusal uses the other detail. Either
+    // way the path is an unsafe-path refusal.
+    const linkConflict = result.conflicts.find(
+      (c) => c.relPath === 'src/linked.ts' && c.kind === 'unsafe-path',
+    );
+    expect(linkConflict).toBeDefined();
+    expect(linkConflict?.detail).toMatch(/path guard refusal|special file or link identity/);
   });
 });
 
 describe('collision conflicts (within the proposal)', () => {
   it('refuses case-insensitive path collisions within one proposal', () => {
     writeFileSync(join(workspaceRoot, 'src', 'a.ts'), 'x');
-    const result = run([
-      op({
-        relPath: 'src/a.ts',
-        baseIdentity: fileIdentity('x'),
-        proposedIdentity: fileIdentity('y'),
-      }),
-      op(
-        {
-          relPath: 'src/A.ts',
+    // Case folding follows the caller-resolved policy (default is the
+    // platform rule), so pin a case-insensitive policy explicitly — the
+    // collision must be refused on case-sensitive hosts too.
+    const result = run(
+      [
+        op({
+          relPath: 'src/a.ts',
           baseIdentity: fileIdentity('x'),
-          proposedIdentity: fileIdentity('z'),
-        },
-        1,
-      ),
-    ]);
+          proposedIdentity: fileIdentity('y'),
+        }),
+        op(
+          {
+            relPath: 'src/A.ts',
+            baseIdentity: fileIdentity('x'),
+            proposedIdentity: fileIdentity('z'),
+          },
+          1,
+        ),
+      ],
+      undefined,
+      policyFixture([], false),
+    );
     expect(result.ok).toBe(false);
     const collisions = result.conflicts.filter((c) => c.kind === 'collision');
     expect(collisions).toHaveLength(2); // one entry per colliding path

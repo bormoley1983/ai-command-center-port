@@ -304,7 +304,13 @@ export function preflightProposal(app: AppDatabase, input: PreflightInput): Pref
   const collisionFlags = new Array<boolean>(input.operations.length).fill(false);
   for (let i = 0; i < relPaths.length; i += 1) {
     for (let j = i + 1; j < relPaths.length; j += 1) {
-      if (pathsEqual(relPaths[i], relPaths[j]) || pathsOverlap(relPaths[i], relPaths[j])) {
+      // Collision semantics follow the caller-resolved guard policy, not
+      // the host platform alone, so a case-insensitive policy refuses
+      // case-only collisions on case-sensitive hosts too.
+      if (
+        pathsEqual(relPaths[i], relPaths[j], guard.caseSensitive) ||
+        pathsOverlap(relPaths[i], relPaths[j], guard.caseSensitive)
+      ) {
         collisionFlags[i] = true;
         collisionFlags[j] = true;
         conflicts.push({

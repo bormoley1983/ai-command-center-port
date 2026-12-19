@@ -1322,9 +1322,14 @@ describe('F6-4 startup reconciliation and process ownership', () => {
       }
       let ready: ReadyInfo | null = null;
       try {
-        ready = (await waitForMarker(readyMarker, server, stderr, 25_000)) as ReadyInfo | null;
+        // 60s: tsx cold-start under parallel CI load exceeded 25s on
+        // ubuntu/macOS runners; the timeout is a harness budget, not a
+        // product guarantee.
+        ready = (await waitForMarker(readyMarker, server, stderr, 60_000)) as ReadyInfo | null;
         if (ready === null) {
-          throw new Error('harness child did not write ready marker');
+          throw new Error(
+            `harness child did not write ready marker within 60s (server still running: ${server.exitCode === null && server.signalCode === null}); stderr: ${stderr.join('')}`,
+          );
         }
         // CRASH: kill the ACTUAL owner process (the fixture's own PID,
         // as recorded in durable owner evidence) — tsx spawns a separate
@@ -1353,7 +1358,7 @@ describe('F6-4 startup reconciliation and process ownership', () => {
           });
           const recErr: string[] = [];
           recovery.stderr?.on('data', (chunk: Buffer) => recErr.push(chunk.toString()));
-          const recovered = await waitForMarker(marker, recovery, recErr, 25_000);
+          const recovered = await waitForMarker(marker, recovery, recErr, 60_000);
           expect(recovered, `recovery boot (${suffix}) did not complete`).not.toBeNull();
           if (recovery.exitCode === null && recovery.signalCode === null) {
             await new Promise<void>((resolve, reject) => {

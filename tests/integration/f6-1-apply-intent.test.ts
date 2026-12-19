@@ -903,6 +903,7 @@ describe('preflightProposal — three-way preflight (all conflicts collected)', 
       proposedIdentity?: unknown;
       operationId?: string;
     }>,
+    preflightPolicy?: import('../../src/server/workspace/policy.js').EffectivePolicy,
   ): PreflightResult {
     return preflightProposal(app, {
       projectId,
@@ -923,6 +924,7 @@ describe('preflightProposal — three-way preflight (all conflicts collected)', 
             : JSON.stringify(op.proposedIdentity),
       })),
       now: DEPS.now,
+      ...(preflightPolicy !== undefined ? { policy: preflightPolicy } : {}),
     });
   }
 
@@ -950,32 +952,42 @@ describe('preflightProposal — three-way preflight (all conflicts collected)', 
   });
 
   it('collects ALL conflicts before any write (base-drift + collision + unsafe-path together)', () => {
+    // Pin a case-insensitive policy so the src/a.ts + src/A.ts pair is a
+    // collision on case-sensitive hosts too (collision semantics follow
+    // the policy, not the host platform alone).
     // Drifted target: the live bytes no longer match the saved base.
     const target = join(workspaceRoot, 'drift.ts');
     writeFileSync(target, '// LIVE drift bytes\n', 'utf8');
     // Collision pair + an escaping path in the SAME proposal.
-    const result = preflightFor([
+    const result = preflightFor(
+      [
+        {
+          relPath: 'drift.ts',
+          baseIdentity: fileIdentity('// original\n'),
+          proposedIdentity: fileIdentity('// new\n'),
+        },
+        {
+          relPath: 'src/a.ts',
+          baseIdentity: fileIdentity('a'),
+          proposedIdentity: fileIdentity('A2'),
+        },
+        {
+          relPath: 'src/A.ts',
+          baseIdentity: fileIdentity('a'),
+          proposedIdentity: fileIdentity('A2'),
+        },
+        {
+          relPath: '../escape.ts',
+          baseIdentity: null,
+          proposedIdentity: fileIdentity('x'),
+        },
+      ],
       {
-        relPath: 'drift.ts',
-        baseIdentity: fileIdentity('// original\n'),
-        proposedIdentity: fileIdentity('// new\n'),
+        exclusionRules: [],
+        caseSensitive: false,
+        digest: sha256Hex('case-insensitive-policy-fixture'),
       },
-      {
-        relPath: 'src/a.ts',
-        baseIdentity: fileIdentity('a'),
-        proposedIdentity: fileIdentity('A2'),
-      },
-      {
-        relPath: 'src/A.ts',
-        baseIdentity: fileIdentity('a'),
-        proposedIdentity: fileIdentity('A2'),
-      },
-      {
-        relPath: '../escape.ts',
-        baseIdentity: null,
-        proposedIdentity: fileIdentity('x'),
-      },
-    ]);
+    );
     expect(result.ok).toBe(false);
     const kinds = result.conflicts.map((c) => c.kind);
     expect(kinds).toContain('base-drift');
