@@ -1300,6 +1300,7 @@ describe('F6-4 startup reconciliation and process ownership', () => {
         operationId: string;
         childPid: number;
         runId: number;
+        serverPid: number;
       }
       let ready: ReadyInfo | null = null;
       try {
@@ -1307,10 +1308,22 @@ describe('F6-4 startup reconciliation and process ownership', () => {
         if (ready === null) {
           throw new Error('harness child did not write ready marker');
         }
-        // CRASH: kill the server process only; the detached gated child
-        // survives as an orphan.
-        process.kill(server.pid!, 'SIGKILL');
-        await new Promise((resolve) => server.once('exit', resolve));
+        // CRASH: kill the ACTUAL owner process (the fixture's own PID,
+        // as recorded in durable owner evidence) — tsx spawns a separate
+        // Node child for the fixture, so killing the launcher is not
+        // enough. Verify the owner really exits.
+        process.kill(ready.serverPid, 'SIGKILL');
+        const ownerDeadline = Date.now() + 10_000;
+        while (Date.now() < ownerDeadline) {
+          try {
+            process.kill(ready.serverPid, 0);
+          } catch {
+            break;
+          }
+          await new Promise((resolve) => setTimeout(resolve, 50));
+        }
+        expect(() => process.kill(ready!.serverPid, 0)).toThrow();
+        server.kill('SIGKILL');
 
         // Fresh SERVER PROCESS: production createServer startup runs
         // reconcileStartupOperations. Boot twice for idempotency.
@@ -1393,7 +1406,7 @@ describe('F6-4 startup reconciliation and process ownership', () => {
         actor: 'tester',
         now: () => new Date('2026-01-01T00:00:00.000Z'),
       };
-      const plan = (cmdId: string): Record<string, unknown> =>
+      const plan = (cmdId: string): never =>
         ({
           goal: 'feature',
           steps: [
@@ -1484,6 +1497,123 @@ describe('F6-4 startup reconciliation and process ownership', () => {
       await expect(executeApprovedCommand(ctx, { commandId: cmdId })).rejects.toThrow(
         /approval|revision|payload|not in the CURRENT/i,
       );
+    });
+
+    it('production gate refuses a policy-mismatched grant on the current revision', async () => {
+      const cardId = (
+        app
+          .prepare(
+            `INSERT INTO cards (project_id, area, title, status, revision, created_at, updated_at)
+             VALUES (?, 'default', 'gate policy fixture', 'open', 1, '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')`,
+          )
+          .run(projectId) as unknown as { lastInsertRowid: number }
+      ).lastInsertRowid;
+      const runId = (
+        app
+          .prepare(
+            `INSERT INTO runs (card_id, project_id, goal, state, state_version, created_at, updated_at)
+             VALUES (?, ?, 'gate policy goal', 'draft', 1, '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')`,
+          )
+          .run(cardId, projectId) as unknown as { lastInsertRowid: number }
+      ).lastInsertRowid;
+      const deps: { actor: string; now: () => Date } = {
+        actor: 'tester',
+        now: () => new Date('2026-01-01T00:00:00.000Z'),
+      };
+      const cmdId = randomUUID();
+      const rev = savePlanRevision(
+        app,
+        {
+          goal: 'feature',
+          steps: [
+            {
+              kind: 'files',
+              changes: [{ operation: 'create', path: 'src/new.txt' }],
+              dependencies: [],
+              checkResources: [],
+              checkFiles: [],
+              checks: '',
+              reason: 'test',
+            },
+          ],
+          roleAssignments: { coordinator: 'local', worker: 'local', reviewer: 'local' },
+          readScope: ['src'],
+          commands: [
+            {
+              id: cmdId,
+              executable: process.execPath,
+              arguments: ['-e', 'process.exit(0)'],
+              workingDirectory: '.',
+              purpose: 'test',
+            },
+          ],
+        } as never,
+        deps,
+      );
+      freezePlanRevision(app, runId, rev.revision, deps);
+      recordDecision(
+        app,
+        {
+          runId,
+          kind: 'command',
+          decision: 'grant',
+          expectedRunVersion: 1,
+          reason: 'explicit approval',
+          targetPlanRevision: rev.revision,
+          grant: {
+            commandId: cmdId,
+            executable: process.execPath,
+            arguments: ['-e', 'process.exit(0)'],
+            workingDirectory: workspaceRoot,
+            effectivePolicy: 'contained',
+          },
+        },
+        deps,
+      );
+      const ctx: CommandGateContext = {
+        app,
+        root: workspaceRoot,
+        guard: createPathGuard(workspaceRoot),
+        runId,
+        actor: 'tester',
+        now: deps.now,
+        serviceInstance: 'test-instance',
+        capabilities: {
+          platform: process.platform,
+          arch: process.arch,
+          probedAt: '2026-01-01T00:00:00.000Z',
+          results: [],
+          isSupported: () => true,
+        },
+        containmentAdapter: {
+          id: 'test-fake',
+          verified: true,
+          description: 'test double',
+          launch: (req) =>
+            spawn(req.executable, [...req.args], {
+              cwd: req.cwd,
+              env: req.env,
+              windowsHide: true,
+            }),
+        },
+        suspendedStartAdapter: {
+          id: 'test-fake-suspended',
+          verified: true,
+          description: 'test double',
+          launchSuspended: (req): { child: ChildProcess; release: () => void } => ({
+            child: spawn(req.executable, [...req.args], {
+              cwd: req.cwd,
+              env: req.env,
+              windowsHide: true,
+            }),
+            release: (): void => {},
+          }),
+        },
+      };
+      // Contained grant must not authorize an unrestricted launch.
+      await expect(
+        executeApprovedCommand(ctx, { commandId: cmdId, unrestricted: true }),
+      ).rejects.toThrow(/payload|policy|approval/i);
     });
   });
 });
