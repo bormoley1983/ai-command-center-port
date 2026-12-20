@@ -10,12 +10,11 @@ shell-only (`ACC_LITELLM_API_KEY`).
 `scripts/provider-forwarder.mjs` (Node stdlib `http`/`https` only, no
 dependencies) listens on `127.0.0.1` (random per-run port unless
 `ACC_E2E_FORWARDER_PORT` is set) and proxies `/v1/*` to
-`ACC_E2E_FORWARDER_UPSTREAM` (default `http://192.168.100.49:4000`),
+`ACC_E2E_FORWARDER_UPSTREAM` (default `https://192.168.100.49:4000`),
 forwarding headers and bodies unchanged except hop-by-hop headers.
-It never logs `Authorization`. It exists solely so the gated
-provider-lifecycle spec can configure the production endpoint
-validator with a loopback URL while the real provider sits on a
-private LAN. **The production validator is unchanged**: HTTP remains
+It never logs `Authorization`. The upstream hop is **HTTPS only with
+certificate verification** — a plaintext upstream is refused at
+startup. **The production validator is unchanged**: HTTP remains
 loopback-only, HTTPS elsewhere (the private-LAN exception from
 attempt 10 was reverted at `af32e86` and is not reintroduced).
 
@@ -27,12 +26,30 @@ E2E account provisioning, then starts the forwarder when
 dedicated `playwright.provider-lifecycle.config.ts` uses this
 setup; the regular suite never does.
 
-Direct forwarder verification: `POST
-http://127.0.0.1:14000/v1/chat/completions` (manual start) with model
-`glimmer:single-low` returned HTTP 200 in 386ms, content
-`{"ok": true}`.
+Note: the current LiteLLM speaks plain HTTP only on :4000 (HTTPS
+fails TLS). Runs made through a plaintext upstream before this
+restriction were therefore harness diagnostics, not policy-compliant
+evidence, and are superseded by this section.
 
-## M0-03 — real Windows LiteLLM plan approval: PROVEN
+## M0-03 — real Windows LiteLLM plan approval: OPEN (pending HTTPS endpoint)
+
+The forwarder now refuses plaintext upstreams, so the gated
+lifecycle cannot run against the plain-HTTP LiteLLM until an
+HTTPS-reachable provider endpoint exists. Earlier plaintext-LAN
+runs (plan approval in 12.9s/21.3s) demonstrated the model path only
+and are **not** counted as M0-03 evidence under the accepted
+transport policy (technical-specification.md §18).
+
+The recorded command once an HTTPS endpoint exists:
+
+```
+ACC_E2E_PROVIDER_LIFECYCLE=1 ACC_E2E_PROVIDER_FORWARDER=1 \
+ACC_E2E_FORWARDER_UPSTREAM=https://<provider-host>:<port> \
+ACC_E2E_PROVIDER_MODEL=glimmer:single-low \
+npx playwright test --config=playwright.provider-lifecycle.config.ts
+```
+
+## (Superseded) M0-03 runs through the plaintext upstream — diagnostics only
 
 Command (dedicated config, gated):
 
@@ -42,12 +59,14 @@ ACC_E2E_PROVIDER_MODEL=glimmer:single-low \
 npx playwright test --config=playwright.provider-lifecycle.config.ts
 ```
 
-Endpoint chain: browser → production server →
+Endpoint chain was browser → production server →
 `http://127.0.0.1:<random>` (forwarder) → `http://192.168.100.49:4000`
-(LiteLLM). Alias `glimmer:single-low` for coordinator, worker and
-reviewer. Passing runs: 12.9s (plan+approve) and 21.3s (full
-harness). Plan generation and plan approval (`plan-frozen` visible)
-completed against the real Windows LiteLLM provider.
+(LiteLLM, plaintext). Alias `glimmer:single-low` for coordinator,
+worker and reviewer. Passing runs: 12.9s (plan+approve) and 21.3s
+(full harness). Plan generation and plan approval (`plan-frozen`
+visible) completed against the real Windows LiteLLM provider, but
+the plaintext upstream hop makes these runs non-compliant evidence
+for M0-03.
 
 ## M0-06 — full lifecycle: plan→approve→worker proposal→verified review driven; acceptance not reached
 

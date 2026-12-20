@@ -316,6 +316,43 @@ describe('structured-output + role-override probing (F3 review P2)', () => {
     }
   });
 
+  it('pins the capability-probe token budget for reasoning models', async () => {
+    // A reasoning model spends tokens on reasoning_content before any
+    // tool call or JSON content appears; at max_tokens: 1 it can never
+    // prove capability. The probes must send a generous budget, and a
+    // model that only answers within that budget must be reported
+    // supported — while a plain-text answer must still fail.
+    const seen: Record<string, number | undefined> = {};
+    const budgetFetch = (async (input: unknown, init?: unknown): Promise<Response> => {
+      const url = String(input);
+      if (url.endsWith('/v1/models')) {
+        return new Response(JSON.stringify({ data: [{ id: 'fake-local' }] }), { status: 200 });
+      }
+      const parsed = JSON.parse((init as { body?: string } | undefined)?.body ?? '{}') as Record<
+        string,
+        unknown
+      >;
+      const wantsJson =
+        (parsed.response_format as { type?: string } | undefined)?.type === 'json_object';
+      seen[wantsJson ? 'json' : 'tool'] = parsed.max_tokens as number | undefined;
+      if (wantsJson) {
+        return completion(
+          typeof parsed.max_tokens === 'number' && parsed.max_tokens >= 256
+            ? '{"ok": true}'
+            : 'I am plain text, not JSON',
+        );
+      }
+      return completion('ok');
+    }) as unknown as typeof fetch;
+    const report = await probeProvider(settings('https://example.invalid'), {
+      fetchImpl: budgetFetch,
+    });
+    expect(seen.json).toBe(256);
+    expect(seen.tool).toBe(256);
+    expect(checkOf(report, 'structured-output')?.status).toBe('supported');
+    expect(checkOf(report, 'tool-calling')?.status).toBe('supported');
+  });
+
   it('probes a role override model itself and denies it on its OWN capabilities', async () => {
     // The default model is capable; the reviewer override ('weak-model')
     // ignores JSON mode. The override must be probed ITSELF (not inherit

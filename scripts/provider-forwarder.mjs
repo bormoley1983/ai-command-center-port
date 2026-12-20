@@ -3,20 +3,22 @@
  * DEV-ONLY loopback forwarder for provider E2E evidence.
  *
  * NOT a production feature: this script exists only so the gated
- * provider-lifecycle spec can reach a plain-HTTP provider on a
- * private LAN through a loopback endpoint, which is the only
- * transport the production endpoint validator accepts over http.
- * The production validator is unchanged (HTTPS required elsewhere).
+ * provider-lifecycle spec can reach a provider through a loopback
+ * endpoint, which is the only transport the production endpoint
+ * validator accepts over http. The production validator is unchanged
+ * (HTTPS required elsewhere). The UPSTREAM hop is always HTTPS with
+ * certificate verification — plaintext forwarding is refused, since
+ * this carries the bearer credential and request contents.
  *
  * Behaviour: listens on 127.0.0.1 (port from --port or
  * ACC_E2E_FORWARDER_PORT, default 14000) and proxies /v1/* requests
  * to the upstream (env ACC_E2E_FORWARDER_UPSTREAM, default
- * http://192.168.100.49:4000). Headers and bodies are forwarded
+ * https://192.168.100.49:4000). Headers and bodies are forwarded
  * unchanged, except hop-by-hop headers. Authorization is NEVER
  * logged. Node stdlib only — no dependencies.
  *
  * Usage:
- *   ACC_E2E_FORWARDER_UPSTREAM=http://192.168.100.49:4000 node scripts/provider-forwarder.mjs [--port 14000]
+ *   ACC_E2E_FORWARDER_UPSTREAM=https://provider.example:4000 node scripts/provider-forwarder.mjs [--port 14000]
  *
  * Prints `FORWARDER_READY <port>` on stdout once listening, so test
  * global setup can wait for readiness without polling.
@@ -34,10 +36,15 @@ if (!Number.isInteger(port) || port < 1 || port > 65535) {
   process.exit(2);
 }
 const upstream = new URL(
-  process.env.ACC_E2E_FORWARDER_UPSTREAM ?? 'http://192.168.100.49:4000',
+  process.env.ACC_E2E_FORWARDER_UPSTREAM ?? 'https://192.168.100.49:4000',
 );
-if (upstream.protocol !== 'http:' && upstream.protocol !== 'https:') {
-  console.error('provider-forwarder: upstream must be http(s)');
+// HTTPS only, with certificate verification: the forwarder carries the
+// bearer credential and request contents, so a plaintext LAN hop
+// would recreate the exposure the production transport policy rejects
+// (technical-specification.md §18). The local loopback hop stays
+// plain HTTP by design — it is the validator-permitted loopback case.
+if (upstream.protocol !== 'https:') {
+  console.error('provider-forwarder: upstream must be https (certificate verification on)');
   process.exit(2);
 }
 
