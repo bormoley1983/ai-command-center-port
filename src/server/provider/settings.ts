@@ -226,12 +226,6 @@ export interface EndpointValidationResult {
   ok: true;
   /** Normalized URL string (stored as-is; deterministic for replays). */
   normalized: string;
-  /**
-   * Set only for the operator-confirmed private-LAN http exception
-   * (RFC1918 literal + allowPrivateLanHttp). Surfaced in the settings
-   * response so the relaxed rule and destination are visible.
-   */
-  transportException?: 'private-lan-http';
 }
 
 export interface EndpointValidationFailure {
@@ -244,12 +238,6 @@ export interface EndpointDeps {
   resolveHostname?: (hostname: string) => Promise<string[]>;
 }
 
-/** Operator confirmation for the private-LAN http exception. */
-export interface EndpointValidationOptions {
-  /** Default false. Enables http only for RFC1918 IPv4 literals. */
-  allowPrivateLanHttp?: boolean;
-}
-
 /** IPv4 loopback literal (127.0.0.0/8). URL parsing already rejects invalid octets. */
 const LOOPBACK_IPV4_PATTERN = /^127(\.\d{1,3}){3}$/;
 
@@ -259,30 +247,13 @@ function isLiteralLoopbackAddress(address: string): boolean {
   return LOOPBACK_IPV4_PATTERN.test(bare) || bare === '::1';
 }
 
-/** True for RFC1918 private IPv4 literals: 10/8, 172.16/12, 192.168/16. */
-function isPrivateLanIpv4Literal(hostname: string): boolean {
-  const match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(hostname);
-  if (match === null) {
-    return false;
-  }
-  const octets = match.slice(1).map((part) => Number(part));
-  if (octets.some((octet) => octet > 255)) {
-    return false;
-  }
-  const [a, b] = octets;
-  return a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168);
-}
-
 /**
  * Validate a LiteLLM endpoint URL against the spec's transport rules:
  * - embedded credentials (user:pass@) are rejected;
  * - query/fragment are rejected (a base URL carries neither);
  * - https is allowed for any host;
  * - http is allowed ONLY for literal loopback or explicitly validated
- *   localhost (every resolved address must be loopback), plus — only
- *   with the explicit operator-confirmation flag — RFC1918 private
- *   IPv4 LITERALS (10/8, 172.16/12, 192.168/16). DNS hostnames are
- *   never allowlisted (no name->private resolution trust);
+ *   localhost (every resolved address must be loopback);
  * - other protocols are rejected.
  *
  * Redirects are not followed by the provider client itself (F3.4 sets
@@ -291,7 +262,6 @@ function isPrivateLanIpv4Literal(hostname: string): boolean {
 export async function validateEndpointUrl(
   raw: string,
   deps: EndpointDeps = {},
-  options: EndpointValidationOptions = {},
 ): Promise<EndpointValidationResult | EndpointValidationFailure> {
   if (raw.trim() === '') {
     return { ok: false, reason: 'endpoint is empty' };
@@ -337,20 +307,6 @@ export async function validateEndpointUrl(
       return { ok: true, normalized: url.toString() };
     }
     return { ok: false, reason: 'localhost does not resolve exclusively to loopback addresses' };
-  }
-  if (isPrivateLanIpv4Literal(url.hostname)) {
-    if (options.allowPrivateLanHttp === true) {
-      return {
-        ok: true,
-        normalized: url.toString(),
-        transportException: 'private-lan-http',
-      };
-    }
-    return {
-      ok: false,
-      reason:
-        'http endpoints for private-LAN addresses require explicit operator confirmation (allowPrivateLanHttp); use https otherwise',
-    };
   }
   return {
     ok: false,

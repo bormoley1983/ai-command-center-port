@@ -101,12 +101,6 @@ async function configureProvider(page: Page): Promise<void> {
         worker: OLLAMA_MODEL,
         reviewer: OLLAMA_MODEL,
       },
-      reviewerAlternatives: [],
-      // Private-LAN http exception: only for explicit non-loopback http
-      // endpoints (e.g. the LAN LiteLLM). Loopback/https never set it.
-      ...(OLLAMA_ENDPOINT.startsWith('http://') && !isLoopbackEndpoint(OLLAMA_ENDPOINT)
-        ? { allowPrivateLanHttp: true }
-        : {}),
       expectedRevision: body.settings?.revision ?? 0,
     },
     headers: {
