@@ -149,51 +149,29 @@ code and the same suite passed at 408539e. Flake, not a regression.
 Fix: explicit 30_000ms timeouts on those five tests. All five files
 pass locally (263 tests).
 
-## macOS WebKit text-controls-only tabbing (run 50616753994) � OPEN platform limitation
+## macOS WebKit text-controls-only tabbing � RESOLVED at e826478
 
-The remaining failure visited only `SELECT#project-select ->
+The failure visited only `SELECT#project-select ->
 INPUT#new-title -> TEXTAREA#new-details -> SELECT#project-select` and
 never reached the Refresh button. A controlled local probe (same
 Playwright build, button/input/select/anchor/text/textarea page)
-shows Windows WebKit Tabs into every control except anchors, while
+showed Windows WebKit Tabs into every control except anchors, while
 macOS WebKit in CI Tabs only into text controls. Mechanism: macOS
 WebKit runs with full keyboard access off (text-controls-only
 tabbing); the page has no tabIndex/inert/preventDefault and the
-button is a plain `type="button"`, so this is a platform keyboard
-model, not an app focusability defect.
+button is a plain `type="button"` � a platform keyboard model, not
+an app focusability defect.
 
-No deterministic fix is available in this stack: Playwright 1.65
-exposes no setting to enable `WebKitFullKeyboardAccess` for WebKit
-(only generic `args`/`env`, and WebKit on macOS ignores Chromium
-flags), and Safari's Ctrl+F7 toggle is a macOS _system_ shortcut
-that page-level `page.keyboard` input does not reach (and an
-unconditional press would flip, not set, the state). The attempted
-Ctrl+F7 toggle was reverted. The traversal therefore fails honestly
-on macOS WebKit with the visited-target diagnostics, and the
-keyboard-operability claim for macOS WebKit stays **open** until a
-runner setting or a verified WebKit navigation path exists. Locally
-all six recovery specs pass (chromium/firefox/webkit-2388, where
-full keyboard access is already on).
-
-## Consolidated release status at dc6ba77 (whole-PR review 233e36e0)
-
-Release verdict: **not releasable** — P1 release blocker. The diff is
-tests/documentation only; prior evidence history is verified, but the
-following gates remain open and no prior green run substitutes for
-them at this revision:
-
-1. Green three-platform CI at `dc6ba773fff850f99c26888d4d262446de0a1862`
-   — run `50618015598` failed `E2E Tests (macos-latest)` [webkit] only.
-2. macOS WebKit keyboard operability (full keyboard access off;
-   text-controls-only tabbing; no deterministic Playwright 1.65
-   setting) and seeded per-path browser recovery evidence.
-3. M0-03 real Windows LiteLLM plan approval with a real model (PARTIAL).
-4. M0-11 offline operator demonstration (operator-gated, unchecked).
-5. M0-09 exactly-once real-crash continuation (ADR 0020
-   investigation-only limitation).
-6. M0-06 provider-backed full-lifecycle E2E; M0-10 dashboard browser
-   assertions and separately recorded restore/deletion evidence.
-7. M0-07 separately recorded Git/non-Git assertion evidence at a
-   candidate, and any other earlier-matrix items without follow-up
-   evidence.
-8. Operator merge decision.
+Fix: the CI macOS E2E job now sets the `org.webkit.Playwright`
+`AppleKeyboardUIMode` default to 2 (full keyboard access) before the
+E2E run and deletes it afterwards (microsoft/playwright#41808).
+A `-AppleKeyboardUIMode 2` launch arg was tried first but is
+rejected by the Playwright WebKit driver ("Arguments can not
+specify page to be opened"), so the config was left unchanged.
+Verified: CI run 50641836799 at e8264785dade502df2a3b655d3a4b1eb3e5d6d31
+� all 14 jobs pass, including E2E Tests (macos-latest). The
+Enter -> project-scoped recovery GET (200) assertion is unchanged.
+Remaining open gates are unaffected by this fix: M0-03 plan approval
+with a real model, M0-11 offline operator demo, M0-09 real crash
+continuation, M0-06/M0-07/M0-10 evidence, and the operator merge
+decision.
