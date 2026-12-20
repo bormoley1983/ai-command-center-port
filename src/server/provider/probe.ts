@@ -520,7 +520,10 @@ export async function probeProvider(
             { type: 'function', function: { name: 'probe_tool', parameters: { type: 'object' } } },
           ],
           tool_choice: 'auto',
-          max_tokens: 1,
+          // Reasoning models spend tokens on reasoning_content before
+          // emitting any tool call; max_tokens: 1 can never prove
+          // capability. A modest budget still keeps probes cheap.
+          max_tokens: 256,
         },
         { requireJsonContent: false },
       );
@@ -532,7 +535,9 @@ export async function probeProvider(
         {
           messages: [{ role: 'user', content: 'probe' }],
           response_format: { type: 'json_object' },
-          max_tokens: 1,
+          // Reasoning models need headroom before JSON content
+          // appears; max_tokens: 1 always failed the JSON check.
+          max_tokens: 256,
         },
         { requireJsonContent: true },
       );
@@ -569,7 +574,10 @@ export async function probeProvider(
             { type: 'function', function: { name: 'probe_tool', parameters: { type: 'object' } } },
           ],
           tool_choice: 'auto',
-          max_tokens: 1,
+          // Reasoning models spend tokens on reasoning_content before
+          // emitting any tool call; max_tokens: 1 can never prove
+          // capability. A modest budget still keeps probes cheap.
+          max_tokens: 256,
         },
         { requireJsonContent: false },
       );
@@ -581,7 +589,9 @@ export async function probeProvider(
         {
           messages: [{ role: 'user', content: 'probe' }],
           response_format: { type: 'json_object' },
-          max_tokens: 1,
+          // Reasoning models need headroom before JSON content
+          // appears; max_tokens: 1 always failed the JSON check.
+          max_tokens: 256,
         },
         { requireJsonContent: true },
       );

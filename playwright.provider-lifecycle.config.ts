@@ -12,6 +12,8 @@ import base from './playwright.config.js';
 // Run: ACC_E2E_PROVIDER_LIFECYCLE=1 npx playwright test --config=playwright.provider-lifecycle.config.ts
 export default defineConfig({
   ...base,
+  globalSetup: './tests/e2e/provider-lifecycle-global-setup.ts',
+  globalTeardown: './tests/e2e/provider-lifecycle-global-setup.ts',
   testDir: './tests/e2e',
   testMatch: ['**/provider-lifecycle.spec.ts'],
   testIgnore: [],
