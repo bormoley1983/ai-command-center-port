@@ -39,9 +39,20 @@ test.skip(
 
 const OLLAMA_ENDPOINT = process.env.ACC_E2E_PROVIDER_ENDPOINT ?? 'http://localhost:11434';
 const OLLAMA_MODEL = process.env.ACC_E2E_PROVIDER_MODEL ?? 'gemma4:12b';
-// Remote endpoints (e.g. LiteLLM) must not be claimed as operator-
-// confirmed local; default 'local' preserves Ollama loopback behaviour.
-const PROVIDER_CLASSIFICATION = process.env.ACC_E2E_PROVIDER_CLASSIFICATION ?? 'local';
+// Classification defaults from the endpoint host: only loopback
+// endpoints inherit the 'local' fixture default. Any remote override
+// defaults to 'unknown' and must never imply operatorConfirmedLocal.
+// An explicit ACC_E2E_PROVIDER_CLASSIFICATION always wins.
+function defaultClassificationFor(endpoint: string): 'local' | 'unknown' {
+  try {
+    const host = new URL(endpoint).hostname.toLowerCase();
+    return host === 'localhost' || host === '127.0.0.1' || host === '::1' ? 'local' : 'unknown';
+  } catch {
+    return 'unknown';
+  }
+}
+const PROVIDER_CLASSIFICATION =
+  process.env.ACC_E2E_PROVIDER_CLASSIFICATION ?? defaultClassificationFor(OLLAMA_ENDPOINT);
 
 let sandbox: Sandbox;
 let projectPath: string;
@@ -147,10 +158,13 @@ test('provider-backed lifecycle: plan against Ollama, approve when produced', as
         timeout: 15_000,
       });
       const detail = await page.getByTestId('run-provider-failure').textContent();
-      // Legitimate fail-closed reasons: call-budget timeout or an
-      // unreachable endpoint (e.g. TLS failure against a plain-HTTP
-      // server). Both must name a provider failure.
-      expect(detail ?? '').toMatch(/timed out|unreachable/);
+      // Scenario-specific fail-closed reason: loopback providers fail
+      // by call-budget timeout; remote endpoints fail as unreachable
+      // (e.g. TLS failure against a plain-HTTP server). A run must
+      // name the reason its scenario actually produces.
+      expect(detail ?? '').toMatch(
+        PROVIDER_CLASSIFICATION === 'local' ? /timed out/ : /unreachable/,
+      );
       console.log(`[provider-lifecycle] failure detail: ${detail?.trim() ?? '(none)'}`);
     } else {
       await expect(page.getByTestId('error-strip')).toBeVisible({ timeout: 15_000 });

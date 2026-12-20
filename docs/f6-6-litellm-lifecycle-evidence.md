@@ -55,10 +55,12 @@ operator attestation.
 M0-09 record-only (ADR 0020); M0-07 applied-byte browser comparison
 and M0-10 product restore remain OPEN. The only code change this
 attempt is harness-side: env parameterization of the provider-lifecycle
-spec (endpoint/model/classification) and a generalized fail-closed
-assertion (`timed out|unreachable`). No fail-closed assertion was
-weakened: no plan revision is published and the run must end `Failed`
-on any provider failure.
+spec (endpoint/model/classification, with classification defaulting
+from the endpoint host — loopback only claims `local`) and a
+scenario-specific fail-closed reason assertion (loopback: `timed out`;
+remote: `unreachable`). No fail-closed assertion was weakened: no plan
+revision is published and the run must end `Failed` on any provider
+failure.
 
 ## Verification
 
