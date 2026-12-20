@@ -139,7 +139,7 @@ code and the same suite passed at 408539e. Flake, not a regression.
 Fix: explicit 30_000ms timeouts on those five tests. All five files
 pass locally (263 tests).
 
-## macOS WebKit text-controls-only tabbing (run 50616753994)
+## macOS WebKit text-controls-only tabbing (run 50616753994) � OPEN platform limitation
 
 The remaining failure visited only `SELECT#project-select ->
 INPUT#new-title -> TEXTAREA#new-details -> SELECT#project-select` and
@@ -150,11 +150,17 @@ macOS WebKit in CI Tabs only into text controls. Mechanism: macOS
 WebKit runs with full keyboard access off (text-controls-only
 tabbing); the page has no tabIndex/inert/preventDefault and the
 button is a plain `type="button"`, so this is a platform keyboard
-model, not an app focusability defect. Fix (test only): on WebKit,
-press Safari's Ctrl+F7 full-keyboard-access toggle before Tabbing,
-then use the existing settle-aware traversal and the unchanged
-Enter -> project-scoped recovery GET (200) assertion. Locally all
-six recovery specs pass (chromium/firefox/webkit-2388, where full
-keyboard access is already on and Ctrl+F7 is a no-op). Green
-macOS WebKit verification is deferred to three-platform CI at the
-new candidate; CI is NOT recorded as done here.
+model, not an app focusability defect.
+
+No deterministic fix is available in this stack: Playwright 1.65
+exposes no setting to enable `WebKitFullKeyboardAccess` for WebKit
+(only generic `args`/`env`, and WebKit on macOS ignores Chromium
+flags), and Safari's Ctrl+F7 toggle is a macOS _system_ shortcut
+that page-level `page.keyboard` input does not reach (and an
+unconditional press would flip, not set, the state). The attempted
+Ctrl+F7 toggle was reverted. The traversal therefore fails honestly
+on macOS WebKit with the visited-target diagnostics, and the
+keyboard-operability claim for macOS WebKit stays **open** until a
+runner setting or a verified WebKit navigation path exists. Locally
+all six recovery specs pass (chromium/firefox/webkit-2388, where
+full keyboard access is already on).

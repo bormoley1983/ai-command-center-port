@@ -29,10 +29,7 @@ async function ensureProjectSelected(page: import('@playwright/test').Page): Pro
   await expect(page.getByTestId('project-strip')).toBeVisible({ timeout: 15_000 });
 }
 
-test('recovery panel renders and its refresh control is keyboard-operable', async ({
-  page,
-  browserName,
-}) => {
+test('recovery panel renders and its refresh control is keyboard-operable', async ({ page }) => {
   await signIn(page);
   await ensureProjectSelected(page);
 
@@ -41,16 +38,13 @@ test('recovery panel renders and its refresh control is keyboard-operable', asyn
   await expect(page.getByTestId('recovery-summary')).toBeVisible({ timeout: 15_000 });
 
   const refresh = panel.getByRole('button', { name: 'Refresh recovery status' });
-  if (browserName === 'webkit') {
-    // macOS WebKit ships with full keyboard access off (text-controls-
-    // only tabbing): Tab cycles SELECT/INPUT/TEXTAREA and never reaches
-    // buttons — exactly the visited sequence in run 50616753994.
-    // Windows WebKit has full keyboard access on. Enable it via
-    // Safari's own Ctrl+F7 keyboard-access toggle, then Tab normally.
-    // Keyboard-only; no programmatic focus.
-    await page.keyboard.press('Control+F7');
-    await page.waitForTimeout(100);
-  }
+  // macOS WebKit (headless, via Playwright) runs with full keyboard
+  // access off: Tab cycles only text controls (SELECT/INPUT/TEXTAREA)
+  // and never reaches the Refresh button (run 50616753994). There is
+  // no deterministic runner setting in Playwright 1.65 to enable full
+  // keyboard access for WebKit, and Ctrl+F7 is a macOS system
+  // shortcut that page-level keyboard input does not reach. That gap
+  // is recorded, not masked (see docs/f6-6-closeout-followups.md).
   // Keyboard-only navigation: Tab from the current starting focus until
   // the refresh control is focused — no programmatic focus(). Each
   // non-body node gets a stable identity id (expando assigned once per
