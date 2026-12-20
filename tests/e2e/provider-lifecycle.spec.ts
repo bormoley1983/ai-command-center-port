@@ -39,6 +39,9 @@ test.skip(
 
 const OLLAMA_ENDPOINT = process.env.ACC_E2E_PROVIDER_ENDPOINT ?? 'http://localhost:11434';
 const OLLAMA_MODEL = process.env.ACC_E2E_PROVIDER_MODEL ?? 'gemma4:12b';
+// Remote endpoints (e.g. LiteLLM) must not be claimed as operator-
+// confirmed local; default 'local' preserves Ollama loopback behaviour.
+const PROVIDER_CLASSIFICATION = process.env.ACC_E2E_PROVIDER_CLASSIFICATION ?? 'local';
 
 let sandbox: Sandbox;
 let projectPath: string;
@@ -69,7 +72,13 @@ async function configureProvider(page: Page): Promise<void> {
     data: {
       endpoint: OLLAMA_ENDPOINT,
       defaultModel: OLLAMA_MODEL,
-      models: [{ alias: OLLAMA_MODEL, classification: 'local', operatorConfirmedLocal: true }],
+      models: [
+        {
+          alias: OLLAMA_MODEL,
+          classification: PROVIDER_CLASSIFICATION,
+          operatorConfirmedLocal: PROVIDER_CLASSIFICATION === 'local',
+        },
+      ],
       roleOverrides: {
         coordinator: OLLAMA_MODEL,
         worker: OLLAMA_MODEL,
@@ -138,7 +147,10 @@ test('provider-backed lifecycle: plan against Ollama, approve when produced', as
         timeout: 15_000,
       });
       const detail = await page.getByTestId('run-provider-failure').textContent();
-      expect(detail ?? '').toContain('timed out');
+      // Legitimate fail-closed reasons: call-budget timeout or an
+      // unreachable endpoint (e.g. TLS failure against a plain-HTTP
+      // server). Both must name a provider failure.
+      expect(detail ?? '').toMatch(/timed out|unreachable/);
       console.log(`[provider-lifecycle] failure detail: ${detail?.trim() ?? '(none)'}`);
     } else {
       await expect(page.getByTestId('error-strip')).toBeVisible({ timeout: 15_000 });
