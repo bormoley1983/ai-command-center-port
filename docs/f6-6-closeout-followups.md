@@ -89,3 +89,25 @@ needed. Do not treat this as a plan-approval demonstration.
 4. **M0-06 provider-backed full-lifecycle browser E2E** and the
    M0-10 dashboard UI assertions at a candidate.
 5. **Whole-PR independent release review** and merge — operator-controlled.
+
+## macOS WebKit recovery-tab fix (candidate 408539e follow-up)
+
+GitHub Actions run 50614522361 (`E2E Tests (macos-latest)`) failed
+1/89 at the recovery Tab loop: 60 Tab presses never reached
+"Refresh recovery status" on WebKit (all retries); Chromium/Firefox
+passed. Diagnosis: the refresh control is a plain native `<button>`
+first in its section — no tabIndex/focusability defect. The defect was
+the test's arbitrary 60-stop budget: the board renders many focusable
+controls above the panel, and macOS WebKit's starting focus/tab
+sequence exceeds 60 stops. Fix (tests only): the loop is now bounded by
+a full tab-order cycle (repeated focus target without reaching the
+control = failure), still keyboard-only, no `focus()`, and the
+Enter → project-scoped recovery GET (200) assertion is unchanged.
+Verification: Chromium + Firefox recovery specs 4 passed; lint and
+typecheck pass. Local Windows WebKit (webkit-2388) could not exercise
+the loop: all attempts failed earlier in the shared
+`ensureProjectWithPrefix` setup (`project-select` never appears — a
+pre-existing load-timing race on this machine, not the Tab loop; the
+macOS CI run did reach the loop). macOS WebKit verification is
+deferred to three-platform CI at the new candidate; that CI is NOT
+recorded as done here.

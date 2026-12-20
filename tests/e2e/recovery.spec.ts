@@ -38,21 +38,38 @@ test('recovery panel renders and its refresh control is keyboard-operable', asyn
   await expect(page.getByTestId('recovery-summary')).toBeVisible({ timeout: 15_000 });
 
   const refresh = panel.getByRole('button', { name: 'Refresh recovery status' });
-  // Keyboard-only navigation: Tab from the top of the page until the
-  // refresh control is focused — no programmatic focus().
-  await page.keyboard.press('Tab');
-  for (let attempt = 0; attempt < 60; attempt += 1) {
-    const focused = await page.evaluate(() => {
+  // Keyboard-only navigation: Tab from the current starting focus until
+  // the refresh control is focused — no programmatic focus(). The loop
+  // is bounded by a full tab-order cycle (a repeated focus target
+  // without reaching the control means it is not in the tab sequence),
+  // not by an arbitrary stop count: the board renders many focusable
+  // controls above the panel, and macOS WebKit's starting focus/tab
+  // sequence needs more than 60 stops (run 50614522361), while
+  // Chromium/Firefox happened to fit within it.
+  const seenFocusTargets = new Set<string>();
+  let reachedRefresh = false;
+  for (let attempt = 0; attempt < 500; attempt += 1) {
+    await page.keyboard.press('Tab');
+    const focusTarget = await page.evaluate(() => {
       const el = document.activeElement;
-      return el instanceof HTMLButtonElement ? el.textContent?.trim() : null;
+      if (el === null || el === document.body) {
+        return 'body';
+      }
+      return `${el.tagName}:${el.getAttribute('data-testid') ?? el.textContent?.trim() ?? ''}`;
     });
-    if (focused === 'Refresh recovery status') {
+    if (focusTarget === 'BUTTON:Refresh recovery status') {
+      reachedRefresh = true;
       break;
     }
-    if (attempt === 59) {
-      throw new Error('Refresh recovery status not reached via Tab navigation');
+    if (seenFocusTargets.has(focusTarget)) {
+      break;
     }
-    await page.keyboard.press('Tab');
+    seenFocusTargets.add(focusTarget);
+  }
+  if (!reachedRefresh) {
+    throw new Error(
+      'Refresh recovery status not reached via Tab navigation (tab-order cycle exhausted)',
+    );
   }
   await expect(refresh).toBeFocused();
   // Enter must issue a fresh project-scoped recovery GET; a disconnected
