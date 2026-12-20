@@ -101,6 +101,7 @@ async function configureProvider(page: Page): Promise<void> {
         worker: OLLAMA_MODEL,
         reviewer: OLLAMA_MODEL,
       },
+      reviewerAlternatives: [],
       expectedRevision: body.settings?.revision ?? 0,
     },
     headers: {
