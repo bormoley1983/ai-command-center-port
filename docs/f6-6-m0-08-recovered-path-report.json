@@ -1,0 +1,21 @@
+{
+  "case": "M0-08",
+  "fixture": "synthetic non-Git fixture (temp workspace, injected recording backend)",
+  "faultInjection": "garbage content written for file.txt postimage (digest mismatch at verification)",
+  "testedRevision": "1e9f545f3187f7660a7ee98432870f24a6175078",
+  "generatedAt": "2026-12-20T10:35:53.404Z",
+  "operationStatus": "recovery_required",
+  "backendCalls": ["write:new.txt", "write:file.txt", "remove:new.txt"],
+  "paths": [
+    {
+      "relPath": "new.txt",
+      "finalState": "restored",
+      "presentOnDisk": false
+    },
+    {
+      "relPath": "file.txt",
+      "finalState": "uncertain",
+      "presentOnDisk": true
+    }
+  ]
+}

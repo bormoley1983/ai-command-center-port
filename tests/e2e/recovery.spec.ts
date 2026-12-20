@@ -38,10 +38,33 @@ test('recovery panel renders and its refresh control is keyboard-operable', asyn
   await expect(page.getByTestId('recovery-summary')).toBeVisible({ timeout: 15_000 });
 
   const refresh = panel.getByRole('button', { name: 'Refresh recovery status' });
-  await refresh.focus();
+  // Keyboard-only navigation: Tab from the top of the page until the
+  // refresh control is focused — no programmatic focus().
+  await page.keyboard.press('Tab');
+  for (let attempt = 0; attempt < 60; attempt += 1) {
+    const focused = await page.evaluate(() => {
+      const el = document.activeElement;
+      return el instanceof HTMLButtonElement ? el.textContent?.trim() : null;
+    });
+    if (focused === 'Refresh recovery status') {
+      break;
+    }
+    if (attempt === 59) {
+      throw new Error('Refresh recovery status not reached via Tab navigation');
+    }
+    await page.keyboard.press('Tab');
+  }
   await expect(refresh).toBeFocused();
+  // Enter must issue a fresh project-scoped recovery GET; a disconnected
+  // refresh handler fails this wait instead of passing on stale UI.
+  const refreshResponse = page.waitForResponse(
+    (response) =>
+      response.url().includes('/api/v1/recovery?projectId=') &&
+      response.request().method() === 'GET',
+    { timeout: 15_000 },
+  );
   await page.keyboard.press('Enter');
-  // Refresh re-fetches; the summary remains rendered afterwards.
+  expect((await refreshResponse).status()).toBe(200);
   await expect(page.getByTestId('recovery-summary')).toBeVisible({ timeout: 15_000 });
 });
 

@@ -381,6 +381,76 @@ describe('F6-2 S4 rollback engine', () => {
     expect(operationRow(operationId).status).toBe('recovery_required');
   });
 
+  it('M0-08 recovered-path report: fault-injection run emits a sanitized per-path report', () => {
+    // Mirrors the uncertain-path scenario above and materializes the
+    // recovered-path report as a data artifact (relative paths and
+    // digests only — no absolute paths, contents or credentials).
+    // When F6_08_REPORT_OUT is set, the report is also written there
+    // (used once to generate the committed
+    // docs/f6-6-m0-08-recovered-path-report.json at a recorded SHA).
+    const expected = Buffer.from('created\n');
+    const updated = Buffer.from('updated\n');
+    storeProposedContent(app, expected, contentOptions());
+    storeProposedContent(app, updated, contentOptions());
+    const operationId = seedOperation();
+    writeFileSync(join(workspaceRoot, 'file.txt'), Buffer.from('original\n'));
+    seedPath(operationId, 'new.txt');
+    seedPath(operationId, 'file.txt');
+    recordApplyPlan(app, operationId, [
+      {
+        relPath: 'new.txt',
+        operationType: 'create',
+        orderIndex: 0,
+        expectedPostimageDigest: sha256(expected),
+        expectedMode: 0o100644,
+      },
+      {
+        relPath: 'file.txt',
+        operationType: 'edit',
+        orderIndex: 1,
+        expectedPostimageDigest: sha256(updated),
+        expectedMode: 0o100644,
+      },
+    ]);
+    const backend = new RecordingBackend();
+    backend.garbageRelPath = 'file.txt';
+    expect(() =>
+      applyOperation(app, operationId, { backend, contentOptions: contentOptions() }),
+    ).toThrow(WorkspaceError);
+    const report = {
+      case: 'M0-08',
+      fixture: 'synthetic non-Git fixture (temp workspace, injected recording backend)',
+      faultInjection:
+        'garbage content written for file.txt postimage (digest mismatch at verification)',
+      testedRevision:
+        process.env.F6_08_TESTED_REVISION ?? 'unrecorded (run with F6_08_TESTED_REVISION to pin)',
+      generatedAt: new Date().toISOString(),
+      operationStatus: operationRow(operationId).status,
+      backendCalls: backend.calls,
+      paths: [
+        {
+          relPath: 'new.txt',
+          finalState: pathRow(operationId, 'new.txt').state,
+          presentOnDisk: existsSync(join(workspaceRoot, 'new.txt')),
+        },
+        {
+          relPath: 'file.txt',
+          finalState: pathRow(operationId, 'file.txt').state,
+          presentOnDisk: existsSync(join(workspaceRoot, 'file.txt')),
+        },
+      ],
+    };
+    expect(report.operationStatus).toBe('recovery_required');
+    expect(report.paths).toEqual([
+      { relPath: 'new.txt', finalState: 'restored', presentOnDisk: false },
+      { relPath: 'file.txt', finalState: 'uncertain', presentOnDisk: true },
+    ]);
+    const out = process.env.F6_08_REPORT_OUT;
+    if (out !== undefined && out !== '') {
+      writeFileSync(out, `${JSON.stringify(report, null, 2)}\n`, 'utf8');
+    }
+  });
+
   it('rollback preserves an intervening edit: a diverged postimage is never clobbered', () => {
     const original = Buffer.from('original\n');
     const updated = Buffer.from('updated\n');

@@ -18,17 +18,21 @@ GitHub Actions run `50595588821` (CI) and `50595588809` (CI Fast) for
 `Capability probes` on all three, container smoke and backup interchange.
 Verified via `gh run view` on 2026-12-20.
 
-### M0-08 standalone recovered-path report — DONE (as a pinned report)
+### M0-08 standalone recovered-path report — DONE (generated artifact)
 
-The per-path rollback report is asserted by
-`tests/integration/f6-2-rollback.test.ts` (111 targeted tests passed
-alongside F6-4/crash-recovery/F6-5 suites on 2026-12-20): clean rollback
-records `restored` per path; uncertain effects record `uncertain` and hold
-the operation in `recovery_required` (e.g. `result.paths` =
-`[{ relPath, rollbackState: 'uncertain' }]`); user-modified create
-postimages are preserved as `uncertain`, never deleted; unchanged paths
-are not rolled back. No standalone artifact was previously pinned; this
-section is that pin. No production change.
+Pinned artifact: `docs/f6-6-m0-08-recovered-path-report.json`, generated
+2026-12-20 by the `M0-08 recovered-path report` test in
+`tests/integration/f6-2-rollback.test.ts` (set `F6_08_REPORT_OUT` to
+regenerate; `F6_08_TESTED_REVISION` records the SHA it ran against).
+The fault-injection run writes garbage for the `file.txt` postimage
+(digest mismatch at verification): `new.txt` was rolled back
+(`restored`, absent on disk), `file.txt` is `uncertain` and present, and
+the operation is held in `recovery_required`. The report contains only
+relative paths, final states, backend call labels and the tested
+revision — no absolute paths, file contents or credentials. The same
+file additionally asserts that clean rollbacks record `restored` per
+path and that user-modified create postimages are preserved as
+`uncertain`, never deleted. No production change.
 
 ### Recovery-panel browser evidence (M0-11 partial) — DONE for empty/ready state
 
