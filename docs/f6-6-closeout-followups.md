@@ -138,3 +138,23 @@ at 6.3s) under CI parallel load; this slice touched no production
 code and the same suite passed at 408539e. Flake, not a regression.
 Fix: explicit 30_000ms timeouts on those five tests. All five files
 pass locally (263 tests).
+
+## macOS WebKit text-controls-only tabbing (run 50616753994)
+
+The remaining failure visited only `SELECT#project-select ->
+INPUT#new-title -> TEXTAREA#new-details -> SELECT#project-select` and
+never reached the Refresh button. A controlled local probe (same
+Playwright build, button/input/select/anchor/text/textarea page)
+shows Windows WebKit Tabs into every control except anchors, while
+macOS WebKit in CI Tabs only into text controls. Mechanism: macOS
+WebKit runs with full keyboard access off (text-controls-only
+tabbing); the page has no tabIndex/inert/preventDefault and the
+button is a plain `type="button"`, so this is a platform keyboard
+model, not an app focusability defect. Fix (test only): on WebKit,
+press Safari's Ctrl+F7 full-keyboard-access toggle before Tabbing,
+then use the existing settle-aware traversal and the unchanged
+Enter -> project-scoped recovery GET (200) assertion. Locally all
+six recovery specs pass (chromium/firefox/webkit-2388, where full
+keyboard access is already on and Ctrl+F7 is a no-op). Green
+macOS WebKit verification is deferred to three-platform CI at the
+new candidate; CI is NOT recorded as done here.
