@@ -8,8 +8,15 @@ named for it.
 
 ## Delivered in this follow-up
 
-### Three-platform CI at the closeout candidate — DONE
+### Three-platform CI at the `7c2ee92` checkpoint — HISTORICAL (superseded)
 
+This is evidence for `7c2ee928cebfdcb626a31cfe0d56508ac3188869` only,
+not for the current candidate. The current candidate
+(`dc6ba773fff850f99c26888d4d262446de0a1862`) is covered by run
+`50618015598`, which FAILED only on `E2E Tests (macos-latest)`
+[webkit] — the open macOS WebKit full-keyboard-access platform
+limitation recorded below. Green three-platform CI at the current
+candidate is therefore OPEN. Historical result for `7c2ee92`:
 GitHub Actions run `50595588821` (CI) and `50595588809` (CI Fast) for
 `feat/f6-6-closeout` at `7c2ee928cebfdcb626a31cfe0d56508ac3188869`
 (candidate-evidence checkpoint): **all jobs success**, including
@@ -34,13 +41,16 @@ file additionally asserts that clean rollbacks record `restored` per
 path and that user-modified create postimages are preserved as
 `uncertain`, never deleted. No production change.
 
-### Recovery-panel browser evidence (M0-11 partial) — DONE for empty/ready state
+### Recovery-panel browser evidence (M0-11 partial) — Windows-local only, empty/ready state
 
-New `tests/e2e/recovery.spec.ts`: keyboard-only focus + Enter activation
-of "Refresh recovery status" and no horizontal overflow at a 360px
-viewport. **6 passed** (chromium/firefox/webkit). Per-path recovery
-evidence in a browser still requires a seeded in-flight operation and
-remains open (see below).
+`tests/e2e/recovery.spec.ts`: keyboard-only Tab navigation + Enter
+activation of "Refresh recovery status" (asserting the project-scoped
+recovery GET) and no horizontal overflow at a 360px viewport.
+**6 passed on Windows (chromium/firefox/webkit-2388) at `dc6ba77`**;
+this does NOT establish macOS WebKit keyboard operability (see the
+open platform limitation below) and does not cover seeded per-path
+recovery evidence, which still requires a seeded in-flight operation
+and remains open (see below).
 
 ## M0-03 real Windows LiteLLM demonstration — PARTIAL (real provider exercised)
 
@@ -164,3 +174,26 @@ keyboard-operability claim for macOS WebKit stays **open** until a
 runner setting or a verified WebKit navigation path exists. Locally
 all six recovery specs pass (chromium/firefox/webkit-2388, where
 full keyboard access is already on).
+
+## Consolidated release status at dc6ba77 (whole-PR review 233e36e0)
+
+Release verdict: **not releasable** — P1 release blocker. The diff is
+tests/documentation only; prior evidence history is verified, but the
+following gates remain open and no prior green run substitutes for
+them at this revision:
+
+1. Green three-platform CI at `dc6ba773fff850f99c26888d4d262446de0a1862`
+   — run `50618015598` failed `E2E Tests (macos-latest)` [webkit] only.
+2. macOS WebKit keyboard operability (full keyboard access off;
+   text-controls-only tabbing; no deterministic Playwright 1.65
+   setting) and seeded per-path browser recovery evidence.
+3. M0-03 real Windows LiteLLM plan approval with a real model (PARTIAL).
+4. M0-11 offline operator demonstration (operator-gated, unchecked).
+5. M0-09 exactly-once real-crash continuation (ADR 0020
+   investigation-only limitation).
+6. M0-06 provider-backed full-lifecycle E2E; M0-10 dashboard browser
+   assertions and separately recorded restore/deletion evidence.
+7. M0-07 separately recorded Git/non-Git assertion evidence at a
+   candidate, and any other earlier-matrix items without follow-up
+   evidence.
+8. Operator merge decision.
