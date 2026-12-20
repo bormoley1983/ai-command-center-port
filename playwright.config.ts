@@ -10,6 +10,11 @@ process.env.ACC_E2E_DIR = E2E_DIR;
 
 export default defineConfig({
   testDir: './tests/e2e',
+  // The provider-backed lifecycle spec writes provider settings on the
+  // shared per-run E2E database and would break runs.spec's
+  // unconfigured-provider assertion. It is excluded from this suite
+  // and runs only under playwright.provider-lifecycle.config.ts.
+  testIgnore: ['**/provider-lifecycle.spec.ts'],
   // Provisions the account the specs sign in with (F1 / M0-01 browser
   // story); teardown removes the per-run directory best-effort.
   globalSetup: './tests/e2e/global-setup.ts',

@@ -28,11 +28,10 @@ test.describe.configure({ mode: 'serial' });
 
 // CI must skip this spec: it configures provider settings on the shared
 // per-run E2E database, which would break runs.spec's unconfigured-409
-// assertion. Local evidence runs opt in with the EXACT value 1 and must
-// run this file as the SOLE spec of its invocation: playwright.config
-// generates a fresh per-run E2E database directory per invocation
-// (tests/e2e/paths.ts), so a sole-spec invocation isolates the provider
-// settings it writes from every other spec.
+// assertion. Local evidence runs opt in with the EXACT value 1 under
+// playwright.provider-lifecycle.config.ts, which matches only this
+// file and generates its own per-run E2E database directory
+// (tests/e2e/paths.ts). The main config testIgnores this file.
 test.skip(
   process.env.ACC_E2E_PROVIDER_LIFECYCLE !== '1',
   'set ACC_E2E_PROVIDER_LIFECYCLE=1 and run this file as the sole spec',

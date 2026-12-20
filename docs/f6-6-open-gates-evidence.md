@@ -30,10 +30,9 @@ creates a card + run via the UI, clicks `start-planning`, and races
 
 ### Ollama fallback (`http://localhost:11434`, `gemma4:12b`): FAIL-CLOSED TIMEOUT
 
-Command: `ACC_E2E_PROVIDER_LIFECYCLE=1 npx playwright test tests/e2e/provider-lifecycle.spec.ts --project=chromium`
+Command: `ACC_E2E_PROVIDER_LIFECYCLE=1 npx playwright test --config=playwright.provider-lifecycle.config.ts`
 — **1 passed (42.2s)**. The spec is gated behind `ACC_E2E_PROVIDER_LIFECYCLE=1`
-(because it mutates provider settings on the shared per-run E2E DB), so
-default CI runs skip it; CI run 50651018259 initially failed on this
+(because it mutates provider settings on the shared per-run E2E DB): the main config testIgnores it and it runs only under the dedicated playwright.provider-lifecycle.config.ts, which generates its own per-run DB, so CI run 50651018259 initially failed on this
 interaction and the gate was added before the next commit. The test passes because it asserts the fail-closed
 outcome: planning outcome `provider-failure`, detail
 `provider failure: Provider call failed: endpoint timed out (no response
