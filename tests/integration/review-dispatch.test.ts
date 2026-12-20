@@ -3574,7 +3574,7 @@ describe('P1 round 3 — remote-vs-local settlement and the durable barrier', ()
     } finally {
       dbA.close();
     }
-  });
+  }, 30_000);
 
   it('fails closed on an edit row whose base identity is missing (round 3, P2)', async () => {
     const fake = await makeFake(reviewerResponse());

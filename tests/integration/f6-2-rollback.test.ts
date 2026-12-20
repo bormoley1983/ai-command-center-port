@@ -758,7 +758,7 @@ describe('F6-2 S4 rollback engine', () => {
     app.exec('PRAGMA foreign_keys = OFF');
     expect(pathRow(operationId, 'new.txt').state).toBe('restored');
     expect(operationRow(operationId).status).toBe('failed');
-  });
+  }, 30_000);
 
   it('rollbackOperation re-drives completed paths of a recovery_required operation and holds it', () => {
     const expected = Buffer.from('created\n');

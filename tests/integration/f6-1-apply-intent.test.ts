@@ -1388,7 +1388,7 @@ describe('applyIntent — restart of an intent-only operation', () => {
     } finally {
       second.close();
     }
-  });
+  }, 30_000);
 });
 
 describe('applyIntent — event atomicity on refusal', () => {

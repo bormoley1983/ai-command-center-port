@@ -1012,7 +1012,7 @@ describe('F6-4 startup reconciliation and process ownership', () => {
       } finally {
         rmSync(dir, { recursive: true, force: true });
       }
-    });
+    }, 30_000);
   });
 
   describe('readLiveIdentity', () => {

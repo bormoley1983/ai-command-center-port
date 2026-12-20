@@ -117,3 +117,24 @@ pre-existing load-timing race on this machine, not the Tab loop; the
 macOS CI run did reach the loop). macOS WebKit verification is
 deferred to three-platform CI at the new candidate; that CI is NOT
 recorded as done here.
+
+## CI run 50615654644 follow-up (candidate 8a664e7)
+
+(A) macOS E2E: recovery Tab loop failed on both webkit and chromium
+with "tab-order cycle detected". Local Tab trace shows only 10 stops
+with Refresh as stop 6, so the previous expando cycle check was
+tripping before reaching the control on macOS — consistent with focus
+landing on a node that React replaces on re-render (identity lost) or
+a Tab press that does not move focus yet. Fix (tests only): traversal
+now assigns a stable identity id per node, polls until focus settles
+after each Tab, retries a press that leaves focus on the same node
+(≤3), treats a repeated identity as a genuine cycle, and reports all
+visited targets on failure. Chromium/Firefox recovery specs pass
+locally (4); macOS verification deferred to CI at the new candidate.
+
+(B) Windows unit/integration: 5 file-backed DB close/reopen tests
+failed with `TestTimeoutError` at Vitest's 5s default (one observed
+at 6.3s) under CI parallel load; this slice touched no production
+code and the same suite passed at 408539e. Flake, not a regression.
+Fix: explicit 30_000ms timeouts on those five tests. All five files
+pass locally (263 tests).

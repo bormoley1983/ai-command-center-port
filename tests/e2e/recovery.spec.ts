@@ -39,48 +39,81 @@ test('recovery panel renders and its refresh control is keyboard-operable', asyn
 
   const refresh = panel.getByRole('button', { name: 'Refresh recovery status' });
   // Keyboard-only navigation: Tab from the current starting focus until
-  // the refresh control is focused — no programmatic focus(). The loop
-  // is bounded by a full tab-order cycle detected on actual DOM node
-  // identity (an expando marker on the focused element), not on
-  // tag/label keys — distinct controls can share a label or be
-  // unlabeled. Body focus is a transition, never a cycle signal. The
-  // 500-stop safety cap is reported separately from a detected cycle.
-  // (The board renders many focusable controls above the panel; run
-  // 50614522361 showed the previous fixed 60-stop budget was not
-  // sufficient on macOS WebKit — see the hypothesis note in
-  // docs/f6-6-closeout-followups.md.)
-  type TabOutcome = 'target' | 'repeat' | 'new' | 'body';
-  let outcome: TabOutcome = 'new';
-  let hitCap = false;
-  for (let attempt = 0; attempt < 500; attempt += 1) {
-    await page.keyboard.press('Tab');
-    outcome = await page.evaluate((): TabOutcome => {
-      const el = document.activeElement;
-      if (el === null || el === document.body) {
-        return 'body';
-      }
-      if (el instanceof HTMLButtonElement && el.textContent?.trim() === 'Refresh recovery status') {
-        return 'target';
-      }
+  // the refresh control is focused — no programmatic focus(). Each node
+  // gets a stable identity id (expando assigned once per node, so a
+  // React re-render replacing a node is a new identity, not a false
+  // cycle). After each Tab press the focus is polled until the identity
+  // changes or the target is reached, tolerating async re-renders; a
+  // press that leaves focus on the same node is retried (up to 3 times)
+  // before being declared stuck. A repeated identity means a genuine
+  // full tab-order cycle. Failures report every visited target.
+  interface FocusDescriptor {
+    id: number;
+    label: string;
+  }
+  const describeFocus = (): Promise<FocusDescriptor> =>
+    page.evaluate((): FocusDescriptor => {
+      const el = document.activeElement ?? document.body;
       const marked = el as unknown as Record<string, unknown>;
-      if (marked.__f6TabSeen === true) {
-        return 'repeat';
+      const win = window as unknown as Record<string, unknown>;
+      if (typeof marked.__f6TabId !== 'number') {
+        const next = ((win.__f6TabCounter as number | undefined) ?? 0) + 1;
+        win.__f6TabCounter = next;
+        marked.__f6TabId = next;
       }
-      marked.__f6TabSeen = true;
-      return 'new';
+      const label =
+        el === document.body
+          ? 'BODY'
+          : `${el.tagName}#${el.id} [${el.getAttribute('data-testid') ?? ''}] "${(el.textContent ?? '').trim().slice(0, 40)}"`;
+      return { id: marked.__f6TabId as number, label };
     });
-    if (outcome === 'target' || outcome === 'repeat') {
+  const visited: FocusDescriptor[] = [];
+  let reachedRefresh = false;
+  let stuckPresses = 0;
+  let hitCap = false;
+  for (let attempt = 0; attempt < 100 && !reachedRefresh; attempt += 1) {
+    const before = await describeFocus();
+    await page.keyboard.press('Tab');
+    let current = before;
+    for (let poll = 0; poll < 25; poll += 1) {
+      await page.waitForTimeout(20);
+      current = await describeFocus();
+      if (current.id !== before.id) {
+        break;
+      }
+    }
+    if (current.id === before.id) {
+      stuckPresses += 1;
+      if (stuckPresses > 3) {
+        break;
+      }
+      attempt -= 1; // retry this press
+      continue;
+    }
+    stuckPresses = 0;
+    visited.push(current);
+    if (
+      current.label.startsWith('BUTTON#') &&
+      current.label.includes('"Refresh recovery status"')
+    ) {
+      reachedRefresh = true;
       break;
     }
-    if (attempt === 499) {
+    if (visited.slice(0, -1).some((seen) => seen.id === current.id)) {
+      break;
+    }
+    if (attempt === 99) {
       hitCap = true;
     }
   }
-  if (outcome !== 'target') {
+  if (!reachedRefresh) {
+    const reason = hitCap
+      ? '100-stop safety cap hit without a cycle'
+      : stuckPresses > 3
+        ? 'focus stuck on the same node across repeated Tab presses'
+        : 'tab-order cycle detected without reaching it';
     throw new Error(
-      hitCap
-        ? 'Refresh recovery status not reached via Tab navigation (500-stop safety cap hit without a cycle)'
-        : 'Refresh recovery status not reached via Tab navigation (tab-order cycle detected without reaching it)',
+      `Refresh recovery status not reached via Tab navigation (${reason}). Visited: ${visited.map((v) => v.label).join(' -> ') || '(none)'}`,
     );
   }
   await expect(refresh).toBeFocused();

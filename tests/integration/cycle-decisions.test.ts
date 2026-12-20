@@ -1328,7 +1328,7 @@ describe('P1-1 classification — historical markers + upgrade paths', () => {
     } finally {
       db.close();
     }
-  });
+  }, 30_000);
 });
 
 describe('fail-safe gates', () => {
