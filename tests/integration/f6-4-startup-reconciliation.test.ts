@@ -1448,10 +1448,14 @@ describe('F6-4 startup reconciliation and process ownership', () => {
             throw new Error('restart fixture ready marker missing');
           }
           const readyInfo: ReadyInfo = ready;
-          // The ready marker is written INSIDE the release hook, so the
-          // crash boundary is: durable identity persisted, release()
-          // entered and blocked, gated child not yet released.
-          expect(readyInfo.releaseEntered).toBe(true);
+          // Windows: the ready marker is written INSIDE the release
+          // hook, so the crash boundary is durable identity persisted,
+          // release() entered and blocked, gated child not yet
+          // released. POSIX: the pipe barrier releases immediately
+          // after the persist; the marker is written once the durable
+          // identity exists, and the child is exec'd but still
+          // polling for the release marker (no target effect yet).
+          expect(readyInfo.releaseEntered).toBe(process.platform === 'win32');
 
           // POST-RESTART EXECUTION DECISIONS (fresh connection). The
           // crashed launch consumed the single-use grant claim, so the

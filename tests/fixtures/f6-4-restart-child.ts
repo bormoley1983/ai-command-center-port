@@ -239,10 +239,9 @@ recordCommandApproval(
   deps,
 );
 
-// Fire the production gate WITHOUT awaiting: it blocks inside the launch
-// barrier until release() is called and release() blocks. The gate
-// persists the durable child identity and then invokes release(), which
-// writes the ready marker — the test kills the owner at that instant.
+// Fire the production gate WITHOUT awaiting. The gate persists the
+// durable child identity and then releases the child — the test kills
+// the owner at that instant.
 const launch = executeApprovedCommand(ctx, {
   commandId: 'cmd-restart-1',
   unrestricted: true,
@@ -251,5 +250,37 @@ const launch = executeApprovedCommand(ctx, {
 launch.catch((err) => {
   process.stderr.write(`fixture gate rejected before release: ${String(err)}\n`);
 });
+if (process.platform !== 'win32') {
+  // POSIX: production uses the pipe barrier (not the suspended-start
+  // adapter), so release() never runs and cannot write the ready
+  // marker. Signal readiness once the durable child identity exists:
+  // the barrier is released immediately after the persist, so the
+  // child is exec'd but still polling for the release marker (no
+  // target effect yet) when the test kills this owner.
+  const deadline = Date.now() + 30_000;
+  while (Date.now() < deadline) {
+    const row = app
+      .prepare(`SELECT id, owner_evidence FROM operations WHERE run_id = ? AND status = 'started'`)
+      .get(runId) as { id: string; owner_evidence: string | null } | undefined;
+    if (row?.owner_evidence?.includes('"pid"')) {
+      const evidence = JSON.parse(row.owner_evidence) as { child?: { pid?: number } };
+      writeFileSync(
+        readyMarker,
+        JSON.stringify({
+          operationId: row.id,
+          childPid: evidence.child?.pid,
+          runId,
+          projectId,
+          serverPid: process.pid,
+          revision: revision.revision,
+          releaseEntered: false,
+        }),
+        'utf8',
+      );
+      break;
+    }
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
+  }
+}
 // Stay alive (the "server") until SIGKILLed by the test.
 setInterval(() => {}, 1000);
