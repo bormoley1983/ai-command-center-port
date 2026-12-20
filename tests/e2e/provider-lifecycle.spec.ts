@@ -25,8 +25,16 @@ import { CSRF_HEADER_NAME } from '../../src/server/auth/csrf.js';
 
 test.describe.configure({ mode: 'serial' });
 
-const OLLAMA_ENDPOINT = 'http://localhost:11434';
-const OLLAMA_MODEL = 'gemma4:12b';
+// CI must skip this spec: it configures provider settings on the shared
+// per-run E2E database, which would break runs.spec's unconfigured-409
+// assertion. Local evidence runs opt in explicitly.
+test.skip(
+  !process.env.ACC_E2E_PROVIDER_LIFECYCLE,
+  'set ACC_E2E_PROVIDER_LIFECYCLE=1 to run against a live provider endpoint',
+);
+
+const OLLAMA_ENDPOINT = process.env.ACC_E2E_PROVIDER_ENDPOINT ?? 'http://localhost:11434';
+const OLLAMA_MODEL = process.env.ACC_E2E_PROVIDER_MODEL ?? 'gemma4:12b';
 
 let sandbox: Sandbox;
 let projectPath: string;
