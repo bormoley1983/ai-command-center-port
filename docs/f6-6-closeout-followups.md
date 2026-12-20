@@ -1,0 +1,87 @@
+# F6-6 closeout follow-ups — evidence addendum
+
+Supplements `docs/f6-6-candidate-evidence.md` (tested revision
+`e1301e07553a3e517245c411114ab90e34dcc198`). This addendum records what
+was actually delivered after that checkpoint, and what remains open.
+Nothing here upgrades a PARTIAL/OPEN row to complete without the evidence
+named for it.
+
+## Delivered in this follow-up
+
+### Three-platform CI at the closeout candidate — DONE
+
+GitHub Actions run `50595588821` (CI) and `50595588809` (CI Fast) for
+`feat/f6-6-closeout` at `7c2ee928cebfdcb626a31cfe0d56508ac3188869`
+(candidate-evidence checkpoint): **all jobs success**, including
+`Test (windows-latest)`, `Test (ubuntu-latest)`, `Test (macos-latest)`,
+`E2E Tests` on all three platforms, `Coverage gate verification`,
+`Capability probes` on all three, container smoke and backup interchange.
+Verified via `gh run view` on 2026-12-20.
+
+### M0-08 standalone recovered-path report — DONE (as a pinned report)
+
+The per-path rollback report is asserted by
+`tests/integration/f6-2-rollback.test.ts` (111 targeted tests passed
+alongside F6-4/crash-recovery/F6-5 suites on 2026-12-20): clean rollback
+records `restored` per path; uncertain effects record `uncertain` and hold
+the operation in `recovery_required` (e.g. `result.paths` =
+`[{ relPath, rollbackState: 'uncertain' }]`); user-modified create
+postimages are preserved as `uncertain`, never deleted; unchanged paths
+are not rolled back. No standalone artifact was previously pinned; this
+section is that pin. No production change.
+
+### Recovery-panel browser evidence (M0-11 partial) — DONE for empty/ready state
+
+New `tests/e2e/recovery.spec.ts`: keyboard-only focus + Enter activation
+of "Refresh recovery status" and no horizontal overflow at a 360px
+viewport. **6 passed** (chromium/firefox/webkit). Per-path recovery
+evidence in a browser still requires a seeded in-flight operation and
+remains open (see below).
+
+## M0-03 real Windows LiteLLM demonstration — PARTIAL (real provider exercised)
+
+Environment (Windows, 2026-12-20): LiteLLM proxy installed from PyPI in
+an isolated venv (`litellm[proxy]`), config pointing `local-gemma` at a
+genuinely local Ollama `gemma4:e4b` on `127.0.0.1:11434`; proxy on
+`127.0.0.1:4000`, local master key only, no hosted endpoint. Driver:
+`.agent-work/m0-03-demo.mts` (not committed; temp DB + workspace).
+
+Observed (fresh DB each run, via `createServer` + `server.inject`):
+
+- Direct proxy call returned `LITELLM-OK` with usage — real LiteLLM→Ollama.
+- App `PUT /api/v1/provider/settings` (loopback endpoint, alias
+  `local-gemma`, operator-confirmed local) — 200.
+- App `POST /api/v1/provider/probe` — 200; reachability, authentication,
+  model-availability and tool-calling `supported`; structured-output
+  `unsupported` (model returned plain text in the probe's small check).
+- `POST /api/v1/runs` — 201 draft.
+- `POST /api/v1/runs/:id/plan` against the real model — invoked the
+  provider and failed closed on schema validation (e.g. dependency not a
+  UUID; step `kind` not in the enum) and, with `gemma4:12b`, on the
+  app's 30s call budget. Runs ended `failed` with the reason recorded.
+- Restart against the same DB file: run persisted (`state=failed`,
+  version 3).
+
+**Not demonstrated:** a schema-valid plan and plan approval (`executing`)
+from a real model. The local reasoning models either exceeded the 30s
+budget (`gemma4:12b`) or produced near-valid but invalid plans
+(`gemma4:e4b`, even with `think: false` via the LiteLLM config). M0-03
+remains PARTIAL; a stronger local model or a prompt/schema change is
+needed. Do not treat this as a plan-approval demonstration.
+
+## Still open
+
+1. **M0-03 plan approval with a real model** (above).
+2. **M0-11 offline operator demo** — internet was enabled for the M0-03
+   runs and no complete project workflow with acceptance-after-restart
+   was performed. Checklist `docs/f6-6-m0-11-checklist.md` remains
+   unchecked; operator sign-off still required.
+3. **M0-09 real crash continuation** — real SIGKILL DB-crash recovery and
+   startup-reconciliation classification are tested (111 targeted tests
+   above; CI three-platform). Executing a supported continuation exactly
+   once after a real crash is not a supported path in this build for
+   partial/uncertain operations (investigation-only, ADR 0020); that
+   product limitation stands.
+4. **M0-06 provider-backed full-lifecycle browser E2E** and the
+   M0-10 dashboard UI assertions at a candidate.
+5. **Whole-PR independent release review** and merge — operator-controlled.
