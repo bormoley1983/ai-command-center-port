@@ -1,7 +1,8 @@
 /**
  * M0-06 attempt: provider-backed full-lifecycle browser E2E against a
  * real OpenAI-compatible endpoint (Ollama gemma4:12b at
- * http://localhost:11434). This file MUST be run in isolation
+ * http://localhost:11434). This file MUST be run in isolation as the
+ * SOLE spec of its invocation
  * (`npx playwright test tests/e2e/provider-lifecycle.spec.ts`) because
  * it configures provider settings on the shared per-run E2E database;
  * other specs (e.g. runs.spec) assert the unconfigured-provider 409.
@@ -27,10 +28,14 @@ test.describe.configure({ mode: 'serial' });
 
 // CI must skip this spec: it configures provider settings on the shared
 // per-run E2E database, which would break runs.spec's unconfigured-409
-// assertion. Local evidence runs opt in explicitly.
+// assertion. Local evidence runs opt in with the EXACT value 1 and must
+// run this file as the SOLE spec of its invocation: playwright.config
+// generates a fresh per-run E2E database directory per invocation
+// (tests/e2e/paths.ts), so a sole-spec invocation isolates the provider
+// settings it writes from every other spec.
 test.skip(
-  !process.env.ACC_E2E_PROVIDER_LIFECYCLE,
-  'set ACC_E2E_PROVIDER_LIFECYCLE=1 to run against a live provider endpoint',
+  process.env.ACC_E2E_PROVIDER_LIFECYCLE !== '1',
+  'set ACC_E2E_PROVIDER_LIFECYCLE=1 and run this file as the sole spec',
 );
 
 const OLLAMA_ENDPOINT = process.env.ACC_E2E_PROVIDER_ENDPOINT ?? 'http://localhost:11434';
@@ -124,13 +129,21 @@ test('provider-backed lifecycle: plan against Ollama, approve when produced', as
     await page.getByTestId('approve-plan').click();
     await expect(page.getByTestId('plan-frozen')).toBeVisible({ timeout: 15_000 });
   } else {
-    const detail = await page
-      .locator('[data-testid="run-provider-failure"], [data-testid="error-strip"]')
-      .first()
-      .textContent();
-    console.log(`[provider-lifecycle] failure detail: ${detail?.trim() ?? '(none)'}`);
-    // Fail-closed: a provider failure terminates the run as Failed
-    // (no plan revision is published and nothing is executed).
+    // Fail-closed assertions (not just logs): no plan revision is ever
+    // published on a failed planning attempt, and the run terminates as
+    // Failed. For the timeout scenario the provider-failure banner is
+    // the expected signal and must name the timeout.
+    await expect(page.getByTestId('plan-revision')).toHaveCount(0);
+    if (outcome === 'provider-failure') {
+      await expect(page.getByTestId('run-provider-failure')).toBeVisible({
+        timeout: 15_000,
+      });
+      const detail = await page.getByTestId('run-provider-failure').textContent();
+      expect(detail ?? '').toContain('timed out');
+      console.log(`[provider-lifecycle] failure detail: ${detail?.trim() ?? '(none)'}`);
+    } else {
+      await expect(page.getByTestId('error-strip')).toBeVisible({ timeout: 15_000 });
+    }
     await expect(page.getByTestId('run-detail-state')).toHaveText('Failed', {
       timeout: 15_000,
     });

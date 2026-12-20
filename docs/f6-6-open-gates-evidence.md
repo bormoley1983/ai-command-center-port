@@ -72,10 +72,12 @@ pending operator ruling (QA Q6).
   API evidence with byte assertions, not a UI-driven applied-byte
   comparison after a successful worker apply. That remaining stage
   requires a real worker attempt and is provider-gated (M0-06).
-- `tests/e2e/recovery.spec.ts` already exercises seeded-state recovery
-  through the UI (it seeds DB state, then drives the browser); its own
-  header records that mid-operation recovery still requires a seeded
-  in-flight operation and remains an open M0-11 item.
+- `tests/e2e/recovery.spec.ts` registers a project and exercises the
+  recovery panel's empty/ready rendering through the UI only — it does
+  NOT seed in-flight operation state. Its own header records that
+  mid-operation recovery still requires a seeded in-flight operation and
+  remains an open M0-11 item; no seeded per-path recovery browser leg
+  exists today.
 - No tests were weakened and no API-level evidence is claimed as
   browser evidence. These two gaps remain OPEN and provider/operator
   gated.
