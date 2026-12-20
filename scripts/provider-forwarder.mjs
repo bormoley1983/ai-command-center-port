@@ -83,6 +83,9 @@ const server = createServer((req, res) => {
       path: target.pathname + target.search,
       method: req.method,
       headers: pickHeaders(req.headers),
+      // Explicit, not inherited: an untrusted/expired/mismatched
+      // upstream certificate must fail the proxy, never be trusted.
+      ...(upstream.protocol === 'https:' ? { rejectUnauthorized: true } : {}),
     },
     (upRes) => {
       res.writeHead(upRes.statusCode ?? 502, pickHeaders(upRes.headers));
