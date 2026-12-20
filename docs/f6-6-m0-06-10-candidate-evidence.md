@@ -8,6 +8,7 @@
 
 - E2E legs (chromium + firefox): `npx playwright test tests/e2e/board.spec.ts tests/e2e/review-acceptance.spec.ts tests/e2e/metrics.spec.ts tests/e2e/retention.spec.ts tests/e2e/runs.spec.ts tests/e2e/recovery.spec.ts --project=chromium --project=firefox` — **46 passed**.
 - Integration/unit: `npx vitest run tests/integration/crash-recovery.test.ts tests/integration/f6-4-startup-reconciliation.test.ts tests/integration/f6-5-recovery-routes.test.ts tests/integration/review-acceptance.test.ts tests/integration/worker-correction-routes.test.ts tests/integration/worker-correction-handoff.test.ts tests/integration/cycle-decisions.test.ts tests/integration/metrics-api.test.ts tests/integration/retention-lifecycle.test.ts tests/integration/project-retention-routes.test.ts tests/unit/metrics-adapter.test.ts` — **11 files, 281 passed**.
+- Additional integration run at `70e7bf9`: `npx vitest run tests/integration/f6-3-conflict-resolution.test.ts tests/integration/workspace-proposals.test.ts tests/integration/f6-2-apply.test.ts tests/integration/review-dispatch.test.ts` — **282 passed** (4 files).
 - `npm run lint` — exit 0. `npm run typecheck` — exit 0.
 
 ## M0-07 — Git/non-Git browser assertions (PARTIAL → recorded)
@@ -19,16 +20,16 @@ Separately recorded at this candidate via the E2E legs above:
 - `tests/integration/review-acceptance.test.ts`, `f6-3-conflict-resolution.test.ts`, `workspace-proposals.test.ts`, `f6-2-apply.test.ts` (integration set above) cover API/filesystem assertions.
 - Remaining gap (unchanged): accept-and-compare-exact-resulting-bytes, index/branch recheck, and unresolved-findings/failed-checks consent warning are verified at API/filesystem level only; the browser acceptance flow does not apply a patch (by design — acceptance refuses patch application), so byte-level applied-patch comparison stays API-level. This is recorded, not upgraded.
 
-## M0-10 — dashboard UI assertions and restore/deletion run (PARTIAL → recorded)
+## M0-10 — dashboard UI assertions and deletion run (PARTIAL → recorded; restore open)
 
 - `metrics.spec.ts` (2 tests): dashboard identifies PARTIAL and UNKNOWN values (never zero-as-fact); a rejected filter keeps the form available. `tests/integration/metrics-api.test.ts` + `tests/unit/metrics-adapter.test.ts` cover task/project/global totals against known event fixtures, absent token info, unknown prices, mixed currencies, downtime and retry deduplication.
 - `retention.spec.ts` (5 tests): preview → confirmation shows scope → confirm → success; protected + in-progress history survives; cancellation issues no request; stale confirmation yields visible 409 and deletes nothing; denied (403) and partial-cleanup outcomes are visible. `tests/integration/retention-lifecycle.test.ts` + `project-retention-routes.test.ts` cover deletion API and persistence across restart.
-- Remaining gap (unchanged): browser restore of a retained record was not exercised (retention flow deletes; restore is API-level); Linux/macOS dashboard/retention runs not collected locally (covered by three-platform CI at e826478/aaec15b).
+- Remaining gaps (unchanged): no restore test or transcript is cited — retention evidence covers deletion and persistence only, so browser/API **restore evidence is OPEN**; Linux/macOS dashboard/retention runs not collected locally (covered by three-platform CI at e826478/aaec15b).
 
 ## M0-06 — provider-backed full-lifecycle browser E2E (GAP — precisely recorded)
 
 - What exists: `runs.spec.ts` covers the provider-less precondition path — run creation, unconfigured-provider typed 409 surfaced in the error strip, state unchanged, cancel to terminal. `review-acceptance.spec.ts` drives the production invocation/review stores (claim → complete → recordVerifiedReview) and the production acceptance API from the signed-in browser — the E2E environment is deliberately provider-less (fake provider unnecessary per the F5-7 reviewer's option (a)).
-- Stub-provider integration evidence: `worker-correction-routes.test.ts`, `worker-correction-handoff.test.ts`, `cycle-decisions.test.ts`, `review-dispatch.test.ts` cover correction/outage/fallback/cancellation with stub providers (included in the 281 passing tests above).
+- Stub-provider integration evidence: `worker-correction-routes.test.ts`, `worker-correction-handoff.test.ts`, `cycle-decisions.test.ts` cover correction/outage/fallback/cancellation with stub providers (in the 281 passing tests above); `review-dispatch.test.ts` is included in the additional 282-test run at `70e7bf9` above.
 - Missing precondition: no real or local mock provider is wired into the E2E webServer; a provider-backed full-lifecycle browser run (plan → approve → worker attempt → review correction/outage/fallback → acceptance) therefore cannot be collected in this environment. This gate remains **OPEN**; closing it requires wiring a configured provider (real LiteLLM/Ollama or an approved local stub) into the E2E environment and re-running the lifecycle legs. Not claimed.
 
 ## M0-09 — crash continuation (PARTIAL — ADR 0020 investigation-only)
