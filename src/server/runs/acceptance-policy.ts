@@ -16,8 +16,11 @@
  *    MUST bind it (`requireDigest`); a mismatched digest conflicts
  *    (stale decisions never advance a run);
  * 3. the proposal carries NO file operations — a PATCH-BEARING decision
- *    is refused (typed 400) until F6-1 authorizes the transition
- *    (guarded application with verified postimages is F6-owned);
+ *    is refused (typed 400) — EXCEPT on the F6-1 apply-intent route
+ *    (`patchRequired: true`), which is the ONLY authorized path for a
+ *    patch-bearing acceptance: there the policy requires the file
+ *    operations to EXIST (an empty patch is meaningless to apply) and
+ *    the full three-way preflight runs before the intent is recorded.
  * 4. a VERIFIED review with outcome `approved` is bound to the current
  *    digest (ADR 0007 outcome-aware gate) — otherwise typed 409.
  *
@@ -45,6 +48,15 @@ export interface AcceptancePolicyInput {
   targetDigest?: string;
   /** Whether binding targetDigest is REQUIRED (an ordinary accept). */
   requireDigest: boolean;
+  /**
+   * F6-1 (baseline §4.1, ADR 0013): true ONLY on the apply-intent
+   * route — the sole authorized intent writer. Inverts the patch
+   * refusal: the proposal MUST carry file operations (there is nothing
+   * to apply otherwise). The dedicated acceptance endpoint and the
+   * generic decision endpoint keep the default (false) and stay
+   * analysis-only (§2.5 / G1 seam rule).
+   */
+  patchRequired?: boolean;
 }
 
 export interface AcceptancePolicyOutcome {
@@ -90,7 +102,15 @@ export function evaluateAcceptancePolicy(
   // unapplied patch from ever being "accepted" (F6-1 owns the authorized
   // patch intent + preflight).
   const operations = listProposalOperations(app, proposal.id);
-  if (operations.length > 0) {
+  if (input.patchRequired === true) {
+    // F6-1 apply-intent route: a patch-bearing acceptance is authorized
+    // HERE only — and only with an actual patch to apply.
+    if (operations.length === 0) {
+      throw invalidProposalError(
+        `run ${String(runId)}'s proposal carries no file operations; an apply intent must bind a patch-bearing proposal (re-run the worker with a concrete plan)`,
+      );
+    }
+  } else if (operations.length > 0) {
     throw invalidProposalError(
       `run ${String(runId)}'s proposal carries ${String(operations.length)} file operation(s); patch application is not implemented yet — only analysis-only proposals can be accepted at this stage`,
     );

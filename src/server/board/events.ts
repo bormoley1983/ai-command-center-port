@@ -101,6 +101,26 @@ export const EVENT_TYPES: Readonly<Record<string, number>> = Object.freeze({
   'worker.handoff.completed': 1,
   'worker.handoff.failed': 1,
   'worker.handoff.cancelled': 1,
+
+  // F6 guarded application (F6-0 baseline §4.3, names confirmed by
+  // ADR 0015). F6-1 registers the FULL vocabulary and emits the two
+  // intake events (preflight.passed / intent.recorded, causation-chained
+  // to the acceptance decision); the remaining types are emitted by
+  // F6-2 (application/rollback) and F6-4 (reconciliation). Adding a
+  // type is a code change reviewed together with the projections that
+  // consume it (ADR 0015).
+  'operation.intent.recorded': 1,
+  'operation.preflight.passed': 1,
+  'operation.preflight.failed': 1,
+  'operation.path.applied': 1,
+  'operation.path.restored': 1,
+  'operation.path.uncertain': 1,
+  'operation.completed': 1,
+  'operation.failed': 1,
+  'reconciliation.started': 1,
+  'reconciliation.completed': 1,
+  'reconciliation.failed': 1,
+  'run.recovery_required': 1,
 });
 
 export type EventType = keyof typeof EVENT_TYPES;

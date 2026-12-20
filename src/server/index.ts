@@ -16,9 +16,11 @@ import { boardRoutes } from './routes/board.js';
 import { providerRoutes } from './routes/provider.js';
 import { runRoutes } from './routes/runs.js';
 import { metricsRoutes } from './routes/metrics.js';
+import { recoveryRoutes } from './routes/recovery.js';
 import { LoginRateLimiter } from './auth/rate-limit.js';
 import type { SessionDeps } from './auth/sessions.js';
 import { reconcileStaleReservations } from './workspace/reservations.js';
+import { reconcileStartupOperations } from './workspace/reconciliation.js';
 import { reconcileRetentionCleanup, RETENTION_CLEANUP_INTERVAL_MS } from './retention/cleanup.js';
 import { reconcileWorkerHandoffsOnStartup } from './worker/correction-handoff.js';
 import { syncAllProjections, buildStartupSyncLog } from './progress-log/lifecycle.js';
@@ -195,6 +197,40 @@ export async function createServer(options: CreateServerOptions = {}): Promise<F
     if (reconciled.reservations > 0 || reconciled.resources > 0) {
       server.log.info(reconciled, 'Reconciled stale workspace reservation owners at startup');
     }
+    // F6-4: reconcile INTERRUPTED OPERATIONS at startup — the operation-level
+    // counterpart reserved above. Every in-flight operation (status intent /
+    // started / recovery_required) is classified CONSERVATIVELY against the
+    // live file state (confirmed-preimage / confirmed-postimage / uncertain)
+    // and its recorded child-process ownership (absent / live-owned /
+    // live-unowned-reused-pid / unknown). Reconciliation is a pure classifier
+    // + evidence recorder: it writes only operations.reconciliation_status,
+    // never replays an ambiguous file/model/command/external effect, never
+    // terminates a PID it does not hold, and is idempotent across restarts.
+    // Paused (partial/uncertain/unverifiable or unsafe-owner) operations keep
+    // their reservation + evidence and stay blocking; the durable conflict
+    // predicate (conflicts.ts) is authoritative and independent of the
+    // reconciliation_status column. Failures are logged (never crash the
+    // server) because the durable blocking is preserved regardless.
+    try {
+      const startupOps = reconcileStartupOperations(authDb);
+      if (startupOps.reconciledCount > 0) {
+        server.log.info(
+          {
+            reconciled: startupOps.reconciledCount,
+            paused: startupOps.pausedOperationIds.length,
+            resumable: startupOps.resumableOperationIds.length,
+            heldReservations: startupOps.heldReservations,
+            pendingApprovals: startupOps.pendingApprovals,
+          },
+          'Reconciled interrupted operations at startup (conservative classification; ambiguous work paused, never replayed)',
+        );
+      }
+    } catch (error) {
+      server.log.warn(
+        { err: error },
+        'Startup operation reconciliation failed (durable conflict blocking remains authoritative)',
+      );
+    }
     // F5 remediation slice 2 (finding 1, P1) + round 1 (P2-3): recognize
     // STRANDED worker correction handoffs at startup (the server-entry
     // contract: stranded durable work is recognized before the server is
@@ -349,6 +385,12 @@ export async function createServer(options: CreateServerOptions = {}): Promise<F
     // F5-4 metrics API (read-only): the durable-state projections
     // behind the session guard (slice 7).
     await server.register(metricsRoutes, {
+      db: authDb,
+      sessionDeps: options.sessionDeps,
+    });
+    // F6-5 recovery view (read-only): durable recovery status behind
+    // the session guard; recovery actions stay on their guarded routes.
+    await server.register(recoveryRoutes, {
       db: authDb,
       sessionDeps: options.sessionDeps,
     });

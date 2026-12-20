@@ -328,6 +328,41 @@ export interface CleanupIntentRecord {
   updatedAt: string;
 }
 
+export interface RecoveryPathRecord {
+  relPath: string;
+  recordedState: string;
+  classification: 'confirmed-preimage' | 'confirmed-postimage' | 'uncertain';
+  evidence: string;
+}
+
+export interface RecoveryOperationRecord {
+  operationId: string;
+  kind: string;
+  runId: number;
+  projectId: number;
+  status: string;
+  reconciliationStatus: string | null;
+  classification: string;
+  disposition: 'paused' | 'resumable' | 'applied-verify';
+  processOwnership: 'absent' | 'live-owned' | 'live-unowned-reused-pid' | 'unknown';
+  safeNextSteps: string[];
+  blocksConflictingWork: boolean;
+  hasUnresolvedEvidence: boolean;
+  paths: RecoveryPathRecord[];
+}
+
+export interface RecoveryViewRecord {
+  operations: RecoveryOperationRecord[];
+  heldReservations: number;
+  pendingApprovals: number;
+  generatedAt: string;
+}
+
+/** F6-5 read-only recovery view (session-guarded server route). */
+export function getRecoveryView(projectId: ProjectId): Promise<RecoveryViewRecord> {
+  return request(`/api/v1/recovery?projectId=${String(projectId)}`, { method: 'GET' });
+}
+
 export function getRetentionSettings(
   projectId: ProjectId,
 ): Promise<{ retention: RetentionSettingsRecord }> {

@@ -101,10 +101,12 @@ export interface RunsPanelProps {
   onSubmit: (label: string, run: (key: string) => Promise<void>) => Promise<void>;
   /** Bumped by the board on every event-driven refresh (A7). */
   refreshTick: number;
+  /** Run to open on arrival (recovery deep-link). */
+  focusedRunId?: number | null;
 }
 
 export function RunsPanel(props: RunsPanelProps): JSX.Element {
-  const { cardId, projectId, busy, onSubmit, refreshTick } = props;
+  const { cardId, projectId, busy, onSubmit, refreshTick, focusedRunId = null } = props;
   const [runs, setRuns] = useState<RunRecord[] | null>(null);
   const [selectedRunId, setSelectedRunId] = useState<number | null>(null);
   const [detail, setDetail] = useState<RunDetail | null>(null);
@@ -179,12 +181,12 @@ export function RunsPanel(props: RunsPanelProps): JSX.Element {
   // Card switch: reset the selection/state (the list effect above
   // refetches via the loadRuns identity change).
   useEffect(() => {
-    setSelectedRunId(null);
+    setSelectedRunId(focusedRunId);
     setDetail(null);
     setAnswerText('');
     setCycleCap(null);
     setCycleConsentKey(null);
-  }, [cardId]);
+  }, [cardId, focusedRunId]);
 
   useEffect(() => {
     if (selectedRunId === null) {

@@ -58,7 +58,9 @@ import {
 } from './board-api.js';
 import { useEventPolling, type PollingStatus } from './board-polling.js';
 import { RunsPanel } from './RunsPanel.js';
+import { getRun } from './runs-api.js';
 import { RetentionPanel } from './RetentionPanel.js';
+import { RecoveryPanel } from './RecoveryPanel.js';
 import './styles/board.css';
 
 /** The card lifecycle transitions mirrored from the server
@@ -123,6 +125,33 @@ export function Board(): JSX.Element {
   const [detail, setDetail] = useState<ProjectDetail | null>(null);
   const [cards, setCards] = useState<CardWithLatest[] | null>(null);
   const [view, setView] = useState<View>({ name: 'board' });
+  // Bumped on every event batch and on reconnect so the read-only
+  // RecoveryPanel re-fetches evidence that may have changed.
+  const [recoveryRefresh, setRecoveryRefresh] = useState(0);
+  // Recovery deep-link target, SCOPED to its card: RunsPanel only
+  // receives it while viewing that card, so a stale request can
+  // never initialize an unrelated card's selection.
+  const [focusedRun, setFocusedRun] = useState<{ runId: number; cardId: number } | null>(null);
+  const openRunSeqRef = useRef(0);
+
+  // Recovery deep-link: resolve the run's card, open the card view,
+  // and let RunsPanel select the run (no /runs/:id route exists).
+  const openRun = useCallback((runId: number) => {
+    const seq = ++openRunSeqRef.current;
+    void (async (): Promise<void> => {
+      try {
+        const detail = await getRun(runId);
+        if (openRunSeqRef.current !== seq) {
+          return; // a newer navigation superseded this response
+        }
+        setFocusedRun({ runId, cardId: detail.run.cardId });
+        setView({ name: 'card', cardId: detail.run.cardId });
+      } catch {
+        // Leave the board where it is; the error strip belongs to
+        // mutations, and recovery remains readable here.
+      }
+    })();
+  }, []);
   const [cardDetail, setCardDetail] = useState<{
     card: CardRecord;
     attempts: AttemptRecord[];
@@ -305,6 +334,7 @@ export function Board(): JSX.Element {
         });
       }
       await refreshCurrentViewStrict();
+      setRecoveryRefresh((current) => current + 1);
     },
     [refreshCurrentViewStrict],
   );
@@ -320,6 +350,7 @@ export function Board(): JSX.Element {
     (status: PollingStatus): void => {
       if (status === 'connected' && pollingStatusRef.current === 'disconnected') {
         void loadProjects();
+        setRecoveryRefresh((current) => current + 1);
       }
       pollingStatusRef.current = status;
       setPollingStatus(status);
@@ -552,6 +583,11 @@ export function Board(): JSX.Element {
                 // cardDetail.card.id === view.cardId) hide controls of
                 // any record that does not match the selection while the
                 // new record loads (or fails to load).
+                // Ordinary navigation invalidates any pending recovery
+                // deep-link lookup, so its late response cannot replace
+                // the newer selection (possibly from another project).
+                openRunSeqRef.current++;
+                setFocusedRun(null);
                 setView({ name: 'board' });
                 setSelectedProjectId(next);
               }}
@@ -626,6 +662,8 @@ export function Board(): JSX.Element {
                           // the render gate (cardDetail.card.id ===
                           // view.cardId) hides the previous card's controls
                           // while this one loads.
+                          openRunSeqRef.current++;
+                          setFocusedRun(null);
                           setView({ name: 'card', cardId: card.id });
                         }}
                         data-testid={`card-${card.id}`}
@@ -686,6 +724,14 @@ export function Board(): JSX.Element {
                     inside the session-gated board (access controls preserved;
                     the panel adds no new access path). */}
                 <RetentionPanel projectId={selectedProjectId} />
+                {/* F6-5: read-only recovery status (in-flight operations,
+                    held reservations, pending approvals); actions stay on
+                    their guarded endpoints. */}
+                <RecoveryPanel
+                  projectId={selectedProjectId}
+                  refreshSignal={recoveryRefresh}
+                  onSelectRun={openRun}
+                />
               </>
             )}
 
@@ -700,6 +746,8 @@ export function Board(): JSX.Element {
               <button
                 type="button"
                 onClick={() => {
+                  openRunSeqRef.current++;
+                  setFocusedRun(null);
                   setCardDetail(null);
                   setView({ name: 'board' });
                 }}
@@ -805,6 +853,11 @@ export function Board(): JSX.Element {
                 busy={mutation.busy}
                 onSubmit={submitMutation}
                 refreshTick={runsTick}
+                focusedRunId={
+                  focusedRun !== null && focusedRun.cardId === cardDetail.card.id
+                    ? focusedRun.runId
+                    : null
+                }
               />
             </section>
           )}

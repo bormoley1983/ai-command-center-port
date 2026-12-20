@@ -272,6 +272,47 @@ function reviewerSystemPrompt(): string {
  */
 export const REVIEW_PROPOSAL_CONTENT_LIMIT_BYTES = 192 * 1024;
 
+/**
+ * F6-3 review 24e225af P1 (F1): the aggregate content-budget accounting SHARED
+ * by the verified delivery path (`buildReviewerContext` below) and the
+ * conflict-resolution path (`runs/resolution.ts`). Tracks the running total of
+ * delivered content bytes (base + proposed/moved across EVERY operation,
+ * retained paths included) and returns the typed over-budget reason once the
+ * total exceeds the bound. Extracted verbatim from `buildReviewerContext`'s
+ * former inline closure so the resolution path enforces EXACTLY the same bound,
+ * accumulation, and message dispatch enforces — a resolution can never supersede
+ * a reviewable source into a proposal verified delivery would reject as
+ * unreviewable merely because each path was individually within the bound.
+ */
+export interface ContentBudget {
+  /** Charge a byte count against the bound; returns the over-budget reason, or undefined. */
+  charge(byteLength: number, label: string): string | undefined;
+  /** The running total charged so far. */
+  totalBytes(): number;
+}
+
+export function createContentBudget(
+  limitBytes: number = REVIEW_PROPOSAL_CONTENT_LIMIT_BYTES,
+): ContentBudget {
+  let totalBytes = 0;
+  return {
+    charge(byteLength: number, label: string): string | undefined {
+      totalBytes += byteLength;
+      if (totalBytes > limitBytes) {
+        return (
+          `the change content exceeds the ${String(limitBytes)}-byte delivery bound ` +
+          `(${label}: ${String(byteLength)} bytes; running total ${String(totalBytes)}) — ` +
+          'split the proposal so the reviewer receives the complete, bounded change'
+        );
+      }
+      return undefined;
+    },
+    totalBytes(): number {
+      return totalBytes;
+    },
+  };
+}
+
 /** The note embedded in every content-bearing reviewer context. */
 const PROPOSAL_CONTENT_NOTE =
   'operations[].proposedContent is the exact proposed bytes the application step would write; ' +
@@ -310,7 +351,7 @@ function parseIdentityDoc(raw: string | null): IdentityDoc | 'corrupt' | null {
 const SHA256_HEX = /^[0-9a-f]{64}$/;
 
 /** The typed content-delivery failure (P1-1 fail-closed outcomes). */
-type ContentDeliveryFailure = {
+export type ContentDeliveryFailure = {
   code: 'proposal_content_unavailable' | 'proposal_content_tampered' | 'proposal_content_too_large';
   reason: string;
 };
@@ -430,25 +471,24 @@ function isEnoent(error: unknown): boolean {
 }
 
 /**
- * Build the reviewer context INCLUDING the digest-verified proposed
- * content (F5-1 review P1-1). A missing/unreadable content object, a
- * digest or size mismatch, non-UTF-8 bytes, an unavailable private
- * content store, a corrupt identity record or an over-bound total are
- * typed failures — the caller records the invocation failed and NOTHING
- * is transmitted. Identities alone are never sufficient: a verified
- * review must reflect content the reviewer actually received.
+ * Verify a proposal's COMPLETE candidate delivery with dispatch's ACTUAL
+ * fail-closed identity + content + budget rules (F6-3 review 5417278f P1-A).
+ * This is the EXACT validator the reviewer delivery path uses, extracted so
+ * the conflict-resolution path (runs/resolution.ts) can validate the assembled
+ * candidate BEFORE superseding the source — a missing/unreadable content
+ * object, a digest or size mismatch, non-UTF-8 bytes, an unavailable private
+ * content store, a corrupt identity record or an over-bound aggregate are typed
+ * failures. Identities alone are never sufficient: a verified review must
+ * reflect content the reviewer actually received, so a resolution must never
+ * supersede a source into a candidate this would reject.
  */
-function buildReviewerContext(
+export function verifyCandidateDelivery(
   app: AppDatabase,
-  run: RunRecord,
-  proposal: ProposalRecord,
-  checks: ReturnType<typeof listChecks>,
   operations: ReturnType<typeof listProposalOperations>,
   privateDataDir: string | undefined,
-): { ok: true; context: string } | ({ ok: false } & ContentDeliveryFailure) {
-  const analysis =
-    proposal.analysisResult === null ? null : (JSON.parse(proposal.analysisResult) as unknown);
-
+):
+  | { ok: true; operationEntries: Array<Record<string, unknown>> }
+  | ({ ok: false } & ContentDeliveryFailure) {
   // The move destinations: an 'absent' row whose path is a move source
   // is classified as a move SOURCE (the content continues at the
   // destination), never as a plain deletion.
@@ -460,19 +500,14 @@ function buildReviewerContext(
     }
   }
 
-  let contentTotalBytes = 0;
-  /** Charge the running content total against the delivery bound. */
-  const chargeContent = (byteLength: number, label: string): string | undefined => {
-    contentTotalBytes += byteLength;
-    if (contentTotalBytes > REVIEW_PROPOSAL_CONTENT_LIMIT_BYTES) {
-      return (
-        `the change content exceeds the ${String(REVIEW_PROPOSAL_CONTENT_LIMIT_BYTES)}-byte delivery bound ` +
-        `(${label}: ${String(byteLength)} bytes; running total ${String(contentTotalBytes)}) — ` +
-        'split the proposal so the reviewer receives the complete, bounded change'
-      );
-    }
-    return undefined;
-  };
+  // F6-3 review 24e225af P1 (F1): the aggregate delivery-budget accounting lives
+  // in the shared createContentBudget helper so the conflict-resolution path
+  // (runs/resolution.ts) enforces EXACTLY the same bound, accumulation, and
+  // message. Behavior is unchanged here — `chargeContent` keeps its signature
+  // and the call sites below are untouched.
+  const budget = createContentBudget(REVIEW_PROPOSAL_CONTENT_LIMIT_BYTES);
+  const chargeContent = (byteLength: number, label: string): string | undefined =>
+    budget.charge(byteLength, label);
   const operationEntries: Array<Record<string, unknown>> = [];
   for (const operation of operations) {
     const label = `operation ${String(operation.ordinal)} (${operation.relPath})`;
@@ -666,6 +701,32 @@ function buildReviewerContext(
     operationEntries.push(entry);
   }
 
+  return { ok: true, operationEntries };
+}
+
+/**
+ * Build the reviewer context INCLUDING the digest-verified proposed
+ * content (F5-1 review P1-1). A missing/unreadable content object, a
+ * digest or size mismatch, non-UTF-8 bytes, an unavailable private
+ * content store, a corrupt identity record or an over-bound total are
+ * typed failures — the caller records the invocation failed and NOTHING
+ * is transmitted. Identities alone are never sufficient: a verified
+ * review must reflect content the reviewer actually received.
+ */
+function buildReviewerContext(
+  app: AppDatabase,
+  run: RunRecord,
+  proposal: ProposalRecord,
+  checks: ReturnType<typeof listChecks>,
+  operations: ReturnType<typeof listProposalOperations>,
+  privateDataDir: string | undefined,
+): { ok: true; context: string } | ({ ok: false } & ContentDeliveryFailure) {
+  const verified = verifyCandidateDelivery(app, operations, privateDataDir);
+  if (!verified.ok) {
+    return verified;
+  }
+  const analysis =
+    proposal.analysisResult === null ? null : (JSON.parse(proposal.analysisResult) as unknown);
   return {
     ok: true,
     context: JSON.stringify({
@@ -679,7 +740,7 @@ function buildReviewerContext(
         analysisResult: analysis,
       },
       proposalContentNote: PROPOSAL_CONTENT_NOTE,
-      operations: operationEntries,
+      operations: verified.operationEntries,
       recordedChecks: checks.map((check) => ({
         id: check.id,
         checkKind: check.checkKind,

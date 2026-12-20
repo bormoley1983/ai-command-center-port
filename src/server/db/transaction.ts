@@ -64,6 +64,53 @@ export function onEventsCommitted(handler: EventsCommittedHandler): void {
   }
 }
 
+/**
+ * F6-3 review 24e225af P1 (F2): compensating-cleanup registry for content-store
+ * objects published inside a write transaction that may roll back. A nested
+ * participant (e.g. `createResolutionProposal`) registers a cleanup with the
+ * OUTERMOST transaction; the outermost `withWriteTransaction` runs the registered
+ * cleanups BEFORE issuing ROLLBACK — while the BEGIN IMMEDIATE write lock is
+ * STILL held — so a concurrent publisher's `claimContent` (BEGIN IMMEDIATE)
+ * blocks instead of reusing a digest that is about to be deleted. Running the
+ * cleanup on the owning transaction's rollback (rather than a nested call's own
+ * catch) also covers a nested SUCCESS followed by an outer throw, which the
+ * nested catch never sees. Best-effort: each cleanup's failure is isolated and
+ * never masks the original error. Registering outside a tracked write
+ * transaction is a no-op.
+ */
+const rollbackCleanups = new WeakMap<AppDatabase, Array<() => void>>();
+
+/**
+ * F6-3 review 1d8aba8d P1 (transaction reentrancy): the owning transaction's
+ * rollback-only marker. SQLite has no nested transactions, so when a NESTED
+ * `withWriteTransaction` participant throws and an INTERMEDIATE caller catches
+ * that throw and returns normally, the outermost handler would otherwise COMMIT
+ * the failed participant's partial writes and discard its compensating cleanup
+ * (the exact orphaning path a caught resolution refusal reproduced: an orphan
+ * candidate proposal plus an orphan on-disk digest). Marking the owning
+ * transaction rollback-only here makes the outermost handler ROLLBACK the WHOLE
+ * unit instead — running the compensating cleanups while the BEGIN IMMEDIATE
+ * write lock is still held — so a handled failure can never commit partial
+ * writes. The first error wins (it is the cause the outermost re-throws); a
+ * throw that PROPAGATES all the way to the outermost is unaffected (its catch
+ * already rolls back and clears the marker).
+ */
+const rollbackOnly = new WeakMap<AppDatabase, unknown>();
+
+/**
+ * Register a compensating cleanup to run if the OUTERMOST write transaction
+ * rolls back. Idempotent per the caller (each registration runs once). The
+ * cleanup runs BEFORE ROLLBACK so the IMMEDIATE write lock is still held.
+ * No-op when called outside a tracked write transaction.
+ */
+export function registerRollbackCleanup(app: AppDatabase, cleanup: () => void): void {
+  const list = rollbackCleanups.get(app);
+  if (list === undefined) {
+    return; // not inside a tracked write transaction — nothing to register with
+  }
+  list.push(cleanup);
+}
+
 /** Drain + dispatch the queued events after a successful COMMIT (isolated). */
 function dispatchCommittedEvents(app: AppDatabase): void {
   const list = pendingEvents.get(app) ?? [];
@@ -86,6 +133,21 @@ export function withWriteTransaction<T>(app: AppDatabase, fn: () => T): T {
     depths.set(app, depth + 1);
     try {
       return fn();
+    } catch (err) {
+      // F6-3 review 1d8aba8d P1: a nested participant's failure must roll back
+      // the ENTIRE owning transaction even if an intermediate caller catches the
+      // throw and returns normally. Mark the owning transaction rollback-only
+      // (first error wins) so the outermost handler ROLLBACKs — running the
+      // compensating cleanups while the IMMEDIATE lock is held — instead of
+      // COMMITting the failed participant's partial writes. The marker's
+      // PRESENCE (WeakMap.has), not the thrown value's truthiness, decides:
+      // a participant may throw `undefined` or another falsy value (F6-3
+      // review d38f5048 P1), and first-error-wins must not let a later
+      // failure replace an earlier falsy one.
+      if (!rollbackOnly.has(app)) {
+        rollbackOnly.set(app, err);
+      }
+      throw err;
     } finally {
       depths.set(app, depth);
     }
@@ -94,6 +156,15 @@ export function withWriteTransaction<T>(app: AppDatabase, fn: () => T): T {
   depths.set(app, 1);
   // F5-6 slice 3: begin collecting lifecycle events for post-commit dispatch.
   pendingEvents.set(app, []);
+  // F6-3 review 24e225af P1 (F2): begin collecting compensating cleanups to run
+  // (before ROLLBACK) if this transaction aborts. Held in a LOCAL as well as
+  // the WeakMap so the catch block can iterate it directly without a second
+  // WeakMap.get (and without an unreachable `?? []` fallback): the outermost
+  // transaction always sets this before the try, so the list is defined on
+  // every reachable catch path. `registerRollbackCleanup` pushes into the same
+  // array via the WeakMap.
+  const cleanups: Array<() => void> = [];
+  rollbackCleanups.set(app, cleanups);
   // NOTE: deliberately NO `finally` here — v8/istanbul cannot count the
   // implicit catch->finally transition branch of a try/catch/finally
   // (it stays at 0 hits and fails the per-module branch gate even though
@@ -105,14 +176,51 @@ export function withWriteTransaction<T>(app: AppDatabase, fn: () => T): T {
     // nested and run without any transaction.
     app.db.exec('BEGIN IMMEDIATE');
     const result = fn();
+    // F6-3 review 1d8aba8d P1 (transaction reentrancy): a nested participant may
+    // have failed and an intermediate caller CAUGHT the throw, so fn() returned
+    // normally even though the unit is no longer committable. If the owning
+    // transaction is marked rollback-only, fall into the catch below to ROLLBACK
+    // the WHOLE unit (running the compensating cleanups while the IMMEDIATE lock
+    // is still held) and re-throw the participant's error instead of COMMITting
+    // partial writes. A participant whose throw PROPAGATED never reaches here
+    // (the catch handles it), so this only guards the caught-and-continued case.
+    // The marker's PRESENCE (WeakMap.has) — not `get() !== undefined` — decides:
+    // a nested participant may throw `undefined`/another falsy value (F6-3
+    // review d38f5048 P1), which a value check would mistake for "no failure"
+    // and COMMIT the partial writes.
+    if (rollbackOnly.has(app)) {
+      const nestedFailure = rollbackOnly.get(app);
+      rollbackOnly.delete(app);
+      throw nestedFailure;
+    }
     app.db.exec('COMMIT');
     depths.set(app, 0);
+    // F6-3 review 24e225af P1 (F2): the committed transaction's compensating
+    // cleanups are DISCARDED — the published objects are now referenced by
+    // committed state and must survive.
+    rollbackCleanups.delete(app);
     // F5-6 slice 3: dispatch the committed lifecycle events AFTER the commit
     // (never after a rollback); each handler's failure is isolated from the
     // mutation result and from the other handlers.
     dispatchCommittedEvents(app);
     return result;
   } catch (err) {
+    // F6-3 review 24e225af P1 (F2): run the registered compensating cleanups
+    // BEFORE ROLLBACK so the BEGIN IMMEDIATE write lock is STILL held — a
+    // concurrent publisher's claimContent (BEGIN IMMEDIATE) blocks instead of
+    // reusing a digest this transaction is about to delete. Best-effort: each
+    // cleanup's failure is isolated and never masks the original error.
+    rollbackCleanups.delete(app);
+    // F6-3 review 1d8aba8d P1: clear the rollback-only marker so the NEXT
+    // transaction on this connection starts clean (the outermost owns it).
+    rollbackOnly.delete(app);
+    for (const cleanup of cleanups) {
+      try {
+        cleanup();
+      } catch {
+        // A compensating cleanup failure is isolated from the rollback.
+      }
+    }
     try {
       app.db.exec('ROLLBACK');
     } catch {
