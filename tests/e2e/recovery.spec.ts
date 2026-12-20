@@ -39,21 +39,27 @@ test('recovery panel renders and its refresh control is keyboard-operable', asyn
 
   const refresh = panel.getByRole('button', { name: 'Refresh recovery status' });
   // Keyboard-only navigation: Tab from the current starting focus until
-  // the refresh control is focused — no programmatic focus(). Each node
-  // gets a stable identity id (expando assigned once per node, so a
-  // React re-render replacing a node is a new identity, not a false
-  // cycle). After each Tab press the focus is polled until the identity
-  // changes or the target is reached, tolerating async re-renders; a
-  // press that leaves focus on the same node is retried (up to 3 times)
+  // the refresh control is focused — no programmatic focus(). Each
+  // non-body node gets a stable identity id (expando assigned once per
+  // node, so a React re-render replacing a node is a new identity, not
+  // a false cycle). Body focus is a transition only: it gets no
+  // identity, is never recorded in the cycle history, and polling
+  // continues through it. After each Tab press the focus is polled
+  // until a non-body identity different from the previous one settles
+  // or the target is reached, tolerating async re-renders; a press
+  // that leaves focus on the same node is retried (up to 3 times)
   // before being declared stuck. A repeated identity means a genuine
   // full tab-order cycle. Failures report every visited target.
   interface FocusDescriptor {
-    id: number;
+    id: number | null;
     label: string;
   }
   const describeFocus = (): Promise<FocusDescriptor> =>
     page.evaluate((): FocusDescriptor => {
-      const el = document.activeElement ?? document.body;
+      const el = document.activeElement;
+      if (el === null || el === document.body) {
+        return { id: null, label: 'BODY' };
+      }
       const marked = el as unknown as Record<string, unknown>;
       const win = window as unknown as Record<string, unknown>;
       if (typeof marked.__f6TabId !== 'number') {
@@ -61,11 +67,10 @@ test('recovery panel renders and its refresh control is keyboard-operable', asyn
         win.__f6TabCounter = next;
         marked.__f6TabId = next;
       }
-      const label =
-        el === document.body
-          ? 'BODY'
-          : `${el.tagName}#${el.id} [${el.getAttribute('data-testid') ?? ''}] "${(el.textContent ?? '').trim().slice(0, 40)}"`;
-      return { id: marked.__f6TabId as number, label };
+      return {
+        id: marked.__f6TabId as number,
+        label: `${el.tagName}#${el.id} [${el.getAttribute('data-testid') ?? ''}] "${(el.textContent ?? '').trim().slice(0, 40)}"`,
+      };
     });
   const visited: FocusDescriptor[] = [];
   let reachedRefresh = false;
@@ -78,11 +83,13 @@ test('recovery panel renders and its refresh control is keyboard-operable', asyn
     for (let poll = 0; poll < 25; poll += 1) {
       await page.waitForTimeout(20);
       current = await describeFocus();
-      if (current.id !== before.id) {
+      // Keep polling through body transitions; settle only on a
+      // non-body identity different from the previous one.
+      if (current.id !== null && current.id !== before.id) {
         break;
       }
     }
-    if (current.id === before.id) {
+    if (current.id === null || current.id === before.id) {
       stuckPresses += 1;
       if (stuckPresses > 3) {
         break;
