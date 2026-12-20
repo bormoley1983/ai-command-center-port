@@ -43,13 +43,19 @@ const OLLAMA_MODEL = process.env.ACC_E2E_PROVIDER_MODEL ?? 'gemma4:12b';
 // endpoints inherit the 'local' fixture default. Any remote override
 // defaults to 'unknown' and must never imply operatorConfirmedLocal.
 // An explicit ACC_E2E_PROVIDER_CLASSIFICATION always wins.
-function defaultClassificationFor(endpoint: string): 'local' | 'unknown' {
+// URL.hostname keeps brackets for IPv6 literals ([::1]); strip them
+// before comparing. Loopback detection is endpoint-based, independent
+// of any classification override.
+function isLoopbackEndpoint(endpoint: string): boolean {
   try {
-    const host = new URL(endpoint).hostname.toLowerCase();
-    return host === 'localhost' || host === '127.0.0.1' || host === '::1' ? 'local' : 'unknown';
+    const host = new URL(endpoint).hostname.toLowerCase().replace(/^\[(.*)\]$/, '$1');
+    return host === 'localhost' || host === '127.0.0.1' || host === '::1';
   } catch {
-    return 'unknown';
+    return false;
   }
+}
+function defaultClassificationFor(endpoint: string): 'local' | 'unknown' {
+  return isLoopbackEndpoint(endpoint) ? 'local' : 'unknown';
 }
 const PROVIDER_CLASSIFICATION =
   process.env.ACC_E2E_PROVIDER_CLASSIFICATION ?? defaultClassificationFor(OLLAMA_ENDPOINT);
@@ -163,7 +169,7 @@ test('provider-backed lifecycle: plan against Ollama, approve when produced', as
       // (e.g. TLS failure against a plain-HTTP server). A run must
       // name the reason its scenario actually produces.
       expect(detail ?? '').toMatch(
-        PROVIDER_CLASSIFICATION === 'local' ? /timed out/ : /unreachable/,
+        isLoopbackEndpoint(OLLAMA_ENDPOINT) ? /timed out/ : /unreachable/,
       );
       console.log(`[provider-lifecycle] failure detail: ${detail?.trim() ?? '(none)'}`);
     } else {
