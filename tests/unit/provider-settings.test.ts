@@ -125,7 +125,7 @@ describe('validateEndpointUrl', () => {
   });
 
   it('rejects http for non-loopback hosts', async () => {
-    const result = await validateEndpointUrl('http://192.168.1.10:4000');
+    const result = await validateEndpointUrl('http://litellm.example.com:4000');
     expect(result).toEqual({
       ok: false,
       reason: 'http endpoints require literal loopback or localhost; use https for other hosts',
@@ -152,6 +152,83 @@ describe('validateEndpointUrl', () => {
     if (!ws.ok) {
       expect(ws.reason).toContain('not allowed');
     }
+  });
+
+  it('rejects RFC1918 http literals without the explicit flag', async () => {
+    for (const url of [
+      'http://10.0.0.5:4000',
+      'http://172.16.0.1:4000',
+      'http://172.31.255.255:4000',
+      'http://192.168.100.49:4000',
+    ]) {
+      expect(await validateEndpointUrl(url)).toEqual({
+        ok: false,
+        reason:
+          'http endpoints for private-LAN addresses require explicit operator confirmation (allowPrivateLanHttp); use https otherwise',
+      });
+      expect(await validateEndpointUrl(url, {}, { allowPrivateLanHttp: false })).toEqual(
+        expect.objectContaining({ ok: false }),
+      );
+    }
+  });
+
+  it('accepts RFC1918 http literals only with allowPrivateLanHttp', async () => {
+    for (const url of [
+      'http://10.255.255.255:4000',
+      'http://172.16.0.1:4000',
+      'http://172.31.255.255:4000',
+      'http://192.168.100.49:4000',
+    ]) {
+      expect(await validateEndpointUrl(url, {}, { allowPrivateLanHttp: true })).toEqual({
+        ok: true,
+        normalized: `${url}/`,
+        transportException: 'private-lan-http',
+      });
+    }
+  });
+
+  it('does not allowlist 172.15/172.32 boundary or public IP http', async () => {
+    for (const url of [
+      'http://172.15.255.255:4000',
+      'http://172.32.0.1:4000',
+      'http://8.8.8.8:4000',
+      'http://169.254.1.1:4000',
+      'http://224.0.0.1:4000',
+    ]) {
+      expect(await validateEndpointUrl(url, {}, { allowPrivateLanHttp: true })).toEqual(
+        expect.objectContaining({ ok: false }),
+      );
+    }
+  });
+
+  it('never allowlists DNS hostnames or embedded credentials over http', async () => {
+    expect(
+      await validateEndpointUrl('http://litellm.lan:4000', {}, { allowPrivateLanHttp: true }),
+    ).toEqual(expect.objectContaining({ ok: false }));
+    expect(
+      await validateEndpointUrl(
+        'http://user:pass@192.168.1.10:4000',
+        {},
+        {
+          allowPrivateLanHttp: true,
+        },
+      ),
+    ).toEqual({
+      ok: false,
+      reason: 'endpoint must not carry embedded credentials',
+    });
+  });
+
+  it('flag does not relax loopback/https rules or mark ordinary endpoints', async () => {
+    expect(
+      await validateEndpointUrl('http://127.0.0.1:4000', {}, { allowPrivateLanHttp: true }),
+    ).toEqual({
+      ok: true,
+      normalized: 'http://127.0.0.1:4000/',
+    });
+    expect(
+      await validateEndpointUrl('https://192.168.1.10:4000', {}, { allowPrivateLanHttp: true }),
+    ).toEqual({ ok: true, normalized: 'https://192.168.1.10:4000/' });
   });
 
   it('rejects empty and malformed URLs', async () => {

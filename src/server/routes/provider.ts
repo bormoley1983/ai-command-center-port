@@ -78,6 +78,11 @@ interface SettingsPutBody {
    * schema + normalize in the settings module are the semantic gates.
    */
   retryConfig?: { retryDelaysSeconds: number[]; fallbackDelaySeconds: number };
+  /**
+   * Operator confirmation for the private-LAN http exception
+   * (RFC1918 literal only). Absent/false keeps the HTTPS default.
+   */
+  allowPrivateLanHttp?: boolean;
   expectedRevision: number;
 }
 
@@ -205,6 +210,7 @@ export async function providerRoutes(
                 fallbackDelaySeconds: { type: 'number' as const, minimum: 0 },
               },
             },
+            allowPrivateLanHttp: { type: 'boolean' },
             expectedRevision: { type: 'integer', minimum: 0 },
           },
         },
@@ -219,7 +225,9 @@ export async function providerRoutes(
 
       // Transport validation first (async DNS for localhost); an invalid
       // endpoint never binds the idempotency key (nothing applied).
-      const endpoint = await validateEndpointUrl(body.endpoint, opts.endpointDeps);
+      const endpoint = await validateEndpointUrl(body.endpoint, opts.endpointDeps, {
+        allowPrivateLanHttp: body.allowPrivateLanHttp === true,
+      });
       if (!endpoint.ok) {
         throw invalidEndpointError(endpoint.reason);
       }
@@ -255,6 +263,7 @@ export async function providerRoutes(
             ...(parsed.value.retryConfig === undefined
               ? {}
               : { retryConfig: parsed.value.retryConfig }),
+            allowPrivateLanHttp: body.allowPrivateLanHttp === true,
             expectedRevision: body.expectedRevision,
           },
           apply: () =>
@@ -262,7 +271,15 @@ export async function providerRoutes(
         },
         { now: opts.now },
       );
-      return reply.code(200).send({ settings: outcome.result, duplicate: outcome.duplicate });
+      return reply.code(200).send({
+        settings: outcome.result,
+        duplicate: outcome.duplicate,
+        // Visible record of the private-LAN http exception (and its
+        // destination, via settings.endpoint) when accepted.
+        ...(endpoint.transportException === undefined
+          ? {}
+          : { transportException: endpoint.transportException }),
+      });
     },
   );
 
