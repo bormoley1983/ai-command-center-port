@@ -11,12 +11,13 @@ named for it.
 ### Three-platform CI at the `7c2ee92` checkpoint — HISTORICAL (superseded)
 
 This is evidence for `7c2ee928cebfdcb626a31cfe0d56508ac3188869` only,
-not for the current candidate. The current candidate
-(`dc6ba773fff850f99c26888d4d262446de0a1862`) is covered by run
-`50618015598`, which FAILED only on `E2E Tests (macos-latest)`
-[webkit] — the open macOS WebKit full-keyboard-access platform
-limitation recorded below. Green three-platform CI at the current
-candidate is therefore OPEN. Historical result for `7c2ee92`:
+not for the current candidate. The intermediate candidate
+`dc6ba773fff850f99c26888d4d262446de0a1862` (historical) was covered
+by run `50618015598`, which FAILED only on `E2E Tests (macos-latest)`
+[webkit] — the macOS WebKit full-keyboard-access platform limitation
+recorded below and since fixed. Current green three-platform CI is
+recorded at the end of this file (runs `50641836799` at `e826478`
+and `50642645344` at `aaec15b`). Historical result for `7c2ee92`:
 GitHub Actions run `50595588821` (CI) and `50595588809` (CI Fast) for
 `feat/f6-6-closeout` at `7c2ee928cebfdcb626a31cfe0d56508ac3188869`
 (candidate-evidence checkpoint): **all jobs success**, including
@@ -175,3 +176,20 @@ Remaining open gates are unaffected by this fix: M0-03 plan approval
 with a real model, M0-11 offline operator demo, M0-09 real crash
 continuation, M0-06/M0-07/M0-10 evidence, and the operator merge
 decision.
+
+## Consolidated release status — NOT RELEASABLE (open gates)
+
+Green three-platform CI at `e826478` (run `50641836799`) and at
+`aaec15b` (runs `50642645344` CI, `50642645355` CI Fast) closes the
+macOS WebKit keyboard-operability and CI gates. The following remain
+OPEN and must not be claimed as complete:
+
+- M0-03 — plan approval with a real model (PARTIAL).
+- M0-11 — offline operator demonstration (operator-gated, unchecked).
+- M0-09 — real crash continuation (ADR 0020 investigation-only).
+- M0-06 — provider-backed full-lifecycle E2E; M0-07 — candidate
+  Git/non-Git assertions.
+- M0-10 — dashboard browser evidence and restore/deletion evidence.
+- Seeded per-path recovery browser evidence (empty/ready case only
+  is covered by the green WebKit run).
+- Operator merge decision for PR #31.
