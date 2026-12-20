@@ -398,8 +398,19 @@ jobs:
       - name: Build (E2E runs against the built client on :3000)
         run: npm run build
 
+      # macOS WebKit defaults to text-controls-only tabbing; enable full
+      # keyboard access for the Playwright WebKit profile
+      # (microsoft/playwright#41808).
+      - name: Enable full keyboard access (macOS WebKit)
+        if: matrix.os == 'macos-latest'
+        run: defaults write org.webkit.Playwright AppleKeyboardUIMode -int 2
+
       - name: Run E2E tests
         run: npm run test:e2e
+
+      - name: Clear full keyboard access default (macOS WebKit)
+        if: always() && matrix.os == 'macos-latest'
+        run: defaults delete org.webkit.Playwright AppleKeyboardUIMode || true
 
       - name: Run dev-mode E2E (Vite proxy sign-in)
         # CI Fast runs the Ubuntu instance of this Chromium-only check.

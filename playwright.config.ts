@@ -34,7 +34,17 @@ export default defineConfig({
     },
     {
       name: 'webkit',
-      use: { ...devices['Desktop Safari'] },
+      use: {
+        ...devices['Desktop Safari'],
+        // macOS WebKit defaults to text-controls-only tabbing, so Tab
+        // never reaches buttons (microsoft/playwright#42180; Playwright
+        // 1.65.2 and 1.66.0 lack the fix). On darwin only, launch with
+        // full keyboard access (AppleKeyboardUIMode 2). The CI macOS job
+        // additionally sets the org.webkit.Playwright default.
+        ...(process.platform === 'darwin'
+          ? { launchOptions: { args: ['-AppleKeyboardUIMode', '2'] } }
+          : {}),
+      },
     },
   ],
   webServer: {
