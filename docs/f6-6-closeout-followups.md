@@ -95,14 +95,20 @@ needed. Do not treat this as a plan-approval demonstration.
 GitHub Actions run 50614522361 (`E2E Tests (macos-latest)`) failed
 1/89 at the recovery Tab loop: 60 Tab presses never reached
 "Refresh recovery status" on WebKit (all retries); Chromium/Firefox
-passed. Diagnosis: the refresh control is a plain native `<button>`
-first in its section — no tabIndex/focusability defect. The defect was
-the test's arbitrary 60-stop budget: the board renders many focusable
-controls above the panel, and macOS WebKit's starting focus/tab
-sequence exceeds 60 stops. Fix (tests only): the loop is now bounded by
-a full tab-order cycle (repeated focus target without reaching the
-control = failure), still keyboard-only, no `focus()`, and the
-Enter → project-scoped recovery GET (200) assertion is unchanged.
+passed. Diagnosis (hypothesis, unverified on macOS WebKit): the refresh
+control is a plain native `<button>` first in its section, so a
+tabIndex/focusability defect is unlikely, but the failed run alone
+does not establish that the button is in WebKit's tab sequence or that
+the sequence exceeds 60 stops — it establishes only that 60 Tab
+presses did not reach it. The working hypothesis is that the board's
+many focusable controls above the panel plus WebKit's starting focus
+make the fixed 60-stop budget insufficient. Fix (tests only): the loop
+is now bounded by a full tab-order cycle detected on DOM node identity
+(repeated node without reaching the control = failure; 500-stop safety
+cap reported separately), still keyboard-only, no `focus()`, and the
+Enter → project-scoped recovery GET (200) assertion is unchanged. The
+hypothesis stays open until a macOS WebKit run or focus trace verifies
+it.
 Verification: Chromium + Firefox recovery specs 4 passed; lint and
 typecheck pass. Local Windows WebKit (webkit-2388) could not exercise
 the loop: all attempts failed earlier in the shared

@@ -40,35 +40,47 @@ test('recovery panel renders and its refresh control is keyboard-operable', asyn
   const refresh = panel.getByRole('button', { name: 'Refresh recovery status' });
   // Keyboard-only navigation: Tab from the current starting focus until
   // the refresh control is focused — no programmatic focus(). The loop
-  // is bounded by a full tab-order cycle (a repeated focus target
-  // without reaching the control means it is not in the tab sequence),
-  // not by an arbitrary stop count: the board renders many focusable
-  // controls above the panel, and macOS WebKit's starting focus/tab
-  // sequence needs more than 60 stops (run 50614522361), while
-  // Chromium/Firefox happened to fit within it.
-  const seenFocusTargets = new Set<string>();
-  let reachedRefresh = false;
+  // is bounded by a full tab-order cycle detected on actual DOM node
+  // identity (an expando marker on the focused element), not on
+  // tag/label keys — distinct controls can share a label or be
+  // unlabeled. Body focus is a transition, never a cycle signal. The
+  // 500-stop safety cap is reported separately from a detected cycle.
+  // (The board renders many focusable controls above the panel; run
+  // 50614522361 showed the previous fixed 60-stop budget was not
+  // sufficient on macOS WebKit — see the hypothesis note in
+  // docs/f6-6-closeout-followups.md.)
+  type TabOutcome = 'target' | 'repeat' | 'new' | 'body';
+  let outcome: TabOutcome = 'new';
+  let hitCap = false;
   for (let attempt = 0; attempt < 500; attempt += 1) {
     await page.keyboard.press('Tab');
-    const focusTarget = await page.evaluate(() => {
+    outcome = await page.evaluate((): TabOutcome => {
       const el = document.activeElement;
       if (el === null || el === document.body) {
         return 'body';
       }
-      return `${el.tagName}:${el.getAttribute('data-testid') ?? el.textContent?.trim() ?? ''}`;
+      if (el instanceof HTMLButtonElement && el.textContent?.trim() === 'Refresh recovery status') {
+        return 'target';
+      }
+      const marked = el as unknown as Record<string, unknown>;
+      if (marked.__f6TabSeen === true) {
+        return 'repeat';
+      }
+      marked.__f6TabSeen = true;
+      return 'new';
     });
-    if (focusTarget === 'BUTTON:Refresh recovery status') {
-      reachedRefresh = true;
+    if (outcome === 'target' || outcome === 'repeat') {
       break;
     }
-    if (seenFocusTargets.has(focusTarget)) {
-      break;
+    if (attempt === 499) {
+      hitCap = true;
     }
-    seenFocusTargets.add(focusTarget);
   }
-  if (!reachedRefresh) {
+  if (outcome !== 'target') {
     throw new Error(
-      'Refresh recovery status not reached via Tab navigation (tab-order cycle exhausted)',
+      hitCap
+        ? 'Refresh recovery status not reached via Tab navigation (500-stop safety cap hit without a cycle)'
+        : 'Refresh recovery status not reached via Tab navigation (tab-order cycle detected without reaching it)',
     );
   }
   await expect(refresh).toBeFocused();
