@@ -603,7 +603,7 @@ describe('M1-1a.2 remediation: commit-before-publish, overlapping ledgers, revis
     const dir = mkdtempSync(join(tmpdir(), 'cli-failsave-'));
     const path = join(dir, 'a.json');
     const store = new FileCliApprovalStore(path);
-    store.save = () => {
+    store.save = (): never => {
       throw new Error('disk full');
     };
     const ledger = new CliApprovalLedger(store);
