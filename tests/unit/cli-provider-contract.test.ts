@@ -734,7 +734,8 @@ describe('approval-store SQLite transactions (review 5c1f0054)', () => {
         `const store = new FileCliApprovalStore(${JSON.stringify(path)});`,
         `writeFileSync(${JSON.stringify(dir)} + '/ready-' + process.argv[2], 'ready');`,
         `while (!existsSync(${JSON.stringify(goFile)})) { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25); }`,
-        `store.withTransaction((snap) => { snap.pending.push({ hostKey: 'k-' + process.argv[2], nativeCorrelation: process.argv[2], invocationId: 'inv-1', sessionId: 'sess-1', runRevision: 'rev-1', policy: 'read-only', action: 'read', target: 'src/read.ts' }); return [true, true] as const; });`,
+        `if (process.argv[2] === 'p-2') { writeFileSync(${JSON.stringify(dir)} + '/attempting', 'x'); }`,
+        `store.withTransaction((snap) => { if (process.argv[2] === 'p-1') { while (!existsSync(${JSON.stringify(dir)} + '/attempting')) { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25); } } snap.pending.push({ hostKey: 'k-' + process.argv[2], nativeCorrelation: process.argv[2], invocationId: 'inv-1', sessionId: 'sess-1', runRevision: 'rev-1', policy: 'read-only', action: 'read', target: 'src/read.ts' }); return [true, true] as const; });`,
       ].join('\n'),
     );
     const exec = promisify(execFile);
