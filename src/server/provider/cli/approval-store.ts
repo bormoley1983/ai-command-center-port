@@ -82,18 +82,28 @@ export class FileCliApprovalStore {
     const claimPath = `${this.path}.migrating`;
     const claimToken = `${process.pid}:${Date.now()}:${Math.random().toString(36).slice(2)}`;
     let claimed = false;
-    for (let attempt = 0; attempt < 2 && !claimed; attempt++) {
+    for (let attempt = 0; attempt < 4 && !claimed; attempt++) {
       try {
         writeFileSync(claimPath, claimToken, { flag: 'wx' });
         claimed = true;
       } catch {
-        if (!this.recoverAbandonedClaim(claimPath)) {
-          return;
+        if (this.recoverAbandonedClaim(claimPath)) {
+          continue; // abandoned claim cleared; retry acquisition
+        }
+        // A live migrator holds the claim: wait for the transition to
+        // finish, then retry. Never open SQLite while migration is
+        // incomplete — an unmigrated JSON snapshot is not a database.
+        if (!this.waitForClaimClear(claimPath)) {
+          throw new Error(
+            `Approval store ${this.path} migration is in progress; retry after the current opener finishes`,
+          );
         }
       }
     }
     if (!claimed) {
-      return;
+      throw new Error(
+        `Approval store ${this.path} migration is in progress; retry after the current opener finishes`,
+      );
     }
     try {
       if (!existsSync(this.path)) {
@@ -125,6 +135,15 @@ export class FileCliApprovalStore {
     }
   }
 
+  /** Wait (bounded) for a live migrator's claim to clear. Returns
+   *  false when the claim is still held after the timeout. */
+  private waitForClaimClear(claimPath: string): boolean {
+    for (let i = 0; i < 1000 && existsSync(claimPath); i++) {
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
+    }
+    return !existsSync(claimPath);
+  }
+
   /** Recover a `.migrating` claim left by a process that exited before
    *  its transition completed: only when the claim is aged and its
    *  owner pid is dead (or unparseable). The claim is moved aside and
@@ -144,11 +163,7 @@ export class FileCliApprovalStore {
       return true; // claim vanished; retry acquisition
     }
     if (record.ageMs < 2000) {
-      // Fresh claim: a live transition is in progress; wait briefly.
-      for (let i = 0; i < 200 && existsSync(claimPath); i++) {
-        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
-      }
-      return false;
+      return false; // fresh claim: live transition in progress
     }
     const ownerPid = Number(record.content.split(':')[0]);
     if (Number.isInteger(ownerPid) && ownerPid > 0) {
@@ -161,6 +176,21 @@ export class FileCliApprovalStore {
       if (!dead) {
         return false;
       } // live owner, however old the claim
+    }
+    // Re-verify identity immediately before moving the claim aside;
+    // a replacement claim is never moved, and a mismatched move is
+    // restored (rename fails when a live claim occupies the path).
+    try {
+      const st = statSync(claimPath);
+      if (
+        st.dev !== record.dev ||
+        st.ino !== record.ino ||
+        readFileSync(claimPath, 'utf-8') !== record.content
+      ) {
+        return false;
+      }
+    } catch {
+      return false;
     }
     const trash = `${claimPath}.reclaim-${process.pid}-${Date.now()}`;
     try {
@@ -194,10 +224,16 @@ export class FileCliApprovalStore {
     const prefix = `${basename(this.path)}.legacy.`;
     let candidates: string[] = [];
     try {
-      // Case-insensitive match: Windows resolves differently-cased
-      // spellings of the same store path to one file.
-      const lowerPrefix = prefix.toLowerCase();
-      candidates = readdirSync(dir).filter((name) => name.toLowerCase().startsWith(lowerPrefix));
+      // Case-insensitive match only where the filesystem itself is
+      // case-insensitive (Windows, macOS): differently-cased spellings
+      // then resolve to the same store. On case-sensitive filesystems
+      // each spelling is a distinct store and must never cross-import.
+      const caseInsensitive = process.platform === 'win32' || process.platform === 'darwin';
+      candidates = readdirSync(dir).filter((name) =>
+        caseInsensitive
+          ? name.toLowerCase().startsWith(prefix.toLowerCase())
+          : name.startsWith(prefix),
+      );
     } catch {
       return;
     }
