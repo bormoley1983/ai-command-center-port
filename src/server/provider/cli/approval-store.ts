@@ -71,6 +71,9 @@ export class FileCliApprovalStore {
         'CREATE TABLE IF NOT EXISTS approval_snapshot (' +
           'id INTEGER PRIMARY KEY CHECK (id = 1), data TEXT NOT NULL)',
       );
+      db.exec(
+        'CREATE TABLE IF NOT EXISTS approval_imports (source TEXT PRIMARY KEY, imported_at INTEGER NOT NULL)',
+      );
       if (jsonSource !== undefined) {
         this.importJsonSnapshot(db, jsonSource);
       }
@@ -109,6 +112,14 @@ export class FileCliApprovalStore {
       }
       db.exec('BEGIN IMMEDIATE');
       try {
+        // Import-once marker, written in the same transaction as the
+        // merge: later opens skip the source entirely, so a
+        // replacement save can durably delete entries without the
+        // preserved source reintroducing them.
+        if (db.prepare('SELECT 1 FROM approval_imports WHERE source = ?').get(sourcePath)) {
+          db.exec('COMMIT');
+          return;
+        }
         const current = this.readSnapshot(db);
         const seenPending = new Set(current.pending.map((r) => r.hostKey));
         const seenDecided = new Set(current.decided.map((r) => r.hostKey));
@@ -126,6 +137,9 @@ export class FileCliApprovalStore {
         ) {
           this.writeSnapshot(db, { pending, decided });
         }
+        db.prepare(
+          'INSERT OR IGNORE INTO approval_imports (source, imported_at) VALUES (?, ?)',
+        ).run(sourcePath, Date.now());
         db.exec('COMMIT');
       } catch (err) {
         db.exec('ROLLBACK');
