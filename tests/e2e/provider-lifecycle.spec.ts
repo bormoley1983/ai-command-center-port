@@ -200,11 +200,21 @@ async function driveLifecycleToAcceptance(page: Page, title: string): Promise<vo
       expect(detailRes.ok(), `GET run detail: ${detailRes.status()}`).toBeTruthy();
       const pendingCommand = (
         (await detailRes.json()) as {
-          pendingCommand?: { commandId: string };
+          pendingCommand?: { commandId?: string };
         }
       ).pendingCommand;
-      if (pendingCommand === undefined) {
-        throw new Error('awaiting_command_approval without pendingCommand');
+      if (
+        pendingCommand?.commandId === undefined ||
+        typeof pendingCommand.commandId !== 'string' ||
+        pendingCommand.commandId.trim() === ''
+      ) {
+        throw new Error('awaiting_command_approval without a valid pendingCommand.commandId');
+      }
+      if (typeof result.commandId === 'string' && result.commandId !== pendingCommand.commandId) {
+        throw new Error(
+          `pendingCommand.commandId ${pendingCommand.commandId} does not match ` +
+            `approval result commandId ${result.commandId}`,
+        );
       }
       console.log(`[provider-lifecycle] pending command: ${pendingCommand.commandId}`);
       // Windows command launch fails closed by design (no
@@ -272,7 +282,8 @@ async function driveLifecycleToAcceptance(page: Page, title: string): Promise<vo
         // candidate carries no authorized file-operation scope. Any
         // other correction failure is a real failure, not a recorded
         // outcome. Also verify the persisted state was not moved:
-        // the run must still be `executing` (no phantom proposal).
+        // the run must still be `executing` and the persisted
+        // proposal list must be unchanged (no phantom proposal).
         const failureCode = String(
           correction.failureCode ??
             (correction.handoff as { failureCode?: unknown } | undefined)?.failureCode ??
@@ -284,8 +295,19 @@ async function driveLifecycleToAcceptance(page: Page, title: string): Promise<vo
               `(status=${String(correction.status)})`,
           );
         }
+        const fetchProposals = async (): Promise<string[]> => {
+          const res = await page.request.get(`/api/v1/runs/${runId}/proposals`, {
+            headers: await headers(),
+          });
+          expect(res.ok(), `GET proposals: ${res.status()}`).toBeTruthy();
+          return (((await res.json()) as { proposals?: { id: string }[] }).proposals ?? []).map(
+            (entry) => entry.id,
+          );
+        };
+        const proposalsBefore = await fetchProposals();
         const persisted = await getRun();
         expect(persisted.state).toBe('executing');
+        expect(await fetchProposals()).toEqual(proposalsBefore);
         console.log(
           '[provider-lifecycle] correction refused out_of_scope_output; run still executing; acceptance not reached (recorded)',
         );
@@ -421,10 +443,10 @@ test('provider-backed lifecycle: plan against Ollama, approve when produced', as
     ]);
     console.log(`[provider-lifecycle] planning attempt ${attempt} outcome: ${outcome}`);
     if (outcome === 'plan') {
-      // Only a read-only plan can produce the analysis-only proposal
-      // this slice records. Check EVERY attempt: if the retry also
-      // produces a non-read-only plan, fail closed instead of
-      // approving a plan shape this slice does not exercise.
+      // Prefer a read-only plan for the analysis-only proposal this
+      // slice records. Check EVERY attempt: a second non-read-only
+      // plan is approved as a logged recorded scope below (approval
+      // executes nothing — commands are denied, no Windows launch).
       const planText = (await page.getByTestId('plan-revision').textContent()) ?? '';
       if (!isReadOnlyPlan(planText)) {
         if (attempt === 2) {
