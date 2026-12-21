@@ -8,7 +8,9 @@ import {
   unlinkSync,
   writeFileSync,
 } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { spawn, type ChildProcess } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { dirname, join, resolve } from 'node:path';
 import type { CliApprovalRequest, CliDecision } from './adapter.js';
 
 /**
@@ -33,6 +35,100 @@ export interface TransactionHooks {
 export interface ApprovalStoreSnapshot {
   pending: CliApprovalRequest[];
   decided: Array<{ hostKey: string; decision: CliDecision }>;
+}
+
+/**
+ * OS-level exclusive lock for Windows: a helper PowerShell process
+ * holds a named .NET Mutex and writes a marker file once acquired.
+ * The mutex is released by the OS when the helper exits — including
+ * when the owning Node process dies — so there is no stale-lock
+ * reclamation and no check-then-unlink window. The helper blocks on
+ * stdin; Node signals release by writing a newline, and the OS
+ * closing the stdin pipe on Node exit also terminates the helper.
+ */
+class WindowsMutexLock {
+  private static readonly HELPER_SCRIPT =
+    '$mutex = New-Object System.Threading.Mutex($false, $env:CLI_MUTEX_NAME)' +
+    '; [void]$mutex.WaitOne()' +
+    '; Set-Content -LiteralPath $env:CLI_MUTEX_MARKER -Value acquired -NoNewline' +
+    '; $null = [Console]::ReadLine()' +
+    '; Remove-Item -LiteralPath $env:CLI_MUTEX_MARKER -Force -ErrorAction SilentlyContinue' +
+    '; $mutex.ReleaseMutex(); $mutex.Dispose()';
+
+  private child: ChildProcess | undefined;
+  private marker: string | undefined;
+
+  constructor(private readonly key: string) {}
+
+  acquire(): void {
+    const hash = createHash('sha256').update(resolve(this.key)).digest('hex');
+    this.marker = join(dirname(resolve(this.key)), `.mutex-${hash}.marker`);
+    try {
+      unlinkSync(this.marker);
+    } catch {
+      /* no stale marker */
+    }
+    this.child = spawn(
+      'powershell.exe',
+      ['-NoProfile', '-NonInteractive', '-Command', WindowsMutexLock.HELPER_SCRIPT],
+      {
+        env: {
+          ...process.env,
+          CLI_MUTEX_NAME: `CliApproval-${hash}`,
+          CLI_MUTEX_MARKER: this.marker,
+        },
+        stdio: ['pipe', 'ignore', 'ignore'],
+        windowsHide: true,
+      },
+    );
+    const deadline = Date.now() + 10000;
+    const wait = new Int32Array(new SharedArrayBuffer(4));
+    while (Date.now() < deadline) {
+      if (existsSync(this.marker)) {
+        return;
+      }
+      if (this.child.exitCode !== null) {
+        break;
+      }
+      Atomics.wait(wait, 0, 0, 5);
+    }
+    this.child.kill();
+    throw new Error(`Approval store ${this.key} is locked by another writer`);
+  }
+
+  release(): void {
+    const child = this.child;
+    this.child = undefined;
+    if (!child) {
+      return;
+    }
+    try {
+      child.stdin?.write('\n');
+    } catch {
+      /* already gone */
+    }
+    // Poll liveness synchronously: exitCode is only updated by the
+    // event loop, which Atomics.wait blocks.
+    const deadline = Date.now() + 5000;
+    const wait = new Int32Array(new SharedArrayBuffer(4));
+    const isAlive = (): boolean => {
+      if (!child.pid) {
+        return false;
+      }
+      try {
+        process.kill(child.pid, 0);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    while (isAlive() && Date.now() < deadline) {
+      Atomics.wait(wait, 0, 0, 5);
+    }
+    if (isAlive()) {
+      child.kill();
+    }
+  }
 }
 
 export class FileCliApprovalStore {
@@ -291,6 +387,34 @@ export class FileCliApprovalStore {
 
   /** Locked read-modify-write. `mutate` edits the freshly loaded snapshot and returns [result, changed]. */
   withTransaction<T>(
+    mutate: (snapshot: ApprovalStoreSnapshot) => readonly [T, boolean],
+    hooks: TransactionHooks = {},
+  ): {
+    result: T;
+    snapshot: ApprovalStoreSnapshot;
+  } {
+    if (process.platform === 'win32' && !process.env.CLI_APPROVAL_FS_LOCK) {
+      // OS mutex: exclusive through the snapshot rename and through
+      // process exit; no filesystem lock state to reclaim.
+      mkdirSync(dirname(this.path), { recursive: true });
+      const lock = new WindowsMutexLock(this.path);
+      lock.acquire();
+      try {
+        const snapshot = this.load();
+        const [result, changed] = mutate(snapshot);
+        if (changed) {
+          hooks.beforeCommit?.(`${this.path}.lock`);
+          this.save(snapshot);
+        }
+        return { result, snapshot };
+      } finally {
+        lock.release();
+      }
+    }
+    return this.withFilesystemTransaction(mutate, hooks);
+  }
+
+  private withFilesystemTransaction<T>(
     mutate: (snapshot: ApprovalStoreSnapshot) => readonly [T, boolean],
     hooks: TransactionHooks = {},
   ): {
