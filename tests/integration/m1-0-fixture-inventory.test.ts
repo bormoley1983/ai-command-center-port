@@ -27,6 +27,7 @@ interface MergeCase {
   candidate: string;
   expectedOutcome: string;
   expectedMerged: string | null;
+  digests: Record<'base' | 'current' | 'candidate', string>;
 }
 
 interface EnvelopeCase {
@@ -44,7 +45,15 @@ describe('M1-0 fixture inventory', () => {
     for (const graphCase of fixture.cases) {
       if (graphCase.kind === 'valid') {
         expect(graphCase.expected.rejections).toEqual([]);
-        expect(new Set(graphCase.expected.startOrder).size).toBe(graphCase.tasks.length);
+        expect(new Set(graphCase.expected.startOrder)).toEqual(
+          new Set(graphCase.tasks.map((t) => t.id)),
+        );
+        const position = new Map(graphCase.expected.startOrder.map((id, index) => [id, index]));
+        for (const task of graphCase.tasks) {
+          for (const dependency of task.dependsOn) {
+            expect(position.get(dependency)!).toBeLessThan(position.get(task.id)!);
+          }
+        }
       } else {
         expect(graphCase.expected.startOrder).toEqual([]);
         expect(graphCase.expected.rejections.length).toBeGreaterThan(0);
@@ -52,6 +61,17 @@ describe('M1-0 fixture inventory', () => {
     }
     const validKinds = fixture.cases.filter((c) => c.kind === 'valid').map((c) => c.id);
     expect(validKinds).toEqual(expect.arrayContaining(['chain', 'diamond', 'disjoint-pairs']));
+    const rejectionById = Object.fromEntries(
+      fixture.cases
+        .filter((c) => c.kind === 'invalid')
+        .map((c) => [c.id, c.expected.rejections[0]!.code]),
+    );
+    expect(rejectionById).toEqual({
+      cycle: 'cycle_detected',
+      'duplicate-task-id': 'duplicate_task_id',
+      'missing-dependency': 'missing_task_id',
+      'out-of-scope-authority': 'authority_outside_scope',
+    });
   });
 
   it('merge outcomes cover clean, conflict, candidate-only and stale-base with digest-stable content', () => {
@@ -63,10 +83,11 @@ describe('M1-0 fixture inventory', () => {
     for (const mergeCase of fixture.cases) {
       expect(mergeCase.base.length).toBeGreaterThan(0);
       expect(mergeCase.candidate.length).toBeGreaterThan(0);
-      // Digests are recomputable from the fixture content alone.
-      expect(sha256(mergeCase.base)).toMatch(/^[0-9a-f]{64}$/);
-      expect(sha256(mergeCase.current)).toMatch(/^[0-9a-f]{64}$/);
-      expect(sha256(mergeCase.candidate)).toMatch(/^[0-9a-f]{64}$/);
+      // Pinned digests: recomputing from content must match exactly,
+      // so changing any input byte fails this test.
+      expect(mergeCase.digests.base).toBe(sha256(mergeCase.base));
+      expect(mergeCase.digests.current).toBe(sha256(mergeCase.current));
+      expect(mergeCase.digests.candidate).toBe(sha256(mergeCase.candidate));
       if (mergeCase.expectedMerged !== null) {
         expect(mergeCase.expectedMerged).toContain('export const');
       }
@@ -75,13 +96,26 @@ describe('M1-0 fixture inventory', () => {
 
   it('seeded upgrade manifest pins the merged migration chain (v1 to latest)', () => {
     const manifest = load<{
-      fromVersion: number;
-      toVersion: number;
       seed: number;
+      emptyChain: { fromVersion: number; toVersion: number };
+      populatedUpgrade: {
+        seedAtVersion: number;
+        toVersion: number;
+        seededData: Record<string, unknown>;
+      };
       assertions: string[];
     }>('seeded-upgrade-manifest.json');
-    expect(manifest.fromVersion).toBe(1);
-    expect(manifest.toVersion).toBe(37);
+    // Empty chain check from the v1 baseline to the pinned latest.
+    expect(manifest.emptyChain).toEqual({ fromVersion: 1, toVersion: 37 });
+    // Populated upgrade must seed only after the tables exist:
+    // projects (v3), cards (v4) and runs (v6) at the pinned base.
+    expect(manifest.populatedUpgrade.seedAtVersion).toBeGreaterThanOrEqual(6);
+    expect(manifest.populatedUpgrade.toVersion).toBe(37);
+    expect(manifest.populatedUpgrade.seededData).toMatchObject({
+      projects: 2,
+      cards: 5,
+      runHistory: 3,
+    });
     expect(manifest.seed).toBe(42);
     expect(manifest.assertions.length).toBeGreaterThanOrEqual(6);
   });
@@ -107,9 +141,13 @@ describe('M1-0 fixture inventory', () => {
       }
     }
     const codexKinds = fixture.providers[0]!.envelopes.map((e) => e.kind);
-    expect(codexKinds).toContain('duplicate');
+    expect(codexKinds).toEqual(
+      expect.arrayContaining(['handshake', 'approval-request', 'duplicate']),
+    );
     const claudeKinds = fixture.providers[1]!.envelopes.map((e) => e.kind);
-    expect(claudeKinds).toContain('delta');
+    expect(claudeKinds).toEqual(
+      expect.arrayContaining(['initialization', 'permission-request', 'delta']),
+    );
   });
 
   it('all fixture files are deterministic JSON with the pinned baseline', () => {
