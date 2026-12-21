@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, writeFileSync, utimesSync } from 'node:fs';
+import { existsSync, mkdtempSync, unlinkSync, writeFileSync, utimesSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
@@ -688,4 +688,59 @@ it('recovers an aged empty lock (crash between create and owner write) and refus
       target: 'src/read.ts',
     }),
   ).toThrow(/locked/);
+});
+
+describe('approval-store lock ownership (review 01147fd8)', () => {
+  it('leaves a replacement owner lock intact when ownership is lost after write', async () => {
+    const { FileCliApprovalStore } =
+      await import('../../src/server/provider/cli/approval-store.js');
+    const { writeFileSync, readFileSync } = await import('node:fs');
+    const dir = mkdtempSync(join(tmpdir(), 'cli-lock-replace-'));
+    const path = join(dir, 'a.json');
+    const store = new FileCliApprovalStore(path);
+    expect(() =>
+      store.withTransaction((snap) => [snap.pending.length, false] as const, {
+        afterLockWrite: (lockPath) => {
+          writeFileSync(lockPath, 'contender\n1');
+        },
+      }),
+    ).toThrow(/ownership lost/);
+    expect(readFileSync(`${path}.lock`, 'utf-8')).toBe('contender\n1');
+  });
+
+  it('does not commit or publish when ownership is lost before commit', async () => {
+    const { FileCliApprovalStore } =
+      await import('../../src/server/provider/cli/approval-store.js');
+    const { writeFileSync, readFileSync } = await import('node:fs');
+    const dir = mkdtempSync(join(tmpdir(), 'cli-lock-commit-'));
+    const path = join(dir, 'a.json');
+    const store = new FileCliApprovalStore(path);
+    expect(() =>
+      store.withTransaction(
+        (snap) => {
+          snap.pending.push({
+            hostKey: 'n-x:inv-1:rev-1',
+            nativeCorrelation: 'n-x',
+            invocationId: 'inv-1',
+            sessionId: 'sess-1',
+            runRevision: 'rev-1',
+            policy: 'read-only',
+            action: 'read',
+            target: 'src/a.ts',
+          });
+          return [true, true] as const;
+        },
+        {
+          beforeCommit: (lockPath) => {
+            writeFileSync(lockPath, 'contender\n1');
+          },
+        },
+      ),
+    ).toThrow(/ownership lost/);
+    expect(readFileSync(`${path}.lock`, 'utf-8')).toBe('contender\n1');
+    expect(store.load().pending).toHaveLength(0);
+    unlinkSync(`${path}.lock`);
+    const ok = store.withTransaction((snap) => [snap.pending.length, false] as const);
+    expect(ok.result).toBe(0);
+  });
 });
