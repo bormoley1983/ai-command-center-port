@@ -104,6 +104,11 @@ function git(args: string[]): string {
   return execFileSync('git', ['-C', workspaceRoot, ...args], { encoding: 'utf8' }).trim();
 }
 
+/** Raw (untrimmed) git output — byte-level comparisons. */
+function gitBuffer(args: string[]): Buffer {
+  return execFileSync('git', ['-C', workspaceRoot, ...args]);
+}
+
 function basePlan(): PlanRevisionInput {
   return {
     goal: 'feature',
@@ -355,8 +360,8 @@ describe('M0-07 applied bytes — non-Git project', () => {
         ? {
             head: git(['rev-parse', 'HEAD']),
             branch: git(['branch', '--show-current']),
-            stagedBlob: git(['show', ':other.txt']),
-            worktree: readFileSync(join(workspaceRoot, 'other.txt'), 'utf8'),
+            stagedBlob: gitBuffer(['show', ':other.txt']),
+            worktree: readFileSync(join(workspaceRoot, 'other.txt')),
           }
         : null;
       writeFileSync(seed.targetFile, '// user edit after review\n', 'utf8');
@@ -397,8 +402,8 @@ describe('M0-07 applied bytes — non-Git project', () => {
       if (gitBefore !== null) {
         expect(git(['rev-parse', 'HEAD'])).toBe(gitBefore.head);
         expect(git(['branch', '--show-current'])).toBe(gitBefore.branch);
-        expect(git(['show', ':other.txt'])).toBe(gitBefore.stagedBlob);
-        expect(readFileSync(join(workspaceRoot, 'other.txt'), 'utf8')).toBe(gitBefore.worktree);
+        expect(gitBuffer(['show', ':other.txt'])).toEqual(gitBefore.stagedBlob);
+        expect(readFileSync(join(workspaceRoot, 'other.txt'))).toEqual(gitBefore.worktree);
       }
     },
   );
@@ -414,8 +419,8 @@ describe('M0-07 applied bytes — Git project', () => {
     const gitBefore = {
       head: git(['rev-parse', 'HEAD']),
       branch: git(['branch', '--show-current']),
-      stagedBlob: git(['show', ':other.txt']),
-      worktree: readFileSync(join(workspaceRoot, 'other.txt'), 'utf8'),
+      stagedBlob: gitBuffer(['show', ':other.txt']),
+      worktree: readFileSync(join(workspaceRoot, 'other.txt')),
     };
     expect(statusBefore).toBe('M  other.txt');
     expect(stagedBefore).toBe('other.txt');
@@ -425,8 +430,8 @@ describe('M0-07 applied bytes — Git project', () => {
     expect(git(['diff', '--cached', '--name-only'])).toBe(stagedBefore);
     expect(git(['rev-parse', 'HEAD'])).toBe(gitBefore.head);
     expect(git(['branch', '--show-current'])).toBe(gitBefore.branch);
-    expect(git(['show', ':other.txt'])).toBe(gitBefore.stagedBlob);
-    expect(readFileSync(join(workspaceRoot, 'other.txt'), 'utf8')).toBe(gitBefore.worktree);
+    expect(gitBuffer(['show', ':other.txt'])).toEqual(gitBefore.stagedBlob);
+    expect(readFileSync(join(workspaceRoot, 'other.txt'))).toEqual(gitBefore.worktree);
     expect(readFileSync(seed.targetFile, 'utf8')).toBe(BASE_CONTENT);
     expect(relative(workspaceRoot, seed.targetFile).replace(/\\/g, '/')).toBe(REL_PATH);
 
@@ -453,8 +458,8 @@ describe('M0-07 applied bytes — Git project', () => {
     expect(git(['diff', '--cached', '--name-only'])).toBe('other.txt');
     expect(git(['rev-parse', 'HEAD'])).toBe(gitBefore.head);
     expect(git(['branch', '--show-current'])).toBe(gitBefore.branch);
-    expect(git(['show', ':other.txt'])).toBe(gitBefore.stagedBlob);
-    expect(readFileSync(join(workspaceRoot, 'other.txt'), 'utf8')).toBe(gitBefore.worktree);
+    expect(gitBuffer(['show', ':other.txt'])).toEqual(gitBefore.stagedBlob);
+    expect(readFileSync(join(workspaceRoot, 'other.txt'))).toEqual(gitBefore.worktree);
     expect(lstatSync(seed.targetFile).isFile()).toBe(true);
   });
 });
