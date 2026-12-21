@@ -183,12 +183,22 @@ Green three-platform CI at `e826478` (run `50641836799`) and at
 `aaec15b` (runs `50642645344` CI, `50642645355` CI Fast) closes the
 macOS WebKit keyboard-operability and CI gates. Demonstrated since
 the original rollup: M0-03 real-model plan approval (CA-verified,
-`docs/f6-6-ca-verified-m0-03-evidence.md`); M0-06 provider-backed
-full lifecycle; M0-07 applied-byte Git/non-Git assertions
-(`docs/f6-6-m0-07-evidence.md`); M0-10 restore/deletion drill and
-dashboard persistence (`docs/f6-6-m0-10-evidence.md`). The following
-remain OPEN and must not be claimed as complete:
+`docs/f6-6-ca-verified-m0-03-evidence.md`); M0-06 plan/approval/review
+legs against a real provider; M0-07 applied-byte Git/non-Git
+assertions at the integration level (`docs/f6-6-m0-07-evidence.md`);
+M0-10 file-level restore/deletion drill and dashboard persistence
+(`docs/f6-6-m0-10-evidence.md`). The following remain OPEN and must
+not be claimed as complete:
 
+- M0-06 acceptance leg — the live lifecycle run stopped at a
+  correction refusal before acceptance; acceptance against a real
+  provider is not yet demonstrated.
+- M0-07 browser / production-apply leg — applied-byte assertions are
+  integration-level; browser-side applied-patch byte comparison is
+  still open.
+- M0-10 product restore — the drill is a test procedure over the
+  local journal + content store; no product backup/restore feature
+  exists.
 - M0-11 — offline operator demonstration (operator-gated, unchecked).
 - M0-09 — real crash continuation (ADR 0020 investigation-only;
   classification/idempotency/reopen recorded in

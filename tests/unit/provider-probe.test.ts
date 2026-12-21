@@ -386,6 +386,33 @@ describe('structured-output + role-override probing (F3 review P2)', () => {
     expect(checkOf(report, 'tool-calling')?.status).toBe('supported');
   });
 
+  it('does not report tool calling supported for malformed or unrelated tool calls', async () => {
+    const fetchWithToolCalls = (toolCalls: unknown): typeof fetch =>
+      (async (input: unknown): Promise<Response> => {
+        if (String(input).endsWith('/v1/models')) {
+          return new Response(JSON.stringify({ data: [{ id: 'fake-local' }] }), {
+            status: 200,
+          });
+        }
+        return new Response(
+          JSON.stringify({
+            choices: [{ message: { role: 'assistant', content: null, tool_calls: toolCalls } }],
+          }),
+          { status: 200 },
+        );
+      }) as unknown as typeof fetch;
+    for (const toolCalls of [
+      [null],
+      [{ type: 'function', function: { name: 'unrelated_tool', arguments: '{}' } }],
+      [{ type: 'function' }],
+    ]) {
+      const report = await probeProvider(settings('https://example.invalid'), {
+        fetchImpl: fetchWithToolCalls(toolCalls),
+      });
+      expect(checkOf(report, 'tool-calling')?.status).toBe('unproven');
+    }
+  });
+
   it('probes a role override model itself and denies it on its OWN capabilities', async () => {
     // The default model is capable; the reviewer override ('weak-model')
     // ignores JSON mode. The override must be probed ITSELF (not inherit

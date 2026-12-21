@@ -364,11 +364,18 @@ async function probeCapability(
     // response must actually carry a tool call.
     const message = (body as { choices: Array<{ message?: { tool_calls?: unknown } }> }).choices[0]
       ?.message;
-    if (!Array.isArray(message?.tool_calls) || message.tool_calls.length === 0) {
+    const calls = Array.isArray(message?.tool_calls) ? message.tool_calls : [];
+    const isProbeCall = (call: unknown): boolean =>
+      typeof call === 'object' &&
+      call !== null &&
+      (call as { type?: unknown }).type === 'function' &&
+      typeof (call as { function?: { name?: unknown } }).function?.name === 'string' &&
+      (call as { function: { name: string } }).function.name === 'probe_tool';
+    if (!calls.some(isProbeCall)) {
       return {
         id: 'tool-calling',
         status: 'unproven',
-        detail: 'endpoint accepted the request but returned no tool call',
+        detail: 'endpoint accepted the request but returned no valid probe_tool call',
       };
     }
   }
@@ -528,11 +535,11 @@ export async function probeProvider(
         AbortSignal.timeout(timeoutMs),
         alias,
         {
-          messages: [{ role: 'user', content: 'probe' }],
+          messages: [{ role: 'user', content: 'Call the probe_tool function now.' }],
           tools: [
             { type: 'function', function: { name: 'probe_tool', parameters: { type: 'object' } } },
           ],
-          tool_choice: 'auto',
+          tool_choice: 'required',
           // Reasoning models spend tokens on reasoning_content before
           // emitting any tool call; max_tokens: 1 can never prove
           // capability. A modest budget still keeps probes cheap.
@@ -546,7 +553,7 @@ export async function probeProvider(
         AbortSignal.timeout(timeoutMs),
         alias,
         {
-          messages: [{ role: 'user', content: 'probe' }],
+          messages: [{ role: 'user', content: 'Call the probe_tool function now.' }],
           response_format: { type: 'json_object' },
           // Reasoning models need headroom before JSON content
           // appears; max_tokens: 1 always failed the JSON check.
@@ -582,11 +589,11 @@ export async function probeProvider(
         AbortSignal.timeout(timeoutMs),
         extra,
         {
-          messages: [{ role: 'user', content: 'probe' }],
+          messages: [{ role: 'user', content: 'Call the probe_tool function now.' }],
           tools: [
             { type: 'function', function: { name: 'probe_tool', parameters: { type: 'object' } } },
           ],
-          tool_choice: 'auto',
+          tool_choice: 'required',
           // Reasoning models spend tokens on reasoning_content before
           // emitting any tool call; max_tokens: 1 can never prove
           // capability. A modest budget still keeps probes cheap.
@@ -600,7 +607,7 @@ export async function probeProvider(
         AbortSignal.timeout(timeoutMs),
         extra,
         {
-          messages: [{ role: 'user', content: 'probe' }],
+          messages: [{ role: 'user', content: 'Call the probe_tool function now.' }],
           response_format: { type: 'json_object' },
           // Reasoning models need headroom before JSON content
           // appears; max_tokens: 1 always failed the JSON check.
