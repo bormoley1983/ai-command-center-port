@@ -91,3 +91,5 @@ amend ADR 0003.
 
 **Status.** Provisional — mechanics verified at `36b42ff`; the domain
 schema lands with F1/F2.
+
+> **Refreshed 2026-12-21 against merged develop `27c88be`** (PR #31): F0–F6 are merged. This document is a forward-looking specification for M1 tasks; no status here changes. See [readiness.md](readiness.md) for the current readiness authority.

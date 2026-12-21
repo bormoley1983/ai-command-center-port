@@ -1,127 +1,138 @@
 # M1-0 Seam Matrix
 
-The dependency/seam record required by M1-0 work item 1 ([task spec](../tasks/m1-0-contracts.md)):
-for every M1 consumer, the owning M0 module, input/output, side effects and
-the commit/test that verifies the seam, with explicit states. Per the task
-README, every named seam is verified against actual code before use; this
-matrix is the verification record.
+The dependency/seam record required by M1-0 work item 1
+([task spec](../tasks/m1-0-contracts.md)): for every M1 consumer, the
+owning M0 module, input/output, side effects and the commit/test that
+verifies the seam, with explicit states. **Merged implementation is
+distinguished from M0 acceptance throughout**: a seam marked
+_verified_ has merged code + passing tests at the pinned baseline; it
+is not a claim that the corresponding M0 acceptance gate has passed
+(see [readiness.md](readiness.md) for the acceptance view).
 
-## Baseline record
+## Baseline record (refreshed 2026-12-21)
 
-| Field | Value |
-| --- | --- |
-| Reviewed `develop` SHA | `e8b08cc` (merge of PR #8 — the M1 task specifications) |
-| F0 implementation reference | `feat/f0-bootstrap` @ `36b42ff` — PR #7 open, awaiting independent review; CI 28/28 green (confirmed at this PR head, 2026-12-06 — the acceptance checklist distinguishes code-final `aaca10b` from the PR head); acceptance record: `docs/f0-acceptance-checklist.md` on that branch |
-| F1–F6 merged status | not started — no branches or PRs; each remains a prerequisite per task |
-| Upstream reference | `91cad1c8f82579df35cc81f33a08ed49f6217dbd` (nvlab-pro mirror), Apache-2.0; behavioral adaptation only — no upstream code copied ([source-reuse policy](../../source-reuse.md)) |
+| Field                     | Value                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| ------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Reviewed `develop` SHA    | `27c88be5a8099c2ad085502ee8981dcd16b7749a` — merge of PR #31 (feat/f6-6-closeout)                                                                                                                                                                                                                                                                                                                                                                                                       |
+| F0–F6 merged status       | **All merged.** F0–F5 via earlier PRs; F6 closeout via PR #31. M0 acceptance evidence complete except **M0-11 offline operator attestation, which stays OPEN** (operator-gated; deferred by operator ruling). Other M0-09/M0-10 limits are recorded as PARTIAL/record-only in `docs/f6-6-closeout-followups.md` and `docs/f6-6-m0-09-record-only-evidence.md` — they do not block M1 preparation, but M1a/M1b release still requires full M0 acceptance per the detailed delivery plan. |
+| Verification this refresh | `npm ci`; `npm test` subset of 10 seam suites: 345 passed, 1 flaky-environment failure (missing `node_modules/tsx`) before `npm ci`; after `npm ci`, `tests/integration/f6-4-startup-reconciliation.test.ts` re-run: **78 passed**; `npm run typecheck` and `npm run lint` clean. Whole-PR release review passed at `aacdd72ec7efb7c44bde3b3383f571c7ee18f8c5`.                                                                                                                         |
+| Upstream reference        | `91cad1c8f82579df35cc81f33a08ed49f6217dbd` (nvlab-pro mirror), Apache-2.0; behavioral adaptation only — no upstream code copied ([source-reuse policy](../../source-reuse.md))                                                                                                                                                                                                                                                                                                          |
 
-State vocabulary (per the task spec):
+State vocabulary:
 
-- **verified** — code + tests exist and CI is green on the F0 implementation
-  branch; pending merge into `develop` (PR #7). If the PR #7 review forces
-  changes before merge, every affected row must be re-verified against the
-  changed code (readiness update procedure, step 3) — "verified" always
-  names the branch head it was verified at.
-- **pending** — not implemented yet (F1–F6) or awaiting merge.
-- **changed** — a verified seam was modified after this record; requires the
-  contract-change process below.
+- **verified** — merged code + passing tests at the pinned baseline
+  SHA. Re-verification is against merged `develop`, not a branch.
+- **changed** — a verified seam was modified after this record; the
+  contract-change process below applies before dependent use.
+- **pending** — not yet implemented (M1-internal seams such as
+  M1-1a/M1-4/M1-5 contracts, external CLI pins).
+- **unproven** — code exists but the acceptance evidence for the
+  capability is not yet recorded (e.g. M0-11 attestation; real-crash
+  exactly-once continuation under ADR 0020).
 
-## F0 seams (verified at `36b42ff`, pending merge)
+## Merged M0 seams (verified at `27c88be` unless noted)
 
-Exports and tests were re-verified against the branch code when this matrix
-was written.
+| Seam                                              | Owning module                                                                                                                            | Input → output                                                                                                                                  | Side effects                                 | Verified by                                                                                                                                                                                              |
+| ------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Config parsing + fail-closed guards               | `src/server/config.ts` (`parseConfig`, `Config`)                                                                                         | env vars → typed config; placeholder session secret rejected in production                                                                      | none (pure)                                  | `tests/unit/config.test.ts`                                                                                                                                                                              |
+| Loopback allowlist + explicit bind                | `src/server/loopback.ts`                                                                                                                 | host header/hostname → loopback verdict, bind address                                                                                           | none (pure)                                  | `tests/unit/loopback.test.ts`, `tests/integration/security.test.ts`                                                                                                                                      |
+| Error contract (shared envelope)                  | `src/server/errors.ts` (`sendError`, `mapErrorToEnvelope`)                                                                               | error → `{code, message, correlationId, retryable}`                                                                                             | response write                               | `tests/unit/errors.test.ts`, `tests/integration/error-contract.test.ts`                                                                                                                                  |
+| Server entry + request guards                     | `src/server/index.ts` (`createServer`, `runMain`)                                                                                        | options → Fastify instance; Host/Origin loopback checks                                                                                         | listen/bind                                  | `tests/integration/server-entry.test.ts`, `tests/unit/server.test.ts`                                                                                                                                    |
+| Sessions + auth + CSRF                            | `src/server/auth/sessions.ts`, `auth/csrf.ts` (`verifyCsrfToken`, `CSRF_HEADER_NAME`), `auth/rate-limit.ts`                              | cookie/CSRF header → authenticated principal or fail-closed denial                                                                              | session store writes                         | `tests/integration/auth-routes.test.ts`, `tests/integration/sessions.test.ts`, `tests/unit/csrf.test.ts`                                                                                                 |
+| Mutation guards (auth/CSRF/idempotency)           | `src/server/routes/*` guards, `src/server/board/idempotency.ts`, `src/server/runs/*`                                                     | guarded mutation → idempotent result or 401/403/409                                                                                             | durable idempotency records                  | `tests/integration/board-routes-guards.test.ts`, `tests/integration/run-idempotency.test.ts`, `tests/integration/command-routes.test.ts`                                                                 |
+| Provider settings, identity, routing              | `src/server/provider/settings.ts`, `provider/client.ts`                                                                                  | operator config → validated endpoint/model/role routing                                                                                         | durable settings writes                      | `tests/integration/provider-settings-routes.test.ts`, `tests/integration/provider-probe-routes.test.ts`                                                                                                  |
+| Provider probe (fail-closed)                      | `src/server/provider/probe.ts` (`probeProvider`)                                                                                         | endpoint/model → availability + capability evidence; tool probe requires a well-formed `probe_tool` call; role gates deny on own-alias evidence | outbound provider HTTP only                  | `tests/unit/provider-probe.test.ts` (incl. malformed tool-call negatives), `tests/integration/provider-probe-routes.test.ts`                                                                             |
+| Managed launch, cancellation, reconciliation      | `src/server/commands/process.ts`, `src/server/commands/orchestration.ts`, `src/server/runs/*`                                            | launch/cancel → process ownership records; restart reconciliation classifies preimage/postimage/uncertain, pauses unknown                       | child processes, durable run/ownership state | `tests/integration/f6-4-startup-reconciliation.test.ts` (78 tests incl. real multi-process SIGKILL), `tests/integration/command-orchestration.test.ts`, `tests/integration/crash-recovery.test.ts`       |
+| Workspace registration + canonical path ownership | `src/server/workspace/*` (registration, path guard, reservations, snapshot, tools)                                                       | path → canonical registration / reservation / preimage capture                                                                                  | filesystem reads, reservation state          | `tests/integration/workspace-registration.test.ts`, `tests/integration/workspace-path-guard.test.ts`, `tests/integration/workspace-reservations.test.ts`, `tests/integration/workspace-snapshot.test.ts` |
+| Board storage + events + polling                  | `src/server/board/cards.ts`, `board/events.ts`, `board/attempts.ts`                                                                      | card ops → durable board + event cursor                                                                                                         | database writes                              | `tests/integration/board-persistence.test.ts`, `tests/integration/board-routes.test.ts`, `tests/unit/board.test.tsx`                                                                                     |
+| Proposals + reviews + acceptance                  | `src/server/proposals/store.ts` (digest-bound), `src/server/review/dispatch.ts`, `review/cycle-decisions.ts`, `review/retry-dispatch.ts` | proposal → independent verified review → acceptance bound to proposal digest                                                                    | durable proposal/review/acceptance records   | `tests/integration/review-dispatch.test.ts`, `tests/integration/review-acceptance.test.ts`, `tests/integration/cycle-decisions.test.ts`, `tests/integration/retry-dispatch.test.ts`                      |
+| Apply intent + guarded apply + rollback           | `src/server/runs/*`, `src/server/workspace/proposals.ts`                                                                                 | intent → guarded apply with preimage/postimage digests → rollback                                                                               | filesystem writes, apply journal             | `tests/integration/f6-1-apply-intent.test.ts`, `tests/integration/f6-2-apply.test.ts`, `tests/integration/f6-2-rollback.test.ts`, `tests/integration/f6-3-conflict-resolution.test.ts`                   |
+| Applied-byte verification                         | `tests/integration/m0-07-applied-bytes.test.ts`                                                                                          | applied target → byte/digest comparison, Git + non-Git                                                                                          | temp fixture dirs                            | `tests/integration/m0-07-applied-bytes.test.ts` (verified in refresh subset)                                                                                                                             |
+| Restore/deletion drill (file level)               | journal + content store via apply-intent service                                                                                         | corrupt/deleted target → restore from postimage digest + content-addressed object; tampered bytes refused                                       | temp fixture dirs                            | `tests/integration/m0-10-restore-drill.test.ts`, `tests/e2e/m0-10-restore-drill.spec.ts`                                                                                                                 |
+| Startup reconciliation / recovery surface         | `src/server/runs/*`, recovery routes                                                                                                     | restart → classified, idempotent reconciliation; `GET /api/v1/recovery` authenticated, read-only                                                | durable reconciliation state                 | `tests/integration/f6-4-startup-reconciliation.test.ts`, `tests/integration/f6-5-recovery-routes.test.ts`                                                                                                |
+| DB lifecycle + migrations + backup/restore        | `src/server/db/database.ts`, `src/server/db/migrations.ts`                                                                               | forward-only immutable migrations; verified backup/restore                                                                                      | database files                               | `tests/integration/sqlite-driver.test.ts`, `tests/integration/backup-drill.test.ts`, `tests/integration/crash-recovery.test.ts`, `tests/integration/f6-2-migration.test.ts`                              |
+| Capability probes                                 | `src/server/capabilities/index.ts`                                                                                                       | scoped dirs → supported/unsupported/unproven                                                                                                    | temp dirs, child processes                   | `tests/unit/capabilities.test.ts`, CI `Capability probes` job (3 OS)                                                                                                                                     |
+| Fixture harness + sanitized Git env               | `tests/fixtures/harness.ts`                                                                                                              | seeds → sandboxed Git/non-Git fixtures, allowlisted Git env                                                                                     | temp dirs, local git                         | `tests/integration/fixture-harness.test.ts`                                                                                                                                                              |
 
-| Seam | Owning module | Input → output | Side effects | Verified by |
-| --- | --- | --- | --- | --- |
-| Config parsing + fail-closed guards | `src/server/config.ts` (`parseConfig`, `Config`) | env vars → typed config; placeholder session secret rejected in production | none (pure) | `tests/unit/config.test.ts` |
-| Loopback allowlist (all modes) + explicit bind | `src/server/loopback.ts` (`parseHostHeader`, `isLoopbackHostname`, `explicitBindAddress`) | host header/hostname → loopback verdict, bind address | none (pure) | `tests/unit/loopback.test.ts`, `tests/integration/security.test.ts` |
-| Error contract (shared envelope) | `src/server/errors.ts` (`sendError` returns the reply, `mapErrorToEnvelope`) | error → `{code, message, correlationId, retryable}` envelope; `correlationId` = `request.id` = `x-request-id` | response write | `tests/unit/errors.test.ts`, `tests/integration/error-contract.test.ts` |
-| Server entry + request guards | `src/server/index.ts` (`createServer`, `runMain`) | options → Fastify instance; Host/Origin loopback checks; error handler installed BEFORE route registration (plugin routes capture it at compile time); typed 404 | listen/bind | `tests/integration/server-entry.test.ts`, `tests/unit/server.test.ts` |
-| Verified-build-output static serving | `src/server/static-assets.ts` (`isVerifiedBuildOutput`, `findBuiltClient`, `resolveClientDir`, `registerStaticAssets`) | candidate dirs → verified build only; source tree can never pass; `/api` reserved; fingerprinted-only immutable caching | filesystem reads | `tests/integration/static-assets.test.ts`, `tests/unit/vite-config.test.ts` |
-| DB lifecycle (open/backup/verified restore) | `src/server/db/database.ts` (`openDatabase`, `backupDatabase`, `restoreDatabase`, `AppDatabase`, `execWalWithRetry`, `isTransientLockError`) | path/options → database handle; WAL switch with bounded retry; restore stages + validates read-only before touching the target, rolls back on failure | database file + sidecars | `tests/integration/sqlite-driver.test.ts`, `crash-recovery.test.ts` (real SIGKILL), `backup-drill.test.ts` (measured <5s), `db-init-concurrency.test.ts` (cross-process), `tests/unit/database-init.test.ts` |
-| Migration runner (immutable, forward-only) | `src/server/db/migrations.ts` (`runMigrations`, `applyMigration`, `migrationChecksum`, `ChecksumMismatchError`), `db/migrations-baseline.ts` (`baselineMigration`, `allMigrations`) | migrations → `schema_migrations` records (version + checksum); in-transaction recheck; conflict → `ChecksumMismatchError` | database writes (transactional) | `tests/integration/sqlite-driver.test.ts`, `tests/fixtures/migrations-concurrency.ts` |
-| Capability probes (fail-closed) | `src/server/capabilities/index.ts` (nine probes: `probeCanonicalIdentity`, `probeHardlinks`, `probeSymlinks`, `probeCaseSensitivity`, `probeReparseDetection`, `probeProcessSpawn`, `probeGit`, ordinary + detached termination; `CapabilityResult` with `probedIn` scoping) | scoped probe dirs → supported/unsupported/unproven + facts; unproven ⇒ dependent features disabled | temp dirs, child processes (cleaned up on every resolve path) | `tests/unit/capabilities.test.ts` (55 tests), `scripts/capability-report.mjs`, CI `Capability probes` job (3 OS, unmocked) |
-| Spike idempotency (K4 pattern) | `src/server/routes/spike.ts` (`spikeRoutes`) | `POST /api/v1/spike/sync` `{requestId, cardId, toColumn}` → first attempt retryable 503; same-requestId retry applies exactly once; repeats return the original result; key reuse with different intent → 409 | in-memory record map (spike-only, removed with F2) | `tests/integration/spike-sync.test.ts`, `tests/e2e/board-spike.spec.ts` |
-| Health + info routes | `src/server/routes/health.ts`, `routes/api.ts` | `GET /health`, `GET /api/v1/info` | none | `tests/integration/security.test.ts`, `server-entry.test.ts` |
-| Synthetic fixture harness + sanitized Git env | `tests/fixtures/harness.ts` (`createSandbox`, `createNonGitProject`, `createGitProject`, `sanitizedGitEnv`, `gitStatus`, `gitAvailable`, `syntheticContent`) | seeds → sandboxed project fixtures; Git env allowlisted (no inherited `GIT_*`/credentials); deterministic content | temp dirs, local git ops | `tests/integration/fixture-harness.test.ts` (incl. conflicting-`GIT_*` containment) |
-| Client shell + board spike | `src/client/App.tsx`, `BoardSpike.tsx`, `main.tsx` | status polling; K6 card interaction; K4 retry with stable request identity; K2 disabled-in-flight; K8 error strip + recovery | same-origin fetch | `tests/unit/client-app.test.tsx`, `tests/e2e/board-spike.spec.ts`, `tests/e2e/smoke.spec.ts` |
-| Coverage gate | `scripts/check-coverage.mjs` | coverage summary → per-module ≥90% lines/branches + production-source inventory; missing file = violation | none | `tests/unit/check-coverage.test.ts`, CI `Coverage gate verification` job (negative fixtures) |
-| Toolchain pins | `.nvmrc` (Node 26.12.1), `.npmrc` (`engine-strict=true`), `package.json` (`engines.npm: "11.20.0"`, 26 exact dependency pins) | — | — | CI `Toolchain evidence` step; `npm ci` verified with engine-strict |
+**Unproven (implementation merged, acceptance open):**
+
+- Real-crash exactly-once continuation: crash-boundary _classification_
+  is verified, but executing a supported continuation exactly once
+  after a real crash is unsupported/out of scope (ADR 0020,
+  investigation-only). See `docs/f6-6-m0-09-record-only-evidence.md`.
+- M0-11 offline operator attestation: no evidence yet; operator-gated.
+- Live M0-06 acceptance leg against a real provider (plan/approval/
+  review legs demonstrated; acceptance leg stopped at a correction
+  refusal). M0-07 browser/production-apply leg and M0-10 product
+  restore remain open per `docs/f6-6-closeout-followups.md`.
 
 ## Per-consumer seam map (M1-0.1)
 
-Each M1 task names the M0 seams it consumes and the missing prerequisite
-that keeps it gated. F0 seams above are **verified (pending merge)**; F1–F6
-seams are **pending** (not implemented). Owning modules for pending seams
-are the planned modules named in the [first-pack plan](../../first-deliverable-pack/development-plan.md).
-
 ### M1-1a — shared CLI provider contract
 
-- Consumed: F1 authenticated owner configuration (pending); F3 provider
-  classification/config/probe + durable events (pending); F4/F6 managed
-  launch, cancellation and reconciliation ownership (pending — must be
-  verified before use).
-- F0 references usable now: capability probes (`process.spawn`,
-  termination facts — `launchedDetached`/`terminatedOnDemand`/
-  `exitVerified`), error envelope, config guards, CI capability publishing.
-- Gated by: F1, F3, F4/F6 merge + implementation.
+- Consumed (verified): sessions/CSRF + mutation guards; provider
+  settings/identity/routing; provider probe fail-closed gates;
+  managed launch/cancellation/reconciliation; error envelope; config
+  guards; capability probes (spawn/termination facts).
+- Consumed (pending): the M1-1a contract itself; external CLI pins.
+- Gate: M1-1a contract design; M0-11 attestation does not block
+  preparation, but M1a release requires full M0 acceptance.
 
 ### M1-1b — Codex adapter
 
 - Consumed: M1-1a contract (pending); Codex app-server transport at a
   pinned version (external; behavioral reference only:
   `CodexAppServer.swift` @ `91cad1c8`).
-- Gated by: M1-1a. Installed-auth smoke is manual evidence (M1-1b.3),
+- Gate: M1-1a. Installed-auth smoke is manual evidence (M1-1b.3),
   excluded from CI.
 
 ### M1-1c — Claude adapter
 
-- Consumed: M1-1a contract (pending); Claude Code CLI stream + permission
-  controls at a pinned installed version (external; behavioral reference
-  only: `Agents.swift#L50` @ `91cad1c8`). Independence from M1-1b required.
-- Gated by: M1-1a. Installed-auth smoke is manual evidence (M1-1c.3).
+- Consumed: M1-1a contract (pending); Claude Code CLI stream +
+  permission controls at a pinned installed version (external;
+  behavioral reference only: `Agents.swift#L50` @ `91cad1c8`).
+  Independence from M1-1b required.
+- Gate: M1-1a. Installed-auth smoke is manual evidence (M1-1c.3).
 
 ### M1-2 — Git clone onboarding
 
-- Consumed: F1 authentication (pending); F2 canonical project registration
-  (pending); F4 managed process + workspace capabilities (pending); F6
-  recoverable operations (pending).
-- F0 references usable now: sanitized Git fixture environment
-  (`sanitizedGitEnv` — verified containment of conflicting `GIT_*`),
-  fixture harness, `git` capability probe, error envelope.
-- Gated by: F1, F2, F4, F6. Fixture preparation (disposable remotes) can
-  proceed before the process gates (task handoff).
+- Consumed (verified): auth; workspace registration + canonical path
+  ownership; managed process + workspace capabilities; sanitized Git
+  fixture environment; recoverable operations (apply journal,
+  rollback, reconciliation).
+- Consumed (pending): clone trust policy decision (decision-records
+  D2) exercised against real Git transport.
+- Gate: D2 + M1-1a transport selection where applicable. Fixture
+  preparation (disposable remotes) can proceed now.
 
 ### M1-3 — multi-area board
 
-- Consumed: F1 sessions (pending); F2 project/card storage (pending);
-  live approval/answer/review projections depend on F3–F5 (pending).
-- F0 references usable now: baseline migration mechanics
-  (`schema_migrations` + `app_meta`, immutable versions, checksums),
-  verified backup/restore, board spike interaction patterns (K2/K4/K6/K8),
-  fixture harness.
-- Gated by: F1, F2 — storage work can begin once they are available
-  (task handoff).
+- Consumed (verified): sessions; board storage/events/polling;
+  migration mechanics + verified backup/restore; approval/answer/
+  review projections (proposals/review stores).
+- Consumed (pending): M1-3 multi-area schema/upgrade contract.
+- Gate: M1-3 contract; storage work can begin now (F1/F2 merged).
 
 ### M1-4 — team execution and scheduling
 
-- Consumed: verified F4–F6 workspace/policy/recovery paths (pending);
-  required portions of S1/S2/S5 (pending); the shared integration
-  checkpoint contract with M1-5 (pending).
-- Gated by: all of the above. Graph fixtures can be prepared now.
+- Consumed (verified): workspace/policy/recovery paths (reservations,
+  reconciliation, pause/uncertain handling); provider routing.
+- Consumed (pending): team lease/resource-ordering contract
+  (decision-records D3); S1/S2/S5 portions; M1-5 checkpoint contract.
+- Gate: all of the above. Graph fixtures can be prepared now.
 
 ### M1-5 — combined review and apply
 
-- Consumed: M1-4 scheduler/lease (pending); M0 immutable proposals,
-  independent review, verification evidence and guarded apply (F5/F6 —
-  pending).
-- Gated by: all of the above. Merge-outcome fixtures can be prepared now.
+- Consumed (verified): immutable proposals, independent verified
+  review, digest-bound acceptance, guarded apply + rollback.
+- Consumed (pending): M1-4 scheduler/lease; M1-5 checkpoint contract.
+- Gate: M1-4 + M1-5 contract. Merge-outcome fixtures can be prepared now.
 
 ### M1-6 — release verification
 
-- Consumed: full M0 acceptance (F0 pending review; F1–F6 pending) and
-  M1a/M1b evidence.
-- Gated by: everything above; runs separately at M1a and M1b.
+- Consumed: full M0 acceptance (only M0-11 attestation outstanding)
+  and M1a/M1b evidence.
+- Gate: M0-11 attestation + M1a/M1b; runs separately at M1a and M1b.
 
 ## Contract change process (M1-0.3)
 
@@ -133,8 +144,7 @@ task's PR:
    idempotency and restore behavior preferred — task README rule);
 3. verification (red/green tests for the changed behavior);
 4. a migration/restore path when persistence changes (append-only
-   forward-only migrations per ADR 0003's F0 support contract; verified
-   backup/restore per the F0 drill);
+   forward-only migrations; verified backup/restore);
 5. updates to dependent fixtures ([fixture inventory](fixture-inventory.md))
    and a status flip here (`verified` → `changed`, then re-verified).
 

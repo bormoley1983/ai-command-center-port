@@ -127,15 +127,17 @@ subscription required. Installed-auth smokes are manual evidence
 
 ## Buildable now vs gated
 
-| Fixture set | Buildable now | Gated by |
-| --- | --- | --- |
-| CLI event samples (1) | yes — static JSON, no prerequisites for authoring; contract suite lands with M1-1a | M1-1a for the normalization contract; installed-auth smokes are manual |
-| Git base + remote classes (2) | base yes (F0 harness verified); remote-setup scripts land with M1-2 | M1-2 workflow gated by F1/F2/F4/F6; SSH/HTTP rehearsals environment-dependent (manual) |
-| M0 upgrade mechanics (3) | mechanics yes (verified); domain seed builder with F1/F2 | F1/F2 domain schema |
-| Dependency graphs (4) | yes — pure fixture data | consumed by M1-4 scheduler fake (gated) |
-| Merge outcomes (5) | yes — pure fixture data + digests | consumed by M1-5 (gated) |
+| Fixture set                   | Buildable now                                                                      | Gated by                                                                               |
+| ----------------------------- | ---------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------- |
+| CLI event samples (1)         | yes — static JSON, no prerequisites for authoring; contract suite lands with M1-1a | M1-1a for the normalization contract; installed-auth smokes are manual                 |
+| Git base + remote classes (2) | base yes (F0 harness verified); remote-setup scripts land with M1-2                | M1-2 workflow gated by F1/F2/F4/F6; SSH/HTTP rehearsals environment-dependent (manual) |
+| M0 upgrade mechanics (3)      | mechanics yes (verified); domain seed builder with F1/F2                           | F1/F2 domain schema                                                                    |
+| Dependency graphs (4)         | yes — pure fixture data                                                            | consumed by M1-4 scheduler fake (gated)                                                |
+| Merge outcomes (5)            | yes — pure fixture data + digests                                                  | consumed by M1-5 (gated)                                                               |
 
 Per the task handoffs, M1-1 and M1-2 fixture preparation may proceed
 before the process gates are ready; fixture code lands on the F0
 implementation-branch harness (or after PR #7 merges) and is cited from
 the owning implementation PR.
+
+> **Refreshed 2026-12-21 against merged develop `27c88be`** (PR #31): F0–F6 are merged. This document is a forward-looking specification for M1 tasks; no status here changes. See [readiness.md](readiness.md) for the current readiness authority.
