@@ -1,7 +1,7 @@
-import { existsSync, mkdtempSync, unlinkSync, writeFileSync, utimesSync } from 'node:fs';
+import { existsSync, mkdtempSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { describe, expect, it } from 'vitest';
 import {
   CliApprovalLedger,
   approvalHostKey,
@@ -603,23 +603,23 @@ describe('M1-1a.2 remediation: commit-before-publish, overlapping ledgers, revis
     const dir = mkdtempSync(join(tmpdir(), 'cli-failsave-'));
     const path = join(dir, 'a.json');
     const store = new FileCliApprovalStore(path);
-    const originalSave = store.save.bind(store);
+    const originalTx = store.withTransaction.bind(store);
     const ledger = new CliApprovalLedger(store);
-    store.save = (): never => {
+    store.withTransaction = (): never => {
       throw new Error('disk full');
     };
     expect(() => ledger.record(approval)).toThrow(/disk full/);
     expect(ledger.has(approvalHostKey(approval))).toBe(false);
-    store.save = originalSave;
+    store.withTransaction = originalTx;
     const recorded = ledger.record(approval); // record retry succeeds
     const inv = await fake().start(startRequest());
     const ctx = { invocation: inv, currentRunRevision: 'rev-1', currentPolicy: 'read-only' };
-    store.save = (): never => {
+    store.withTransaction = (): never => {
       throw new Error('disk full');
     };
     expect(() => ledger.decide(recorded.hostKey, ctx)).toThrow(/disk full/);
     expect(new FileCliApprovalStore(path).load().decided).toHaveLength(0);
-    store.save = originalSave;
+    store.withTransaction = originalTx;
     expect(ledger.decide(recorded.hostKey, ctx)).toEqual({ kind: 'approved' }); // first decision
     expect(ledger.decide(recorded.hostKey, ctx)).toEqual({ kind: 'duplicate' });
   });
@@ -646,209 +646,64 @@ describe('M1-1a.2 remediation: commit-before-publish, overlapping ledgers, revis
   });
 });
 
-it('recovers an aged empty lock (crash between create and owner write) and refuses a live-owner lock', async () => {
-  process.env.CLI_APPROVAL_FS_LOCK = '1';
-  const { FileCliApprovalStore } = await import('../../src/server/provider/cli/approval-store.js');
-  const { writeFileSync, utimesSync } = await import('node:fs');
-  const dir = mkdtempSync(join(tmpdir(), 'cli-empty-lock-'));
-  const path = join(dir, 'a.json');
-  const ledger = new CliApprovalLedger(new FileCliApprovalStore(path));
-  ledger.record({
+describe('approval-store SQLite transactions (review 5c1f0054)', () => {
+  const approval = {
     nativeCorrelation: 'n-1',
     invocationId: 'inv-1',
     sessionId: 'sess-1',
     runRevision: 'rev-1',
     policy: 'read-only',
-    action: 'read',
+    action: 'read' as const,
     target: 'src/read.ts',
-  });
-  const past = new Date(Date.now() - 10000);
-  writeFileSync(`${path}.lock`, '');
-  utimesSync(`${path}.lock`, past, past);
-  expect(() =>
-    new CliApprovalLedger(new FileCliApprovalStore(path)).record({
-      nativeCorrelation: 'n-2',
-      invocationId: 'inv-1',
-      sessionId: 'sess-1',
-      runRevision: 'rev-1',
-      policy: 'read-only',
-      action: 'read',
-      target: 'src/read.ts',
-    }),
-  ).not.toThrow();
-  writeFileSync(`${path}.lock`, `${process.pid}\n${Date.now()}`);
-  utimesSync(`${path}.lock`, past, past);
-  expect(() =>
-    new CliApprovalLedger(new FileCliApprovalStore(path)).record({
-      nativeCorrelation: 'n-3',
-      invocationId: 'inv-1',
-      sessionId: 'sess-1',
-      runRevision: 'rev-1',
-      policy: 'read-only',
-      action: 'read',
-      target: 'src/read.ts',
-    }),
-  ).toThrow(/locked/);
-});
-
-it('recovers an aged empty guard (crash between guard create and write)', async () => {
-  const { FileCliApprovalStore } = await import('../../src/server/provider/cli/approval-store.js');
-  const { writeFileSync, utimesSync } = await import('node:fs');
-  const dir = mkdtempSync(join(tmpdir(), 'cli-orphan-guard-'));
-  const path = join(dir, 'a.json');
-  const past = new Date(Date.now() - 10000);
-  writeFileSync(`${path}.lock.guard`, '');
-  utimesSync(`${path}.lock.guard`, past, past);
-  expect(() =>
-    new CliApprovalLedger(new FileCliApprovalStore(path)).record({
-      nativeCorrelation: 'n-guard',
-      invocationId: 'inv-1',
-      sessionId: 'sess-1',
-      runRevision: 'rev-1',
-      policy: 'read-only',
-      action: 'read',
-      target: 'src/read.ts',
-    }),
-  ).not.toThrow();
-});
-
-it('does not strand a canonical claim when a fresh empty guard blocks commit', async () => {
-  process.env.CLI_APPROVAL_FS_LOCK = '1';
-  const { FileCliApprovalStore } = await import('../../src/server/provider/cli/approval-store.js');
-  const { writeFileSync, existsSync } = await import('node:fs');
-  const dir = mkdtempSync(join(tmpdir(), 'cli-fresh-guard-'));
-  const path = join(dir, 'a.json');
-  writeFileSync(`${path}.lock.guard`, ''); // unaged orphan: commit must fail closed
-  expect(() =>
-    new CliApprovalLedger(new FileCliApprovalStore(path)).record({
-      nativeCorrelation: 'n-fresh',
-      invocationId: 'inv-1',
-      sessionId: 'sess-1',
-      runRevision: 'rev-1',
-      policy: 'read-only',
-      action: 'read',
-      target: 'src/read.ts',
-    }),
-  ).toThrow();
-  expect(existsSync(`${path}.lock`)).toBe(false);
-  // After the orphan ages, a retry succeeds.
-  const { utimesSync } = await import('node:fs');
-  const past = new Date(Date.now() - 10000);
-  utimesSync(`${path}.lock.guard`, past, past);
-  expect(() =>
-    new CliApprovalLedger(new FileCliApprovalStore(path)).record({
-      nativeCorrelation: 'n-fresh-2',
-      invocationId: 'inv-1',
-      sessionId: 'sess-1',
-      runRevision: 'rev-1',
-      policy: 'read-only',
-      action: 'read',
-      target: 'src/read.ts',
-    }),
-  ).not.toThrow();
-});
-
-describe('approval-store lock ownership (review 01147fd8)', () => {
-  beforeAll(() => {
-    process.env.CLI_APPROVAL_FS_LOCK = '1';
-  });
-  afterAll(() => {
-    delete process.env.CLI_APPROVAL_FS_LOCK;
-  });
-  it('leaves a replacement owner lock intact when ownership is lost after write', async () => {
+  };
+  it('serializes concurrent writers on one store without lost records', async () => {
     const { FileCliApprovalStore } =
       await import('../../src/server/provider/cli/approval-store.js');
-    const { writeFileSync, readFileSync } = await import('node:fs');
-    const dir = mkdtempSync(join(tmpdir(), 'cli-lock-replace-'));
+    const dir = mkdtempSync(join(tmpdir(), 'cli-sqlite-concurrent-'));
+    const path = join(dir, 'a.json');
+    const l1 = new CliApprovalLedger(new FileCliApprovalStore(path));
+    const l2 = new CliApprovalLedger(new FileCliApprovalStore(path));
+    l1.record({ ...approval, nativeCorrelation: 'n-1' });
+    l2.record({ ...approval, nativeCorrelation: 'n-2' });
+    l1.record({ ...approval, nativeCorrelation: 'n-3' });
+    const snap = new FileCliApprovalStore(path).load();
+    expect(snap.pending.map((r) => r.nativeCorrelation).sort()).toEqual(['n-1', 'n-2', 'n-3']);
+  });
+
+  it('unchanged transactions do not write; changed transactions persist', async () => {
+    const { FileCliApprovalStore } =
+      await import('../../src/server/provider/cli/approval-store.js');
+    const dir = mkdtempSync(join(tmpdir(), 'cli-sqlite-tx-'));
     const path = join(dir, 'a.json');
     const store = new FileCliApprovalStore(path);
+    expect(store.withTransaction((snap) => [snap.pending.length, false] as const).result).toBe(0);
+    store.withTransaction((snap) => {
+      snap.pending.push({
+        ...approval,
+        hostKey: approvalHostKey(approval),
+        nativeCorrelation: 'n-x',
+      });
+      return [snap.pending.length, true] as const;
+    });
+    expect(new FileCliApprovalStore(path).load().pending).toHaveLength(1);
+  });
+
+  it('a throwing mutate rolls back and leaves prior state intact', async () => {
+    const { FileCliApprovalStore } =
+      await import('../../src/server/provider/cli/approval-store.js');
+    const dir = mkdtempSync(join(tmpdir(), 'cli-sqlite-rollback-'));
+    const path = join(dir, 'a.json');
+    const store = new FileCliApprovalStore(path);
+    store.save({
+      pending: [{ ...approval, hostKey: approvalHostKey(approval), nativeCorrelation: 'keep' }],
+      decided: [],
+    });
     expect(() =>
-      store.withTransaction((snap) => [snap.pending.length, false] as const, {
-        afterLockWrite: (lockPath) => {
-          writeFileSync(lockPath, 'contender\n1');
-        },
+      store.withTransaction((snap) => {
+        snap.pending.length = 0;
+        throw new Error('boom');
       }),
-    ).toThrow(/ownership lost/);
-    expect(readFileSync(`${path}.lock`, 'utf-8')).toBe('contender\n1');
+    ).toThrow('boom');
+    expect(new FileCliApprovalStore(path).load().pending).toHaveLength(1);
   });
-
-  it('does not commit or publish when ownership is lost before commit', async () => {
-    const { FileCliApprovalStore } =
-      await import('../../src/server/provider/cli/approval-store.js');
-    const { writeFileSync, readFileSync } = await import('node:fs');
-    const dir = mkdtempSync(join(tmpdir(), 'cli-lock-commit-'));
-    const path = join(dir, 'a.json');
-    const store = new FileCliApprovalStore(path);
-    expect(() =>
-      store.withTransaction(
-        (snap) => {
-          snap.pending.push({
-            hostKey: 'n-x:inv-1:rev-1',
-            nativeCorrelation: 'n-x',
-            invocationId: 'inv-1',
-            sessionId: 'sess-1',
-            runRevision: 'rev-1',
-            policy: 'read-only',
-            action: 'read',
-            target: 'src/a.ts',
-          });
-          return [true, true] as const;
-        },
-        {
-          beforeCommit: (lockPath) => {
-            writeFileSync(lockPath, 'contender\n1');
-          },
-        },
-      ),
-    ).toThrow(/ownership lost/);
-    expect(readFileSync(`${path}.lock`, 'utf-8')).toBe('contender\n1');
-    expect(store.load().pending).toHaveLength(0);
-    unlinkSync(`${path}.lock`);
-    const ok = store.withTransaction((snap) => [snap.pending.length, false] as const);
-    expect(ok.result).toBe(0);
-  });
-});
-
-it('failed-acquisition cleanup leaves a replacement lock intact (afterOwnershipReadback)', async () => {
-  process.env.CLI_APPROVAL_FS_LOCK = '1';
-  const { FileCliApprovalStore } = await import('../../src/server/provider/cli/approval-store.js');
-  const { writeFileSync, readFileSync } = await import('node:fs');
-  const dir = mkdtempSync(join(tmpdir(), 'cli-lock-catch-'));
-  const path = join(dir, 'a.json');
-  const store = new FileCliApprovalStore(path);
-  expect(() =>
-    store.withTransaction(() => [0, false] as const, {
-      afterOwnershipReadback: (lockPath) => {
-        writeFileSync(lockPath, 'contender\n1');
-      },
-    }),
-  ).toThrow(/ownership lost/);
-  expect(readFileSync(`${path}.lock`, 'utf-8')).toBe('contender\n1');
-});
-
-it('hard-link claim excludes a concurrent writer while held; live lock not reclaimed', async () => {
-  process.env.CLI_APPROVAL_FS_LOCK = '1';
-  const { FileCliApprovalStore } = await import('../../src/server/provider/cli/approval-store.js');
-  const { writeFileSync, utimesSync, readFileSync } = await import('node:fs');
-  const dir = mkdtempSync(join(tmpdir(), 'cli-claim-'));
-  const path = join(dir, 'a.json');
-  const store = new FileCliApprovalStore(path);
-  let innerThrew = false;
-  const out = store.withTransaction((snap) => [snap.pending.length, false] as const, {
-    afterLockWrite: () => {
-      try {
-        new FileCliApprovalStore(path).withTransaction(() => [0, false] as const);
-      } catch {
-        innerThrew = true;
-      }
-    },
-  });
-  expect(out.result).toBe(0);
-  expect(innerThrew).toBe(true);
-  // Aged lock naming a live pid is never reclaimed.
-  writeFileSync(`${path}.lock`, `${process.pid}\n${Date.now()}`);
-  const past = new Date(Date.now() - 10000);
-  utimesSync(`${path}.lock`, past, past);
-  expect(() => store.withTransaction(() => [0, false] as const)).toThrow(/locked/);
-  expect(readFileSync(`${path}.lock`, 'utf-8').startsWith(String(process.pid))).toBe(true);
 });
