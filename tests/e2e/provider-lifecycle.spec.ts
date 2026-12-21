@@ -273,6 +273,20 @@ async function driveLifecycleToAcceptance(page: Page, title: string): Promise<vo
       await makeProposal();
     } else {
       console.log('[provider-lifecycle] leg: worker correction handoff');
+      // Baseline BEFORE the correction POST: a refused correction
+      // must leave the persisted proposal list unchanged.
+      const fetchProposals = async (): Promise<string[]> => {
+        const res = await page.request.get(`/api/v1/runs/${runId}/proposals`, {
+          headers: await headers(),
+        });
+        expect(res.ok(), `GET proposals: ${res.status()}`).toBeTruthy();
+        const body = (await res.json()) as { proposals?: { id: string }[] };
+        if (!Array.isArray(body.proposals)) {
+          throw new Error('proposal list response has no proposals array');
+        }
+        return body.proposals.map((entry) => entry.id);
+      };
+      const proposalsBefore = await fetchProposals();
       const correction = await post(`/api/v1/runs/${runId}/worker/correction`);
       console.log(
         `[provider-lifecycle] correction result: ${JSON.stringify(correction).slice(0, 2500)}`,
@@ -295,16 +309,6 @@ async function driveLifecycleToAcceptance(page: Page, title: string): Promise<vo
               `(status=${String(correction.status)})`,
           );
         }
-        const fetchProposals = async (): Promise<string[]> => {
-          const res = await page.request.get(`/api/v1/runs/${runId}/proposals`, {
-            headers: await headers(),
-          });
-          expect(res.ok(), `GET proposals: ${res.status()}`).toBeTruthy();
-          return (((await res.json()) as { proposals?: { id: string }[] }).proposals ?? []).map(
-            (entry) => entry.id,
-          );
-        };
-        const proposalsBefore = await fetchProposals();
         const persisted = await getRun();
         expect(persisted.state).toBe('executing');
         expect(await fetchProposals()).toEqual(proposalsBefore);
