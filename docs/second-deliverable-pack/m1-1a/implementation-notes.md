@@ -45,7 +45,7 @@ adapter slices (M1-1b / M1-1c), not on M0.
   secret redaction before any normalized event is produced.
 - `src/server/provider/cli/fake.ts` — deterministic fake provider
   surface for both adapters (the M1-1a handoff contract-suite fake).
-- `tests/unit/cli-provider-contract.test.ts` — 29 tests.
+- `tests/unit/cli-provider-contract.test.ts` — 30 tests.
 
 Not delivered here (next slices): real Codex/Claude adapters,
 installed-auth smokes, UI/API probe
