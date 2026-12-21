@@ -711,6 +711,41 @@ it('recovers an aged empty guard (crash between guard create and write)', async 
   ).not.toThrow();
 });
 
+it('does not strand a canonical claim when a fresh empty guard blocks commit', async () => {
+  const { FileCliApprovalStore } = await import('../../src/server/provider/cli/approval-store.js');
+  const { writeFileSync, existsSync } = await import('node:fs');
+  const dir = mkdtempSync(join(tmpdir(), 'cli-fresh-guard-'));
+  const path = join(dir, 'a.json');
+  writeFileSync(`${path}.lock.guard`, ''); // unaged orphan: commit must fail closed
+  expect(() =>
+    new CliApprovalLedger(new FileCliApprovalStore(path)).record({
+      nativeCorrelation: 'n-fresh',
+      invocationId: 'inv-1',
+      sessionId: 'sess-1',
+      runRevision: 'rev-1',
+      policy: 'read-only',
+      action: 'read',
+      target: 'src/read.ts',
+    }),
+  ).toThrow();
+  expect(existsSync(`${path}.lock`)).toBe(false);
+  // After the orphan ages, a retry succeeds.
+  const { utimesSync } = await import('node:fs');
+  const past = new Date(Date.now() - 10000);
+  utimesSync(`${path}.lock.guard`, past, past);
+  expect(() =>
+    new CliApprovalLedger(new FileCliApprovalStore(path)).record({
+      nativeCorrelation: 'n-fresh-2',
+      invocationId: 'inv-1',
+      sessionId: 'sess-1',
+      runRevision: 'rev-1',
+      policy: 'read-only',
+      action: 'read',
+      target: 'src/read.ts',
+    }),
+  ).not.toThrow();
+});
+
 describe('approval-store lock ownership (review 01147fd8)', () => {
   it('leaves a replacement owner lock intact when ownership is lost after write', async () => {
     const { FileCliApprovalStore } =
