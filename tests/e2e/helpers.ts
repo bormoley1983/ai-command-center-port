@@ -101,6 +101,16 @@ export async function ensureProjectWithPrefix(
   await page.getByTestId('reg-path').fill(rootPath);
   await page.getByTestId('reg-alias').fill(alias);
   await page.getByTestId('register-button').click();
-  await expect(page.getByTestId('project-select')).toBeVisible({ timeout: 15_000 });
+  // Registration only adds the option; it does not reliably select it
+  // (CI: the previously selected project stayed active and subsequent
+  // card creation landed in the wrong project). Select by label and
+  // wait until it is the active selection.
+  const picker = page.getByTestId('project-select');
+  await expect(picker).toBeVisible({ timeout: 15_000 });
+  await picker.selectOption({ label: alias });
+  // Option values are project ids, not aliases — assert by selected label.
+  await expect
+    .poll(async () => picker.locator('option:checked').textContent(), { timeout: 15_000 })
+    .toBe(alias);
   return alias;
 }
