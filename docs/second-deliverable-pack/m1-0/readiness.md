@@ -11,28 +11,33 @@ work.
 ## Headline
 
 - **All F0–F6 implementation is merged** into `develop` at `27c88be`.
-- **M0 acceptance is complete except M0-11**, the offline operator
-  attestation, which is operator-gated and stays open. M0-09 (real-crash
-  exactly-once continuation) and M0-10 (product backup/restore) are
-  recorded PARTIAL/record-only under ADR 0020 / no-route decision; they
-  do not block M1 preparation but M1a/M1b release still requires full
-  M0 acceptance, including M0-11.
+- **M0 acceptance is not complete.** Open items: M0-11 offline operator
+  attestation (operator-gated); M0-06 live acceptance leg and M0-07
+  browser/production-apply leg (evidence open); M0-09 (real-crash
+  exactly-once continuation) and M0-10 (product backup/restore)
+  recorded PARTIAL/record-only under ADR 0020 / no-route decision.
+  None block M1 preparation on merged seams, but M1a/M1b release
+  requires full M0 acceptance.
 - M1-1a (shared CLI provider contract) is **unblocked**; its work
   item 1 must state the M0-11 status and confirm no hidden M0 dependency
   before coding.
 
 ## Readiness map
 
-| M1 task                                | Readiness                  | Blocker / gate                                                                                             | What can proceed now                                                                    |
-| -------------------------------------- | -------------------------- | ---------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------- |
-| **M1-1a** Shared CLI provider contract | **Ready**                  | None for contract work. Release still requires M0-11 attestation.                                          | Contract design + fake-driven tests against merged provider settings/probe/launch seams |
-| **M1-1b** Codex adapter                | **Blocked on M1-1a**       | M1-1a contract; Codex app-server pin (external)                                                            | Fixture preparation; behavioral-reference analysis only                                 |
-| **M1-1c** Claude adapter               | **Blocked on M1-1a**       | M1-1a contract; Claude Code CLI pin (external); independent of M1-1b                                       | Fixture preparation; behavioral-reference analysis only                                 |
-| **M1-2** Git clone onboarding          | **Ready** (seams verified) | Clone trust policy decision (decision-records D2)                                                          | Fixture preparation, sanitized Git env work; implementation after D2                    |
-| **M1-3** Multi-area board              | **Ready**                  | Multi-area schema/upgrade contract (M1-internal)                                                           | Storage and projection work against merged board/migration seams                        |
-| **M1-4** Team execution + scheduling   | **Blocked on M1-1a**       | M1-1a contract; lease/resource-ordering contract (decision-records D3); S1/S2/S5; M1-5 checkpoint contract | Graph fixtures; seam usage review                                                       |
-| **M1-5** Combined review + apply       | **Blocked on M1-4**        | M1-4 scheduler/lease; M1-5 checkpoint contract                                                             | Merge-outcome fixtures; digest-bound review/apply reuse                                 |
-| **M1-6** Release verification          | **Blocked**                | M0-11 attestation + M1a/M1b evidence                                                                       | Checklist preparation only                                                              |
+| M1 task                                | Readiness                       | Blocker / gate                                                                                                                             | What can proceed now                                                                    |
+| -------------------------------------- | ------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------- |
+| **M1-1a** Shared CLI provider contract | **Ready**                       | None for contract work. Release still requires full M0 acceptance.                                                                         | Contract design + fake-driven tests against merged provider settings/probe/launch seams |
+| **M1-1b** Codex adapter                | **Blocked on M1-1a**            | M1-1a contract; Codex app-server pin (external)                                                                                            | Fixture preparation; behavioral-reference analysis only                                 |
+| **M1-1c** Claude adapter               | **Blocked on M1-1a**            | M1-1a contract; Claude Code CLI pin (external); independent of M1-1b                                                                       | Fixture preparation; behavioral-reference analysis only                                 |
+| **M1-2** Git clone onboarding          | **Ready** (seams verified)      | Clone trust policy decision (decision-records D2) — implementation only; no M1-1a gate                                                     | Fixture preparation, sanitized Git env work; implementation after D2                    |
+| **M1-3** Multi-area board              | **Ready**                       | Multi-area schema/upgrade contract (M1-internal)                                                                                           | Storage and projection work against merged board/migration seams                        |
+| **M1-4** Team execution + scheduling   | **Blocked on M1-internal work** | Required S1/S2/S5 portions; lease/resource-ordering contract (decision-records D3); M1-5 checkpoint contract (no M1-1a gate per task spec) | Graph fixtures; seam usage review                                                       |
+| **M1-5** Combined review + apply       | **Blocked on M1-4**             | M1-4 scheduler/lease; M1-5 checkpoint contract                                                                                             | Merge-outcome fixtures; digest-bound review/apply reuse                                 |
+| **M1-6** Release verification          | **Blocked**                     | Full M0 acceptance (M0-11, M0-06, M0-07, M0-09, M0-10); M1a evidence for M1b gate                                                          | Checklist preparation only                                                              |
+
+M1-6's two gates are separate per the task spec: **M1a** requires
+M1-1a/b/c, M1-2 and M1-3 plus full M0 acceptance; **M1b** requires
+M1a evidence and M1-4/M1-5. Checklist preparation only for now.
 
 ## Status of the underlying M0 seams
 
@@ -46,11 +51,12 @@ rollback, applied-byte verification, DB migrations and verified
 backup/restore, capability probes, fixture harness.
 
 Unproven (acceptance open, implementation present or absent per note):
-M0-11 offline attestation (no evidence yet); M0-09 exactly-once
-real-crash continuation (unsupported — ADR 0020, investigation-only);
-M0-10 product backup/restore route (does not exist; no feature
-without maintainer decision); live M0-06 acceptance leg and M0-07
-browser/production-apply legs (see `docs/f6-6-closeout-followups.md`).
+M0-11 offline attestation (no evidence yet); M0-06 live acceptance
+leg and M0-07 browser/production-apply legs (see
+`docs/f6-6-closeout-followups.md`); M0-09 exactly-once real-crash
+continuation (unsupported — ADR 0020, investigation-only); M0-10
+product backup/restore route (does not exist; no feature without
+a maintainer decision).
 
 ## Re-verification evidence for this refresh
 
@@ -66,9 +72,10 @@ browser/production-apply legs (see `docs/f6-6-closeout-followups.md`).
 
 ## Open / blocking items for M1 planning
 
-1. **M0-11 offline operator attestation** — operator-gated; the only
-   remaining M0 acceptance item. Blocks M1a and M1b release, not
-   preparation.
+1. **M0 acceptance gaps** — M0-11 offline attestation (operator-
+   gated); M0-06 live acceptance leg; M0-07 browser/production-apply
+   leg; M0-09 and M0-10 PARTIAL. All block M1a/M1b release, none
+   block preparation.
 2. **M0-09 real-crash continuation** — PARTIAL under ADR 0020;
    exactly-once after a real crash is unsupported in this build.
    M1-4/M1-5 recovery expectations must respect investigation-only
