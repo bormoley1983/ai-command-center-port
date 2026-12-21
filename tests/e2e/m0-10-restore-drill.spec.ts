@@ -29,7 +29,7 @@ test.afterEach(() => {
 test('dashboard renders persisted project and card after a full reload', async ({ page }) => {
   const nonGit = createNonGitProject(sandbox, 3);
   await signIn(page);
-  await ensureProjectWithPrefix(page, 'm0-10-', nonGit.path);
+  const alias = await ensureProjectWithPrefix(page, 'm0-10-', nonGit.path);
   await expect(page.getByTestId('git-badge')).toHaveText('Not a Git repository', {
     timeout: 15_000,
   });
@@ -43,7 +43,11 @@ test('dashboard renders persisted project and card after a full reload', async (
   });
 
   // Full reload: the board must be re-rendered from persisted data.
+  // Project selection is client-side only, so a reload defaults to the
+  // first project — re-select ours and assert the persisted card.
   await page.reload();
+  await expect(page.getByTestId('project-select')).toBeVisible({ timeout: 15_000 });
+  await page.getByTestId('project-select').selectOption({ label: alias });
   await expect(page.getByTestId('board')).toBeVisible({ timeout: 15_000 });
   await expect(page.getByRole('button', { name: new RegExp(title) })).toBeVisible({
     timeout: 15_000,

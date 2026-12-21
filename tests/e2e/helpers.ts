@@ -75,6 +75,26 @@ export async function signIn(page: Page): Promise<void> {
  * dead-ends. Retry-safe: an existing option with the prefix is simply
  * selected (by label).
  */
+async function selectProjectByLabel(
+  page: Page,
+  picker: ReturnType<Page['getByTestId']>,
+  label: string,
+): Promise<void> {
+  // An in-flight stale loadProjects response can reset the selection
+  // to list[0] after selectOption; re-select until the selection is
+  // stable (selected label matches after a settle wait).
+  await expect
+    .poll(
+      async () => {
+        await picker.selectOption({ label });
+        await page.waitForTimeout(750);
+        return (await picker.locator('option:checked').textContent())?.trim();
+      },
+      { timeout: 15_000, intervals: [250] },
+    )
+    .toBe(label);
+}
+
 export async function ensureProjectWithPrefix(
   page: Page,
   prefix: string,
@@ -90,7 +110,7 @@ export async function ensureProjectWithPrefix(
       .evaluateAll((options) => options.map((option) => (option.textContent ?? '').trim()));
     const existing = labels.find((label) => label.startsWith(prefix));
     if (existing !== undefined) {
-      await picker.selectOption({ label: existing });
+      await selectProjectByLabel(page, picker, existing);
       return existing;
     }
     // No fixture with our prefix yet: register via the Add-project form.
@@ -107,10 +127,6 @@ export async function ensureProjectWithPrefix(
   // wait until it is the active selection.
   const picker = page.getByTestId('project-select');
   await expect(picker).toBeVisible({ timeout: 15_000 });
-  await picker.selectOption({ label: alias });
-  // Option values are project ids, not aliases — assert by selected label.
-  await expect
-    .poll(async () => picker.locator('option:checked').textContent(), { timeout: 15_000 })
-    .toBe(alias);
+  await selectProjectByLabel(page, picker, alias);
   return alias;
 }
