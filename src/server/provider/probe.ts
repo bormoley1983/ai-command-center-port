@@ -359,6 +359,19 @@ async function probeCapability(
       detail: 'completion response failed schema validation',
     };
   }
+  if (Array.isArray(payload.tools) && payload.tools.length > 0) {
+    // Request acceptance alone does not prove tool calling: the
+    // response must actually carry a tool call.
+    const message = (body as { choices: Array<{ message?: { tool_calls?: unknown } }> }).choices[0]
+      ?.message;
+    if (!Array.isArray(message?.tool_calls) || message.tool_calls.length === 0) {
+      return {
+        id: 'tool-calling',
+        status: 'unproven',
+        detail: 'endpoint accepted the request but returned no tool call',
+      };
+    }
+  }
   if (
     options.requireJsonContent === true &&
     !isJsonObjectString(

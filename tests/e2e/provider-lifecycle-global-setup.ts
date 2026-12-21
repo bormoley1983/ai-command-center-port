@@ -14,9 +14,12 @@ import { existsSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import baseSetup from './global-setup.js';
-import { E2E_ACCOUNT_FILE } from './paths.js';
+import { E2E_ACCOUNT_FILE, E2E_DIR } from './paths.js';
 
 let forwarder: ChildProcess | undefined;
+
+/** PID file read by the separate global-teardown module. */
+export const FORWARDER_PID_FILE = join(E2E_DIR, 'forwarder.pid');
 
 export default async function providerLifecycleGlobalSetup(): Promise<void> {
   // Playwright may invoke global setup more than once if the webServer
@@ -57,19 +60,10 @@ export default async function providerLifecycleGlobalSetup(): Promise<void> {
   });
   await ready;
   process.env.ACC_E2E_PROVIDER_ENDPOINT = `http://127.0.0.1:${port}`;
-}
-
-export async function globalTeardown(): Promise<void> {
-  if (forwarder !== undefined) {
-    forwarder.kill();
-    forwarder = undefined;
-  }
-  // Match the base config: best-effort removal of the per-run dir.
-  const { rmSync } = await import('node:fs');
-  const { E2E_DIR } = await import('./paths.js');
-  try {
-    rmSync(E2E_DIR, { recursive: true, force: true, maxRetries: 3, retryDelay: 200 });
-  } catch {
-    // Best effort; per-run temp directories are unique and harmless.
-  }
+  // Record the child PID so the separate global-teardown module
+  // (provider-lifecycle-global-teardown.ts) can stop it; Playwright
+  // loads the default export of the teardown file, so setup and
+  // teardown cannot share this module's in-memory child handle.
+  const { writeFileSync } = await import('node:fs');
+  writeFileSync(FORWARDER_PID_FILE, String(forwarder.pid), 'utf8');
 }

@@ -5,6 +5,14 @@ Date: 2026-12-21. Starting HEAD `244ceaeff81a662ef141eeb731952df6d78eb3a2`
 Credential values are never recorded; the LiteLLM test token was loaded
 shell-only (`ACC_LITELLM_API_KEY`).
 
+> **SUPERSEDED — historical record only.** The insecure opt-in
+> (`ACC_FORWARDER_INSECURE_TEST`) and commands described below were
+> removed: at the current HEAD the forwarder always verifies the
+> upstream chain and ignores that variable (pinned by
+> `tests/unit/provider-forwarder.test.ts`). For current,
+> CA-verified instructions see `docs/f6-6-ca-verified-m0-03-evidence.md`.
+> Do not run the no-CA procedure below against a current build.
+
 ## CA status — read this first
 
 **HTTPS with untrusted-chain verification disabled in TEST ONLY.**

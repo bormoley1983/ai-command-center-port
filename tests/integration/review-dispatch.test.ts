@@ -298,11 +298,31 @@ function perAliasProbeFetch(
       );
     }
     const content = wantsJson ? '{"ok":true}' : 'ok';
+    const wantsTools = Array.isArray(parsed.tools) && parsed.tools.length > 0;
     return new Response(
-      JSON.stringify({ choices: [{ message: { role: 'assistant', content } }] }),
-      {
-        status: 200,
-      },
+      JSON.stringify({
+        choices: [
+          {
+            message: {
+              role: 'assistant',
+              content,
+              // Tool-calling requests get a real tool call.
+              ...(wantsTools
+                ? {
+                    tool_calls: [
+                      {
+                        id: 'call-1',
+                        type: 'function',
+                        function: { name: 'probe_tool', arguments: '{}' },
+                      },
+                    ],
+                  }
+                : {}),
+            },
+          },
+        ],
+      }),
+      { status: 200 },
     );
   }) as unknown as typeof fetch;
 }

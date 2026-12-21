@@ -3,7 +3,7 @@
  * real OpenAI-compatible endpoint (Ollama gemma4:12b at
  * http://localhost:11434). This file MUST be run in isolation as the
  * SOLE spec of its invocation
- * (`npx playwright test tests/e2e/provider-lifecycle.spec.ts`) because
+ * (`npx playwright test --config=playwright.provider-lifecycle.config.ts`) because
  * it configures provider settings on the shared per-run E2E database;
  * other specs (e.g. runs.spec) assert the unconfigured-provider 409.
  * The per-run DB is recreated by global-setup on each invocation, so
@@ -366,8 +366,10 @@ async function driveLifecycleToAcceptance(page: Page, title: string): Promise<vo
     headers: await headers(),
   });
   expect(detailRes.ok(), `GET proposal detail: ${detailRes.status()}`).toBeTruthy();
-  const detail = (await detailRes.json()) as { proposal: { digest: string } };
-  await post(`/api/v1/runs/${runId}/acceptance`, { proposalDigest: detail.proposal.digest });
+  const detail = (await detailRes.json()) as { proposal: { proposalDigest: string } };
+  await post(`/api/v1/runs/${runId}/acceptance`, {
+    proposalDigest: detail.proposal.proposalDigest,
+  });
   const accepted = await waitForState('accepted');
   console.log(`[provider-lifecycle] terminal state: ${accepted.state} — full lifecycle complete`);
 }

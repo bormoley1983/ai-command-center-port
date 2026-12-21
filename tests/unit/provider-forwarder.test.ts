@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process';
 import { execFileSync } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtempSync } from 'node:fs';
+import { mkdtempSync, rmSync } from 'node:fs';
 import { readFileSync } from 'node:fs';
 import { createServer as createHttpsServer } from 'node:https';
 import { tmpdir } from 'node:os';
@@ -24,40 +24,58 @@ const scriptPath = join(
 const certDir = mkdtempSync(join(tmpdir(), 'forwarder-cert-'));
 const keyPath = join(certDir, 'key.pem');
 const certPath = join(certDir, 'cert.pem');
-execFileSync(
-  'openssl',
-  [
-    'req',
-    '-x509',
-    '-newkey',
-    'rsa:2048',
-    '-keyout',
-    keyPath,
-    '-out',
-    certPath,
-    '-days',
-    '1',
-    '-nodes',
-    '-subj',
-    '/CN=127.0.0.1',
-    '-addext',
-    'subjectAltName=IP:127.0.0.1',
-  ],
-  { stdio: 'ignore' },
-);
-const upstream = createHttpsServer(
-  { key: readFileSync(keyPath), cert: readFileSync(certPath) },
-  (_req, res) => {
-    res.writeHead(200, { 'content-type': 'application/json' });
-    res.end(JSON.stringify({ ok: true }));
-  },
-);
-await new Promise<void>((resolve) => upstream.listen(0, '127.0.0.1', resolve));
-const upstreamPort = (upstream.address() as { port: number }).port;
+// OpenSSL is a test-only fixture dependency (self-signed cert for
+// the loopback HTTPS upstream). Where it is unavailable the HTTPS
+// cases are skipped rather than failing collection.
+let opensslAvailable = true;
+try {
+  execFileSync('openssl', ['version'], { stdio: 'ignore' });
+} catch {
+  opensslAvailable = false;
+}
+if (!opensslAvailable) {
+  rmSync(certDir, { recursive: true, force: true });
+}
+if (opensslAvailable) {
+  execFileSync(
+    'openssl',
+    [
+      'req',
+      '-x509',
+      '-newkey',
+      'rsa:2048',
+      '-keyout',
+      keyPath,
+      '-out',
+      certPath,
+      '-days',
+      '1',
+      '-nodes',
+      '-subj',
+      '/CN=127.0.0.1',
+      '-addext',
+      'subjectAltName=IP:127.0.0.1',
+    ],
+    { stdio: 'ignore' },
+  );
+}
+const upstream = opensslAvailable
+  ? createHttpsServer({ key: readFileSync(keyPath), cert: readFileSync(certPath) }, (_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: true }));
+    })
+  : undefined;
+if (upstream !== undefined) {
+  await new Promise<void>((resolve) => upstream.listen(0, '127.0.0.1', resolve));
+}
+const upstreamPort = (upstream?.address() as { port: number } | undefined)?.port ?? 0;
 const upstreamUrl = `https://127.0.0.1:${upstreamPort}`;
 
 afterAll(async () => {
-  await new Promise<void>((resolve) => upstream.close(() => resolve()));
+  if (upstream !== undefined) {
+    await new Promise<void>((resolve) => upstream.close(() => resolve()));
+  }
+  rmSync(certDir, { recursive: true, force: true });
 });
 
 function childEnv(env: Record<string, string>): Record<string, string | undefined> {
@@ -98,7 +116,7 @@ async function startForwarder(env: Record<string, string>): Promise<{
   };
 }
 
-describe('provider forwarder TLS policy', () => {
+describe.skipIf(!opensslAvailable)('provider forwarder TLS policy', () => {
   it('rejects plaintext http upstreams', async () => {
     const child = spawn(process.execPath, [scriptPath, '--port', '23999'], {
       stdio: ['ignore', 'ignore', 'pipe'],

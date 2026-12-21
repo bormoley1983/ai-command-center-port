@@ -29,16 +29,12 @@ import { request as httpsRequest } from 'node:https';
 
 const args = process.argv.slice(2);
 const portArg = args[args.indexOf('--port') + 1];
-const port = Number(
-  portArg ?? process.env.ACC_E2E_FORWARDER_PORT ?? '14000',
-);
+const port = Number(portArg ?? process.env.ACC_E2E_FORWARDER_PORT ?? '14000');
 if (!Number.isInteger(port) || port < 1 || port > 65535) {
   console.error(`provider-forwarder: invalid port ${String(port)}`);
   process.exit(2);
 }
-const upstream = new URL(
-  process.env.ACC_E2E_FORWARDER_UPSTREAM ?? 'https://192.168.100.49:4000',
-);
+const upstream = new URL(process.env.ACC_E2E_FORWARDER_UPSTREAM ?? 'https://192.168.100.49:4000');
 // HTTPS only: the forwarder carries the bearer credential and
 // request contents, so a plaintext LAN hop would recreate the
 // exposure the production transport policy rejects
@@ -81,7 +77,8 @@ function pickHeaders(headers) {
     // `host` is dropped: https.request sets it from the upstream
     // hostname, and forwarding the loopback client's Host would
     // make name-based upstreams (e.g. Caddy) reject the request.
-    if (HOP_BY_HOP.has(name.toLowerCase()) || name.toLowerCase() === 'host' || value === undefined) continue;
+    if (HOP_BY_HOP.has(name.toLowerCase()) || name.toLowerCase() === 'host' || value === undefined)
+      continue;
     out[name] = value;
   }
   return out;
@@ -114,7 +111,9 @@ const server = createServer((req, res) => {
     },
   );
   upstreamRes.on('error', (err) => {
-    console.error(`provider-forwarder: upstream error ${err.code ?? 'unknown'} (${req.method} ${req.url})`);
+    console.error(
+      `provider-forwarder: upstream error ${err.code ?? 'unknown'} (${req.method} ${req.url})`,
+    );
     if (!res.headersSent) res.writeHead(502, { 'content-type': 'text/plain' });
     res.end('forwarder: upstream unreachable\n');
   });

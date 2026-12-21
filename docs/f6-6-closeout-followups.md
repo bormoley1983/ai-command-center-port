@@ -177,19 +177,22 @@ with a real model, M0-11 offline operator demo, M0-09 real crash
 continuation, M0-06/M0-07/M0-10 evidence, and the operator merge
 decision.
 
-## Consolidated release status — NOT RELEASABLE (open gates)
+## Consolidated release status — re-pinned 2026-12-21 (HEAD `2ec3be65`)
 
 Green three-platform CI at `e826478` (run `50641836799`) and at
 `aaec15b` (runs `50642645344` CI, `50642645355` CI Fast) closes the
-macOS WebKit keyboard-operability and CI gates. The following remain
-OPEN and must not be claimed as complete:
+macOS WebKit keyboard-operability and CI gates. Demonstrated since
+the original rollup: M0-03 real-model plan approval (CA-verified,
+`docs/f6-6-ca-verified-m0-03-evidence.md`); M0-06 provider-backed
+full lifecycle; M0-07 applied-byte Git/non-Git assertions
+(`docs/f6-6-m0-07-evidence.md`); M0-10 restore/deletion drill and
+dashboard persistence (`docs/f6-6-m0-10-evidence.md`). The following
+remain OPEN and must not be claimed as complete:
 
-- M0-03 — plan approval with a real model (PARTIAL).
 - M0-11 — offline operator demonstration (operator-gated, unchecked).
-- M0-09 — real crash continuation (ADR 0020 investigation-only).
-- M0-06 — provider-backed full-lifecycle E2E; M0-07 — candidate
-  Git/non-Git assertions.
-- M0-10 — dashboard browser evidence and restore/deletion evidence.
+- M0-09 — real crash continuation (ADR 0020 investigation-only;
+  classification/idempotency/reopen recorded in
+  `docs/f6-6-m0-09-record-only-evidence.md`).
 - Seeded per-path recovery browser evidence (empty/ready case only
   is covered by the green WebKit run).
 - Operator merge decision for PR #31.

@@ -13,7 +13,7 @@ import base from './playwright.config.js';
 export default defineConfig({
   ...base,
   globalSetup: './tests/e2e/provider-lifecycle-global-setup.ts',
-  globalTeardown: './tests/e2e/provider-lifecycle-global-setup.ts',
+  globalTeardown: './tests/e2e/provider-lifecycle-global-teardown.ts',
   testDir: './tests/e2e',
   testMatch: ['**/provider-lifecycle.spec.ts'],
   testIgnore: [],

@@ -289,7 +289,19 @@ describe('structured-output + role-override probing (F3 review P2)', () => {
       const parsed = (raw === undefined ? {} : JSON.parse(raw)) as Record<string, unknown>;
       const wantsJson =
         (parsed.response_format as { type?: string } | undefined)?.type === 'json_object';
-      return completionFor(parsed.model, wantsJson);
+      const wantsTools = Array.isArray(parsed.tools) && parsed.tools.length > 0;
+      const response = completionFor(parsed.model, wantsJson);
+      if (!wantsTools || response.status !== 200) {
+        return response;
+      }
+      // Tool-calling requests get a real tool call, not plain text.
+      const body = (await response.clone().json()) as {
+        choices: Array<{ message: Record<string, unknown> }>;
+      };
+      body.choices[0].message.tool_calls = [
+        { id: 'call-1', type: 'function', function: { name: 'probe_tool', arguments: '{}' } },
+      ];
+      return new Response(JSON.stringify(body), { status: 200 });
     }) as unknown as typeof fetch;
   }
 
@@ -342,7 +354,28 @@ describe('structured-output + role-override probing (F3 review P2)', () => {
             : 'I am plain text, not JSON',
         );
       }
-      return completion('ok');
+      // Tool-calling request: the fake must return a real tool call,
+      // not plain text, for the probe to report it supported.
+      return new Response(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                role: 'assistant',
+                content: null,
+                tool_calls: [
+                  {
+                    id: 'call-1',
+                    type: 'function',
+                    function: { name: 'probe_tool', arguments: '{}' },
+                  },
+                ],
+              },
+            },
+          ],
+        }),
+        { status: 200 },
+      );
     }) as unknown as typeof fetch;
     const report = await probeProvider(settings('https://example.invalid'), {
       fetchImpl: budgetFetch,
