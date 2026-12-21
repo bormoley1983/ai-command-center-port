@@ -100,12 +100,16 @@ itself lands with M1-1a; this file pins the sample classes.
   `ChecksumMismatchError` on conflicting rechecks, verified backup/restore
   (stage + read-only validation pre-touch, rollback), measured recovery
   drill, cross-OS interchange (CI `backup-*` jobs).
-- **For M1-3 (F1/F2 merged; buildable now):** a seeded domain database (projects, cards,
-  run history, terminal outcomes) built with deterministic seeds; the
-  upgrade test applies the F2 board migration transactionally and asserts
-  card order, run history and terminal results survive, plus
-  backup/restore of the upgraded database with representative M0 data
-  (M1-3 contract; M1-A04).
+- **For M1-3 (F1/F2 merged; buildable now):** two distinct paths.
+  (A) Empty chain check: migrate a fresh database v1 → v37 (the
+  append-only chain) and confirm checksums/no-op re-runs.
+  (B) Populated upgrade: migrate to v6 first — projects (v3), cards
+  (v4) and runs (v6) must already exist before any seeding — seed
+  representative domain data (projects, cards, run history, terminal
+  outcomes plus a separate paused, resumable-state sample) with
+  deterministic seeds, then upgrade transactionally v6 → v37 and
+  assert card order, run history and terminal results survive, plus
+  backup/restore of the upgraded database (M1-3 contract; M1-A04).
 - The mechanics harness (apply → backup → restore → checksum + content
   equality) is reusable now; the domain seed builder lands with M1-3.
   **Delivered in this slice:** `tests/fixtures/m1-0/seeded-upgrade-manifest.json`

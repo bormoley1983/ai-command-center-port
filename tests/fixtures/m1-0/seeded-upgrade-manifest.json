@@ -13,7 +13,8 @@
       "projects": 2,
       "cards": 5,
       "runHistory": 3,
-      "terminalOutcomes": ["completed", "failed", "paused"]
+      "terminalOutcomes": ["completed", "failed"],
+      "pausedState": "paused"
     },
     "toVersion": 37
   },
@@ -23,6 +24,7 @@
     "terminal outcomes preserved after upgrade",
     "backup/restore of the upgraded database reproduces content and checksums",
     "re-running applied migrations is a no-op (checksum recheck passes)",
-    "a conflicting checksum on recheck raises ChecksumMismatchError"
+    "a conflicting checksum on recheck raises ChecksumMismatchError",
+    "paused (resumable, non-terminal) run state preserved as a separate sample"
   ]
 }

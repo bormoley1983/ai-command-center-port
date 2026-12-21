@@ -45,6 +45,8 @@ describe('M1-0 fixture inventory', () => {
     for (const graphCase of fixture.cases) {
       if (graphCase.kind === 'valid') {
         expect(graphCase.expected.rejections).toEqual([]);
+        expect(graphCase.expected.startOrder).toHaveLength(graphCase.tasks.length);
+        expect(new Set(graphCase.expected.startOrder).size).toBe(graphCase.tasks.length);
         expect(new Set(graphCase.expected.startOrder)).toEqual(
           new Set(graphCase.tasks.map((t) => t.id)),
         );
@@ -61,16 +63,16 @@ describe('M1-0 fixture inventory', () => {
     }
     const validKinds = fixture.cases.filter((c) => c.kind === 'valid').map((c) => c.id);
     expect(validKinds).toEqual(expect.arrayContaining(['chain', 'diamond', 'disjoint-pairs']));
-    const rejectionById = Object.fromEntries(
+    const rejectionsById = Object.fromEntries(
       fixture.cases
         .filter((c) => c.kind === 'invalid')
-        .map((c) => [c.id, c.expected.rejections[0]!.code]),
+        .map((c) => [c.id, c.expected.rejections.map((r) => r.code)]),
     );
-    expect(rejectionById).toEqual({
-      cycle: 'cycle_detected',
-      'duplicate-task-id': 'duplicate_task_id',
-      'missing-dependency': 'missing_task_id',
-      'out-of-scope-authority': 'authority_outside_scope',
+    expect(rejectionsById).toEqual({
+      cycle: ['cycle_detected'],
+      'duplicate-task-id': ['duplicate_task_id'],
+      'missing-dependency': ['missing_task_id'],
+      'out-of-scope-authority': ['authority_outside_scope'],
     });
   });
 
@@ -115,6 +117,8 @@ describe('M1-0 fixture inventory', () => {
       projects: 2,
       cards: 5,
       runHistory: 3,
+      terminalOutcomes: ['completed', 'failed'],
+      pausedState: 'paused',
     });
     expect(manifest.seed).toBe(42);
     expect(manifest.assertions.length).toBeGreaterThanOrEqual(6);
