@@ -47,7 +47,11 @@ export class FileCliApprovalStore {
     // BEGIN IMMEDIATE with ON CONFLICT DO NOTHING, so a delayed
     // importer never overwrites a newer committed row. The JSON file
     // is never renamed or deleted, so no claim/migration race exists.
-    const dbPath = `${this.path}.db`;
+    // An existing SQLite database at the established path (written by
+    // an earlier revision) is opened in place. Otherwise the store
+    // lives at the sibling `<path>.db`, importing a JSON snapshot at
+    // `<path>` when present.
+    const dbPath = this.isSqliteSnapshot(this.path) ? this.path : `${this.path}.db`;
     const jsonSource = this.isJsonSnapshot(this.path) ? this.path : undefined;
     const db = new DatabaseSyncCtor(dbPath);
     try {
@@ -69,6 +73,16 @@ export class FileCliApprovalStore {
       throw err;
     }
     return db;
+  }
+
+  /** True when the file exists and starts with the SQLite header. */
+  private isSqliteSnapshot(path: string): boolean {
+    try {
+      const head = readFileSync(path, { flag: 'r' }).subarray(0, 15);
+      return head.toString('utf-8') === 'SQLite format 3';
+    } catch {
+      return false;
+    }
   }
 
   /** True when the file exists and holds a JSON snapshot rather than

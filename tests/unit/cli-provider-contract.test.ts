@@ -689,6 +689,31 @@ describe('approval-store SQLite transactions (review 5c1f0054)', () => {
     expect(store.load().pending).toHaveLength(1);
   });
 
+  it('opens an existing SQLite database stored directly at the configured path', async () => {
+    const { FileCliApprovalStore } =
+      await import('../../src/server/provider/cli/approval-store.js');
+    const { createRequire } = await import('node:module');
+    const { DatabaseSync } = createRequire(import.meta.url)(
+      'node:sqlite',
+    ) as typeof import('node:sqlite');
+    const dir = mkdtempSync(join(tmpdir(), 'cli-sqlite-at-path-'));
+    const path = join(dir, 'a.db');
+    // Simulate a store written directly at the path by an earlier revision.
+    const raw = new DatabaseSync(path);
+    raw.exec(
+      'CREATE TABLE approval_snapshot (id INTEGER PRIMARY KEY CHECK (id = 1), data TEXT NOT NULL)',
+    );
+    raw.prepare('INSERT INTO approval_snapshot (id, data) VALUES (1, ?)').run(
+      JSON.stringify({
+        pending: [{ ...approval, hostKey: approvalHostKey(approval) }],
+        decided: [],
+      }),
+    );
+    raw.close();
+    const snap = new FileCliApprovalStore(path).load();
+    expect(snap.pending.map((r) => r.nativeCorrelation)).toEqual(['n-1']);
+  });
+
   it('a delayed legacy import does not overwrite a newer normal write', async () => {
     const { FileCliApprovalStore } =
       await import('../../src/server/provider/cli/approval-store.js');
@@ -731,11 +756,13 @@ describe('approval-store SQLite transactions (review 5c1f0054)', () => {
       [
         `import { FileCliApprovalStore } from ${JSON.stringify(pathToFileURL(join(process.cwd(), 'src/server/provider/cli/approval-store.ts')).href)};`,
         `import { existsSync, writeFileSync } from 'node:fs';`,
+        `import { createRequire } from 'node:module';`,
+        `const { DatabaseSync: RawDb } = createRequire(import.meta.url)('node:sqlite');`,
         `const store = new FileCliApprovalStore(${JSON.stringify(path)});`,
         `writeFileSync(${JSON.stringify(dir)} + '/ready-' + process.argv[2], 'ready');`,
         `while (!existsSync(${JSON.stringify(goFile)})) { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25); }`,
-        `if (process.argv[2] === 'p-2') { while (!existsSync(${JSON.stringify(dir)} + '/inside-tx')) { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25); } writeFileSync(${JSON.stringify(dir)} + '/attempting', 'x'); }`,
-        `store.withTransaction((snap) => { if (process.argv[2] === 'p-1') { writeFileSync(${JSON.stringify(dir)} + '/inside-tx', 'x'); while (!existsSync(${JSON.stringify(dir)} + '/attempting')) { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25); } } snap.pending.push({ hostKey: 'k-' + process.argv[2], nativeCorrelation: process.argv[2], invocationId: 'inv-1', sessionId: 'sess-1', runRevision: 'rev-1', policy: 'read-only', action: 'read', target: 'src/read.ts' }); return [true, true] as const; });`,
+        `if (process.argv[2] === 'p-2') { while (!existsSync(${JSON.stringify(dir)} + '/inside-tx')) { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25); } writeFileSync(${JSON.stringify(dir)} + '/attempting', 'x'); try { const probe = new RawDb(${JSON.stringify(path)} + '.db'); probe.exec('PRAGMA busy_timeout = 100'); probe.exec('BEGIN IMMEDIATE'); probe.close(); } catch { writeFileSync(${JSON.stringify(dir)} + '/saw-busy', 'x'); } }`,
+        `store.withTransaction((snap) => { if (process.argv[2] === 'p-1') { writeFileSync(${JSON.stringify(dir)} + '/inside-tx', 'x'); while (!existsSync(${JSON.stringify(dir)} + '/saw-busy')) { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25); } } snap.pending.push({ hostKey: 'k-' + process.argv[2], nativeCorrelation: process.argv[2], invocationId: 'inv-1', sessionId: 'sess-1', runRevision: 'rev-1', policy: 'read-only', action: 'read', target: 'src/read.ts' }); return [true, true] as const; });`,
       ].join('\n'),
     );
     const exec = promisify(execFile);
