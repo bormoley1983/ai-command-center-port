@@ -6,6 +6,8 @@ import {
   readdirSync,
   renameSync,
   rmSync,
+  statSync,
+  unlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
@@ -80,14 +82,17 @@ export class FileCliApprovalStore {
     const claimPath = `${this.path}.migrating`;
     const claimToken = `${process.pid}:${Date.now()}:${Math.random().toString(36).slice(2)}`;
     let claimed = false;
-    try {
-      writeFileSync(claimPath, claimToken, { flag: 'wx' });
-      claimed = true;
-    } catch {
-      // Another opener owns the transition; wait briefly for it.
-      for (let i = 0; i < 200 && existsSync(claimPath); i++) {
-        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
+    for (let attempt = 0; attempt < 2 && !claimed; attempt++) {
+      try {
+        writeFileSync(claimPath, claimToken, { flag: 'wx' });
+        claimed = true;
+      } catch {
+        if (!this.recoverAbandonedClaim(claimPath)) {
+          return;
+        }
       }
+    }
+    if (!claimed) {
       return;
     }
     try {
@@ -120,6 +125,66 @@ export class FileCliApprovalStore {
     }
   }
 
+  /** Recover a `.migrating` claim left by a process that exited before
+   *  its transition completed: only when the claim is aged and its
+   *  owner pid is dead (or unparseable). The claim is moved aside and
+   *  the moved inode/content re-verified before deletion. Returns
+   *  false when a live owner still holds it — callers wait instead. */
+  private recoverAbandonedClaim(claimPath: string): boolean {
+    let record: { content: string; ageMs: number; dev: number; ino: number };
+    try {
+      const st = statSync(claimPath);
+      record = {
+        content: readFileSync(claimPath, 'utf-8'),
+        ageMs: Date.now() - st.mtimeMs,
+        dev: st.dev,
+        ino: st.ino,
+      };
+    } catch {
+      return true; // claim vanished; retry acquisition
+    }
+    if (record.ageMs < 2000) {
+      // Fresh claim: a live transition is in progress; wait briefly.
+      for (let i = 0; i < 200 && existsSync(claimPath); i++) {
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
+      }
+      return false;
+    }
+    const ownerPid = Number(record.content.split(':')[0]);
+    if (Number.isInteger(ownerPid) && ownerPid > 0) {
+      let dead = false;
+      try {
+        process.kill(ownerPid, 0);
+      } catch (err) {
+        dead = (err as NodeJS.ErrnoException).code === 'ESRCH';
+      }
+      if (!dead) {
+        return false;
+      } // live owner, however old the claim
+    }
+    const trash = `${claimPath}.reclaim-${process.pid}-${Date.now()}`;
+    try {
+      renameSync(claimPath, trash);
+      const moved = statSync(trash);
+      if (
+        moved.dev !== record.dev ||
+        moved.ino !== record.ino ||
+        readFileSync(trash, 'utf-8') !== record.content
+      ) {
+        try {
+          renameSync(trash, claimPath);
+        } catch {
+          /* occupied */
+        }
+        return false;
+      }
+      unlinkSync(trash);
+      return true; // retry acquisition
+    } catch {
+      return false;
+    }
+  }
+
   /** Import a moved-aside legacy snapshot only if the row is still
    *  absent, checked inside BEGIN IMMEDIATE with a DO NOTHING insert,
    *  so a concurrent importer or a normal write that lands first is
@@ -129,7 +194,10 @@ export class FileCliApprovalStore {
     const prefix = `${basename(this.path)}.legacy.`;
     let candidates: string[] = [];
     try {
-      candidates = readdirSync(dir).filter((name) => name.startsWith(prefix));
+      // Case-insensitive match: Windows resolves differently-cased
+      // spellings of the same store path to one file.
+      const lowerPrefix = prefix.toLowerCase();
+      candidates = readdirSync(dir).filter((name) => name.toLowerCase().startsWith(lowerPrefix));
     } catch {
       return;
     }
@@ -142,19 +210,28 @@ export class FileCliApprovalStore {
         return; // unreadable legacy file: keep the empty store
       }
       db.exec('BEGIN IMMEDIATE');
+      let inserted = false;
       try {
-        db.prepare(
-          'INSERT INTO approval_snapshot (id, data) VALUES (1, ?) ON CONFLICT (id) DO NOTHING',
-        ).run(JSON.stringify({ pending: parsed.pending ?? [], decided: parsed.decided ?? [] }));
+        inserted =
+          db
+            .prepare(
+              'INSERT INTO approval_snapshot (id, data) VALUES (1, ?) ON CONFLICT (id) DO NOTHING',
+            )
+            .run(JSON.stringify({ pending: parsed.pending ?? [], decided: parsed.decided ?? [] }))
+            .changes > 0;
         db.exec('COMMIT');
       } catch (err) {
         db.exec('ROLLBACK');
         throw err;
       }
-      try {
-        rmSync(legacyPath);
-      } catch {
-        /* a later opener will retry the (now no-op) import */
+      // Delete the backup only if this import actually included it;
+      // otherwise a newer committed row must not lose its only copy.
+      if (inserted) {
+        try {
+          rmSync(legacyPath);
+        } catch {
+          /* a later opener will retry the (now no-op) import */
+        }
       }
       return;
     }
