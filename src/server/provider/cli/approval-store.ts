@@ -68,24 +68,26 @@ export class FileCliApprovalStore {
    *  fails with EEXIST if the canonical path already exists, so exactly
    *  one contender claims the lock — no check-then-create window and no
    *  rename of a live lock. Returns the token on claim, undefined if held. */
-  private claimLock(lockPath: string, token: string): boolean {
+  /** Returns the retained unique private name on claim, undefined if held.
+   *  The unique name is kept for the transaction: canonical and unique
+   *  are the same inode, binding ownership to that inode. */
+  private claimLock(lockPath: string, token: string): string | undefined {
     const unique = `${lockPath}.claim-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}`;
     try {
       writeFileSync(unique, token, { flag: 'wx' });
     } catch {
-      return false;
+      return undefined;
     }
     try {
       linkSync(unique, lockPath);
-      return true;
+      return unique;
     } catch {
-      return false;
-    } finally {
       try {
         unlinkSync(unique);
       } catch {
-        /* already claimed via canonical */
+        /* best effort */
       }
+      return undefined;
     }
   }
 
@@ -94,7 +96,7 @@ export class FileCliApprovalStore {
    *  (ESRCH) — live owners are never reclaimed. The unlink is followed
    *  by a fresh atomic claim attempt, so a replacement arriving in
    *  between makes the claim fail rather than double-owning. */
-  private reclaimStaleLock(lockPath: string, token: string): boolean {
+  private reclaimStaleLock(lockPath: string, token: string): string | undefined {
     const readRecord = ():
       { content: string; ageMs: number; dev: number; ino: number } | undefined => {
       try {
@@ -111,11 +113,11 @@ export class FileCliApprovalStore {
     };
     const first = readRecord();
     if (!first || first.ageMs < FileCliApprovalStore.STALE_LOCK_AGE_MS) {
-      return false;
+      return undefined;
     }
     const second = readRecord();
     if (second?.content !== first.content || second.dev !== first.dev || second.ino !== first.ino) {
-      return false;
+      return undefined;
     }
     const ownerPid = Number(first.content.split('\n')[0]);
     const emptyOrPartial =
@@ -128,17 +130,17 @@ export class FileCliApprovalStore {
         confirmedDead = (err as NodeJS.ErrnoException).code === 'ESRCH';
       }
       if (!confirmedDead) {
-        return false;
+        return undefined;
       }
     }
     const third = readRecord();
     if (third?.content !== first.content || third.dev !== first.dev || third.ino !== first.ino) {
-      return false;
+      return undefined;
     }
     try {
       unlinkSync(lockPath);
     } catch {
-      return false;
+      return undefined;
     }
     return this.claimLock(lockPath, token);
   }
@@ -147,13 +149,22 @@ export class FileCliApprovalStore {
    *  A replacement (only possible after a takeover, which requires a
    *  dead owner) has a different token and is left intact; the owner's
    *  pre-commit token check also fails closed if the path vanished. */
-  private releaseLock(lockPath: string, token: string): void {
+  private releaseLock(lockPath: string, token: string, unique: string, ino: number): void {
+    // Drop our private name first, then remove the canonical path only
+    // if it is still this exact inode with our token. A replacement
+    // has a different inode and is never removed.
     try {
-      if (readFileSync(lockPath, 'utf-8') === token) {
+      unlinkSync(unique);
+    } catch {
+      /* already gone */
+    }
+    try {
+      const st = statSync(lockPath);
+      if (st.ino === ino && readFileSync(lockPath, 'utf-8') === token) {
         unlinkSync(lockPath);
       }
     } catch {
-      /* foreign or gone */
+      /* foreign, replaced or gone */
     }
   }
 
@@ -168,22 +179,35 @@ export class FileCliApprovalStore {
     mkdirSync(dirname(this.path), { recursive: true });
     const lockPath = `${this.path}.lock`;
     let token: string | undefined;
+    let unique: string | undefined;
+    let heldIno: number | undefined;
     for (let attempt = 0; attempt < 2 && token === undefined; attempt++) {
       const candidate = FileCliApprovalStore.makeToken();
-      if (this.claimLock(lockPath, candidate)) {
+      const claimed =
+        this.claimLock(lockPath, candidate) ?? this.reclaimStaleLock(lockPath, candidate);
+      if (claimed !== undefined) {
         token = candidate;
-        break;
-      }
-      if (this.reclaimStaleLock(lockPath, candidate)) {
-        token = candidate;
+        unique = claimed;
+        heldIno = statSync(claimed).ino;
         break;
       }
       throw new Error(`Approval store ${this.path} is locked by another writer`);
     }
-    if (token === undefined) {
+    if (token === undefined || unique === undefined || heldIno === undefined) {
       throw new Error(`Approval store ${this.path} is locked by another writer`);
     }
     const assertOwnership = (): void => {
+      try {
+        const st = statSync(lockPath);
+        if (st.ino !== heldIno || statSync(unique as string).ino !== heldIno) {
+          throw new Error(`Approval store ${this.path} lock ownership lost`);
+        }
+      } catch (err) {
+        if ((err as Error).message.includes('ownership lost')) {
+          throw err;
+        }
+        throw new Error(`Approval store ${this.path} lock ownership lost`);
+      }
       if (readFileSync(lockPath, 'utf-8') !== token) {
         throw new Error(`Approval store ${this.path} lock ownership lost`);
       }
@@ -203,7 +227,7 @@ export class FileCliApprovalStore {
       }
       return { result, snapshot };
     } finally {
-      this.releaseLock(lockPath, token);
+      this.releaseLock(lockPath, token, unique, heldIno);
     }
   }
 }
