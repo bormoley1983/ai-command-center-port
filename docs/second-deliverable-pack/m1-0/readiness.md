@@ -4,7 +4,9 @@ The single readiness authority for M1 work items (M1-0 work item 1).
 Refreshed against merged `develop` `27c88be5a8099c2ad085502ee8981dcd16b7749a`
 (PR #31 merged) on 2026-12-21. This map is updated in place — there is
 no second authoritative status document. The seam-level detail behind
-each row lives in [seam-matrix.md](seam-matrix.md); this map states
+each row lives in [seam-matrix.md](seam-matrix.md); the downstream-PR
+contract handoff (M1-0.1–M1-0.3) is in
+[contract-handoff.md](contract-handoff.md); this map states
 whether a task may start, is blocked, or is blocked only on M1-internal
 work.
 

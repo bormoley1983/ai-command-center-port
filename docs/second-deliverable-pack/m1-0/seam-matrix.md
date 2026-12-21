@@ -143,6 +143,9 @@ State vocabulary:
   "Unproven"); preparation only — no release evidence can be
   produced until the M0 and M1 prerequisites land.
 
+The downstream-PR handoff for these contracts is recorded in
+[contract-handoff.md](contract-handoff.md).
+
 ## Contract change process (M1-0.3)
 
 A change to any contract named in this matrix requires, in the owning
