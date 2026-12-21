@@ -1,16 +1,6 @@
 import { createRequire } from 'node:module';
-import {
-  existsSync,
-  mkdirSync,
-  readFileSync,
-  readdirSync,
-  renameSync,
-  rmSync,
-  statSync,
-  unlinkSync,
-  writeFileSync,
-} from 'node:fs';
-import { basename, dirname, join } from 'node:path';
+import { mkdirSync, readFileSync } from 'node:fs';
+import { dirname } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import type { CliApprovalRequest, CliDecision } from './adapter.js';
 
@@ -51,8 +41,15 @@ export class FileCliApprovalStore {
 
   private open(): DatabaseSync {
     mkdirSync(dirname(this.path), { recursive: true });
-    this.moveLegacyJsonAside();
-    const db = new DatabaseSyncCtor(this.path);
+    // A pre-SQLite JSON snapshot is imported from its unchanged file
+    // into a separate SQLite sibling (`<path>.db`). SQLite itself
+    // coordinates concurrent importers: the import runs inside
+    // BEGIN IMMEDIATE with ON CONFLICT DO NOTHING, so a delayed
+    // importer never overwrites a newer committed row. The JSON file
+    // is never renamed or deleted, so no claim/migration race exists.
+    const dbPath = `${this.path}.db`;
+    const jsonSource = this.isJsonSnapshot(this.path) ? this.path : undefined;
+    const db = new DatabaseSyncCtor(dbPath);
     try {
       db.exec('PRAGMA busy_timeout = 10000');
       try {
@@ -64,7 +61,9 @@ export class FileCliApprovalStore {
         'CREATE TABLE IF NOT EXISTS approval_snapshot (' +
           'id INTEGER PRIMARY KEY CHECK (id = 1), data TEXT NOT NULL)',
       );
-      this.importLegacyFileIfRowAbsent(db);
+      if (jsonSource !== undefined) {
+        this.importJsonSnapshot(db, jsonSource);
+      }
     } catch (err) {
       db.close();
       throw err;
@@ -72,204 +71,43 @@ export class FileCliApprovalStore {
     return db;
   }
 
-  /** Serialize the JSON→SQLite format transition across processes:
-   *  exactly one opener holds the exclusive `.migrating` claim (wx
-   *  creation) while it detects and moves a legacy JSON snapshot
-   *  aside. Other openers wait for the claim to clear (or give up
-   *  after a bounded wait) and then open the database normally, so a
-   *  delayed opener never renames a freshly created database. */
-  private moveLegacyJsonAside(): void {
-    const claimPath = `${this.path}.migrating`;
-    const claimToken = `${process.pid}:${Date.now()}:${Math.random().toString(36).slice(2)}`;
-    let claimed = false;
-    for (let attempt = 0; attempt < 4 && !claimed; attempt++) {
-      try {
-        writeFileSync(claimPath, claimToken, { flag: 'wx' });
-        claimed = true;
-      } catch {
-        if (this.recoverAbandonedClaim(claimPath)) {
-          continue; // abandoned claim cleared; retry acquisition
-        }
-        // A live migrator holds the claim: wait for the transition to
-        // finish, then retry. Never open SQLite while migration is
-        // incomplete — an unmigrated JSON snapshot is not a database.
-        if (!this.waitForClaimClear(claimPath)) {
-          throw new Error(
-            `Approval store ${this.path} migration is in progress; retry after the current opener finishes`,
-          );
-        }
-      }
-    }
-    if (!claimed) {
-      throw new Error(
-        `Approval store ${this.path} migration is in progress; retry after the current opener finishes`,
-      );
-    }
+  /** True when the file exists and holds a JSON snapshot rather than
+   *  a SQLite database (which starts with 'SQLite format 3'). */
+  private isJsonSnapshot(path: string): boolean {
     try {
-      if (!existsSync(this.path)) {
-        return;
+      const head = readFileSync(path, { flag: 'r' }).subarray(0, 16);
+      if (head.length === 0) {
+        return false;
       }
-      let head: Buffer;
-      try {
-        head = readFileSync(this.path, { flag: 'r' }).subarray(0, 16);
-      } catch {
-        return;
-      }
-      if (head.length === 0 || head.subarray(0, 15).toString('utf-8') === 'SQLite format 3') {
-        return;
+      if (head.subarray(0, 15).toString('utf-8') === 'SQLite format 3') {
+        return false;
       }
       const trimmed = head.toString('utf-8').trimStart();
-      if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
-        renameSync(this.path, `${this.path}.legacy.${process.pid}-${Date.now()}`);
-      }
-    } finally {
-      if (claimed) {
-        try {
-          if (readFileSync(claimPath, 'utf-8') === claimToken) {
-            rmSync(claimPath);
-          }
-        } catch {
-          /* gone */
-        }
-      }
-    }
-  }
-
-  /** Wait (bounded) for a live migrator's claim to clear. Returns
-   *  false when the claim is still held after the timeout. */
-  private waitForClaimClear(claimPath: string): boolean {
-    for (let i = 0; i < 1000 && existsSync(claimPath); i++) {
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
-    }
-    return !existsSync(claimPath);
-  }
-
-  /** Recover a `.migrating` claim left by a process that exited before
-   *  its transition completed: only when the claim is aged and its
-   *  owner pid is dead (or unparseable). The claim is moved aside and
-   *  the moved inode/content re-verified before deletion. Returns
-   *  false when a live owner still holds it — callers wait instead. */
-  private recoverAbandonedClaim(claimPath: string): boolean {
-    let record: { content: string; ageMs: number; dev: number; ino: number };
-    try {
-      const st = statSync(claimPath);
-      record = {
-        content: readFileSync(claimPath, 'utf-8'),
-        ageMs: Date.now() - st.mtimeMs,
-        dev: st.dev,
-        ino: st.ino,
-      };
-    } catch {
-      return true; // claim vanished; retry acquisition
-    }
-    if (record.ageMs < 2000) {
-      return false; // fresh claim: live transition in progress
-    }
-    const ownerPid = Number(record.content.split(':')[0]);
-    if (Number.isInteger(ownerPid) && ownerPid > 0) {
-      let dead = false;
-      try {
-        process.kill(ownerPid, 0);
-      } catch (err) {
-        dead = (err as NodeJS.ErrnoException).code === 'ESRCH';
-      }
-      if (!dead) {
-        return false;
-      } // live owner, however old the claim
-    }
-    // Re-verify identity immediately before moving the claim aside;
-    // a replacement claim is never moved, and a mismatched move is
-    // restored (rename fails when a live claim occupies the path).
-    try {
-      const st = statSync(claimPath);
-      if (
-        st.dev !== record.dev ||
-        st.ino !== record.ino ||
-        readFileSync(claimPath, 'utf-8') !== record.content
-      ) {
-        return false;
-      }
-    } catch {
-      return false;
-    }
-    const trash = `${claimPath}.reclaim-${process.pid}-${Date.now()}`;
-    try {
-      renameSync(claimPath, trash);
-      const moved = statSync(trash);
-      if (
-        moved.dev !== record.dev ||
-        moved.ino !== record.ino ||
-        readFileSync(trash, 'utf-8') !== record.content
-      ) {
-        try {
-          renameSync(trash, claimPath);
-        } catch {
-          /* occupied */
-        }
-        return false;
-      }
-      unlinkSync(trash);
-      return true; // retry acquisition
+      return trimmed.startsWith('{') || trimmed.startsWith('[');
     } catch {
       return false;
     }
   }
 
-  /** Import a moved-aside legacy snapshot only if the row is still
-   *  absent, checked inside BEGIN IMMEDIATE with a DO NOTHING insert,
-   *  so a concurrent importer or a normal write that lands first is
-   *  never overwritten. The legacy file is deleted only after COMMIT. */
-  private importLegacyFileIfRowAbsent(db: DatabaseSync): void {
-    const dir = dirname(this.path);
-    const prefix = `${basename(this.path)}.legacy.`;
-    let candidates: string[] = [];
+  /** Import a legacy JSON snapshot into the SQLite row, only if no
+   *  row exists yet. Runs inside BEGIN IMMEDIATE so concurrent
+   *  importers serialize on SQLite's own lock. */
+  private importJsonSnapshot(db: DatabaseSync, jsonPath: string): void {
+    let parsed: ApprovalStoreSnapshot;
     try {
-      // Case-insensitive match only where the filesystem itself is
-      // case-insensitive (Windows, macOS): differently-cased spellings
-      // then resolve to the same store. On case-sensitive filesystems
-      // each spelling is a distinct store and must never cross-import.
-      const caseInsensitive = process.platform === 'win32' || process.platform === 'darwin';
-      candidates = readdirSync(dir).filter((name) =>
-        caseInsensitive
-          ? name.toLowerCase().startsWith(prefix.toLowerCase())
-          : name.startsWith(prefix),
-      );
+      parsed = JSON.parse(readFileSync(jsonPath, 'utf-8')) as ApprovalStoreSnapshot;
     } catch {
-      return;
+      return; // unreadable legacy file: keep the empty store
     }
-    for (const name of candidates) {
-      const legacyPath = join(dir, name);
-      let parsed: ApprovalStoreSnapshot;
-      try {
-        parsed = JSON.parse(readFileSync(legacyPath, 'utf-8')) as ApprovalStoreSnapshot;
-      } catch {
-        return; // unreadable legacy file: keep the empty store
-      }
-      db.exec('BEGIN IMMEDIATE');
-      let inserted = false;
-      try {
-        inserted =
-          db
-            .prepare(
-              'INSERT INTO approval_snapshot (id, data) VALUES (1, ?) ON CONFLICT (id) DO NOTHING',
-            )
-            .run(JSON.stringify({ pending: parsed.pending ?? [], decided: parsed.decided ?? [] }))
-            .changes > 0;
-        db.exec('COMMIT');
-      } catch (err) {
-        db.exec('ROLLBACK');
-        throw err;
-      }
-      // Delete the backup only if this import actually included it;
-      // otherwise a newer committed row must not lose its only copy.
-      if (inserted) {
-        try {
-          rmSync(legacyPath);
-        } catch {
-          /* a later opener will retry the (now no-op) import */
-        }
-      }
-      return;
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      db.prepare(
+        'INSERT INTO approval_snapshot (id, data) VALUES (1, ?) ON CONFLICT (id) DO NOTHING',
+      ).run(JSON.stringify({ pending: parsed.pending ?? [], decided: parsed.decided ?? [] }));
+      db.exec('COMMIT');
+    } catch (err) {
+      db.exec('ROLLBACK');
+      throw err;
     }
   }
 
