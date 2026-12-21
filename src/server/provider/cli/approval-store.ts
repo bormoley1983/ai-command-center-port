@@ -105,11 +105,20 @@ export class FileCliApprovalStore {
     mkdirSync(dirname(this.path), { recursive: true });
     const lockPath = `${this.path}.lock`;
     let fd: number | undefined;
+    let token: string | undefined;
     for (let attempt = 0; attempt < 2 && fd === undefined; attempt++) {
       try {
         fd = openSync(lockPath, 'wx');
         try {
-          writeFileSync(fd, `${process.pid}\n${Date.now()}`);
+          token = `${process.pid}\n${Date.now()}\n${Math.random().toString(36).slice(2)}`;
+          writeFileSync(fd, token);
+          // Ownership verification: if a contender reclaimed this lock
+          // while we were paused between creation and the owner write,
+          // the pathname no longer names our acquisition — abort
+          // rather than transact under a foreign lock.
+          if (readFileSync(lockPath, 'utf-8') !== token) {
+            throw new Error(`Approval store ${this.path} lock ownership lost`);
+          }
         } catch (writeErr) {
           closeSync(fd);
           try {
@@ -147,10 +156,14 @@ export class FileCliApprovalStore {
       return { result, snapshot };
     } finally {
       closeSync(fd);
+      // Release only if the pathname still names this acquisition;
+      // never unlink a replacement owner's lock.
       try {
-        unlinkSync(lockPath);
+        if (readFileSync(lockPath, 'utf-8') === token) {
+          unlinkSync(lockPath);
+        }
       } catch {
-        // lock already gone; nothing to release
+        // lock already gone or foreign; nothing safe to release
       }
     }
   }
