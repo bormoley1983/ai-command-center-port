@@ -690,6 +690,27 @@ it('recovers an aged empty lock (crash between create and owner write) and refus
   ).toThrow(/locked/);
 });
 
+it('recovers an aged empty guard (crash between guard create and write)', async () => {
+  const { FileCliApprovalStore } = await import('../../src/server/provider/cli/approval-store.js');
+  const { writeFileSync, utimesSync } = await import('node:fs');
+  const dir = mkdtempSync(join(tmpdir(), 'cli-orphan-guard-'));
+  const path = join(dir, 'a.json');
+  const past = new Date(Date.now() - 10000);
+  writeFileSync(`${path}.lock.guard`, '');
+  utimesSync(`${path}.lock.guard`, past, past);
+  expect(() =>
+    new CliApprovalLedger(new FileCliApprovalStore(path)).record({
+      nativeCorrelation: 'n-guard',
+      invocationId: 'inv-1',
+      sessionId: 'sess-1',
+      runRevision: 'rev-1',
+      policy: 'read-only',
+      action: 'read',
+      target: 'src/read.ts',
+    }),
+  ).not.toThrow();
+});
+
 describe('approval-store lock ownership (review 01147fd8)', () => {
   it('leaves a replacement owner lock intact when ownership is lost after write', async () => {
     const { FileCliApprovalStore } =
