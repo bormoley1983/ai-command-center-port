@@ -53,10 +53,44 @@ export class FileCliApprovalStore {
   } {
     mkdirSync(dirname(this.path), { recursive: true });
     const lockPath = `${this.path}.lock`;
-    let fd: number;
-    try {
-      fd = openSync(lockPath, 'wx');
-    } catch {
+    let fd: number | undefined;
+    for (let attempt = 0; attempt < 2 && fd === undefined; attempt++) {
+      try {
+        fd = openSync(lockPath, 'wx');
+        writeFileSync(fd, `${process.pid}\n${Date.now()}`);
+      } catch {
+        // Stale-owner recovery: if the recorded owner pid is dead, the
+        // lock survived an abrupt exit — remove it and retry once.
+        // A live owner (or unreadable lock) means genuine contention.
+        let ownerPid: number | undefined;
+        try {
+          ownerPid = Number(readFileSync(lockPath, 'utf-8').split('\n')[0]);
+        } catch {
+          /* unreadable: treat as live */
+        }
+        const dead =
+          ownerPid !== undefined &&
+          Number.isInteger(ownerPid) &&
+          ((): boolean => {
+            try {
+              process.kill(ownerPid, 0);
+              return false;
+            } catch {
+              return true;
+            }
+          })();
+        if (dead) {
+          try {
+            unlinkSync(lockPath);
+          } catch {
+            /* raced with another recovery; next attempt fails cleanly */
+          }
+          continue;
+        }
+        throw new Error(`Approval store ${this.path} is locked by another writer`);
+      }
+    }
+    if (fd === undefined) {
       throw new Error(`Approval store ${this.path} is locked by another writer`);
     }
     try {

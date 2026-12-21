@@ -597,25 +597,48 @@ describe('M1-1a.2 remediation: commit-before-publish, overlapping ledgers, revis
     expect(snap.pending.map((r) => r.nativeCorrelation).sort()).toEqual(['n-1', 'n-2']);
     expect(snap.decided).toHaveLength(1);
   });
-  it('failed save publishes nothing: record/decide throw and state stays unpersisted', async () => {
+  it('failed save publishes nothing: record retry and decision retry produce the first decision only', async () => {
     const { FileCliApprovalStore } =
       await import('../../src/server/provider/cli/approval-store.js');
     const dir = mkdtempSync(join(tmpdir(), 'cli-failsave-'));
     const path = join(dir, 'a.json');
     const store = new FileCliApprovalStore(path);
+    const originalSave = store.save.bind(store);
+    const ledger = new CliApprovalLedger(store);
     store.save = (): never => {
       throw new Error('disk full');
     };
-    const ledger = new CliApprovalLedger(store);
     expect(() => ledger.record(approval)).toThrow(/disk full/);
     expect(ledger.has(approvalHostKey(approval))).toBe(false);
+    store.save = originalSave;
+    const recorded = ledger.record(approval); // record retry succeeds
     const inv = await fake().start(startRequest());
-    expect(() =>
-      ledger.decide(approvalHostKey(approval), {
-        invocation: inv,
-        currentRunRevision: 'rev-1',
-        currentPolicy: 'read-only',
-      }),
-    ).not.toThrow();
+    const ctx = { invocation: inv, currentRunRevision: 'rev-1', currentPolicy: 'read-only' };
+    store.save = (): never => {
+      throw new Error('disk full');
+    };
+    expect(() => ledger.decide(recorded.hostKey, ctx)).toThrow(/disk full/);
+    expect(new FileCliApprovalStore(path).load().decided).toHaveLength(0);
+    store.save = originalSave;
+    expect(ledger.decide(recorded.hostKey, ctx)).toEqual({ kind: 'approved' }); // first decision
+    expect(ledger.decide(recorded.hostKey, ctx)).toEqual({ kind: 'duplicate' });
+  });
+
+  it('stale lock from a dead owner is recovered; duplicates still dedup after recovery', async () => {
+    const { FileCliApprovalStore } =
+      await import('../../src/server/provider/cli/approval-store.js');
+    const { writeFileSync } = await import('node:fs');
+    const dir = mkdtempSync(join(tmpdir(), 'cli-stalelock-'));
+    const path = join(dir, 'a.json');
+    const ledger = new CliApprovalLedger(new FileCliApprovalStore(path));
+    const recorded = ledger.record(approval);
+    // Simulate abrupt host exit: orphaned lock naming a dead pid.
+    writeFileSync(`${path}.lock`, '2147483647\n1');
+    const recovered = new CliApprovalLedger(new FileCliApprovalStore(path));
+    const inv = await fake().start(startRequest());
+    const ctx = { invocation: inv, currentRunRevision: 'rev-1', currentPolicy: 'read-only' };
+    expect(recovered.decide(recorded.hostKey, ctx)).toEqual({ kind: 'approved' });
+    expect(recovered.decide(recorded.hostKey, ctx)).toEqual({ kind: 'duplicate' });
+    expect(() => recovered.record({ ...approval, nativeCorrelation: 'n-new' })).not.toThrow();
   });
 });
