@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
   CliApprovalLedger,
+  approvalHostKey,
   type DecisionContext,
   assertLaunchable,
   type CliStartRequest,
@@ -544,5 +545,77 @@ describe('M1-1a.2 approvals-and-scope (M1-A02)', () => {
     const r = adapter.requestApproval(approval);
     await adapter.cancel(inv);
     expect(await adapter.respondDecision(r.hostKey, ctx(adapter))).toEqual({ kind: 'stale' });
+  });
+});
+
+describe('M1-1a.2 remediation: commit-before-publish, overlapping ledgers, revision dedup', () => {
+  const approval = {
+    nativeCorrelation: 'n-1',
+    invocationId: 'inv-1',
+    sessionId: 'sess-1',
+    runRevision: 'rev-1',
+    policy: 'read-only',
+    action: 'read' as const,
+    target: 'src/read.ts',
+  };
+  it('conflicting revision resubmission is a duplicate of the first record, not a new decision', async () => {
+    const adapter = fake();
+    await adapter.start(startRequest());
+    const first = adapter.requestApproval(approval);
+    const second = adapter.requestApproval({ ...approval, runRevision: 'rev-2' });
+    expect(second.hostKey).toBe(first.hostKey);
+    expect(second.runRevision).toBe('rev-1');
+    expect(
+      await adapter.respondDecision(first.hostKey, {
+        invocation: adapter.get('inv-1'),
+        currentRunRevision: 'rev-1',
+        currentPolicy: 'read-only',
+      }),
+    ).toEqual({ kind: 'approved' });
+    expect(
+      await adapter.respondDecision(first.hostKey, {
+        invocation: adapter.get('inv-1'),
+        currentRunRevision: 'rev-2',
+        currentPolicy: 'read-only',
+      }),
+    ).toEqual({ kind: 'duplicate' });
+  });
+  it('overlapping ledgers on one store do not lose records or double-decide', async () => {
+    const { FileCliApprovalStore } =
+      await import('../../src/server/provider/cli/approval-store.js');
+    const dir = mkdtempSync(join(tmpdir(), 'cli-overlap-'));
+    const path = join(dir, 'a.json');
+    const l1 = new CliApprovalLedger(new FileCliApprovalStore(path));
+    const l2 = new CliApprovalLedger(new FileCliApprovalStore(path));
+    const r1 = l1.record(approval);
+    l2.record({ ...approval, nativeCorrelation: 'n-2' });
+    const inv = await fake().start(startRequest());
+    const ctx = { invocation: inv, currentRunRevision: 'rev-1', currentPolicy: 'read-only' };
+    expect(l1.decide(r1.hostKey, ctx)).toEqual({ kind: 'approved' });
+    expect(l2.decide(r1.hostKey, ctx)).toEqual({ kind: 'duplicate' });
+    const snap = new FileCliApprovalStore(path).load();
+    expect(snap.pending.map((r) => r.nativeCorrelation).sort()).toEqual(['n-1', 'n-2']);
+    expect(snap.decided).toHaveLength(1);
+  });
+  it('failed save publishes nothing: record/decide throw and state stays unpersisted', async () => {
+    const { FileCliApprovalStore } =
+      await import('../../src/server/provider/cli/approval-store.js');
+    const dir = mkdtempSync(join(tmpdir(), 'cli-failsave-'));
+    const path = join(dir, 'a.json');
+    const store = new FileCliApprovalStore(path);
+    store.save = () => {
+      throw new Error('disk full');
+    };
+    const ledger = new CliApprovalLedger(store);
+    expect(() => ledger.record(approval)).toThrow(/disk full/);
+    expect(ledger.has(approvalHostKey(approval))).toBe(false);
+    const inv = await fake().start(startRequest());
+    expect(() =>
+      ledger.decide(approvalHostKey(approval), {
+        invocation: inv,
+        currentRunRevision: 'rev-1',
+        currentPolicy: 'read-only',
+      }),
+    ).not.toThrow();
   });
 });

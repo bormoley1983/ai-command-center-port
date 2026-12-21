@@ -115,12 +115,11 @@ export function assertLaunchable(request: CliStartRequest): void {
 }
 
 export function approvalHostKey(approval: Omit<CliApprovalRequest, 'hostKey'>): string {
-  return JSON.stringify([
-    approval.invocationId,
-    approval.sessionId,
-    approval.nativeCorrelation,
-    approval.runRevision,
-  ]);
+  // runRevision is deliberately NOT part of the dedup key: it is a
+  // validation field stored on the first record, so a resubmission
+  // with a different revision is a duplicate of the first record,
+  // not a second decision opportunity.
+  return JSON.stringify([approval.invocationId, approval.sessionId, approval.nativeCorrelation]);
 }
 
 export interface DecisionContext {
@@ -157,63 +156,99 @@ export class CliApprovalLedger {
   }
 
   has(hostKey: string): boolean {
+    if (this.store) {
+      const snap = this.store.load();
+      return (
+        snap.pending.some((r) => r.hostKey === hostKey) ||
+        snap.decided.some((d) => d.hostKey === hostKey)
+      );
+    }
     return this.pending.has(hostKey) || this.decided.has(hostKey);
   }
 
-  private persist(): void {
-    this.store?.save({
-      pending: [...this.pending.values()].map((r) => structuredClone(r)),
-      decided: [...this.decided].map(([hostKey, decision]) => ({
-        hostKey,
-        decision: structuredClone(decision),
-      })),
-    });
+  private publish(snapshot: import('./approval-store.js').ApprovalStoreSnapshot): void {
+    this.pending.clear();
+    this.decided.clear();
+    for (const r of snapshot.pending) {
+      this.pending.set(r.hostKey, structuredClone(r));
+    }
+    for (const d of snapshot.decided) {
+      this.decided.set(d.hostKey, structuredClone(d.decision));
+    }
   }
 
   record(approval: Omit<CliApprovalRequest, 'hostKey'>): CliApprovalRequest {
     const hostKey = approvalHostKey(approval);
+    if (this.store) {
+      const { result, snapshot } = this.store.withTransaction((snap) => {
+        const existing = snap.pending.find((r) => r.hostKey === hostKey);
+        if (existing || snap.decided.some((d) => d.hostKey === hostKey)) {
+          return [existing ?? (structuredClone(approval) as CliApprovalRequest), false] as const;
+        }
+        const full: CliApprovalRequest = { ...structuredClone(approval), hostKey };
+        snap.pending.push(structuredClone(full));
+        return [full, true] as const;
+      });
+      this.publish(snapshot);
+      return Object.freeze(structuredClone(result));
+    }
     const existing = this.pending.get(hostKey);
     if (existing) {
       return Object.freeze(structuredClone(existing));
     }
     const full: CliApprovalRequest = { ...structuredClone(approval), hostKey };
     this.pending.set(hostKey, full);
-    this.persist();
     return Object.freeze(structuredClone(full));
   }
 
   decide(hostKey: string, context: DecisionContext): CliDecision {
+    const compute = (approval: CliApprovalRequest | undefined): CliDecision => {
+      if (!approval) {
+        return { kind: 'denied' };
+      }
+      const { invocation } = context;
+      const bound =
+        invocation.request.invocationId === approval.invocationId &&
+        invocation.request.sessionId === approval.sessionId &&
+        invocation.status === 'running';
+      if (!bound || approval.runRevision !== context.currentRunRevision) {
+        return { kind: 'stale' };
+      }
+      const outOfScope =
+        context.currentPolicy !== approval.policy ||
+        invocation.request.profile !== 'read-only' ||
+        (approval.providerProfile !== undefined && approval.providerProfile !== 'read-only') ||
+        (approval.extraTools?.length ?? 0) > 0 ||
+        (approval.configOverrides?.length ?? 0) > 0 ||
+        approval.action !== 'read' ||
+        approval.target === undefined ||
+        !invocation.request.allowedReads.includes(approval.target);
+      return outOfScope ? { kind: 'denied-out-of-scope' } : { kind: 'approved' };
+    };
+    if (this.store) {
+      const { result, snapshot } = this.store.withTransaction((snap) => {
+        if (snap.decided.some((d) => d.hostKey === hostKey)) {
+          return [{ kind: 'duplicate' }, false] as const;
+        }
+        const approval = snap.pending.find((r) => r.hostKey === hostKey);
+        if (!approval) {
+          return [{ kind: 'denied' }, false] as const;
+        }
+        const decision = compute(approval);
+        snap.decided.push({ hostKey, decision: structuredClone(decision) });
+        return [decision, true] as const;
+      });
+      this.publish(snapshot);
+      return result;
+    }
     if (this.decided.has(hostKey)) {
       return { kind: 'duplicate' };
     }
     const approval = this.pending.get(hostKey);
-    if (!approval) {
-      return { kind: 'denied' };
+    const decision = compute(approval);
+    if (decision.kind !== 'denied') {
+      this.decided.set(hostKey, decision);
     }
-    const { invocation } = context;
-    const bound =
-      invocation.request.invocationId === approval.invocationId &&
-      invocation.request.sessionId === approval.sessionId &&
-      invocation.status === 'running';
-    if (!bound || approval.runRevision !== context.currentRunRevision) {
-      this.decided.set(hostKey, { kind: 'stale' });
-      this.persist();
-      return { kind: 'stale' };
-    }
-    const outOfScope =
-      context.currentPolicy !== approval.policy ||
-      invocation.request.profile !== 'read-only' ||
-      (approval.providerProfile !== undefined && approval.providerProfile !== 'read-only') ||
-      (approval.extraTools?.length ?? 0) > 0 ||
-      (approval.configOverrides?.length ?? 0) > 0 ||
-      approval.action !== 'read' ||
-      approval.target === undefined ||
-      !invocation.request.allowedReads.includes(approval.target);
-    const decision: CliDecision = outOfScope
-      ? { kind: 'denied-out-of-scope' }
-      : { kind: 'approved' };
-    this.decided.set(hostKey, decision);
-    this.persist();
     return decision;
   }
 }

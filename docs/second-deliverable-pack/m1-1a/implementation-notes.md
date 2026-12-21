@@ -48,8 +48,7 @@ adapter slices (M1-1b / M1-1c), not on M0.
 - `tests/unit/cli-provider-contract.test.ts` — 25 tests.
 
 Not delivered here (next slices): real Codex/Claude adapters,
-installed-auth smokes, durable approval persistence (the current
-ledger is in-process only), UI/API probe
+installed-auth smokes, UI/API probe
 states (M1-1a.1), and the reusable contract suite over real
 envelopes.
 
