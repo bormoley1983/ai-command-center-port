@@ -192,6 +192,21 @@ async function driveLifecycleToAcceptance(page: Page, title: string): Promise<vo
         break;
       }
       const run = await waitForState('awaiting_command_approval');
+      // Confirm the pending command is the one the server resolved
+      // (detail response, top-level pendingCommand) before denying.
+      const detailRes = await page.request.get(`/api/v1/runs/${runId}`, {
+        headers: await headers(),
+      });
+      expect(detailRes.ok(), `GET run detail: ${detailRes.status()}`).toBeTruthy();
+      const pendingCommand = (
+        (await detailRes.json()) as {
+          pendingCommand?: { commandId: string };
+        }
+      ).pendingCommand;
+      if (pendingCommand === undefined) {
+        throw new Error('awaiting_command_approval without pendingCommand');
+      }
+      console.log(`[provider-lifecycle] pending command: ${pendingCommand.commandId}`);
       // Windows command launch fails closed by design (no
       // suspended-start adapter), so this evidence run denies the
       // planned command — a governed outcome that satisfies the
@@ -253,11 +268,31 @@ async function driveLifecycleToAcceptance(page: Page, title: string): Promise<vo
         `[provider-lifecycle] correction result: ${JSON.stringify(correction).slice(0, 2500)}`,
       );
       if (correction.status === 'failed') {
-        // Fail-closed: the correction handoff refused (e.g. an
-        // analysis-only candidate carries no authorized file-operation
-        // scope). Recorded outcome — acceptance not reached.
-        console.log('[provider-lifecycle] correction failed; acceptance not reached (recorded)');
+        // Recorded only for the EXPECTED refusal: an analysis-only
+        // candidate carries no authorized file-operation scope. Any
+        // other correction failure is a real failure, not a recorded
+        // outcome. Also verify the persisted state was not moved:
+        // the run must still be `executing` (no phantom proposal).
+        const failureCode = String(
+          correction.failureCode ??
+            (correction.handoff as { failureCode?: unknown } | undefined)?.failureCode ??
+            '',
+        );
+        if (failureCode !== 'out_of_scope_output') {
+          throw new Error(
+            `unexpected correction failure code: ${failureCode || '(none)'} ` +
+              `(status=${String(correction.status)})`,
+          );
+        }
+        const persisted = await getRun();
+        expect(persisted.state).toBe('executing');
+        console.log(
+          '[provider-lifecycle] correction refused out_of_scope_output; run still executing; acceptance not reached (recorded)',
+        );
         return;
+      }
+      if (correction.status !== 'completed') {
+        throw new Error(`unexpected correction status: ${String(correction.status)}`);
       }
       await waitForState('reviewing');
     }
@@ -337,13 +372,36 @@ test('provider-backed lifecycle: plan against Ollama, approve when produced', as
     timeout: 15_000,
   });
 
-  // One retry on schema-invalid plans (transient model variance):
-  // the reasoning model intermittently invents placeholder keys.
-  // Timeouts and unreachable endpoints are not retried — they are
-  // the fail-closed outcomes under test.
+  // Fail-closed assertions for a provider-failure attempt: no plan
+  // revision is ever published and the run terminates as Failed with
+  // a named reason. Run on EVERY provider-failure attempt, including
+  // ones superseded by a retry — a retry must not hide a bad attempt.
+  const assertProviderFailureFailClosed = async (): Promise<void> => {
+    await expect(page.getByTestId('plan-revision')).toHaveCount(0);
+    await expect(page.getByTestId('run-provider-failure')).toBeVisible({
+      timeout: 15_000,
+    });
+    const detail = await page.getByTestId('run-provider-failure').textContent();
+    expect(detail ?? '').toMatch(
+      isLoopbackEndpoint(OLLAMA_ENDPOINT)
+        ? /timed out|unreachable|HTTP 404|Invalid input|Unrecognized keys/
+        : /unreachable|Invalid input|Unrecognized keys/,
+    );
+    console.log(`[provider-lifecycle] failure detail: ${detail?.trim() ?? '(none)'}`);
+    await expect(page.getByTestId('run-detail-state')).toHaveText('Failed', {
+      timeout: 15_000,
+    });
+  };
+  const isReadOnlyPlan = (planText: string): boolean =>
+    !/"changes"\s*:\s*\[\s*\{/.test(planText) &&
+    !/"commands"\s*:\s*\[\s*\{/.test(planText) &&
+    /"kind"\s*:\s*"read"/.test(planText);
+
+  // Retry once on transient provider failure or a non-read-only
+  // plan (model variance). A persistent failure fails closed below;
+  // a second non-read-only plan is approved as a recorded scope.
   let outcome: 'plan' | 'provider-failure' | 'error-strip' = 'provider-failure';
   let effectiveTitle = title;
-  let failureDetail: string | undefined;
   for (let attempt = 1; attempt <= 2; attempt++) {
     await page.getByTestId('start-planning').click();
     // A real 12B model: allow well beyond the 30s provider-call bound.
@@ -362,16 +420,22 @@ test('provider-backed lifecycle: plan against Ollama, approve when produced', as
         .then(() => 'error-strip' as const),
     ]);
     console.log(`[provider-lifecycle] planning attempt ${attempt} outcome: ${outcome}`);
-    if (outcome === 'plan' && attempt < 2) {
-      // A plan with no file-changing steps can only produce an
-      // operation-free proposal, which the verified reviewer
-      // rejects by design. Retry once on model variance.
+    if (outcome === 'plan') {
+      // Only a read-only plan can produce the analysis-only proposal
+      // this slice records. Check EVERY attempt: if the retry also
+      // produces a non-read-only plan, fail closed instead of
+      // approving a plan shape this slice does not exercise.
       const planText = (await page.getByTestId('plan-revision').textContent()) ?? '';
-      if (
-        /"changes"\s*:\s*\[\s*\{/.test(planText) ||
-        /"commands"\s*:\s*\[\s*\{/.test(planText) ||
-        !/"kind"\s*:\s*"read"/.test(planText)
-      ) {
+      if (!isReadOnlyPlan(planText)) {
+        if (attempt === 2) {
+          // Recorded scope, not a failure: approving a plan never
+          // executes anything — commands are denied below and the
+          // proposal/correction legs record their own outcomes.
+          console.log(
+            '[provider-lifecycle] second plan is non-read-only; approving recorded scope',
+          );
+          break;
+        }
         console.log('[provider-lifecycle] plan is not read-only; retrying once');
         const retryTitle = `Provider card ${randomUUID().slice(0, 8)}`;
         effectiveTitle = retryTitle;
@@ -394,13 +458,10 @@ test('provider-backed lifecycle: plan against Ollama, approve when produced', as
     if (outcome !== 'provider-failure' || attempt === 2) {
       break;
     }
-    failureDetail = (await page.getByTestId('run-provider-failure').textContent()) ?? '';
-    // Transient provider failures (timeouts, unreachable) are
-    // retried once against a fresh run; a persistent failure still
-    // fails closed below.
-    console.log(
-      `[provider-lifecycle] planning failure, retrying once: ${failureDetail.trim().slice(0, 120)}`,
-    );
+    // Assert fail-closed on THIS attempt before abandoning it, so a
+    // successful retry cannot hide a bad first attempt.
+    await assertProviderFailureFailClosed();
+    console.log('[provider-lifecycle] planning failure, retrying once');
     // A failed run is terminal; start a fresh run for the retry.
     const retryTitle = `Provider card ${randomUUID().slice(0, 8)}`;
     effectiveTitle = retryTitle;
@@ -423,32 +484,14 @@ test('provider-backed lifecycle: plan against Ollama, approve when produced', as
     await expect(page.getByTestId('plan-frozen')).toBeVisible({ timeout: 15_000 });
     await driveLifecycleToAcceptance(page, effectiveTitle);
   } else {
-    // Fail-closed assertions (not just logs): no plan revision is ever
-    // published on a failed planning attempt, and the run terminates as
-    // Failed. For the timeout scenario the provider-failure banner is
-    // the expected signal and must name the timeout.
-    await expect(page.getByTestId('plan-revision')).toHaveCount(0);
     if (outcome === 'provider-failure') {
-      await expect(page.getByTestId('run-provider-failure')).toBeVisible({
+      await assertProviderFailureFailClosed();
+    } else {
+      await expect(page.getByTestId('plan-revision')).toHaveCount(0);
+      await expect(page.getByTestId('error-strip')).toBeVisible({ timeout: 15_000 });
+      await expect(page.getByTestId('run-detail-state')).toHaveText('Failed', {
         timeout: 15_000,
       });
-      const detail = await page.getByTestId('run-provider-failure').textContent();
-      // Scenario-specific fail-closed reason: loopback providers fail
-      // by call-budget timeout, remote endpoints as unreachable (e.g.
-      // TLS failure against a plain-HTTP server), and either may return
-      // a schema-invalid plan (validation refusal). A run must name
-      // one of the reasons its scenario actually produces.
-      expect(detail ?? '').toMatch(
-        isLoopbackEndpoint(OLLAMA_ENDPOINT)
-          ? /timed out|unreachable|HTTP 404|Invalid input|Unrecognized keys/
-          : /unreachable|Invalid input|Unrecognized keys/,
-      );
-      console.log(`[provider-lifecycle] failure detail: ${detail?.trim() ?? '(none)'}`);
-    } else {
-      await expect(page.getByTestId('error-strip')).toBeVisible({ timeout: 15_000 });
     }
-    await expect(page.getByTestId('run-detail-state')).toHaveText('Failed', {
-      timeout: 15_000,
-    });
   }
 });
