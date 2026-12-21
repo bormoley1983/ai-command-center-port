@@ -250,10 +250,28 @@ describe('fake adapter lifecycle', () => {
     ).toEqual({ kind: 'denied-out-of-scope' });
   });
 
+  it('snapshots are deep: mutating returned events and payloads does not rewrite history', async () => {
+    const adapter = fake({ frames: ['one'] });
+    await adapter.start(startRequest());
+    const snapshot = adapter.get('inv-1');
+    snapshot.events[0]!.kind = 'terminal';
+    snapshot.events[1]!.payload.frameBytes = 9999;
+    const fresh = adapter.get('inv-1');
+    expect(fresh.events[0]!.kind).toBe('started');
+    expect(fresh.events[1]!.payload.frameBytes).toBe(3);
+  });
+
+  it('invocation ids are single-use: stop/start with the same id is rejected', async () => {
+    const adapter = fake();
+    const invocation = await adapter.start(startRequest());
+    await adapter.cancel(invocation);
+    await expect(adapter.start(startRequest())).rejects.toThrow(/already used/);
+  });
+
   it('repeated active starts are rejected; sessions do not collide in the ledger', async () => {
     const adapter = fake();
     await adapter.start(startRequest());
-    await expect(adapter.start(startRequest())).rejects.toThrow(/already active/);
+    await expect(adapter.start(startRequest())).rejects.toThrow(/already used/);
     const a = adapter.requestApproval({
       nativeCorrelation: 'n-1',
       invocationId: 'inv-1',
