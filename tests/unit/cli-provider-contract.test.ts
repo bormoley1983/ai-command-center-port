@@ -760,3 +760,29 @@ it('failed-acquisition cleanup leaves a replacement lock intact (afterOwnershipR
   ).toThrow(/ownership lost/);
   expect(readFileSync(`${path}.lock`, 'utf-8')).toBe('contender\n1');
 });
+
+it('hard-link claim excludes a concurrent writer while held; live lock not reclaimed', async () => {
+  const { FileCliApprovalStore } = await import('../../src/server/provider/cli/approval-store.js');
+  const { writeFileSync, utimesSync, readFileSync } = await import('node:fs');
+  const dir = mkdtempSync(join(tmpdir(), 'cli-claim-'));
+  const path = join(dir, 'a.json');
+  const store = new FileCliApprovalStore(path);
+  let innerThrew = false;
+  const out = store.withTransaction((snap) => [snap.pending.length, false] as const, {
+    afterLockWrite: () => {
+      try {
+        new FileCliApprovalStore(path).withTransaction(() => [0, false] as const);
+      } catch {
+        innerThrew = true;
+      }
+    },
+  });
+  expect(out.result).toBe(0);
+  expect(innerThrew).toBe(true);
+  // Aged lock naming a live pid is never reclaimed.
+  writeFileSync(`${path}.lock`, `${process.pid}\n${Date.now()}`);
+  const past = new Date(Date.now() - 10000);
+  utimesSync(`${path}.lock`, past, past);
+  expect(() => store.withTransaction(() => [0, false] as const)).toThrow(/locked/);
+  expect(readFileSync(`${path}.lock`, 'utf-8').startsWith(String(process.pid))).toBe(true);
+});
