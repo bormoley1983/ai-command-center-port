@@ -1,10 +1,12 @@
 /**
  * Trusted executable resolution (M1-1a): executables are resolved
- * only from trusted host configuration — an explicit absolute path
- * per provider. No PATH search, no operator/user-supplied paths.
+ * only from trusted host configuration — an explicit fully-qualified
+ * absolute path per provider. No PATH search, no operator/user-supplied
+ * paths. On Windows a drive-letter-qualified path is required:
+ * `isAbsolute` alone accepts drive-root-relative paths (`\tools\…`)
+ * whose meaning depends on the current drive.
  */
 
-import { isAbsolute } from 'node:path';
 import type { CliProviderId } from './capability.js';
 
 export type TrustedHostConfig = Partial<Record<CliProviderId, string>>;
@@ -16,9 +18,16 @@ export class UntrustedExecutableError extends Error {
   }
 }
 
+function isFullyQualified(path: string): boolean {
+  if (process.platform === 'win32') {
+    return /^[A-Za-z]:[\\/]/.test(path);
+  }
+  return path.startsWith('/');
+}
+
 export function resolveExecutable(provider: CliProviderId, hostConfig: TrustedHostConfig): string {
   const candidate = hostConfig[provider];
-  if (!candidate || !isAbsolute(candidate)) {
+  if (!candidate || !isFullyQualified(candidate)) {
     throw new UntrustedExecutableError(provider);
   }
   return candidate;

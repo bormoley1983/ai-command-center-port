@@ -2,35 +2,39 @@
  * Fake CLI provider adapter (M1-1a handoff): a deterministic
  * process/provider surface for both adapters, driven by fixture
  * envelope classes. No real CLI, no authentication, no network.
+ *
+ * Lifecycle is explicit: start → running; finish → terminal (once);
+ * cancel → stopped (idempotent, only from running); markUncertain
+ * → uncertain. Decisions go through the shared CliApprovalLedger
+ * bound to the active invocation.
  */
 
 import {
-  approvalHostKey,
+  CliApprovalLedger,
   assertLaunchable,
   type CliApprovalRequest,
   type CliDecision,
   type CliInvocation,
-  type CliProviderAdapter,
   type CliProbeResult,
+  type CliProviderAdapter,
   type CliStartRequest,
-  type NormalizedEvent,
 } from './adapter.js';
 import type { CliCapabilityKey, CliProbeState, CliProfile, CliProviderId } from './capability.js';
-import { boundFrame } from './redaction.js';
+import { redactFrameStream } from './redaction.js';
 
 export interface FakeCliOptions {
   probeState: CliProbeState;
   binaryVersion: string;
   profile: CliProfile;
   os?: string;
-  /** Output frames emitted on start (redacted + bounded by the adapter). */
+  /** Output frames emitted on start (redacted as a stream, bounded). */
   frames?: string[];
 }
 
 export class FakeCliProviderAdapter implements CliProviderAdapter {
   readonly provider: CliProviderId;
-  private readonly ledger = new Map<string, CliApprovalRequest>();
-  private readonly decided = new Map<string, CliDecision>();
+  readonly ledger = new CliApprovalLedger();
+  private readonly invocations = new Map<string, CliInvocation>();
 
   constructor(
     provider: CliProviderId,
@@ -59,15 +63,15 @@ export class FakeCliProviderAdapter implements CliProviderAdapter {
 
   async start(request: CliStartRequest): Promise<CliInvocation> {
     assertLaunchable(request);
-    const events: NormalizedEvent[] = [];
-    let seq = 0;
+    const invocation: CliInvocation = { request, events: [], status: 'running', cancelled: false };
+    this.invocations.set(request.invocationId, invocation);
     const push = (
-      kind: NormalizedEvent['kind'],
+      kind: import('./adapter.js').NormalizedEvent['kind'],
       nativeId: string,
       payload: Record<string, unknown>,
     ): void => {
-      events.push({
-        hostSeq: ++seq,
+      invocation.events.push({
+        hostSeq: invocation.events.length + 1,
         invocationId: request.invocationId,
         sessionId: request.sessionId,
         nativeId,
@@ -76,14 +80,32 @@ export class FakeCliProviderAdapter implements CliProviderAdapter {
       });
     };
     push('started', 'native-1', { role: request.role });
-    for (const [index, frame] of (this.options.frames ?? []).entries()) {
-      push('output', `native-${index + 2}`, { text: boundFrame(frame) });
+    for (const [index, text] of redactFrameStream(this.options.frames ?? []).entries()) {
+      push('output', `native-${index + 2}`, { text });
     }
-    push('terminal', `native-${(this.options.frames ?? []).length + 2}`, { status: 'completed' });
-    return { request, events, cancelled: false };
+    return invocation;
+  }
+
+  async finish(invocation: CliInvocation): Promise<void> {
+    if (invocation.status !== 'running') {
+      return;
+    }
+    invocation.status = 'terminal';
+    invocation.events.push({
+      hostSeq: invocation.events.length + 1,
+      invocationId: invocation.request.invocationId,
+      sessionId: invocation.request.sessionId,
+      nativeId: 'native-terminal',
+      kind: 'terminal',
+      payload: { status: 'completed' },
+    });
   }
 
   async cancel(invocation: CliInvocation): Promise<void> {
+    if (invocation.status !== 'running') {
+      return; // idempotent: cancelling a stopped/terminal/uncertain invocation is a no-op
+    }
+    invocation.status = 'stopped';
     invocation.cancelled = true;
     invocation.events.push({
       hostSeq: invocation.events.length + 1,
@@ -95,19 +117,23 @@ export class FakeCliProviderAdapter implements CliProviderAdapter {
     });
   }
 
+  /** Mark a running invocation uncertain (transport interruption, outcome unknown). */
+  markUncertain(invocation: CliInvocation): void {
+    if (invocation.status === 'running') {
+      invocation.status = 'uncertain';
+    }
+  }
+
   async respondDecision(approval: Omit<CliApprovalRequest, 'hostKey'>): Promise<CliDecision> {
-    const hostKey = approvalHostKey(approval);
-    if (this.decided.has(hostKey)) {
-      return { kind: 'duplicate' };
+    const invocation = this.invocations.get(approval.invocationId);
+    if (!invocation) {
+      return { kind: 'denied' };
     }
-    if (!this.ledger.has(hostKey)) {
-      this.ledger.set(hostKey, { ...approval, hostKey });
-    }
-    const decision: CliDecision =
-      approval.action !== 'read' || this.options.profile !== 'read-only'
-        ? { kind: 'denied-out-of-scope' }
-        : { kind: 'approved' };
-    this.decided.set(hostKey, decision);
-    return decision;
+    const recorded = this.ledger.record(approval);
+    return this.ledger.decide(recorded.hostKey, {
+      invocation,
+      currentRunRevision: invocation.request.runRevision,
+      currentPolicy: approval.policy,
+    });
   }
 }

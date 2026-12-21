@@ -36,7 +36,7 @@ adapter slices (M1-1b / M1-1c), not on M0.
 - `src/server/provider/cli/adapter.ts` — adapter boundary: probe,
   start, normalized events (native ids scoped to invocation+session,
   separate host sequence), cancel, decision response; approval
-  ledger persists requests (native correlation, active invocation,
+  ledger records requests (native correlation, active invocation,
   expected run revision, policy) before replies, deduplicates input
   to one host decision, refuses stale revisions, and denies
   out-of-scope write/shell without escalation; local-only tasks fail
@@ -48,6 +48,7 @@ adapter slices (M1-1b / M1-1c), not on M0.
 - `tests/unit/cli-provider-contract.test.ts` — 15 tests.
 
 Not delivered here (next slices): real Codex/Claude adapters,
-installed-auth smokes, durable approval persistence, UI/API probe
+installed-auth smokes, durable approval persistence (the current
+ledger is in-process only), UI/API probe
 states (M1-1a.1), and the reusable contract suite over real
 envelopes.

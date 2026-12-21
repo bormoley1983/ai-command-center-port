@@ -1,3 +1,6 @@
+import { mkdtempSync, writeFileSync, utimesSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
   CliApprovalLedger,
@@ -5,13 +8,18 @@ import {
   type CliStartRequest,
 } from '../../src/server/provider/cli/adapter.js';
 import {
-  CliCapabilityEvidenceStore,
+  binaryIdentityFor,
   capabilityKeyHash,
+  CliCapabilityEvidenceStore,
   isCompatibleVersion,
   type CliCapabilityKey,
 } from '../../src/server/provider/cli/capability.js';
 import { FakeCliProviderAdapter } from '../../src/server/provider/cli/fake.js';
-import { boundFrame, redactSecrets } from '../../src/server/provider/cli/redaction.js';
+import {
+  boundFrame,
+  redactFrameStream,
+  redactSecrets,
+} from '../../src/server/provider/cli/redaction.js';
 import {
   UntrustedExecutableError,
   resolveExecutable,
@@ -20,7 +28,7 @@ import {
 
 const baseKey: CliCapabilityKey = {
   provider: 'codex',
-  binaryIdentity: 'C:\\tools\\codex.exe',
+  binaryIdentity: 'C:\\tools\\codex.exe@1024@1700000000000',
   binaryVersion: '1.2.3',
   os: 'win32',
   effectiveProfile: 'read-only',
@@ -35,19 +43,35 @@ function startRequest(overrides: Partial<CliStartRequest> = {}): CliStartRequest
     role: 'worker',
     localOnly: false,
     profile: 'read-only',
+    allowedReads: ['src/read.ts'],
     ...overrides,
   };
 }
 
+function fake(
+  options: Partial<ConstructorParameters<typeof FakeCliProviderAdapter>[1]> = {},
+): FakeCliProviderAdapter {
+  return new FakeCliProviderAdapter('codex', {
+    probeState: 'ready-read-only',
+    binaryVersion: '1.2.3',
+    profile: 'read-only',
+    ...options,
+  });
+}
+
 describe('capability keys and evidence invalidation', () => {
-  it('hash changes when any relevant field changes', () => {
+  it('hash changes when any relevant field changes (unambiguous encoding)', () => {
     const base = capabilityKeyHash(baseKey);
     expect(capabilityKeyHash({ ...baseKey, binaryVersion: '1.2.4' })).not.toBe(base);
     expect(capabilityKeyHash({ ...baseKey, os: 'linux' })).not.toBe(base);
     expect(capabilityKeyHash({ ...baseKey, effectiveProfile: 'permissive' })).not.toBe(base);
     expect(capabilityKeyHash({ ...baseKey, provider: 'claude' })).not.toBe(base);
-    expect(capabilityKeyHash({ ...baseKey, binaryIdentity: 'C:\\other\\codex.exe' })).not.toBe(
-      base,
+    expect(
+      capabilityKeyHash({ ...baseKey, binaryIdentity: 'C:\\tools\\codex.exe@1025@1700000000000' }),
+    ).not.toBe(base);
+    // Boundary-blurring tuples must not collide: 'a::b' vs 'a' + 'b'.
+    expect(capabilityKeyHash({ ...baseKey, binaryIdentity: 'a::b', binaryVersion: 'c' })).not.toBe(
+      capabilityKeyHash({ ...baseKey, binaryIdentity: 'a', binaryVersion: 'b::c' }),
     );
   });
 
@@ -58,6 +82,18 @@ describe('capability keys and evidence invalidation', () => {
     expect(store.isReady({ ...baseKey, binaryVersion: '1.2.4' })).toBe(false);
     expect(store.isReady({ ...baseKey, effectiveProfile: 'permissive' })).toBe(false);
     expect(store.lookup(baseKey)).toBe('ready-read-only');
+  });
+
+  it('replacing the binary at the same path changes file identity', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'cli-id-'));
+    const path = join(dir, 'fake-cli');
+    writeFileSync(path, 'v1');
+    const before = await binaryIdentityFor(path);
+    utimesSync(path, new Date(1700000000000), new Date(1700000000000));
+    writeFileSync(path, 'v2-longer-content');
+    const after = await binaryIdentityFor(path);
+    expect(after).not.toBe(before);
+    expect(after).toContain('@');
   });
 
   it('version pins gate compatibility', () => {
@@ -74,10 +110,23 @@ describe('capability keys and evidence invalidation', () => {
 });
 
 describe('trusted executable resolution', () => {
-  it('resolves only absolute host-configured paths', () => {
-    expect(resolveExecutable('codex', { codex: 'C:\\tools\\codex.exe' })).toBe(
-      'C:\\tools\\codex.exe',
-    );
+  it('resolves only fully-qualified host-configured paths', () => {
+    if (process.platform === 'win32') {
+      expect(resolveExecutable('codex', { codex: 'C:\\tools\\codex.exe' })).toBe(
+        'C:\\tools\\codex.exe',
+      );
+      // Drive-root-relative: isAbsolute is true but depends on current drive.
+      expect(() => resolveExecutable('codex', { codex: '\\tools\\codex.exe' })).toThrow(
+        UntrustedExecutableError,
+      );
+    } else {
+      expect(resolveExecutable('codex', { codex: '/usr/local/bin/codex' })).toBe(
+        '/usr/local/bin/codex',
+      );
+      expect(() => resolveExecutable('codex', { codex: 'tools/codex' })).toThrow(
+        UntrustedExecutableError,
+      );
+    }
     expect(() => resolveExecutable('codex', {})).toThrow(UntrustedExecutableError);
     expect(() => resolveExecutable('codex', { codex: 'codex' })).toThrow(UntrustedExecutableError);
     expect(() => resolveExecutable('claude', { codex: 'C:\\tools\\codex.exe' })).toThrow(
@@ -91,20 +140,19 @@ describe('trusted executable resolution', () => {
         { ACC_CODEX_BIN: 'C:\\tools\\codex.exe' },
         { codex: 'ACC_CODEX_BIN', claude: 'ACC_CLAUDE_BIN' },
       ),
-    ).toEqual({ codex: 'C:\\tools\\codex.exe' });
+    ).toEqual({
+      codex: 'C:\\tools\\codex.exe',
+    });
   });
 });
 
 describe('fake adapter lifecycle', () => {
-  it('emits host-sequenced, invocation-scoped normalized events with redacted output', async () => {
-    const fake = new FakeCliProviderAdapter('codex', {
-      probeState: 'ready-read-only',
-      binaryVersion: '1.2.3',
-      profile: 'read-only',
-      frames: ['token=secret-value hello', 'Bearer abc.def.ghi'],
-    });
-    const invocation = await fake.start(startRequest());
-    expect(invocation.events.map((e) => e.hostSeq)).toEqual([1, 2, 3, 4]);
+  it('starts running and emits host-sequenced, invocation-scoped events with redacted output', async () => {
+    const invocation = await fake({
+      frames: ['token=secret-value hello ', 'Bearer abc.def.ghi'],
+    }).start(startRequest());
+    expect(invocation.status).toBe('running');
+    expect(invocation.events.map((e) => e.hostSeq)).toEqual([1, 2, 3]); // contiguous from 1
     expect(
       invocation.events.every((e) => e.invocationId === 'inv-1' && e.sessionId === 'sess-1'),
     ).toBe(true);
@@ -112,27 +160,37 @@ describe('fake adapter lifecycle', () => {
     expect(JSON.stringify(output)).not.toContain('secret-value');
     expect(JSON.stringify(output)).not.toContain('abc.def.ghi');
     expect(output[0]!.payload.text).toContain('[REDACTED]');
+    expect(output[1]!.payload.text).toContain('[REDACTED]');
   });
 
-  it('cancel appends an interrupted host event and marks the invocation', async () => {
-    const fake = new FakeCliProviderAdapter('claude', {
-      probeState: 'ready-read-only',
-      binaryVersion: '2.0.0',
-      profile: 'read-only',
-    });
-    const invocation = await fake.start(startRequest());
-    await fake.cancel(invocation);
-    expect(invocation.cancelled).toBe(true);
-    expect(invocation.events.at(-1)!.kind).toBe('interrupted');
+  it('finish emits one terminal event; cancel from running stops idempotently', async () => {
+    const adapter = fake();
+    const finished = await adapter.start(startRequest({ invocationId: 'inv-f' }));
+    await adapter.finish(finished);
+    await adapter.finish(finished);
+    expect(finished.status).toBe('terminal');
+    expect(finished.events.filter((e) => e.kind === 'terminal')).toHaveLength(1);
+    await adapter.cancel(finished); // no-op after terminal
+    expect(finished.status).toBe('terminal');
+
+    const cancelled = await adapter.start(startRequest({ invocationId: 'inv-c' }));
+    await adapter.cancel(cancelled);
+    await adapter.cancel(cancelled);
+    expect(cancelled.status).toBe('stopped');
+    expect(cancelled.events.filter((e) => e.kind === 'interrupted')).toHaveLength(1);
+  });
+
+  it('uncertain is distinct from stopped and terminal', async () => {
+    const adapter = fake();
+    const invocation = await adapter.start(startRequest());
+    adapter.markUncertain(invocation);
+    expect(invocation.status).toBe('uncertain');
+    await adapter.cancel(invocation); // uncertain children are reconciled, not silently stopped
+    expect(invocation.status).toBe('uncertain');
   });
 
   it('local-only tasks and non-read-only profiles fail closed before launch', async () => {
-    const fake = new FakeCliProviderAdapter('codex', {
-      probeState: 'ready-read-only',
-      binaryVersion: '1.2.3',
-      profile: 'read-only',
-    });
-    await expect(fake.start(startRequest({ localOnly: true }))).rejects.toThrow(/Local-only/);
+    await expect(fake().start(startRequest({ localOnly: true }))).rejects.toThrow(/Local-only/);
     expect(() => assertLaunchable(startRequest({ profile: 'permissive' }))).toThrow(
       /Unsupported CLI profile/,
     );
@@ -146,88 +204,99 @@ describe('fake adapter lifecycle', () => {
       'authentication-failure',
       'ready-read-only',
     ] as const) {
-      const fake = new FakeCliProviderAdapter('codex', {
-        probeState: state,
-        binaryVersion: '1.2.3',
-        profile: 'read-only',
-      });
-      const result = await fake.probe();
+      const result = await fake({ probeState: state }).probe();
       expect(result.state).toBe(state);
       expect(result.key.binaryVersion).toBe('1.2.3');
     }
   });
 });
 
-describe('approval ledger', () => {
-  it('duplicate input yields one host decision', async () => {
-    const ledger = new CliApprovalLedger();
-    const approval = {
-      nativeCorrelation: 'n-1',
-      invocationId: 'inv-1',
-      runRevision: 'rev-1',
-      policy: 'read-only',
-      action: 'read' as const,
-    };
-    ledger.record(approval);
-    expect(ledger.decide('inv-1::n-1::rev-1', 'rev-1', 'read-only')).toEqual({ kind: 'approved' });
-    expect(ledger.decide('inv-1::n-1::rev-1', 'rev-1', 'read-only')).toEqual({ kind: 'duplicate' });
+describe('approval ledger (shared by adapters)', () => {
+  const approval = {
+    nativeCorrelation: 'n-1',
+    invocationId: 'inv-1',
+    runRevision: 'rev-1',
+    policy: 'read-only',
+    action: 'read' as const,
+    target: 'src/read.ts',
+  };
+
+  it('duplicate input yields one host decision, bound to an active invocation', async () => {
+    const adapter = fake();
+    await adapter.start(startRequest());
+    expect(await adapter.respondDecision(approval)).toEqual({ kind: 'approved' });
+    expect(await adapter.respondDecision(approval)).toEqual({ kind: 'duplicate' });
   });
 
-  it('stale revisions are refused', () => {
-    const ledger = new CliApprovalLedger();
-    ledger.record({
-      nativeCorrelation: 'n-1',
-      invocationId: 'inv-1',
-      runRevision: 'rev-1',
-      policy: 'read-only',
-      action: 'read',
+  it('unrecorded invocation, stale revision and out-of-scope reads are refused', async () => {
+    const adapter = fake();
+    expect(await adapter.respondDecision(approval)).toEqual({ kind: 'denied' }); // no active invocation
+    await adapter.start(startRequest());
+    expect(await adapter.respondDecision({ ...approval, runRevision: 'rev-old' })).toEqual({
+      kind: 'stale',
     });
-    expect(ledger.decide('inv-1::n-1::rev-1', 'rev-2', 'read-only')).toEqual({ kind: 'stale' });
-  });
-
-  it('write/shell under read-only are denied without escalation', () => {
-    const ledger = new CliApprovalLedger();
-    ledger.record({
-      nativeCorrelation: 'n-2',
-      invocationId: 'inv-1',
-      runRevision: 'rev-1',
-      policy: 'read-only',
-      action: 'write',
-      target: 'file.ts',
+    expect(
+      await adapter.respondDecision({
+        ...approval,
+        nativeCorrelation: 'n-2',
+        target: 'src/write.ts',
+      }),
+    ).toEqual({
+      kind: 'denied-out-of-scope',
     });
-    expect(ledger.decide('inv-1::n-2::rev-1', 'rev-1', 'read-only')).toEqual({
+    expect(
+      await adapter.respondDecision({
+        ...approval,
+        nativeCorrelation: 'n-3',
+        action: 'write',
+        target: 'src/read.ts',
+      }),
+    ).toEqual({
       kind: 'denied-out-of-scope',
     });
   });
 
-  it('fake adapter decision mirrors the ledger rules', async () => {
-    const fake = new FakeCliProviderAdapter('claude', {
-      probeState: 'ready-read-only',
-      binaryVersion: '2.0.0',
-      profile: 'read-only',
+  it('standalone ledger enforces binding and policy', async () => {
+    const ledger = new CliApprovalLedger();
+    const invocation = await fake().start(startRequest());
+    const recorded = ledger.record(approval);
+    expect(
+      ledger.decide(recorded.hostKey, {
+        invocation,
+        currentRunRevision: 'rev-1',
+        currentPolicy: 'read-only',
+      }),
+    ).toEqual({
+      kind: 'approved',
     });
-    const approval = {
-      nativeCorrelation: 'n-9',
-      invocationId: 'inv-1',
-      runRevision: 'rev-1',
-      policy: 'read-only',
-      action: 'shell' as const,
-    };
-    expect(await fake.respondDecision(approval)).toEqual({ kind: 'denied-out-of-scope' });
-    expect(await fake.respondDecision(approval)).toEqual({ kind: 'duplicate' });
+    expect(
+      ledger.decide(recorded.hostKey, {
+        invocation,
+        currentRunRevision: 'rev-1',
+        currentPolicy: 'read-only',
+      }),
+    ).toEqual({
+      kind: 'duplicate',
+    });
   });
 });
 
 describe('redaction', () => {
-  it('masks bearer, key assignments and token-shaped strings', () => {
+  it('masks bearer, key assignments, token-shaped strings and structured fields', () => {
     expect(redactSecrets('Bearer abc')).toContain('[REDACTED]');
     expect(redactSecrets('api_key=xyz')).toContain('[REDACTED]');
     expect(redactSecrets('sk-abcdefghij')).toContain('[REDACTED]');
+    expect(redactSecrets('{"token": "abc123"}')).toBe('{"token": "[REDACTED]"}');
   });
 
-  it('bounds frames', () => {
+  it('catches secrets split across frame boundaries', () => {
+    const out = redactFrameStream(['tok', 'en=hunter2 done']);
+    expect(JSON.stringify(out)).not.toContain('hunter2');
+  });
+
+  it('bounds frames including the truncation marker', () => {
     const frame = boundFrame('x'.repeat(5000));
     expect(frame).toContain('[truncated]');
-    expect(frame.length).toBeLessThan(5000);
+    expect(frame.length).toBeLessThanOrEqual(4096);
   });
 });
