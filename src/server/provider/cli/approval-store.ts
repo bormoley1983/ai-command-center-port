@@ -1,5 +1,13 @@
 import { createRequire } from 'node:module';
-import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import type { CliApprovalRequest, CliDecision } from './adapter.js';
@@ -41,7 +49,7 @@ export class FileCliApprovalStore {
 
   private open(): DatabaseSync {
     mkdirSync(dirname(this.path), { recursive: true });
-    this.importLegacyJsonIfPresent();
+    this.moveLegacyJsonAside();
     const db = new DatabaseSyncCtor(this.path);
     try {
       db.exec('PRAGMA busy_timeout = 10000');
@@ -62,33 +70,61 @@ export class FileCliApprovalStore {
     return db;
   }
 
-  /** Detect a pre-SQLite JSON snapshot at the store path and move it
-   *  aside so the file can open as a database; the moved snapshot is
-   *  imported idempotently by importLegacyFileIfRowAbsent. */
-  private importLegacyJsonIfPresent(): void {
-    if (!existsSync(this.path)) {
-      return;
-    }
-    let head: Buffer;
+  /** Serialize the JSON→SQLite format transition across processes:
+   *  exactly one opener holds the exclusive `.migrating` claim (wx
+   *  creation) while it detects and moves a legacy JSON snapshot
+   *  aside. Other openers wait for the claim to clear (or give up
+   *  after a bounded wait) and then open the database normally, so a
+   *  delayed opener never renames a freshly created database. */
+  private moveLegacyJsonAside(): void {
+    const claimPath = `${this.path}.migrating`;
+    const claimToken = `${process.pid}:${Date.now()}:${Math.random().toString(36).slice(2)}`;
+    let claimed = false;
     try {
-      head = readFileSync(this.path, { flag: 'r' }).subarray(0, 16);
+      writeFileSync(claimPath, claimToken, { flag: 'wx' });
+      claimed = true;
     } catch {
+      // Another opener owns the transition; wait briefly for it.
+      for (let i = 0; i < 200 && existsSync(claimPath); i++) {
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
+      }
       return;
     }
-    if (head.length === 0 || head.subarray(0, 15).toString('utf-8') === 'SQLite format 3') {
-      return;
-    }
-    const trimmed = head.toString('utf-8').trimStart();
-    if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
-      renameSync(this.path, `${this.path}.legacy.json`);
+    try {
+      if (!existsSync(this.path)) {
+        return;
+      }
+      let head: Buffer;
+      try {
+        head = readFileSync(this.path, { flag: 'r' }).subarray(0, 16);
+      } catch {
+        return;
+      }
+      if (head.length === 0 || head.subarray(0, 15).toString('utf-8') === 'SQLite format 3') {
+        return;
+      }
+      const trimmed = head.toString('utf-8').trimStart();
+      if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+        renameSync(this.path, `${this.path}.legacy.${process.pid}-${Date.now()}`);
+      }
+    } finally {
+      if (claimed) {
+        try {
+          if (readFileSync(claimPath, 'utf-8') === claimToken) {
+            rmSync(claimPath);
+          }
+        } catch {
+          /* gone */
+        }
+      }
     }
   }
 
+  /** Import a moved-aside legacy snapshot only if the row is still
+   *  absent, checked inside BEGIN IMMEDIATE with a DO NOTHING insert,
+   *  so a concurrent importer or a normal write that lands first is
+   *  never overwritten. The legacy file is deleted only after COMMIT. */
   private importLegacyFileIfRowAbsent(db: DatabaseSync): void {
-    const row = db.prepare('SELECT data FROM approval_snapshot WHERE id = 1').get();
-    if (row) {
-      return;
-    }
     const dir = dirname(this.path);
     const prefix = `${basename(this.path)}.legacy.`;
     let candidates: string[] = [];
@@ -99,22 +135,28 @@ export class FileCliApprovalStore {
     }
     for (const name of candidates) {
       const legacyPath = join(dir, name);
+      let parsed: ApprovalStoreSnapshot;
       try {
-        const parsed = JSON.parse(readFileSync(legacyPath, 'utf-8')) as ApprovalStoreSnapshot;
-        db.exec('BEGIN IMMEDIATE');
-        try {
-          this.writeSnapshot(db, { pending: parsed.pending ?? [], decided: parsed.decided ?? [] });
-          db.exec('COMMIT');
-        } catch (err) {
-          db.exec('ROLLBACK');
-          throw err;
-        }
-        rmSync(legacyPath);
-        return;
+        parsed = JSON.parse(readFileSync(legacyPath, 'utf-8')) as ApprovalStoreSnapshot;
       } catch {
-        /* unreadable legacy file: leave it and keep the empty store */
-        return;
+        return; // unreadable legacy file: keep the empty store
       }
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        db.prepare(
+          'INSERT INTO approval_snapshot (id, data) VALUES (1, ?) ON CONFLICT (id) DO NOTHING',
+        ).run(JSON.stringify({ pending: parsed.pending ?? [], decided: parsed.decided ?? [] }));
+        db.exec('COMMIT');
+      } catch (err) {
+        db.exec('ROLLBACK');
+        throw err;
+      }
+      try {
+        rmSync(legacyPath);
+      } catch {
+        /* a later opener will retry the (now no-op) import */
+      }
+      return;
     }
   }
 
