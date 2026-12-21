@@ -1,6 +1,6 @@
 import { createRequire } from 'node:module';
-import { mkdirSync } from 'node:fs';
-import { dirname } from 'node:path';
+import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync } from 'node:fs';
+import { basename, dirname, join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import type { CliApprovalRequest, CliDecision } from './adapter.js';
 
@@ -41,18 +41,81 @@ export class FileCliApprovalStore {
 
   private open(): DatabaseSync {
     mkdirSync(dirname(this.path), { recursive: true });
+    this.importLegacyJsonIfPresent();
     const db = new DatabaseSyncCtor(this.path);
-    db.exec('PRAGMA busy_timeout = 10000');
     try {
-      db.exec('PRAGMA journal_mode = WAL');
-    } catch {
-      /* WAL unavailable on this filesystem; transactions still serialize */
+      db.exec('PRAGMA busy_timeout = 10000');
+      try {
+        db.exec('PRAGMA journal_mode = WAL');
+      } catch {
+        /* WAL unavailable on this filesystem; transactions still serialize */
+      }
+      db.exec(
+        'CREATE TABLE IF NOT EXISTS approval_snapshot (' +
+          'id INTEGER PRIMARY KEY CHECK (id = 1), data TEXT NOT NULL)',
+      );
+      this.importLegacyFileIfRowAbsent(db);
+    } catch (err) {
+      db.close();
+      throw err;
     }
-    db.exec(
-      'CREATE TABLE IF NOT EXISTS approval_snapshot (' +
-        'id INTEGER PRIMARY KEY CHECK (id = 1), data TEXT NOT NULL)',
-    );
     return db;
+  }
+
+  /** Detect a pre-SQLite JSON snapshot at the store path and move it
+   *  aside so the file can open as a database; the moved snapshot is
+   *  imported idempotently by importLegacyFileIfRowAbsent. */
+  private importLegacyJsonIfPresent(): void {
+    if (!existsSync(this.path)) {
+      return;
+    }
+    let head: Buffer;
+    try {
+      head = readFileSync(this.path, { flag: 'r' }).subarray(0, 16);
+    } catch {
+      return;
+    }
+    if (head.length === 0 || head.subarray(0, 15).toString('utf-8') === 'SQLite format 3') {
+      return;
+    }
+    const trimmed = head.toString('utf-8').trimStart();
+    if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+      renameSync(this.path, `${this.path}.legacy.json`);
+    }
+  }
+
+  private importLegacyFileIfRowAbsent(db: DatabaseSync): void {
+    const row = db.prepare('SELECT data FROM approval_snapshot WHERE id = 1').get();
+    if (row) {
+      return;
+    }
+    const dir = dirname(this.path);
+    const prefix = `${basename(this.path)}.legacy.`;
+    let candidates: string[] = [];
+    try {
+      candidates = readdirSync(dir).filter((name) => name.startsWith(prefix));
+    } catch {
+      return;
+    }
+    for (const name of candidates) {
+      const legacyPath = join(dir, name);
+      try {
+        const parsed = JSON.parse(readFileSync(legacyPath, 'utf-8')) as ApprovalStoreSnapshot;
+        db.exec('BEGIN IMMEDIATE');
+        try {
+          this.writeSnapshot(db, { pending: parsed.pending ?? [], decided: parsed.decided ?? [] });
+          db.exec('COMMIT');
+        } catch (err) {
+          db.exec('ROLLBACK');
+          throw err;
+        }
+        rmSync(legacyPath);
+        return;
+      } catch {
+        /* unreadable legacy file: leave it and keep the empty store */
+        return;
+      }
+    }
   }
 
   private readSnapshot(db: DatabaseSync): ApprovalStoreSnapshot {
