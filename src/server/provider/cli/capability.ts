@@ -2,11 +2,16 @@
  * CLI provider capability keys and probe states (M1-1a).
  *
  * The capability key includes provider, binary identity/version, OS
- * and effective profile. Evidence recorded under one key is never
- * reused for a different key — any relevant change invalidates prior
- * evidence. Probe states are reported independently and fail closed:
+ * and effective profile. Binary identity is a verified file identity
+ * (path + size + modification time), not a path alone — replacing
+ * the executable at the configured path changes the identity and
+ * invalidates ready evidence even when the reported version matches.
+ * Evidence recorded under one key is never reused for a different
+ * key. Probe states are reported independently and fail closed:
  * only 'ready-read-only' permits read-only roles.
  */
+
+import { stat } from 'node:fs/promises';
 
 export const CLI_PROVIDER_IDS = ['codex', 'claude'] as const;
 export type CliProviderId = (typeof CLI_PROVIDER_IDS)[number];
@@ -32,7 +37,11 @@ export type CliProfile = (typeof CLI_PROFILES)[number];
 
 export interface CliCapabilityKey {
   provider: CliProviderId;
-  /** Trusted host-configured executable path (binary identity). */
+  /**
+   * Verified file identity: `path@sizeBytes@mtimeMs`. Replacing the
+   * binary at the same path changes size or mtime and therefore the
+   * identity — a path alone is not identity.
+   */
   binaryIdentity: string;
   binaryVersion: string;
   /** Host platform, e.g. `win32` / `linux` / `darwin`. */
@@ -40,12 +49,20 @@ export interface CliCapabilityKey {
   effectiveProfile: CliProfile;
 }
 
+/** Unambiguous tuple encoding: JSON array, so field boundaries cannot blur. */
 export function capabilityKeyHash(key: CliCapabilityKey): string {
-  const parts = [key.provider, key.binaryIdentity, key.binaryVersion, key.os, key.effectiveProfile];
-  // Order-independent fields are positional by construction; a plain
-  // join with a separator that cannot appear in a version/path token
-  // is sufficient for an in-process evidence key (not a security hash).
-  return parts.join('::');
+  return JSON.stringify([
+    key.provider,
+    key.binaryIdentity,
+    key.binaryVersion,
+    key.os,
+    key.effectiveProfile,
+  ]);
+}
+
+export async function binaryIdentityFor(path: string): Promise<string> {
+  const info = await stat(path);
+  return `${path}@${info.size}@${info.mtimeMs}`;
 }
 
 /**

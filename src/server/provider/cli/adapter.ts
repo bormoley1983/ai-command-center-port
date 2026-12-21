@@ -4,14 +4,16 @@
  * probe → start → normalized events → cancel / decision response.
  * Native event identities are scoped to (invocation, session); the
  * host event sequence is separate and monotonic per invocation.
- * Approval requests are persisted (here: in-memory ledger) with
- * native correlation, active invocation, expected run revision and
- * current policy BEFORE any reply. Duplicate input yields one host
- * decision; stale revisions are refused. Out-of-scope writes/shell
- * are denied without offering escalation.
+ *
+ * Approval handling is in-memory in this slice (a durable store is
+ * a later slice — see implementation-notes.md). Requests are
+ * recorded in the ledger BEFORE any reply, bound to an active
+ * invocation (session, expected run revision, allowed reads and
+ * policy), and deduplicated by host key: duplicate input yields one
+ * host decision, stale revisions are refused, unrecorded decisions
+ * are denied, and out-of-scope actions are denied without
+ * escalation.
  */
-
-import type { CliCapabilityKey, CliProbeState, CliProfile, CliProviderId } from './capability.js';
 
 export interface CliStartRequest {
   invocationId: string;
@@ -23,7 +25,9 @@ export interface CliStartRequest {
   /** Local-only tasks must not launch external CLIs. */
   localOnly: boolean;
   /** Read-only enforcement: allowed reads, denied writes/shell. */
-  profile: CliProfile;
+  profile: 'read-only' | 'permissive';
+  /** Approved read scopes; reads outside this set are denied. */
+  allowedReads: string[];
 }
 
 export interface NormalizedEvent {
@@ -34,13 +38,18 @@ export interface NormalizedEvent {
   /** Provider-native event id — meaningful only within invocation+session. */
   nativeId: string;
   kind: 'started' | 'output' | 'decision-request' | 'terminal' | 'interrupted';
-  /** Redacted payload only. */
+  /** Allowlisted payload only — raw provider output never appears here. */
   payload: Record<string, unknown>;
 }
 
 export interface CliProbeResult {
-  state: CliProbeState;
-  key: CliCapabilityKey;
+  state:
+    | 'missing-installation'
+    | 'incompatible-version'
+    | 'unverified-authentication'
+    | 'authentication-failure'
+    | 'ready-read-only';
+  key: import('./capability.js').CliCapabilityKey;
   detail: string;
 }
 
@@ -62,19 +71,23 @@ export type CliDecision =
   | { kind: 'stale' }
   | { kind: 'duplicate' };
 
+export type InvocationStatus = 'running' | 'stopped' | 'terminal' | 'uncertain';
+
 export interface CliInvocation {
   request: CliStartRequest;
   /** Normalized events in host-sequence order. */
   events: NormalizedEvent[];
+  status: InvocationStatus;
   cancelled: boolean;
 }
 
 export interface CliProviderAdapter {
-  readonly provider: CliProviderId;
+  readonly provider: import('./capability.js').CliProviderId;
   probe(): Promise<CliProbeResult>;
   start(request: CliStartRequest): Promise<CliInvocation>;
+  finish(invocation: CliInvocation): Promise<void>;
   cancel(invocation: CliInvocation): Promise<void>;
-  respondDecision(approval: CliApprovalRequest): Promise<CliDecision>;
+  respondDecision(approval: Omit<CliApprovalRequest, 'hostKey'>): Promise<CliDecision>;
 }
 
 /**
@@ -91,16 +104,22 @@ export function assertLaunchable(request: CliStartRequest): void {
 }
 
 export function approvalHostKey(approval: Omit<CliApprovalRequest, 'hostKey'>): string {
-  return `${approval.invocationId}::${approval.nativeCorrelation}::${approval.runRevision}`;
+  return JSON.stringify([approval.invocationId, approval.nativeCorrelation, approval.runRevision]);
+}
+
+export interface DecisionContext {
+  /** The invocation the decision claims to belong to (authoritative). */
+  invocation: CliInvocation;
+  currentRunRevision: string;
+  currentPolicy: string;
 }
 
 /**
- * Approval ledger: persists requests before replies and deduplicates
- * by host key. The first decision for a host key wins; later inputs
- * with the same key return the stored decision (duplicate) and a
- * mismatched run revision is stale. Out-of-scope actions (write,
- * shell, or tools under the read-only profile) are denied without
- * escalation — approval is never offered for them.
+ * Approval ledger: records requests before replies and deduplicates
+ * by host key. A decision is only made against the authoritative
+ * active invocation — its status, session, run revision, policy
+ * and read scope are enforced. The first decision for a host key
+ * wins; later inputs with the same key return 'duplicate'.
  */
 export class CliApprovalLedger {
   private readonly pending = new Map<string, CliApprovalRequest>();
@@ -117,24 +136,32 @@ export class CliApprovalLedger {
     return full;
   }
 
-  decide(hostKey: string, currentRunRevision: string, profile: CliProfile): CliDecision {
-    const prior = this.decided.get(hostKey);
-    if (prior) {
+  decide(hostKey: string, context: DecisionContext): CliDecision {
+    if (this.decided.has(hostKey)) {
       return { kind: 'duplicate' };
     }
     const approval = this.pending.get(hostKey);
     if (!approval) {
       return { kind: 'denied' };
     }
-    if (approval.runRevision !== currentRunRevision) {
+    const { invocation } = context;
+    const bound =
+      invocation.request.invocationId === approval.invocationId &&
+      invocation.request.sessionId === context.invocation.request.sessionId &&
+      invocation.status === 'running';
+    if (!bound || approval.runRevision !== context.currentRunRevision) {
       this.decided.set(hostKey, { kind: 'stale' });
       return { kind: 'stale' };
     }
-    if (profile !== 'read-only' || approval.action !== 'read') {
-      this.decided.set(hostKey, { kind: 'denied-out-of-scope' });
-      return { kind: 'denied-out-of-scope' };
-    }
-    this.decided.set(hostKey, { kind: 'approved' });
-    return { kind: 'approved' };
+    const outOfScope =
+      context.currentPolicy !== approval.policy ||
+      invocation.request.profile !== 'read-only' ||
+      approval.action !== 'read' ||
+      (approval.target !== undefined && !invocation.request.allowedReads.includes(approval.target));
+    const decision: CliDecision = outOfScope
+      ? { kind: 'denied-out-of-scope' }
+      : { kind: 'approved' };
+    this.decided.set(hostKey, decision);
+    return decision;
   }
 }
