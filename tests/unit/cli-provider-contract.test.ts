@@ -1,7 +1,7 @@
 import { existsSync, mkdtempSync, unlinkSync, writeFileSync, utimesSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
   CliApprovalLedger,
   approvalHostKey,
@@ -647,6 +647,7 @@ describe('M1-1a.2 remediation: commit-before-publish, overlapping ledgers, revis
 });
 
 it('recovers an aged empty lock (crash between create and owner write) and refuses a live-owner lock', async () => {
+  process.env.CLI_APPROVAL_FS_LOCK = '1';
   const { FileCliApprovalStore } = await import('../../src/server/provider/cli/approval-store.js');
   const { writeFileSync, utimesSync } = await import('node:fs');
   const dir = mkdtempSync(join(tmpdir(), 'cli-empty-lock-'));
@@ -712,6 +713,7 @@ it('recovers an aged empty guard (crash between guard create and write)', async 
 });
 
 it('does not strand a canonical claim when a fresh empty guard blocks commit', async () => {
+  process.env.CLI_APPROVAL_FS_LOCK = '1';
   const { FileCliApprovalStore } = await import('../../src/server/provider/cli/approval-store.js');
   const { writeFileSync, existsSync } = await import('node:fs');
   const dir = mkdtempSync(join(tmpdir(), 'cli-fresh-guard-'));
@@ -747,6 +749,12 @@ it('does not strand a canonical claim when a fresh empty guard blocks commit', a
 });
 
 describe('approval-store lock ownership (review 01147fd8)', () => {
+  beforeAll(() => {
+    process.env.CLI_APPROVAL_FS_LOCK = '1';
+  });
+  afterAll(() => {
+    delete process.env.CLI_APPROVAL_FS_LOCK;
+  });
   it('leaves a replacement owner lock intact when ownership is lost after write', async () => {
     const { FileCliApprovalStore } =
       await import('../../src/server/provider/cli/approval-store.js');
@@ -802,6 +810,7 @@ describe('approval-store lock ownership (review 01147fd8)', () => {
 });
 
 it('failed-acquisition cleanup leaves a replacement lock intact (afterOwnershipReadback)', async () => {
+  process.env.CLI_APPROVAL_FS_LOCK = '1';
   const { FileCliApprovalStore } = await import('../../src/server/provider/cli/approval-store.js');
   const { writeFileSync, readFileSync } = await import('node:fs');
   const dir = mkdtempSync(join(tmpdir(), 'cli-lock-catch-'));
@@ -818,6 +827,7 @@ it('failed-acquisition cleanup leaves a replacement lock intact (afterOwnershipR
 });
 
 it('hard-link claim excludes a concurrent writer while held; live lock not reclaimed', async () => {
+  process.env.CLI_APPROVAL_FS_LOCK = '1';
   const { FileCliApprovalStore } = await import('../../src/server/provider/cli/approval-store.js');
   const { writeFileSync, utimesSync, readFileSync } = await import('node:fs');
   const dir = mkdtempSync(join(tmpdir(), 'cli-claim-'));
