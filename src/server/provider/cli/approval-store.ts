@@ -137,34 +137,75 @@ export class FileCliApprovalStore {
     if (third?.content !== first.content || third.dev !== first.dev || third.ino !== first.ino) {
       return undefined;
     }
+    // Serialize against a live holder's commit/release: both acquire
+    // this exclusive guard (wx creation) before touching the canonical
+    // path, so a reclaim can never interleave with a save or a release.
+    if (!this.acquireGuard(`${lockPath}.guard`, token)) {
+      return undefined;
+    }
     try {
       unlinkSync(lockPath);
     } catch {
+      this.releaseGuard(`${lockPath}.guard`, token);
       return undefined;
     }
+    this.releaseGuard(`${lockPath}.guard`, token);
     return this.claimLock(lockPath, token);
   }
 
-  /** Release only if the canonical lock still names this acquisition.
-   *  A replacement (only possible after a takeover, which requires a
-   *  dead owner) has a different token and is left intact; the owner's
-   *  pre-commit token check also fails closed if the path vanished. */
-  private releaseLock(lockPath: string, token: string, unique: string, ino: number): void {
-    // Drop our private name first, then remove the canonical path only
-    // if it is still this exact inode with our token. A replacement
-    // has a different inode and is never removed.
+  /** Exclusive guard: wx creation is atomic, so exactly one of
+   *  {commit, release, stale reclaim} is in its critical section. */
+  private acquireGuard(guardPath: string, token: string): boolean {
     try {
-      unlinkSync(unique);
+      writeFileSync(guardPath, token, { flag: 'wx' });
+      return true;
     } catch {
-      /* already gone */
+      return false;
     }
+  }
+
+  private releaseGuard(guardPath: string, token: string): void {
     try {
-      const st = statSync(lockPath);
-      if (st.ino === ino && readFileSync(lockPath, 'utf-8') === token) {
-        unlinkSync(lockPath);
+      if (readFileSync(guardPath, 'utf-8') === token) {
+        unlinkSync(guardPath);
       }
     } catch {
-      /* foreign, replaced or gone */
+      /* foreign or gone */
+    }
+  }
+
+  /** Release under the exclusive guard, only if the canonical lock
+   *  still names this acquisition (same inode + token). A replacement
+   *  (only possible after a takeover, which requires a dead owner and
+   *  the guard) has a different inode and is left intact. */
+  private releaseLock(lockPath: string, token: string, unique: string, ino: number): void {
+    const guardPath = `${lockPath}.guard`;
+    if (!this.acquireGuard(guardPath, token)) {
+      // A reclaimer holds the guard and owns cleanup; drop only our
+      // private name (always ours).
+      try {
+        unlinkSync(unique);
+      } catch {
+        /* already gone */
+      }
+      return;
+    }
+    try {
+      try {
+        unlinkSync(unique);
+      } catch {
+        /* already gone */
+      }
+      try {
+        const st = statSync(lockPath);
+        if (st.ino === ino && readFileSync(lockPath, 'utf-8') === token) {
+          unlinkSync(lockPath);
+        }
+      } catch {
+        /* foreign, replaced or gone */
+      }
+    } finally {
+      this.releaseGuard(guardPath, token);
     }
   }
 
@@ -221,9 +262,19 @@ export class FileCliApprovalStore {
       const [result, changed] = mutate(snapshot);
       if (changed) {
         hooks.beforeCommit?.(lockPath);
-        assertOwnership(); // commit point: snapshot rename only while we own the lock
-        this.save(snapshot);
-        assertOwnership();
+        // Commit under the exclusive guard: a stale reclaim cannot
+        // unlink/replace the canonical lock while the snapshot rename
+        // runs, and vice versa.
+        if (!this.acquireGuard(`${lockPath}.guard`, token)) {
+          throw new Error(`Approval store ${this.path} lock ownership lost`);
+        }
+        try {
+          assertOwnership();
+          this.save(snapshot);
+          assertOwnership();
+        } finally {
+          this.releaseGuard(`${lockPath}.guard`, token);
+        }
       }
       return { result, snapshot };
     } finally {
