@@ -30,14 +30,19 @@ the guarded `applyOperation` engine.
   list byte-identical and the target untouched.
 - After apply, the target holds exactly the proposed bytes,
   `git status --porcelain` is exactly `M  other.txt\n M src/x.ts`,
-  and the staged modification remains staged only.
+  and the staged modification remains staged only. The staged
+  blob bytes (`git show :other.txt`), the worktree copy, HEAD
+  and the current branch are captured before intent and asserted
+  byte-identical after intent and after apply.
 
 ### Rejection (both paths)
 
 - A target drifted after review is refused by `applyIntent` with a
-  typed 409: drifted bytes preserved, run still
-  `awaiting_acceptance`, no `FILE_APPLY` operation, no acceptance
-  decision, event count unchanged.
+  typed 409 on **both** paths (parameterized): drifted bytes
+  preserved, run still `awaiting_acceptance`, no `FILE_APPLY`
+  operation, no acceptance decision, event count unchanged; in the
+  Git variant HEAD, branch, staged blob and worktree copy of the
+  unrelated file are also unchanged.
 
 ### Production backend gap (recorded, not hidden)
 

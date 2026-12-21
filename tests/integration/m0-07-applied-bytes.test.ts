@@ -347,44 +347,61 @@ describe('M0-07 applied bytes — non-Git project', () => {
     ).toBe('completed');
   });
 
-  it('refuses a drifted target with a typed 409 and preserves bytes and history', () => {
-    const seed = seedPatchCarryingRun();
-    writeFileSync(seed.targetFile, '// user edit after review\n', 'utf8');
-    const eventsBefore = Number(
-      app
-        .statement<{ n: number }>('SELECT COUNT(*) AS n FROM events WHERE run_id = ?')
-        .get(seed.runId)!.n,
-    );
-    try {
-      applyIntent(
-        app,
-        {
-          runId: seed.runId,
-          proposalDigest: seed.proposalDigest,
-          expectedRunVersion: seed.stateVersion,
-        },
-        DEPS,
-      );
-      expect.unreachable('expected a 409');
-    } catch (error) {
-      expect((error as WorkspaceError).statusCode).toBe(409);
-    }
-    expect(readFileSync(seed.targetFile, 'utf8')).toBe('// user edit after review\n');
-    expect(getRun(app, seed.runId)!.state).toBe('awaiting_acceptance');
-    expect(
-      listOperations(app, { runId: seed.runId }).filter(
-        (o) => o.kind === FILE_APPLY_OPERATION_KIND,
-      ),
-    ).toHaveLength(0);
-    expect(listDecisions(app, seed.runId).filter((d) => d.kind === 'acceptance')).toHaveLength(0);
-    expect(
-      Number(
+  it.each([{ gitProject: false }, { gitProject: true }])(
+    'refuses a drifted target with a typed 409 and preserves bytes and history (gitProject=%s)',
+    ({ gitProject }) => {
+      const seed = seedPatchCarryingRun({ gitProject });
+      const gitBefore = gitProject
+        ? {
+            head: git(['rev-parse', 'HEAD']),
+            branch: git(['branch', '--show-current']),
+            stagedBlob: git(['show', ':other.txt']),
+            worktree: readFileSync(join(workspaceRoot, 'other.txt'), 'utf8'),
+          }
+        : null;
+      writeFileSync(seed.targetFile, '// user edit after review\n', 'utf8');
+      const eventsBefore = Number(
         app
           .statement<{ n: number }>('SELECT COUNT(*) AS n FROM events WHERE run_id = ?')
           .get(seed.runId)!.n,
-      ),
-    ).toBe(eventsBefore);
-  });
+      );
+      try {
+        applyIntent(
+          app,
+          {
+            runId: seed.runId,
+            proposalDigest: seed.proposalDigest,
+            expectedRunVersion: seed.stateVersion,
+          },
+          DEPS,
+        );
+        expect.unreachable('expected a 409');
+      } catch (error) {
+        expect((error as WorkspaceError).statusCode).toBe(409);
+      }
+      expect(readFileSync(seed.targetFile, 'utf8')).toBe('// user edit after review\n');
+      expect(getRun(app, seed.runId)!.state).toBe('awaiting_acceptance');
+      expect(
+        listOperations(app, { runId: seed.runId }).filter(
+          (o) => o.kind === FILE_APPLY_OPERATION_KIND,
+        ),
+      ).toHaveLength(0);
+      expect(listDecisions(app, seed.runId).filter((d) => d.kind === 'acceptance')).toHaveLength(0);
+      expect(
+        Number(
+          app
+            .statement<{ n: number }>('SELECT COUNT(*) AS n FROM events WHERE run_id = ?')
+            .get(seed.runId)!.n,
+        ),
+      ).toBe(eventsBefore);
+      if (gitBefore !== null) {
+        expect(git(['rev-parse', 'HEAD'])).toBe(gitBefore.head);
+        expect(git(['branch', '--show-current'])).toBe(gitBefore.branch);
+        expect(git(['show', ':other.txt'])).toBe(gitBefore.stagedBlob);
+        expect(readFileSync(join(workspaceRoot, 'other.txt'), 'utf8')).toBe(gitBefore.worktree);
+      }
+    },
+  );
 });
 
 describe('M0-07 applied bytes — Git project', () => {
@@ -392,12 +409,24 @@ describe('M0-07 applied bytes — Git project', () => {
     const seed = seedPatchCarryingRun({ gitProject: true });
     const statusBefore = git(['status', '--porcelain']);
     const stagedBefore = git(['diff', '--cached', '--name-only']);
+    // Byte-level Git recheck: staged blob, worktree copy, HEAD and
+    // branch must survive intent recording and apply unchanged.
+    const gitBefore = {
+      head: git(['rev-parse', 'HEAD']),
+      branch: git(['branch', '--show-current']),
+      stagedBlob: git(['show', ':other.txt']),
+      worktree: readFileSync(join(workspaceRoot, 'other.txt'), 'utf8'),
+    };
     expect(statusBefore).toBe('M  other.txt');
     expect(stagedBefore).toBe('other.txt');
 
     const operationId = applyRecordedIntent(seed);
     expect(git(['status', '--porcelain'])).toBe(statusBefore);
     expect(git(['diff', '--cached', '--name-only'])).toBe(stagedBefore);
+    expect(git(['rev-parse', 'HEAD'])).toBe(gitBefore.head);
+    expect(git(['branch', '--show-current'])).toBe(gitBefore.branch);
+    expect(git(['show', ':other.txt'])).toBe(gitBefore.stagedBlob);
+    expect(readFileSync(join(workspaceRoot, 'other.txt'), 'utf8')).toBe(gitBefore.worktree);
     expect(readFileSync(seed.targetFile, 'utf8')).toBe(BASE_CONTENT);
     expect(relative(workspaceRoot, seed.targetFile).replace(/\\/g, '/')).toBe(REL_PATH);
 
@@ -422,6 +451,10 @@ describe('M0-07 applied bytes — Git project', () => {
     // user modification is still staged and unstaged-dirty nowhere.
     expect(git(['status', '--porcelain'])).toBe('M  other.txt\n M src/x.ts');
     expect(git(['diff', '--cached', '--name-only'])).toBe('other.txt');
+    expect(git(['rev-parse', 'HEAD'])).toBe(gitBefore.head);
+    expect(git(['branch', '--show-current'])).toBe(gitBefore.branch);
+    expect(git(['show', ':other.txt'])).toBe(gitBefore.stagedBlob);
+    expect(readFileSync(join(workspaceRoot, 'other.txt'), 'utf8')).toBe(gitBefore.worktree);
     expect(lstatSync(seed.targetFile).isFile()).toBe(true);
   });
 });
