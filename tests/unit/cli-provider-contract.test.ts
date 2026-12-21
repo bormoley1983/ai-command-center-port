@@ -738,8 +738,17 @@ describe('approval-store SQLite transactions (review 5c1f0054)', () => {
     };
     writeRow(path, 'old');
     writeRow(`${path}.db`, 'newer');
-    const snap = new FileCliApprovalStore(path).load();
-    expect(snap.pending.map((r) => r.nativeCorrelation).sort()).toEqual(['newer', 'old']);
+    const store = new FileCliApprovalStore(path);
+    expect(
+      store
+        .load()
+        .pending.map((r) => r.nativeCorrelation)
+        .sort(),
+    ).toEqual(['newer', 'old']);
+    // A replacement save must durably delete: the merged source is
+    // not re-imported on later opens.
+    store.save({ pending: [], decided: [] });
+    expect(new FileCliApprovalStore(path).load().pending).toEqual([]);
   });
 
   it('a delayed legacy import does not overwrite a newer normal write', async () => {
