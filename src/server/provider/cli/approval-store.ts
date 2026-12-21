@@ -21,6 +21,14 @@ import type { CliApprovalRequest, CliDecision } from './adapter.js';
  * no in-memory state claiming a change was persisted, and overlapping
  * ledgers on one path cannot overwrite each other's records.
  */
+/** Test-only hooks to deterministically interleave a competing writer. */
+export interface TransactionHooks {
+  /** Runs after our owner token is written and read back, before load/mutate. */
+  afterLockWrite?: (lockPath: string) => void;
+  /** Runs after mutate, immediately before the commit save. */
+  beforeCommit?: (lockPath: string) => void;
+}
+
 export interface ApprovalStoreSnapshot {
   pending: CliApprovalRequest[];
   decided: Array<{ hostKey: string; decision: CliDecision }>;
@@ -98,7 +106,10 @@ export class FileCliApprovalStore {
   }
 
   /** Locked read-modify-write. `mutate` edits the freshly loaded snapshot and returns [result, changed]. */
-  withTransaction<T>(mutate: (snapshot: ApprovalStoreSnapshot) => readonly [T, boolean]): {
+  withTransaction<T>(
+    mutate: (snapshot: ApprovalStoreSnapshot) => readonly [T, boolean],
+    hooks: TransactionHooks = {},
+  ): {
     result: T;
     snapshot: ApprovalStoreSnapshot;
   } {
@@ -121,10 +132,17 @@ export class FileCliApprovalStore {
           }
         } catch (writeErr) {
           closeSync(fd);
-          try {
-            unlinkSync(lockPath);
-          } catch {
-            /* best-effort cleanup of our own just-created lock */
+          // Only remove the lock if it still names this acquisition.
+          // If a contender reclaimed and replaced it while we were
+          // paused, the pathname is the contender's and must survive.
+          if (token !== undefined) {
+            try {
+              if (readFileSync(lockPath, 'utf-8') === token) {
+                unlinkSync(lockPath);
+              }
+            } catch {
+              /* lock already gone or foreign; nothing safe to release */
+            }
           }
           throw writeErr;
         }
@@ -147,11 +165,21 @@ export class FileCliApprovalStore {
     if (fd === undefined) {
       throw new Error(`Approval store ${this.path} is locked by another writer`);
     }
+    const assertOwnership = (): void => {
+      if (readFileSync(lockPath, 'utf-8') !== token) {
+        throw new Error(`Approval store ${this.path} lock ownership lost`);
+      }
+    };
     try {
+      hooks.afterLockWrite?.(lockPath);
+      assertOwnership();
       const snapshot = this.load();
       const [result, changed] = mutate(snapshot);
       if (changed) {
+        hooks.beforeCommit?.(lockPath);
+        assertOwnership(); // commit point: no save under a foreign lock
         this.save(snapshot);
+        assertOwnership(); // committed state must not be published after loss
       }
       return { result, snapshot };
     } finally {
