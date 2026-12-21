@@ -5,6 +5,7 @@ import {
   openSync,
   readFileSync,
   renameSync,
+  fstatSync,
   statSync,
   unlinkSync,
   writeFileSync,
@@ -25,6 +26,8 @@ import type { CliApprovalRequest, CliDecision } from './adapter.js';
 export interface TransactionHooks {
   /** Runs after our owner token is written and read back, before load/mutate. */
   afterLockWrite?: (lockPath: string) => void;
+  /** Test-only: runs after the initial owner read-back, before the re-check. */
+  afterOwnershipReadback?: (lockPath: string) => void;
   /** Runs after mutate, immediately before the commit save. */
   beforeCommit?: (lockPath: string) => void;
 }
@@ -55,15 +58,76 @@ export class FileCliApprovalStore {
     renameSync(tmp, this.path);
   }
 
+  /** Remove `lockPath` only if it is still the exact file instance (dev+ino)
+   *  and token checked. Renames to a unique trash name first (atomic claim);
+   *  the trash is deleted only after re-verifying its identity, and a
+   *  mismatch is restored if the path is free. A replacement owner's lock
+   *  therefore cannot be deleted by a delayed check-then-unlink. */
+  private removeLockIfOurs(
+    lockPath: string,
+    expected: { dev: number; ino: number; token: string },
+  ): boolean {
+    let cur;
+    try {
+      cur = statSync(lockPath);
+    } catch {
+      return false;
+    }
+    if (cur.dev !== expected.dev || cur.ino !== expected.ino) {
+      return false;
+    }
+    try {
+      if (readFileSync(lockPath, 'utf-8') !== expected.token) {
+        return false;
+      }
+    } catch {
+      return false;
+    }
+    const trash = `${lockPath}.trash-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    try {
+      renameSync(lockPath, trash);
+    } catch {
+      return false;
+    }
+    let t;
+    try {
+      t = statSync(trash);
+    } catch {
+      return false;
+    }
+    if (
+      t.dev !== expected.dev ||
+      t.ino !== expected.ino ||
+      readFileSync(trash, 'utf-8') !== expected.token
+    ) {
+      // Moved a different instance than checked: put it back if path is free.
+      try {
+        if (!existsSync(lockPath)) {
+          renameSync(trash, lockPath);
+        }
+      } catch {
+        /* leave trash orphaned */
+      }
+      return false;
+    }
+    try {
+      unlinkSync(trash);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   /** Age (ms) after which an unowned or dead-owned lock may be reclaimed. */
   private static readonly STALE_LOCK_AGE_MS = 5000;
 
   private reclaimStaleLock(lockPath: string): boolean {
-    const readRecord = (): { content: string; ageMs: number } | undefined => {
+    const readRecord = ():
+      { content: string; ageMs: number; dev: number; ino: number } | undefined => {
       try {
         const content = readFileSync(lockPath, 'utf-8');
-        const ageMs = Date.now() - statSync(lockPath).mtimeMs;
-        return { content, ageMs };
+        const st = statSync(lockPath);
+        return { content, ageMs: Date.now() - st.mtimeMs, dev: st.dev, ino: st.ino };
       } catch {
         return undefined;
       }
@@ -97,12 +161,11 @@ export class FileCliApprovalStore {
     if (third?.content !== first.content) {
       return false;
     }
-    try {
-      unlinkSync(lockPath);
-      return true;
-    } catch {
-      return false;
-    }
+    return this.removeLockIfOurs(lockPath, {
+      dev: third.dev,
+      ino: third.ino,
+      token: first.content,
+    });
   }
 
   /** Locked read-modify-write. `mutate` edits the freshly loaded snapshot and returns [result, changed]. */
@@ -130,18 +193,24 @@ export class FileCliApprovalStore {
           if (readFileSync(lockPath, 'utf-8') !== token) {
             throw new Error(`Approval store ${this.path} lock ownership lost`);
           }
+          hooks.afterOwnershipReadback?.(lockPath);
+          if (readFileSync(lockPath, 'utf-8') !== token) {
+            throw new Error(`Approval store ${this.path} lock ownership lost`);
+          }
         } catch (writeErr) {
+          let held;
+          try {
+            held = fstatSync(fd);
+          } catch {
+            held = undefined;
+          }
           closeSync(fd);
           // Only remove the lock if it still names this acquisition.
           // If a contender reclaimed and replaced it while we were
           // paused, the pathname is the contender's and must survive.
           if (token !== undefined) {
-            try {
-              if (readFileSync(lockPath, 'utf-8') === token) {
-                unlinkSync(lockPath);
-              }
-            } catch {
-              /* lock already gone or foreign; nothing safe to release */
+            if (held) {
+              this.removeLockIfOurs(lockPath, { dev: held.dev, ino: held.ino, token });
             }
           }
           throw writeErr;
@@ -183,15 +252,15 @@ export class FileCliApprovalStore {
       }
       return { result, snapshot };
     } finally {
-      closeSync(fd);
-      // Release only if the pathname still names this acquisition;
-      // never unlink a replacement owner's lock.
+      let held;
       try {
-        if (readFileSync(lockPath, 'utf-8') === token) {
-          unlinkSync(lockPath);
-        }
+        held = fstatSync(fd);
       } catch {
-        // lock already gone or foreign; nothing safe to release
+        held = undefined;
+      }
+      closeSync(fd);
+      if (held && token !== undefined) {
+        this.removeLockIfOurs(lockPath, { dev: held.dev, ino: held.ino, token });
       }
     }
   }
