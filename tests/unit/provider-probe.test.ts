@@ -405,6 +405,16 @@ describe('structured-output + role-override probing (F3 review P2)', () => {
       [null],
       [{ type: 'function', function: { name: 'unrelated_tool', arguments: '{}' } }],
       [{ type: 'function' }],
+      // Right function name, but missing call id.
+      [{ type: 'function', function: { name: 'probe_tool', arguments: '{}' } }],
+      // Right function name, but arguments are not a JSON object.
+      [
+        {
+          id: 'call-1',
+          type: 'function',
+          function: { name: 'probe_tool', arguments: 'not-json' },
+        },
+      ],
     ]) {
       const report = await probeProvider(settings('https://example.invalid'), {
         fetchImpl: fetchWithToolCalls(toolCalls),

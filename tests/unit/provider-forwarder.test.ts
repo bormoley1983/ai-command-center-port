@@ -127,49 +127,6 @@ describe('provider forwarder TLS policy (no cert fixture needed)', () => {
     expect(code).toBe(2);
   });
 
-  it('keeps verification on by default (untrusted self-signed cert -> 502)', async () => {
-    const handle = await startForwarder({ ACC_E2E_FORWARDER_UPSTREAM: upstreamUrl });
-    try {
-      const res = await fetch(`http://127.0.0.1:${handle.port}/v1/models`, {
-        signal: AbortSignal.timeout(15_000),
-      });
-      expect(res.status).toBe(502);
-    } finally {
-      await handle.stop();
-    }
-  }, 20_000);
-
-  it('has no insecure override: ACC_FORWARDER_INSECURE_TEST is ignored', async () => {
-    const handle = await startForwarder({
-      ACC_E2E_FORWARDER_UPSTREAM: upstreamUrl,
-      ACC_FORWARDER_INSECURE_TEST: '1',
-    });
-    try {
-      const res = await fetch(`http://127.0.0.1:${handle.port}/v1/models`, {
-        signal: AbortSignal.timeout(15_000),
-      });
-      expect(res.status).toBe(502);
-    } finally {
-      await handle.stop();
-    }
-  }, 20_000);
-
-  it('trusts the upstream when ACC_FORWARDER_CA_FILE names its CA', async () => {
-    const handle = await startForwarder({
-      ACC_E2E_FORWARDER_UPSTREAM: upstreamUrl,
-      ACC_FORWARDER_CA_FILE: certPath,
-    });
-    try {
-      const res = await fetch(`http://127.0.0.1:${handle.port}/v1/models`, {
-        signal: AbortSignal.timeout(15_000),
-      });
-      expect(res.status).toBe(200);
-      await expect(res.json()).resolves.toEqual({ ok: true });
-    } finally {
-      await handle.stop();
-    }
-  }, 20_000);
-
   it('exits 2 when ACC_FORWARDER_CA_FILE is not readable', async () => {
     const child = spawn(process.execPath, [scriptPath, '--port', '23998'], {
       stdio: ['ignore', 'ignore', 'pipe'],

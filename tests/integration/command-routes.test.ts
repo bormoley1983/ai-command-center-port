@@ -1595,8 +1595,10 @@ describe('POST /api/v1/runs/:id/review (F5-1 verified review dispatch)', () => {
       .filter(
         (r) =>
           r.url.includes('/chat/completions') &&
-          (r.body as { messages?: { content?: string }[] } | undefined)?.messages?.[0]?.content !==
-            'Call the probe_tool function now.',
+          !['Call the probe_tool function now.', 'Return a JSON object.'].includes(
+            (r.body as { messages?: { content?: string }[] } | undefined)?.messages?.[0]?.content ??
+              '',
+          ),
       );
     expect(reviewCalls).toHaveLength(1);
     await server.close();
@@ -1693,8 +1695,10 @@ describe('POST /api/v1/runs/:id/review (F5-1 verified review dispatch)', () => {
       .filter(
         (r) =>
           r.url.includes('/chat/completions') &&
-          (r.body as { messages?: { content?: string }[] } | undefined)?.messages?.[0]?.content !==
-            'Call the probe_tool function now.',
+          !['Call the probe_tool function now.', 'Return a JSON object.'].includes(
+            (r.body as { messages?: { content?: string }[] } | undefined)?.messages?.[0]?.content ??
+              '',
+          ),
       );
     expect(reviewCalls).toHaveLength(1);
     await server.close();

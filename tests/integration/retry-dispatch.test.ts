@@ -2969,7 +2969,9 @@ describe('route-targeted fallback — impermissible targets (F5-3 slice 3, D4)',
     expect(chatCalls.length).toBeGreaterThan(0);
     for (const call of chatCalls) {
       const body = call.body as { messages?: { content?: string }[] } | undefined;
-      expect(body?.messages?.[0]?.content).toBe('Call the probe_tool function now.');
+      expect(['Call the probe_tool function now.', 'Return a JSON object.']).toContain(
+        body?.messages?.[0]?.content,
+      );
     }
   });
 
@@ -3019,7 +3021,9 @@ describe('route-targeted fallback — impermissible targets (F5-3 slice 3, D4)',
     const chatCalls = fake.requests().filter((r) => r.url.includes('/chat/completions'));
     for (const call of chatCalls) {
       const body = call.body as { messages?: { content?: string }[] } | undefined;
-      expect(body?.messages?.[0]?.content).toBe('Call the probe_tool function now.');
+      expect(['Call the probe_tool function now.', 'Return a JSON object.']).toContain(
+        body?.messages?.[0]?.content,
+      );
     }
   });
 

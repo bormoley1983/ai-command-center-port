@@ -365,12 +365,31 @@ async function probeCapability(
     const message = (body as { choices: Array<{ message?: { tool_calls?: unknown } }> }).choices[0]
       ?.message;
     const calls = Array.isArray(message?.tool_calls) ? message.tool_calls : [];
-    const isProbeCall = (call: unknown): boolean =>
-      typeof call === 'object' &&
-      call !== null &&
-      (call as { type?: unknown }).type === 'function' &&
-      typeof (call as { function?: { name?: unknown } }).function?.name === 'string' &&
-      (call as { function: { name: string } }).function.name === 'probe_tool';
+    const isProbeCall = (call: unknown): boolean => {
+      if (typeof call !== 'object' || call === null) {
+        return false;
+      }
+      const candidate = call as {
+        id?: unknown;
+        type?: unknown;
+        function?: { name?: unknown; arguments?: unknown };
+      };
+      if (
+        typeof candidate.id !== 'string' ||
+        candidate.id.length === 0 ||
+        candidate.type !== 'function' ||
+        candidate.function?.name !== 'probe_tool' ||
+        typeof candidate.function.arguments !== 'string'
+      ) {
+        return false;
+      }
+      try {
+        const parsed: unknown = JSON.parse(candidate.function.arguments);
+        return typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed);
+      } catch {
+        return false;
+      }
+    };
     if (!calls.some(isProbeCall)) {
       return {
         id: 'tool-calling',
@@ -553,7 +572,7 @@ export async function probeProvider(
         AbortSignal.timeout(timeoutMs),
         alias,
         {
-          messages: [{ role: 'user', content: 'Call the probe_tool function now.' }],
+          messages: [{ role: 'user', content: 'Return a JSON object.' }],
           response_format: { type: 'json_object' },
           // Reasoning models need headroom before JSON content
           // appears; max_tokens: 1 always failed the JSON check.
@@ -607,7 +626,7 @@ export async function probeProvider(
         AbortSignal.timeout(timeoutMs),
         extra,
         {
-          messages: [{ role: 'user', content: 'Call the probe_tool function now.' }],
+          messages: [{ role: 'user', content: 'Return a JSON object.' }],
           response_format: { type: 'json_object' },
           // Reasoning models need headroom before JSON content
           // appears; max_tokens: 1 always failed the JSON check.
