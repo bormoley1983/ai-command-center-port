@@ -1,0 +1,121 @@
+{
+  "schemaVersion": 1,
+  "baseline": "27c88be5a8099c2ad085502ee8981dcd16b7749a",
+  "description": "Synthetic CLI envelope samples for the M1-1a normalization contract. These are hand-authored synthetic shapes (not captured real CLI output) used only to pin the shared contract's handling of lifecycle, approval, duplicate and unknown-field cases. No credentials, subscriptions or real output.",
+  "providers": [
+    {
+      "provider": "codex-app-server",
+      "transport": "documented app-server at a pinned version",
+      "envelopes": [
+        {
+          "id": "handshake",
+          "kind": "handshake",
+          "envelope": {
+            "jsonrpc": "2.0",
+            "id": "req-1",
+            "result": { "server": { "name": "synthetic-codex", "version": "0.0.0-pinned" } }
+          },
+          "expectedNormalized": "handshake"
+        },
+        {
+          "id": "approval-request",
+          "kind": "approval-request",
+          "envelope": {
+            "jsonrpc": "2.0",
+            "method": "approval/request",
+            "params": { "requestId": "apr-1", "action": "synthetic-tool-call" }
+          },
+          "expectedNormalized": "approval-request"
+        },
+        {
+          "id": "duplicate-request-id",
+          "kind": "duplicate",
+          "envelope": {
+            "jsonrpc": "2.0",
+            "id": "req-1",
+            "result": { "server": { "name": "synthetic-codex", "version": "0.0.0-pinned" } }
+          },
+          "expectedNormalized": "duplicate"
+        },
+        {
+          "id": "unknown-field",
+          "kind": "unknown-field",
+          "envelope": {
+            "jsonrpc": "2.0",
+            "id": "req-2",
+            "result": { "server": { "name": "synthetic-codex" }, "futureField": true }
+          },
+          "expectedNormalized": "unknown-field-ignored-and-counted"
+        },
+        {
+          "id": "terminal-notification",
+          "kind": "terminal",
+          "envelope": {
+            "jsonrpc": "2.0",
+            "method": "turn/completed",
+            "params": { "turnId": "turn-1" }
+          },
+          "expectedNormalized": "terminal"
+        }
+      ]
+    },
+    {
+      "provider": "claude-cli-stream",
+      "transport": "documented CLI stream + permission controls at a pinned installed version",
+      "envelopes": [
+        {
+          "id": "initialization",
+          "kind": "initialization",
+          "envelope": {
+            "type": "system",
+            "subtype": "init",
+            "session_id": "synthetic-session-1",
+            "model": "synthetic-model"
+          },
+          "expectedNormalized": "initialization"
+        },
+        {
+          "id": "message-delta",
+          "kind": "delta",
+          "envelope": {
+            "type": "stream_event",
+            "event": {
+              "type": "content_block_delta",
+              "delta": { "type": "text_delta", "text": "synthetic" }
+            }
+          },
+          "expectedNormalized": "delta"
+        },
+        {
+          "id": "permission-request",
+          "kind": "permission-request",
+          "envelope": {
+            "type": "control_request",
+            "request": {
+              "subtype": "can_use_tool",
+              "tool_use_id": "synthetic-tool-1",
+              "tool_name": "synthetic-tool"
+            }
+          },
+          "expectedNormalized": "permission-request"
+        },
+        {
+          "id": "unknown-field",
+          "kind": "unknown-field",
+          "envelope": { "type": "assistant", "message": { "content": [] }, "futureField": true },
+          "expectedNormalized": "unknown-field-ignored-and-counted"
+        },
+        {
+          "id": "terminal-status",
+          "kind": "terminal",
+          "envelope": {
+            "type": "result",
+            "subtype": "success",
+            "session_id": "synthetic-session-1"
+          },
+          "expectedNormalized": "terminal"
+        }
+      ]
+    }
+  ]
+}

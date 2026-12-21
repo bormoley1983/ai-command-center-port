@@ -1,0 +1,22 @@
+{
+  "schemaVersion": 1,
+  "baseline": "27c88be5a8099c2ad085502ee8981dcd16b7749a",
+  "description": "Manifest for the M1-3 seeded M0 upgrade fixture: build a database from the F0 baseline (migration 1), seed representative domain data (projects, cards, run history, terminal outcomes) with deterministic seeds, then upgrade transactionally through the append-only migration chain to the pinned latest version and assert preservation. The seed builder lands with M1-3; this manifest pins the contract.",
+  "seed": 42,
+  "fromVersion": 1,
+  "toVersion": 37,
+  "seededData": {
+    "projects": 2,
+    "cards": 5,
+    "runHistory": 3,
+    "terminalOutcomes": ["completed", "failed", "paused"]
+  },
+  "assertions": [
+    "card order preserved after upgrade",
+    "run history preserved after upgrade",
+    "terminal outcomes preserved after upgrade",
+    "backup/restore of the upgraded database reproduces content and checksums",
+    "re-running applied migrations is a no-op (checksum recheck passes)",
+    "a conflicting checksum on recheck raises ChecksumMismatchError"
+  ]
+}

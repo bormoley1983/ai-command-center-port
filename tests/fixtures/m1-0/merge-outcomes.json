@@ -1,0 +1,43 @@
+{
+  "schemaVersion": 1,
+  "baseline": "27c88be5a8099c2ad085502ee8981dcd16b7749a",
+  "description": "Synthetic per-file base/current/candidate triples for M1-5 merge outcomes. Digests are canonical SHA-256 of the UTF-8 content; the validation test recomputes them. No real project data.",
+  "cases": [
+    {
+      "id": "clean-merge",
+      "path": "src/example.ts",
+      "base": "export const value = 1;\n",
+      "current": "export const value = 1;\n// local note\n",
+      "candidate": "export const value = 2;\n",
+      "expectedOutcome": "clean",
+      "expectedMerged": "export const value = 2;\n// local note\n"
+    },
+    {
+      "id": "conflicting-both-sides",
+      "path": "src/example.ts",
+      "base": "export const value = 1;\n",
+      "current": "export const value = 10;\n",
+      "candidate": "export const value = 20;\n",
+      "expectedOutcome": "conflict",
+      "expectedMerged": null
+    },
+    {
+      "id": "candidate-only",
+      "path": "src/example.ts",
+      "base": "export const value = 1;\n",
+      "current": "export const value = 1;\n",
+      "candidate": "export const value = 2;\n",
+      "expectedOutcome": "candidate-only",
+      "expectedMerged": "export const value = 2;\n"
+    },
+    {
+      "id": "stale-base-externally-modified",
+      "path": "src/example.ts",
+      "base": "export const value = 1;\n",
+      "current": "export const value = 99;\n// external edit\n",
+      "candidate": "export const value = 2;\n",
+      "expectedOutcome": "stale-base",
+      "expectedMerged": null
+    }
+  ]
+}

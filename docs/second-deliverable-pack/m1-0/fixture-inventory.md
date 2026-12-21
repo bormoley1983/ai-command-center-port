@@ -13,7 +13,7 @@ specification those PRs build against.
   credentials. Disposable Git remotes only — never a developer's remotes,
   credential helpers or SSH keys.
 - **Deterministic:** content via the F0 harness `syntheticContent(seed)`
-  pattern (verified at `36b42ff`); stable seeds; no wall-clock or
+  pattern (verified at `27c88be`); stable seeds; no wall-clock or
   network-dependent fixtures in CI.
 - **Provenance:** cases adapted from upstream cite the revision
   (`91cad1c8f82579df35cc81f33a08ed49f6217dbd`, Apache-2.0) and the
@@ -28,6 +28,12 @@ specification those PRs build against.
 Static, sanitized event samples — no CLI installation, authentication or
 subscription required. Installed-auth smokes are manual evidence
 (M1-1b.3 / M1-1c.3), never CI.
+
+**Delivered in this slice:** `tests/fixtures/m1-0/cli-envelopes.json` —
+synthetic, hand-authored envelope samples for both providers (handshake,
+approval/permission, duplicate, unknown-field, terminal, delta), with
+no real CLI output and no credentials. The normalization contract suite
+itself lands with M1-1a; this file pins the sample classes.
 
 ### Codex app-server samples
 
@@ -83,25 +89,30 @@ subscription required. Installed-auth smokes are manual evidence
   overlapping destinations.
 - Buildable now: the sandbox + Git fixture base exists and is verified
   (`createGitProject`, `sanitizedGitEnv`, `gitStatus`, `gitAvailable`).
-  Remote-setup scripts land with M1-2 (gated by F1/F2/F4/F6 for the full
-  workflow; the fixture base itself is not).
+  Remote-setup scripts land with M1-2 (gated by readiness.md D2;
+  the fixture base itself is not).
 
 ## 3. M0 project upgrade fixtures (M1-3)
 
-- **Current (verified at `36b42ff`):** the F0 app-metadata database —
+- **Current (verified at `27c88be`):** the F0 app-metadata database —
   baseline migration (`schema_migrations` + `app_meta`), immutable
   forward-only versions, checksums, transactional rollback,
   `ChecksumMismatchError` on conflicting rechecks, verified backup/restore
   (stage + read-only validation pre-touch, rollback), measured recovery
   drill, cross-OS interchange (CI `backup-*` jobs).
-- **For M1-3 (pending F1/F2):** a seeded domain database (projects, cards,
+- **For M1-3 (F1/F2 merged; buildable now):** a seeded domain database (projects, cards,
   run history, terminal outcomes) built with deterministic seeds; the
   upgrade test applies the F2 board migration transactionally and asserts
   card order, run history and terminal results survive, plus
   backup/restore of the upgraded database with representative M0 data
   (M1-3 contract; M1-A04).
 - The mechanics harness (apply → backup → restore → checksum + content
-  equality) is reusable now; the domain seed builder lands with F1/F2.
+  equality) is reusable now; the domain seed builder lands with M1-3.
+  **Delivered in this slice:** `tests/fixtures/m1-0/seeded-upgrade-manifest.json`
+  — pins the upgrade contract: baseline migration 1 → latest migration 37
+  (append-only chain present at `27c88be`), seed 42, and the preservation
+  assertions (card order, run history, terminal outcomes, backup/restore
+  of the upgraded database, checksum recheck).
 
 ## 4. Dependency graph fixtures (M1-4)
 
@@ -110,6 +121,10 @@ subscription required. Installed-auth smokes are manual evidence
   real composition"):
   - valid: chain; diamond (two dependencies → one child); disjoint pairs;
     multi-dependency binding to a recorded checkpoint revision;
+    **Delivered in this slice:** `tests/fixtures/m1-0/dependency-graphs.json`
+    (7 cases: chain, diamond, disjoint-pairs, cycle, duplicate-task-id,
+    missing-dependency, out-of-scope-authority — each with expected
+    start order / rejection codes).
   - invalid: cycles; duplicate task IDs; missing task IDs; invalid scope;
     unsupported modes; authority outside the granted scope/route.
 - Each graph names the expected scheduler outcome (start order, wait
@@ -121,6 +136,9 @@ subscription required. Installed-auth smokes are manual evidence
   conflicting both-sides change; candidate-only; externally modified
   original (stale-base flow); digest fixtures matching the M0 proposal
   contract's digest computation.
+  **Delivered in this slice:** `tests/fixtures/m1-0/merge-outcomes.json`
+  (4 cases with canonical SHA-256 recomputation asserted by
+  `tests/integration/m1-0-fixture-inventory.test.ts`).
 - Immutability samples: stored inputs (proposals, checkpoints, preimages)
   observed unchanged after downstream steps; processed-candidate records
   so restart/duplicate delivery yields the same checkpoint.
@@ -140,4 +158,4 @@ before the process gates are ready; fixture code lands on the F0
 implementation-branch harness (or after PR #7 merges) and is cited from
 the owning implementation PR.
 
-> **Refreshed 2026-12-21 against merged develop `27c88be`** (PR #31): F0–F6 are merged. This document is a forward-looking specification for M1 tasks; no status here changes. See [readiness.md](readiness.md) for the current readiness authority.
+> **Refreshed 2026-12-21 against merged develop `27c88be`** (PR #31): F0–F6 are merged; fixture files §1/§3/§4/§5 delivered in `tests/fixtures/m1-0/` and validated by `tests/integration/m1-0-fixture-inventory.test.ts` (5 tests). Git remote-setup scripts (§2) land with M1-2. See [readiness.md](readiness.md) for the current readiness authority.
