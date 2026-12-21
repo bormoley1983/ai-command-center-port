@@ -26,7 +26,9 @@ import {
   type CliStartRequest,
   type DecisionContext,
   type NormalizedEvent,
+  approvalHostKey,
 } from './adapter.js';
+import { FileCliApprovalStore } from './approval-store.js';
 import type { CliCapabilityKey, CliProbeState, CliProfile, CliProviderId } from './capability.js';
 
 export interface FakeCliOptions {
@@ -36,20 +38,24 @@ export interface FakeCliOptions {
   os?: string;
   /** Simulated provider frames (metadata only in emitted events). */
   frames?: string[];
+  /** Durable approval store path; records/decisions persist before reply. */
+  approvalStorePath?: string;
 }
 
 export class FakeCliProviderAdapter implements CliProviderAdapter {
   readonly provider: CliProviderId;
-  readonly ledger = new CliApprovalLedger();
-  private readonly authoritative = new Map<string, CliInvocation>();
-  private readonly seenInvocationIds = new Set<string>();
-
+  readonly ledger: CliApprovalLedger;
   constructor(
     provider: CliProviderId,
     private readonly options: FakeCliOptions,
   ) {
     this.provider = provider;
+    this.ledger = options.approvalStorePath
+      ? new CliApprovalLedger(new FileCliApprovalStore(options.approvalStorePath))
+      : new CliApprovalLedger();
   }
+  private readonly authoritative = new Map<string, CliInvocation>();
+  private readonly seenInvocationIds = new Set<string>();
 
   key(binaryIdentity: string): CliCapabilityKey {
     return {
@@ -118,7 +124,7 @@ export class FakeCliProviderAdapter implements CliProviderAdapter {
 
   private internal(invocation: CliInvocation): CliInvocation {
     const found = this.authoritative.get(invocation.request.invocationId);
-    if (!found || found.request.sessionId !== invocation.request.sessionId) {
+    if (found?.request.sessionId !== invocation.request.sessionId) {
       throw new Error(`Unknown invocation ${invocation.request.invocationId}`);
     }
     return found;
@@ -166,6 +172,15 @@ export class FakeCliProviderAdapter implements CliProviderAdapter {
   }
 
   requestApproval(approval: Omit<CliApprovalRequest, 'hostKey'>): CliApprovalRequest {
+    // Idempotent re-record of an already-persisted request returns it
+    // without requiring a (possibly new) active invocation.
+    if (this.ledger.has(approvalHostKey(approval))) {
+      return this.ledger.record(approval);
+    }
+    const internal = this.authoritative.get(approval.invocationId);
+    if (internal?.request.sessionId !== approval.sessionId || internal?.status !== 'running') {
+      throw new Error(`No active invocation for approval (invocation ${approval.invocationId})`);
+    }
     return this.ledger.record(approval);
   }
 
@@ -174,7 +189,7 @@ export class FakeCliProviderAdapter implements CliProviderAdapter {
     // the caller-supplied object for status, session or scope.
     const claimed = context.invocation?.request;
     const internal = claimed ? this.authoritative.get(claimed.invocationId) : undefined;
-    if (!internal || !claimed || internal.request.sessionId !== claimed.sessionId) {
+    if (!claimed || internal?.request.sessionId !== claimed.sessionId) {
       return { kind: 'denied' };
     }
     return this.ledger.decide(hostKey, {

@@ -1,9 +1,10 @@
-import { mkdtempSync, writeFileSync, utimesSync } from 'node:fs';
+import { existsSync, mkdtempSync, writeFileSync, utimesSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
   CliApprovalLedger,
+  type DecisionContext,
   assertLaunchable,
   type CliStartRequest,
 } from '../../src/server/provider/cli/adapter.js';
@@ -281,7 +282,19 @@ describe('fake adapter lifecycle', () => {
       action: 'read',
       target: 'src/read.ts',
     });
-    const b = adapter.requestApproval({
+    // Wrong-session request cannot be recorded against the active invocation.
+    expect(() =>
+      adapter.requestApproval({
+        nativeCorrelation: 'n-1',
+        invocationId: 'inv-1',
+        sessionId: 'sess-2',
+        runRevision: 'rev-1',
+        policy: 'read-only',
+        action: 'read',
+        target: 'src/read.ts',
+      }),
+    ).toThrow(/active invocation/);
+    const b = new CliApprovalLedger().record({
       nativeCorrelation: 'n-1',
       invocationId: 'inv-1',
       sessionId: 'sess-2',
@@ -318,7 +331,7 @@ describe('approval ledger (shared by adapters)', () => {
     action: 'read' as const,
     target: 'src/read.ts',
   };
-  const trusted = (adapter: FakeCliProviderAdapter) => ({
+  const trusted = (adapter: FakeCliProviderAdapter): DecisionContext => ({
     invocation: adapter.get('inv-1'),
     currentRunRevision: 'rev-1',
     currentPolicy: 'read-only',
@@ -353,16 +366,14 @@ describe('approval ledger (shared by adapters)', () => {
         trusted(adapter),
       ),
     ).toEqual({ kind: 'stale' });
-    expect(
-      await adapter.respondDecision(
-        adapter.requestApproval({
-          ...approval,
-          nativeCorrelation: 'n-wrong-session',
-          sessionId: 'sess-other',
-        }).hostKey,
-        trusted(adapter),
-      ),
-    ).toEqual({ kind: 'stale' });
+    // Wrong-session request is refused at record time (no active invocation for that session).
+    expect(() =>
+      adapter.requestApproval({
+        ...approval,
+        nativeCorrelation: 'n-wrong-session',
+        sessionId: 'sess-other',
+      }),
+    ).toThrow(/active invocation/);
     expect(
       await adapter.respondDecision(
         adapter.requestApproval({ ...approval, nativeCorrelation: 'n-2', target: 'src/write.ts' })
@@ -441,5 +452,97 @@ describe('redaction', () => {
     const frame = boundFrame('x'.repeat(5000));
     expect(frame).toContain('[truncated]');
     expect(frame.length).toBeLessThanOrEqual(4096);
+  });
+});
+
+describe('M1-1a.2 approvals-and-scope (M1-A02)', () => {
+  const approval = {
+    nativeCorrelation: 'n-1',
+    invocationId: 'inv-1',
+    sessionId: 'sess-1',
+    runRevision: 'rev-1',
+    policy: 'read-only',
+    action: 'read' as const,
+    target: 'src/read.ts',
+  };
+  const ctx = (adapter: FakeCliProviderAdapter): DecisionContext => ({
+    invocation: adapter.get('inv-1'),
+    currentRunRevision: 'rev-1',
+    currentPolicy: 'read-only',
+  });
+
+  it('persists requests and decisions durably: a new adapter over the same store sees duplicate', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'cli-approval-durable-'));
+    const storePath = join(dir, 'approvals.json');
+    const first = new FakeCliProviderAdapter('codex', {
+      probeState: 'ready-read-only',
+      binaryVersion: '1.2.3',
+      profile: 'read-only',
+      approvalStorePath: storePath,
+    });
+    await first.start(startRequest());
+    const recorded = first.requestApproval(approval);
+    // Persisted before any reply: file exists immediately after record.
+    expect(existsSync(storePath)).toBe(true);
+    expect(await first.respondDecision(recorded.hostKey, ctx(first))).toEqual({ kind: 'approved' });
+    const second = new FakeCliProviderAdapter('codex', {
+      probeState: 'ready-read-only',
+      binaryVersion: '1.2.3',
+      profile: 'read-only',
+      approvalStorePath: storePath,
+    });
+    await second.start(startRequest({ invocationId: 'inv-2' }));
+    expect(second.requestApproval(approval).hostKey).toBe(recorded.hostKey);
+    expect(
+      await second.respondDecision(recorded.hostKey, {
+        invocation: second.get('inv-2'),
+        currentRunRevision: 'rev-1',
+        currentPolicy: 'read-only',
+      }),
+    ).toEqual({ kind: 'duplicate' });
+  });
+
+  it('shell, write, tool, extra tools and config overrides are denied without escalation, even under permissive provider profile', async () => {
+    const adapter = fake();
+    await adapter.start(startRequest());
+    const cases = [
+      { nativeCorrelation: 'c-shell', action: 'shell' as const, target: 'ls' },
+      { nativeCorrelation: 'c-write', action: 'write' as const, target: 'src/read.ts' },
+      { nativeCorrelation: 'c-tool', action: 'tool' as const, target: 'src/read.ts' },
+      { nativeCorrelation: 'c-extra', extraTools: ['bash'] },
+      { nativeCorrelation: 'c-config', configOverrides: ['sandbox=disabled'] },
+      { nativeCorrelation: 'c-permissive', providerProfile: 'permissive' },
+    ];
+    for (const c of cases) {
+      const r = adapter.requestApproval({ ...approval, ...c });
+      expect(await adapter.respondDecision(r.hostKey, ctx(adapter))).toEqual({
+        kind: 'denied-out-of-scope',
+      });
+    }
+    // No escalation: decision kinds never offer an escalation path.
+    expect(
+      JSON.stringify(
+        Object.values(
+          await adapter.respondDecision(
+            adapter.requestApproval({
+              ...approval,
+              nativeCorrelation: 'c-shell2',
+              action: 'shell',
+              target: 'x',
+            }).hostKey,
+            ctx(adapter),
+          ),
+        ),
+      ),
+    ).not.toContain('escalat');
+  });
+
+  it('requestApproval requires an active (running) invocation; stale after stop is refused', async () => {
+    const adapter = fake();
+    expect(() => adapter.requestApproval(approval)).toThrow(/active invocation/);
+    const inv = await adapter.start(startRequest());
+    const r = adapter.requestApproval(approval);
+    await adapter.cancel(inv);
+    expect(await adapter.respondDecision(r.hostKey, ctx(adapter))).toEqual({ kind: 'stale' });
   });
 });
