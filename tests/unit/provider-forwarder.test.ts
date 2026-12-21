@@ -18,9 +18,9 @@ const scriptPath = join(
   'provider-forwarder.mjs',
 );
 
-/** Local HTTPS upstream with a self-signed certificate: untrusted by
- * default, trusted only when the test-only opt-in disables
- * verification. Hermetic — no internet access needed. */
+/** Local HTTPS upstream with a self-signed certificate: untrusted
+ * unless its CA is supplied via ACC_FORWARDER_CA_FILE. Hermetic —
+ * no internet access needed. */
 const certDir = mkdtempSync(join(tmpdir(), 'forwarder-cert-'));
 const keyPath = join(certDir, 'key.pem');
 const certPath = join(certDir, 'cert.pem');
@@ -39,7 +39,9 @@ execFileSync(
     '1',
     '-nodes',
     '-subj',
-    '/CN=localhost',
+    '/CN=127.0.0.1',
+    '-addext',
+    'subjectAltName=IP:127.0.0.1',
   ],
   { stdio: 'ignore' },
 );
@@ -60,10 +62,9 @@ afterAll(async () => {
 
 function childEnv(env: Record<string, string>): Record<string, string | undefined> {
   const merged: Record<string, string | undefined> = { ...process.env, ...env };
-  if (!('ACC_FORWARDER_INSECURE_TEST' in env)) {
-    delete merged.ACC_FORWARDER_INSECURE_TEST;
-  }
-  return merged;
+  delete merged.ACC_FORWARDER_CA_FILE;
+  delete merged.ACC_FORWARDER_INSECURE_TEST;
+  return { ...merged, ...env };
 }
 
 async function startForwarder(env: Record<string, string>): Promise<{
@@ -98,13 +99,10 @@ async function startForwarder(env: Record<string, string>): Promise<{
 }
 
 describe('provider forwarder TLS policy', () => {
-  it('rejects plaintext http upstreams even with the insecure flag set', async () => {
+  it('rejects plaintext http upstreams', async () => {
     const child = spawn(process.execPath, [scriptPath, '--port', '23999'], {
       stdio: ['ignore', 'ignore', 'pipe'],
-      env: childEnv({
-        ACC_E2E_FORWARDER_UPSTREAM: 'http://192.168.100.49:4000',
-        ACC_FORWARDER_INSECURE_TEST: '1',
-      }),
+      env: childEnv({ ACC_E2E_FORWARDER_UPSTREAM: 'http://192.168.100.49:4000' }),
     });
     const [code] = await once(child, 'exit');
     expect(code).toBe(2);
@@ -122,10 +120,10 @@ describe('provider forwarder TLS policy', () => {
     }
   }, 20_000);
 
-  it('requires the opt-in to be exactly "1" (e.g. "true" keeps verification on)', async () => {
+  it('has no insecure override: ACC_FORWARDER_INSECURE_TEST is ignored', async () => {
     const handle = await startForwarder({
       ACC_E2E_FORWARDER_UPSTREAM: upstreamUrl,
-      ACC_FORWARDER_INSECURE_TEST: 'true',
+      ACC_FORWARDER_INSECURE_TEST: '1',
     });
     try {
       const res = await fetch(`http://127.0.0.1:${handle.port}/v1/models`, {
@@ -137,10 +135,10 @@ describe('provider forwarder TLS policy', () => {
     }
   }, 20_000);
 
-  it('disables verification only for https when the opt-in is exactly "1"', async () => {
+  it('trusts the upstream when ACC_FORWARDER_CA_FILE names its CA', async () => {
     const handle = await startForwarder({
       ACC_E2E_FORWARDER_UPSTREAM: upstreamUrl,
-      ACC_FORWARDER_INSECURE_TEST: '1',
+      ACC_FORWARDER_CA_FILE: certPath,
     });
     try {
       const res = await fetch(`http://127.0.0.1:${handle.port}/v1/models`, {
@@ -152,4 +150,16 @@ describe('provider forwarder TLS policy', () => {
       await handle.stop();
     }
   }, 20_000);
+
+  it('exits 2 when ACC_FORWARDER_CA_FILE is not readable', async () => {
+    const child = spawn(process.execPath, [scriptPath, '--port', '23998'], {
+      stdio: ['ignore', 'ignore', 'pipe'],
+      env: childEnv({
+        ACC_E2E_FORWARDER_UPSTREAM: upstreamUrl,
+        ACC_FORWARDER_CA_FILE: join(certDir, 'missing.pem'),
+      }),
+    });
+    const [code] = await once(child, 'exit');
+    expect(code).toBe(2);
+  });
 });

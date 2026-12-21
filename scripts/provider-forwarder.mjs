@@ -23,6 +23,7 @@
  * Prints `FORWARDER_READY <port>` on stdout once listening, so test
  * global setup can wait for readiness without polling.
  */
+import { readFileSync } from 'node:fs';
 import { createServer, request as httpRequest } from 'node:http';
 import { request as httpsRequest } from 'node:https';
 
@@ -47,20 +48,20 @@ if (upstream.protocol !== 'https:') {
   console.error('provider-forwarder: upstream must be https (certificate verification on)');
   process.exit(2);
 }
-// TEST-ONLY operator override: ACC_FORWARDER_INSECURE_TEST must be
-// EXACTLY '1' to disable upstream certificate verification. Default
-// (and any other value, including 'true') keeps verification on.
-// This exists only for the lab Caddy Local Authority chain that is
-// not in local trust stores; it is not a production feature.
-const insecureTest =
-  upstream.protocol === 'https:' && process.env.ACC_FORWARDER_INSECURE_TEST === '1';
-if (insecureTest) {
-  console.error(
-    'WARNING: provider-forwarder insecure test mode enabled ' +
-      '(ACC_FORWARDER_INSECURE_TEST=1): upstream certificate ' +
-      'verification DISABLED for the upstream only. Test-only; ' +
-      'do not use against untrusted endpoints.',
-  );
+// Certificate verification is ALWAYS on. A lab CA that is not in
+// the local trust stores is supplied explicitly via
+// ACC_FORWARDER_CA_FILE (PEM bundle); there is no insecure override.
+let upstreamCa;
+if (process.env.ACC_FORWARDER_CA_FILE !== undefined) {
+  try {
+    upstreamCa = readFileSync(process.env.ACC_FORWARDER_CA_FILE);
+  } catch {
+    console.error(
+      'provider-forwarder: ACC_FORWARDER_CA_FILE is not readable: ' +
+        process.env.ACC_FORWARDER_CA_FILE,
+    );
+    process.exit(2);
+  }
 }
 
 const HOP_BY_HOP = new Set([
@@ -102,9 +103,10 @@ const server = createServer((req, res) => {
       method: req.method,
       headers: pickHeaders(req.headers),
       // Explicit, not inherited: an untrusted/expired/mismatched
-      // upstream certificate fails the proxy, unless the test-only
-      // override above is exactly enabled.
-      rejectUnauthorized: !insecureTest,
+      // upstream certificate always fails the proxy. A lab CA is
+      // supplied via ACC_FORWARDER_CA_FILE above.
+      rejectUnauthorized: true,
+      ...(upstreamCa === undefined ? {} : { ca: upstreamCa }),
     },
     (upRes) => {
       res.writeHead(upRes.statusCode ?? 502, pickHeaders(upRes.headers));
