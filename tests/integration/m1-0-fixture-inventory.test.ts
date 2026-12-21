@@ -117,7 +117,7 @@ describe('M1-0 fixture inventory', () => {
       projects: 2,
       cards: 5,
       runHistory: 3,
-      terminalOutcomes: ['completed', 'failed'],
+      terminalOutcomes: ['accepted', 'failed'],
       pausedState: 'paused',
     });
     expect(manifest.seed).toBe(42);

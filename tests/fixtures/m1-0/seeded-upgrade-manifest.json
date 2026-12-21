@@ -13,7 +13,7 @@
       "projects": 2,
       "cards": 5,
       "runHistory": 3,
-      "terminalOutcomes": ["completed", "failed"],
+      "terminalOutcomes": ["accepted", "failed"],
       "pausedState": "paused"
     },
     "toVersion": 37
