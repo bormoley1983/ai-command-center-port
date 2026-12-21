@@ -109,7 +109,12 @@ export function assertLaunchable(request: CliStartRequest): void {
 }
 
 export function approvalHostKey(approval: Omit<CliApprovalRequest, 'hostKey'>): string {
-  return JSON.stringify([approval.invocationId, approval.nativeCorrelation, approval.runRevision]);
+  return JSON.stringify([
+    approval.invocationId,
+    approval.sessionId,
+    approval.nativeCorrelation,
+    approval.runRevision,
+  ]);
 }
 
 export interface DecisionContext {
@@ -135,11 +140,11 @@ export class CliApprovalLedger {
     const hostKey = approvalHostKey(approval);
     const existing = this.pending.get(hostKey);
     if (existing) {
-      return existing;
+      return Object.freeze({ ...existing });
     }
-    const full: CliApprovalRequest = { ...approval, hostKey };
+    const full: CliApprovalRequest = { ...structuredClone(approval), hostKey };
     this.pending.set(hostKey, full);
-    return full;
+    return Object.freeze({ ...full });
   }
 
   decide(hostKey: string, context: DecisionContext): CliDecision {

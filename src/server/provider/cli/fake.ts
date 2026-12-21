@@ -70,7 +70,16 @@ export class FakeCliProviderAdapter implements CliProviderAdapter {
 
   async start(request: CliStartRequest): Promise<CliInvocation> {
     assertLaunchable(request);
-    const internal: CliInvocation = { request, events: [], status: 'running', cancelled: false };
+    const existing = this.authoritative.get(request.invocationId);
+    if (existing && (existing.status === 'running' || existing.status === 'uncertain')) {
+      throw new Error(`Invocation ${request.invocationId} is already active`);
+    }
+    const internal: CliInvocation = {
+      request: structuredClone(request),
+      events: [],
+      status: 'running',
+      cancelled: false,
+    };
     this.authoritative.set(request.invocationId, internal);
     const push = (
       kind: NormalizedEvent['kind'],
@@ -100,7 +109,11 @@ export class FakeCliProviderAdapter implements CliProviderAdapter {
 
   private snapshot(invocationId: string): CliInvocation {
     const internal = this.authoritative.get(invocationId)!;
-    return { ...internal, events: [...internal.events] };
+    return {
+      ...internal,
+      request: structuredClone(internal.request),
+      events: [...internal.events],
+    };
   }
 
   private internal(invocation: CliInvocation): CliInvocation {

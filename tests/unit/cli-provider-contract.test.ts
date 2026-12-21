@@ -209,6 +209,72 @@ describe('fake adapter lifecycle', () => {
     );
   });
 
+  it('mutating caller input or returned snapshots cannot change authoritative scope', async () => {
+    const adapter = fake();
+    const request = startRequest();
+    await adapter.start(request);
+    request.allowedReads.length = 0; // mutate original input
+    const snapshot = adapter.get('inv-1');
+    snapshot.request.allowedReads.push('src/write.ts'); // mutate returned snapshot
+    const recorded = adapter.requestApproval({
+      nativeCorrelation: 'n-scope',
+      invocationId: 'inv-1',
+      sessionId: 'sess-1',
+      runRevision: 'rev-1',
+      policy: 'read-only',
+      action: 'read',
+      target: 'src/read.ts',
+    });
+    expect(
+      await adapter.respondDecision(recorded.hostKey, {
+        invocation: adapter.get('inv-1'),
+        currentRunRevision: 'rev-1',
+        currentPolicy: 'read-only',
+      }),
+    ).toEqual({ kind: 'approved' });
+    const denied = adapter.requestApproval({
+      nativeCorrelation: 'n-scope-2',
+      invocationId: 'inv-1',
+      sessionId: 'sess-1',
+      runRevision: 'rev-1',
+      policy: 'read-only',
+      action: 'read',
+      target: 'src/write.ts',
+    });
+    expect(
+      await adapter.respondDecision(denied.hostKey, {
+        invocation: adapter.get('inv-1'),
+        currentRunRevision: 'rev-1',
+        currentPolicy: 'read-only',
+      }),
+    ).toEqual({ kind: 'denied-out-of-scope' });
+  });
+
+  it('repeated active starts are rejected; sessions do not collide in the ledger', async () => {
+    const adapter = fake();
+    await adapter.start(startRequest());
+    await expect(adapter.start(startRequest())).rejects.toThrow(/already active/);
+    const a = adapter.requestApproval({
+      nativeCorrelation: 'n-1',
+      invocationId: 'inv-1',
+      sessionId: 'sess-1',
+      runRevision: 'rev-1',
+      policy: 'read-only',
+      action: 'read',
+      target: 'src/read.ts',
+    });
+    const b = adapter.requestApproval({
+      nativeCorrelation: 'n-1',
+      invocationId: 'inv-1',
+      sessionId: 'sess-2',
+      runRevision: 'rev-1',
+      policy: 'read-only',
+      action: 'read',
+      target: 'src/read.ts',
+    });
+    expect(a.hostKey).not.toBe(b.hostKey);
+  });
+
   it('probe states are distinct and probe reports the capability key', async () => {
     for (const state of [
       'missing-installation',

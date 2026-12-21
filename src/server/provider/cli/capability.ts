@@ -12,7 +12,7 @@
  */
 
 import { createHash } from 'node:crypto';
-import { readFile, stat } from 'node:fs/promises';
+import { open } from 'node:fs/promises';
 
 export const CLI_PROVIDER_IDS = ['codex', 'claude'] as const;
 export type CliProviderId = (typeof CLI_PROVIDER_IDS)[number];
@@ -63,14 +63,19 @@ export function capabilityKeyHash(key: CliCapabilityKey): string {
 }
 
 export async function binaryIdentityFor(path: string): Promise<string> {
-  const info = await stat(path);
-  if (!info.isFile()) {
-    throw new Error(`Not a regular file: ${path}`);
+  const handle = await open(path, 'r');
+  try {
+    const info = await handle.stat();
+    if (!info.isFile()) {
+      throw new Error(`Not a regular file: ${path}`);
+    }
+    const contentHash = createHash('sha256')
+      .update(await handle.readFile())
+      .digest('hex');
+    return `${path}@${info.size}@${contentHash}`;
+  } finally {
+    await handle.close();
   }
-  const contentHash = createHash('sha256')
-    .update(await readFile(path))
-    .digest('hex');
-  return `${path}@${info.size}@${contentHash}`;
 }
 
 /**
