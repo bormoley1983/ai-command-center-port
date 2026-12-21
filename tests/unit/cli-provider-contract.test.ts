@@ -670,6 +670,59 @@ describe('approval-store SQLite transactions (review 5c1f0054)', () => {
     expect(snap.pending.map((r) => r.nativeCorrelation).sort()).toEqual(['n-1', 'n-2', 'n-3']);
   });
 
+  it('imports a pre-SQLite JSON snapshot idempotently', async () => {
+    const { FileCliApprovalStore } =
+      await import('../../src/server/provider/cli/approval-store.js');
+    const { writeFileSync } = await import('node:fs');
+    const dir = mkdtempSync(join(tmpdir(), 'cli-sqlite-migrate-'));
+    const path = join(dir, 'a.json');
+    writeFileSync(
+      path,
+      JSON.stringify({
+        pending: [{ ...approval, hostKey: approvalHostKey(approval) }],
+        decided: [],
+      }),
+    );
+    const store = new FileCliApprovalStore(path);
+    expect(store.load().pending).toHaveLength(1);
+    expect(store.load().pending[0].nativeCorrelation).toBe('n-1');
+    expect(store.load().pending).toHaveLength(1);
+  });
+
+  it('two processes racing on one store both persist their records', async () => {
+    const { execFile } = await import('node:child_process');
+    const { promisify } = await import('node:util');
+    const { writeFileSync } = await import('node:fs');
+    const { pathToFileURL } = await import('node:url');
+    const dir = mkdtempSync(join(tmpdir(), 'cli-sqlite-twoprocess-'));
+    const path = join(dir, 'a.db');
+    const goFile = join(dir, 'go');
+    const child = join(dir, 'child.mts');
+    writeFileSync(
+      child,
+      [
+        `import { FileCliApprovalStore } from ${JSON.stringify(pathToFileURL(join(process.cwd(), 'src/server/provider/cli/approval-store.ts')).href)};`,
+        `import { existsSync } from 'node:fs';`,
+        `const store = new FileCliApprovalStore(${JSON.stringify(path)});`,
+        `while (!existsSync(${JSON.stringify(goFile)})) { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25); }`,
+        `store.withTransaction((snap) => { snap.pending.push({ hostKey: 'k-' + process.argv[2], nativeCorrelation: process.argv[2], invocationId: 'inv-1', sessionId: 'sess-1', runRevision: 'rev-1', policy: 'read-only', action: 'read', target: 'src/read.ts' }); return [true, true] as const; });`,
+      ].join('\n'),
+    );
+    const exec = promisify(execFile);
+    const run = (id: string): Promise<unknown> =>
+      exec(process.execPath, ['--import', 'tsx', child, id], { cwd: process.cwd() });
+    const p1 = run('p-1');
+    const p2 = run('p-2');
+    // Release both only after both children have started.
+    await new Promise((r) => setTimeout(r, 1500));
+    writeFileSync(goFile, 'go');
+    await Promise.all([p1, p2]);
+    const { FileCliApprovalStore } =
+      await import('../../src/server/provider/cli/approval-store.js');
+    const pending = new FileCliApprovalStore(path).load().pending;
+    expect(pending.map((r) => r.nativeCorrelation).sort()).toEqual(['p-1', 'p-2']);
+  }, 30000);
+
   it('unchanged transactions do not write; changed transactions persist', async () => {
     const { FileCliApprovalStore } =
       await import('../../src/server/provider/cli/approval-store.js');
