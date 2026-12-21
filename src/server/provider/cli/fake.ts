@@ -42,6 +42,7 @@ export class FakeCliProviderAdapter implements CliProviderAdapter {
   readonly provider: CliProviderId;
   readonly ledger = new CliApprovalLedger();
   private readonly authoritative = new Map<string, CliInvocation>();
+  private readonly seenInvocationIds = new Set<string>();
 
   constructor(
     provider: CliProviderId,
@@ -70,10 +71,13 @@ export class FakeCliProviderAdapter implements CliProviderAdapter {
 
   async start(request: CliStartRequest): Promise<CliInvocation> {
     assertLaunchable(request);
-    const existing = this.authoritative.get(request.invocationId);
-    if (existing && (existing.status === 'running' || existing.status === 'uncertain')) {
-      throw new Error(`Invocation ${request.invocationId} is already active`);
+    // Invocation IDs are single-use for the adapter lifetime: the
+    // ledger keys approvals by invocation + session, so reusing an
+    // ID would let a pending or decided entry bind to a replacement.
+    if (this.seenInvocationIds.has(request.invocationId)) {
+      throw new Error(`Invocation ${request.invocationId} was already used`);
     }
+    this.seenInvocationIds.add(request.invocationId);
     const internal: CliInvocation = {
       request: structuredClone(request),
       events: [],
@@ -109,11 +113,7 @@ export class FakeCliProviderAdapter implements CliProviderAdapter {
 
   private snapshot(invocationId: string): CliInvocation {
     const internal = this.authoritative.get(invocationId)!;
-    return {
-      ...internal,
-      request: structuredClone(internal.request),
-      events: [...internal.events],
-    };
+    return structuredClone(internal);
   }
 
   private internal(invocation: CliInvocation): CliInvocation {
