@@ -1596,7 +1596,7 @@ describe('POST /api/v1/runs/:id/review (F5-1 verified review dispatch)', () => {
         (r) =>
           r.url.includes('/chat/completions') &&
           (r.body as { messages?: { content?: string }[] } | undefined)?.messages?.[0]?.content !==
-            'probe',
+            'Call the probe_tool function now.',
       );
     expect(reviewCalls).toHaveLength(1);
     await server.close();
@@ -1694,7 +1694,7 @@ describe('POST /api/v1/runs/:id/review (F5-1 verified review dispatch)', () => {
         (r) =>
           r.url.includes('/chat/completions') &&
           (r.body as { messages?: { content?: string }[] } | undefined)?.messages?.[0]?.content !==
-            'probe',
+            'Call the probe_tool function now.',
       );
     expect(reviewCalls).toHaveLength(1);
     await server.close();
