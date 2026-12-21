@@ -47,11 +47,17 @@ export class FileCliApprovalStore {
     // BEGIN IMMEDIATE with ON CONFLICT DO NOTHING, so a delayed
     // importer never overwrites a newer committed row. The JSON file
     // is never renamed or deleted, so no claim/migration race exists.
-    // An existing SQLite database at the established path (written by
-    // an earlier revision) is opened in place. Otherwise the store
-    // lives at the sibling `<path>.db`, importing a JSON snapshot at
-    // `<path>` when present.
-    const dbPath = this.isSqliteSnapshot(this.path) ? this.path : `${this.path}.db`;
+    // The store lives at the sibling `<path>.db`. An existing SQLite
+    // database at the established path (written by an earlier
+    // revision) is used only when no sibling exists yet; when both
+    // exist, the sibling is authoritative and the in-place row is
+    // merged into it (by hostKey, never replaced or deleted).
+    const sibling = `${this.path}.db`;
+    const dbPath = this.isSqliteSnapshot(sibling)
+      ? sibling
+      : this.isSqliteSnapshot(this.path)
+        ? this.path
+        : sibling;
     const jsonSource = this.isJsonSnapshot(this.path) ? this.path : undefined;
     const db = new DatabaseSyncCtor(dbPath);
     try {
@@ -68,11 +74,66 @@ export class FileCliApprovalStore {
       if (jsonSource !== undefined) {
         this.importJsonSnapshot(db, jsonSource);
       }
+      if (dbPath !== this.path && this.isSqliteSnapshot(this.path)) {
+        this.mergeSnapshotFrom(db, this.path);
+      }
     } catch (err) {
       db.close();
       throw err;
     }
     return db;
+  }
+
+  /** Merge the approval row from another SQLite store file into this
+   *  connection, unioning pending/decided entries by hostKey. Entries
+   *  already present here take precedence; the source file is opened
+   *  read-only and left untouched. */
+  private mergeSnapshotFrom(db: DatabaseSync, sourcePath: string): void {
+    let source: DatabaseSync;
+    try {
+      source = new DatabaseSyncCtor(sourcePath, { readOnly: true });
+    } catch {
+      return;
+    }
+    try {
+      let incoming: ApprovalStoreSnapshot;
+      try {
+        const row = source.prepare('SELECT data FROM approval_snapshot WHERE id = 1').get() as
+          { data: string } | undefined;
+        if (!row) {
+          return;
+        }
+        incoming = JSON.parse(row.data) as ApprovalStoreSnapshot;
+      } catch {
+        return;
+      }
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        const current = this.readSnapshot(db);
+        const seenPending = new Set(current.pending.map((r) => r.hostKey));
+        const seenDecided = new Set(current.decided.map((r) => r.hostKey));
+        const pending = [
+          ...current.pending,
+          ...(incoming.pending ?? []).filter((r) => !seenPending.has(r.hostKey)),
+        ];
+        const decided = [
+          ...current.decided,
+          ...(incoming.decided ?? []).filter((r) => !seenDecided.has(r.hostKey)),
+        ];
+        if (
+          pending.length !== current.pending.length ||
+          decided.length !== current.decided.length
+        ) {
+          this.writeSnapshot(db, { pending, decided });
+        }
+        db.exec('COMMIT');
+      } catch (err) {
+        db.exec('ROLLBACK');
+        throw err;
+      }
+    } finally {
+      source.close();
+    }
   }
 
   /** True when the file exists and starts with the SQLite header. */
