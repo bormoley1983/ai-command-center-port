@@ -1,0 +1,63 @@
+{
+  "schemaVersion": 1,
+  "baseline": "27c88be5a8099c2ad085502ee8981dcd16b7749a",
+  "description": "Synthetic per-file base/current/candidate triples for M1-5 merge outcomes. Digests are canonical SHA-256 of the UTF-8 content; the validation test recomputes them. No real project data.",
+  "cases": [
+    {
+      "id": "clean-merge",
+      "path": "src/example.ts",
+      "base": "export const value = 1;\n",
+      "current": "export const value = 1;\n// local note\n",
+      "candidate": "export const value = 2;\n",
+      "expectedOutcome": "clean",
+      "expectedMerged": "export const value = 2;\n// local note\n",
+      "digests": {
+        "base": "5d8f65d2774e206bc9f7a7a4ad39ca2dc563b5c31e46ab57ef4874961237ce29",
+        "current": "3318cf5f76a812675afad50ab98320fa287202a2e5c31ddbc12e1f9dcc998c42",
+        "candidate": "f4918c8ac9858f83b2c0307536179d6bd283bc7c20ba34b53074721f43611f4a"
+      }
+    },
+    {
+      "id": "conflicting-both-sides",
+      "path": "src/example.ts",
+      "base": "export const value = 1;\n",
+      "current": "export const value = 10;\n",
+      "candidate": "export const value = 20;\n",
+      "expectedOutcome": "conflict",
+      "expectedMerged": null,
+      "digests": {
+        "base": "5d8f65d2774e206bc9f7a7a4ad39ca2dc563b5c31e46ab57ef4874961237ce29",
+        "current": "62fd84cab8e6d4ec27bcb260ba46089127feb34de7fc3d524ee5e1d265d7fa15",
+        "candidate": "07b0953dae8da58a31f907a4e88928e7175d49dd215c648a12a907c0b97842ee"
+      }
+    },
+    {
+      "id": "candidate-only",
+      "path": "src/example.ts",
+      "base": "export const value = 1;\n",
+      "current": "export const value = 1;\n",
+      "candidate": "export const value = 2;\n",
+      "expectedOutcome": "candidate-only",
+      "expectedMerged": "export const value = 2;\n",
+      "digests": {
+        "base": "5d8f65d2774e206bc9f7a7a4ad39ca2dc563b5c31e46ab57ef4874961237ce29",
+        "current": "5d8f65d2774e206bc9f7a7a4ad39ca2dc563b5c31e46ab57ef4874961237ce29",
+        "candidate": "f4918c8ac9858f83b2c0307536179d6bd283bc7c20ba34b53074721f43611f4a"
+      }
+    },
+    {
+      "id": "stale-base-externally-modified",
+      "path": "src/example.ts",
+      "base": "export const value = 1;\n",
+      "current": "export const value = 99;\n// external edit\n",
+      "candidate": "export const value = 2;\n",
+      "expectedOutcome": "stale-base",
+      "expectedMerged": null,
+      "digests": {
+        "base": "5d8f65d2774e206bc9f7a7a4ad39ca2dc563b5c31e46ab57ef4874961237ce29",
+        "current": "d85a232e8d82d0193b8b084181a381af192a561a0b194d45d5e9ea45e3e8dd56",
+        "candidate": "f4918c8ac9858f83b2c0307536179d6bd283bc7c20ba34b53074721f43611f4a"
+      }
+    }
+  ]
+}

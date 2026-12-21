@@ -1,0 +1,84 @@
+{
+  "schemaVersion": 1,
+  "baseline": "27c88be5a8099c2ad085502ee8981dcd16b7749a",
+  "description": "Synthetic dependency plan graphs for the M1-4 deterministic scheduler fake. Each case names its expected outcome as fixture data. No real project data.",
+  "cases": [
+    {
+      "id": "chain",
+      "kind": "valid",
+      "tasks": [
+        { "id": "a", "dependsOn": [] },
+        { "id": "b", "dependsOn": ["a"] },
+        { "id": "c", "dependsOn": ["b"] }
+      ],
+      "expected": { "startOrder": ["a", "b", "c"], "rejections": [] }
+    },
+    {
+      "id": "diamond",
+      "kind": "valid",
+      "tasks": [
+        { "id": "root", "dependsOn": [] },
+        { "id": "left", "dependsOn": ["root"] },
+        { "id": "right", "dependsOn": ["root"] },
+        { "id": "join", "dependsOn": ["left", "right"] }
+      ],
+      "expected": { "startOrder": ["root", "left", "right", "join"], "rejections": [] }
+    },
+    {
+      "id": "disjoint-pairs",
+      "kind": "valid",
+      "tasks": [
+        { "id": "a1", "dependsOn": [] },
+        { "id": "a2", "dependsOn": ["a1"] },
+        { "id": "b1", "dependsOn": [] },
+        { "id": "b2", "dependsOn": ["b1"] }
+      ],
+      "expected": { "startOrder": ["a1", "b1", "a2", "b2"], "rejections": [] }
+    },
+    {
+      "id": "cycle",
+      "kind": "invalid",
+      "tasks": [
+        { "id": "a", "dependsOn": ["c"] },
+        { "id": "b", "dependsOn": ["a"] },
+        { "id": "c", "dependsOn": ["b"] }
+      ],
+      "expected": {
+        "startOrder": [],
+        "rejections": [{ "code": "cycle_detected", "taskIds": ["a", "b", "c"] }]
+      }
+    },
+    {
+      "id": "duplicate-task-id",
+      "kind": "invalid",
+      "tasks": [
+        { "id": "a", "dependsOn": [] },
+        { "id": "a", "dependsOn": [] }
+      ],
+      "expected": {
+        "startOrder": [],
+        "rejections": [{ "code": "duplicate_task_id", "taskIds": ["a"] }]
+      }
+    },
+    {
+      "id": "missing-dependency",
+      "kind": "invalid",
+      "tasks": [{ "id": "a", "dependsOn": ["ghost"] }],
+      "expected": {
+        "startOrder": [],
+        "rejections": [{ "code": "missing_task_id", "taskIds": ["ghost"] }]
+      }
+    },
+    {
+      "id": "out-of-scope-authority",
+      "kind": "invalid",
+      "tasks": [
+        { "id": "a", "dependsOn": [], "authority": { "route": "admin", "scope": "host-wide" } }
+      ],
+      "expected": {
+        "startOrder": [],
+        "rejections": [{ "code": "authority_outside_scope", "taskIds": ["a"] }]
+      }
+    }
+  ]
+}

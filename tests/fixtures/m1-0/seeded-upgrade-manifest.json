@@ -1,0 +1,30 @@
+{
+  "schemaVersion": 1,
+  "baseline": "27c88be5a8099c2ad085502ee8981dcd16b7749a",
+  "description": "Manifest for the M1-3 seeded M0 upgrade fixture. The append-only migration chain is v1 (baseline) .. v37 at the pinned base. Two phases: (A) empty chain check from v1 to v37; (B) populated upgrade \u2014 migrate to the seedable version (projects v3, cards v4, runs v6), seed representative domain data deterministically, then upgrade transactionally to v37 and assert preservation. The seed builder lands with M1-3; this manifest pins the contract.",
+  "seed": 42,
+  "emptyChain": {
+    "fromVersion": 1,
+    "toVersion": 37
+  },
+  "populatedUpgrade": {
+    "seedAtVersion": 6,
+    "seededData": {
+      "projects": 2,
+      "cards": 5,
+      "runHistory": 3,
+      "terminalOutcomes": ["accepted", "failed"],
+      "pausedState": "paused"
+    },
+    "toVersion": 37
+  },
+  "assertions": [
+    "card order preserved after upgrade",
+    "run history preserved after upgrade",
+    "terminal outcomes preserved after upgrade",
+    "backup/restore of the upgraded database reproduces content and checksums",
+    "re-running applied migrations is a no-op (checksum recheck passes)",
+    "a conflicting checksum on recheck raises ChecksumMismatchError",
+    "paused (resumable, non-terminal) run state preserved as a separate sample"
+  ]
+}
