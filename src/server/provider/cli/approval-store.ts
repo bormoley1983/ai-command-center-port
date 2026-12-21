@@ -137,19 +137,27 @@ export class FileCliApprovalStore {
     if (third?.content !== first.content || third.dev !== first.dev || third.ino !== first.ino) {
       return undefined;
     }
-    // Serialize against a live holder's commit/release: both acquire
-    // this exclusive guard (wx creation) before touching the canonical
-    // path, so a reclaim can never interleave with a save or a release.
-    if (!this.acquireGuard(`${lockPath}.guard`, token)) {
+    // Serialize against a live holder's commit/release, then
+    // re-validate the stale record INSIDE the guard so a competing
+    // reclaimer/writer cannot swap the canonical path underneath us.
+    if (!this.acquireGuardRecoverable(`${lockPath}.guard`, token)) {
       return undefined;
     }
     try {
+      const underGuard = readRecord();
+      if (
+        underGuard?.content !== first.content ||
+        underGuard?.dev !== first.dev ||
+        underGuard?.ino !== first.ino
+      ) {
+        return undefined;
+      }
       unlinkSync(lockPath);
     } catch {
-      this.releaseGuard(`${lockPath}.guard`, token);
       return undefined;
+    } finally {
+      this.releaseGuard(`${lockPath}.guard`, token);
     }
-    this.releaseGuard(`${lockPath}.guard`, token);
     return this.claimLock(lockPath, token);
   }
 
@@ -162,6 +170,58 @@ export class FileCliApprovalStore {
     } catch {
       return false;
     }
+  }
+
+  /** Acquire the guard, recovering an abandoned one: an aged guard
+   *  whose owner pid is dead (or whose content is empty/partial from a
+   *  crash between creation and write) is removed and retried once.
+   *  Live owners' guards are never removed. */
+  private acquireGuardRecoverable(guardPath: string, token: string): boolean {
+    if (this.acquireGuard(guardPath, token)) {
+      return true;
+    }
+    let record: { content: string; ageMs: number; dev: number; ino: number } | undefined;
+    try {
+      const st = statSync(guardPath);
+      record = {
+        content: readFileSync(guardPath, 'utf-8'),
+        ageMs: Date.now() - st.mtimeMs,
+        dev: st.dev,
+        ino: st.ino,
+      };
+    } catch {
+      return false;
+    }
+    if (record.ageMs < FileCliApprovalStore.STALE_LOCK_AGE_MS) {
+      return false;
+    }
+    const ownerPid = Number(record.content.split('\n')[0]);
+    if (Number.isInteger(ownerPid) && ownerPid > 0) {
+      let dead = false;
+      try {
+        process.kill(ownerPid, 0);
+      } catch (err) {
+        dead = (err as NodeJS.ErrnoException).code === 'ESRCH';
+      }
+      if (!dead) {
+        return false;
+      }
+    }
+    // Re-verify identity immediately before removing the abandoned guard.
+    try {
+      const st = statSync(guardPath);
+      if (
+        st.dev !== record.dev ||
+        st.ino !== record.ino ||
+        readFileSync(guardPath, 'utf-8') !== record.content
+      ) {
+        return false;
+      }
+      unlinkSync(guardPath);
+    } catch {
+      return false;
+    }
+    return this.acquireGuard(guardPath, token);
   }
 
   private releaseGuard(guardPath: string, token: string): void {
@@ -180,7 +240,7 @@ export class FileCliApprovalStore {
    *  the guard) has a different inode and is left intact. */
   private releaseLock(lockPath: string, token: string, unique: string, ino: number): void {
     const guardPath = `${lockPath}.guard`;
-    if (!this.acquireGuard(guardPath, token)) {
+    if (!this.acquireGuardRecoverable(guardPath, token)) {
       // A reclaimer holds the guard and owns cleanup; drop only our
       // private name (always ours).
       try {
@@ -265,7 +325,7 @@ export class FileCliApprovalStore {
         // Commit under the exclusive guard: a stale reclaim cannot
         // unlink/replace the canonical lock while the snapshot rename
         // runs, and vice versa.
-        if (!this.acquireGuard(`${lockPath}.guard`, token)) {
+        if (!this.acquireGuardRecoverable(`${lockPath}.guard`, token)) {
           throw new Error(`Approval store ${this.path} lock ownership lost`);
         }
         try {
