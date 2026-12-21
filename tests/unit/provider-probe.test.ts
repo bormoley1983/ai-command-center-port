@@ -289,7 +289,19 @@ describe('structured-output + role-override probing (F3 review P2)', () => {
       const parsed = (raw === undefined ? {} : JSON.parse(raw)) as Record<string, unknown>;
       const wantsJson =
         (parsed.response_format as { type?: string } | undefined)?.type === 'json_object';
-      return completionFor(parsed.model, wantsJson);
+      const wantsTools = Array.isArray(parsed.tools) && parsed.tools.length > 0;
+      const response = completionFor(parsed.model, wantsJson);
+      if (!wantsTools || response.status !== 200) {
+        return response;
+      }
+      // Tool-calling requests get a real tool call, not plain text.
+      const body = (await response.clone().json()) as {
+        choices: Array<{ message: Record<string, unknown> }>;
+      };
+      body.choices[0].message.tool_calls = [
+        { id: 'call-1', type: 'function', function: { name: 'probe_tool', arguments: '{}' } },
+      ];
+      return new Response(JSON.stringify(body), { status: 200 });
     }) as unknown as typeof fetch;
   }
 
@@ -313,6 +325,101 @@ describe('structured-output + role-override probing (F3 review P2)', () => {
     expect(report.allRolesPermitted).toBe(false);
     for (const gate of report.roles) {
       expect(gate.permitted).toBe(false);
+    }
+  });
+
+  it('pins the capability-probe token budget for reasoning models', async () => {
+    // A reasoning model spends tokens on reasoning_content before any
+    // tool call or JSON content appears; at max_tokens: 1 it can never
+    // prove capability. The probes must send a generous budget, and a
+    // model that only answers within that budget must be reported
+    // supported — while a plain-text answer must still fail.
+    const seen: Record<string, number | undefined> = {};
+    const budgetFetch = (async (input: unknown, init?: unknown): Promise<Response> => {
+      const url = String(input);
+      if (url.endsWith('/v1/models')) {
+        return new Response(JSON.stringify({ data: [{ id: 'fake-local' }] }), { status: 200 });
+      }
+      const parsed = JSON.parse((init as { body?: string } | undefined)?.body ?? '{}') as Record<
+        string,
+        unknown
+      >;
+      const wantsJson =
+        (parsed.response_format as { type?: string } | undefined)?.type === 'json_object';
+      seen[wantsJson ? 'json' : 'tool'] = parsed.max_tokens as number | undefined;
+      if (wantsJson) {
+        return completion(
+          typeof parsed.max_tokens === 'number' && parsed.max_tokens >= 256
+            ? '{"ok": true}'
+            : 'I am plain text, not JSON',
+        );
+      }
+      // Tool-calling request: the fake must return a real tool call,
+      // not plain text, for the probe to report it supported.
+      return new Response(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                role: 'assistant',
+                content: null,
+                tool_calls: [
+                  {
+                    id: 'call-1',
+                    type: 'function',
+                    function: { name: 'probe_tool', arguments: '{}' },
+                  },
+                ],
+              },
+            },
+          ],
+        }),
+        { status: 200 },
+      );
+    }) as unknown as typeof fetch;
+    const report = await probeProvider(settings('https://example.invalid'), {
+      fetchImpl: budgetFetch,
+    });
+    expect(seen.json).toBe(256);
+    expect(seen.tool).toBe(256);
+    expect(checkOf(report, 'structured-output')?.status).toBe('supported');
+    expect(checkOf(report, 'tool-calling')?.status).toBe('supported');
+  });
+
+  it('does not report tool calling supported for malformed or unrelated tool calls', async () => {
+    const fetchWithToolCalls = (toolCalls: unknown): typeof fetch =>
+      (async (input: unknown): Promise<Response> => {
+        if (String(input).endsWith('/v1/models')) {
+          return new Response(JSON.stringify({ data: [{ id: 'fake-local' }] }), {
+            status: 200,
+          });
+        }
+        return new Response(
+          JSON.stringify({
+            choices: [{ message: { role: 'assistant', content: null, tool_calls: toolCalls } }],
+          }),
+          { status: 200 },
+        );
+      }) as unknown as typeof fetch;
+    for (const toolCalls of [
+      [null],
+      [{ type: 'function', function: { name: 'unrelated_tool', arguments: '{}' } }],
+      [{ type: 'function' }],
+      // Right function name, but missing call id.
+      [{ type: 'function', function: { name: 'probe_tool', arguments: '{}' } }],
+      // Right function name, but arguments are not a JSON object.
+      [
+        {
+          id: 'call-1',
+          type: 'function',
+          function: { name: 'probe_tool', arguments: 'not-json' },
+        },
+      ],
+    ]) {
+      const report = await probeProvider(settings('https://example.invalid'), {
+        fetchImpl: fetchWithToolCalls(toolCalls),
+      });
+      expect(checkOf(report, 'tool-calling')?.status).toBe('unproven');
     }
   });
 

@@ -235,8 +235,24 @@ export async function startLitellmFake(options: LitellmFakeOptions = {}): Promis
           choices: [
             {
               index: 0,
-              message: { role: 'assistant', content },
-              finish_reason: 'stop',
+              message: {
+                role: 'assistant',
+                content,
+                // A tool-calling-capable model answers a tools
+                // request with a tool call, not plain text.
+                ...(wantsTools
+                  ? {
+                      tool_calls: [
+                        {
+                          id: 'call-fake',
+                          type: 'function',
+                          function: { name: 'probe_tool', arguments: '{}' },
+                        },
+                      ],
+                    }
+                  : {}),
+              },
+              finish_reason: wantsTools ? 'tool_calls' : 'stop',
             },
           ],
           ...(usage === undefined ? {} : { usage }),

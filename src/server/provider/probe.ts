@@ -359,6 +359,45 @@ async function probeCapability(
       detail: 'completion response failed schema validation',
     };
   }
+  if (Array.isArray(payload.tools) && payload.tools.length > 0) {
+    // Request acceptance alone does not prove tool calling: the
+    // response must actually carry a tool call.
+    const message = (body as { choices: Array<{ message?: { tool_calls?: unknown } }> }).choices[0]
+      ?.message;
+    const calls = Array.isArray(message?.tool_calls) ? message.tool_calls : [];
+    const isProbeCall = (call: unknown): boolean => {
+      if (typeof call !== 'object' || call === null) {
+        return false;
+      }
+      const candidate = call as {
+        id?: unknown;
+        type?: unknown;
+        function?: { name?: unknown; arguments?: unknown };
+      };
+      if (
+        typeof candidate.id !== 'string' ||
+        candidate.id.length === 0 ||
+        candidate.type !== 'function' ||
+        candidate.function?.name !== 'probe_tool' ||
+        typeof candidate.function.arguments !== 'string'
+      ) {
+        return false;
+      }
+      try {
+        const parsed: unknown = JSON.parse(candidate.function.arguments);
+        return typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed);
+      } catch {
+        return false;
+      }
+    };
+    if (!calls.some(isProbeCall)) {
+      return {
+        id: 'tool-calling',
+        status: 'unproven',
+        detail: 'endpoint accepted the request but returned no valid probe_tool call',
+      };
+    }
+  }
   if (
     options.requireJsonContent === true &&
     !isJsonObjectString(
@@ -515,12 +554,15 @@ export async function probeProvider(
         AbortSignal.timeout(timeoutMs),
         alias,
         {
-          messages: [{ role: 'user', content: 'probe' }],
+          messages: [{ role: 'user', content: 'Call the probe_tool function now.' }],
           tools: [
             { type: 'function', function: { name: 'probe_tool', parameters: { type: 'object' } } },
           ],
-          tool_choice: 'auto',
-          max_tokens: 1,
+          tool_choice: 'required',
+          // Reasoning models spend tokens on reasoning_content before
+          // emitting any tool call; max_tokens: 1 can never prove
+          // capability. A modest budget still keeps probes cheap.
+          max_tokens: 256,
         },
         { requireJsonContent: false },
       );
@@ -530,9 +572,11 @@ export async function probeProvider(
         AbortSignal.timeout(timeoutMs),
         alias,
         {
-          messages: [{ role: 'user', content: 'probe' }],
+          messages: [{ role: 'user', content: 'Return a JSON object.' }],
           response_format: { type: 'json_object' },
-          max_tokens: 1,
+          // Reasoning models need headroom before JSON content
+          // appears; max_tokens: 1 always failed the JSON check.
+          max_tokens: 256,
         },
         { requireJsonContent: true },
       );
@@ -564,12 +608,15 @@ export async function probeProvider(
         AbortSignal.timeout(timeoutMs),
         extra,
         {
-          messages: [{ role: 'user', content: 'probe' }],
+          messages: [{ role: 'user', content: 'Call the probe_tool function now.' }],
           tools: [
             { type: 'function', function: { name: 'probe_tool', parameters: { type: 'object' } } },
           ],
-          tool_choice: 'auto',
-          max_tokens: 1,
+          tool_choice: 'required',
+          // Reasoning models spend tokens on reasoning_content before
+          // emitting any tool call; max_tokens: 1 can never prove
+          // capability. A modest budget still keeps probes cheap.
+          max_tokens: 256,
         },
         { requireJsonContent: false },
       );
@@ -579,9 +626,11 @@ export async function probeProvider(
         AbortSignal.timeout(timeoutMs),
         extra,
         {
-          messages: [{ role: 'user', content: 'probe' }],
+          messages: [{ role: 'user', content: 'Return a JSON object.' }],
           response_format: { type: 'json_object' },
-          max_tokens: 1,
+          // Reasoning models need headroom before JSON content
+          // appears; max_tokens: 1 always failed the JSON check.
+          max_tokens: 256,
         },
         { requireJsonContent: true },
       );

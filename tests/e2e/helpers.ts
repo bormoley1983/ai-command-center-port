@@ -75,6 +75,26 @@ export async function signIn(page: Page): Promise<void> {
  * dead-ends. Retry-safe: an existing option with the prefix is simply
  * selected (by label).
  */
+async function selectProjectByLabel(
+  page: Page,
+  picker: ReturnType<Page['getByTestId']>,
+  label: string,
+): Promise<void> {
+  // An in-flight stale loadProjects response can reset the selection
+  // to list[0] after selectOption; re-select until the selection is
+  // stable (selected label matches after a settle wait).
+  await expect
+    .poll(
+      async () => {
+        await picker.selectOption({ label });
+        await page.waitForTimeout(750);
+        return (await picker.locator('option:checked').textContent())?.trim();
+      },
+      { timeout: 15_000, intervals: [250] },
+    )
+    .toBe(label);
+}
+
 export async function ensureProjectWithPrefix(
   page: Page,
   prefix: string,
@@ -90,7 +110,7 @@ export async function ensureProjectWithPrefix(
       .evaluateAll((options) => options.map((option) => (option.textContent ?? '').trim()));
     const existing = labels.find((label) => label.startsWith(prefix));
     if (existing !== undefined) {
-      await picker.selectOption({ label: existing });
+      await selectProjectByLabel(page, picker, existing);
       return existing;
     }
     // No fixture with our prefix yet: register via the Add-project form.
@@ -101,6 +121,12 @@ export async function ensureProjectWithPrefix(
   await page.getByTestId('reg-path').fill(rootPath);
   await page.getByTestId('reg-alias').fill(alias);
   await page.getByTestId('register-button').click();
-  await expect(page.getByTestId('project-select')).toBeVisible({ timeout: 15_000 });
+  // Registration only adds the option; it does not reliably select it
+  // (CI: the previously selected project stayed active and subsequent
+  // card creation landed in the wrong project). Select by label and
+  // wait until it is the active selection.
+  const picker = page.getByTestId('project-select');
+  await expect(picker).toBeVisible({ timeout: 15_000 });
+  await selectProjectByLabel(page, picker, alias);
   return alias;
 }
