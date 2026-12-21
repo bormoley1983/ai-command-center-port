@@ -791,41 +791,49 @@ describe('approval-store SQLite transactions (review 5c1f0054)', () => {
     },
   );
 
-  it('honors a raw-path import marker written by an earlier revision', async () => {
-    const { FileCliApprovalStore } =
-      await import('../../src/server/provider/cli/approval-store.js');
-    const { createRequire } = await import('node:module');
-    const { DatabaseSync } = createRequire(import.meta.url)(
-      'node:sqlite',
-    ) as typeof import('node:sqlite');
-    const dir = mkdtempSync(join(tmpdir(), 'cli-sqlite-raw-marker-'));
-    const path = join(dir, 'Approvals.db');
-    // Source still holds the removed approval; the sibling was already
-    // imported and emptied by a previous revision using the raw key.
-    const { writeFileSync } = await import('node:fs');
-    writeFileSync(
-      path,
-      JSON.stringify({
-        pending: [{ ...approval, hostKey: approvalHostKey(approval) }],
-        decided: [],
-      }),
-    );
-    const sibling = new DatabaseSync(`${path}.db`);
-    sibling.exec(
-      'CREATE TABLE approval_snapshot (id INTEGER PRIMARY KEY CHECK (id = 1), data TEXT NOT NULL)',
-    );
-    sibling
-      .prepare('INSERT INTO approval_snapshot (id, data) VALUES (1, ?)')
-      .run(JSON.stringify({ pending: [], decided: [] }));
-    sibling.exec(
-      'CREATE TABLE approval_imports (source TEXT PRIMARY KEY, imported_at INTEGER NOT NULL)',
-    );
-    sibling
-      .prepare('INSERT INTO approval_imports (source, imported_at) VALUES (?, ?)')
-      .run(path, 1);
-    sibling.close();
-    expect(new FileCliApprovalStore(path).load().pending).toEqual([]);
-  });
+  it.runIf(process.platform === 'win32' || process.platform === 'darwin')(
+    'honors a raw-path import marker from an earlier revision under both spellings',
+    async () => {
+      const { FileCliApprovalStore } =
+        await import('../../src/server/provider/cli/approval-store.js');
+      const { createRequire } = await import('node:module');
+      const { DatabaseSync } = createRequire(import.meta.url)(
+        'node:sqlite',
+      ) as typeof import('node:sqlite');
+      const dir = mkdtempSync(join(tmpdir(), 'cli-sqlite-raw-marker-'));
+      const path = join(dir, 'Approvals.db');
+      // In-place SQLite source still holds the removed approval; the
+      // sibling was imported and emptied by a previous revision that
+      // recorded the raw, differently-cased spelling.
+      const source = new DatabaseSync(path);
+      source.exec(
+        'CREATE TABLE approval_snapshot (id INTEGER PRIMARY KEY CHECK (id = 1), data TEXT NOT NULL)',
+      );
+      source.prepare('INSERT INTO approval_snapshot (id, data) VALUES (1, ?)').run(
+        JSON.stringify({
+          pending: [{ ...approval, hostKey: approvalHostKey(approval) }],
+          decided: [],
+        }),
+      );
+      source.close();
+      const sibling = new DatabaseSync(`${path}.db`);
+      sibling.exec(
+        'CREATE TABLE approval_snapshot (id INTEGER PRIMARY KEY CHECK (id = 1), data TEXT NOT NULL)',
+      );
+      sibling
+        .prepare('INSERT INTO approval_snapshot (id, data) VALUES (1, ?)')
+        .run(JSON.stringify({ pending: [], decided: [] }));
+      sibling.exec(
+        'CREATE TABLE approval_imports (source TEXT PRIMARY KEY, imported_at INTEGER NOT NULL)',
+      );
+      sibling
+        .prepare('INSERT INTO approval_imports (source, imported_at) VALUES (?, ?)')
+        .run(path, 1);
+      sibling.close();
+      expect(new FileCliApprovalStore(path).load().pending).toEqual([]);
+      expect(new FileCliApprovalStore(join(dir, 'approvals.db')).load().pending).toEqual([]);
+    },
+  );
 
   it('a delayed legacy import does not overwrite a newer normal write', async () => {
     const { FileCliApprovalStore } =

@@ -131,14 +131,34 @@ export class FileCliApprovalStore {
         // merge: later opens skip the source entirely, so a
         // replacement save can durably delete entries without the
         // preserved source reintroducing them.
-        // Accept markers written by either key form: the normalized
-        // importKey and the raw caller spelling stored by earlier
-        // revisions, so an upgrade does not re-import a source.
-        if (
-          db
-            .prepare('SELECT 1 FROM approval_imports WHERE source = ? OR source = ?')
-            .get(importKey, sourcePath)
-        ) {
+        // Accept markers written under any spelling of this source:
+        // normalize each stored marker the same way as importKey and
+        // compare canonical identities, so a marker recorded through
+        // a differently-cased path by an earlier revision still
+        // blocks a re-import. Backfill the canonical key before
+        // returning so future opens hit the fast path.
+        const normalizeMarker = (stored: string): string => {
+          let key: string;
+          try {
+            key = realpathSync(stored);
+          } catch {
+            key = resolve(stored);
+          }
+          return process.platform === 'win32' || process.platform === 'darwin'
+            ? key.toLowerCase()
+            : key;
+        };
+        const existing = db.prepare('SELECT source FROM approval_imports').all() as Array<{
+          source: string;
+        }>;
+        if (existing.some((row) => normalizeMarker(row.source) === importKey)) {
+          const insertMarker = db.prepare(
+            'INSERT OR IGNORE INTO approval_imports (source, imported_at) VALUES (?, ?)',
+          );
+          insertMarker.run(importKey, Date.now());
+          if (sourcePath !== importKey) {
+            insertMarker.run(sourcePath, Date.now());
+          }
           db.exec('COMMIT');
           return;
         }
