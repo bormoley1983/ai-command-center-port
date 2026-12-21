@@ -64,6 +64,12 @@ export interface CliApprovalRequest {
   policy: string;
   action: 'read' | 'write' | 'shell' | 'tool';
   target?: string;
+  /** Extra provider tools requested beyond the read-only role — always denied. */
+  extraTools?: string[];
+  /** Provider config overrides requested — always denied for read-only roles. */
+  configOverrides?: string[];
+  /** Provider-advertised profile; a permissive claim never widens host scope. */
+  providerProfile?: string;
 }
 
 export type CliDecision =
@@ -135,16 +141,45 @@ export interface DecisionContext {
 export class CliApprovalLedger {
   private readonly pending = new Map<string, CliApprovalRequest>();
   private readonly decided = new Map<string, CliDecision>();
+  private readonly store?: import('./approval-store.js').FileCliApprovalStore;
+
+  constructor(store?: import('./approval-store.js').FileCliApprovalStore) {
+    this.store = store;
+    if (store) {
+      const snap = store.load();
+      for (const r of snap.pending) {
+        this.pending.set(r.hostKey, structuredClone(r));
+      }
+      for (const d of snap.decided) {
+        this.decided.set(d.hostKey, structuredClone(d.decision));
+      }
+    }
+  }
+
+  has(hostKey: string): boolean {
+    return this.pending.has(hostKey) || this.decided.has(hostKey);
+  }
+
+  private persist(): void {
+    this.store?.save({
+      pending: [...this.pending.values()].map((r) => structuredClone(r)),
+      decided: [...this.decided].map(([hostKey, decision]) => ({
+        hostKey,
+        decision: structuredClone(decision),
+      })),
+    });
+  }
 
   record(approval: Omit<CliApprovalRequest, 'hostKey'>): CliApprovalRequest {
     const hostKey = approvalHostKey(approval);
     const existing = this.pending.get(hostKey);
     if (existing) {
-      return Object.freeze({ ...existing });
+      return Object.freeze(structuredClone(existing));
     }
     const full: CliApprovalRequest = { ...structuredClone(approval), hostKey };
     this.pending.set(hostKey, full);
-    return Object.freeze({ ...full });
+    this.persist();
+    return Object.freeze(structuredClone(full));
   }
 
   decide(hostKey: string, context: DecisionContext): CliDecision {
@@ -162,11 +197,15 @@ export class CliApprovalLedger {
       invocation.status === 'running';
     if (!bound || approval.runRevision !== context.currentRunRevision) {
       this.decided.set(hostKey, { kind: 'stale' });
+      this.persist();
       return { kind: 'stale' };
     }
     const outOfScope =
       context.currentPolicy !== approval.policy ||
       invocation.request.profile !== 'read-only' ||
+      (approval.providerProfile !== undefined && approval.providerProfile !== 'read-only') ||
+      (approval.extraTools?.length ?? 0) > 0 ||
+      (approval.configOverrides?.length ?? 0) > 0 ||
       approval.action !== 'read' ||
       approval.target === undefined ||
       !invocation.request.allowedReads.includes(approval.target);
@@ -174,6 +213,7 @@ export class CliApprovalLedger {
       ? { kind: 'denied-out-of-scope' }
       : { kind: 'approved' };
     this.decided.set(hostKey, decision);
+    this.persist();
     return decision;
   }
 }

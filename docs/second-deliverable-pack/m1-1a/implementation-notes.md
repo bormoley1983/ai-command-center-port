@@ -45,10 +45,29 @@ adapter slices (M1-1b / M1-1c), not on M0.
   secret redaction before any normalized event is produced.
 - `src/server/provider/cli/fake.ts` — deterministic fake provider
   surface for both adapters (the M1-1a handoff contract-suite fake).
-- `tests/unit/cli-provider-contract.test.ts` — 15 tests.
+- `tests/unit/cli-provider-contract.test.ts` — 25 tests.
 
 Not delivered here (next slices): real Codex/Claude adapters,
 installed-auth smokes, durable approval persistence (the current
 ledger is in-process only), UI/API probe
 states (M1-1a.1), and the reusable contract suite over real
 envelopes.
+
+## M1-1a.2 approvals-and-scope (this slice)
+
+- `src/server/provider/cli/approval-store.ts` — `FileCliApprovalStore`:
+  pending requests and decisions are persisted synchronously via
+  sibling-temp-file + rename BEFORE any reply is returned; a new
+  ledger over the same store reloads both, so duplicate/stale inputs
+  produce one host decision across restarts.
+- `CliApprovalLedger` accepts an optional store; `decide` persists
+  stale and out-of-scope decisions too. `CliApprovalRequest` gains
+  `extraTools`, `configOverrides` and `providerProfile` — any extra
+  tool/config, a non-read-only provider profile, a non-read action
+  (write/shell/tool), an unscoped read or a policy mismatch is
+  `denied-out-of-scope` with no escalation path, even under a
+  nominally permissive provider profile.
+- `FakeCliProviderAdapter.requestApproval` requires an active
+  (running, session-matching) invocation; re-recording an already
+  persisted request is idempotent. `approvalStorePath` option wires
+  the durable store.
