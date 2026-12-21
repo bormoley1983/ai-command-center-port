@@ -3,10 +3,16 @@
  * process/provider surface for both adapters, driven by fixture
  * envelope classes. No real CLI, no authentication, no network.
  *
- * Lifecycle is explicit: start → running; finish → terminal (once);
- * cancel → stopped (idempotent, only from running); markUncertain
- * → uncertain. Decisions go through the shared CliApprovalLedger
- * bound to the active invocation.
+ * Authoritative invocation state is kept adapter-internal; callers
+ * receive snapshots. Lifecycle is explicit: start → running;
+ * finish → terminal (once); cancel → stopped (idempotent, only
+ * from running); markUncertain → uncertain. Decisions go through
+ * the shared CliApprovalLedger, recorded before replying, against
+ * trusted context — never against the request itself.
+ *
+ * Output events carry safe structured metadata only (frame counts
+ * and byte lengths); provider text never enters normalized events.
+ * Redaction is exercised separately by redactFrameStream tests.
  */
 
 import {
@@ -18,23 +24,24 @@ import {
   type CliProbeResult,
   type CliProviderAdapter,
   type CliStartRequest,
+  type DecisionContext,
+  type NormalizedEvent,
 } from './adapter.js';
 import type { CliCapabilityKey, CliProbeState, CliProfile, CliProviderId } from './capability.js';
-import { redactFrameStream } from './redaction.js';
 
 export interface FakeCliOptions {
   probeState: CliProbeState;
   binaryVersion: string;
   profile: CliProfile;
   os?: string;
-  /** Output frames emitted on start (redacted as a stream, bounded). */
+  /** Simulated provider frames (metadata only in emitted events). */
   frames?: string[];
 }
 
 export class FakeCliProviderAdapter implements CliProviderAdapter {
   readonly provider: CliProviderId;
   readonly ledger = new CliApprovalLedger();
-  private readonly invocations = new Map<string, CliInvocation>();
+  private readonly authoritative = new Map<string, CliInvocation>();
 
   constructor(
     provider: CliProviderId,
@@ -63,15 +70,15 @@ export class FakeCliProviderAdapter implements CliProviderAdapter {
 
   async start(request: CliStartRequest): Promise<CliInvocation> {
     assertLaunchable(request);
-    const invocation: CliInvocation = { request, events: [], status: 'running', cancelled: false };
-    this.invocations.set(request.invocationId, invocation);
+    const internal: CliInvocation = { request, events: [], status: 'running', cancelled: false };
+    this.authoritative.set(request.invocationId, internal);
     const push = (
-      kind: import('./adapter.js').NormalizedEvent['kind'],
+      kind: NormalizedEvent['kind'],
       nativeId: string,
       payload: Record<string, unknown>,
     ): void => {
-      invocation.events.push({
-        hostSeq: invocation.events.length + 1,
+      internal.events.push({
+        hostSeq: internal.events.length + 1,
         invocationId: request.invocationId,
         sessionId: request.sessionId,
         nativeId,
@@ -80,21 +87,40 @@ export class FakeCliProviderAdapter implements CliProviderAdapter {
       });
     };
     push('started', 'native-1', { role: request.role });
-    for (const [index, text] of redactFrameStream(this.options.frames ?? []).entries()) {
-      push('output', `native-${index + 2}`, { text });
+    (this.options.frames ?? []).forEach((text, index) => {
+      push('output', `native-${index + 2}`, { frameBytes: Buffer.byteLength(text) });
+    });
+    return this.snapshot(request.invocationId);
+  }
+
+  /** Fresh snapshot of authoritative state (for tests/operators). */
+  get(invocationId: string): CliInvocation {
+    return this.snapshot(invocationId);
+  }
+
+  private snapshot(invocationId: string): CliInvocation {
+    const internal = this.authoritative.get(invocationId)!;
+    return { ...internal, events: [...internal.events] };
+  }
+
+  private internal(invocation: CliInvocation): CliInvocation {
+    const found = this.authoritative.get(invocation.request.invocationId);
+    if (!found || found.request.sessionId !== invocation.request.sessionId) {
+      throw new Error(`Unknown invocation ${invocation.request.invocationId}`);
     }
-    return invocation;
+    return found;
   }
 
   async finish(invocation: CliInvocation): Promise<void> {
-    if (invocation.status !== 'running') {
+    const internal = this.internal(invocation);
+    if (internal.status !== 'running') {
       return;
     }
-    invocation.status = 'terminal';
-    invocation.events.push({
-      hostSeq: invocation.events.length + 1,
-      invocationId: invocation.request.invocationId,
-      sessionId: invocation.request.sessionId,
+    internal.status = 'terminal';
+    internal.events.push({
+      hostSeq: internal.events.length + 1,
+      invocationId: internal.request.invocationId,
+      sessionId: internal.request.sessionId,
       nativeId: 'native-terminal',
       kind: 'terminal',
       payload: { status: 'completed' },
@@ -102,15 +128,16 @@ export class FakeCliProviderAdapter implements CliProviderAdapter {
   }
 
   async cancel(invocation: CliInvocation): Promise<void> {
-    if (invocation.status !== 'running') {
+    const internal = this.internal(invocation);
+    if (internal.status !== 'running') {
       return; // idempotent: cancelling a stopped/terminal/uncertain invocation is a no-op
     }
-    invocation.status = 'stopped';
-    invocation.cancelled = true;
-    invocation.events.push({
-      hostSeq: invocation.events.length + 1,
-      invocationId: invocation.request.invocationId,
-      sessionId: invocation.request.sessionId,
+    internal.status = 'stopped';
+    internal.cancelled = true;
+    internal.events.push({
+      hostSeq: internal.events.length + 1,
+      invocationId: internal.request.invocationId,
+      sessionId: internal.request.sessionId,
       nativeId: 'native-cancel',
       kind: 'interrupted',
       payload: { reason: 'cancelled' },
@@ -119,21 +146,28 @@ export class FakeCliProviderAdapter implements CliProviderAdapter {
 
   /** Mark a running invocation uncertain (transport interruption, outcome unknown). */
   markUncertain(invocation: CliInvocation): void {
-    if (invocation.status === 'running') {
-      invocation.status = 'uncertain';
+    const internal = this.internal(invocation);
+    if (internal.status === 'running') {
+      internal.status = 'uncertain';
     }
   }
 
-  async respondDecision(approval: Omit<CliApprovalRequest, 'hostKey'>): Promise<CliDecision> {
-    const invocation = this.invocations.get(approval.invocationId);
-    if (!invocation) {
+  requestApproval(approval: Omit<CliApprovalRequest, 'hostKey'>): CliApprovalRequest {
+    return this.ledger.record(approval);
+  }
+
+  async respondDecision(hostKey: string, context: DecisionContext): Promise<CliDecision> {
+    // Resolve the authoritative invocation by identity; never trust
+    // the caller-supplied object for status, session or scope.
+    const claimed = context.invocation?.request;
+    const internal = claimed ? this.authoritative.get(claimed.invocationId) : undefined;
+    if (!internal || !claimed || internal.request.sessionId !== claimed.sessionId) {
       return { kind: 'denied' };
     }
-    const recorded = this.ledger.record(approval);
-    return this.ledger.decide(recorded.hostKey, {
-      invocation,
-      currentRunRevision: invocation.request.runRevision,
-      currentPolicy: approval.policy,
+    return this.ledger.decide(hostKey, {
+      invocation: internal,
+      currentRunRevision: context.currentRunRevision,
+      currentPolicy: context.currentPolicy,
     });
   }
 }

@@ -58,6 +58,8 @@ export interface CliApprovalRequest {
   hostKey: string;
   nativeCorrelation: string;
   invocationId: string;
+  /** Session binding: decisions must match the invocation's session. */
+  sessionId: string;
   runRevision: string;
   policy: string;
   action: 'read' | 'write' | 'shell' | 'tool';
@@ -87,7 +89,10 @@ export interface CliProviderAdapter {
   start(request: CliStartRequest): Promise<CliInvocation>;
   finish(invocation: CliInvocation): Promise<void>;
   cancel(invocation: CliInvocation): Promise<void>;
-  respondDecision(approval: Omit<CliApprovalRequest, 'hostKey'>): Promise<CliDecision>;
+  /** Record a provider approval request BEFORE any reply. */
+  requestApproval(approval: Omit<CliApprovalRequest, 'hostKey'>): CliApprovalRequest;
+  /** Decide a previously recorded request against trusted context. */
+  respondDecision(hostKey: string, context: DecisionContext): Promise<CliDecision>;
 }
 
 /**
@@ -108,8 +113,9 @@ export function approvalHostKey(approval: Omit<CliApprovalRequest, 'hostKey'>): 
 }
 
 export interface DecisionContext {
-  /** The invocation the decision claims to belong to (authoritative). */
+  /** Authoritative invocation state (adapter-internal, not a caller copy). */
   invocation: CliInvocation;
+  /** Trusted current revision/policy — never taken from the request. */
   currentRunRevision: string;
   currentPolicy: string;
 }
@@ -147,7 +153,7 @@ export class CliApprovalLedger {
     const { invocation } = context;
     const bound =
       invocation.request.invocationId === approval.invocationId &&
-      invocation.request.sessionId === context.invocation.request.sessionId &&
+      invocation.request.sessionId === approval.sessionId &&
       invocation.status === 'running';
     if (!bound || approval.runRevision !== context.currentRunRevision) {
       this.decided.set(hostKey, { kind: 'stale' });
@@ -157,7 +163,8 @@ export class CliApprovalLedger {
       context.currentPolicy !== approval.policy ||
       invocation.request.profile !== 'read-only' ||
       approval.action !== 'read' ||
-      (approval.target !== undefined && !invocation.request.allowedReads.includes(approval.target));
+      approval.target === undefined ||
+      !invocation.request.allowedReads.includes(approval.target);
     const decision: CliDecision = outOfScope
       ? { kind: 'denied-out-of-scope' }
       : { kind: 'approved' };

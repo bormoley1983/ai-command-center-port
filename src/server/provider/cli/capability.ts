@@ -11,7 +11,8 @@
  * only 'ready-read-only' permits read-only roles.
  */
 
-import { stat } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { readFile, stat } from 'node:fs/promises';
 
 export const CLI_PROVIDER_IDS = ['codex', 'claude'] as const;
 export type CliProviderId = (typeof CLI_PROVIDER_IDS)[number];
@@ -38,9 +39,10 @@ export type CliProfile = (typeof CLI_PROFILES)[number];
 export interface CliCapabilityKey {
   provider: CliProviderId;
   /**
-   * Verified file identity: `path@sizeBytes@mtimeMs`. Replacing the
-   * binary at the same path changes size or mtime and therefore the
-   * identity — a path alone is not identity.
+   * Verified file identity: `path@sizeBytes@sha256(content)`.
+   * Replacing the binary at the same path changes the content hash
+   * even when size and mtime are preserved — a path alone is not
+   * identity.
    */
   binaryIdentity: string;
   binaryVersion: string;
@@ -62,7 +64,13 @@ export function capabilityKeyHash(key: CliCapabilityKey): string {
 
 export async function binaryIdentityFor(path: string): Promise<string> {
   const info = await stat(path);
-  return `${path}@${info.size}@${info.mtimeMs}`;
+  if (!info.isFile()) {
+    throw new Error(`Not a regular file: ${path}`);
+  }
+  const contentHash = createHash('sha256')
+    .update(await readFile(path))
+    .digest('hex');
+  return `${path}@${info.size}@${contentHash}`;
 }
 
 /**
