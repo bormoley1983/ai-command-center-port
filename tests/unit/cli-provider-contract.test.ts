@@ -744,3 +744,19 @@ describe('approval-store lock ownership (review 01147fd8)', () => {
     expect(ok.result).toBe(0);
   });
 });
+
+it('failed-acquisition cleanup leaves a replacement lock intact (afterOwnershipReadback)', async () => {
+  const { FileCliApprovalStore } = await import('../../src/server/provider/cli/approval-store.js');
+  const { writeFileSync, readFileSync } = await import('node:fs');
+  const dir = mkdtempSync(join(tmpdir(), 'cli-lock-catch-'));
+  const path = join(dir, 'a.json');
+  const store = new FileCliApprovalStore(path);
+  expect(() =>
+    store.withTransaction(() => [0, false] as const, {
+      afterOwnershipReadback: (lockPath) => {
+        writeFileSync(lockPath, 'contender\n1');
+      },
+    }),
+  ).toThrow(/ownership lost/);
+  expect(readFileSync(`${path}.lock`, 'utf-8')).toBe('contender\n1');
+});
