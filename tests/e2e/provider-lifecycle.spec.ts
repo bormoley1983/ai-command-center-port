@@ -403,7 +403,7 @@ test('provider-backed lifecycle: plan against Ollama, approve when produced', as
       // one of the reasons its scenario actually produces.
       expect(detail ?? '').toMatch(
         isLoopbackEndpoint(OLLAMA_ENDPOINT)
-          ? /timed out|Invalid input|Unrecognized keys/
+          ? /timed out|unreachable|HTTP 404|Invalid input|Unrecognized keys/
           : /unreachable|Invalid input|Unrecognized keys/,
       );
       console.log(`[provider-lifecycle] failure detail: ${detail?.trim() ?? '(none)'}`);

@@ -68,10 +68,15 @@ coverage. Harness improvements this attempt: retry planning once on
 schema-invalid plans and once on plans with no file-changing steps
 (fresh run each time, fail-closed assertions unchanged).
 
-## M0-11 — offline candidate (unchanged)
+## M0-11 — offline candidate (not re-driven this attempt)
 
-Pre-warmed `ornith-1.5:9b`, loopback-only: `1 passed (42.2s)`
-fail-closed timeout. OPEN pending operator attestation.
+The previously recorded candidate evidence stands from attempts
+7–11 (pre-warmed `ornith-1.5:9b`, loopback-only, `1 passed
+(42.2s)`, fail-closed timeout). This attempt could not re-drive
+it: the Ollama instance now running on this machine has an empty
+model store (`/api/tags` → `[]`), so `ornith-1.5:9b` returns HTTP
+404 and the run fails closed on that. Re-driving requires
+reinstalling the model. OPEN pending operator attestation.
 
 ## Unchanged
 
