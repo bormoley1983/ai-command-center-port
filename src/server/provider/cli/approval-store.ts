@@ -131,7 +131,14 @@ export class FileCliApprovalStore {
         // merge: later opens skip the source entirely, so a
         // replacement save can durably delete entries without the
         // preserved source reintroducing them.
-        if (db.prepare('SELECT 1 FROM approval_imports WHERE source = ?').get(importKey)) {
+        // Accept markers written by either key form: the normalized
+        // importKey and the raw caller spelling stored by earlier
+        // revisions, so an upgrade does not re-import a source.
+        if (
+          db
+            .prepare('SELECT 1 FROM approval_imports WHERE source = ? OR source = ?')
+            .get(importKey, sourcePath)
+        ) {
           db.exec('COMMIT');
           return;
         }
@@ -152,9 +159,13 @@ export class FileCliApprovalStore {
         ) {
           this.writeSnapshot(db, { pending, decided });
         }
-        db.prepare(
+        const insertMarker = db.prepare(
           'INSERT OR IGNORE INTO approval_imports (source, imported_at) VALUES (?, ?)',
-        ).run(importKey, Date.now());
+        );
+        insertMarker.run(importKey, Date.now());
+        if (sourcePath !== importKey) {
+          insertMarker.run(sourcePath, Date.now());
+        }
         db.exec('COMMIT');
       } catch (err) {
         db.exec('ROLLBACK');
