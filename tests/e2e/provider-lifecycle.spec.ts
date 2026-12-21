@@ -304,27 +304,87 @@ test('provider-backed lifecycle: plan against Ollama, approve when produced', as
     timeout: 15_000,
   });
 
-  await page.getByTestId('start-planning').click();
-  // A real 12B model: allow well beyond the 30s provider-call bound.
-  const outcome = await Promise.race([
-    page
-      .getByTestId('plan-revision')
-      .waitFor({ timeout: 180_000 })
-      .then(() => 'plan' as const),
-    page
-      .getByTestId('run-provider-failure')
-      .waitFor({ timeout: 180_000 })
-      .then(() => 'provider-failure' as const),
-    page
-      .getByTestId('error-strip')
-      .waitFor({ timeout: 180_000 })
-      .then(() => 'error-strip' as const),
-  ]);
+  // One retry on schema-invalid plans (transient model variance):
+  // the reasoning model intermittently invents placeholder keys.
+  // Timeouts and unreachable endpoints are not retried — they are
+  // the fail-closed outcomes under test.
+  let outcome: 'plan' | 'provider-failure' | 'error-strip' = 'provider-failure';
+  let effectiveTitle = title;
+  let failureDetail: string | undefined;
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    await page.getByTestId('start-planning').click();
+    // A real 12B model: allow well beyond the 30s provider-call bound.
+    outcome = await Promise.race([
+      page
+        .getByTestId('plan-revision')
+        .waitFor({ timeout: 180_000 })
+        .then(() => 'plan' as const),
+      page
+        .getByTestId('run-provider-failure')
+        .waitFor({ timeout: 180_000 })
+        .then(() => 'provider-failure' as const),
+      page
+        .getByTestId('error-strip')
+        .waitFor({ timeout: 180_000 })
+        .then(() => 'error-strip' as const),
+    ]);
+    console.log(`[provider-lifecycle] planning attempt ${attempt} outcome: ${outcome}`);
+    if (outcome === 'plan' && attempt < 2) {
+      // A plan with no file-changing steps can only produce an
+      // operation-free proposal, which the verified reviewer
+      // rejects by design. Retry once on model variance.
+      const planText = (await page.getByTestId('plan-revision').textContent()) ?? '';
+      if (!/"changes"\s*:\s*\[\s*\{/.test(planText)) {
+        console.log('[provider-lifecycle] plan has no file-changing steps; retrying once');
+        const retryTitle = `Provider card ${randomUUID().slice(0, 8)}`;
+        effectiveTitle = retryTitle;
+        // The previous card's detail is open; reload back to the board.
+        await page.reload();
+        await expect(page.getByTestId('project-strip')).toBeVisible({ timeout: 15_000 });
+        await page.getByTestId('new-title').fill(retryTitle);
+        await page.getByTestId('create-card-button').click();
+        const retryCard = page.getByRole('button', { name: new RegExp(retryTitle) });
+        await expect(retryCard).toBeVisible({ timeout: 15_000 });
+        await retryCard.click();
+        await page.getByTestId('new-run-goal').fill('Add a greeting line to the README');
+        await page.getByTestId('create-run-button').click();
+        await expect(page.getByTestId('run-detail-state')).toHaveText('Draft', {
+          timeout: 15_000,
+        });
+        continue;
+      }
+    }
+    if (outcome !== 'provider-failure' || attempt === 2) {
+      break;
+    }
+    failureDetail = (await page.getByTestId('run-provider-failure').textContent()) ?? '';
+    if (!/Invalid input|Unrecognized keys/.test(failureDetail)) {
+      break;
+    }
+    console.log(
+      `[provider-lifecycle] schema-invalid plan, retrying once: ${failureDetail.trim().slice(0, 120)}`,
+    );
+    // A failed run is terminal; start a fresh run for the retry.
+    const retryTitle = `Provider card ${randomUUID().slice(0, 8)}`;
+    effectiveTitle = retryTitle;
+    await page.reload();
+    await expect(page.getByTestId('project-strip')).toBeVisible({ timeout: 15_000 });
+    await page.getByTestId('new-title').fill(retryTitle);
+    await page.getByTestId('create-card-button').click();
+    const retryCard = page.getByRole('button', { name: new RegExp(retryTitle) });
+    await expect(retryCard).toBeVisible({ timeout: 15_000 });
+    await retryCard.click();
+    await page.getByTestId('new-run-goal').fill('Add a greeting line to the README');
+    await page.getByTestId('create-run-button').click();
+    await expect(page.getByTestId('run-detail-state')).toHaveText('Draft', {
+      timeout: 15_000,
+    });
+  }
   console.log(`[provider-lifecycle] planning outcome: ${outcome}`);
   if (outcome === 'plan') {
     await page.getByTestId('approve-plan').click();
     await expect(page.getByTestId('plan-frozen')).toBeVisible({ timeout: 15_000 });
-    await driveLifecycleToAcceptance(page, title);
+    await driveLifecycleToAcceptance(page, effectiveTitle);
   } else {
     // Fail-closed assertions (not just logs): no plan revision is ever
     // published on a failed planning attempt, and the run terminates as

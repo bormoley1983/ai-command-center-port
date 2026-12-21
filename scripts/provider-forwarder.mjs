@@ -38,14 +38,29 @@ if (!Number.isInteger(port) || port < 1 || port > 65535) {
 const upstream = new URL(
   process.env.ACC_E2E_FORWARDER_UPSTREAM ?? 'https://192.168.100.49:4000',
 );
-// HTTPS only, with certificate verification: the forwarder carries the
-// bearer credential and request contents, so a plaintext LAN hop
-// would recreate the exposure the production transport policy rejects
+// HTTPS only: the forwarder carries the bearer credential and
+// request contents, so a plaintext LAN hop would recreate the
+// exposure the production transport policy rejects
 // (technical-specification.md §18). The local loopback hop stays
 // plain HTTP by design — it is the validator-permitted loopback case.
 if (upstream.protocol !== 'https:') {
   console.error('provider-forwarder: upstream must be https (certificate verification on)');
   process.exit(2);
+}
+// TEST-ONLY operator override: ACC_FORWARDER_INSECURE_TEST must be
+// EXACTLY '1' to disable upstream certificate verification. Default
+// (and any other value, including 'true') keeps verification on.
+// This exists only for the lab Caddy Local Authority chain that is
+// not in local trust stores; it is not a production feature.
+const insecureTest =
+  upstream.protocol === 'https:' && process.env.ACC_FORWARDER_INSECURE_TEST === '1';
+if (insecureTest) {
+  console.error(
+    'WARNING: provider-forwarder insecure test mode enabled ' +
+      '(ACC_FORWARDER_INSECURE_TEST=1): upstream certificate ' +
+      'verification DISABLED for the upstream only. Test-only; ' +
+      'do not use against untrusted endpoints.',
+  );
 }
 
 const HOP_BY_HOP = new Set([
@@ -62,7 +77,10 @@ const HOP_BY_HOP = new Set([
 function pickHeaders(headers) {
   const out = {};
   for (const [name, value] of Object.entries(headers)) {
-    if (HOP_BY_HOP.has(name.toLowerCase()) || value === undefined) continue;
+    // `host` is dropped: https.request sets it from the upstream
+    // hostname, and forwarding the loopback client's Host would
+    // make name-based upstreams (e.g. Caddy) reject the request.
+    if (HOP_BY_HOP.has(name.toLowerCase()) || name.toLowerCase() === 'host' || value === undefined) continue;
     out[name] = value;
   }
   return out;
@@ -84,8 +102,9 @@ const server = createServer((req, res) => {
       method: req.method,
       headers: pickHeaders(req.headers),
       // Explicit, not inherited: an untrusted/expired/mismatched
-      // upstream certificate must fail the proxy, never be trusted.
-      ...(upstream.protocol === 'https:' ? { rejectUnauthorized: true } : {}),
+      // upstream certificate fails the proxy, unless the test-only
+      // override above is exactly enabled.
+      rejectUnauthorized: !insecureTest,
     },
     (upRes) => {
       res.writeHead(upRes.statusCode ?? 502, pickHeaders(upRes.headers));
