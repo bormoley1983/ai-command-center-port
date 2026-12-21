@@ -96,6 +96,17 @@ describe('capability keys and evidence invalidation', () => {
     expect(after).toContain('@');
   });
 
+  it('content replacement with unchanged size and mtime still changes identity', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'cli-id-same-meta-'));
+    const path = join(dir, 'fake-cli');
+    writeFileSync(path, 'AAAA');
+    utimesSync(path, new Date(1700000000000), new Date(1700000000000));
+    const before = await binaryIdentityFor(path);
+    writeFileSync(path, 'BBBB'); // same size, then restore identical mtime
+    utimesSync(path, new Date(1700000000000), new Date(1700000000000));
+    expect(await binaryIdentityFor(path)).not.toBe(before);
+  });
+
   it('version pins gate compatibility', () => {
     expect(isCompatibleVersion('codex', '1.2.3', { codex: ['1.2.3'], claude: ['2.0.0'] })).toBe(
       true,
@@ -157,36 +168,38 @@ describe('fake adapter lifecycle', () => {
       invocation.events.every((e) => e.invocationId === 'inv-1' && e.sessionId === 'sess-1'),
     ).toBe(true);
     const output = invocation.events.filter((e) => e.kind === 'output');
+    // Metadata only: no provider text ever enters normalized events.
+    expect(output).toHaveLength(2);
+    expect(output.every((e) => 'text' in e.payload === false)).toBe(true);
+    expect(output.map((e) => e.payload.frameBytes)).toEqual([25, 18]);
     expect(JSON.stringify(output)).not.toContain('secret-value');
     expect(JSON.stringify(output)).not.toContain('abc.def.ghi');
-    expect(output[0]!.payload.text).toContain('[REDACTED]');
-    expect(output[1]!.payload.text).toContain('[REDACTED]');
   });
 
   it('finish emits one terminal event; cancel from running stops idempotently', async () => {
     const adapter = fake();
-    const finished = await adapter.start(startRequest({ invocationId: 'inv-f' }));
-    await adapter.finish(finished);
-    await adapter.finish(finished);
-    expect(finished.status).toBe('terminal');
-    expect(finished.events.filter((e) => e.kind === 'terminal')).toHaveLength(1);
-    await adapter.cancel(finished); // no-op after terminal
-    expect(finished.status).toBe('terminal');
+    const started = await adapter.start(startRequest({ invocationId: 'inv-f' }));
+    await adapter.finish(started);
+    await adapter.finish(started);
+    expect(adapter.get('inv-f').status).toBe('terminal');
+    expect(adapter.get('inv-f').events.filter((e) => e.kind === 'terminal')).toHaveLength(1);
+    await adapter.cancel(started); // no-op after terminal
+    expect(adapter.get('inv-f').status).toBe('terminal');
 
     const cancelled = await adapter.start(startRequest({ invocationId: 'inv-c' }));
     await adapter.cancel(cancelled);
     await adapter.cancel(cancelled);
-    expect(cancelled.status).toBe('stopped');
-    expect(cancelled.events.filter((e) => e.kind === 'interrupted')).toHaveLength(1);
+    expect(adapter.get('inv-c').status).toBe('stopped');
+    expect(adapter.get('inv-c').events.filter((e) => e.kind === 'interrupted')).toHaveLength(1);
   });
 
   it('uncertain is distinct from stopped and terminal', async () => {
     const adapter = fake();
     const invocation = await adapter.start(startRequest());
     adapter.markUncertain(invocation);
-    expect(invocation.status).toBe('uncertain');
+    expect(adapter.get('inv-1').status).toBe('uncertain');
     await adapter.cancel(invocation); // uncertain children are reconciled, not silently stopped
-    expect(invocation.status).toBe('uncertain');
+    expect(adapter.get('inv-1').status).toBe('uncertain');
   });
 
   it('local-only tasks and non-read-only profiles fail closed before launch', async () => {
@@ -215,50 +228,96 @@ describe('approval ledger (shared by adapters)', () => {
   const approval = {
     nativeCorrelation: 'n-1',
     invocationId: 'inv-1',
+    sessionId: 'sess-1',
     runRevision: 'rev-1',
     policy: 'read-only',
     action: 'read' as const,
     target: 'src/read.ts',
   };
+  const trusted = (adapter: FakeCliProviderAdapter) => ({
+    invocation: adapter.get('inv-1'),
+    currentRunRevision: 'rev-1',
+    currentPolicy: 'read-only',
+  });
 
   it('duplicate input yields one host decision, bound to an active invocation', async () => {
     const adapter = fake();
     await adapter.start(startRequest());
-    expect(await adapter.respondDecision(approval)).toEqual({ kind: 'approved' });
-    expect(await adapter.respondDecision(approval)).toEqual({ kind: 'duplicate' });
+    const recorded = adapter.requestApproval(approval);
+    expect(await adapter.respondDecision(recorded.hostKey, trusted(adapter))).toEqual({
+      kind: 'approved',
+    });
+    expect(await adapter.respondDecision(recorded.hostKey, trusted(adapter))).toEqual({
+      kind: 'duplicate',
+    });
   });
 
-  it('unrecorded invocation, stale revision and out-of-scope reads are refused', async () => {
+  it('unrecorded, stale-revision, wrong-session and out-of-scope requests are refused', async () => {
     const adapter = fake();
-    expect(await adapter.respondDecision(approval)).toEqual({ kind: 'denied' }); // no active invocation
+    // No active invocation and nothing recorded: denied.
+    expect(
+      await adapter.respondDecision('unrecorded', {
+        invocation: startRequest() as never,
+        currentRunRevision: 'rev-1',
+        currentPolicy: 'read-only',
+      }),
+    ).toEqual({ kind: 'denied' });
     await adapter.start(startRequest());
-    expect(await adapter.respondDecision({ ...approval, runRevision: 'rev-old' })).toEqual({
-      kind: 'stale',
-    });
     expect(
-      await adapter.respondDecision({
-        ...approval,
-        nativeCorrelation: 'n-2',
-        target: 'src/write.ts',
-      }),
-    ).toEqual({
-      kind: 'denied-out-of-scope',
-    });
+      await adapter.respondDecision(
+        adapter.requestApproval({ ...approval, runRevision: 'rev-old' }).hostKey,
+        trusted(adapter),
+      ),
+    ).toEqual({ kind: 'stale' });
     expect(
-      await adapter.respondDecision({
-        ...approval,
-        nativeCorrelation: 'n-3',
-        action: 'write',
-        target: 'src/read.ts',
-      }),
-    ).toEqual({
-      kind: 'denied-out-of-scope',
-    });
+      await adapter.respondDecision(
+        adapter.requestApproval({
+          ...approval,
+          nativeCorrelation: 'n-wrong-session',
+          sessionId: 'sess-other',
+        }).hostKey,
+        trusted(adapter),
+      ),
+    ).toEqual({ kind: 'stale' });
+    expect(
+      await adapter.respondDecision(
+        adapter.requestApproval({ ...approval, nativeCorrelation: 'n-2', target: 'src/write.ts' })
+          .hostKey,
+        trusted(adapter),
+      ),
+    ).toEqual({ kind: 'denied-out-of-scope' });
+    expect(
+      await adapter.respondDecision(
+        adapter.requestApproval({
+          ...approval,
+          nativeCorrelation: 'n-3',
+          action: 'write',
+          target: 'src/read.ts',
+        }).hostKey,
+        trusted(adapter),
+      ),
+    ).toEqual({ kind: 'denied-out-of-scope' });
+    expect(
+      await adapter.respondDecision(
+        adapter.requestApproval({ ...approval, nativeCorrelation: 'n-4', target: undefined })
+          .hostKey,
+        trusted(adapter),
+      ),
+    ).toEqual({ kind: 'denied-out-of-scope' });
+    // Trusted context is authoritative: a lying request policy cannot pass.
+    expect(
+      await adapter.respondDecision(
+        adapter.requestApproval({ ...approval, nativeCorrelation: 'n-5', policy: 'permissive' })
+          .hostKey,
+        trusted(adapter),
+      ),
+    ).toEqual({ kind: 'denied-out-of-scope' });
   });
 
   it('standalone ledger enforces binding and policy', async () => {
     const ledger = new CliApprovalLedger();
-    const invocation = await fake().start(startRequest());
+    const adapter = fake();
+    const invocation = await adapter.start(startRequest());
     const recorded = ledger.record(approval);
     expect(
       ledger.decide(recorded.hostKey, {
