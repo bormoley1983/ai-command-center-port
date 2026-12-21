@@ -207,17 +207,27 @@ export class FileCliApprovalStore {
         return false;
       }
     }
-    // Re-verify identity immediately before removing the abandoned guard.
+    // Move the guard aside and verify the moved inode/content before
+    // deleting it: a concurrent recoverer that already replaced the
+    // guard leaves a different inode in the trash, which is restored
+    // (rename fails if a live guard now occupies the path).
+    const trash = `${guardPath}.reclaim-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}`;
     try {
-      const st = statSync(guardPath);
+      renameSync(guardPath, trash);
+      const moved = statSync(trash);
       if (
-        st.dev !== record.dev ||
-        st.ino !== record.ino ||
-        readFileSync(guardPath, 'utf-8') !== record.content
+        moved.dev !== record.dev ||
+        moved.ino !== record.ino ||
+        readFileSync(trash, 'utf-8') !== record.content
       ) {
+        try {
+          renameSync(trash, guardPath);
+        } catch {
+          /* occupied or gone: leave trash orphaned */
+        }
         return false;
       }
-      unlinkSync(guardPath);
+      unlinkSync(trash);
     } catch {
       return false;
     }
@@ -241,12 +251,22 @@ export class FileCliApprovalStore {
   private releaseLock(lockPath: string, token: string, unique: string, ino: number): void {
     const guardPath = `${lockPath}.guard`;
     if (!this.acquireGuardRecoverable(guardPath, token)) {
-      // A reclaimer holds the guard and owns cleanup; drop only our
-      // private name (always ours).
+      // Guard unavailable (e.g. an unaged orphan): never strand a
+      // canonical claim naming this live process. Fall back to the
+      // inode+token identity check for the canonical path; a
+      // replacement has a different inode and is left intact.
       try {
         unlinkSync(unique);
       } catch {
         /* already gone */
+      }
+      try {
+        const st = statSync(lockPath);
+        if (st.ino === ino && readFileSync(lockPath, 'utf-8') === token) {
+          unlinkSync(lockPath);
+        }
+      } catch {
+        /* foreign, replaced or gone */
       }
       return;
     }
