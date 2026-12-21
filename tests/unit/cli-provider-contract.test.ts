@@ -689,10 +689,38 @@ describe('approval-store SQLite transactions (review 5c1f0054)', () => {
     expect(store.load().pending).toHaveLength(1);
   });
 
+  it('a delayed legacy import does not overwrite a newer normal write', async () => {
+    const { FileCliApprovalStore } =
+      await import('../../src/server/provider/cli/approval-store.js');
+    const { writeFileSync } = await import('node:fs');
+    const dir = mkdtempSync(join(tmpdir(), 'cli-sqlite-delayed-import-'));
+    const path = join(dir, 'a.db');
+    // Create the database and write newer state first.
+    const store = new FileCliApprovalStore(path);
+    store.withTransaction((snap) => {
+      snap.pending.push({
+        ...approval,
+        hostKey: approvalHostKey(approval),
+        nativeCorrelation: 'newer',
+      });
+      return [true, true] as const;
+    });
+    // A delayed opener's legacy backup appears after the write.
+    writeFileSync(
+      `${path}.legacy.999-1`,
+      JSON.stringify({
+        pending: [{ ...approval, hostKey: approvalHostKey(approval), nativeCorrelation: 'stale' }],
+        decided: [],
+      }),
+    );
+    const snap = new FileCliApprovalStore(path).load();
+    expect(snap.pending.map((r) => r.nativeCorrelation)).toEqual(['newer']);
+  });
+
   it('two processes racing on one store both persist their records', async () => {
     const { execFile } = await import('node:child_process');
     const { promisify } = await import('node:util');
-    const { writeFileSync } = await import('node:fs');
+    const { writeFileSync, existsSync } = await import('node:fs');
     const { pathToFileURL } = await import('node:url');
     const dir = mkdtempSync(join(tmpdir(), 'cli-sqlite-twoprocess-'));
     const path = join(dir, 'a.db');
@@ -702,19 +730,32 @@ describe('approval-store SQLite transactions (review 5c1f0054)', () => {
       child,
       [
         `import { FileCliApprovalStore } from ${JSON.stringify(pathToFileURL(join(process.cwd(), 'src/server/provider/cli/approval-store.ts')).href)};`,
-        `import { existsSync } from 'node:fs';`,
+        `import { existsSync, writeFileSync } from 'node:fs';`,
         `const store = new FileCliApprovalStore(${JSON.stringify(path)});`,
+        `writeFileSync(${JSON.stringify(dir)} + '/ready-' + process.argv[2], 'ready');`,
         `while (!existsSync(${JSON.stringify(goFile)})) { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25); }`,
         `store.withTransaction((snap) => { snap.pending.push({ hostKey: 'k-' + process.argv[2], nativeCorrelation: process.argv[2], invocationId: 'inv-1', sessionId: 'sess-1', runRevision: 'rev-1', policy: 'read-only', action: 'read', target: 'src/read.ts' }); return [true, true] as const; });`,
       ].join('\n'),
     );
     const exec = promisify(execFile);
     const run = (id: string): Promise<unknown> =>
-      exec(process.execPath, ['--import', 'tsx', child, id], { cwd: process.cwd() });
+      exec(process.execPath, ['--import', 'tsx', child, id], {
+        cwd: process.cwd(),
+        timeout: 20000,
+      });
     const p1 = run('p-1');
     const p2 = run('p-2');
-    // Release both only after both children have started.
-    await new Promise((r) => setTimeout(r, 1500));
+    // Attach handlers immediately so startup failures surface once.
+    p1.catch(() => undefined);
+    p2.catch(() => undefined);
+    // Release only once both children signal readiness (bounded).
+    const deadline = Date.now() + 15000;
+    while (!existsSync(join(dir, 'ready-p-1')) || !existsSync(join(dir, 'ready-p-2'))) {
+      if (Date.now() > deadline) {
+        throw new Error('child processes did not become ready');
+      }
+      await new Promise((r) => setTimeout(r, 50));
+    }
     writeFileSync(goFile, 'go');
     await Promise.all([p1, p2]);
     const { FileCliApprovalStore } =
