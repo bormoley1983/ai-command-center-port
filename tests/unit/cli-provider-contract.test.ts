@@ -745,16 +745,28 @@ describe('approval-store SQLite transactions (review 5c1f0054)', () => {
       });
     const p1 = run('p-1');
     const p2 = run('p-2');
-    // Attach handlers immediately so startup failures surface once.
-    p1.catch(() => undefined);
-    p2.catch(() => undefined);
+    // Record failures immediately so startup errors surface promptly
+    // rather than being masked by the readiness timeout.
+    let failure: unknown;
+    p1.catch((err: unknown) => {
+      failure ??= err;
+    });
+    p2.catch((err: unknown) => {
+      failure ??= err;
+    });
     // Release only once both children signal readiness (bounded).
     const deadline = Date.now() + 15000;
     while (!existsSync(join(dir, 'ready-p-1')) || !existsSync(join(dir, 'ready-p-2'))) {
+      if (failure) {
+        throw failure;
+      }
       if (Date.now() > deadline) {
         throw new Error('child processes did not become ready');
       }
       await new Promise((r) => setTimeout(r, 50));
+    }
+    if (failure) {
+      throw failure;
     }
     writeFileSync(goFile, 'go');
     await Promise.all([p1, p2]);
