@@ -751,6 +751,46 @@ describe('approval-store SQLite transactions (review 5c1f0054)', () => {
     expect(new FileCliApprovalStore(path).load().pending).toEqual([]);
   });
 
+  it.runIf(process.platform === 'win32' || process.platform === 'darwin')(
+    'replacement save stays deleted when reopened through an equivalent path spelling',
+    async () => {
+      const { FileCliApprovalStore } =
+        await import('../../src/server/provider/cli/approval-store.js');
+      const { createRequire } = await import('node:module');
+      const { DatabaseSync } = createRequire(import.meta.url)(
+        'node:sqlite',
+      ) as typeof import('node:sqlite');
+      const dir = mkdtempSync(join(tmpdir(), 'cli-sqlite-dual-case-'));
+      const path = join(dir, 'Approvals.db');
+      const writeRow = (file: string, correlation: string): void => {
+        const entry = { ...approval, nativeCorrelation: correlation };
+        const raw = new DatabaseSync(file);
+        raw.exec(
+          'CREATE TABLE IF NOT EXISTS approval_snapshot (id INTEGER PRIMARY KEY CHECK (id = 1), data TEXT NOT NULL)',
+        );
+        raw.prepare('INSERT OR REPLACE INTO approval_snapshot (id, data) VALUES (1, ?)').run(
+          JSON.stringify({
+            pending: [{ ...entry, hostKey: approvalHostKey(entry) }],
+            decided: [],
+          }),
+        );
+        raw.close();
+      };
+      writeRow(path, 'old');
+      writeRow(`${path}.db`, 'newer');
+      const store = new FileCliApprovalStore(path);
+      expect(
+        store
+          .load()
+          .pending.map((r) => r.nativeCorrelation)
+          .sort(),
+      ).toEqual(['newer', 'old']);
+      store.save({ pending: [], decided: [] });
+      // Same files, differently-cased spelling: must not re-import.
+      expect(new FileCliApprovalStore(join(dir, 'approvals.db')).load().pending).toEqual([]);
+    },
+  );
+
   it('a delayed legacy import does not overwrite a newer normal write', async () => {
     const { FileCliApprovalStore } =
       await import('../../src/server/provider/cli/approval-store.js');

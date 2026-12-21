@@ -1,6 +1,6 @@
 import { createRequire } from 'node:module';
-import { mkdirSync, readFileSync } from 'node:fs';
-import { dirname } from 'node:path';
+import { mkdirSync, readFileSync, realpathSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import type { CliApprovalRequest, CliDecision } from './adapter.js';
 
@@ -110,13 +110,28 @@ export class FileCliApprovalStore {
       } catch {
         return;
       }
+      // Stable migration identity: equivalent spellings of the same
+      // file (e.g. different casing on a case-insensitive filesystem)
+      // resolve to one canonical real path, so the import-once marker
+      // is shared across spellings.
+      let importKey: string;
+      try {
+        importKey = realpathSync(sourcePath);
+      } catch {
+        importKey = resolve(sourcePath);
+      }
+      // realpathSync preserves the caller's casing on Windows/macOS;
+      // fold it so equivalent spellings share one import-once key.
+      if (process.platform === 'win32' || process.platform === 'darwin') {
+        importKey = importKey.toLowerCase();
+      }
       db.exec('BEGIN IMMEDIATE');
       try {
         // Import-once marker, written in the same transaction as the
         // merge: later opens skip the source entirely, so a
         // replacement save can durably delete entries without the
         // preserved source reintroducing them.
-        if (db.prepare('SELECT 1 FROM approval_imports WHERE source = ?').get(sourcePath)) {
+        if (db.prepare('SELECT 1 FROM approval_imports WHERE source = ?').get(importKey)) {
           db.exec('COMMIT');
           return;
         }
@@ -139,7 +154,7 @@ export class FileCliApprovalStore {
         }
         db.prepare(
           'INSERT OR IGNORE INTO approval_imports (source, imported_at) VALUES (?, ?)',
-        ).run(sourcePath, Date.now());
+        ).run(importKey, Date.now());
         db.exec('COMMIT');
       } catch (err) {
         db.exec('ROLLBACK');
