@@ -1544,6 +1544,63 @@ describe('M1-1a.3 lifecycle-and-redaction', () => {
     second.close();
   });
 
+  it('review remediation: aliased paths through a junction share one database fence', async () => {
+    if (process.platform !== 'win32') {
+      return;
+    }
+    const { mkdtempSync, symlinkSync } = await import('node:fs');
+    const { tmpdir } = await import('node:os');
+    const { join } = await import('node:path');
+    const realDir = mkdtempSync(join(tmpdir(), 'cli-alias-real-'));
+    const linkDir = join(tmpdir(), `cli-alias-link-${Date.now()}`);
+    symlinkSync(realDir, linkDir, 'junction');
+    const adapter = fake({
+      intentStorePath: join(realDir, 'shared.json'),
+      approvalStorePath: join(linkDir, 'shared.json'),
+    });
+    const inv = await adapter.start(startRequest({ invocationId: 'inv-alias' }));
+    const approval = adapter.requestApproval({
+      nativeCorrelation: 'corr-alias',
+      invocationId: 'inv-alias',
+      sessionId: 'sess-1',
+      runRevision: 'rev-1',
+      policy: 'read-only',
+      action: 'read',
+      target: 'src/read.ts',
+    });
+    await expect(
+      adapter.respondDecision(approval.hostKey, {
+        invocation: inv,
+        currentRunRevision: 'rev-1',
+        currentPolicy: 'read-only',
+      }),
+    ).resolves.toEqual({ kind: 'approved' });
+  });
+
+  it('review remediation: publication releases are idempotent and identity-guarded', async () => {
+    const { mkdtempSync } = await import('node:fs');
+    const { tmpdir } = await import('node:os');
+    const { join } = await import('node:path');
+    const { FileCliIntentStore } = await import('../../src/server/provider/cli/intent-store.js');
+    const path = join(mkdtempSync(join(tmpdir(), 'cli-release-')), 'intent.json');
+    const first = new FileCliIntentStore(path);
+    first.recordIntent(startRequest({ invocationId: 'inv-release' }));
+    const second = new FileCliIntentStore(path, { ownerAlive: (): boolean => false });
+    const release1 = first.beginPublication();
+    expect(() => second.recoverAbandoned(first.ownerId, 'verified-dead')).toThrow();
+    release1();
+    release1(); // repeated: no-op
+    const release3 = first.beginPublication();
+    release1(); // stale release while newer fence held: no-op
+    expect(() => second.recoverAbandoned(first.ownerId, 'verified-dead')).toThrow();
+    first.close(); // ends the active fence
+    release3(); // post-close: no-op, must not throw
+    expect(
+      second.recoverAbandoned(first.ownerId, 'verified-dead').map((i) => i.invocationId),
+    ).toEqual(['inv-release']);
+    second.close();
+  });
+
   it('review remediation: attempt-0 predecessor keys migrate and deduplicate after reopen', async () => {
     const { mkdtempSync } = await import('node:fs');
     const { tmpdir } = await import('node:os');
