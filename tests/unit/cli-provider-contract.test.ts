@@ -1264,7 +1264,7 @@ describe('M1-1a.3 lifecycle-and-redaction', () => {
     expect(invocation.bufferedOutput.join('\n')).not.toContain('a\\"b');
   });
 
-  it('review remediation: legacy decided-only snapshot canonicalizes to attempt 1 when attempt 2 arrives first', async () => {
+  it('review remediation: legacy decided-only snapshot canonicalizes to attempt 1; attempt 2 gets its own decision', async () => {
     const { mkdtempSync } = await import('node:fs');
     const { tmpdir } = await import('node:os');
     const { join } = await import('node:path');
@@ -1282,31 +1282,22 @@ describe('M1-1a.3 lifecycle-and-redaction', () => {
       return [true, true] as const;
     });
     const ledger = new CliApprovalLedger(new FileCliApprovalStore(path));
-    const recorded = ledger.record({
+    const base = {
       nativeCorrelation: 'n-1',
       invocationId: 'inv-1',
       sessionId: 'sess-1',
-      attempt: 2,
       runRevision: 'rev-1',
-      policy: 'read-only',
-      action: 'read',
+      policy: 'read-only' as const,
+      action: 'read' as const,
       target: 'src/read.ts',
-    });
-    expect(recorded.hostKey).toBe(
-      approvalHostKey({
-        nativeCorrelation: 'n-1',
-        invocationId: 'inv-1',
-        sessionId: 'sess-1',
-        attempt: 1,
-        runRevision: 'rev-1',
-        policy: 'read-only',
-        action: 'read',
-        target: 'src/read.ts',
-      }),
-    );
+    };
+    const attempt2 = ledger.record({ ...base, attempt: 2 });
+    expect(attempt2.hostKey).toBe(approvalHostKey({ ...base, attempt: 2 }));
+    const attempt1 = ledger.record({ ...base, attempt: 1 });
+    expect(attempt1.hostKey).toBe(approvalHostKey({ ...base, attempt: 1 }));
     const inv = await fake().start(startRequest());
     expect(
-      ledger.decide(recorded.hostKey, {
+      ledger.decide(attempt1.hostKey, {
         invocation: inv,
         currentRunRevision: 'rev-1',
         currentPolicy: 'read-only',
@@ -1330,6 +1321,65 @@ describe('M1-1a.3 lifecycle-and-redaction', () => {
     const recovered = reopened.recoverAbandoned('legacy', 'verified-dead');
     expect(recovered.map((i) => i.invocationId)).toEqual(['inv-legacy-row']);
     expect(reopened.reconcile('inv-legacy-row')).toBe(true);
+  });
+
+  it('review remediation: recovery refuses a live owner and decisions go stale after takeover', async () => {
+    const { mkdtempSync } = await import('node:fs');
+    const { tmpdir } = await import('node:os');
+    const { join } = await import('node:path');
+    const path = join(mkdtempSync(join(tmpdir(), 'cli-live-owner-')), 'intent.json');
+    const live = fake({ intentStorePath: path, ownerAlive: () => true });
+    const inv = await live.start(startRequest({ invocationId: 'inv-live2' }));
+    const approval = live.requestApproval({
+      nativeCorrelation: 'corr-live',
+      invocationId: 'inv-live2',
+      sessionId: 'sess-1',
+      runRevision: 'rev-1',
+      policy: 'read-only',
+      action: 'read',
+      target: 'src/read.ts',
+    });
+    const other = fake({ intentStorePath: path, ownerAlive: () => true });
+    expect(() => other.recoverAbandoned(live.ownerId!, 'verified-dead')).toThrow(/still alive/);
+    // Simulate verified abandonment by a third store with no liveness oracle:
+    const taker = fake({ intentStorePath: path });
+    taker.recoverAbandoned(live.ownerId!, 'verified-dead');
+    await taker.reconcileUncertain('inv-live2');
+    await taker.start(startRequest({ invocationId: 'inv-live2' }));
+    expect(
+      await live.respondDecision(approval.hostKey, {
+        invocation: inv,
+        currentRunRevision: 'rev-1',
+        currentPolicy: 'read-only',
+      }),
+    ).toEqual({ kind: 'stale' });
+  });
+
+  it('review remediation: start fails closed when the running transition does not commit', async () => {
+    const { mkdtempSync } = await import('node:fs');
+    const { tmpdir } = await import('node:os');
+    const { join } = await import('node:path');
+    const adapter = fake({
+      intentStorePath: join(mkdtempSync(join(tmpdir(), 'cli-failclosed-')), 'intent.json'),
+    });
+    const store = (adapter as unknown as { intentStore: { markRunning: () => undefined } })
+      .intentStore;
+    store.markRunning = (): undefined => undefined;
+    await expect(adapter.start(startRequest())).rejects.toThrow(/did not commit/);
+    expect(adapter.get(startRequest().invocationId)).toBeUndefined();
+  });
+
+  it('review remediation: Bearer and quoted-assignment credentials redact across frame splits', async () => {
+    const bearer = await fake({
+      frames: ['Authorization: Bearer abc', 'def-suffix end'],
+    }).start(startRequest());
+    expect(bearer.bufferedOutput.join('\n')).not.toContain('abc');
+    expect(bearer.bufferedOutput.join('\n')).not.toContain('def-suffix');
+    const quoted = await fake({
+      frames: ['token = "my secret', ' value with spaces" tail'],
+    }).start(startRequest());
+    expect(quoted.bufferedOutput.join('\n')).not.toContain('value with spaces');
+    expect(quoted.bufferedOutput.join('\n')).not.toContain('my secret');
   });
 
   it('review remediation: redaction is invariant to separator and quoted-value splits', async () => {

@@ -285,7 +285,7 @@ export class CliApprovalLedger {
             snap.pending = snap.pending.map((r) => (r.hostKey === legacyKey ? existing! : r));
           }
         }
-        if (existing || snap.decided.some((d) => d.hostKey === canonicalKey)) {
+        if (existing || snap.decided.some((d) => d.hostKey === hostKey)) {
           const result: CliApprovalRequest = existing ?? {
             ...structuredClone(canonical),
             hostKey: canonicalKey,
