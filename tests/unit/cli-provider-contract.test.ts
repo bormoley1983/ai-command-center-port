@@ -1113,7 +1113,7 @@ describe('M1-1a.3 lifecycle-and-redaction', () => {
     const first = fake({ intentStorePath: path });
     const firstOwnerId = first.ownerId!;
     await first.start(startRequest({ invocationId: 'inv-abandoned' }));
-    const reopened = fake({ intentStorePath: path });
+    const reopened = fake({ intentStorePath: path, ownerAlive: () => false });
     const recovered = reopened.recoverAbandoned(firstOwnerId, 'verified-dead');
     expect(recovered.map((i) => i.invocationId)).toEqual(['inv-abandoned']);
     await expect(reopened.start(startRequest({ invocationId: 'inv-abandoned' }))).rejects.toThrow(
@@ -1132,7 +1132,7 @@ describe('M1-1a.3 lifecycle-and-redaction', () => {
     const path = join(mkdtempSync(join(tmpdir(), 'cli-intent-owner-')), 'intent.json');
     const live = fake({ intentStorePath: path });
     const inv = await live.start(startRequest({ invocationId: 'inv-live' }));
-    const other = fake({ intentStorePath: path });
+    const other = fake({ intentStorePath: path, ownerAlive: () => false });
     // Without naming a dead owner, nothing is classified abandoned:
     // recovery of the live row requires explicitly naming its owner
     // as dead (the operator/crash-detection assertion).
@@ -1305,6 +1305,84 @@ describe('M1-1a.3 lifecycle-and-redaction', () => {
     ).toEqual({ kind: 'duplicate' });
   });
 
+  it('review remediation: legacy pending-only snapshot gives attempt 2 its own pending record', async () => {
+    const { mkdtempSync } = await import('node:fs');
+    const { tmpdir } = await import('node:os');
+    const { join } = await import('node:path');
+    const { FileCliApprovalStore } =
+      await import('../../src/server/provider/cli/approval-store.js');
+    const { CliApprovalLedger, approvalHostKey } =
+      await import('../../src/server/provider/cli/adapter.js');
+    const dir = mkdtempSync(join(tmpdir(), 'cli-legacy-pending-'));
+    const path = join(dir, 'a.json');
+    new FileCliApprovalStore(path).withTransaction((snap) => {
+      snap.pending.push({
+        hostKey: JSON.stringify(['inv-2', 'sess-1', 'n-2']),
+        nativeCorrelation: 'n-2',
+        invocationId: 'inv-2',
+        sessionId: 'sess-1',
+        runRevision: 'rev-1',
+        policy: 'read-only',
+        action: 'read',
+        target: 'src/read.ts',
+      } as never);
+      return [true, true] as const;
+    });
+    const ledger = new CliApprovalLedger(new FileCliApprovalStore(path));
+    const base = {
+      nativeCorrelation: 'n-2',
+      invocationId: 'inv-2',
+      sessionId: 'sess-1',
+      runRevision: 'rev-1',
+      policy: 'read-only' as const,
+      action: 'read' as const,
+      target: 'src/read.ts',
+    };
+    const attempt2 = ledger.record({ ...base, attempt: 2 });
+    expect(attempt2.hostKey).toBe(approvalHostKey({ ...base, attempt: 2 }));
+    const attempt1 = ledger.record({ ...base, attempt: 1 });
+    expect(attempt1.hostKey).toBe(approvalHostKey({ ...base, attempt: 1 }));
+    expect(attempt1.attempt).toBe(1);
+  });
+
+  it('review remediation: modern attempt-2 decided-only snapshot returns an attempt-2 record', async () => {
+    const { mkdtempSync } = await import('node:fs');
+    const { tmpdir } = await import('node:os');
+    const { join } = await import('node:path');
+    const { FileCliApprovalStore } =
+      await import('../../src/server/provider/cli/approval-store.js');
+    const { CliApprovalLedger, approvalHostKey } =
+      await import('../../src/server/provider/cli/adapter.js');
+    const dir = mkdtempSync(join(tmpdir(), 'cli-modern-decided-'));
+    const path = join(dir, 'a.json');
+    const base = {
+      nativeCorrelation: 'n-3',
+      invocationId: 'inv-3',
+      sessionId: 'sess-1',
+      attempt: 2,
+      runRevision: 'rev-1',
+      policy: 'read-only' as const,
+      action: 'read' as const,
+      target: 'src/read.ts',
+    };
+    new FileCliApprovalStore(path).withTransaction((snap) => {
+      snap.decided.push({ hostKey: approvalHostKey(base), decision: { kind: 'denied' } } as never);
+      return [true, true] as const;
+    });
+    const ledger = new CliApprovalLedger(new FileCliApprovalStore(path));
+    const recorded = ledger.record(base);
+    expect(recorded.hostKey).toBe(approvalHostKey(base));
+    expect(recorded.attempt).toBe(2);
+    const inv = await fake().start(startRequest());
+    expect(
+      ledger.decide(recorded.hostKey, {
+        invocation: inv,
+        currentRunRevision: 'rev-1',
+        currentPolicy: 'read-only',
+      }),
+    ).toEqual({ kind: 'duplicate' });
+  });
+
   it('review remediation: ownerless predecessor rows recover via legacy proof', async () => {
     const { mkdtempSync } = await import('node:fs');
     const { tmpdir } = await import('node:os');
@@ -1342,7 +1420,7 @@ describe('M1-1a.3 lifecycle-and-redaction', () => {
     const other = fake({ intentStorePath: path, ownerAlive: () => true });
     expect(() => other.recoverAbandoned(live.ownerId!, 'verified-dead')).toThrow(/still alive/);
     // Simulate verified abandonment by a third store with no liveness oracle:
-    const taker = fake({ intentStorePath: path });
+    const taker = fake({ intentStorePath: path, ownerAlive: () => false });
     taker.recoverAbandoned(live.ownerId!, 'verified-dead');
     await taker.reconcileUncertain('inv-live2');
     await taker.start(startRequest({ invocationId: 'inv-live2' }));
