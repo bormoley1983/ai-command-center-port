@@ -259,6 +259,24 @@ export async function launchAssigned(input: {
   /** CURRENT effective route at the launch boundary (never the assignment's own value). */
   currentRoute: RoutingPreset;
 }): Promise<{ selection: ProviderSelection; invocation?: import('./adapter.js').CliInvocation }> {
+  // Refuse ineligible assignments BEFORE touching the external
+  // adapter: probing is not guaranteed process-free at this
+  // boundary, and a local-only or misrouted task must never reach
+  // it. The fresh probe below runs only for eligible launches.
+  if (
+    (input.assignment.localOnly || input.request.localOnly) &&
+    input.assignment.provider !== 'litellm'
+  ) {
+    throw new Error('Local-only task cannot use external CLI providers');
+  }
+  if (input.assignment.routeId !== input.currentRoute) {
+    throw new Error('Assignment invalidated by changed route; re-approve before launch');
+  }
+  if (input.assignment.role !== input.request.role) {
+    throw new Error(
+      `Start role ${input.request.role} does not match approved assignment role ${input.assignment.role}`,
+    );
+  }
   const isExternal = input.assignment.provider !== 'litellm';
   const probe = isExternal ? await input.adapter.probe() : undefined;
   if (probe !== undefined && probe.key.provider !== input.adapter.provider) {

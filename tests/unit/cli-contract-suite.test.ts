@@ -439,6 +439,55 @@ describe('litellm assignment guard', () => {
   });
 });
 
+describe('launchAssigned authorization ordering', () => {
+  it('never probes or starts the external adapter for a local-only task', async () => {
+    const { launchAssigned } = await import('../../src/server/provider/cli/roles.js');
+    class CountingAdapter extends FakeCliProviderAdapter {
+      probeCalls = 0;
+      startCalls = 0;
+      override async probe(): Promise<
+        import('../../src/server/provider/cli/adapter.js').CliProbeResult
+      > {
+        this.probeCalls += 1;
+        return super.probe();
+      }
+      override async start(
+        request: import('../../src/server/provider/cli/adapter.js').CliStartRequest,
+      ): Promise<import('../../src/server/provider/cli/adapter.js').CliInvocation> {
+        this.startCalls += 1;
+        return super.start(request);
+      }
+    }
+    const adapter = new CountingAdapter('codex', {
+      probeState: 'ready-read-only',
+      binaryVersion: '1.2.3',
+      profile: 'read-only',
+    });
+    const assignment = describeRoleAssignment('worker', 'codex', 'cloud-reviewer', false, baseKey);
+    await expect(
+      launchAssigned({
+        adapter,
+        assignment,
+        request: startRequest({ localOnly: true, invocationId: 'inv-local-only-probe' }),
+        currentRoute: 'cloud-reviewer',
+      }),
+    ).rejects.toThrow(/local-only/i);
+    expect(adapter.probeCalls).toBe(0);
+    expect(adapter.startCalls).toBe(0);
+    // A misrouted task is likewise refused before probing.
+    await expect(
+      launchAssigned({
+        adapter,
+        assignment,
+        request: startRequest({ invocationId: 'inv-misrouted-probe' }),
+        currentRoute: 'local-worker-with-cloud-assistance',
+      }),
+    ).rejects.toThrow(/invalidated.*route/);
+    expect(adapter.probeCalls).toBe(0);
+    expect(adapter.startCalls).toBe(0);
+  });
+});
+
 describe('explicit provider selection and availability', () => {
   const ready = { codex: 'ready-read-only' as const, claude: 'ready-read-only' as const };
 
