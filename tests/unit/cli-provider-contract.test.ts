@@ -1114,7 +1114,7 @@ describe('M1-1a.3 lifecycle-and-redaction', () => {
     const firstOwnerId = first.ownerId!;
     await first.start(startRequest({ invocationId: 'inv-abandoned' }));
     const reopened = fake({ intentStorePath: path });
-    const recovered = reopened.recoverAbandoned(firstOwnerId);
+    const recovered = reopened.recoverAbandoned(firstOwnerId, 'verified-dead');
     expect(recovered.map((i) => i.invocationId)).toEqual(['inv-abandoned']);
     await expect(reopened.start(startRequest({ invocationId: 'inv-abandoned' }))).rejects.toThrow(
       /already (used|recorded)/,
@@ -1136,7 +1136,7 @@ describe('M1-1a.3 lifecycle-and-redaction', () => {
     // Without naming a dead owner, nothing is classified abandoned:
     // recovery of the live row requires explicitly naming its owner
     // as dead (the operator/crash-detection assertion).
-    expect(other.recoverAbandoned(other.ownerId!)).toEqual([]);
+    expect(other.recoverAbandoned(other.ownerId!, 'verified-dead')).toEqual([]);
     await expect(other.start(startRequest({ invocationId: 'inv-live' }))).rejects.toThrow(
       /already (used|recorded)/,
     );
@@ -1239,6 +1239,97 @@ describe('M1-1a.3 lifecycle-and-redaction', () => {
         currentPolicy: 'read-only',
       }),
     ).toEqual({ kind: 'duplicate' });
+  });
+
+  it('review remediation: hostSeq persists across adapters on a reconciled retry', async () => {
+    const { mkdtempSync } = await import('node:fs');
+    const { tmpdir } = await import('node:os');
+    const { join } = await import('node:path');
+    const path = join(mkdtempSync(join(tmpdir(), 'cli-hostseq-')), 'intent.json');
+    const first = fake({ intentStorePath: path });
+    const inv = await first.start(startRequest({ invocationId: 'inv-hs' }));
+    first.markUncertain(inv);
+    await first.reconcileUncertain('inv-hs');
+    const second = await fake({ intentStorePath: path }).start(
+      startRequest({ invocationId: 'inv-hs' }),
+    );
+    expect(second.events[0]).toMatchObject({ attempt: 2, hostSeq: 2 });
+  });
+
+  it('review remediation: escaped-quote JSON values redact across a split inside the value', async () => {
+    const invocation = await fake({
+      frames: ['{"password": "a\\"b', 'secret-suffix"} tail'],
+    }).start(startRequest());
+    expect(invocation.bufferedOutput.join('\n')).not.toContain('secret-suffix');
+    expect(invocation.bufferedOutput.join('\n')).not.toContain('a\\"b');
+  });
+
+  it('review remediation: legacy decided-only snapshot canonicalizes to attempt 1 when attempt 2 arrives first', async () => {
+    const { mkdtempSync } = await import('node:fs');
+    const { tmpdir } = await import('node:os');
+    const { join } = await import('node:path');
+    const { FileCliApprovalStore } =
+      await import('../../src/server/provider/cli/approval-store.js');
+    const { CliApprovalLedger, approvalHostKey } =
+      await import('../../src/server/provider/cli/adapter.js');
+    const dir = mkdtempSync(join(tmpdir(), 'cli-legacy-decided-'));
+    const path = join(dir, 'a.json');
+    new FileCliApprovalStore(path).withTransaction((snap) => {
+      snap.decided.push({
+        hostKey: JSON.stringify(['inv-1', 'sess-1', 'n-1']),
+        decision: { kind: 'denied' },
+      } as never);
+      return [true, true] as const;
+    });
+    const ledger = new CliApprovalLedger(new FileCliApprovalStore(path));
+    const recorded = ledger.record({
+      nativeCorrelation: 'n-1',
+      invocationId: 'inv-1',
+      sessionId: 'sess-1',
+      attempt: 2,
+      runRevision: 'rev-1',
+      policy: 'read-only',
+      action: 'read',
+      target: 'src/read.ts',
+    });
+    expect(recorded.hostKey).toBe(
+      approvalHostKey({
+        nativeCorrelation: 'n-1',
+        invocationId: 'inv-1',
+        sessionId: 'sess-1',
+        attempt: 1,
+        runRevision: 'rev-1',
+        policy: 'read-only',
+        action: 'read',
+        target: 'src/read.ts',
+      }),
+    );
+    const inv = await fake().start(startRequest());
+    expect(
+      ledger.decide(recorded.hostKey, {
+        invocation: inv,
+        currentRunRevision: 'rev-1',
+        currentPolicy: 'read-only',
+      }),
+    ).toEqual({ kind: 'duplicate' });
+  });
+
+  it('review remediation: ownerless predecessor rows recover via legacy proof', async () => {
+    const { mkdtempSync } = await import('node:fs');
+    const { tmpdir } = await import('node:os');
+    const { join } = await import('node:path');
+    const { FileCliIntentStore } = await import('../../src/server/provider/cli/intent-store.js');
+    const dir = mkdtempSync(join(tmpdir(), 'cli-ownerless-'));
+    const path = join(dir, 'intent.json');
+    const store = new FileCliIntentStore(path);
+    // Simulate a predecessor-format row: no ownerId, still running.
+    store.recordIntent(startRequest({ invocationId: 'inv-legacy-row' }));
+    store.markOwnerless('inv-legacy-row');
+    const reopened = new FileCliIntentStore(path);
+    expect(() => reopened.recoverAbandoned('legacy')).toThrow(/verified evidence/);
+    const recovered = reopened.recoverAbandoned('legacy', 'verified-dead');
+    expect(recovered.map((i) => i.invocationId)).toEqual(['inv-legacy-row']);
+    expect(reopened.reconcile('inv-legacy-row')).toBe(true);
   });
 
   it('review remediation: redaction is invariant to separator and quoted-value splits', async () => {
