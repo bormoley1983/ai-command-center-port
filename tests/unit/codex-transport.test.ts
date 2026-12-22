@@ -41,10 +41,15 @@ describe('spawnStdioTransport framing', () => {
     const stdout = new EventEmitter();
     const stdinWrites: string[] = [];
     (child as unknown as { stdout: unknown }).stdout = stdout;
-    (child as unknown as { stdin: unknown }).stdin = { write: (s: string) => stdinWrites.push(s) };
+    (child as unknown as { stdin: unknown }).stdin = {
+      write: (s: string): boolean => {
+        stdinWrites.push(s);
+        return true;
+      },
+    };
     let killed = false;
     (child as unknown as { killed: boolean; kill: () => void }).killed = false;
-    (child as unknown as { killed: boolean; kill: () => void }).kill = () => {
+    (child as unknown as { killed: boolean; kill: () => void }).kill = (): void => {
       (child as unknown as { killed: boolean }).killed = true;
       killed = true;
     };
@@ -76,9 +81,9 @@ describe('spawnStdioTransport bounded buffering', () => {
     const child = new EventEmitter() as unknown as ChildProcessWithoutNullStreams;
     const stdout = new EventEmitter();
     (child as unknown as { stdout: unknown }).stdout = stdout;
-    (child as unknown as { stdin: unknown }).stdin = { write: () => undefined };
+    (child as unknown as { stdin: unknown }).stdin = { write: (): void => undefined };
     (child as unknown as { killed: boolean }).killed = false;
-    (child as unknown as { kill: () => void }).kill = () => undefined;
+    (child as unknown as { kill: () => void }).kill = (): void => undefined;
     const transport = spawnStdioTransport(
       '/fake/codex',
       vi.fn(() => child) as unknown as never,
@@ -100,13 +105,13 @@ describe('spawnStdioTransport error and stdin-close paths', () => {
     let stdinEnded = false;
     (child as unknown as { stdout: unknown }).stdout = new EventEmitter();
     (child as unknown as { stdin: unknown }).stdin = {
-      write: () => undefined,
-      end: () => {
+      write: (): void => undefined,
+      end: (): void => {
         stdinEnded = true;
       },
     };
     (child as unknown as { killed: boolean }).killed = false;
-    (child as unknown as { kill: () => void }).kill = () => undefined;
+    (child as unknown as { kill: () => void }).kill = (): void => undefined;
     const transport = spawnStdioTransport('/fake/codex', vi.fn(() => child) as unknown as never);
     const exits: (number | null)[] = [];
     transport.onExit((c) => exits.push(c));

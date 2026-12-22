@@ -54,7 +54,7 @@ function codexFactory(options: {
   const adapter = new CodexCliProviderAdapter({
     binaryPath: join(dir, 'codex'),
     workspaceRoot: dir,
-    transportFactory: () => transport,
+    transportFactory: (): ScriptedCodexTransport => transport,
     ...(options.durable
       ? {
           intentStorePath: join(dir, 'intent.json'),
@@ -66,7 +66,7 @@ function codexFactory(options: {
     // Fixture probe state for the suite's distinct-states check;
     // real probe behaviour is covered in codex-adapter.test.ts.
     const fixtureState = options.probeState;
-    adapter.probe = async () => ({
+    adapter.probe = async (): Promise<Awaited<ReturnType<CodexCliProviderAdapter['probe']>>> => ({
       state: fixtureState,
       key: {
         provider: 'codex',
@@ -80,7 +80,7 @@ function codexFactory(options: {
   }
   // Pump: answer every pending request the adapter issues, in
   // order, then emit streamed frames and the terminal notification.
-  void (async () => {
+  void (async (): Promise<void> => {
     try {
       const seen = new Set<Record<string, unknown>>();
       let streamed = false;
