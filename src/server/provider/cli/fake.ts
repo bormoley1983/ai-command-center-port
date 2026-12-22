@@ -64,8 +64,14 @@ export class FakeCliProviderAdapter implements CliProviderAdapter {
       : undefined;
   }
   private readonly intentStore?: FileCliIntentStore;
+  /** Keyed by `${invocationId}#${attempt}`: retries are distinct handles. */
   private readonly authoritative = new Map<string, CliInvocation>();
   private readonly seenInvocationIds = new Set<string>();
+  private readonly attemptCounts = new Map<string, number>();
+
+  private attemptKey(invocationId: string, attempt: number): string {
+    return `${invocationId}#${attempt}`;
+  }
 
   key(binaryIdentity: string): CliCapabilityKey {
     return {
@@ -105,19 +111,22 @@ export class FakeCliProviderAdapter implements CliProviderAdapter {
     }
     // Persist intent BEFORE any launch; a persistence failure is
     // fail-closed and no invocation becomes running.
+    let attempt = (this.attemptCounts.get(request.invocationId) ?? 0) + 1;
     if (this.intentStore) {
-      this.intentStore.recordIntent(request);
+      attempt = this.intentStore.recordIntent(request).attempt;
       this.intentStore.markRunning(request.invocationId);
     }
+    this.attemptCounts.set(request.invocationId, attempt);
     this.seenInvocationIds.add(request.invocationId);
     const internal: CliInvocation = {
       request: structuredClone(request),
+      attempt,
       events: [],
       status: 'running',
       cancelled: false,
       bufferedOutput: redactFrameStream(this.options.frames ?? []),
     };
-    this.authoritative.set(request.invocationId, internal);
+    this.authoritative.set(this.attemptKey(request.invocationId, attempt), internal);
     const push = (
       kind: NormalizedEvent['kind'],
       nativeId: string,
@@ -136,46 +145,52 @@ export class FakeCliProviderAdapter implements CliProviderAdapter {
     (this.options.frames ?? []).forEach((text, index) => {
       push('output', `native-${index + 2}`, { frameBytes: Buffer.byteLength(text) });
     });
-    return this.snapshot(request.invocationId);
+    return this.snapshot(request.invocationId, attempt);
   }
 
-  /** Fresh snapshot of authoritative state (for tests/operators). */
+  /** Fresh snapshot of the latest attempt's authoritative state. */
   get(invocationId: string): CliInvocation {
-    return this.snapshot(invocationId);
+    const attempt = this.attemptCounts.get(invocationId) ?? 1;
+    return this.snapshot(invocationId, attempt);
   }
 
-  private snapshot(invocationId: string): CliInvocation {
-    const internal = this.authoritative.get(invocationId)!;
+  private snapshot(invocationId: string, attempt: number): CliInvocation {
+    const internal = this.authoritative.get(this.attemptKey(invocationId, attempt))!;
     return structuredClone(internal);
   }
 
   private internal(invocation: CliInvocation): CliInvocation {
-    const found = this.authoritative.get(invocation.request.invocationId);
-    if (found?.request.sessionId !== invocation.request.sessionId) {
-      throw new Error(`Unknown invocation ${invocation.request.invocationId}`);
+    const found = this.authoritative.get(
+      this.attemptKey(invocation.request.invocationId, invocation.attempt ?? 1),
+    );
+    if (found?.request.sessionId === invocation.request.sessionId) {
+      return found;
     }
-    return found;
+    const anyAttempt = [...this.authoritative.values()].some(
+      (v) => v.request.invocationId === invocation.request.invocationId,
+    );
+    throw new Error(
+      anyAttempt
+        ? `Stale invocation handle ${invocation.request.invocationId}#${invocation.attempt ?? 1}`
+        : `Unknown invocation ${invocation.request.invocationId}`,
+    );
   }
 
-  async finish(
-    invocation: CliInvocation,
-    evidence: CliFinishEvidence = { providerStatus: 'completed', exitCode: 0, processAlive: false },
-  ): Promise<void> {
+  async finish(invocation: CliInvocation, evidence: CliFinishEvidence): Promise<void> {
     const internal = this.internal(invocation);
     if (internal.status !== 'running') {
       return;
     }
     const outcome = classifyFinish(evidence);
+    // Persist the transition BEFORE mutating memory: a failed write
+    // leaves the invocation running, never a false terminal state.
     if (outcome === 'uncertain') {
-      // Provider status and local process evidence disagree (or the
-      // status is unsupported): the effect is ambiguous, so record
-      // uncertainty instead of a terminal success/failure.
-      internal.status = 'uncertain';
       this.intentStore?.markUncertain(internal.request.invocationId);
+      internal.status = 'uncertain';
       return;
     }
-    internal.status = 'terminal';
     this.intentStore?.markTerminal(internal.request.invocationId);
+    internal.status = 'terminal';
     internal.events.push({
       hostSeq: internal.events.length + 1,
       invocationId: internal.request.invocationId,
@@ -191,8 +206,8 @@ export class FakeCliProviderAdapter implements CliProviderAdapter {
     if (internal.status !== 'running') {
       return; // idempotent: cancelling a stopped/terminal/uncertain invocation is a no-op
     }
-    internal.status = 'stopped';
     this.intentStore?.markStopped(internal.request.invocationId);
+    internal.status = 'stopped';
     internal.cancelled = true;
     internal.events.push({
       hostSeq: internal.events.length + 1,
@@ -208,9 +223,13 @@ export class FakeCliProviderAdapter implements CliProviderAdapter {
   markUncertain(invocation: CliInvocation): void {
     const internal = this.internal(invocation);
     if (internal.status === 'running') {
-      internal.status = 'uncertain';
       this.intentStore?.markUncertain(internal.request.invocationId);
+      internal.status = 'uncertain';
     }
+  }
+
+  recoverAbandoned(): import('./intent-store.js').OperationIntent[] {
+    return this.intentStore?.recoverAbandoned() ?? [];
   }
 
   /** Reconcile an uncertain outcome; required before any retry. */
@@ -222,15 +241,33 @@ export class FakeCliProviderAdapter implements CliProviderAdapter {
     return this.intentStore.reconcile(invocationId);
   }
 
-  requestApproval(approval: Omit<CliApprovalRequest, 'hostKey'>): CliApprovalRequest {
+  requestApproval(input: Omit<CliApprovalRequest, 'hostKey'>): CliApprovalRequest {
+    // A re-record of an already-persisted request returns it as-is,
+    // even from a fresh adapter with no in-memory invocation.
+    const existing = this.ledger.findByIdentity(
+      input.invocationId,
+      input.sessionId,
+      input.nativeCorrelation,
+    );
+    if (existing) {
+      return this.ledger.record(existing);
+    }
+    // Stamp the active attempt so stale attempts cannot bind to a retry.
+    const active = [...this.authoritative.values()].find(
+      (v) =>
+        v.request.invocationId === input.invocationId && v.request.sessionId === input.sessionId,
+    );
+    const approval: Omit<CliApprovalRequest, 'hostKey'> =
+      input.attempt === undefined && active?.status === 'running'
+        ? { ...structuredClone(input), attempt: active.attempt }
+        : structuredClone(input);
     // Idempotent re-record of an already-persisted request returns it
     // without requiring a (possibly new) active invocation.
     if (this.ledger.has(approvalHostKey(approval))) {
       return this.ledger.record(approval);
     }
-    const internal = this.authoritative.get(approval.invocationId);
-    if (internal?.request.sessionId !== approval.sessionId || internal?.status !== 'running') {
-      throw new Error(`No active invocation for approval (invocation ${approval.invocationId})`);
+    if (active?.status !== 'running') {
+      throw new Error(`No active invocation for approval (invocation ${input.invocationId})`);
     }
     return this.ledger.record(approval);
   }
@@ -238,9 +275,16 @@ export class FakeCliProviderAdapter implements CliProviderAdapter {
   async respondDecision(hostKey: string, context: DecisionContext): Promise<CliDecision> {
     // Resolve the authoritative invocation by identity; never trust
     // the caller-supplied object for status, session or scope.
-    const claimed = context.invocation?.request;
-    const internal = claimed ? this.authoritative.get(claimed.invocationId) : undefined;
-    if (!claimed || internal?.request.sessionId !== claimed.sessionId) {
+    const claimed = context.invocation as unknown as
+      (CliInvocation & { request?: CliStartRequest }) | CliStartRequest | undefined;
+    const claimedRequest =
+      claimed && 'request' in claimed ? (claimed as CliInvocation).request : claimed;
+    const claimedAttempt =
+      claimed && 'request' in claimed ? ((claimed as CliInvocation).attempt ?? 1) : 1;
+    const internal = claimedRequest
+      ? this.authoritative.get(this.attemptKey(claimedRequest.invocationId, claimedAttempt))
+      : undefined;
+    if (!claimedRequest || internal?.request.sessionId !== claimedRequest.sessionId) {
       return { kind: 'denied' };
     }
     return this.ledger.decide(hostKey, {

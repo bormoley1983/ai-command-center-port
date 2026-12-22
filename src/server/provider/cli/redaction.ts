@@ -49,9 +49,22 @@ export function redactFrameStream(frames: string[]): string[] {
   };
   for (const frame of frames) {
     pending += frame;
-    if (/\s$/.test(pending)) {
+    const lastWord = pending.trimEnd().match(/\S+$/);
+    const danglingKeyword =
+      lastWord !== null &&
+      (/^(bearer|api[-_]?key|access[-_]?token|token|secret|password)$/i.test(lastWord[0]) ||
+        /[:=]$/.test(lastWord[0]));
+    if (/\s$/.test(pending) && !danglingKeyword) {
       flush(redactSecrets(pending));
       pending = '';
+    } else if (/\s$/.test(pending) && danglingKeyword) {
+      // Hold a trailing keyword (or `key=`): its secret value may
+      // arrive in the next frame, so do not release it yet.
+      const safe = pending.slice(0, lastWord!.index);
+      if (safe) {
+        flush(redactSecrets(safe));
+      }
+      pending = pending.slice(lastWord!.index);
     } else {
       // Hold the trailing token: it may continue in the next frame.
       const trailing = pending.match(/\S+$/)!;

@@ -181,8 +181,9 @@ describe('fake adapter lifecycle', () => {
   it('finish emits one terminal event; cancel from running stops idempotently', async () => {
     const adapter = fake();
     const started = await adapter.start(startRequest({ invocationId: 'inv-f' }));
-    await adapter.finish(started);
-    await adapter.finish(started);
+    const evidence = { providerStatus: 'completed', exitCode: 0, processAlive: false };
+    await adapter.finish(started, evidence);
+    await adapter.finish(started, evidence);
     expect(adapter.get('inv-f').status).toBe('terminal');
     expect(adapter.get('inv-f').events.filter((e) => e.kind === 'terminal')).toHaveLength(1);
     await adapter.cancel(started); // no-op after terminal
@@ -1058,5 +1059,67 @@ describe('M1-1a.3 lifecycle-and-redaction', () => {
     expect(invocation.bufferedOutput.every((f) => f.length <= 4096)).toBe(true);
     // Normalized events stay metadata-only.
     expect(JSON.stringify(invocation.events)).not.toContain('split-secret');
+  });
+
+  it('review remediation: fresh adapter cannot retry unreconciled uncertain; stale handles and approvals do not bind to a retry', async () => {
+    const { mkdtempSync } = await import('node:fs');
+    const { tmpdir } = await import('node:os');
+    const { join } = await import('node:path');
+    const path = join(mkdtempSync(join(tmpdir(), 'cli-intent-stale-')), 'intent.json');
+    const first = fake({ intentStorePath: path });
+    const original = await first.start(startRequest({ invocationId: 'inv-stale' }));
+    const pending = first.requestApproval({
+      nativeCorrelation: 'corr-1',
+      invocationId: 'inv-stale',
+      sessionId: 'sess-1',
+      runRevision: 'rev-1',
+      policy: 'read-only',
+      action: 'read',
+      target: 'src/read.ts',
+    });
+    first.markUncertain(original);
+    const fresh = fake({ intentStorePath: path });
+    await expect(fresh.start(startRequest({ invocationId: 'inv-stale' }))).rejects.toThrow(
+      /already (used|recorded)/,
+    );
+    expect(await fresh.reconcileUncertain('inv-stale')).toBe(true);
+    const retried = await fresh.start(startRequest({ invocationId: 'inv-stale' }));
+    expect(retried.attempt).toBe(2);
+    // Stale attempt-1 handle cannot stop the replacement.
+    await expect(fresh.cancel(original)).rejects.toThrow(/Stale invocation handle/);
+    expect(fresh.get('inv-stale').status).toBe('running');
+    // The attempt-1 approval cannot be decided against the retry.
+    const decision = await fresh.respondDecision(pending.hostKey, {
+      invocation: retried,
+      currentRunRevision: 'rev-1',
+      currentPolicy: 'read-only',
+    });
+    expect(decision).toEqual({ kind: 'denied' });
+  });
+
+  it('review remediation: separator-split Bearer value is held until the value frame arrives', async () => {
+    const invocation = await fake({ frames: ['Bearer ', 'secret-value-here tail'] }).start(
+      startRequest(),
+    );
+    expect(invocation.bufferedOutput.join('\n')).not.toContain('secret-value-here');
+    expect(invocation.bufferedOutput.join('\n')).toContain('[REDACTED]');
+  });
+
+  it('review remediation: recoverAbandoned classifies crashed running rows as uncertain until reconciled', async () => {
+    const { mkdtempSync } = await import('node:fs');
+    const { tmpdir } = await import('node:os');
+    const { join } = await import('node:path');
+    const path = join(mkdtempSync(join(tmpdir(), 'cli-intent-recover-')), 'intent.json');
+    await fake({ intentStorePath: path }).start(startRequest({ invocationId: 'inv-abandoned' }));
+    const reopened = fake({ intentStorePath: path });
+    const recovered = reopened.recoverAbandoned();
+    expect(recovered.map((i) => i.invocationId)).toEqual(['inv-abandoned']);
+    await expect(reopened.start(startRequest({ invocationId: 'inv-abandoned' }))).rejects.toThrow(
+      /already (used|recorded)/,
+    );
+    expect(await reopened.reconcileUncertain('inv-abandoned')).toBe(true);
+    expect((await reopened.start(startRequest({ invocationId: 'inv-abandoned' }))).status).toBe(
+      'running',
+    );
   });
 });

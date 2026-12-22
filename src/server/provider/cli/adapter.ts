@@ -54,10 +54,12 @@ export interface CliProbeResult {
 }
 
 export interface CliApprovalRequest {
-  /** Duplicate-safe host key: native correlation + invocation + revision. */
+  /** Duplicate-safe host key: native correlation + invocation + attempt. */
   hostKey: string;
   nativeCorrelation: string;
   invocationId: string;
+  /** Launch attempt; a retry after reconciliation is a distinct identity. */
+  attempt?: number;
   /** Session binding: decisions must match the invocation's session. */
   sessionId: string;
   runRevision: string;
@@ -83,6 +85,8 @@ export type InvocationStatus = 'running' | 'stopped' | 'terminal' | 'uncertain';
 
 export interface CliInvocation {
   request: CliStartRequest;
+  /** Launch attempt number (1-based); distinct after a reconciled retry. */
+  attempt: number;
   /** Normalized events in host-sequence order. */
   events: NormalizedEvent[];
   status: InvocationStatus;
@@ -125,10 +129,13 @@ export interface CliProviderAdapter {
   readonly provider: import('./capability.js').CliProviderId;
   probe(): Promise<CliProbeResult>;
   start(request: CliStartRequest): Promise<CliInvocation>;
-  finish(invocation: CliInvocation, evidence?: CliFinishEvidence): Promise<void>;
+  /** Evidence is required: no success is inferred without it. */
+  finish(invocation: CliInvocation, evidence: CliFinishEvidence): Promise<void>;
   cancel(invocation: CliInvocation): Promise<void>;
   /** Reconcile an uncertain invocation so a retry may be attempted. */
   reconcileUncertain(invocationId: string): Promise<boolean>;
+  /** Classify abandoned intent/running rows from a crashed process as uncertain. */
+  recoverAbandoned(): import('./intent-store.js').OperationIntent[];
   /** Record a provider approval request BEFORE any reply. */
   requestApproval(approval: Omit<CliApprovalRequest, 'hostKey'>): CliApprovalRequest;
   /** Decide a previously recorded request against trusted context. */
@@ -152,8 +159,15 @@ export function approvalHostKey(approval: Omit<CliApprovalRequest, 'hostKey'>): 
   // runRevision is deliberately NOT part of the dedup key: it is a
   // validation field stored on the first record, so a resubmission
   // with a different revision is a duplicate of the first record,
-  // not a second decision opportunity.
-  return JSON.stringify([approval.invocationId, approval.sessionId, approval.nativeCorrelation]);
+  // not a second decision opportunity. The attempt IS part of the
+  // key: a reconciled retry is a distinct identity, so stale
+  // requests from a previous attempt cannot bind to the replacement.
+  return JSON.stringify([
+    approval.invocationId,
+    approval.sessionId,
+    approval.attempt ?? 0,
+    approval.nativeCorrelation,
+  ]);
 }
 
 export interface DecisionContext {
@@ -187,6 +201,22 @@ export class CliApprovalLedger {
         this.decided.set(d.hostKey, structuredClone(d.decision));
       }
     }
+  }
+
+  /** Existing record by identity (ignoring attempt), for idempotent re-records. */
+  findByIdentity(
+    invocationId: string,
+    sessionId: string,
+    nativeCorrelation: string,
+  ): CliApprovalRequest | undefined {
+    const matches = (r: CliApprovalRequest): boolean =>
+      r.invocationId === invocationId &&
+      r.sessionId === sessionId &&
+      r.nativeCorrelation === nativeCorrelation;
+    if (this.store) {
+      return this.store.load().pending.find(matches);
+    }
+    return [...this.pending.values()].find(matches);
   }
 
   has(hostKey: string): boolean {
@@ -244,6 +274,7 @@ export class CliApprovalLedger {
       const bound =
         invocation.request.invocationId === approval.invocationId &&
         invocation.request.sessionId === approval.sessionId &&
+        (approval.attempt ?? 1) === (invocation.attempt ?? 1) &&
         invocation.status === 'running';
       if (!bound || approval.runRevision !== context.currentRunRevision) {
         return { kind: 'stale' };

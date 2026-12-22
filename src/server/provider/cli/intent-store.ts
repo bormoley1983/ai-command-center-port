@@ -28,6 +28,8 @@ export interface OperationIntent {
   profile: CliStartRequest['profile'];
   allowedReads: string[];
   state: IntentState;
+  /** Launch attempt number; incremented when a reconciled uncertain row is superseded. */
+  attempt: number;
   /** Set once an uncertain outcome has been reconciled by an operator. */
   reconciled?: boolean;
   createdAt: number;
@@ -140,10 +142,14 @@ export class FileCliIntentStore {
     try {
       const intents = this.readSnapshot();
       const existing = intents.find((i) => i.invocationId === request.invocationId);
-      if (existing && existing.state !== 'uncertain' && !existing.reconciled) {
+      // An uncertain row may only be superseded after explicit
+      // reconciliation — enforced here, in the transaction, so a
+      // fresh adapter cannot bypass the guard.
+      if (existing && (existing.state !== 'uncertain' || !existing.reconciled)) {
         throw new Error(`Intent ${request.invocationId} already recorded (${existing.state})`);
       }
       const intent: OperationIntent = {
+        attempt: (existing?.attempt ?? 0) + 1,
         invocationId: request.invocationId,
         sessionId: request.sessionId,
         runId: request.runId,
@@ -229,6 +235,38 @@ export class FileCliIntentStore {
   /** Intents whose outcome is uncertain and not yet reconciled. */
   listUnreconciledUncertain(): OperationIntent[] {
     return this.readSnapshot().filter((i) => i.state === 'uncertain' && !i.reconciled);
+  }
+
+  /**
+   * Classify abandoned intents left by a crashed process: any row
+   * still in `intent`/`running` belongs to a dead owner, so its
+   * outcome is unknown — mark it uncertain (never terminal) and
+   * leave it unreconciled until the outcome is established.
+   */
+  recoverAbandoned(): OperationIntent[] {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const intents = this.readSnapshot();
+      const recovered: OperationIntent[] = [];
+      const next = intents.map((i) => {
+        if ((i.state === 'intent' || i.state === 'running') && !i.reconciled) {
+          const updated = { ...i, state: 'uncertain' as const, updatedAt: Date.now() };
+          recovered.push(structuredClone(updated));
+          return updated;
+        }
+        return i;
+      });
+      if (recovered.length > 0) {
+        this.writeSnapshot(next);
+      }
+      this.db.exec('COMMIT');
+      return recovered;
+    } catch (err) {
+      if (this.db.isTransaction) {
+        this.db.exec('ROLLBACK');
+      }
+      throw err;
+    }
   }
 
   close(): void {
