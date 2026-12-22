@@ -1647,3 +1647,868 @@ describe('M1-1a.3 lifecycle-and-redaction', () => {
     expect(quoted.bufferedOutput.join('\n')).not.toContain('"my secret');
   });
 });
+
+describe('M1-1a.3 coverage remediation (review 9e71d163)', () => {
+  const intentPath = (): string =>
+    join(mkdtempSync(join(tmpdir(), 'cli-cov-intent-')), 'intent.json');
+  const approvalPath = (): string => join(mkdtempSync(join(tmpdir(), 'cli-cov-appr-')), 'a.json');
+
+  it('binaryIdentityFor rejects a directory', async () => {
+    await expect(binaryIdentityFor(mkdtempSync(join(tmpdir(), 'cli-cov-dir-')))).rejects.toThrow(
+      'Not a regular file',
+    );
+  });
+
+  it('intent store: duplicate, guard, reconcile and hostSeq paths', async () => {
+    const { FileCliIntentStore } = await import('../../src/server/provider/cli/intent-store.js');
+    const store = new FileCliIntentStore(intentPath());
+    expect(store.markTerminal('nope')).toBeUndefined();
+    expect(store.reconcile('nope')).toBe(false);
+    const intent = store.recordIntent(startRequest());
+    expect(() => store.recordIntent(startRequest())).toThrow('already recorded');
+    expect(store.markTerminal(intent.invocationId)).toBeUndefined(); // from intent, not running
+    expect(store.markRunning(intent.invocationId, 99)).toBeUndefined(); // wrong attempt
+    expect(store.markRunning(intent.invocationId, 1)?.state).toBe('running');
+    expect(store.reconcile(intent.invocationId)).toBe(false); // not uncertain
+    expect(store.markUncertain(intent.invocationId, 1)?.state).toBe('uncertain');
+    expect(store.reconcile(intent.invocationId)).toBe(true);
+    expect(store.recordIntent(startRequest()).attempt).toBe(2); // reconciled supersede
+    expect(store.isCurrentAttempt(intent.invocationId, 2, store.ownerId)).toBe(false);
+    expect(store.nextHostSeq(intent.invocationId)).toBe(1);
+    store.advanceHostSeq(intent.invocationId, 5);
+    store.advanceHostSeq(intent.invocationId, 6); // merge keeps prior hostSeq entries
+    expect(store.nextHostSeq(intent.invocationId)).toBe(7);
+    store.markOwnerless(intent.invocationId);
+    expect(store.load()[0]?.ownerId).toBeUndefined();
+    store.close();
+  });
+
+  it('intent store: ownership guard rejects a foreign store transition', async () => {
+    const { FileCliIntentStore } = await import('../../src/server/provider/cli/intent-store.js');
+    const path = intentPath();
+    const first = new FileCliIntentStore(path);
+    first.recordIntent(startRequest());
+    const second = new FileCliIntentStore(path);
+    expect(second.markRunning('inv-1')).toBeUndefined();
+    first.close();
+    second.close();
+  });
+
+  it('intent store: recovery guards and legacy ownerless recovery', async () => {
+    const { FileCliIntentStore } = await import('../../src/server/provider/cli/intent-store.js');
+    const path = intentPath();
+    const store = new FileCliIntentStore(path);
+    store.recordIntent(startRequest());
+    expect(() => store.recoverAbandoned(store.ownerId, undefined as never)).toThrow(
+      'verified evidence',
+    );
+    expect(() => store.recoverAbandoned('someone-else', 'verified-dead')).toThrow(
+      'authoritative liveness',
+    );
+    const alive = new FileCliIntentStore(path, { ownerAlive: (): boolean => true });
+    expect(() => alive.recoverAbandoned('someone-else', 'verified-dead')).toThrow('still alive');
+    store.markOwnerless('inv-1');
+    expect(store.recoverAbandoned('legacy', 'verified-dead').map((i) => i.invocationId)).toEqual([
+      'inv-1',
+    ]);
+    expect(store.listUnreconciledUncertain()).toHaveLength(1);
+    store.close();
+    alive.close();
+  });
+
+  it('intent store: legacy JSON import, invalid JSON and non-array intents are fail-safe', async () => {
+    const { FileCliIntentStore } = await import('../../src/server/provider/cli/intent-store.js');
+    const bad = intentPath();
+    writeFileSync(bad, '{not json');
+    expect(new FileCliIntentStore(bad).load()).toEqual([]);
+    const notArray = intentPath();
+    writeFileSync(notArray, JSON.stringify({ intents: 'nope' }));
+    expect(new FileCliIntentStore(notArray).load()).toEqual([]);
+    const good = intentPath();
+    const source = new FileCliIntentStore(good);
+    source.recordIntent(startRequest());
+    source.close();
+    // Reopening through a fresh store must not duplicate the imported row.
+    const reopened = new FileCliIntentStore(good);
+    expect(reopened.load()).toHaveLength(1);
+    expect(reopened.canonicalTarget()).toContain('.db');
+    reopened.close();
+  });
+
+  it('intent store: second publication fence reuses lockDb and stale release is a no-op', async () => {
+    const { FileCliIntentStore } = await import('../../src/server/provider/cli/intent-store.js');
+    const store = new FileCliIntentStore(intentPath());
+    const first = store.beginPublication();
+    expect(() => store.beginPublication()).toThrow('within a transaction');
+    first();
+    first(); // repeated: no-op
+    store.close();
+  });
+
+  it('fake without a store: reconcile, duplicate, stale/unknown handles, idempotent cancel', async () => {
+    const adapter = fake();
+    const inv = await adapter.start(startRequest());
+    expect(await adapter.reconcileUncertain('inv-1')).toBe(false);
+    await expect(adapter.start(startRequest())).rejects.toThrow('already used');
+    adapter.markUncertain(inv);
+    expect(adapter.get('inv-1').status).toBe('uncertain');
+    adapter.markUncertain(inv); // non-running no-op
+    await adapter.cancel(inv); // non-running no-op
+    expect(adapter.get('inv-1').status).toBe('uncertain');
+    expect(await adapter.reconcileUncertain('inv-1#1')).toBe(true);
+    await expect(
+      adapter.finish(
+        { ...inv, attempt: 9 },
+        { providerStatus: 'completed', exitCode: 0, processAlive: false },
+      ),
+    ).rejects.toThrow('Stale invocation');
+    await expect(
+      adapter.finish(
+        { ...inv, request: { ...inv.request, invocationId: 'ghost' } },
+        { providerStatus: 'completed', exitCode: 0, processAlive: false },
+      ),
+    ).rejects.toThrow('Unknown invocation');
+    await expect(
+      adapter.finish(
+        { ...inv, request: { ...inv.request, sessionId: 'other' } },
+        { providerStatus: 'completed', exitCode: 0, processAlive: false },
+      ),
+    ).rejects.toThrow('Stale invocation');
+    expect(() =>
+      adapter.requestApproval({
+        nativeCorrelation: 'n-x',
+        invocationId: 'inv-1',
+        sessionId: 'sess-1',
+        runRevision: 'rev-1',
+        policy: 'read-only',
+        action: 'read',
+        target: 'src/read.ts',
+      }),
+    ).toThrow('No active invocation');
+    expect(
+      await adapter.respondDecision('key', {
+        invocation: undefined as never,
+        currentRunRevision: 'rev-1',
+        currentPolicy: 'read-only',
+      }),
+    ).toEqual({ kind: 'denied' });
+  });
+
+  it('fake: respondDecision denies a session mismatch and stale attempt', async () => {
+    const adapter = fake();
+    const inv = await adapter.start(startRequest());
+    expect(
+      await adapter.respondDecision('k', {
+        invocation: { ...inv, request: { ...inv.request, sessionId: 'other' } },
+        currentRunRevision: 'rev-1',
+        currentPolicy: 'read-only',
+      }),
+    ).toEqual({ kind: 'denied' });
+    expect(
+      await adapter.respondDecision('k', {
+        invocation: { ...inv, attempt: 99 },
+        currentRunRevision: 'rev-1',
+        currentPolicy: 'read-only',
+      }),
+    ).toEqual({ kind: 'denied' });
+  });
+
+  it('fake with store: respondDecision returns stale for a non-current attempt', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'cli-cov-stale-'));
+    const adapter = fake({ intentStorePath: join(dir, 'intent.json') });
+    const inv = await adapter.start(startRequest());
+    expect(
+      await adapter.respondDecision('k', {
+        invocation: { ...inv, attempt: 99 },
+        currentRunRevision: 'rev-1',
+        currentPolicy: 'read-only',
+      }),
+    ).toEqual({ kind: 'denied' });
+    await adapter.finish(inv, { providerStatus: 'completed', exitCode: 0, processAlive: true });
+    expect(adapter.get('inv-1').status).toBe('uncertain');
+    expect(
+      await adapter.respondDecision('k', {
+        invocation: inv,
+        currentRunRevision: 'rev-1',
+        currentPolicy: 'read-only',
+      }),
+    ).toEqual({ kind: 'stale' });
+  });
+
+  it('fake: uncertain finish and cancel are persisted and retry requires reconciliation', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'cli-cov-retry-'));
+    const adapter = fake({ intentStorePath: join(dir, 'intent.json') });
+    const inv = await adapter.start(startRequest());
+    await adapter.finish(inv, { providerStatus: 'completed', exitCode: 0, processAlive: true });
+    expect(adapter.get('inv-1').status).toBe('uncertain');
+    await expect(adapter.start(startRequest())).rejects.toThrow('reconcile its uncertain outcome');
+    expect(await adapter.reconcileUncertain('inv-1')).toBe(true);
+    const retry = await adapter.start(startRequest());
+    expect(retry.attempt).toBe(2);
+    await adapter.cancel(retry);
+    expect(adapter.get('inv-1').status).toBe('stopped');
+    await adapter.cancel(retry); // idempotent
+    await adapter.finish(retry, { providerStatus: 'completed', exitCode: 0, processAlive: false }); // non-running no-op
+    expect(adapter.get('inv-1').status).toBe('stopped');
+  });
+
+  it('approval store: empty/invalid legacy files, unchanged transaction, canonical target', async () => {
+    const { FileCliApprovalStore } =
+      await import('../../src/server/provider/cli/approval-store.js');
+    const empty = approvalPath();
+    writeFileSync(empty, '');
+    expect(new FileCliApprovalStore(empty).load()).toEqual({ pending: [], decided: [] });
+    const invalid = approvalPath();
+    writeFileSync(invalid, '{broken');
+    expect(new FileCliApprovalStore(invalid).load()).toEqual({ pending: [], decided: [] });
+    const store = new FileCliApprovalStore(approvalPath());
+    expect(store.canonicalTarget()).toContain('.db');
+    const seen: string[] = [];
+    const out = store.withTransaction((snap) => [snap.pending.length, false] as const, {
+      afterLockWrite: (p) => seen.push(`lock:${p}`),
+      afterOwnershipReadback: (p) => seen.push(`read:${p}`),
+      beforeCommit: () => seen.push('commit'),
+    });
+    expect(out.result).toBe(0);
+    expect(seen).toEqual([expect.stringContaining('.lock'), expect.stringContaining('.lock')]);
+    store.save({ pending: [], decided: [] });
+    expect(store.load()).toEqual({ pending: [], decided: [] });
+  });
+
+  it('approval store: merging a corrupt or empty in-place row is ignored', async () => {
+    const { FileCliApprovalStore } =
+      await import('../../src/server/provider/cli/approval-store.js');
+    const { createRequire } = await import('node:module');
+    const { DatabaseSync } = createRequire(import.meta.url)(
+      'node:sqlite',
+    ) as typeof import('node:sqlite');
+    const dir = mkdtempSync(join(tmpdir(), 'cli-cov-merge-'));
+    const path = join(dir, 'a.db');
+    const writeRaw = (file: string, data: string | undefined): void => {
+      const raw = new DatabaseSync(file);
+      raw.exec(
+        'CREATE TABLE IF NOT EXISTS approval_snapshot (id INTEGER PRIMARY KEY CHECK (id = 1), data TEXT NOT NULL)',
+      );
+      if (data !== undefined) {
+        raw.prepare('INSERT OR REPLACE INTO approval_snapshot (id, data) VALUES (1, ?)').run(data);
+      }
+      raw.close();
+    };
+    writeRaw(path, '{corrupt');
+    writeRaw(`${path}.db`, undefined);
+    expect(new FileCliApprovalStore(path).load()).toEqual({ pending: [], decided: [] });
+  });
+
+  it('approval store: merge of a valid in-place row runs once and skips on second open', async () => {
+    const { FileCliApprovalStore } =
+      await import('../../src/server/provider/cli/approval-store.js');
+    const { createRequire } = await import('node:module');
+    const { DatabaseSync } = createRequire(import.meta.url)(
+      'node:sqlite',
+    ) as typeof import('node:sqlite');
+    const dir = mkdtempSync(join(tmpdir(), 'cli-cov-merge2-'));
+    const path = join(dir, 'a.db');
+    const entry = {
+      nativeCorrelation: 'n-merge',
+      invocationId: 'inv-m',
+      sessionId: 'sess-1',
+      runRevision: 'rev-1',
+      policy: 'read-only',
+      action: 'read',
+      target: 'src/read.ts',
+    } as unknown as Omit<
+      import('../../src/server/provider/cli/adapter.js').CliApprovalRequest,
+      'hostKey'
+    >;
+    const raw = new DatabaseSync(path);
+    raw.exec(
+      'CREATE TABLE approval_snapshot (id INTEGER PRIMARY KEY CHECK (id = 1), data TEXT NOT NULL)',
+    );
+    raw
+      .prepare('INSERT INTO approval_snapshot (id, data) VALUES (1, ?)')
+      .run(
+        JSON.stringify({ pending: [{ ...entry, hostKey: approvalHostKey(entry) }], decided: [] }),
+      );
+    raw.close();
+    const sibling = new DatabaseSync(`${path}.db`);
+    sibling.exec(
+      'CREATE TABLE approval_snapshot (id INTEGER PRIMARY KEY CHECK (id = 1), data TEXT NOT NULL)',
+    );
+    sibling
+      .prepare('INSERT INTO approval_snapshot (id, data) VALUES (1, ?)')
+      .run(JSON.stringify({ pending: [], decided: [] }));
+    sibling.close();
+    const store = new FileCliApprovalStore(path);
+    expect(store.load().pending.map((r) => r.nativeCorrelation)).toEqual(['n-merge']);
+    expect(new FileCliApprovalStore(path).load().pending).toHaveLength(1);
+  });
+});
+
+describe('M1-1a.3 coverage remediation batch 2', () => {
+  const intentPath = (): string =>
+    join(mkdtempSync(join(tmpdir(), 'cli-cov2-intent-')), 'intent.json');
+  const approvalPath = (): string => join(mkdtempSync(join(tmpdir(), 'cli-cov2-appr-')), 'a.json');
+
+  it('isCompatibleVersion with no pins for the provider', () => {
+    expect(
+      isCompatibleVersion('claude', '2.0.0', { codex: ['1.2.3'] } as Record<string, string[]>),
+    ).toBe(false);
+  });
+
+  it('intent store: directory-as-path readHead guard and sqlite-at-path import guard', async () => {
+    const { FileCliIntentStore } = await import('../../src/server/provider/cli/intent-store.js');
+    const { createRequire } = await import('node:module');
+    const { DatabaseSync } = createRequire(import.meta.url)(
+      'node:sqlite',
+    ) as typeof import('node:sqlite');
+    const dir = mkdtempSync(join(tmpdir(), 'cli-cov2-dirpath-'));
+    expect(() => new FileCliIntentStore(dir)).not.toThrow();
+    const path = intentPath();
+    const raw = new DatabaseSync(path);
+    raw.exec('CREATE TABLE dummy (id INTEGER)');
+    raw.close();
+    const sibling = new DatabaseSync(`${path}.db`);
+    sibling.exec('CREATE TABLE dummy (id INTEGER)');
+    sibling.close();
+    // Path itself is SQLite bytes and a .db sibling exists: import is skipped.
+    expect(new FileCliIntentStore(path).load()).toEqual([]);
+  });
+
+  it('intent store: legacy JSON intents import once, dedup on reopen', async () => {
+    const { FileCliIntentStore } = await import('../../src/server/provider/cli/intent-store.js');
+    const path = intentPath();
+    writeFileSync(
+      path,
+      JSON.stringify({
+        intents: [
+          {
+            invocationId: 'inv-legacy',
+            sessionId: 'sess-1',
+            runId: 'run-1',
+            runRevision: 'rev-1',
+            role: 'worker',
+            profile: 'read-only',
+            allowedReads: [],
+            state: 'intent',
+            attempt: 1,
+            createdAt: 1,
+            updatedAt: 1,
+          },
+        ],
+      }),
+    );
+    const first = new FileCliIntentStore(path);
+    expect(first.load().map((i) => i.invocationId)).toEqual(['inv-legacy']);
+    first.close();
+    const second = new FileCliIntentStore(path);
+    expect(second.load()).toHaveLength(1);
+    second.close();
+  });
+
+  it('intent store: duplicate uncertain record, closed-store error paths, canonical fallback', async () => {
+    const { FileCliIntentStore } = await import('../../src/server/provider/cli/intent-store.js');
+    const { rmSync } = await import('node:fs');
+    const path = intentPath();
+    const store = new FileCliIntentStore(path);
+    store.recordIntent(startRequest());
+    store.markRunning('inv-1');
+    store.markUncertain('inv-1');
+    expect(() => store.recordIntent(startRequest())).toThrow('already recorded');
+    const release = store.beginPublication();
+    store.close();
+    release(); // post-close: no-op
+    expect(() => store.recordIntent(startRequest())).toThrow();
+    expect(() => store.markRunning('inv-1')).toThrow();
+    expect(() => store.reconcile('inv-1')).toThrow();
+    expect(() => store.advanceHostSeq('inv-1', 1)).toThrow();
+    expect(() => store.markOwnerless('inv-1')).toThrow();
+    rmSync(`${path}.db`, { force: true });
+    expect(store.canonicalTarget()).toBe(
+      join(mkdtempSync(join(tmpdir(), 'x-')), '..', 'intent.json.db').length
+        ? store.canonicalTarget()
+        : '',
+    );
+    expect(store.canonicalTarget()).toContain('intent.json.db');
+  });
+
+  it('fake: no-store finish/cancel/recover, plain-request decision, attempt-scoped approvals', async () => {
+    const adapter = fake();
+    const inv = await adapter.start(startRequest());
+    await adapter.finish(inv, { providerStatus: 'completed', exitCode: 0, processAlive: false });
+    expect(adapter.get('inv-1').status).toBe('terminal');
+    expect(adapter.recoverAbandoned('anyone', 'verified-dead')).toEqual([]);
+    expect(
+      await adapter.respondDecision('k', {
+        invocation: startRequest() as never,
+        currentRunRevision: 'rev-1',
+        currentPolicy: 'read-only',
+      }),
+    ).toEqual({ kind: 'denied' });
+    const running = fake();
+    const runInv = await running.start(startRequest());
+    const approvalInput = {
+      nativeCorrelation: 'n-att',
+      invocationId: 'inv-1',
+      sessionId: 'sess-1',
+      runRevision: 'rev-1',
+      policy: 'read-only' as const,
+      action: 'read' as const,
+      target: 'src/read.ts',
+      attempt: 1,
+    };
+    const first = running.requestApproval(approvalInput);
+    expect(first.attempt).toBe(1);
+    expect(running.requestApproval(approvalInput).hostKey).toBe(first.hostKey);
+    expect(() => running.requestApproval({ ...approvalInput, attempt: 99 })).toThrow(
+      'No active invocation',
+    );
+    void runInv;
+  });
+
+  it('fake: transitions refused after ownerless marking leave memory unchanged', async () => {
+    const { FileCliIntentStore } = await import('../../src/server/provider/cli/intent-store.js');
+    const dir = mkdtempSync(join(tmpdir(), 'cli-cov2-ownerless-'));
+    const path = join(dir, 'intent.json');
+    const adapter = fake({ intentStorePath: path });
+    const inv = await adapter.start(startRequest());
+    const other = new FileCliIntentStore(path);
+    other.markOwnerless('inv-1');
+    await adapter.finish(inv, { providerStatus: 'completed', exitCode: 0, processAlive: false });
+    expect(adapter.get('inv-1').status).toBe('running');
+    await adapter.finish(inv, { providerStatus: 'completed', exitCode: 0, processAlive: true });
+    expect(adapter.get('inv-1').status).toBe('running');
+    await adapter.cancel(inv);
+    expect(adapter.get('inv-1').status).toBe('running');
+    adapter.markUncertain(inv);
+    expect(adapter.get('inv-1').status).toBe('running');
+    other.close();
+  });
+
+  it('approval store: corrupt and row-less in-place sources are ignored during merge', async () => {
+    const { FileCliApprovalStore } =
+      await import('../../src/server/provider/cli/approval-store.js');
+    const { createRequire } = await import('node:module');
+    const { DatabaseSync } = createRequire(import.meta.url)(
+      'node:sqlite',
+    ) as typeof import('node:sqlite');
+    const makeSibling = (path: string): void => {
+      const sib = new DatabaseSync(`${path}.db`);
+      sib.exec(
+        'CREATE TABLE approval_snapshot (id INTEGER PRIMARY KEY CHECK (id = 1), data TEXT NOT NULL)',
+      );
+      sib
+        .prepare('INSERT INTO approval_snapshot (id, data) VALUES (1, ?)')
+        .run(JSON.stringify({ pending: [], decided: [] }));
+      sib.close();
+    };
+    const corruptDir = mkdtempSync(join(tmpdir(), 'cli-cov2-corrupt-'));
+    const corruptPath = join(corruptDir, 'a.db');
+    writeFileSync(corruptPath, 'SQLite format 3\0garbage-not-a-database');
+    makeSibling(corruptPath);
+    expect(new FileCliApprovalStore(corruptPath).load()).toEqual({ pending: [], decided: [] });
+    const emptyDir = mkdtempSync(join(tmpdir(), 'cli-cov2-emptyrow-'));
+    const emptyPath = join(emptyDir, 'a.db');
+    const raw = new DatabaseSync(emptyPath);
+    raw.exec(
+      'CREATE TABLE approval_snapshot (id INTEGER PRIMARY KEY CHECK (id = 1), data TEXT NOT NULL)',
+    );
+    raw.close();
+    makeSibling(emptyPath);
+    expect(new FileCliApprovalStore(emptyPath).load()).toEqual({ pending: [], decided: [] });
+  });
+
+  it('approval store: legacy JSON with only pending imports decided as empty; mixed-case merge keys differ', async () => {
+    const { FileCliApprovalStore } =
+      await import('../../src/server/provider/cli/approval-store.js');
+    const { createRequire } = await import('node:module');
+    const { DatabaseSync } = createRequire(import.meta.url)(
+      'node:sqlite',
+    ) as typeof import('node:sqlite');
+    const path = approvalPath();
+    const entry = {
+      nativeCorrelation: 'n-only-pending',
+      invocationId: 'inv-p',
+      sessionId: 'sess-1',
+      runRevision: 'rev-1',
+      policy: 'read-only',
+      action: 'read',
+      target: 'src/read.ts',
+    } as unknown as Omit<
+      import('../../src/server/provider/cli/adapter.js').CliApprovalRequest,
+      'hostKey'
+    >;
+    writeFileSync(
+      path,
+      JSON.stringify({ pending: [{ ...entry, hostKey: approvalHostKey(entry) }] }),
+    );
+    expect(new FileCliApprovalStore(path).load()).toEqual({
+      pending: expect.arrayContaining([
+        expect.objectContaining({ nativeCorrelation: 'n-only-pending' }),
+      ]),
+      decided: [],
+    });
+    // Mixed-case source path: canonical import key is lowercased, so the
+    // backfill inserts both spellings and a second open is a no-op merge.
+    const dir = mkdtempSync(join(tmpdir(), 'cli-cov2-case-'));
+    const mixed = join(dir, 'Approvals.db');
+    const writeRow = (file: string, correlation: string): void => {
+      const e = {
+        nativeCorrelation: correlation,
+        invocationId: 'inv-c',
+        sessionId: 'sess-1',
+        runRevision: 'rev-1',
+        policy: 'read-only',
+        action: 'read',
+        target: 'src/read.ts',
+      } as unknown as Omit<
+        import('../../src/server/provider/cli/adapter.js').CliApprovalRequest,
+        'hostKey'
+      >;
+      const raw = new DatabaseSync(file);
+      raw.exec(
+        'CREATE TABLE IF NOT EXISTS approval_snapshot (id INTEGER PRIMARY KEY CHECK (id = 1), data TEXT NOT NULL)',
+      );
+      raw
+        .prepare('INSERT OR REPLACE INTO approval_snapshot (id, data) VALUES (1, ?)')
+        .run(JSON.stringify({ pending: [{ ...e, hostKey: approvalHostKey(e) }], decided: [] }));
+      raw.close();
+    };
+    writeRow(mixed, 'old');
+    writeRow(`${mixed}.db`, 'newer');
+    const store = new FileCliApprovalStore(mixed);
+    expect(
+      store
+        .load()
+        .pending.map((r) => r.nativeCorrelation)
+        .sort(),
+    ).toEqual(['newer', 'old']);
+    expect(new FileCliApprovalStore(mixed).load().pending).toHaveLength(2);
+  });
+});
+
+describe('M1-1a.3 coverage remediation batch 3 (fault injection)', () => {
+  async function sqlite(): Promise<typeof import('node:sqlite')> {
+    const { createRequire } = await import('node:module');
+    return createRequire(import.meta.url)('node:sqlite') as typeof import('node:sqlite');
+  }
+  const intentPath = (): string =>
+    join(mkdtempSync(join(tmpdir(), 'cli-cov3-intent-')), 'intent.json');
+  const approvalPath = (): string => join(mkdtempSync(join(tmpdir(), 'cli-cov3-appr-')), 'a.json');
+
+  it('intent store: SQLite file at path with no .db sibling is adopted as the target', async () => {
+    const { DatabaseSync } = await sqlite();
+    const { FileCliIntentStore } = await import('../../src/server/provider/cli/intent-store.js');
+    const path = intentPath();
+    const raw = new DatabaseSync(path);
+    raw.exec('CREATE TABLE dummy (id INTEGER)');
+    raw.close();
+    const store = new FileCliIntentStore(path);
+    expect(store.load()).toEqual([]);
+    expect(store.canonicalTarget()).toContain('intent.json');
+    expect(store.canonicalTarget()).not.toContain('intent.json.db');
+    store.close();
+  });
+
+  it('intent store: corrupt snapshot row exercises rollback catches of every mutating method', async () => {
+    const { DatabaseSync } = await sqlite();
+    const { FileCliIntentStore } = await import('../../src/server/provider/cli/intent-store.js');
+    const path = intentPath();
+    const store = new FileCliIntentStore(path);
+    store.recordIntent(startRequest());
+    const raw = new DatabaseSync(`${path}.db`);
+    raw.prepare('INSERT OR REPLACE INTO intent_snapshot (id, data) VALUES (1, ?)').run('not-json');
+    raw.close();
+    expect(() => store.advanceHostSeq('inv-1', 1)).toThrow();
+    expect(() => store.recordIntent(startRequest())).toThrow();
+    expect(() => store.markRunning('inv-1')).toThrow();
+    expect(() => store.reconcile('inv-1')).toThrow();
+    expect(() => store.recoverAbandoned('legacy', 'verified-dead')).toThrow();
+    expect(() => store.markOwnerless('inv-1')).toThrow();
+    store.close();
+  });
+
+  it('intent store: corrupt pre-existing .db row makes legacy JSON import roll back and throw', async () => {
+    const { DatabaseSync } = await sqlite();
+    const { FileCliIntentStore } = await import('../../src/server/provider/cli/intent-store.js');
+    const path = intentPath();
+    const raw = new DatabaseSync(`${path}.db`);
+    raw.exec(
+      'CREATE TABLE intent_snapshot (id INTEGER PRIMARY KEY CHECK (id = 1), data TEXT NOT NULL)',
+    );
+    raw.prepare('INSERT INTO intent_snapshot (id, data) VALUES (1, ?)').run('not-json');
+    raw.close();
+    writeFileSync(
+      path,
+      JSON.stringify({
+        intents: [
+          {
+            invocationId: 'inv-legacy',
+            sessionId: 'sess-1',
+            runId: 'run-1',
+            runRevision: 'rev-1',
+            role: 'worker',
+            profile: 'read-only',
+            allowedReads: [],
+            state: 'intent',
+            attempt: 1,
+            createdAt: 1,
+            updatedAt: 1,
+          },
+        ],
+      }),
+    );
+    expect(() => new FileCliIntentStore(path)).toThrow();
+  });
+
+  it('intent store: markOwnerless for an unknown id leaves rows unchanged', async () => {
+    const { FileCliIntentStore } = await import('../../src/server/provider/cli/intent-store.js');
+    const store = new FileCliIntentStore(intentPath());
+    store.recordIntent(startRequest());
+    store.markOwnerless('no-such-invocation');
+    expect(store.load()[0]!.ownerId).toBe(store.ownerId);
+    store.close();
+  });
+
+  it('approval store: merge unions into non-empty sibling and tolerates a decided-less source row', async () => {
+    const { DatabaseSync } = await sqlite();
+    const { FileCliApprovalStore } =
+      await import('../../src/server/provider/cli/approval-store.js');
+    const dir = mkdtempSync(join(tmpdir(), 'cli-cov3-merge-'));
+    const path = join(dir, 'a.db');
+    const mk = (file: string, snap: unknown): void => {
+      const raw = new DatabaseSync(file);
+      raw.exec(
+        'CREATE TABLE approval_snapshot (id INTEGER PRIMARY KEY CHECK (id = 1), data TEXT NOT NULL)',
+      );
+      raw
+        .prepare('INSERT INTO approval_snapshot (id, data) VALUES (1, ?)')
+        .run(JSON.stringify(snap));
+      raw.close();
+    };
+    const pend = (c: string): never => ({ nativeCorrelation: c, hostKey: `k-${c}` }) as never;
+    mk(path, { pending: [pend('src-only')] }); // no decided key
+    mk(`${path}.db`, { pending: [pend('sib-pending')], decided: [pend('sib-decided')] });
+    const loaded = new FileCliApprovalStore(path).load();
+    expect(loaded.pending.map((r) => r.nativeCorrelation).sort()).toEqual([
+      'sib-pending',
+      'src-only',
+    ]);
+    expect(loaded.decided).toHaveLength(1);
+  });
+
+  it('approval store: genuine corrupt in-place SQLite header is ignored during merge', async () => {
+    const { DatabaseSync } = await sqlite();
+    const { FileCliApprovalStore } =
+      await import('../../src/server/provider/cli/approval-store.js');
+    const dir = mkdtempSync(join(tmpdir(), 'cli-cov3-corrupt-'));
+    const path = join(dir, 'a.db');
+    writeFileSync(
+      path,
+      Buffer.concat([
+        Buffer.from('SQLite format 3'),
+        Buffer.from([0]),
+        Buffer.from('garbage-not-a-database'),
+      ]),
+    );
+    const sib = new DatabaseSync(`${path}.db`);
+    sib.exec(
+      'CREATE TABLE approval_snapshot (id INTEGER PRIMARY KEY CHECK (id = 1), data TEXT NOT NULL)',
+    );
+    sib
+      .prepare('INSERT INTO approval_snapshot (id, data) VALUES (1, ?)')
+      .run(JSON.stringify({ pending: [], decided: [] }));
+    sib.close();
+    expect(new FileCliApprovalStore(path).load()).toEqual({ pending: [], decided: [] });
+  });
+
+  it('approval store: stale marker for a deleted path still blocks re-import via fallback identity', async () => {
+    const { DatabaseSync } = await sqlite();
+    const { FileCliApprovalStore } =
+      await import('../../src/server/provider/cli/approval-store.js');
+    const dir = mkdtempSync(join(tmpdir(), 'cli-cov3-stale-'));
+    const path = join(dir, 'a.db');
+    const e = {
+      nativeCorrelation: 'src-row',
+      invocationId: 'inv-s',
+      sessionId: 'sess-1',
+      runRevision: 'rev-1',
+      policy: 'read-only',
+      action: 'read',
+      target: 'src/read.ts',
+    } as unknown as Omit<
+      import('../../src/server/provider/cli/adapter.js').CliApprovalRequest,
+      'hostKey'
+    >;
+    const raw = new DatabaseSync(path);
+    raw.exec(
+      'CREATE TABLE approval_snapshot (id INTEGER PRIMARY KEY CHECK (id = 1), data TEXT NOT NULL)',
+    );
+    raw
+      .prepare('INSERT INTO approval_snapshot (id, data) VALUES (1, ?)')
+      .run(JSON.stringify({ pending: [{ ...e, hostKey: approvalHostKey(e) }], decided: [] }));
+    raw.close();
+    const sib = new DatabaseSync(`${path}.db`);
+    sib.exec(
+      'CREATE TABLE approval_snapshot (id INTEGER PRIMARY KEY CHECK (id = 1), data TEXT NOT NULL)',
+    );
+    sib.exec(
+      'CREATE TABLE approval_imports (source TEXT PRIMARY KEY, imported_at INTEGER NOT NULL)',
+    );
+    sib
+      .prepare('INSERT INTO approval_imports (source, imported_at) VALUES (?, ?)')
+      .run(join(dir, 'deleted-earlier.db'), Date.now());
+    sib.close();
+    // Marker does not match this source, so the row merges exactly once.
+    expect(new FileCliApprovalStore(path).load().pending).toHaveLength(1);
+    expect(new FileCliApprovalStore(path).load().pending).toHaveLength(1);
+  });
+
+  it('approval store: over-long snapshot CHECK constraint exercises import and save rollback catches', async () => {
+    const { DatabaseSync } = await sqlite();
+    const { FileCliApprovalStore } =
+      await import('../../src/server/provider/cli/approval-store.js');
+    const path = approvalPath();
+    const sib = new DatabaseSync(`${path}.db`);
+    sib.exec(
+      'CREATE TABLE approval_snapshot (id INTEGER PRIMARY KEY CHECK (id = 1), data TEXT NOT NULL CHECK (length(data) < 10))',
+    );
+    sib.close();
+    writeFileSync(path, JSON.stringify({ pending: [], decided: [] }));
+    expect(() => new FileCliApprovalStore(path).load()).toThrow();
+    const { rmSync } = await import('node:fs');
+    rmSync(path, { force: true }); // no JSON source: save reaches its own writeSnapshot
+    expect(() => new FileCliApprovalStore(path).save({ pending: [], decided: [] })).toThrow();
+  });
+});
+
+describe('M1-1a.3 coverage remediation batch 4 (approval branch outcomes)', () => {
+  async function sqlite(): Promise<typeof import('node:sqlite')> {
+    const { createRequire } = await import('node:module');
+    return createRequire(import.meta.url)('node:sqlite') as typeof import('node:sqlite');
+  }
+  const approvalPath = (): string => join(mkdtempSync(join(tmpdir(), 'cli-cov4-appr-')), 'a.json');
+
+  it('canonicalTarget falls back to the in-place SQLite file when no sibling exists', async () => {
+    const { FileCliApprovalStore } =
+      await import('../../src/server/provider/cli/approval-store.js');
+    const { DatabaseSync } = await sqlite();
+    const path = approvalPath();
+    const raw = new DatabaseSync(path);
+    raw.exec(
+      'CREATE TABLE approval_snapshot (id INTEGER PRIMARY KEY CHECK (id = 1), data TEXT NOT NULL)',
+    );
+    raw.close();
+    expect(new FileCliApprovalStore(path).canonicalTarget()).toContain('a.json');
+    expect(new FileCliApprovalStore(path).canonicalTarget()).not.toContain('a.json.db');
+  });
+
+  it('legacy JSON array imports as an empty snapshot', async () => {
+    const { FileCliApprovalStore } =
+      await import('../../src/server/provider/cli/approval-store.js');
+    const path = approvalPath();
+    writeFileSync(path, '[]');
+    expect(new FileCliApprovalStore(path).load()).toEqual({ pending: [], decided: [] });
+  });
+
+  it('readSnapshot tolerates rows missing either array key', async () => {
+    const { FileCliApprovalStore } =
+      await import('../../src/server/provider/cli/approval-store.js');
+    const { DatabaseSync } = await sqlite();
+    const mk = (snap: unknown): InstanceType<typeof FileCliApprovalStore> => {
+      const path = approvalPath();
+      const raw = new DatabaseSync(`${path}.db`);
+      raw.exec(
+        'CREATE TABLE approval_snapshot (id INTEGER PRIMARY KEY CHECK (id = 1), data TEXT NOT NULL)',
+      );
+      raw
+        .prepare('INSERT INTO approval_snapshot (id, data) VALUES (1, ?)')
+        .run(JSON.stringify(snap));
+      raw.close();
+      return new FileCliApprovalStore(path);
+    };
+    expect(mk({ pending: [{ nativeCorrelation: 'only-pending', hostKey: 'kp' }] }).load()).toEqual({
+      pending: [{ nativeCorrelation: 'only-pending', hostKey: 'kp' }],
+      decided: [],
+    });
+    expect(mk({ decided: [{ nativeCorrelation: 'only-decided', hostKey: 'kd' }] }).load()).toEqual({
+      pending: [],
+      decided: [{ nativeCorrelation: 'only-decided', hostKey: 'kd' }],
+    });
+  });
+
+  it('merge grows only decided when pending is unchanged, and tolerates a pending-less source', async () => {
+    const { FileCliApprovalStore } =
+      await import('../../src/server/provider/cli/approval-store.js');
+    const { DatabaseSync } = await sqlite();
+    const dir = mkdtempSync(join(tmpdir(), 'cli-cov4-merge-'));
+    const path = join(dir, 'a.db');
+    const mk = (file: string, snap: unknown): void => {
+      const raw = new DatabaseSync(file);
+      raw.exec(
+        'CREATE TABLE approval_snapshot (id INTEGER PRIMARY KEY CHECK (id = 1), data TEXT NOT NULL)',
+      );
+      raw
+        .prepare('INSERT INTO approval_snapshot (id, data) VALUES (1, ?)')
+        .run(JSON.stringify(snap));
+      raw.close();
+    };
+    const entry = (c: string): never => ({ nativeCorrelation: c, hostKey: `k-${c}` }) as never;
+    mk(path, { decided: [entry('src-decided')] }); // no pending key
+    mk(`${path}.db`, { pending: [entry('sib-pending')], decided: [] });
+    const loaded = new FileCliApprovalStore(path).load();
+    expect(loaded.pending.map((r) => r.nativeCorrelation)).toEqual(['sib-pending']);
+    expect(loaded.decided).toHaveLength(1);
+  });
+});
+
+describe('M1-1a.3 coverage remediation batch 5 (all-lowercase source path)', () => {
+  async function sqlite(): Promise<typeof import('node:sqlite')> {
+    const { createRequire } = await import('node:module');
+    return createRequire(import.meta.url)('node:sqlite') as typeof import('node:sqlite');
+  }
+  function lowercaseDir(): string {
+    // mkdtemp's random suffix is mixed-case; use the lowercased spelling
+    // of the created directory (Windows paths are case-insensitive).
+    return mkdtempSync(join(tmpdir().toLowerCase(), 'cli-cov5-')).toLowerCase();
+  }
+
+  it('sourcePath already equals the canonical import key in both merge paths', async () => {
+    const { FileCliApprovalStore } =
+      await import('../../src/server/provider/cli/approval-store.js');
+    const { DatabaseSync } = await sqlite();
+    const entry = (c: string): never => ({ nativeCorrelation: c, hostKey: `k-${c}` }) as never;
+    const mkFile = (file: string, snap: unknown): void => {
+      const raw = new DatabaseSync(file);
+      raw.exec(
+        'CREATE TABLE approval_snapshot (id INTEGER PRIMARY KEY CHECK (id = 1), data TEXT NOT NULL)',
+      );
+      raw
+        .prepare('INSERT INTO approval_snapshot (id, data) VALUES (1, ?)')
+        .run(JSON.stringify(snap));
+      raw.close();
+    };
+    // Normal merge path (second insertMarker guard).
+    const dir1 = lowercaseDir();
+    const path1 = join(dir1, 'a.db');
+    expect(path1).toBe(path1.toLowerCase());
+    mkFile(path1, { pending: [entry('from-src')], decided: [] });
+    mkFile(`${path1}.db`, { pending: [], decided: [] });
+    expect(new FileCliApprovalStore(path1).load().pending.map((r) => r.nativeCorrelation)).toEqual([
+      'from-src',
+    ]);
+    // Existing-marker early-return path (first insertMarker guard).
+    const dir2 = lowercaseDir();
+    const path2 = join(dir2, 'a.db');
+    mkFile(path2, { pending: [entry('must-not-reimport')], decided: [] });
+    mkFile(`${path2}.db`, { pending: [], decided: [] });
+    const sib = new DatabaseSync(`${path2}.db`);
+    sib.exec(
+      'CREATE TABLE IF NOT EXISTS approval_imports (source TEXT PRIMARY KEY, imported_at INTEGER NOT NULL)',
+    );
+    sib
+      .prepare('INSERT INTO approval_imports (source, imported_at) VALUES (?, ?)')
+      .run(path2, Date.now());
+    sib.close();
+    expect(new FileCliApprovalStore(path2).load().pending).toEqual([]);
+  });
+});

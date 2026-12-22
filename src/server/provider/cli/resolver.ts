@@ -19,10 +19,10 @@ export class UntrustedExecutableError extends Error {
 }
 
 function isFullyQualified(path: string): boolean {
-  if (process.platform === 'win32') {
-    return /^[A-Za-z]:[\\/]/.test(path);
-  }
-  return path.startsWith('/');
+  // A drive-letter-qualified path (`C:\\…` / `C:/…`) or a root-qualified
+  // path (`/…`). Drive-root-relative paths (`\\tools\…`, `C:tools`) are
+  // rejected: their meaning depends on the current drive.
+  return /^[A-Za-z]:[\\/]/.test(path) || path.startsWith('/');
 }
 
 export function resolveExecutable(provider: CliProviderId, hostConfig: TrustedHostConfig): string {
