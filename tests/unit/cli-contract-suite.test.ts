@@ -121,14 +121,31 @@ describe('role assignment disclosure and invalidation', () => {
       kind: 'litellm-loopback',
       endpoint: 'http://127.0.0.1:4000',
     });
-    expect(loopback.destination).toContain('local loopback endpoint http://127.0.0.1:4000');
+    expect(loopback.destination).toContain('loopback endpoint http://127.0.0.1:4000');
+    expect(loopback.destination).not.toContain('local');
     const remote = describeRoleAssignment('worker', 'litellm', 'local-worker', true, baseKey, {
       kind: 'litellm-remote',
       endpoint: 'https://litellm.example.com',
     });
-    expect(remote.destination).toContain('remote HTTPS endpoint https://litellm.example.com');
+    expect(remote.destination).toContain('remote endpoint https://litellm.example.com');
     expect(remote.destination).not.toContain('local');
+    // Transport location is not upstream routing: a loopback proxy
+    // with a cloud model-route claim discloses the claim, not 'local'.
+    const proxy = describeRoleAssignment('worker', 'litellm', 'local-worker', true, baseKey, {
+      kind: 'litellm-loopback',
+      endpoint: 'http://127.0.0.1:4000',
+      routeClassification: 'cloud',
+    });
+    expect(proxy.destination).toContain('model route claim: cloud');
+    expect(proxy.destination).not.toContain('local');
+    // External destinations disclose the configured endpoint when supplied.
+    const external = describeRoleAssignment('reviewer', 'codex', 'cloud-reviewer', false, baseKey, {
+      kind: 'external-cli',
+      endpoint: 'https://codex.example.com',
+    });
+    expect(external.destination).toContain('configured endpoint https://codex.example.com');
     expect(classifyLiteLlmEndpoint('http://localhost:4000')).toBe('litellm-loopback');
+    expect(classifyLiteLlmEndpoint('http://[::1]:4000')).toBe('litellm-loopback');
     expect(classifyLiteLlmEndpoint('https://litellm.example.com')).toBe('litellm-remote');
     expect(classifyLiteLlmEndpoint('not a url')).toBeUndefined();
   });
@@ -210,7 +227,8 @@ describe('role assignment disclosure and invalidation', () => {
       assignment: reviewerAssignment,
       request: startRequest({ role: 'reviewer', invocationId: 'inv-launch-1' }),
       probeStates: { codex: 'ready-read-only' },
-      key: baseKey,
+      currentRoute: 'cloud-reviewer',
+      adapterKey: baseKey,
     });
     expect(started.invocation?.status).toBe('running');
     await expect(
@@ -219,7 +237,8 @@ describe('role assignment disclosure and invalidation', () => {
         assignment: reviewerAssignment,
         request: startRequest({ role: 'reviewer', invocationId: 'inv-launch-2' }),
         probeStates: { codex: 'ready-read-only' },
-        key: { ...baseKey, binaryVersion: '1.2.4' },
+        currentRoute: 'cloud-reviewer',
+        adapterKey: { ...baseKey, binaryVersion: '1.2.4' },
       }),
     ).rejects.toThrow(/invalidated.*capability/);
     const workerAssignment = describeRoleAssignment(
@@ -235,9 +254,37 @@ describe('role assignment disclosure and invalidation', () => {
         assignment: workerAssignment,
         request: startRequest({ role: 'worker', invocationId: 'inv-launch-3' }),
         probeStates: { codex: 'ready-read-only' },
-        key: baseKey,
+        currentRoute: 'cloud-reviewer',
+        adapterKey: baseKey,
       }),
     ).rejects.toThrow(/not permitted/);
+    // Changed effective route invalidates before start.
+    await expect(
+      launchAssigned({
+        adapter,
+        assignment: reviewerAssignment,
+        request: startRequest({ role: 'reviewer', invocationId: 'inv-launch-route' }),
+        probeStates: { codex: 'ready-read-only' },
+        currentRoute: 'local-worker-with-cloud-assistance',
+        adapterKey: baseKey,
+      }),
+    ).rejects.toThrow(/invalidated.*route/);
+    // Adapter whose provider differs from the selection never starts.
+    const claudeAdapter = new FakeCliProviderAdapter('claude', {
+      probeState: 'ready-read-only',
+      binaryVersion: '1.2.3',
+      profile: 'read-only',
+    });
+    await expect(
+      launchAssigned({
+        adapter: claudeAdapter,
+        assignment: reviewerAssignment,
+        request: startRequest({ role: 'reviewer', invocationId: 'inv-launch-wrong-adapter' }),
+        probeStates: { codex: 'ready-read-only' },
+        currentRoute: 'cloud-reviewer',
+        adapterKey: baseKey,
+      }),
+    ).rejects.toThrow(/does not match selected provider/);
     const localAssignment = describeRoleAssignment(
       'worker',
       'litellm',
@@ -250,7 +297,8 @@ describe('role assignment disclosure and invalidation', () => {
       assignment: localAssignment,
       request: startRequest({ role: 'worker', localOnly: true, invocationId: 'inv-launch-4' }),
       probeStates: { codex: 'missing-installation', claude: 'incompatible-version' },
-      key: baseKey,
+      currentRoute: 'local-worker',
+      adapterKey: baseKey,
     });
     expect(local.selection).toEqual({ kind: 'litellm', provider: 'litellm' });
     expect(local.invocation).toBeUndefined();
@@ -355,7 +403,7 @@ describe('explicit provider selection and availability', () => {
         'authentication-failure',
         'ready-read-only',
       ] as const
-    ).map(providerStatusView);
+    ).map((state) => providerStatusView(state));
     expect(new Set(views.map((v) => v.uiState)).size).toBe(5);
     expect(new Set(views.map((v) => v.apiState)).size).toBe(5);
     expect(views.find((v) => v.state === 'missing-installation')).toMatchObject({
@@ -376,13 +424,25 @@ describe('explicit provider selection and availability', () => {
     });
     expect(report.providers.codex.uiState).toBe('missing');
     expect(report.providers.claude.uiState).toBe('incompatible');
+    expect(report.providers.codex.probed).toBe(true);
     expect(report.litellm).toEqual({
       available: true,
       destination: 'https://litellm.example.com',
-      classification: 'cloud',
+      transportLocation: 'remote',
+      // No operator-declared model route claim: never inferred.
+      classification: 'unknown',
     });
+    const claimed = providerAvailabilityReport({
+      probes: { codex: 'missing-installation', claude: 'incompatible-version' },
+      litellmEndpoint: 'http://127.0.0.1:4000',
+      routeClassification: 'cloud',
+    });
+    expect(claimed.litellm.transportLocation).toBe('loopback');
+    expect(claimed.litellm.classification).toBe('cloud');
     const unprobed = providerAvailabilityReport({});
-    expect(unprobed.providers.codex.state).toBe('missing-installation');
+    expect(unprobed.providers.codex.uiState).toBe('unprobed');
+    expect(unprobed.providers.codex.probed).toBe(false);
+    expect(unprobed.litellm.available).toBe(false);
     expect(unprobed.litellm.classification).toBe('unknown');
   });
 });

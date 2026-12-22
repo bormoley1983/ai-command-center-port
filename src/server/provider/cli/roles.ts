@@ -13,6 +13,7 @@ import { capabilityKeyHash, type CliCapabilityKey, type CliProviderId } from './
 import type { CliStartRequest } from './adapter.js';
 import type { CliProviderAdapter } from './adapter.js';
 import { selectProviderForTask, type ProviderSelection, type RoutingPreset } from './selection.js';
+import type { RouteClassification } from '../settings.js';
 
 export const CLI_ROLE_IDS = ['coordinator', 'worker', 'reviewer'] as const;
 export type CliRoleId = (typeof CLI_ROLE_IDS)[number];
@@ -76,13 +77,20 @@ export interface RoleAssignment {
 export interface CliRouteDestination {
   kind: 'litellm-loopback' | 'litellm-remote' | 'external-cli';
   endpoint?: string;
+  /**
+   * Operator-declared upstream routing claim for the model alias
+   * (settings metadata). Transport location alone never determines
+   * this: a loopback proxy can route a model to the cloud.
+   */
+  routeClassification?: RouteClassification;
 }
 
+/** Transport location only — distinct from the model route claim. */
 export function classifyLiteLlmEndpoint(
   endpoint: string,
 ): 'litellm-loopback' | 'litellm-remote' | undefined {
   try {
-    const host = new URL(endpoint).hostname.toLowerCase();
+    const host = new URL(endpoint).hostname.toLowerCase().replace(/^\[(.*)\]$/, '$1');
     return host === 'localhost' || host === '127.0.0.1' || host === '::1'
       ? 'litellm-loopback'
       : 'litellm-remote';
@@ -91,19 +99,27 @@ export function classifyLiteLlmEndpoint(
   }
 }
 
+function routeClaim(destination: CliRouteDestination | undefined): string {
+  return destination?.routeClassification
+    ? `; model route claim: ${destination.routeClassification} (operator-declared)`
+    : '';
+}
+
 export function describeDestination(
   provider: CliProviderId | 'litellm',
   localOnly: boolean,
   destination?: CliRouteDestination,
 ): string {
   if (destination?.kind === 'external-cli' || (!localOnly && provider !== 'litellm')) {
-    return `${provider} CLI (external; host-configured binary, provider-managed endpoint)`;
+    return destination?.endpoint
+      ? `${provider} CLI (external; host-configured binary, configured endpoint ${destination.endpoint})${routeClaim(destination)}`
+      : `${provider} CLI (external; host-configured binary, provider-managed endpoint)${routeClaim(destination)}`;
   }
   if (destination?.kind === 'litellm-loopback') {
-    return `LiteLLM (local loopback endpoint ${destination.endpoint ?? ''}; no external CLI launch)`;
+    return `LiteLLM (loopback endpoint ${destination.endpoint ?? ''})${routeClaim(destination)}; no external CLI launch`;
   }
   if (destination?.kind === 'litellm-remote') {
-    return `LiteLLM (remote HTTPS endpoint ${destination.endpoint ?? ''}; approved route classification is cloud)`;
+    return `LiteLLM (remote endpoint ${destination.endpoint ?? ''})${routeClaim(destination)}; no external CLI launch`;
   }
   // No endpoint evidence supplied: never claim a local endpoint.
   return 'LiteLLM (local-only route; endpoint classification not supplied; no external CLI launch)';
@@ -218,7 +234,10 @@ export async function launchAssigned(input: {
   assignment: RoleAssignment;
   request: CliStartRequest;
   probeStates: Partial<Record<CliProviderId, import('./capability.js').CliProbeState>>;
-  key: CliCapabilityKey;
+  /** CURRENT effective route at the launch boundary (never the assignment's own value). */
+  currentRoute: RoutingPreset;
+  /** Trusted capability evidence from the selected adapter itself. */
+  adapterKey: CliCapabilityKey;
 }): Promise<{ selection: ProviderSelection; invocation?: import('./adapter.js').CliInvocation }> {
   const selection = selectProviderForTask({
     role: input.request.role as CliRoleId,
@@ -230,11 +249,16 @@ export async function launchAssigned(input: {
   assertAssignmentForStart(input.assignment, input.request, {
     role: input.request.role as CliRoleId,
     provider: selection.provider,
-    routeId: input.assignment.routeId,
-    key: input.key,
+    routeId: input.currentRoute,
+    key: input.adapterKey,
   });
   if (selection.kind !== 'external') {
     return { selection };
+  }
+  if (input.adapter.provider !== selection.provider) {
+    throw new Error(
+      `Adapter provider ${input.adapter.provider} does not match selected provider ${selection.provider}`,
+    );
   }
   return { selection, invocation: await input.adapter.start(input.request) };
 }

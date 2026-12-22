@@ -63,7 +63,7 @@ export function runCliProviderContractSuite(
     });
 
     it('finishes completed only with terminal status and consistent process evidence', async () => {
-      const { adapter, request } = make({ durable: true });
+      const { adapter, request } = make({});
       const invocation = await adapter.start(request);
       const evidence: CliFinishEvidence = {
         providerStatus: 'completed',
@@ -75,6 +75,12 @@ export function runCliProviderContractSuite(
       // boundary (a no-op finish cannot satisfy this), and the
       // outcome was not recorded uncertain.
       expect(adapter.get(request.invocationId).status).toBe('terminal');
+      // A terminal event records the completed outcome, not a
+      // generic or uncertain result.
+      expect(adapter.get(request.invocationId).events.at(-1)).toMatchObject({
+        kind: 'terminal',
+        payload: { status: 'completed' },
+      });
       expect(await adapter.reconcileUncertain(request.invocationId)).toBe(false);
       // The caller-held snapshot is immutable; authoritative state
       // moves on, but the snapshot the caller holds stays as issued.
@@ -95,7 +101,7 @@ export function runCliProviderContractSuite(
     });
 
     it('cancels to stopped and is idempotent', async () => {
-      const { adapter, request } = make({ durable: true });
+      const { adapter, request } = make({});
       const invocation = await adapter.start(request);
       await adapter.cancel(invocation);
       // Authoritative state is observably stopped (a no-op cancel
