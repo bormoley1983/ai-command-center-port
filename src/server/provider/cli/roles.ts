@@ -12,7 +12,13 @@
 import { capabilityKeyHash, type CliCapabilityKey, type CliProviderId } from './capability.js';
 import type { CliStartRequest } from './adapter.js';
 import type { CliProviderAdapter } from './adapter.js';
-import { selectProviderForTask, type ProviderSelection, type RoutingPreset } from './selection.js';
+import {
+  ROUTING_PERMITTED,
+  ProviderSelectionError,
+  selectProviderForTask,
+  type ProviderSelection,
+  type RoutingPreset,
+} from './selection.js';
 import type { RouteClassification } from '../settings.js';
 
 export const CLI_ROLE_IDS = ['coordinator', 'worker', 'reviewer'] as const;
@@ -276,6 +282,25 @@ export async function launchAssigned(input: {
     throw new Error(
       `Start role ${input.request.role} does not match approved assignment role ${input.assignment.role}`,
     );
+  }
+  // Route-permission matrix and adapter identity are knowable
+  // without probing; refuse before touching the external adapter.
+  if (input.assignment.provider !== 'litellm') {
+    if (
+      !ROUTING_PERMITTED[input.assignment.routeId][input.assignment.role].includes(
+        input.assignment.provider,
+      )
+    ) {
+      throw new ProviderSelectionError(
+        'not-permitted-by-route',
+        `Provider ${input.assignment.provider} is not permitted for role ${input.assignment.role} under preset ${input.assignment.routeId}`,
+      );
+    }
+    if (input.adapter.provider !== input.assignment.provider) {
+      throw new Error(
+        `Adapter provider ${input.adapter.provider} does not match selected provider ${input.assignment.provider}`,
+      );
+    }
   }
   const isExternal = input.assignment.provider !== 'litellm';
   const probe = isExternal ? await input.adapter.probe() : undefined;
