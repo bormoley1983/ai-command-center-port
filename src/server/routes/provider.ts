@@ -38,6 +38,7 @@ import {
   loadProviderSettings,
   parseProviderSettingsInput,
   providerRetryConfigSchema,
+  resolveModelRouteForRole,
   saveProviderSettings,
   validateEndpointUrl,
   MAX_ENDPOINT_LENGTH,
@@ -45,6 +46,8 @@ import {
   MAX_MODELS,
   MAX_REVIEWER_ALTERNATIVES,
 } from '../provider/settings.js';
+import { providerAvailabilityReport } from '../provider/cli/selection.js';
+import type { CliProbeState, CliProviderId } from '../provider/cli/capability.js';
 import { probeProvider } from '../provider/probe.js';
 import {
   invalidEndpointError,
@@ -62,6 +65,8 @@ export interface ProviderRoutesOptions {
   endpointDeps?: import('../provider/settings.js').EndpointDeps;
   /** Injectable probe deps (tests inject fetch/timeout/clock). */
   probeDeps?: import('../provider/probe.js').ProbeDeps;
+  /** Injectable external-CLI probe states (tests inject fixture states). */
+  cliProbes?: () => Promise<Partial<Record<CliProviderId, CliProbeState>>>;
 }
 
 interface SettingsPutBody {
@@ -265,6 +270,29 @@ export async function providerRoutes(
       return reply.code(200).send({ settings: outcome.result, duplicate: outcome.duplicate });
     },
   );
+
+  // --- GET /api/v1/provider/availability: CLI + LiteLLM status surface ---
+  // Session-guarded, read-only. External providers report 'unprobed'
+  // until an injected/real probe supplies evidence; LiteLLM availability
+  // comes from stored settings, with the model route claim taken from
+  // settings metadata (never inferred from transport location).
+  server.get('/api/v1/provider/availability', { preHandler: guard }, async () => {
+    const settings = loadProviderSettings(db);
+    const probes = opts.cliProbes ? await opts.cliProbes() : {};
+    let routeClassification:
+      ReturnType<typeof resolveModelRouteForRole>['classification'] | undefined;
+    if (settings !== null) {
+      try {
+        routeClassification = resolveModelRouteForRole(settings, 'worker').classification;
+      } catch {
+        routeClassification = undefined;
+      }
+    }
+    return providerAvailabilityReport({
+      probes,
+      ...(settings === null ? {} : { litellmEndpoint: settings.endpoint, routeClassification }),
+    });
+  });
 
   // --- POST /api/v1/provider/probe: capability probe (stateless) --------
   // CSRF-gated like every state-touching POST (a cross-site request must

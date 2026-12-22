@@ -120,59 +120,87 @@ export function selectProviderForTask(input: {
 export interface ProviderStatusView {
   state: CliProbeState;
   /** Stable UI state; missing and incompatible never collapse. */
-  uiState: 'available' | 'missing' | 'incompatible' | 'unverified-auth' | 'auth-failure';
+  uiState:
+    'available' | 'missing' | 'incompatible' | 'unverified-auth' | 'auth-failure' | 'unprobed';
   /** API state, identical to the probe state. */
   apiState: CliProbeState;
   available: boolean;
   label: string;
+  /** False when the provider was never probed — absent evidence is not missing-installation. */
+  probed: boolean;
 }
 
 export interface ProviderAvailabilityReport {
   providers: Record<CliProviderId, ProviderStatusView>;
   litellm: {
+    /** True only when an endpoint is actually configured. */
     available: boolean;
     destination: string;
+    /** Transport location, distinct from upstream routing. */
+    transportLocation: 'loopback' | 'remote' | 'unknown';
+    /** Operator-declared model route claim from settings, else 'unknown'. */
     classification: RouteClassification;
   };
 }
 
 /**
  * Production caller for the probe-state mapping: the status surface
- * an operator (or API consumer) sees before launch. Unprobed
- * external providers report as missing — never assumed ready —
- * while LiteLLM availability is reported independently, so a
- * disabled CLI never masks the local workflow.
+ * an operator (or API consumer) sees before launch. Providers that
+ * were never probed report as unprobed — never as missing — and
+ * LiteLLM availability is reported independently, so a disabled CLI
+ * never masks the local workflow.
  */
 export function providerAvailabilityReport(input: {
   probes?: Partial<Record<CliProviderId, CliProbeState>>;
   litellmEndpoint?: string;
+  routeClassification?: RouteClassification;
 }): ProviderAvailabilityReport {
   input.probes ??= {};
   const providers = {} as Record<CliProviderId, ProviderStatusView>;
   for (const provider of ['codex', 'claude'] as const) {
-    providers[provider] = providerStatusView(input.probes[provider] ?? 'missing-installation');
+    const state = input.probes[provider];
+    providers[provider] =
+      state === undefined
+        ? providerStatusView('unverified-authentication', false)
+        : providerStatusView(state, true);
   }
-  let classification: RouteClassification = 'unknown';
+  let transportLocation: ProviderAvailabilityReport['litellm']['transportLocation'] = 'unknown';
   if (input.litellmEndpoint) {
     try {
-      const host = new URL(input.litellmEndpoint).hostname.toLowerCase();
-      classification =
-        host === 'localhost' || host === '127.0.0.1' || host === '::1' ? 'local' : 'cloud';
+      const host = new URL(input.litellmEndpoint).hostname
+        .toLowerCase()
+        .replace(/^\[(.*)\]$/, '$1');
+      transportLocation =
+        host === 'localhost' || host === '127.0.0.1' || host === '::1' ? 'loopback' : 'remote';
     } catch {
-      classification = 'unknown';
+      transportLocation = 'unknown';
     }
   }
+  // Never infer upstream routing from transport location: only an
+  // operator-declared model route claim counts as classification.
+  const classification: RouteClassification = input.routeClassification ?? 'unknown';
   return {
     providers,
     litellm: {
-      available: true,
+      available: input.litellmEndpoint !== undefined && input.litellmEndpoint !== '',
       destination: input.litellmEndpoint ?? 'LiteLLM (endpoint not configured)',
+      transportLocation,
       classification,
     },
   };
 }
 
-export function providerStatusView(state: CliProbeState): ProviderStatusView {
+export function providerStatusView(state: CliProbeState, probed = true): ProviderStatusView {
+  if (!probed) {
+    return {
+      state: 'unverified-authentication',
+      uiState: 'unprobed',
+      apiState: state,
+      available: false,
+      label: 'Not probed',
+      probed: false,
+    };
+  }
   switch (state) {
     case 'ready-read-only':
       return {
@@ -181,6 +209,7 @@ export function providerStatusView(state: CliProbeState): ProviderStatusView {
         apiState: state,
         available: true,
         label: 'Available (read-only)',
+        probed,
       };
     case 'missing-installation':
       return {
@@ -189,6 +218,7 @@ export function providerStatusView(state: CliProbeState): ProviderStatusView {
         apiState: state,
         available: false,
         label: 'Not installed',
+        probed,
       };
     case 'incompatible-version':
       return {
@@ -197,6 +227,7 @@ export function providerStatusView(state: CliProbeState): ProviderStatusView {
         apiState: state,
         available: false,
         label: 'Incompatible version',
+        probed,
       };
     case 'unverified-authentication':
       return {
@@ -205,6 +236,7 @@ export function providerStatusView(state: CliProbeState): ProviderStatusView {
         apiState: state,
         available: false,
         label: 'Authentication unverified',
+        probed,
       };
     case 'authentication-failure':
       return {
@@ -213,6 +245,7 @@ export function providerStatusView(state: CliProbeState): ProviderStatusView {
         apiState: state,
         available: false,
         label: 'Authentication failed',
+        probed,
       };
   }
 }
