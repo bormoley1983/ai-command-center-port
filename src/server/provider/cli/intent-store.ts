@@ -67,16 +67,43 @@ function readHead(path: string): Buffer {
   return head;
 }
 
+export class SharedStoreGuard {
+  private held = false;
+  acquire(): void {
+    if (this.held) {
+      throw new Error('Store guard already held: ownership transition during decision publication');
+    }
+    this.held = true;
+  }
+  release(): void {
+    this.held = false;
+  }
+  get isHeld(): boolean {
+    return this.held;
+  }
+}
+
 export class FileCliIntentStore {
   /** Unique per store instance: ownership gates transitions and recovery. */
   readonly ownerId = randomUUID();
   private readonly ownerAlive?: (ownerId: string) => boolean;
+  readonly guard: SharedStoreGuard;
+
+  /** Synchronous mutual-exclusion guard shared between intent transitions
+   *  and approval decision publication, held until publication completes. */
+  static guardFor(options: { guard?: SharedStoreGuard } = {}): SharedStoreGuard {
+    return options.guard ?? new SharedStoreGuard();
+  }
   private readonly db: DatabaseSync;
   private readonly path: string;
   private readonly dbTarget: string;
 
-  constructor(path: string, options: { ownerAlive?: (ownerId: string) => boolean } = {}) {
+  constructor(
+    path: string,
+    options: { ownerAlive?: (ownerId: string) => boolean; guard?: SharedStoreGuard } = {},
+  ) {
     this.ownerAlive = options.ownerAlive;
+    this.guard = FileCliIntentStore.guardFor(options);
     this.path = path;
     let target = `${path}.db`;
     if (!existsSync(target) && existsSync(path) && isSqliteBytes(readHead(path))) {
@@ -217,6 +244,19 @@ export class FileCliIntentStore {
     state: IntentState,
     attempt?: number,
   ): OperationIntent | undefined {
+    this.guard.acquire();
+    try {
+      return this.transitionGuarded(invocationId, state, attempt);
+    } finally {
+      this.guard.release();
+    }
+  }
+
+  private transitionGuarded(
+    invocationId: string,
+    state: IntentState,
+    attempt?: number,
+  ): OperationIntent | undefined {
     const allowed: Record<IntentState, IntentState[]> = {
       intent: [],
       running: ['intent'],
@@ -267,6 +307,15 @@ export class FileCliIntentStore {
 
   /** Mark an uncertain intent reconciled so a retry may be attempted. */
   reconcile(invocationId: string): boolean {
+    this.guard.acquire();
+    try {
+      return this.reconcileGuarded(invocationId);
+    } finally {
+      this.guard.release();
+    }
+  }
+
+  private reconcileGuarded(invocationId: string): boolean {
     this.db.exec('BEGIN IMMEDIATE');
     try {
       const intents = this.readSnapshot();
@@ -299,6 +348,18 @@ export class FileCliIntentStore {
    * leave it unreconciled until the outcome is established.
    */
   recoverAbandoned(deadOwnerId: string, deadProof?: 'verified-dead'): OperationIntent[] {
+    this.guard.acquire();
+    try {
+      return this.recoverAbandonedGuarded(deadOwnerId, deadProof);
+    } finally {
+      this.guard.release();
+    }
+  }
+
+  private recoverAbandonedGuarded(
+    deadOwnerId: string,
+    deadProof?: 'verified-dead',
+  ): OperationIntent[] {
     if (deadProof !== 'verified-dead') {
       throw new Error('Recovery requires verified evidence that the owner is dead');
     }

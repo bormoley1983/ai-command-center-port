@@ -175,7 +175,7 @@ export function approvalHostKey(approval: Omit<CliApprovalRequest, 'hostKey'>): 
   return JSON.stringify([
     approval.invocationId,
     approval.sessionId,
-    approval.attempt ?? 0,
+    approval.attempt ?? 1,
     approval.nativeCorrelation,
   ]);
 }
@@ -275,20 +275,28 @@ export class CliApprovalLedger {
       const { result, snapshot } = this.store.withTransaction((snap) => {
         // Legacy (pre-attempt) entries canonicalize to attempt 1,
         // regardless of the attempt on the arriving request.
-        const legacyKey = legacyApprovalHostKey(approval);
+        const legacyKeys = [
+          legacyApprovalHostKey(approval),
+          JSON.stringify([
+            approval.invocationId,
+            approval.sessionId,
+            0,
+            approval.nativeCorrelation,
+          ]),
+        ];
         const canonical = { ...structuredClone(approval), attempt: 1 };
         const canonicalKey = approvalHostKey(canonical);
         snap.decided = snap.decided.map((d) =>
-          d.hostKey === legacyKey ? { ...d, hostKey: canonicalKey } : d,
+          legacyKeys.includes(d.hostKey) ? { ...d, hostKey: canonicalKey } : d,
         );
-        const legacy = snap.pending.find((r) => r.hostKey === legacyKey);
+        const legacy = snap.pending.find((r) => legacyKeys.includes(r.hostKey));
         if (legacy) {
           const migrated = {
             ...structuredClone(legacy),
             attempt: 1,
             hostKey: canonicalKey,
           };
-          snap.pending = snap.pending.map((r) => (r.hostKey === legacyKey ? migrated : r));
+          snap.pending = snap.pending.map((r) => (legacyKeys.includes(r.hostKey) ? migrated : r));
         }
         const existing = snap.pending.find((r) => r.hostKey === hostKey);
         if (existing || snap.decided.some((d) => d.hostKey === hostKey)) {
