@@ -122,8 +122,11 @@ export interface ProviderStatusView {
   /** Stable UI state; missing and incompatible never collapse. */
   uiState:
     'available' | 'missing' | 'incompatible' | 'unverified-auth' | 'auth-failure' | 'unprobed';
-  /** API state, identical to the probe state. */
-  apiState: CliProbeState;
+  /**
+   * API state: the probe state, or 'unprobed' when the provider was
+   * never probed — absent evidence is its own distinct API state.
+   */
+  apiState: CliProbeState | 'unprobed';
   available: boolean;
   label: string;
   /** False when the provider was never probed — absent evidence is not missing-installation. */
@@ -195,7 +198,7 @@ export function providerStatusView(state: CliProbeState, probed = true): Provide
     return {
       state: 'unverified-authentication',
       uiState: 'unprobed',
-      apiState: state,
+      apiState: 'unprobed',
       available: false,
       label: 'Not probed',
       probed: false,

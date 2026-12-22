@@ -14,6 +14,7 @@ import { allMigrations } from './db/migrations-baseline.js';
 import { authRoutes } from './routes/auth.js';
 import { boardRoutes } from './routes/board.js';
 import { providerRoutes } from './routes/provider.js';
+import { collectDefaultCliProbeEvidence } from './provider/cli/probe-evidence.js';
 import { runRoutes } from './routes/runs.js';
 import { metricsRoutes } from './routes/metrics.js';
 import { recoveryRoutes } from './routes/recovery.js';
@@ -83,6 +84,13 @@ export interface CreateServerOptions {
   cookieSecure?: boolean;
   /** Injectable session clock (tests). */
   sessionDeps?: SessionDeps;
+  /**
+   * External-CLI probe-evidence source for the provider
+   * availability route (M1-1a). Defaults to the shared registry in
+   * provider/cli/probe-evidence.ts (unprobed until an adapter
+   * registers and probes itself). Tests inject fixture evidence.
+   */
+  cliProbeEvidence?: () => Promise<import('./provider/cli/probe-evidence.js').CliProbeEvidence>;
   /**
    * Round-1 K3 (request 83fdd5e4): override the retry scheduler's
    * owner-process liveness predicate. Production uses real PID liveness
@@ -375,6 +383,7 @@ export async function createServer(options: CreateServerOptions = {}): Promise<F
     await server.register(providerRoutes, {
       db: authDb,
       sessionDeps: options.sessionDeps,
+      cliProbes: options.cliProbeEvidence ?? collectDefaultCliProbeEvidence,
     });
     // F3 runs: the run lifecycle surface (plan/decisions/questions/
     // cancel/resume) — same session-guarded shape.

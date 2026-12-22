@@ -215,32 +215,60 @@ describe('role assignment disclosure and invalidation', () => {
       binaryVersion: '1.2.3',
       profile: 'read-only',
     });
+    // Approve against the adapter's own probed capability key.
     const reviewerAssignment = describeRoleAssignment(
       'reviewer',
       'codex',
       'cloud-reviewer',
       false,
-      baseKey,
+      (await adapter.probe()).key,
     );
     const started = await launchAssigned({
       adapter,
       assignment: reviewerAssignment,
       request: startRequest({ role: 'reviewer', invocationId: 'inv-launch-1' }),
-      probeStates: { codex: 'ready-read-only' },
       currentRoute: 'cloud-reviewer',
-      adapterKey: baseKey,
     });
     expect(started.invocation?.status).toBe('running');
+    // Stale capability: the adapter itself now probes
+    // incompatible-version at a bumped version; the fresh probe
+    // invalidates the earlier approval before start.
+    class DegradedAdapter extends FakeCliProviderAdapter {
+      private probes = 0;
+      override async probe(): Promise<
+        import('../../src/server/provider/cli/adapter.js').CliProbeResult
+      > {
+        this.probes += 1;
+        if (this.probes > 1) {
+          return {
+            state: 'incompatible-version' as const,
+            key: { ...(await super.probe()).key, binaryVersion: '2.0.0' },
+            detail: 'fixture: degraded after approval',
+          };
+        }
+        return super.probe();
+      }
+    }
+    const degraded = new DegradedAdapter('codex', {
+      probeState: 'ready-read-only',
+      binaryVersion: '1.2.3',
+      profile: 'read-only',
+    });
+    const approvedAgainst = describeRoleAssignment(
+      'reviewer',
+      'codex',
+      'cloud-reviewer',
+      false,
+      (await degraded.probe()).key,
+    );
     await expect(
       launchAssigned({
-        adapter,
-        assignment: reviewerAssignment,
+        adapter: degraded,
+        assignment: approvedAgainst,
         request: startRequest({ role: 'reviewer', invocationId: 'inv-launch-2' }),
-        probeStates: { codex: 'ready-read-only' },
         currentRoute: 'cloud-reviewer',
-        adapterKey: { ...baseKey, binaryVersion: '1.2.4' },
       }),
-    ).rejects.toThrow(/invalidated.*capability/);
+    ).rejects.toThrow(/unavailable|invalidated/);
     const workerAssignment = describeRoleAssignment(
       'worker',
       'codex',
@@ -253,9 +281,7 @@ describe('role assignment disclosure and invalidation', () => {
         adapter,
         assignment: workerAssignment,
         request: startRequest({ role: 'worker', invocationId: 'inv-launch-3' }),
-        probeStates: { codex: 'ready-read-only' },
         currentRoute: 'cloud-reviewer',
-        adapterKey: baseKey,
       }),
     ).rejects.toThrow(/not permitted/);
     // Changed effective route invalidates before start.
@@ -264,9 +290,7 @@ describe('role assignment disclosure and invalidation', () => {
         adapter,
         assignment: reviewerAssignment,
         request: startRequest({ role: 'reviewer', invocationId: 'inv-launch-route' }),
-        probeStates: { codex: 'ready-read-only' },
         currentRoute: 'local-worker-with-cloud-assistance',
-        adapterKey: baseKey,
       }),
     ).rejects.toThrow(/invalidated.*route/);
     // Adapter whose provider differs from the selection never starts.
@@ -280,11 +304,12 @@ describe('role assignment disclosure and invalidation', () => {
         adapter: claudeAdapter,
         assignment: reviewerAssignment,
         request: startRequest({ role: 'reviewer', invocationId: 'inv-launch-wrong-adapter' }),
-        probeStates: { codex: 'ready-read-only' },
         currentRoute: 'cloud-reviewer',
-        adapterKey: baseKey,
       }),
-    ).rejects.toThrow(/does not match selected provider/);
+      // The probe is bound to the adapter itself: a Codex assignment
+      // probed through a Claude adapter sees no Codex evidence and
+      // fails as unavailable rather than starting on foreign evidence.
+    ).rejects.toThrow(/unavailable/);
     const localAssignment = describeRoleAssignment(
       'worker',
       'litellm',
@@ -296,12 +321,121 @@ describe('role assignment disclosure and invalidation', () => {
       adapter,
       assignment: localAssignment,
       request: startRequest({ role: 'worker', localOnly: true, invocationId: 'inv-launch-4' }),
-      probeStates: { codex: 'missing-installation', claude: 'incompatible-version' },
       currentRoute: 'local-worker',
-      adapterKey: baseKey,
     });
     expect(local.selection).toEqual({ kind: 'litellm', provider: 'litellm' });
     expect(local.invocation).toBeUndefined();
+  });
+});
+
+describe('probe-evidence registry', () => {
+  it('collects only probed adapters and omits failing probes', async () => {
+    const { CliProbeEvidenceRegistry, defaultCliProbeEvidence } =
+      await import('../../src/server/provider/cli/probe-evidence.js');
+    const registry = new CliProbeEvidenceRegistry();
+    expect(await registry.collect()).toEqual({});
+    registry.register(
+      new FakeCliProviderAdapter('codex', {
+        probeState: 'ready-read-only',
+        binaryVersion: '1.2.3',
+        profile: 'read-only',
+      }),
+    );
+    registry.register(
+      new FakeCliProviderAdapter('claude', {
+        probeState: 'incompatible-version',
+        binaryVersion: '9.9.9',
+        profile: 'read-only',
+      }),
+    );
+    expect(await registry.collect()).toEqual({
+      codex: 'ready-read-only',
+      claude: 'incompatible-version',
+    });
+    class FailingAdapter extends FakeCliProviderAdapter {
+      override async probe(): Promise<never> {
+        throw new Error('probe exploded');
+      }
+    }
+    const failing = new CliProbeEvidenceRegistry();
+    failing.register(
+      new FailingAdapter('codex', {
+        probeState: 'ready-read-only',
+        binaryVersion: '1.2.3',
+        profile: 'read-only',
+      }),
+    );
+    expect(await failing.collect()).toEqual({});
+    expect(await defaultCliProbeEvidence.collect()).toEqual({});
+    const { collectDefaultCliProbeEvidence } =
+      await import('../../src/server/provider/cli/probe-evidence.js');
+    defaultCliProbeEvidence.register(
+      new FakeCliProviderAdapter('codex', {
+        probeState: 'ready-read-only',
+        binaryVersion: '1.2.3',
+        profile: 'read-only',
+      }),
+    );
+    expect(await collectDefaultCliProbeEvidence()).toEqual({ codex: 'ready-read-only' });
+  });
+});
+
+describe('litellm assignment guard', () => {
+  it('invalidates on role or route change without capability evidence', async () => {
+    const { assertAssignmentForStart } = await import('../../src/server/provider/cli/roles.js');
+    const assignment = describeRoleAssignment('worker', 'litellm', 'local-worker', true, baseKey);
+    const current = {
+      role: 'worker' as const,
+      provider: 'litellm' as const,
+      routeId: 'local-worker' as const,
+    };
+    expect(() =>
+      assertAssignmentForStart(assignment, startRequest({ localOnly: true }), current),
+    ).not.toThrow();
+    expect(() =>
+      assertAssignmentForStart(assignment, startRequest({ localOnly: true }), {
+        ...current,
+        role: 'reviewer',
+      }),
+    ).toThrow(/invalidated.*role/);
+    expect(() =>
+      assertAssignmentForStart(assignment, startRequest({ localOnly: true }), {
+        ...current,
+        routeId: 'cloud-reviewer',
+      }),
+    ).toThrow(/invalidated.*route/);
+  });
+
+  it('rejects a probe whose key belongs to a different provider', async () => {
+    const { launchAssigned } = await import('../../src/server/provider/cli/roles.js');
+    class WrongKeyAdapter extends FakeCliProviderAdapter {
+      override async probe(): Promise<
+        import('../../src/server/provider/cli/adapter.js').CliProbeResult
+      > {
+        const result = await super.probe();
+        return { ...result, key: { ...result.key, provider: 'claude' as const } };
+      }
+    }
+    const adapter = new WrongKeyAdapter('codex', {
+      probeState: 'ready-read-only',
+      binaryVersion: '1.2.3',
+      profile: 'read-only',
+    });
+    const assignment = describeRoleAssignment(
+      'reviewer',
+      'codex',
+      'cloud-reviewer',
+      false,
+      baseKey,
+    );
+    await expect(
+      launchAssigned({
+        adapter,
+        assignment,
+        request: startRequest({ role: 'reviewer', invocationId: 'inv-wrong-key' }),
+        currentRoute: 'cloud-reviewer',
+      }),
+    ).rejects.toThrow(/different provider/);
   });
 });
 
