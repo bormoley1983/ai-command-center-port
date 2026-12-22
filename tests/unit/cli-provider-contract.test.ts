@@ -147,6 +147,53 @@ describe('trusted executable resolution', () => {
     );
   });
 
+  it('qualification is host-specific on both platforms (platform-stubbed)', () => {
+    const descriptor = Object.getOwnPropertyDescriptor(process, 'platform');
+    const withPlatform = (platform: NodeJS.Platform, run: () => void): void => {
+      Object.defineProperty(process, 'platform', { value: platform, configurable: true });
+      try {
+        run();
+      } finally {
+        if (descriptor) {
+          Object.defineProperty(process, 'platform', descriptor);
+        }
+      }
+    };
+    withPlatform('win32', () => {
+      expect(resolveExecutable('codex', { codex: 'C:\\tools\\codex.exe' })).toBe(
+        'C:\\tools\\codex.exe',
+      );
+      expect(resolveExecutable('codex', { codex: 'D:/tools/codex.exe' })).toBe(
+        'D:/tools/codex.exe',
+      );
+      // Drive-less leading slash is drive-relative on Windows, not absolute.
+      expect(() => resolveExecutable('codex', { codex: '/tools/codex.exe' })).toThrow(
+        UntrustedExecutableError,
+      );
+      expect(() => resolveExecutable('codex', { codex: '\\tools\\codex.exe' })).toThrow(
+        UntrustedExecutableError,
+      );
+      expect(() => resolveExecutable('codex', { codex: 'C:tools/codex.exe' })).toThrow(
+        UntrustedExecutableError,
+      );
+    });
+    withPlatform('linux', () => {
+      expect(resolveExecutable('codex', { codex: '/usr/local/bin/codex' })).toBe(
+        '/usr/local/bin/codex',
+      );
+      // Windows drive spellings are not POSIX absolute paths.
+      expect(() => resolveExecutable('codex', { codex: 'C:\\tools\\codex.exe' })).toThrow(
+        UntrustedExecutableError,
+      );
+      expect(() => resolveExecutable('codex', { codex: 'C:/tools/codex.exe' })).toThrow(
+        UntrustedExecutableError,
+      );
+      expect(() => resolveExecutable('codex', { codex: 'tools/codex' })).toThrow(
+        UntrustedExecutableError,
+      );
+    });
+  });
+
   it('host config comes from the environment allowlist only', () => {
     expect(
       trustedHostConfigFromEnv(
