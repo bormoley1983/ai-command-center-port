@@ -28,6 +28,8 @@ export interface ContractSuiteFactoryOptions {
 export interface ContractSuiteFactory {
   adapter: CliProviderAdapter;
   request: CliStartRequest;
+  /** Durable factories only: read the persisted intents after reopen. */
+  inspectIntents?: () => import('../../src/server/provider/cli/intent-store.js').OperationIntent[];
 }
 
 export function runCliProviderContractSuite(
@@ -61,7 +63,7 @@ export function runCliProviderContractSuite(
     });
 
     it('finishes completed only with terminal status and consistent process evidence', async () => {
-      const { adapter, request } = make({});
+      const { adapter, request } = make({ durable: true });
       const invocation = await adapter.start(request);
       const evidence: CliFinishEvidence = {
         providerStatus: 'completed',
@@ -69,6 +71,11 @@ export function runCliProviderContractSuite(
         processAlive: false,
       };
       await expect(adapter.finish(invocation, evidence)).resolves.toBeUndefined();
+      // Authoritative state is observably terminal through the
+      // boundary (a no-op finish cannot satisfy this), and the
+      // outcome was not recorded uncertain.
+      expect(adapter.get(request.invocationId).status).toBe('terminal');
+      expect(await adapter.reconcileUncertain(request.invocationId)).toBe(false);
       // The caller-held snapshot is immutable; authoritative state
       // moves on, but the snapshot the caller holds stays as issued.
       expect(invocation.status).toBe('running');
@@ -88,11 +95,40 @@ export function runCliProviderContractSuite(
     });
 
     it('cancels to stopped and is idempotent', async () => {
-      const { adapter, request } = make({});
+      const { adapter, request } = make({ durable: true });
       const invocation = await adapter.start(request);
       await adapter.cancel(invocation);
+      // Authoritative state is observably stopped (a no-op cancel
+      // cannot satisfy this).
+      expect(adapter.get(request.invocationId).status).toBe('stopped');
+      expect(adapter.get(request.invocationId).events.at(-1)).toMatchObject({
+        kind: 'interrupted',
+        payload: { reason: 'cancelled' },
+      });
       await adapter.cancel(invocation);
+      expect(adapter.get(request.invocationId).status).toBe('stopped');
       await expect(adapter.start(request)).rejects.toThrow(/already used/);
+    });
+
+    it('persists terminal and stopped states across a store reopen (durable factories)', async () => {
+      const { adapter, request, inspectIntents } = make({ durable: true });
+      if (!inspectIntents) {
+        return; // in-memory factory: persistence is not part of its contract
+      }
+      const invocation = await adapter.start(request);
+      await adapter.finish(invocation, {
+        providerStatus: 'completed',
+        exitCode: 0,
+        processAlive: false,
+      });
+      expect(inspectIntents().find((i) => i.invocationId === request.invocationId)?.state).toBe(
+        'terminal',
+      );
+      const second = await adapter.start({ ...request, invocationId: 'inv-contract-2' });
+      await adapter.cancel(second);
+      expect(inspectIntents().find((i) => i.invocationId === 'inv-contract-2')?.state).toBe(
+        'stopped',
+      );
     });
 
     it('requires reconciliation before retrying an uncertain invocation', async () => {

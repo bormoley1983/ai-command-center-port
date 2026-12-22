@@ -11,6 +11,8 @@
 
 import { capabilityKeyHash, type CliCapabilityKey, type CliProviderId } from './capability.js';
 import type { CliStartRequest } from './adapter.js';
+import type { CliProviderAdapter } from './adapter.js';
+import { selectProviderForTask, type ProviderSelection, type RoutingPreset } from './selection.js';
 
 export const CLI_ROLE_IDS = ['coordinator', 'worker', 'reviewer'] as const;
 export type CliRoleId = (typeof CLI_ROLE_IDS)[number];
@@ -53,7 +55,8 @@ export interface RoleAssignment {
   role: CliRoleId;
   /** Explicitly selected provider: an external CLI id, or 'litellm'. */
   provider: CliProviderId | 'litellm';
-  routeId: string;
+  /** Approved routing preset; selection re-validates against it. */
+  routeId: RoutingPreset;
   localOnly: boolean;
   /** Capability key hash the assignment was approved under. */
   capabilityKeyHash: string;
@@ -63,21 +66,62 @@ export interface RoleAssignment {
   disclosure: string;
 }
 
+/**
+ * Actual destination of an approved route, supplied from the
+ * approved configuration (never inferred from a provider id
+ * alone). External CLIs always use the provider-managed
+ * endpoint; LiteLLM uses the configured endpoint, classified by
+ * host so a remote HTTPS endpoint is never described as local.
+ */
+export interface CliRouteDestination {
+  kind: 'litellm-loopback' | 'litellm-remote' | 'external-cli';
+  endpoint?: string;
+}
+
+export function classifyLiteLlmEndpoint(
+  endpoint: string,
+): 'litellm-loopback' | 'litellm-remote' | undefined {
+  try {
+    const host = new URL(endpoint).hostname.toLowerCase();
+    return host === 'localhost' || host === '127.0.0.1' || host === '::1'
+      ? 'litellm-loopback'
+      : 'litellm-remote';
+  } catch {
+    return undefined;
+  }
+}
+
+export function describeDestination(
+  provider: CliProviderId | 'litellm',
+  localOnly: boolean,
+  destination?: CliRouteDestination,
+): string {
+  if (destination?.kind === 'external-cli' || (!localOnly && provider !== 'litellm')) {
+    return `${provider} CLI (external; host-configured binary, provider-managed endpoint)`;
+  }
+  if (destination?.kind === 'litellm-loopback') {
+    return `LiteLLM (local loopback endpoint ${destination.endpoint ?? ''}; no external CLI launch)`;
+  }
+  if (destination?.kind === 'litellm-remote') {
+    return `LiteLLM (remote HTTPS endpoint ${destination.endpoint ?? ''}; approved route classification is cloud)`;
+  }
+  // No endpoint evidence supplied: never claim a local endpoint.
+  return 'LiteLLM (local-only route; endpoint classification not supplied; no external CLI launch)';
+}
+
 export function describeRoleAssignment(
   role: CliRoleId,
   provider: CliProviderId | 'litellm',
-  routeId: string,
+  routeId: RoutingPreset,
   localOnly: boolean,
   key: CliCapabilityKey,
+  destination?: CliRouteDestination,
 ): RoleAssignment {
   const definition = CLI_ROLE_DEFINITIONS[role];
-  const destination =
-    localOnly || provider === 'litellm'
-      ? 'LiteLLM (local endpoint only; no external CLI launch)'
-      : `${provider} CLI (external; host-configured binary, provider-managed endpoint)`;
+  const resolvedDestination = describeDestination(provider, localOnly, destination);
   const disclosure =
     `Role ${definition.label} may disclose ${definition.dataClasses.join(', ')} to ` +
-    `${destination}. Credentials remain on the host and are never sent; only the ` +
+    `${resolvedDestination}. Credentials remain on the host and are never sent; only the ` +
     `approved read scopes in the start request may leave the host.`;
   return {
     role,
@@ -85,7 +129,7 @@ export function describeRoleAssignment(
     routeId,
     localOnly,
     capabilityKeyHash: capabilityKeyHash(key),
-    destination,
+    destination: resolvedDestination,
     disclosure,
   };
 }
@@ -125,17 +169,34 @@ export function checkAssignment(
   return { valid: invalidated.length === 0, invalidated };
 }
 
+export interface StartBoundaryCurrent {
+  role: CliRoleId;
+  provider: CliProviderId | 'litellm';
+  routeId: RoutingPreset;
+  key: CliCapabilityKey;
+}
+
 /**
- * Fail-closed launch guard for an assignment: local-only tasks
- * never reach an external CLI, and the start request must match
- * the approved role and provider.
+ * Fail-closed launch guard for an assignment at the start
+ * boundary. It consumes the CURRENT trusted role, provider,
+ * route and capability evidence and re-validates the assignment
+ * against it (checkAssignment), so a stale version, role, route
+ * or capability can never reach launch. Local-only tasks never
+ * reach an external CLI, and the start request must match the
+ * approved role and local-only flag.
  */
 export function assertAssignmentForStart(
   assignment: RoleAssignment,
   request: CliStartRequest,
-  provider: CliProviderId | 'litellm',
+  current: StartBoundaryCurrent,
 ): void {
-  if (assignment.localOnly || request.localOnly) {
+  const check = checkAssignment(assignment, current);
+  if (!check.valid) {
+    throw new Error(
+      `Assignment invalidated by changed ${check.invalidated.join(', ')}; re-approve before launch`,
+    );
+  }
+  if ((assignment.localOnly || request.localOnly) && current.provider !== 'litellm') {
     throw new Error('Local-only task cannot use external CLI providers');
   }
   if (assignment.role !== request.role) {
@@ -143,9 +204,37 @@ export function assertAssignmentForStart(
       `Start role ${request.role} does not match approved assignment role ${assignment.role}`,
     );
   }
-  if (provider !== assignment.provider) {
-    throw new Error(
-      `Selected provider ${provider} does not match approved assignment provider ${assignment.provider}`,
-    );
+}
+
+/**
+ * The normal selection-to-start path: re-run explicit selection
+ * against the approved preset and current probe states, then
+ * guard the launch against current trusted evidence, then start.
+ * LiteLLM selections never launch an external CLI. Returns the
+ * selection and, for external selections, the invocation.
+ */
+export async function launchAssigned(input: {
+  adapter: CliProviderAdapter;
+  assignment: RoleAssignment;
+  request: CliStartRequest;
+  probeStates: Partial<Record<CliProviderId, import('./capability.js').CliProbeState>>;
+  key: CliCapabilityKey;
+}): Promise<{ selection: ProviderSelection; invocation?: import('./adapter.js').CliInvocation }> {
+  const selection = selectProviderForTask({
+    role: input.request.role as CliRoleId,
+    preset: input.assignment.routeId,
+    localOnly: input.request.localOnly,
+    explicitProvider: input.assignment.provider,
+    probeStates: input.probeStates,
+  });
+  assertAssignmentForStart(input.assignment, input.request, {
+    role: input.request.role as CliRoleId,
+    provider: selection.provider,
+    routeId: input.assignment.routeId,
+    key: input.key,
+  });
+  if (selection.kind !== 'external') {
+    return { selection };
   }
+  return { selection, invocation: await input.adapter.start(input.request) };
 }
