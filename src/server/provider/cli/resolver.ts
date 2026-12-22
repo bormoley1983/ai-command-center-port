@@ -19,10 +19,15 @@ export class UntrustedExecutableError extends Error {
 }
 
 function isFullyQualified(path: string): boolean {
-  // A drive-letter-qualified path (`C:\\…` / `C:/…`) or a root-qualified
-  // path (`/…`). Drive-root-relative paths (`\\tools\…`, `C:tools`) are
-  // rejected: their meaning depends on the current drive.
-  return /^[A-Za-z]:[\\/]/.test(path) || path.startsWith('/');
+  // Host-specific: a POSIX absolute path means nothing on Windows
+  // (a leading `/` is drive-relative there), and a Windows drive
+  // spelling is not absolute on POSIX. Drive-root-relative paths
+  // (`\\tools\…`, `C:tools`) are rejected on Windows: their meaning
+  // depends on the current drive.
+  if (process.platform === 'win32') {
+    return /^[A-Za-z]:[\\/]/.test(path);
+  }
+  return path.startsWith('/');
 }
 
 export function resolveExecutable(provider: CliProviderId, hostConfig: TrustedHostConfig): string {
