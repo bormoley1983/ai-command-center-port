@@ -45,6 +45,7 @@ export interface FakeCliOptions {
   approvalStorePath?: string;
   /** Durable intent store path; intent persists before launch. */
   intentStorePath?: string;
+  ownerAlive?: (ownerId: string) => boolean;
 }
 
 export class FakeCliProviderAdapter implements CliProviderAdapter {
@@ -59,7 +60,7 @@ export class FakeCliProviderAdapter implements CliProviderAdapter {
       ? new CliApprovalLedger(new FileCliApprovalStore(options.approvalStorePath))
       : new CliApprovalLedger();
     this.intentStore = options.intentStorePath
-      ? new FileCliIntentStore(options.intentStorePath)
+      ? new FileCliIntentStore(options.intentStorePath, { ownerAlive: options.ownerAlive })
       : undefined;
   }
   private readonly intentStore?: FileCliIntentStore;
@@ -114,7 +115,11 @@ export class FakeCliProviderAdapter implements CliProviderAdapter {
     let attempt = (this.attemptCounts.get(request.invocationId) ?? 0) + 1;
     if (this.intentStore) {
       attempt = this.intentStore.recordIntent(request).attempt;
-      this.intentStore.markRunning(request.invocationId, attempt);
+      if (!this.intentStore.markRunning(request.invocationId, attempt)) {
+        throw new Error(
+          `Fail-closed: running transition did not commit for ${request.invocationId}`,
+        );
+      }
     }
     this.attemptCounts.set(request.invocationId, attempt);
     this.seenInvocationIds.add(request.invocationId);
@@ -356,6 +361,16 @@ export class FakeCliProviderAdapter implements CliProviderAdapter {
       : undefined;
     if (!claimedRequest || internal?.request.sessionId !== claimedRequest.sessionId) {
       return { kind: 'denied' };
+    }
+    if (
+      this.intentStore &&
+      !this.intentStore.isCurrentAttempt(
+        claimedRequest.invocationId,
+        claimedAttempt,
+        this.intentStore.ownerId,
+      )
+    ) {
+      return { kind: 'stale' };
     }
     return this.ledger.decide(hostKey, {
       invocation: internal,

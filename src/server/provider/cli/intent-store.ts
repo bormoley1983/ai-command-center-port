@@ -70,11 +70,13 @@ function readHead(path: string): Buffer {
 export class FileCliIntentStore {
   /** Unique per store instance: ownership gates transitions and recovery. */
   readonly ownerId = randomUUID();
+  private readonly ownerAlive?: (ownerId: string) => boolean;
   private readonly db: DatabaseSync;
   private readonly path: string;
   private readonly dbTarget: string;
 
-  constructor(path: string) {
+  constructor(path: string, options: { ownerAlive?: (ownerId: string) => boolean } = {}) {
+    this.ownerAlive = options.ownerAlive;
     this.path = path;
     let target = `${path}.db`;
     if (!existsSync(target) && existsSync(path) && isSqliteBytes(readHead(path))) {
@@ -300,6 +302,9 @@ export class FileCliIntentStore {
     if (deadProof !== 'verified-dead') {
       throw new Error('Recovery requires verified evidence that the owner is dead');
     }
+    if (deadOwnerId !== 'legacy' && this.ownerAlive?.(deadOwnerId)) {
+      throw new Error(`Refusing to recover: owner ${deadOwnerId} is still alive`);
+    }
     this.db.exec('BEGIN IMMEDIATE');
     try {
       const intents = this.readSnapshot();
@@ -329,6 +334,11 @@ export class FileCliIntentStore {
       }
       throw err;
     }
+  }
+
+  isCurrentAttempt(invocationId: string, attempt: number, ownerId: string): boolean {
+    const row = this.readSnapshot().find((i) => i.invocationId === invocationId);
+    return row?.attempt === attempt && row.ownerId === ownerId && row.state === 'running';
   }
 
   /** Test/fixture helper: simulate a predecessor row written before ownership existed. */

@@ -9,7 +9,8 @@
 export const MAX_FRAME_LENGTH = 4096;
 
 const SECRET_PATTERNS: RegExp[] = [
-  /Bearer\s+[A-Za-z0-9._-]+/gi,
+  /Bearer\s+\S+/gi,
+  /((?:api[-_]?key|access[-_]?token|token|secret|password))\s*[:=]\s*"(?:[^"\\]|\\.)*"/gi,
   /(api[-_]?key|access[-_]?token|token|secret|password)\s*[:=]\s*\S+/gi,
   /\b(?:sk|ghp|gho|AKIA)[-_][A-Za-z0-9_-]{8,}\b/g,
   /"((?:api[-_]?key|access[-_]?token|token|secret|password))"\s*:\s*"(?:[^"\\]|\\.)*"/gi,
