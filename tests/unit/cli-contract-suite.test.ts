@@ -308,8 +308,8 @@ describe('role assignment disclosure and invalidation', () => {
       }),
       // The probe is bound to the adapter itself: a Codex assignment
       // probed through a Claude adapter sees no Codex evidence and
-      // fails as unavailable rather than starting on foreign evidence.
-    ).rejects.toThrow(/unavailable/);
+      // Adapter identity is checked before probing.
+    ).rejects.toThrow(/does not match selected provider/);
     const localAssignment = describeRoleAssignment(
       'worker',
       'litellm',
@@ -485,6 +485,47 @@ describe('launchAssigned authorization ordering', () => {
     ).rejects.toThrow(/invalidated.*route/);
     expect(adapter.probeCalls).toBe(0);
     expect(adapter.startCalls).toBe(0);
+    // Matching route ID, but the preset does not permit Codex for a worker.
+    const workerAssignment = describeRoleAssignment(
+      'worker',
+      'codex',
+      'cloud-reviewer',
+      false,
+      baseKey,
+    );
+    await expect(
+      launchAssigned({
+        adapter,
+        assignment: workerAssignment,
+        request: startRequest({ invocationId: 'inv-disallowed-preset' }),
+        currentRoute: 'cloud-reviewer',
+      }),
+    ).rejects.toThrow(/not permitted/);
+    expect(adapter.probeCalls).toBe(0);
+    expect(adapter.startCalls).toBe(0);
+    // Permitted preset, but the adapter is a different provider than selected.
+    const claudeAdapter = new CountingAdapter('claude', {
+      probeState: 'ready-read-only',
+      binaryVersion: '1.2.3',
+      profile: 'read-only',
+    });
+    const reviewerAssignment = describeRoleAssignment(
+      'reviewer',
+      'codex',
+      'cloud-reviewer',
+      false,
+      baseKey,
+    );
+    await expect(
+      launchAssigned({
+        adapter: claudeAdapter,
+        assignment: reviewerAssignment,
+        request: startRequest({ role: 'reviewer', invocationId: 'inv-mismatched-adapter' }),
+        currentRoute: 'cloud-reviewer',
+      }),
+    ).rejects.toThrow(/does not match selected provider/);
+    expect(claudeAdapter.probeCalls).toBe(0);
+    expect(claudeAdapter.startCalls).toBe(0);
   });
 });
 
