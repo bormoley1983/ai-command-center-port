@@ -1,3 +1,4 @@
+import { EventEmitter } from 'node:events';
 import { describe, expect, it, vi } from 'vitest';
 import { ScriptedCodexTransport } from '../../src/server/provider/cli/codex-transport.js';
 
@@ -31,7 +32,6 @@ describe('scripted Codex transport', () => {
   });
 });
 
-import { EventEmitter } from 'node:events';
 import { spawnStdioTransport } from '../../src/server/provider/cli/codex-transport.js';
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 
@@ -68,5 +68,57 @@ describe('spawnStdioTransport framing', () => {
     transport.close();
     expect(killed).toBe(true);
     transport.close(); // already killed: no-op, no throw
+  });
+});
+
+describe('spawnStdioTransport bounded buffering', () => {
+  it('discards an unterminated stream past the byte limit instead of buffering unboundedly', () => {
+    const child = new EventEmitter() as unknown as ChildProcessWithoutNullStreams;
+    const stdout = new EventEmitter();
+    (child as unknown as { stdout: unknown }).stdout = stdout;
+    (child as unknown as { stdin: unknown }).stdin = { write: () => undefined };
+    (child as unknown as { killed: boolean }).killed = false;
+    (child as unknown as { kill: () => void }).kill = () => undefined;
+    const transport = spawnStdioTransport(
+      '/fake/codex',
+      vi.fn(() => child) as unknown as never,
+      16,
+    );
+    const frames: string[] = [];
+    transport.onFrame((l) => frames.push(l));
+    stdout.emit('data', Buffer.from('x'.repeat(64))); // no newline, over limit
+    expect(frames).toEqual([]);
+    stdout.emit('data', Buffer.from('{"ok":true}\n'));
+    expect(frames).toEqual(['{"ok":true}']);
+    transport.close();
+  });
+});
+
+describe('spawnStdioTransport error and stdin-close paths', () => {
+  it('reports child errors as exit null once and closes stdin gracefully', () => {
+    const child = new EventEmitter() as unknown as ChildProcessWithoutNullStreams;
+    let stdinEnded = false;
+    (child as unknown as { stdout: unknown }).stdout = new EventEmitter();
+    (child as unknown as { stdin: unknown }).stdin = {
+      write: () => undefined,
+      end: () => {
+        stdinEnded = true;
+      },
+    };
+    (child as unknown as { killed: boolean }).killed = false;
+    (child as unknown as { kill: () => void }).kill = () => undefined;
+    const transport = spawnStdioTransport('/fake/codex', vi.fn(() => child) as unknown as never);
+    const exits: (number | null)[] = [];
+    transport.onExit((c) => exits.push(c));
+    child.emit('error', new Error('spawn ENOENT'));
+    child.emit('error', new Error('again'));
+    expect(exits).toEqual([null]);
+    transport.closeStdin();
+    expect(stdinEnded).toBe(true);
+    transport.close();
+  });
+  it('isolatedChildEnv keeps only allowlisted variables', async () => {
+    const { isolatedChildEnv } = await import('../../src/server/provider/cli/codex-transport.js');
+    expect(isolatedChildEnv({ PATH: '/bin', SECRET_TOKEN: 'sk-1' })).toEqual({ PATH: '/bin' });
   });
 });

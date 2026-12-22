@@ -6,14 +6,54 @@
  * over stdio JSONL; the scripted transport lets tests and
  * sanitized replay fixtures drive frames deterministically
  * without a process, authentication, or network.
+ *
+ * Managed-process ownership: the child runs with an explicit,
+ * credential-free environment (only the variables the process
+ * needs to locate itself and its home directory), a bounded
+ * stdout buffer, and a graceful stdin-close operation the
+ * adapter uses to request shutdown after a terminal turn.
  */
 
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+
+/** Environment variables the child may see; no credentials. */
+const CHILD_ENV_ALLOWLIST = [
+  'PATH',
+  'SystemRoot',
+  'WINDIR',
+  'COMSPEC',
+  'TEMP',
+  'TMP',
+  'USERPROFILE',
+  'HOME',
+  'HOMEDRIVE',
+  'HOMEPATH',
+  'APPDATA',
+  'LOCALAPPDATA',
+  'NUMBER_OF_PROCESSORS',
+  'PROCESSOR_ARCHITECTURE',
+] as const;
+
+/** Maximum unterminated stdout buffer before it is discarded. */
+export const MAX_STDIN_BUFFER_BYTES = 1_048_576;
+
+export function isolatedChildEnv(source: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {};
+  for (const key of CHILD_ENV_ALLOWLIST) {
+    const value = source[key];
+    if (value !== undefined) {
+      env[key] = value;
+    }
+  }
+  return env;
+}
 
 export interface CodexTransport {
   send(frame: Record<string, unknown>): void;
   onFrame(handler: (rawLine: string) => void): void;
   onExit(handler: (code: number | null) => void): void;
+  /** Gracefully signal shutdown by ending stdin (no kill). */
+  closeStdin(): void;
   close(): void;
 }
 
@@ -23,6 +63,7 @@ export class ScriptedCodexTransport implements CodexTransport {
   private frameHandlers: ((rawLine: string) => void)[] = [];
   private exitHandlers: ((code: number | null) => void)[] = [];
   closed = false;
+  stdinClosed = false;
 
   send(frame: Record<string, unknown>): void {
     this.sent.push(structuredClone(frame));
@@ -34,6 +75,10 @@ export class ScriptedCodexTransport implements CodexTransport {
 
   onExit(handler: (code: number | null) => void): void {
     this.exitHandlers.push(handler);
+  }
+
+  closeStdin(): void {
+    this.stdinClosed = true;
   }
 
   close(): void {
@@ -57,17 +102,37 @@ export class ScriptedCodexTransport implements CodexTransport {
 
 type SpawnFn = typeof spawn;
 
-export function spawnStdioTransport(binaryPath: string, spawnFn: SpawnFn = spawn): CodexTransport {
-  const child: ChildProcessWithoutNullStreams = spawnFn(binaryPath, [
-    'app-server',
-    '--listen',
-    'stdio://',
-  ]);
+export function spawnStdioTransport(
+  binaryPath: string,
+  spawnFn: SpawnFn = spawn,
+  maxBufferBytes: number = MAX_STDIN_BUFFER_BYTES,
+): CodexTransport {
+  const child: ChildProcessWithoutNullStreams = spawnFn(
+    binaryPath,
+    ['app-server', '--listen', 'stdio://'],
+    { env: isolatedChildEnv() },
+  );
   let buffer = '';
+  let exitFired = false;
   const frameHandlers: ((rawLine: string) => void)[] = [];
   const exitHandlers: ((code: number | null) => void)[] = [];
+  const fireExit = (code: number | null): void => {
+    if (exitFired) {
+      return;
+    }
+    exitFired = true;
+    for (const handler of exitHandlers) {
+      handler(code);
+    }
+  };
   child.stdout.on('data', (chunk: Buffer) => {
     buffer += chunk.toString('utf8');
+    // Bounded buffering: a stream that never terminates a line
+    // must not consume unbounded memory.
+    if (Buffer.byteLength(buffer, 'utf8') > maxBufferBytes) {
+      buffer = '';
+      return;
+    }
     let index = buffer.indexOf('\n');
     while (index !== -1) {
       const line = buffer.slice(0, index).trim();
@@ -80,11 +145,8 @@ export function spawnStdioTransport(binaryPath: string, spawnFn: SpawnFn = spawn
       index = buffer.indexOf('\n');
     }
   });
-  child.on('exit', (code) => {
-    for (const handler of exitHandlers) {
-      handler(code);
-    }
-  });
+  child.on('exit', fireExit);
+  child.on('error', () => fireExit(null));
   return {
     send(frame: Record<string, unknown>): void {
       child.stdin.write(`${JSON.stringify(frame)}\n`);
@@ -94,6 +156,9 @@ export function spawnStdioTransport(binaryPath: string, spawnFn: SpawnFn = spawn
     },
     onExit(handler: (code: number | null) => void): void {
       exitHandlers.push(handler);
+    },
+    closeStdin(): void {
+      child.stdin.end();
     },
     close(): void {
       if (!child.killed) {
