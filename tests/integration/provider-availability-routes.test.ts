@@ -64,6 +64,8 @@ describe('GET /api/v1/provider/availability', () => {
     >;
     expect(body.providers.codex.uiState).toBe('unprobed');
     expect(body.providers.claude.uiState).toBe('unprobed');
+    expect(body.providers.codex.apiState).toBe('unprobed');
+    expect(body.providers.claude.apiState).toBe('unprobed');
     expect(body.litellm).toEqual({
       available: true,
       destination: 'https://litellm.example.com',

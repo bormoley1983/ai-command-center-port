@@ -189,7 +189,8 @@ export interface StartBoundaryCurrent {
   role: CliRoleId;
   provider: CliProviderId | 'litellm';
   routeId: RoutingPreset;
-  key: CliCapabilityKey;
+  /** Current trusted capability evidence; required for external providers. */
+  key?: CliCapabilityKey;
 }
 
 /**
@@ -206,11 +207,30 @@ export function assertAssignmentForStart(
   request: CliStartRequest,
   current: StartBoundaryCurrent,
 ): void {
-  const check = checkAssignment(assignment, current);
-  if (!check.valid) {
-    throw new Error(
-      `Assignment invalidated by changed ${check.invalidated.join(', ')}; re-approve before launch`,
-    );
+  if (current.provider !== 'litellm' && current.key !== undefined) {
+    const check = checkAssignment(assignment, { ...current, key: current.key });
+    if (!check.valid) {
+      throw new Error(
+        `Assignment invalidated by changed ${check.invalidated.join(', ')}; re-approve before launch`,
+      );
+    }
+  } else if (current.provider !== 'litellm') {
+    throw new Error('No current capability evidence for external provider launch');
+  } else {
+    // LiteLLM launches no external CLI: capability is not
+    // applicable; role and route still bind the assignment.
+    const invalidated: string[] = [];
+    if (assignment.role !== current.role) {
+      invalidated.push('role');
+    }
+    if (assignment.routeId !== current.routeId) {
+      invalidated.push('route');
+    }
+    if (invalidated.length > 0) {
+      throw new Error(
+        `Assignment invalidated by changed ${invalidated.join(', ')}; re-approve before launch`,
+      );
+    }
   }
   if ((assignment.localOnly || request.localOnly) && current.provider !== 'litellm') {
     throw new Error('Local-only task cannot use external CLI providers');
@@ -223,9 +243,12 @@ export function assertAssignmentForStart(
 }
 
 /**
- * The normal selection-to-start path: re-run explicit selection
- * against the approved preset and current probe states, then
- * guard the launch against current trusted evidence, then start.
+ * The normal selection-to-start path: probe the adapter that will
+ * launch, run explicit selection against the approved preset and
+ * that fresh probe state, then guard the launch against the
+ * probe's own capability key and the current effective route,
+ * then start. Probe state and key are never taken from caller
+ * fields — a stale or foreign key cannot authorize a launch.
  * LiteLLM selections never launch an external CLI. Returns the
  * selection and, for external selections, the invocation.
  */
@@ -233,24 +256,28 @@ export async function launchAssigned(input: {
   adapter: CliProviderAdapter;
   assignment: RoleAssignment;
   request: CliStartRequest;
-  probeStates: Partial<Record<CliProviderId, import('./capability.js').CliProbeState>>;
   /** CURRENT effective route at the launch boundary (never the assignment's own value). */
   currentRoute: RoutingPreset;
-  /** Trusted capability evidence from the selected adapter itself. */
-  adapterKey: CliCapabilityKey;
 }): Promise<{ selection: ProviderSelection; invocation?: import('./adapter.js').CliInvocation }> {
+  const isExternal = input.assignment.provider !== 'litellm';
+  const probe = isExternal ? await input.adapter.probe() : undefined;
+  if (probe !== undefined && probe.key.provider !== input.adapter.provider) {
+    throw new Error('Adapter probe returned a capability key for a different provider');
+  }
   const selection = selectProviderForTask({
     role: input.request.role as CliRoleId,
     preset: input.assignment.routeId,
     localOnly: input.request.localOnly,
     explicitProvider: input.assignment.provider,
-    probeStates: input.probeStates,
+    probeStates: probe ? { [probe.key.provider]: probe.state } : {},
   });
   assertAssignmentForStart(input.assignment, input.request, {
     role: input.request.role as CliRoleId,
     provider: selection.provider,
     routeId: input.currentRoute,
-    key: input.adapterKey,
+    // The probe's own key (LiteLLM selections launch nothing and
+    // are not capability-checked, so no key is supplied).
+    ...(probe ? { key: probe.key } : {}),
   });
   if (selection.kind !== 'external') {
     return { selection };
