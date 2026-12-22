@@ -1,0 +1,237 @@
+/**
+ * Durable operation-intent store (M1-1a.3). Intent is persisted
+ * BEFORE a managed launch so a crash leaves a recoverable record
+ * rather than an unexplained child. Intents move
+ * intent → running → terminal/stopped, or → uncertain when the
+ * outcome is unknown; uncertain intents must be reconciled before
+ * any retry, so an ambiguous effect is never replayed blindly.
+ *
+ * Stored in node:sqlite at `<path>.db` (a JSON snapshot at `<path>`
+ * is imported unchanged and idempotently, as with the approval
+ * store). Intent records contain request metadata only — never
+ * provider output or credentials.
+ */
+
+import { DatabaseSync } from 'node:sqlite';
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync } from 'node:fs';
+import { dirname } from 'node:path';
+import type { CliStartRequest } from './adapter.js';
+
+export type IntentState = 'intent' | 'running' | 'terminal' | 'stopped' | 'uncertain';
+
+export interface OperationIntent {
+  invocationId: string;
+  sessionId: string;
+  runId: string;
+  runRevision: string;
+  role: string;
+  profile: CliStartRequest['profile'];
+  allowedReads: string[];
+  state: IntentState;
+  /** Set once an uncertain outcome has been reconciled by an operator. */
+  reconciled?: boolean;
+  createdAt: number;
+  updatedAt: number;
+}
+
+interface IntentSnapshot {
+  intents: OperationIntent[];
+}
+
+function isSqliteBytes(head: Buffer): boolean {
+  return head.subarray(0, 15).toString('ascii') === 'SQLite format 3';
+}
+
+function readHead(path: string): Buffer {
+  const head = Buffer.alloc(16);
+  let fd: number;
+  try {
+    fd = openSync(path, 'r');
+  } catch {
+    return head;
+  }
+  try {
+    readSync(fd, head, 0, 16, 0);
+  } catch {
+    // Directory or unreadable: treat as non-SQLite so open fails closed.
+  } finally {
+    closeSync(fd);
+  }
+  return head;
+}
+
+export class FileCliIntentStore {
+  private readonly db: DatabaseSync;
+  private readonly path: string;
+  private readonly dbTarget: string;
+
+  constructor(path: string) {
+    this.path = path;
+    let target = `${path}.db`;
+    if (!existsSync(target) && existsSync(path) && isSqliteBytes(readHead(path))) {
+      target = path;
+    }
+    mkdirSync(dirname(target), { recursive: true });
+    this.dbTarget = target;
+    this.db = new DatabaseSync(target);
+    this.db.exec('PRAGMA busy_timeout = 10000');
+    this.db.exec('PRAGMA journal_mode = WAL');
+    this.db.exec(
+      'CREATE TABLE IF NOT EXISTS intent_snapshot ' +
+        '(id INTEGER PRIMARY KEY CHECK (id = 1), data TEXT NOT NULL)',
+    );
+    this.importJsonIfPresent();
+  }
+
+  private importJsonIfPresent(): void {
+    if (!existsSync(this.path) || this.dbTarget === this.path) {
+      return;
+    }
+    if (isSqliteBytes(readHead(this.path))) {
+      return;
+    }
+    let parsed: IntentSnapshot;
+    try {
+      parsed = JSON.parse(readFileSync(this.path, 'utf8')) as IntentSnapshot;
+    } catch {
+      return;
+    }
+    if (!Array.isArray(parsed.intents)) {
+      return;
+    }
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const current = this.readSnapshot();
+      const seen = new Set(current.map((i) => i.invocationId));
+      const merged = [...current, ...parsed.intents.filter((i) => !seen.has(i.invocationId))];
+      if (merged.length !== current.length) {
+        this.writeSnapshot(merged);
+      }
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+  }
+
+  private readSnapshot(): OperationIntent[] {
+    const row = this.db.prepare('SELECT data FROM intent_snapshot WHERE id = 1').get() as
+      { data: string } | undefined;
+    if (!row) {
+      return [];
+    }
+    return (JSON.parse(row.data) as IntentSnapshot).intents;
+  }
+
+  private writeSnapshot(intents: OperationIntent[]): void {
+    this.db
+      .prepare('INSERT OR REPLACE INTO intent_snapshot (id, data) VALUES (1, ?)')
+      .run(JSON.stringify({ intents }));
+  }
+
+  load(): OperationIntent[] {
+    return this.readSnapshot();
+  }
+
+  /** Persist intent before launch. Throws on duplicate unreconciled ids. */
+  recordIntent(request: CliStartRequest): OperationIntent {
+    const now = Date.now();
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const intents = this.readSnapshot();
+      const existing = intents.find((i) => i.invocationId === request.invocationId);
+      if (existing && existing.state !== 'uncertain' && !existing.reconciled) {
+        throw new Error(`Intent ${request.invocationId} already recorded (${existing.state})`);
+      }
+      const intent: OperationIntent = {
+        invocationId: request.invocationId,
+        sessionId: request.sessionId,
+        runId: request.runId,
+        runRevision: request.runRevision,
+        role: request.role,
+        profile: request.profile,
+        allowedReads: [...request.allowedReads],
+        state: 'intent',
+        createdAt: now,
+        updatedAt: now,
+      };
+      this.writeSnapshot([
+        ...intents.filter((i) => i.invocationId !== request.invocationId),
+        intent,
+      ]);
+      this.db.exec('COMMIT');
+      return structuredClone(intent);
+    } catch (err) {
+      if (this.db.isTransaction) {
+        this.db.exec('ROLLBACK');
+      }
+      throw err;
+    }
+  }
+
+  private transition(invocationId: string, state: IntentState): OperationIntent | undefined {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const intents = this.readSnapshot();
+      const idx = intents.findIndex((i) => i.invocationId === invocationId);
+      if (idx === -1) {
+        this.db.exec('COMMIT');
+        return undefined;
+      }
+      const updated = { ...intents[idx]!, state, updatedAt: Date.now() };
+      intents[idx] = updated;
+      this.writeSnapshot(intents);
+      this.db.exec('COMMIT');
+      return structuredClone(updated);
+    } catch (err) {
+      if (this.db.isTransaction) {
+        this.db.exec('ROLLBACK');
+      }
+      throw err;
+    }
+  }
+
+  markRunning(invocationId: string): void {
+    this.transition(invocationId, 'running');
+  }
+  markTerminal(invocationId: string): void {
+    this.transition(invocationId, 'terminal');
+  }
+  markStopped(invocationId: string): void {
+    this.transition(invocationId, 'stopped');
+  }
+  markUncertain(invocationId: string): void {
+    this.transition(invocationId, 'uncertain');
+  }
+
+  /** Mark an uncertain intent reconciled so a retry may be attempted. */
+  reconcile(invocationId: string): boolean {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const intents = this.readSnapshot();
+      const idx = intents.findIndex((i) => i.invocationId === invocationId);
+      if (idx === -1 || intents[idx]!.state !== 'uncertain') {
+        this.db.exec('COMMIT');
+        return false;
+      }
+      intents[idx] = { ...intents[idx]!, reconciled: true, updatedAt: Date.now() };
+      this.writeSnapshot(intents);
+      this.db.exec('COMMIT');
+      return true;
+    } catch (err) {
+      if (this.db.isTransaction) {
+        this.db.exec('ROLLBACK');
+      }
+      throw err;
+    }
+  }
+
+  /** Intents whose outcome is uncertain and not yet reconciled. */
+  listUnreconciledUncertain(): OperationIntent[] {
+    return this.readSnapshot().filter((i) => i.state === 'uncertain' && !i.reconciled);
+  }
+
+  close(): void {
+    this.db.close();
+  }
+}

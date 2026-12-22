@@ -962,3 +962,101 @@ describe('approval-store SQLite transactions (review 5c1f0054)', () => {
     expect(new FileCliApprovalStore(path).load().pending).toHaveLength(1);
   });
 });
+
+describe('M1-1a.3 lifecycle-and-redaction', () => {
+  it('persists operation intent before launch; a fresh adapter sees it', async () => {
+    const { mkdtempSync } = await import('node:fs');
+    const { tmpdir } = await import('node:os');
+    const { join } = await import('node:path');
+    const { FileCliIntentStore } = await import('../../src/server/provider/cli/intent-store.js');
+    const path = join(mkdtempSync(join(tmpdir(), 'cli-intent-')), 'intent.json');
+    const adapter = fake({ intentStorePath: path });
+    const started = await adapter.start(startRequest());
+    expect(started.status).toBe('running');
+    const seen = new FileCliIntentStore(path).load();
+    expect(seen).toHaveLength(1);
+    expect(seen[0]).toMatchObject({
+      invocationId: 'inv-1',
+      state: 'running',
+      runRevision: 'rev-1',
+    });
+    // Intent records contain no provider output or credentials.
+    const { readFileSync } = await import('node:fs');
+    const raw = readFileSync(path + '.db', 'latin1');
+    expect(raw).not.toContain('secret');
+  });
+
+  it('intent persistence failure fails closed: no running invocation', async () => {
+    const { mkdtempSync } = await import('node:fs');
+    const { tmpdir } = await import('node:os');
+    const { join } = await import('node:path');
+    const dir = mkdtempSync(join(tmpdir(), 'cli-intent-fail-'));
+    const { writeFileSync } = await import('node:fs');
+    writeFileSync(join(dir, 'blocker'), 'x');
+    // A path under a regular file cannot create the database file:
+    // the store fails closed at construction, before any launch.
+    expect(() => fake({ intentStorePath: join(dir, 'blocker', 'intent.json') })).toThrow();
+  });
+
+  it('known success needs a supported terminal status plus consistent local evidence', async () => {
+    const adapter = fake();
+    const bad = await adapter.start(startRequest({ invocationId: 'inv-ev-bad' }));
+    await adapter.finish(bad, { providerStatus: 'completed', exitCode: 1, processAlive: false });
+    expect(adapter.get('inv-ev-bad').status).toBe('uncertain');
+    expect(adapter.get('inv-ev-bad').events.filter((e) => e.kind === 'terminal')).toHaveLength(0);
+
+    const alive = await adapter.start(startRequest({ invocationId: 'inv-ev-alive' }));
+    await adapter.finish(alive, { providerStatus: 'completed', exitCode: 0, processAlive: true });
+    expect(adapter.get('inv-ev-alive').status).toBe('uncertain');
+
+    const unknown = await adapter.start(startRequest({ invocationId: 'inv-ev-unknown' }));
+    await adapter.finish(unknown, { providerStatus: 'mystery', exitCode: 0, processAlive: false });
+    expect(adapter.get('inv-ev-unknown').status).toBe('uncertain');
+
+    const known = await adapter.start(startRequest({ invocationId: 'inv-ev-known' }));
+    await adapter.finish(known, { providerStatus: 'failed', exitCode: 2, processAlive: false });
+    expect(adapter.get('inv-ev-known').status).toBe('terminal');
+    expect(adapter.get('inv-ev-known').events.at(-1)!.payload.status).toBe('failed');
+  });
+
+  it('cancel and restart fixtures distinguish stopped, running and uncertain', async () => {
+    const { mkdtempSync } = await import('node:fs');
+    const { tmpdir } = await import('node:os');
+    const { join } = await import('node:path');
+    const { FileCliIntentStore } = await import('../../src/server/provider/cli/intent-store.js');
+    const path = join(mkdtempSync(join(tmpdir(), 'cli-intent-restart-')), 'intent.json');
+    const adapter = fake({ intentStorePath: path });
+
+    const stopped = await adapter.start(startRequest({ invocationId: 'inv-stop' }));
+    await adapter.cancel(stopped);
+    expect(adapter.get('inv-stop').status).toBe('stopped');
+    await expect(adapter.start(startRequest({ invocationId: 'inv-stop' }))).rejects.toThrow(
+      /already used/,
+    );
+
+    const uncertain = await adapter.start(startRequest({ invocationId: 'inv-unc' }));
+    adapter.markUncertain(uncertain);
+    expect(adapter.get('inv-unc').status).toBe('uncertain');
+    expect(new FileCliIntentStore(path).listUnreconciledUncertain()).toHaveLength(1);
+    await expect(adapter.start(startRequest({ invocationId: 'inv-unc' }))).rejects.toThrow(
+      /reconcile/,
+    );
+    expect(await adapter.reconcileUncertain('inv-unc')).toBe(true);
+    const retried = await adapter.start(startRequest({ invocationId: 'inv-unc' }));
+    expect(retried.status).toBe('running');
+  });
+
+  it('buffered output is redacted and bounded; raw provider text never escapes', async () => {
+    const long = 'Bearer ' + 'x'.repeat(5000) + ' tail';
+    const invocation = await fake({
+      frames: ['token=split-sec', 'ret-value here', long],
+    }).start(startRequest());
+    const joined = invocation.bufferedOutput.join('\n');
+    expect(joined).not.toContain('split-secret-value');
+    expect(joined).not.toContain('Bearer xxxx');
+    expect(joined).toContain('[REDACTED]');
+    expect(invocation.bufferedOutput.every((f) => f.length <= 4096)).toBe(true);
+    // Normalized events stay metadata-only.
+    expect(JSON.stringify(invocation.events)).not.toContain('split-secret');
+  });
+});

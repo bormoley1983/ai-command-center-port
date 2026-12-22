@@ -18,8 +18,10 @@
 import {
   CliApprovalLedger,
   assertLaunchable,
+  classifyFinish,
   type CliApprovalRequest,
   type CliDecision,
+  type CliFinishEvidence,
   type CliInvocation,
   type CliProbeResult,
   type CliProviderAdapter,
@@ -29,6 +31,8 @@ import {
   approvalHostKey,
 } from './adapter.js';
 import { FileCliApprovalStore } from './approval-store.js';
+import { FileCliIntentStore } from './intent-store.js';
+import { redactFrameStream } from './redaction.js';
 import type { CliCapabilityKey, CliProbeState, CliProfile, CliProviderId } from './capability.js';
 
 export interface FakeCliOptions {
@@ -40,6 +44,8 @@ export interface FakeCliOptions {
   frames?: string[];
   /** Durable approval store path; records/decisions persist before reply. */
   approvalStorePath?: string;
+  /** Durable intent store path; intent persists before launch. */
+  intentStorePath?: string;
 }
 
 export class FakeCliProviderAdapter implements CliProviderAdapter {
@@ -53,7 +59,11 @@ export class FakeCliProviderAdapter implements CliProviderAdapter {
     this.ledger = options.approvalStorePath
       ? new CliApprovalLedger(new FileCliApprovalStore(options.approvalStorePath))
       : new CliApprovalLedger();
+    this.intentStore = options.intentStorePath
+      ? new FileCliIntentStore(options.intentStorePath)
+      : undefined;
   }
+  private readonly intentStore?: FileCliIntentStore;
   private readonly authoritative = new Map<string, CliInvocation>();
   private readonly seenInvocationIds = new Set<string>();
 
@@ -77,11 +87,27 @@ export class FakeCliProviderAdapter implements CliProviderAdapter {
 
   async start(request: CliStartRequest): Promise<CliInvocation> {
     assertLaunchable(request);
-    // Invocation IDs are single-use for the adapter lifetime: the
-    // ledger keys approvals by invocation + session, so reusing an
-    // ID would let a pending or decided entry bind to a replacement.
+    // Invocation IDs are single-use unless a prior uncertain outcome
+    // was reconciled: the ledger keys approvals by invocation +
+    // session, and an ambiguous effect must be reconciled before
+    // any retry reuses the identity.
     if (this.seenInvocationIds.has(request.invocationId)) {
-      throw new Error(`Invocation ${request.invocationId} was already used`);
+      const prior = this.intentStore?.load().find((i) => i.invocationId === request.invocationId);
+      // Only an explicitly reconciled uncertain outcome may retry;
+      // every other reuse (including unreconciled uncertainty) is
+      // rejected — reconciliation is never implicit.
+      if (prior?.state !== 'uncertain' || !prior?.reconciled) {
+        throw new Error(
+          `Invocation ${request.invocationId} was already used` +
+            (prior?.state === 'uncertain' ? '; reconcile its uncertain outcome before retry' : ''),
+        );
+      }
+    }
+    // Persist intent BEFORE any launch; a persistence failure is
+    // fail-closed and no invocation becomes running.
+    if (this.intentStore) {
+      this.intentStore.recordIntent(request);
+      this.intentStore.markRunning(request.invocationId);
     }
     this.seenInvocationIds.add(request.invocationId);
     const internal: CliInvocation = {
@@ -89,6 +115,7 @@ export class FakeCliProviderAdapter implements CliProviderAdapter {
       events: [],
       status: 'running',
       cancelled: false,
+      bufferedOutput: redactFrameStream(this.options.frames ?? []),
     };
     this.authoritative.set(request.invocationId, internal);
     const push = (
@@ -130,19 +157,32 @@ export class FakeCliProviderAdapter implements CliProviderAdapter {
     return found;
   }
 
-  async finish(invocation: CliInvocation): Promise<void> {
+  async finish(
+    invocation: CliInvocation,
+    evidence: CliFinishEvidence = { providerStatus: 'completed', exitCode: 0, processAlive: false },
+  ): Promise<void> {
     const internal = this.internal(invocation);
     if (internal.status !== 'running') {
       return;
     }
+    const outcome = classifyFinish(evidence);
+    if (outcome === 'uncertain') {
+      // Provider status and local process evidence disagree (or the
+      // status is unsupported): the effect is ambiguous, so record
+      // uncertainty instead of a terminal success/failure.
+      internal.status = 'uncertain';
+      this.intentStore?.markUncertain(internal.request.invocationId);
+      return;
+    }
     internal.status = 'terminal';
+    this.intentStore?.markTerminal(internal.request.invocationId);
     internal.events.push({
       hostSeq: internal.events.length + 1,
       invocationId: internal.request.invocationId,
       sessionId: internal.request.sessionId,
       nativeId: 'native-terminal',
       kind: 'terminal',
-      payload: { status: 'completed' },
+      payload: { status: outcome },
     });
   }
 
@@ -152,6 +192,7 @@ export class FakeCliProviderAdapter implements CliProviderAdapter {
       return; // idempotent: cancelling a stopped/terminal/uncertain invocation is a no-op
     }
     internal.status = 'stopped';
+    this.intentStore?.markStopped(internal.request.invocationId);
     internal.cancelled = true;
     internal.events.push({
       hostSeq: internal.events.length + 1,
@@ -168,7 +209,17 @@ export class FakeCliProviderAdapter implements CliProviderAdapter {
     const internal = this.internal(invocation);
     if (internal.status === 'running') {
       internal.status = 'uncertain';
+      this.intentStore?.markUncertain(internal.request.invocationId);
     }
+  }
+
+  /** Reconcile an uncertain outcome; required before any retry. */
+  async reconcileUncertain(invocationId: string): Promise<boolean> {
+    if (!this.intentStore) {
+      const internal = this.authoritative.get(invocationId);
+      return internal?.status === 'uncertain' ? true : false;
+    }
+    return this.intentStore.reconcile(invocationId);
   }
 
   requestApproval(approval: Omit<CliApprovalRequest, 'hostKey'>): CliApprovalRequest {

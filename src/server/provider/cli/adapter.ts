@@ -87,14 +87,48 @@ export interface CliInvocation {
   events: NormalizedEvent[];
   status: InvocationStatus;
   cancelled: boolean;
+  /** Redacted, bounded buffered output (never raw provider text). */
+  bufferedOutput: string[];
+}
+
+/**
+ * Local process evidence paired with a provider terminal status.
+ * A known successful completion requires a supported terminal
+ * provider status AND consistent local evidence (clean exit, no
+ * live child). Mismatched or unsupported evidence leaves the
+ * invocation uncertain — never assumed successful.
+ */
+export interface CliFinishEvidence {
+  providerStatus: string;
+  exitCode: number | null;
+  processAlive: boolean;
+}
+
+export const SUCCESS_TERMINAL_STATUSES = ['completed', 'success', 'ok'] as const;
+export const FAILURE_TERMINAL_STATUSES = ['failed', 'error'] as const;
+
+export function classifyFinish(evidence: CliFinishEvidence): 'completed' | 'failed' | 'uncertain' {
+  if (
+    (SUCCESS_TERMINAL_STATUSES as readonly string[]).includes(evidence.providerStatus) &&
+    evidence.exitCode === 0 &&
+    !evidence.processAlive
+  ) {
+    return 'completed';
+  }
+  if ((FAILURE_TERMINAL_STATUSES as readonly string[]).includes(evidence.providerStatus)) {
+    return 'failed';
+  }
+  return 'uncertain';
 }
 
 export interface CliProviderAdapter {
   readonly provider: import('./capability.js').CliProviderId;
   probe(): Promise<CliProbeResult>;
   start(request: CliStartRequest): Promise<CliInvocation>;
-  finish(invocation: CliInvocation): Promise<void>;
+  finish(invocation: CliInvocation, evidence?: CliFinishEvidence): Promise<void>;
   cancel(invocation: CliInvocation): Promise<void>;
+  /** Reconcile an uncertain invocation so a retry may be attempted. */
+  reconcileUncertain(invocationId: string): Promise<boolean>;
   /** Record a provider approval request BEFORE any reply. */
   requestApproval(approval: Omit<CliApprovalRequest, 'hostKey'>): CliApprovalRequest;
   /** Decide a previously recorded request against trusted context. */
