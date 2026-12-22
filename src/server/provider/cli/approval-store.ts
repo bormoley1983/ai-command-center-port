@@ -39,11 +39,17 @@ export interface ApprovalStoreSnapshot {
 export class FileCliApprovalStore {
   constructor(private readonly path: string) {}
 
-  /** Canonical SQLite target (resolves legacy JSON snapshots). */
+  /** Canonical SQLite target (resolves legacy JSON snapshots and FS aliases). */
   canonicalTarget(): string {
-    return this.isSqliteSnapshot(`${this.path}.db`) || !this.isSqliteSnapshot(this.path)
-      ? `${this.path}.db`
-      : this.path;
+    const target =
+      this.isSqliteSnapshot(`${this.path}.db`) || !this.isSqliteSnapshot(this.path)
+        ? `${this.path}.db`
+        : this.path;
+    try {
+      return realpathSync.native(target);
+    } catch {
+      return resolve(target);
+    }
   }
 
   private open(): DatabaseSync {

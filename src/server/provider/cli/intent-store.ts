@@ -14,8 +14,16 @@
 
 import { DatabaseSync } from 'node:sqlite';
 import { randomUUID } from 'node:crypto';
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync } from 'node:fs';
-import { dirname } from 'node:path';
+import {
+  closeSync,
+  existsSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  readSync,
+  realpathSync,
+} from 'node:fs';
+import { dirname, resolve } from 'node:path';
 import type { CliStartRequest } from './adapter.js';
 
 export type IntentState = 'intent' | 'running' | 'terminal' | 'stopped' | 'uncertain';
@@ -368,9 +376,13 @@ export class FileCliIntentStore {
   private lockDb: DatabaseSync | undefined;
   private activeRelease: (() => void) | undefined;
 
-  /** Canonical SQLite target (resolves legacy JSON paths). */
+  /** Canonical SQLite target (resolves legacy JSON paths and FS aliases). */
   canonicalTarget(): string {
-    return this.dbTarget;
+    try {
+      return realpathSync.native(this.dbTarget);
+    } catch {
+      return resolve(this.dbTarget);
+    }
   }
 
   /**
@@ -389,10 +401,11 @@ export class FileCliIntentStore {
     }
     this.lockDb.exec('BEGIN IMMEDIATE');
     const release = (): void => {
-      if (this.activeRelease === release) {
-        this.activeRelease = undefined;
+      if (this.activeRelease !== release || !this.lockDb) {
+        return; // Stale, repeated, or post-close callback: no-op.
       }
-      this.lockDb!.exec('COMMIT');
+      this.activeRelease = undefined;
+      this.lockDb.exec('COMMIT');
     };
     this.activeRelease = release;
     return release;
