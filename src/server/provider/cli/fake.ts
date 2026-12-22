@@ -372,21 +372,28 @@ export class FakeCliProviderAdapter implements CliProviderAdapter {
     ) {
       return { kind: 'stale' };
     }
-    return this.ledger.decide(
-      hostKey,
-      {
-        invocation: internal,
-        currentRunRevision: context.currentRunRevision,
-        currentPolicy: context.currentPolicy,
-      },
-      this.intentStore
-        ? (): boolean =>
-            this.intentStore!.isCurrentAttempt(
-              claimedRequest.invocationId,
-              claimedAttempt,
-              this.intentStore!.ownerId,
-            )
-        : undefined,
-    );
+    if (this.intentStore) {
+      this.intentStore.guard.acquire();
+    }
+    try {
+      return this.ledger.decide(
+        hostKey,
+        {
+          invocation: internal,
+          currentRunRevision: context.currentRunRevision,
+          currentPolicy: context.currentPolicy,
+        },
+        this.intentStore
+          ? (): boolean =>
+              this.intentStore!.isCurrentAttempt(
+                claimedRequest.invocationId,
+                claimedAttempt,
+                this.intentStore!.ownerId,
+              )
+          : undefined,
+      );
+    } finally {
+      this.intentStore?.guard.release();
+    }
   }
 }

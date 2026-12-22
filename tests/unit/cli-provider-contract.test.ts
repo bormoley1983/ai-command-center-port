@@ -1460,6 +1460,79 @@ describe('M1-1a.3 lifecycle-and-redaction', () => {
     expect(quoted.bufferedOutput.join('\n')).not.toContain('my secret');
   });
 
+  it('review remediation: ownership transitions are blocked while a decision is being published', async () => {
+    const { mkdtempSync } = await import('node:fs');
+    const { tmpdir } = await import('node:os');
+    const { join } = await import('node:path');
+    const adapter = fake({
+      intentStorePath: join(mkdtempSync(join(tmpdir(), 'cli-guard-')), 'intent.json'),
+    });
+    const store = (
+      adapter as unknown as {
+        intentStore: import('../../src/server/provider/cli/intent-store.js').FileCliIntentStore;
+      }
+    ).intentStore;
+    const inv = await adapter.start(startRequest({ invocationId: 'inv-guard' }));
+    const approval = adapter.requestApproval({
+      nativeCorrelation: 'corr-guard',
+      invocationId: 'inv-guard',
+      sessionId: 'sess-1',
+      runRevision: 'rev-1',
+      policy: 'read-only',
+      action: 'read',
+      target: 'src/read.ts',
+    });
+    store.guard.acquire();
+    try {
+      expect(() => store.markStopped('inv-guard', 1)).toThrow(/guard already held/);
+    } finally {
+      store.guard.release();
+    }
+    expect(
+      await adapter.respondDecision(approval.hostKey, {
+        invocation: inv,
+        currentRunRevision: 'rev-1',
+        currentPolicy: 'read-only',
+      }),
+    ).toEqual({ kind: 'approved' });
+  });
+
+  it('review remediation: attempt-0 predecessor keys migrate and deduplicate after reopen', async () => {
+    const { mkdtempSync } = await import('node:fs');
+    const { tmpdir } = await import('node:os');
+    const { join } = await import('node:path');
+    const { FileCliApprovalStore } =
+      await import('../../src/server/provider/cli/approval-store.js');
+    const { CliApprovalLedger } = await import('../../src/server/provider/cli/adapter.js');
+    const dir = mkdtempSync(join(tmpdir(), 'cli-attempt0-'));
+    const path = join(dir, 'a.json');
+    const zeroKey = JSON.stringify(['inv-0', 'sess-1', 0, 'n-0']);
+    new FileCliApprovalStore(path).withTransaction((snap) => {
+      snap.decided.push({ hostKey: zeroKey, decision: { kind: 'approved' } } as never);
+      return [true, true] as const;
+    });
+    const ledger = new CliApprovalLedger(new FileCliApprovalStore(path));
+    const recorded = ledger.record({
+      nativeCorrelation: 'n-0',
+      invocationId: 'inv-0',
+      sessionId: 'sess-1',
+      runRevision: 'rev-1',
+      policy: 'read-only',
+      action: 'read',
+      target: 'src/read.ts',
+    });
+    expect(recorded.attempt).toBe(1);
+    expect(JSON.parse(recorded.hostKey)).toEqual(['inv-0', 'sess-1', 1, 'n-0']);
+    const inv = await fake().start(startRequest());
+    expect(
+      ledger.decide(recorded.hostKey, {
+        invocation: inv,
+        currentRunRevision: 'rev-1',
+        currentPolicy: 'read-only',
+      }),
+    ).toEqual({ kind: 'duplicate' });
+  });
+
   it('review remediation: redaction is invariant to separator and quoted-value splits', async () => {
     const sep = await fake({ frames: ['token=', 'hunter2 tail'] }).start(startRequest());
     expect(sep.bufferedOutput.join('\n')).not.toContain('hunter2');
