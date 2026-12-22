@@ -28,7 +28,6 @@ import {
   type CliStartRequest,
   type DecisionContext,
   type NormalizedEvent,
-  approvalHostKey,
 } from './adapter.js';
 import { FileCliApprovalStore } from './approval-store.js';
 import { FileCliIntentStore } from './intent-store.js';
@@ -68,6 +67,7 @@ export class FakeCliProviderAdapter implements CliProviderAdapter {
   private readonly authoritative = new Map<string, CliInvocation>();
   private readonly seenInvocationIds = new Set<string>();
   private readonly attemptCounts = new Map<string, number>();
+  private readonly hostSeqCounts = new Map<string, number>();
 
   private attemptKey(invocationId: string, attempt: number): string {
     return `${invocationId}#${attempt}`;
@@ -114,7 +114,7 @@ export class FakeCliProviderAdapter implements CliProviderAdapter {
     let attempt = (this.attemptCounts.get(request.invocationId) ?? 0) + 1;
     if (this.intentStore) {
       attempt = this.intentStore.recordIntent(request).attempt;
-      this.intentStore.markRunning(request.invocationId);
+      this.intentStore.markRunning(request.invocationId, attempt);
     }
     this.attemptCounts.set(request.invocationId, attempt);
     this.seenInvocationIds.add(request.invocationId);
@@ -127,23 +127,27 @@ export class FakeCliProviderAdapter implements CliProviderAdapter {
       bufferedOutput: redactFrameStream(this.options.frames ?? []),
     };
     this.authoritative.set(this.attemptKey(request.invocationId, attempt), internal);
+    let nextSeq = (this.hostSeqCounts.get(request.invocationId) ?? 0) + 1;
+    this.hostSeqCounts.set(request.invocationId, nextSeq);
     const push = (
       kind: NormalizedEvent['kind'],
       nativeId: string,
       payload: Record<string, unknown>,
     ): void => {
       internal.events.push({
-        hostSeq: internal.events.length + 1,
+        hostSeq: nextSeq++,
+        attempt,
         invocationId: request.invocationId,
         sessionId: request.sessionId,
-        nativeId,
+        nativeId: `native-${attempt}-${nativeId}`,
         kind,
         payload,
       });
+      this.hostSeqCounts.set(request.invocationId, nextSeq - 1);
     };
-    push('started', 'native-1', { role: request.role });
+    push('started', '1', { role: request.role });
     (this.options.frames ?? []).forEach((text, index) => {
-      push('output', `native-${index + 2}`, { frameBytes: Buffer.byteLength(text) });
+      push('output', `${index + 2}`, { frameBytes: Buffer.byteLength(text) });
     });
     return this.snapshot(request.invocationId, attempt);
   }
@@ -185,17 +189,20 @@ export class FakeCliProviderAdapter implements CliProviderAdapter {
     // Persist the transition BEFORE mutating memory: a failed write
     // leaves the invocation running, never a false terminal state.
     if (outcome === 'uncertain') {
-      this.intentStore?.markUncertain(internal.request.invocationId);
+      this.intentStore?.markUncertain(internal.request.invocationId, internal.attempt);
       internal.status = 'uncertain';
       return;
     }
-    this.intentStore?.markTerminal(internal.request.invocationId);
+    this.intentStore?.markTerminal(internal.request.invocationId, internal.attempt);
     internal.status = 'terminal';
+    const terminalSeq = (this.hostSeqCounts.get(internal.request.invocationId) ?? 0) + 1;
+    this.hostSeqCounts.set(internal.request.invocationId, terminalSeq);
     internal.events.push({
-      hostSeq: internal.events.length + 1,
+      hostSeq: terminalSeq,
+      attempt: internal.attempt,
       invocationId: internal.request.invocationId,
       sessionId: internal.request.sessionId,
-      nativeId: 'native-terminal',
+      nativeId: `native-${internal.attempt}-terminal`,
       kind: 'terminal',
       payload: { status: outcome },
     });
@@ -206,14 +213,17 @@ export class FakeCliProviderAdapter implements CliProviderAdapter {
     if (internal.status !== 'running') {
       return; // idempotent: cancelling a stopped/terminal/uncertain invocation is a no-op
     }
-    this.intentStore?.markStopped(internal.request.invocationId);
+    this.intentStore?.markStopped(internal.request.invocationId, internal.attempt);
     internal.status = 'stopped';
     internal.cancelled = true;
+    const cancelSeq = (this.hostSeqCounts.get(internal.request.invocationId) ?? 0) + 1;
+    this.hostSeqCounts.set(internal.request.invocationId, cancelSeq);
     internal.events.push({
-      hostSeq: internal.events.length + 1,
+      hostSeq: cancelSeq,
+      attempt: internal.attempt,
       invocationId: internal.request.invocationId,
       sessionId: internal.request.sessionId,
-      nativeId: 'native-cancel',
+      nativeId: `native-${internal.attempt}-cancel`,
       kind: 'interrupted',
       payload: { reason: 'cancelled' },
     });
@@ -223,13 +233,18 @@ export class FakeCliProviderAdapter implements CliProviderAdapter {
   markUncertain(invocation: CliInvocation): void {
     const internal = this.internal(invocation);
     if (internal.status === 'running') {
-      this.intentStore?.markUncertain(internal.request.invocationId);
+      this.intentStore?.markUncertain(internal.request.invocationId, internal.attempt);
       internal.status = 'uncertain';
     }
   }
 
-  recoverAbandoned(): import('./intent-store.js').OperationIntent[] {
-    return this.intentStore?.recoverAbandoned() ?? [];
+  /** Owning intent-store id (undefined without a durable store). */
+  get ownerId(): string | undefined {
+    return this.intentStore?.ownerId;
+  }
+
+  recoverAbandoned(deadOwnerId: string): import('./intent-store.js').OperationIntent[] {
+    return this.intentStore?.recoverAbandoned(deadOwnerId) ?? [];
   }
 
   /** Reconcile an uncertain outcome; required before any retry. */
@@ -242,8 +257,49 @@ export class FakeCliProviderAdapter implements CliProviderAdapter {
   }
 
   requestApproval(input: Omit<CliApprovalRequest, 'hostKey'>): CliApprovalRequest {
-    // A re-record of an already-persisted request returns it as-is,
-    // even from a fresh adapter with no in-memory invocation.
+    // Resolve the current (latest running) attempt first so new work
+    // is stamped with it, never the oldest matching attempt.
+    const active = [...this.authoritative.values()]
+      .filter(
+        (v) =>
+          v.request.invocationId === input.invocationId &&
+          v.request.sessionId === input.sessionId &&
+          v.status === 'running',
+      )
+      .sort((a, b) => (b.attempt ?? 1) - (a.attempt ?? 1))[0];
+    if (input.attempt !== undefined) {
+      const existing = this.ledger.findByIdentity(
+        input.invocationId,
+        input.sessionId,
+        input.nativeCorrelation,
+        input.attempt,
+      );
+      if (existing) {
+        return this.ledger.record(existing);
+      }
+      if (active?.attempt !== input.attempt) {
+        throw new Error(`No active invocation for approval (invocation ${input.invocationId})`);
+      }
+      return this.ledger.record(structuredClone(input));
+    }
+    if (active) {
+      const stamped: Omit<CliApprovalRequest, 'hostKey'> = {
+        ...structuredClone(input),
+        attempt: active.attempt,
+      };
+      const existing = this.ledger.findByIdentity(
+        input.invocationId,
+        input.sessionId,
+        input.nativeCorrelation,
+        active.attempt,
+      );
+      if (existing) {
+        return this.ledger.record(existing);
+      }
+      return this.ledger.record(stamped);
+    }
+    // No live invocation (e.g. fresh adapter): return a persisted
+    // record as-is if one exists under this identity.
     const existing = this.ledger.findByIdentity(
       input.invocationId,
       input.sessionId,
@@ -252,24 +308,7 @@ export class FakeCliProviderAdapter implements CliProviderAdapter {
     if (existing) {
       return this.ledger.record(existing);
     }
-    // Stamp the active attempt so stale attempts cannot bind to a retry.
-    const active = [...this.authoritative.values()].find(
-      (v) =>
-        v.request.invocationId === input.invocationId && v.request.sessionId === input.sessionId,
-    );
-    const approval: Omit<CliApprovalRequest, 'hostKey'> =
-      input.attempt === undefined && active?.status === 'running'
-        ? { ...structuredClone(input), attempt: active.attempt }
-        : structuredClone(input);
-    // Idempotent re-record of an already-persisted request returns it
-    // without requiring a (possibly new) active invocation.
-    if (this.ledger.has(approvalHostKey(approval))) {
-      return this.ledger.record(approval);
-    }
-    if (active?.status !== 'running') {
-      throw new Error(`No active invocation for approval (invocation ${input.invocationId})`);
-    }
-    return this.ledger.record(approval);
+    throw new Error(`No active invocation for approval (invocation ${input.invocationId})`);
   }
 
   async respondDecision(hostKey: string, context: DecisionContext): Promise<CliDecision> {

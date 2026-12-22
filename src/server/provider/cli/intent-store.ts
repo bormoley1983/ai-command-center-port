@@ -13,6 +13,7 @@
  */
 
 import { DatabaseSync } from 'node:sqlite';
+import { randomUUID } from 'node:crypto';
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync } from 'node:fs';
 import { dirname } from 'node:path';
 import type { CliStartRequest } from './adapter.js';
@@ -30,6 +31,8 @@ export interface OperationIntent {
   state: IntentState;
   /** Launch attempt number; incremented when a reconciled uncertain row is superseded. */
   attempt: number;
+  /** Owning store instance; transitions are only allowed by the owner. */
+  ownerId: string;
   /** Set once an uncertain outcome has been reconciled by an operator. */
   reconciled?: boolean;
   createdAt: number;
@@ -63,6 +66,8 @@ function readHead(path: string): Buffer {
 }
 
 export class FileCliIntentStore {
+  /** Unique per store instance: ownership gates transitions and recovery. */
+  readonly ownerId = randomUUID();
   private readonly db: DatabaseSync;
   private readonly path: string;
   private readonly dbTarget: string;
@@ -149,6 +154,7 @@ export class FileCliIntentStore {
         throw new Error(`Intent ${request.invocationId} already recorded (${existing.state})`);
       }
       const intent: OperationIntent = {
+        ownerId: this.ownerId,
         attempt: (existing?.attempt ?? 0) + 1,
         invocationId: request.invocationId,
         sessionId: request.sessionId,
@@ -175,12 +181,22 @@ export class FileCliIntentStore {
     }
   }
 
-  private transition(invocationId: string, state: IntentState): OperationIntent | undefined {
+  private transition(
+    invocationId: string,
+    state: IntentState,
+    attempt?: number,
+  ): OperationIntent | undefined {
     this.db.exec('BEGIN IMMEDIATE');
     try {
       const intents = this.readSnapshot();
       const idx = intents.findIndex((i) => i.invocationId === invocationId);
-      if (idx === -1) {
+      // Ownership + attempt guard: only the owning store may move its
+      // own attempt's row; other adapters' transitions are ignored.
+      if (
+        idx === -1 ||
+        intents[idx]!.ownerId !== this.ownerId ||
+        (attempt !== undefined && intents[idx]!.attempt !== attempt)
+      ) {
         this.db.exec('COMMIT');
         return undefined;
       }
@@ -197,17 +213,17 @@ export class FileCliIntentStore {
     }
   }
 
-  markRunning(invocationId: string): void {
-    this.transition(invocationId, 'running');
+  markRunning(invocationId: string, attempt?: number): void {
+    this.transition(invocationId, 'running', attempt);
   }
-  markTerminal(invocationId: string): void {
-    this.transition(invocationId, 'terminal');
+  markTerminal(invocationId: string, attempt?: number): void {
+    this.transition(invocationId, 'terminal', attempt);
   }
-  markStopped(invocationId: string): void {
-    this.transition(invocationId, 'stopped');
+  markStopped(invocationId: string, attempt?: number): void {
+    this.transition(invocationId, 'stopped', attempt);
   }
-  markUncertain(invocationId: string): void {
-    this.transition(invocationId, 'uncertain');
+  markUncertain(invocationId: string, attempt?: number): void {
+    this.transition(invocationId, 'uncertain', attempt);
   }
 
   /** Mark an uncertain intent reconciled so a retry may be attempted. */
@@ -243,13 +259,19 @@ export class FileCliIntentStore {
    * outcome is unknown — mark it uncertain (never terminal) and
    * leave it unreconciled until the outcome is established.
    */
-  recoverAbandoned(): OperationIntent[] {
+  recoverAbandoned(deadOwnerId: string): OperationIntent[] {
     this.db.exec('BEGIN IMMEDIATE');
     try {
       const intents = this.readSnapshot();
       const recovered: OperationIntent[] = [];
       const next = intents.map((i) => {
-        if ((i.state === 'intent' || i.state === 'running') && !i.reconciled) {
+        // Only rows of the explicitly named (dead) owner are
+        // classified; rows of live owners are never assumed dead.
+        if (
+          i.ownerId === deadOwnerId &&
+          (i.state === 'intent' || i.state === 'running') &&
+          !i.reconciled
+        ) {
           const updated = { ...i, state: 'uncertain' as const, updatedAt: Date.now() };
           recovered.push(structuredClone(updated));
           return updated;
