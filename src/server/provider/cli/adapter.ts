@@ -265,7 +265,11 @@ export class CliApprovalLedger {
     }
   }
 
-  record(approval: Omit<CliApprovalRequest, 'hostKey'>): CliApprovalRequest {
+  record(input: Omit<CliApprovalRequest, 'hostKey'>): CliApprovalRequest {
+    const approval: Omit<CliApprovalRequest, 'hostKey'> = {
+      ...structuredClone(input),
+      attempt: input.attempt ?? 1,
+    };
     const hostKey = approvalHostKey(approval);
     if (this.store) {
       const { result, snapshot } = this.store.withTransaction((snap) => {
@@ -277,18 +281,20 @@ export class CliApprovalLedger {
         snap.decided = snap.decided.map((d) =>
           d.hostKey === legacyKey ? { ...d, hostKey: canonicalKey } : d,
         );
-        let existing = snap.pending.find((r) => r.hostKey === hostKey);
-        if (!existing) {
-          const legacy = snap.pending.find((r) => r.hostKey === legacyKey);
-          if (legacy) {
-            existing = { ...structuredClone(legacy), hostKey: canonicalKey };
-            snap.pending = snap.pending.map((r) => (r.hostKey === legacyKey ? existing! : r));
-          }
+        const legacy = snap.pending.find((r) => r.hostKey === legacyKey);
+        if (legacy) {
+          const migrated = {
+            ...structuredClone(legacy),
+            attempt: 1,
+            hostKey: canonicalKey,
+          };
+          snap.pending = snap.pending.map((r) => (r.hostKey === legacyKey ? migrated : r));
         }
+        const existing = snap.pending.find((r) => r.hostKey === hostKey);
         if (existing || snap.decided.some((d) => d.hostKey === hostKey)) {
           const result: CliApprovalRequest = existing ?? {
-            ...structuredClone(canonical),
-            hostKey: canonicalKey,
+            ...structuredClone(approval),
+            hostKey,
           };
           return [result, true] as const;
         }
@@ -308,7 +314,7 @@ export class CliApprovalLedger {
     return Object.freeze(structuredClone(full));
   }
 
-  decide(hostKey: string, context: DecisionContext): CliDecision {
+  decide(hostKey: string, context: DecisionContext, recheck?: () => boolean): CliDecision {
     const compute = (approval: CliApprovalRequest | undefined): CliDecision => {
       if (!approval) {
         return { kind: 'denied' };
@@ -341,6 +347,9 @@ export class CliApprovalLedger {
         const approval = snap.pending.find((r) => r.hostKey === hostKey);
         if (!approval) {
           return [{ kind: 'denied' }, false] as const;
+        }
+        if (recheck && !recheck()) {
+          return [{ kind: 'stale' }, false] as const;
         }
         const decision = compute(approval);
         snap.decided.push({ hostKey, decision: structuredClone(decision) });

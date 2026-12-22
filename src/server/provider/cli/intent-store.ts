@@ -302,8 +302,13 @@ export class FileCliIntentStore {
     if (deadProof !== 'verified-dead') {
       throw new Error('Recovery requires verified evidence that the owner is dead');
     }
-    if (deadOwnerId !== 'legacy' && this.ownerAlive?.(deadOwnerId)) {
-      throw new Error(`Refusing to recover: owner ${deadOwnerId} is still alive`);
+    if (deadOwnerId !== 'legacy') {
+      if (!this.ownerAlive) {
+        throw new Error('Recovery requires authoritative liveness evidence');
+      }
+      if (this.ownerAlive(deadOwnerId)) {
+        throw new Error(`Refusing to recover: owner ${deadOwnerId} is still alive`);
+      }
     }
     this.db.exec('BEGIN IMMEDIATE');
     try {
