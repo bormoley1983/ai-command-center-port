@@ -4,9 +4,17 @@ import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import type { CliStartRequest } from '../../src/server/provider/cli/adapter.js';
 import { FakeCliProviderAdapter } from '../../src/server/provider/cli/fake.js';
-import { checkAssignment, describeRoleAssignment } from '../../src/server/provider/cli/roles.js';
+import { FileCliIntentStore } from '../../src/server/provider/cli/intent-store.js';
+import {
+  assertAssignmentForStart,
+  checkAssignment,
+  classifyLiteLlmEndpoint,
+  describeRoleAssignment,
+  launchAssigned,
+} from '../../src/server/provider/cli/roles.js';
 import {
   ProviderSelectionError,
+  providerAvailabilityReport,
   providerStatusView,
   selectProvider,
   selectProviderForTask,
@@ -32,25 +40,45 @@ function startRequest(overrides: Partial<CliStartRequest> = {}): CliStartRequest
 }
 
 function makeFactory(provider: 'codex' | 'claude') {
+  // The two labels exercise genuinely different durability: codex
+  // is the in-memory fake, claude always runs against durable
+  // intent/approval stores regardless of the requested durability.
   return (options: {
     probeState?: CliProbeState;
     frames?: string[];
     durable?: boolean;
   }): ContractSuiteFactory => {
     const dir = mkdtempSync(join(tmpdir(), `cli-contract-${provider}-`));
+    const durable = provider === 'claude' || options.durable === true;
     const adapter = new FakeCliProviderAdapter(provider, {
       probeState: options.probeState ?? 'ready-read-only',
       binaryVersion: '1.2.3',
       profile: 'read-only',
       frames: options.frames,
-      ...(options.durable
+      ...(durable
         ? {
             intentStorePath: join(dir, 'intent.json'),
             approvalStorePath: join(dir, 'approvals.json'),
           }
         : {}),
     });
-    return { adapter, request: startRequest() };
+    return {
+      adapter,
+      request: startRequest(),
+      ...(durable
+        ? {
+            inspectIntents:
+              (): import('../../src/server/provider/cli/intent-store.js').OperationIntent[] => {
+                const store = new FileCliIntentStore(join(dir, 'intent.json'));
+                try {
+                  return store.load();
+                } finally {
+                  store.close();
+                }
+              },
+          }
+        : {}),
+    };
   };
 }
 
@@ -82,8 +110,27 @@ describe('role assignment disclosure and invalidation', () => {
       true,
       baseKey,
     );
-    expect(assignment.destination).toContain('LiteLLM (local endpoint only');
+    expect(assignment.destination).toContain('LiteLLM');
+    expect(assignment.destination).toContain('no external CLI launch');
     expect(assignment.destination).not.toContain('CLI (external');
+    expect(assignment.disclosure).toContain('task-context');
+  });
+
+  it('derives LiteLLM destination from the configured endpoint, never assuming local', () => {
+    const loopback = describeRoleAssignment('worker', 'litellm', 'local-worker', true, baseKey, {
+      kind: 'litellm-loopback',
+      endpoint: 'http://127.0.0.1:4000',
+    });
+    expect(loopback.destination).toContain('local loopback endpoint http://127.0.0.1:4000');
+    const remote = describeRoleAssignment('worker', 'litellm', 'local-worker', true, baseKey, {
+      kind: 'litellm-remote',
+      endpoint: 'https://litellm.example.com',
+    });
+    expect(remote.destination).toContain('remote HTTPS endpoint https://litellm.example.com');
+    expect(remote.destination).not.toContain('local');
+    expect(classifyLiteLlmEndpoint('http://localhost:4000')).toBe('litellm-loopback');
+    expect(classifyLiteLlmEndpoint('https://litellm.example.com')).toBe('litellm-remote');
+    expect(classifyLiteLlmEndpoint('not a url')).toBeUndefined();
   });
 
   it('invalidates on any change in version, role, route or capability', () => {
@@ -119,18 +166,94 @@ describe('role assignment disclosure and invalidation', () => {
     ).toEqual({ valid: false, invalidated: ['role', 'provider', 'route', 'capability'] });
   });
 
-  it('fails closed when a local-only assignment is started externally', async () => {
-    const { assertAssignmentForStart } = await import('../../src/server/provider/cli/roles.js');
+  it('fails closed when a local-only assignment is started externally', () => {
     const assignment = describeRoleAssignment('worker', 'codex', 'cloud-reviewer', true, baseKey);
-    expect(() => assertAssignmentForStart(assignment, startRequest(), 'codex')).toThrow(
-      /local-only/i,
-    );
-    const external = describeRoleAssignment('worker', 'codex', 'cloud-reviewer', false, baseKey);
     expect(() =>
-      assertAssignmentForStart(external, startRequest({ role: 'reviewer' }), 'codex'),
+      assertAssignmentForStart(assignment, startRequest(), {
+        role: 'worker',
+        provider: 'codex',
+        routeId: 'cloud-reviewer',
+        key: baseKey,
+      }),
+    ).toThrow(/local-only/i);
+    const external = describeRoleAssignment('worker', 'codex', 'cloud-reviewer', false, baseKey);
+    const current = {
+      role: 'worker' as const,
+      provider: 'codex' as const,
+      routeId: 'cloud-reviewer' as const,
+      key: baseKey,
+    };
+    expect(() =>
+      assertAssignmentForStart(external, startRequest({ role: 'reviewer' }), current),
     ).toThrow(/role/);
-    expect(() => assertAssignmentForStart(external, startRequest(), 'claude')).toThrow(/provider/);
-    expect(() => assertAssignmentForStart(external, startRequest(), 'codex')).not.toThrow();
+    expect(() =>
+      assertAssignmentForStart(external, startRequest(), { ...current, provider: 'claude' }),
+    ).toThrow(/provider/);
+    expect(() => assertAssignmentForStart(external, startRequest(), current)).not.toThrow();
+  });
+
+  it('launchAssigned re-validates selection and current evidence before starting', async () => {
+    const adapter = new FakeCliProviderAdapter('codex', {
+      probeState: 'ready-read-only',
+      binaryVersion: '1.2.3',
+      profile: 'read-only',
+    });
+    const reviewerAssignment = describeRoleAssignment(
+      'reviewer',
+      'codex',
+      'cloud-reviewer',
+      false,
+      baseKey,
+    );
+    const started = await launchAssigned({
+      adapter,
+      assignment: reviewerAssignment,
+      request: startRequest({ role: 'reviewer', invocationId: 'inv-launch-1' }),
+      probeStates: { codex: 'ready-read-only' },
+      key: baseKey,
+    });
+    expect(started.invocation?.status).toBe('running');
+    await expect(
+      launchAssigned({
+        adapter,
+        assignment: reviewerAssignment,
+        request: startRequest({ role: 'reviewer', invocationId: 'inv-launch-2' }),
+        probeStates: { codex: 'ready-read-only' },
+        key: { ...baseKey, binaryVersion: '1.2.4' },
+      }),
+    ).rejects.toThrow(/invalidated.*capability/);
+    const workerAssignment = describeRoleAssignment(
+      'worker',
+      'codex',
+      'cloud-reviewer',
+      false,
+      baseKey,
+    );
+    await expect(
+      launchAssigned({
+        adapter,
+        assignment: workerAssignment,
+        request: startRequest({ role: 'worker', invocationId: 'inv-launch-3' }),
+        probeStates: { codex: 'ready-read-only' },
+        key: baseKey,
+      }),
+    ).rejects.toThrow(/not permitted/);
+    const localAssignment = describeRoleAssignment(
+      'worker',
+      'litellm',
+      'local-worker',
+      true,
+      baseKey,
+    );
+    const local = await launchAssigned({
+      adapter,
+      assignment: localAssignment,
+      request: startRequest({ role: 'worker', localOnly: true, invocationId: 'inv-launch-4' }),
+      probeStates: { codex: 'missing-installation', claude: 'incompatible-version' },
+      key: baseKey,
+    });
+    expect(local.selection).toEqual({ kind: 'litellm', provider: 'litellm' });
+    expect(local.invocation).toBeUndefined();
   });
 });
 
@@ -244,5 +367,22 @@ describe('explicit provider selection and availability', () => {
       available: false,
     });
     expect(views.find((v) => v.state === 'ready-read-only')).toMatchObject({ available: true });
+  });
+
+  it('availability report exposes distinct states while LiteLLM stays usable', () => {
+    const report = providerAvailabilityReport({
+      probes: { codex: 'missing-installation', claude: 'incompatible-version' },
+      litellmEndpoint: 'https://litellm.example.com',
+    });
+    expect(report.providers.codex.uiState).toBe('missing');
+    expect(report.providers.claude.uiState).toBe('incompatible');
+    expect(report.litellm).toEqual({
+      available: true,
+      destination: 'https://litellm.example.com',
+      classification: 'cloud',
+    });
+    const unprobed = providerAvailabilityReport({});
+    expect(unprobed.providers.codex.state).toBe('missing-installation');
+    expect(unprobed.litellm.classification).toBe('unknown');
   });
 });

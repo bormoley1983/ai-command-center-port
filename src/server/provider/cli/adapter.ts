@@ -131,6 +131,8 @@ export interface CliProviderAdapter {
   readonly provider: import('./capability.js').CliProviderId;
   probe(): Promise<CliProbeResult>;
   start(request: CliStartRequest): Promise<CliInvocation>;
+  /** Authoritative current view of an invocation (latest attempt). */
+  get(invocationId: string): CliInvocation;
   /** Evidence is required: no success is inferred without it. */
   finish(invocation: CliInvocation, evidence: CliFinishEvidence): Promise<void>;
   cancel(invocation: CliInvocation): Promise<void>;

@@ -11,6 +11,7 @@
 
 import { type CliProbeState, type CliProviderId } from './capability.js';
 import type { CliRoleId } from './roles.js';
+import type { RouteClassification } from '../settings.js';
 
 export const ROUTING_PRESETS = [
   'local-worker',
@@ -124,6 +125,51 @@ export interface ProviderStatusView {
   apiState: CliProbeState;
   available: boolean;
   label: string;
+}
+
+export interface ProviderAvailabilityReport {
+  providers: Record<CliProviderId, ProviderStatusView>;
+  litellm: {
+    available: boolean;
+    destination: string;
+    classification: RouteClassification;
+  };
+}
+
+/**
+ * Production caller for the probe-state mapping: the status surface
+ * an operator (or API consumer) sees before launch. Unprobed
+ * external providers report as missing — never assumed ready —
+ * while LiteLLM availability is reported independently, so a
+ * disabled CLI never masks the local workflow.
+ */
+export function providerAvailabilityReport(input: {
+  probes?: Partial<Record<CliProviderId, CliProbeState>>;
+  litellmEndpoint?: string;
+}): ProviderAvailabilityReport {
+  input.probes ??= {};
+  const providers = {} as Record<CliProviderId, ProviderStatusView>;
+  for (const provider of ['codex', 'claude'] as const) {
+    providers[provider] = providerStatusView(input.probes[provider] ?? 'missing-installation');
+  }
+  let classification: RouteClassification = 'unknown';
+  if (input.litellmEndpoint) {
+    try {
+      const host = new URL(input.litellmEndpoint).hostname.toLowerCase();
+      classification =
+        host === 'localhost' || host === '127.0.0.1' || host === '::1' ? 'local' : 'cloud';
+    } catch {
+      classification = 'unknown';
+    }
+  }
+  return {
+    providers,
+    litellm: {
+      available: true,
+      destination: input.litellmEndpoint ?? 'LiteLLM (endpoint not configured)',
+      classification,
+    },
+  };
 }
 
 export function providerStatusView(state: CliProbeState): ProviderStatusView {
