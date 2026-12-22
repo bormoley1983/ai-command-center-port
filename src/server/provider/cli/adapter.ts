@@ -31,8 +31,10 @@ export interface CliStartRequest {
 }
 
 export interface NormalizedEvent {
-  /** Host sequence, monotonic per invocation, separate from native ids. */
+  /** Host sequence, monotonic per invocation across attempts. */
   hostSeq: number;
+  /** Launch attempt that produced this event. */
+  attempt: number;
   invocationId: string;
   sessionId: string;
   /** Provider-native event id — meaningful only within invocation+session. */
@@ -135,7 +137,8 @@ export interface CliProviderAdapter {
   /** Reconcile an uncertain invocation so a retry may be attempted. */
   reconcileUncertain(invocationId: string): Promise<boolean>;
   /** Classify abandoned intent/running rows from a crashed process as uncertain. */
-  recoverAbandoned(): import('./intent-store.js').OperationIntent[];
+  /** Classify abandoned rows of a dead owner as uncertain; requires the dead owner's id. */
+  recoverAbandoned(deadOwnerId: string): import('./intent-store.js').OperationIntent[];
   /** Record a provider approval request BEFORE any reply. */
   requestApproval(approval: Omit<CliApprovalRequest, 'hostKey'>): CliApprovalRequest;
   /** Decide a previously recorded request against trusted context. */
@@ -153,6 +156,10 @@ export function assertLaunchable(request: CliStartRequest): void {
   if (request.profile !== 'read-only') {
     throw new Error(`Unsupported CLI profile: ${request.profile}`);
   }
+}
+
+export function legacyApprovalHostKey(approval: Omit<CliApprovalRequest, 'hostKey'>): string {
+  return JSON.stringify([approval.invocationId, approval.sessionId, approval.nativeCorrelation]);
 }
 
 export function approvalHostKey(approval: Omit<CliApprovalRequest, 'hostKey'>): string {
@@ -193,26 +200,40 @@ export class CliApprovalLedger {
   constructor(store?: import('./approval-store.js').FileCliApprovalStore) {
     this.store = store;
     if (store) {
+      // Migrate legacy pending records (pre-attempt): stamp attempt 1
+      // and recompute their host keys transactionally.
       const snap = store.load();
-      for (const r of snap.pending) {
+      if (snap.pending.some((r) => r.attempt === undefined)) {
+        const { snapshot } = store.withTransaction((s) => {
+          // Stamp attempt only; keep the stored host key until
+          // record() migrates it, so pre-migration lookups still work.
+          s.pending = s.pending.map((r) => ({ ...structuredClone(r), attempt: r.attempt ?? 1 }));
+          return [undefined, true] as const;
+        });
+        this.publish(snapshot);
+      }
+      const snap2 = store.load();
+      for (const r of snap2.pending) {
         this.pending.set(r.hostKey, structuredClone(r));
       }
-      for (const d of snap.decided) {
+      for (const d of snap2.decided) {
         this.decided.set(d.hostKey, structuredClone(d.decision));
       }
     }
   }
 
-  /** Existing record by identity (ignoring attempt), for idempotent re-records. */
+  /** Existing record by identity; attempt-scoped when attempt is given. */
   findByIdentity(
     invocationId: string,
     sessionId: string,
     nativeCorrelation: string,
+    attempt?: number,
   ): CliApprovalRequest | undefined {
     const matches = (r: CliApprovalRequest): boolean =>
       r.invocationId === invocationId &&
       r.sessionId === sessionId &&
-      r.nativeCorrelation === nativeCorrelation;
+      r.nativeCorrelation === nativeCorrelation &&
+      (attempt === undefined || (r.attempt ?? 1) === attempt);
     if (this.store) {
       return this.store.load().pending.find(matches);
     }
@@ -245,9 +266,23 @@ export class CliApprovalLedger {
     const hostKey = approvalHostKey(approval);
     if (this.store) {
       const { result, snapshot } = this.store.withTransaction((snap) => {
-        const existing = snap.pending.find((r) => r.hostKey === hostKey);
+        // Migrate a legacy (pre-attempt) decided entry to the new
+        // key so the single-decision guarantee survives the upgrade.
+        const legacyKey = legacyApprovalHostKey(approval);
+        const legacyDecided = snap.decided.find((d) => d.hostKey === legacyKey);
+        if (legacyDecided && !snap.decided.some((d) => d.hostKey === hostKey)) {
+          snap.decided = snap.decided.map((d) => (d.hostKey === legacyKey ? { ...d, hostKey } : d));
+        }
+        let existing = snap.pending.find((r) => r.hostKey === hostKey);
+        if (!existing) {
+          const legacy = snap.pending.find((r) => r.hostKey === legacyKey);
+          if (legacy) {
+            existing = { ...structuredClone(legacy), hostKey };
+            snap.pending = snap.pending.map((r) => (r.hostKey === legacyKey ? existing! : r));
+          }
+        }
         if (existing || snap.decided.some((d) => d.hostKey === hostKey)) {
-          return [existing ?? (structuredClone(approval) as CliApprovalRequest), false] as const;
+          return [existing ?? (structuredClone(approval) as CliApprovalRequest), true] as const;
         }
         const full: CliApprovalRequest = { ...structuredClone(approval), hostKey };
         snap.pending.push(structuredClone(full));
