@@ -31,8 +31,8 @@ export interface OperationIntent {
   state: IntentState;
   /** Launch attempt number; incremented when a reconciled uncertain row is superseded. */
   attempt: number;
-  /** Owning store instance; transitions are only allowed by the owner. */
-  ownerId: string;
+  /** Owning store instance; transitions are only allowed by the owner. Undefined for predecessor rows. */
+  ownerId?: string;
   /** Set once an uncertain outcome has been reconciled by an operator. */
   reconciled?: boolean;
   createdAt: number;
@@ -41,6 +41,8 @@ export interface OperationIntent {
 
 interface IntentSnapshot {
   intents: OperationIntent[];
+  /** Next host sequence per invocation, persisted so retries keep continuity. */
+  hostSeq?: Record<string, number>;
 }
 
 function isSqliteBytes(head: Buffer): boolean {
@@ -121,19 +123,46 @@ export class FileCliIntentStore {
     }
   }
 
-  private readSnapshot(): OperationIntent[] {
+  nextHostSeq(invocationId: string): number {
+    return (this.readSnapshotRaw().hostSeq?.[invocationId] ?? 0) + 1;
+  }
+
+  advanceHostSeq(invocationId: string, next: number): void {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const snap = this.readSnapshotRaw();
+      snap.hostSeq = { ...(snap.hostSeq ?? {}), [invocationId]: next };
+      this.writeSnapshotRaw(snap);
+      this.db.exec('COMMIT');
+    } catch (err) {
+      if (this.db.isTransaction) {
+        this.db.exec('ROLLBACK');
+      }
+      throw err;
+    }
+  }
+
+  private readSnapshotRaw(): IntentSnapshot {
     const row = this.db.prepare('SELECT data FROM intent_snapshot WHERE id = 1').get() as
       { data: string } | undefined;
     if (!row) {
-      return [];
+      return { intents: [] };
     }
-    return (JSON.parse(row.data) as IntentSnapshot).intents;
+    return JSON.parse(row.data) as IntentSnapshot;
+  }
+
+  private readSnapshot(): OperationIntent[] {
+    return this.readSnapshotRaw().intents;
+  }
+
+  private writeSnapshotRaw(snap: IntentSnapshot): void {
+    this.db
+      .prepare('INSERT OR REPLACE INTO intent_snapshot (id, data) VALUES (1, ?)')
+      .run(JSON.stringify(snap));
   }
 
   private writeSnapshot(intents: OperationIntent[]): void {
-    this.db
-      .prepare('INSERT OR REPLACE INTO intent_snapshot (id, data) VALUES (1, ?)')
-      .run(JSON.stringify({ intents }));
+    this.writeSnapshotRaw({ ...this.readSnapshotRaw(), intents });
   }
 
   load(): OperationIntent[] {
@@ -186,6 +215,13 @@ export class FileCliIntentStore {
     state: IntentState,
     attempt?: number,
   ): OperationIntent | undefined {
+    const allowed: Record<IntentState, IntentState[]> = {
+      intent: [],
+      running: ['intent'],
+      terminal: ['running'],
+      stopped: ['running'],
+      uncertain: ['running'],
+    };
     this.db.exec('BEGIN IMMEDIATE');
     try {
       const intents = this.readSnapshot();
@@ -195,7 +231,8 @@ export class FileCliIntentStore {
       if (
         idx === -1 ||
         intents[idx]!.ownerId !== this.ownerId ||
-        (attempt !== undefined && intents[idx]!.attempt !== attempt)
+        (attempt !== undefined && intents[idx]!.attempt !== attempt) ||
+        !allowed[state].includes(intents[idx]!.state)
       ) {
         this.db.exec('COMMIT');
         return undefined;
@@ -213,17 +250,17 @@ export class FileCliIntentStore {
     }
   }
 
-  markRunning(invocationId: string, attempt?: number): void {
-    this.transition(invocationId, 'running', attempt);
+  markRunning(invocationId: string, attempt?: number): OperationIntent | undefined {
+    return this.transition(invocationId, 'running', attempt);
   }
-  markTerminal(invocationId: string, attempt?: number): void {
-    this.transition(invocationId, 'terminal', attempt);
+  markTerminal(invocationId: string, attempt?: number): OperationIntent | undefined {
+    return this.transition(invocationId, 'terminal', attempt);
   }
-  markStopped(invocationId: string, attempt?: number): void {
-    this.transition(invocationId, 'stopped', attempt);
+  markStopped(invocationId: string, attempt?: number): OperationIntent | undefined {
+    return this.transition(invocationId, 'stopped', attempt);
   }
-  markUncertain(invocationId: string, attempt?: number): void {
-    this.transition(invocationId, 'uncertain', attempt);
+  markUncertain(invocationId: string, attempt?: number): OperationIntent | undefined {
+    return this.transition(invocationId, 'uncertain', attempt);
   }
 
   /** Mark an uncertain intent reconciled so a retry may be attempted. */
@@ -259,7 +296,10 @@ export class FileCliIntentStore {
    * outcome is unknown — mark it uncertain (never terminal) and
    * leave it unreconciled until the outcome is established.
    */
-  recoverAbandoned(deadOwnerId: string): OperationIntent[] {
+  recoverAbandoned(deadOwnerId: string, deadProof?: 'verified-dead'): OperationIntent[] {
+    if (deadProof !== 'verified-dead') {
+      throw new Error('Recovery requires verified evidence that the owner is dead');
+    }
     this.db.exec('BEGIN IMMEDIATE');
     try {
       const intents = this.readSnapshot();
@@ -268,7 +308,7 @@ export class FileCliIntentStore {
         // Only rows of the explicitly named (dead) owner are
         // classified; rows of live owners are never assumed dead.
         if (
-          i.ownerId === deadOwnerId &&
+          (i.ownerId === deadOwnerId || (deadOwnerId === 'legacy' && i.ownerId === undefined)) &&
           (i.state === 'intent' || i.state === 'running') &&
           !i.reconciled
         ) {
@@ -283,6 +323,25 @@ export class FileCliIntentStore {
       }
       this.db.exec('COMMIT');
       return recovered;
+    } catch (err) {
+      if (this.db.isTransaction) {
+        this.db.exec('ROLLBACK');
+      }
+      throw err;
+    }
+  }
+
+  /** Test/fixture helper: simulate a predecessor row written before ownership existed. */
+  markOwnerless(invocationId: string): void {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const intents = this.readSnapshot();
+      this.writeSnapshot(
+        intents.map((i) =>
+          i.invocationId === invocationId ? ({ ...i, ownerId: undefined } as OperationIntent) : i,
+        ),
+      );
+      this.db.exec('COMMIT');
     } catch (err) {
       if (this.db.isTransaction) {
         this.db.exec('ROLLBACK');

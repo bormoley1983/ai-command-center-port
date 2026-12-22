@@ -127,8 +127,13 @@ export class FakeCliProviderAdapter implements CliProviderAdapter {
       bufferedOutput: redactFrameStream(this.options.frames ?? []),
     };
     this.authoritative.set(this.attemptKey(request.invocationId, attempt), internal);
-    let nextSeq = (this.hostSeqCounts.get(request.invocationId) ?? 0) + 1;
+    let nextSeq = this.intentStore
+      ? this.intentStore.nextHostSeq(request.invocationId)
+      : (this.hostSeqCounts.get(request.invocationId) ?? 0) + 1;
     this.hostSeqCounts.set(request.invocationId, nextSeq);
+    if (this.intentStore) {
+      this.intentStore.advanceHostSeq(request.invocationId, nextSeq);
+    }
     const push = (
       kind: NormalizedEvent['kind'],
       nativeId: string,
@@ -144,6 +149,9 @@ export class FakeCliProviderAdapter implements CliProviderAdapter {
         payload,
       });
       this.hostSeqCounts.set(request.invocationId, nextSeq - 1);
+      if (this.intentStore) {
+        this.intentStore.advanceHostSeq(request.invocationId, nextSeq - 1);
+      }
     };
     push('started', '1', { role: request.role });
     (this.options.frames ?? []).forEach((text, index) => {
@@ -189,11 +197,21 @@ export class FakeCliProviderAdapter implements CliProviderAdapter {
     // Persist the transition BEFORE mutating memory: a failed write
     // leaves the invocation running, never a false terminal state.
     if (outcome === 'uncertain') {
-      this.intentStore?.markUncertain(internal.request.invocationId, internal.attempt);
+      if (
+        this.intentStore &&
+        !this.intentStore.markUncertain(internal.request.invocationId, internal.attempt)
+      ) {
+        return; // transition refused (not running / wrong owner): memory unchanged
+      }
       internal.status = 'uncertain';
       return;
     }
-    this.intentStore?.markTerminal(internal.request.invocationId, internal.attempt);
+    if (
+      this.intentStore &&
+      !this.intentStore.markTerminal(internal.request.invocationId, internal.attempt)
+    ) {
+      return;
+    }
     internal.status = 'terminal';
     const terminalSeq = (this.hostSeqCounts.get(internal.request.invocationId) ?? 0) + 1;
     this.hostSeqCounts.set(internal.request.invocationId, terminalSeq);
@@ -213,7 +231,12 @@ export class FakeCliProviderAdapter implements CliProviderAdapter {
     if (internal.status !== 'running') {
       return; // idempotent: cancelling a stopped/terminal/uncertain invocation is a no-op
     }
-    this.intentStore?.markStopped(internal.request.invocationId, internal.attempt);
+    if (
+      this.intentStore &&
+      !this.intentStore.markStopped(internal.request.invocationId, internal.attempt)
+    ) {
+      return;
+    }
     internal.status = 'stopped';
     internal.cancelled = true;
     const cancelSeq = (this.hostSeqCounts.get(internal.request.invocationId) ?? 0) + 1;
@@ -233,7 +256,12 @@ export class FakeCliProviderAdapter implements CliProviderAdapter {
   markUncertain(invocation: CliInvocation): void {
     const internal = this.internal(invocation);
     if (internal.status === 'running') {
-      this.intentStore?.markUncertain(internal.request.invocationId, internal.attempt);
+      if (
+        this.intentStore &&
+        !this.intentStore.markUncertain(internal.request.invocationId, internal.attempt)
+      ) {
+        return;
+      }
       internal.status = 'uncertain';
     }
   }
@@ -243,8 +271,11 @@ export class FakeCliProviderAdapter implements CliProviderAdapter {
     return this.intentStore?.ownerId;
   }
 
-  recoverAbandoned(deadOwnerId: string): import('./intent-store.js').OperationIntent[] {
-    return this.intentStore?.recoverAbandoned(deadOwnerId) ?? [];
+  recoverAbandoned(
+    deadOwnerId: string,
+    deadProof: 'verified-dead',
+  ): import('./intent-store.js').OperationIntent[] {
+    return this.intentStore?.recoverAbandoned(deadOwnerId, deadProof) ?? [];
   }
 
   /** Reconcile an uncertain outcome; required before any retry. */
