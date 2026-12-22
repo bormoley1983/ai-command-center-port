@@ -1460,33 +1460,36 @@ describe('M1-1a.3 lifecycle-and-redaction', () => {
     expect(quoted.bufferedOutput.join('\n')).not.toContain('my secret');
   });
 
-  it('review remediation: ownership transitions are blocked while a decision is being published', async () => {
+  it('review remediation: a publication fence blocks ownership transitions from a second store', async () => {
     const { mkdtempSync } = await import('node:fs');
     const { tmpdir } = await import('node:os');
     const { join } = await import('node:path');
-    const adapter = fake({
-      intentStorePath: join(mkdtempSync(join(tmpdir(), 'cli-guard-')), 'intent.json'),
-    });
+    const path = join(mkdtempSync(join(tmpdir(), 'cli-fence-')), 'intent.json');
+    const adapter = fake({ intentStorePath: path });
     const store = (
       adapter as unknown as {
         intentStore: import('../../src/server/provider/cli/intent-store.js').FileCliIntentStore;
       }
     ).intentStore;
-    const inv = await adapter.start(startRequest({ invocationId: 'inv-guard' }));
+    const second = new (
+      await import('../../src/server/provider/cli/intent-store.js')
+    ).FileCliIntentStore(path);
+    const inv = await adapter.start(startRequest({ invocationId: 'inv-fence' }));
     const approval = adapter.requestApproval({
-      nativeCorrelation: 'corr-guard',
-      invocationId: 'inv-guard',
+      nativeCorrelation: 'corr-fence',
+      invocationId: 'inv-fence',
       sessionId: 'sess-1',
       runRevision: 'rev-1',
       policy: 'read-only',
       action: 'read',
       target: 'src/read.ts',
     });
-    store.guard.acquire();
+    const release = store.beginPublication();
     try {
-      expect(() => store.markStopped('inv-guard', 1)).toThrow(/guard already held/);
+      expect(() => second.markStopped('inv-fence', 1)).toThrow();
+      expect(() => second.recoverAbandoned(store.ownerId, 'verified-dead')).toThrow();
     } finally {
-      store.guard.release();
+      release();
     }
     expect(
       await adapter.respondDecision(approval.hostKey, {
@@ -1495,6 +1498,7 @@ describe('M1-1a.3 lifecycle-and-redaction', () => {
         currentPolicy: 'read-only',
       }),
     ).toEqual({ kind: 'approved' });
+    second.close();
   });
 
   it('review remediation: attempt-0 predecessor keys migrate and deduplicate after reopen', async () => {

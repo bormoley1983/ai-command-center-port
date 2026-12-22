@@ -372,9 +372,7 @@ export class FakeCliProviderAdapter implements CliProviderAdapter {
     ) {
       return { kind: 'stale' };
     }
-    if (this.intentStore) {
-      this.intentStore.guard.acquire();
-    }
+    const releasePublication = this.intentStore?.beginPublication();
     try {
       return this.ledger.decide(
         hostKey,
@@ -393,7 +391,7 @@ export class FakeCliProviderAdapter implements CliProviderAdapter {
           : undefined,
       );
     } finally {
-      this.intentStore?.guard.release();
+      releasePublication?.();
     }
   }
 }
