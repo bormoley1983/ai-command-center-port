@@ -105,6 +105,9 @@ function codexFactory(options: {
           respond(transport, next, { turn: { id: 'turn-1' } });
         } else {
           respond(transport, next, {});
+          if (next.method === 'turn/interrupt') {
+            transport.deliverExit(0);
+          }
         }
         if (next.method === 'turn/start' && !streamed) {
           streamed = true;

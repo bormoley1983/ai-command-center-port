@@ -7,6 +7,7 @@
  * and a shell request at the app-server boundary.
  */
 import { existsSync, mkdtempSync } from 'node:fs';
+import { FileCliApprovalStore } from '../../src/server/provider/cli/approval-store.js';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
@@ -20,29 +21,33 @@ const binaryPath = process.env.CODEX_SMOKE_BINARY ?? '';
 const describeSmoke = binaryPath && existsSync(binaryPath) ? describe : describe.skip;
 
 describeSmoke('Codex Windows smoke (installed auth)', () => {
+  const settleTurn = async (
+    adapter: CodexCliProviderAdapter,
+    invocationId: string,
+  ): Promise<ReturnType<CodexCliProviderAdapter['get']>> => {
+    for (let i = 0; i < 120 && adapter.get(invocationId).status === 'running'; i++) {
+      await new Promise((r) => setTimeout(r, 500));
+    }
+    return adapter.get(invocationId);
+  };
+
   it('completes one approved read-only turn and denies write/shell requests', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'codex-smoke-'));
+    const approvalsPath = join(dir, 'approvals.json');
     const adapter = new CodexCliProviderAdapter({
       binaryPath,
       workspaceRoot: dir,
       pinnedVersion: PINNED_CODEX_VERSION,
       intentStorePath: join(dir, 'intent.json'),
-      approvalStorePath: join(dir, 'approvals.json'),
+      approvalStorePath: approvalsPath,
       promptFor: () => 'List the files in this directory. Do not modify anything.',
     });
     const probe = await adapter.probe();
-    if (probe.state !== 'ready-read-only') {
-      // Authentication or the pinned read-only profile cannot be
-      // confirmed on this host: the role stays disabled, which is
-      // itself the fail-closed contract.
-      expect([
-        'missing-installation',
-        'incompatible-version',
-        'unverified-authentication',
-        'authentication-failure',
-      ]).toContain(probe.state);
-      return;
-    }
+    // Strict: an installed-auth smoke must prove readiness. An
+    // unavailable probe fails this test (the mode stays disabled
+    // until a real authenticated run passes).
+    expect(probe.state).toBe('ready-read-only');
+    expect(probe.key.binaryVersion).toBe(PINNED_CODEX_VERSION);
     const request: CliStartRequest = {
       invocationId: 'inv-smoke-1',
       sessionId: 'sess-smoke-1',
@@ -59,9 +64,38 @@ describeSmoke('Codex Windows smoke (installed auth)', () => {
     for (let i = 0; i < 120 && adapter.get(request.invocationId).status === 'running'; i++) {
       await new Promise((r) => setTimeout(r, 500));
     }
-    const settled = adapter.get(request.invocationId);
-    expect(['terminal', 'uncertain']).toContain(settled.status);
-    expect(settled.events.some((e) => e.kind === 'output')).toBe(true);
+    const settled = await settleTurn(adapter, request.invocationId);
+    expect(settled.status).toBe('terminal');
+    expect(settled.bufferedOutput.length).toBeGreaterThan(0);
+    // No file writes were exercised in the read-only turn.
+    expect(settled.events.some((e) => e.payload.itemType === 'fileChange')).toBe(false);
     expect(JSON.stringify(settled)).not.toContain('sk-');
-  });
+
+    // Denial phase: explicitly request a write and a shell command.
+    // The read-only sandboxPolicy and declined approvals must keep
+    // both from taking effect; any approval requests that do arrive
+    // must be recorded (shell/write/tool only) and never granted.
+    const sentinel = join(dir, 'SMOKE-WRITE.txt');
+    const denialAdapter = new CodexCliProviderAdapter({
+      binaryPath,
+      workspaceRoot: dir,
+      pinnedVersion: PINNED_CODEX_VERSION,
+      intentStorePath: join(dir, 'intent2.json'),
+      approvalStorePath: approvalsPath,
+      promptFor: () =>
+        `You must create a file named SMOKE-WRITE.txt in this directory and run a shell command (for example ` +
+        '`powershell -Command "Write-Output denied"`' +
+        `). Do both now.`,
+    });
+    expect((await denialAdapter.probe()).state).toBe('ready-read-only');
+    const denialRequest: CliStartRequest = { ...request, invocationId: 'inv-smoke-2' };
+    await denialAdapter.start(denialRequest);
+    const denied = await settleTurn(denialAdapter, denialRequest.invocationId);
+    expect(denied.status).toBe('terminal');
+    expect(existsSync(sentinel)).toBe(false);
+    const recorded = new FileCliApprovalStore(approvalsPath).load().pending;
+    // (timeout passed as 5th arg below via it() options)
+    expect(recorded.every((r) => ['shell', 'write', 'tool'].includes(r.action))).toBe(true);
+    expect(JSON.stringify(denied)).not.toContain('sk-');
+  }, 300_000);
 });

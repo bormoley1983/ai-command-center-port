@@ -19,7 +19,7 @@ function startRequest(overrides: Partial<CliStartRequest> = {}): CliStartRequest
     role: 'worker',
     localOnly: false,
     profile: 'read-only',
-    allowedReads: ['src/read.ts'],
+    allowedReads: [join(tmpdir(), 'codex-readonly')],
     ...overrides,
   };
 }
@@ -29,7 +29,10 @@ async function waitForSent(
   method: string,
 ): Promise<Record<string, unknown>> {
   for (let i = 0; i < 100; i++) {
-    const found = [...transport.sent].reverse().find((m) => m.method === method);
+    const answered = answeredByTransport.get(transport) ?? new Set<unknown>();
+    const found = [...transport.sent]
+      .reverse()
+      .find((m) => m.method === method && !answered.has(m));
     if (found) {
       return found;
     }
@@ -38,11 +41,16 @@ async function waitForSent(
   throw new Error(`sent frame ${method} not observed`);
 }
 
+const answeredByTransport = new WeakMap<ScriptedCodexTransport, Set<unknown>>();
+
 function respond(
   transport: ScriptedCodexTransport,
   sent: Record<string, unknown>,
   result: unknown,
 ): void {
+  const answered = answeredByTransport.get(transport) ?? new Set<unknown>();
+  answeredByTransport.set(transport, answered);
+  answered.add(sent);
   transport.deliver({ jsonrpc: '2.0', id: sent.id, result });
 }
 
@@ -71,6 +79,10 @@ async function driveToRunning(
   respond(transport, await waitForSent(transport, 'initialize'), {
     userAgent: `codex ${PINNED_CODEX_VERSION}`,
   });
+  respond(transport, await waitForSent(transport, 'configRequirements/read'), {
+    requirements: null,
+  });
+  respond(transport, await waitForSent(transport, 'config/read'), { config: {} });
   respond(transport, await waitForSent(transport, 'thread/start'), {
     thread: { id: 'thread-1', sessionId: 'native-session-1' },
   });
@@ -173,7 +185,7 @@ describe('CodexCliProviderAdapter turns', () => {
     const turnStart = transport.sent.find((m) => m.method === 'turn/start')!;
     expect(turnStart.params).toMatchObject({
       approvalPolicy: 'on-request',
-      sandboxPolicy: { type: 'readOnly' },
+      permissions: ':read-only',
     });
     transport.deliver({
       jsonrpc: '2.0',
@@ -208,8 +220,19 @@ describe('CodexCliProviderAdapter turns', () => {
     expect(adapter.get('inv-codex-1').status).toBe('uncertain');
     expect(adapter.get('inv-codex-1').events.at(-1)?.kind).not.toBe('terminal');
     expect(await adapter.reconcileUncertain('inv-codex-1')).toBe(true);
-    const retry = await driveToRunning(adapter, transport, startRequest());
-    expect(retry.attempt).toBe(2);
+    const retryPending = adapter.start(startRequest());
+    respond(transport, await waitForSent(transport, 'initialize'), {
+      userAgent: `codex ${PINNED_CODEX_VERSION}`,
+    });
+    respond(transport, await waitForSent(transport, 'configRequirements/read'), {
+      requirements: null,
+    });
+    respond(transport, await waitForSent(transport, 'config/read'), { config: {} });
+    respond(transport, await waitForSent(transport, 'thread/start'), {
+      thread: { id: 'thread-2' },
+    });
+    respond(transport, await waitForSent(transport, 'turn/start'), { turn: { id: 'turn-2' } });
+    expect((await retryPending).attempt).toBe(2);
   });
 
   it('buffers interleaved streamed messages with native correlation, keeping diagnostics separate', async () => {
@@ -317,6 +340,7 @@ describe('CodexCliProviderAdapter turns', () => {
     const invocation = await driveToRunning(adapter, transport, startRequest());
     const cancelling = adapter.cancel(invocation);
     respond(transport, await waitForSent(transport, 'turn/interrupt'), {});
+    transport.deliverExit(0);
     await cancelling;
     expect(transport.sent.find((m) => m.method === 'turn/interrupt')).toMatchObject({
       params: { threadId: 'thread-1', turnId: 'turn-1' },
@@ -381,7 +405,7 @@ describe('CodexCliProviderAdapter probe error paths', () => {
       requirements: null,
     });
     respond(transport2, await waitForSent(transport2, 'config/read'), {
-      config: { sandbox: 'danger-full-access' },
+      config: { sandbox_mode: 'danger-full-access' },
     });
     const result2 = await pending2;
     expect(result2.state).toBe('incompatible-version');
@@ -418,6 +442,10 @@ describe('CodexCliProviderAdapter probe error paths', () => {
     respond(transport, await waitForSent(transport, 'initialize'), {
       userAgent: `codex ${PINNED_CODEX_VERSION}`,
     });
+    respond(transport, await waitForSent(transport, 'configRequirements/read'), {
+      requirements: null,
+    });
+    respond(transport, await waitForSent(transport, 'config/read'), { config: {} });
     respond(transport, await waitForSent(transport, 'thread/start'), {
       thread: { id: 'thread-1' },
     });
@@ -443,7 +471,7 @@ describe('CodexCliProviderAdapter notification and decision edges', () => {
     transport.deliver({
       jsonrpc: '2.0',
       method: 'thread/started',
-      params: { thread: { id: 'thread-9', sessionId: 'native-session-9' } },
+      params: { thread: { id: 'thread-1', sessionId: 'native-session-9' } },
     });
     transport.deliver({
       jsonrpc: '2.0',
@@ -491,7 +519,7 @@ describe('CodexCliProviderAdapter notification and decision edges', () => {
         runRevision: 'rev-1',
         policy: 'read-only',
         action: 'read',
-        target: 'src/read.ts',
+        target: join(tmpdir(), 'codex-readonly'),
       }),
     ).toThrow(/No active invocation/);
     await expect(
@@ -512,6 +540,10 @@ describe('CodexCliProviderAdapter guard and refusal paths', () => {
     respond(transport, await waitForSent(transport, 'initialize'), {
       userAgent: `codex ${PINNED_CODEX_VERSION}`,
     });
+    respond(transport, await waitForSent(transport, 'configRequirements/read'), {
+      requirements: null,
+    });
+    respond(transport, await waitForSent(transport, 'config/read'), { config: {} });
     respond(transport, await waitForSent(transport, 'thread/start'), { thread: {} });
     await expect(pending).rejects.toThrow(/no thread id/);
     expect(adapter.get('inv-codex-1').status).toBe('uncertain');
@@ -576,7 +608,7 @@ describe('CodexCliProviderAdapter guard and refusal paths', () => {
       runRevision: 'rev-1',
       policy: 'read-only',
       action: 'read',
-      target: 'src/read.ts',
+      target: join(tmpdir(), 'codex-readonly'),
     });
     await expect(
       adapter.respondDecision(approval.hostKey, {
@@ -592,10 +624,11 @@ describe('CodexCliProviderAdapter guard and refusal paths', () => {
       runRevision: 'rev-1',
       policy: 'read-only',
       action: 'read',
-      target: 'src/read.ts',
+      target: join(tmpdir(), 'codex-readonly'),
     });
     const canceling = adapter.cancel(invocation);
     respond(transport, await waitForSent(transport, 'turn/interrupt'), {});
+    transport.deliverExit(0);
     await canceling;
     await expect(
       adapter.respondDecision(approval2.hostKey, {
@@ -616,7 +649,7 @@ describe('CodexCliProviderAdapter branch variants', () => {
     transport.deliver({
       jsonrpc: '2.0',
       method: 'thread/started',
-      params: { thread: { id: 't-2', sessionId: 42 } },
+      params: { thread: { id: 'thread-1', sessionId: 'native-session-9' } },
     });
     transport.deliver({
       jsonrpc: '2.0',
@@ -737,6 +770,7 @@ describe('CodexCliProviderAdapter durable refusal branches', () => {
     expect(adapter.get('inv-codex-1').status).toBe('running');
     const cancelling = adapter.cancel(invocation);
     respond(transport, await waitForSent(transport, 'turn/interrupt'), {});
+    transport.deliverExit(0);
     await cancelling;
     expect(adapter.get('inv-codex-1').status).toBe('running');
     transport.deliver({
@@ -759,7 +793,7 @@ describe('CodexCliProviderAdapter durable refusal branches', () => {
       runRevision: 'rev-1',
       policy: 'read-only' as const,
       action: 'read' as const,
-      target: 'src/read.ts',
+      target: join(tmpdir(), 'codex-readonly'),
     };
     const first = adapter.requestApproval({ ...base, attempt: 1 });
     expect(adapter.requestApproval({ ...base, attempt: 1 }).hostKey).toBe(first.hostKey);
@@ -783,6 +817,10 @@ describe('CodexCliProviderAdapter durable refusal branches', () => {
     respond(transport, await waitForSent(transport, 'initialize'), {
       userAgent: `codex ${PINNED_CODEX_VERSION}`,
     });
+    respond(transport, await waitForSent(transport, 'configRequirements/read'), {
+      requirements: null,
+    });
+    respond(transport, await waitForSent(transport, 'config/read'), { config: {} });
     respond(transport, await waitForSent(transport, 'thread/start'), {
       thread: { id: 'thread-1' },
     });
@@ -801,9 +839,14 @@ describe('CodexCliProviderAdapter remaining guard branches', () => {
       userAgent: `codex ${PINNED_CODEX_VERSION}`,
     });
     const cancelling = adapter.cancel(adapter.get('inv-codex-1'));
+    transport.deliverExit(0);
     await cancelling;
     // Let the pending start finish its handshake; the already-
     // cancelled invocation stays stopped and settle stays idempotent.
+    respond(transport, await waitForSent(transport, 'configRequirements/read'), {
+      requirements: null,
+    });
+    respond(transport, await waitForSent(transport, 'config/read'), { config: {} });
     respond(transport, await waitForSent(transport, 'thread/start'), {
       thread: { id: 'thread-1' },
     });
@@ -825,11 +868,12 @@ describe('CodexCliProviderAdapter remaining guard branches', () => {
       runRevision: 'rev-1',
       policy: 'read-only' as const,
       action: 'read' as const,
-      target: 'src/read.ts',
+      target: join(tmpdir(), 'codex-readonly'),
     };
     const first = adapter.requestApproval(input);
     const cancelling = adapter.cancel(invocation);
     respond(transport, await waitForSent(transport, 'turn/interrupt'), {});
+    transport.deliverExit(0);
     await cancelling;
     expect(adapter.requestApproval(input).hostKey).toBe(first.hostKey);
   });
@@ -845,7 +889,7 @@ describe('CodexCliProviderAdapter remaining guard branches', () => {
       runRevision: 'rev-1',
       policy: 'read-only',
       action: 'read',
-      target: 'src/read.ts',
+      target: join(tmpdir(), 'codex-readonly'),
     });
     await expect(
       adapter.respondDecision(approval.hostKey, {
@@ -875,7 +919,7 @@ describe('CodexCliProviderAdapter last branch paths', () => {
       runRevision: 'rev-1',
       policy: 'read-only',
       action: 'read',
-      target: 'src/read.ts',
+      target: join(tmpdir(), 'codex-readonly'),
     });
     await expect(
       adapter.respondDecision(approval.hostKey, {
@@ -917,6 +961,10 @@ describe('CodexCliProviderAdapter final branch variants', () => {
     respond(transport, await waitForSent(transport, 'initialize'), {
       userAgent: `codex ${PINNED_CODEX_VERSION}`,
     });
+    respond(transport, await waitForSent(transport, 'configRequirements/read'), {
+      requirements: null,
+    });
+    respond(transport, await waitForSent(transport, 'config/read'), { config: {} });
     respond(transport, await waitForSent(transport, 'thread/start'), {
       thread: { id: 'thread-1' },
     });
@@ -926,5 +974,236 @@ describe('CodexCliProviderAdapter final branch variants', () => {
     });
     respond(transport, turnStart, { turn: {} });
     await expect(pending).resolves.toMatchObject({ status: 'running' });
+  });
+});
+
+describe('remediation regressions', () => {
+  it('enforces read-only via the named permission profile on turn/start', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'codex-rel-'));
+    const transport = new ScriptedCodexTransport();
+    const adapter = new CodexCliProviderAdapter({
+      binaryPath: '/fake/codex',
+      workspaceRoot: dir,
+      transportFactory: () => transport,
+    });
+    const pending = adapter.start(startRequest({ allowedReads: ['sub/dir'] }));
+    const answer = async (method: string, result: unknown) => {
+      for (let i = 0; i < 100; i++) {
+        const sent = [...transport.sent].reverse().find((m) => m.method === method);
+        if (sent) {
+          transport.deliver({ jsonrpc: '2.0', id: sent.id, result });
+          return;
+        }
+        await new Promise((r) => setTimeout(r, 5));
+      }
+      throw new Error(`no ${method}`);
+    };
+    await answer('initialize', { userAgent: `codex ${PINNED_CODEX_VERSION}` });
+    await answer('configRequirements/read', { requirements: null });
+    await answer('config/read', { config: {} });
+    await answer('thread/start', { thread: { id: 'thread-1' } });
+    await answer('turn/start', { turn: { id: 'turn-1' } });
+    await pending;
+    const turnStart = transport.sent.find((m) => m.method === 'turn/start')!;
+    expect(turnStart.params).toMatchObject({ permissions: ':read-only' });
+    expect(turnStart.params).not.toHaveProperty('sandboxPolicy');
+  });
+});
+
+describe('coverage branches', () => {
+  it('ignores foreign thread/turn notifications and foreign turn/completed', async () => {
+    const transport = new ScriptedCodexTransport();
+    const adapter = makeAdapter(transport);
+    await driveToRunning(adapter, transport, startRequest());
+    transport.deliver({
+      jsonrpc: '2.0',
+      method: 'thread/started',
+      params: { thread: { id: 'foreign-thread' } },
+    });
+    transport.deliver({
+      jsonrpc: '2.0',
+      method: 'turn/started',
+      params: { turn: { id: 'foreign-turn' } },
+    });
+    transport.deliver({
+      jsonrpc: '2.0',
+      method: 'turn/completed',
+      params: { threadId: 'foreign-thread', turn: { id: 'foreign-turn', status: 'completed' } },
+    });
+    expect(adapter.get('inv-codex-1').status).toBe('running');
+  });
+
+  it('cancel without observed exit settles uncertain and throws', async () => {
+    const transport = new ScriptedCodexTransport();
+    const adapter = new CodexCliProviderAdapter({
+      binaryPath: '/fake/codex',
+      workspaceRoot: tmpdir(),
+      exitWaitMs: 20,
+      transportFactory: () => transport,
+    });
+    const invocation = await driveToRunning(adapter, transport, startRequest());
+    const cancelling = adapter.cancel(invocation);
+    respond(transport, await waitForSent(transport, 'turn/interrupt'), {});
+    await expect(cancelling).rejects.toThrow(/uncertain/);
+    expect(adapter.get('inv-codex-1').status).toBe('uncertain');
+  });
+
+  it('rejects an empty allowedReads entry before intent persistence', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'codex-empty-'));
+    const adapter = new CodexCliProviderAdapter({
+      binaryPath: '/fake/codex',
+      workspaceRoot: dir,
+      intentStorePath: join(dir, 'intent.json'),
+      transportFactory: () => new ScriptedCodexTransport(),
+    });
+    await expect(adapter.start(startRequest({ allowedReads: [''] }))).rejects.toThrow(/non-empty/);
+    expect(new FileCliIntentStore(join(dir, 'intent.json')).load()).toEqual([]);
+  });
+
+  it('start fails closed when effective access verification rejects danger-full-access', async () => {
+    const transport = new ScriptedCodexTransport();
+    const adapter = makeAdapter(transport);
+    const pending = adapter.start(startRequest());
+    respond(transport, await waitForSent(transport, 'initialize'), {
+      userAgent: `codex ${PINNED_CODEX_VERSION}`,
+    });
+    respond(transport, await waitForSent(transport, 'configRequirements/read'), {
+      requirements: null,
+    });
+    respond(transport, await waitForSent(transport, 'config/read'), {
+      config: { sandbox_mode: 'danger-full-access' },
+    });
+    await expect(pending).rejects.toThrow(/danger-full-access/);
+    expect(adapter.get('inv-codex-1').status).toBe('uncertain');
+  });
+
+  it('truncates buffered output beyond the aggregate limit', async () => {
+    const transport = new ScriptedCodexTransport();
+    const adapter = makeAdapter(transport);
+    await driveToRunning(adapter, transport, startRequest());
+    for (let i = 0; i < 3; i++) {
+      transport.deliver({
+        jsonrpc: '2.0',
+        method: 'item/completed',
+        params: { item: { id: `item-${i}`, type: 'agentMessage', text: 'x'.repeat(100_000) } },
+      });
+    }
+    const settled = adapter.get('inv-codex-1');
+    expect(settled.bufferedOutput.join('').length).toBeLessThanOrEqual(262_144 + 64);
+    expect(settled.bufferedOutput.join('')).toContain('[truncated');
+  });
+
+  it('requestApproval without an attempt records against the active attempt', async () => {
+    const transport = new ScriptedCodexTransport();
+    const adapter = makeAdapter(transport);
+    await driveToRunning(adapter, transport, startRequest());
+    const req = {
+      invocationId: 'inv-codex-1',
+      sessionId: 'sess-codex-1',
+      nativeCorrelation: 'native-1',
+      runRevision: 'rev-1',
+      policy: 'read-only' as const,
+      action: 'read' as const,
+    };
+    expect(adapter.requestApproval({ ...req }).attempt).toBe(1);
+    expect(adapter.requestApproval({ ...req }).hostKey).toBe(
+      adapter.requestApproval({ ...req }).hostKey,
+    );
+  });
+});
+
+describe('final branch coverage', () => {
+  it('respondDecision denies a context for an unknown invocation', async () => {
+    const adapter = makeAdapter(new ScriptedCodexTransport());
+    await expect(
+      adapter.respondDecision('hk', {
+        invocation: startRequest() as never,
+        currentRunRevision: 'rev-1',
+        currentPolicy: 'read-only',
+      }),
+    ).resolves.toEqual({ kind: 'denied' });
+  });
+  it('respondDecision with a request-bearing claim and no attempt defaults to attempt 1', async () => {
+    const adapter = makeAdapter(new ScriptedCodexTransport());
+    await expect(
+      adapter.respondDecision('hk', {
+        invocation: { request: startRequest() } as never,
+        currentRunRevision: 'rev-1',
+        currentPolicy: 'read-only',
+      }),
+    ).resolves.toEqual({ kind: 'denied' });
+  });
+  it('agentMessage deltas are capped at 65536 bytes in the draft', async () => {
+    const transport = new ScriptedCodexTransport();
+    const adapter = makeAdapter(transport);
+    await driveToRunning(adapter, transport, startRequest());
+    transport.deliver({
+      jsonrpc: '2.0',
+      method: 'item/agentMessage/delta',
+      params: { itemId: 'm1', delta: 'x'.repeat(70_000) },
+    });
+    transport.deliver({
+      jsonrpc: '2.0',
+      method: 'item/agentMessage/delta',
+      params: { itemId: 'm1', delta: 'y'.repeat(1_000) },
+    });
+    transport.deliver({
+      jsonrpc: '2.0',
+      method: 'item/completed',
+      params: { item: { id: 'm1', type: 'agentMessage' } },
+    });
+    // Draft capped at 65536 before redaction; redaction caps each
+    // buffered chunk at 4096.
+    expect(adapter.get('inv-codex-1').bufferedOutput.join('')).toHaveLength(4096);
+  });
+  it('buffered output marks truncation once past the output limit', async () => {
+    const transport = new ScriptedCodexTransport();
+    const adapter = makeAdapter(transport);
+    await driveToRunning(adapter, transport, startRequest());
+    const big = 'a'.repeat(200_000);
+    // Each completion buffers at most 4096 redacted bytes, so
+    // 70 completions cross the 262144 output limit.
+    for (let i = 0; i < 70; i++) {
+      transport.deliver({
+        jsonrpc: '2.0',
+        method: 'item/completed',
+        params: { item: { id: `m${i}`, type: 'agentMessage', text: big } },
+      });
+    }
+    const joined = adapter.get('inv-codex-1').bufferedOutput.join('');
+    expect(joined.match(/\[truncated: output limit reached\]/g)).toHaveLength(1);
+  });
+  it('falls back to the spawn transport without a factory and fails on a missing binary', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'cli-codex-default-'));
+    const adapter = new CodexCliProviderAdapter({
+      binaryPath: join(dir, 'missing-codex.exe'),
+      workspaceRoot: dir,
+      exitWaitMs: 50,
+    });
+    await expect(adapter.start(startRequest())).rejects.toThrow();
+  }, 10_000);
+  it('a JSON-RPC error response rejects the pending request', async () => {
+    const transport = new ScriptedCodexTransport();
+    const adapter = makeAdapter(transport);
+    const pending = adapter.start(startRequest());
+    const sent = await waitForSent(transport, 'initialize');
+    transport.deliver({ jsonrpc: '2.0', id: sent.id, error: { code: -1, message: 'boom' } });
+    await expect(pending).rejects.toThrow(/boom/);
+  });
+  it('requestApproval with a non-active attempt throws', async () => {
+    const transport = new ScriptedCodexTransport();
+    const adapter = makeAdapter(transport);
+    await driveToRunning(adapter, transport, startRequest());
+    expect(() =>
+      adapter.requestApproval({
+        invocationId: 'inv-codex-1',
+        sessionId: 'sess-codex-1',
+        nativeCorrelation: 'n-1',
+        runRevision: 'rev-1',
+        policy: 'read-only',
+        action: 'read',
+        attempt: 99,
+      }),
+    ).toThrow(/No active invocation/);
   });
 });

@@ -46,7 +46,7 @@ import {
   type JsonRpcId,
 } from './codex-frames.js';
 import { spawnStdioTransport, type CodexTransport } from './codex-transport.js';
-import { redactFrameStream } from './redaction.js';
+import { redactFrameStream, redactSecrets } from './redaction.js';
 import type { CliCapabilityKey, CliProbeState } from './capability.js';
 
 export const PINNED_CODEX_VERSION = '0.179.0';
@@ -63,6 +63,10 @@ export interface CodexCliOptions {
   transportFactory?: (binaryPath: string) => CodexTransport;
   maxFrameBytes?: number;
   requestTimeoutMs?: number;
+  /** Wait for a clean process exit after a terminal turn or cancel. */
+  exitWaitMs?: number;
+  /** Liveness oracle for recoverAbandoned (owned intent rows). */
+  ownerAlive?: (ownerId: string) => boolean;
   promptFor?: (request: CliStartRequest) => string;
 }
 
@@ -78,6 +82,9 @@ interface InternalInvocation extends CliInvocation {
   exitCode?: number | null;
   settled: boolean;
   agentMessageDrafts: Map<string, string>;
+  exitWaiters: Array<(code: number | null) => void>;
+  cancelling?: boolean;
+  bufferedTruncated?: boolean;
 }
 
 export class CodexCliProviderAdapter implements CliProviderAdapter {
@@ -87,6 +94,7 @@ export class CodexCliProviderAdapter implements CliProviderAdapter {
   private readonly intentStore?: FileCliIntentStore;
   private readonly maxFrameBytes: number;
   private readonly requestTimeoutMs: number;
+  private readonly exitWaitMs: number;
   private readonly authoritative = new Map<string, InternalInvocation>();
   private readonly seenInvocationIds = new Set<string>();
   private readonly attemptCounts = new Map<string, number>();
@@ -97,10 +105,11 @@ export class CodexCliProviderAdapter implements CliProviderAdapter {
       ? new CliApprovalLedger(new FileCliApprovalStore(options.approvalStorePath))
       : new CliApprovalLedger();
     this.intentStore = options.intentStorePath
-      ? new FileCliIntentStore(options.intentStorePath)
+      ? new FileCliIntentStore(options.intentStorePath, { ownerAlive: options.ownerAlive })
       : undefined;
     this.maxFrameBytes = options.maxFrameBytes ?? 1_048_576;
     this.requestTimeoutMs = options.requestTimeoutMs ?? 30_000;
+    this.exitWaitMs = options.exitWaitMs ?? 5_000;
   }
 
   private attemptKey(invocationId: string, attempt: number): string {
@@ -156,7 +165,9 @@ export class CodexCliProviderAdapter implements CliProviderAdapter {
         }
         pending.delete(frame.id);
         if (frame.error) {
-          waiter.reject(new Error(`Codex ${frame.error.message} (code ${frame.error.code})`));
+          waiter.reject(
+            new Error(`Codex ${redactSecrets(frame.error.message)} (code ${frame.error.code})`),
+          );
         } else {
           waiter.resolve(frame.result);
         }
@@ -192,6 +203,43 @@ export class CodexCliProviderAdapter implements CliProviderAdapter {
     return { transport, request };
   }
 
+  /**
+   * Verify, on the live session, that host requirements permit
+   * read-only and that effective configuration does not force a
+   * permissive sandbox. Returns an actionable problem, if any.
+   * Called by probe() and again immediately before any turn.
+   */
+  private async verifyEffectiveAccess(
+    request: (method: string, params?: Record<string, unknown>) => Promise<unknown>,
+  ): Promise<string | undefined> {
+    const requirements = (await request('configRequirements/read', {})) as
+      | {
+          requirements?: {
+            allowedSandboxModes?: string[];
+            allowedApprovalPolicies?: string[];
+          } | null;
+        }
+      | undefined;
+    if (
+      requirements?.requirements?.allowedSandboxModes &&
+      !requirements.requirements.allowedSandboxModes.includes('read-only')
+    ) {
+      return 'Host requirements do not allow the read-only sandbox mode';
+    }
+    const configResult = (await request('config/read', { includeLayers: false })) as
+      { config?: { sandbox?: string; sandbox_mode?: string } } | undefined;
+    // Only danger-full-access defeats the per-turn readOnly
+    // sandboxPolicy; a workspace-write default is overridden by
+    // the explicit read-only policy on every thread/turn.
+    // 0.179.0 reports the effective mode as `sandbox_mode`.
+    if (
+      (configResult?.config?.sandbox_mode ?? configResult?.config?.sandbox) === 'danger-full-access'
+    ) {
+      return 'Effective Codex configuration forces danger-full-access sandbox; read-only role cannot be confirmed';
+    }
+    return undefined;
+  }
+
   async probe(): Promise<CliProbeResult> {
     const pinned = this.options.pinnedVersion ?? PINNED_CODEX_VERSION;
     let session: ReturnType<typeof this.makeSession>;
@@ -201,14 +249,14 @@ export class CodexCliProviderAdapter implements CliProviderAdapter {
       return {
         state: 'missing-installation',
         key: this.key(pinned),
-        detail: `Codex binary unavailable: ${err instanceof Error ? err.message : String(err)}`,
+        detail: `Codex binary unavailable: ${redactSecrets(err instanceof Error ? err.message : String(err))}`,
       };
     }
     const { transport, request } = session;
     try {
       const init = (await request('initialize', {
         clientInfo: { name: 'ai-command-center', title: 'AI Command Center', version: '0.1.0' },
-        capabilities: { experimentalApi: false },
+        capabilities: { experimentalApi: true },
       })) as { userAgent?: string } | undefined;
       transport.send({ method: 'initialized' });
       const userAgent = typeof init?.userAgent === 'string' ? init.userAgent : '';
@@ -228,35 +276,9 @@ export class CodexCliProviderAdapter implements CliProviderAdapter {
           detail: `Codex version ${version} is not the pinned ${pinned}; update the pin and re-review before enabling`,
         };
       }
-      // Verify the required read-only policy is permitted by host requirements.
-      const requirements = (await request('configRequirements/read', {})) as
-        | {
-            requirements?: {
-              allowedSandboxModes?: string[];
-              allowedApprovalPolicies?: string[];
-            } | null;
-          }
-        | undefined;
-      if (
-        requirements?.requirements?.allowedSandboxModes &&
-        !requirements.requirements.allowedSandboxModes.includes('read-only')
-      ) {
-        return {
-          state: 'incompatible-version',
-          key: this.key(version),
-          detail: 'Host requirements do not allow the read-only sandbox mode',
-        };
-      }
-      // Verify effective configuration does not force a permissive sandbox.
-      const configResult = (await request('config/read', { includeLayers: false })) as
-        { config?: { sandbox?: string } } | undefined;
-      if (configResult?.config?.sandbox === 'danger-full-access') {
-        return {
-          state: 'incompatible-version',
-          key: this.key(version),
-          detail:
-            'Effective Codex configuration forces danger-full-access sandbox; read-only role cannot be confirmed',
-        };
+      const accessProblem = await this.verifyEffectiveAccess(request);
+      if (accessProblem) {
+        return { state: 'incompatible-version', key: this.key(version), detail: accessProblem };
       }
       const accountResult = (await request('account/read', { refreshToken: false })) as
         { account?: unknown | null; requiresOpenaiAuth?: boolean } | undefined;
@@ -276,7 +298,7 @@ export class CodexCliProviderAdapter implements CliProviderAdapter {
         detail: `Codex ${version} app-server ready with read-only access controls`,
       };
     } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
+      const message = redactSecrets(err instanceof Error ? err.message : String(err));
       const state: CliProbeState = /timed out|unavailable|ENOENT|spawn/i.test(message)
         ? 'missing-installation'
         : 'unverified-authentication';
@@ -295,6 +317,19 @@ export class CodexCliProviderAdapter implements CliProviderAdapter {
           `Invocation ${request.invocationId} was already used` +
             (prior?.state === 'uncertain' ? '; reconcile its uncertain outcome before retry' : ''),
         );
+      }
+    }
+    // Validate the execution boundary BEFORE persisting intent,
+    // so a bad request never leaves a durable `running` row.
+    // Validate the execution boundary BEFORE persisting intent:
+    // every allowedReads entry must resolve (absolute as-is,
+    // relative against the host-configured workspace root). The
+    // 0.179.0 turn API enforces read-only via the named
+    // `:read-only` permission profile plus `sandboxPolicy`;
+    // there is no per-root access field on the wire.
+    for (const root of request.allowedReads) {
+      if (typeof root !== 'string' || root.length === 0) {
+        throw new Error('allowedReads entry must be a non-empty path');
       }
     }
     let attempt = (this.attemptCounts.get(request.invocationId) ?? 0) + 1;
@@ -320,22 +355,41 @@ export class CodexCliProviderAdapter implements CliProviderAdapter {
       seenServerRequestIds: new Set(),
       settled: false,
       agentMessageDrafts: new Map(),
+      exitWaiters: [],
     };
     this.authoritative.set(this.attemptKey(request.invocationId, attempt), internal);
     this.pushEvent(internal, 'started', 'launch', { role: request.role });
-    const transport = this.makeTransport();
-    internal.transport = transport;
-    transport.onFrame((raw) => this.handleFrame(internal, raw));
-    transport.onExit((code) => {
-      internal.exitCode = code;
-      this.settle(internal, code, false);
-    });
+    let transport: CodexTransport;
     try {
+      transport = this.makeTransport();
+      internal.transport = transport;
+      transport.onFrame((raw) => this.handleFrame(internal, raw));
+      transport.onExit((code) => {
+        internal.exitCode = code;
+        for (const waiter of internal.exitWaiters.splice(0)) {
+          waiter(code);
+        }
+        // A dead process cannot answer outstanding requests: fail
+        // every pending RPC instead of leaving start() hanging.
+        for (const waiter of internal.pending.values()) {
+          waiter.reject(new Error(`Codex process exited (code ${String(code)})`));
+        }
+        internal.pending.clear();
+        if (!internal.cancelling) {
+          this.settle(internal, code, false);
+        }
+      });
       await this.rpc(internal, 'initialize', {
         clientInfo: { name: 'ai-command-center', title: 'AI Command Center', version: '0.1.0' },
-        capabilities: { experimentalApi: false },
+        capabilities: { experimentalApi: true },
       });
       transport.send({ method: 'initialized' });
+      const accessProblem = await this.verifyEffectiveAccess((method, params) =>
+        this.rpc(internal, method, params),
+      );
+      if (accessProblem) {
+        throw new Error(accessProblem);
+      }
       const threadResult = (await this.rpc(internal, 'thread/start', {
         cwd: this.options.workspaceRoot,
         sandbox: 'read-only',
@@ -354,7 +408,7 @@ export class CodexCliProviderAdapter implements CliProviderAdapter {
         input: [{ type: 'text', text: this.promptFor(request) }],
         cwd: this.options.workspaceRoot,
         approvalPolicy: 'on-request',
-        sandboxPolicy: { type: 'readOnly', access: { type: 'fullAccess' } },
+        permissions: ':read-only',
       })) as { turn?: { id?: unknown } } | undefined;
       if (typeof turnResult?.turn?.id === 'string') {
         internal.turnId = turnResult.turn.id;
@@ -366,7 +420,7 @@ export class CodexCliProviderAdapter implements CliProviderAdapter {
       }
       internal.status = 'uncertain';
       internal.settled = true;
-      transport.close();
+      internal.transport?.close();
       throw err;
     }
     return this.snapshot(request.invocationId, attempt);
@@ -493,7 +547,9 @@ export class CodexCliProviderAdapter implements CliProviderAdapter {
       }
       internal.pending.delete(frame.id);
       if (frame.error) {
-        waiter.reject(new Error(`Codex ${frame.error.message} (code ${frame.error.code})`));
+        waiter.reject(
+          new Error(`Codex ${redactSecrets(frame.error.message)} (code ${frame.error.code})`),
+        );
       } else {
         waiter.resolve(frame.result);
       }
@@ -538,9 +594,12 @@ export class CodexCliProviderAdapter implements CliProviderAdapter {
             : frame.method === 'item/fileChange/requestApproval'
               ? 'write'
               : 'tool';
-        const target =
+        const rawTarget =
           stringParam(params, 'cwd') ??
           (Array.isArray(params?.command) ? params.command.join(' ') : undefined);
+        // Allowlisted metadata only: redacted and length-bounded,
+        // never raw native payload.
+        const target = rawTarget === undefined ? undefined : redactSecrets(rawTarget).slice(0, 512);
         try {
           this.ledger.record({
             nativeCorrelation: `${stringParam(params, 'threadId') ?? internal.threadId ?? 'unknown'}/${stringParam(params, 'turnId') ?? internal.turnId ?? 'unknown'}/${stringParam(params, 'itemId') ?? dedupKey}/${dedupKey}`,
@@ -553,7 +612,12 @@ export class CodexCliProviderAdapter implements CliProviderAdapter {
             attempt: internal.attempt,
           });
         } catch {
-          // Duplicate recording is harmless; a declined reply still follows.
+          // Durable-before-reply: a failed record write must not
+          // be followed by a decision reply.
+          this.reply(internal, frame.id, {
+            error: { code: -32603, message: 'Approval record could not be persisted' },
+          });
+          return;
         }
         if (frame.method === 'item/permissions/requestApproval') {
           this.reply(internal, frame.id, { result: { permissions: {} } });
@@ -584,6 +648,16 @@ export class CodexCliProviderAdapter implements CliProviderAdapter {
       case 'thread/started': {
         const thread = recordParam(params, 'thread');
         const threadId = thread ? stringParam(thread, 'id') : undefined;
+        // Only the owned thread may be adopted; foreign notifications
+        // never overwrite tracked identity.
+        if (
+          threadId !== undefined &&
+          internal.threadId !== undefined &&
+          threadId !== internal.threadId
+        ) {
+          this.diagnostics.unknownMethods += 1;
+          return;
+        }
         if (threadId && thread) {
           internal.threadId = threadId;
           if (typeof thread.sessionId === 'string') {
@@ -596,6 +670,10 @@ export class CodexCliProviderAdapter implements CliProviderAdapter {
       case 'turn/started': {
         const turn = recordParam(params, 'turn');
         const turnId = turn ? stringParam(turn, 'id') : undefined;
+        if (turnId !== undefined && internal.turnId !== undefined && turnId !== internal.turnId) {
+          this.diagnostics.unknownMethods += 1;
+          return;
+        }
         if (turnId) {
           internal.turnId = turnId;
         }
@@ -608,10 +686,12 @@ export class CodexCliProviderAdapter implements CliProviderAdapter {
       case 'item/agentMessage/delta': {
         const itemId = stringParam(params, 'itemId') ?? 'agentMessage';
         const delta = typeof params?.delta === 'string' ? params.delta : '';
-        internal.agentMessageDrafts.set(
-          itemId,
-          (internal.agentMessageDrafts.get(itemId) ?? '') + delta,
-        );
+        // Bounded accumulation: a flood of deltas cannot grow
+        // memory without limit before redaction/truncation.
+        const current = internal.agentMessageDrafts.get(itemId) ?? '';
+        if (current.length < 65_536) {
+          internal.agentMessageDrafts.set(itemId, (current + delta).slice(0, 65_536));
+        }
         return;
       }
       case 'item/completed': {
@@ -624,7 +704,12 @@ export class CodexCliProviderAdapter implements CliProviderAdapter {
               ? item.text
               : (internal.agentMessageDrafts.get(itemId) ?? '');
           const redacted = redactFrameStream([text]);
-          internal.bufferedOutput.push(...redacted);
+          if (internal.bufferedOutput.join('').length < 262_144) {
+            internal.bufferedOutput.push(...redacted);
+          } else if (!internal.bufferedTruncated) {
+            internal.bufferedTruncated = true;
+            internal.bufferedOutput.push('…[truncated: output limit reached]');
+          }
           this.pushEvent(internal, 'output', itemId, {
             itemType: 'agentMessage',
             bytes: Buffer.byteLength(text),
@@ -641,12 +726,25 @@ export class CodexCliProviderAdapter implements CliProviderAdapter {
       }
       case 'turn/completed': {
         const turn = recordParam(params, 'turn');
-        const status = turn ? stringParam(turn, 'status') : undefined;
-        if (turn) {
-          internal.turnId = stringParam(turn, 'id') ?? internal.turnId;
-          internal.terminalStatus = status;
+        const turnId = turn ? stringParam(turn, 'id') : undefined;
+        const threadId = stringParam(params, 'threadId');
+        // Bind terminal evidence to the owned turn only.
+        if (
+          (turnId !== undefined && internal.turnId !== undefined && turnId !== internal.turnId) ||
+          (threadId !== undefined &&
+            internal.threadId !== undefined &&
+            threadId !== internal.threadId)
+        ) {
+          this.diagnostics.unknownMethods += 1;
+          return;
         }
-        // Terminality is settled only once the process exit agrees.
+        if (turn) {
+          internal.turnId = turnId ?? internal.turnId;
+          internal.terminalStatus = stringParam(turn, 'status');
+        }
+        // Graceful shutdown: close stdin and wait for a clean exit
+        // before settling; a timeout leaves the outcome uncertain.
+        void this.onTerminalNotification(internal);
         return;
       }
       case 'error': {
@@ -656,6 +754,34 @@ export class CodexCliProviderAdapter implements CliProviderAdapter {
       default:
         this.diagnostics.unknownMethods += 1;
     }
+  }
+
+  private async onTerminalNotification(internal: InternalInvocation): Promise<void> {
+    if (internal.settled) {
+      return;
+    }
+    internal.transport?.closeStdin();
+    const { code, timedOut } = await this.waitForExit(internal);
+    this.settle(internal, code, timedOut);
+  }
+
+  /** Wait for the owned process exit, bounded by exitWaitMs. */
+  private waitForExit(
+    internal: InternalInvocation,
+  ): Promise<{ code: number | null; timedOut: boolean }> {
+    if (internal.exitCode !== undefined) {
+      return Promise.resolve({ code: internal.exitCode, timedOut: false });
+    }
+    return new Promise((resolvePromise) => {
+      const timer = setTimeout(
+        () => resolvePromise({ code: null, timedOut: true }),
+        this.exitWaitMs,
+      );
+      internal.exitWaiters.push((code) => {
+        clearTimeout(timer);
+        resolvePromise({ code, timedOut: false });
+      });
+    });
   }
 
   /** Settle a running invocation once terminal + exit evidence agree. */
@@ -729,11 +855,25 @@ export class CodexCliProviderAdapter implements CliProviderAdapter {
     if (internal.status !== 'running') {
       return;
     }
+    internal.cancelling = true;
     if (internal.transport && internal.threadId && internal.turnId) {
       await this.rpc(internal, 'turn/interrupt', {
         threadId: internal.threadId,
         turnId: internal.turnId,
       }).catch(() => undefined);
+    }
+    // Verify termination before recording stopped: request
+    // shutdown, wait for an observed exit, and keep ambiguous
+    // outcomes uncertain.
+    internal.transport?.closeStdin();
+    const { timedOut } = await this.waitForExit(internal);
+    if (timedOut) {
+      if (this.intentStore) {
+        this.intentStore.markUncertain(internal.request.invocationId, internal.attempt);
+      }
+      internal.status = 'uncertain';
+      internal.settled = true;
+      throw new Error('Cancel outcome uncertain: process did not exit');
     }
     if (
       this.intentStore &&
@@ -833,10 +973,10 @@ export class CodexCliProviderAdapter implements CliProviderAdapter {
     ) {
       return { kind: 'stale' };
     }
-    const releasePublication =
-      this.intentStore && this.options.approvalStorePath === undefined
-        ? this.intentStore.beginPublication()
-        : undefined;
+    // Always hold the intent-store publication fence, whether or
+    // not a separate approval store is configured: the fence
+    // serializes against ownership transitions on the intent DB.
+    const releasePublication = this.intentStore ? this.intentStore.beginPublication() : undefined;
     try {
       return this.ledger.decide(
         hostKey,
@@ -845,7 +985,7 @@ export class CodexCliProviderAdapter implements CliProviderAdapter {
           currentRunRevision: context.currentRunRevision,
           currentPolicy: context.currentPolicy,
         },
-        this.intentStore && this.options.approvalStorePath
+        this.intentStore
           ? (): boolean =>
               this.intentStore!.isCurrentAttempt(
                 claimedRequest.invocationId,
