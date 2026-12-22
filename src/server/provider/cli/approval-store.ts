@@ -39,6 +39,13 @@ export interface ApprovalStoreSnapshot {
 export class FileCliApprovalStore {
   constructor(private readonly path: string) {}
 
+  /** Canonical SQLite target (resolves legacy JSON snapshots). */
+  canonicalTarget(): string {
+    return this.isSqliteSnapshot(`${this.path}.db`) || !this.isSqliteSnapshot(this.path)
+      ? `${this.path}.db`
+      : this.path;
+  }
+
   private open(): DatabaseSync {
     mkdirSync(dirname(this.path), { recursive: true });
     // A pre-SQLite JSON snapshot is imported from its unchanged file

@@ -31,6 +31,7 @@ import {
 } from './adapter.js';
 import { FileCliApprovalStore } from './approval-store.js';
 import { FileCliIntentStore } from './intent-store.js';
+import { resolve } from 'node:path';
 import { redactFrameStream } from './redaction.js';
 import type { CliCapabilityKey, CliProbeState, CliProfile, CliProviderId } from './capability.js';
 
@@ -372,7 +373,17 @@ export class FakeCliProviderAdapter implements CliProviderAdapter {
     ) {
       return { kind: 'stale' };
     }
-    const releasePublication = this.intentStore?.beginPublication();
+    // When both tables share one SQLite database, the ledger's own
+    // BEGIN IMMEDIATE write transaction is the fence: it excludes
+    // ownership transitions from other connections. A separate
+    // publication fence would deadlock the ledger write.
+    const sharesDatabase =
+      this.intentStore !== undefined &&
+      this.options.approvalStorePath !== undefined &&
+      resolve(this.intentStore.canonicalTarget()) ===
+        resolve(new FileCliApprovalStore(this.options.approvalStorePath).canonicalTarget());
+    const releasePublication =
+      this.intentStore && !sharesDatabase ? this.intentStore.beginPublication() : undefined;
     try {
       return this.ledger.decide(
         hostKey,

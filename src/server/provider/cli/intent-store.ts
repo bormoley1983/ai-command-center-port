@@ -366,6 +366,12 @@ export class FileCliIntentStore {
   }
 
   private lockDb: DatabaseSync | undefined;
+  private activeRelease: (() => void) | undefined;
+
+  /** Canonical SQLite target (resolves legacy JSON paths). */
+  canonicalTarget(): string {
+    return this.dbTarget;
+  }
 
   /**
    * Database-backed publication fence: holds a BEGIN IMMEDIATE
@@ -382,10 +388,26 @@ export class FileCliIntentStore {
       this.lockDb.exec('PRAGMA busy_timeout = 0');
     }
     this.lockDb.exec('BEGIN IMMEDIATE');
-    return () => this.lockDb!.exec('COMMIT');
+    const release = (): void => {
+      if (this.activeRelease === release) {
+        this.activeRelease = undefined;
+      }
+      this.lockDb!.exec('COMMIT');
+    };
+    this.activeRelease = release;
+    return release;
   }
 
   close(): void {
+    if (this.activeRelease) {
+      try {
+        this.activeRelease();
+      } catch {
+        // Fence already ended; still close the connection below.
+      }
+    }
+    this.lockDb?.close();
+    this.lockDb = undefined;
     this.db.close();
   }
 }

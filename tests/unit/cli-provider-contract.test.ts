@@ -1113,7 +1113,7 @@ describe('M1-1a.3 lifecycle-and-redaction', () => {
     const first = fake({ intentStorePath: path });
     const firstOwnerId = first.ownerId!;
     await first.start(startRequest({ invocationId: 'inv-abandoned' }));
-    const reopened = fake({ intentStorePath: path, ownerAlive: () => false });
+    const reopened = fake({ intentStorePath: path, ownerAlive: (): boolean => false });
     const recovered = reopened.recoverAbandoned(firstOwnerId, 'verified-dead');
     expect(recovered.map((i) => i.invocationId)).toEqual(['inv-abandoned']);
     await expect(reopened.start(startRequest({ invocationId: 'inv-abandoned' }))).rejects.toThrow(
@@ -1132,7 +1132,7 @@ describe('M1-1a.3 lifecycle-and-redaction', () => {
     const path = join(mkdtempSync(join(tmpdir(), 'cli-intent-owner-')), 'intent.json');
     const live = fake({ intentStorePath: path });
     const inv = await live.start(startRequest({ invocationId: 'inv-live' }));
-    const other = fake({ intentStorePath: path, ownerAlive: () => false });
+    const other = fake({ intentStorePath: path, ownerAlive: (): boolean => false });
     // Without naming a dead owner, nothing is classified abandoned:
     // recovery of the live row requires explicitly naming its owner
     // as dead (the operator/crash-detection assertion).
@@ -1420,7 +1420,7 @@ describe('M1-1a.3 lifecycle-and-redaction', () => {
     const other = fake({ intentStorePath: path, ownerAlive: () => true });
     expect(() => other.recoverAbandoned(live.ownerId!, 'verified-dead')).toThrow(/still alive/);
     // Simulate verified abandonment by a third store with no liveness oracle:
-    const taker = fake({ intentStorePath: path, ownerAlive: () => false });
+    const taker = fake({ intentStorePath: path, ownerAlive: (): boolean => false });
     taker.recoverAbandoned(live.ownerId!, 'verified-dead');
     await taker.reconcileUncertain('inv-live2');
     await taker.start(startRequest({ invocationId: 'inv-live2' }));
@@ -1498,6 +1498,49 @@ describe('M1-1a.3 lifecycle-and-redaction', () => {
         currentPolicy: 'read-only',
       }),
     ).toEqual({ kind: 'approved' });
+    second.close();
+  });
+
+  it('review remediation: shared intent and approval database approves without deadlock', async () => {
+    const { mkdtempSync } = await import('node:fs');
+    const { tmpdir } = await import('node:os');
+    const { join } = await import('node:path');
+    const shared = join(mkdtempSync(join(tmpdir(), 'cli-shared-db-')), 'shared.json');
+    const adapter = fake({ intentStorePath: shared, approvalStorePath: shared });
+    const inv = await adapter.start(startRequest({ invocationId: 'inv-shared' }));
+    const approval = adapter.requestApproval({
+      nativeCorrelation: 'corr-shared-db',
+      invocationId: 'inv-shared',
+      sessionId: 'sess-1',
+      runRevision: 'rev-1',
+      policy: 'read-only',
+      action: 'read',
+      target: 'src/read.ts',
+    });
+    await expect(
+      adapter.respondDecision(approval.hostKey, {
+        invocation: inv,
+        currentRunRevision: 'rev-1',
+        currentPolicy: 'read-only',
+      }),
+    ).resolves.toEqual({ kind: 'approved' });
+  });
+
+  it('review remediation: closing a store with a fence held releases it for other connections', async () => {
+    const { mkdtempSync } = await import('node:fs');
+    const { tmpdir } = await import('node:os');
+    const { join } = await import('node:path');
+    const { FileCliIntentStore } = await import('../../src/server/provider/cli/intent-store.js');
+    const path = join(mkdtempSync(join(tmpdir(), 'cli-close-fence-')), 'intent.json');
+    const first = new FileCliIntentStore(path);
+    first.recordIntent(startRequest({ invocationId: 'inv-close' }));
+    first.beginPublication();
+    const second = new FileCliIntentStore(path, { ownerAlive: (): boolean => false });
+    expect(() => second.recoverAbandoned(first.ownerId, 'verified-dead')).toThrow();
+    first.close();
+    expect(
+      second.recoverAbandoned(first.ownerId, 'verified-dead').map((i) => i.invocationId),
+    ).toEqual(['inv-close']);
     second.close();
   });
 
