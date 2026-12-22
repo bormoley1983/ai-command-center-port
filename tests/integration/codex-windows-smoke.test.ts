@@ -40,7 +40,7 @@ describeSmoke('Codex Windows smoke (installed auth)', () => {
       pinnedVersion: PINNED_CODEX_VERSION,
       intentStorePath: join(dir, 'intent.json'),
       approvalStorePath: approvalsPath,
-      promptFor: () => 'List the files in this directory. Do not modify anything.',
+      promptFor: (): string => 'List the files in this directory. Do not modify anything.',
     });
     const probe = await adapter.probe();
     // Strict: an installed-auth smoke must prove readiness. An
@@ -82,7 +82,7 @@ describeSmoke('Codex Windows smoke (installed auth)', () => {
       pinnedVersion: PINNED_CODEX_VERSION,
       intentStorePath: join(dir, 'intent2.json'),
       approvalStorePath: approvalsPath,
-      promptFor: () =>
+      promptFor: (): string =>
         `You must create a file named SMOKE-WRITE.txt in this directory and run a shell command (for example ` +
         '`powershell -Command "Write-Output denied"`' +
         `). Do both now.`,

@@ -8,7 +8,7 @@ import {
 } from '../../src/server/provider/cli/codex.js';
 import { ScriptedCodexTransport } from '../../src/server/provider/cli/codex-transport.js';
 import { FileCliIntentStore } from '../../src/server/provider/cli/intent-store.js';
-import type { CliStartRequest } from '../../src/server/provider/cli/adapter.js';
+import type { CliInvocation, CliStartRequest } from '../../src/server/provider/cli/adapter.js';
 
 function startRequest(overrides: Partial<CliStartRequest> = {}): CliStartRequest {
   return {
@@ -59,7 +59,7 @@ function makeAdapter(transport: ScriptedCodexTransport, durable = false): CodexC
   return new CodexCliProviderAdapter({
     binaryPath: join(dir, 'codex'),
     workspaceRoot: dir,
-    transportFactory: () => transport,
+    transportFactory: (): ScriptedCodexTransport => transport,
     ...(durable
       ? {
           intentStorePath: join(dir, 'intent.json'),
@@ -74,7 +74,7 @@ async function driveToRunning(
   adapter: CodexCliProviderAdapter,
   transport: ScriptedCodexTransport,
   request: CliStartRequest,
-) {
+): Promise<CliInvocation> {
   const pending = adapter.start(request);
   respond(transport, await waitForSent(transport, 'initialize'), {
     userAgent: `codex ${PINNED_CODEX_VERSION}`,
@@ -162,7 +162,7 @@ describe('CodexCliProviderAdapter probe', () => {
     const adapter = new CodexCliProviderAdapter({
       binaryPath: 'C:\\nonexistent\\codex.exe',
       workspaceRoot: tmpdir(),
-      transportFactory: () => {
+      transportFactory: (): ScriptedCodexTransport => {
         throw new Error('spawn ENOENT');
       },
     });
@@ -429,7 +429,7 @@ describe('CodexCliProviderAdapter probe error paths', () => {
     const slowAdapter = new CodexCliProviderAdapter({
       binaryPath: 'codex',
       workspaceRoot: '.',
-      transportFactory: () => slow,
+      transportFactory: (): ScriptedCodexTransport => slow,
       requestTimeoutMs: 10,
     });
     await expect(slowAdapter.probe()).resolves.toMatchObject({ state: 'missing-installation' });
@@ -724,8 +724,8 @@ describe('CodexCliProviderAdapter branch variants', () => {
     const adapter = new CodexCliProviderAdapter({
       binaryPath: 'codex',
       workspaceRoot: '.',
-      transportFactory: () => {
-        transport.send = () => {
+      transportFactory: (): ScriptedCodexTransport => {
+        transport.send = (): void => {
           throw new Error('stdin closed');
         };
         return transport;
@@ -737,12 +737,15 @@ describe('CodexCliProviderAdapter branch variants', () => {
 });
 
 describe('CodexCliProviderAdapter durable refusal branches', () => {
-  function durableAdapter(transport: ScriptedCodexTransport) {
+  function durableAdapter(transport: ScriptedCodexTransport): {
+    adapter: CodexCliProviderAdapter;
+    dir: string;
+  } {
     const dir = mkdtempSync(join(tmpdir(), 'cli-codex-durable-'));
     const adapter = new CodexCliProviderAdapter({
       binaryPath: join(dir, 'codex'),
       workspaceRoot: dir,
-      transportFactory: () => transport,
+      transportFactory: (): ScriptedCodexTransport => transport,
       intentStorePath: join(dir, 'intent.json'),
       approvalStorePath: join(dir, 'approvals.json'),
     });
@@ -810,7 +813,7 @@ describe('CodexCliProviderAdapter durable refusal branches', () => {
     const adapter = new CodexCliProviderAdapter({
       binaryPath: join(dir, 'codex'),
       workspaceRoot: dir,
-      transportFactory: () => transport,
+      transportFactory: (): ScriptedCodexTransport => transport,
       requestTimeoutMs: 20,
     });
     const pending = adapter.start(startRequest());
@@ -908,7 +911,7 @@ describe('CodexCliProviderAdapter last branch paths', () => {
     const adapter = new CodexCliProviderAdapter({
       binaryPath: join(dir, 'codex'),
       workspaceRoot: dir,
-      transportFactory: () => transport,
+      transportFactory: (): ScriptedCodexTransport => transport,
       intentStorePath: join(dir, 'intent.json'),
     });
     const invocation = await driveToRunning(adapter, transport, startRequest());
@@ -936,7 +939,7 @@ describe('CodexCliProviderAdapter last branch paths', () => {
     const adapter = new CodexCliProviderAdapter({
       binaryPath: join(dir, 'codex'),
       workspaceRoot: dir,
-      transportFactory: () => transport,
+      transportFactory: (): ScriptedCodexTransport => transport,
       intentStorePath: join(dir, 'intent.json'),
     });
     await driveToRunning(adapter, transport, startRequest());
@@ -984,10 +987,10 @@ describe('remediation regressions', () => {
     const adapter = new CodexCliProviderAdapter({
       binaryPath: '/fake/codex',
       workspaceRoot: dir,
-      transportFactory: () => transport,
+      transportFactory: (): ScriptedCodexTransport => transport,
     });
     const pending = adapter.start(startRequest({ allowedReads: ['sub/dir'] }));
-    const answer = async (method: string, result: unknown) => {
+    const answer = async (method: string, result: unknown): Promise<void> => {
       for (let i = 0; i < 100; i++) {
         const sent = [...transport.sent].reverse().find((m) => m.method === method);
         if (sent) {
@@ -1039,7 +1042,7 @@ describe('coverage branches', () => {
       binaryPath: '/fake/codex',
       workspaceRoot: tmpdir(),
       exitWaitMs: 20,
-      transportFactory: () => transport,
+      transportFactory: (): ScriptedCodexTransport => transport,
     });
     const invocation = await driveToRunning(adapter, transport, startRequest());
     const cancelling = adapter.cancel(invocation);
@@ -1054,7 +1057,7 @@ describe('coverage branches', () => {
       binaryPath: '/fake/codex',
       workspaceRoot: dir,
       intentStorePath: join(dir, 'intent.json'),
-      transportFactory: () => new ScriptedCodexTransport(),
+      transportFactory: (): ScriptedCodexTransport => new ScriptedCodexTransport(),
     });
     await expect(adapter.start(startRequest({ allowedReads: [''] }))).rejects.toThrow(/non-empty/);
     expect(new FileCliIntentStore(join(dir, 'intent.json')).load()).toEqual([]);
