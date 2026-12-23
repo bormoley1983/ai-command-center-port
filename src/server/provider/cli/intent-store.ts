@@ -47,6 +47,8 @@ export interface OperationIntent {
   pid?: number;
   /** Owned-tree PIDs snapshotted at cancel time (stop proof for descendants). */
   descendantPids?: number[];
+  /** Root process creation time from the snapshot (identity binding for the tree). */
+  rootCreationDate?: string;
   createdAt: number;
   updatedAt: number;
 }
@@ -317,7 +319,12 @@ export class FileCliIntentStore {
   }
 
   /** Durably record the owned-tree PID snapshot for a running attempt. */
-  recordDescendants(invocationId: string, attempt: number, pids: number[]): boolean {
+  recordDescendants(
+    invocationId: string,
+    attempt: number,
+    pids: number[],
+    rootCreationDate?: string,
+  ): boolean {
     this.db.exec('BEGIN IMMEDIATE');
     try {
       const intents = this.readSnapshot();
@@ -331,7 +338,12 @@ export class FileCliIntentStore {
         this.db.exec('COMMIT');
         return false;
       }
-      intents[idx] = { ...intents[idx]!, descendantPids: [...pids], updatedAt: Date.now() };
+      intents[idx] = {
+        ...intents[idx]!,
+        descendantPids: [...pids],
+        ...(rootCreationDate ? { rootCreationDate } : {}),
+        updatedAt: Date.now(),
+      };
       this.writeSnapshot(intents);
       this.db.exec('COMMIT');
       return true;

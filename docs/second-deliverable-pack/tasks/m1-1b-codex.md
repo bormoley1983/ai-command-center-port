@@ -64,3 +64,24 @@
   (non-empty correlation segment) and status 'declined', plus an
   agentMessage proving model engagement with no shell item or
   shell approval. Smoke home cleanup retries and asserts removal.
+
+## Attempt 14 — remediation of review dca0a7c8
+
+- node_repl identity is canonicalized through `realpathSync` on both the
+  command and the trusted root before comparison (junction/symlink
+  smuggling no longer satisfies a trusted-looking lexical path).
+  The opt-in grant shape is now enforced at launch: with
+  `allowNodeRepl`, every `allowedReads` entry must stay inside the
+  execution root, so the JS tool cannot be granted reach beyond the
+  confinement the turn runs in. The remaining residual risk (JS-level
+  read restriction beyond the grant shape) is documented and the role
+  stays unavailable without the explicit host opt-in.
+- Tree-stop evidence is bound to process identity: the CIM snapshot
+  emits `root:<CreationDate>`, parsed into
+  `OperationIntent.rootCreationDate` alongside the descendant PIDs.
+  The Windows transport no longer reports a tree kill successful on
+  `taskkill` exit alone; it polls until the root PID is observed dead
+  (ESRCH) before claiming stopped.
+- The smoke binds the denial to the exact native identity
+  (`native-<attempt>-<itemId>` plus matching approval attempt), not
+  a suffix.

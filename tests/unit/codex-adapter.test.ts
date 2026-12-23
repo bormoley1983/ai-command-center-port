@@ -123,6 +123,42 @@ describe('CodexCliProviderAdapter probe', () => {
     expect(result.state).toBe('ready-read-only');
     expect(result.key.binaryVersion).toBe(PINNED_CODEX_VERSION);
   });
+  it('rejects a node_repl grant extending beyond the execution root', async () => {
+    const transport = new ScriptedCodexTransport();
+    const dir = mkdtempSync(join(tmpdir(), 'codex-grant-'));
+    const exe = process.platform === 'win32' ? 'node_repl.exe' : 'node_repl';
+    writeFileSync(join(dir, exe), 'stub');
+    const adapter = new CodexCliProviderAdapter({
+      binaryPath: join(dir, 'codex'),
+      workspaceRoot: dir,
+      transportFactory: (): ScriptedCodexTransport => transport,
+      allowNodeRepl: true,
+    });
+    const pending = adapter.probe();
+    respond(transport, await waitForSent(transport, 'initialize'), {
+      userAgent: `codex ${PINNED_CODEX_VERSION} (linux)`,
+    });
+    respond(transport, await waitForSent(transport, 'configRequirements/read'), {
+      requirements: {
+        allowedSandboxModes: ['read-only'],
+        allowedApprovalPolicies: ['on-request'],
+      },
+    });
+    respond(transport, await waitForSent(transport, 'config/read'), {
+      config: {
+        sandbox_mode: 'workspace-write',
+        mcp_servers: { node_repl: { command: join(dir, exe), args: [] } },
+      },
+    });
+    respond(transport, await waitForSent(transport, 'account/read'), {
+      account: { type: 'chatgpt' },
+      requiresOpenaiAuth: true,
+    });
+    expect((await pending).state).toBe('ready-read-only');
+    await expect(
+      adapter.start(startRequest({ allowedReads: [dir, join(tmpdir(), 'outside-grant')] })),
+    ).rejects.toThrow(/node_repl opt-in/);
+  });
 
   it('reports incompatible-version for a non-pinned version', async () => {
     const transport = new ScriptedCodexTransport();
@@ -2694,6 +2730,16 @@ describe('attempt-10 intent-store descendant recording', () => {
     expect(store.recordDescendants('inv-codex-1', 1, [4242, 4243])).toBe(true);
     expect(store.find('inv-codex-1')?.descendantPids).toEqual([4242, 4243]);
   });
+
+  it('records the root creation date binding when provided', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'cli-codex-desc-'));
+    const store = new FileCliIntentStore(join(dir, 'intent.json'));
+    store.recordIntent(startRequest());
+    store.markRunning('inv-codex-1', 1);
+    expect(store.recordDescendants('inv-codex-1', 1, [4242], '2026-01-01 09:00:00')).toBe(true);
+    expect(store.find('inv-codex-1')?.rootCreationDate).toBe('2026-01-01 09:00:00');
+    expect(store.find('inv-codex-1')?.descendantPids).toEqual([4242]);
+  });
 });
 
 describe('attempt-11 default tree snapshot fails closed', () => {
@@ -3038,6 +3084,14 @@ describe('ensureManagedConfig keeps an existing config', () => {
 });
 
 describe('buildTreeSnapshotScript (real Windows PowerShell)', () => {
+  it('parseTreeSnapshotEvidence binds the root creation date', async () => {
+    const { parseTreeSnapshotEvidence } = await import('../../src/server/provider/cli/codex.js');
+    expect(parseTreeSnapshotEvidence('root:2026-01-01\r\n123\r\n456', 123)).toEqual({
+      pids: [123, 456],
+      rootCreationDate: '2026-01-01',
+    });
+    expect(parseTreeSnapshotEvidence('root:2026\n456', 123)).toBeNull();
+  });
   it('walks the tree from the current process and includes the root', async ({ skip }) => {
     if (process.platform !== 'win32') {
       skip();

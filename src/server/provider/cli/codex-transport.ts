@@ -188,11 +188,26 @@ export function terminateChild(
         // the parent; only signal it if taskkill completed
         // without killing it. taskkill exit 0 = killed, 128 =
         // no such process (already gone): both confirm the tree.
-        killer.on('exit', (code: number | null) => {
+        killer.on('exit', (_code: number | null) => {
           if (!child.killed) {
             killProcessGroup(child.pid as number, () => child.kill('SIGKILL'));
           }
-          finish(code === 0 || code === 128);
+          // Claim success only after the root is observed dead
+          // (ESRCH), not merely because taskkill exited.
+          const deadline = Date.now() + 1000;
+          const verify = (): void => {
+            try {
+              process.kill(child.pid as number, 0);
+              if (Date.now() < deadline) {
+                setTimeout(verify, 50).unref();
+              } else {
+                finish(false);
+              }
+            } catch {
+              finish(true);
+            }
+          };
+          verify();
         });
         // Do not race taskkill: only fall back if it never exits.
         setTimeout(() => {

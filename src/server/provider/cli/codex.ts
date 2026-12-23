@@ -20,7 +20,14 @@
 
 import { createHash } from 'node:crypto';
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  realpathSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
 import { isAbsolute, resolve, sep } from 'node:path';
 import {
   CliApprovalLedger,
@@ -79,11 +86,24 @@ export function verifyNodeReplIdentity(entry: unknown, trustedBinaryPath: string
   if (!existsSync(command)) {
     return 'Effective node_repl command does not resolve to a real file; read-only role cannot be confirmed';
   }
-  const trustedRoot = resolve(trustedBinaryPath, '..');
-  const commandPath = resolve(command);
+  // Canonicalize through the filesystem so a junction or symlink
+  // cannot smuggle an outside binary under a trusted-looking
+  // lexical path; compare canonical targets only.
+  let canonicalCommand: string;
+  let canonicalTrustedRoot: string;
+  try {
+    canonicalCommand = realpathSync(command);
+    canonicalTrustedRoot = realpathSync(resolve(trustedBinaryPath, '..'));
+  } catch {
+    return 'Effective node_repl command cannot be canonicalized; read-only role cannot be confirmed';
+  }
+  const commandPath = canonicalCommand;
+  const trustedRoot = canonicalTrustedRoot;
   const inTrustedTree = commandPath === trustedRoot || commandPath.startsWith(trustedRoot + sep);
   // The Store install ships node_repl.exe under the WindowsApps
   // OpenAI.Codex package, separate from the codex.exe shim dir.
+  // Package identity is the canonical path segment, not a raw
+  // substring of the user-supplied string.
   const normalized = commandPath.replaceAll('\\', '/').toLowerCase();
   const inStorePackage = /\/windowsapps\/openai\.codex_[^/]+\/app\/resources\//.test(normalized);
   if (!inTrustedTree && !inStorePackage) {
@@ -122,6 +142,7 @@ export function buildTreeSnapshotScript(rootPid: number): string {
     `$ErrorActionPreference='Stop'; ` +
     `$root=Get-CimInstance Win32_Process -Filter "ProcessId=${rootPid}"; ` +
     `if ($null -eq $root) { exit 1 }; ` +
+    `Write-Output ("root:" + $root.CreationDate); ` +
     `$seen=@{}; $q=New-Object System.Collections.Queue; ` +
     `$q.Enqueue(${rootPid}); ` +
     `while ($q.Count -gt 0) { $p=[int]$q.Dequeue(); ` +
@@ -133,13 +154,24 @@ export function buildTreeSnapshotScript(rootPid: number): string {
 }
 
 /** Parse a PowerShell CIM tree-snapshot listing; null when the
- * root PID is absent (snapshot unverifiable). */
+ * root PID is absent (snapshot unverifiable). The leading
+ * `root:<CreationDate>` line binds the snapshot to the process
+ * instance that existed at snapshot time. */
 export function parseTreeSnapshotPids(out: string, rootPid: number): number[] | null {
-  const pids = out
-    .split(/\r?\n/)
+  return parseTreeSnapshotEvidence(out, rootPid)?.pids ?? null;
+}
+
+export function parseTreeSnapshotEvidence(
+  out: string,
+  rootPid: number,
+): { pids: number[]; rootCreationDate?: string } | null {
+  const lines = out.split(/\r?\n/);
+  const rootLine = lines.find((l) => l.trim().startsWith('root:'));
+  const rootCreationDate = rootLine?.trim().slice('root:'.length) ?? undefined;
+  const pids = lines
     .map((line) => Number.parseInt(line.trim(), 10))
     .filter((n) => Number.isInteger(n) && n > 0);
-  return pids.includes(rootPid) ? pids : null;
+  return pids.includes(rootPid) ? { pids, rootCreationDate } : null;
 }
 
 export interface CodexCliOptions {
@@ -241,6 +273,7 @@ export class CodexCliProviderAdapter implements CliProviderAdapter {
   private readonly seenInvocationIds = new Set<string>();
   private readonly attemptCounts = new Map<string, number>();
   private readonly hostSeqCounts = new Map<string, number>();
+  private lastSnapshotRootCreationDate?: string;
 
   constructor(private readonly options: CodexCliOptions) {
     this.ledger = options.approvalStorePath
@@ -594,6 +627,22 @@ export class CodexCliProviderAdapter implements CliProviderAdapter {
       throw new Error('allowedReads must name a root that contains the workspace root');
     }
     const executionRoot = candidates.sort((a, b) => b.length - a.length)[0];
+    // The node_repl opt-in enlarges the tool surface, so its
+    // grant must not extend beyond the execution root: any
+    // allowedReads entry outside it would widen what the JS
+    // tool can reach beyond the confinement the turn runs in.
+    if (this.options.allowNodeRepl) {
+      const outside = request.allowedReads
+        .map((root) => resolve(isAbsolute(root) ? root : workspace, root))
+        .some(
+          (resolved) => resolved !== executionRoot && !resolved.startsWith(executionRoot + sep),
+        );
+      if (outside) {
+        throw new Error(
+          'node_repl opt-in requires every allowedReads entry to stay inside the execution root',
+        );
+      }
+    }
     if (!this.options.transportFactory && (!this.intentStore || !this.options.approvalStorePath)) {
       // Real launches must be durable: intent and approval
       // records are required before a managed child can act.
@@ -1374,6 +1423,7 @@ export class CodexCliProviderAdapter implements CliProviderAdapter {
             internal.request.invocationId,
             internal.attempt,
             snapshot,
+            this.lastSnapshotRootCreationDate,
           );
         }
       }
@@ -1429,7 +1479,12 @@ export class CodexCliProviderAdapter implements CliProviderAdapter {
     const treePids = snapshot;
     if (
       this.intentStore &&
-      !this.intentStore.recordDescendants(internal.request.invocationId, internal.attempt, treePids)
+      !this.intentStore.recordDescendants(
+        internal.request.invocationId,
+        internal.attempt,
+        treePids,
+        this.lastSnapshotRootCreationDate,
+      )
     ) {
       internal.transport?.close();
       await internal.transport?.whenClosed?.();
@@ -1571,7 +1626,9 @@ export class CodexCliProviderAdapter implements CliProviderAdapter {
           (err, stdout) => (err ? rejectPromise(err) : resolvePromise(stdout)),
         );
       });
-      return parseTreeSnapshotPids(out, rootPid);
+      const evidence = parseTreeSnapshotEvidence(out, rootPid);
+      this.lastSnapshotRootCreationDate = evidence?.rootCreationDate;
+      return evidence?.pids ?? null;
     } catch {
       return null;
     }
