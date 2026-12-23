@@ -54,13 +54,23 @@ const INIT =
   '{"type":"system","subtype":"init","session_id":"s9","tools":["Read","Grep","Glob"],"plugins":[]}';
 const RESULT_OK =
   '{"type":"result","subtype":"success","is_error":false,"session_id":"s9","total_cost_usd":0.01,"usage":{"input_tokens":10,"output_tokens":5}}';
-const mkHandle = (over: Partial<ClaudeLaunchHandle> = {}): ClaudeLaunchHandle => ({
-  pid: 42,
-  stdoutChunks: [INIT + '\n', RESULT_OK + '\n'],
-  stderrChunks: [],
-  exitCode: 0,
-  kill: () => {},
-  ...over,
+type MkHandleOpts = Partial<{
+  pid: number;
+  stdoutChunks: string[];
+  stderrChunks: string[];
+  exitCode: number | null;
+  truncated: boolean;
+  kill: () => void;
+}>;
+const mkHandle = (over: MkHandleOpts = {}): ClaudeLaunchHandle => ({
+  pid: over.pid ?? 42,
+  whenDone: Promise.resolve({
+    stdoutChunks: over.stdoutChunks ?? [INIT + '\n', RESULT_OK + '\n'],
+    stderrChunks: over.stderrChunks ?? [],
+    exitCode: over.exitCode ?? 0,
+    truncated: over.truncated ?? false,
+  }),
+  kill: over.kill ?? (() => {}),
 });
 
 describe('claude frames', () => {
@@ -264,8 +274,9 @@ describe('lifecycle and transport', () => {
     });
     const inv = await a.start(req());
     expect(inv.events[0].kind).toBe('started');
-    expect(a.diagnostics.stderrLines).toBe(1);
+    expect(inv.events).toHaveLength(1); // stream not consumed until finish()
     await a.finish(inv, { providerStatus: 'completed', exitCode: 0, processAlive: false });
+    expect(a.diagnostics.stderrLines).toBe(1);
     expect(a.get('inv-claude-1').status).toBe('terminal');
     expect(a.get('inv-claude-1').events.at(-1)).toMatchObject({
       kind: 'terminal',
@@ -401,9 +412,10 @@ describe('coverage branches', () => {
       '-e',
       "process.stdout.write(JSON.stringify({type:'ping'})+'\\n');process.stderr.write('err\\n');",
     ]);
-    expect(handle.stdoutChunks.join('')).toContain('"type":"ping"');
-    expect(handle.stderrChunks.join('')).toContain('err');
-    expect(handle.exitCode).toBe(0);
+    const done = await handle.whenDone;
+    expect(done.stdoutChunks.join('')).toContain('"type":"ping"');
+    expect(done.stderrChunks.join('')).toContain('err');
+    expect(done.exitCode).toBe(0);
     handle.kill();
   });
   it('parse branches: non-array content, missing event, non-delta', () => {
@@ -579,7 +591,7 @@ describe('final branch coverage', () => {
   });
   it('default runner/launch error paths', async () => {
     expect((await defaultProbeRunner('/no/such/binary-xyz', ['--version'])).exitCode).toBeNull();
-    await expect(defaultLaunchProcess('/no/such/binary-xyz', [])).rejects.toThrow();
+    expect((await defaultLaunchProcess('/no/such/binary-xyz', []).whenDone).exitCode).toBeNull();
   });
   it('parse branches: non-string delta text, non-string tool_name', () => {
     const d = emptyClaudeDiagnostics();
@@ -613,6 +625,286 @@ describe('parse fallbacks', () => {
       d,
     );
     expect(res).toMatchObject({ kind: 'result', pending: { sessionId: undefined } });
+  });
+});
+
+describe('attempt-3 remediation', () => {
+  it('default probe verifies auth via `auth status`, not --version alone', async () => {
+    const calls: string[][] = [];
+    const runner = async (_b: string, args: string[]) => {
+      calls.push(args);
+      if (args[0] === '--version') return { stdout: '2.1.302 (Claude Code)', exitCode: 0 };
+      return { stdout: JSON.stringify({ loggedIn: true }), exitCode: 0 };
+    };
+    const a = new ClaudeCliProviderAdapter({ binaryPath: process.execPath, probeRunner: runner });
+    expect((await a.probe()).state).toBe('ready-read-only');
+    expect(calls).toEqual([['--version'], ['auth', 'status']]);
+    const unauth = new ClaudeCliProviderAdapter({
+      binaryPath: '/fake/claude',
+      probeRunner: async (_b, args) =>
+        args[0] === '--version'
+          ? { stdout: '2.1.302', exitCode: 0 }
+          : { stdout: JSON.stringify({ loggedIn: false }), exitCode: 1 },
+    });
+    expect((await unauth.probe()).state).toBe('unverified-authentication');
+    const missing = new ClaudeCliProviderAdapter({
+      binaryPath: '/fake/claude',
+      probeRunner: async () => ({ stdout: '', exitCode: null }),
+    });
+    expect((await missing.probe()).state).toBe('missing-installation');
+  });
+  it('cancel kills a still-running child before whenDone resolves', async () => {
+    let killed = false;
+    const a = mk(authOk, {
+      launchProcess: () => ({
+        pid: 7,
+        whenDone: new Promise(() => {}),
+        kill: () => {
+          killed = true;
+        },
+      }),
+    });
+    const inv = await a.start(req());
+    await a.cancel(inv);
+    expect(killed).toBe(true);
+    expect(a.get('inv-claude-1').status).toBe('stopped');
+  });
+  it('finish uses recorded exit code, not caller evidence, for handle launches', async () => {
+    const a = mk(authOk, {
+      launchProcess: () =>
+        mkHandle({
+          stdoutChunks: [
+            INIT + '\n',
+            '{"type":"result","subtype":"success","is_error":false,"session_id":"s1"}\n',
+          ],
+          exitCode: 1,
+        }),
+    });
+    const inv = await a.start(req());
+    await a.finish(inv, { providerStatus: 'completed', exitCode: 0, processAlive: false });
+    expect(a.get('inv-claude-1').status).toBe('uncertain');
+  });
+  it('second conflicting result flags the first pending terminal', async () => {
+    const a = mk(authOk, {
+      scriptedFrames: [
+        '{"type":"result","subtype":"success","is_error":false,"session_id":"s1"}',
+        '{"type":"result","subtype":"success","is_error":false,"session_id":"s1"}',
+      ],
+    });
+    const inv = await a.start(req());
+    await a.finish(inv, { providerStatus: 'completed', exitCode: 0, processAlive: false });
+    expect(a.get('inv-claude-1').status).toBe('uncertain');
+  });
+  it('tool_use input target drives ledger: Bash denied, out-of-scope Read denied', async () => {
+    const a = mk(authOk, {
+      scriptedFrames: [
+        '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"bash-1","name":"Bash","input":{"command":"ls"}}]}}',
+      ],
+    });
+    const inv = await a.start(req());
+    const appr = a.ledger.findByIdentity('inv-claude-1', 'sess-claude-1', 'bash-1', 1);
+    expect(appr).toMatchObject({ action: 'shell' });
+    expect(
+      await a.respondDecision(appr!.hostKey, {
+        invocation: inv,
+        currentRunRevision: 'rev-1',
+        currentPolicy: 'p',
+      }),
+    ).toEqual({ kind: 'denied-out-of-scope' });
+  });
+  it('launch args isolate settings and MCP; launchCwd is passed to the launcher', async () => {
+    let seenArgs: string[] = [];
+    let seenCwd: string | undefined;
+    const a = mk(authOk, {
+      launchCwd: '/isolated',
+      launchProcess: (_b, args, cwd) => {
+        seenArgs = args;
+        seenCwd = cwd;
+        return mkHandle();
+      },
+    });
+    await a.start(req());
+    expect(seenCwd).toBe('/isolated');
+    expect(seenArgs).toContain('--setting-sources');
+    expect(seenArgs).toContain('none');
+    expect(seenArgs).toContain('--strict-mcp-config');
+  });
+});
+
+describe('attempt-3 branch coverage', () => {
+  const mkRunner =
+    (authOut: { stdout: string; exitCode: number | null } | Error) =>
+    async (_b: string, args: string[]) => {
+      if (args[0] === '--version') return { stdout: '2.1.302', exitCode: 0 };
+      if (authOut instanceof Error) throw authOut;
+      return authOut;
+    };
+  it('auth text heuristics and runner throw', async () => {
+    const text = new ClaudeCliProviderAdapter({
+      binaryPath: process.execPath,
+      probeRunner: mkRunner({ stdout: 'Logged in', exitCode: 0 }),
+    });
+    expect((await text.probe()).state).toBe('ready-read-only');
+    const notLogged = new ClaudeCliProviderAdapter({
+      binaryPath: process.execPath,
+      probeRunner: mkRunner({ stdout: 'Not logged in', exitCode: 0 }),
+    });
+    expect((await notLogged.probe()).state).toBe('unverified-authentication');
+    const garbage = new ClaudeCliProviderAdapter({
+      binaryPath: process.execPath,
+      probeRunner: mkRunner({ stdout: '???', exitCode: 0 }),
+    });
+    expect((await garbage.probe()).state).toBe('authentication-failure');
+    const throws = new ClaudeCliProviderAdapter({
+      binaryPath: process.execPath,
+      probeRunner: mkRunner(new Error('boom')),
+    });
+    expect((await throws.probe()).state).toBe('authentication-failure');
+    const versionNull = new ClaudeCliProviderAdapter({
+      binaryPath: process.execPath,
+      probeRunner: async () => ({ stdout: '2.1.302', exitCode: null }),
+    });
+    expect((await versionNull.probe()).state).toBe('missing-installation');
+  });
+  it('handle finish: session mismatch, scope violation, truncated stream', async () => {
+    const mismatch = mk(authOk, {
+      launchProcess: () =>
+        mkHandle({
+          stdoutChunks: [
+            '{"type":"system","subtype":"init","session_id":"a","tools":["Read"],"plugins":[]}\n',
+            '{"type":"result","subtype":"success","is_error":false,"session_id":"b"}\n',
+          ],
+        }),
+    });
+    const inv1 = await mismatch.start(req());
+    await mismatch.finish(inv1, { providerStatus: 'completed', exitCode: 0, processAlive: false });
+    expect(mismatch.get('inv-claude-1').status).toBe('uncertain');
+    const viol = mk(authOk, {
+      launchProcess: () =>
+        mkHandle({
+          stdoutChunks: [
+            '{"type":"system","subtype":"init","session_id":"s1","tools":["Bash"],"plugins":[]}\n',
+            '{"type":"result","subtype":"success","is_error":false,"session_id":"s1"}\n',
+          ],
+        }),
+    });
+    const inv2 = await viol.start(req());
+    await viol.finish(inv2, { providerStatus: 'completed', exitCode: 0, processAlive: false });
+    expect(viol.get('inv-claude-1').status).toBe('uncertain');
+    const trunc = mk(authOk, {
+      launchProcess: () =>
+        mkHandle({ stdoutChunks: [INIT + '\n', RESULT_OK + '\n'], truncated: true }),
+    });
+    const inv3 = await trunc.start(req());
+    await trunc.finish(inv3, { providerStatus: 'completed', exitCode: 0, processAlive: false });
+    expect(trunc.diagnostics.oversized).toBe(1);
+    expect(trunc.get('inv-claude-1').status).toBe('terminal');
+  });
+});
+
+describe('approval derivation fallbacks', () => {
+  it('path, pattern, write and unknown-tool targets/actions', async () => {
+    const frames = [
+      '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"g1","name":"Grep","input":{"pattern":"src/**"}},{"type":"tool_use","id":"e1","name":"Edit","input":{"file_path":"src/x.ts"}},{"type":"tool_use","id":"u1","name":"WebSearch","input":{}},{"type":"tool_use","id":"r1","name":"Read","input":{"path":"src/read.ts"}}]}}',
+    ];
+    const a = mk(authOk, { scriptedFrames: frames });
+    const inv = await a.start(req());
+    expect(a.ledger.findByIdentity('inv-claude-1', 'sess-claude-1', 'g1', 1)).toMatchObject({
+      action: 'read',
+      target: 'src/**',
+    });
+    expect(a.ledger.findByIdentity('inv-claude-1', 'sess-claude-1', 'e1', 1)).toMatchObject({
+      action: 'write',
+      extraTools: ['Edit'],
+    });
+    expect(a.ledger.findByIdentity('inv-claude-1', 'sess-claude-1', 'u1', 1)).toMatchObject({
+      action: 'tool',
+      target: 'src/read.ts',
+    });
+    expect(a.ledger.findByIdentity('inv-claude-1', 'sess-claude-1', 'r1', 1)).toMatchObject({
+      action: 'read',
+      target: 'src/read.ts',
+    });
+    expect(
+      await a.respondDecision(
+        a.ledger.findByIdentity('inv-claude-1', 'sess-claude-1', 'e1', 1)!.hostKey,
+        { invocation: inv, currentRunRevision: 'rev-1', currentPolicy: 'p' },
+      ),
+    ).toEqual({ kind: 'denied-out-of-scope' });
+    const d = emptyClaudeDiagnostics();
+    expect(
+      parseClaudeLine('{"type":"system","subtype":"permission_denied","id":"only-id"}', d),
+    ).toEqual({ kind: 'permission-denied', id: 'only-id' });
+    expect(
+      parseClaudeLine(
+        '{"type":"system","subtype":"permission_denied","tool_use_id":42,"id":"fallback"}',
+        d,
+      ),
+    ).toEqual({ kind: 'permission-denied', id: 'fallback' });
+  });
+});
+
+describe('default launch branches', () => {
+  it('truncates streams over MAX_STREAM_BYTES and resolves on close', async () => {
+    const handle = defaultLaunchProcess(process.execPath, [
+      '-e',
+      "process.stdout.write('x'.repeat(1100000));process.stderr.write('y'.repeat(100));",
+    ]);
+    const done = await handle.whenDone;
+    expect(done.truncated).toBe(true);
+    expect(done.exitCode).toBe(0);
+    expect(done.stderrChunks.join('')).toBe('y'.repeat(100));
+  });
+  it("launchProcess: 'default' seam is selected", async () => {
+    const a = new ClaudeCliProviderAdapter({
+      binaryPath: process.execPath,
+      probeInfo: () => ({ ...authOk, binaryPath: process.execPath }),
+      launchProcess: 'default',
+    });
+    const inv = await a.start(req());
+    expect(inv.status).toBe('running');
+    await a.cancel(inv);
+    expect(a.get('inv-claude-1').status).toBe('stopped');
+  });
+});
+
+describe('no-store reconciliation', () => {
+  it('reconcileUncertain without intent store reflects authoritative status', async () => {
+    const a = mk(authOk, { scriptedFrames: ['hello'] });
+    const inv = await a.start(req());
+    await a.finish(inv, { providerStatus: 'completed', exitCode: 0, processAlive: false });
+    expect(await a.reconcileUncertain('inv-claude-1')).toBe(true);
+    expect(a.recoverAbandoned('nobody', 'verified-dead')).toEqual([]);
+    expect(await a.reconcileUncertain('never-seen')).toBe(false);
+  });
+});
+
+describe('last branch points', () => {
+  it('requestApproval with explicit attempt after cancel returns existing record', async () => {
+    const a = mk(authOk, { scriptedFrames: [] });
+    const inv = await a.start(req());
+    const appr = a.requestApproval({
+      invocationId: 'inv-claude-1',
+      sessionId: 'sess-claude-1',
+      runRevision: 'rev-1',
+      policy: 'p',
+      action: 'read',
+      target: 'src/read.ts',
+      nativeCorrelation: 'z1',
+      attempt: 1,
+    });
+    await a.cancel(inv);
+    const again = a.requestApproval({
+      invocationId: 'inv-claude-1',
+      sessionId: 'sess-claude-1',
+      runRevision: 'rev-1',
+      policy: 'p',
+      action: 'read',
+      target: 'src/read.ts',
+      nativeCorrelation: 'z1',
+      attempt: 1,
+    });
+    expect(again.hostKey).toBe(appr.hostKey);
   });
 });
 

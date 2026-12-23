@@ -8,10 +8,10 @@
 
 ## Chosen interface
 
-- Headless CLI: `claude -p <prompt> --output-format stream-json --verbose --include-partial-messages --permission-mode dontAsk --permission-prompts none --allowedTools Read,Grep,Glob --disallowedTools Edit,Write,NotebookEdit,Bash,PowerShell,WebFetch,WebSearch,Task,Agent`. Resume via `--resume <session_id>`.
+- Headless CLI: `claude -p <prompt> --output-format stream-json --verbose --include-partial-messages --setting-sources none --strict-mcp-config --permission-mode dontAsk --permission-prompts none --allowedTools Read(<allowedRead>),Grep(<allowedRead>),Glob(<allowedRead>) --disallowedTools Edit,Write,NotebookEdit,Bash,PowerShell,WebFetch,WebSearch,Task,Agent`. Resume via `--resume <session_id>`. Settings/MCP sources are isolated (`--setting-sources none`, `--strict-mcp-config`) and the child runs in an explicit `launchCwd` when configured; `validateLaunchScope` verifies the generated args before launch. The stream `result` frame is deferred to `finish()`, which consumes the child's recorded exit code from its `whenDone` promise — start() registers the handle without awaiting the child, so cancel() can kill a live process.
 - Alternative considered: Claude Agent SDK (programmatic). Not adopted: the CLI stream exposes `session_id`, `tool_use`/`tool_result` correlation and `permission_denials`, so request correlation is demonstrable from the documented surface. Revisit if the CLI cannot demonstrate correlation on an installed host.
 - Pinned supported version: `2.1.302` (docs state Manual default from v2.1.302+; `dontAsk`/`--permission-prompts none` documented). Only this exact pin is `ready-read-only`; other versions → `incompatible-version`.
-- Auth verification: probe reports installed/auth state without scraping or copying credentials; inaccessible auth → `authentication-failure`, unauthenticated or unprovable permission controls → `unverified-authentication`, missing binary → `missing-installation`.
+- Auth verification: default probe runs `claude --version` then `claude auth status` and parses `loggedIn`; no credentials are scraped or copied. inaccessible/unparseable → `authentication-failure`, unauthenticated → `unverified-authentication`, unprovable/denied permission controls → `permission-mode-denied`, missing binary → `missing-installation`. A `probeInfo` fixture seam is the only other source and is used only by tests.
 
 ## Stream mapping (sanitized fixtures)
 
@@ -24,7 +24,7 @@
 ## Unsupported / open
 
 - Installed-auth Windows smoke (valid read-only result, denied writes/shell) — **unavailable** until a pinned, authenticated installation is present.
-- Real spawn transport (process/tree management) not yet wired; adapter currently consumes scripted frames via the shared contract/fake surface. Other OS modes use the same fixture suite; no OS-specific installed smoke has run.
+- Real spawn transport is wired through `defaultLaunchProcess` (bounded 1 MiB/stream, resolves on `close`, streaming handle registered before exit). Other OS modes use the same fixture suite; no OS-specific installed smoke has run.
 
 ## Remediation (attempt-2, review f2e421b66d854b329fe99e5d19edbe82)
 
@@ -36,3 +36,12 @@
 - Denied permission mode is a distinct probe state `permission-mode-denied` (capability/adapter/selection); LiteLLM selection is unaffected.
 - Coverage: claude.ts lines 96.47%, branches 90.24%, functions 97.87% (single-file vitest run, 48 tests).
 - Installed-auth Windows smoke remains unavailable: no `claude` binary on this host (verified again during remediation).
+
+## Remediation (attempt-3, review f5b1cbd052544c6bac4996afb2aacaee)
+
+- Auth probing via `claude auth status` (JSON `loggedIn` / text heuristics); version runner exitCode null → missing-installation.
+- Async launch: start() registers the handle immediately and returns running; finish() awaits `whenDone`, consumes bounded chunks, and uses the recorded exit code — caller evidence cannot override it; empty live stream → uncertain.
+- Second conflicting `result` flags the first `pendingTerminal` (terminalConflict → uncertain).
+- Ledger entries are input-aware: tool_use/permission_denied payloads preserve tool, input target (`file_path`/`path`/`pattern`) and action (read/shell/write/tool); non-read tools carry `extraTools` and are denied by the shared ledger.
+- Evidence current-interface section refreshed above. Installed-auth Windows smoke remains unavailable: no `claude` binary on this host.
+- Coverage: claude.ts lines 97.2%, branches 90.22%, functions 98% (single-file vitest run, 61 tests).

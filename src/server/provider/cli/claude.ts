@@ -67,16 +67,22 @@ export type ClaudeProbeRunner = (
   args: string[],
 ) => Promise<ClaudeProbeRunnerResult>;
 
-export interface ClaudeLaunchHandle {
-  pid: number;
+export interface ClaudeLaunchResult {
   stdoutChunks: string[];
   stderrChunks: string[];
   exitCode: number | null;
+  truncated: boolean;
+}
+export interface ClaudeLaunchHandle {
+  pid: number;
+  /** Resolves on child 'close' (stdio flushed), not 'exit'. */
+  whenDone: Promise<ClaudeLaunchResult>;
   kill(): void;
 }
 export type ClaudeLaunchProcess = (
   binaryPath: string,
   args: string[],
+  launchCwd?: string,
 ) => ClaudeLaunchHandle | Promise<ClaudeLaunchHandle>;
 
 export interface ClaudeCliOptions {
@@ -91,6 +97,8 @@ export interface ClaudeCliOptions {
   approvalStorePath?: string;
   ownerAlive?: (ownerId: string) => boolean;
   os?: string;
+  /** Isolated launch cwd; no user settings are loaded (see --setting-sources none). */
+  launchCwd?: string;
 }
 
 /** Path-scoped allow rules, one per allowed read and read tool. */
@@ -116,6 +124,9 @@ export function buildClaudeArgs(
     'stream-json',
     '--verbose',
     '--include-partial-messages',
+    '--setting-sources',
+    'none',
+    '--strict-mcp-config',
     '--permission-mode',
     'dontAsk',
     '--permission-prompts',
@@ -146,7 +157,11 @@ export function validateLaunchScope(
     return false;
   }
   const denied = new Set((value('--disallowedTools') ?? '').split(',').filter(Boolean));
-  return CLAUDE_DISALLOWED_TOOLS.split(',').every((t) => denied.has(t));
+  return (
+    CLAUDE_DISALLOWED_TOOLS.split(',').every((t) => denied.has(t)) &&
+    value('--setting-sources') === 'none' &&
+    value('--strict-mcp-config') !== undefined
+  );
 }
 
 export interface ClaudeDiagnostics {
@@ -397,7 +412,7 @@ export function mapClaudeStream(
           continue;
         }
         seenToolIds.add(use.id);
-        push('decision-request', use.id, { tool: use.name });
+        push('decision-request', use.id, { tool: use.name, input: use.input });
       }
     } else if (parsed.kind === 'tool-results') {
       for (const id of parsed.ids) {
@@ -407,10 +422,12 @@ export function mapClaudeStream(
       push('decision-request', parsed.id, {
         tool: parsed.tool ?? 'unknown',
         permissionDenied: true,
+        ...(parsed.tool ? { input: { tool: parsed.tool } } : {}),
       });
     } else if (parsed.kind === 'result') {
       if (pendingTerminal) {
         diagnostics.terminalConflict += 1;
+        pendingTerminal.terminalConflict = true;
         parsed.pending.terminalConflict = true;
         continue;
       }
@@ -450,39 +467,49 @@ function derivePendingStatus(pending: ClaudePendingTerminal): 'completed' | 'fai
 }
 
 export const defaultProbeRunner: ClaudeProbeRunner = (binaryPath, args) =>
-  new Promise((resolve, reject) => {
+  new Promise((resolve) => {
     execFile(binaryPath, args, { timeout: 10_000 }, (error, stdout) => {
-      if (error && typeof (error as { code?: unknown }).code === 'string') {
-        // ENOENT etc.: surface as missing so the probe distinguishes it.
-        resolve({ stdout: String(stdout ?? ''), exitCode: null });
-        return;
-      }
       if (error) {
-        reject(error);
+        const code = (error as { code?: unknown }).code;
+        if (typeof code === 'number') {
+          // Nonzero exit (e.g. unauthenticated auth status) is a
+          // probe result, not a runner failure.
+          resolve({ stdout: String(stdout ?? ''), exitCode: code });
+        } else {
+          // ENOENT etc.: surface as missing so the probe distinguishes it.
+          resolve({ stdout: String(stdout ?? ''), exitCode: null });
+        }
         return;
       }
       resolve({ stdout: String(stdout ?? ''), exitCode: 0 });
     });
   });
 
-export const defaultLaunchProcess: ClaudeLaunchProcess = (binaryPath, args) =>
-  new Promise((resolve, reject) => {
-    const child = spawn(binaryPath, args, { stdio: ['ignore', 'pipe', 'pipe'] });
-    const stdoutChunks: string[] = [];
-    const stderrChunks: string[] = [];
-    child.stdout?.on('data', (d: Buffer) => stdoutChunks.push(d.toString('utf8')));
-    child.stderr?.on('data', (d: Buffer) => stderrChunks.push(d.toString('utf8')));
-    child.on('error', reject);
-    child.on('exit', (code) => {
-      resolve({
-        pid: child.pid ?? -1,
-        stdoutChunks,
-        stderrChunks,
-        exitCode: code,
-        kill: () => child.kill(),
-      });
-    });
+export const MAX_STREAM_BYTES = 1_048_576;
+export const defaultLaunchProcess: ClaudeLaunchProcess = (binaryPath, args, launchCwd) => {
+  const child = spawn(binaryPath, args, {
+    stdio: ['ignore', 'pipe', 'pipe'],
+    ...(launchCwd ? { cwd: launchCwd } : {}),
   });
+  const stdoutChunks: string[] = [];
+  const stderrChunks: string[] = [];
+  let stdoutBytes = 0;
+  let stderrBytes = 0;
+  let truncated = false;
+  const collect = (sink: string[], current: number, d: Buffer): number => {
+    if (current >= MAX_STREAM_BYTES) {truncated = true; return current;}
+    const text = d.toString('utf8');
+    sink.push(text);
+    return current + Buffer.byteLength(text);
+  };
+  child.stdout?.on('data', (d: Buffer) => { stdoutBytes = collect(stdoutChunks, stdoutBytes, d); });
+  child.stderr?.on('data', (d: Buffer) => { stderrBytes = collect(stderrChunks, stderrBytes, d); });
+  let settle!: (result: ClaudeLaunchResult) => void;
+  const whenDone = new Promise<ClaudeLaunchResult>((resolve) => { settle = resolve; });
+  child.on('error', () => settle({ stdoutChunks, stderrChunks, exitCode: null, truncated }));
+  child.on('close', (code) => settle({ stdoutChunks, stderrChunks, exitCode: code, truncated }));
+  return { pid: child.pid ?? -1, whenDone, kill: () => child.kill() };
+};
 
 interface InternalState {
   pendingTerminal?: ClaudePendingTerminal;
@@ -490,6 +517,45 @@ interface InternalState {
   consumedLines: number;
   scopeViolation: boolean;
   handle?: ClaudeLaunchHandle;
+}
+
+
+function claudeApprovalFromEvent(
+  event: NormalizedEvent,
+  request: CliStartRequest,
+  sessionId: string | undefined,
+  attempt: number,
+): Omit<CliApprovalRequest, 'hostKey'> {
+  const payload = event.payload as { tool?: unknown; input?: unknown };
+  const tool = typeof payload.tool === 'string' ? payload.tool : 'unknown';
+  const input = isRecord(payload.input) ? payload.input : {};
+  const target =
+    typeof input.file_path === 'string'
+      ? input.file_path
+      : typeof input.path === 'string'
+        ? input.path
+        : typeof input.pattern === 'string'
+          ? input.pattern
+          : request.allowedReads[0];
+  const action: CliApprovalRequest['action'] =
+    tool === 'Read' || tool === 'Grep' || tool === 'Glob'
+      ? 'read'
+      : tool === 'Bash' || tool === 'PowerShell'
+        ? 'shell'
+        : tool === 'Edit' || tool === 'Write' || tool === 'NotebookEdit'
+          ? 'write'
+          : 'tool';
+  return {
+    invocationId: request.invocationId,
+    sessionId: sessionId ?? request.sessionId,
+    runRevision: request.runRevision,
+    policy: 'read-only',
+    action,
+    target,
+    nativeCorrelation: event.nativeId,
+    attempt,
+    ...(action !== 'read' ? { extraTools: [tool] } : {}),
+  };
 }
 
 export class ClaudeCliProviderAdapter implements CliProviderAdapter {
@@ -607,10 +673,34 @@ export class ClaudeCliProviderAdapter implements CliProviderAdapter {
           'Claude Code binary produced no parseable version (treated as not installed/usable).',
       };
     }
-    // Authentication is not scraped: without a probeInfo seam the
-    // adapter cannot verify auth, so it fails closed.
+    if (versionOut.exitCode === null) {
+      return {
+        state: 'missing-installation',
+        key: this.key(`claude://host-configured@${this.options.binaryPath}`, pinned),
+        detail: 'Claude Code binary did not launch (treated as not installed/usable).',
+      };
+    }
+    // Verify installed authentication via the documented `auth status`
+    // surface only — never scrape or copy credentials. A fixture seam
+    // (probeInfo) is the only other source.
+    let auth: ClaudeProbeInfo['auth'] = 'inaccessible';
+    try {
+      const authOut = await runner(this.options.binaryPath, ['auth', 'status']);
+      if (authOut.exitCode !== null) {
+        let loggedIn: boolean | undefined;
+        try {
+          const parsed = JSON.parse(authOut.stdout) as { loggedIn?: unknown };
+          if (typeof parsed.loggedIn === 'boolean') loggedIn = parsed.loggedIn;
+        } catch { /* fall through to text heuristic */ }
+        if (loggedIn === undefined && /not logged in|unauthenticated/i.test(authOut.stdout)) loggedIn = false;
+        else if (loggedIn === undefined && /logged in/i.test(authOut.stdout)) loggedIn = true;
+        auth = loggedIn === true ? 'authenticated' : loggedIn === false ? 'unauthenticated' : 'inaccessible';
+      }
+    } catch {
+      auth = 'inaccessible';
+    }
     return this.probeFromInfo(
-      { installed: true, version: versionMatch[1], auth: 'inaccessible' },
+      { installed: true, version: versionMatch[1], auth, permissionPromptsNone: true },
       pinned,
     );
   }
@@ -657,19 +747,21 @@ export class ClaudeCliProviderAdapter implements CliProviderAdapter {
         this.options.launchProcess === 'default'
           ? defaultLaunchProcess
           : this.options.launchProcess;
-      handle = await launch(this.options.binaryPath, args);
-      lines = feedClaudeChunks(handle.stdoutChunks, handle.stderrChunks, this.diagnostics);
-      buffered = redactFrameStream(lines);
+      // Register the handle immediately: start() must not await the
+      // child, or cancel() could never kill a live process.
+      handle = await launch(this.options.binaryPath, args, this.options.launchCwd);
     } else {
       // No scripted frames and no launch seam: empty fixture surface.
       lines = [];
       buffered = [];
     }
-    const mapped = mapClaudeStream(
-      lines,
-      { invocationId: request.invocationId, sessionId: request.sessionId, attempt },
-      this.diagnostics,
-    );
+    const mapped = handle
+      ? { events: [] as NormalizedEvent[], sessionId: undefined, pendingTerminal: undefined, initSessionId: undefined, consumedLines: 0, diagnostics: this.diagnostics }
+      : mapClaudeStream(
+          lines,
+          { invocationId: request.invocationId, sessionId: request.sessionId, attempt },
+          this.diagnostics,
+        );
     const internal: CliInvocation = {
       request: structuredClone(request),
       attempt,
@@ -708,22 +800,14 @@ export class ClaudeCliProviderAdapter implements CliProviderAdapter {
       scopeViolation: mapped.diagnostics.unexpectedTools > 0,
       ...(handle ? { handle } : {}),
     });
-    // Native tool/denial requests enter the ledger (once each).
+    // Native tool/denial requests enter the ledger (once each),
+    // preserving the actual tool and input target.
     for (const event of internal.events) {
       if (event.kind !== 'decision-request') {
         continue;
       }
       try {
-        this.requestApproval({
-          invocationId: request.invocationId,
-          sessionId: mapped.sessionId ?? request.sessionId,
-          runRevision: request.runRevision,
-          policy: 'read-only',
-          action: 'read',
-          target: request.allowedReads[0],
-          nativeCorrelation: event.nativeId,
-          attempt,
-        });
+        this.requestApproval(claudeApprovalFromEvent(event, request, mapped.sessionId, attempt));
       } catch {
         /* duplicate native delivery already recorded by the ledger */
       }
@@ -750,7 +834,34 @@ export class ClaudeCliProviderAdapter implements CliProviderAdapter {
     if (internal.status !== 'running') {
       return;
     }
-    const state = this.internalState.get(`${internal.request.invocationId}#${internal.attempt}`);
+    let state = this.internalState.get(`${internal.request.invocationId}#${internal.attempt}`);
+    let exitCode = evidence.exitCode;
+    let processAlive = evidence.processAlive;
+    if (state?.handle) {
+      const result = await state.handle.whenDone;
+      if (result.truncated) this.diagnostics.oversized += 1;
+      const lines = feedClaudeChunks(result.stdoutChunks, result.stderrChunks, this.diagnostics);
+      const mapped = mapClaudeStream(
+        lines,
+        { invocationId: internal.request.invocationId, sessionId: internal.request.sessionId, attempt: internal.attempt },
+        this.diagnostics,
+      );
+      for (const e of mapped.events) {
+        internal.events.push({ ...e, hostSeq: (this.hostSeqCounts.get(internal.request.invocationId) ?? 0) + 1, sessionId: mapped.sessionId ?? internal.request.sessionId });
+        this.hostSeqCounts.set(internal.request.invocationId, internal.events.at(-1)!.hostSeq);
+      }
+      internal.bufferedOutput = redactFrameStream(lines);
+      state = { ...state, pendingTerminal: mapped.pendingTerminal, initSessionId: mapped.initSessionId, consumedLines: mapped.consumedLines, scopeViolation: mapped.diagnostics.unexpectedTools > 0 };
+      this.internalState.set(`${internal.request.invocationId}#${internal.attempt}`, state);
+      exitCode = result.exitCode ?? evidence.exitCode;
+      processAlive = false;
+      if (!mapped.pendingTerminal) {
+        // Live stream consumed without a native terminal frame.
+        if (this.intentStore && !this.intentStore.markUncertain(internal.request.invocationId, internal.attempt)) return;
+        internal.status = 'uncertain';
+        return;
+      }
+    }
     let outcome: 'completed' | 'failed' | 'uncertain';
     if (state?.pendingTerminal) {
       const pending = state.pendingTerminal;
@@ -763,8 +874,8 @@ export class ClaudeCliProviderAdapter implements CliProviderAdapter {
       } else {
         outcome = classifyFinish({
           providerStatus: derivePendingStatus(pending),
-          exitCode: evidence.exitCode,
-          processAlive: evidence.processAlive,
+          exitCode,
+          processAlive,
         });
         // A native failure with a clean exit is still a failure,
         // not an uncertain state: classifyFinish only returns
