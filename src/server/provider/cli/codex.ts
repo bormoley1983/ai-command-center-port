@@ -153,20 +153,37 @@ export class CodexCliProviderAdapter implements CliProviderAdapter {
     return `${invocationId}#${attempt}`;
   }
 
-  private makeTransport(internal?: InternalInvocation): CodexTransport {
-    if (this.options.transportFactory) {
-      return this.options.transportFactory(this.options.binaryPath);
+  /**
+   * Frame loss at the transport boundary (oversized line) can
+   * discard lifecycle evidence — including the only terminal
+   * frame. Mark ONLY the owning attempt ambiguous and start a
+   * bounded recovery: close stdin and settle uncertain if no
+   * terminal/exit evidence arrives within exitWaitMs.
+   */
+  private markFrameLost(internal: InternalInvocation): void {
+    if (internal.settled || internal.status !== 'running' || internal.ambiguous) {
+      return;
     }
-    // Frame loss at the transport boundary (oversized line) can
-    // discard lifecycle evidence; mark ONLY the owning attempt
-    // ambiguous instead of settling it from incomplete evidence.
-    return spawnStdioTransport(this.options.binaryPath, spawn, this.maxFrameBytes, {
-      onFrameLoss: () => {
-        if (internal) {
-          internal.ambiguous = true;
-        }
-      },
-    });
+    internal.ambiguous = true;
+    setTimeout(() => {
+      if (internal.settled || internal.status !== 'running') {
+        return;
+      }
+      internal.transport?.closeStdin();
+      void this.waitForExit(internal).then(({ code, timedOut }) => {
+        this.settle(internal, code, timedOut);
+      });
+    }, this.exitWaitMs).unref();
+  }
+
+  private makeTransport(internal?: InternalInvocation): CodexTransport {
+    const transport = this.options.transportFactory
+      ? this.options.transportFactory(this.options.binaryPath)
+      : spawnStdioTransport(this.options.binaryPath, spawn, this.maxFrameBytes);
+    if (internal) {
+      transport.onFrameLoss?.(() => this.markFrameLost(internal));
+    }
+    return transport;
   }
 
   private binaryIdentity(version: string): string {
@@ -279,9 +296,23 @@ export class CodexCliProviderAdapter implements CliProviderAdapter {
     ) {
       return 'Host requirements do not allow on-request approval; read-only role unavailable';
     }
+    // Tool scope: any effective MCP server configuration would
+    // expose out-of-scope tools; verified via the effective
+    // config below.
     const configResult = (await request('config/read', { includeLayers: false })) as
-      | { config?: { sandbox?: string; sandbox_mode?: string; approval_policy?: string | null } }
+      | {
+          config?: {
+            sandbox?: string;
+            sandbox_mode?: string;
+            approval_policy?: string | null;
+            mcp_servers?: Record<string, unknown>;
+          };
+        }
       | undefined;
+    // Host-configured MCP servers cannot be cleared via -c
+    // overrides in 0.179.0; their tool calls are denied at the
+    // approval boundary (handleServerRequest). Not a launch
+    // gate here — see the task record's unsupported-modes note.
     // An effective approval_policy of 'never' would execute
     // without any approval gate, defeating the read-only role's
     // denial discipline; fail closed. (The role always requests
@@ -1178,6 +1209,11 @@ export class CodexCliProviderAdapter implements CliProviderAdapter {
     internal.transport?.closeStdin();
     const { timedOut } = await this.waitForExit(internal);
     if (timedOut) {
+      // No exit observed: terminate the owned tree (awaited) and
+      // keep the outcome uncertain rather than recording stopped
+      // on a possibly-still-running child.
+      internal.transport?.close();
+      await internal.transport?.whenClosed?.();
       if (this.intentStore) {
         this.intentStore.markUncertain(internal.request.invocationId, internal.attempt);
       }
@@ -1186,9 +1222,11 @@ export class CodexCliProviderAdapter implements CliProviderAdapter {
       throw new Error('Cancel outcome uncertain: process did not exit');
     }
     // Exit of the direct child does not prove descendants
-    // stopped: kill the tree, then require a non-destructive
-    // stop proof before recording stopped.
+    // stopped: kill the tree, await its termination, then
+    // require a non-destructive stop proof before recording
+    // stopped.
     internal.transport?.close();
+    await internal.transport?.whenClosed?.();
     if (internal.pid !== undefined && !(await this.confirmTreeStopped(internal.pid))) {
       if (this.intentStore) {
         this.intentStore.markUncertain(internal.request.invocationId, internal.attempt);

@@ -58,6 +58,10 @@ export interface CodexTransport {
   /** Gracefully signal shutdown by ending stdin (no kill). */
   closeStdin(): void;
   close(): void;
+  /** Resolve when an initiated close has completed (tree kill awaited). */
+  whenClosed?: () => Promise<void>;
+  /** Register a frame-loss callback (oversized line discard). */
+  onFrameLoss?: (handler: () => void) => void;
 }
 
 export class ScriptedCodexTransport implements CodexTransport {
@@ -66,8 +70,22 @@ export class ScriptedCodexTransport implements CodexTransport {
   readonly sent: Record<string, unknown>[] = [];
   private frameHandlers: ((rawLine: string) => void)[] = [];
   private exitHandlers: ((code: number | null) => void)[] = [];
+  private frameLossHandler: (() => void) | undefined;
   closed = false;
   stdinClosed = false;
+
+  onFrameLoss(handler: () => void): void {
+    this.frameLossHandler = handler;
+  }
+
+  /** Test hook: simulate transport-level frame loss. */
+  simulateFrameLoss(): void {
+    this.frameLossHandler?.();
+  }
+
+  whenClosed(): Promise<void> {
+    return Promise.resolve();
+  }
 
   send(frame: Record<string, unknown>): void {
     this.sent.push(structuredClone(frame));
@@ -142,36 +160,53 @@ export function terminateChild(
   child: ChildProcessWithoutNullStreams,
   spawnFn: SpawnFn,
   isWindows: boolean,
-): void {
+): Promise<void> {
   if (child.killed) {
-    return;
+    return Promise.resolve();
   }
   if (isWindows && child.pid !== undefined) {
-    try {
-      const killer = spawnFn('taskkill', ['/PID', String(child.pid), '/T', '/F'], {
-        windowsHide: true,
-        stdio: 'ignore',
-      });
-      killer.on('error', () => undefined);
-      killer.on('exit', () => {
-        if (!child.killed) {
-          killProcessGroup(child.pid as number, () => child.kill('SIGKILL'));
+    return new Promise((resolvePromise) => {
+      let done = false;
+      const finish = (): void => {
+        if (!done) {
+          done = true;
+          resolvePromise();
         }
-      });
-      // Do not race taskkill: only fall back if it never exits.
-      setTimeout(() => {
-        if (!child.killed) {
-          killProcessGroup(child.pid as number, () => child.kill('SIGKILL'));
-        }
-      }, 5_000).unref();
-    } catch {
-      child.kill('SIGKILL');
-    }
-  } else if (child.pid !== undefined) {
+      };
+      try {
+        const killer = spawnFn('taskkill', ['/PID', String(child.pid), '/T', '/F'], {
+          windowsHide: true,
+          stdio: 'ignore',
+        });
+        killer.on('error', () => finish());
+        // Await kernel-backed tree termination before touching
+        // the parent; only signal it if taskkill completed
+        // without killing it.
+        killer.on('exit', () => {
+          if (!child.killed) {
+            killProcessGroup(child.pid as number, () => child.kill('SIGKILL'));
+          }
+          finish();
+        });
+        // Do not race taskkill: only fall back if it never exits.
+        setTimeout(() => {
+          if (!child.killed) {
+            killProcessGroup(child.pid as number, () => child.kill('SIGKILL'));
+          }
+          finish();
+        }, 5_000).unref();
+      } catch {
+        child.kill('SIGKILL');
+        finish();
+      }
+    });
+  }
+  if (child.pid !== undefined && !isWindows) {
     killProcessGroup(child.pid, () => child.kill('SIGKILL'));
   } else {
     child.kill('SIGKILL');
   }
+  return Promise.resolve();
 }
 
 /** Signal the detached child's process group, falling back to the direct child. */
@@ -208,6 +243,13 @@ export function spawnStdioTransport(
   let exitFired = false;
   const frameHandlers: ((rawLine: string) => void)[] = [];
   const exitHandlers: ((code: number | null) => void)[] = [];
+  const frameLossHandlers: (() => void)[] = [];
+  const fireFrameLoss = (): void => {
+    options.onFrameLoss?.();
+    for (const handler of frameLossHandlers) {
+      handler();
+    }
+  };
   const fireExit = (code: number | null): void => {
     if (exitFired) {
       return;
@@ -242,7 +284,7 @@ export function spawnStdioTransport(
           handler(line);
         }
       } else if (line.length > 0) {
-        options.onFrameLoss?.();
+        fireFrameLoss();
       }
       index = buffer.indexOf('\n');
     }
@@ -251,13 +293,14 @@ export function spawnStdioTransport(
     if (Buffer.byteLength(buffer, 'utf8') > maxBufferBytes) {
       buffer = '';
       discardingOversized = true;
-      options.onFrameLoss?.();
+      fireFrameLoss();
     }
   });
   // 'close' fires only after stdio drains, so exit evidence is
   // never declared while buffered frames are still arriving.
   child.on('close', fireExit);
   child.on('error', () => fireExit(null));
+  let closePromise: Promise<void> | undefined;
   return {
     get pid(): number | undefined {
       return child.pid;
@@ -275,7 +318,13 @@ export function spawnStdioTransport(
       child.stdin.end();
     },
     close(): void {
-      terminateChild(child, spawnFn, process.platform === 'win32');
+      closePromise = terminateChild(child, spawnFn, process.platform === 'win32');
+    },
+    whenClosed(): Promise<void> {
+      return closePromise ?? Promise.resolve();
+    },
+    onFrameLoss(handler: () => void): void {
+      frameLossHandlers.push(handler);
     },
   };
 }
