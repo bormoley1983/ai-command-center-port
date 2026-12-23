@@ -184,23 +184,38 @@ export function terminateChild(
       try {
         const doKill = (boundCreationDate?: string): void => {
           if (boundCreationDate !== undefined) {
-            // Bind check and kill in one PowerShell process:
-            // re-query CreationDate and Stop-Process only if
-            // the instance still matches the snapshot.
+            // Enumerate the tree first, then kill children
+            // before parents, re-checking each PID's
+            // CreationDate against its enumeration value
+            // before Stop-Process. Exit 0 only when every
+            // enumerated instance was stopped or already gone.
+            const script =
+              `$root=Get-CimInstance Win32_Process -Filter "ProcessId=${child.pid}"; ` +
+              `if ($null -eq $root) { exit 2 }; ` +
+              `if ($root.CreationDate.ToString('o') -ne '${boundCreationDate}') { exit 3 }; ` +
+              `$seen=@{}; $order=@(); $q=New-Object System.Collections.Queue; $q.Enqueue(${child.pid}); ` +
+              `while ($q.Count -gt 0) { $p=[int]$q.Dequeue(); if ($seen.ContainsKey($p)) { continue }; ` +
+              `$r=Get-CimInstance Win32_Process -Filter "ProcessId=$p"; if ($null -eq $r) { continue }; ` +
+              `$seen[$p]=$r.CreationDate.ToString('o'); $order += $p; ` +
+              `Get-CimInstance Win32_Process -Filter "ParentProcessId=$p" | ForEach-Object { $q.Enqueue([int]$_.ProcessId) } }; ` +
+              `$failed=0; for ($k=$order.Count-1; $k -ge 0; $k--) { $p=$order[$k]; ` +
+              `$r=Get-CimInstance Win32_Process -Filter "ProcessId=$p"; ` +
+              `if ($null -eq $r) { continue }; ` +
+              `if ($r.CreationDate.ToString('o') -ne $seen[$p]) { $failed=1; continue }; ` +
+              `Stop-Process -Id $p -Force -ErrorAction Stop }; if ($failed) { exit 4 }; exit 0`;
             const killer = spawnFn(
               'powershell.exe',
-              [
-                '-NoProfile',
-                '-NonInteractive',
-                '-Command',
-                `$r=Get-CimInstance Win32_Process -Filter "ProcessId=${child.pid}"; if ($null -eq $r) { exit 2 }; if ($r.CreationDate.ToString('o') -ne '${boundCreationDate}') { exit 3 }; $seen=@{}; $q=New-Object System.Collections.Queue; $q.Enqueue(${child.pid}); while ($q.Count -gt 0) { $p=[int]$q.Dequeue(); if ($seen.ContainsKey($p)) { continue }; $seen[$p]=1; Stop-Process -Id $p -Force -ErrorAction SilentlyContinue; Get-CimInstance Win32_Process -Filter "ParentProcessId=$p" | ForEach-Object { $q.Enqueue([int]$_.ProcessId) } }; exit 0`,
-              ],
-              { windowsHide: true, stdio: 'ignore' },
+              ['-NoProfile', '-NonInteractive', '-Command', script],
+              {
+                windowsHide: true,
+                stdio: 'ignore',
+              },
             );
             killer.on('error', () => finish(false));
             killer.on('exit', (code: number | null) => {
-              if (code === 2) {
-                // Root already gone: confirm by ESRCH poll.
+              if (code === 0 || code === 2) {
+                // Require ESRCH on the root before reporting
+                // the tree stopped.
                 const deadline = Date.now() + 1000;
                 const verify = (): void => {
                   try {
@@ -221,30 +236,8 @@ export function terminateChild(
                   }
                 };
                 verify();
-              } else if (code === 3) {
-                finish(false);
               } else {
-                // 0: bound kill issued; still require ESRCH.
-                const deadline = Date.now() + 1000;
-                const verify = (): void => {
-                  try {
-                    process.kill(child.pid as number, 0);
-                    if (Date.now() < deadline) {
-                      setTimeout(verify, 50).unref();
-                    } else {
-                      finish(false);
-                    }
-                  } catch (err) {
-                    if ((err as NodeJS.ErrnoException).code === 'ESRCH') {
-                      finish(true);
-                    } else if (Date.now() < deadline) {
-                      setTimeout(verify, 50).unref();
-                    } else {
-                      finish(false);
-                    }
-                  }
-                };
-                verify();
+                finish(false);
               }
             });
             setTimeout(() => {
@@ -254,6 +247,7 @@ export function terminateChild(
             }, 5_000).unref();
             return;
           }
+
           const killer = spawnFn('taskkill', ['/PID', String(child.pid), '/T', '/F'], {
             windowsHide: true,
             stdio: 'ignore',
