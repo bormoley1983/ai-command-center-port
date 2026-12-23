@@ -2553,3 +2553,49 @@ describe('attempt-8 promptFor and unknown probe response', () => {
     expect(JSON.stringify(turnStart?.params)).toContain('custom prompt text');
   });
 });
+
+describe('attempt-9 frame-loss deadline and cancel-timeout close', () => {
+  it('settles uncertain when frame loss drops the only terminal frame', async () => {
+    const transport = new ScriptedCodexTransport();
+    const adapter = new CodexCliProviderAdapter({
+      binaryPath: join(tmpdir(), 'codex'),
+      workspaceRoot: tmpdir(),
+      transportFactory: (): ScriptedCodexTransport => transport,
+      exitWaitMs: 30,
+    });
+    await driveToRunning(adapter, transport, startRequest());
+    transport.simulateFrameLoss();
+    await new Promise((r) => setTimeout(r, 120));
+    expect(adapter.get('inv-codex-1').status).toBe('uncertain');
+  });
+
+  it('closes the transport on cancel timeout before marking uncertain', async () => {
+    const transport = new ScriptedCodexTransport();
+    const adapter = new CodexCliProviderAdapter({
+      binaryPath: join(tmpdir(), 'codex'),
+      workspaceRoot: tmpdir(),
+      transportFactory: (): ScriptedCodexTransport => transport,
+      exitWaitMs: 30,
+    });
+    const invocation = await driveToRunning(adapter, transport, startRequest());
+    const cancelling = adapter.cancel(invocation);
+    respond(transport, await waitForSent(transport, 'turn/interrupt'), {});
+    await expect(cancelling).rejects.toThrow(/process did not exit/);
+    expect(transport.closed).toBe(true);
+    expect(adapter.get('inv-codex-1').status).toBe('uncertain');
+  });
+
+  it('denies an MCP tool approval without prompting', async () => {
+    const transport = new ScriptedCodexTransport();
+    const adapter = makeAdapter(transport);
+    await driveToRunning(adapter, transport, startRequest());
+    transport.deliver({
+      jsonrpc: '2.0',
+      id: 55,
+      method: 'mcpToolCall/requestApproval',
+      params: { threadId: 'thread-1', turnId: 'turn-1', server: 'fetch', tool: 'fetch' },
+    });
+    const reply = [...transport.sent].find((m) => m.id === 55);
+    expect(reply?.error).toMatchObject({ code: -32601 });
+  });
+});

@@ -375,3 +375,96 @@ describe('attempt-8 onFrameLoss signalling', () => {
     transport.close();
   });
 });
+
+describe('attempt-9 terminateChild non-Windows paths', () => {
+  it('kills directly when the child has no pid', async () => {
+    const { terminateChild } = await import('../../src/server/provider/cli/codex-transport.js');
+    const child = new EventEmitter() as unknown as ChildProcessWithoutNullStreams;
+    (child as unknown as { killed: boolean }).killed = false;
+    let killed = false;
+    (child as unknown as { kill: () => void }).kill = (): void => {
+      (child as unknown as { killed: boolean }).killed = true;
+      killed = true;
+    };
+    await terminateChild(child, vi.fn() as unknown as never, false);
+    expect(killed).toBe(true);
+  });
+  it('kills the process group on non-Windows when a pid exists', async () => {
+    const { terminateChild } = await import('../../src/server/provider/cli/codex-transport.js');
+    const child = new EventEmitter() as unknown as ChildProcessWithoutNullStreams;
+    (child as unknown as { killed: boolean }).killed = false;
+    (child as unknown as { pid: number }).pid = 5150;
+    const spy = vi.spyOn(process, 'kill').mockImplementation((): true => true);
+    await terminateChild(child, vi.fn() as unknown as never, false);
+    expect(spy).toHaveBeenCalledWith(-5150, 'SIGKILL');
+    spy.mockRestore();
+  });
+});
+
+describe('attempt-9 terminateChild Windows killer completion', () => {
+  it('resolves once when the killer exits after the child was killed', async () => {
+    const { terminateChild } = await import('../../src/server/provider/cli/codex-transport.js');
+    const killer = new EventEmitter() as unknown as ChildProcessWithoutNullStreams;
+    const child = new EventEmitter() as unknown as ChildProcessWithoutNullStreams;
+    (child as unknown as { killed: boolean }).killed = false;
+    (child as unknown as { pid: number }).pid = 777;
+    (child as unknown as { kill: () => void }).kill = (): void => {
+      (child as unknown as { killed: boolean }).killed = true;
+    };
+    const pending = terminateChild(child, (() => killer) as unknown as never, true);
+    (killer as unknown as EventEmitter).emit('exit', 0);
+    (killer as unknown as EventEmitter).emit('exit', 0);
+    await expect(pending).resolves.toBeUndefined();
+    expect((child as unknown as { killed: boolean }).killed).toBe(true);
+  });
+  it('awaits killer exit before resolving on Windows', async () => {
+    const { terminateChild } = await import('../../src/server/provider/cli/codex-transport.js');
+    const killer = new EventEmitter() as unknown as ChildProcessWithoutNullStreams;
+    const child = new EventEmitter() as unknown as ChildProcessWithoutNullStreams;
+    (child as unknown as { killed: boolean }).killed = false;
+    (child as unknown as { pid: number }).pid = 778;
+    (child as unknown as { kill: () => void }).kill = (): void => {
+      (child as unknown as { killed: boolean }).killed = true;
+    };
+    const pending = terminateChild(child, (() => killer) as unknown as never, true);
+    let resolved = false;
+    void pending.then(() => {
+      resolved = true;
+    });
+    await new Promise((r) => setTimeout(r, 10));
+    expect(resolved).toBe(false);
+    (killer as unknown as EventEmitter).emit('exit', 0);
+    await pending;
+    expect(resolved).toBe(true);
+  });
+});
+
+describe('attempt-9 real transport surface', () => {
+  it('exposes pid, whenClosed and onFrameLoss registration', async () => {
+    const child = new EventEmitter() as unknown as ChildProcessWithoutNullStreams;
+    const stdout = new EventEmitter();
+    (child as unknown as { stdout: unknown }).stdout = stdout;
+    (child as unknown as { stdin: unknown }).stdin = {
+      write: (): void => undefined,
+      end: (): void => undefined,
+    };
+    (child as unknown as { killed: boolean }).killed = false;
+    (child as unknown as { pid: number }).pid = 6060;
+    (child as unknown as { kill: () => void }).kill = (): void => {
+      (child as unknown as { killed: boolean }).killed = true;
+    };
+    const transport = spawnStdioTransport(
+      '/fake/codex',
+      vi.fn(() => child) as unknown as never,
+      1024,
+    );
+    expect(transport.pid).toBe(6060);
+    const onFrameLoss = vi.fn();
+    transport.onFrameLoss?.(onFrameLoss);
+    stdout.emit('data', Buffer.from('x'.repeat(2000) + '\n'));
+    expect(onFrameLoss).toHaveBeenCalled();
+    transport.close();
+    (child as unknown as EventEmitter).emit('exit', 0);
+    await expect(transport.whenClosed?.()).resolves.toBeUndefined();
+  });
+});
