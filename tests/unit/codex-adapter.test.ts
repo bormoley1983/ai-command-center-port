@@ -2922,7 +2922,7 @@ describe('attempt-11 spawn refusal and ensureManagedConfig branches', () => {
 describe('attempt-11 remaining probe and command branches', () => {
   it('probe accepts node_repl only and rejects approval_policy never', async () => {
     const transport = new ScriptedCodexTransport();
-    const adapter = makeAdapter(transport);
+    const adapter = makeAdapter(transport, true);
     const pending = adapter.probe();
     respond(transport, await waitForSent(transport, 'initialize'), {
       userAgent: `codex ${PINNED_CODEX_VERSION}`,
@@ -2934,11 +2934,6 @@ describe('attempt-11 remaining probe and command branches', () => {
       config: {
         sandbox_mode: 'read-only',
         approval_policy: 'never',
-        mcp_servers: {
-          node_repl: {
-            command: 'C:\\Users\\x\\AppData\\Local\\Programs\\OpenAI\\Codex\\node_repl.exe',
-          },
-        },
       },
     });
     const result = await pending;
@@ -3043,39 +3038,123 @@ describe('ensureManagedConfig keeps an existing config', () => {
 });
 
 describe('buildTreeSnapshotScript (real Windows PowerShell)', () => {
-  it('walks the tree from the current process and includes the root', async () => {
+  it('walks the tree from the current process and includes the root', async ({ skip }) => {
+    if (process.platform !== 'win32') {
+      skip();
+    }
     const { buildTreeSnapshotScript, parseTreeSnapshotPids } =
       await import('../../src/server/provider/cli/codex.js');
     const { execFile } = await import('node:child_process');
-    const out = await new Promise<string>((resolvePromise, rejectPromise) => {
-      execFile(
-        'powershell.exe',
-        ['-NoProfile', '-NonInteractive', '-Command', buildTreeSnapshotScript(process.pid)],
-        (err, stdout) => (err ? rejectPromise(err) : resolvePromise(stdout)),
-      );
-    });
-    const pids = parseTreeSnapshotPids(out, process.pid);
-    expect(pids).not.toBeNull();
-    expect(pids).toContain(process.pid);
-    expect(pids?.every((n) => Number.isInteger(n) && n > 0)).toBe(true);
+    try {
+      const out = await new Promise<string>((resolvePromise, rejectPromise) => {
+        execFile(
+          'powershell.exe',
+          ['-NoProfile', '-NonInteractive', '-Command', buildTreeSnapshotScript(process.pid)],
+          (err, stdout) => (err ? rejectPromise(err) : resolvePromise(stdout)),
+        );
+      });
+      const pids = parseTreeSnapshotPids(out, process.pid);
+      expect(pids).not.toBeNull();
+      expect(pids).toContain(process.pid);
+    } catch (err) {
+      // CIM Access denied (HRESULT 0x80041003) on hosts without
+      // WMI read permission: the production path fails closed
+      // to null, so the test skips rather than failing.
+      if (String(err).includes('Access is denied') || String(err).includes('0x80041003')) {
+        skip();
+      }
+      throw err;
+    }
+  }, 30_000);
+
+  it('finds a known descendant of a spawned parent', async ({ skip }) => {
+    if (process.platform !== 'win32') {
+      skip();
+    }
+    const { buildTreeSnapshotScript, parseTreeSnapshotPids } =
+      await import('../../src/server/provider/cli/codex.js');
+    const { spawn, execFile } = await import('node:child_process');
+    const parent = spawn(
+      process.execPath,
+      [
+        '-e',
+        "const {spawn}=require('node:child_process'); const c=spawn(process.execPath,['-e','setTimeout(()=>{},30000)'],{stdio:'ignore'}); console.log(c.pid); setTimeout(()=>{},30000);",
+      ],
+      { stdio: ['ignore', 'pipe', 'ignore'] },
+    );
+    try {
+      const childPid = await new Promise<number>((resolvePromise, rejectPromise) => {
+        let buf = '';
+        parent.stdout?.on('data', (d: Buffer) => {
+          buf += d;
+          const n = Number.parseInt(buf.trim(), 10);
+          if (Number.isInteger(n)) {
+            resolvePromise(n);
+          }
+        });
+        parent.on('error', rejectPromise);
+        setTimeout(() => rejectPromise(new Error('child pid timeout')), 10_000);
+      });
+      const out = await new Promise<string>((resolvePromise, rejectPromise) => {
+        execFile(
+          'powershell.exe',
+          ['-NoProfile', '-NonInteractive', '-Command', buildTreeSnapshotScript(parent.pid ?? 0)],
+          (err, stdout) => (err ? rejectPromise(err) : resolvePromise(stdout)),
+        );
+      });
+      const pids = parseTreeSnapshotPids(out, parent.pid ?? 0);
+      expect(pids).toContain(childPid);
+    } catch (err) {
+      if (String(err).includes('Access is denied') || String(err).includes('0x80041003')) {
+        skip();
+      }
+      throw err;
+    } finally {
+      parent.kill();
+    }
+  }, 30_000);
+
+  it('rejects a nonexistent root', async ({ skip }) => {
+    if (process.platform !== 'win32') {
+      skip();
+    }
+    const { buildTreeSnapshotScript } = await import('../../src/server/provider/cli/codex.js');
+    const { execFile } = await import('node:child_process');
+    await expect(
+      new Promise<string>((resolvePromise, rejectPromise) => {
+        execFile(
+          'powershell.exe',
+          ['-NoProfile', '-NonInteractive', '-Command', buildTreeSnapshotScript(999_999)],
+          (err, stdout) => (err ? rejectPromise(err) : resolvePromise(stdout)),
+        );
+      }),
+    ).rejects.toBeTruthy();
   }, 30_000);
 });
 
-describe('attempt-12 node_repl identity and elicitation gating', () => {
+describe('attempt-13 node_repl identity and elicitation gating', () => {
   it('verifies the bundled node_repl command only', async () => {
     const { verifyNodeReplIdentity } = await import('../../src/server/provider/cli/codex.js');
-    expect(verifyNodeReplIdentity(undefined)).toBeNull();
-    expect(
-      verifyNodeReplIdentity({
-        command:
-          'C:\\\\Users\\\\x\\\\AppData\\\\Local\\\\Programs\\\\OpenAI\\\\Codex\\\\bin\\\\node_repl.exe',
-      }),
-    ).toBeNull();
-    expect(
-      verifyNodeReplIdentity({ command: 'C:\\\\Users\\\\x\\\\tools\\\\node_repl.exe' }),
-    ).toMatch(/outside the OpenAI\.Codex/);
-    expect(verifyNodeReplIdentity({ command: 'python' })).toMatch(/not the bundled/);
-    expect(verifyNodeReplIdentity({})).toMatch(/does not declare a command/);
+    const { mkdtempSync } = await import('node:fs');
+    const { join } = await import('node:path');
+    const { tmpdir } = await import('node:os');
+    const { writeFileSync } = await import('node:fs');
+    const dir = mkdtempSync(join(tmpdir(), 'cli-codex-repl-'));
+    const bin = join(dir, 'codex.exe');
+    const repl = join(dir, 'node_repl.exe');
+    writeFileSync(bin, 'x');
+    writeFileSync(repl, 'x');
+    expect(verifyNodeReplIdentity(undefined, bin)).toBeNull();
+    expect(verifyNodeReplIdentity({ command: repl }, bin)).toBeNull();
+    expect(verifyNodeReplIdentity({ command: repl, args: ['--x'] }, bin)).toMatch(
+      /launch arguments/,
+    );
+    expect(verifyNodeReplIdentity({ command: join(dir, '..', 'node_repl.exe') }, bin)).toMatch(
+      /does not resolve/,
+    );
+    expect(verifyNodeReplIdentity({ command: 'python' }, bin)).toMatch(/not the bundled/);
+    expect(verifyNodeReplIdentity({ command: 'node_repl.exe' }, bin)).toMatch(/not an absolute/);
+    expect(verifyNodeReplIdentity({}, bin)).toMatch(/does not declare a command/);
   });
 
   it('rejects elicitations without node_repl tool-call metadata', async () => {

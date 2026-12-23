@@ -53,26 +53,41 @@ import type { CliCapabilityKey, CliProbeState } from './capability.js';
 export const PINNED_CODEX_VERSION = '0.179.0';
 
 /** Verify the effective node_repl MCP server is the bundled
- * OpenAI.Codex runtime, not a same-named user server. Returns a
- * failure reason or null. */
-export function verifyNodeReplIdentity(entry: unknown): string | null {
+ * runtime shipped beside the trusted binary: the command must
+ * resolve to a real file inside the trusted binary's directory
+ * tree, and no extra arguments may alter its execution policy.
+ * Returns a failure reason or null. */
+export function verifyNodeReplIdentity(entry: unknown, trustedBinaryPath: string): string | null {
   if (entry === undefined || entry === null) {
     return null; // No node_repl configured: no MCP tool surface.
   }
-  const command = (entry as { command?: unknown }).command;
+  const record = entry as { command?: unknown; args?: unknown };
+  const command = record.command;
   if (typeof command !== 'string' || command.length === 0) {
     return 'Effective node_repl MCP server does not declare a command; read-only role cannot be confirmed';
   }
-  const normalized = command.replaceAll('\\', '/').toLowerCase();
+  if (record.args !== undefined && (!Array.isArray(record.args) || record.args.length > 0)) {
+    return 'Effective node_repl MCP server declares launch arguments; read-only role cannot be confirmed';
+  }
   const expected = process.platform === 'win32' ? 'node_repl.exe' : 'node_repl';
-  if (!normalized.endsWith(expected)) {
+  if (!command.replaceAll('\\', '/').toLowerCase().endsWith(expected)) {
     return `Effective node_repl command is not the bundled ${expected} runtime; read-only role cannot be confirmed`;
   }
-  if (
-    process.platform === 'win32' &&
-    !(normalized.includes('openai') && normalized.includes('codex'))
-  ) {
-    return 'Effective node_repl command is outside the OpenAI.Codex installation; read-only role cannot be confirmed';
+  if (!isAbsolute(command)) {
+    return 'Effective node_repl command is not an absolute path; read-only role cannot be confirmed';
+  }
+  if (!existsSync(command)) {
+    return 'Effective node_repl command does not resolve to a real file; read-only role cannot be confirmed';
+  }
+  const trustedRoot = resolve(trustedBinaryPath, '..');
+  const commandPath = resolve(command);
+  const inTrustedTree = commandPath === trustedRoot || commandPath.startsWith(trustedRoot + sep);
+  // The Store install ships node_repl.exe under the WindowsApps
+  // OpenAI.Codex package, separate from the codex.exe shim dir.
+  const normalized = commandPath.replaceAll('\\', '/').toLowerCase();
+  const inStorePackage = /\/windowsapps\/openai\.codex_[^/]+\/app\/resources\//.test(normalized);
+  if (!inTrustedTree && !inStorePackage) {
+    return 'Effective node_repl command is outside the trusted Codex installation tree; read-only role cannot be confirmed';
   }
   return null;
 }
@@ -105,6 +120,8 @@ function elicitationSolicitsInput(params: Record<string, unknown> | undefined): 
 export function buildTreeSnapshotScript(rootPid: number): string {
   return (
     `$ErrorActionPreference='Stop'; ` +
+    `$root=Get-CimInstance Win32_Process -Filter "ProcessId=${rootPid}"; ` +
+    `if ($null -eq $root) { exit 1 }; ` +
     `$seen=@{}; $q=New-Object System.Collections.Queue; ` +
     `$q.Enqueue(${rootPid}); ` +
     `while ($q.Count -gt 0) { $p=[int]$q.Dequeue(); ` +
@@ -150,6 +167,12 @@ export interface CodexCliOptions {
    * so a real transport without it fails closed.
    */
   codexHome?: string;
+  /** Host opt-in for the bundled node_repl MCP runtime. Without
+   * it, an effective config containing node_repl keeps the role
+   * unavailable: the wire carries no readable-root field, so
+   * node_repl authority is gated by this explicit declaration
+   * plus the per-turn allowedReads boundary. */
+  allowNodeRepl?: boolean;
   /** Tree-PID snapshot oracle (tests inject); null = snapshot unavailable. */
   snapshotTreePids?: (pid: number) => Promise<number[] | null>;
   promptFor?: (request: CliStartRequest) => string;
@@ -426,7 +449,13 @@ export class CodexCliProviderAdapter implements CliProviderAdapter {
       if (disallowed.length > 0) {
         return `Effective configuration includes disallowed MCP servers: ${disallowed.join(', ')}`;
       }
-      const replIdentity = verifyNodeReplIdentity(mcpServers['node_repl']);
+      if ('node_repl' in mcpServers && !this.options.allowNodeRepl) {
+        return (
+          'Effective configuration includes the node_repl MCP server but the host has not opted in ' +
+          '(allowNodeRepl); the read-only role cannot be confirmed'
+        );
+      }
+      const replIdentity = verifyNodeReplIdentity(mcpServers['node_repl'], this.options.binaryPath);
       if (replIdentity) {
         return replIdentity;
       }
