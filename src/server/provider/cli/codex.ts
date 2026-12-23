@@ -153,19 +153,17 @@ export class CodexCliProviderAdapter implements CliProviderAdapter {
     return `${invocationId}#${attempt}`;
   }
 
-  private makeTransport(): CodexTransport {
+  private makeTransport(internal?: InternalInvocation): CodexTransport {
     if (this.options.transportFactory) {
       return this.options.transportFactory(this.options.binaryPath);
     }
     // Frame loss at the transport boundary (oversized line) can
-    // discard lifecycle evidence; mark the invocation ambiguous
-    // instead of settling it from incomplete evidence.
+    // discard lifecycle evidence; mark ONLY the owning attempt
+    // ambiguous instead of settling it from incomplete evidence.
     return spawnStdioTransport(this.options.binaryPath, spawn, this.maxFrameBytes, {
       onFrameLoss: () => {
-        for (const internal of this.authoritative.values()) {
-          if (internal.status === 'running' && !internal.settled) {
-            internal.ambiguous = true;
-          }
+        if (internal) {
+          internal.ambiguous = true;
         }
       },
     });
@@ -453,7 +451,7 @@ export class CodexCliProviderAdapter implements CliProviderAdapter {
     this.pushEvent(internal, 'started', 'launch', { role: request.role });
     let transport: CodexTransport;
     try {
-      transport = this.makeTransport();
+      transport = this.makeTransport(internal);
       internal.transport = transport;
       if (transport.pid !== undefined) {
         internal.pid = transport.pid;
@@ -522,9 +520,26 @@ export class CodexCliProviderAdapter implements CliProviderAdapter {
         approvalPolicy: 'on-request',
       })) as
         | {
-            thread?: { id?: unknown; sessionId?: unknown; sandbox?: { type?: unknown } };
+            thread?: {
+              id?: unknown;
+              cwd?: unknown;
+              sessionId?: unknown;
+              sandbox?: { type?: unknown };
+            };
           }
         | undefined;
+      // The thread must be anchored at the permitted execution
+      // root: a drifted cwd would widen the read grant beyond the
+      // validated allowedReads boundary.
+      const expectedRoot = resolve(internal.executionRoot ?? this.options.workspaceRoot);
+      if (
+        typeof threadResult?.thread?.cwd === 'string' &&
+        resolve(threadResult.thread.cwd) !== expectedRoot
+      ) {
+        throw new Error(
+          `Codex thread/start anchored cwd ${threadResult.thread.cwd}, not the permitted execution root ${expectedRoot}`,
+        );
+      }
       // 0.179.0 does not echo a sandbox in thread/start; when it
       // does report one, a non-readOnly report fails closed.
       // Enforcement rests on the requested sandbox, the
@@ -549,7 +564,11 @@ export class CodexCliProviderAdapter implements CliProviderAdapter {
         input: [{ type: 'text', text: this.promptFor(request) }],
         cwd: internal.executionRoot ?? this.options.workspaceRoot,
         approvalPolicy: 'on-request',
-        permissions: ':read-only',
+        // Explicit per-turn read-only sandbox policy (schema:
+        // ReadOnlySandboxPolicy, no write roots). 0.179.0 rejects
+        // combining `permissions` with `sandboxPolicy`, so the
+        // sandbox policy is the sole scope carrier.
+        sandboxPolicy: { type: 'readOnly', networkAccess: false },
       })) as { turn?: { id?: unknown } } | undefined;
       // Only the turn/start response may establish the owned turn
       // identity; turn/started notifications never seed it.
@@ -1070,6 +1089,20 @@ export class CodexCliProviderAdapter implements CliProviderAdapter {
     if (internal.settled || internal.status !== 'running') {
       return;
     }
+    // Frame loss at any point (including after start) means the
+    // terminal evidence is incomplete: never publish a settled
+    // outcome, keep the attempt open for reconciliation.
+    if (internal.ambiguous) {
+      if (
+        this.intentStore &&
+        !this.intentStore.markUncertain(internal.request.invocationId, internal.attempt)
+      ) {
+        return;
+      }
+      internal.status = 'uncertain';
+      internal.settled = true;
+      return;
+    }
     const outcome = classifyFinish({
       providerStatus: internal.terminalStatus ?? 'unknown',
       exitCode,
@@ -1152,6 +1185,18 @@ export class CodexCliProviderAdapter implements CliProviderAdapter {
       internal.settled = true;
       throw new Error('Cancel outcome uncertain: process did not exit');
     }
+    // Exit of the direct child does not prove descendants
+    // stopped: kill the tree, then require a non-destructive
+    // stop proof before recording stopped.
+    internal.transport?.close();
+    if (internal.pid !== undefined && !(await this.confirmTreeStopped(internal.pid))) {
+      if (this.intentStore) {
+        this.intentStore.markUncertain(internal.request.invocationId, internal.attempt);
+      }
+      internal.status = 'uncertain';
+      internal.settled = true;
+      throw new Error('Cancel outcome uncertain: process tree stop not confirmed');
+    }
     if (
       this.intentStore &&
       !this.intentStore.markStopped(internal.request.invocationId, internal.attempt)
@@ -1162,7 +1207,6 @@ export class CodexCliProviderAdapter implements CliProviderAdapter {
     internal.cancelled = true;
     internal.settled = true;
     this.pushEvent(internal, 'interrupted', 'cancel', { reason: 'cancelled' });
-    internal.transport?.close();
   }
 
   async reconcileUncertain(invocationId: string): Promise<boolean> {
@@ -1193,42 +1237,38 @@ export class CodexCliProviderAdapter implements CliProviderAdapter {
         return false;
       }
     }
-    // Parent death alone does not prove the owned tree stopped:
-    // on Windows confirm with an awaited taskkill probe (exit 128
-    // means no such process/tree remains; 0 means it was killed
-    // now). Any other outcome keeps the attempt open.
-    if (process.platform === 'win32' && !(await this.confirmTreeStopped(row.pid))) {
+    // Parent death alone does not prove the owned tree stopped,
+    // and reconciliation must never kill by a possibly-reused
+    // numeric PID: require a non-destructive stop proof (two
+    // consecutive dead observations) before clearing the attempt.
+    if (!(await this.confirmTreeStopped(row.pid))) {
       return false;
     }
-    // (Non-Windows: parent ESRCH on the detached process group
-    // leader is the stop proof available on the managed surface.)
     return this.intentStore.reconcile(invocationId, row.attempt);
   }
 
+  /**
+   * Non-destructive stop proof: the stored PID must be observed
+   * definitively dead (ESRCH) twice in succession. Never kills:
+   * a reused PID must not receive a destructive signal.
+   */
   private async confirmTreeStopped(pid: number): Promise<boolean> {
     if (this.options.confirmTreeStopped) {
       return this.options.confirmTreeStopped(pid);
     }
-    return new Promise((resolvePromise) => {
-      let done = false;
-      const finish = (ok: boolean): void => {
-        if (!done) {
-          done = true;
-          resolvePromise(ok);
-        }
-      };
+    const dead = (): boolean => {
       try {
-        const killer = spawn('taskkill', ['/PID', String(pid), '/T', '/F'], {
-          windowsHide: true,
-          stdio: 'ignore',
-        });
-        killer.on('error', () => finish(false));
-        killer.on('exit', (code) => finish(code === 0 || code === 128));
-        setTimeout(() => finish(false), 5_000).unref();
-      } catch {
-        finish(false);
+        process.kill(pid, 0);
+        return false;
+      } catch (err) {
+        return (err as NodeJS.ErrnoException).code === 'ESRCH';
       }
-    });
+    };
+    if (!dead()) {
+      return false;
+    }
+    await new Promise((r) => setTimeout(r, 50));
+    return dead();
   }
 
   recoverAbandoned(
