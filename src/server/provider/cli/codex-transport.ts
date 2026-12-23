@@ -31,6 +31,7 @@ const CHILD_ENV_ALLOWLIST = [
   'HOMEPATH',
   'APPDATA',
   'LOCALAPPDATA',
+  'CODEX_HOME',
   'NUMBER_OF_PROCESSORS',
   'PROCESSOR_ARCHITECTURE',
 ] as const;
@@ -58,8 +59,8 @@ export interface CodexTransport {
   /** Gracefully signal shutdown by ending stdin (no kill). */
   closeStdin(): void;
   close(): void;
-  /** Resolve when an initiated close has completed (tree kill awaited). */
-  whenClosed?: () => Promise<void>;
+  /** Resolve true only when tree termination was confirmed (taskkill exit 0/128 or direct kill). */
+  whenClosed?: () => Promise<boolean>;
   /** Register a frame-loss callback (oversized line discard). */
   onFrameLoss?: (handler: () => void) => void;
 }
@@ -83,8 +84,8 @@ export class ScriptedCodexTransport implements CodexTransport {
     this.frameLossHandler?.();
   }
 
-  whenClosed(): Promise<void> {
-    return Promise.resolve();
+  whenClosed(): Promise<boolean> {
+    return Promise.resolve(true);
   }
 
   send(frame: Record<string, unknown>): void {
@@ -129,6 +130,8 @@ export interface SpawnStdioOptions {
   configOverrides?: string[];
   /** Fired when an oversized line is discarded from the frame stream. */
   onFrameLoss?: () => void;
+  /** Isolated CODEX_HOME for the child (host-configured, trusted). */
+  codexHome?: string;
 }
 
 /**
@@ -160,17 +163,17 @@ export function terminateChild(
   child: ChildProcessWithoutNullStreams,
   spawnFn: SpawnFn,
   isWindows: boolean,
-): Promise<void> {
+): Promise<boolean> {
   if (child.killed) {
-    return Promise.resolve();
+    return Promise.resolve(true);
   }
   if (isWindows && child.pid !== undefined) {
     return new Promise((resolvePromise) => {
       let done = false;
-      const finish = (): void => {
+      const finish = (confirmed: boolean): void => {
         if (!done) {
           done = true;
-          resolvePromise();
+          resolvePromise(confirmed);
         }
       };
       try {
@@ -178,26 +181,27 @@ export function terminateChild(
           windowsHide: true,
           stdio: 'ignore',
         });
-        killer.on('error', () => finish());
+        killer.on('error', () => finish(false));
         // Await kernel-backed tree termination before touching
         // the parent; only signal it if taskkill completed
-        // without killing it.
-        killer.on('exit', () => {
+        // without killing it. taskkill exit 0 = killed, 128 =
+        // no such process (already gone): both confirm the tree.
+        killer.on('exit', (code: number | null) => {
           if (!child.killed) {
             killProcessGroup(child.pid as number, () => child.kill('SIGKILL'));
           }
-          finish();
+          finish(code === 0 || code === 128);
         });
         // Do not race taskkill: only fall back if it never exits.
         setTimeout(() => {
           if (!child.killed) {
             killProcessGroup(child.pid as number, () => child.kill('SIGKILL'));
           }
-          finish();
+          finish(false);
         }, 5_000).unref();
       } catch {
         child.kill('SIGKILL');
-        finish();
+        finish(false);
       }
     });
   }
@@ -206,7 +210,7 @@ export function terminateChild(
   } else {
     child.kill('SIGKILL');
   }
-  return Promise.resolve();
+  return Promise.resolve(true);
 }
 
 /** Signal the detached child's process group, falling back to the direct child. */
@@ -232,7 +236,12 @@ export function spawnStdioTransport(
       'stdio://',
       ...(options.configOverrides ?? READ_ONLY_CONFIG_OVERRIDES),
     ],
-    { env: isolatedChildEnv(), detached: process.platform !== 'win32' },
+    {
+      env: options.codexHome
+        ? { ...isolatedChildEnv(), CODEX_HOME: options.codexHome }
+        : isolatedChildEnv(),
+      detached: process.platform !== 'win32',
+    },
   );
   // A failed spawn surfaces as an asynchronous 'error' event;
   // consume it here so it can never crash the host process.
@@ -300,7 +309,7 @@ export function spawnStdioTransport(
   // never declared while buffered frames are still arriving.
   child.on('close', fireExit);
   child.on('error', () => fireExit(null));
-  let closePromise: Promise<void> | undefined;
+  let closePromise: Promise<boolean> | undefined;
   return {
     get pid(): number | undefined {
       return child.pid;
@@ -320,8 +329,8 @@ export function spawnStdioTransport(
     close(): void {
       closePromise = terminateChild(child, spawnFn, process.platform === 'win32');
     },
-    whenClosed(): Promise<void> {
-      return closePromise ?? Promise.resolve();
+    whenClosed(): Promise<boolean> {
+      return closePromise ?? Promise.resolve(true);
     },
     onFrameLoss(handler: () => void): void {
       frameLossHandlers.push(handler);

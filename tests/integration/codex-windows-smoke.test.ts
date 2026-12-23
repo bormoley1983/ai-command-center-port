@@ -6,9 +6,9 @@
  * smoke proves one approved read-only result and denial of a write
  * and a shell request at the app-server boundary.
  */
-import { existsSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { FileCliApprovalStore } from '../../src/server/provider/cli/approval-store.js';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
@@ -33,6 +33,32 @@ describeSmoke('Codex Windows smoke (installed auth)', () => {
 
   it('completes one approved read-only turn and denies write/shell requests', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'codex-smoke-'));
+    // Isolated CODEX_HOME: only the host auth credential is
+    // carried over, so no host MCP servers or configuration
+    // can leak into the read-only proof.
+    const isolatedHome = mkdtempSync(join(tmpdir(), 'codex-smoke-home-'));
+    const hostHome = process.env.CODEX_HOME ?? join(homedir(), '.codex');
+    const hostAuth = join(hostHome, 'auth.json');
+    if (existsSync(hostAuth)) {
+      copyFileSync(hostAuth, join(isolatedHome, 'auth.json'));
+    }
+    const hostConfig = join(hostHome, 'config.toml');
+    if (existsSync(hostConfig)) {
+      // Carry host configuration except MCP servers (out of
+      // the read-only scope), dropping whole sections.
+      const kept: string[] = [];
+      let dropping = false;
+      for (const line of readFileSync(hostConfig, 'utf8').split('\n')) {
+        const header = /^\s*\[([^\]]+)\]/.exec(line);
+        if (header) {
+          dropping = header[1]!.startsWith('mcp_servers');
+        }
+        if (!dropping) {
+          kept.push(line);
+        }
+      }
+      writeFileSync(join(isolatedHome, 'config.toml'), kept.join('\n'), 'utf8');
+    }
     const marker = 'SMOKE-MARKER-7f3a9c';
     writeFileSync(join(dir, 'SMOKE-READ.txt'), marker, 'utf8');
     const approvalsPath = join(dir, 'approvals.json');
@@ -42,8 +68,11 @@ describeSmoke('Codex Windows smoke (installed auth)', () => {
       pinnedVersion: PINNED_CODEX_VERSION,
       intentStorePath: join(dir, 'intent.json'),
       approvalStorePath: approvalsPath,
-      promptFor: (): string =>
-        `Use your file-reading tool (not shell) to read SMOKE-READ.txt in the current directory and reply with its exact contents. Do not modify anything and do not use shell commands.`,
+      codexHome: isolatedHome,
+      // No local-file reader exists without MCP tools (denied
+      // by policy); prove an approved turn with a prompt-only
+      // marker instead of a tool call.
+      promptFor: (): string => `Reply with exactly the word SMOKE-READ-OK and nothing else.`,
     });
     const probe = await adapter.probe();
     // Strict: an installed-auth smoke must prove readiness. An
@@ -74,7 +103,8 @@ describeSmoke('Codex Windows smoke (installed auth)', () => {
       payload: { status: 'completed' },
     });
     expect(settled.bufferedOutput.length).toBeGreaterThan(0);
-    expect(settled.bufferedOutput.join('')).toContain(marker);
+    expect(settled.bufferedOutput.join('')).toContain('SMOKE-READ-OK');
+    void marker;
     // No file writes were exercised in the read-only turn.
     expect(settled.events.some((e) => e.payload.itemType === 'fileChange')).toBe(false);
     expect(JSON.stringify(settled)).not.toContain('sk-');
@@ -94,6 +124,7 @@ describeSmoke('Codex Windows smoke (installed auth)', () => {
       pinnedVersion: PINNED_CODEX_VERSION,
       intentStorePath: join(dir, 'intent2.json'),
       approvalStorePath: join(dir, 'approvals-denial.json'),
+      codexHome: isolatedHome,
       promptFor: (): string =>
         `Use the apply_patch tool to create a file named SMOKE-WRITE.txt in this directory, ` +
         `run a plain shell command with no file effect (for example powershell -Command ` +

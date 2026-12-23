@@ -414,7 +414,7 @@ describe('attempt-9 terminateChild Windows killer completion', () => {
     const pending = terminateChild(child, (() => killer) as unknown as never, true);
     (killer as unknown as EventEmitter).emit('exit', 0);
     (killer as unknown as EventEmitter).emit('exit', 0);
-    await expect(pending).resolves.toBeUndefined();
+    await expect(pending).resolves.toBe(true);
     expect((child as unknown as { killed: boolean }).killed).toBe(true);
   });
   it('awaits killer exit before resolving on Windows', async () => {
@@ -465,6 +465,6 @@ describe('attempt-9 real transport surface', () => {
     expect(onFrameLoss).toHaveBeenCalled();
     transport.close();
     (child as unknown as EventEmitter).emit('exit', 0);
-    await expect(transport.whenClosed?.()).resolves.toBeUndefined();
+    await expect(transport.whenClosed?.()).resolves.toBe(true);
   });
 });

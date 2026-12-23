@@ -20,7 +20,7 @@
 
 import { createHash } from 'node:crypto';
 import { spawn } from 'node:child_process';
-import { readFileSync, statSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { isAbsolute, resolve, sep } from 'node:path';
 import {
   CliApprovalLedger,
@@ -70,6 +70,15 @@ export interface CodexCliOptions {
   ownerAlive?: (ownerId: string) => boolean;
   /** Tree-stop probe for reconcileUncertain (tests inject). */
   confirmTreeStopped?: (pid: number) => Promise<boolean>;
+  /**
+   * Isolated CODEX_HOME for real transports (host-configured,
+   * trusted). Required for real spawns: the read-only policy
+   * cannot be enforced against the host's live configuration,
+   * so a real transport without it fails closed.
+   */
+  codexHome?: string;
+  /** Tree-PID snapshot oracle (Windows tasklist; tests inject). */
+  snapshotTreePids?: (pid: number) => Promise<number[]>;
   promptFor?: (request: CliStartRequest) => string;
 }
 
@@ -177,13 +186,37 @@ export class CodexCliProviderAdapter implements CliProviderAdapter {
   }
 
   private makeTransport(internal?: InternalInvocation): CodexTransport {
+    if (!this.options.transportFactory && !this.options.codexHome) {
+      throw new Error(
+        'Refusing to spawn Codex against the host CODEX_HOME: an isolated codexHome is required to enforce the read-only policy',
+      );
+    }
+    if (!this.options.transportFactory && this.options.codexHome) {
+      this.ensureManagedConfig(this.options.codexHome);
+    }
     const transport = this.options.transportFactory
       ? this.options.transportFactory(this.options.binaryPath)
-      : spawnStdioTransport(this.options.binaryPath, spawn, this.maxFrameBytes);
+      : spawnStdioTransport(this.options.binaryPath, spawn, this.maxFrameBytes, {
+          codexHome: this.options.codexHome,
+        });
     if (internal) {
       transport.onFrameLoss?.(() => this.markFrameLost(internal));
     }
     return transport;
+  }
+
+  /** Seed a managed read-only config in an isolated home when absent. */
+  private ensureManagedConfig(codexHome: string): void {
+    const configPath = resolve(codexHome, 'config.toml');
+    if (existsSync(configPath)) {
+      return;
+    }
+    mkdirSync(codexHome, { recursive: true });
+    writeFileSync(
+      configPath,
+      'sandbox_mode = "read-only"\napproval_policy = "on-request"\n',
+      'utf8',
+    );
   }
 
   private binaryIdentity(version: string): string {
@@ -309,10 +342,16 @@ export class CodexCliProviderAdapter implements CliProviderAdapter {
           };
         }
       | undefined;
-    // Host-configured MCP servers cannot be cleared via -c
-    // overrides in 0.179.0; their tool calls are denied at the
-    // approval boundary (handleServerRequest). Not a launch
-    // gate here — see the task record's unsupported-modes note.
+    // Tool scope gate: an isolated CODEX_HOME must report an
+    // empty MCP server set. If any server is effectively
+    // configured, out-of-scope tools are available and the
+    // read-only role stays unavailable (fail closed).
+    if (
+      configResult?.config?.mcp_servers &&
+      Object.keys(configResult.config.mcp_servers).length > 0
+    ) {
+      return 'Effective configuration includes MCP servers; read-only role unavailable';
+    }
     // An effective approval_policy of 'never' would execute
     // without any approval gate, defeating the read-only role's
     // denial discipline; fail closed. (The role always requests
@@ -1206,14 +1245,36 @@ export class CodexCliProviderAdapter implements CliProviderAdapter {
     // Verify termination before recording stopped: request
     // shutdown, wait for an observed exit, and keep ambiguous
     // outcomes uncertain.
+    // Snapshot the owned tree before any termination so stop
+    // proof can cover descendants, not just the parent PID.
+    const treePids = internal.pid !== undefined ? await this.snapshotTreePids(internal.pid) : [];
+    if (this.intentStore && treePids.length > 0) {
+      this.intentStore.recordDescendants(internal.request.invocationId, internal.attempt, treePids);
+    }
     internal.transport?.closeStdin();
     const { timedOut } = await this.waitForExit(internal);
+    const treeConfirmed = async (): Promise<boolean> => {
+      internal.transport?.close();
+      const confirmed = await internal.transport?.whenClosed?.();
+      if (confirmed !== true) {
+        return false;
+      }
+      for (const pid of treePids.length > 0
+        ? treePids
+        : internal.pid !== undefined
+          ? [internal.pid]
+          : []) {
+        if (!(await this.confirmTreeStopped(pid))) {
+          return false;
+        }
+      }
+      return true;
+    };
     if (timedOut) {
       // No exit observed: terminate the owned tree (awaited) and
       // keep the outcome uncertain rather than recording stopped
       // on a possibly-still-running child.
-      internal.transport?.close();
-      await internal.transport?.whenClosed?.();
+      await treeConfirmed();
       if (this.intentStore) {
         this.intentStore.markUncertain(internal.request.invocationId, internal.attempt);
       }
@@ -1222,12 +1283,10 @@ export class CodexCliProviderAdapter implements CliProviderAdapter {
       throw new Error('Cancel outcome uncertain: process did not exit');
     }
     // Exit of the direct child does not prove descendants
-    // stopped: kill the tree, await its termination, then
+    // stopped: kill the tree, await confirmed termination, then
     // require a non-destructive stop proof before recording
     // stopped.
-    internal.transport?.close();
-    await internal.transport?.whenClosed?.();
-    if (internal.pid !== undefined && !(await this.confirmTreeStopped(internal.pid))) {
+    if (!(await treeConfirmed())) {
       if (this.intentStore) {
         this.intentStore.markUncertain(internal.request.invocationId, internal.attempt);
       }
@@ -1282,6 +1341,13 @@ export class CodexCliProviderAdapter implements CliProviderAdapter {
     if (!(await this.confirmTreeStopped(row.pid))) {
       return false;
     }
+    // When the cancel path snapshotted the owned tree, every
+    // recorded descendant must also be definitively dead.
+    for (const pid of row.descendantPids ?? []) {
+      if (!(await this.confirmTreeStopped(pid))) {
+        return false;
+      }
+    }
     return this.intentStore.reconcile(invocationId, row.attempt);
   }
 
@@ -1290,6 +1356,27 @@ export class CodexCliProviderAdapter implements CliProviderAdapter {
    * definitively dead (ESRCH) twice in succession. Never kills:
    * a reused PID must not receive a destructive signal.
    */
+  /** Snapshot owned-tree PIDs (Windows: tasklist /T; else the root pid). */
+  private async snapshotTreePids(rootPid: number): Promise<number[]> {
+    if (this.options.snapshotTreePids) {
+      return this.options.snapshotTreePids(rootPid);
+    }
+    if (process.platform !== 'win32') {
+      return [rootPid];
+    }
+    try {
+      const { execFile } = await import('node:child_process');
+      const out = await new Promise<string>((resolvePromise, rejectPromise) => {
+        execFile('tasklist', ['/FI', `PID eq ${rootPid}`, '/T', '/FO', 'CSV'], (err, stdout) =>
+          err ? rejectPromise(err) : resolvePromise(stdout),
+        );
+      });
+      return [...out.matchAll(/"\d+","\d+"/g)].map((m) => Number.parseInt(m[1]!, 10));
+    } catch {
+      return [rootPid];
+    }
+  }
+
   private async confirmTreeStopped(pid: number): Promise<boolean> {
     if (this.options.confirmTreeStopped) {
       return this.options.confirmTreeStopped(pid);
