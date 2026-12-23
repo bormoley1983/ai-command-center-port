@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { writeFileSync, mkdtempSync } from 'node:fs';
+import { writeFileSync, mkdtempSync, readFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -41,6 +42,7 @@ const authOk: ClaudeProbeInfo = {
   permissionPromptsNone: true,
   effectiveIsolation: true,
 };
+const sha256File = (path: string): string => createHash('sha256').update(readFileSync(path)).digest('hex');
 const realBinary = (): string => {
   const p = join(mkdtempSync(join(tmpdir(), 'claude-bin-')), 'claude');
   writeFileSync(p, '#!/bin/sh\n');
@@ -53,7 +55,7 @@ const mk = (info: ClaudeProbeInfo, extra: Record<string, unknown> = {}) => {
     binaryPath,
     probeInfo: () => info,
     launchCwd,
-    isolationEvidence: { binaryPath, launchCwd, binarySha256: 'sha256:test', scope: ['src/read.ts'], positiveRead: true, negativeWriteDenied: true, negativeShellDenied: true, verifiedAt: '2026-12-23T00:00:00Z' },
+    isolationEvidence: { binaryPath, launchCwd, binarySha256: sha256File(binaryPath), scope: ['src/read.ts'], positiveRead: true, negativeOutOfScopeReadDenied: true, negativeWriteDenied: true, negativeShellDenied: true, verifiedAt: '2026-12-23T00:00:00Z' },
     ...extra,
   } as ConstructorParameters<typeof ClaudeCliProviderAdapter>[0]);
 };
@@ -872,7 +874,7 @@ describe('default launch branches', () => {
       probeInfo: () => ({ ...authOk, binaryPath: process.execPath }),
       launchProcess: 'default',
       launchCwd: '/isolated',
-      isolationEvidence: { binaryPath: process.execPath, launchCwd: '/isolated', binarySha256: 'sha256:test', scope: ['src/read.ts'], positiveRead: true, negativeWriteDenied: true, negativeShellDenied: true, verifiedAt: '2026-12-23T00:00:00Z' },
+      isolationEvidence: { binaryPath: process.execPath, launchCwd: '/isolated', binarySha256: sha256File(process.execPath), scope: ['src/read.ts'], positiveRead: true, negativeOutOfScopeReadDenied: true, negativeWriteDenied: true, negativeShellDenied: true, verifiedAt: '2026-12-23T00:00:00Z' },
     });
     const inv = await a.start(req());
     expect(inv.status).toBe('running');
@@ -1044,7 +1046,7 @@ describe('attempt-4 remediation', () => {
       probeInfo: () => authOk,
       liveLaunch: true,
       launchCwd: '/isolated',
-      isolationEvidence: { binaryPath: process.execPath, launchCwd: '/isolated', binarySha256: 'sha256:test', scope: ['src/read.ts'], positiveRead: true, negativeWriteDenied: true, negativeShellDenied: true, verifiedAt: '2026-12-23T00:00:00Z' },
+      isolationEvidence: { binaryPath: process.execPath, launchCwd: '/isolated', binarySha256: sha256File(process.execPath), scope: ['src/read.ts'], positiveRead: true, negativeOutOfScopeReadDenied: true, negativeWriteDenied: true, negativeShellDenied: true, verifiedAt: '2026-12-23T00:00:00Z' },
     });
     const inv = await a.start(req());
     await a.cancel(inv);
@@ -1189,9 +1191,12 @@ describe('attempt-5 remediation', () => {
     expect(inv.attempt).toBe(1);
   });
   it('isolation evidence without denied write/shell proof fails closed', async () => {
-    const a = mk(authOk, {
+    const a = new ClaudeCliProviderAdapter({
+      binaryPath: process.execPath,
+      probeInfo: () => authOk,
+      launchCwd: '/isolated',
       launchProcess: () => mkHandle({}),
-      isolationEvidence: { binaryPath: process.execPath, launchCwd: '/isolated', binarySha256: 'sha256:x', scope: ['src/read.ts'], positiveRead: true, negativeWriteDenied: false, negativeShellDenied: false, verifiedAt: '2026-12-23T00:00:00Z' },
+      isolationEvidence: { binaryPath: process.execPath, launchCwd: '/isolated', binarySha256: sha256File(process.execPath), scope: ['src/read.ts'], positiveRead: true, negativeOutOfScopeReadDenied: false, negativeWriteDenied: false, negativeShellDenied: false, verifiedAt: '2026-12-23T00:00:00Z' },
     });
     await expect(a.start(req())).rejects.toThrow(/isolation evidence/);
   });

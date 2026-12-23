@@ -21,6 +21,8 @@
  * usable with the installed binary on a real host.
  */
 import { spawn, execFile } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import {
   CliApprovalLedger,
   assertLaunchable,
@@ -101,6 +103,7 @@ export interface ClaudeIsolationEvidence {
   binarySha256: string;
   scope: readonly string[];
   positiveRead: boolean;
+  negativeOutOfScopeReadDenied: boolean;
   negativeWriteDenied: boolean;
   negativeShellDenied: boolean;
   verifiedAt: string;
@@ -802,18 +805,29 @@ export class ClaudeCliProviderAdapter implements CliProviderAdapter {
         throw new Error('Fail-closed: live launch requires an absolute launchCwd confinement');
       }
       const ev = this.options.isolationEvidence;
+      // Measure the executable being launched and bind the evidence
+      // digest to it; an unmeasured or mismatched binary fails closed.
+      let measuredDigest: string | undefined;
+      try {
+        measuredDigest = createHash('sha256').update(readFileSync(this.options.binaryPath)).digest('hex');
+      } catch { /* unreadable binary: fall through to fail-closed */ }
+      const scopeExact =
+        !!ev &&
+        ev.scope.length === request.allowedReads.length &&
+        request.allowedReads.every((r) => ev.scope.includes(r));
       if (
         !ev ||
         ev.binaryPath !== this.options.binaryPath ||
         ev.launchCwd !== cwd ||
-        !ev.binarySha256 ||
+        !measuredDigest ||
+        ev.binarySha256 !== measuredDigest ||
         !ev.positiveRead ||
+        !ev.negativeOutOfScopeReadDenied ||
         !ev.negativeWriteDenied ||
         !ev.negativeShellDenied ||
-        !ev.scope.length ||
-        request.allowedReads.some((r) => !ev.scope.includes(r))
+        !scopeExact
       ) {
-        throw new Error('Fail-closed: live launch requires installed isolation evidence bound to this binary, cwd and read scope, with positive read and denied write/shell results');
+        throw new Error('Fail-closed: live launch requires installed isolation evidence bound to the measured binary digest, cwd and exact read scope, with positive read and denied out-of-scope read/write/shell results');
       }
     }
     // Validate the grant and launch argv before any durable intent
