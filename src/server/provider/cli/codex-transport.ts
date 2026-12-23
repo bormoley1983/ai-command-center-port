@@ -267,16 +267,19 @@ export function terminateChild(
               // No root identity found: never issue a PID
               // signal. Only an ESRCH poll proves the tree
               // already stopped normally.
+              const goneDeadline = Date.now() + 2000;
               const verifyGone = (): void => {
+                if (done || Date.now() > goneDeadline) {
+                  finish(false);
+                  return;
+                }
                 try {
                   process.kill(child.pid as number, 0);
-                  if (!done) {
-                    setTimeout(verifyGone, 50).unref();
-                  }
+                  setTimeout(verifyGone, 50).unref();
                 } catch (err) {
                   if ((err as NodeJS.ErrnoException).code === 'ESRCH') {
                     finish(true);
-                  } else if (!done) {
+                  } else {
                     setTimeout(verifyGone, 50).unref();
                   }
                 }
