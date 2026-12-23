@@ -205,3 +205,20 @@
   criterion remains open until such a capability is added.
   The smoke verifies authenticated turn completion and
   that fixture data is not leaked.
+
+## Attempt 22 — remediation of review 1b17f346351f40c8b8f31fc83a47419b
+
+- After `thread/start`, `start()` verifies the launched
+  thread's MCP surface via `mcpServerStatus/list`
+  (thread-scoped): `node_repl` must report `disabled` (or be
+  absent) before any turn starts, failing closed otherwise.
+  The earlier claim that the wire exposes no thread-scoped
+  tool-state query was wrong and is corrected here.
+- Identity-bound termination now uses the snapshot's root
+  creation identity as the enumeration anchor, kills
+  children before parents with per-PID `CreationDate`
+  re-checks, and requires ESRCH before reporting stopped.
+- M1-1b.3 permitted workspace reads remain an unavailable
+  mode: no enforced read capability exists in the supported
+  configuration, and this criterion stays open pending an
+  operator decision on the read-capability design.

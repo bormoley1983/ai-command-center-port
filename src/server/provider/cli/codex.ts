@@ -843,6 +843,19 @@ export class CodexCliProviderAdapter implements CliProviderAdapter {
         throw new Error('Codex thread/start returned no thread id');
       }
       internal.threadId = threadId;
+      // Verify the launched thread's MCP surface: node_repl
+      // must report disabled (or be absent) before any turn
+      // starts. Absent or null config entries proceed only
+      // when this authoritative check confirms disablement.
+      const mcpStatus = (await this.rpc(internal, 'mcpServerStatus/list', {
+        threadId,
+      })) as { data?: Array<{ name?: unknown; runtimeStatus?: unknown }> } | undefined;
+      const replStatus = mcpStatus?.data?.find((e) => e.name === 'node_repl');
+      if (replStatus && replStatus.runtimeStatus !== 'disabled') {
+        throw new Error(
+          `node_repl is ${String(replStatus.runtimeStatus)} on the launched thread, not disabled`,
+        );
+      }
       if (typeof threadResult?.thread?.sessionId === 'string') {
         internal.nativeSessionId = threadResult.thread.sessionId;
       }
