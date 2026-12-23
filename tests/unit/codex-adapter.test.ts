@@ -91,6 +91,9 @@ async function driveToRunning(
     account: { type: 'chatgpt' },
     requiresOpenaiAuth: true,
   });
+  respond(transport, await waitForSent(transport, 'config/read'), {
+    config: { sandbox_mode: 'workspace-write', features: { shell_tool: false } },
+  });
   respond(transport, await waitForSent(transport, 'thread/start'), {
     thread: { id: 'thread-1', sessionId: 'native-session-1', sandbox: { type: 'readOnly' } },
   });
@@ -284,6 +287,9 @@ describe('CodexCliProviderAdapter turns', () => {
     respond(transport, await waitForSent(transport, 'account/read'), {
       account: { type: 'chatgpt' },
       requiresOpenaiAuth: true,
+    });
+    respond(transport, await waitForSent(transport, 'config/read'), {
+      config: { sandbox_mode: 'workspace-write', features: { shell_tool: false } },
     });
     respond(transport, await waitForSent(transport, 'thread/start'), {
       thread: { id: 'thread-2', sandbox: { type: 'readOnly' } },
@@ -523,6 +529,9 @@ describe('CodexCliProviderAdapter probe error paths', () => {
       account: { type: 'chatgpt' },
       requiresOpenaiAuth: true,
     });
+    respond(transport, await waitForSent(transport, 'config/read'), {
+      config: { sandbox_mode: 'workspace-write', features: { shell_tool: false } },
+    });
     respond(transport, await waitForSent(transport, 'thread/start'), {
       thread: { id: 'thread-1', sandbox: { type: 'readOnly' } },
     });
@@ -628,6 +637,9 @@ describe('CodexCliProviderAdapter guard and refusal paths', () => {
     respond(transport, await waitForSent(transport, 'account/read'), {
       account: { type: 'chatgpt' },
       requiresOpenaiAuth: true,
+    });
+    respond(transport, await waitForSent(transport, 'config/read'), {
+      config: { sandbox_mode: 'workspace-write', features: { shell_tool: false } },
     });
     respond(transport, await waitForSent(transport, 'thread/start'), {
       thread: { sandbox: { type: 'readOnly' } },
@@ -944,6 +956,9 @@ describe('CodexCliProviderAdapter durable refusal branches', () => {
       account: { type: 'chatgpt' },
       requiresOpenaiAuth: true,
     });
+    respond(transport, await waitForSent(transport, 'config/read'), {
+      config: { sandbox_mode: 'workspace-write', features: { shell_tool: false } },
+    });
     respond(transport, await waitForSent(transport, 'thread/start'), {
       thread: { id: 'thread-1', sandbox: { type: 'readOnly' } },
     });
@@ -975,6 +990,9 @@ describe('CodexCliProviderAdapter remaining guard branches', () => {
     respond(transport, await waitForSent(transport, 'account/read'), {
       account: { type: 'chatgpt' },
       requiresOpenaiAuth: true,
+    });
+    respond(transport, await waitForSent(transport, 'config/read'), {
+      config: { sandbox_mode: 'workspace-write', features: { shell_tool: false } },
     });
     respond(transport, await waitForSent(transport, 'thread/start'), {
       thread: { id: 'thread-1', sandbox: { type: 'readOnly' } },
@@ -1100,6 +1118,9 @@ describe('CodexCliProviderAdapter final branch variants', () => {
       account: { type: 'chatgpt' },
       requiresOpenaiAuth: true,
     });
+    respond(transport, await waitForSent(transport, 'config/read'), {
+      config: { sandbox_mode: 'workspace-write', features: { shell_tool: false } },
+    });
     respond(transport, await waitForSent(transport, 'thread/start'), {
       thread: { id: 'thread-1', sandbox: { type: 'readOnly' } },
     });
@@ -1139,6 +1160,9 @@ describe('remediation regressions', () => {
       config: { sandbox_mode: 'workspace-write', features: { shell_tool: false } },
     });
     await answer('account/read', { account: { type: 'chatgpt' }, requiresOpenaiAuth: true });
+    respond(transport, await waitForSent(transport, 'config/read'), {
+      config: { sandbox_mode: 'workspace-write', features: { shell_tool: false } },
+    });
     await answer('thread/start', { thread: { id: 'thread-1', sandbox: { type: 'readOnly' } } });
     await answer('turn/start', { turn: { id: 'turn-1' } });
     await pending;
@@ -1529,6 +1553,9 @@ describe('attempt-4 remediation regressions', () => {
     respond(transport, await waitForSent(transport, 'account/read'), {
       account: { type: 'chatgpt' },
     });
+    respond(transport, await waitForSent(transport, 'config/read'), {
+      config: { sandbox_mode: 'workspace-write', features: { shell_tool: false } },
+    });
     respond(transport, await waitForSent(transport, 'thread/start'), {
       thread: { id: 'thread-1', sandbox: { type: 'readOnly' } },
     });
@@ -1608,6 +1635,9 @@ describe('attempt-4 branch coverage', () => {
     });
     respond(transport, await waitForSent(transport, 'account/read'), {
       account: { type: 'chatgpt' },
+    });
+    respond(transport, await waitForSent(transport, 'config/read'), {
+      config: { sandbox_mode: 'workspace-write', features: { shell_tool: false } },
     });
     respond(transport, await waitForSent(transport, 'thread/start'), {
       thread: { id: 'thread-1', sandbox: { type: 'readOnly' } },
@@ -1781,6 +1811,9 @@ describe('attempt-5 remediation regressions', () => {
     respond(transport, await waitForSent(transport, 'account/read'), {
       account: { type: 'chatgpt' },
       requiresOpenaiAuth: true,
+    });
+    respond(transport, await waitForSent(transport, 'config/read'), {
+      config: { sandbox_mode: 'workspace-write', features: { shell_tool: false } },
     });
     respond(transport, await waitForSent(transport, 'thread/start'), {
       thread: { id: 'thread-1', sandbox: { type: 'readOnly' } },
@@ -1957,6 +1990,9 @@ describe('attempt-5 coverage branches', () => {
       account: { type: 'chatgpt' },
       requiresOpenaiAuth: true,
     });
+    respond(transport, await waitForSent(transport, 'config/read'), {
+      config: { sandbox_mode: 'workspace-write', features: { shell_tool: false } },
+    });
     respond(transport, await waitForSent(transport, 'thread/start'), {
       thread: { id: 'thread-1', sandbox: { type: 'workspaceWrite' } },
     });
@@ -2012,6 +2048,9 @@ describe('attempt-5 coverage branches', () => {
     respond(transport, await waitForSent(transport, 'account/read'), {
       account: { type: 'chatgpt' },
       requiresOpenaiAuth: true,
+    });
+    respond(transport, await waitForSent(transport, 'config/read'), {
+      config: { sandbox_mode: 'workspace-write', features: { shell_tool: false } },
     });
     respond(transport, await waitForSent(transport, 'thread/start'), {
       thread: { id: 'thread-1', sandbox: { type: 'readOnly' } },
@@ -2080,6 +2119,9 @@ describe('attempt-6 remediation of 69a8ed9c', () => {
     respond(transport, await waitForSent(transport, 'account/read'), {
       account: { type: 'chatgpt' },
       requiresOpenaiAuth: true,
+    });
+    respond(transport, await waitForSent(transport, 'config/read'), {
+      config: { sandbox_mode: 'workspace-write', features: { shell_tool: false } },
     });
     respond(transport, await waitForSent(transport, 'thread/start'), {
       thread: { id: 'thread-1', sandbox: { type: 'readOnly' } },
@@ -2162,6 +2204,9 @@ describe('attempt-6 branch coverage', () => {
     respond(transport, await waitForSent(transport, 'account/read'), {
       account: { type: 'chatgpt' },
       requiresOpenaiAuth: true,
+    });
+    respond(transport, await waitForSent(transport, 'config/read'), {
+      config: { sandbox_mode: 'workspace-write', features: { shell_tool: false } },
     });
     respond(transport, await waitForSent(transport, 'thread/start'), {
       thread: { id: 'thread-1', sandbox: { type: 'readOnly' } },
@@ -2283,6 +2328,9 @@ describe('attempt-6 remaining branches', () => {
       account: { type: 'chatgpt' },
       requiresOpenaiAuth: true,
     });
+    respond(transport, await waitForSent(transport, 'config/read'), {
+      config: { sandbox_mode: 'workspace-write', features: { shell_tool: false } },
+    });
     const threadStart = await waitForSent(transport, 'thread/start');
     const invocation = adapter.get('inv-codex-1');
     const cancelling = adapter.cancel(invocation);
@@ -2315,6 +2363,9 @@ describe('attempt-7 held lifecycle overflow fails the launch', () => {
     respond(transport, await waitForSent(transport, 'account/read'), {
       account: { type: 'chatgpt' },
       requiresOpenaiAuth: true,
+    });
+    respond(transport, await waitForSent(transport, 'config/read'), {
+      config: { sandbox_mode: 'workspace-write', features: { shell_tool: false } },
     });
     respond(transport, await waitForSent(transport, 'thread/start'), {
       thread: { id: 'thread-1', sandbox: { type: 'readOnly' } },
@@ -2424,6 +2475,9 @@ describe('attempt-8 effective access and reconciliation', () => {
     });
     respond(transport, await waitForSent(transport, 'account/read'), {
       account: { type: 'chatgpt' },
+    });
+    respond(transport, await waitForSent(transport, 'config/read'), {
+      config: { sandbox_mode: 'workspace-write', features: { shell_tool: false } },
     });
     respond(transport, await waitForSent(transport, 'thread/start'), {
       thread: { id: 'thread-1', cwd: 'C:\\somewhere\\else' },
@@ -2723,25 +2777,6 @@ describe('attempt-10 isolated home and tree stop proof', () => {
   });
 });
 
-describe('elicitationCodeIsConfinedRead', () => {
-  it('accepts literal relative reads inside allowedReads and denies the rest', async () => {
-    const { elicitationCodeIsConfinedRead } =
-      await import('../../src/server/provider/cli/codex.js');
-    const base = 'C:\\ws';
-    const grant = (code: string): boolean =>
-      elicitationCodeIsConfinedRead({ arguments: { code } }, ['C:\\ws'], base);
-    expect(grant("readFileSync('SMOKE-READ.txt')")).toBe(true);
-    expect(grant("readFileSync('../secret.txt')")).toBe(false);
-    expect(grant("readFileSync('C:\\\\Windows\\\\secret.txt')")).toBe(false);
-    expect(grant("const p = 'x'; readFileSync(p)")).toBe(false);
-    expect(grant('readFileSync(`x.txt`)')).toBe(false);
-    expect(grant("writeFileSync('x.txt','y')")).toBe(false);
-    expect(grant("readFileSync('x.txt'); execSync('ls')")).toBe(false);
-    expect(grant("readdirSync('.')")).toBe(false);
-    expect(grant('')).toBe(false);
-  });
-});
-
 describe('attempt-10 intent-store descendant recording', () => {
   it('records and refuses descendants on wrong attempt or missing row', () => {
     const dir = mkdtempSync(join(tmpdir(), 'cli-codex-desc-'));
@@ -2898,7 +2933,7 @@ describe('attempt-11 read boundary and MCP allowlist', () => {
 });
 
 describe('attempt-11 elicitation and snapshot branches', () => {
-  it('accepts confined node_repl reads and denies other elicitations', async () => {
+  it('denies node_repl and other server elicitations', async () => {
     const transport = new ScriptedCodexTransport();
     const adapter = makeAdapter(transport, true);
     await driveToRunning(adapter, transport, startRequest());
@@ -2914,9 +2949,7 @@ describe('attempt-11 elicitation and snapshot branches', () => {
         _meta: { codex_approval_kind: 'mcp_tool_call', tool_name: 'js' },
       },
     });
-    expect(transport.sent.find((m) => m.id === 91)).toMatchObject({
-      result: { action: 'accept', content: {} },
-    });
+    expect(transport.sent.find((m) => m.id === 91)).toMatchObject({ error: { code: -32601 } });
     transport.deliver({
       jsonrpc: '2.0',
       id: 92,

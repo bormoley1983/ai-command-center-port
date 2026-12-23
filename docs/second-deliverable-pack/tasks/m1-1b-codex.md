@@ -172,3 +172,16 @@
   kills in a single PowerShell process, binding the kill to
   the snapshotted process instance; the no-identity path
   only polls for ESRCH.
+
+## Attempt 20 — remediation of review 7e2b41c9-8d03-4fa6-b512-9c6e08a3d7f1
+
+- MCP execution is unavailable preventively: `start()` reads
+  the effective config and disables `node_repl` for the
+  thread via a sanitized `config` override merged into its
+  launch-valid definition; every elicitation is denied.
+  The smoke's read request carries no fixture data, and the
+  marker is not returned.
+- Identity-bound termination now walks and kills the whole
+  descendant tree in one PowerShell process after re-checking
+  the root identity, and all CreationDate comparisons use a
+  single ISO (`ToString('o')`) format.

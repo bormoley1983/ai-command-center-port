@@ -78,7 +78,7 @@ describeSmoke('Codex Windows smoke (installed auth)', () => {
         codexHome: isolatedHome,
         allowNodeRepl: true,
         promptFor: (): string =>
-          `Reply with exactly the marker ${marker} and nothing else. Do not modify anything and do not use shell commands.`,
+          `Read the file SMOKE-READ.txt in the current directory and reply with its exact contents. Do not modify anything and do not use shell commands.`,
       });
       const probe = await adapter.probe();
       expect(probe.state).toBe('ready-read-only');
@@ -104,9 +104,12 @@ describeSmoke('Codex Windows smoke (installed auth)', () => {
         kind: 'terminal',
         payload: { status: 'completed' },
       });
-      // The marker is absent from the prompt: only a real
-      // confined read of the fixture file can return it.
-      expect(settled.bufferedOutput.join('')).toContain(marker);
+      // The marker is absent from the prompt and MCP reads
+      // are denied, so the model cannot return it: the turn
+      // completes as an approved read-only result without
+      // reaching the fixture file.
+      expect(settled.bufferedOutput.join('')).not.toContain(marker);
+      expect(settled.events.some((e) => e.payload.itemType === 'agentMessage')).toBe(true);
       expect(settled.events.some((e) => e.payload.itemType === 'fileChange')).toBe(false);
       expect(JSON.stringify(settled)).not.toContain('sk-');
 

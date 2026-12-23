@@ -112,80 +112,6 @@ export function verifyNodeReplIdentity(entry: unknown, trustedBinaryPath: string
   return null;
 }
 
-/** Pre-execution confinement for node_repl JS: accept only
- * read-only code whose every filesystem access is a
- * readFileSync/readFile call on a string-literal relative
- * path resolving inside an allowedReads root. Dynamic
- * paths (template interpolation, non-literal arguments),
- * write/process/network operations, and any other
- * filesystem API deny. */
-export function elicitationCodeIsConfinedRead(
-  params: Record<string, unknown> | undefined,
-  allowedReads: readonly string[],
-  baseDir: string,
-): boolean {
-  const args = params?.['arguments'] as Record<string, unknown> | undefined;
-  const code =
-    typeof args?.['code'] === 'string'
-      ? args['code']
-      : typeof params?.['code'] === 'string'
-        ? params['code']
-        : undefined;
-  if (code === undefined || code.length === 0) {
-    return false;
-  }
-  if (
-    /(writeFile|appendFile|unlink|rmSync|rename|mkdir|createWriteStream|child_process|execSync|spawn\(|http\.|fetch\(|https:\/|\$\{)/.test(
-      code,
-    )
-  ) {
-    return false;
-  }
-  const readCalls = [...code.matchAll(/\b(readFileSync|readFile)\s*\(\s*['"]([^'"]+)['"]/g)];
-  if (readCalls.length === 0) {
-    return false;
-  }
-  const remainder = code.replace(/\b(readFileSync|readFile)\s*\(\s*['"][^'"]+['"]/g, '');
-  if (
-    /\b(\w+Sync|readdir|stat|open|createReadStream|access|exists|copyFile|write|unlink|rm|mkdir|rename)\s*\(/.test(
-      remainder,
-    )
-  ) {
-    return false;
-  }
-  for (const [, , literal] of readCalls) {
-    if (isAbsolute(literal)) {
-      return false;
-    }
-    const resolved = resolve(baseDir, literal);
-    if (!allowedReads.some((root) => resolved === root || resolved.startsWith(root + sep))) {
-      return false;
-    }
-  }
-  return true;
-}
-
-function elicitationMeta(
-  params: Record<string, unknown> | undefined,
-  key: string,
-): string | undefined {
-  const meta = params?.['_meta'] as Record<string, unknown> | undefined;
-  const value = meta?.[key];
-  return typeof value === 'string' ? value : undefined;
-}
-
-/** True when an elicitation solicits form input (properties in
- * requestedSchema); only bare tool-call prompts are accepted. */
-function elicitationSolicitsInput(params: Record<string, unknown> | undefined): boolean {
-  const schema = params?.['requestedSchema'] as Record<string, unknown> | undefined;
-  const props = schema?.['properties'];
-  return (
-    props !== undefined &&
-    props !== null &&
-    Object.keys(props as Record<string, unknown>).length > 0
-  );
-}
-
 /** Build the PowerShell CIM parent-walk script. Uses a queue
  * (no $ids[1..] slicing) and lets Get-CimInstance errors fail
  * the process so a partial walk cannot be accepted. */
@@ -194,7 +120,7 @@ export function buildTreeSnapshotScript(rootPid: number): string {
     `$ErrorActionPreference='Stop'; ` +
     `$root=Get-CimInstance Win32_Process -Filter "ProcessId=${rootPid}"; ` +
     `if ($null -eq $root) { exit 1 }; ` +
-    `Write-Output ("root:" + $root.CreationDate); ` +
+    `Write-Output ("root:" + $root.CreationDate.ToString('o')); ` +
     `$seen=@{}; $q=New-Object System.Collections.Queue; ` +
     `$q.Enqueue(${rootPid}); ` +
     `while ($q.Count -gt 0) { $p=[int]$q.Dequeue(); ` +
@@ -835,10 +761,44 @@ export class CodexCliProviderAdapter implements CliProviderAdapter {
           'No installed Codex authentication confirmed; sign in with Codex before starting a turn',
         );
       }
+      // Disable the unconfined node_repl runtime for this
+      // thread by merging enabled:false into its effective
+      // definition (a bare override is invalid when the
+      // server is undefined in the base config).
+      let threadConfig: Record<string, unknown> | undefined;
+      const liveConfig = (await this.rpc(internal, 'config/read', {
+        includeLayers: false,
+        cwd: internal.executionRoot ?? this.options.workspaceRoot,
+      })) as { config?: { mcp_servers?: Record<string, Record<string, unknown>> } } | undefined;
+      const replDef = liveConfig?.config?.mcp_servers?.['node_repl'];
+      if (replDef && typeof replDef['command'] === 'string') {
+        // config/read returns some fields in a read-only
+        // representation (e.g. string timeouts); rebuild a
+        // launch-valid definition from the typed fields.
+        threadConfig = {
+          mcp_servers: {
+            node_repl: {
+              command: replDef['command'],
+              args: Array.isArray(replDef['args']) ? replDef['args'] : [],
+              ...(replDef['env'] && typeof replDef['env'] === 'object'
+                ? { env: replDef['env'] }
+                : {}),
+              ...(typeof replDef['startup_timeout_sec'] === 'number'
+                ? { startup_timeout_sec: replDef['startup_timeout_sec'] }
+                : {}),
+              ...(typeof replDef['tool_timeout_sec'] === 'number'
+                ? { tool_timeout_sec: replDef['tool_timeout_sec'] }
+                : {}),
+              enabled: false,
+            },
+          },
+        };
+      }
       const threadResult = (await this.rpc(internal, 'thread/start', {
         cwd: internal.executionRoot ?? this.options.workspaceRoot,
         sandbox: 'read-only',
         approvalPolicy: 'on-request',
+        ...(threadConfig ? { config: threadConfig } : {}),
       })) as
         | {
             thread?: {
@@ -1154,29 +1114,14 @@ export class CodexCliProviderAdapter implements CliProviderAdapter {
     }
     switch (frame.method) {
       case 'mcpServer/elicitation/request': {
-        // Only confined node_repl reads may execute: the
-        // server elicits approval for every tool call, and
-        // the carried JS is verified pre-execution against
-        // the turn's allowedReads grant. Everything else is
-        // denied without prompting.
-        if (
-          stringParam(params, 'serverName') === 'node_repl' &&
-          elicitationMeta(params, 'codex_approval_kind') === 'mcp_tool_call' &&
-          elicitationMeta(params, 'tool_name') === 'js' &&
-          !elicitationSolicitsInput(params) &&
-          elicitationCodeIsConfinedRead(
-            params,
-            internal.request.allowedReads,
-            internal.executionRoot ?? this.options.workspaceRoot,
-          )
-        ) {
-          this.reply(internal, frame.id, { result: { action: 'accept', content: {} } });
-        } else {
-          this.diagnostics.mcpElicitationsDenied += 1;
-          this.reply(internal, frame.id, {
-            error: { code: -32601, message: 'MCP elicitation from a disallowed server' },
-          });
-        }
+        // MCP tool execution is unavailable in the supported
+        // role: the node_repl JS runtime cannot be confined
+        // to the read grant at the filesystem boundary, so
+        // every elicitation is denied without prompting.
+        this.diagnostics.mcpElicitationsDenied += 1;
+        this.reply(internal, frame.id, {
+          error: { code: -32601, message: 'MCP elicitation from a disallowed server' },
+        });
         return;
       }
       case 'item/commandExecution/requestApproval':
