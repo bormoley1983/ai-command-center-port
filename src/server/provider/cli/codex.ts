@@ -1495,6 +1495,9 @@ export class CodexCliProviderAdapter implements CliProviderAdapter {
     internal.transport?.closeStdin();
     const { timedOut } = await this.waitForExit(internal);
     const treeConfirmed = async (): Promise<boolean> => {
+      if (this.lastSnapshotRootCreationDate !== undefined) {
+        internal.transport?.setExpectedRootCreationDate?.(this.lastSnapshotRootCreationDate);
+      }
       internal.transport?.close();
       const confirmed = await internal.transport?.whenClosed?.();
       if (confirmed !== true) {
