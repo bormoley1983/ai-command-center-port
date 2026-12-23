@@ -22,7 +22,9 @@
  */
 import { spawn, execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { readFileSync, mkdtempSync, symlinkSync, copyFileSync, statSync, mkdirSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, dirname } from 'node:path';
 import {
   CliApprovalLedger,
   assertLaunchable,
@@ -123,6 +125,8 @@ export interface ClaudeCliOptions {
   os?: string;
   /** Isolated launch cwd; no user settings are loaded (see --setting-sources none). */
   launchCwd?: string;
+  /** Root under which allowedReads resolve for the real-transport staging cwd. */
+  stagingSourceRoot?: string;
   /** Opt into the default live launch when no launchProcess seam is given. */
   liveLaunch?: boolean;
   /** Only resume this exact session id; otherwise launch a fresh native session. */
@@ -575,6 +579,7 @@ interface InternalState {
   consumedLines: number;
   scopeViolation: boolean;
   handle?: ClaudeLaunchHandle;
+  stagingDir?: string;
   /** Exactly one of finish/cancel may claim the terminal transition. */
   claimed?: boolean;
   cancelRequested?: boolean;
@@ -811,10 +816,12 @@ export class ClaudeCliProviderAdapter implements CliProviderAdapter {
       try {
         measuredDigest = createHash('sha256').update(readFileSync(this.options.binaryPath)).digest('hex');
       } catch { /* unreadable binary: fall through to fail-closed */ }
+      // Multiset equality: duplicates in either list cannot conceal
+      // an extra entry in the attested scope.
       const scopeExact =
         !!ev &&
         ev.scope.length === request.allowedReads.length &&
-        request.allowedReads.every((r) => ev.scope.includes(r));
+        [...ev.scope].sort().join('\0') === [...request.allowedReads].sort().join('\0');
       if (
         !ev ||
         ev.binaryPath !== this.options.binaryPath ||
@@ -857,6 +864,7 @@ export class ClaudeCliProviderAdapter implements CliProviderAdapter {
     let lines: string[] = [];
     let buffered: string[] = [];
     let handle: ClaudeLaunchHandle | undefined;
+    let stagingDir: string | undefined;
     if (this.options.scriptedFrames) {
       lines = feedClaudeChunks(this.options.scriptedFrames, [], this.diagnostics);
       buffered = redactFrameStream(this.options.scriptedFrames);
@@ -865,11 +873,32 @@ export class ClaudeCliProviderAdapter implements CliProviderAdapter {
       // is supplied or liveLaunch is opted into; otherwise keep the
       // empty fixture surface used by contract suites.
       // Preflight already validated cwd and isolation evidence.
-      const cwd = this.options.launchCwd!;
-      const launch =
-        this.options.launchProcess === 'default' || !this.options.launchProcess
-          ? defaultLaunchProcess
-          : this.options.launchProcess;
+      let cwd = this.options.launchCwd!;
+      const realTransport =
+        this.options.launchProcess === 'default' || !this.options.launchProcess;
+      if (realTransport) {
+        // Preventive confinement: stage a fresh cwd holding only
+        // symlinks to the granted reads, so cwd reads (permitted by
+        // dontAsk) cannot reach anything outside the grant.
+        try {
+          const root = this.options.stagingSourceRoot ?? process.cwd();
+          stagingDir = mkdtempSync(join(tmpdir(), 'claude-scope-'));
+          for (const read of request.allowedReads) {
+            const src = join(root, read);
+            const info = statSync(src);
+            const dest = join(stagingDir, read);
+            mkdirSync(dirname(dest), { recursive: true });
+            if (info.isDirectory()) { symlinkSync(src, dest, 'junction'); } else { copyFileSync(src, dest); }
+          }
+          cwd = stagingDir;
+        } catch (e) {
+          stagingDir?.length && rmSync(stagingDir, { recursive: true, force: true });
+          this.intentStore?.markUncertain(request.invocationId, attempt);
+          this.seenInvocationIds.delete(request.invocationId);
+          throw new Error('Fail-closed: staging confinement failed for the granted reads');
+        }
+      }
+      const launch = realTransport ? defaultLaunchProcess : (this.options.launchProcess as ClaudeLaunchProcess);
       // Register the handle immediately: start() must not await the
       // child, or cancel() could never kill a live process.
       try {
@@ -931,6 +960,7 @@ export class ClaudeCliProviderAdapter implements CliProviderAdapter {
       consumedLines: mapped.consumedLines,
       scopeViolation: localDiag.unexpectedTools > 0,
       ...(handle ? { handle } : {}),
+      ...(stagingDir ? { stagingDir } : {}),
     });
     // Native tool/denial requests enter the ledger (once each),
     // preserving the actual tool and input target.
@@ -1010,6 +1040,7 @@ export class ClaudeCliProviderAdapter implements CliProviderAdapter {
     if (state) state.claimed = true;
     if (state?.handle) {
       const result = await state.handle.whenDone;
+      if (state.stagingDir) { rmSync(state.stagingDir, { recursive: true, force: true }); }
       if (internal.status !== 'running') {
         return;
       }

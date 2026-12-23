@@ -869,10 +869,15 @@ describe('default launch branches', () => {
     expect(done.stderrChunks.join('')).toBe('y'.repeat(100));
   });
   it("launchProcess: 'default' seam is selected", async () => {
+    const stageRoot = mkdtempSync(join(tmpdir(), 'claude-stage-'));
+    const { mkdirSync } = await import('node:fs');
+    mkdirSync(join(stageRoot, 'src'), { recursive: true });
+    writeFileSync(join(stageRoot, 'src', 'read.ts'), 'export {}');
     const a = new ClaudeCliProviderAdapter({
       binaryPath: process.execPath,
       probeInfo: () => ({ ...authOk, binaryPath: process.execPath }),
       launchProcess: 'default',
+      stagingSourceRoot: stageRoot,
       launchCwd: '/isolated',
       isolationEvidence: { binaryPath: process.execPath, launchCwd: '/isolated', binarySha256: sha256File(process.execPath), scope: ['src/read.ts'], positiveRead: true, negativeOutOfScopeReadDenied: true, negativeWriteDenied: true, negativeShellDenied: true, verifiedAt: '2026-12-23T00:00:00Z' },
     });
@@ -880,6 +885,17 @@ describe('default launch branches', () => {
     expect(inv.status).toBe('running');
     await a.cancel(inv);
     expect(a.get('inv-claude-1').status).toBe('stopped');
+  });
+  it('staging fails closed when a granted read is missing', async () => {
+    const a = new ClaudeCliProviderAdapter({
+      binaryPath: process.execPath,
+      probeInfo: () => ({ ...authOk, binaryPath: process.execPath }),
+      launchProcess: 'default',
+      stagingSourceRoot: mkdtempSync(join(tmpdir(), 'claude-empty-')),
+      launchCwd: '/isolated',
+      isolationEvidence: { binaryPath: process.execPath, launchCwd: '/isolated', binarySha256: sha256File(process.execPath), scope: ['src/read.ts'], positiveRead: true, negativeOutOfScopeReadDenied: true, negativeWriteDenied: true, negativeShellDenied: true, verifiedAt: '2026-12-23T00:00:00Z' },
+    });
+    await expect(a.start(req())).rejects.toThrow(/staging confinement/);
   });
 });
 
@@ -1041,10 +1057,15 @@ describe('attempt-4 remediation', () => {
   it('liveLaunch opts into the default transport and requires launchCwd', async () => {
     const noCwd = new ClaudeCliProviderAdapter({ binaryPath: process.execPath, probeInfo: () => authOk, liveLaunch: true });
     await expect(noCwd.start(req())).rejects.toThrow(/launchCwd/);
+    const stageRoot = mkdtempSync(join(tmpdir(), 'claude-live-'));
+    const { mkdirSync: mkDirSync } = await import('node:fs');
+    mkDirSync(join(stageRoot, 'src'), { recursive: true });
+    writeFileSync(join(stageRoot, 'src', 'read.ts'), 'export {}');
     const a = new ClaudeCliProviderAdapter({
       binaryPath: process.execPath,
       probeInfo: () => authOk,
       liveLaunch: true,
+      stagingSourceRoot: stageRoot,
       launchCwd: '/isolated',
       isolationEvidence: { binaryPath: process.execPath, launchCwd: '/isolated', binarySha256: sha256File(process.execPath), scope: ['src/read.ts'], positiveRead: true, negativeOutOfScopeReadDenied: true, negativeWriteDenied: true, negativeShellDenied: true, verifiedAt: '2026-12-23T00:00:00Z' },
     });
