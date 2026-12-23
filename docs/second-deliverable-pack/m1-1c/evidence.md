@@ -135,3 +135,16 @@
 - Preflight test asserts on persisted `state === 'running'`.
 - Verification: 219 tests across the three CLI suites; `claude.ts`
   96.16% lines / 90.66% branches.
+
+## Attempt-6 follow-up 5 (review ce3f12fd)
+
+- The real transport (`launchProcess: 'default'` or `liveLaunch`
+  without an injected seam) is gated entirely: `start()` rejects
+  before any durable intent mutation. Caller-supplied isolation
+  evidence, digest checks and staging were removed rather than
+  treated as proof of the effective filesystem boundary; the
+  provider's live capability stays unavailable until installed
+  positive/negative evidence exists for a pinned binary.
+  M1-1c.3 installed-auth Windows smoke remains recorded unavailable.
+- Verification: 219 tests across the three CLI suites; `claude.ts`
+  96.15% lines / 90.22% branches.

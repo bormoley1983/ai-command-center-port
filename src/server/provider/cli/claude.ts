@@ -21,11 +21,6 @@
  * usable with the installed binary on a real host.
  */
 import { spawn, execFile } from 'node:child_process';
-import { createHash } from 'node:crypto';
-import { readFileSync, mkdtempSync, copyFileSync, lstatSync, realpathSync, readdirSync, mkdirSync, rmSync } from 'node:fs';
-import { sep } from 'node:path';
-import { tmpdir } from 'node:os';
-import { join, dirname } from 'node:path';
 import {
   CliApprovalLedger,
   assertLaunchable,
@@ -92,27 +87,6 @@ export type ClaudeLaunchProcess = (
   launchCwd?: string,
 ) => ClaudeLaunchHandle | Promise<ClaudeLaunchHandle>;
 
-/**
- * Installed, positive/negative smoke evidence for the read-only
- * boundary. Caller-provided path strings alone are not evidence:
- * the record must bind a binary digest, the launch cwd and the
- * verified read scope, and attest that a read succeeded while
- * write and shell actions were denied. No production path fabricates
- * this record; without it live launches fail closed.
- */
-export interface ClaudeIsolationEvidence {
-  binaryPath: string;
-  launchCwd: string;
-  sourceRoot: string;
-  binarySha256: string;
-  scope: readonly string[];
-  positiveRead: boolean;
-  negativeOutOfScopeReadDenied: boolean;
-  negativeWriteDenied: boolean;
-  negativeShellDenied: boolean;
-  verifiedAt: string;
-}
-
 export interface ClaudeCliOptions {
   binaryPath: string;
   pinnedVersion?: string;
@@ -127,18 +101,10 @@ export interface ClaudeCliOptions {
   os?: string;
   /** Isolated launch cwd; no user settings are loaded (see --setting-sources none). */
   launchCwd?: string;
-  /** Root under which allowedReads resolve for the real-transport staging cwd. */
-  stagingSourceRoot?: string;
   /** Opt into the default live launch when no launchProcess seam is given. */
   liveLaunch?: boolean;
   /** Only resume this exact session id; otherwise launch a fresh native session. */
   resumeSessionId?: string;
-  /**
-   * Installed evidence binding isolation to this exact binary and launch
-   * cwd. Without it a live launch fails closed: the capability stays
-   * unavailable until installed positive/negative read evidence exists.
-   */
-  isolationEvidence?: ClaudeIsolationEvidence;
 }
 
 /** Path-scoped allow rules, one per allowed read and read tool. */
@@ -581,7 +547,6 @@ interface InternalState {
   consumedLines: number;
   scopeViolation: boolean;
   handle?: ClaudeLaunchHandle;
-  stagingDir?: string;
   /** Exactly one of finish/cancel may claim the terminal transition. */
   claimed?: boolean;
   cancelRequested?: boolean;
@@ -803,41 +768,20 @@ export class ClaudeCliProviderAdapter implements CliProviderAdapter {
         );
       }
     }
-    // Live preflight before any durable intent mutation: an absolute
-    // confinement cwd plus isolation evidence bound to this exact
-    // binary and cwd. The probe Boolean alone never enables a launch.
-    if (this.options.launchProcess || this.options.liveLaunch) {
+    // Live preflight before any durable intent mutation. The real
+    // transport stays gated until installed positive/negative
+    // isolation evidence exists for a pinned binary: no
+    // caller-supplied attestation proves the effective filesystem
+    // boundary, so readiness is not claimed.
+    const realTransport =
+      this.options.launchProcess === 'default' || (!this.options.launchProcess && this.options.liveLaunch);
+    if (realTransport) {
+      throw new Error('Fail-closed: live launch unavailable pending installed isolation evidence');
+    }
+    if (this.options.launchProcess) {
       const cwd = this.options.launchCwd;
       if (!cwd || !/^([A-Za-z]:[\\/]|\\)|\//.test(cwd)) {
         throw new Error('Fail-closed: live launch requires an absolute launchCwd confinement');
-      }
-      const ev = this.options.isolationEvidence;
-      // Measure the executable being launched and bind the evidence
-      // digest to it; an unmeasured or mismatched binary fails closed.
-      let measuredDigest: string | undefined;
-      try {
-        measuredDigest = createHash('sha256').update(readFileSync(this.options.binaryPath)).digest('hex');
-      } catch { /* unreadable binary: fall through to fail-closed */ }
-      // Multiset equality: duplicates in either list cannot conceal
-      // an extra entry in the attested scope.
-      const scopeExact =
-        !!ev &&
-        ev.scope.length === request.allowedReads.length &&
-        [...ev.scope].sort().join('\0') === [...request.allowedReads].sort().join('\0');
-      if (
-        !ev ||
-        ev.binaryPath !== this.options.binaryPath ||
-        ev.launchCwd !== cwd ||
-        ev.sourceRoot !== (this.options.stagingSourceRoot ?? process.cwd()) ||
-        !measuredDigest ||
-        ev.binarySha256 !== measuredDigest ||
-        !ev.positiveRead ||
-        !ev.negativeOutOfScopeReadDenied ||
-        !ev.negativeWriteDenied ||
-        !ev.negativeShellDenied ||
-        !scopeExact
-      ) {
-        throw new Error('Fail-closed: live launch requires installed isolation evidence bound to the measured binary digest, cwd and exact read scope, with positive read and denied out-of-scope read/write/shell results');
       }
     }
     // Validate the grant and launch argv before any durable intent
@@ -867,7 +811,6 @@ export class ClaudeCliProviderAdapter implements CliProviderAdapter {
     let lines: string[] = [];
     let buffered: string[] = [];
     let handle: ClaudeLaunchHandle | undefined;
-    let stagingDir: string | undefined;
     if (this.options.scriptedFrames) {
       lines = feedClaudeChunks(this.options.scriptedFrames, [], this.diagnostics);
       buffered = redactFrameStream(this.options.scriptedFrames);
@@ -876,42 +819,8 @@ export class ClaudeCliProviderAdapter implements CliProviderAdapter {
       // is supplied or liveLaunch is opted into; otherwise keep the
       // empty fixture surface used by contract suites.
       // Preflight already validated cwd and isolation evidence.
-      let cwd = this.options.launchCwd!;
-      const realTransport =
-        this.options.launchProcess === 'default' || !this.options.launchProcess;
-      if (realTransport) {
-        // Preventive confinement: stage a fresh cwd holding verified
-        // snapshot copies of only the granted reads, so cwd reads
-        // (permitted by dontAsk) cannot reach outside the grant.
-        try {
-          const root = this.options.stagingSourceRoot ?? process.cwd();
-          const realRoot = realpathSync(root);
-          stagingDir = mkdtempSync(join(tmpdir(), 'claude-scope-'));
-          const copyChecked = (src: string, dest: string): void => {
-            const info = lstatSync(src);
-            if (info.isSymbolicLink()) { throw new Error('unsafe link in granted source'); }
-            const real = realpathSync(src);
-            if (real !== realRoot && !real.startsWith(realRoot + sep)) { throw new Error('granted source escapes staging root'); }
-            if (info.isDirectory()) {
-              mkdirSync(dest, { recursive: true });
-              for (const entry of readdirSync(src)) { copyChecked(join(src, entry), join(dest, entry)); }
-            } else if (info.isFile()) {
-              mkdirSync(dirname(dest), { recursive: true });
-              copyFileSync(src, dest);
-            } else {
-              throw new Error('unsupported granted source entry');
-            }
-          };
-          for (const read of request.allowedReads) { copyChecked(join(root, read), join(stagingDir, read)); }
-          cwd = stagingDir;
-        } catch (e) {
-          if (stagingDir) { this.removeStaging(stagingDir); stagingDir = undefined; }
-          this.intentStore?.markUncertain(request.invocationId, attempt);
-          this.seenInvocationIds.delete(request.invocationId);
-          throw new Error('Fail-closed: staging confinement failed for the granted reads');
-        }
-      }
-      const launch = realTransport ? defaultLaunchProcess : (this.options.launchProcess as ClaudeLaunchProcess);
+      const cwd = this.options.launchCwd!;
+      const launch = this.options.launchProcess as ClaudeLaunchProcess;
       // Register the handle immediately: start() must not await the
       // child, or cancel() could never kill a live process.
       try {
@@ -919,7 +828,6 @@ export class ClaudeCliProviderAdapter implements CliProviderAdapter {
       } catch (e) {
         // Settle as uncertain (reconcileable) so a rejected launch
         // cannot leave a running record behind and can be retried.
-        if (stagingDir) { this.removeStaging(stagingDir); stagingDir = undefined; }
         this.intentStore?.markUncertain(request.invocationId, attempt);
         this.seenInvocationIds.delete(request.invocationId);
         throw e;
@@ -974,7 +882,6 @@ export class ClaudeCliProviderAdapter implements CliProviderAdapter {
       consumedLines: mapped.consumedLines,
       scopeViolation: localDiag.unexpectedTools > 0,
       ...(handle ? { handle } : {}),
-      ...(stagingDir ? { stagingDir } : {}),
     });
     // Native tool/denial requests enter the ledger (once each),
     // preserving the actual tool and input target.
@@ -1027,9 +934,6 @@ export class ClaudeCliProviderAdapter implements CliProviderAdapter {
     }
     this.requestApproval(approval);
   }
-  private removeStaging(dir: string): void {
-    try { rmSync(dir, { recursive: true, force: true }); } catch { /* cleanup is best-effort; never block settling */ }
-  }
   private queueLifecycle(key: string, fn: () => Promise<void>): Promise<void> {
     const prior = this.lifecycle.get(key) ?? Promise.resolve();
     const run = prior.then(fn, fn);
@@ -1057,7 +961,6 @@ export class ClaudeCliProviderAdapter implements CliProviderAdapter {
     if (state) state.claimed = true;
     if (state?.handle) {
       const result = await state.handle.whenDone;
-      if (state.stagingDir) { this.removeStaging(state.stagingDir); state.stagingDir = undefined; }
       if (internal.status !== 'running') {
         return;
       }
@@ -1203,7 +1106,6 @@ export class ClaudeCliProviderAdapter implements CliProviderAdapter {
     // Verify termination before reporting stopped.
     if (state?.handle) {
       await state.handle.whenDone;
-      if (state.stagingDir) { this.removeStaging(state.stagingDir); state.stagingDir = undefined; }
     }
     if (internal.status !== 'running' || state?.claimed) {
       return;

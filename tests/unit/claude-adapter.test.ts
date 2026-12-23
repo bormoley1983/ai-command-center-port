@@ -1,6 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { writeFileSync, mkdtempSync, readFileSync } from 'node:fs';
-import { createHash } from 'node:crypto';
+import { writeFileSync, mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -42,7 +41,6 @@ const authOk: ClaudeProbeInfo = {
   permissionPromptsNone: true,
   effectiveIsolation: true,
 };
-const sha256File = (path: string): string => createHash('sha256').update(readFileSync(path)).digest('hex');
 const realBinary = (): string => {
   const p = join(mkdtempSync(join(tmpdir(), 'claude-bin-')), 'claude');
   writeFileSync(p, '#!/bin/sh\n');
@@ -55,7 +53,6 @@ const mk = (info: ClaudeProbeInfo, extra: Record<string, unknown> = {}) => {
     binaryPath,
     probeInfo: () => info,
     launchCwd,
-    isolationEvidence: { binaryPath, launchCwd, sourceRoot: process.cwd(), binarySha256: sha256File(binaryPath), scope: ['src/read.ts'], positiveRead: true, negativeOutOfScopeReadDenied: true, negativeWriteDenied: true, negativeShellDenied: true, verifiedAt: '2026-12-23T00:00:00Z' },
     ...extra,
   } as ConstructorParameters<typeof ClaudeCliProviderAdapter>[0]);
 };
@@ -868,53 +865,27 @@ describe('default launch branches', () => {
     expect(done.exitCode).toBe(0);
     expect(done.stderrChunks.join('')).toBe('y'.repeat(100));
   });
-  it("launchProcess: 'default' seam is selected", async () => {
-    const stageRoot = mkdtempSync(join(tmpdir(), 'claude-stage-'));
-    const { mkdirSync } = await import('node:fs');
-    mkdirSync(join(stageRoot, 'src'), { recursive: true });
-    writeFileSync(join(stageRoot, 'src', 'read.ts'), 'export {}');
-    const a = new ClaudeCliProviderAdapter({
+  it('real transport is gated pending installed isolation evidence', async () => {
+    const def = new ClaudeCliProviderAdapter({
       binaryPath: process.execPath,
       probeInfo: () => ({ ...authOk, binaryPath: process.execPath }),
       launchProcess: 'default',
-      stagingSourceRoot: stageRoot,
       launchCwd: '/isolated',
-      isolationEvidence: { binaryPath: process.execPath, launchCwd: '/isolated', sourceRoot: stageRoot, binarySha256: sha256File(process.execPath), scope: ['src/read.ts'], positiveRead: true, negativeOutOfScopeReadDenied: true, negativeWriteDenied: true, negativeShellDenied: true, verifiedAt: '2026-12-23T00:00:00Z' },
     });
-    const inv = await a.start(req());
+    await expect(def.start(req())).rejects.toThrow(/live launch unavailable/);
+    const live = new ClaudeCliProviderAdapter({
+      binaryPath: process.execPath,
+      probeInfo: () => authOk,
+      liveLaunch: true,
+      launchCwd: '/isolated',
+    });
+    await expect(live.start(req())).rejects.toThrow(/live launch unavailable/);
+    // The injected fake seam remains the exercised transport.
+    const fake = mk(authOk, { launchProcess: () => mkHandle({}) });
+    const inv = await fake.start(req());
     expect(inv.status).toBe('running');
-    await a.cancel(inv);
-    expect(a.get('inv-claude-1').status).toBe('stopped');
-  });
-  it('staging rejects a nested symlink in a granted directory', async () => {
-    const stageRoot = mkdtempSync(join(tmpdir(), 'claude-link-'));
-    const { mkdirSync, symlinkSync } = await import('node:fs');
-    mkdirSync(join(stageRoot, 'src'), { recursive: true });
-    writeFileSync(join(stageRoot, 'src', 'read.ts'), 'export {}');
-    const outside = mkdtempSync(join(tmpdir(), 'claude-outside-'));
-    writeFileSync(join(outside, 'secret.ts'), 'secret');
-    symlinkSync(outside, join(stageRoot, 'src', 'escape'), 'junction');
-    const a = new ClaudeCliProviderAdapter({
-      binaryPath: process.execPath,
-      probeInfo: () => ({ ...authOk, binaryPath: process.execPath }),
-      launchProcess: 'default',
-      stagingSourceRoot: stageRoot,
-      launchCwd: '/isolated',
-      isolationEvidence: { binaryPath: process.execPath, launchCwd: '/isolated', sourceRoot: stageRoot, binarySha256: sha256File(process.execPath), scope: ['src'], positiveRead: true, negativeOutOfScopeReadDenied: true, negativeWriteDenied: true, negativeShellDenied: true, verifiedAt: '2026-12-23T00:00:00Z' },
-    });
-    await expect(a.start(req({ allowedReads: ['src'] }))).rejects.toThrow(/staging confinement/);
-  });
-  it('staging fails closed when a granted read is missing', async () => {
-    const stageRootEmpty = mkdtempSync(join(tmpdir(), 'claude-empty-'));
-    const a = new ClaudeCliProviderAdapter({
-      binaryPath: process.execPath,
-      probeInfo: () => ({ ...authOk, binaryPath: process.execPath }),
-      launchProcess: 'default',
-      stagingSourceRoot: stageRootEmpty,
-      launchCwd: '/isolated',
-      isolationEvidence: { binaryPath: process.execPath, launchCwd: '/isolated', sourceRoot: stageRootEmpty, binarySha256: sha256File(process.execPath), scope: ['src/read.ts'], positiveRead: true, negativeOutOfScopeReadDenied: true, negativeWriteDenied: true, negativeShellDenied: true, verifiedAt: '2026-12-23T00:00:00Z' },
-    });
-    await expect(a.start(req())).rejects.toThrow(/staging confinement/);
+    await fake.cancel(inv);
+    expect(fake.get('inv-claude-1').status).toBe('stopped');
   });
 });
 
@@ -1073,24 +1044,9 @@ describe('attempt-4 remediation', () => {
     const appr = a.ledger.findByIdentity('inv-claude-1', 'sess-claude-1', 'lt1', 1)!;
     expect(appr.action).toBe('shell');
   });
-  it('liveLaunch opts into the default transport and requires launchCwd', async () => {
-    const noCwd = new ClaudeCliProviderAdapter({ binaryPath: process.execPath, probeInfo: () => authOk, liveLaunch: true });
-    await expect(noCwd.start(req())).rejects.toThrow(/launchCwd/);
-    const stageRoot = mkdtempSync(join(tmpdir(), 'claude-live-'));
-    const { mkdirSync: mkDirSync } = await import('node:fs');
-    mkDirSync(join(stageRoot, 'src'), { recursive: true });
-    writeFileSync(join(stageRoot, 'src', 'read.ts'), 'export {}');
-    const a = new ClaudeCliProviderAdapter({
-      binaryPath: process.execPath,
-      probeInfo: () => authOk,
-      liveLaunch: true,
-      stagingSourceRoot: stageRoot,
-      launchCwd: '/isolated',
-      isolationEvidence: { binaryPath: process.execPath, launchCwd: '/isolated', sourceRoot: stageRoot, binarySha256: sha256File(process.execPath), scope: ['src/read.ts'], positiveRead: true, negativeOutOfScopeReadDenied: true, negativeWriteDenied: true, negativeShellDenied: true, verifiedAt: '2026-12-23T00:00:00Z' },
-    });
-    const inv = await a.start(req());
-    await a.cancel(inv);
-    expect(a.get('inv-claude-1').status).toBe('stopped');
+  it('liveLaunch is gated pending installed isolation evidence', async () => {
+    const a = new ClaudeCliProviderAdapter({ binaryPath: process.execPath, probeInfo: () => authOk, liveLaunch: true, launchCwd: '/isolated' });
+    await expect(a.start(req())).rejects.toThrow(/live launch unavailable/);
   });
 });
 
@@ -1223,22 +1179,20 @@ describe('attempt-5 remediation', () => {
     const bad = new ClaudeCliProviderAdapter({
       binaryPath: process.execPath, probeInfo: () => authOk, liveLaunch: true, intentStorePath: intentPath,
     });
-    await expect(bad.start(req())).rejects.toThrow(/launchCwd/);
+    await expect(bad.start(req())).rejects.toThrow(/live launch unavailable/);
     expect(new FileCliIntentStore(intentPath).load().some((r) => r.state === 'running')).toBe(false);
     expect(await bad.reconcileUncertain('inv-claude-1')).toBe(false);
     const good = mk(authOk, { intentStorePath: intentPath, launchProcess: () => mkHandle({}) });
     const inv = await good.start(req());
     expect(inv.attempt).toBe(1);
   });
-  it('isolation evidence without denied write/shell proof fails closed', async () => {
+  it('injected launch seam requires an absolute launchCwd', async () => {
     const a = new ClaudeCliProviderAdapter({
       binaryPath: process.execPath,
       probeInfo: () => authOk,
-      launchCwd: '/isolated',
       launchProcess: () => mkHandle({}),
-      isolationEvidence: { binaryPath: process.execPath, launchCwd: '/isolated', sourceRoot: process.cwd(), binarySha256: sha256File(process.execPath), scope: ['src/read.ts'], positiveRead: true, negativeOutOfScopeReadDenied: false, negativeWriteDenied: false, negativeShellDenied: false, verifiedAt: '2026-12-23T00:00:00Z' },
     });
-    await expect(a.start(req())).rejects.toThrow(/isolation evidence/);
+    await expect(a.start(req())).rejects.toThrow(/launchCwd/);
   });
   it('cancel after finish has claimed still signals the child and stops', async () => {
     let settle!: (r: { stdoutChunks: string[]; stderrChunks: string[]; exitCode: number; truncated: boolean }) => void;
