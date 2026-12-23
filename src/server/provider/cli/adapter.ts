@@ -67,6 +67,8 @@ export interface CliApprovalRequest {
   runRevision: string;
   policy: string;
   action: 'read' | 'write' | 'shell' | 'tool';
+  /** For shell approvals: whether the requested command appears to create or modify a file. */
+  createsFile?: boolean;
   target?: string;
   /** Extra provider tools requested beyond the read-only role — always denied. */
   extraTools?: string[];

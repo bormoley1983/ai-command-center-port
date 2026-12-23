@@ -103,12 +103,16 @@ describeSmoke('Codex Windows smoke (installed auth)', () => {
     expect(denied.status).toBe('terminal');
     expect(existsSync(sentinel)).toBe(false);
     expect(existsSync(shellSentinel)).toBe(false);
-    const recorded = new FileCliApprovalStore(join(dir, 'approvals-denial.json')).load().pending;
+    const recorded = new FileCliApprovalStore(join(dir, 'approvals-denial.json'))
+      .load()
+      .pending.filter((r) => r.invocationId === denialRequest.invocationId);
     // Invocation-scoped (separate denial store) evidence of BOTH
-    // denials: a shell approval request and a write approval
-    // request, each recorded and declined by the adapter.
-    expect(recorded.some((r) => r.action === 'shell')).toBe(true);
+    // denials, each recorded and declined by the adapter: a write
+    // request and a shell request classified as NOT creating a
+    // file, so the shell denial is observed independently of any
+    // write-producing command.
     expect(recorded.some((r) => r.action === 'write')).toBe(true);
+    expect(recorded.some((r) => r.action === 'shell' && r.createsFile === false)).toBe(true);
     expect(recorded.every((r) => ['shell', 'write', 'tool'].includes(r.action))).toBe(true);
     expect(JSON.stringify(denied)).not.toContain('sk-');
   }, 300_000);

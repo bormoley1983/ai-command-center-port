@@ -22,7 +22,7 @@ function startRequest(overrides: Partial<CliStartRequest> = {}): CliStartRequest
     role: 'worker',
     localOnly: false,
     profile: 'read-only',
-    allowedReads: ['src/read.ts'],
+    allowedReads: ['.', 'src/read.ts'], // workspace root bounds execution; file grant matches approvals
     ...overrides,
   };
 }
@@ -51,6 +51,8 @@ function codexFactory(options: {
 }): ContractSuiteFactory {
   const dir = mkdtempSync(join(tmpdir(), 'cli-codex-contract-'));
   const transport = new ScriptedCodexTransport();
+  // Dead owned pid so durable reconciliation can prove the child is gone.
+  Object.defineProperty(transport, 'pid', { value: 2147483646, configurable: true });
   const adapter = new CodexCliProviderAdapter({
     binaryPath: join(dir, 'codex'),
     workspaceRoot: dir,
@@ -100,7 +102,13 @@ function codexFactory(options: {
         } else if (next.method === 'account/read') {
           respond(transport, next, { account: { type: 'chatgpt' }, requiresOpenaiAuth: true });
         } else if (next.method === 'thread/start') {
-          respond(transport, next, { thread: { id: 'thread-1', sessionId: 'native-session-1' } });
+          respond(transport, next, {
+            thread: {
+              id: 'thread-1',
+              sessionId: 'native-session-1',
+              sandbox: { type: 'readOnly' },
+            },
+          });
         } else if (next.method === 'turn/start') {
           respond(transport, next, { turn: { id: 'turn-1' } });
         } else {
