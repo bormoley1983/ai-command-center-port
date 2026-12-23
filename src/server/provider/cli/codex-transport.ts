@@ -106,16 +106,102 @@ export class ScriptedCodexTransport implements CodexTransport {
 
 type SpawnFn = typeof spawn;
 
+export interface SpawnStdioOptions {
+  /** `-c key=value` config overrides appended after the listen flag. */
+  configOverrides?: string[];
+  /** Fired when an oversized line is discarded from the frame stream. */
+  onFrameLoss?: () => void;
+}
+
+/**
+ * Read-only enforcement at launch: shell and other out-of-scope
+ * tools are disabled before the model can use them, so enforcement
+ * does not depend on approval prompts for sandbox-permitted
+ * commands. Verified against pinned 0.179.0.
+ */
+export const READ_ONLY_CONFIG_OVERRIDES: string[] = [
+  '-c',
+  'features.shell_tool=false',
+  '-c',
+  'features.browser_use=false',
+  '-c',
+  'features.computer_use=false',
+  '-c',
+  'features.apps=false',
+  '-c',
+  'features.web_search=false',
+];
+
+/**
+ * Kill the whole process tree so stop proof is not just the
+ * direct child: on Windows await taskkill /T (descendants
+ * included) before signalling the parent; elsewhere signal the
+ * detached child's process group.
+ */
+export function terminateChild(
+  child: ChildProcessWithoutNullStreams,
+  spawnFn: SpawnFn,
+  isWindows: boolean,
+): void {
+  if (child.killed) {
+    return;
+  }
+  if (isWindows && child.pid !== undefined) {
+    try {
+      const killer = spawnFn('taskkill', ['/PID', String(child.pid), '/T', '/F'], {
+        windowsHide: true,
+        stdio: 'ignore',
+      });
+      killer.on('error', () => undefined);
+      killer.on('exit', () => {
+        if (!child.killed) {
+          killProcessGroup(child.pid as number, () => child.kill('SIGKILL'));
+        }
+      });
+      // Do not race taskkill: only fall back if it never exits.
+      setTimeout(() => {
+        if (!child.killed) {
+          killProcessGroup(child.pid as number, () => child.kill('SIGKILL'));
+        }
+      }, 5_000).unref();
+    } catch {
+      child.kill('SIGKILL');
+    }
+  } else if (child.pid !== undefined) {
+    killProcessGroup(child.pid, () => child.kill('SIGKILL'));
+  } else {
+    child.kill('SIGKILL');
+  }
+}
+
+/** Signal the detached child's process group, falling back to the direct child. */
+export function killProcessGroup(pid: number, fallback: () => void): void {
+  try {
+    process.kill(-pid, 'SIGKILL');
+  } catch {
+    fallback();
+  }
+}
+
 export function spawnStdioTransport(
   binaryPath: string,
   spawnFn: SpawnFn = spawn,
   maxBufferBytes: number = MAX_STDIN_BUFFER_BYTES,
+  options: SpawnStdioOptions = {},
 ): CodexTransport {
   const child: ChildProcessWithoutNullStreams = spawnFn(
     binaryPath,
-    ['app-server', '--listen', 'stdio://'],
-    { env: isolatedChildEnv() },
+    [
+      'app-server',
+      '--listen',
+      'stdio://',
+      ...(options.configOverrides ?? READ_ONLY_CONFIG_OVERRIDES),
+    ],
+    { env: isolatedChildEnv(), detached: process.platform !== 'win32' },
   );
+  // A failed spawn surfaces as an asynchronous 'error' event;
+  // consume it here so it can never crash the host process.
+  child.on('error', () => undefined);
   let buffer = '';
   let discardingOversized = false;
   const decoder = new StringDecoder('utf8');
@@ -155,6 +241,8 @@ export function spawnStdioTransport(
         for (const handler of frameHandlers) {
           handler(line);
         }
+      } else if (line.length > 0) {
+        options.onFrameLoss?.();
       }
       index = buffer.indexOf('\n');
     }
@@ -163,6 +251,7 @@ export function spawnStdioTransport(
     if (Buffer.byteLength(buffer, 'utf8') > maxBufferBytes) {
       buffer = '';
       discardingOversized = true;
+      options.onFrameLoss?.();
     }
   });
   // 'close' fires only after stdio drains, so exit evidence is
@@ -186,24 +275,7 @@ export function spawnStdioTransport(
       child.stdin.end();
     },
     close(): void {
-      if (child.killed) {
-        return;
-      }
-      // Kill the whole process tree so stop proof is not just the
-      // direct child: on Windows taskkill /T takes descendants;
-      // elsewhere SIGKILL the direct child (spawned without a
-      // shell, so no intermediate shell exists).
-      if (process.platform === 'win32' && child.pid !== undefined) {
-        try {
-          spawn('taskkill', ['/PID', String(child.pid), '/T', '/F'], {
-            windowsHide: true,
-            stdio: 'ignore',
-          }).unref();
-        } catch {
-          // fall through to direct kill
-        }
-      }
-      child.kill('SIGKILL');
+      terminateChild(child, spawnFn, process.platform === 'win32');
     },
   };
 }

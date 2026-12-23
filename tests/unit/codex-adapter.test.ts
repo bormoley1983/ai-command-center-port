@@ -2244,3 +2244,79 @@ describe('attempt-6 remaining branches', () => {
     await expect(pending).rejects.toThrow();
   });
 });
+
+describe('attempt-7 held lifecycle overflow fails the launch', () => {
+  it('marks the launch ambiguous when a lifecycle frame overflows the held queue', async () => {
+    const transport = new ScriptedCodexTransport();
+    const adapter = new CodexCliProviderAdapter({
+      binaryPath: '/fake/codex',
+      workspaceRoot: tmpdir(),
+      transportFactory: (): ScriptedCodexTransport => transport,
+      maxFrameBytes: 1024,
+    });
+    const pending = adapter.start(startRequest());
+    respond(transport, await waitForSent(transport, 'initialize'), {
+      userAgent: `codex ${PINNED_CODEX_VERSION}`,
+    });
+    respond(transport, await waitForSent(transport, 'configRequirements/read'), {
+      requirements: null,
+    });
+    respond(transport, await waitForSent(transport, 'config/read'), {
+      config: { sandbox_mode: 'workspace-write' },
+    });
+    respond(transport, await waitForSent(transport, 'account/read'), {
+      account: { type: 'chatgpt' },
+      requiresOpenaiAuth: true,
+    });
+    respond(transport, await waitForSent(transport, 'thread/start'), {
+      thread: { id: 'thread-1', sandbox: { type: 'readOnly' } },
+    });
+    const turnStart = await waitForSent(transport, 'turn/start');
+    for (let i = 0; i < 257; i++) {
+      transport.deliver({
+        jsonrpc: '2.0',
+        method: 'item/agentMessage/delta',
+        params: { threadId: 'thread-1', turnId: 'turn-1', itemId: `m-${i}`, delta: 'x' },
+      });
+    }
+    transport.deliver({
+      jsonrpc: '2.0',
+      method: 'turn/completed',
+      params: { threadId: 'thread-1', turn: { id: 'turn-1', status: 'completed' } },
+    });
+    respond(transport, turnStart, { turn: { id: 'turn-1' } });
+    await expect(pending).rejects.toThrow(/ambiguous/);
+  });
+});
+
+describe('attempt-7 reconcileUncertain tree probe', () => {
+  const setup = (probe: (pid: number) => Promise<boolean>) => {
+    const dir = mkdtempSync(join(tmpdir(), 'cli-codex-treeprobe-'));
+    const transport = new ScriptedCodexTransport();
+    Object.defineProperty(transport, 'pid', { value: 999_999, configurable: true });
+    const adapter = new CodexCliProviderAdapter({
+      binaryPath: join(dir, 'codex'),
+      workspaceRoot: dir,
+      transportFactory: (): ScriptedCodexTransport => transport,
+      intentStorePath: join(dir, 'intent.json'),
+      approvalStorePath: join(dir, 'approvals.json'),
+      confirmTreeStopped: probe,
+    });
+    return { dir, transport, adapter };
+  };
+  const uncertain = async (adapter: CodexCliProviderAdapter, transport: ScriptedCodexTransport) => {
+    await driveToRunning(adapter, transport, startRequest());
+    transport.deliverExit(1);
+    expect(adapter.get('inv-codex-1').status).toBe('uncertain');
+  };
+  it('keeps the attempt open when the tree probe reports the tree alive', async () => {
+    const { adapter, transport } = setup(async () => false);
+    await uncertain(adapter, transport);
+    await expect(adapter.reconcileUncertain('inv-codex-1')).resolves.toBe(false);
+  });
+  it('reconciles the exact attempt when the tree probe confirms the tree stopped', async () => {
+    const { adapter, transport } = setup(async () => true);
+    await uncertain(adapter, transport);
+    await expect(adapter.reconcileUncertain('inv-codex-1')).resolves.toBe(true);
+  });
+});
