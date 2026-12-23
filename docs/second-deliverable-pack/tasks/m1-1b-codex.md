@@ -185,3 +185,23 @@
   descendant tree in one PowerShell process after re-checking
   the root identity, and all CreationDate comparisons use a
   single ISO (`ToString('o')`) format.
+
+## Attempt 21 — remediation of review aef4d0e78ae44125a1e9004b6ddafed7
+
+- A `node_repl` definition without a launch-valid `command`
+  now fails closed instead of proceeding without the disable
+  override. The wire exposes no post-`thread/start` tool-state
+  read (`config/read` is session-level, `thread/read` carries
+  no config), so prevention rests on the override plus
+  elicitation denial; MCP tool execution is recorded as an
+  **unavailable mode** for the read-only role.
+- Identity-bound termination enumerates the tree first, then
+  kills children before parents, re-checking each PID's
+  `CreationDate` against its enumeration value before
+  `Stop-Process`; success still requires ESRCH on the root.
+- Workspace file reads by the model are an unavailable mode
+  (no enforced read capability exists in the supported
+  configuration); the M1-1b.3 permitted-read acceptance
+  criterion remains open until such a capability is added.
+  The smoke verifies authenticated turn completion and
+  that fixture data is not leaked.

@@ -771,7 +771,13 @@ export class CodexCliProviderAdapter implements CliProviderAdapter {
         cwd: internal.executionRoot ?? this.options.workspaceRoot,
       })) as { config?: { mcp_servers?: Record<string, Record<string, unknown>> } } | undefined;
       const replDef = liveConfig?.config?.mcp_servers?.['node_repl'];
-      if (replDef && typeof replDef['command'] === 'string') {
+      if (replDef && typeof replDef['command'] !== 'string') {
+        // A node_repl definition without a launch-valid
+        // command cannot be disabled reliably; fail closed
+        // instead of proceeding without the override.
+        throw new Error('node_repl definition cannot be disabled safely');
+      }
+      if (replDef) {
         // config/read returns some fields in a read-only
         // representation (e.g. string timeouts); rebuild a
         // launch-valid definition from the typed fields.
