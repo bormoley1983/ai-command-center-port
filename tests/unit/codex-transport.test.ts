@@ -325,6 +325,64 @@ describe('attempt-7 terminateChild platform paths', () => {
     expect(spy).toHaveBeenCalledWith(-31337, 'SIGKILL');
     spy.mockRestore();
   });
+  it('confirms a Windows tree kill only on ESRCH, not on other kill errors', async () => {
+    const { terminateChild } = await import('../../src/server/provider/cli/codex-transport.js');
+    const child = new EventEmitter() as unknown as ChildProcessWithoutNullStreams;
+    (child as unknown as { killed: boolean }).killed = false;
+    (child as unknown as { pid: number }).pid = 424242;
+    (child as unknown as { kill: () => void }).kill = (): void => undefined;
+    const killer = new EventEmitter();
+    const spawnFn = vi.fn().mockReturnValue(killer);
+    const poll = vi.spyOn(process, 'kill').mockImplementation(() => {
+      const err = new Error('permission denied') as NodeJS.ErrnoException;
+      err.code = 'EPERM';
+      throw err;
+    });
+    const pending = terminateChild(child, spawnFn as unknown as never, true);
+    killer.emit('exit', 0);
+    await expect(pending).resolves.toBe(false);
+    poll.mockRestore();
+  });
+  it('binds the Windows kill to the snapshotted root creation date', async () => {
+    const { terminateChild } = await import('../../src/server/provider/cli/codex-transport.js');
+    const child = new EventEmitter() as unknown as ChildProcessWithoutNullStreams;
+    (child as unknown as { killed: boolean }).killed = false;
+    (child as unknown as { pid: number }).pid = 5150;
+    (child as unknown as { kill: () => void }).kill = (): void => undefined;
+    const probe = new EventEmitter();
+    const probeStdout = new EventEmitter();
+    (probe as unknown as { stdout: unknown }).stdout = probeStdout;
+    const killer = new EventEmitter();
+    const spawnFn = vi.fn().mockReturnValueOnce(probe).mockReturnValueOnce(killer);
+    const poll = vi.spyOn(process, 'kill').mockImplementation(() => {
+      const err = new Error('no such process') as NodeJS.ErrnoException;
+      err.code = 'ESRCH';
+      throw err;
+    });
+    const pending = terminateChild(child, spawnFn as unknown as never, true, '2026-01-01');
+    probeStdout.emit('data', Buffer.from('2026-01-01\r\n'));
+    probe.emit('exit', 0);
+    killer.emit('exit', 0);
+    await expect(pending).resolves.toBe(true);
+    expect(spawnFn).toHaveBeenCalledTimes(2);
+    poll.mockRestore();
+  });
+  it('refuses taskkill when the creation date does not match', async () => {
+    const { terminateChild } = await import('../../src/server/provider/cli/codex-transport.js');
+    const child = new EventEmitter() as unknown as ChildProcessWithoutNullStreams;
+    (child as unknown as { killed: boolean }).killed = false;
+    (child as unknown as { pid: number }).pid = 5151;
+    (child as unknown as { kill: () => void }).kill = (): void => undefined;
+    const probe = new EventEmitter();
+    const probeStdout = new EventEmitter();
+    (probe as unknown as { stdout: unknown }).stdout = probeStdout;
+    const spawnFn = vi.fn().mockReturnValue(probe);
+    const pending = terminateChild(child, spawnFn as unknown as never, true, '2026-01-01');
+    probeStdout.emit('data', Buffer.from('2026-02-02\r\n'));
+    probe.emit('exit', 0);
+    await expect(pending).resolves.toBe(false);
+    expect(spawnFn).toHaveBeenCalledTimes(1);
+  });
   it('is a no-op when the child is already killed', async () => {
     const { terminateChild } = await import('../../src/server/provider/cli/codex-transport.js');
     const child = new EventEmitter() as unknown as ChildProcessWithoutNullStreams;

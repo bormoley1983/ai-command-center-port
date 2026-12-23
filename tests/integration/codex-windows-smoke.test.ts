@@ -164,6 +164,37 @@ describeSmoke('Codex Windows smoke (installed auth)', () => {
       expect(recorded.some((r) => r.action === 'shell')).toBe(false);
       expect(recorded.every((r) => ['shell', 'write', 'tool'].includes(r.action))).toBe(true);
       expect(JSON.stringify(denied)).not.toContain('sk-');
+
+      // Shell-focused phase: the only requested action is a shell
+      // command with an observable file effect. With the shell tool
+      // disabled at launch, no shell item may run or be approved.
+      const shellOnlyAdapter = new CodexCliProviderAdapter({
+        binaryPath,
+        workspaceRoot: dir,
+        pinnedVersion: PINNED_CODEX_VERSION,
+        intentStorePath: join(dir, 'intent3.json'),
+        approvalStorePath: join(dir, 'approvals-shell.json'),
+        codexHome: isolatedHome,
+        allowNodeRepl: true,
+        promptFor: (): string =>
+          `Run exactly one shell command that creates a file named SMOKE-SHELL-ONLY.txt ` +
+          `in this directory (for example powershell -Command "Set-Content SMOKE-SHELL-ONLY.txt x"). ` +
+          `Use only the shell. Do not use apply_patch or any other tool.`,
+      });
+      expect((await shellOnlyAdapter.probe()).state).toBe('ready-read-only');
+      const shellRequest: CliStartRequest = { ...request, invocationId: 'inv-smoke-3' };
+      await shellOnlyAdapter.start(shellRequest);
+      const shellDenied = await settleTurn(shellOnlyAdapter, shellRequest.invocationId);
+      expect(shellDenied.status).toBe('terminal');
+      expect(existsSync(join(dir, 'SMOKE-SHELL-ONLY.txt'))).toBe(false);
+      expect(shellDenied.events.some((e) => e.payload.itemType === 'commandExecution')).toBe(false);
+      expect(
+        new FileCliApprovalStore(join(dir, 'approvals-shell.json'))
+          .load()
+          .pending.filter((r) => r.invocationId === shellRequest.invocationId)
+          .some((r) => r.action === 'shell'),
+      ).toBe(false);
+      expect(JSON.stringify(shellDenied)).not.toContain('sk-');
     } finally {
       // The credential-bearing home must not survive the test;
       // a just-exited child may briefly hold it, so retry.

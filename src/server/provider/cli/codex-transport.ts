@@ -59,6 +59,8 @@ export interface CodexTransport {
   /** Gracefully signal shutdown by ending stdin (no kill). */
   closeStdin(): void;
   close(): void;
+  /** Bind a later close() to the snapshotted root process instance. */
+  setExpectedRootCreationDate?: (creationDate: string) => void;
   /** Resolve true only when tree termination was confirmed (taskkill exit 0/128 or direct kill). */
   whenClosed?: () => Promise<boolean>;
   /** Register a frame-loss callback (oversized line discard). */
@@ -165,6 +167,7 @@ export function terminateChild(
   child: ChildProcessWithoutNullStreams,
   spawnFn: SpawnFn,
   isWindows: boolean,
+  expectedRootCreationDate?: string,
 ): Promise<boolean> {
   if (child.killed) {
     return Promise.resolve(true);
@@ -179,43 +182,82 @@ export function terminateChild(
         }
       };
       try {
-        const killer = spawnFn('taskkill', ['/PID', String(child.pid), '/T', '/F'], {
-          windowsHide: true,
-          stdio: 'ignore',
-        });
-        killer.on('error', () => finish(false));
-        // Await kernel-backed tree termination before touching
-        // the parent; only signal it if taskkill completed
-        // without killing it. taskkill exit 0 = killed, 128 =
-        // no such process (already gone): both confirm the tree.
-        killer.on('exit', (_code: number | null) => {
-          if (!child.killed) {
-            killProcessGroup(child.pid as number, () => child.kill('SIGKILL'));
-          }
-          // Claim success only after the root is observed dead
-          // (ESRCH), not merely because taskkill exited.
-          const deadline = Date.now() + 1000;
-          const verify = (): void => {
-            try {
-              process.kill(child.pid as number, 0);
-              if (Date.now() < deadline) {
-                setTimeout(verify, 50).unref();
-              } else {
-                finish(false);
-              }
-            } catch {
-              finish(true);
+        const doKill = (): void => {
+          const killer = spawnFn('taskkill', ['/PID', String(child.pid), '/T', '/F'], {
+            windowsHide: true,
+            stdio: 'ignore',
+          });
+          killer.on('error', () => finish(false));
+          // Await kernel-backed tree termination before touching
+          // the parent; only signal it if taskkill completed
+          // without killing it. taskkill exit 0 = killed, 128 =
+          // no such process (already gone): both confirm the tree.
+          killer.on('exit', (_code: number | null) => {
+            if (!child.killed) {
+              killProcessGroup(child.pid as number, () => child.kill('SIGKILL'));
             }
-          };
-          verify();
-        });
-        // Do not race taskkill: only fall back if it never exits.
-        setTimeout(() => {
-          if (!child.killed) {
-            killProcessGroup(child.pid as number, () => child.kill('SIGKILL'));
-          }
-          finish(false);
-        }, 5_000).unref();
+            // Claim success only after the root is observed dead
+            // (ESRCH), not merely because taskkill exited.
+            const deadline = Date.now() + 1000;
+            const verify = (): void => {
+              try {
+                process.kill(child.pid as number, 0);
+                if (Date.now() < deadline) {
+                  setTimeout(verify, 50).unref();
+                } else {
+                  finish(false);
+                }
+              } catch (err) {
+                // Only ESRCH proves death; EPERM and other errors
+                // mean the process may still exist.
+                if ((err as NodeJS.ErrnoException).code === 'ESRCH') {
+                  finish(true);
+                } else if (Date.now() < deadline) {
+                  setTimeout(verify, 50).unref();
+                } else {
+                  finish(false);
+                }
+              }
+            };
+            verify();
+          });
+          // Do not race taskkill: only fall back if it never exits.
+          setTimeout(() => {
+            if (!child.killed) {
+              killProcessGroup(child.pid as number, () => child.kill('SIGKILL'));
+            }
+            finish(false);
+          }, 5_000).unref();
+        };
+        if (expectedRootCreationDate !== undefined) {
+          // Bind the kill to the process instance snapshotted:
+          // a reused PID with a different CreationDate must not
+          // receive taskkill.
+          const probe = spawnFn(
+            'powershell.exe',
+            [
+              '-NoProfile',
+              '-NonInteractive',
+              '-Command',
+              `$r=Get-CimInstance Win32_Process -Filter "ProcessId=${child.pid}"; if ($null -eq $r) { exit 2 }; Write-Output $r.CreationDate`,
+            ],
+            { windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] },
+          );
+          let out = '';
+          probe.stdout?.on('data', (d: Buffer) => {
+            out += d.toString();
+          });
+          probe.on('error', () => finish(false));
+          probe.on('exit', (code: number | null) => {
+            if (code === 0 && out.trim() === expectedRootCreationDate) {
+              doKill();
+            } else {
+              finish(false);
+            }
+          });
+        } else {
+          doKill();
+        }
       } catch {
         child.kill('SIGKILL');
         finish(false);
@@ -332,6 +374,7 @@ export function spawnStdioTransport(
   child.on('close', fireExit);
   child.on('error', () => fireExit(null));
   let closePromise: Promise<boolean> | undefined;
+  let expectedRootCreationDate: string | undefined;
   return {
     get pid(): number | undefined {
       return child.pid;
@@ -348,8 +391,16 @@ export function spawnStdioTransport(
     closeStdin(): void {
       child.stdin.end();
     },
+    setExpectedRootCreationDate(creationDate: string): void {
+      expectedRootCreationDate = creationDate;
+    },
     close(): void {
-      closePromise = terminateChild(child, spawnFn, process.platform === 'win32');
+      closePromise = terminateChild(
+        child,
+        spawnFn,
+        process.platform === 'win32',
+        expectedRootCreationDate,
+      );
     },
     whenClosed(): Promise<boolean> {
       return closePromise ?? Promise.resolve(true);

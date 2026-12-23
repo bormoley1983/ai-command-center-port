@@ -85,3 +85,25 @@
 - The smoke binds the denial to the exact native identity
   (`native-<attempt>-<itemId>` plus matching approval attempt), not
   a suffix.
+
+## Attempt 15 — remediation of review 11bc734d
+
+- Termination is now bound to the snapshotted process instance:
+  `terminateChild` (Windows) first queries the root's CreationDate and
+  refuses `taskkill` unless it matches the snapshotted value, and
+  success is claimed only on an ESRCH poll (EPERM/other errors keep
+  the outcome uncertain). The adapter passes the snapshotted date via
+  `setExpectedRootCreationDate` and still verifies every recorded
+  tree PID before recording `stopped`.
+- The smoke adds a shell-only phase: the only requested action is a
+  shell command with an observable file effect, asserting no
+  `commandExecution` item, no recorded shell approval, and no
+  created file.
+- node_repl boundary, recorded honestly as a supported-mode limit:
+  the pinned 0.179.0 turn policy carries no readable-root field, so
+  no wire-level sandbox can confine what the JS tool reads. The role
+  therefore stays unavailable without the explicit `allowNodeRepl`
+  host opt-in, its grant shape is confined to the execution root,
+  and the post-completion path audit marks out-of-grant reads
+  ambiguous. Preventive confinement of node_repl reads is an
+  unsupported mode for this pin.
