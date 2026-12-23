@@ -281,6 +281,45 @@ export class CliApprovalLedger {
     return changed;
   }
 
+  /**
+   * Atomically replace any pending record for this identity with the
+   * denial record: invalidation and insertion share one durable
+   * transaction (or one in-memory pass), so no decision can observe
+   * the gap and a failure cannot leave no durable denial.
+   */
+  recordDenial(input: Omit<CliApprovalRequest, 'hostKey'>): CliApprovalRequest {
+    const approval: Omit<CliApprovalRequest, 'hostKey'> = {
+      ...structuredClone(input),
+      attempt: input.attempt ?? 1,
+    };
+    const hostKey = approvalHostKey(approval);
+    const matches = (r: CliApprovalRequest): boolean =>
+      r.invocationId === approval.invocationId &&
+      r.sessionId === approval.sessionId &&
+      r.nativeCorrelation === approval.nativeCorrelation &&
+      (r.attempt ?? 1) === (approval.attempt ?? 1);
+    if (this.store) {
+      const { result, snapshot } = this.store.withTransaction((snap) => {
+        const kept = snap.pending.filter((r) => !matches(r));
+        const existing = kept.find((r) => r.hostKey === hostKey);
+        if (existing || snap.decided.some((d) => d.hostKey === hostKey)) {
+          snap.pending = kept;
+          return [existing ?? { ...structuredClone(approval), hostKey }, true] as const;
+        }
+        const full: CliApprovalRequest = { ...structuredClone(approval), hostKey };
+        kept.push(structuredClone(full));
+        snap.pending = kept;
+        return [full, true] as const;
+      });
+      this.publish(snapshot);
+      return Object.freeze(structuredClone(result));
+    }
+    for (const [key, r] of [...this.pending.entries()]) {
+      if (matches(r)) { this.pending.delete(key); }
+    }
+    return this.record(approval);
+  }
+
   has(hostKey: string): boolean {
     if (this.store) {
       const snap = this.store.load();

@@ -94,3 +94,32 @@
 - Verification: 76 claude-adapter tests; 215 across the three CLI suites;
   claude.ts coverage 95.2% lines / 90.23% branches. Installed-auth
   Windows smoke remains unavailable (no `claude` binary on host).
+
+## Attempt-6 remediation (review bb568443)
+
+- Finding 0 (preventive boundary): live launches now require an
+  `isolationEvidence` record binding the exact `binaryPath` and
+  `launchCwd`, validated in preflight before any durable intent
+  mutation. The probe Boolean alone never enables a live launch; the
+  default probe reports `effectiveIsolation: false`, so the live
+  capability remains unavailable until installed positive/negative
+  read evidence exists. M1-1c.3 installed-auth Windows smoke remains
+  recorded as unavailable (no Claude installation on this host).
+- Finding 1 (transition ownership): `settleFinish` claims the
+  transition and performs all event/evidence/ledger mutation inside
+  the lifecycle queue; `cancel()` only kills when running and
+  unclaimed and records `cancelRequested` so a finish awaiting
+  `whenDone` settles as `stopped` exactly once. Parallel finishes
+  and finish/cancel races emit one terminal/interrupted event.
+- Finding 2 (preflight ordering): the absolute-`launchCwd` /
+  isolation-evidence check moved before grant validation and intent
+  recording. New durable-store test proves a rejected preflight
+  leaves no running intent, `reconcileUncertain` returns false, and
+  a corrected start succeeds at attempt 1.
+- Finding 3 (atomic denial): new `CliApprovalLedger.recordDenial`
+  invalidates the prior pending entry and inserts the denial record
+  in a single store transaction; `recordNativeApproval` uses it for
+  `permissionDenied`. Covered with the real `FileCliApprovalStore`.
+- Verification: 78 claude-adapter tests; 217 across the three CLI
+  suites; `claude.ts` 95.94% lines / 90.59% branches; `tsc --noEmit`
+  shows only the pre-existing `tests/ui/baseline.browser.ts` errors.

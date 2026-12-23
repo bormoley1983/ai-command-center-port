@@ -20,6 +20,7 @@ import {
 import type { CliStartRequest } from '../../src/server/provider/cli/adapter.js';
 import { runCliProviderContractSuite } from '../support/cli-provider-contract-suite.js';
 import { FileCliIntentStore } from '../../src/server/provider/cli/intent-store.js';
+import { FileCliApprovalStore } from '../../src/server/provider/cli/approval-store.js';
 import { providerStatusView, selectProvider } from '../../src/server/provider/cli/selection.js';
 
 const req = (over: Partial<CliStartRequest> = {}): CliStartRequest => ({
@@ -45,13 +46,17 @@ const realBinary = (): string => {
   writeFileSync(p, '#!/bin/sh\n');
   return p;
 };
-const mk = (info: ClaudeProbeInfo, extra: Record<string, unknown> = {}) =>
-  new ClaudeCliProviderAdapter({
-    binaryPath: realBinary(),
+const mk = (info: ClaudeProbeInfo, extra: Record<string, unknown> = {}) => {
+  const binaryPath = realBinary();
+  const launchCwd = (extra.launchCwd as string | undefined) ?? '/isolated';
+  return new ClaudeCliProviderAdapter({
+    binaryPath,
     probeInfo: () => info,
-    launchCwd: '/isolated',
+    launchCwd,
+    isolationEvidence: { binaryPath, launchCwd },
     ...extra,
   } as ConstructorParameters<typeof ClaudeCliProviderAdapter>[0]);
+};
 const INIT =
   '{"type":"system","subtype":"init","session_id":"s9","tools":["Read","Grep","Glob"],"plugins":[]}';
 const RESULT_OK =
@@ -867,6 +872,7 @@ describe('default launch branches', () => {
       probeInfo: () => ({ ...authOk, binaryPath: process.execPath }),
       launchProcess: 'default',
       launchCwd: '/isolated',
+      isolationEvidence: { binaryPath: process.execPath, launchCwd: '/isolated' },
     });
     const inv = await a.start(req());
     expect(inv.status).toBe('running');
@@ -1038,6 +1044,7 @@ describe('attempt-4 remediation', () => {
       probeInfo: () => authOk,
       liveLaunch: true,
       launchCwd: '/isolated',
+      isolationEvidence: { binaryPath: process.execPath, launchCwd: '/isolated' },
     });
     const inv = await a.start(req());
     await a.cancel(inv);
@@ -1167,6 +1174,36 @@ describe('attempt-5 remediation', () => {
     const inv = await a.start(req());
     expect(inv.status).toBe('running');
     expect(inv.attempt).toBe(2);
+  });
+  it('live preflight with durable store leaves no running intent', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'claude-a6-pre-'));
+    const intentPath = join(dir, 'intent.json');
+    const bad = new ClaudeCliProviderAdapter({
+      binaryPath: process.execPath, probeInfo: () => authOk, liveLaunch: true, intentStorePath: intentPath,
+    });
+    await expect(bad.start(req())).rejects.toThrow(/launchCwd/);
+    expect(new FileCliIntentStore(intentPath).load().some((r) => r.status === 'running')).toBe(false);
+    expect(await bad.reconcileUncertain('inv-claude-1')).toBe(false);
+    const good = mk(authOk, { intentStorePath: intentPath, launchProcess: () => mkHandle({}) });
+    const inv = await good.start(req());
+    expect(inv.attempt).toBe(1);
+  });
+  it('durable native denial atomically replaces the eligible entry', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'claude-a6-deny-'));
+    const a = mk(authOk, {
+      approvalStorePath: join(dir, 'approvals.json'),
+      scriptedFrames: [
+        '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t1","name":"Read","input":{"file_path":"src/read.ts"}}]}}\n{"type":"system","subtype":"permission_denied","tool_use_id":"t1","tool_name":"Read"}',
+      ],
+    });
+    const inv = await a.start(req());
+    const snap = new FileCliApprovalStore(join(dir, 'approvals.json')).load();
+    expect(snap.pending).toHaveLength(1);
+    expect(snap.pending[0]).toMatchObject({ nativeCorrelation: 't1', extraTools: ['Read'] });
+    const appr = a.ledger.findByIdentity('inv-claude-1', 'sess-claude-1', 't1', 1)!;
+    expect(
+      await a.respondDecision(appr.hostKey, { invocation: inv, currentRunRevision: 'rev-1', currentPolicy: 'p' }),
+    ).toEqual({ kind: 'denied-out-of-scope' });
   });
   it('grant with traversal or absolute path fails closed before intent', async () => {
     const a = mk(authOk, { intentStorePath: join(mkdtempSync(join(tmpdir(), 'claude-a5b-')), 'intent.json') });

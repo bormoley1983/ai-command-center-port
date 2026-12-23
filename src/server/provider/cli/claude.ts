@@ -105,6 +105,12 @@ export interface ClaudeCliOptions {
   liveLaunch?: boolean;
   /** Only resume this exact session id; otherwise launch a fresh native session. */
   resumeSessionId?: string;
+  /**
+   * Installed evidence binding isolation to this exact binary and launch
+   * cwd. Without it a live launch fails closed: the capability stays
+   * unavailable until installed positive/negative read evidence exists.
+   */
+  isolationEvidence?: { binaryPath: string; launchCwd: string };
 }
 
 /** Path-scoped allow rules, one per allowed read and read tool. */
@@ -549,6 +555,7 @@ interface InternalState {
   handle?: ClaudeLaunchHandle;
   /** Exactly one of finish/cancel may claim the terminal transition. */
   claimed?: boolean;
+  cancelRequested?: boolean;
   /** Collected live evidence: null/truncated exit cannot prove completion. */
   handleBadEvidence?: boolean;
   handleExitCode?: number | null;
@@ -767,6 +774,19 @@ export class ClaudeCliProviderAdapter implements CliProviderAdapter {
         );
       }
     }
+    // Live preflight before any durable intent mutation: an absolute
+    // confinement cwd plus isolation evidence bound to this exact
+    // binary and cwd. The probe Boolean alone never enables a launch.
+    if (this.options.launchProcess || this.options.liveLaunch) {
+      const cwd = this.options.launchCwd;
+      if (!cwd || !/^([A-Za-z]:[\\/]|\\)|\//.test(cwd)) {
+        throw new Error('Fail-closed: live launch requires an absolute launchCwd confinement');
+      }
+      const ev = this.options.isolationEvidence;
+      if (!ev || ev.binaryPath !== this.options.binaryPath || ev.launchCwd !== cwd) {
+        throw new Error('Fail-closed: live launch requires isolation evidence bound to this binary and launchCwd');
+      }
+    }
     // Validate the grant and launch argv before any durable intent
     // mutation, so a rejected launch cannot strand a running record.
     if (
@@ -801,11 +821,8 @@ export class ClaudeCliProviderAdapter implements CliProviderAdapter {
       // Default live path: launch the real binary when a launch seam
       // is supplied or liveLaunch is opted into; otherwise keep the
       // empty fixture surface used by contract suites.
-      // an absolute confinement cwd (dontAsk still reads the cwd).
-      const cwd = this.options.launchCwd;
-      if (!cwd || !/^([A-Za-z]:[\\/]|\\\\)|\//.test(cwd)) {
-        throw new Error('Fail-closed: live launch requires an absolute launchCwd confinement');
-      }
+      // Preflight already validated cwd and isolation evidence.
+      const cwd = this.options.launchCwd!;
       const launch =
         this.options.launchProcess === 'default' || !this.options.launchProcess
           ? defaultLaunchProcess
@@ -916,7 +933,10 @@ export class ClaudeCliProviderAdapter implements CliProviderAdapter {
   ): void {
     const approval = claudeApprovalFromEvent(event, request, sessionId, attempt);
     if (event.payload.permissionDenied === true) {
-      this.ledger.invalidateByIdentity(approval.invocationId, approval.sessionId, approval.nativeCorrelation, attempt);
+      // One atomic replacement: the prior eligible entry and the
+      // denial record cannot be observed separately.
+      this.ledger.recordDenial(approval);
+      return;
     }
     this.requestApproval(approval);
   }
@@ -927,13 +947,47 @@ export class ClaudeCliProviderAdapter implements CliProviderAdapter {
     return run;
   }
   async finish(inv: CliInvocation, evidence: CliFinishEvidence): Promise<void> {
-    // Collect live evidence outside the serialized transition so a
-    // pending child never blocks cancel from signalling it.
+    return this.queueLifecycle(`${inv.request.invocationId}#${inv.attempt ?? 1}`, () =>
+      this.settleFinish(inv, evidence),
+    );
+  }
+  private async settleFinish(inv: CliInvocation, evidence: CliFinishEvidence): Promise<void> {
     const internal = this.internal(inv);
+    if (internal.status !== 'running') {
+      return;
+    }
     const key = `${internal.request.invocationId}#${internal.attempt}`;
     let state = this.internalState.get(key);
+    if (state?.claimed) {
+      return;
+    }
+    // Claim before awaiting the child so a queued cancel cannot
+    // claim the transition while evidence is collected. All event,
+    // ledger and evidence mutation happens here, inside the queue.
+    if (state) state.claimed = true;
     if (state?.handle) {
       const result = await state.handle.whenDone;
+      if (internal.status !== 'running') {
+        return;
+      }
+      if (this.internalState.get(key)?.cancelRequested) {
+        // Cancel signalled while finish was collecting evidence: the
+        // stop wins, exactly once, instead of an evidence outcome.
+        if (this.intentStore && !this.intentStore.markStopped(internal.request.invocationId, internal.attempt)) { return; }
+        internal.status = 'stopped';
+        internal.cancelled = true;
+        internal.events.push({
+          hostSeq: (this.hostSeqCounts.get(internal.request.invocationId) ?? 0) + 1,
+          attempt: internal.attempt,
+          invocationId: internal.request.invocationId,
+          sessionId: internal.request.sessionId,
+          nativeId: `native-${internal.attempt}-cancel`,
+          kind: 'interrupted',
+          payload: { reason: 'cancelled' },
+        });
+        this.hostSeqCounts.set(internal.request.invocationId, internal.events.at(-1)!.hostSeq);
+        return;
+      }
       const localDiag = this.localDiag();
       if (result.truncated) { localDiag.oversized += 1; }
       const lines = feedClaudeChunks(result.stdoutChunks, result.stderrChunks, localDiag);
@@ -948,47 +1002,23 @@ export class ClaudeCliProviderAdapter implements CliProviderAdapter {
         this.hostSeqCounts.set(internal.request.invocationId, internal.events.at(-1)!.hostSeq);
       }
       internal.bufferedOutput = redactFrameStream(lines);
-      state = { ...state, pendingTerminal: mapped.pendingTerminal, initSessionId: mapped.initSessionId, consumedLines: mapped.consumedLines, scopeViolation: localDiag.unexpectedTools > 0 };
-      this.internalState.set(`${internal.request.invocationId}#${internal.attempt}`, state);
-      // Live decision-requests enter the ledger exactly like scripted ones.
+      state = { ...this.internalState.get(key)!, pendingTerminal: mapped.pendingTerminal, initSessionId: mapped.initSessionId, consumedLines: mapped.consumedLines, scopeViolation: localDiag.unexpectedTools > 0, claimed: true };
+      this.internalState.set(key, state);
       for (const event of mapped.events) {
         if (event.kind !== 'decision-request') {continue;}
         try {
           this.recordNativeApproval(event, internal.request, mapped.sessionId, internal.attempt);
         } catch { /* duplicate native delivery already recorded */ }
       }
-      this.internalState.set(key, {
-        ...this.internalState.get(key)!,
-        handleBadEvidence: result.exitCode === null || result.truncated,
-        handleExitCode: result.exitCode,
-      });
-    }
-    return this.queueLifecycle(key, () => this.settleFinish(inv, evidence));
-  }
-  private async settleFinish(inv: CliInvocation, evidence: CliFinishEvidence): Promise<void> {
-    const internal = this.internal(inv);
-    if (internal.status !== 'running') {
-      return;
-    }
-    const key = `${internal.request.invocationId}#${internal.attempt}`;
-    const state = this.internalState.get(key);
-    if (state?.claimed) {
-      return;
-    }
-    if (state?.handle && state.handleBadEvidence) {
-      // Truncated or unobserved process evidence cannot prove completion.
-      state.claimed = true;
-      if (this.intentStore && !this.intentStore.markUncertain(internal.request.invocationId, internal.attempt)) {return;}
-      internal.status = 'uncertain';
-      return;
-    }
-    if (state?.handle && !state.pendingTerminal) {
-      state.claimed = true;
-      if (this.intentStore && !this.intentStore.markUncertain(internal.request.invocationId, internal.attempt)) {return;}
-      internal.status = 'uncertain';
-      return;
+      state.handleBadEvidence = result.exitCode === null || result.truncated;
+      state.handleExitCode = result.exitCode;
     }
     let exitCode = state?.handle ? (state.handleExitCode ?? evidence.exitCode) : evidence.exitCode;
+    if (state?.handle && (state.handleBadEvidence || !state.pendingTerminal)) {
+      if (this.intentStore && !this.intentStore.markUncertain(internal.request.invocationId, internal.attempt)) {return;}
+      internal.status = 'uncertain';
+      return;
+    }
     let processAlive = state?.handle ? false : evidence.processAlive;
     let outcome: 'completed' | 'failed' | 'uncertain';
     if (state?.pendingTerminal) {
@@ -1023,7 +1053,6 @@ export class ClaudeCliProviderAdapter implements CliProviderAdapter {
       outcome = classifyFinish(evidence);
     }
     if (outcome === 'uncertain') {
-      if (state) {state.claimed = true;}
       if (
         this.intentStore &&
         !this.intentStore.markUncertain(internal.request.invocationId, internal.attempt)
@@ -1033,7 +1062,6 @@ export class ClaudeCliProviderAdapter implements CliProviderAdapter {
       internal.status = 'uncertain';
       return;
     }
-    if (state) {state.claimed = true;}
     if (
       this.intentStore &&
       !this.intentStore.markTerminal(internal.request.invocationId, internal.attempt)
@@ -1063,7 +1091,11 @@ export class ClaudeCliProviderAdapter implements CliProviderAdapter {
     // awaiting whenDone cannot starve cancellation.
     const internal = this.internal(inv);
     const key = `${internal.request.invocationId}#${internal.attempt}`;
-    this.internalState.get(key)?.handle?.kill();
+    const st = this.internalState.get(key);
+    if (internal.status === 'running' && !st?.claimed) {
+      if (st) st.cancelRequested = true;
+      st?.handle?.kill();
+    }
     return this.queueLifecycle(key, () => this.cancelLocked(inv));
   }
   private async cancelLocked(inv: CliInvocation): Promise<void> {
