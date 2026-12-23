@@ -20,7 +20,7 @@
 
 import { createHash } from 'node:crypto';
 import { readFileSync, statSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { resolve, sep } from 'node:path';
 import {
   CliApprovalLedger,
   assertLaunchable,
@@ -84,6 +84,7 @@ interface InternalInvocation extends CliInvocation {
   agentMessageDrafts: Map<string, string>;
   exitWaiters: Array<(code: number | null) => void>;
   pid?: number;
+  launchValidated?: boolean;
   cancelling?: boolean;
   bufferedTruncated?: boolean;
 }
@@ -235,12 +236,13 @@ export class CodexCliProviderAdapter implements CliProviderAdapter {
       // sandbox cannot be confirmed, so fail closed.
       return 'Codex config/read did not report an effective sandbox mode; read-only role cannot be confirmed';
     }
-    // Only danger-full-access defeats the per-turn readOnly
-    // sandboxPolicy; a workspace-write default is overridden by
-    // the explicit read-only policy on every thread/turn.
-    // 0.179.0 reports the effective mode as `sandbox_mode`.
-    if (effective === 'danger-full-access') {
-      return 'Effective Codex configuration forces danger-full-access sandbox; read-only role cannot be confirmed';
+    // Positive evidence: the reported mode must be a known mode.
+    // danger-full-access and unrecognized modes fail closed; a
+    // workspace-write default is overridden by the explicit
+    // read-only policy on every thread/turn. 0.179.0 reports the
+    // effective mode as `sandbox_mode`.
+    if (!['read-only', 'workspace-write'].includes(effective)) {
+      return `Effective Codex configuration reports sandbox mode '${effective}'; read-only role cannot be confirmed`;
     }
     return undefined;
   }
@@ -335,9 +337,21 @@ export class CodexCliProviderAdapter implements CliProviderAdapter {
     if (request.allowedReads.length === 0) {
       throw new Error('allowedReads must name at least one permitted read root');
     }
+    const workspace = resolve(this.options.workspaceRoot);
     for (const root of request.allowedReads) {
       if (typeof root !== 'string' || root.length === 0) {
         throw new Error('allowedReads entry must be a non-empty path');
+      }
+      // Execution-boundary containment: the wire API has no per-root
+      // access field, so every permitted read must lie inside the
+      // host-configured workspace root that bounds the turn cwd.
+      const resolved = resolve(workspace, root);
+      if (
+        resolved !== workspace &&
+        !resolved.startsWith(workspace + sep) &&
+        !workspace.startsWith(resolved + sep)
+      ) {
+        throw new Error(`allowedReads entry ${root} is not anchored to the workspace root`);
       }
     }
     if (!this.options.transportFactory && (!this.intentStore || !this.options.approvalStorePath)) {
@@ -378,6 +392,9 @@ export class CodexCliProviderAdapter implements CliProviderAdapter {
       internal.transport = transport;
       if (transport.pid !== undefined) {
         internal.pid = transport.pid;
+        // Durable ownership evidence: a fresh adapter can prove
+        // whether the owned child is still alive before reconciling.
+        this.intentStore?.recordPid(request.invocationId, attempt, transport.pid);
       }
       transport.onFrame((raw) => this.handleFrame(internal, raw));
       transport.onExit((code) => {
@@ -456,8 +473,11 @@ export class CodexCliProviderAdapter implements CliProviderAdapter {
         approvalPolicy: 'on-request',
         permissions: ':read-only',
       })) as { turn?: { id?: unknown } } | undefined;
+      // Only the turn/start response may establish the owned turn
+      // identity; turn/started notifications never seed it.
       if (typeof turnResult?.turn?.id === 'string') {
         internal.turnId = turnResult.turn.id;
+        internal.launchValidated = true;
       }
     } catch (err) {
       // Outcome unknown: mark uncertain, never leave a false running state.
@@ -630,8 +650,11 @@ export class CodexCliProviderAdapter implements CliProviderAdapter {
     const requestThreadId = stringParam(params, 'threadId');
     const requestTurnId = stringParam(params, 'turnId');
     const owned =
-      (requestThreadId === undefined || requestThreadId === internal.threadId) &&
-      (requestTurnId === undefined || requestTurnId === internal.turnId) &&
+      internal.launchValidated === true &&
+      typeof requestThreadId === 'string' &&
+      requestThreadId === internal.threadId &&
+      typeof requestTurnId === 'string' &&
+      requestTurnId === internal.turnId &&
       (!this.intentStore ||
         this.intentStore.isCurrentAttempt(
           internal.request.invocationId,
@@ -734,12 +757,15 @@ export class CodexCliProviderAdapter implements CliProviderAdapter {
       case 'turn/started': {
         const turn = recordParam(params, 'turn');
         const turnId = turn ? stringParam(turn, 'id') : undefined;
-        if (turnId !== undefined && internal.turnId !== undefined && turnId !== internal.turnId) {
+        // Never seed identity from a notification: only the
+        // turn/start response validates thread/turn correlation.
+        if (
+          !internal.launchValidated ||
+          stringParam(params, 'threadId') !== internal.threadId ||
+          (turnId !== undefined && turnId !== internal.turnId)
+        ) {
           this.diagnostics.unknownMethods += 1;
           return;
-        }
-        if (turnId) {
-          internal.turnId = turnId;
         }
         this.pushEvent(internal, 'output', turnId ?? 'turn', {
           itemType: 'turn-started',
@@ -752,14 +778,20 @@ export class CodexCliProviderAdapter implements CliProviderAdapter {
         const delta = typeof params?.delta === 'string' ? params.delta : '';
         // Bounded accumulation, per-item AND aggregate: a flood
         // of deltas across many items cannot grow memory.
-        const current = internal.agentMessageDrafts.get(itemId) ?? '';
-        let aggregate = 0;
-        for (const draft of internal.agentMessageDrafts.values()) {
-          aggregate += draft.length;
+        if (delta.length === 0 || internal.agentMessageDrafts.size >= 64) {
+          return;
         }
-        const room = Math.max(0, Math.min(65_536 - current.length, 262_144 - aggregate));
-        if (room > 0) {
-          internal.agentMessageDrafts.set(itemId, current + delta.slice(0, room));
+        const current = internal.agentMessageDrafts.get(itemId) ?? '';
+        let aggregateBytes = 0;
+        for (const draft of internal.agentMessageDrafts.values()) {
+          aggregateBytes += Buffer.byteLength(draft, 'utf8');
+        }
+        const roomBytes = Math.max(
+          0,
+          Math.min(65_536 - Buffer.byteLength(current, 'utf8'), 262_144 - aggregateBytes),
+        );
+        if (roomBytes > 0) {
+          internal.agentMessageDrafts.set(itemId, current + delta.slice(0, roomBytes));
         }
         return;
       }
@@ -963,17 +995,19 @@ export class CodexCliProviderAdapter implements CliProviderAdapter {
     if (!this.intentStore) {
       return false;
     }
-    // Require observed termination of the owned child before
-    // admitting a retry: a still-live pid keeps the outcome open.
-    const internal = [...this.authoritative.values()].find(
-      (v) => v.request.invocationId === invocationId,
-    );
-    if (internal?.pid !== undefined && internal.exitCode === undefined) {
+    // Durable ownership evidence: use the persisted pid (works
+    // from a fresh adapter), never an in-memory map entry. Only a
+    // definitive ESRCH proves death; EPERM or any other probe
+    // error means termination is unproven, so keep it open.
+    const row = this.intentStore.find(invocationId);
+    if (row?.pid !== undefined && row.state !== 'terminal' && row.state !== 'stopped') {
       try {
-        process.kill(internal.pid, 0);
-        return false;
-      } catch {
-        /* observed dead */
+        process.kill(row.pid, 0);
+        return false; // still alive
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== 'ESRCH') {
+          return false;
+        }
       }
     }
     return this.intentStore.reconcile(invocationId);

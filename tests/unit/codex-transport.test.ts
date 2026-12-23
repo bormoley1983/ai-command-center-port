@@ -93,6 +93,9 @@ describe('spawnStdioTransport bounded buffering', () => {
     transport.onFrame((l) => frames.push(l));
     stdout.emit('data', Buffer.from('x'.repeat(64))); // no newline, over limit
     expect(frames).toEqual([]);
+    // Continuation of the oversized line: discarded through its newline.
+    stdout.emit('data', Buffer.from('{"ok":true}\n'));
+    expect(frames).toEqual([]);
     stdout.emit('data', Buffer.from('{"ok":true}\n'));
     expect(frames).toEqual(['{"ok":true}']);
     transport.close();

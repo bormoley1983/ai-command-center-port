@@ -43,6 +43,8 @@ export interface OperationIntent {
   ownerId?: string;
   /** Set once an uncertain outcome has been reconciled by an operator. */
   reconciled?: boolean;
+  /** Durable owned child pid (managed ownership evidence for reconciliation). */
+  pid?: number;
   createdAt: number;
   updatedAt: number;
 }
@@ -271,6 +273,38 @@ export class FileCliIntentStore {
   }
   markUncertain(invocationId: string, attempt?: number): OperationIntent | undefined {
     return this.transition(invocationId, 'uncertain', attempt);
+  }
+
+  /** Latest stored row for an invocation, if any (read-only lookup). */
+  find(invocationId: string): OperationIntent | undefined {
+    return this.readSnapshot().find((i) => i.invocationId === invocationId);
+  }
+
+  /** Durably record the owned child pid for a running attempt (owner + attempt gated). */
+  recordPid(invocationId: string, attempt: number, pid: number): boolean {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const intents = this.readSnapshot();
+      const idx = intents.findIndex((i) => i.invocationId === invocationId);
+      if (
+        idx === -1 ||
+        intents[idx]!.ownerId !== this.ownerId ||
+        intents[idx]!.attempt !== attempt ||
+        intents[idx]!.state !== 'running'
+      ) {
+        this.db.exec('COMMIT');
+        return false;
+      }
+      intents[idx] = { ...intents[idx]!, pid, updatedAt: Date.now() };
+      this.writeSnapshot(intents);
+      this.db.exec('COMMIT');
+      return true;
+    } catch (err) {
+      if (this.db.isTransaction) {
+        this.db.exec('ROLLBACK');
+      }
+      throw err;
+    }
   }
 
   /** Mark an uncertain intent reconciled so a retry may be attempted. */
