@@ -28,6 +28,7 @@ export const CLI_PROBE_STATES = [
   'incompatible-version',
   'unverified-authentication',
   'authentication-failure',
+  'permission-mode-denied',
   'ready-read-only',
 ] as const;
 export type CliProbeState = (typeof CLI_PROBE_STATES)[number];

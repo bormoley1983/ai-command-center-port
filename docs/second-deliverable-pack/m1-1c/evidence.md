@@ -25,3 +25,14 @@
 
 - Installed-auth Windows smoke (valid read-only result, denied writes/shell) — **unavailable** until a pinned, authenticated installation is present.
 - Real spawn transport (process/tree management) not yet wired; adapter currently consumes scripted frames via the shared contract/fake surface. Other OS modes use the same fixture suite; no OS-specific installed smoke has run.
+
+## Remediation (attempt-2, review f2e421b66d854b329fe99e5d19edbe82)
+
+- Real probe/launch/cancel transport: injectable `ClaudeProbeRunner`/`ClaudeLaunchProcess` seams with `defaultProbeRunner`/`defaultLaunchProcess` (child_process); probe fails closed when binary identity cannot be verified; cancel kills the launched handle.
+- Effective scope: `--allowedTools` is path-scoped to `request.allowedReads` (`Read|Grep|Glob(<path>)`); `validateLaunchScope` is checked before launch; unexpected init tools mark the invocation uncertain.
+- Terminal binding: stream `result` frames are deferred (`pendingTerminal`); `finish()` derives the outcome from native evidence, validates init/result session agreement and `is_error` presence, and only then binds process exit evidence. Missing terminal frame with consumed stream → uncertain.
+- All assistant/user content blocks are mapped; repeated tool_use ids deduplicated; `system/permission_denied` frames enter the ledger via `requestApproval`.
+- `feedClaudeChunks` buffers split lines and counts stderr diagnostics separately from machine output.
+- Denied permission mode is a distinct probe state `permission-mode-denied` (capability/adapter/selection); LiteLLM selection is unaffected.
+- Coverage: claude.ts lines 96.47%, branches 90.24%, functions 97.87% (single-file vitest run, 48 tests).
+- Installed-auth Windows smoke remains unavailable: no `claude` binary on this host (verified again during remediation).

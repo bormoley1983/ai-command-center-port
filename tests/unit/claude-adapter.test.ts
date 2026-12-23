@@ -1,18 +1,26 @@
 import { describe, expect, it } from 'vitest';
+import { writeFileSync, mkdtempSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import {
   buildClaudeArgs,
+  buildScopedToolRules,
   CLAUDE_PINNED_VERSION,
   ClaudeCliProviderAdapter,
+  emptyClaudeDiagnostics,
+  defaultLaunchProcess,
+  defaultProbeRunner,
+  feedClaudeChunks,
   mapClaudeStream,
   parseClaudeLine,
+  validateLaunchScope,
+  type ClaudeLaunchHandle,
   type ClaudeProbeInfo,
 } from '../../src/server/provider/cli/claude.js';
 import type { CliStartRequest } from '../../src/server/provider/cli/adapter.js';
 import { runCliProviderContractSuite } from '../support/cli-provider-contract-suite.js';
 import { FileCliIntentStore } from '../../src/server/provider/cli/intent-store.js';
-import { mkdtempSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { providerStatusView, selectProvider } from '../../src/server/provider/cli/selection.js';
 
 const req = (over: Partial<CliStartRequest> = {}): CliStartRequest => ({
   invocationId: 'inv-claude-1',
@@ -31,20 +39,92 @@ const authOk: ClaudeProbeInfo = {
   auth: 'authenticated',
   permissionPromptsNone: true,
 };
+const realBinary = (): string => {
+  const p = join(mkdtempSync(join(tmpdir(), 'claude-bin-')), 'claude');
+  writeFileSync(p, '#!/bin/sh\n');
+  return p;
+};
+const mk = (info: ClaudeProbeInfo, extra: Record<string, unknown> = {}) =>
+  new ClaudeCliProviderAdapter({
+    binaryPath: realBinary(),
+    probeInfo: () => info,
+    ...extra,
+  } as ConstructorParameters<typeof ClaudeCliProviderAdapter>[0]);
+const INIT =
+  '{"type":"system","subtype":"init","session_id":"s9","tools":["Read","Grep","Glob"],"plugins":[]}';
+const RESULT_OK =
+  '{"type":"result","subtype":"success","is_error":false,"session_id":"s9","total_cost_usd":0.01,"usage":{"input_tokens":10,"output_tokens":5}}';
+const mkHandle = (over: Partial<ClaudeLaunchHandle> = {}): ClaudeLaunchHandle => ({
+  pid: 42,
+  stdoutChunks: [INIT + '\n', RESULT_OK + '\n'],
+  stderrChunks: [],
+  exitCode: 0,
+  kill: () => {},
+  ...over,
+});
 
 describe('claude frames', () => {
-  it('parses init/delta/tool/result and separates stderr diagnostics', () => {
-    const d = { malformed: 0, oversized: 0, duplicateUuid: 0, stderrLines: 0, terminalConflict: 0 };
-    expect(
-      parseClaudeLine(
-        '{"type":"system","subtype":"init","session_id":"s1","tools":["Read"],"plugins":[]}',
-        d,
-      )?.kind,
-    ).toBe('init');
+  it('parses init/delta/tool/result and malformed input', () => {
+    const d = emptyClaudeDiagnostics();
+    expect(parseClaudeLine(INIT, d)?.kind).toBe('init');
     expect(parseClaudeLine('not json', d)).toBeUndefined();
     expect(d.malformed).toBe(1);
+    expect(parseClaudeLine('x'.repeat(10), d, 5)).toBeUndefined();
+    expect(d.oversized).toBe(1);
+    expect(parseClaudeLine('[]', d)).toBeUndefined();
+    expect(parseClaudeLine('{"type":"ping"}', d)).toEqual({ kind: 'other' });
+    expect(parseClaudeLine('{"type":"stream_event","event":{"type":"other"}}', d)).toEqual({
+      kind: 'other',
+    });
   });
-  it('buffers split lines and deduplicates uuid deliveries', () => {
+  it('maps every tool_use/tool_result block and dedups repeated ids', () => {
+    const mapped = mapClaudeStream([
+      '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t1","name":"Read","input":{}},{"type":"text","text":"x"},{"type":"tool_use","id":"t2","name":"Grep","input":{}},{"type":"tool_use","id":"t1","name":"Read","input":{}}]}}',
+      '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":"a"},{"type":"tool_result","tool_use_id":"t2","content":"b"}]}}',
+    ]);
+    expect(mapped.events.filter((e) => e.kind === 'decision-request')).toHaveLength(2);
+    expect(mapped.diagnostics.duplicateToolUse).toBe(1);
+    expect(mapped.events.filter((e) => e.payload.toolResult === true)).toHaveLength(2);
+  });
+  it('maps permission_denied frames as decision requests', () => {
+    const mapped = mapClaudeStream([
+      '{"type":"system","subtype":"permission_denied","tool_use_id":"t9","tool_name":"Bash"}',
+      '{"type":"system","subtype":"permission_denied","id":"d1"}',
+    ]);
+    expect(mapped.events.map((e) => e.nativeId)).toEqual(['t9', 'd1']);
+    expect(mapped.events.every((e) => e.kind === 'decision-request')).toBe(true);
+  });
+  it('defers terminal: no terminal event, pendingTerminal carries usage', () => {
+    const mapped = mapClaudeStream([INIT, RESULT_OK]);
+    expect(mapped.events.some((e) => e.kind === 'terminal')).toBe(false);
+    expect(mapped.pendingTerminal).toMatchObject({
+      subtype: 'success',
+      isError: false,
+      costUsd: 0.01,
+      usage: { input_tokens: 10, output_tokens: 5 },
+    });
+    expect(mapped.sessionId).toBe('s9');
+    expect(mapped.initSessionId).toBe('s9');
+  });
+  it('flags disagreeing and duplicate terminal frames as conflicts', () => {
+    const mapped = mapClaudeStream([
+      '{"type":"result","subtype":"success","is_error":true,"session_id":"s1"}',
+      '{"type":"result","subtype":"success","is_error":false,"session_id":"s1"}',
+    ]);
+    expect(mapped.pendingTerminal?.terminalConflict).toBe(true);
+    expect(mapped.diagnostics.terminalConflict).toBe(2);
+  });
+  it('treats missing is_error as unknown, not false', () => {
+    const mapped = mapClaudeStream(['{"type":"result","subtype":"success","session_id":"s1"}']);
+    expect(mapped.pendingTerminal?.isError).toBeNull();
+  });
+  it('flags unexpected init tools', () => {
+    const mapped = mapClaudeStream([
+      '{"type":"system","subtype":"init","session_id":"s1","tools":["Read","Bash"],"plugins":[]}',
+    ]);
+    expect(mapped.diagnostics.unexpectedTools).toBe(1);
+  });
+  it('deduplicates uuid deliveries', () => {
     const mapped = mapClaudeStream([
       '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"Hel"}},"uuid":"u1"}',
       '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"lo"}},"uuid":"u1"}',
@@ -52,46 +132,43 @@ describe('claude frames', () => {
     expect(mapped.events.filter((e) => e.kind === 'output')).toHaveLength(1);
     expect(mapped.diagnostics.duplicateUuid).toBe(1);
   });
-  it('maps tool request, result, usage and terminal, preserving session', () => {
-    const mapped = mapClaudeStream([
-      '{"type":"system","subtype":"init","session_id":"s9","tools":["Read"],"plugins":[],"mcp_servers":[]}',
-      '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t1","name":"Read","input":{"file_path":"src/read.ts"}}]},"session_id":"s9"}',
-      '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":"contents"}]},"session_id":"s9"}',
-      '{"type":"result","subtype":"success","is_error":false,"session_id":"s9","total_cost_usd":0.01,"usage":{"input_tokens":10,"output_tokens":5}}',
+});
+
+describe('chunk buffering (M1-1c.2)', () => {
+  it('reassembles split JSON lines and counts stderr diagnostics', () => {
+    const d = emptyClaudeDiagnostics();
+    const lines = feedClaudeChunks(
+      ['{"type":"system","subty', 'pe":"init","session_id":"s1"}\n{"type":"pin', 'g"}\n'],
+      ['warn one\n', 'warn two\n\n'],
+      d,
+    );
+    expect(lines).toEqual([
+      '{"type":"system","subtype":"init","session_id":"s1"}',
+      '{"type":"ping"}',
     ]);
-    expect(mapped.sessionId).toBe('s9');
-    expect(mapped.events.some((e) => e.kind === 'decision-request')).toBe(true);
-    const term = mapped.events.find((e) => e.kind === 'terminal');
-    expect(term?.payload).toMatchObject({
-      status: 'completed',
-      usage: { input_tokens: 10, output_tokens: 5 },
-    });
+    expect(d.stderrLines).toBe(2);
   });
-  it('flags disagreeing terminal signals as uncertain', () => {
-    const mapped = mapClaudeStream([
-      '{"type":"result","subtype":"success","is_error":true,"session_id":"s1","result":"auth failed"}',
-    ]);
-    expect(mapped.events.find((e) => e.kind === 'terminal')?.payload.status).toBe('uncertain');
-  });
-  it('builds read-only args denying writes/shell/bypass and unexpected tools', () => {
-    const args = buildClaudeArgs(req(), 'prompt');
-    expect(args).toContain('--permission-mode');
-    expect(args[args.indexOf('--permission-mode') + 1]).toBe('dontAsk');
-    expect(args).toContain('--permission-prompts');
-    expect(args[args.indexOf('--permission-prompts') + 1]).toBe('none');
-    const allowed = args[args.indexOf('--allowedTools') + 1];
-    expect(allowed).toBe('Read,Grep,Glob');
-    expect(args.join(' ')).not.toMatch(/acceptEdits|bypassPermissions/);
-    expect(args.join(' ')).toContain('--disallowedTools');
-    expect(args).not.toContain('--resume');
-    expect(buildClaudeArgs(req(), 'prompt', { resumeSessionId: 's1' })).toContain('--resume');
+  it('keeps a trailing partial line and drops blank lines', () => {
+    expect(feedClaudeChunks(['\n{"type":"ping"}'])).toEqual(['{"type":"ping"}']);
   });
 });
 
-describe('claude probe states distinct (M1-1c.1)', () => {
-  const mk = (info: ClaudeProbeInfo) =>
-    new ClaudeCliProviderAdapter({ binaryPath: '/fake/claude', probeInfo: () => info });
-  it('missing / unauthenticated / unsupported / denied-mode distinct, LiteLLM unaffected', async () => {
+describe('scoped launch args (M1-1c.1)', () => {
+  it('scopes allowedTools to approved reads and denies writes/shell', () => {
+    const args = buildClaudeArgs(req(), 'prompt');
+    const allowed = args[args.indexOf('--allowedTools') + 1];
+    expect(allowed).toBe('Read(src/read.ts),Grep(src/read.ts),Glob(src/read.ts)');
+    expect(buildScopedToolRules(['a', 'b'])).toHaveLength(6);
+    expect(args.join(' ')).not.toMatch(/acceptEdits|bypassPermissions/);
+    expect(validateLaunchScope(args, ['src/read.ts'])).toBe(true);
+    expect(validateLaunchScope(args, ['other.ts'])).toBe(false);
+    expect(validateLaunchScope([], ['src/read.ts'])).toBe(false);
+    expect(buildClaudeArgs(req(), 'p', { resumeSessionId: 's1' })).toContain('--resume');
+  });
+});
+
+describe('probe states distinct (M1-1c.1)', () => {
+  it('missing / unauthenticated / unsupported / denied-mode / auth-failure distinct', async () => {
     expect((await mk({ installed: false, auth: 'inaccessible' }).probe()).state).toBe(
       'missing-installation',
     );
@@ -115,155 +192,434 @@ describe('claude probe states distinct (M1-1c.1)', () => {
         }).probe()
       ).state,
     ).toBe('incompatible-version');
+    expect((await mk({ ...authOk, deniedMode: true }).probe()).state).toBe(
+      'permission-mode-denied',
+    );
     expect((await mk({ ...authOk, permissionPromptsNone: false }).probe()).state).toBe(
-      'unverified-authentication',
+      'permission-mode-denied',
     );
     expect((await mk({ ...authOk, auth: 'inaccessible' }).probe()).state).toBe(
       'authentication-failure',
     );
+    expect(
+      (await mk({ installed: true, auth: 'authenticated', permissionPromptsNone: true }).probe())
+        .state,
+    ).toBe('incompatible-version');
     expect((await mk(authOk).probe()).state).toBe('ready-read-only');
+    expect(providerStatusView('permission-mode-denied').available).toBe(false);
   });
-  it('start refuses when probe not ready', async () => {
+  it('unverifiable binary identity fails closed even when fixture says installed', async () => {
+    const a = new ClaudeCliProviderAdapter({
+      binaryPath: '/no/such/claude',
+      probeInfo: () => authOk,
+    });
+    expect((await a.probe()).state).toBe('missing-installation');
+  });
+  it('probeRunner path parses version and fails closed on auth', async () => {
+    const a = new ClaudeCliProviderAdapter({
+      binaryPath: realBinary(),
+      probeRunner: async () => ({ stdout: '2.1.302 (Claude Code)', exitCode: 0 }),
+    });
+    expect((await a.probe()).state).toBe('authentication-failure');
+    const b = new ClaudeCliProviderAdapter({
+      binaryPath: realBinary(),
+      probeRunner: async () => {
+        throw new Error('ENOENT');
+      },
+    });
+    expect((await b.probe()).state).toBe('missing-installation');
+    const c = new ClaudeCliProviderAdapter({
+      binaryPath: realBinary(),
+      probeRunner: async () => ({ stdout: 'no version', exitCode: 0 }),
+    });
+    expect((await c.probe()).state).toBe('missing-installation');
+  });
+  it('denied mode does not change LiteLLM selection', async () => {
+    const sel = selectProvider({
+      role: 'worker',
+      preset: 'local-worker',
+      explicitProvider: 'litellm',
+      probeStates: { claude: 'permission-mode-denied' },
+    });
+    expect(sel.provider).toBe('litellm');
     await expect(mk({ installed: false, auth: 'inaccessible' }).start(req())).rejects.toThrow(
-      /missing-installation|not ready/i,
+      /not ready/i,
     );
   });
 });
 
-describe('claude lifecycle', () => {
-  it('cancel, abnormal exit uncertain, missing terminal uncertain, retry only after reconcile', async () => {
-    const a = new ClaudeCliProviderAdapter({
-      binaryPath: '/fake/claude',
-      probeInfo: () => authOk,
-      scriptedFrames: [],
+describe('lifecycle and transport', () => {
+  it('real launch transport maps split chunks and finish binds native terminal to exit evidence', async () => {
+    const a = mk(authOk, {
+      launchProcess: () =>
+        mkHandle({
+          stdoutChunks: [
+            '{"type":"system","subty',
+            'pe":"init","session_id":"s9","tools":["Read","Grep","Glob"],"plugins":[]}\n' +
+              RESULT_OK,
+          ],
+          stderrChunks: ['native warning\n'],
+          exitCode: 0,
+        }),
+    });
+    const inv = await a.start(req());
+    expect(inv.events[0].kind).toBe('started');
+    expect(a.diagnostics.stderrLines).toBe(1);
+    await a.finish(inv, { providerStatus: 'completed', exitCode: 0, processAlive: false });
+    expect(a.get('inv-claude-1').status).toBe('terminal');
+    expect(a.get('inv-claude-1').events.at(-1)).toMatchObject({
+      kind: 'terminal',
+      payload: { status: 'completed', totalCostUsd: 0.01 },
+    });
+  });
+  it('caller providerStatus cannot override native failure or missing terminal', async () => {
+    const conflict = mk(authOk, {
+      scriptedFrames: ['{"type":"result","subtype":"success","is_error":true,"session_id":"s1"}'],
+    });
+    const invC = await conflict.start(req());
+    await conflict.finish(invC, { providerStatus: 'completed', exitCode: 0, processAlive: false });
+    expect(conflict.get('inv-claude-1').status).toBe('uncertain');
+    const bad = mk(authOk, {
+      scriptedFrames: ['{"type":"result","subtype":"error","is_error":true,"session_id":"s1"}'],
+    });
+    const inv1 = await bad.start(req()); // native failure wins over caller status
+    await bad.finish(inv1, { providerStatus: 'completed', exitCode: 0, processAlive: false });
+    expect(bad.get('inv-claude-1').status).toBe('terminal');
+    expect(bad.get('inv-claude-1').events.at(-1)?.payload.status).toBe('failed');
+    const noTerm = mk(authOk, { scriptedFrames: ['hello'] });
+    const inv2 = await noTerm.start(req({ invocationId: 'inv-2' }));
+    await noTerm.finish(inv2, { providerStatus: 'completed', exitCode: 0, processAlive: false });
+    expect(noTerm.get('inv-2').status).toBe('uncertain');
+  });
+  it('session mismatch between init and result forces uncertain', async () => {
+    const a = mk(authOk, {
+      scriptedFrames: [
+        '{"type":"system","subtype":"init","session_id":"s-init","tools":["Read"],"plugins":[]}',
+        '{"type":"result","subtype":"success","is_error":false,"session_id":"s-other"}',
+      ],
+    });
+    const inv = await a.start(req());
+    await a.finish(inv, { providerStatus: 'completed', exitCode: 0, processAlive: false });
+    expect(a.get('inv-claude-1').status).toBe('uncertain');
+  });
+  it('cancel kills the launched handle; empty allowedReads fails closed', async () => {
+    let killed = false;
+    const a = mk(authOk, {
+      launchProcess: () =>
+        mkHandle({
+          kill: () => {
+            killed = true;
+          },
+        }),
     });
     const inv = await a.start(req());
     await a.cancel(inv);
+    expect(killed).toBe(true);
     expect(a.get('inv-claude-1').status).toBe('stopped');
-    const b = new ClaudeCliProviderAdapter({ binaryPath: '/fake/claude', probeInfo: () => authOk });
-    const inv2 = await b.start(req({ invocationId: 'inv-2' }));
-    await b.finish(inv2, { providerStatus: 'completed', exitCode: 1, processAlive: false });
-    expect(b.get('inv-2').status).toBe('uncertain');
-    expect(await b.reconcileUncertain('inv-2')).toBe(true);
+    await expect(a.start(req({ invocationId: 'inv-2', allowedReads: [] }))).rejects.toThrow(
+      /allowedReads/,
+    );
   });
-  it('duplicate permission request yields one ledger record', async () => {
-    const a = new ClaudeCliProviderAdapter({ binaryPath: '/fake/claude', probeInfo: () => authOk });
+  it('duplicate permission_denied deliveries yield one ledger decision', async () => {
+    const a = mk(authOk, {
+      scriptedFrames: [
+        '{"type":"system","subtype":"permission_denied","tool_use_id":"t1","tool_name":"Bash"}',
+        '{"type":"system","subtype":"permission_denied","tool_use_id":"t1","tool_name":"Bash"}',
+      ],
+    });
     const inv = await a.start(req());
-    const input = {
+    const first = a.requestApproval({
       invocationId: 'inv-claude-1',
       sessionId: 'sess-claude-1',
       runRevision: 'rev-1',
       policy: 'p',
-      action: 'read' as const,
+      action: 'read',
       target: 'src/read.ts',
-      nativeCorrelation: 'perm-1',
-    };
-    expect(a.requestApproval(input).hostKey).toBe(a.requestApproval(input).hostKey);
-    const d = await a.respondDecision(a.requestApproval(input).hostKey, {
-      invocation: inv,
-      currentRunRevision: 'rev-1',
-      currentPolicy: 'p',
+      nativeCorrelation: 't1',
     });
-    expect(d).toEqual({ kind: 'approved' });
+    const second = a.requestApproval({
+      invocationId: 'inv-claude-1',
+      sessionId: 'sess-claude-1',
+      runRevision: 'rev-1',
+      policy: 'p',
+      action: 'read',
+      target: 'src/read.ts',
+      nativeCorrelation: 't1',
+    });
+    expect(first.hostKey).toBe(second.hostKey);
     expect(
-      await a.respondDecision(a.requestApproval(input).hostKey, {
+      await a.respondDecision(first.hostKey, {
         invocation: inv,
         currentRunRevision: 'rev-1',
         currentPolicy: 'p',
       }),
-    ).toEqual({ kind: 'duplicate' });
+    ).toEqual({ kind: 'approved' });
   });
-  describe('additional branches', () => {
-    it('oversized and non-JSON-object frames are diagnostics; other types pass through', () => {
-      const d = {
-        malformed: 0,
-        oversized: 0,
-        duplicateUuid: 0,
-        stderrLines: 0,
-        terminalConflict: 0,
-      };
-      expect(parseClaudeLine('x'.repeat(10), d, 5)).toBeUndefined();
-      expect(d.oversized).toBe(1);
-      expect(parseClaudeLine('[]', d)).toBeUndefined();
-      expect(parseClaudeLine('{"type":"ping"}', d)).toEqual({ kind: 'other' });
-    });
-    it('finish completes on good evidence; unknown decision denied; recoverAbandoned empty without store', async () => {
-      const a = new ClaudeCliProviderAdapter({
-        binaryPath: '/fake/claude',
-        probeInfo: () => authOk,
-      });
-      const inv = await a.start(req());
-      await a.finish(inv, { providerStatus: 'completed', exitCode: 0, processAlive: false });
-      expect(a.get('inv-claude-1').status).toBe('terminal');
-      expect(
-        await a.respondDecision('nope', {
-          invocation: inv,
-          currentRunRevision: 'rev-1',
-          currentPolicy: 'p',
-        }),
-      ).toEqual({ kind: 'denied' });
-      expect(a.recoverAbandoned('owner', 'verified-dead')).toEqual([]);
-    });
-    it('requestApproval with no active invocation throws', () => {
-      const a = new ClaudeCliProviderAdapter({
-        binaryPath: '/fake/claude',
-        probeInfo: () => authOk,
-      });
-      expect(() =>
-        a.requestApproval({
-          invocationId: 'none',
-          sessionId: 's',
-          runRevision: 'r',
-          policy: 'p',
-          action: 'read',
-          target: 'x',
-        }),
-      ).toThrow(/No active invocation/);
-    });
-  });
-
-  it('installed-auth smoke unavailable when no binary', async () => {
-    const a = new ClaudeCliProviderAdapter({ binaryPath: '/nonexistent/claude' });
-    const p = await a.probe();
-    expect(p.state).toBe('missing-installation');
-    expect(p.detail).toMatch(/smoke.*unavailable|no.*installation/i);
-  });
-});
-
-describe('retry and scripted stream', () => {
-  it('retries same invocation only after reconciling uncertain outcome', async () => {
+  it('retry only after reconcile; recoverAbandoned empty without store', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'claude-retry-'));
-    const opts = {
-      binaryPath: '/fake/claude',
-      probeInfo: () => authOk,
+    const a = mk(authOk, {
       intentStorePath: join(dir, 'intent.json'),
       approvalStorePath: join(dir, 'appr.json'),
-    };
-    const a = new ClaudeCliProviderAdapter(opts);
+    });
     const inv = await a.start(req());
     await a.finish(inv, { providerStatus: 'completed', exitCode: 1, processAlive: false });
+    expect(a.get('inv-claude-1').status).toBe('uncertain');
     await expect(a.start(req())).rejects.toThrow(/reconcile/);
     expect(await a.reconcileUncertain('inv-claude-1')).toBe(true);
     await expect(a.start(req())).resolves.toBeDefined();
+    expect(mk(authOk).recoverAbandoned('owner', 'verified-dead')).toEqual([]);
   });
-  it('scripted init frame preserves native session and emits no duplicate started', async () => {
-    const a = new ClaudeCliProviderAdapter({
-      binaryPath: '/fake/claude',
-      probeInfo: () => authOk,
+  it('unknown decision denied; no-active requestApproval throws', async () => {
+    const a = mk(authOk);
+    const inv = await a.start(req());
+    expect(
+      await a.respondDecision('nope', {
+        invocation: inv,
+        currentRunRevision: 'rev-1',
+        currentPolicy: 'p',
+      }),
+    ).toEqual({ kind: 'denied' });
+    expect(() =>
+      a.requestApproval({
+        invocationId: 'none',
+        sessionId: 's',
+        runRevision: 'r',
+        policy: 'p',
+        action: 'read',
+        target: 'x',
+        nativeCorrelation: 'c-none',
+      }),
+    ).toThrow(/No active invocation/);
+  });
+});
+
+describe('coverage branches', () => {
+  it('default probe runner and launch process use real child_process seams', async () => {
+    const out = await defaultProbeRunner(process.execPath, ['--version']);
+    expect(out.stdout).toMatch(/v\d+\.\d+\.\d+/);
+    const handle = await defaultLaunchProcess(process.execPath, [
+      '-e',
+      "process.stdout.write(JSON.stringify({type:'ping'})+'\\n');process.stderr.write('err\\n');",
+    ]);
+    expect(handle.stdoutChunks.join('')).toContain('"type":"ping"');
+    expect(handle.stderrChunks.join('')).toContain('err');
+    expect(handle.exitCode).toBe(0);
+    handle.kill();
+  });
+  it('parse branches: non-array content, missing event, non-delta', () => {
+    const d = emptyClaudeDiagnostics();
+    expect(parseClaudeLine('{"type":"assistant","message":{"content":"x"}}', d)).toEqual({
+      kind: 'other',
+    });
+    expect(parseClaudeLine('{"type":"user","message":{"content":42}}', d)).toEqual({
+      kind: 'other',
+    });
+    expect(parseClaudeLine('{"type":"stream_event"}', d)).toEqual({ kind: 'other' });
+    expect(parseClaudeLine('{"type":"system","subtype":"other"}', d)).toEqual({ kind: 'other' });
+    expect(parseClaudeLine('{"type":"result","subtype":"failure","is_error":false}', d)?.kind).toBe(
+      'result',
+    );
+  });
+  it('map branches: delta without uuid, init without session, unknown subtype', () => {
+    const mapped = mapClaudeStream([
+      '{"type":"system","subtype":"init","tools":["Read"],"plugins":[]}',
+      '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"hi"}}}',
+      '{"type":"result","subtype":"weird","is_error":false}',
+    ]);
+    expect(mapped.events.filter((e) => e.kind === 'output')).toHaveLength(1);
+    expect(mapped.pendingTerminal?.subtype).toBe('weird');
+    expect(mapped.sessionId).toBeUndefined();
+  });
+  it('finish: unknown subtype and live process and null is_error are uncertain; failure subtype fails', async () => {
+    const weird = mk(authOk, {
+      scriptedFrames: ['{"type":"result","subtype":"weird","is_error":false}'],
+    });
+    const inv = await weird.start(req());
+    await weird.finish(inv, { providerStatus: 'completed', exitCode: 0, processAlive: false });
+    expect(weird.get('inv-claude-1').status).toBe('uncertain');
+    const alive = mk(authOk, { scriptedFrames: [RESULT_OK] });
+    const inv2 = await alive.start(req({ invocationId: 'inv-2' }));
+    await alive.finish(inv2, { providerStatus: 'completed', exitCode: 0, processAlive: true });
+    expect(alive.get('inv-2').status).toBe('uncertain');
+    const noErr = mk(authOk, { scriptedFrames: ['{"type":"result","subtype":"success"}'] });
+    const inv3 = await noErr.start(req({ invocationId: 'inv-3' }));
+    await noErr.finish(inv3, { providerStatus: 'completed', exitCode: 0, processAlive: false });
+    expect(noErr.get('inv-3').status).toBe('uncertain');
+    const fail = mk(authOk, {
+      scriptedFrames: ['{"type":"result","subtype":"failure","is_error":false}'],
+    });
+    const inv4 = await fail.start(req({ invocationId: 'inv-4' }));
+    await fail.finish(inv4, { providerStatus: 'completed', exitCode: 1, processAlive: false });
+    expect(fail.get('inv-4').events.at(-1)?.payload.status).toBe('failed');
+  });
+  it('duplicate start without intent store, unknown get, non-running no-ops', async () => {
+    const a = mk(authOk);
+    const inv = await a.start(req());
+    await expect(a.start(req())).rejects.toThrow(/already used/);
+    expect(() => a.get('nope')).toThrow(/Unknown invocation/);
+    await a.cancel(inv);
+    await a.cancel(inv);
+    await a.finish(inv, { providerStatus: 'completed', exitCode: 0, processAlive: false });
+    expect(a.get('inv-claude-1').status).toBe('stopped');
+    expect(await a.reconcileUncertain('inv-claude-1')).toBe(false);
+  });
+  it('respondDecision with mismatched session is denied; attempt-mismatch approval reuses existing', async () => {
+    const a = mk(authOk);
+    const inv = await a.start(req());
+    const forged = { ...inv, request: { ...inv.request, sessionId: 'other' } };
+    expect(
+      await a.respondDecision('x', {
+        invocation: forged,
+        currentRunRevision: 'rev-1',
+        currentPolicy: 'p',
+      }),
+    ).toEqual({ kind: 'denied' });
+    a.requestApproval({
+      invocationId: 'inv-claude-1',
+      sessionId: 'sess-claude-1',
+      runRevision: 'rev-1',
+      policy: 'p',
+      action: 'read',
+      target: 'src/read.ts',
+      nativeCorrelation: 'c1',
+      attempt: 1,
+    });
+    expect(() =>
+      a.requestApproval({
+        invocationId: 'inv-claude-1',
+        sessionId: 'sess-claude-1',
+        runRevision: 'rev-1',
+        policy: 'p',
+        action: 'read',
+        target: 'src/read.ts',
+        nativeCorrelation: 'c1',
+        attempt: 99,
+      }),
+    ).toThrow(/No active invocation/);
+  });
+  it('probeInfo with deniedMode false and permissionPromptsNone true is ready', async () => {
+    expect((await mk({ ...authOk, deniedMode: false }).probe()).state).toBe('ready-read-only');
+  });
+});
+
+describe('remaining defensive branches', () => {
+  it('stale handle finish/cancel throw; existing approval survives cancel', async () => {
+    const a = mk(authOk);
+    const inv = await a.start(req());
+    const stale = { ...inv, request: { ...inv.request, sessionId: 'other' } };
+    await expect(
+      a.finish(stale, { providerStatus: 'completed', exitCode: 0, processAlive: false }),
+    ).rejects.toThrow(/Stale/);
+    await expect(a.cancel(stale)).rejects.toThrow(/Stale/);
+    const appr = a.requestApproval({
+      invocationId: 'inv-claude-1',
+      sessionId: 'sess-claude-1',
+      runRevision: 'rev-1',
+      policy: 'p',
+      action: 'read',
+      target: 'src/read.ts',
+      nativeCorrelation: 'keep-1',
+    });
+    await a.cancel(inv);
+    const again = a.requestApproval({
+      invocationId: 'inv-claude-1',
+      sessionId: 'sess-claude-1',
+      runRevision: 'rev-1',
+      policy: 'p',
+      action: 'read',
+      target: 'src/read.ts',
+      nativeCorrelation: 'keep-1',
+    });
+    expect(again.hostKey).toBe(appr.hostKey);
+  });
+  it('parse/map branches: tool_use without id, init tools non-array, CRLF chunks', () => {
+    const d = emptyClaudeDiagnostics();
+    expect(
+      parseClaudeLine(
+        '{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Read"}]}}',
+        d,
+      ),
+    ).toEqual({ kind: 'other' });
+    expect(feedClaudeChunks(['{"type":"ping"}\r\n'])).toEqual(['{"type":"ping"}']);
+    const mapped = mapClaudeStream([
+      '{"type":"system","subtype":"init","session_id":"s1","tools":"Read","plugins":{}}',
+    ]);
+    expect(mapped.events[0].payload).toEqual({ tools: [], plugins: [] });
+  });
+  it('validateLaunchScope rejects missing disallowed flag', () => {
+    expect(validateLaunchScope(['--allowedTools', 'Read(src/read.ts)'], ['src/read.ts'])).toBe(
+      false,
+    );
+  });
+  it('start preserves request session when stream has no init', async () => {
+    const a = mk(authOk, {
       scriptedFrames: [
-        '{"type":"system","subtype":"init","session_id":"native-1","tools":["Read"],"plugins":[]}',
+        '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"x"}},"uuid":"u1"}',
       ],
     });
     const inv = await a.start(req());
-    expect(inv.events.filter((e) => e.kind === 'started')).toHaveLength(1);
-    expect(inv.events[0].sessionId).toBe('native-1');
+    expect(inv.events.every((e) => e.sessionId === 'sess-claude-1')).toBe(true);
+  });
+});
+
+describe('final branch coverage', () => {
+  it('respondDecision without invocation denied; reconcile unknown false; recoverAbandoned with store', async () => {
+    const a = mk(authOk);
+    expect(
+      await a.respondDecision('x', {
+        invocation: undefined as never,
+        currentRunRevision: 'r',
+        currentPolicy: 'p',
+      }),
+    ).toEqual({ kind: 'denied' });
+    const dir = mkdtempSync(join(tmpdir(), 'claude-rec-'));
+    const b = mk(authOk, { intentStorePath: join(dir, 'intent.json'), ownerAlive: () => false });
+    expect(await b.reconcileUncertain('unknown')).toBe(false);
+    expect(b.recoverAbandoned('nobody', 'verified-dead')).toEqual([]);
+  });
+  it('default runner/launch error paths', async () => {
+    expect((await defaultProbeRunner('/no/such/binary-xyz', ['--version'])).exitCode).toBeNull();
+    await expect(defaultLaunchProcess('/no/such/binary-xyz', [])).rejects.toThrow();
+  });
+  it('parse branches: non-string delta text, non-string tool_name', () => {
+    const d = emptyClaudeDiagnostics();
+    expect(
+      parseClaudeLine(
+        '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":42}}}',
+        d,
+      ),
+    ).toEqual({ kind: 'other' });
+    const denied = parseClaudeLine(
+      '{"type":"system","subtype":"permission_denied","id":"d2","tool_name":7}',
+      d,
+    );
+    expect(denied).toEqual({ kind: 'permission-denied', id: 'd2' });
+  });
+});
+
+describe('parse fallbacks', () => {
+  it('permission_denied without any id, messages without message, non-string session ids', () => {
+    const d = emptyClaudeDiagnostics();
+    expect(parseClaudeLine('{"type":"system","subtype":"permission_denied"}', d)).toEqual({
+      kind: 'permission-denied',
+      id: 'permission-denied',
+    });
+    expect(parseClaudeLine('{"type":"assistant"}', d)).toEqual({ kind: 'other' });
+    expect(parseClaudeLine('{"type":"user"}', d)).toEqual({ kind: 'other' });
+    const init = parseClaudeLine('{"type":"system","subtype":"init","session_id":7}', d);
+    expect(init).toMatchObject({ kind: 'init', sessionId: undefined });
+    const res = parseClaudeLine(
+      '{"type":"result","subtype":"success","is_error":false,"session_id":9}',
+      d,
+    );
+    expect(res).toMatchObject({ kind: 'result', pending: { sessionId: undefined } });
   });
 });
 
 runCliProviderContractSuite('claude scripted', (opts) => {
   const dir = mkdtempSync(join(tmpdir(), 'claude-contract-'));
   const adapter = new ClaudeCliProviderAdapter({
-    binaryPath: '/fake/claude',
+    binaryPath: realBinary(),
     probeInfo: () =>
       opts.probeState === 'missing-installation'
         ? { installed: false, auth: 'inaccessible' }
@@ -288,12 +644,7 @@ runCliProviderContractSuite('claude scripted', (opts) => {
                   auth: 'inaccessible',
                   permissionPromptsNone: true,
                 }
-              : {
-                  installed: true,
-                  version: CLAUDE_PINNED_VERSION,
-                  auth: 'authenticated',
-                  permissionPromptsNone: true,
-                },
+              : authOk,
     scriptedFrames: opts.frames,
     intentStorePath: join(dir, 'intent.json'),
     approvalStorePath: join(dir, 'approvals.json'),

@@ -121,7 +121,13 @@ export interface ProviderStatusView {
   state: CliProbeState;
   /** Stable UI state; missing and incompatible never collapse. */
   uiState:
-    'available' | 'missing' | 'incompatible' | 'unverified-auth' | 'auth-failure' | 'unprobed';
+    | 'available'
+    | 'missing'
+    | 'incompatible'
+    | 'unverified-auth'
+    | 'auth-failure'
+    | 'permission-denied'
+    | 'unprobed';
   /**
    * API state: the probe state, or 'unprobed' when the provider was
    * never probed — absent evidence is its own distinct API state.
@@ -248,6 +254,15 @@ export function providerStatusView(state: CliProbeState, probed = true): Provide
         apiState: state,
         available: false,
         label: 'Authentication failed',
+        probed,
+      };
+    case 'permission-mode-denied':
+      return {
+        state,
+        uiState: 'permission-denied',
+        apiState: state,
+        available: false,
+        label: 'Permission mode denied',
         probed,
       };
   }

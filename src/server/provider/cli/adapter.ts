@@ -50,6 +50,7 @@ export interface CliProbeResult {
     | 'incompatible-version'
     | 'unverified-authentication'
     | 'authentication-failure'
+    | 'permission-mode-denied'
     | 'ready-read-only';
   key: import('./capability.js').CliCapabilityKey;
   detail: string;

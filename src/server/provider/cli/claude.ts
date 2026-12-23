@@ -8,16 +8,19 @@
  * permission_denials, so request correlation is demonstrable from
  * the documented surface. Permission enforcement is by CLI flags
  * (--permission-mode dontAsk, --permission-prompts none,
- * --allowedTools Read,Grep,Glob, disallowed write/shell tools),
+ * path-scoped --allowedTools, disallowed write/shell tools),
  * never by prompt wording; if the pinned version cannot prove
  * those controls, the probe fails closed.
  *
  * No `claude` installation was present on the trial host, so the
  * stream mapping is implemented against sanitized fixtures and
  * the installed-auth Windows smoke is recorded as unavailable
- * (see docs/second-deliverable-pack/m1-1c/evidence.md).
+ * (see docs/second-deliverable-pack/m1-1c/evidence.md). The real
+ * probe/launch/cancel transport is implemented behind injectable
+ * runner/launch seams so it is exercised with fakes here and
+ * usable with the installed binary on a real host.
  */
-import { existsSync } from 'node:fs';
+import { spawn, execFile } from 'node:child_process';
 import {
   CliApprovalLedger,
   assertLaunchable,
@@ -38,6 +41,8 @@ import { binaryIdentityFor, isCompatibleVersion, type CliCapabilityKey } from '.
 import { redactFrameStream } from './redaction.js';
 
 export const CLAUDE_PINNED_VERSION = '2.1.302';
+/** Bare read tool names (only ever used with path scopes in argv). */
+export const CLAUDE_READ_TOOLS = ['Read', 'Grep', 'Glob'] as const;
 export const CLAUDE_ALLOWED_TOOLS = 'Read,Grep,Glob';
 export const CLAUDE_DISALLOWED_TOOLS =
   'Edit,Write,NotebookEdit,Bash,PowerShell,WebFetch,WebSearch,Task,Agent';
@@ -49,12 +54,38 @@ export interface ClaudeProbeInfo {
   auth: 'authenticated' | 'unauthenticated' | 'inaccessible';
   /** False when --permission-prompts none / dontAsk cannot be proven on this version. */
   permissionPromptsNone?: boolean;
+  /** True when the installation denies the required permission mode. */
+  deniedMode?: boolean;
 }
+
+export interface ClaudeProbeRunnerResult {
+  stdout: string;
+  exitCode: number | null;
+}
+export type ClaudeProbeRunner = (
+  binaryPath: string,
+  args: string[],
+) => Promise<ClaudeProbeRunnerResult>;
+
+export interface ClaudeLaunchHandle {
+  pid: number;
+  stdoutChunks: string[];
+  stderrChunks: string[];
+  exitCode: number | null;
+  kill(): void;
+}
+export type ClaudeLaunchProcess = (
+  binaryPath: string,
+  args: string[],
+) => ClaudeLaunchHandle | Promise<ClaudeLaunchHandle>;
 
 export interface ClaudeCliOptions {
   binaryPath: string;
   pinnedVersion?: string;
   probeInfo?: () => ClaudeProbeInfo;
+  probeRunner?: ClaudeProbeRunner;
+  /** Inject a fake handle in tests; use 'default' for the real child_process transport. */
+  launchProcess?: ClaudeLaunchProcess | 'default';
   scriptedFrames?: string[];
   intentStorePath?: string;
   approvalStorePath?: string;
@@ -62,8 +93,19 @@ export interface ClaudeCliOptions {
   os?: string;
 }
 
+/** Path-scoped allow rules, one per allowed read and read tool. */
+export function buildScopedToolRules(allowedReads: readonly string[]): string[] {
+  const rules: string[] = [];
+  for (const read of allowedReads) {
+    for (const tool of CLAUDE_READ_TOOLS) {
+      rules.push(`${tool}(${read})`);
+    }
+  }
+  return rules;
+}
+
 export function buildClaudeArgs(
-  _request: CliStartRequest,
+  request: CliStartRequest,
   prompt: string,
   opts: { resumeSessionId?: string } = {},
 ): string[] {
@@ -79,43 +121,74 @@ export function buildClaudeArgs(
     '--permission-prompts',
     'none',
     '--allowedTools',
-    CLAUDE_ALLOWED_TOOLS,
+    buildScopedToolRules(request.allowedReads).join(','),
     '--disallowedTools',
     CLAUDE_DISALLOWED_TOOLS,
   ];
-  if (opts.resumeSessionId) {args.push('--resume', opts.resumeSessionId);}
+  if (opts.resumeSessionId) {
+    args.push('--resume', opts.resumeSessionId);
+  }
   return args;
+}
+
+/** Fail closed: argv must carry only scoped reads and all write/shell denials. */
+export function validateLaunchScope(
+  args: readonly string[],
+  allowedReads: readonly string[],
+): boolean {
+  const value = (flag: string): string | undefined => {
+    const i = args.indexOf(flag);
+    return i >= 0 ? args[i + 1] : undefined;
+  };
+  const allowed = (value('--allowedTools') ?? '').split(',').filter(Boolean);
+  const expected = buildScopedToolRules(allowedReads);
+  if (allowed.length === 0 || allowed.some((a) => !expected.includes(a))) {
+    return false;
+  }
+  const denied = new Set((value('--disallowedTools') ?? '').split(',').filter(Boolean));
+  return CLAUDE_DISALLOWED_TOOLS.split(',').every((t) => denied.has(t));
 }
 
 export interface ClaudeDiagnostics {
   malformed: number;
   oversized: number;
   duplicateUuid: number;
+  duplicateToolUse: number;
   stderrLines: number;
   terminalConflict: number;
+  unexpectedTools: number;
 }
 export const emptyClaudeDiagnostics = (): ClaudeDiagnostics => ({
   malformed: 0,
   oversized: 0,
   duplicateUuid: 0,
+  duplicateToolUse: 0,
   stderrLines: 0,
   terminalConflict: 0,
+  unexpectedTools: 0,
 });
+
+export interface ClaudePendingTerminal {
+  sessionId?: string;
+  subtype: string;
+  /** null when the frame omitted is_error — never assumed false. */
+  isError: boolean | null;
+  usage?: unknown;
+  costUsd?: number;
+  terminalConflict: boolean;
+}
 
 type ParsedLine =
   | { kind: 'init'; sessionId?: string; tools: unknown; plugins: unknown }
   | { kind: 'delta'; text: string; uuid?: string }
-  | { kind: 'tool-use'; id: string; name: string; input: unknown }
-  | { kind: 'tool-result'; id: string }
-  | {
-      kind: 'result';
-      isError: boolean;
-      subtype: string;
-      sessionId?: string;
-      usage?: unknown;
-      costUsd?: number;
-    }
+  | { kind: 'tool-uses'; uses: { id: string; name: string; input: unknown }[] }
+  | { kind: 'tool-results'; ids: string[] }
+  | { kind: 'permission-denied'; id: string; tool?: string }
+  | { kind: 'result'; pending: ClaudePendingTerminal }
   | { kind: 'other' };
+
+const isRecord = (v: unknown): v is Record<string, unknown> =>
+  !!v && typeof v === 'object' && !Array.isArray(v);
 
 export function parseClaudeLine(
   raw: string,
@@ -133,21 +206,37 @@ export function parseClaudeLine(
     diagnostics.malformed += 1;
     return undefined;
   }
-  if (!p || typeof p !== 'object' || Array.isArray(p) || typeof p.type !== 'string') {
+  if (!isRecord(p) || typeof p.type !== 'string') {
     diagnostics.malformed += 1;
     return undefined;
   }
-  if (p.type === 'system' && p.subtype === 'init') {
-    return {
-      kind: 'init',
-      sessionId: typeof p.session_id === 'string' ? p.session_id : undefined,
-      tools: p.tools,
-      plugins: p.plugins,
-    };
+  if (p.type === 'system') {
+    if (p.subtype === 'init') {
+      return {
+        kind: 'init',
+        sessionId: typeof p.session_id === 'string' ? p.session_id : undefined,
+        tools: p.tools,
+        plugins: p.plugins,
+      };
+    }
+    if (p.subtype === 'permission_denied') {
+      const id =
+        typeof p.tool_use_id === 'string'
+          ? p.tool_use_id
+          : typeof p.id === 'string'
+            ? p.id
+            : 'permission-denied';
+      return {
+        kind: 'permission-denied',
+        id,
+        ...(typeof p.tool_name === 'string' ? { tool: p.tool_name } : {}),
+      };
+    }
+    return { kind: 'other' };
   }
   if (p.type === 'stream_event') {
-    const ev = p.event as Record<string, unknown> | undefined;
-    const delta = ev?.delta as Record<string, unknown> | undefined;
+    const ev = isRecord(p.event) ? p.event : undefined;
+    const delta = isRecord(ev?.delta) ? ev.delta : undefined;
     if (
       ev?.type === 'content_block_delta' &&
       delta?.type === 'text_delta' &&
@@ -162,56 +251,99 @@ export function parseClaudeLine(
     return { kind: 'other' };
   }
   if (p.type === 'assistant') {
-    const content = (p.message as Record<string, unknown> | undefined)?.content;
-    if (Array.isArray(content)) {
-      const tu = content.find(
-        (c): c is Record<string, unknown> =>
-          !!c && typeof c === 'object' && (c as Record<string, unknown>).type === 'tool_use',
-      );
-      if (tu && typeof tu.id === 'string')
-        {return {
-          kind: 'tool-use',
-          id: tu.id,
-          name: typeof tu.name === 'string' ? tu.name : '',
-          input: tu.input,
-        };}
-    }
-    return { kind: 'other' };
+    const content = isRecord(p.message) ? p.message.content : undefined;
+    const uses = Array.isArray(content)
+      ? content
+          .filter(isRecord)
+          .filter((c) => c.type === 'tool_use' && typeof c.id === 'string')
+          .map((c) => ({
+            id: c.id as string,
+            name: typeof c.name === 'string' ? c.name : '',
+            input: c.input,
+          }))
+      : [];
+    return uses.length ? { kind: 'tool-uses', uses } : { kind: 'other' };
   }
   if (p.type === 'user') {
-    const content = (p.message as Record<string, unknown> | undefined)?.content;
-    if (Array.isArray(content)) {
-      const tr = content.find(
-        (c): c is Record<string, unknown> =>
-          !!c && typeof c === 'object' && (c as Record<string, unknown>).type === 'tool_result',
-      );
-      if (tr && typeof tr.tool_use_id === 'string')
-        {return { kind: 'tool-result', id: tr.tool_use_id };}
-    }
-    return { kind: 'other' };
+    const content = isRecord(p.message) ? p.message.content : undefined;
+    const ids = Array.isArray(content)
+      ? content
+          .filter(isRecord)
+          .filter((c) => c.type === 'tool_result' && typeof c.tool_use_id === 'string')
+          .map((c) => c.tool_use_id as string)
+      : [];
+    return ids.length ? { kind: 'tool-results', ids } : { kind: 'other' };
   }
   if (p.type === 'result') {
     return {
       kind: 'result',
-      isError: p.is_error === true,
-      subtype: typeof p.subtype === 'string' ? p.subtype : '',
-      sessionId: typeof p.session_id === 'string' ? p.session_id : undefined,
-      usage: p.usage,
-      costUsd: typeof p.total_cost_usd === 'number' ? p.total_cost_usd : undefined,
+      pending: {
+        sessionId: typeof p.session_id === 'string' ? p.session_id : undefined,
+        subtype: typeof p.subtype === 'string' ? p.subtype : '',
+        isError: typeof p.is_error === 'boolean' ? p.is_error : null,
+        ...(p.usage !== undefined ? { usage: p.usage } : {}),
+        ...(typeof p.total_cost_usd === 'number' ? { costUsd: p.total_cost_usd } : {}),
+        terminalConflict: false,
+      },
     };
   }
   return { kind: 'other' };
 }
 
+/**
+ * Split arbitrary byte/text chunks into complete lines, buffering a
+ * trailing partial line; stderr chunks are counted as diagnostics
+ * and never enter machine output.
+ */
+export function feedClaudeChunks(
+  chunks: readonly string[],
+  stderrChunks: readonly string[] = [],
+  diagnostics: ClaudeDiagnostics = emptyClaudeDiagnostics(),
+): string[] {
+  for (const chunk of stderrChunks) {
+    diagnostics.stderrLines += chunk.split('\n').filter((l) => l.trim().length > 0).length;
+  }
+  const lines: string[] = [];
+  let buffer = '';
+  for (const chunk of chunks) {
+    buffer += chunk;
+    let idx: number;
+    while ((idx = buffer.indexOf('\n')) >= 0) {
+      const line = buffer.slice(0, idx).replace(/\r$/, '');
+      buffer = buffer.slice(idx + 1);
+      if (line.trim().length > 0) {
+        lines.push(line);
+      }
+    }
+  }
+  // A trailing partial line without a newline is still a complete
+  // record only when it parses; keep it so split-frame handling is
+  // observable rather than silently dropping the tail.
+  if (buffer.trim().length > 0) {
+    lines.push(buffer.replace(/\r$/, ''));
+  }
+  return lines;
+}
+
 export function mapClaudeStream(
   lines: string[],
   opts: { invocationId?: string; sessionId?: string; attempt?: number } = {},
-): { events: NormalizedEvent[]; sessionId?: string; diagnostics: ClaudeDiagnostics } {
-  const diagnostics = emptyClaudeDiagnostics();
+  diagnostics: ClaudeDiagnostics = emptyClaudeDiagnostics(),
+): {
+  events: NormalizedEvent[];
+  sessionId?: string;
+  diagnostics: ClaudeDiagnostics;
+  pendingTerminal?: ClaudePendingTerminal;
+  initSessionId?: string;
+  consumedLines: number;
+} {
   const events: NormalizedEvent[] = [];
   const seenUuid = new Set<string>();
+  const seenToolIds = new Set<string>();
   let seq = 0;
   let sessionId = opts.sessionId;
+  let pendingTerminal: ClaudePendingTerminal | undefined;
+  let initSessionId: string | undefined;
   const push = (
     kind: NormalizedEvent['kind'],
     nativeId: string,
@@ -229,10 +361,26 @@ export function mapClaudeStream(
   };
   for (const line of lines) {
     const parsed = parseClaudeLine(line, diagnostics);
-    if (!parsed) {continue;}
+    if (!parsed) {
+      continue;
+    }
     if (parsed.kind === 'init') {
-      if (parsed.sessionId) {sessionId = parsed.sessionId;}
-      push('started', 'init', { tools: parsed.tools ?? [], plugins: parsed.plugins ?? [] });
+      if (parsed.sessionId) {
+        sessionId = parsed.sessionId;
+        initSessionId = parsed.sessionId;
+      }
+      if (Array.isArray(parsed.tools)) {
+        const unexpected = parsed.tools.filter(
+          (t) => typeof t !== 'string' || !(CLAUDE_READ_TOOLS as readonly string[]).includes(t),
+        );
+        if (unexpected.length > 0) {
+          diagnostics.unexpectedTools += unexpected.length;
+        }
+      }
+      push('started', 'init', {
+        tools: Array.isArray(parsed.tools) ? parsed.tools : [],
+        plugins: Array.isArray(parsed.plugins) ? parsed.plugins : [],
+      });
     } else if (parsed.kind === 'delta') {
       if (parsed.uuid) {
         if (seenUuid.has(parsed.uuid)) {
@@ -242,33 +390,106 @@ export function mapClaudeStream(
         seenUuid.add(parsed.uuid);
       }
       push('output', parsed.uuid ?? `delta-${seq}`, { textBytes: Buffer.byteLength(parsed.text) });
-    } else if (parsed.kind === 'tool-use') {
-      push('decision-request', parsed.id, { tool: parsed.name });
-    } else if (parsed.kind === 'tool-result') {
-      push('output', parsed.id, { toolResult: true });
+    } else if (parsed.kind === 'tool-uses') {
+      for (const use of parsed.uses) {
+        if (seenToolIds.has(use.id)) {
+          diagnostics.duplicateToolUse += 1;
+          continue;
+        }
+        seenToolIds.add(use.id);
+        push('decision-request', use.id, { tool: use.name });
+      }
+    } else if (parsed.kind === 'tool-results') {
+      for (const id of parsed.ids) {
+        push('output', id, { toolResult: true });
+      }
+    } else if (parsed.kind === 'permission-denied') {
+      push('decision-request', parsed.id, {
+        tool: parsed.tool ?? 'unknown',
+        permissionDenied: true,
+      });
     } else if (parsed.kind === 'result') {
-      if (parsed.sessionId) {sessionId = parsed.sessionId;}
-      const success = parsed.subtype === 'success' && !parsed.isError;
-      const failure = parsed.isError || (parsed.subtype !== '' && parsed.subtype !== 'success');
-      if (parsed.subtype === 'success' && parsed.isError) {diagnostics.terminalConflict += 1;}
-      if (diagnostics.terminalConflict) {
-        push('terminal', 'result', {
-          status: 'uncertain',
-          ...(parsed.usage ? { usage: parsed.usage } : {}),
-          ...(parsed.costUsd !== undefined ? { totalCostUsd: parsed.costUsd } : {}),
-          terminalConflict: true,
-        });
+      if (pendingTerminal) {
+        diagnostics.terminalConflict += 1;
+        parsed.pending.terminalConflict = true;
         continue;
       }
-      push('terminal', 'result', {
-        status: success ? 'completed' : failure ? 'failed' : 'uncertain',
-        ...(parsed.usage ? { usage: parsed.usage } : {}),
-        ...(parsed.costUsd !== undefined ? { totalCostUsd: parsed.costUsd } : {}),
-        ...(diagnostics.terminalConflict ? { terminalConflict: true } : {}),
-      });
+      if (parsed.pending.subtype === 'success' && parsed.pending.isError === true) {
+        diagnostics.terminalConflict += 1;
+        parsed.pending.terminalConflict = true;
+      }
+      pendingTerminal = parsed.pending;
+      // No terminal event here: completion is only recorded by
+      // finish() once native evidence is bound to process evidence.
     }
   }
-  return { events, sessionId, diagnostics };
+  return {
+    events,
+    sessionId,
+    diagnostics,
+    pendingTerminal,
+    initSessionId,
+    consumedLines: lines.length,
+  };
+}
+
+function derivePendingStatus(pending: ClaudePendingTerminal): 'completed' | 'failed' | 'uncertain' {
+  if (pending.terminalConflict || pending.isError === null) {
+    return 'uncertain';
+  }
+  if (pending.isError) {
+    return 'failed';
+  }
+  if (pending.subtype === 'success') {
+    return 'completed';
+  }
+  if (pending.subtype === 'error' || pending.subtype === 'failure') {
+    return 'failed';
+  }
+  return 'uncertain';
+}
+
+export const defaultProbeRunner: ClaudeProbeRunner = (binaryPath, args) =>
+  new Promise((resolve, reject) => {
+    execFile(binaryPath, args, { timeout: 10_000 }, (error, stdout) => {
+      if (error && typeof (error as { code?: unknown }).code === 'string') {
+        // ENOENT etc.: surface as missing so the probe distinguishes it.
+        resolve({ stdout: String(stdout ?? ''), exitCode: null });
+        return;
+      }
+      if (error) {
+        reject(error);
+        return;
+      }
+      resolve({ stdout: String(stdout ?? ''), exitCode: 0 });
+    });
+  });
+
+export const defaultLaunchProcess: ClaudeLaunchProcess = (binaryPath, args) =>
+  new Promise((resolve, reject) => {
+    const child = spawn(binaryPath, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+    const stdoutChunks: string[] = [];
+    const stderrChunks: string[] = [];
+    child.stdout?.on('data', (d: Buffer) => stdoutChunks.push(d.toString('utf8')));
+    child.stderr?.on('data', (d: Buffer) => stderrChunks.push(d.toString('utf8')));
+    child.on('error', reject);
+    child.on('exit', (code) => {
+      resolve({
+        pid: child.pid ?? -1,
+        stdoutChunks,
+        stderrChunks,
+        exitCode: code,
+        kill: () => child.kill(),
+      });
+    });
+  });
+
+interface InternalState {
+  pendingTerminal?: ClaudePendingTerminal;
+  initSessionId?: string;
+  consumedLines: number;
+  scopeViolation: boolean;
+  handle?: ClaudeLaunchHandle;
 }
 
 export class ClaudeCliProviderAdapter implements CliProviderAdapter {
@@ -277,6 +498,7 @@ export class ClaudeCliProviderAdapter implements CliProviderAdapter {
   readonly diagnostics: ClaudeDiagnostics = emptyClaudeDiagnostics();
   private readonly intentStore?: FileCliIntentStore;
   private readonly authoritative = new Map<string, CliInvocation>();
+  private readonly internalState = new Map<string, InternalState>();
   private readonly seenInvocationIds = new Set<string>();
   private readonly attemptCounts = new Map<string, number>();
   private readonly hostSeqCounts = new Map<string, number>();
@@ -298,12 +520,7 @@ export class ClaudeCliProviderAdapter implements CliProviderAdapter {
       effectiveProfile: 'read-only',
     };
   }
-  async probe(): Promise<CliProbeResult> {
-    const pinned = this.options.pinnedVersion ?? CLAUDE_PINNED_VERSION;
-    const info: ClaudeProbeInfo = this.options.probeInfo?.() ?? {
-      installed: existsSync(this.options.binaryPath),
-      auth: 'inaccessible',
-    };
+  private async probeFromInfo(info: ClaudeProbeInfo, pinned: string): Promise<CliProbeResult> {
     const baseKey = this.key(
       `claude://host-configured@${this.options.binaryPath}`,
       info.version ?? pinned,
@@ -325,6 +542,14 @@ export class ClaudeCliProviderAdapter implements CliProviderAdapter {
         detail: `Claude Code version ${info.version ?? 'unknown'} is not the pinned supported version ${pinned}.`,
       };
     }
+    if (info.deniedMode || info.permissionPromptsNone === false) {
+      return {
+        state: 'permission-mode-denied',
+        key: baseKey,
+        detail:
+          'The required read-only permission mode (--permission-prompts none / dontAsk) is denied or cannot be proven on this installation.',
+      };
+    }
     if (info.auth === 'inaccessible') {
       return {
         state: 'authentication-failure',
@@ -333,33 +558,71 @@ export class ClaudeCliProviderAdapter implements CliProviderAdapter {
           'Installed but authentication state cannot be verified without scraping/copying credentials.',
       };
     }
-    if (info.auth === 'unauthenticated' || info.permissionPromptsNone !== true) {
+    if (info.auth === 'unauthenticated') {
       return {
         state: 'unverified-authentication',
         key: baseKey,
-        detail:
-          info.auth === 'unauthenticated'
-            ? 'Installed and pinned, but not authenticated.'
-            : 'Permission controls (--permission-prompts none / dontAsk) cannot be proven on this installation.',
+        detail: 'Installed and pinned, but not authenticated.',
       };
     }
-    let identity = `claude://host-configured@${this.options.binaryPath}`;
+    let identity: string;
     try {
       identity = await binaryIdentityFor(this.options.binaryPath);
     } catch {
-      /* fake path in tests */
+      return {
+        state: 'missing-installation',
+        key: baseKey,
+        detail:
+          'Binary identity could not be verified for the configured path; ready evidence requires verified file identity.',
+      };
     }
     return {
       state: 'ready-read-only',
       key: this.key(identity, info.version),
-      detail: `Claude Code ${info.version} ready read-only (dontAsk, permission-prompts none, allowed tools ${CLAUDE_ALLOWED_TOOLS}).`,
+      detail: `Claude Code ${info.version} ready read-only (dontAsk, permission-prompts none, path-scoped read tools).`,
     };
+  }
+  async probe(): Promise<CliProbeResult> {
+    const pinned = this.options.pinnedVersion ?? CLAUDE_PINNED_VERSION;
+    if (this.options.probeInfo) {
+      return this.probeFromInfo(this.options.probeInfo(), pinned);
+    }
+    const runner = this.options.probeRunner ?? defaultProbeRunner;
+    let versionOut: ClaudeProbeRunnerResult;
+    try {
+      versionOut = await runner(this.options.binaryPath, ['--version']);
+    } catch {
+      return {
+        state: 'missing-installation',
+        key: this.key(`claude://host-configured@${this.options.binaryPath}`, pinned),
+        detail: 'Claude Code probe runner failed to launch the binary.',
+      };
+    }
+    const versionMatch = versionOut.stdout.match(/(\d+\.\d+\.\d+)/);
+    if (!versionMatch) {
+      return {
+        state: 'missing-installation',
+        key: this.key(`claude://host-configured@${this.options.binaryPath}`, pinned),
+        detail:
+          'Claude Code binary produced no parseable version (treated as not installed/usable).',
+      };
+    }
+    // Authentication is not scraped: without a probeInfo seam the
+    // adapter cannot verify auth, so it fails closed.
+    return this.probeFromInfo(
+      { installed: true, version: versionMatch[1], auth: 'inaccessible' },
+      pinned,
+    );
   }
   async start(request: CliStartRequest): Promise<CliInvocation> {
     assertLaunchable(request);
+    if (request.allowedReads.length === 0) {
+      throw new Error('Claude read-only launch requires at least one allowedReads scope');
+    }
     const probe = await this.probe();
-    if (probe.state !== 'ready-read-only')
-      {throw new Error(`Claude adapter not ready (${probe.state})`);}
+    if (probe.state !== 'ready-read-only') {
+      throw new Error(`Claude adapter not ready (${probe.state})`);
+    }
     if (this.seenInvocationIds.has(request.invocationId)) {
       const prior = this.intentStore?.load().find((i) => i.invocationId === request.invocationId);
       if (prior?.state !== 'uncertain' || !prior?.reconciled) {
@@ -371,22 +634,48 @@ export class ClaudeCliProviderAdapter implements CliProviderAdapter {
     let attempt = (this.attemptCounts.get(request.invocationId) ?? 0) + 1;
     if (this.intentStore) {
       attempt = this.intentStore.recordIntent(request).attempt;
-      if (!this.intentStore.markRunning(request.invocationId, attempt))
-        {throw new Error('Fail-closed: running transition did not commit');}
+      if (!this.intentStore.markRunning(request.invocationId, attempt)) {
+        throw new Error('Fail-closed: running transition did not commit');
+      }
     }
     this.attemptCounts.set(request.invocationId, attempt);
     this.seenInvocationIds.add(request.invocationId);
-    const mapped = mapClaudeStream(this.options.scriptedFrames ?? [], {
-      invocationId: request.invocationId,
-      sessionId: request.sessionId,
-      attempt,
+    const args = buildClaudeArgs(request, 'Read the allowed files and summarize them.', {
+      resumeSessionId: request.sessionId,
     });
+    if (!validateLaunchScope(args, request.allowedReads)) {
+      throw new Error('Fail-closed: generated launch args do not match the approved read scope');
+    }
+    let lines: string[] = [];
+    let buffered: string[] = [];
+    let handle: ClaudeLaunchHandle | undefined;
+    if (this.options.scriptedFrames) {
+      lines = feedClaudeChunks(this.options.scriptedFrames, [], this.diagnostics);
+      buffered = redactFrameStream(this.options.scriptedFrames);
+    } else if (this.options.launchProcess) {
+      const launch =
+        this.options.launchProcess === 'default'
+          ? defaultLaunchProcess
+          : this.options.launchProcess;
+      handle = await launch(this.options.binaryPath, args);
+      lines = feedClaudeChunks(handle.stdoutChunks, handle.stderrChunks, this.diagnostics);
+      buffered = redactFrameStream(lines);
+    } else {
+      // No scripted frames and no launch seam: empty fixture surface.
+      lines = [];
+      buffered = [];
+    }
+    const mapped = mapClaudeStream(
+      lines,
+      { invocationId: request.invocationId, sessionId: request.sessionId, attempt },
+      this.diagnostics,
+    );
     const internal: CliInvocation = {
       request: structuredClone(request),
       attempt,
       status: 'running',
       cancelled: false,
-      bufferedOutput: redactFrameStream(this.options.scriptedFrames ?? []),
+      bufferedOutput: buffered,
       events: mapped.events.map((e, i) => ({
         ...e,
         hostSeq: (this.hostSeqCounts.get(request.invocationId) ?? 0) + i + 1,
@@ -412,37 +701,99 @@ export class ClaudeCliProviderAdapter implements CliProviderAdapter {
       });
       this.hostSeqCounts.set(request.invocationId, internal.events.at(-1)!.hostSeq);
     }
+    this.internalState.set(`${request.invocationId}#${attempt}`, {
+      pendingTerminal: mapped.pendingTerminal,
+      initSessionId: mapped.initSessionId,
+      consumedLines: mapped.consumedLines,
+      scopeViolation: mapped.diagnostics.unexpectedTools > 0,
+      ...(handle ? { handle } : {}),
+    });
+    // Native tool/denial requests enter the ledger (once each).
+    for (const event of internal.events) {
+      if (event.kind !== 'decision-request') {
+        continue;
+      }
+      try {
+        this.requestApproval({
+          invocationId: request.invocationId,
+          sessionId: mapped.sessionId ?? request.sessionId,
+          runRevision: request.runRevision,
+          policy: 'read-only',
+          action: 'read',
+          target: request.allowedReads[0],
+          nativeCorrelation: event.nativeId,
+          attempt,
+        });
+      } catch {
+        /* duplicate native delivery already recorded by the ledger */
+      }
+    }
     return structuredClone(internal);
   }
   get(invocationId: string): CliInvocation {
     const attempt = this.attemptCounts.get(invocationId) ?? 1;
     const internal = this.authoritative.get(`${invocationId}#${attempt}`);
-    if (!internal) {throw new Error(`Unknown invocation ${invocationId}`);}
+    if (!internal) {
+      throw new Error(`Unknown invocation ${invocationId}`);
+    }
     return structuredClone(internal);
   }
   private internal(inv: CliInvocation): CliInvocation {
     const found = this.authoritative.get(`${inv.request.invocationId}#${inv.attempt ?? 1}`);
-    if (found?.request.sessionId === inv.request.sessionId) {return found;}
+    if (found?.request.sessionId === inv.request.sessionId) {
+      return found;
+    }
     throw new Error(`Stale or unknown invocation handle ${inv.request.invocationId}`);
   }
   async finish(inv: CliInvocation, evidence: CliFinishEvidence): Promise<void> {
     const internal = this.internal(inv);
-    if (internal.status !== 'running') {return;}
-    const outcome = classifyFinish(evidence);
+    if (internal.status !== 'running') {
+      return;
+    }
+    const state = this.internalState.get(`${internal.request.invocationId}#${internal.attempt}`);
+    let outcome: 'completed' | 'failed' | 'uncertain';
+    if (state?.pendingTerminal) {
+      const pending = state.pendingTerminal;
+      const sessionMismatch =
+        state.initSessionId !== undefined &&
+        pending.sessionId !== undefined &&
+        pending.sessionId !== state.initSessionId;
+      if (state.scopeViolation || sessionMismatch || pending.isError === null) {
+        outcome = 'uncertain';
+      } else {
+        outcome = classifyFinish({
+          providerStatus: derivePendingStatus(pending),
+          exitCode: evidence.exitCode,
+          processAlive: evidence.processAlive,
+        });
+        // A native failure with a clean exit is still a failure,
+        // not an uncertain state: classifyFinish only returns
+        // 'failed' for failure statuses, so preserve it.
+        if (derivePendingStatus(pending) === 'failed') {
+          outcome = 'failed';
+        }
+      }
+    } else if ((state?.consumedLines ?? 0) > 0) {
+      outcome = 'uncertain'; // stream consumed but no native terminal frame
+    } else {
+      outcome = classifyFinish(evidence);
+    }
     if (outcome === 'uncertain') {
       if (
         this.intentStore &&
         !this.intentStore.markUncertain(internal.request.invocationId, internal.attempt)
-      )
-        {return;}
+      ) {
+        return;
+      }
       internal.status = 'uncertain';
       return;
     }
     if (
       this.intentStore &&
       !this.intentStore.markTerminal(internal.request.invocationId, internal.attempt)
-    )
-      {return;}
+    ) {
+      return;
+    }
     internal.status = 'terminal';
     internal.events.push({
       hostSeq: (this.hostSeqCounts.get(internal.request.invocationId) ?? 0) + 1,
@@ -451,18 +802,29 @@ export class ClaudeCliProviderAdapter implements CliProviderAdapter {
       sessionId: internal.request.sessionId,
       nativeId: `native-${internal.attempt}-terminal`,
       kind: 'terminal',
-      payload: { status: outcome },
+      payload: {
+        status: outcome,
+        ...(state?.pendingTerminal?.usage ? { usage: state.pendingTerminal.usage } : {}),
+        ...(state?.pendingTerminal?.costUsd !== undefined
+          ? { totalCostUsd: state.pendingTerminal.costUsd }
+          : {}),
+      },
     });
     this.hostSeqCounts.set(internal.request.invocationId, internal.events.at(-1)!.hostSeq);
   }
   async cancel(inv: CliInvocation): Promise<void> {
     const internal = this.internal(inv);
-    if (internal.status !== 'running') {return;}
+    if (internal.status !== 'running') {
+      return;
+    }
+    const state = this.internalState.get(`${internal.request.invocationId}#${internal.attempt}`);
+    state?.handle?.kill();
     if (
       this.intentStore &&
       !this.intentStore.markStopped(internal.request.invocationId, internal.attempt)
-    )
-      {return;}
+    ) {
+      return;
+    }
     internal.status = 'stopped';
     internal.cancelled = true;
     internal.events.push({
@@ -477,11 +839,12 @@ export class ClaudeCliProviderAdapter implements CliProviderAdapter {
     this.hostSeqCounts.set(internal.request.invocationId, internal.events.at(-1)!.hostSeq);
   }
   async reconcileUncertain(invocationId: string): Promise<boolean> {
-    if (!this.intentStore)
-      {return (
+    if (!this.intentStore) {
+      return (
         this.authoritative.get(`${invocationId}#${this.attemptCounts.get(invocationId) ?? 1}`)
           ?.status === 'uncertain'
-      );}
+      );
+    }
     return this.intentStore.reconcile(invocationId);
   }
   recoverAbandoned(deadOwnerId: string, deadProof: 'verified-dead'): OperationIntent[] {
@@ -504,18 +867,24 @@ export class ClaudeCliProviderAdapter implements CliProviderAdapter {
           input.nativeCorrelation,
           input.attempt,
         );
-        if (existing) {return this.ledger.record(existing);}
+        if (existing) {
+          return this.ledger.record(existing);
+        }
         throw new Error(`No active invocation for approval (invocation ${input.invocationId})`);
       }
       return this.ledger.record(structuredClone(input));
     }
-    if (active) {return this.ledger.record({ ...structuredClone(input), attempt: active.attempt });}
+    if (active) {
+      return this.ledger.record({ ...structuredClone(input), attempt: active.attempt });
+    }
     const existing = this.ledger.findByIdentity(
       input.invocationId,
       input.sessionId,
       input.nativeCorrelation,
     );
-    if (existing) {return this.ledger.record(existing);}
+    if (existing) {
+      return this.ledger.record(existing);
+    }
     throw new Error(`No active invocation for approval (invocation ${input.invocationId})`);
   }
   async respondDecision(hostKey: string, context: DecisionContext): Promise<CliDecision> {
@@ -523,8 +892,9 @@ export class ClaudeCliProviderAdapter implements CliProviderAdapter {
     const internal = claimed
       ? this.authoritative.get(`${claimed.request.invocationId}#${claimed.attempt ?? 1}`)
       : undefined;
-    if (!claimed || internal?.request.sessionId !== claimed.request.sessionId)
-      {return { kind: 'denied' };}
+    if (!claimed || internal?.request.sessionId !== claimed.request.sessionId) {
+      return { kind: 'denied' };
+    }
     return this.ledger.decide(
       hostKey,
       {
