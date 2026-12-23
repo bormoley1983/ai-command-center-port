@@ -142,3 +142,20 @@
 - Verification: lint, typecheck clean; focused suites 164 passed;
   installed-auth Windows smoke passed; full coverage run: 3157 passed,
   10 skipped, all files 97.35% lines / 93.74% branches.
+
+## Attempt 18 — remediation of review 4141b22f74fb4cb083eb71c7100b36cf
+
+- All MCP elicitations are denied: the node_repl JS runtime
+  executes outside any capability or path boundary the adapter
+  can enforce, so its tool calls stay unavailable rather than
+  being granted on a denylist or post-execution path scan.
+  Denials are counted in the `mcpElicitationsDenied`
+  diagnostic.
+- The CreationDate probe's exit-2 poll is now bounded (2 s
+  deadline), so a reused PID can no longer wedge `whenClosed`.
+- Effective shell-policy verification is affirmative and
+  context-scoped: `config/read` is called with `cwd` and the
+  reported `features.shell_tool` must be explicitly `false`
+  (missing, null, `true` or unrecognized values fail closed).
+  The shell-only smoke asserts `shellToolDisabled` on its own
+  probe session.

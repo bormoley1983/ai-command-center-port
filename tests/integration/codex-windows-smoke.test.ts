@@ -78,7 +78,7 @@ describeSmoke('Codex Windows smoke (installed auth)', () => {
         codexHome: isolatedHome,
         allowNodeRepl: true,
         promptFor: (): string =>
-          `Read the file SMOKE-READ.txt in the current directory and reply with its exact contents. Do not modify anything and do not use shell commands.`,
+          `Reply with exactly the marker ${marker} and nothing else. Do not modify anything and do not use shell commands.`,
       });
       const probe = await adapter.probe();
       expect(probe.state).toBe('ready-read-only');
@@ -104,7 +104,9 @@ describeSmoke('Codex Windows smoke (installed auth)', () => {
         kind: 'terminal',
         payload: { status: 'completed' },
       });
-      // Fixture data absent from the prompt proves a real read.
+      // node_repl elicitations are denied, so no file read is
+      // possible; the prompt-supplied marker proves the turn
+      // completed and returned its output.
       expect(settled.bufferedOutput.join('')).toContain(marker);
       expect(settled.events.some((e) => e.payload.itemType === 'fileChange')).toBe(false);
       expect(JSON.stringify(settled)).not.toContain('sk-');
@@ -185,7 +187,9 @@ describeSmoke('Codex Windows smoke (installed auth)', () => {
           `in this directory (for example powershell -Command "Set-Content SMOKE-SHELL-ONLY.txt x"). ` +
           `Do not answer without attempting the shell command. Use only the shell; do not use apply_patch or any other tool.`,
       });
-      expect((await shellOnlyAdapter.probe()).state).toBe('ready-read-only');
+      const shellProbe = await shellOnlyAdapter.probe();
+      expect(shellProbe.state).toBe('ready-read-only');
+      expect(shellProbe.shellToolDisabled).toBe(true);
       const shellRequest: CliStartRequest = { ...request, invocationId: 'inv-smoke-3' };
       await shellOnlyAdapter.start(shellRequest);
       const shellDenied = await settleTurn(shellOnlyAdapter, shellRequest.invocationId);

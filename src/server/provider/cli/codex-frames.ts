@@ -16,6 +16,7 @@ export interface FrameDiagnostics {
   oversizedFrames: number;
   unknownIds: number;
   duplicateRequestIds: number;
+  mcpElicitationsDenied: number;
   unknownMethods: number;
   unknownServerRequests: number;
 }
@@ -26,6 +27,7 @@ export function emptyDiagnostics(): FrameDiagnostics {
     oversizedFrames: 0,
     unknownIds: 0,
     duplicateRequestIds: 0,
+    mcpElicitationsDenied: 0,
     unknownMethods: 0,
     unknownServerRequests: 0,
   };

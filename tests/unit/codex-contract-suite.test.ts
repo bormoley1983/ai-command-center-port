@@ -99,7 +99,9 @@ function codexFactory(options: {
         } else if (next.method === 'configRequirements/read') {
           respond(transport, next, { requirements: null });
         } else if (next.method === 'config/read') {
-          respond(transport, next, { config: { sandbox_mode: 'workspace-write' } });
+          respond(transport, next, {
+            config: { sandbox_mode: 'workspace-write', features: { shell_tool: false } },
+          });
         } else if (next.method === 'account/read') {
           respond(transport, next, { account: { type: 'chatgpt' }, requiresOpenaiAuth: true });
         } else if (next.method === 'thread/start') {
