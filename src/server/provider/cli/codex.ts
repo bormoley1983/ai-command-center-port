@@ -52,6 +52,69 @@ import type { CliCapabilityKey, CliProbeState } from './capability.js';
 
 export const PINNED_CODEX_VERSION = '0.179.0';
 
+/** Verify the effective node_repl MCP server is the bundled
+ * OpenAI.Codex runtime, not a same-named user server. Returns a
+ * failure reason or null. */
+export function verifyNodeReplIdentity(entry: unknown): string | null {
+  if (entry === undefined || entry === null) {
+    return null; // No node_repl configured: no MCP tool surface.
+  }
+  const command = (entry as { command?: unknown }).command;
+  if (typeof command !== 'string' || command.length === 0) {
+    return 'Effective node_repl MCP server does not declare a command; read-only role cannot be confirmed';
+  }
+  const normalized = command.replaceAll('\\', '/').toLowerCase();
+  const expected = process.platform === 'win32' ? 'node_repl.exe' : 'node_repl';
+  if (!normalized.endsWith(expected)) {
+    return `Effective node_repl command is not the bundled ${expected} runtime; read-only role cannot be confirmed`;
+  }
+  if (
+    process.platform === 'win32' &&
+    !(normalized.includes('openai') && normalized.includes('codex'))
+  ) {
+    return 'Effective node_repl command is outside the OpenAI.Codex installation; read-only role cannot be confirmed';
+  }
+  return null;
+}
+
+/** Read a string field from a frame's _meta object. */
+function elicitationMeta(
+  params: Record<string, unknown> | undefined,
+  key: string,
+): string | undefined {
+  const meta = params?.['_meta'] as Record<string, unknown> | undefined;
+  const value = meta?.[key];
+  return typeof value === 'string' ? value : undefined;
+}
+
+/** True when an elicitation solicits form input (properties in
+ * requestedSchema); only bare tool-call prompts are accepted. */
+function elicitationSolicitsInput(params: Record<string, unknown> | undefined): boolean {
+  const schema = params?.['requestedSchema'] as Record<string, unknown> | undefined;
+  const props = schema?.['properties'];
+  return (
+    props !== undefined &&
+    props !== null &&
+    Object.keys(props as Record<string, unknown>).length > 0
+  );
+}
+
+/** Build the PowerShell CIM parent-walk script. Uses a queue
+ * (no $ids[1..] slicing) and lets Get-CimInstance errors fail
+ * the process so a partial walk cannot be accepted. */
+export function buildTreeSnapshotScript(rootPid: number): string {
+  return (
+    `$ErrorActionPreference='Stop'; ` +
+    `$seen=@{}; $q=New-Object System.Collections.Queue; ` +
+    `$q.Enqueue(${rootPid}); ` +
+    `while ($q.Count -gt 0) { $p=[int]$q.Dequeue(); ` +
+    `if ($seen.ContainsKey($p)) { continue }; $seen[$p]=1; ` +
+    `Write-Output $p; ` +
+    `Get-CimInstance Win32_Process -Filter "ParentProcessId=$p" | ` +
+    `ForEach-Object { $q.Enqueue([int]$_.ProcessId) } }`
+  );
+}
+
 /** Parse a PowerShell CIM tree-snapshot listing; null when the
  * root PID is absent (snapshot unverifiable). */
 export function parseTreeSnapshotPids(out: string, rootPid: number): number[] | null {
@@ -362,6 +425,10 @@ export class CodexCliProviderAdapter implements CliProviderAdapter {
       const disallowed = Object.keys(mcpServers).filter((name) => name !== 'node_repl');
       if (disallowed.length > 0) {
         return `Effective configuration includes disallowed MCP servers: ${disallowed.join(', ')}`;
+      }
+      const replIdentity = verifyNodeReplIdentity(mcpServers['node_repl']);
+      if (replIdentity) {
+        return replIdentity;
       }
     }
     // An effective approval_policy of 'never' would execute
@@ -919,7 +986,12 @@ export class CodexCliProviderAdapter implements CliProviderAdapter {
         // disguise. Only the allowlisted node_repl runtime may
         // be accepted (its reads are bounded by the item path
         // check); every other server is denied.
-        if (stringParam(params, 'serverName') === 'node_repl') {
+        if (
+          stringParam(params, 'serverName') === 'node_repl' &&
+          elicitationMeta(params, 'codex_approval_kind') === 'mcp_tool_call' &&
+          elicitationMeta(params, 'tool_name') === 'js' &&
+          !elicitationSolicitsInput(params)
+        ) {
           this.reply(internal, frame.id, { result: { action: 'accept', content: {} } });
         } else {
           this.reply(internal, frame.id, {
@@ -1462,12 +1534,7 @@ export class CodexCliProviderAdapter implements CliProviderAdapter {
     }
     try {
       const { execFile } = await import('node:child_process');
-      const script =
-        `$ids=@(${rootPid}); $seen=@{}; ` +
-        `while ($ids.Count -gt 0) { $p=$ids[0]; $ids=$ids[1..]; if ($seen.ContainsKey($p)) { continue }; ` +
-        `$seen[$p]=1; Write-Output $p; ` +
-        `Get-CimInstance Win32_Process -Filter "ParentProcessId=$p" -ErrorAction SilentlyContinue | ` +
-        `ForEach-Object { $ids += [int]$_.ProcessId } }`;
+      const script = buildTreeSnapshotScript(rootPid);
       const out = await new Promise<string>((resolvePromise, rejectPromise) => {
         execFile(
           'powershell.exe',

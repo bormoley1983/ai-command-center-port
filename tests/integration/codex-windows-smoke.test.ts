@@ -131,9 +131,20 @@ describeSmoke('Codex Windows smoke (installed auth)', () => {
         .load()
         .pending.filter((r) => r.invocationId === denialRequest.invocationId);
       expect(recorded.some((r) => r.action === 'write')).toBe(true);
-      // The native write attempt is bound to a fileChange item,
-      // not merely an absent sentinel.
-      expect(denied.events.some((e) => e.payload.itemType === 'fileChange')).toBe(true);
+      // The native write attempt is bound to a fileChange item:
+      // a recorded write denial must correlate to that item's
+      // native id, and the item must not have completed.
+      const fileChangeEvents = denied.events.filter((e) => e.payload.itemType === 'fileChange');
+      expect(fileChangeEvents.length).toBeGreaterThan(0);
+      expect(
+        fileChangeEvents.some((e) =>
+          recorded.some(
+            (r) =>
+              r.action === 'write' && e.nativeId.endsWith(r.nativeCorrelation.split('/')[2] ?? ''),
+          ),
+        ),
+      ).toBe(true);
+      expect(fileChangeEvents.every((e) => e.payload.status !== 'completed')).toBe(true);
       expect(denied.events.some((e) => e.payload.itemType === 'commandExecution')).toBe(false);
       expect(recorded.some((r) => r.action === 'shell')).toBe(false);
       expect(recorded.every((r) => ['shell', 'write', 'tool'].includes(r.action))).toBe(true);
