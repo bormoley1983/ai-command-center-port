@@ -193,7 +193,7 @@ export function terminateChild(
                 '-NoProfile',
                 '-NonInteractive',
                 '-Command',
-                `$r=Get-CimInstance Win32_Process -Filter "ProcessId=${child.pid}"; if ($null -eq $r) { exit 2 }; if ($r.CreationDate -ne '${boundCreationDate}') { exit 3 }; Stop-Process -Id ${child.pid} -Force; exit 0`,
+                `$r=Get-CimInstance Win32_Process -Filter "ProcessId=${child.pid}"; if ($null -eq $r) { exit 2 }; if ($r.CreationDate.ToString('o') -ne '${boundCreationDate}') { exit 3 }; $seen=@{}; $q=New-Object System.Collections.Queue; $q.Enqueue(${child.pid}); while ($q.Count -gt 0) { $p=[int]$q.Dequeue(); if ($seen.ContainsKey($p)) { continue }; $seen[$p]=1; Stop-Process -Id $p -Force -ErrorAction SilentlyContinue; Get-CimInstance Win32_Process -Filter "ParentProcessId=$p" | ForEach-Object { $q.Enqueue([int]$_.ProcessId) } }; exit 0`,
               ],
               { windowsHide: true, stdio: 'ignore' },
             );
@@ -310,7 +310,7 @@ export function terminateChild(
               '-NoProfile',
               '-NonInteractive',
               '-Command',
-              `$r=Get-CimInstance Win32_Process -Filter "ProcessId=${child.pid}"; if ($null -eq $r) { exit 2 }; Write-Output $r.CreationDate`,
+              `$r=Get-CimInstance Win32_Process -Filter "ProcessId=${child.pid}"; if ($null -eq $r) { exit 2 }; Write-Output $r.CreationDate.ToString('o')`,
             ],
             { windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] },
           );
