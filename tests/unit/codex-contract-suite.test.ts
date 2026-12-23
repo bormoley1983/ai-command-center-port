@@ -124,7 +124,11 @@ function codexFactory(options: {
               transport.deliver({
                 jsonrpc: '2.0',
                 method: 'item/completed',
-                params: { item: { id: 'msg-pump', type: 'agentMessage', text } },
+                params: {
+                  threadId: 'thread-1',
+                  turnId: 'turn-1',
+                  item: { id: 'msg-pump', type: 'agentMessage', text },
+                },
               });
             }
           }
