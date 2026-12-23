@@ -15,6 +15,7 @@
  */
 
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { StringDecoder } from 'node:string_decoder';
 
 /** Environment variables the child may see; no credentials. */
 const CHILD_ENV_ALLOWLIST = [
@@ -49,6 +50,8 @@ export function isolatedChildEnv(source: NodeJS.ProcessEnv = process.env): NodeJ
 }
 
 export interface CodexTransport {
+  /** Owned child process id when spawned by this transport, if any. */
+  readonly pid?: number;
   send(frame: Record<string, unknown>): void;
   onFrame(handler: (rawLine: string) => void): void;
   onExit(handler: (code: number | null) => void): void;
@@ -58,6 +61,7 @@ export interface CodexTransport {
 }
 
 export class ScriptedCodexTransport implements CodexTransport {
+  readonly pid?: number = undefined;
   /** Frames the adapter sent, in order (test/replay inspection). */
   readonly sent: Record<string, unknown>[] = [];
   private frameHandlers: ((rawLine: string) => void)[] = [];
@@ -113,6 +117,7 @@ export function spawnStdioTransport(
     { env: isolatedChildEnv() },
   );
   let buffer = '';
+  const decoder = new StringDecoder('utf8');
   let exitFired = false;
   const frameHandlers: ((rawLine: string) => void)[] = [];
   const exitHandlers: ((code: number | null) => void)[] = [];
@@ -125,13 +130,20 @@ export function spawnStdioTransport(
       handler(code);
     }
   };
+  // Drain stderr so a chatty child cannot block on a full pipe;
+  // diagnostics stay out of the frame stream.
+  child.stderr?.resume?.();
   child.stdout.on('data', (chunk: Buffer) => {
-    buffer += chunk.toString('utf8');
-    // Bounded buffering: a stream that never terminates a line
-    // must not consume unbounded memory.
+    buffer += decoder.write(chunk);
     if (Buffer.byteLength(buffer, 'utf8') > maxBufferBytes) {
-      buffer = '';
-      return;
+      // Oversized: drop through the next newline when present so
+      // the remainder of the bad line cannot parse as a frame;
+      // otherwise bound memory by resetting the unterminated buffer.
+      const nl = buffer.indexOf('\n');
+      buffer = nl === -1 ? '' : buffer.slice(nl + 1);
+      if (nl === -1) {
+        return;
+      }
     }
     let index = buffer.indexOf('\n');
     while (index !== -1) {
@@ -145,9 +157,14 @@ export function spawnStdioTransport(
       index = buffer.indexOf('\n');
     }
   });
-  child.on('exit', fireExit);
+  // 'close' fires only after stdio drains, so exit evidence is
+  // never declared while buffered frames are still arriving.
+  child.on('close', fireExit);
   child.on('error', () => fireExit(null));
   return {
+    get pid(): number | undefined {
+      return child.pid;
+    },
     send(frame: Record<string, unknown>): void {
       child.stdin.write(`${JSON.stringify(frame)}\n`);
     },

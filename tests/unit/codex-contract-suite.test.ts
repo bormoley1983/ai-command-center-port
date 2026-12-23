@@ -96,7 +96,7 @@ function codexFactory(options: {
         } else if (next.method === 'configRequirements/read') {
           respond(transport, next, { requirements: null });
         } else if (next.method === 'config/read') {
-          respond(transport, next, { config: {} });
+          respond(transport, next, { config: { sandbox_mode: 'workspace-write' } });
         } else if (next.method === 'account/read') {
           respond(transport, next, { account: { type: 'chatgpt' }, requiresOpenaiAuth: true });
         } else if (next.method === 'thread/start') {
@@ -123,7 +123,7 @@ function codexFactory(options: {
           transport.deliver({
             jsonrpc: '2.0',
             method: 'turn/completed',
-            params: { turn: { id: 'turn-1', status: 'completed' } },
+            params: { threadId: 'thread-1', turn: { id: 'turn-1', status: 'completed' } },
           });
         }
       }

@@ -83,6 +83,7 @@ interface InternalInvocation extends CliInvocation {
   settled: boolean;
   agentMessageDrafts: Map<string, string>;
   exitWaiters: Array<(code: number | null) => void>;
+  pid?: number;
   cancelling?: boolean;
   bufferedTruncated?: boolean;
 }
@@ -228,13 +229,17 @@ export class CodexCliProviderAdapter implements CliProviderAdapter {
     }
     const configResult = (await request('config/read', { includeLayers: false })) as
       { config?: { sandbox?: string; sandbox_mode?: string } } | undefined;
+    const effective = configResult?.config?.sandbox_mode ?? configResult?.config?.sandbox;
+    if (typeof effective !== 'string' || effective.length === 0) {
+      // Missing/empty config is not evidence: the effective
+      // sandbox cannot be confirmed, so fail closed.
+      return 'Codex config/read did not report an effective sandbox mode; read-only role cannot be confirmed';
+    }
     // Only danger-full-access defeats the per-turn readOnly
     // sandboxPolicy; a workspace-write default is overridden by
     // the explicit read-only policy on every thread/turn.
     // 0.179.0 reports the effective mode as `sandbox_mode`.
-    if (
-      (configResult?.config?.sandbox_mode ?? configResult?.config?.sandbox) === 'danger-full-access'
-    ) {
+    if (effective === 'danger-full-access') {
       return 'Effective Codex configuration forces danger-full-access sandbox; read-only role cannot be confirmed';
     }
     return undefined;
@@ -327,10 +332,18 @@ export class CodexCliProviderAdapter implements CliProviderAdapter {
     // 0.179.0 turn API enforces read-only via the named
     // `:read-only` permission profile plus `sandboxPolicy`;
     // there is no per-root access field on the wire.
+    if (request.allowedReads.length === 0) {
+      throw new Error('allowedReads must name at least one permitted read root');
+    }
     for (const root of request.allowedReads) {
       if (typeof root !== 'string' || root.length === 0) {
         throw new Error('allowedReads entry must be a non-empty path');
       }
+    }
+    if (!this.options.transportFactory && (!this.intentStore || !this.options.approvalStorePath)) {
+      // Real launches must be durable: intent and approval
+      // records are required before a managed child can act.
+      throw new Error('Real Codex launches require durable intentStorePath and approvalStorePath');
     }
     let attempt = (this.attemptCounts.get(request.invocationId) ?? 0) + 1;
     if (this.intentStore) {
@@ -363,6 +376,9 @@ export class CodexCliProviderAdapter implements CliProviderAdapter {
     try {
       transport = this.makeTransport();
       internal.transport = transport;
+      if (transport.pid !== undefined) {
+        internal.pid = transport.pid;
+      }
       transport.onFrame((raw) => this.handleFrame(internal, raw));
       transport.onExit((code) => {
         internal.exitCode = code;
@@ -379,22 +395,52 @@ export class CodexCliProviderAdapter implements CliProviderAdapter {
           this.settle(internal, code, false);
         }
       });
-      await this.rpc(internal, 'initialize', {
+      const initResult = (await this.rpc(internal, 'initialize', {
         clientInfo: { name: 'ai-command-center', title: 'AI Command Center', version: '0.1.0' },
         capabilities: { experimentalApi: true },
-      });
+      })) as { userAgent?: unknown } | undefined;
       transport.send({ method: 'initialized' });
+      const reportedVersion =
+        typeof initResult?.userAgent === 'string'
+          ? /(\d+)\.(\d+)\.(\d+)/.exec(initResult.userAgent)?.[0]
+          : undefined;
+      const pinned = this.options.pinnedVersion ?? PINNED_CODEX_VERSION;
+      if (!reportedVersion) {
+        throw new Error(
+          'Codex app-server did not report a version; required profile cannot be confirmed',
+        );
+      }
+      if (reportedVersion !== pinned) {
+        throw new Error(`Codex version ${reportedVersion} is not the pinned ${pinned}`);
+      }
       const accessProblem = await this.verifyEffectiveAccess((method, params) =>
         this.rpc(internal, method, params),
       );
       if (accessProblem) {
         throw new Error(accessProblem);
       }
+      const accountResult = (await this.rpc(internal, 'account/read', { refreshToken: false })) as
+        { account?: unknown | null } | undefined;
+      if (accountResult?.account === null || accountResult?.account === undefined) {
+        throw new Error(
+          'No installed Codex authentication confirmed; sign in with Codex before starting a turn',
+        );
+      }
       const threadResult = (await this.rpc(internal, 'thread/start', {
         cwd: this.options.workspaceRoot,
         sandbox: 'read-only',
         approvalPolicy: 'on-request',
-      })) as { thread?: { id?: unknown; sessionId?: unknown } } | undefined;
+      })) as
+        | {
+            thread?: { id?: unknown; sessionId?: unknown; sandbox?: { type?: unknown } };
+          }
+        | undefined;
+      const reportedSandboxType = threadResult?.thread?.sandbox?.type;
+      if (reportedSandboxType !== undefined && reportedSandboxType !== 'readOnly') {
+        throw new Error(
+          `Codex thread/start reported sandbox ${String(reportedSandboxType)}, not readOnly`,
+        );
+      }
       const threadId = threadResult?.thread?.id;
       if (typeof threadId !== 'string') {
         throw new Error('Codex thread/start returned no thread id');
@@ -581,6 +627,25 @@ export class CodexCliProviderAdapter implements CliProviderAdapter {
     }
     internal.seenServerRequestIds.add(dedupKey);
     const params = frame.params;
+    const requestThreadId = stringParam(params, 'threadId');
+    const requestTurnId = stringParam(params, 'turnId');
+    const owned =
+      (requestThreadId === undefined || requestThreadId === internal.threadId) &&
+      (requestTurnId === undefined || requestTurnId === internal.turnId) &&
+      (!this.intentStore ||
+        this.intentStore.isCurrentAttempt(
+          internal.request.invocationId,
+          internal.attempt,
+          this.intentStore.ownerId,
+        ));
+    if (!owned) {
+      // Foreign or stale invocation: never record or decide.
+      this.diagnostics.unknownServerRequests += 1;
+      this.reply(internal, frame.id, {
+        error: { code: -32601, message: 'Request does not belong to the current invocation' },
+      });
+      return;
+    }
     switch (frame.method) {
       case 'item/commandExecution/requestApproval':
       case 'item/fileChange/requestApproval':
@@ -594,9 +659,8 @@ export class CodexCliProviderAdapter implements CliProviderAdapter {
             : frame.method === 'item/fileChange/requestApproval'
               ? 'write'
               : 'tool';
-        const rawTarget =
-          stringParam(params, 'cwd') ??
-          (Array.isArray(params?.command) ? params.command.join(' ') : undefined);
+        // CWD only: never carry native command content into host metadata.
+        const rawTarget = stringParam(params, 'cwd');
         // Allowlisted metadata only: redacted and length-bounded,
         // never raw native payload.
         const target = rawTarget === undefined ? undefined : redactSecrets(rawTarget).slice(0, 512);
@@ -686,11 +750,16 @@ export class CodexCliProviderAdapter implements CliProviderAdapter {
       case 'item/agentMessage/delta': {
         const itemId = stringParam(params, 'itemId') ?? 'agentMessage';
         const delta = typeof params?.delta === 'string' ? params.delta : '';
-        // Bounded accumulation: a flood of deltas cannot grow
-        // memory without limit before redaction/truncation.
+        // Bounded accumulation, per-item AND aggregate: a flood
+        // of deltas across many items cannot grow memory.
         const current = internal.agentMessageDrafts.get(itemId) ?? '';
-        if (current.length < 65_536) {
-          internal.agentMessageDrafts.set(itemId, (current + delta).slice(0, 65_536));
+        let aggregate = 0;
+        for (const draft of internal.agentMessageDrafts.values()) {
+          aggregate += draft.length;
+        }
+        const room = Math.max(0, Math.min(65_536 - current.length, 262_144 - aggregate));
+        if (room > 0) {
+          internal.agentMessageDrafts.set(itemId, current + delta.slice(0, room));
         }
         return;
       }
@@ -704,7 +773,9 @@ export class CodexCliProviderAdapter implements CliProviderAdapter {
               ? item.text
               : (internal.agentMessageDrafts.get(itemId) ?? '');
           const redacted = redactFrameStream([text]);
-          if (internal.bufferedOutput.join('').length < 262_144) {
+          const currentBytes = Buffer.byteLength(internal.bufferedOutput.join(''), 'utf8');
+          const nextBytes = Buffer.byteLength(redacted.join(''), 'utf8');
+          if (currentBytes + nextBytes <= 262_144) {
             internal.bufferedOutput.push(...redacted);
           } else if (!internal.bufferedTruncated) {
             internal.bufferedTruncated = true;
@@ -728,18 +799,18 @@ export class CodexCliProviderAdapter implements CliProviderAdapter {
         const turn = recordParam(params, 'turn');
         const turnId = turn ? stringParam(turn, 'id') : undefined;
         const threadId = stringParam(params, 'threadId');
-        // Bind terminal evidence to the owned turn only.
+        // Bind terminal evidence to the owned turn only: BOTH
+        // IDs must be present and equal the owned thread/turn.
         if (
-          (turnId !== undefined && internal.turnId !== undefined && turnId !== internal.turnId) ||
-          (threadId !== undefined &&
-            internal.threadId !== undefined &&
-            threadId !== internal.threadId)
+          internal.threadId === undefined ||
+          internal.turnId === undefined ||
+          turnId !== internal.turnId ||
+          threadId !== internal.threadId
         ) {
           this.diagnostics.unknownMethods += 1;
           return;
         }
         if (turn) {
-          internal.turnId = turnId ?? internal.turnId;
           internal.terminalStatus = stringParam(turn, 'status');
         }
         // Graceful shutdown: close stdin and wait for a clean exit
@@ -889,10 +960,23 @@ export class CodexCliProviderAdapter implements CliProviderAdapter {
   }
 
   async reconcileUncertain(invocationId: string): Promise<boolean> {
-    if (this.intentStore) {
-      return this.intentStore.reconcile(invocationId);
+    if (!this.intentStore) {
+      return false;
     }
-    return false;
+    // Require observed termination of the owned child before
+    // admitting a retry: a still-live pid keeps the outcome open.
+    const internal = [...this.authoritative.values()].find(
+      (v) => v.request.invocationId === invocationId,
+    );
+    if (internal?.pid !== undefined && internal.exitCode === undefined) {
+      try {
+        process.kill(internal.pid, 0);
+        return false;
+      } catch {
+        /* observed dead */
+      }
+    }
+    return this.intentStore.reconcile(invocationId);
   }
 
   recoverAbandoned(
@@ -973,10 +1057,17 @@ export class CodexCliProviderAdapter implements CliProviderAdapter {
     ) {
       return { kind: 'stale' };
     }
-    // Always hold the intent-store publication fence, whether or
-    // not a separate approval store is configured: the fence
-    // serializes against ownership transitions on the intent DB.
-    const releasePublication = this.intentStore ? this.intentStore.beginPublication() : undefined;
+    // When both tables share one SQLite database, the ledger's own
+    // BEGIN IMMEDIATE write transaction is the fence: it excludes
+    // ownership transitions from other connections. A separate
+    // publication fence would deadlock the ledger write.
+    const sharesDatabase =
+      this.intentStore !== undefined &&
+      this.options.approvalStorePath !== undefined &&
+      resolve(this.intentStore.canonicalTarget()) ===
+        resolve(new FileCliApprovalStore(this.options.approvalStorePath).canonicalTarget());
+    const releasePublication =
+      this.intentStore && !sharesDatabase ? this.intentStore.beginPublication() : undefined;
     try {
       return this.ledger.decide(
         hostKey,
