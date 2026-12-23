@@ -87,6 +87,25 @@ export type ClaudeLaunchProcess = (
   launchCwd?: string,
 ) => ClaudeLaunchHandle | Promise<ClaudeLaunchHandle>;
 
+/**
+ * Installed, positive/negative smoke evidence for the read-only
+ * boundary. Caller-provided path strings alone are not evidence:
+ * the record must bind a binary digest, the launch cwd and the
+ * verified read scope, and attest that a read succeeded while
+ * write and shell actions were denied. No production path fabricates
+ * this record; without it live launches fail closed.
+ */
+export interface ClaudeIsolationEvidence {
+  binaryPath: string;
+  launchCwd: string;
+  binarySha256: string;
+  scope: readonly string[];
+  positiveRead: boolean;
+  negativeWriteDenied: boolean;
+  negativeShellDenied: boolean;
+  verifiedAt: string;
+}
+
 export interface ClaudeCliOptions {
   binaryPath: string;
   pinnedVersion?: string;
@@ -110,7 +129,7 @@ export interface ClaudeCliOptions {
    * cwd. Without it a live launch fails closed: the capability stays
    * unavailable until installed positive/negative read evidence exists.
    */
-  isolationEvidence?: { binaryPath: string; launchCwd: string };
+  isolationEvidence?: ClaudeIsolationEvidence;
 }
 
 /** Path-scoped allow rules, one per allowed read and read tool. */
@@ -783,8 +802,18 @@ export class ClaudeCliProviderAdapter implements CliProviderAdapter {
         throw new Error('Fail-closed: live launch requires an absolute launchCwd confinement');
       }
       const ev = this.options.isolationEvidence;
-      if (!ev || ev.binaryPath !== this.options.binaryPath || ev.launchCwd !== cwd) {
-        throw new Error('Fail-closed: live launch requires isolation evidence bound to this binary and launchCwd');
+      if (
+        !ev ||
+        ev.binaryPath !== this.options.binaryPath ||
+        ev.launchCwd !== cwd ||
+        !ev.binarySha256 ||
+        !ev.positiveRead ||
+        !ev.negativeWriteDenied ||
+        !ev.negativeShellDenied ||
+        !ev.scope.length ||
+        request.allowedReads.some((r) => !ev.scope.includes(r))
+      ) {
+        throw new Error('Fail-closed: live launch requires installed isolation evidence bound to this binary, cwd and read scope, with positive read and denied write/shell results');
       }
     }
     // Validate the grant and launch argv before any durable intent
@@ -1013,12 +1042,12 @@ export class ClaudeCliProviderAdapter implements CliProviderAdapter {
       state.handleBadEvidence = result.exitCode === null || result.truncated;
       state.handleExitCode = result.exitCode;
     }
-    let exitCode = state?.handle ? (state.handleExitCode ?? evidence.exitCode) : evidence.exitCode;
     if (state?.handle && (state.handleBadEvidence || !state.pendingTerminal)) {
       if (this.intentStore && !this.intentStore.markUncertain(internal.request.invocationId, internal.attempt)) {return;}
       internal.status = 'uncertain';
       return;
     }
+    let exitCode = state?.handle ? (state.handleExitCode ?? evidence.exitCode) : evidence.exitCode;
     let processAlive = state?.handle ? false : evidence.processAlive;
     let outcome: 'completed' | 'failed' | 'uncertain';
     if (state?.pendingTerminal) {
@@ -1092,7 +1121,9 @@ export class ClaudeCliProviderAdapter implements CliProviderAdapter {
     const internal = this.internal(inv);
     const key = `${internal.request.invocationId}#${internal.attempt}`;
     const st = this.internalState.get(key);
-    if (internal.status === 'running' && !st?.claimed) {
+    // Kill even when finish has claimed: the stop request must reach
+    // the child; settleFinish honours cancelRequested exactly once.
+    if (internal.status === 'running') {
       if (st) st.cancelRequested = true;
       st?.handle?.kill();
     }

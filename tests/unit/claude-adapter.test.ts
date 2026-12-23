@@ -53,7 +53,7 @@ const mk = (info: ClaudeProbeInfo, extra: Record<string, unknown> = {}) => {
     binaryPath,
     probeInfo: () => info,
     launchCwd,
-    isolationEvidence: { binaryPath, launchCwd },
+    isolationEvidence: { binaryPath, launchCwd, binarySha256: 'sha256:test', scope: ['src/read.ts'], positiveRead: true, negativeWriteDenied: true, negativeShellDenied: true, verifiedAt: '2026-12-23T00:00:00Z' },
     ...extra,
   } as ConstructorParameters<typeof ClaudeCliProviderAdapter>[0]);
 };
@@ -872,7 +872,7 @@ describe('default launch branches', () => {
       probeInfo: () => ({ ...authOk, binaryPath: process.execPath }),
       launchProcess: 'default',
       launchCwd: '/isolated',
-      isolationEvidence: { binaryPath: process.execPath, launchCwd: '/isolated' },
+      isolationEvidence: { binaryPath: process.execPath, launchCwd: '/isolated', binarySha256: 'sha256:test', scope: ['src/read.ts'], positiveRead: true, negativeWriteDenied: true, negativeShellDenied: true, verifiedAt: '2026-12-23T00:00:00Z' },
     });
     const inv = await a.start(req());
     expect(inv.status).toBe('running');
@@ -1044,7 +1044,7 @@ describe('attempt-4 remediation', () => {
       probeInfo: () => authOk,
       liveLaunch: true,
       launchCwd: '/isolated',
-      isolationEvidence: { binaryPath: process.execPath, launchCwd: '/isolated' },
+      isolationEvidence: { binaryPath: process.execPath, launchCwd: '/isolated', binarySha256: 'sha256:test', scope: ['src/read.ts'], positiveRead: true, negativeWriteDenied: true, negativeShellDenied: true, verifiedAt: '2026-12-23T00:00:00Z' },
     });
     const inv = await a.start(req());
     await a.cancel(inv);
@@ -1182,11 +1182,36 @@ describe('attempt-5 remediation', () => {
       binaryPath: process.execPath, probeInfo: () => authOk, liveLaunch: true, intentStorePath: intentPath,
     });
     await expect(bad.start(req())).rejects.toThrow(/launchCwd/);
-    expect(new FileCliIntentStore(intentPath).load().some((r) => r.status === 'running')).toBe(false);
+    expect(new FileCliIntentStore(intentPath).load().some((r) => r.state === 'running')).toBe(false);
     expect(await bad.reconcileUncertain('inv-claude-1')).toBe(false);
     const good = mk(authOk, { intentStorePath: intentPath, launchProcess: () => mkHandle({}) });
     const inv = await good.start(req());
     expect(inv.attempt).toBe(1);
+  });
+  it('isolation evidence without denied write/shell proof fails closed', async () => {
+    const a = mk(authOk, {
+      launchProcess: () => mkHandle({}),
+      isolationEvidence: { binaryPath: process.execPath, launchCwd: '/isolated', binarySha256: 'sha256:x', scope: ['src/read.ts'], positiveRead: true, negativeWriteDenied: false, negativeShellDenied: false, verifiedAt: '2026-12-23T00:00:00Z' },
+    });
+    await expect(a.start(req())).rejects.toThrow(/isolation evidence/);
+  });
+  it('cancel after finish has claimed still signals the child and stops', async () => {
+    let settle!: (r: { stdoutChunks: string[]; stderrChunks: string[]; exitCode: number; truncated: boolean }) => void;
+    let killed = false;
+    const a = mk(authOk, {
+      launchProcess: () => ({
+        pid: 8,
+        whenDone: new Promise((res) => { settle = res; }),
+        kill: () => { killed = true; settle({ stdoutChunks: [INIT + '\n', RESULT_OK + '\n'], stderrChunks: [], exitCode: 143, truncated: false }); },
+      }),
+    });
+    const inv = await a.start(req());
+    const finishing = a.finish(inv, { providerStatus: 'completed', exitCode: 0, processAlive: false });
+    await Promise.resolve(); // let finish claim and enter whenDone wait
+    await a.cancel(inv);
+    await finishing;
+    expect(killed).toBe(true);
+    expect(a.get('inv-claude-1').status).toBe('stopped');
   });
   it('durable native denial atomically replaces the eligible entry', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'claude-a6-deny-'));

@@ -123,3 +123,15 @@
 - Verification: 78 claude-adapter tests; 217 across the three CLI
   suites; `claude.ts` 95.94% lines / 90.59% branches; `tsc --noEmit`
   shows only the pre-existing `tests/ui/baseline.browser.ts` errors.
+
+## Attempt-6 follow-up (review 58732bd9)
+
+- `ClaudeIsolationEvidence` now binds binary digest, launch cwd,
+  verified read scope, and attested positive-read / denied-write /
+  denied-shell results; preflight rejects evidence missing any of
+  these or not covering the request's allowed reads.
+- `cancel()` kills whenever running (claimed or not) and sets
+  `cancelRequested`; `settleFinish` honours it after `whenDone`.
+- Preflight test asserts on persisted `state === 'running'`.
+- Verification: 219 tests across the three CLI suites; `claude.ts`
+  96.16% lines / 90.66% branches.
