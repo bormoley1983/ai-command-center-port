@@ -75,3 +75,22 @@
 - Verification: 71 claude-adapter tests; 210 across the three CLI suites;
   `claude.ts` coverage 95.65% lines / 90.11% branches. Installed-auth
   Windows smoke remains unavailable (no `claude` binary on host).
+
+## Attempt-5 remediation (review c31c6b4b-9ace-4234-a7f6-47afe1bbd0a4)
+
+- Start validates the read grant (relative, no `..`) and the generated
+  launch argv before any durable intent mutation; a rejected launch
+  settles the intent as uncertain (reconcileable) so the same invocation
+  can be retried after reconciliation. Live launches still require an
+  absolute launchCwd and the probe still requires effectiveIsolation.
+- finish collects live handle evidence outside the serialized transition
+  queue; cancel signals the child immediately and the transition queue
+  enforces a single claimed terminal transition between finish and cancel.
+- A native denial invalidates any earlier pending ledger entry for the
+  same correlation (new CliApprovalLedger.invalidateByIdentity) before
+  recording the denial, so tool-use-then-denial is denied.
+- Resumed runs require both init and result native session ids to equal
+  the verified resume session id; any mismatch is uncertain.
+- Verification: 76 claude-adapter tests; 215 across the three CLI suites;
+  claude.ts coverage 95.2% lines / 90.23% branches. Installed-auth
+  Windows smoke remains unavailable (no `claude` binary on host).

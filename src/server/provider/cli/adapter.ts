@@ -252,6 +252,35 @@ export class CliApprovalLedger {
     return [...this.pending.values()].find(matches);
   }
 
+  /** Remove pending records by identity (e.g. a native denial supersedes a tool use). */
+  invalidateByIdentity(
+    invocationId: string,
+    sessionId: string,
+    nativeCorrelation: string,
+    attempt?: number,
+  ): boolean {
+    const matches = (r: CliApprovalRequest): boolean =>
+      r.invocationId === invocationId &&
+      r.sessionId === sessionId &&
+      r.nativeCorrelation === nativeCorrelation &&
+      (attempt === undefined || (r.attempt ?? 1) === attempt);
+    if (this.store) {
+      const { result, snapshot } = this.store.withTransaction((snap) => {
+        const next = snap.pending.filter((r) => !matches(r));
+        const changed = next.length !== snap.pending.length;
+        snap.pending = next;
+        return [changed, changed] as const;
+      });
+      if (result) {this.publish(snapshot);}
+      return result;
+    }
+    let changed = false;
+    for (const [key, r] of [...this.pending.entries()]) {
+      if (matches(r)) { this.pending.delete(key); changed = true; }
+    }
+    return changed;
+  }
+
   has(hostKey: string): boolean {
     if (this.store) {
       const snap = this.store.load();

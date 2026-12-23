@@ -1109,3 +1109,67 @@ describe('attempt-4 parse fallbacks', () => {
     expect(mapped.events[0].payload.inputKeys).toEqual([]);
   });
 });
+
+describe('attempt-5 remediation', () => {
+  it('cancel signals a child while finish is awaiting whenDone', async () => {
+    let settle!: (r: { stdoutChunks: string[]; stderrChunks: string[]; exitCode: number; truncated: boolean }) => void;
+    let killed = false;
+    const a = mk(authOk, {
+      launchProcess: () => ({
+        pid: 7,
+        whenDone: new Promise((res) => { settle = res; }),
+        kill: () => { killed = true; settle({ stdoutChunks: [INIT + '\n', RESULT_OK + '\n'], stderrChunks: [], exitCode: 143, truncated: false }); },
+      }),
+    });
+    const inv = await a.start(req());
+    const finishing = a.finish(inv, { providerStatus: 'completed', exitCode: 0, processAlive: false });
+    await a.cancel(inv);
+    await finishing;
+    expect(killed).toBe(true);
+    expect(a.get('inv-claude-1').status).toBe('stopped');
+  });
+  it('native denial after a tool use invalidates the eligible entry', async () => {
+    const a = mk(authOk, {
+      scriptedFrames: [
+        '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t1","name":"Read","input":{"file_path":"src/read.ts"}}]}}\n{"type":"system","subtype":"permission_denied","tool_use_id":"t1","tool_name":"Read"}',
+      ],
+    });
+    const inv = await a.start(req());
+    const appr = a.ledger.findByIdentity('inv-claude-1', 'sess-claude-1', 't1', 1)!;
+    expect(appr.extraTools).toEqual(['Read']);
+    expect(
+      await a.respondDecision(appr.hostKey, { invocation: inv, currentRunRevision: 'rev-1', currentPolicy: 'p' }),
+    ).toEqual({ kind: 'denied-out-of-scope' });
+  });
+  it('resumed run with a different native session is uncertain', async () => {
+    const a = mk(authOk, {
+      resumeSessionId: 'sess-claude-1',
+      launchProcess: () => mkHandle({}),
+    });
+    const inv = await a.start(req());
+    await a.finish(inv, { providerStatus: 'completed', exitCode: 0, processAlive: false });
+    expect(a.get('inv-claude-1').status).toBe('uncertain');
+  });
+  it('rejected launch with durable store reconciles and retries', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'claude-a5-'));
+    let calls = 0;
+    const a = mk(authOk, {
+      intentStorePath: join(dir, 'intent.json'),
+      approvalStorePath: join(dir, 'approvals.json'),
+      launchProcess: () => {
+        calls += 1;
+        if (calls === 1) {throw new Error('spawn failed');}
+        return mkHandle({});
+      },
+    });
+    await expect(a.start(req())).rejects.toThrow(/spawn failed/);
+    expect(await a.reconcileUncertain('inv-claude-1')).toBe(true);
+    const inv = await a.start(req());
+    expect(inv.status).toBe('running');
+    expect(inv.attempt).toBe(2);
+  });
+  it('grant with traversal or absolute path fails closed before intent', async () => {
+    const a = mk(authOk, { intentStorePath: join(mkdtempSync(join(tmpdir(), 'claude-a5b-')), 'intent.json') });
+    await expect(a.start(req({ allowedReads: ['../escape.ts'] } as never))).rejects.toThrow(/relative/);
+  });
+});
