@@ -56,6 +56,8 @@ export interface ClaudeProbeInfo {
   permissionPromptsNone?: boolean;
   /** True when the installation denies the required permission mode. */
   deniedMode?: boolean;
+  /** True when effective isolation (scoped reads, no host settings/MCP, confined cwd) is verified. */
+  effectiveIsolation?: boolean;
 }
 
 export interface ClaudeProbeRunnerResult {
@@ -99,6 +101,10 @@ export interface ClaudeCliOptions {
   os?: string;
   /** Isolated launch cwd; no user settings are loaded (see --setting-sources none). */
   launchCwd?: string;
+  /** Opt into the default live launch when no launchProcess seam is given. */
+  liveLaunch?: boolean;
+  /** Only resume this exact session id; otherwise launch a fresh native session. */
+  resumeSessionId?: string;
 }
 
 /** Path-scoped allow rules, one per allowed read and read tool. */
@@ -391,6 +397,13 @@ export function mapClaudeStream(
         if (unexpected.length > 0) {
           diagnostics.unexpectedTools += unexpected.length;
         }
+      } else {
+        // Missing or malformed tools: the read boundary is unproven.
+        diagnostics.unexpectedTools += 1;
+      }
+      if (Array.isArray(parsed.plugins) && parsed.plugins.length > 0) {
+        // No plugins are approved by the read-only role.
+        diagnostics.unexpectedTools += parsed.plugins.length;
       }
       push('started', 'init', {
         tools: Array.isArray(parsed.tools) ? parsed.tools : [],
@@ -412,7 +425,11 @@ export function mapClaudeStream(
           continue;
         }
         seenToolIds.add(use.id);
-        push('decision-request', use.id, { tool: use.name, input: use.input });
+        push('decision-request', use.id, {
+          tool: use.name,
+          target: typeof (use.input as {file_path?: unknown})?.file_path === 'string' ? (use.input as {file_path: string}).file_path : typeof (use.input as {path?: unknown})?.path === 'string' ? (use.input as {path: string}).path : undefined,
+          inputKeys: isRecord(use.input) ? Object.keys(use.input).sort() : [],
+        });
       }
     } else if (parsed.kind === 'tool-results') {
       for (const id of parsed.ids) {
@@ -422,7 +439,6 @@ export function mapClaudeStream(
       push('decision-request', parsed.id, {
         tool: parsed.tool ?? 'unknown',
         permissionDenied: true,
-        ...(parsed.tool ? { input: { tool: parsed.tool } } : {}),
       });
     } else if (parsed.kind === 'result') {
       if (pendingTerminal) {
@@ -496,18 +512,32 @@ export const defaultLaunchProcess: ClaudeLaunchProcess = (binaryPath, args, laun
   let stdoutBytes = 0;
   let stderrBytes = 0;
   let truncated = false;
-  const collect = (sink: string[], current: number, d: Buffer): number => {
-    if (current >= MAX_STREAM_BYTES) {truncated = true; return current;}
-    const text = d.toString('utf8');
+  const makeDecoder = () => new TextDecoder('utf-8');
+  const outDec = makeDecoder();
+  const errDec = makeDecoder();
+  const collect = (sink: string[], current: number, decoder: TextDecoder, d: Buffer): number => {
+    if (current >= MAX_STREAM_BYTES) { truncated = true; return current; }
+    const text = decoder.decode(d, { stream: true });
+    const next = current + Buffer.byteLength(text, 'utf8');
+    if (next > MAX_STREAM_BYTES) {
+      truncated = true;
+      const allowed = MAX_STREAM_BYTES - current;
+      sink.push(Buffer.from(text, 'utf8').subarray(0, allowed).toString('utf8'));
+      return MAX_STREAM_BYTES;
+    }
     sink.push(text);
-    return current + Buffer.byteLength(text);
+    return next;
   };
-  child.stdout?.on('data', (d: Buffer) => { stdoutBytes = collect(stdoutChunks, stdoutBytes, d); });
-  child.stderr?.on('data', (d: Buffer) => { stderrBytes = collect(stderrChunks, stderrBytes, d); });
+  child.stdout?.on('data', (d: Buffer) => { stdoutBytes = collect(stdoutChunks, stdoutBytes, outDec, d); });
+  child.stderr?.on('data', (d: Buffer) => { stderrBytes = collect(stderrChunks, stderrBytes, errDec, d); });
   let settle!: (result: ClaudeLaunchResult) => void;
   const whenDone = new Promise<ClaudeLaunchResult>((resolve) => { settle = resolve; });
+  const finishCollect = (sink: string[], current: number, decoder: TextDecoder) => {
+    const tail = decoder.decode();
+    if (tail) {collect(sink, current, decoder, Buffer.from(tail, 'utf8'));}
+  };
   child.on('error', () => settle({ stdoutChunks, stderrChunks, exitCode: null, truncated }));
-  child.on('close', (code) => settle({ stdoutChunks, stderrChunks, exitCode: code, truncated }));
+  child.on('close', (code) => { finishCollect(stdoutChunks, stdoutBytes, outDec); finishCollect(stderrChunks, stderrBytes, errDec); settle({ stdoutChunks, stderrChunks, exitCode: code, truncated }); });
   return { pid: child.pid ?? -1, whenDone, kill: () => child.kill() };
 };
 
@@ -523,20 +553,15 @@ interface InternalState {
 function claudeApprovalFromEvent(
   event: NormalizedEvent,
   request: CliStartRequest,
-  sessionId: string | undefined,
+  _sessionId: string | undefined,
   attempt: number,
 ): Omit<CliApprovalRequest, 'hostKey'> {
-  const payload = event.payload as { tool?: unknown; input?: unknown };
+  const payload = event.payload as { tool?: unknown; target?: unknown; permissionDenied?: unknown };
   const tool = typeof payload.tool === 'string' ? payload.tool : 'unknown';
-  const input = isRecord(payload.input) ? payload.input : {};
-  const target =
-    typeof input.file_path === 'string'
-      ? input.file_path
-      : typeof input.path === 'string'
-        ? input.path
-        : typeof input.pattern === 'string'
-          ? input.pattern
-          : request.allowedReads[0];
+  // Only a scope-bearing filesystem target counts (file_path/path).
+  // A search pattern is not a target, and missing targets are never
+  // replaced with an approved path.
+  const target = typeof payload.target === 'string' ? payload.target : undefined;
   const action: CliApprovalRequest['action'] =
     tool === 'Read' || tool === 'Grep' || tool === 'Glob'
       ? 'read'
@@ -547,14 +572,17 @@ function claudeApprovalFromEvent(
           : 'tool';
   return {
     invocationId: request.invocationId,
-    sessionId: sessionId ?? request.sessionId,
+    // Host ledger correlation always uses the request session id;
+    // the native session id is preserved on the events themselves.
+    sessionId: request.sessionId,
     runRevision: request.runRevision,
     policy: 'read-only',
     action,
     target,
     nativeCorrelation: event.nativeId,
     attempt,
-    ...(action !== 'read' ? { extraTools: [tool] } : {}),
+    // A native denial is not an authorizable request: force out-of-scope.
+    ...(action !== 'read' || payload.permissionDenied === true ? { extraTools: [tool] } : {}),
   };
 }
 
@@ -563,6 +591,7 @@ export class ClaudeCliProviderAdapter implements CliProviderAdapter {
   readonly ledger: CliApprovalLedger;
   readonly diagnostics: ClaudeDiagnostics = emptyClaudeDiagnostics();
   private readonly intentStore?: FileCliIntentStore;
+  private readonly lifecycle = new Map<string, Promise<unknown>>();
   private readonly authoritative = new Map<string, CliInvocation>();
   private readonly internalState = new Map<string, InternalState>();
   private readonly seenInvocationIds = new Set<string>();
@@ -608,14 +637,6 @@ export class ClaudeCliProviderAdapter implements CliProviderAdapter {
         detail: `Claude Code version ${info.version ?? 'unknown'} is not the pinned supported version ${pinned}.`,
       };
     }
-    if (info.deniedMode || info.permissionPromptsNone === false) {
-      return {
-        state: 'permission-mode-denied',
-        key: baseKey,
-        detail:
-          'The required read-only permission mode (--permission-prompts none / dontAsk) is denied or cannot be proven on this installation.',
-      };
-    }
     if (info.auth === 'inaccessible') {
       return {
         state: 'authentication-failure',
@@ -629,6 +650,18 @@ export class ClaudeCliProviderAdapter implements CliProviderAdapter {
         state: 'unverified-authentication',
         key: baseKey,
         detail: 'Installed and pinned, but not authenticated.',
+      };
+    }
+    if (
+      info.deniedMode ||
+      info.permissionPromptsNone !== true ||
+      info.effectiveIsolation !== true
+    ) {
+      return {
+        state: 'permission-mode-denied',
+        key: baseKey,
+        detail:
+          'The required read-only permission mode (--permission-prompts none / dontAsk) or effective cwd/settings/MCP isolation could not be proven on this installation.',
       };
     }
     let identity: string;
@@ -673,7 +706,7 @@ export class ClaudeCliProviderAdapter implements CliProviderAdapter {
           'Claude Code binary produced no parseable version (treated as not installed/usable).',
       };
     }
-    if (versionOut.exitCode === null) {
+    if (versionOut.exitCode !== 0) {
       return {
         state: 'missing-installation',
         key: this.key(`claude://host-configured@${this.options.binaryPath}`, pinned),
@@ -694,13 +727,21 @@ export class ClaudeCliProviderAdapter implements CliProviderAdapter {
         } catch { /* fall through to text heuristic */ }
         if (loggedIn === undefined && /not logged in|unauthenticated/i.test(authOut.stdout)) {loggedIn = false;}
         else if (loggedIn === undefined && /logged in/i.test(authOut.stdout)) {loggedIn = true;}
-        auth = loggedIn === true ? 'authenticated' : loggedIn === false ? 'unauthenticated' : 'inaccessible';
+        // Documented: `claude auth status` exit code 1 means logged out,
+        // regardless of any positive-looking stdout text.
+        if (authOut.exitCode === 1) {
+          auth = 'unauthenticated';
+        } else {
+          auth = loggedIn === true ? 'authenticated' : loggedIn === false ? 'unauthenticated' : 'inaccessible';
+        }
       }
     } catch {
       auth = 'inaccessible';
     }
+    // No effectiveIsolation evidence on the default path: fail closed until
+    // cwd/settings/MCP isolation is verified, not just asserted.
     return this.probeFromInfo(
-      { installed: true, version: versionMatch[1], auth, permissionPromptsNone: true },
+      { installed: true, version: versionMatch[1], auth, permissionPromptsNone: true, effectiveIsolation: false },
       pinned,
     );
   }
@@ -731,7 +772,7 @@ export class ClaudeCliProviderAdapter implements CliProviderAdapter {
     this.attemptCounts.set(request.invocationId, attempt);
     this.seenInvocationIds.add(request.invocationId);
     const args = buildClaudeArgs(request, 'Read the allowed files and summarize them.', {
-      resumeSessionId: request.sessionId,
+      resumeSessionId: this.options.resumeSessionId === request.sessionId ? request.sessionId : undefined,
     });
     if (!validateLaunchScope(args, request.allowedReads)) {
       throw new Error('Fail-closed: generated launch args do not match the approved read scope');
@@ -742,26 +783,43 @@ export class ClaudeCliProviderAdapter implements CliProviderAdapter {
     if (this.options.scriptedFrames) {
       lines = feedClaudeChunks(this.options.scriptedFrames, [], this.diagnostics);
       buffered = redactFrameStream(this.options.scriptedFrames);
-    } else if (this.options.launchProcess) {
+    } else if (this.options.launchProcess || this.options.liveLaunch) {
+      // Default live path: launch the real binary when a launch seam
+      // is supplied or liveLaunch is opted into; otherwise keep the
+      // empty fixture surface used by contract suites.
+      // an absolute confinement cwd (dontAsk still reads the cwd).
+      const cwd = this.options.launchCwd;
+      if (!cwd || !/^([A-Za-z]:[\\/]|\\\\)|\//.test(cwd)) {
+        throw new Error('Fail-closed: live launch requires an absolute launchCwd confinement');
+      }
       const launch =
-        this.options.launchProcess === 'default'
+        this.options.launchProcess === 'default' || !this.options.launchProcess
           ? defaultLaunchProcess
           : this.options.launchProcess;
       // Register the handle immediately: start() must not await the
       // child, or cancel() could never kill a live process.
-      handle = await launch(this.options.binaryPath, args, this.options.launchCwd);
+      try {
+        handle = await launch(this.options.binaryPath, args, cwd);
+      } catch (e) {
+        // Settle the durable intent so a rejected launch cannot
+        // leave a running record behind.
+        this.intentStore?.markStopped(request.invocationId, attempt);
+        this.seenInvocationIds.delete(request.invocationId);
+        throw e;
+      }
     } else {
-      // No scripted frames and no launch seam: empty fixture surface.
       lines = [];
       buffered = [];
     }
+    const localDiag = this.localDiag();
     const mapped = handle
-      ? { events: [] as NormalizedEvent[], sessionId: undefined, pendingTerminal: undefined, initSessionId: undefined, consumedLines: 0, diagnostics: this.diagnostics }
+      ? { events: [] as NormalizedEvent[], sessionId: undefined, pendingTerminal: undefined, initSessionId: undefined, consumedLines: 0, diagnostics: localDiag }
       : mapClaudeStream(
           lines,
           { invocationId: request.invocationId, sessionId: request.sessionId, attempt },
-          this.diagnostics,
+          localDiag,
         );
+    this.mergeDiag(this.diagnostics, localDiag);
     const internal: CliInvocation = {
       request: structuredClone(request),
       attempt,
@@ -797,7 +855,7 @@ export class ClaudeCliProviderAdapter implements CliProviderAdapter {
       pendingTerminal: mapped.pendingTerminal,
       initSessionId: mapped.initSessionId,
       consumedLines: mapped.consumedLines,
-      scopeViolation: mapped.diagnostics.unexpectedTools > 0,
+      scopeViolation: localDiag.unexpectedTools > 0,
       ...(handle ? { handle } : {}),
     });
     // Native tool/denial requests enter the ledger (once each),
@@ -829,7 +887,24 @@ export class ClaudeCliProviderAdapter implements CliProviderAdapter {
     }
     throw new Error(`Stale or unknown invocation handle ${inv.request.invocationId}`);
   }
+  private localDiag(): ClaudeDiagnostics {
+    return { malformed: 0, oversized: 0, duplicateUuid: 0, stderrLines: 0, unexpectedTools: 0, duplicateToolUse: 0, terminalConflict: 0 };
+  }
+  private mergeDiag(target: ClaudeDiagnostics, source: ClaudeDiagnostics): void {
+    for (const k of Object.keys(source) as (keyof ClaudeDiagnostics)[]) {target[k] += source[k];}
+  }
+  private queueLifecycle(key: string, fn: () => Promise<void>): Promise<void> {
+    const prior = this.lifecycle.get(key) ?? Promise.resolve();
+    const run = prior.then(fn, fn);
+    this.lifecycle.set(key, run.catch(() => undefined));
+    return run;
+  }
   async finish(inv: CliInvocation, evidence: CliFinishEvidence): Promise<void> {
+    return this.queueLifecycle(`${inv.request.invocationId}#${inv.attempt ?? 1}`, () =>
+      this.finishLocked(inv, evidence),
+    );
+  }
+  private async finishLocked(inv: CliInvocation, evidence: CliFinishEvidence): Promise<void> {
     const internal = this.internal(inv);
     if (internal.status !== 'running') {
       return;
@@ -839,22 +914,40 @@ export class ClaudeCliProviderAdapter implements CliProviderAdapter {
     let processAlive = evidence.processAlive;
     if (state?.handle) {
       const result = await state.handle.whenDone;
-      if (result.truncated) {this.diagnostics.oversized += 1;}
-      const lines = feedClaudeChunks(result.stdoutChunks, result.stderrChunks, this.diagnostics);
+      if (internal.status !== 'running') {
+        return;
+      }
+      const localDiag = this.localDiag();
+      if (result.truncated) { localDiag.oversized += 1; }
+      const lines = feedClaudeChunks(result.stdoutChunks, result.stderrChunks, localDiag);
       const mapped = mapClaudeStream(
         lines,
         { invocationId: internal.request.invocationId, sessionId: internal.request.sessionId, attempt: internal.attempt },
-        this.diagnostics,
+        localDiag,
       );
+      this.mergeDiag(this.diagnostics, localDiag);
       for (const e of mapped.events) {
         internal.events.push({ ...e, hostSeq: (this.hostSeqCounts.get(internal.request.invocationId) ?? 0) + 1, sessionId: mapped.sessionId ?? internal.request.sessionId });
         this.hostSeqCounts.set(internal.request.invocationId, internal.events.at(-1)!.hostSeq);
       }
       internal.bufferedOutput = redactFrameStream(lines);
-      state = { ...state, pendingTerminal: mapped.pendingTerminal, initSessionId: mapped.initSessionId, consumedLines: mapped.consumedLines, scopeViolation: mapped.diagnostics.unexpectedTools > 0 };
+      state = { ...state, pendingTerminal: mapped.pendingTerminal, initSessionId: mapped.initSessionId, consumedLines: mapped.consumedLines, scopeViolation: localDiag.unexpectedTools > 0 };
       this.internalState.set(`${internal.request.invocationId}#${internal.attempt}`, state);
-      exitCode = result.exitCode ?? evidence.exitCode;
+      // Live decision-requests enter the ledger exactly like scripted ones.
+      for (const event of mapped.events) {
+        if (event.kind !== 'decision-request') {continue;}
+        try {
+          this.requestApproval(claudeApprovalFromEvent(event, internal.request, mapped.sessionId, internal.attempt));
+        } catch { /* duplicate native delivery already recorded */ }
+      }
+      exitCode = result.exitCode;
       processAlive = false;
+      if (result.exitCode === null || result.truncated) {
+        // Truncated or unobserved process evidence cannot prove completion.
+        if (this.intentStore && !this.intentStore.markUncertain(internal.request.invocationId, internal.attempt)) {return;}
+        internal.status = 'uncertain';
+        return;
+      }
       if (!mapped.pendingTerminal) {
         // Live stream consumed without a native terminal frame.
         if (this.intentStore && !this.intentStore.markUncertain(internal.request.invocationId, internal.attempt)) {return;}
@@ -865,10 +958,12 @@ export class ClaudeCliProviderAdapter implements CliProviderAdapter {
     let outcome: 'completed' | 'failed' | 'uncertain';
     if (state?.pendingTerminal) {
       const pending = state.pendingTerminal;
-      const sessionMismatch =
-        state.initSessionId !== undefined &&
-        pending.sessionId !== undefined &&
-        pending.sessionId !== state.initSessionId;
+      // Live (handle) evidence must be positively correlated: both
+      // init and result native session ids, and they must agree.
+      const hadHandle = this.internalState.get(`${internal.request.invocationId}#${internal.attempt}`)?.handle !== undefined;
+      const sessionMismatch = hadHandle
+        ? state.initSessionId === undefined || pending.sessionId === undefined || pending.sessionId !== state.initSessionId
+        : state.initSessionId !== undefined && pending.sessionId !== undefined && pending.sessionId !== state.initSessionId;
       if (state.scopeViolation || sessionMismatch || pending.isError === null) {
         outcome = 'uncertain';
       } else {
@@ -910,7 +1005,7 @@ export class ClaudeCliProviderAdapter implements CliProviderAdapter {
       hostSeq: (this.hostSeqCounts.get(internal.request.invocationId) ?? 0) + 1,
       attempt: internal.attempt,
       invocationId: internal.request.invocationId,
-      sessionId: internal.request.sessionId,
+      sessionId: state?.initSessionId ?? internal.request.sessionId,
       nativeId: `native-${internal.attempt}-terminal`,
       kind: 'terminal',
       payload: {
@@ -924,12 +1019,24 @@ export class ClaudeCliProviderAdapter implements CliProviderAdapter {
     this.hostSeqCounts.set(internal.request.invocationId, internal.events.at(-1)!.hostSeq);
   }
   async cancel(inv: CliInvocation): Promise<void> {
+    return this.queueLifecycle(`${inv.request.invocationId}#${inv.attempt ?? 1}`, () =>
+      this.cancelLocked(inv),
+    );
+  }
+  private async cancelLocked(inv: CliInvocation): Promise<void> {
     const internal = this.internal(inv);
     if (internal.status !== 'running') {
       return;
     }
     const state = this.internalState.get(`${internal.request.invocationId}#${internal.attempt}`);
     state?.handle?.kill();
+    // Verify termination before reporting stopped.
+    if (state?.handle) {
+      await state.handle.whenDone;
+    }
+    if (internal.status !== 'running') {
+      return;
+    }
     if (
       this.intentStore &&
       !this.intentStore.markStopped(internal.request.invocationId, internal.attempt)

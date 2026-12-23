@@ -45,3 +45,33 @@
 - Ledger entries are input-aware: tool_use/permission_denied payloads preserve tool, input target (`file_path`/`path`/`pattern`) and action (read/shell/write/tool); non-read tools carry `extraTools` and are denied by the shared ledger.
 - Evidence current-interface section refreshed above. Installed-auth Windows smoke remains unavailable: no `claude` binary on this host.
 - Coverage: claude.ts lines 97.2%, branches 90.22%, functions 98% (single-file vitest run, 61 tests).
+
+## Attempt-4 remediation (review 6c2b6fb30fe649efb97fe5ae959c2c8c)
+
+- Effective isolation is now a probe requirement: `effectiveIsolation !== true`
+  fails closed as `permission-mode-denied`; the default `auth status` probe
+  reports no isolation evidence, so it never reports ready. Live launches
+  require an absolute `launchCwd`; `--setting-sources none` /
+  `--strict-mcp-config` remain on the argv. Init frames with missing or
+  malformed tools, or non-empty plugins, count as scope violations.
+- `claude auth status` exit 1 is documented logged-out and wins over
+  positive stdout; a nonzero `--version` exit is treated as not installed.
+  `--resume` is only sent for the exact caller-verified `resumeSessionId`;
+  otherwise a fresh native session is launched. The default live path
+  (`liveLaunch` / `launchProcess: 'default'`) is wired to
+  `defaultLaunchProcess`; scripted frames remain the fixture surface.
+- `finish` rejects null recorded exit codes and truncated streams as
+  uncertain, and for live launches requires both init and result native
+  session ids, equal. Terminal events carry the native init session id.
+  `finish`/`cancel` are serialized per invocation; `cancel` awaits
+  `whenDone` before reporting stopped; a rejected launch settles the
+  durable intent (markStopped) and can be retried.
+- Native denials are ledger-forced out-of-scope; only `file_path`/`path`
+  count as targets (patterns and missing targets never fall back to an
+  approved path). Live `finish` records decision-requests in the ledger.
+  Normalized events carry only `tool`/`target`/`inputKeys`, never raw
+  provider input. Stream collection uses incremental `TextDecoder`
+  byte-bounded at 1 MiB. Scope diagnostics are computed per invocation.
+- Verification: 71 claude-adapter tests; 210 across the three CLI suites;
+  `claude.ts` coverage 95.65% lines / 90.11% branches. Installed-auth
+  Windows smoke remains unavailable (no `claude` binary on host).
