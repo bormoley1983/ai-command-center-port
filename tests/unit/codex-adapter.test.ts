@@ -97,6 +97,9 @@ async function driveToRunning(
   respond(transport, await waitForSent(transport, 'thread/start'), {
     thread: { id: 'thread-1', sessionId: 'native-session-1', sandbox: { type: 'readOnly' } },
   });
+  respond(transport, await waitForSent(transport, 'mcpServerStatus/list'), {
+    data: [{ name: 'node_repl', runtimeStatus: 'disabled' }],
+  });
   respond(transport, await waitForSent(transport, 'turn/start'), { turn: { id: 'turn-1' } });
   return pending;
 }
@@ -293,6 +296,9 @@ describe('CodexCliProviderAdapter turns', () => {
     });
     respond(transport, await waitForSent(transport, 'thread/start'), {
       thread: { id: 'thread-2', sandbox: { type: 'readOnly' } },
+    });
+    respond(transport, await waitForSent(transport, 'mcpServerStatus/list'), {
+      data: [{ name: 'node_repl', runtimeStatus: 'disabled' }],
     });
     respond(transport, await waitForSent(transport, 'turn/start'), { turn: { id: 'turn-2' } });
     expect((await retryPending).attempt).toBe(2);
@@ -534,6 +540,9 @@ describe('CodexCliProviderAdapter probe error paths', () => {
     });
     respond(transport, await waitForSent(transport, 'thread/start'), {
       thread: { id: 'thread-1', sandbox: { type: 'readOnly' } },
+    });
+    respond(transport, await waitForSent(transport, 'mcpServerStatus/list'), {
+      data: [{ name: 'node_repl', runtimeStatus: 'disabled' }],
     });
     const turnStart = await waitForSent(transport, 'turn/start');
     transport.deliver({
@@ -962,6 +971,9 @@ describe('CodexCliProviderAdapter durable refusal branches', () => {
     respond(transport, await waitForSent(transport, 'thread/start'), {
       thread: { id: 'thread-1', sandbox: { type: 'readOnly' } },
     });
+    respond(transport, await waitForSent(transport, 'mcpServerStatus/list'), {
+      data: [{ name: 'node_repl', runtimeStatus: 'disabled' }],
+    });
     await waitForSent(transport, 'turn/start');
     await expect(pending).rejects.toThrow(/timed out/);
     expect(adapter.get('inv-codex-1').status).toBe('uncertain');
@@ -996,6 +1008,9 @@ describe('CodexCliProviderAdapter remaining guard branches', () => {
     });
     respond(transport, await waitForSent(transport, 'thread/start'), {
       thread: { id: 'thread-1', sandbox: { type: 'readOnly' } },
+    });
+    respond(transport, await waitForSent(transport, 'mcpServerStatus/list'), {
+      data: [{ name: 'node_repl', runtimeStatus: 'disabled' }],
     });
     respond(transport, await waitForSent(transport, 'turn/start'), { turn: { id: 'turn-1' } });
     await pending;
@@ -1124,6 +1139,9 @@ describe('CodexCliProviderAdapter final branch variants', () => {
     respond(transport, await waitForSent(transport, 'thread/start'), {
       thread: { id: 'thread-1', sandbox: { type: 'readOnly' } },
     });
+    respond(transport, await waitForSent(transport, 'mcpServerStatus/list'), {
+      data: [{ name: 'node_repl', runtimeStatus: 'disabled' }],
+    });
     const turnStart = await waitForSent(transport, 'turn/start');
     expect(turnStart.params).toMatchObject({
       input: [{ type: 'text', text: expect.stringContaining('Read-only task') }],
@@ -1164,6 +1182,9 @@ describe('remediation regressions', () => {
       config: { sandbox_mode: 'workspace-write', features: { shell_tool: false } },
     });
     await answer('thread/start', { thread: { id: 'thread-1', sandbox: { type: 'readOnly' } } });
+    await answer('mcpServerStatus/list', {
+      data: [{ name: 'node_repl', runtimeStatus: 'disabled' }],
+    });
     await answer('turn/start', { turn: { id: 'turn-1' } });
     await pending;
     const turnStart = transport.sent.find((m) => m.method === 'turn/start')!;
@@ -1565,6 +1586,9 @@ describe('attempt-4 remediation regressions', () => {
       method: 'turn/started',
       params: { threadId: 'thread-1', turn: { id: 'turn-9' } },
     });
+    respond(transport, await waitForSent(transport, 'mcpServerStatus/list'), {
+      data: [{ name: 'node_repl', runtimeStatus: 'disabled' }],
+    });
     respond(transport, await waitForSent(transport, 'turn/start'), { turn: { id: 'turn-1' } });
     await pending;
     transport.deliver({
@@ -1641,6 +1665,9 @@ describe('attempt-4 branch coverage', () => {
     });
     respond(transport, await waitForSent(transport, 'thread/start'), {
       thread: { id: 'thread-1', sandbox: { type: 'readOnly' } },
+    });
+    respond(transport, await waitForSent(transport, 'mcpServerStatus/list'), {
+      data: [{ name: 'node_repl', runtimeStatus: 'disabled' }],
     });
     respond(transport, await waitForSent(transport, 'turn/start'), { turn: { id: 'turn-1' } });
     await expect(pending).resolves.toMatchObject({ status: 'running' });
@@ -1817,6 +1844,9 @@ describe('attempt-5 remediation regressions', () => {
     });
     respond(transport, await waitForSent(transport, 'thread/start'), {
       thread: { id: 'thread-1', sandbox: { type: 'readOnly' } },
+    });
+    respond(transport, await waitForSent(transport, 'mcpServerStatus/list'), {
+      data: [{ name: 'node_repl', runtimeStatus: 'disabled' }],
     });
     const turnStart = await waitForSent(transport, 'turn/start');
     transport.deliver({
@@ -2055,6 +2085,9 @@ describe('attempt-5 coverage branches', () => {
     respond(transport, await waitForSent(transport, 'thread/start'), {
       thread: { id: 'thread-1', sandbox: { type: 'readOnly' } },
     });
+    respond(transport, await waitForSent(transport, 'mcpServerStatus/list'), {
+      data: [{ name: 'node_repl', runtimeStatus: 'disabled' }],
+    });
     await waitForSent(transport, 'turn/start');
     transport.deliver({
       jsonrpc: '2.0',
@@ -2125,6 +2158,9 @@ describe('attempt-6 remediation of 69a8ed9c', () => {
     });
     respond(transport, await waitForSent(transport, 'thread/start'), {
       thread: { id: 'thread-1', sandbox: { type: 'readOnly' } },
+    });
+    respond(transport, await waitForSent(transport, 'mcpServerStatus/list'), {
+      data: [{ name: 'node_repl', runtimeStatus: 'disabled' }],
     });
     respond(transport, await waitForSent(transport, 'turn/start'), {});
     await expect(pending).rejects.toThrow(/turn id/);
@@ -2210,6 +2246,9 @@ describe('attempt-6 branch coverage', () => {
     });
     respond(transport, await waitForSent(transport, 'thread/start'), {
       thread: { id: 'thread-1', sandbox: { type: 'readOnly' } },
+    });
+    respond(transport, await waitForSent(transport, 'mcpServerStatus/list'), {
+      data: [{ name: 'node_repl', runtimeStatus: 'disabled' }],
     });
     const turnStart = await waitForSent(transport, 'turn/start');
     transport.deliver({
@@ -2369,6 +2408,9 @@ describe('attempt-7 held lifecycle overflow fails the launch', () => {
     });
     respond(transport, await waitForSent(transport, 'thread/start'), {
       thread: { id: 'thread-1', sandbox: { type: 'readOnly' } },
+    });
+    respond(transport, await waitForSent(transport, 'mcpServerStatus/list'), {
+      data: [{ name: 'node_repl', runtimeStatus: 'disabled' }],
     });
     const turnStart = await waitForSent(transport, 'turn/start');
     for (let i = 0; i < 257; i++) {
