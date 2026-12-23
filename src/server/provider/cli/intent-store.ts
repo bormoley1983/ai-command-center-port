@@ -280,6 +280,13 @@ export class FileCliIntentStore {
     return this.readSnapshot().find((i) => i.invocationId === invocationId);
   }
 
+  /** The stored row for one specific attempt (read-only lookup). */
+  findByAttempt(invocationId: string, attempt: number): OperationIntent | undefined {
+    return this.readSnapshot().find(
+      (i) => i.invocationId === invocationId && i.attempt === attempt,
+    );
+  }
+
   /** Durably record the owned child pid for a running attempt (owner + attempt gated). */
   recordPid(invocationId: string, attempt: number, pid: number): boolean {
     this.db.exec('BEGIN IMMEDIATE');
@@ -307,12 +314,14 @@ export class FileCliIntentStore {
     }
   }
 
-  /** Mark an uncertain intent reconciled so a retry may be attempted. */
-  reconcile(invocationId: string): boolean {
+  /** Mark an uncertain intent reconciled so a retry may be attempted. When attempt is given, only that attempt qualifies. */
+  reconcile(invocationId: string, attempt?: number): boolean {
     this.db.exec('BEGIN IMMEDIATE');
     try {
       const intents = this.readSnapshot();
-      const idx = intents.findIndex((i) => i.invocationId === invocationId);
+      const idx = intents.findIndex(
+        (i) => i.invocationId === invocationId && (attempt === undefined || i.attempt === attempt),
+      );
       if (idx === -1 || intents[idx]!.state !== 'uncertain') {
         this.db.exec('COMMIT');
         return false;

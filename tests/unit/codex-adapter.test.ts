@@ -91,7 +91,7 @@ async function driveToRunning(
     requiresOpenaiAuth: true,
   });
   respond(transport, await waitForSent(transport, 'thread/start'), {
-    thread: { id: 'thread-1', sessionId: 'native-session-1' },
+    thread: { id: 'thread-1', sessionId: 'native-session-1', sandbox: { type: 'readOnly' } },
   });
   respond(transport, await waitForSent(transport, 'turn/start'), { turn: { id: 'turn-1' } });
   return pending;
@@ -220,6 +220,8 @@ describe('CodexCliProviderAdapter turns', () => {
 
   it('leaves a turn uncertain when terminal status and exit disagree', async () => {
     const transport = new ScriptedCodexTransport();
+    // Dead owned pid: durable ownership evidence lets reconcile admit the retry.
+    Object.defineProperty(transport, 'pid', { value: 2147483646, configurable: true });
     const adapter = makeAdapter(transport, true);
     await driveToRunning(adapter, transport, startRequest());
     transport.deliver({
@@ -246,7 +248,7 @@ describe('CodexCliProviderAdapter turns', () => {
       requiresOpenaiAuth: true,
     });
     respond(transport, await waitForSent(transport, 'thread/start'), {
-      thread: { id: 'thread-2' },
+      thread: { id: 'thread-2', sandbox: { type: 'readOnly' } },
     });
     respond(transport, await waitForSent(transport, 'turn/start'), { turn: { id: 'turn-2' } });
     expect((await retryPending).attempt).toBe(2);
@@ -470,7 +472,7 @@ describe('CodexCliProviderAdapter probe error paths', () => {
       requiresOpenaiAuth: true,
     });
     respond(transport, await waitForSent(transport, 'thread/start'), {
-      thread: { id: 'thread-1' },
+      thread: { id: 'thread-1', sandbox: { type: 'readOnly' } },
     });
     const turnStart = await waitForSent(transport, 'turn/start');
     transport.deliver({
@@ -573,7 +575,9 @@ describe('CodexCliProviderAdapter guard and refusal paths', () => {
       account: { type: 'chatgpt' },
       requiresOpenaiAuth: true,
     });
-    respond(transport, await waitForSent(transport, 'thread/start'), { thread: {} });
+    respond(transport, await waitForSent(transport, 'thread/start'), {
+      thread: { sandbox: { type: 'readOnly' } },
+    });
     await expect(pending).rejects.toThrow(/no thread id/);
     expect(adapter.get('inv-codex-1').status).toBe('uncertain');
   });
@@ -860,7 +864,7 @@ describe('CodexCliProviderAdapter durable refusal branches', () => {
       requiresOpenaiAuth: true,
     });
     respond(transport, await waitForSent(transport, 'thread/start'), {
-      thread: { id: 'thread-1' },
+      thread: { id: 'thread-1', sandbox: { type: 'readOnly' } },
     });
     await waitForSent(transport, 'turn/start');
     await expect(pending).rejects.toThrow(/timed out/);
@@ -892,7 +896,7 @@ describe('CodexCliProviderAdapter remaining guard branches', () => {
       requiresOpenaiAuth: true,
     });
     respond(transport, await waitForSent(transport, 'thread/start'), {
-      thread: { id: 'thread-1' },
+      thread: { id: 'thread-1', sandbox: { type: 'readOnly' } },
     });
     respond(transport, await waitForSent(transport, 'turn/start'), { turn: { id: 'turn-1' } });
     await pending;
@@ -1016,7 +1020,7 @@ describe('CodexCliProviderAdapter final branch variants', () => {
       requiresOpenaiAuth: true,
     });
     respond(transport, await waitForSent(transport, 'thread/start'), {
-      thread: { id: 'thread-1' },
+      thread: { id: 'thread-1', sandbox: { type: 'readOnly' } },
     });
     const turnStart = await waitForSent(transport, 'turn/start');
     expect(turnStart.params).toMatchObject({
@@ -1036,7 +1040,7 @@ describe('remediation regressions', () => {
       workspaceRoot: dir,
       transportFactory: (): ScriptedCodexTransport => transport,
     });
-    const pending = adapter.start(startRequest({ allowedReads: ['sub/dir'] }));
+    const pending = adapter.start(startRequest({ allowedReads: [dir] }));
     const answer = async (method: string, result: unknown): Promise<void> => {
       for (let i = 0; i < 100; i++) {
         const sent = [...transport.sent].reverse().find((m) => m.method === method);
@@ -1052,7 +1056,7 @@ describe('remediation regressions', () => {
     await answer('configRequirements/read', { requirements: null });
     await answer('config/read', { config: { sandbox_mode: 'workspace-write' } });
     await answer('account/read', { account: { type: 'chatgpt' }, requiresOpenaiAuth: true });
-    await answer('thread/start', { thread: { id: 'thread-1' } });
+    await answer('thread/start', { thread: { id: 'thread-1', sandbox: { type: 'readOnly' } } });
     await answer('turn/start', { turn: { id: 'turn-1' } });
     await pending;
     const turnStart = transport.sent.find((m) => m.method === 'turn/start')!;
@@ -1378,7 +1382,7 @@ describe('attempt-4 remediation regressions', () => {
     const transport = new ScriptedCodexTransport();
     const adapter = makeAdapter(transport);
     await expect(adapter.start({ ...startRequest(), allowedReads: ['/etc'] })).rejects.toThrow(
-      /not anchored/,
+      /contains the workspace root/,
     );
   });
 
@@ -1418,7 +1422,7 @@ describe('attempt-4 remediation regressions', () => {
       account: { type: 'chatgpt' },
     });
     respond(transport, await waitForSent(transport, 'thread/start'), {
-      thread: { id: 'thread-1' },
+      thread: { id: 'thread-1', sandbox: { type: 'readOnly' } },
     });
     // Notification arrives before the turn/start response.
     transport.deliver({
@@ -1492,7 +1496,7 @@ describe('attempt-4 branch coverage', () => {
       account: { type: 'chatgpt' },
     });
     respond(transport, await waitForSent(transport, 'thread/start'), {
-      thread: { id: 'thread-1' },
+      thread: { id: 'thread-1', sandbox: { type: 'readOnly' } },
     });
     respond(transport, await waitForSent(transport, 'turn/start'), { turn: { id: 'turn-1' } });
     await expect(pending).resolves.toMatchObject({ status: 'running' });
@@ -1630,5 +1634,286 @@ describe('attempt-4 probe and approval identity branches', () => {
         currentPolicy: 'read-only',
       }),
     ).resolves.toEqual({ kind: 'denied' });
+  });
+});
+
+describe('attempt-5 remediation regressions', () => {
+  it('unavailable when host requirements forbid on-request approval', async () => {
+    const transport = new ScriptedCodexTransport();
+    const adapter = makeAdapter(transport);
+    const pending = adapter.probe();
+    respond(transport, await waitForSent(transport, 'initialize'), {
+      userAgent: `codex ${PINNED_CODEX_VERSION}`,
+    });
+    respond(transport, await waitForSent(transport, 'configRequirements/read'), {
+      requirements: { allowedApprovalPolicies: ['never'] },
+    });
+    await expect(pending).resolves.toMatchObject({ state: 'incompatible-version' });
+  });
+
+  it('replays held frames once the turn/start response establishes identity', async () => {
+    const transport = new ScriptedCodexTransport();
+    const adapter = makeAdapter(transport);
+    const pending = adapter.start(startRequest());
+    respond(transport, await waitForSent(transport, 'initialize'), {
+      userAgent: `codex ${PINNED_CODEX_VERSION}`,
+    });
+    respond(transport, await waitForSent(transport, 'configRequirements/read'), {
+      requirements: null,
+    });
+    respond(transport, await waitForSent(transport, 'config/read'), {
+      config: { sandbox_mode: 'workspace-write' },
+    });
+    respond(transport, await waitForSent(transport, 'account/read'), {
+      account: { type: 'chatgpt' },
+      requiresOpenaiAuth: true,
+    });
+    respond(transport, await waitForSent(transport, 'thread/start'), {
+      thread: { id: 'thread-1', sandbox: { type: 'readOnly' } },
+    });
+    const turnStart = await waitForSent(transport, 'turn/start');
+    transport.deliver({
+      jsonrpc: '2.0',
+      method: 'item/agentMessage/delta',
+      params: { threadId: 'thread-1', turnId: 'turn-1', itemId: 'm-held', delta: 'held-' },
+    });
+    respond(transport, turnStart, { turn: { id: 'turn-1' } });
+    await pending;
+    transport.deliver({
+      jsonrpc: '2.0',
+      method: 'item/agentMessage/delta',
+      params: { threadId: 'thread-1', turnId: 'turn-1', itemId: 'm-held', delta: 'tail' },
+    });
+    transport.deliver({
+      jsonrpc: '2.0',
+      method: 'item/completed',
+      params: {
+        threadId: 'thread-1',
+        turnId: 'turn-1',
+        item: { id: 'm-held', type: 'agentMessage' },
+      },
+    });
+    expect(adapter.get('inv-codex-1').bufferedOutput.join('')).toContain('held-tail');
+  });
+
+  it('keeps oversized unicode deltas valid UTF-8 and bounded', async () => {
+    const transport = new ScriptedCodexTransport();
+    const adapter = makeAdapter(transport);
+    await driveToRunning(adapter, transport, startRequest());
+    transport.deliver({
+      jsonrpc: '2.0',
+      method: 'item/agentMessage/delta',
+      params: {
+        threadId: 'thread-1',
+        turnId: 'turn-1',
+        itemId: 'm-unicode',
+        delta: 'é'.repeat(65_537),
+      },
+    });
+    transport.deliver({
+      jsonrpc: '2.0',
+      method: 'item/completed',
+      params: {
+        threadId: 'thread-1',
+        turnId: 'turn-1',
+        item: { id: 'm-unicode', type: 'agentMessage' },
+      },
+    });
+    const view = adapter.get('inv-codex-1');
+    const joined = view.bufferedOutput.join('');
+    // Valid UTF-8 round-trip (no lone surrogate halves) and bounded.
+    expect(Buffer.from(joined, 'utf8').toString('utf8')).toBe(joined);
+    expect(Buffer.byteLength(joined, 'utf8')).toBeLessThanOrEqual(65_536);
+  });
+
+  it('classifies shell approval records by file creation', async () => {
+    const transport = new ScriptedCodexTransport();
+    const adapter = makeAdapter(transport, true);
+    await driveToRunning(adapter, transport, startRequest());
+    transport.deliver({
+      jsonrpc: '2.0',
+      id: 601,
+      method: 'item/commandExecution/requestApproval',
+      params: { threadId: 'thread-1', turnId: 'turn-1', itemId: 'cmd-ro', command: ['ls', '-la'] },
+    });
+    transport.deliver({
+      jsonrpc: '2.0',
+      id: 602,
+      method: 'item/commandExecution/requestApproval',
+      params: {
+        threadId: 'thread-1',
+        turnId: 'turn-1',
+        itemId: 'cmd-w',
+        command: ['pwsh', '-Command', 'Set-Content evil.txt hi'],
+      },
+    });
+    expect(
+      adapter.ledger.findByIdentity('inv-codex-1', 'sess-codex-1', 'thread-1/turn-1/cmd-ro/601')
+        ?.createsFile,
+    ).toBe(false);
+    expect(
+      adapter.ledger.findByIdentity('inv-codex-1', 'sess-codex-1', 'thread-1/turn-1/cmd-w/602')
+        ?.createsFile,
+    ).toBe(true);
+  });
+
+  it('refuses to reconcile a PID-less uncertain row', async () => {
+    const transport = new ScriptedCodexTransport();
+    const adapter = makeAdapter(transport, true);
+    await driveToRunning(adapter, transport, startRequest());
+    transport.deliverExit(1);
+    expect(adapter.get('inv-codex-1').status).toBe('uncertain');
+    await expect(adapter.reconcileUncertain('inv-codex-1')).resolves.toBe(false);
+  });
+
+  it('fails the launch when durable pid persistence is refused', async () => {
+    const transport = new ScriptedCodexTransport();
+    Object.defineProperty(transport, 'pid', { value: process.pid, configurable: true });
+    const dir = mkdtempSync(join(tmpdir(), 'cli-codex-pid-refuse-'));
+    const adapter = new CodexCliProviderAdapter({
+      binaryPath: join(dir, 'codex'),
+      workspaceRoot: dir,
+      transportFactory: (): ScriptedCodexTransport => transport,
+      intentStorePath: join(dir, 'intent.json'),
+      approvalStorePath: join(dir, 'approvals.json'),
+    });
+    const original = FileCliIntentStore.prototype.recordPid;
+    FileCliIntentStore.prototype.recordPid = (): boolean => false;
+    try {
+      await expect(adapter.start(startRequest())).rejects.toThrow(/pid did not commit/);
+    } finally {
+      FileCliIntentStore.prototype.recordPid = original;
+    }
+  });
+});
+
+describe('attempt-5 coverage branches', () => {
+  it('probe is ready when approval policies permit on-request', async () => {
+    const transport = new ScriptedCodexTransport();
+    const adapter = makeAdapter(transport);
+    const pending = adapter.probe();
+    respond(transport, await waitForSent(transport, 'initialize'), {
+      userAgent: `codex ${PINNED_CODEX_VERSION}`,
+    });
+    respond(transport, await waitForSent(transport, 'configRequirements/read'), {
+      requirements: { allowedApprovalPolicies: ['on-request'] },
+    });
+    respond(transport, await waitForSent(transport, 'config/read'), {
+      config: { sandbox_mode: 'read-only' },
+    });
+    respond(transport, await waitForSent(transport, 'account/read'), {
+      account: { type: 'chatgpt' },
+      requiresOpenaiAuth: true,
+    });
+    await expect(pending).resolves.toMatchObject({ state: 'ready-read-only' });
+  });
+
+  it('refuses a real launch without a transport factory or durable stores', async () => {
+    const adapter = new CodexCliProviderAdapter({
+      binaryPath: '/fake/codex',
+      workspaceRoot: tmpdir(),
+    });
+    await expect(adapter.start(startRequest())).rejects.toThrow(/durable intentStorePath/);
+  });
+
+  it('rejects a thread/start response reporting a non-readOnly sandbox', async () => {
+    const transport = new ScriptedCodexTransport();
+    const adapter = makeAdapter(transport);
+    const pending = adapter.start(startRequest());
+    respond(transport, await waitForSent(transport, 'initialize'), {
+      userAgent: `codex ${PINNED_CODEX_VERSION}`,
+    });
+    respond(transport, await waitForSent(transport, 'configRequirements/read'), {
+      requirements: null,
+    });
+    respond(transport, await waitForSent(transport, 'config/read'), {
+      config: { sandbox_mode: 'workspace-write' },
+    });
+    respond(transport, await waitForSent(transport, 'account/read'), {
+      account: { type: 'chatgpt' },
+      requiresOpenaiAuth: true,
+    });
+    respond(transport, await waitForSent(transport, 'thread/start'), {
+      thread: { id: 'thread-1', sandbox: { type: 'workspaceWrite' } },
+    });
+    await expect(pending).rejects.toThrow(/readOnly/);
+  });
+
+  it('drops new agent-message drafts beyond the admission cap', async () => {
+    const transport = new ScriptedCodexTransport();
+    const adapter = makeAdapter(transport);
+    await driveToRunning(adapter, transport, startRequest());
+    for (let i = 0; i < 65; i++) {
+      transport.deliver({
+        jsonrpc: '2.0',
+        method: 'item/agentMessage/delta',
+        params: { threadId: 'thread-1', turnId: 'turn-1', itemId: `m-${i}`, delta: `text-${i}` },
+      });
+    }
+    transport.deliver({
+      jsonrpc: '2.0',
+      method: 'item/completed',
+      params: {
+        threadId: 'thread-1',
+        turnId: 'turn-1',
+        item: { id: 'm-64', type: 'agentMessage' },
+      },
+    });
+    expect(adapter.get('inv-codex-1').bufferedOutput.join('')).not.toContain('text-64');
+  });
+
+  it('drops oversized held frames before identity is established', async () => {
+    const transport = new ScriptedCodexTransport();
+    const adapter = new CodexCliProviderAdapter({
+      binaryPath: '/fake/codex',
+      workspaceRoot: tmpdir(),
+      transportFactory: (): ScriptedCodexTransport => transport,
+      maxFrameBytes: 120,
+    });
+    const pending = adapter.start(startRequest());
+    respond(transport, await waitForSent(transport, 'initialize'), {
+      userAgent: `codex ${PINNED_CODEX_VERSION}`,
+    });
+    respond(transport, await waitForSent(transport, 'configRequirements/read'), {
+      requirements: null,
+    });
+    respond(transport, await waitForSent(transport, 'config/read'), {
+      config: { sandbox_mode: 'workspace-write' },
+    });
+    respond(transport, await waitForSent(transport, 'account/read'), {
+      account: { type: 'chatgpt' },
+      requiresOpenaiAuth: true,
+    });
+    respond(transport, await waitForSent(transport, 'thread/start'), {
+      thread: { id: 'thread-1', sandbox: { type: 'readOnly' } },
+    });
+    await waitForSent(transport, 'turn/start');
+    transport.deliver({
+      jsonrpc: '2.0',
+      method: 'item/agentMessage/delta',
+      params: {
+        threadId: 'thread-1',
+        turnId: 'turn-1',
+        itemId: 'm-big',
+        delta: 'x'.repeat(300),
+      },
+    });
+    expect(adapter.diagnostics.oversizedFrames).toBeGreaterThanOrEqual(1);
+    void pending;
+  });
+
+  it('intent-store: findByAttempt, recordPid guards, attempt-scoped reconcile', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'cli-intent-cov-'));
+    const store = new FileCliIntentStore(join(dir, 'intent.json'));
+    expect(store.recordPid('missing', 1, 123)).toBe(false);
+    store.recordIntent(startRequest({ invocationId: 'inv-1' }));
+    store.markRunning('inv-1', 1);
+    expect(store.recordPid('inv-1', 2, 123)).toBe(false); // wrong attempt
+    expect(store.findByAttempt('inv-1', 1)?.attempt).toBe(1);
+    expect(store.findByAttempt('inv-1', 2)).toBeUndefined();
+    expect(store.recordPid('inv-1', 1, 4242)).toBe(true);
+    store.markUncertain('inv-1', 1);
+    expect(store.reconcile('inv-1', 2)).toBe(false); // attempt-scoped
+    expect(store.reconcile('inv-1', 1)).toBe(true);
   });
 });

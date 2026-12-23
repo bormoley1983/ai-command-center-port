@@ -20,7 +20,7 @@
 
 import { createHash } from 'node:crypto';
 import { readFileSync, statSync } from 'node:fs';
-import { resolve, sep } from 'node:path';
+import { isAbsolute, resolve, sep } from 'node:path';
 import {
   CliApprovalLedger,
   assertLaunchable,
@@ -72,6 +72,9 @@ export interface CodexCliOptions {
 
 interface InternalInvocation extends CliInvocation {
   transport?: CodexTransport;
+  executionRoot?: string;
+  launchValidated?: boolean;
+  heldFrames?: Array<{ raw: string; bytes: number }>;
   threadId?: string;
   turnId?: string;
   nativeSessionId?: string;
@@ -84,9 +87,36 @@ interface InternalInvocation extends CliInvocation {
   agentMessageDrafts: Map<string, string>;
   exitWaiters: Array<(code: number | null) => void>;
   pid?: number;
-  launchValidated?: boolean;
   cancelling?: boolean;
   bufferedTruncated?: boolean;
+}
+
+/** Truncate by UTF-8 bytes, cutting on code-point boundaries (never a surrogate half). */
+function truncateUtf8(text: string, maxBytes: number): string {
+  let out = '';
+  let used = 0;
+  for (const ch of text) {
+    const len = Buffer.byteLength(ch, 'utf8');
+    if (used + len > maxBytes) {
+      break;
+    }
+    out += ch;
+    used += len;
+  }
+  return out;
+}
+
+/** Whether a requested shell command appears to create or modify a file (metadata classification only). */
+function commandCreatesFile(command: unknown): boolean {
+  const parts = Array.isArray(command)
+    ? command.filter((p): p is string => typeof p === 'string')
+    : typeof command === 'string'
+      ? [command]
+      : [];
+  const joined = parts.join(' ');
+  return /\b(Set-Content|Out-File|Add-Content|New-Item|tee|touch|mkdir|cp|copy|move|mv|rm|del|erase|redirection|apply_patch)\b|\s>>?\s*[^\s]/.test(
+    joined,
+  );
 }
 
 export class CodexCliProviderAdapter implements CliProviderAdapter {
@@ -228,6 +258,12 @@ export class CodexCliProviderAdapter implements CliProviderAdapter {
     ) {
       return 'Host requirements do not allow the read-only sandbox mode';
     }
+    if (
+      requirements?.requirements?.allowedApprovalPolicies &&
+      !requirements.requirements.allowedApprovalPolicies.includes('on-request')
+    ) {
+      return 'Host requirements do not allow on-request approval; read-only role unavailable';
+    }
     const configResult = (await request('config/read', { includeLayers: false })) as
       { config?: { sandbox?: string; sandbox_mode?: string } } | undefined;
     const effective = configResult?.config?.sandbox_mode ?? configResult?.config?.sandbox;
@@ -342,18 +378,21 @@ export class CodexCliProviderAdapter implements CliProviderAdapter {
       if (typeof root !== 'string' || root.length === 0) {
         throw new Error('allowedReads entry must be a non-empty path');
       }
-      // Execution-boundary containment: the wire API has no per-root
-      // access field, so every permitted read must lie inside the
-      // host-configured workspace root that bounds the turn cwd.
-      const resolved = resolve(workspace, root);
-      if (
-        resolved !== workspace &&
-        !resolved.startsWith(workspace + sep) &&
-        !workspace.startsWith(resolved + sep)
-      ) {
-        throw new Error(`allowedReads entry ${root} is not anchored to the workspace root`);
-      }
     }
+    // Execution boundary: the turn cwd is confined to the longest
+    // allowedReads entry that is an ancestor-or-equal of the
+    // workspace root. A grant that does not cover the workspace
+    // root cannot bound execution, so the launch is refused
+    // instead of starting under an unbounded default. Subdirectory
+    // and whole-workspace invocations then run under the same,
+    // explicitly granted execution root.
+    const candidates = request.allowedReads
+      .map((root) => resolve(isAbsolute(root) ? root : workspace, root))
+      .filter((resolved) => resolved === workspace || workspace.startsWith(resolved + sep));
+    if (candidates.length === 0) {
+      throw new Error('allowedReads must name a root that contains the workspace root');
+    }
+    const executionRoot = candidates.sort((a, b) => b.length - a.length)[0];
     if (!this.options.transportFactory && (!this.intentStore || !this.options.approvalStorePath)) {
       // Real launches must be durable: intent and approval
       // records are required before a managed child can act.
@@ -384,6 +423,7 @@ export class CodexCliProviderAdapter implements CliProviderAdapter {
       agentMessageDrafts: new Map(),
       exitWaiters: [],
     };
+    internal.executionRoot = executionRoot;
     this.authoritative.set(this.attemptKey(request.invocationId, attempt), internal);
     this.pushEvent(internal, 'started', 'launch', { role: request.role });
     let transport: CodexTransport;
@@ -394,7 +434,15 @@ export class CodexCliProviderAdapter implements CliProviderAdapter {
         internal.pid = transport.pid;
         // Durable ownership evidence: a fresh adapter can prove
         // whether the owned child is still alive before reconciling.
-        this.intentStore?.recordPid(request.invocationId, attempt, transport.pid);
+        // A refused persistence is a launch failure: the child must
+        // not run without durable ownership evidence.
+        if (
+          this.intentStore &&
+          !this.intentStore.recordPid(request.invocationId, attempt, transport.pid)
+        ) {
+          transport.close();
+          throw new Error('Fail-closed: owned child pid did not commit to durable intent store');
+        }
       }
       transport.onFrame((raw) => this.handleFrame(internal, raw));
       transport.onExit((code) => {
@@ -444,7 +492,7 @@ export class CodexCliProviderAdapter implements CliProviderAdapter {
         );
       }
       const threadResult = (await this.rpc(internal, 'thread/start', {
-        cwd: this.options.workspaceRoot,
+        cwd: internal.executionRoot ?? this.options.workspaceRoot,
         sandbox: 'read-only',
         approvalPolicy: 'on-request',
       })) as
@@ -452,6 +500,11 @@ export class CodexCliProviderAdapter implements CliProviderAdapter {
             thread?: { id?: unknown; sessionId?: unknown; sandbox?: { type?: unknown } };
           }
         | undefined;
+      // 0.179.0 does not echo a sandbox in thread/start; when it
+      // does report one, a non-readOnly report fails closed.
+      // Enforcement rests on the requested sandbox, the
+      // :read-only permission profile and effective-access
+      // verification above, not on this echo.
       const reportedSandboxType = threadResult?.thread?.sandbox?.type;
       if (reportedSandboxType !== undefined && reportedSandboxType !== 'readOnly') {
         throw new Error(
@@ -469,7 +522,7 @@ export class CodexCliProviderAdapter implements CliProviderAdapter {
       const turnResult = (await this.rpc(internal, 'turn/start', {
         threadId,
         input: [{ type: 'text', text: this.promptFor(request) }],
-        cwd: this.options.workspaceRoot,
+        cwd: internal.executionRoot ?? this.options.workspaceRoot,
         approvalPolicy: 'on-request',
         permissions: ':read-only',
       })) as { turn?: { id?: unknown } } | undefined;
@@ -478,6 +531,13 @@ export class CodexCliProviderAdapter implements CliProviderAdapter {
       if (typeof turnResult?.turn?.id === 'string') {
         internal.turnId = turnResult.turn.id;
         internal.launchValidated = true;
+        // Replay frames that arrived before the response established
+        // identity, so early lifecycle/output events are not lost.
+        const held = internal.heldFrames ?? [];
+        internal.heldFrames = undefined;
+        for (const frame of held) {
+          this.handleFrame(internal, frame.raw);
+        }
       }
     } catch (err) {
       // Outcome unknown: mark uncertain, never leave a false running state.
@@ -605,6 +665,22 @@ export class CodexCliProviderAdapter implements CliProviderAdapter {
     if (!frame) {
       return;
     }
+    // Before the turn/start response establishes thread/turn
+    // identity, hold non-response frames (bounded) instead of
+    // dropping or mis-correlating them; the launch flushes them
+    // once identity is validated.
+    if (!internal.launchValidated && frame.kind !== 'response') {
+      const held = internal.heldFrames ?? [];
+      const bytes = Buffer.byteLength(raw, 'utf8');
+      const heldBytes = held.reduce((sum, h) => sum + h.bytes, 0);
+      if (held.length >= 256 || heldBytes + bytes > this.maxFrameBytes) {
+        this.diagnostics.oversizedFrames += 1;
+        return;
+      }
+      held.push({ raw, bytes });
+      internal.heldFrames = held;
+      return;
+    }
     if (frame.kind === 'response') {
       const waiter = internal.pending.get(frame.id);
       if (!waiter) {
@@ -695,6 +771,7 @@ export class CodexCliProviderAdapter implements CliProviderAdapter {
             runRevision: internal.request.runRevision,
             policy: internal.request.profile,
             action,
+            ...(action === 'shell' ? { createsFile: commandCreatesFile(params?.command) } : {}),
             target,
             attempt: internal.attempt,
           });
@@ -778,7 +855,12 @@ export class CodexCliProviderAdapter implements CliProviderAdapter {
         const delta = typeof params?.delta === 'string' ? params.delta : '';
         // Bounded accumulation, per-item AND aggregate: a flood
         // of deltas across many items cannot grow memory.
-        if (delta.length === 0 || internal.agentMessageDrafts.size >= 64) {
+        if (delta.length === 0) {
+          return;
+        }
+        // Admission limit applies only to NEW item ids: updates to
+        // already-admitted drafts must not be dropped by the cap.
+        if (!internal.agentMessageDrafts.has(itemId) && internal.agentMessageDrafts.size >= 64) {
           return;
         }
         const current = internal.agentMessageDrafts.get(itemId) ?? '';
@@ -791,7 +873,7 @@ export class CodexCliProviderAdapter implements CliProviderAdapter {
           Math.min(65_536 - Buffer.byteLength(current, 'utf8'), 262_144 - aggregateBytes),
         );
         if (roomBytes > 0) {
-          internal.agentMessageDrafts.set(itemId, current + delta.slice(0, roomBytes));
+          internal.agentMessageDrafts.set(itemId, current + truncateUtf8(delta, roomBytes));
         }
         return;
       }
@@ -995,22 +1077,31 @@ export class CodexCliProviderAdapter implements CliProviderAdapter {
     if (!this.intentStore) {
       return false;
     }
-    // Durable ownership evidence: use the persisted pid (works
-    // from a fresh adapter), never an in-memory map entry. Only a
-    // definitive ESRCH proves death; EPERM or any other probe
-    // error means termination is unproven, so keep it open.
-    const row = this.intentStore.find(invocationId);
-    if (row?.pid !== undefined && row.state !== 'terminal' && row.state !== 'stopped') {
-      try {
-        process.kill(row.pid, 0);
-        return false; // still alive
-      } catch (err) {
-        if ((err as NodeJS.ErrnoException).code !== 'ESRCH') {
-          return false;
-        }
+    // Durable ownership evidence: use the persisted pid for the
+    // exact attempt (works from a fresh adapter), never an
+    // in-memory map entry. A PID-less uncertain row cannot prove
+    // the child is gone, so it stays open. Only a definitive
+    // ESRCH proves death; EPERM or any other probe error means
+    // termination is unproven, so keep it open.
+    const rows = this.intentStore
+      .listUnreconciledUncertain()
+      .filter((r) => r.invocationId === invocationId);
+    if (rows.length === 0) {
+      return false;
+    }
+    const row = rows[0];
+    if (row.pid === undefined) {
+      return false;
+    }
+    try {
+      process.kill(row.pid, 0);
+      return false; // still alive
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'ESRCH') {
+        return false;
       }
     }
-    return this.intentStore.reconcile(invocationId);
+    return this.intentStore.reconcile(invocationId, row.attempt);
   }
 
   recoverAbandoned(
