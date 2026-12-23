@@ -132,6 +132,8 @@ export interface SpawnStdioOptions {
   onFrameLoss?: () => void;
   /** Isolated CODEX_HOME for the child (host-configured, trusted). */
   codexHome?: string;
+  /** Binary path, exposed to node_repl as CODEX_CLI_PATH. */
+  binaryPath?: string;
 }
 
 /**
@@ -238,7 +240,12 @@ export function spawnStdioTransport(
     ],
     {
       env: options.codexHome
-        ? { ...isolatedChildEnv(), CODEX_HOME: options.codexHome }
+        ? {
+            ...isolatedChildEnv(),
+            CODEX_HOME: options.codexHome,
+            // node_repl's managed execution requires it.
+            CODEX_CLI_PATH: options.binaryPath,
+          }
         : isolatedChildEnv(),
       detached: process.platform !== 'win32',
     },

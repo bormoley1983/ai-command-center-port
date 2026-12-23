@@ -326,7 +326,7 @@ export class FileCliIntentStore {
         idx === -1 ||
         intents[idx]!.ownerId !== this.ownerId ||
         intents[idx]!.attempt !== attempt ||
-        intents[idx]!.state !== 'running'
+        (intents[idx]!.state !== 'running' && intents[idx]!.state !== 'uncertain')
       ) {
         this.db.exec('COMMIT');
         return false;

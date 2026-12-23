@@ -57,6 +57,7 @@ function codexFactory(options: {
     binaryPath: join(dir, 'codex'),
     workspaceRoot: dir,
     transportFactory: (): ScriptedCodexTransport => transport,
+    snapshotTreePids: async (pid: number): Promise<number[] | null> => [pid],
     ...(options.durable
       ? {
           intentStorePath: join(dir, 'intent.json'),

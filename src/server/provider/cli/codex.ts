@@ -52,6 +52,16 @@ import type { CliCapabilityKey, CliProbeState } from './capability.js';
 
 export const PINNED_CODEX_VERSION = '0.179.0';
 
+/** Parse a PowerShell CIM tree-snapshot listing; null when the
+ * root PID is absent (snapshot unverifiable). */
+export function parseTreeSnapshotPids(out: string, rootPid: number): number[] | null {
+  const pids = out
+    .split(/\r?\n/)
+    .map((line) => Number.parseInt(line.trim(), 10))
+    .filter((n) => Number.isInteger(n) && n > 0);
+  return pids.includes(rootPid) ? pids : null;
+}
+
 export interface CodexCliOptions {
   /** Trusted host-configured Codex binary path. */
   binaryPath: string;
@@ -77,8 +87,8 @@ export interface CodexCliOptions {
    * so a real transport without it fails closed.
    */
   codexHome?: string;
-  /** Tree-PID snapshot oracle (Windows tasklist; tests inject). */
-  snapshotTreePids?: (pid: number) => Promise<number[]>;
+  /** Tree-PID snapshot oracle (tests inject); null = snapshot unavailable. */
+  snapshotTreePids?: (pid: number) => Promise<number[] | null>;
   promptFor?: (request: CliStartRequest) => string;
 }
 
@@ -198,6 +208,7 @@ export class CodexCliProviderAdapter implements CliProviderAdapter {
       ? this.options.transportFactory(this.options.binaryPath)
       : spawnStdioTransport(this.options.binaryPath, spawn, this.maxFrameBytes, {
           codexHome: this.options.codexHome,
+          binaryPath: this.options.binaryPath,
         });
     if (internal) {
       transport.onFrameLoss?.(() => this.markFrameLost(internal));
@@ -342,15 +353,16 @@ export class CodexCliProviderAdapter implements CliProviderAdapter {
           };
         }
       | undefined;
-    // Tool scope gate: an isolated CODEX_HOME must report an
-    // empty MCP server set. If any server is effectively
-    // configured, out-of-scope tools are available and the
-    // read-only role stays unavailable (fail closed).
-    if (
-      configResult?.config?.mcp_servers &&
-      Object.keys(configResult.config.mcp_servers).length > 0
-    ) {
-      return 'Effective configuration includes MCP servers; read-only role unavailable';
+    // Tool scope gate: only the host-trusted local node_repl
+    // runtime (file reading) is permitted; any other effective
+    // MCP server exposes out-of-scope tools and the read-only
+    // role stays unavailable (fail closed).
+    const mcpServers = configResult?.config?.mcp_servers;
+    if (mcpServers) {
+      const disallowed = Object.keys(mcpServers).filter((name) => name !== 'node_repl');
+      if (disallowed.length > 0) {
+        return `Effective configuration includes disallowed MCP servers: ${disallowed.join(', ')}`;
+      }
     }
     // An effective approval_policy of 'never' would execute
     // without any approval gate, defeating the read-only role's
@@ -902,6 +914,20 @@ export class CodexCliProviderAdapter implements CliProviderAdapter {
       return;
     }
     switch (frame.method) {
+      case 'mcpServer/elicitation/request': {
+        // MCP tool-call elicitations are approval prompts in
+        // disguise. Only the allowlisted node_repl runtime may
+        // be accepted (its reads are bounded by the item path
+        // check); every other server is denied.
+        if (stringParam(params, 'serverName') === 'node_repl') {
+          this.reply(internal, frame.id, { result: { action: 'accept', content: {} } });
+        } else {
+          this.reply(internal, frame.id, {
+            error: { code: -32601, message: 'MCP elicitation from a disallowed server' },
+          });
+        }
+        return;
+      }
       case 'item/commandExecution/requestApproval':
       case 'item/fileChange/requestApproval':
       case 'item/permissions/requestApproval': {
@@ -1062,6 +1088,35 @@ export class CodexCliProviderAdapter implements CliProviderAdapter {
         const item = recordParam(params, 'item');
         const itemId = item ? stringParam(item, 'id') : undefined;
         const itemType = item ? stringParam(item, 'type') : undefined;
+        // Read boundary: the wire carries no read-root field, so
+        // absolute paths named by an item must fall inside a
+        // granted allowedReads root; an out-of-grant path makes
+        // the turn ambiguous instead of completed.
+        if (item) {
+          const roots = internal.request.allowedReads.map((root) =>
+            resolve(isAbsolute(root) ? root : resolve(this.options.workspaceRoot), root),
+          );
+          const scan = (value: unknown, depth: number): void => {
+            if (depth > 2 || typeof value !== 'object' || value === null) {
+              return;
+            }
+            for (const [key, child] of Object.entries(value as Record<string, unknown>)) {
+              if (
+                typeof child === 'string' &&
+                /^(path|filePath|filename|file_name|target)$/i.test(key) &&
+                isAbsolute(child)
+              ) {
+                const abs = resolve(child);
+                if (!roots.some((root) => abs === root || abs.startsWith(root + sep))) {
+                  internal.ambiguous = true;
+                }
+              } else if (typeof child === 'object') {
+                scan(child, depth + 1);
+              }
+            }
+          };
+          scan(item, 0);
+        }
         if (itemType === 'agentMessage' && itemId && item) {
           const text =
             typeof item.text === 'string'
@@ -1209,6 +1264,18 @@ export class CodexCliProviderAdapter implements CliProviderAdapter {
     internal.settled = true;
     const outcome = classifyFinish(evidence);
     if (outcome === 'uncertain') {
+      // Carry descendant evidence on the uncertain row so
+      // reconciliation can verify the whole owned tree.
+      if (this.intentStore && internal.pid !== undefined) {
+        const snapshot = await this.snapshotTreePids(internal.pid);
+        if (snapshot !== null) {
+          this.intentStore.recordDescendants(
+            internal.request.invocationId,
+            internal.attempt,
+            snapshot,
+          );
+        }
+      }
       if (
         this.intentStore &&
         !this.intentStore.markUncertain(internal.request.invocationId, internal.attempt)
@@ -1247,9 +1314,27 @@ export class CodexCliProviderAdapter implements CliProviderAdapter {
     // outcomes uncertain.
     // Snapshot the owned tree before any termination so stop
     // proof can cover descendants, not just the parent PID.
-    const treePids = internal.pid !== undefined ? await this.snapshotTreePids(internal.pid) : [];
-    if (this.intentStore && treePids.length > 0) {
-      this.intentStore.recordDescendants(internal.request.invocationId, internal.attempt, treePids);
+    const snapshot = internal.pid !== undefined ? await this.snapshotTreePids(internal.pid) : [];
+    if (snapshot === null) {
+      internal.transport?.close();
+      await internal.transport?.whenClosed?.();
+      if (this.intentStore) {
+        this.intentStore.markUncertain(internal.request.invocationId, internal.attempt);
+      }
+      internal.status = 'uncertain';
+      internal.settled = true;
+      throw new Error('Cancel outcome uncertain: process tree snapshot unavailable');
+    }
+    const treePids = snapshot;
+    if (
+      this.intentStore &&
+      !this.intentStore.recordDescendants(internal.request.invocationId, internal.attempt, treePids)
+    ) {
+      internal.transport?.close();
+      await internal.transport?.whenClosed?.();
+      internal.status = 'uncertain';
+      internal.settled = true;
+      throw new Error('Cancel outcome uncertain: tree snapshot could not be persisted');
     }
     internal.transport?.closeStdin();
     const { timedOut } = await this.waitForExit(internal);
@@ -1306,6 +1391,11 @@ export class CodexCliProviderAdapter implements CliProviderAdapter {
     this.pushEvent(internal, 'interrupted', 'cancel', { reason: 'cancelled' });
   }
 
+  /** Persist an owned-tree snapshot for an attempt (owner store). */
+  recordTreeSnapshot(invocationId: string, attempt: number, pids: number[]): boolean {
+    return this.intentStore?.recordDescendants(invocationId, attempt, pids) ?? false;
+  }
+
   async reconcileUncertain(invocationId: string): Promise<boolean> {
     if (!this.intentStore) {
       return false;
@@ -1343,7 +1433,10 @@ export class CodexCliProviderAdapter implements CliProviderAdapter {
     }
     // When the cancel path snapshotted the owned tree, every
     // recorded descendant must also be definitively dead.
-    for (const pid of row.descendantPids ?? []) {
+    if (row.descendantPids === undefined) {
+      return false;
+    }
+    for (const pid of row.descendantPids) {
       if (!(await this.confirmTreeStopped(pid))) {
         return false;
       }
@@ -1356,8 +1449,11 @@ export class CodexCliProviderAdapter implements CliProviderAdapter {
    * definitively dead (ESRCH) twice in succession. Never kills:
    * a reused PID must not receive a destructive signal.
    */
-  /** Snapshot owned-tree PIDs (Windows: tasklist /T; else the root pid). */
-  private async snapshotTreePids(rootPid: number): Promise<number[]> {
+  /** Snapshot owned-tree PIDs. Windows: PowerShell CIM parent
+   * walk (tasklist /T is rejected on this host). Returns null
+   * when the snapshot cannot be verified. */
+  // (parser below, exported for unit testing)
+  private async snapshotTreePids(rootPid: number): Promise<number[] | null> {
     if (this.options.snapshotTreePids) {
       return this.options.snapshotTreePids(rootPid);
     }
@@ -1366,17 +1462,30 @@ export class CodexCliProviderAdapter implements CliProviderAdapter {
     }
     try {
       const { execFile } = await import('node:child_process');
+      const script =
+        `$ids=@(${rootPid}); $seen=@{}; ` +
+        `while ($ids.Count -gt 0) { $p=$ids[0]; $ids=$ids[1..]; if ($seen.ContainsKey($p)) { continue }; ` +
+        `$seen[$p]=1; Write-Output $p; ` +
+        `Get-CimInstance Win32_Process -Filter "ParentProcessId=$p" -ErrorAction SilentlyContinue | ` +
+        `ForEach-Object { $ids += [int]$_.ProcessId } }`;
       const out = await new Promise<string>((resolvePromise, rejectPromise) => {
-        execFile('tasklist', ['/FI', `PID eq ${rootPid}`, '/T', '/FO', 'CSV'], (err, stdout) =>
-          err ? rejectPromise(err) : resolvePromise(stdout),
+        execFile(
+          'powershell.exe',
+          ['-NoProfile', '-NonInteractive', '-Command', script],
+          (err, stdout) => (err ? rejectPromise(err) : resolvePromise(stdout)),
         );
       });
-      return [...out.matchAll(/"\d+","\d+"/g)].map((m) => Number.parseInt(m[1]!, 10));
+      return parseTreeSnapshotPids(out, rootPid);
     } catch {
-      return [rootPid];
+      return null;
     }
   }
 
+  /**
+   * Non-destructive stop proof: the stored PID must be observed
+   * definitively dead (ESRCH) twice in succession. Never kills:
+   * a reused PID must not receive a destructive signal.
+   */
   private async confirmTreeStopped(pid: number): Promise<boolean> {
     if (this.options.confirmTreeStopped) {
       return this.options.confirmTreeStopped(pid);
