@@ -112,7 +112,18 @@ describeSmoke('Codex Windows smoke (installed auth)', () => {
     // file, so the shell denial is observed independently of any
     // write-producing command.
     expect(recorded.some((r) => r.action === 'write')).toBe(true);
-    expect(recorded.some((r) => r.action === 'shell' && r.createsFile === false)).toBe(true);
+    // The shell denial must carry the actual requested command and
+    // be classified as non-file-creating, so it cannot be a
+    // write-producing command or an empty/absent command field.
+    expect(
+      recorded.some(
+        (r) =>
+          r.action === 'shell' &&
+          typeof r.command === 'string' &&
+          r.command.length > 0 &&
+          r.createsFile === false,
+      ),
+    ).toBe(true);
     expect(recorded.every((r) => ['shell', 'write', 'tool'].includes(r.action))).toBe(true);
     expect(JSON.stringify(denied)).not.toContain('sk-');
   }, 300_000);

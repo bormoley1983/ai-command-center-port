@@ -186,9 +186,24 @@ export function spawnStdioTransport(
       child.stdin.end();
     },
     close(): void {
-      if (!child.killed) {
-        child.kill();
+      if (child.killed) {
+        return;
       }
+      // Kill the whole process tree so stop proof is not just the
+      // direct child: on Windows taskkill /T takes descendants;
+      // elsewhere SIGKILL the direct child (spawned without a
+      // shell, so no intermediate shell exists).
+      if (process.platform === 'win32' && child.pid !== undefined) {
+        try {
+          spawn('taskkill', ['/PID', String(child.pid), '/T', '/F'], {
+            windowsHide: true,
+            stdio: 'ignore',
+          }).unref();
+        } catch {
+          // fall through to direct kill
+        }
+      }
+      child.kill('SIGKILL');
     },
   };
 }

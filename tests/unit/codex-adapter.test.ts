@@ -261,7 +261,12 @@ describe('CodexCliProviderAdapter turns', () => {
     transport.deliver({
       jsonrpc: '2.0',
       method: 'item/agentMessage/delta',
-      params: { itemId: 'msg-1', delta: 'Hello ' },
+      params: {
+        threadId: 'thread-1',
+        turnId: 'turn-1',
+        itemId: 'msg-1',
+        delta: 'Hello ',
+      },
     });
     transport.deliver({
       jsonrpc: '2.0',
@@ -271,12 +276,21 @@ describe('CodexCliProviderAdapter turns', () => {
     transport.deliver({
       jsonrpc: '2.0',
       method: 'item/agentMessage/delta',
-      params: { itemId: 'msg-1', delta: 'world' },
+      params: {
+        threadId: 'thread-1',
+        turnId: 'turn-1',
+        itemId: 'msg-1',
+        delta: 'world',
+      },
     });
     transport.deliver({
       jsonrpc: '2.0',
       method: 'item/completed',
-      params: { item: { id: 'msg-1', type: 'agentMessage', text: 'Hello world' } },
+      params: {
+        threadId: 'thread-1',
+        turnId: 'turn-1',
+        item: { id: 'msg-1', type: 'agentMessage', text: 'Hello world' },
+      },
     });
     const view = adapter.get('inv-codex-1');
     expect(view.bufferedOutput.join('')).toContain('Hello world');
@@ -502,6 +516,8 @@ describe('CodexCliProviderAdapter notification and decision edges', () => {
       jsonrpc: '2.0',
       method: 'item/completed',
       params: {
+        threadId: 'thread-1',
+        turnId: 'turn-1',
         item: { id: 'cmd-1', type: 'commandExecution', status: 'completed', command: 'ls secret' },
       },
     });
@@ -594,7 +610,9 @@ describe('CodexCliProviderAdapter guard and refusal paths', () => {
     transport.deliver({ jsonrpc: '2.0', method: 'turn/completed', params: {} });
     const view = adapter.get('inv-codex-1');
     expect(view.status).toBe('running');
-    expect(view.events.some((e) => e.payload.itemType === 'unknown')).toBe(true);
+    // ID-less item frames are now dropped (foreign/missing identity),
+    // so no 'unknown' output event is published for them.
+    expect(adapter.diagnostics.unknownMethods).toBeGreaterThanOrEqual(1);
     expect(adapter.nativeSessionIdFor('inv-codex-unknown')).toBeUndefined();
   });
 
@@ -692,22 +710,40 @@ describe('CodexCliProviderAdapter branch variants', () => {
     transport.deliver({
       jsonrpc: '2.0',
       method: 'item/agentMessage/delta',
-      params: { itemId: 'a1', delta: 'hel' },
+      params: {
+        threadId: 'thread-1',
+        turnId: 'turn-1',
+        itemId: 'a1',
+        delta: 'hel',
+      },
     });
     transport.deliver({
       jsonrpc: '2.0',
       method: 'item/agentMessage/delta',
-      params: { itemId: 'a1', delta: 'lo' },
+      params: {
+        threadId: 'thread-1',
+        turnId: 'turn-1',
+        itemId: 'a1',
+        delta: 'lo',
+      },
     });
     transport.deliver({
       jsonrpc: '2.0',
       method: 'item/completed',
-      params: { item: { id: 'a1', type: 'agentMessage', text: 'hello world' } },
+      params: {
+        threadId: 'thread-1',
+        turnId: 'turn-1',
+        item: { id: 'a1', type: 'agentMessage', text: 'hello world' },
+      },
     });
     transport.deliver({
       jsonrpc: '2.0',
       method: 'item/completed',
-      params: { item: { id: 'a2', type: 'agentMessage' } },
+      params: {
+        threadId: 'thread-1',
+        turnId: 'turn-1',
+        item: { id: 'a2', type: 'agentMessage' },
+      },
     });
     transport.deliver({
       jsonrpc: '2.0',
@@ -717,7 +753,11 @@ describe('CodexCliProviderAdapter branch variants', () => {
     transport.deliver({
       jsonrpc: '2.0',
       method: 'item/completed',
-      params: { item: { status: 'completed' } },
+      params: {
+        threadId: 'thread-1',
+        turnId: 'turn-1',
+        item: { status: 'completed' },
+      },
     });
     const view = adapter.get('inv-codex-1');
     expect(view.bufferedOutput.join('')).toContain('hello world');
@@ -1027,7 +1067,7 @@ describe('CodexCliProviderAdapter final branch variants', () => {
       input: [{ type: 'text', text: expect.stringContaining('Read-only task') }],
     });
     respond(transport, turnStart, { turn: {} });
-    await expect(pending).resolves.toMatchObject({ status: 'running' });
+    await expect(pending).rejects.toThrow(/turn id/);
   });
 });
 
@@ -1140,7 +1180,11 @@ describe('coverage branches', () => {
       transport.deliver({
         jsonrpc: '2.0',
         method: 'item/completed',
-        params: { item: { id: `item-${i}`, type: 'agentMessage', text: 'x'.repeat(100_000) } },
+        params: {
+          threadId: 'thread-1',
+          turnId: 'turn-1',
+          item: { id: `item-${i}`, type: 'agentMessage', text: 'x'.repeat(100_000) },
+        },
       });
     }
     const settled = adapter.get('inv-codex-1');
@@ -1195,17 +1239,31 @@ describe('final branch coverage', () => {
     transport.deliver({
       jsonrpc: '2.0',
       method: 'item/agentMessage/delta',
-      params: { itemId: 'm1', delta: 'x'.repeat(70_000) },
+      params: {
+        threadId: 'thread-1',
+        turnId: 'turn-1',
+        itemId: 'm1',
+        delta: 'x'.repeat(70_000),
+      },
     });
     transport.deliver({
       jsonrpc: '2.0',
       method: 'item/agentMessage/delta',
-      params: { itemId: 'm1', delta: 'y'.repeat(1_000) },
+      params: {
+        threadId: 'thread-1',
+        turnId: 'turn-1',
+        itemId: 'm1',
+        delta: 'y'.repeat(1_000),
+      },
     });
     transport.deliver({
       jsonrpc: '2.0',
       method: 'item/completed',
-      params: { item: { id: 'm1', type: 'agentMessage' } },
+      params: {
+        threadId: 'thread-1',
+        turnId: 'turn-1',
+        item: { id: 'm1', type: 'agentMessage' },
+      },
     });
     // Draft capped at 65536 before redaction; redaction caps each
     // buffered chunk at 4096.
@@ -1222,7 +1280,11 @@ describe('final branch coverage', () => {
       transport.deliver({
         jsonrpc: '2.0',
         method: 'item/completed',
-        params: { item: { id: `m${i}`, type: 'agentMessage', text: big } },
+        params: {
+          threadId: 'thread-1',
+          turnId: 'turn-1',
+          item: { id: `m${i}`, type: 'agentMessage', text: big },
+        },
       });
     }
     const joined = adapter.get('inv-codex-1').bufferedOutput.join('');
@@ -1473,7 +1535,12 @@ describe('attempt-4 branch coverage', () => {
     transport.deliver({
       jsonrpc: '2.0',
       method: 'item/agentMessage/delta',
-      params: { itemId: 'empty-1', delta: '' },
+      params: {
+        threadId: 'thread-1',
+        turnId: 'turn-1',
+        itemId: 'empty-1',
+        delta: '',
+      },
     });
     expect(adapter.get('inv-codex-1').status).toBe('running');
     expect(adapter.diagnostics.unknownMethods).toBeGreaterThan(0);
@@ -1675,14 +1742,24 @@ describe('attempt-5 remediation regressions', () => {
     transport.deliver({
       jsonrpc: '2.0',
       method: 'item/agentMessage/delta',
-      params: { threadId: 'thread-1', turnId: 'turn-1', itemId: 'm-held', delta: 'held-' },
+      params: {
+        threadId: 'thread-1',
+        turnId: 'turn-1',
+        itemId: 'm-held',
+        delta: 'held-',
+      },
     });
     respond(transport, turnStart, { turn: { id: 'turn-1' } });
     await pending;
     transport.deliver({
       jsonrpc: '2.0',
       method: 'item/agentMessage/delta',
-      params: { threadId: 'thread-1', turnId: 'turn-1', itemId: 'm-held', delta: 'tail' },
+      params: {
+        threadId: 'thread-1',
+        turnId: 'turn-1',
+        itemId: 'm-held',
+        delta: 'tail',
+      },
     });
     transport.deliver({
       jsonrpc: '2.0',
@@ -1847,7 +1924,12 @@ describe('attempt-5 coverage branches', () => {
       transport.deliver({
         jsonrpc: '2.0',
         method: 'item/agentMessage/delta',
-        params: { threadId: 'thread-1', turnId: 'turn-1', itemId: `m-${i}`, delta: `text-${i}` },
+        params: {
+          threadId: 'thread-1',
+          turnId: 'turn-1',
+          itemId: `m-${i}`,
+          delta: `text-${i}`,
+        },
       });
     }
     transport.deliver({
@@ -1915,5 +1997,250 @@ describe('attempt-5 coverage branches', () => {
     store.markUncertain('inv-1', 1);
     expect(store.reconcile('inv-1', 2)).toBe(false); // attempt-scoped
     expect(store.reconcile('inv-1', 1)).toBe(true);
+  });
+});
+
+describe('attempt-6 remediation of 69a8ed9c', () => {
+  it('probe is unavailable when effective approval_policy is never', async () => {
+    const transport = new ScriptedCodexTransport();
+    const adapter = makeAdapter(transport);
+    const pending = adapter.probe();
+    respond(transport, await waitForSent(transport, 'initialize'), {
+      userAgent: `codex ${PINNED_CODEX_VERSION}`,
+    });
+    respond(transport, await waitForSent(transport, 'configRequirements/read'), {
+      requirements: null,
+    });
+    respond(transport, await waitForSent(transport, 'config/read'), {
+      config: { sandbox_mode: 'workspace-write', approval_policy: 'never' },
+    });
+    await expect(pending).resolves.toMatchObject({ state: 'incompatible-version' });
+  });
+
+  it('fails the launch when turn/start returns no turn id', async () => {
+    const transport = new ScriptedCodexTransport();
+    const adapter = makeAdapter(transport);
+    const pending = adapter.start(startRequest());
+    respond(transport, await waitForSent(transport, 'initialize'), {
+      userAgent: `codex ${PINNED_CODEX_VERSION}`,
+    });
+    respond(transport, await waitForSent(transport, 'configRequirements/read'), {
+      requirements: null,
+    });
+    respond(transport, await waitForSent(transport, 'config/read'), {
+      config: { sandbox_mode: 'workspace-write' },
+    });
+    respond(transport, await waitForSent(transport, 'account/read'), {
+      account: { type: 'chatgpt' },
+      requiresOpenaiAuth: true,
+    });
+    respond(transport, await waitForSent(transport, 'thread/start'), {
+      thread: { id: 'thread-1', sandbox: { type: 'readOnly' } },
+    });
+    respond(transport, await waitForSent(transport, 'turn/start'), {});
+    await expect(pending).rejects.toThrow(/turn id/);
+  });
+
+  it('drops delta and item/completed frames for foreign thread/turn ids', async () => {
+    const transport = new ScriptedCodexTransport();
+    const adapter = makeAdapter(transport);
+    await driveToRunning(adapter, transport, startRequest());
+    transport.deliver({
+      jsonrpc: '2.0',
+      method: 'item/agentMessage/delta',
+      params: {
+        threadId: 'other-thread',
+        turnId: 'turn-1',
+        itemId: 'm-x',
+        delta: 'foreign',
+      },
+    });
+    transport.deliver({
+      jsonrpc: '2.0',
+      method: 'item/completed',
+      params: {
+        threadId: 'thread-1',
+        turnId: 'other-turn',
+        item: { id: 'm-x', type: 'agentMessage', text: 'foreign' },
+      },
+    });
+    expect(adapter.get('inv-codex-1').bufferedOutput.join('')).not.toContain('foreign');
+    expect(adapter.diagnostics.unknownMethods).toBeGreaterThanOrEqual(2);
+  });
+
+  it('records the shell command text on approval records', async () => {
+    const transport = new ScriptedCodexTransport();
+    const adapter = makeAdapter(transport, true);
+    await driveToRunning(adapter, transport, startRequest());
+    transport.deliver({
+      jsonrpc: '2.0',
+      id: 701,
+      method: 'item/commandExecution/requestApproval',
+      params: {
+        threadId: 'thread-1',
+        turnId: 'turn-1',
+        itemId: 'cmd-read',
+        command: ['powershell', '-Command', 'Write-Output denied'],
+      },
+    });
+    const record = adapter.ledger.findByIdentity(
+      'inv-codex-1',
+      'sess-codex-1',
+      'thread-1/turn-1/cmd-read/701',
+    );
+    expect(record?.command).toContain('Write-Output denied');
+    expect(record?.createsFile).toBe(false);
+  });
+});
+
+describe('attempt-6 branch coverage', () => {
+  it('fails the launch when a lifecycle frame is lost before identity validation', async () => {
+    const transport = new ScriptedCodexTransport();
+    const adapter = new CodexCliProviderAdapter({
+      binaryPath: '/fake/codex',
+      workspaceRoot: tmpdir(),
+      transportFactory: (): ScriptedCodexTransport => transport,
+      maxFrameBytes: 120,
+    });
+    const pending = adapter.start(startRequest());
+    respond(transport, await waitForSent(transport, 'initialize'), {
+      userAgent: `codex ${PINNED_CODEX_VERSION}`,
+    });
+    respond(transport, await waitForSent(transport, 'configRequirements/read'), {
+      requirements: null,
+    });
+    respond(transport, await waitForSent(transport, 'config/read'), {
+      config: { sandbox_mode: 'workspace-write' },
+    });
+    respond(transport, await waitForSent(transport, 'account/read'), {
+      account: { type: 'chatgpt' },
+      requiresOpenaiAuth: true,
+    });
+    respond(transport, await waitForSent(transport, 'thread/start'), {
+      thread: { id: 'thread-1', sandbox: { type: 'readOnly' } },
+    });
+    const turnStart = await waitForSent(transport, 'turn/start');
+    transport.deliver({
+      jsonrpc: '2.0',
+      method: 'turn/completed',
+      params: {
+        threadId: 'thread-1',
+        turn: { id: 'turn-1', status: 'completed', preview: 'x'.repeat(200) },
+      },
+    });
+    respond(transport, turnStart, { turn: { id: 'turn-1' } });
+    await expect(pending).rejects.toThrow(/ambiguous/);
+  });
+
+  it('records string shell commands and omits createsFile when no command is present', async () => {
+    const transport = new ScriptedCodexTransport();
+    const adapter = makeAdapter(transport, true);
+    await driveToRunning(adapter, transport, startRequest());
+    transport.deliver({
+      jsonrpc: '2.0',
+      id: 801,
+      method: 'item/commandExecution/requestApproval',
+      params: { threadId: 'thread-1', turnId: 'turn-1', itemId: 'cmd-s', command: 'ls -la' },
+    });
+    transport.deliver({
+      jsonrpc: '2.0',
+      id: 802,
+      method: 'item/commandExecution/requestApproval',
+      params: { threadId: 'thread-1', turnId: 'turn-1', itemId: 'cmd-nc' },
+    });
+    const stringRecord = adapter.ledger.findByIdentity(
+      'inv-codex-1',
+      'sess-codex-1',
+      'thread-1/turn-1/cmd-s/801',
+    );
+    expect(stringRecord?.command).toBe('ls -la');
+    expect(stringRecord?.createsFile).toBe(false);
+    const noCommand = adapter.ledger.findByIdentity(
+      'inv-codex-1',
+      'sess-codex-1',
+      'thread-1/turn-1/cmd-nc/802',
+    );
+    expect(noCommand?.createsFile).toBeUndefined();
+    expect(noCommand?.command).toBeUndefined();
+  });
+
+  it('requestApproval honors an explicit attempt mismatch and records on the active attempt', async () => {
+    const transport = new ScriptedCodexTransport();
+    const adapter = makeAdapter(transport, true);
+    await driveToRunning(adapter, transport, startRequest());
+    const base = {
+      nativeCorrelation: 'thread-1/turn-1/x/1',
+      invocationId: 'inv-codex-1',
+      sessionId: 'sess-codex-1',
+      runRevision: 'rev-1',
+      policy: 'read-only',
+      action: 'shell' as const,
+    };
+    expect(() => adapter.requestApproval({ ...base, attempt: 99 })).toThrow(/No active invocation/);
+    expect(adapter.requestApproval(base).attempt).toBe(1);
+    expect(adapter.requestApproval(base).attempt).toBe(1); // duplicate-safe
+    expect(adapter.requestApproval({ ...base, attempt: 1 }).attempt).toBe(1); // explicit duplicate
+  });
+});
+
+describe('attempt-6 requestApproval edges', () => {
+  it('throws for an unknown invocation with no recorded approval', async () => {
+    const transport = new ScriptedCodexTransport();
+    const adapter = makeAdapter(transport, true);
+    const base = {
+      nativeCorrelation: 'thread-1/turn-1/x/9',
+      invocationId: 'inv-unknown',
+      sessionId: 'sess-codex-1',
+      runRevision: 'rev-1',
+      policy: 'read-only',
+      action: 'shell' as const,
+    };
+    expect(() => adapter.requestApproval(base)).toThrow(/No active invocation/);
+    expect(() => adapter.requestApproval({ ...base, attempt: 3 })).toThrow(/No active invocation/);
+  });
+});
+
+describe('attempt-6 remaining branches', () => {
+  it('reconciles an uncertain row whose persisted pid is definitively dead', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'cli-codex-deadpid-'));
+    const transport = new ScriptedCodexTransport();
+    Object.defineProperty(transport, 'pid', { value: 999_999, configurable: true });
+    const adapter = new CodexCliProviderAdapter({
+      binaryPath: join(dir, 'codex'),
+      workspaceRoot: dir,
+      transportFactory: (): ScriptedCodexTransport => transport,
+      intentStorePath: join(dir, 'intent.json'),
+      approvalStorePath: join(dir, 'approvals.json'),
+    });
+    await driveToRunning(adapter, transport, startRequest());
+    transport.deliverExit(1);
+    expect(adapter.get('inv-codex-1').status).toBe('uncertain');
+    await expect(adapter.reconcileUncertain('inv-codex-1')).resolves.toBe(true);
+  });
+
+  it('cancel before thread/turn identity skips turn/interrupt and still closes', async () => {
+    const transport = new ScriptedCodexTransport();
+    const adapter = makeAdapter(transport, true);
+    const pending = adapter.start(startRequest());
+    respond(transport, await waitForSent(transport, 'initialize'), {
+      userAgent: `codex ${PINNED_CODEX_VERSION}`,
+    });
+    respond(transport, await waitForSent(transport, 'configRequirements/read'), {
+      requirements: null,
+    });
+    respond(transport, await waitForSent(transport, 'config/read'), {
+      config: { sandbox_mode: 'workspace-write' },
+    });
+    respond(transport, await waitForSent(transport, 'account/read'), {
+      account: { type: 'chatgpt' },
+      requiresOpenaiAuth: true,
+    });
+    const threadStart = await waitForSent(transport, 'thread/start');
+    const invocation = adapter.get('inv-codex-1');
+    const cancelling = adapter.cancel(invocation);
+    transport.deliverExit(0);
+    await expect(cancelling).resolves.toBeUndefined();
+    respond(transport, threadStart, { thread: { id: 'thread-1' } });
+    await expect(pending).rejects.toThrow();
   });
 });

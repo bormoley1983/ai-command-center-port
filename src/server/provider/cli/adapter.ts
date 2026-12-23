@@ -69,6 +69,8 @@ export interface CliApprovalRequest {
   action: 'read' | 'write' | 'shell' | 'tool';
   /** For shell approvals: whether the requested command appears to create or modify a file. */
   createsFile?: boolean;
+  /** Redacted, length-bounded shell command text (shell approvals only). */
+  command?: string;
   target?: string;
   /** Extra provider tools requested beyond the read-only role — always denied. */
   extraTools?: string[];

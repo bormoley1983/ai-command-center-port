@@ -75,6 +75,8 @@ interface InternalInvocation extends CliInvocation {
   executionRoot?: string;
   launchValidated?: boolean;
   heldFrames?: Array<{ raw: string; bytes: number }>;
+  /** A lifecycle frame was lost before identity validation. */
+  ambiguous?: boolean;
   threadId?: string;
   turnId?: string;
   nativeSessionId?: string;
@@ -265,7 +267,15 @@ export class CodexCliProviderAdapter implements CliProviderAdapter {
       return 'Host requirements do not allow on-request approval; read-only role unavailable';
     }
     const configResult = (await request('config/read', { includeLayers: false })) as
-      { config?: { sandbox?: string; sandbox_mode?: string } } | undefined;
+      | { config?: { sandbox?: string; sandbox_mode?: string; approval_policy?: string | null } }
+      | undefined;
+    // An effective approval_policy of 'never' would execute
+    // without any approval gate, defeating the read-only role's
+    // denial discipline; fail closed. (The role always requests
+    // approvalPolicy 'on-request' per thread/turn.)
+    if (configResult?.config?.approval_policy === 'never') {
+      return "Effective Codex configuration sets approval_policy 'never'; read-only role cannot be confirmed";
+    }
     const effective = configResult?.config?.sandbox_mode ?? configResult?.config?.sandbox;
     if (typeof effective !== 'string' || effective.length === 0) {
       // Missing/empty config is not evidence: the effective
@@ -528,25 +538,41 @@ export class CodexCliProviderAdapter implements CliProviderAdapter {
       })) as { turn?: { id?: unknown } } | undefined;
       // Only the turn/start response may establish the owned turn
       // identity; turn/started notifications never seed it.
-      if (typeof turnResult?.turn?.id === 'string') {
-        internal.turnId = turnResult.turn.id;
-        internal.launchValidated = true;
-        // Replay frames that arrived before the response established
-        // identity, so early lifecycle/output events are not lost.
-        const held = internal.heldFrames ?? [];
-        internal.heldFrames = undefined;
-        for (const frame of held) {
-          this.handleFrame(internal, frame.raw);
-        }
+      if (typeof turnResult?.turn?.id !== 'string') {
+        throw new Error('Codex turn/start response did not establish an owned turn id');
+      }
+      internal.turnId = turnResult.turn.id;
+      internal.launchValidated = true;
+      // Replay frames that arrived before the response established
+      // identity, so early lifecycle/output events are not lost.
+      const held = internal.heldFrames ?? [];
+      internal.heldFrames = undefined;
+      for (const frame of held) {
+        this.handleFrame(internal, frame.raw);
+      }
+      if (internal.ambiguous) {
+        throw new Error(
+          'Early lifecycle frame lost before identity validation; turn outcome ambiguous',
+        );
       }
     } catch (err) {
-      // Outcome unknown: mark uncertain, never leave a false running state.
-      if (this.intentStore) {
-        this.intentStore.markUncertain(request.invocationId, attempt);
+      // Outcome unknown: mark uncertain, never leave a false
+      // running state. Cleanup must be exception-safe: a failed
+      // durable write must never leave the child open.
+      try {
+        if (this.intentStore) {
+          this.intentStore.markUncertain(request.invocationId, attempt);
+        }
+      } catch {
+        // best-effort only; the child is still closed below
       }
       internal.status = 'uncertain';
       internal.settled = true;
-      internal.transport?.close();
+      try {
+        internal.transport?.close();
+      } catch {
+        // transport close is best-effort on the error path
+      }
       throw err;
     }
     return this.snapshot(request.invocationId, attempt);
@@ -661,6 +687,22 @@ export class CodexCliProviderAdapter implements CliProviderAdapter {
   }
 
   private handleFrame(internal: InternalInvocation, raw: string): void {
+    // Oversized frames are rejected by parseFrame before the held
+    // path runs; still flag a lost lifecycle frame so the launch
+    // fails ambiguous instead of running without terminal evidence.
+    if (Buffer.byteLength(raw, 'utf8') > this.maxFrameBytes && !internal.launchValidated) {
+      try {
+        const sniffed = JSON.parse(raw) as { method?: unknown };
+        if (
+          typeof sniffed.method === 'string' &&
+          (sniffed.method.startsWith('turn/') || sniffed.method.includes('requestApproval'))
+        ) {
+          internal.ambiguous = true;
+        }
+      } catch {
+        // unparseable oversized frame: diagnostics only
+      }
+    }
     const frame = parseFrame(raw, this.diagnostics, this.maxFrameBytes);
     if (!frame) {
       return;
@@ -674,6 +716,8 @@ export class CodexCliProviderAdapter implements CliProviderAdapter {
       const bytes = Buffer.byteLength(raw, 'utf8');
       const heldBytes = held.reduce((sum, h) => sum + h.bytes, 0);
       if (held.length >= 256 || heldBytes + bytes > this.maxFrameBytes) {
+        // Oversized lifecycle frames are flagged ambiguous by the
+        // sniff above; non-lifecycle overflow is diagnostics only.
         this.diagnostics.oversizedFrames += 1;
         return;
       }
@@ -771,7 +815,17 @@ export class CodexCliProviderAdapter implements CliProviderAdapter {
             runRevision: internal.request.runRevision,
             policy: internal.request.profile,
             action,
-            ...(action === 'shell' ? { createsFile: commandCreatesFile(params?.command) } : {}),
+            ...(action === 'shell' && params?.command !== undefined
+              ? {
+                  command: redactSecrets(
+                    (Array.isArray(params.command)
+                      ? params.command.filter((p): p is string => typeof p === 'string').join(' ')
+                      : String(params.command)
+                    ).slice(0, 512),
+                  ),
+                  createsFile: commandCreatesFile(params.command),
+                }
+              : {}),
             target,
             attempt: internal.attempt,
           });
@@ -851,6 +905,14 @@ export class CodexCliProviderAdapter implements CliProviderAdapter {
         return;
       }
       case 'item/agentMessage/delta': {
+        // Output must be bound to the owned thread/turn.
+        if (
+          stringParam(params, 'threadId') !== internal.threadId ||
+          stringParam(params, 'turnId') !== internal.turnId
+        ) {
+          this.diagnostics.unknownMethods += 1;
+          return;
+        }
         const itemId = stringParam(params, 'itemId') ?? 'agentMessage';
         const delta = typeof params?.delta === 'string' ? params.delta : '';
         // Bounded accumulation, per-item AND aggregate: a flood
@@ -878,6 +940,13 @@ export class CodexCliProviderAdapter implements CliProviderAdapter {
         return;
       }
       case 'item/completed': {
+        if (
+          stringParam(params, 'threadId') !== internal.threadId ||
+          stringParam(params, 'turnId') !== internal.turnId
+        ) {
+          this.diagnostics.unknownMethods += 1;
+          return;
+        }
         const item = recordParam(params, 'item');
         const itemId = item ? stringParam(item, 'id') : undefined;
         const itemType = item ? stringParam(item, 'type') : undefined;
@@ -1135,18 +1204,6 @@ export class CodexCliProviderAdapter implements CliProviderAdapter {
         throw new Error(`No active invocation for approval (invocation ${input.invocationId})`);
       }
       return this.ledger.record(structuredClone(input));
-    }
-    if (active) {
-      const existing = this.ledger.findByIdentity(
-        input.invocationId,
-        input.sessionId,
-        input.nativeCorrelation,
-        active.attempt,
-      );
-      if (existing) {
-        return this.ledger.record(existing);
-      }
-      return this.ledger.record({ ...structuredClone(input), attempt: active.attempt });
     }
     const existing = this.ledger.findByIdentity(
       input.invocationId,
