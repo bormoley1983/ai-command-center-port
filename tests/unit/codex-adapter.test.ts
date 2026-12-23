@@ -20,7 +20,7 @@ function startRequest(overrides: Partial<CliStartRequest> = {}): CliStartRequest
     role: 'worker',
     localOnly: false,
     profile: 'read-only',
-    allowedReads: [join(tmpdir(), 'codex-readonly')],
+    allowedReads: [tmpdir()],
     ...overrides,
   };
 }
@@ -542,7 +542,7 @@ describe('CodexCliProviderAdapter notification and decision edges', () => {
         runRevision: 'rev-1',
         policy: 'read-only',
         action: 'read',
-        target: join(tmpdir(), 'codex-readonly'),
+        target: tmpdir(),
       }),
     ).toThrow(/No active invocation/);
     await expect(
@@ -637,7 +637,7 @@ describe('CodexCliProviderAdapter guard and refusal paths', () => {
       runRevision: 'rev-1',
       policy: 'read-only',
       action: 'read',
-      target: join(tmpdir(), 'codex-readonly'),
+      target: tmpdir(),
     });
     await expect(
       adapter.respondDecision(approval.hostKey, {
@@ -653,7 +653,7 @@ describe('CodexCliProviderAdapter guard and refusal paths', () => {
       runRevision: 'rev-1',
       policy: 'read-only',
       action: 'read',
-      target: join(tmpdir(), 'codex-readonly'),
+      target: tmpdir(),
     });
     const canceling = adapter.cancel(invocation);
     respond(transport, await waitForSent(transport, 'turn/interrupt'), {});
@@ -683,7 +683,7 @@ describe('CodexCliProviderAdapter branch variants', () => {
     transport.deliver({
       jsonrpc: '2.0',
       method: 'turn/started',
-      params: { turn: { status: 'inProgress' } },
+      params: { threadId: 'thread-1', turn: { id: 'turn-1', status: 'inProgress' } },
     });
     transport.deliver({
       jsonrpc: '2.0',
@@ -744,8 +744,8 @@ describe('CodexCliProviderAdapter branch variants', () => {
       method: 'item/commandExecution/requestApproval',
       params: { command: ['ls', '-la'] },
     });
-    expect(transport.sent.at(-1)).toMatchObject({ id: 503, result: { decision: 'decline' } });
-    expect(adapter.diagnostics.unknownServerRequests).toBe(1);
+    expect(transport.sent.at(-1)).toMatchObject({ id: 503, error: { code: -32601 } });
+    expect(adapter.diagnostics.unknownServerRequests).toBe(2);
   });
 
   it('rejects when transport.send throws during an RPC', async () => {
@@ -825,7 +825,7 @@ describe('CodexCliProviderAdapter durable refusal branches', () => {
       runRevision: 'rev-1',
       policy: 'read-only' as const,
       action: 'read' as const,
-      target: join(tmpdir(), 'codex-readonly'),
+      target: tmpdir(),
     };
     const first = adapter.requestApproval({ ...base, attempt: 1 });
     expect(adapter.requestApproval({ ...base, attempt: 1 }).hostKey).toBe(first.hostKey);
@@ -912,7 +912,7 @@ describe('CodexCliProviderAdapter remaining guard branches', () => {
       runRevision: 'rev-1',
       policy: 'read-only' as const,
       action: 'read' as const,
-      target: join(tmpdir(), 'codex-readonly'),
+      target: tmpdir(),
     };
     const first = adapter.requestApproval(input);
     const cancelling = adapter.cancel(invocation);
@@ -933,7 +933,7 @@ describe('CodexCliProviderAdapter remaining guard branches', () => {
       runRevision: 'rev-1',
       policy: 'read-only',
       action: 'read',
-      target: join(tmpdir(), 'codex-readonly'),
+      target: tmpdir(),
     });
     await expect(
       adapter.respondDecision(approval.hostKey, {
@@ -963,7 +963,7 @@ describe('CodexCliProviderAdapter last branch paths', () => {
       runRevision: 'rev-1',
       policy: 'read-only',
       action: 'read',
-      target: join(tmpdir(), 'codex-readonly'),
+      target: tmpdir(),
     });
     await expect(
       adapter.respondDecision(approval.hostKey, {
@@ -1354,5 +1354,281 @@ describe('attempt-3 remediation regressions', () => {
       workspaceRoot: tmpdir(),
     });
     await expect(real.start(startRequest())).rejects.toThrow(/durable/);
+  });
+});
+
+describe('attempt-4 remediation regressions', () => {
+  it('start rejects an unrecognized effective sandbox mode', async () => {
+    const transport = new ScriptedCodexTransport();
+    const adapter = makeAdapter(transport);
+    const pending = adapter.start(startRequest());
+    respond(transport, await waitForSent(transport, 'initialize'), {
+      userAgent: `codex ${PINNED_CODEX_VERSION}`,
+    });
+    respond(transport, await waitForSent(transport, 'configRequirements/read'), {
+      requirements: null,
+    });
+    respond(transport, await waitForSent(transport, 'config/read'), {
+      config: { sandbox_mode: 'yolo' },
+    });
+    await expect(pending).rejects.toThrow(/sandbox mode/);
+  });
+
+  it('start rejects allowedReads not anchored to the workspace root', async () => {
+    const transport = new ScriptedCodexTransport();
+    const adapter = makeAdapter(transport);
+    await expect(adapter.start({ ...startRequest(), allowedReads: ['/etc'] })).rejects.toThrow(
+      /not anchored/,
+    );
+  });
+
+  it('reconcileUncertain refuses while the durably recorded pid is alive (fresh adapter)', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'cli-codex-pid-'));
+    const intentPath = join(dir, 'intent.json');
+    const store = new FileCliIntentStore(intentPath);
+    store.recordIntent(startRequest());
+    store.markRunning('inv-codex-1', 1);
+    store.recordPid('inv-codex-1', 1, process.pid);
+    store.markUncertain('inv-codex-1', 1);
+    const fresh = new CodexCliProviderAdapter({
+      binaryPath: join(dir, 'codex'),
+      workspaceRoot: dir,
+      intentStorePath: intentPath,
+      approvalStorePath: join(dir, 'approvals.json'),
+      transportFactory: (): ScriptedCodexTransport => new ScriptedCodexTransport(),
+    });
+    await expect(fresh.reconcileUncertain('inv-codex-1')).resolves.toBe(false);
+    expect(store.find('inv-codex-1')?.reconciled).not.toBe(true);
+  });
+
+  it('turn/started never seeds turn identity; completion without launch response is ignored', async () => {
+    const transport = new ScriptedCodexTransport();
+    const adapter = makeAdapter(transport);
+    const pending = adapter.start(startRequest());
+    respond(transport, await waitForSent(transport, 'initialize'), {
+      userAgent: `codex ${PINNED_CODEX_VERSION}`,
+    });
+    respond(transport, await waitForSent(transport, 'configRequirements/read'), {
+      requirements: null,
+    });
+    respond(transport, await waitForSent(transport, 'config/read'), {
+      config: { sandbox_mode: 'workspace-write' },
+    });
+    respond(transport, await waitForSent(transport, 'account/read'), {
+      account: { type: 'chatgpt' },
+    });
+    respond(transport, await waitForSent(transport, 'thread/start'), {
+      thread: { id: 'thread-1' },
+    });
+    // Notification arrives before the turn/start response.
+    transport.deliver({
+      jsonrpc: '2.0',
+      method: 'turn/started',
+      params: { threadId: 'thread-1', turn: { id: 'turn-9' } },
+    });
+    respond(transport, await waitForSent(transport, 'turn/start'), { turn: { id: 'turn-1' } });
+    await pending;
+    transport.deliver({
+      jsonrpc: '2.0',
+      method: 'turn/completed',
+      params: { threadId: 'thread-1', turn: { id: 'turn-9', status: 'completed' } },
+    });
+    transport.deliverExit(0);
+    expect(adapter.get('inv-codex-1').status).toBe('uncertain');
+  });
+});
+
+describe('attempt-4 branch coverage', () => {
+  it('reconcileUncertain admits a dead recorded pid and a pid-less row', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'cli-codex-pid2-'));
+    const intentPath = join(dir, 'intent.json');
+    const store = new FileCliIntentStore(intentPath);
+    store.recordIntent(startRequest());
+    store.markRunning('inv-codex-1', 1);
+    store.recordPid('inv-codex-1', 1, 2147483646);
+    store.markUncertain('inv-codex-1', 1);
+    const adapter = new CodexCliProviderAdapter({
+      binaryPath: join(dir, 'codex'),
+      workspaceRoot: dir,
+      intentStorePath: intentPath,
+      approvalStorePath: join(dir, 'approvals.json'),
+    });
+    await expect(adapter.reconcileUncertain('inv-codex-1')).resolves.toBe(true);
+    expect(store.find('inv-codex-1')?.reconciled).toBe(true);
+  });
+
+  it('turn/started with wrong thread is ignored and zero-length deltas allocate nothing', async () => {
+    const transport = new ScriptedCodexTransport();
+    const adapter = makeAdapter(transport);
+    await driveToRunning(adapter, transport, startRequest());
+    transport.deliver({
+      jsonrpc: '2.0',
+      method: 'turn/started',
+      params: { threadId: 'other', turn: { id: 'turn-1' } },
+    });
+    transport.deliver({
+      jsonrpc: '2.0',
+      method: 'item/agentMessage/delta',
+      params: { itemId: 'empty-1', delta: '' },
+    });
+    expect(adapter.get('inv-codex-1').status).toBe('running');
+    expect(adapter.diagnostics.unknownMethods).toBeGreaterThan(0);
+  });
+
+  it('start accepts read-only effective sandbox and workspace-child allowedReads', async () => {
+    const transport = new ScriptedCodexTransport();
+    const adapter = makeAdapter(transport);
+    const pending = adapter.start(startRequest({ allowedReads: ['.'] }));
+    respond(transport, await waitForSent(transport, 'initialize'), {
+      userAgent: `codex ${PINNED_CODEX_VERSION}`,
+    });
+    respond(transport, await waitForSent(transport, 'configRequirements/read'), {
+      requirements: null,
+    });
+    respond(transport, await waitForSent(transport, 'config/read'), {
+      config: { sandbox_mode: 'read-only' },
+    });
+    respond(transport, await waitForSent(transport, 'account/read'), {
+      account: { type: 'chatgpt' },
+    });
+    respond(transport, await waitForSent(transport, 'thread/start'), {
+      thread: { id: 'thread-1' },
+    });
+    respond(transport, await waitForSent(transport, 'turn/start'), { turn: { id: 'turn-1' } });
+    await expect(pending).resolves.toMatchObject({ status: 'running' });
+  });
+});
+
+describe('attempt-4 pid persistence and durable cancel', () => {
+  it('persists the owned pid durably on launch', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'cli-codex-persistpid-'));
+    const transport = new ScriptedCodexTransport();
+    Object.defineProperty(transport, 'pid', { value: process.pid, configurable: true });
+    const adapter = new CodexCliProviderAdapter({
+      binaryPath: join(dir, 'codex'),
+      workspaceRoot: dir,
+      transportFactory: (): ScriptedCodexTransport => transport,
+      intentStorePath: join(dir, 'intent.json'),
+      approvalStorePath: join(dir, 'approvals.json'),
+    });
+    await driveToRunning(adapter, transport, startRequest());
+    expect(new FileCliIntentStore(join(dir, 'intent.json')).find('inv-codex-1')?.pid).toBe(
+      process.pid,
+    );
+  });
+
+  it('durable cancel timeout marks the intent uncertain', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'cli-codex-canceltimeout-'));
+    const transport = new ScriptedCodexTransport();
+    const adapter = new CodexCliProviderAdapter({
+      binaryPath: join(dir, 'codex'),
+      workspaceRoot: dir,
+      transportFactory: (): ScriptedCodexTransport => transport,
+      intentStorePath: join(dir, 'intent.json'),
+      approvalStorePath: join(dir, 'approvals.json'),
+      exitWaitMs: 30,
+    });
+    const invocation = await driveToRunning(adapter, transport, startRequest());
+    const cancelling = adapter.cancel(invocation);
+    respond(transport, await waitForSent(transport, 'turn/interrupt'), {});
+    await expect(cancelling).rejects.toThrow(/uncertain/);
+    expect(new FileCliIntentStore(join(dir, 'intent.json')).find('inv-codex-1')?.state).toBe(
+      'uncertain',
+    );
+  });
+});
+
+describe('attempt-4 reconcile guard', () => {
+  it('reconcileUncertain without an intent store returns false', async () => {
+    const adapter = makeAdapter(new ScriptedCodexTransport());
+    await expect(adapter.reconcileUncertain('inv-codex-1')).resolves.toBe(false);
+  });
+});
+
+describe('attempt-4 reconcile unknown row', () => {
+  it('reconcileUncertain with no recorded row returns false', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'cli-codex-norow-'));
+    const adapter = new CodexCliProviderAdapter({
+      binaryPath: join(dir, 'codex'),
+      workspaceRoot: dir,
+      intentStorePath: join(dir, 'intent.json'),
+      approvalStorePath: join(dir, 'approvals.json'),
+    });
+    await expect(adapter.reconcileUncertain('inv-unknown')).resolves.toBe(false);
+  });
+
+  it('turn/started with a mismatched turn id is ignored', async () => {
+    const transport = new ScriptedCodexTransport();
+    const adapter = makeAdapter(transport);
+    await driveToRunning(adapter, transport, startRequest());
+    transport.deliver({
+      jsonrpc: '2.0',
+      method: 'turn/started',
+      params: { threadId: 'thread-1', turn: { id: 'turn-other' } },
+    });
+    expect(adapter.get('inv-codex-1').status).toBe('running');
+    expect(adapter.diagnostics.unknownMethods).toBeGreaterThan(0);
+  });
+});
+
+describe('attempt-4 probe and approval identity branches', () => {
+  it('probe reports missing-installation when the transport factory throws a non-Error', async () => {
+    const adapter = new CodexCliProviderAdapter({
+      binaryPath: 'codex',
+      workspaceRoot: tmpdir(),
+      transportFactory: (): never => {
+        throw 'spawn exploded';
+      },
+    });
+    await expect(adapter.probe()).resolves.toMatchObject({ state: 'missing-installation' });
+  });
+
+  it('probe reports unverified-authentication when initialize reports no version', async () => {
+    const transport = new ScriptedCodexTransport();
+    const adapter = makeAdapter(transport);
+    const probing = adapter.probe();
+    respond(transport, await waitForSent(transport, 'initialize'), {});
+    await expect(probing).resolves.toMatchObject({ state: 'unverified-authentication' });
+  });
+
+  it('requestApproval returns the existing record on a duplicate active attempt', async () => {
+    const transport = new ScriptedCodexTransport();
+    const adapter = makeAdapter(transport);
+    await driveToRunning(adapter, transport, startRequest());
+    const input = {
+      nativeCorrelation: 'corr-dup',
+      invocationId: 'inv-codex-1',
+      sessionId: 'sess-codex-1',
+      runRevision: 'rev-1',
+      policy: 'read-only' as const,
+      action: 'read' as const,
+      target: tmpdir(),
+    };
+    const first = adapter.requestApproval(input);
+    const second = adapter.requestApproval(input);
+    expect(second.hostKey).toBe(first.hostKey);
+  });
+
+  it('respondDecision denies when the claimed session does not match', async () => {
+    const transport = new ScriptedCodexTransport();
+    const adapter = makeAdapter(transport);
+    const invocation = await driveToRunning(adapter, transport, startRequest());
+    const approval = adapter.requestApproval({
+      nativeCorrelation: 'corr-mismatch',
+      invocationId: 'inv-codex-1',
+      sessionId: 'sess-codex-1',
+      runRevision: 'rev-1',
+      policy: 'read-only',
+      action: 'read',
+      target: tmpdir(),
+    });
+    const forged = { ...invocation, request: { ...invocation.request, sessionId: 'other' } };
+    await expect(
+      adapter.respondDecision(approval.hostKey, {
+        invocation: forged,
+        currentRunRevision: 'rev-1',
+        currentPolicy: 'read-only',
+      }),
+    ).resolves.toEqual({ kind: 'denied' });
   });
 });

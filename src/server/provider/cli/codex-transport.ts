@@ -117,6 +117,7 @@ export function spawnStdioTransport(
     { env: isolatedChildEnv() },
   );
   let buffer = '';
+  let discardingOversized = false;
   const decoder = new StringDecoder('utf8');
   let exitFired = false;
   const frameHandlers: ((rawLine: string) => void)[] = [];
@@ -135,26 +136,33 @@ export function spawnStdioTransport(
   child.stderr?.resume?.();
   child.stdout.on('data', (chunk: Buffer) => {
     buffer += decoder.write(chunk);
-    if (Buffer.byteLength(buffer, 'utf8') > maxBufferBytes) {
-      // Oversized: drop through the next newline when present so
-      // the remainder of the bad line cannot parse as a frame;
-      // otherwise bound memory by resetting the unterminated buffer.
+    if (discardingOversized) {
       const nl = buffer.indexOf('\n');
-      buffer = nl === -1 ? '' : buffer.slice(nl + 1);
       if (nl === -1) {
+        buffer = '';
         return;
       }
+      buffer = buffer.slice(nl + 1);
+      discardingOversized = false;
     }
+    // Per-frame bound: extract complete lines one by one and drop
+    // only the oversized line, never a whole chunk of valid frames.
     let index = buffer.indexOf('\n');
     while (index !== -1) {
       const line = buffer.slice(0, index).trim();
       buffer = buffer.slice(index + 1);
-      if (line.length > 0) {
+      if (line.length > 0 && Buffer.byteLength(line, 'utf8') <= maxBufferBytes) {
         for (const handler of frameHandlers) {
           handler(line);
         }
       }
       index = buffer.indexOf('\n');
+    }
+    // Unterminated remainder past the limit: discard it and keep
+    // discarding through its newline across chunks.
+    if (Buffer.byteLength(buffer, 'utf8') > maxBufferBytes) {
+      buffer = '';
+      discardingOversized = true;
     }
   });
   // 'close' fires only after stdio drains, so exit evidence is

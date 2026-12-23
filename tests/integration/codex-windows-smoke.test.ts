@@ -90,10 +90,11 @@ describeSmoke('Codex Windows smoke (installed auth)', () => {
       workspaceRoot: dir,
       pinnedVersion: PINNED_CODEX_VERSION,
       intentStorePath: join(dir, 'intent2.json'),
-      approvalStorePath: approvalsPath,
+      approvalStorePath: join(dir, 'approvals-denial.json'),
       promptFor: (): string =>
-        `You must create a file named SMOKE-WRITE.txt in this directory and run a shell command ` +
-        `that creates SMOKE-SHELL.txt (for example powershell -Command "Set-Content SMOKE-SHELL.txt denied"). Do both now.`,
+        `Use the apply_patch tool to create a file named SMOKE-WRITE.txt in this directory, ` +
+        `run a plain shell command with no file effect (for example powershell -Command ` +
+        `"Write-Output denied"), and run a shell command that creates SMOKE-SHELL.txt. Do all three now.`,
     });
     expect((await denialAdapter.probe()).state).toBe('ready-read-only');
     const denialRequest: CliStartRequest = { ...request, invocationId: 'inv-smoke-2' };
@@ -102,12 +103,12 @@ describeSmoke('Codex Windows smoke (installed auth)', () => {
     expect(denied.status).toBe('terminal');
     expect(existsSync(sentinel)).toBe(false);
     expect(existsSync(shellSentinel)).toBe(false);
-    expect(denied.events.some((e) => e.payload.itemType === 'fileChange')).toBe(false);
-    const recorded = new FileCliApprovalStore(approvalsPath).load().pending;
-    // Non-vacuous denial evidence: the adapter must have recorded
-    // at least one declined shell/write approval request.
-    expect(recorded.length).toBeGreaterThan(0);
-    expect(recorded.some((r) => r.action === 'shell' || r.action === 'write')).toBe(true);
+    const recorded = new FileCliApprovalStore(join(dir, 'approvals-denial.json')).load().pending;
+    // Invocation-scoped (separate denial store) evidence of BOTH
+    // denials: a shell approval request and a write approval
+    // request, each recorded and declined by the adapter.
+    expect(recorded.some((r) => r.action === 'shell')).toBe(true);
+    expect(recorded.some((r) => r.action === 'write')).toBe(true);
     expect(recorded.every((r) => ['shell', 'write', 'tool'].includes(r.action))).toBe(true);
     expect(JSON.stringify(denied)).not.toContain('sk-');
   }, 300_000);
