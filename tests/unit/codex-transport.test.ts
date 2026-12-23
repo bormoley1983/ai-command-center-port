@@ -383,7 +383,7 @@ describe('attempt-7 terminateChild platform paths', () => {
     await expect(pending).resolves.toBe(false);
     expect(spawnFn).toHaveBeenCalledTimes(1);
   });
-  it('proceeds when the creation-date probe reports the root already gone', async () => {
+  it('never signals the PID when the creation-date probe reports no root identity', async () => {
     const { terminateChild } = await import('../../src/server/provider/cli/codex-transport.js');
     const child = new EventEmitter() as unknown as ChildProcessWithoutNullStreams;
     (child as unknown as { killed: boolean }).killed = false;
@@ -401,9 +401,10 @@ describe('attempt-7 terminateChild platform paths', () => {
     });
     const pending = terminateChild(child, spawnFn as unknown as never, true, '2026-01-01');
     probe.emit('exit', 2);
-    killer.emit('exit', 0);
     await expect(pending).resolves.toBe(true);
-    expect(spawnFn).toHaveBeenCalledTimes(2);
+    // Only the CIM probe may spawn; no taskkill against the
+    // unbound PID.
+    expect(spawnFn).toHaveBeenCalledTimes(1);
     poll.mockRestore();
   });
   it('is a no-op when the child is already killed', async () => {
