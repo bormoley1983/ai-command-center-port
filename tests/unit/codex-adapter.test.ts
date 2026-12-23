@@ -1,4 +1,4 @@
-import { mkdtempSync } from 'node:fs';
+import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
@@ -61,6 +61,7 @@ function makeAdapter(transport: ScriptedCodexTransport, durable = false): CodexC
     binaryPath: join(dir, 'codex'),
     workspaceRoot: dir,
     transportFactory: (): ScriptedCodexTransport => transport,
+    snapshotTreePids: async (pid: number): Promise<number[] | null> => [pid],
     ...(durable
       ? {
           intentStorePath: join(dir, 'intent.json'),
@@ -231,6 +232,7 @@ describe('CodexCliProviderAdapter turns', () => {
     transport.deliverExit(1);
     expect(adapter.get('inv-codex-1').status).toBe('uncertain');
     expect(adapter.get('inv-codex-1').events.at(-1)?.kind).not.toBe('terminal');
+    expect(adapter.recordTreeSnapshot('inv-codex-1', 1, [2147483646])).toBe(true);
     expect(await adapter.reconcileUncertain('inv-codex-1')).toBe(true);
     const retryPending = adapter.start(startRequest());
     respond(transport, await waitForSent(transport, 'initialize'), {
@@ -820,6 +822,7 @@ describe('CodexCliProviderAdapter durable refusal branches', () => {
       transportFactory: (): ScriptedCodexTransport => transport,
       intentStorePath: join(dir, 'intent.json'),
       approvalStorePath: join(dir, 'approvals.json'),
+      snapshotTreePids: async (pid: number): Promise<number[] | null> => [pid],
     });
     return { adapter, dir };
   }
@@ -846,15 +849,17 @@ describe('CodexCliProviderAdapter durable refusal branches', () => {
     const cancelling = adapter.cancel(invocation);
     respond(transport, await waitForSent(transport, 'turn/interrupt'), {});
     transport.deliverExit(0);
-    await cancelling;
-    expect(adapter.get('inv-codex-1').status).toBe('running');
+    // The ownerless row cannot persist the tree snapshot, so
+    // cancel fails closed to uncertain rather than stopped.
+    await expect(cancelling).rejects.toThrow(/tree snapshot could not be persisted/);
+    expect(adapter.get('inv-codex-1').status).toBe('uncertain');
     transport.deliver({
       jsonrpc: '2.0',
       method: 'turn/completed',
       params: { threadId: 'thread-1', turn: { id: 'turn-1', status: 'completed' } },
     });
     transport.deliverExit(0);
-    expect(adapter.get('inv-codex-1').status).toBe('running');
+    expect(adapter.get('inv-codex-1').status).toBe('uncertain');
   });
 
   it('covers requestApproval attempt-scoped identity and duplicate recording', async () => {
@@ -1514,6 +1519,7 @@ describe('attempt-4 branch coverage', () => {
     store.recordIntent(startRequest());
     store.markRunning('inv-codex-1', 1);
     store.recordPid('inv-codex-1', 1, 2147483646);
+    store.recordDescendants('inv-codex-1', 1, [2147483646]);
     store.markUncertain('inv-codex-1', 1);
     const adapter = new CodexCliProviderAdapter({
       binaryPath: join(dir, 'codex'),
@@ -2217,6 +2223,7 @@ describe('attempt-6 remaining branches', () => {
     await driveToRunning(adapter, transport, startRequest());
     transport.deliverExit(1);
     expect(adapter.get('inv-codex-1').status).toBe('uncertain');
+    adapter.recordTreeSnapshot('inv-codex-1', 1, [999_999]);
     await expect(adapter.reconcileUncertain('inv-codex-1')).resolves.toBe(true);
   });
 
@@ -2309,6 +2316,7 @@ describe('attempt-7 reconcileUncertain tree probe', () => {
       intentStorePath: join(dir, 'intent.json'),
       approvalStorePath: join(dir, 'approvals.json'),
       confirmTreeStopped: probe,
+      snapshotTreePids: async (pid: number): Promise<number[] | null> => [pid],
     });
     return { dir, transport, adapter };
   };
@@ -2316,19 +2324,36 @@ describe('attempt-7 reconcileUncertain tree probe', () => {
     adapter: CodexCliProviderAdapter,
     transport: ScriptedCodexTransport,
   ): Promise<void> => {
-    await driveToRunning(adapter, transport, startRequest());
-    transport.deliverExit(1);
+    const invocation = await driveToRunning(adapter, transport, startRequest());
+    const cancelling = adapter.cancel(invocation);
+    respond(transport, await waitForSent(transport, 'turn/interrupt'), {});
+    transport.deliverExit(0);
+    await expect(cancelling).rejects.toThrow(/tree stop not confirmed/);
     expect(adapter.get('inv-codex-1').status).toBe('uncertain');
   };
+  const freshAdapter = (
+    dir: string,
+    probe: (pid: number) => Promise<boolean>,
+  ): CodexCliProviderAdapter =>
+    new CodexCliProviderAdapter({
+      binaryPath: join(dir, 'codex'),
+      workspaceRoot: dir,
+      intentStorePath: join(dir, 'intent.json'),
+      approvalStorePath: join(dir, 'approvals.json'),
+      transportFactory: (): ScriptedCodexTransport => new ScriptedCodexTransport(),
+      confirmTreeStopped: probe,
+    });
   it('keeps the attempt open when the tree probe reports the tree alive', async () => {
     const { adapter, transport } = setup(async () => false);
     await uncertain(adapter, transport);
     await expect(adapter.reconcileUncertain('inv-codex-1')).resolves.toBe(false);
   });
   it('reconciles the exact attempt when the tree probe confirms the tree stopped', async () => {
-    const { adapter, transport } = setup(async () => true);
+    const { adapter, transport, dir } = setup(async () => false);
     await uncertain(adapter, transport);
-    await expect(adapter.reconcileUncertain('inv-codex-1')).resolves.toBe(true);
+    await expect(
+      freshAdapter(dir, async () => true).reconcileUncertain('inv-codex-1'),
+    ).resolves.toBe(true);
   });
 });
 
@@ -2407,6 +2432,7 @@ describe('attempt-8 cancel requires a stop proof', () => {
       approvalStorePath: join(dir, 'approvals.json'),
       exitWaitMs: 30,
       confirmTreeStopped: (): Promise<boolean> => Promise.resolve(false),
+      snapshotTreePids: async (pid: number): Promise<number[] | null> => [pid],
     });
     const invocation = await driveToRunning(adapter, transport, startRequest());
     const cancelling = adapter.cancel(invocation);
@@ -2487,6 +2513,7 @@ describe('attempt-8 cancel succeeds with a stop proof', () => {
       approvalStorePath: join(dir, 'approvals.json'),
       exitWaitMs: 30,
       confirmTreeStopped: (): Promise<boolean> => Promise.resolve(true),
+      snapshotTreePids: async (pid: number): Promise<number[] | null> => [pid],
     });
     const invocation = await driveToRunning(adapter, transport, startRequest());
     const cancelling = adapter.cancel(invocation);
@@ -2669,8 +2696,8 @@ describe('attempt-10 intent-store descendant recording', () => {
   });
 });
 
-describe('attempt-10 default tree snapshot and stop proof', () => {
-  it('cancel with a dead fake pid uses default snapshot and stop proof', async () => {
+describe('attempt-11 default tree snapshot fails closed', () => {
+  it('cancel marks uncertain when the default snapshot cannot verify the tree', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'cli-codex-defsnapshot-'));
     const transport = new ScriptedCodexTransport();
     Object.defineProperty(transport, 'pid', { value: 999_999, configurable: true });
@@ -2684,8 +2711,8 @@ describe('attempt-10 default tree snapshot and stop proof', () => {
     const invocation = await driveToRunning(adapter, transport, startRequest());
     const cancelling = adapter.cancel(invocation);
     transport.deliverExit(0);
-    await expect(cancelling).resolves.toBeUndefined();
-    expect(adapter.get('inv-codex-1').status).toBe('stopped');
+    await expect(cancelling).rejects.toThrow(/process tree snapshot unavailable/);
+    expect(adapter.get('inv-codex-1').status).toBe('uncertain');
   });
 });
 
@@ -2701,6 +2728,7 @@ describe('attempt-10 unconfirmed tree kill stays uncertain', () => {
       transportFactory: (): ScriptedCodexTransport => transport,
       intentStorePath: join(dir, 'intent.json'),
       approvalStorePath: join(dir, 'approvals.json'),
+      snapshotTreePids: async (pid: number): Promise<number[] | null> => [pid],
     });
     const invocation = await driveToRunning(adapter, transport, startRequest());
     const cancelling = adapter.cancel(invocation);
@@ -2757,4 +2785,250 @@ describe('attempt-10 empty tree snapshot falls back to root pid', () => {
     await expect(cancelling).resolves.toBeUndefined();
     expect(probed).toEqual([999_999]);
   });
+});
+
+describe('attempt-11 read boundary and MCP allowlist', () => {
+  it('probe accepts node_repl but rejects other MCP servers', async () => {
+    const transport = new ScriptedCodexTransport();
+    const adapter = makeAdapter(transport);
+    const pending = adapter.probe();
+    respond(transport, await waitForSent(transport, 'initialize'), {
+      userAgent: `codex ${PINNED_CODEX_VERSION}`,
+    });
+    respond(transport, await waitForSent(transport, 'configRequirements/read'), {
+      requirements: null,
+    });
+    respond(transport, await waitForSent(transport, 'config/read'), {
+      config: { sandbox_mode: 'read-only', mcp_servers: { node_repl: {}, figma: {} } },
+    });
+    expect((await pending).state).toBe('incompatible-version');
+  });
+
+  it('an item naming a path outside allowedReads makes the turn ambiguous', async () => {
+    const transport = new ScriptedCodexTransport();
+    const adapter = makeAdapter(transport);
+    await driveToRunning(adapter, transport, startRequest());
+    transport.deliver({
+      jsonrpc: '2.0',
+      method: 'item/completed',
+      params: {
+        threadId: 'thread-1',
+        turnId: 'turn-1',
+        item: { id: 'item-1', type: 'mcpToolCall', path: 'C:\\Windows\\secret.txt' },
+      },
+    });
+    transport.deliver({
+      jsonrpc: '2.0',
+      method: 'turn/completed',
+      params: { threadId: 'thread-1', turn: { id: 'turn-1', status: 'completed' } },
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(adapter.get('inv-codex-1').status).not.toBe('terminal');
+  });
+});
+
+describe('attempt-11 elicitation and snapshot branches', () => {
+  it('accepts node_repl elicitations and denies other servers', async () => {
+    const transport = new ScriptedCodexTransport();
+    const adapter = makeAdapter(transport, true);
+    await driveToRunning(adapter, transport, startRequest());
+    transport.deliver({
+      jsonrpc: '2.0',
+      id: 91,
+      method: 'mcpServer/elicitation/request',
+      params: { threadId: 'thread-1', turnId: 'turn-1', serverName: 'node_repl' },
+    });
+    expect(transport.sent.find((m) => m.id === 91)).toMatchObject({
+      result: { action: 'accept', content: {} },
+    });
+    transport.deliver({
+      jsonrpc: '2.0',
+      id: 92,
+      method: 'mcpServer/elicitation/request',
+      params: { threadId: 'thread-1', turnId: 'turn-1', serverName: 'figma' },
+    });
+    expect(transport.sent.find((m) => m.id === 92)).toMatchObject({ error: { code: -32601 } });
+  });
+
+  it('cancel marks uncertain when an injected snapshot returns null', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'cli-codex-nullsnap-'));
+    const transport = new ScriptedCodexTransport();
+    Object.defineProperty(transport, 'pid', { value: 4242, configurable: true });
+    const adapter = new CodexCliProviderAdapter({
+      binaryPath: join(dir, 'codex'),
+      workspaceRoot: dir,
+      transportFactory: (): ScriptedCodexTransport => transport,
+      intentStorePath: join(dir, 'intent.json'),
+      approvalStorePath: join(dir, 'approvals.json'),
+      snapshotTreePids: async (): Promise<number[] | null> => null,
+    });
+    const invocation = await driveToRunning(adapter, transport, startRequest());
+    const cancelling = adapter.cancel(invocation);
+    respond(transport, await waitForSent(transport, 'turn/interrupt'), {});
+    transport.deliverExit(0);
+    await expect(cancelling).rejects.toThrow(/process tree snapshot unavailable/);
+    expect(adapter.get('inv-codex-1').status).toBe('uncertain');
+  });
+
+  it('finish records tree evidence before marking uncertain', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'cli-codex-finishsnap-'));
+    const transport = new ScriptedCodexTransport();
+    Object.defineProperty(transport, 'pid', { value: 5150, configurable: true });
+    const adapter = new CodexCliProviderAdapter({
+      binaryPath: join(dir, 'codex'),
+      workspaceRoot: dir,
+      transportFactory: (): ScriptedCodexTransport => transport,
+      intentStorePath: join(dir, 'intent.json'),
+      approvalStorePath: join(dir, 'approvals.json'),
+      snapshotTreePids: async (pid: number): Promise<number[] | null> => [pid, pid + 1],
+    });
+    const invocation = await driveToRunning(adapter, transport, startRequest());
+    await adapter.finish(invocation, {
+      providerStatus: 'completed',
+      exitCode: 0,
+      processAlive: true,
+    });
+    expect(adapter.get('inv-codex-1').status).toBe('uncertain');
+    const store = new FileCliIntentStore(join(dir, 'intent.json'));
+    expect(store.find('inv-codex-1')?.descendantPids).toEqual([5150, 5151]);
+  });
+});
+
+describe('parseTreeSnapshotPids', () => {
+  it('parses a valid tree and rejects unverifiable output', async () => {
+    const { parseTreeSnapshotPids } = await import('../../src/server/provider/cli/codex.js');
+    expect(parseTreeSnapshotPids('4242\r\n4243\r\n', 4242)).toEqual([4242, 4243]);
+    expect(parseTreeSnapshotPids('4243\n', 4242)).toBeNull();
+    expect(parseTreeSnapshotPids('not-a-pid\n-1\n0\n', 4242)).toBeNull();
+    expect(parseTreeSnapshotPids('', 4242)).toBeNull();
+  });
+});
+
+describe('attempt-11 spawn refusal and ensureManagedConfig branches', () => {
+  it('refuses to spawn without an isolated codexHome or transportFactory', async () => {
+    const adapter = new CodexCliProviderAdapter({
+      binaryPath: join(tmpdir(), 'codex'),
+      workspaceRoot: tmpdir(),
+    });
+    expect((await adapter.probe()).state).toBe('missing-installation');
+  });
+});
+
+describe('attempt-11 remaining probe and command branches', () => {
+  it('probe accepts node_repl only and rejects approval_policy never', async () => {
+    const transport = new ScriptedCodexTransport();
+    const adapter = makeAdapter(transport);
+    const pending = adapter.probe();
+    respond(transport, await waitForSent(transport, 'initialize'), {
+      userAgent: `codex ${PINNED_CODEX_VERSION}`,
+    });
+    respond(transport, await waitForSent(transport, 'configRequirements/read'), {
+      requirements: null,
+    });
+    respond(transport, await waitForSent(transport, 'config/read'), {
+      config: {
+        sandbox_mode: 'read-only',
+        approval_policy: 'never',
+        mcp_servers: { node_repl: {} },
+      },
+    });
+    const result = await pending;
+    expect(result.state).toBe('incompatible-version');
+    expect(result.detail).toMatch(/approval_policy/);
+  });
+
+  it('classifies string shell commands that create files', async () => {
+    const transport = new ScriptedCodexTransport();
+    const adapter = makeAdapter(transport, true);
+    await driveToRunning(adapter, transport, startRequest());
+    transport.deliver({
+      jsonrpc: '2.0',
+      id: 95,
+      method: 'item/commandExecution/requestApproval',
+      params: {
+        threadId: 'thread-1',
+        turnId: 'turn-1',
+        itemId: 'cmd-str',
+        cwd: '/ws',
+        command: 'powershell -Command "Set-Content x.txt hi"',
+      },
+    });
+    expect(transport.sent.find((m) => m.id === 95)).toMatchObject({
+      result: { decision: 'decline' },
+    });
+    const approval = adapter.ledger.findByIdentity(
+      'inv-codex-1',
+      'sess-codex-1',
+      'thread-1/turn-1/cmd-str/95',
+    );
+    expect(approval?.createsFile).toBe(true);
+  });
+
+  it('binary identity uses file stats when the binary exists', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'cli-codex-ident-'));
+    const bin = join(dir, 'codex.exe');
+    writeFileSync(bin, 'fake-binary');
+    const transport = new ScriptedCodexTransport();
+    const adapter = new CodexCliProviderAdapter({
+      binaryPath: bin,
+      workspaceRoot: dir,
+      transportFactory: (): ScriptedCodexTransport => transport,
+    });
+    const pending = adapter.probe();
+    respond(transport, await waitForSent(transport, 'initialize'), {
+      userAgent: `codex ${PINNED_CODEX_VERSION}`,
+    });
+    respond(transport, await waitForSent(transport, 'configRequirements/read'), {
+      requirements: null,
+    });
+    respond(transport, await waitForSent(transport, 'config/read'), {
+      config: { sandbox_mode: 'read-only' },
+    });
+    respond(transport, await waitForSent(transport, 'account/read'), {
+      account: { type: 'chatgpt' },
+      requiresOpenaiAuth: true,
+    });
+    expect((await pending).state).toBe('ready-read-only');
+  });
+});
+
+describe('attempt-11 frame loss settles ambiguous', () => {
+  it('marks ambiguous and settles uncertain on frame loss', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'cli-codex-frameloss-'));
+    const transport = new ScriptedCodexTransport();
+    const adapter = new CodexCliProviderAdapter({
+      binaryPath: join(dir, 'codex'),
+      workspaceRoot: dir,
+      transportFactory: (): ScriptedCodexTransport => transport,
+      exitWaitMs: 30,
+    });
+    await driveToRunning(adapter, transport, startRequest());
+    transport.simulateFrameLoss();
+    await new Promise((r) => setTimeout(r, 80));
+    transport.deliverExit(0);
+    await new Promise((r) => setTimeout(r, 30));
+    expect(adapter.get('inv-codex-1').status).toBe('uncertain');
+  });
+});
+
+describe('ensureManagedConfig keeps an existing config', () => {
+  it.runIf(Boolean(process.env.CODEX_SMOKE_BINARY))(
+    'does not overwrite an existing managed config',
+    async () => {
+      const dir = mkdtempSync(join(tmpdir(), 'cli-codex-keepcfg-'));
+      const home = mkdtempSync(join(tmpdir(), 'cli-codex-keepcfg-home-'));
+      const marker = 'sandbox_mode = "read-only" # keep-me\n';
+      const { writeFileSync: wf } = await import('node:fs');
+      wf(join(home, 'config.toml'), marker);
+      const adapter = new CodexCliProviderAdapter({
+        binaryPath: process.env.CODEX_SMOKE_BINARY!,
+        workspaceRoot: dir,
+        codexHome: home,
+      });
+      await adapter.probe();
+      const { readFileSync: rf } = await import('node:fs');
+      expect(rf(join(home, 'config.toml'), 'utf8')).toBe(marker);
+    },
+    30_000,
+  );
 });
