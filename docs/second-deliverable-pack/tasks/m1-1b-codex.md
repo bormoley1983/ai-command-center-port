@@ -107,3 +107,20 @@
   and the post-completion path audit marks out-of-grant reads
   ambiguous. Preventive confinement of node_repl reads is an
   unsupported mode for this pin.
+
+## Attempt 16 — remediation of review 9ff1973e
+
+- node_repl elicitations now pass a preventive read-only gate
+  before execution: when the carried JS code is present, a
+  denylist rejects write, process-execution and network
+  operations (`elicitationCodeIsReadOnly`). The residual risk
+  when the wire carries no code remains an unsupported mode
+  for the pinned version, as recorded in Attempt 15.
+- The CreationDate preflight no longer regresses graceful
+  cancellation: a probe reporting the root already gone
+  (exit 2) proceeds to the ESRCH poll instead of returning
+  unconfirmed, and the preflight has a 3s deadline.
+- The shell-only smoke phase asserts the model engaged (agent
+  message) while producing no `commandExecution` item and no
+  shell approval record, isolating shell unavailability from
+  the write fixture.

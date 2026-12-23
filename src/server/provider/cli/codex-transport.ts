@@ -248,8 +248,20 @@ export function terminateChild(
             out += d.toString();
           });
           probe.on('error', () => finish(false));
+          // Do not let a hung CIM probe wedge cancellation.
+          setTimeout(() => {
+            if (!done) {
+              finish(false);
+            }
+          }, 3000).unref();
           probe.on('exit', (code: number | null) => {
             if (code === 0 && out.trim() === expectedRootCreationDate) {
+              doKill();
+            } else if (code === 2) {
+              // Root already gone: nothing to bind, and the
+              // poll after taskkill confirms ESRCH. Proceeding
+              // avoids recording uncertain for a tree that
+              // stopped normally.
               doKill();
             } else {
               finish(false);

@@ -122,6 +122,23 @@ function elicitationMeta(
   return typeof value === 'string' ? value : undefined;
 }
 
+/** Denylist gate for node_repl JS carried by an elicitation:
+ * when code is present it must not contain write, process or
+ * network operations. Absent code falls back to the identity
+ * checks (server, approval kind, tool name) above. */
+export function elicitationCodeIsReadOnly(params: Record<string, unknown> | undefined): boolean {
+  const args = params?.['arguments'] as Record<string, unknown> | undefined;
+  const code =
+    (typeof args?.['code'] === 'string' ? args['code'] : undefined) ??
+    (typeof params?.['code'] === 'string' ? params['code'] : undefined);
+  if (code === undefined) {
+    return true;
+  }
+  return !/(writeFile|appendFile|unlink|rmSync|rename|mkdir|createWriteStream|child_process|execSync|spawn\(|http\.|fetch\(|https:\/)/.test(
+    code,
+  );
+}
+
 /** True when an elicitation solicits form input (properties in
  * requestedSchema); only bare tool-call prompts are accepted. */
 function elicitationSolicitsInput(params: Record<string, unknown> | undefined): boolean {
@@ -1062,13 +1079,15 @@ export class CodexCliProviderAdapter implements CliProviderAdapter {
       case 'mcpServer/elicitation/request': {
         // MCP tool-call elicitations are approval prompts in
         // disguise. Only the allowlisted node_repl runtime may
-        // be accepted (its reads are bounded by the item path
-        // check); every other server is denied.
+        // be accepted, and only when the carried code (when
+        // present) passes the read-only denylist gate before
+        // execution; every other server is denied.
         if (
           stringParam(params, 'serverName') === 'node_repl' &&
           elicitationMeta(params, 'codex_approval_kind') === 'mcp_tool_call' &&
           elicitationMeta(params, 'tool_name') === 'js' &&
-          !elicitationSolicitsInput(params)
+          !elicitationSolicitsInput(params) &&
+          elicitationCodeIsReadOnly(params)
         ) {
           this.reply(internal, frame.id, { result: { action: 'accept', content: {} } });
         } else {
