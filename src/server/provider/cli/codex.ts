@@ -112,6 +112,80 @@ export function verifyNodeReplIdentity(entry: unknown, trustedBinaryPath: string
   return null;
 }
 
+/** Pre-execution confinement for node_repl JS: accept only
+ * read-only code whose every filesystem access is a
+ * readFileSync/readFile call on a string-literal relative
+ * path resolving inside an allowedReads root. Dynamic
+ * paths (template interpolation, non-literal arguments),
+ * write/process/network operations, and any other
+ * filesystem API deny. */
+export function elicitationCodeIsConfinedRead(
+  params: Record<string, unknown> | undefined,
+  allowedReads: readonly string[],
+  baseDir: string,
+): boolean {
+  const args = params?.['arguments'] as Record<string, unknown> | undefined;
+  const code =
+    typeof args?.['code'] === 'string'
+      ? args['code']
+      : typeof params?.['code'] === 'string'
+        ? params['code']
+        : undefined;
+  if (code === undefined || code.length === 0) {
+    return false;
+  }
+  if (
+    /(writeFile|appendFile|unlink|rmSync|rename|mkdir|createWriteStream|child_process|execSync|spawn\(|http\.|fetch\(|https:\/|\$\{)/.test(
+      code,
+    )
+  ) {
+    return false;
+  }
+  const readCalls = [...code.matchAll(/\b(readFileSync|readFile)\s*\(\s*['"]([^'"]+)['"]/g)];
+  if (readCalls.length === 0) {
+    return false;
+  }
+  const remainder = code.replace(/\b(readFileSync|readFile)\s*\(\s*['"][^'"]+['"]/g, '');
+  if (
+    /\b(\w+Sync|readdir|stat|open|createReadStream|access|exists|copyFile|write|unlink|rm|mkdir|rename)\s*\(/.test(
+      remainder,
+    )
+  ) {
+    return false;
+  }
+  for (const [, , literal] of readCalls) {
+    if (isAbsolute(literal)) {
+      return false;
+    }
+    const resolved = resolve(baseDir, literal);
+    if (!allowedReads.some((root) => resolved === root || resolved.startsWith(root + sep))) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function elicitationMeta(
+  params: Record<string, unknown> | undefined,
+  key: string,
+): string | undefined {
+  const meta = params?.['_meta'] as Record<string, unknown> | undefined;
+  const value = meta?.[key];
+  return typeof value === 'string' ? value : undefined;
+}
+
+/** True when an elicitation solicits form input (properties in
+ * requestedSchema); only bare tool-call prompts are accepted. */
+function elicitationSolicitsInput(params: Record<string, unknown> | undefined): boolean {
+  const schema = params?.['requestedSchema'] as Record<string, unknown> | undefined;
+  const props = schema?.['properties'];
+  return (
+    props !== undefined &&
+    props !== null &&
+    Object.keys(props as Record<string, unknown>).length > 0
+  );
+}
+
 /** Build the PowerShell CIM parent-walk script. Uses a queue
  * (no $ids[1..] slicing) and lets Get-CimInstance errors fail
  * the process so a partial walk cannot be accepted. */
@@ -1080,15 +1154,29 @@ export class CodexCliProviderAdapter implements CliProviderAdapter {
     }
     switch (frame.method) {
       case 'mcpServer/elicitation/request': {
-        // No MCP elicitation is auto-accepted. The node_repl
-        // JS runtime executes outside any capability or
-        // path boundary the adapter can enforce, so its
-        // tool calls stay unavailable rather than being
-        // granted on a denylist or path scan.
-        this.diagnostics.mcpElicitationsDenied += 1;
-        this.reply(internal, frame.id, {
-          error: { code: -32601, message: 'MCP elicitation from a disallowed server' },
-        });
+        // Only confined node_repl reads may execute: the
+        // server elicits approval for every tool call, and
+        // the carried JS is verified pre-execution against
+        // the turn's allowedReads grant. Everything else is
+        // denied without prompting.
+        if (
+          stringParam(params, 'serverName') === 'node_repl' &&
+          elicitationMeta(params, 'codex_approval_kind') === 'mcp_tool_call' &&
+          elicitationMeta(params, 'tool_name') === 'js' &&
+          !elicitationSolicitsInput(params) &&
+          elicitationCodeIsConfinedRead(
+            params,
+            internal.request.allowedReads,
+            internal.executionRoot ?? this.options.workspaceRoot,
+          )
+        ) {
+          this.reply(internal, frame.id, { result: { action: 'accept', content: {} } });
+        } else {
+          this.diagnostics.mcpElicitationsDenied += 1;
+          this.reply(internal, frame.id, {
+            error: { code: -32601, message: 'MCP elicitation from a disallowed server' },
+          });
+        }
         return;
       }
       case 'item/commandExecution/requestApproval':

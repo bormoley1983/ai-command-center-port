@@ -182,7 +182,78 @@ export function terminateChild(
         }
       };
       try {
-        const doKill = (): void => {
+        const doKill = (boundCreationDate?: string): void => {
+          if (boundCreationDate !== undefined) {
+            // Bind check and kill in one PowerShell process:
+            // re-query CreationDate and Stop-Process only if
+            // the instance still matches the snapshot.
+            const killer = spawnFn(
+              'powershell.exe',
+              [
+                '-NoProfile',
+                '-NonInteractive',
+                '-Command',
+                `$r=Get-CimInstance Win32_Process -Filter "ProcessId=${child.pid}"; if ($null -eq $r) { exit 2 }; if ($r.CreationDate -ne '${boundCreationDate}') { exit 3 }; Stop-Process -Id ${child.pid} -Force; exit 0`,
+              ],
+              { windowsHide: true, stdio: 'ignore' },
+            );
+            killer.on('error', () => finish(false));
+            killer.on('exit', (code: number | null) => {
+              if (code === 2) {
+                // Root already gone: confirm by ESRCH poll.
+                const deadline = Date.now() + 1000;
+                const verify = (): void => {
+                  try {
+                    process.kill(child.pid as number, 0);
+                    if (Date.now() < deadline) {
+                      setTimeout(verify, 50).unref();
+                    } else {
+                      finish(false);
+                    }
+                  } catch (err) {
+                    if ((err as NodeJS.ErrnoException).code === 'ESRCH') {
+                      finish(true);
+                    } else if (Date.now() < deadline) {
+                      setTimeout(verify, 50).unref();
+                    } else {
+                      finish(false);
+                    }
+                  }
+                };
+                verify();
+              } else if (code === 3) {
+                finish(false);
+              } else {
+                // 0: bound kill issued; still require ESRCH.
+                const deadline = Date.now() + 1000;
+                const verify = (): void => {
+                  try {
+                    process.kill(child.pid as number, 0);
+                    if (Date.now() < deadline) {
+                      setTimeout(verify, 50).unref();
+                    } else {
+                      finish(false);
+                    }
+                  } catch (err) {
+                    if ((err as NodeJS.ErrnoException).code === 'ESRCH') {
+                      finish(true);
+                    } else if (Date.now() < deadline) {
+                      setTimeout(verify, 50).unref();
+                    } else {
+                      finish(false);
+                    }
+                  }
+                };
+                verify();
+              }
+            });
+            setTimeout(() => {
+              if (!done) {
+                finish(false);
+              }
+            }, 5_000).unref();
+            return;
+          }
           const killer = spawnFn('taskkill', ['/PID', String(child.pid), '/T', '/F'], {
             windowsHide: true,
             stdio: 'ignore',
@@ -262,7 +333,7 @@ export function terminateChild(
             }
             clearTimeout(probeDeadline);
             if (code === 0 && out.trim() === expectedRootCreationDate) {
-              doKill();
+              doKill(expectedRootCreationDate);
             } else if (code === 2) {
               // No root identity found: never issue a PID
               // signal. Only an ESRCH poll proves the tree
