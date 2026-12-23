@@ -55,7 +55,7 @@ const mk = (info: ClaudeProbeInfo, extra: Record<string, unknown> = {}) => {
     binaryPath,
     probeInfo: () => info,
     launchCwd,
-    isolationEvidence: { binaryPath, launchCwd, binarySha256: sha256File(binaryPath), scope: ['src/read.ts'], positiveRead: true, negativeOutOfScopeReadDenied: true, negativeWriteDenied: true, negativeShellDenied: true, verifiedAt: '2026-12-23T00:00:00Z' },
+    isolationEvidence: { binaryPath, launchCwd, sourceRoot: process.cwd(), binarySha256: sha256File(binaryPath), scope: ['src/read.ts'], positiveRead: true, negativeOutOfScopeReadDenied: true, negativeWriteDenied: true, negativeShellDenied: true, verifiedAt: '2026-12-23T00:00:00Z' },
     ...extra,
   } as ConstructorParameters<typeof ClaudeCliProviderAdapter>[0]);
 };
@@ -879,21 +879,40 @@ describe('default launch branches', () => {
       launchProcess: 'default',
       stagingSourceRoot: stageRoot,
       launchCwd: '/isolated',
-      isolationEvidence: { binaryPath: process.execPath, launchCwd: '/isolated', binarySha256: sha256File(process.execPath), scope: ['src/read.ts'], positiveRead: true, negativeOutOfScopeReadDenied: true, negativeWriteDenied: true, negativeShellDenied: true, verifiedAt: '2026-12-23T00:00:00Z' },
+      isolationEvidence: { binaryPath: process.execPath, launchCwd: '/isolated', sourceRoot: stageRoot, binarySha256: sha256File(process.execPath), scope: ['src/read.ts'], positiveRead: true, negativeOutOfScopeReadDenied: true, negativeWriteDenied: true, negativeShellDenied: true, verifiedAt: '2026-12-23T00:00:00Z' },
     });
     const inv = await a.start(req());
     expect(inv.status).toBe('running');
     await a.cancel(inv);
     expect(a.get('inv-claude-1').status).toBe('stopped');
   });
-  it('staging fails closed when a granted read is missing', async () => {
+  it('staging rejects a nested symlink in a granted directory', async () => {
+    const stageRoot = mkdtempSync(join(tmpdir(), 'claude-link-'));
+    const { mkdirSync, symlinkSync } = await import('node:fs');
+    mkdirSync(join(stageRoot, 'src'), { recursive: true });
+    writeFileSync(join(stageRoot, 'src', 'read.ts'), 'export {}');
+    const outside = mkdtempSync(join(tmpdir(), 'claude-outside-'));
+    writeFileSync(join(outside, 'secret.ts'), 'secret');
+    symlinkSync(outside, join(stageRoot, 'src', 'escape'), 'junction');
     const a = new ClaudeCliProviderAdapter({
       binaryPath: process.execPath,
       probeInfo: () => ({ ...authOk, binaryPath: process.execPath }),
       launchProcess: 'default',
-      stagingSourceRoot: mkdtempSync(join(tmpdir(), 'claude-empty-')),
+      stagingSourceRoot: stageRoot,
       launchCwd: '/isolated',
-      isolationEvidence: { binaryPath: process.execPath, launchCwd: '/isolated', binarySha256: sha256File(process.execPath), scope: ['src/read.ts'], positiveRead: true, negativeOutOfScopeReadDenied: true, negativeWriteDenied: true, negativeShellDenied: true, verifiedAt: '2026-12-23T00:00:00Z' },
+      isolationEvidence: { binaryPath: process.execPath, launchCwd: '/isolated', sourceRoot: stageRoot, binarySha256: sha256File(process.execPath), scope: ['src'], positiveRead: true, negativeOutOfScopeReadDenied: true, negativeWriteDenied: true, negativeShellDenied: true, verifiedAt: '2026-12-23T00:00:00Z' },
+    });
+    await expect(a.start(req({ allowedReads: ['src'] }))).rejects.toThrow(/staging confinement/);
+  });
+  it('staging fails closed when a granted read is missing', async () => {
+    const stageRootEmpty = mkdtempSync(join(tmpdir(), 'claude-empty-'));
+    const a = new ClaudeCliProviderAdapter({
+      binaryPath: process.execPath,
+      probeInfo: () => ({ ...authOk, binaryPath: process.execPath }),
+      launchProcess: 'default',
+      stagingSourceRoot: stageRootEmpty,
+      launchCwd: '/isolated',
+      isolationEvidence: { binaryPath: process.execPath, launchCwd: '/isolated', sourceRoot: stageRootEmpty, binarySha256: sha256File(process.execPath), scope: ['src/read.ts'], positiveRead: true, negativeOutOfScopeReadDenied: true, negativeWriteDenied: true, negativeShellDenied: true, verifiedAt: '2026-12-23T00:00:00Z' },
     });
     await expect(a.start(req())).rejects.toThrow(/staging confinement/);
   });
@@ -1067,7 +1086,7 @@ describe('attempt-4 remediation', () => {
       liveLaunch: true,
       stagingSourceRoot: stageRoot,
       launchCwd: '/isolated',
-      isolationEvidence: { binaryPath: process.execPath, launchCwd: '/isolated', binarySha256: sha256File(process.execPath), scope: ['src/read.ts'], positiveRead: true, negativeOutOfScopeReadDenied: true, negativeWriteDenied: true, negativeShellDenied: true, verifiedAt: '2026-12-23T00:00:00Z' },
+      isolationEvidence: { binaryPath: process.execPath, launchCwd: '/isolated', sourceRoot: stageRoot, binarySha256: sha256File(process.execPath), scope: ['src/read.ts'], positiveRead: true, negativeOutOfScopeReadDenied: true, negativeWriteDenied: true, negativeShellDenied: true, verifiedAt: '2026-12-23T00:00:00Z' },
     });
     const inv = await a.start(req());
     await a.cancel(inv);
@@ -1217,7 +1236,7 @@ describe('attempt-5 remediation', () => {
       probeInfo: () => authOk,
       launchCwd: '/isolated',
       launchProcess: () => mkHandle({}),
-      isolationEvidence: { binaryPath: process.execPath, launchCwd: '/isolated', binarySha256: sha256File(process.execPath), scope: ['src/read.ts'], positiveRead: true, negativeOutOfScopeReadDenied: false, negativeWriteDenied: false, negativeShellDenied: false, verifiedAt: '2026-12-23T00:00:00Z' },
+      isolationEvidence: { binaryPath: process.execPath, launchCwd: '/isolated', sourceRoot: process.cwd(), binarySha256: sha256File(process.execPath), scope: ['src/read.ts'], positiveRead: true, negativeOutOfScopeReadDenied: false, negativeWriteDenied: false, negativeShellDenied: false, verifiedAt: '2026-12-23T00:00:00Z' },
     });
     await expect(a.start(req())).rejects.toThrow(/isolation evidence/);
   });

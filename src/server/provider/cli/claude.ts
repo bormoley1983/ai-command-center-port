@@ -22,7 +22,8 @@
  */
 import { spawn, execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { readFileSync, mkdtempSync, symlinkSync, copyFileSync, statSync, mkdirSync, rmSync } from 'node:fs';
+import { readFileSync, mkdtempSync, copyFileSync, lstatSync, realpathSync, readdirSync, mkdirSync, rmSync } from 'node:fs';
+import { sep } from 'node:path';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import {
@@ -102,6 +103,7 @@ export type ClaudeLaunchProcess = (
 export interface ClaudeIsolationEvidence {
   binaryPath: string;
   launchCwd: string;
+  sourceRoot: string;
   binarySha256: string;
   scope: readonly string[];
   positiveRead: boolean;
@@ -826,6 +828,7 @@ export class ClaudeCliProviderAdapter implements CliProviderAdapter {
         !ev ||
         ev.binaryPath !== this.options.binaryPath ||
         ev.launchCwd !== cwd ||
+        ev.sourceRoot !== (this.options.stagingSourceRoot ?? process.cwd()) ||
         !measuredDigest ||
         ev.binarySha256 !== measuredDigest ||
         !ev.positiveRead ||
@@ -877,22 +880,32 @@ export class ClaudeCliProviderAdapter implements CliProviderAdapter {
       const realTransport =
         this.options.launchProcess === 'default' || !this.options.launchProcess;
       if (realTransport) {
-        // Preventive confinement: stage a fresh cwd holding only
-        // symlinks to the granted reads, so cwd reads (permitted by
-        // dontAsk) cannot reach anything outside the grant.
+        // Preventive confinement: stage a fresh cwd holding verified
+        // snapshot copies of only the granted reads, so cwd reads
+        // (permitted by dontAsk) cannot reach outside the grant.
         try {
           const root = this.options.stagingSourceRoot ?? process.cwd();
+          const realRoot = realpathSync(root);
           stagingDir = mkdtempSync(join(tmpdir(), 'claude-scope-'));
-          for (const read of request.allowedReads) {
-            const src = join(root, read);
-            const info = statSync(src);
-            const dest = join(stagingDir, read);
-            mkdirSync(dirname(dest), { recursive: true });
-            if (info.isDirectory()) { symlinkSync(src, dest, 'junction'); } else { copyFileSync(src, dest); }
-          }
+          const copyChecked = (src: string, dest: string): void => {
+            const info = lstatSync(src);
+            if (info.isSymbolicLink()) { throw new Error('unsafe link in granted source'); }
+            const real = realpathSync(src);
+            if (real !== realRoot && !real.startsWith(realRoot + sep)) { throw new Error('granted source escapes staging root'); }
+            if (info.isDirectory()) {
+              mkdirSync(dest, { recursive: true });
+              for (const entry of readdirSync(src)) { copyChecked(join(src, entry), join(dest, entry)); }
+            } else if (info.isFile()) {
+              mkdirSync(dirname(dest), { recursive: true });
+              copyFileSync(src, dest);
+            } else {
+              throw new Error('unsupported granted source entry');
+            }
+          };
+          for (const read of request.allowedReads) { copyChecked(join(root, read), join(stagingDir, read)); }
           cwd = stagingDir;
         } catch (e) {
-          stagingDir?.length && rmSync(stagingDir, { recursive: true, force: true });
+          if (stagingDir) { this.removeStaging(stagingDir); stagingDir = undefined; }
           this.intentStore?.markUncertain(request.invocationId, attempt);
           this.seenInvocationIds.delete(request.invocationId);
           throw new Error('Fail-closed: staging confinement failed for the granted reads');
@@ -906,6 +919,7 @@ export class ClaudeCliProviderAdapter implements CliProviderAdapter {
       } catch (e) {
         // Settle as uncertain (reconcileable) so a rejected launch
         // cannot leave a running record behind and can be retried.
+        if (stagingDir) { this.removeStaging(stagingDir); stagingDir = undefined; }
         this.intentStore?.markUncertain(request.invocationId, attempt);
         this.seenInvocationIds.delete(request.invocationId);
         throw e;
@@ -1013,6 +1027,9 @@ export class ClaudeCliProviderAdapter implements CliProviderAdapter {
     }
     this.requestApproval(approval);
   }
+  private removeStaging(dir: string): void {
+    try { rmSync(dir, { recursive: true, force: true }); } catch { /* cleanup is best-effort; never block settling */ }
+  }
   private queueLifecycle(key: string, fn: () => Promise<void>): Promise<void> {
     const prior = this.lifecycle.get(key) ?? Promise.resolve();
     const run = prior.then(fn, fn);
@@ -1040,7 +1057,7 @@ export class ClaudeCliProviderAdapter implements CliProviderAdapter {
     if (state) state.claimed = true;
     if (state?.handle) {
       const result = await state.handle.whenDone;
-      if (state.stagingDir) { rmSync(state.stagingDir, { recursive: true, force: true }); }
+      if (state.stagingDir) { this.removeStaging(state.stagingDir); state.stagingDir = undefined; }
       if (internal.status !== 'running') {
         return;
       }
@@ -1186,6 +1203,7 @@ export class ClaudeCliProviderAdapter implements CliProviderAdapter {
     // Verify termination before reporting stopped.
     if (state?.handle) {
       await state.handle.whenDone;
+      if (state.stagingDir) { this.removeStaging(state.stagingDir); state.stagingDir = undefined; }
     }
     if (internal.status !== 'running' || state?.claimed) {
       return;
