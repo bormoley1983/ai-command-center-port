@@ -45,6 +45,8 @@ export interface OperationIntent {
   reconciled?: boolean;
   /** Durable owned child pid (managed ownership evidence for reconciliation). */
   pid?: number;
+  /** Owned-tree PIDs snapshotted at cancel time (stop proof for descendants). */
+  descendantPids?: number[];
   createdAt: number;
   updatedAt: number;
 }
@@ -303,6 +305,33 @@ export class FileCliIntentStore {
         return false;
       }
       intents[idx] = { ...intents[idx]!, pid, updatedAt: Date.now() };
+      this.writeSnapshot(intents);
+      this.db.exec('COMMIT');
+      return true;
+    } catch (err) {
+      if (this.db.isTransaction) {
+        this.db.exec('ROLLBACK');
+      }
+      throw err;
+    }
+  }
+
+  /** Durably record the owned-tree PID snapshot for a running attempt. */
+  recordDescendants(invocationId: string, attempt: number, pids: number[]): boolean {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const intents = this.readSnapshot();
+      const idx = intents.findIndex((i) => i.invocationId === invocationId);
+      if (
+        idx === -1 ||
+        intents[idx]!.ownerId !== this.ownerId ||
+        intents[idx]!.attempt !== attempt ||
+        intents[idx]!.state !== 'running'
+      ) {
+        this.db.exec('COMMIT');
+        return false;
+      }
+      intents[idx] = { ...intents[idx]!, descendantPids: [...pids], updatedAt: Date.now() };
       this.writeSnapshot(intents);
       this.db.exec('COMMIT');
       return true;

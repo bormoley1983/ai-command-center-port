@@ -2599,3 +2599,162 @@ describe('attempt-9 frame-loss deadline and cancel-timeout close', () => {
     expect(reply?.error).toMatchObject({ code: -32601 });
   });
 });
+
+describe('attempt-10 isolated home and tree stop proof', () => {
+  it('fails the probe when effective config includes MCP servers', async () => {
+    const transport = new ScriptedCodexTransport();
+    const adapter = makeAdapter(transport);
+    const pending = adapter.probe();
+    respond(transport, await waitForSent(transport, 'initialize'), {
+      userAgent: `codex ${PINNED_CODEX_VERSION}`,
+    });
+    respond(transport, await waitForSent(transport, 'configRequirements/read'), {
+      requirements: null,
+    });
+    respond(transport, await waitForSent(transport, 'config/read'), {
+      config: { sandbox_mode: 'read-only', mcp_servers: { fetch: {} } },
+    });
+    const result = await pending;
+    expect(result.state).toBe('incompatible-version');
+    expect(result.detail).toMatch(/MCP/);
+  });
+
+  it('refuses a real transport without an isolated codexHome', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'cli-codex-nohome-'));
+    const adapter = new CodexCliProviderAdapter({
+      binaryPath: join(dir, 'codex'),
+      workspaceRoot: dir,
+    });
+    const result = await adapter.probe();
+    expect(result.state).toBe('missing-installation');
+    expect(result.detail).toMatch(/isolated codexHome/);
+  });
+
+  it('cancel verifies every snapshotted descendant before recording stopped', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'cli-codex-tree-'));
+    const transport = new ScriptedCodexTransport();
+    Object.defineProperty(transport, 'pid', { value: 4242, configurable: true });
+    const probed: number[] = [];
+    const adapter = new CodexCliProviderAdapter({
+      binaryPath: join(dir, 'codex'),
+      workspaceRoot: dir,
+      transportFactory: (): ScriptedCodexTransport => transport,
+      intentStorePath: join(dir, 'intent.json'),
+      approvalStorePath: join(dir, 'approvals.json'),
+      snapshotTreePids: async (pid: number): Promise<number[]> => [pid, pid + 1],
+      confirmTreeStopped: async (pid: number): Promise<boolean> => {
+        probed.push(pid);
+        return true;
+      },
+    });
+    const invocation = await driveToRunning(adapter, transport, startRequest());
+    const cancelling = adapter.cancel(invocation);
+    transport.deliverExit(0);
+    await expect(cancelling).resolves.toBeUndefined();
+    expect(probed).toEqual(expect.arrayContaining([4242, 4243]));
+    expect(adapter.get('inv-codex-1').status).toBe('stopped');
+  });
+});
+
+describe('attempt-10 intent-store descendant recording', () => {
+  it('records and refuses descendants on wrong attempt or missing row', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'cli-codex-desc-'));
+    const store = new FileCliIntentStore(join(dir, 'intent.json'));
+    expect(store.recordDescendants('inv-missing', 1, [1])).toBe(false);
+    store.recordIntent(startRequest());
+    store.markRunning('inv-codex-1', 1);
+    expect(store.recordDescendants('inv-codex-1', 2, [1])).toBe(false);
+    expect(store.recordDescendants('inv-codex-1', 1, [4242, 4243])).toBe(true);
+    expect(store.find('inv-codex-1')?.descendantPids).toEqual([4242, 4243]);
+  });
+});
+
+describe('attempt-10 default tree snapshot and stop proof', () => {
+  it('cancel with a dead fake pid uses default snapshot and stop proof', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'cli-codex-defsnapshot-'));
+    const transport = new ScriptedCodexTransport();
+    Object.defineProperty(transport, 'pid', { value: 999_999, configurable: true });
+    const adapter = new CodexCliProviderAdapter({
+      binaryPath: join(dir, 'codex'),
+      workspaceRoot: dir,
+      transportFactory: (): ScriptedCodexTransport => transport,
+      intentStorePath: join(dir, 'intent.json'),
+      approvalStorePath: join(dir, 'approvals.json'),
+    });
+    const invocation = await driveToRunning(adapter, transport, startRequest());
+    const cancelling = adapter.cancel(invocation);
+    transport.deliverExit(0);
+    await expect(cancelling).resolves.toBeUndefined();
+    expect(adapter.get('inv-codex-1').status).toBe('stopped');
+  });
+});
+
+describe('attempt-10 unconfirmed tree kill stays uncertain', () => {
+  it('cancel marks uncertain when whenClosed reports unconfirmed termination', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'cli-codex-unconfirmed-'));
+    const transport = new ScriptedCodexTransport();
+    Object.defineProperty(transport, 'pid', { value: 999_999, configurable: true });
+    transport.whenClosed = (): Promise<boolean> => Promise.resolve(false);
+    const adapter = new CodexCliProviderAdapter({
+      binaryPath: join(dir, 'codex'),
+      workspaceRoot: dir,
+      transportFactory: (): ScriptedCodexTransport => transport,
+      intentStorePath: join(dir, 'intent.json'),
+      approvalStorePath: join(dir, 'approvals.json'),
+    });
+    const invocation = await driveToRunning(adapter, transport, startRequest());
+    const cancelling = adapter.cancel(invocation);
+    transport.deliverExit(0);
+    await expect(cancelling).rejects.toThrow(/process tree stop not confirmed/);
+    expect(adapter.get('inv-codex-1').status).toBe('uncertain');
+  });
+});
+
+describe('attempt-10 reconcile stop-proof refusal', () => {
+  it('reconcileUncertain refuses when the stop proof reports the pid alive', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'cli-codex-reconcile-proof-'));
+    const intentPath = join(dir, 'intent.json');
+    const store = new FileCliIntentStore(intentPath);
+    store.recordIntent(startRequest());
+    store.markRunning('inv-codex-1', 1);
+    store.recordPid('inv-codex-1', 1, 999_999);
+    store.recordDescendants('inv-codex-1', 1, [999_999]);
+    store.markUncertain('inv-codex-1', 1);
+    const fresh = new CodexCliProviderAdapter({
+      binaryPath: join(dir, 'codex'),
+      workspaceRoot: dir,
+      intentStorePath: intentPath,
+      approvalStorePath: join(dir, 'approvals.json'),
+      transportFactory: (): ScriptedCodexTransport => new ScriptedCodexTransport(),
+      confirmTreeStopped: async (): Promise<boolean> => false,
+    });
+    await expect(fresh.reconcileUncertain('inv-codex-1')).resolves.toBe(false);
+    expect(store.find('inv-codex-1')?.reconciled).not.toBe(true);
+  });
+});
+
+describe('attempt-10 empty tree snapshot falls back to root pid', () => {
+  it('cancel with empty snapshot verifies the root pid only', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'cli-codex-emptytree-'));
+    const transport = new ScriptedCodexTransport();
+    Object.defineProperty(transport, 'pid', { value: 999_999, configurable: true });
+    const probed: number[] = [];
+    const adapter = new CodexCliProviderAdapter({
+      binaryPath: join(dir, 'codex'),
+      workspaceRoot: dir,
+      transportFactory: (): ScriptedCodexTransport => transport,
+      intentStorePath: join(dir, 'intent.json'),
+      approvalStorePath: join(dir, 'approvals.json'),
+      snapshotTreePids: async (): Promise<number[]> => [],
+      confirmTreeStopped: async (pid: number): Promise<boolean> => {
+        probed.push(pid);
+        return true;
+      },
+    });
+    const invocation = await driveToRunning(adapter, transport, startRequest());
+    const cancelling = adapter.cancel(invocation);
+    transport.deliverExit(0);
+    await expect(cancelling).resolves.toBeUndefined();
+    expect(probed).toEqual([999_999]);
+  });
+});
