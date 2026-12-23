@@ -235,3 +235,17 @@
 - M1-1b.3 permitted workspace reads remain unavailable and
   the criterion stays open pending an operator decision on
   the read-capability design (unchanged from attempt 22).
+
+## Attempt 24 — remediation of review 7465ca003c1445bab382d6b9915f7480
+
+- The tree-kill script now separates traversal state (`$visited`)
+  from expected identities (`$expected`): seeding the snapshot
+  root no longer skips the walk. A real traversal test against
+  an owned root and descendant is still owed.
+- `mcpServerStatus/list` verification checks every `node_repl`
+  registration on every page, validates `nextCursor` (non-empty
+  string, non-repeating), and fails closed on malformed
+  cursors.
+- M1-1b.3 permitted workspace reads remain unavailable; the
+  criterion stays open pending an operator decision on the
+  read-capability design.

@@ -104,6 +104,56 @@ async function driveToRunning(
   return pending;
 }
 
+describe('mcpServerStatus verification', () => {
+  async function startWithMcpStatus(
+    transport: ScriptedCodexTransport,
+    adapter: CodexCliProviderAdapter,
+    pages: unknown[],
+  ): Promise<CliInvocation> {
+    const pending = adapter.start(startRequest());
+    respond(transport, await waitForSent(transport, 'initialize'), {
+      userAgent: `codex ${PINNED_CODEX_VERSION}`,
+    });
+    respond(transport, await waitForSent(transport, 'configRequirements/read'), {
+      requirements: null,
+    });
+    respond(transport, await waitForSent(transport, 'config/read'), {
+      config: { sandbox_mode: 'workspace-write', features: { shell_tool: false } },
+    });
+    respond(transport, await waitForSent(transport, 'account/read'), {
+      account: { type: 'chatgpt' },
+      requiresOpenaiAuth: true,
+    });
+    respond(transport, await waitForSent(transport, 'config/read'), {
+      config: { sandbox_mode: 'workspace-write', features: { shell_tool: false } },
+    });
+    respond(transport, await waitForSent(transport, 'thread/start'), {
+      thread: { id: 'thread-1', sandbox: { type: 'readOnly' } },
+    });
+    for (const page of pages) {
+      respond(transport, await waitForSent(transport, 'mcpServerStatus/list'), page);
+    }
+    return pending;
+  }
+
+  it('rejects an enabled second node_repl registration', async () => {
+    const transport = new ScriptedCodexTransport();
+    const adapter = makeAdapter(transport);
+    const pending = startWithMcpStatus(transport, adapter, [
+      { data: [{ name: 'node_repl', runtimeStatus: 'disabled' }], nextCursor: 'p2' },
+      { data: [{ name: 'node_repl', runtimeStatus: 'connected' }] },
+    ]);
+    await expect(pending).rejects.toThrow(/not disabled/);
+  });
+
+  it('rejects a malformed nextCursor', async () => {
+    const transport = new ScriptedCodexTransport();
+    const adapter = makeAdapter(transport);
+    const pending = startWithMcpStatus(transport, adapter, [{ data: [], nextCursor: 42 }]);
+    await expect(pending).rejects.toThrow(/invalid nextCursor/);
+  });
+});
+
 describe('CodexCliProviderAdapter probe', () => {
   it('reports ready-read-only when pinned version, read-only requirements and auth confirm', async () => {
     const transport = new ScriptedCodexTransport();

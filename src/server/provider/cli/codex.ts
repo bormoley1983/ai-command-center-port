@@ -850,7 +850,8 @@ export class CodexCliProviderAdapter implements CliProviderAdapter {
       // missing or incomplete evidence is not proof of
       // absence.
       let cursor: string | undefined;
-      let replStatus: { runtimeStatus?: unknown } | undefined;
+      const seenCursors = new Set<string>();
+      const replStatuses: Array<{ runtimeStatus?: unknown }> = [];
       do {
         const page = (await this.rpc(internal, 'mcpServerStatus/list', {
           threadId,
@@ -863,13 +864,27 @@ export class CodexCliProviderAdapter implements CliProviderAdapter {
             'mcpServerStatus/list returned no data array; cannot verify node_repl state',
           );
         }
-        replStatus ??= page.data.find((e) => e.name === 'node_repl');
-        cursor = typeof page.nextCursor === 'string' ? page.nextCursor : undefined;
+        for (const entry of page.data) {
+          if (entry.name === 'node_repl') {
+            replStatuses.push(entry);
+          }
+        }
+        const next = page.nextCursor;
+        if (next === undefined || next === null) {
+          cursor = undefined;
+        } else if (typeof next === 'string' && next.length > 0 && !seenCursors.has(next)) {
+          seenCursors.add(next);
+          cursor = next;
+        } else {
+          throw new Error(`mcpServerStatus/list returned invalid nextCursor ${String(next)}`);
+        }
       } while (cursor);
-      if (replStatus && replStatus.runtimeStatus !== 'disabled') {
-        throw new Error(
-          `node_repl is ${String(replStatus.runtimeStatus)} on the launched thread, not disabled`,
-        );
+      for (const replStatus of replStatuses) {
+        if (replStatus.runtimeStatus !== 'disabled') {
+          throw new Error(
+            `node_repl is ${String(replStatus.runtimeStatus)} on the launched thread, not disabled`,
+          );
+        }
       }
       if (typeof threadResult?.thread?.sessionId === 'string') {
         internal.nativeSessionId = threadResult.thread.sessionId;
