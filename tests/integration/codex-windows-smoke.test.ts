@@ -139,6 +139,9 @@ describeSmoke('Codex Windows smoke (installed auth)', () => {
       // native id, and the item must not have completed.
       const fileChangeEvents = denied.events.filter((e) => e.payload.itemType === 'fileChange');
       expect(fileChangeEvents.length).toBeGreaterThan(0);
+      // Exact native identity: the event's nativeId must equal
+      // the recorded correlation's full item identity for this
+      // attempt, not merely share a suffix.
       expect(
         fileChangeEvents.some((e) =>
           recorded.some(
@@ -146,7 +149,10 @@ describeSmoke('Codex Windows smoke (installed auth)', () => {
               r.action === 'write' &&
               r.nativeCorrelation.split('/')[2] !== undefined &&
               r.nativeCorrelation.split('/')[2].length > 0 &&
-              e.nativeId.endsWith(r.nativeCorrelation.split('/')[2]),
+              e.nativeId === `native-${denied.attempt}-${r.nativeCorrelation.split('/')[2]}` &&
+              // The approval record's attempt must match the
+              // event's attempt as well.
+              (r.attempt ?? 1) === denied.attempt,
           ),
         ),
       ).toBe(true);
