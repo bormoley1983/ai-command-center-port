@@ -8,6 +8,7 @@ import {
 } from '../../src/server/provider/cli/codex.js';
 import { ScriptedCodexTransport } from '../../src/server/provider/cli/codex-transport.js';
 import { FileCliIntentStore } from '../../src/server/provider/cli/intent-store.js';
+import { FileCliApprovalStore } from '../../src/server/provider/cli/approval-store.js';
 import type { CliInvocation, CliStartRequest } from '../../src/server/provider/cli/adapter.js';
 
 function startRequest(overrides: Partial<CliStartRequest> = {}): CliStartRequest {
@@ -82,7 +83,13 @@ async function driveToRunning(
   respond(transport, await waitForSent(transport, 'configRequirements/read'), {
     requirements: null,
   });
-  respond(transport, await waitForSent(transport, 'config/read'), { config: {} });
+  respond(transport, await waitForSent(transport, 'config/read'), {
+    config: { sandbox_mode: 'workspace-write' },
+  });
+  respond(transport, await waitForSent(transport, 'account/read'), {
+    account: { type: 'chatgpt' },
+    requiresOpenaiAuth: true,
+  });
   respond(transport, await waitForSent(transport, 'thread/start'), {
     thread: { id: 'thread-1', sessionId: 'native-session-1' },
   });
@@ -136,7 +143,9 @@ describe('CodexCliProviderAdapter probe', () => {
     respond(transport, await waitForSent(transport, 'configRequirements/read'), {
       requirements: null,
     });
-    respond(transport, await waitForSent(transport, 'config/read'), { config: {} });
+    respond(transport, await waitForSent(transport, 'config/read'), {
+      config: { sandbox_mode: 'workspace-write' },
+    });
     respond(transport, await waitForSent(transport, 'account/read'), {
       account: null,
       requiresOpenaiAuth: true,
@@ -150,7 +159,9 @@ describe('CodexCliProviderAdapter probe', () => {
       userAgent: `codex ${PINNED_CODEX_VERSION}`,
     });
     respond(second, await waitForSent(second, 'configRequirements/read'), { requirements: null });
-    respond(second, await waitForSent(second, 'config/read'), { config: {} });
+    respond(second, await waitForSent(second, 'config/read'), {
+      config: { sandbox_mode: 'workspace-write' },
+    });
     respond(second, await waitForSent(second, 'account/read'), {
       account: null,
       requiresOpenaiAuth: false,
@@ -195,7 +206,7 @@ describe('CodexCliProviderAdapter turns', () => {
     transport.deliver({
       jsonrpc: '2.0',
       method: 'turn/completed',
-      params: { turn: { id: 'turn-1', status: 'completed' } },
+      params: { threadId: 'thread-1', turn: { id: 'turn-1', status: 'completed' } },
     });
     expect(adapter.get('inv-codex-1').status).toBe('running');
     transport.deliverExit(0);
@@ -214,7 +225,7 @@ describe('CodexCliProviderAdapter turns', () => {
     transport.deliver({
       jsonrpc: '2.0',
       method: 'turn/completed',
-      params: { turn: { id: 'turn-1', status: 'completed' } },
+      params: { threadId: 'thread-1', turn: { id: 'turn-1', status: 'completed' } },
     });
     transport.deliverExit(1);
     expect(adapter.get('inv-codex-1').status).toBe('uncertain');
@@ -227,7 +238,13 @@ describe('CodexCliProviderAdapter turns', () => {
     respond(transport, await waitForSent(transport, 'configRequirements/read'), {
       requirements: null,
     });
-    respond(transport, await waitForSent(transport, 'config/read'), { config: {} });
+    respond(transport, await waitForSent(transport, 'config/read'), {
+      config: { sandbox_mode: 'workspace-write' },
+    });
+    respond(transport, await waitForSent(transport, 'account/read'), {
+      account: { type: 'chatgpt' },
+      requiresOpenaiAuth: true,
+    });
     respond(transport, await waitForSent(transport, 'thread/start'), {
       thread: { id: 'thread-2' },
     });
@@ -247,7 +264,7 @@ describe('CodexCliProviderAdapter turns', () => {
     transport.deliver({
       jsonrpc: '2.0',
       method: 'turn/started',
-      params: { turn: { id: 'turn-1' } },
+      params: { threadId: 'thread-1', turn: { id: 'turn-1' } },
     });
     transport.deliver({
       jsonrpc: '2.0',
@@ -445,7 +462,13 @@ describe('CodexCliProviderAdapter probe error paths', () => {
     respond(transport, await waitForSent(transport, 'configRequirements/read'), {
       requirements: null,
     });
-    respond(transport, await waitForSent(transport, 'config/read'), { config: {} });
+    respond(transport, await waitForSent(transport, 'config/read'), {
+      config: { sandbox_mode: 'workspace-write' },
+    });
+    respond(transport, await waitForSent(transport, 'account/read'), {
+      account: { type: 'chatgpt' },
+      requiresOpenaiAuth: true,
+    });
     respond(transport, await waitForSent(transport, 'thread/start'), {
       thread: { id: 'thread-1' },
     });
@@ -500,7 +523,7 @@ describe('CodexCliProviderAdapter notification and decision edges', () => {
     transport.deliver({
       jsonrpc: '2.0',
       method: 'turn/completed',
-      params: { turn: { id: 'turn-1', status: 'completed' } },
+      params: { threadId: 'thread-1', turn: { id: 'turn-1', status: 'completed' } },
     });
     transport.deliverExit(0);
     expect(adapter.get('inv-codex-1').status).toBe('terminal');
@@ -543,7 +566,13 @@ describe('CodexCliProviderAdapter guard and refusal paths', () => {
     respond(transport, await waitForSent(transport, 'configRequirements/read'), {
       requirements: null,
     });
-    respond(transport, await waitForSent(transport, 'config/read'), { config: {} });
+    respond(transport, await waitForSent(transport, 'config/read'), {
+      config: { sandbox_mode: 'workspace-write' },
+    });
+    respond(transport, await waitForSent(transport, 'account/read'), {
+      account: { type: 'chatgpt' },
+      requiresOpenaiAuth: true,
+    });
     respond(transport, await waitForSent(transport, 'thread/start'), { thread: {} });
     await expect(pending).rejects.toThrow(/no thread id/);
     expect(adapter.get('inv-codex-1').status).toBe('uncertain');
@@ -584,7 +613,7 @@ describe('CodexCliProviderAdapter guard and refusal paths', () => {
     transport.deliver({
       jsonrpc: '2.0',
       method: 'turn/completed',
-      params: { turn: { id: 'turn-1', status: 'completed' } },
+      params: { threadId: 'thread-1', turn: { id: 'turn-1', status: 'completed' } },
     });
     transport.deliverExit(0);
     expect(adapter.get('inv-codex-1').status).toBe('terminal');
@@ -679,7 +708,7 @@ describe('CodexCliProviderAdapter branch variants', () => {
     transport.deliver({
       jsonrpc: '2.0',
       method: 'turn/completed',
-      params: { turn: { id: 'turn-1' } },
+      params: { threadId: 'thread-1', turn: { id: 'turn-1' } },
     });
     transport.deliver({
       jsonrpc: '2.0',
@@ -779,7 +808,7 @@ describe('CodexCliProviderAdapter durable refusal branches', () => {
     transport.deliver({
       jsonrpc: '2.0',
       method: 'turn/completed',
-      params: { turn: { id: 'turn-1', status: 'completed' } },
+      params: { threadId: 'thread-1', turn: { id: 'turn-1', status: 'completed' } },
     });
     transport.deliverExit(0);
     expect(adapter.get('inv-codex-1').status).toBe('running');
@@ -823,7 +852,13 @@ describe('CodexCliProviderAdapter durable refusal branches', () => {
     respond(transport, await waitForSent(transport, 'configRequirements/read'), {
       requirements: null,
     });
-    respond(transport, await waitForSent(transport, 'config/read'), { config: {} });
+    respond(transport, await waitForSent(transport, 'config/read'), {
+      config: { sandbox_mode: 'workspace-write' },
+    });
+    respond(transport, await waitForSent(transport, 'account/read'), {
+      account: { type: 'chatgpt' },
+      requiresOpenaiAuth: true,
+    });
     respond(transport, await waitForSent(transport, 'thread/start'), {
       thread: { id: 'thread-1' },
     });
@@ -849,7 +884,13 @@ describe('CodexCliProviderAdapter remaining guard branches', () => {
     respond(transport, await waitForSent(transport, 'configRequirements/read'), {
       requirements: null,
     });
-    respond(transport, await waitForSent(transport, 'config/read'), { config: {} });
+    respond(transport, await waitForSent(transport, 'config/read'), {
+      config: { sandbox_mode: 'workspace-write' },
+    });
+    respond(transport, await waitForSent(transport, 'account/read'), {
+      account: { type: 'chatgpt' },
+      requiresOpenaiAuth: true,
+    });
     respond(transport, await waitForSent(transport, 'thread/start'), {
       thread: { id: 'thread-1' },
     });
@@ -949,7 +990,7 @@ describe('CodexCliProviderAdapter last branch paths', () => {
     transport.deliver({
       jsonrpc: '2.0',
       method: 'turn/completed',
-      params: { turn: { id: 'turn-1', status: 'failed' } },
+      params: { threadId: 'thread-1', turn: { id: 'turn-1', status: 'failed' } },
     });
     transport.deliverExit(1);
     expect(adapter.get('inv-codex-1').status).toBe('running');
@@ -967,7 +1008,13 @@ describe('CodexCliProviderAdapter final branch variants', () => {
     respond(transport, await waitForSent(transport, 'configRequirements/read'), {
       requirements: null,
     });
-    respond(transport, await waitForSent(transport, 'config/read'), { config: {} });
+    respond(transport, await waitForSent(transport, 'config/read'), {
+      config: { sandbox_mode: 'workspace-write' },
+    });
+    respond(transport, await waitForSent(transport, 'account/read'), {
+      account: { type: 'chatgpt' },
+      requiresOpenaiAuth: true,
+    });
     respond(transport, await waitForSent(transport, 'thread/start'), {
       thread: { id: 'thread-1' },
     });
@@ -1003,7 +1050,8 @@ describe('remediation regressions', () => {
     };
     await answer('initialize', { userAgent: `codex ${PINNED_CODEX_VERSION}` });
     await answer('configRequirements/read', { requirements: null });
-    await answer('config/read', { config: {} });
+    await answer('config/read', { config: { sandbox_mode: 'workspace-write' } });
+    await answer('account/read', { account: { type: 'chatgpt' }, requiresOpenaiAuth: true });
     await answer('thread/start', { thread: { id: 'thread-1' } });
     await answer('turn/start', { turn: { id: 'turn-1' } });
     await pending;
@@ -1208,5 +1256,103 @@ describe('final branch coverage', () => {
         attempt: 99,
       }),
     ).toThrow(/No active invocation/);
+  });
+});
+
+describe('attempt-3 remediation regressions', () => {
+  it('start rejects a non-pinned initialize version before any turn', async () => {
+    const transport = new ScriptedCodexTransport();
+    const adapter = makeAdapter(transport);
+    const pending = adapter.start(startRequest());
+    respond(transport, await waitForSent(transport, 'initialize'), {
+      userAgent: 'codex 0.100.0',
+    });
+    await expect(pending).rejects.toThrow(/pinned/);
+    expect(adapter.get('inv-codex-1').status).toBe('uncertain');
+  });
+
+  it('start fails closed when config/read reports no effective sandbox mode', async () => {
+    const transport = new ScriptedCodexTransport();
+    const adapter = makeAdapter(transport);
+    const pending = adapter.start(startRequest());
+    respond(transport, await waitForSent(transport, 'initialize'), {
+      userAgent: `codex ${PINNED_CODEX_VERSION}`,
+    });
+    respond(transport, await waitForSent(transport, 'configRequirements/read'), {
+      requirements: null,
+    });
+    respond(transport, await waitForSent(transport, 'config/read'), { config: {} });
+    await expect(pending).rejects.toThrow(/sandbox mode/);
+  });
+
+  it('start fails closed when installed authentication is not confirmed', async () => {
+    const transport = new ScriptedCodexTransport();
+    const adapter = makeAdapter(transport);
+    const pending = adapter.start(startRequest());
+    respond(transport, await waitForSent(transport, 'initialize'), {
+      userAgent: `codex ${PINNED_CODEX_VERSION}`,
+    });
+    respond(transport, await waitForSent(transport, 'configRequirements/read'), {
+      requirements: null,
+    });
+    respond(transport, await waitForSent(transport, 'config/read'), {
+      config: { sandbox_mode: 'workspace-write' },
+    });
+    respond(transport, await waitForSent(transport, 'account/read'), {
+      account: null,
+      requiresOpenaiAuth: true,
+    });
+    await expect(pending).rejects.toThrow(/authentication/);
+  });
+
+  it('ignores a turn/completed notification without the owned thread id', async () => {
+    const transport = new ScriptedCodexTransport();
+    const adapter = makeAdapter(transport);
+    await driveToRunning(adapter, transport, startRequest());
+    transport.deliver({
+      jsonrpc: '2.0',
+      method: 'turn/completed',
+      params: { turn: { id: 'turn-1', status: 'completed' } },
+    });
+    transport.deliverExit(0);
+    // Exit alone is not terminal evidence: the unbound
+    // notification must not settle the turn as completed.
+    expect(adapter.get('inv-codex-1').status).toBe('uncertain');
+    expect(adapter.get('inv-codex-1').events.some((e) => e.kind === 'terminal')).toBe(false);
+  });
+
+  it('does not record or decide a server request from a foreign thread', async () => {
+    const transport = new ScriptedCodexTransport();
+    const dir = mkdtempSync(join(tmpdir(), 'cli-codex-foreign-'));
+    const adapter = new CodexCliProviderAdapter({
+      binaryPath: join(dir, 'codex'),
+      workspaceRoot: dir,
+      transportFactory: (): ScriptedCodexTransport => transport,
+      intentStorePath: join(dir, 'intent.json'),
+      approvalStorePath: join(dir, 'approvals.json'),
+    });
+    await driveToRunning(adapter, transport, startRequest());
+    transport.deliver({
+      jsonrpc: '2.0',
+      id: 99,
+      method: 'item/commandExecution/requestApproval',
+      params: { threadId: 'foreign-thread', turnId: 'turn-1', cwd: dir },
+    });
+    const reply = transport.sent.find((m) => m.id === 99);
+    expect(reply).toMatchObject({ error: { code: -32601 } });
+    expect(new FileCliApprovalStore(join(dir, 'approvals.json')).load().pending).toHaveLength(0);
+  });
+
+  it('rejects empty allowedReads and real launches without durable stores', async () => {
+    const transport = new ScriptedCodexTransport();
+    const adapter = makeAdapter(transport);
+    await expect(adapter.start({ ...startRequest(), allowedReads: [] })).rejects.toThrow(
+      /allowedReads/,
+    );
+    const real = new CodexCliProviderAdapter({
+      binaryPath: 'C:\\codex.exe',
+      workspaceRoot: tmpdir(),
+    });
+    await expect(real.start(startRequest())).rejects.toThrow(/durable/);
   });
 });

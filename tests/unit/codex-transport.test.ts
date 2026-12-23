@@ -68,7 +68,7 @@ describe('spawnStdioTransport framing', () => {
       '{"jsonrpc":"2.0","id":1,"result":{}}',
       '{"jsonrpc":"2.0","method":"turn/started"}',
     ]);
-    child.emit('exit', 0);
+    child.emit('close', 0);
     expect(exits).toEqual([0]);
     transport.close();
     expect(killed).toBe(true);
@@ -94,6 +94,25 @@ describe('spawnStdioTransport bounded buffering', () => {
     stdout.emit('data', Buffer.from('x'.repeat(64))); // no newline, over limit
     expect(frames).toEqual([]);
     stdout.emit('data', Buffer.from('{"ok":true}\n'));
+    expect(frames).toEqual(['{"ok":true}']);
+    transport.close();
+  });
+
+  it('discards an oversized line through its newline, keeping the next frame', () => {
+    const child = new EventEmitter() as unknown as ChildProcessWithoutNullStreams;
+    const stdout = new EventEmitter();
+    (child as unknown as { stdout: unknown }).stdout = stdout;
+    (child as unknown as { stdin: unknown }).stdin = { write: (): void => undefined };
+    (child as unknown as { killed: boolean }).killed = false;
+    (child as unknown as { kill: () => void }).kill = (): void => undefined;
+    const transport = spawnStdioTransport(
+      '/fake/codex',
+      vi.fn(() => child) as unknown as never,
+      16,
+    );
+    const frames: string[] = [];
+    transport.onFrame((l) => frames.push(l));
+    stdout.emit('data', Buffer.from(`${'x'.repeat(64)}\n{"ok":true}\n`));
     expect(frames).toEqual(['{"ok":true}']);
     transport.close();
   });
