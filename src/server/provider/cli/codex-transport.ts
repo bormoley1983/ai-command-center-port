@@ -193,10 +193,12 @@ export function terminateChild(
               `$root=Get-CimInstance Win32_Process -Filter "ProcessId=${child.pid}"; ` +
               `if ($null -eq $root) { exit 2 }; ` +
               `if ($root.CreationDate.ToString('o') -ne '${boundCreationDate}') { exit 3 }; ` +
-              `$seen=@{}; $order=@(); $q=New-Object System.Collections.Queue; $q.Enqueue(${child.pid}); ` +
+              `$seen=@{}; $seen[${child.pid}]='${boundCreationDate}'; $order=@(); $q=New-Object System.Collections.Queue; $q.Enqueue(${child.pid}); ` +
               `while ($q.Count -gt 0) { $p=[int]$q.Dequeue(); if ($seen.ContainsKey($p)) { continue }; ` +
               `$r=Get-CimInstance Win32_Process -Filter "ProcessId=$p"; if ($null -eq $r) { continue }; ` +
-              `$seen[$p]=$r.CreationDate.ToString('o'); $order += $p; ` +
+              `if (-not $seen.ContainsKey($p)) { $seen[$p]=$r.CreationDate.ToString('o') }; ` +
+              `if ($r.CreationDate.ToString('o') -ne $seen[$p]) { exit 4 }; ` +
+              `$order += $p; ` +
               `Get-CimInstance Win32_Process -Filter "ParentProcessId=$p" | ForEach-Object { $q.Enqueue([int]$_.ProcessId) } }; ` +
               `$failed=0; for ($k=$order.Count-1; $k -ge 0; $k--) { $p=$order[$k]; ` +
               `$r=Get-CimInstance Win32_Process -Filter "ProcessId=$p"; ` +

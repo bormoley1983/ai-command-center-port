@@ -104,6 +104,8 @@ function codexFactory(options: {
           });
         } else if (next.method === 'account/read') {
           respond(transport, next, { account: { type: 'chatgpt' }, requiresOpenaiAuth: true });
+        } else if (next.method === 'mcpServerStatus/list') {
+          respond(transport, next, { data: [{ name: 'node_repl', runtimeStatus: 'disabled' }] });
         } else if (next.method === 'thread/start') {
           respond(transport, next, {
             thread: {

@@ -845,12 +845,27 @@ export class CodexCliProviderAdapter implements CliProviderAdapter {
       internal.threadId = threadId;
       // Verify the launched thread's MCP surface: node_repl
       // must report disabled (or be absent) before any turn
-      // starts. Absent or null config entries proceed only
-      // when this authoritative check confirms disablement.
-      const mcpStatus = (await this.rpc(internal, 'mcpServerStatus/list', {
-        threadId,
-      })) as { data?: Array<{ name?: unknown; runtimeStatus?: unknown }> } | undefined;
-      const replStatus = mcpStatus?.data?.find((e) => e.name === 'node_repl');
+      // starts. Paginate through every page and fail closed
+      // on a response without the required data array —
+      // missing or incomplete evidence is not proof of
+      // absence.
+      let cursor: string | undefined;
+      let replStatus: { runtimeStatus?: unknown } | undefined;
+      do {
+        const page = (await this.rpc(internal, 'mcpServerStatus/list', {
+          threadId,
+          ...(cursor ? { cursor } : {}),
+        })) as
+          | { data?: Array<{ name?: unknown; runtimeStatus?: unknown }>; nextCursor?: unknown }
+          | undefined;
+        if (!Array.isArray(page?.data)) {
+          throw new Error(
+            'mcpServerStatus/list returned no data array; cannot verify node_repl state',
+          );
+        }
+        replStatus ??= page.data.find((e) => e.name === 'node_repl');
+        cursor = typeof page.nextCursor === 'string' ? page.nextCursor : undefined;
+      } while (cursor);
       if (replStatus && replStatus.runtimeStatus !== 'disabled') {
         throw new Error(
           `node_repl is ${String(replStatus.runtimeStatus)} on the launched thread, not disabled`,

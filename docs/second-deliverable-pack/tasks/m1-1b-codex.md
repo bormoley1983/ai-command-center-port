@@ -222,3 +222,16 @@
   mode: no enforced read capability exists in the supported
   configuration, and this criterion stays open pending an
   operator decision on the read-capability design.
+
+## Attempt 23 — remediation of review 36556f804a0a4b87a31a95c5bcfcd3e4
+
+- `mcpServerStatus/list` verification now paginates via
+  `nextCursor` and fails closed when a response lacks the
+  required `data` array; missing or incomplete evidence is
+  not treated as proof of absence.
+- The identity-bound tree kill seeds the root entry from the
+  snapshot identity before enumeration, so the root anchor
+  is the snapshot value, not a fresh query.
+- M1-1b.3 permitted workspace reads remain unavailable and
+  the criterion stays open pending an operator decision on
+  the read-capability design (unchanged from attempt 22).
