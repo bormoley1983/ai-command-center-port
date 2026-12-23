@@ -48,3 +48,19 @@
 - Windows smoke now correlates the native `fileChange` item (status
   `declined`, not completed) with the recorded write denial by native id,
   and asserts no commandExecution / shell approval.
+
+## Attempt-13 remediation (review 0eb41c1b, HEAD bde34d6)
+
+- node_repl authority is now resolved, not substring-matched: the
+  effective command must be an absolute path to a real file inside
+  the trusted binary's tree or the WindowsApps OpenAI.Codex package,
+  with no launch arguments. An effective config containing node_repl
+  keeps the role unavailable unless the host opts in with
+  allowNodeRepl (the wire carries no readable-root field).
+- The PowerShell CIM snapshot first authenticates the root process
+  (missing root exits non-zero). Snapshot tests are guarded for
+  CIM-denied hosts and include a known-descendant walk test.
+- The Windows smoke requires the exact native fileChange identity
+  (non-empty correlation segment) and status 'declined', plus an
+  agentMessage proving model engagement with no shell item or
+  shell approval. Smoke home cleanup retries and asserts removal.

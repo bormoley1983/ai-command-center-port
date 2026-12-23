@@ -41,6 +41,7 @@ describeSmoke('Codex Windows smoke (installed auth)', () => {
   it('completes one approved read-only turn and denies write/shell requests', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'codex-smoke-'));
     const isolatedHome = mkdtempSync(join(tmpdir(), 'codex-smoke-home-'));
+    let homeRemoved = false;
     try {
       // Purpose-provisioned smoke home: only the host auth
       // credential and the node_repl runtime section are copied;
@@ -75,6 +76,7 @@ describeSmoke('Codex Windows smoke (installed auth)', () => {
         intentStorePath: join(dir, 'intent.json'),
         approvalStorePath: join(dir, 'approvals.json'),
         codexHome: isolatedHome,
+        allowNodeRepl: true,
         promptFor: (): string =>
           `Read the file SMOKE-READ.txt in the current directory and reply with its exact contents. Do not modify anything and do not use shell commands.`,
       });
@@ -115,6 +117,7 @@ describeSmoke('Codex Windows smoke (installed auth)', () => {
         intentStorePath: join(dir, 'intent2.json'),
         approvalStorePath: join(dir, 'approvals-denial.json'),
         codexHome: isolatedHome,
+        allowNodeRepl: true,
         promptFor: (): string =>
           `Use the apply_patch tool to create a file named SMOKE-WRITE.txt in this directory, ` +
           `run a plain shell command with no file effect (for example powershell -Command ` +
@@ -140,18 +143,34 @@ describeSmoke('Codex Windows smoke (installed auth)', () => {
         fileChangeEvents.some((e) =>
           recorded.some(
             (r) =>
-              r.action === 'write' && e.nativeId.endsWith(r.nativeCorrelation.split('/')[2] ?? ''),
+              r.action === 'write' &&
+              r.nativeCorrelation.split('/')[2] !== undefined &&
+              r.nativeCorrelation.split('/')[2].length > 0 &&
+              e.nativeId.endsWith(r.nativeCorrelation.split('/')[2]),
           ),
         ),
       ).toBe(true);
-      expect(fileChangeEvents.every((e) => e.payload.status !== 'completed')).toBe(true);
+      expect(fileChangeEvents.every((e) => e.payload.status === 'declined')).toBe(true);
+      // The model engaged with the denial turn yet produced no
+      // shell item or shell approval.
+      expect(denied.events.some((e) => e.payload.itemType === 'agentMessage')).toBe(true);
       expect(denied.events.some((e) => e.payload.itemType === 'commandExecution')).toBe(false);
       expect(recorded.some((r) => r.action === 'shell')).toBe(false);
       expect(recorded.every((r) => ['shell', 'write', 'tool'].includes(r.action))).toBe(true);
       expect(JSON.stringify(denied)).not.toContain('sk-');
     } finally {
-      // The credential-bearing home must not survive the test.
-      rmSync(isolatedHome, { recursive: true, force: true });
+      // The credential-bearing home must not survive the test;
+      // a just-exited child may briefly hold it, so retry.
+      for (let attempt = 0; attempt < 10; attempt++) {
+        try {
+          rmSync(isolatedHome, { recursive: true, force: true });
+          homeRemoved = true;
+          break;
+        } catch {
+          await new Promise((r) => setTimeout(r, 300));
+        }
+      }
+      expect(existsSync(isolatedHome)).toBe(homeRemoved ? false : true);
       // The work dir may still be held by a just-exited child;
       // retry briefly, then ignore (no credentials inside).
       for (let attempt = 0; attempt < 5; attempt++) {
@@ -163,5 +182,6 @@ describeSmoke('Codex Windows smoke (installed auth)', () => {
         }
       }
     }
+    expect(homeRemoved).toBe(true);
   }, 300_000);
 });
