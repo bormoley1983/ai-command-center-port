@@ -19,6 +19,7 @@
  */
 
 import { createHash } from 'node:crypto';
+import { spawn } from 'node:child_process';
 import { readFileSync, statSync } from 'node:fs';
 import { isAbsolute, resolve, sep } from 'node:path';
 import {
@@ -67,6 +68,8 @@ export interface CodexCliOptions {
   exitWaitMs?: number;
   /** Liveness oracle for recoverAbandoned (owned intent rows). */
   ownerAlive?: (ownerId: string) => boolean;
+  /** Tree-stop probe for reconcileUncertain (tests inject). */
+  confirmTreeStopped?: (pid: number) => Promise<boolean>;
   promptFor?: (request: CliStartRequest) => string;
 }
 
@@ -151,9 +154,21 @@ export class CodexCliProviderAdapter implements CliProviderAdapter {
   }
 
   private makeTransport(): CodexTransport {
-    return this.options.transportFactory
-      ? this.options.transportFactory(this.options.binaryPath)
-      : spawnStdioTransport(this.options.binaryPath);
+    if (this.options.transportFactory) {
+      return this.options.transportFactory(this.options.binaryPath);
+    }
+    // Frame loss at the transport boundary (oversized line) can
+    // discard lifecycle evidence; mark the invocation ambiguous
+    // instead of settling it from incomplete evidence.
+    return spawnStdioTransport(this.options.binaryPath, spawn, this.maxFrameBytes, {
+      onFrameLoss: () => {
+        for (const internal of this.authoritative.values()) {
+          if (internal.status === 'running' && !internal.settled) {
+            internal.ambiguous = true;
+          }
+        }
+      },
+    });
   }
 
   private binaryIdentity(version: string): string {
@@ -716,8 +731,16 @@ export class CodexCliProviderAdapter implements CliProviderAdapter {
       const bytes = Buffer.byteLength(raw, 'utf8');
       const heldBytes = held.reduce((sum, h) => sum + h.bytes, 0);
       if (held.length >= 256 || heldBytes + bytes > this.maxFrameBytes) {
-        // Oversized lifecycle frames are flagged ambiguous by the
-        // sniff above; non-lifecycle overflow is diagnostics only.
+        // Discarding a lifecycle frame (terminal / approval /
+        // turn) loses outcome evidence: fail the launch as
+        // ambiguous rather than settling from incomplete input.
+        if (
+          frame.method?.startsWith('turn/') ||
+          frame.method?.includes('requestApproval') ||
+          frame.method?.includes('/completed')
+        ) {
+          internal.ambiguous = true;
+        }
         this.diagnostics.oversizedFrames += 1;
         return;
       }
@@ -1170,7 +1193,42 @@ export class CodexCliProviderAdapter implements CliProviderAdapter {
         return false;
       }
     }
+    // Parent death alone does not prove the owned tree stopped:
+    // on Windows confirm with an awaited taskkill probe (exit 128
+    // means no such process/tree remains; 0 means it was killed
+    // now). Any other outcome keeps the attempt open.
+    if (process.platform === 'win32' && !(await this.confirmTreeStopped(row.pid))) {
+      return false;
+    }
+    // (Non-Windows: parent ESRCH on the detached process group
+    // leader is the stop proof available on the managed surface.)
     return this.intentStore.reconcile(invocationId, row.attempt);
+  }
+
+  private async confirmTreeStopped(pid: number): Promise<boolean> {
+    if (this.options.confirmTreeStopped) {
+      return this.options.confirmTreeStopped(pid);
+    }
+    return new Promise((resolvePromise) => {
+      let done = false;
+      const finish = (ok: boolean): void => {
+        if (!done) {
+          done = true;
+          resolvePromise(ok);
+        }
+      };
+      try {
+        const killer = spawn('taskkill', ['/PID', String(pid), '/T', '/F'], {
+          windowsHide: true,
+          stdio: 'ignore',
+        });
+        killer.on('error', () => finish(false));
+        killer.on('exit', (code) => finish(code === 0 || code === 128));
+        setTimeout(() => finish(false), 5_000).unref();
+      } catch {
+        finish(false);
+      }
+    });
   }
 
   recoverAbandoned(

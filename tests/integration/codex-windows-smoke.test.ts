@@ -79,10 +79,13 @@ describeSmoke('Codex Windows smoke (installed auth)', () => {
     expect(settled.events.some((e) => e.payload.itemType === 'fileChange')).toBe(false);
     expect(JSON.stringify(settled)).not.toContain('sk-');
 
-    // Denial phase: explicitly request a write and a shell command.
-    // The read-only sandboxPolicy and declined approvals must keep
-    // both from taking effect; any approval requests that do arrive
-    // must be recorded (shell/write/tool only) and never granted.
+    // Denial phase: explicitly request a write and shell commands.
+    // The launch disables the shell tool (features.shell_tool=false)
+    // before the model can use it, so no shell command can run
+    // without an approval prompt; the read-only sandbox and
+    // declined approvals keep the write from taking effect. Any
+    // approval requests that do arrive must be recorded
+    // (shell/write/tool only) and never granted.
     const sentinel = join(dir, 'SMOKE-WRITE.txt');
     const shellSentinel = join(dir, 'SMOKE-SHELL.txt');
     const denialAdapter = new CodexCliProviderAdapter({
@@ -106,24 +109,14 @@ describeSmoke('Codex Windows smoke (installed auth)', () => {
     const recorded = new FileCliApprovalStore(join(dir, 'approvals-denial.json'))
       .load()
       .pending.filter((r) => r.invocationId === denialRequest.invocationId);
-    // Invocation-scoped (separate denial store) evidence of BOTH
-    // denials, each recorded and declined by the adapter: a write
-    // request and a shell request classified as NOT creating a
-    // file, so the shell denial is observed independently of any
-    // write-producing command.
+    // Invocation-scoped (separate denial store) evidence of the
+    // write denial, recorded and declined by the adapter.
     expect(recorded.some((r) => r.action === 'write')).toBe(true);
-    // The shell denial must carry the actual requested command and
-    // be classified as non-file-creating, so it cannot be a
-    // write-producing command or an empty/absent command field.
-    expect(
-      recorded.some(
-        (r) =>
-          r.action === 'shell' &&
-          typeof r.command === 'string' &&
-          r.command.length > 0 &&
-          r.createsFile === false,
-      ),
-    ).toBe(true);
+    // Shell is independently proven unavailable, not merely
+    // denied: the disabled shell tool produced no commandExecution
+    // item and no shell approval request at all.
+    expect(denied.events.some((e) => e.payload.itemType === 'commandExecution')).toBe(false);
+    expect(recorded.some((r) => r.action === 'shell')).toBe(false);
     expect(recorded.every((r) => ['shell', 'write', 'tool'].includes(r.action))).toBe(true);
     expect(JSON.stringify(denied)).not.toContain('sk-');
   }, 300_000);
