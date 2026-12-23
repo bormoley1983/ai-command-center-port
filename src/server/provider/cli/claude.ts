@@ -690,10 +690,10 @@ export class ClaudeCliProviderAdapter implements CliProviderAdapter {
         let loggedIn: boolean | undefined;
         try {
           const parsed = JSON.parse(authOut.stdout) as { loggedIn?: unknown };
-          if (typeof parsed.loggedIn === 'boolean') loggedIn = parsed.loggedIn;
+          if (typeof parsed.loggedIn === 'boolean') {loggedIn = parsed.loggedIn;}
         } catch { /* fall through to text heuristic */ }
-        if (loggedIn === undefined && /not logged in|unauthenticated/i.test(authOut.stdout)) loggedIn = false;
-        else if (loggedIn === undefined && /logged in/i.test(authOut.stdout)) loggedIn = true;
+        if (loggedIn === undefined && /not logged in|unauthenticated/i.test(authOut.stdout)) {loggedIn = false;}
+        else if (loggedIn === undefined && /logged in/i.test(authOut.stdout)) {loggedIn = true;}
         auth = loggedIn === true ? 'authenticated' : loggedIn === false ? 'unauthenticated' : 'inaccessible';
       }
     } catch {
@@ -839,7 +839,7 @@ export class ClaudeCliProviderAdapter implements CliProviderAdapter {
     let processAlive = evidence.processAlive;
     if (state?.handle) {
       const result = await state.handle.whenDone;
-      if (result.truncated) this.diagnostics.oversized += 1;
+      if (result.truncated) {this.diagnostics.oversized += 1;}
       const lines = feedClaudeChunks(result.stdoutChunks, result.stderrChunks, this.diagnostics);
       const mapped = mapClaudeStream(
         lines,
@@ -857,7 +857,7 @@ export class ClaudeCliProviderAdapter implements CliProviderAdapter {
       processAlive = false;
       if (!mapped.pendingTerminal) {
         // Live stream consumed without a native terminal frame.
-        if (this.intentStore && !this.intentStore.markUncertain(internal.request.invocationId, internal.attempt)) return;
+        if (this.intentStore && !this.intentStore.markUncertain(internal.request.invocationId, internal.attempt)) {return;}
         internal.status = 'uncertain';
         return;
       }

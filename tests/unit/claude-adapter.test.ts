@@ -412,7 +412,7 @@ describe('coverage branches', () => {
       '-e',
       "process.stdout.write(JSON.stringify({type:'ping'})+'\\n');process.stderr.write('err\\n');",
     ]);
-    const done = await handle.whenDone;
+    const done = await (await handle).whenDone;
     expect(done.stdoutChunks.join('')).toContain('"type":"ping"');
     expect(done.stderrChunks.join('')).toContain('err');
     expect(done.exitCode).toBe(0);
@@ -591,7 +591,7 @@ describe('final branch coverage', () => {
   });
   it('default runner/launch error paths', async () => {
     expect((await defaultProbeRunner('/no/such/binary-xyz', ['--version'])).exitCode).toBeNull();
-    expect((await defaultLaunchProcess('/no/such/binary-xyz', []).whenDone).exitCode).toBeNull();
+    expect((await (await defaultLaunchProcess('/no/such/binary-xyz', [])).whenDone).exitCode).toBeNull();
   });
   it('parse branches: non-string delta text, non-string tool_name', () => {
     const d = emptyClaudeDiagnostics();
@@ -633,7 +633,7 @@ describe('attempt-3 remediation', () => {
     const calls: string[][] = [];
     const runner = async (_b: string, args: string[]) => {
       calls.push(args);
-      if (args[0] === '--version') return { stdout: '2.1.302 (Claude Code)', exitCode: 0 };
+      if (args[0] === '--version') {return { stdout: '2.1.302 (Claude Code)', exitCode: 0 };}
       return { stdout: JSON.stringify({ loggedIn: true }), exitCode: 0 };
     };
     const a = new ClaudeCliProviderAdapter({ binaryPath: process.execPath, probeRunner: runner });
@@ -717,7 +717,7 @@ describe('attempt-3 remediation', () => {
     let seenCwd: string | undefined;
     const a = mk(authOk, {
       launchCwd: '/isolated',
-      launchProcess: (_b, args, cwd) => {
+      launchProcess: (_b: string, args: string[], cwd?: string) => {
         seenArgs = args;
         seenCwd = cwd;
         return mkHandle();
@@ -735,8 +735,8 @@ describe('attempt-3 branch coverage', () => {
   const mkRunner =
     (authOut: { stdout: string; exitCode: number | null } | Error) =>
     async (_b: string, args: string[]) => {
-      if (args[0] === '--version') return { stdout: '2.1.302', exitCode: 0 };
-      if (authOut instanceof Error) throw authOut;
+      if (args[0] === '--version') {return { stdout: '2.1.302', exitCode: 0 };}
+      if (authOut instanceof Error) {throw authOut;}
       return authOut;
     };
   it('auth text heuristics and runner throw', async () => {
@@ -850,7 +850,7 @@ describe('default launch branches', () => {
       '-e',
       "process.stdout.write('x'.repeat(1100000));process.stderr.write('y'.repeat(100));",
     ]);
-    const done = await handle.whenDone;
+    const done = await (await handle).whenDone;
     expect(done.truncated).toBe(true);
     expect(done.exitCode).toBe(0);
     expect(done.stderrChunks.join('')).toBe('y'.repeat(100));
