@@ -104,9 +104,8 @@ describeSmoke('Codex Windows smoke (installed auth)', () => {
         kind: 'terminal',
         payload: { status: 'completed' },
       });
-      // node_repl elicitations are denied, so no file read is
-      // possible; the prompt-supplied marker proves the turn
-      // completed and returned its output.
+      // The marker is absent from the prompt: only a real
+      // confined read of the fixture file can return it.
       expect(settled.bufferedOutput.join('')).toContain(marker);
       expect(settled.events.some((e) => e.payload.itemType === 'fileChange')).toBe(false);
       expect(JSON.stringify(settled)).not.toContain('sk-');

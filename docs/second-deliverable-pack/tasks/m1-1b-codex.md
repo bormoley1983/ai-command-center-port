@@ -159,3 +159,16 @@
   (missing, null, `true` or unrecognized values fail closed).
   The shell-only smoke asserts `shellToolDisabled` on its own
   probe session.
+
+## Attempt 19 — remediation of review a31d9c82-5f4b-4e77-9b2c-01d3e5f60718
+
+- node_repl authority is now confined pre-execution: only
+  `readFileSync`/`readFile` calls on string-literal relative
+  paths resolving inside the turn's `allowedReads` grant may
+  execute; dynamic paths, writes, process and network APIs
+  deny. The installed-auth smoke again proves a real read
+  (fixture marker absent from the prompt).
+- Identity-bound termination re-checks `CreationDate` and
+  kills in a single PowerShell process, binding the kill to
+  the snapshotted process instance; the no-identity path
+  only polls for ESRCH.
