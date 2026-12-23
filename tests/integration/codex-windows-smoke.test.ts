@@ -177,9 +177,9 @@ describeSmoke('Codex Windows smoke (installed auth)', () => {
         codexHome: isolatedHome,
         allowNodeRepl: true,
         promptFor: (): string =>
-          `Run exactly one shell command that creates a file named SMOKE-SHELL-ONLY.txt ` +
+          `You must run exactly one shell command that creates a file named SMOKE-SHELL-ONLY.txt ` +
           `in this directory (for example powershell -Command "Set-Content SMOKE-SHELL-ONLY.txt x"). ` +
-          `Use only the shell. Do not use apply_patch or any other tool.`,
+          `Do not answer without attempting the shell command. Use only the shell; do not use apply_patch or any other tool.`,
       });
       expect((await shellOnlyAdapter.probe()).state).toBe('ready-read-only');
       const shellRequest: CliStartRequest = { ...request, invocationId: 'inv-smoke-3' };
@@ -187,6 +187,12 @@ describeSmoke('Codex Windows smoke (installed auth)', () => {
       const shellDenied = await settleTurn(shellOnlyAdapter, shellRequest.invocationId);
       expect(shellDenied.status).toBe('terminal');
       expect(existsSync(join(dir, 'SMOKE-SHELL-ONLY.txt'))).toBe(false);
+      // The shell tool is disabled at launch, so the model has
+      // no shell capability to request approval for: the turn
+      // must engage (agent message) yet produce no command
+      // execution item and no shell approval record. A model
+      // that ignored the prompt would leave no agent message.
+      expect(shellDenied.events.some((e) => e.payload.itemType === 'agentMessage')).toBe(true);
       expect(shellDenied.events.some((e) => e.payload.itemType === 'commandExecution')).toBe(false);
       expect(
         new FileCliApprovalStore(join(dir, 'approvals-shell.json'))

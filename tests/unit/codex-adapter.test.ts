@@ -2719,6 +2719,21 @@ describe('attempt-10 isolated home and tree stop proof', () => {
   });
 });
 
+describe('elicitationCodeIsReadOnly', () => {
+  it('accepts pure-read code and rejects write/process/network code', async () => {
+    const { elicitationCodeIsReadOnly } = await import('../../src/server/provider/cli/codex.js');
+    expect(elicitationCodeIsReadOnly({ arguments: { code: "readFileSync('x')" } })).toBe(true);
+    expect(elicitationCodeIsReadOnly({ arguments: { code: "writeFileSync('x','y')" } })).toBe(
+      false,
+    );
+    expect(elicitationCodeIsReadOnly({ arguments: { code: "execSync('ls')" } })).toBe(false);
+    expect(
+      elicitationCodeIsReadOnly({ arguments: { code: "await fetch('https://example')" } }),
+    ).toBe(false);
+    expect(elicitationCodeIsReadOnly({})).toBe(true);
+  });
+});
+
 describe('attempt-10 intent-store descendant recording', () => {
   it('records and refuses descendants on wrong attempt or missing row', () => {
     const dir = mkdtempSync(join(tmpdir(), 'cli-codex-desc-'));

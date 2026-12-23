@@ -383,6 +383,29 @@ describe('attempt-7 terminateChild platform paths', () => {
     await expect(pending).resolves.toBe(false);
     expect(spawnFn).toHaveBeenCalledTimes(1);
   });
+  it('proceeds when the creation-date probe reports the root already gone', async () => {
+    const { terminateChild } = await import('../../src/server/provider/cli/codex-transport.js');
+    const child = new EventEmitter() as unknown as ChildProcessWithoutNullStreams;
+    (child as unknown as { killed: boolean }).killed = false;
+    (child as unknown as { pid: number }).pid = 5152;
+    (child as unknown as { kill: () => void }).kill = (): void => undefined;
+    const probe = new EventEmitter();
+    const probeStdout = new EventEmitter();
+    (probe as unknown as { stdout: unknown }).stdout = probeStdout;
+    const killer = new EventEmitter();
+    const spawnFn = vi.fn().mockReturnValueOnce(probe).mockReturnValueOnce(killer);
+    const poll = vi.spyOn(process, 'kill').mockImplementation(() => {
+      const err = new Error('no such process') as NodeJS.ErrnoException;
+      err.code = 'ESRCH';
+      throw err;
+    });
+    const pending = terminateChild(child, spawnFn as unknown as never, true, '2026-01-01');
+    probe.emit('exit', 2);
+    killer.emit('exit', 0);
+    await expect(pending).resolves.toBe(true);
+    expect(spawnFn).toHaveBeenCalledTimes(2);
+    poll.mockRestore();
+  });
   it('is a no-op when the child is already killed', async () => {
     const { terminateChild } = await import('../../src/server/provider/cli/codex-transport.js');
     const child = new EventEmitter() as unknown as ChildProcessWithoutNullStreams;
