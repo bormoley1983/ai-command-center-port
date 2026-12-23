@@ -354,3 +354,24 @@ describe('attempt-7 terminateChild platform paths', () => {
     transport.close();
   });
 });
+
+describe('attempt-8 onFrameLoss signalling', () => {
+  it('invokes onFrameLoss exactly once for an oversized line', () => {
+    const child = new EventEmitter() as unknown as ChildProcessWithoutNullStreams;
+    const stdout = new EventEmitter();
+    (child as unknown as { stdout: unknown }).stdout = stdout;
+    (child as unknown as { stdin: unknown }).stdin = { write: (): void => undefined };
+    (child as unknown as { killed: boolean }).killed = false;
+    (child as unknown as { kill: () => void }).kill = (): void => undefined;
+    const onFrameLoss = vi.fn();
+    const transport = spawnStdioTransport(
+      '/fake/codex',
+      vi.fn(() => child) as unknown as never,
+      16,
+      { onFrameLoss },
+    );
+    stdout.emit('data', Buffer.from('x'.repeat(64) + '\n{"ok":true}\n'));
+    expect(onFrameLoss).toHaveBeenCalledTimes(1);
+    transport.close();
+  });
+});
