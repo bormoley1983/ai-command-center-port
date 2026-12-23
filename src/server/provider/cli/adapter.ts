@@ -53,6 +53,8 @@ export interface CliProbeResult {
     | 'ready-read-only';
   key: import('./capability.js').CliCapabilityKey;
   detail: string;
+  /** Effective config explicitly reports features.shell_tool false. */
+  shellToolDisabled?: boolean;
 }
 
 export interface CliApprovalRequest {

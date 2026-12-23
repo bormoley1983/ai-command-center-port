@@ -132,7 +132,10 @@ export function elicitationCodeIsReadOnly(params: Record<string, unknown> | unde
     (typeof args?.['code'] === 'string' ? args['code'] : undefined) ??
     (typeof params?.['code'] === 'string' ? params['code'] : undefined);
   if (code === undefined) {
-    return true;
+    // No carried code means the JavaScript to be executed
+    // cannot be inspected before execution; an unverifiable
+    // runtime authority stays unavailable.
+    return false;
   }
   return !/(writeFile|appendFile|unlink|rmSync|rename|mkdir|createWriteStream|child_process|execSync|spawn\(|http\.|fetch\(|https:\/)/.test(
     code,
@@ -450,12 +453,13 @@ export class CodexCliProviderAdapter implements CliProviderAdapter {
   /**
    * Verify, on the live session, that host requirements permit
    * read-only and that effective configuration does not force a
-   * permissive sandbox. Returns an actionable problem, if any.
-   * Called by probe() and again immediately before any turn.
+   * permissive sandbox. Returns an actionable problem, if any,
+   * plus whether the effective config explicitly disables the
+   * shell tool. Called by probe() and again before any turn.
    */
   private async verifyEffectiveAccess(
     request: (method: string, params?: Record<string, unknown>) => Promise<unknown>,
-  ): Promise<string | undefined> {
+  ): Promise<{ problem?: string; shellToolDisabled: boolean }> {
     const requirements = (await request('configRequirements/read', {})) as
       | {
           requirements?: {
@@ -468,13 +472,19 @@ export class CodexCliProviderAdapter implements CliProviderAdapter {
       requirements?.requirements?.allowedSandboxModes &&
       !requirements.requirements.allowedSandboxModes.includes('read-only')
     ) {
-      return 'Host requirements do not allow the read-only sandbox mode';
+      return {
+        problem: 'Host requirements do not allow the read-only sandbox mode',
+        shellToolDisabled: false,
+      };
     }
     if (
       requirements?.requirements?.allowedApprovalPolicies &&
       !requirements.requirements.allowedApprovalPolicies.includes('on-request')
     ) {
-      return 'Host requirements do not allow on-request approval; read-only role unavailable';
+      return {
+        problem: 'Host requirements do not allow on-request approval; read-only role unavailable',
+        shellToolDisabled: false,
+      };
     }
     // Tool scope: any effective MCP server configuration would
     // expose out-of-scope tools; verified via the effective
@@ -486,6 +496,7 @@ export class CodexCliProviderAdapter implements CliProviderAdapter {
             sandbox_mode?: string;
             approval_policy?: string | null;
             mcp_servers?: Record<string, unknown>;
+            features?: { shell_tool?: boolean | null } | null;
           };
         }
       | undefined;
@@ -497,17 +508,22 @@ export class CodexCliProviderAdapter implements CliProviderAdapter {
     if (mcpServers) {
       const disallowed = Object.keys(mcpServers).filter((name) => name !== 'node_repl');
       if (disallowed.length > 0) {
-        return `Effective configuration includes disallowed MCP servers: ${disallowed.join(', ')}`;
+        return {
+          problem: `Effective configuration includes disallowed MCP servers: ${disallowed.join(', ')}`,
+          shellToolDisabled: false,
+        };
       }
       if ('node_repl' in mcpServers && !this.options.allowNodeRepl) {
-        return (
-          'Effective configuration includes the node_repl MCP server but the host has not opted in ' +
-          '(allowNodeRepl); the read-only role cannot be confirmed'
-        );
+        return {
+          problem:
+            'Effective configuration includes the node_repl MCP server but the host has not opted in ' +
+            '(allowNodeRepl); the read-only role cannot be confirmed',
+          shellToolDisabled: false,
+        };
       }
       const replIdentity = verifyNodeReplIdentity(mcpServers['node_repl'], this.options.binaryPath);
       if (replIdentity) {
-        return replIdentity;
+        return { problem: replIdentity, shellToolDisabled: false };
       }
     }
     // An effective approval_policy of 'never' would execute
@@ -515,13 +531,21 @@ export class CodexCliProviderAdapter implements CliProviderAdapter {
     // denial discipline; fail closed. (The role always requests
     // approvalPolicy 'on-request' per thread/turn.)
     if (configResult?.config?.approval_policy === 'never') {
-      return "Effective Codex configuration sets approval_policy 'never'; read-only role cannot be confirmed";
+      return {
+        problem:
+          "Effective Codex configuration sets approval_policy 'never'; read-only role cannot be confirmed",
+        shellToolDisabled: false,
+      };
     }
     const effective = configResult?.config?.sandbox_mode ?? configResult?.config?.sandbox;
     if (typeof effective !== 'string' || effective.length === 0) {
       // Missing/empty config is not evidence: the effective
       // sandbox cannot be confirmed, so fail closed.
-      return 'Codex config/read did not report an effective sandbox mode; read-only role cannot be confirmed';
+      return {
+        problem:
+          'Codex config/read did not report an effective sandbox mode; read-only role cannot be confirmed',
+        shellToolDisabled: false,
+      };
     }
     // Positive evidence: the reported mode must be a known mode.
     // danger-full-access and unrecognized modes fail closed; a
@@ -529,9 +553,24 @@ export class CodexCliProviderAdapter implements CliProviderAdapter {
     // read-only policy on every thread/turn. 0.179.0 reports the
     // effective mode as `sandbox_mode`.
     if (!['read-only', 'workspace-write'].includes(effective)) {
-      return `Effective Codex configuration reports sandbox mode '${effective}'; read-only role cannot be confirmed`;
+      return {
+        problem: `Effective Codex configuration reports sandbox mode '${effective}'; read-only role cannot be confirmed`,
+        shellToolDisabled: false,
+      };
     }
-    return undefined;
+    // Effective shell-tool state: when the server reports it,
+    // it must be explicitly disabled; a reported enabled shell
+    // tool fails closed. Absence of the field is reported as
+    // not-confirmed so callers can require evidence.
+    const shellTool = configResult?.config?.features?.shell_tool;
+    if (shellTool === true) {
+      return {
+        problem:
+          'Effective Codex configuration enables the shell tool; read-only role cannot be confirmed',
+        shellToolDisabled: false,
+      };
+    }
+    return { shellToolDisabled: shellTool === false };
   }
 
   async probe(): Promise<CliProbeResult> {
@@ -570,9 +609,9 @@ export class CodexCliProviderAdapter implements CliProviderAdapter {
           detail: `Codex version ${version} is not the pinned ${pinned}; update the pin and re-review before enabling`,
         };
       }
-      const accessProblem = await this.verifyEffectiveAccess(request);
-      if (accessProblem) {
-        return { state: 'incompatible-version', key: this.key(version), detail: accessProblem };
+      const access = await this.verifyEffectiveAccess(request);
+      if (access.problem) {
+        return { state: 'incompatible-version', key: this.key(version), detail: access.problem };
       }
       const accountResult = (await request('account/read', { refreshToken: false })) as
         { account?: unknown | null; requiresOpenaiAuth?: boolean } | undefined;
@@ -590,6 +629,7 @@ export class CodexCliProviderAdapter implements CliProviderAdapter {
         state: 'ready-read-only',
         key: this.key(version),
         detail: `Codex ${version} app-server ready with read-only access controls`,
+        shellToolDisabled: access.shellToolDisabled,
       };
     } catch (err) {
       const message = redactSecrets(err instanceof Error ? err.message : String(err));
@@ -745,11 +785,11 @@ export class CodexCliProviderAdapter implements CliProviderAdapter {
       if (reportedVersion !== pinned) {
         throw new Error(`Codex version ${reportedVersion} is not the pinned ${pinned}`);
       }
-      const accessProblem = await this.verifyEffectiveAccess((method, params) =>
+      const access = await this.verifyEffectiveAccess((method, params) =>
         this.rpc(internal, method, params),
       );
-      if (accessProblem) {
-        throw new Error(accessProblem);
+      if (access.problem) {
+        throw new Error(access.problem);
       }
       const accountResult = (await this.rpc(internal, 'account/read', { refreshToken: false })) as
         { account?: unknown | null } | undefined;

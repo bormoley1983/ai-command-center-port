@@ -2730,7 +2730,7 @@ describe('elicitationCodeIsReadOnly', () => {
     expect(
       elicitationCodeIsReadOnly({ arguments: { code: "await fetch('https://example')" } }),
     ).toBe(false);
-    expect(elicitationCodeIsReadOnly({})).toBe(true);
+    expect(elicitationCodeIsReadOnly({})).toBe(false);
   });
 });
 
@@ -2901,6 +2901,7 @@ describe('attempt-11 elicitation and snapshot branches', () => {
         threadId: 'thread-1',
         turnId: 'turn-1',
         serverName: 'node_repl',
+        arguments: { code: "readFileSync('SMOKE-READ.txt')" },
         _meta: { codex_approval_kind: 'mcp_tool_call', tool_name: 'js' },
       },
     });

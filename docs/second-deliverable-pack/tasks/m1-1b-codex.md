@@ -124,3 +124,21 @@
   message) while producing no `commandExecution` item and no
   shell approval record, isolating shell unavailability from
   the write fixture.
+
+## Attempt 17 — remediation of review c1e0332aaa0142f5a416f7352603f36c
+
+- node_repl elicitations now require carried, denylist-clean JS before
+  execution: absent code is denied (unverifiable authority stays
+  unavailable). The installed-auth smoke still completes its approved
+  read, confirming code is carried and clean on the pinned wire.
+- The Windows CreationDate preflight no longer signals the PID when no
+  root identity is found (exit 2): only an ESRCH poll confirms the tree
+  already stopped. A late probe after the 3s deadline cannot act
+  (done-guard, deadline timer cleared on exit).
+- Effective-policy evidence for the shell gate: probe() and start()
+  verify the live `config/read` reports `features.shell_tool` explicitly
+  `false` (reported `true` fails closed); probe results expose
+  `shellToolDisabled`, asserted by the installed-auth smoke.
+- Verification: lint, typecheck clean; focused suites 164 passed;
+  installed-auth Windows smoke passed; full coverage run: 3157 passed,
+  10 skipped, all files 97.35% lines / 93.74% branches.

@@ -83,6 +83,10 @@ describeSmoke('Codex Windows smoke (installed auth)', () => {
       const probe = await adapter.probe();
       expect(probe.state).toBe('ready-read-only');
       expect(probe.key.binaryVersion).toBe(PINNED_CODEX_VERSION);
+      // Effective-policy evidence: the live config/read must
+      // report features.shell_tool explicitly disabled, not
+      // merely the absence of shell activity in the turn.
+      expect(probe.shellToolDisabled).toBe(true);
       const request: CliStartRequest = {
         invocationId: 'inv-smoke-1',
         sessionId: 'sess-smoke-1',

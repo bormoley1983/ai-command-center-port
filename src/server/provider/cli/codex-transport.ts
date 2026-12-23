@@ -249,20 +249,39 @@ export function terminateChild(
           });
           probe.on('error', () => finish(false));
           // Do not let a hung CIM probe wedge cancellation.
-          setTimeout(() => {
+          const probeDeadline = setTimeout(() => {
             if (!done) {
               finish(false);
             }
-          }, 3000).unref();
+          }, 3000);
+          probeDeadline.unref();
           probe.on('exit', (code: number | null) => {
+            // A late probe after the deadline must not act.
+            if (done) {
+              return;
+            }
+            clearTimeout(probeDeadline);
             if (code === 0 && out.trim() === expectedRootCreationDate) {
               doKill();
             } else if (code === 2) {
-              // Root already gone: nothing to bind, and the
-              // poll after taskkill confirms ESRCH. Proceeding
-              // avoids recording uncertain for a tree that
-              // stopped normally.
-              doKill();
+              // No root identity found: never issue a PID
+              // signal. Only an ESRCH poll proves the tree
+              // already stopped normally.
+              const verifyGone = (): void => {
+                try {
+                  process.kill(child.pid as number, 0);
+                  if (!done) {
+                    setTimeout(verifyGone, 50).unref();
+                  }
+                } catch (err) {
+                  if ((err as NodeJS.ErrnoException).code === 'ESRCH') {
+                    finish(true);
+                  } else if (!done) {
+                    setTimeout(verifyGone, 50).unref();
+                  }
+                }
+              };
+              verifyGone();
             } else {
               finish(false);
             }
