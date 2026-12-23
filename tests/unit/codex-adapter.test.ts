@@ -2450,7 +2450,7 @@ describe('attempt-8 reconcile probe error paths', () => {
   }> => {
     const dir = mkdtempSync(join(tmpdir(), 'cli-codex-reconprobe-'));
     const transport = new ScriptedCodexTransport();
-    Object.defineProperty(transport, 'pid', { value: 999_999, configurable: true });
+    Object.defineProperty(transport, 'pid', { value: 0, configurable: true });
     const adapter = new CodexCliProviderAdapter({
       binaryPath: join(dir, 'codex'),
       workspaceRoot: dir,
@@ -2700,7 +2700,7 @@ describe('attempt-11 default tree snapshot fails closed', () => {
   it('cancel marks uncertain when the default snapshot cannot verify the tree', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'cli-codex-defsnapshot-'));
     const transport = new ScriptedCodexTransport();
-    Object.defineProperty(transport, 'pid', { value: 999_999, configurable: true });
+    Object.defineProperty(transport, 'pid', { value: 0, configurable: true });
     const adapter = new CodexCliProviderAdapter({
       binaryPath: join(dir, 'codex'),
       workspaceRoot: dir,
@@ -2836,7 +2836,12 @@ describe('attempt-11 elicitation and snapshot branches', () => {
       jsonrpc: '2.0',
       id: 91,
       method: 'mcpServer/elicitation/request',
-      params: { threadId: 'thread-1', turnId: 'turn-1', serverName: 'node_repl' },
+      params: {
+        threadId: 'thread-1',
+        turnId: 'turn-1',
+        serverName: 'node_repl',
+        _meta: { codex_approval_kind: 'mcp_tool_call', tool_name: 'js' },
+      },
     });
     expect(transport.sent.find((m) => m.id === 91)).toMatchObject({
       result: { action: 'accept', content: {} },
@@ -2929,7 +2934,11 @@ describe('attempt-11 remaining probe and command branches', () => {
       config: {
         sandbox_mode: 'read-only',
         approval_policy: 'never',
-        mcp_servers: { node_repl: {} },
+        mcp_servers: {
+          node_repl: {
+            command: 'C:\\Users\\x\\AppData\\Local\\Programs\\OpenAI\\Codex\\node_repl.exe',
+          },
+        },
       },
     });
     const result = await pending;
@@ -3031,4 +3040,54 @@ describe('ensureManagedConfig keeps an existing config', () => {
     },
     30_000,
   );
+});
+
+describe('buildTreeSnapshotScript (real Windows PowerShell)', () => {
+  it('walks the tree from the current process and includes the root', async () => {
+    const { buildTreeSnapshotScript, parseTreeSnapshotPids } =
+      await import('../../src/server/provider/cli/codex.js');
+    const { execFile } = await import('node:child_process');
+    const out = await new Promise<string>((resolvePromise, rejectPromise) => {
+      execFile(
+        'powershell.exe',
+        ['-NoProfile', '-NonInteractive', '-Command', buildTreeSnapshotScript(process.pid)],
+        (err, stdout) => (err ? rejectPromise(err) : resolvePromise(stdout)),
+      );
+    });
+    const pids = parseTreeSnapshotPids(out, process.pid);
+    expect(pids).not.toBeNull();
+    expect(pids).toContain(process.pid);
+    expect(pids?.every((n) => Number.isInteger(n) && n > 0)).toBe(true);
+  }, 30_000);
+});
+
+describe('attempt-12 node_repl identity and elicitation gating', () => {
+  it('verifies the bundled node_repl command only', async () => {
+    const { verifyNodeReplIdentity } = await import('../../src/server/provider/cli/codex.js');
+    expect(verifyNodeReplIdentity(undefined)).toBeNull();
+    expect(
+      verifyNodeReplIdentity({
+        command:
+          'C:\\\\Users\\\\x\\\\AppData\\\\Local\\\\Programs\\\\OpenAI\\\\Codex\\\\bin\\\\node_repl.exe',
+      }),
+    ).toBeNull();
+    expect(
+      verifyNodeReplIdentity({ command: 'C:\\\\Users\\\\x\\\\tools\\\\node_repl.exe' }),
+    ).toMatch(/outside the OpenAI\.Codex/);
+    expect(verifyNodeReplIdentity({ command: 'python' })).toMatch(/not the bundled/);
+    expect(verifyNodeReplIdentity({})).toMatch(/does not declare a command/);
+  });
+
+  it('rejects elicitations without node_repl tool-call metadata', async () => {
+    const transport = new ScriptedCodexTransport();
+    const adapter = makeAdapter(transport, true);
+    await driveToRunning(adapter, transport, startRequest());
+    transport.deliver({
+      jsonrpc: '2.0',
+      id: 92,
+      method: 'mcpServer/elicitation/request',
+      params: { threadId: 'thread-1', turnId: 'turn-1', serverName: 'node_repl' },
+    });
+    expect(transport.sent.find((m) => m.id === 92)).toMatchObject({ error: { code: -32601 } });
+  });
 });

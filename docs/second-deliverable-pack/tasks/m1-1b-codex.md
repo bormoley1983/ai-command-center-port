@@ -33,3 +33,18 @@
 - **Remediation (attempt-11, review 2c45b3bf):** read-boundary enforcement is adapter-side because the wire carries no read-root field — `item/completed` frames naming an absolute path outside every granted `allowedReads` root make the turn ambiguous instead of completed; the MCP gate now allowlists only the host-trusted `node_repl` runtime and accepts its `mcpServer/elicitation/request` tool-call prompts (all other servers denied), with `CODEX_CLI_PATH` passed through the transport env for managed execution. Windows descendant snapshots use a PowerShell CIM parent walk (`tasklist /T` is rejected on this host) and fail closed — an unverifiable snapshot or unpersistable snapshot marks the cancel uncertain; `finish()` also persists tree evidence on uncertain rows, and `reconcileUncertain` requires recorded descendant evidence. The Windows smoke provisions a purpose-built home (auth credential plus only the `mcp_servers.node_repl*` sections, including its `CODEX_CLI_PATH` env), proves a real read of fixture data absent from the prompt, binds the write denial to an observed `fileChange` item, and removes the credential-bearing home in `finally`.
 - **Fixtures:** sanitized scripted-frame suites in `tests/unit/codex-frames.test.ts`, `tests/unit/codex-transport.test.ts`, `tests/unit/codex-adapter.test.ts` (interleaved deltas, duplicate request IDs, malformed/unknown frames, terminal failure, interruption) and the shared M1-1a contract suite in `tests/unit/codex-contract-suite.test.ts`. The Windows smoke (`tests/integration/codex-windows-smoke.test.ts`) is skipped unless `CODEX_SMOKE_BINARY` points at a trusted, authenticated installation.
 - **Unsupported modes:** write-capable profiles, shell-capable sandboxes, dynamic tools, elicitation/user-input prompts, unpinned app-server versions, and resume of terminal/ambiguous/superseded turns are unsupported and fail closed. The role enables only after a `ready-read-only` probe.
+
+## Attempt-12 remediation (review 91219eee, HEAD 49c089b)
+
+- Windows process-tree snapshot rebuilt as a queue-based PowerShell CIM walk
+  (`buildTreeSnapshotScript`); CIM errors now fail the process instead of
+  being suppressed, and the script is verified against real PowerShell in a
+  unit test. Snapshot evidence remains fail-closed (null/unpersistable →
+  uncertain; reconcile requires recorded descendants).
+- Tool authority: effective-access now verifies the node_repl server is the
+  bundled OpenAI.Codex `node_repl.exe` (path-checked) and elicitations are
+  accepted only for bare `mcp_tool_call` `js` prompts with no form input.
+  Post-completion allowedReads path scan retained as a second layer.
+- Windows smoke now correlates the native `fileChange` item (status
+  `declined`, not completed) with the recorded write denial by native id,
+  and asserts no commandExecution / shell approval.
