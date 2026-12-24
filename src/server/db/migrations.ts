@@ -32,6 +32,14 @@ export interface Migration {
    * covers `sql` only and is unchanged by `up`.
    */
   up?: (app: AppDatabase) => void;
+  /**
+   * SQL of known predecessor revisions of this migration whose
+   * checksums are accepted as a verified superset evolution: a
+   * database recorded with one of these checksums is re-recorded
+   * at the current checksum and skipped, not treated as drift.
+   * Unrelated checksum drift still throws.
+   */
+  predecessorSql?: readonly (readonly string[])[];
 }
 
 export interface MigrationRecord {
@@ -216,7 +224,13 @@ export function runMigrations(app: AppDatabase, migrations: readonly Migration[]
 
     if (existing) {
       if (existing.checksum !== checksum) {
-        throw checksumMismatchError(migration, existing.checksum, checksum);
+        const predecessors = (migration.predecessorSql ?? []).map((sql) =>
+          createHash('sha256').update(sql.join('\n;\n')).digest('hex'));
+        if (!predecessors.includes(existing.checksum)) {
+          throw checksumMismatchError(migration, existing.checksum, checksum);
+        }
+        // Known superset evolution: re-record at the current checksum.
+        app.statement('UPDATE schema_migrations SET checksum = ? WHERE version = ?').run(checksum, migration.version);
       }
       result.skipped += 1;
       continue;

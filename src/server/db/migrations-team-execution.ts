@@ -8,6 +8,62 @@
  */
 import type { Migration } from './migrations.js';
 
+/**
+ * The original attempt-2 v47 SQL, preserved verbatim so databases
+ * that applied it are recognised as a known predecessor evolution
+ * (see `predecessorSql` below) instead of checksum drift.
+ */
+export const teamExecutionMigrationV47OriginalSql: readonly string[] = [
+  `CREATE TABLE team_attempts (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      project_id INTEGER NOT NULL,
+      revision INTEGER NOT NULL,
+      graph_digest TEXT NOT NULL,
+      approval_id TEXT NOT NULL,
+      approval_revision INTEGER NOT NULL,
+      authority TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'active',
+      generation INTEGER NOT NULL DEFAULT 1,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    )`,
+  `CREATE UNIQUE INDEX idx_team_attempts_digest
+      ON team_attempts (project_id, revision, graph_digest)`,
+  `CREATE TABLE team_children (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      team_id INTEGER NOT NULL REFERENCES team_attempts(id),
+      task_id TEXT NOT NULL,
+      role TEXT NOT NULL,
+      state TEXT NOT NULL DEFAULT 'queued',
+      checkpoint_revision TEXT,
+      operation_id TEXT,
+      launch_claimed_at TEXT,
+      candidate_id TEXT,
+      updated_at TEXT NOT NULL,
+      UNIQUE (team_id, task_id)
+    )`,
+  `CREATE INDEX idx_team_children_team ON team_children (team_id, state)`,
+  `CREATE TABLE team_project_holds (
+      project_id INTEGER PRIMARY KEY,
+      team_id INTEGER NOT NULL REFERENCES team_attempts(id),
+      state TEXT NOT NULL DEFAULT 'held',
+      acquired_at TEXT NOT NULL,
+      released_at TEXT
+    )`,
+  `CREATE TABLE team_path_claims (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      team_id INTEGER NOT NULL REFERENCES team_attempts(id),
+      child_id INTEGER NOT NULL REFERENCES team_children(id),
+      canonical_path TEXT NOT NULL,
+      kind TEXT NOT NULL,
+      state TEXT NOT NULL DEFAULT 'held',
+      acquired_at TEXT NOT NULL,
+      released_at TEXT
+    )`,
+  `CREATE INDEX idx_team_path_claims_team ON team_path_claims (team_id, state)`,
+  `UPDATE app_meta SET value = '47' WHERE key = 'schema_version'`,
+];
+
 export const teamExecutionMigration: Migration = {
   version: 47,
   name: 'team_execution',
@@ -63,6 +119,7 @@ export const teamExecutionMigration: Migration = {
     `CREATE INDEX IF NOT EXISTS idx_team_path_claims_team ON team_path_claims (team_id, state)`,
     `UPDATE app_meta SET value = '47' WHERE key = 'schema_version'`,
   ],
+  predecessorSql: [teamExecutionMigrationV47OriginalSql],
 };
 
 /**
@@ -82,11 +139,12 @@ export const teamExecutionRepairMigration: Migration = {
 
 /**
  * Forward upgrade for development databases whose team_attempts
- * table predates the bound approved scopes (attempt-1 v38 and
- * attempt-2 v47). Adds `granted_operations`/`granted_paths` only
- * when absent. Attempts recorded before the columns existed have
- * no bound approval scope, so they are safely cancelled rather
- * than trusted. Current databases are a no-op.
+ * table predates the current binding schema: attempt-1 v38 lacks
+ * approval_revision/authority/granted_*, attempt-2 v47 lacks
+ * granted_*. Adds every missing column (with inert defaults) and
+ * cancels pre-existing attempts — they carry no bound approval
+ * scope, so they are never trusted after an upgrade. Current
+ * databases are a no-op.
  */
 export const teamExecutionUpgradeMigration: Migration = {
   version: 49,
@@ -94,13 +152,18 @@ export const teamExecutionUpgradeMigration: Migration = {
   sql: [`UPDATE app_meta SET value = '49' WHERE key = 'schema_version'`],
   up: (app) => {
     const columns = app.statement<{ name: string }>('PRAGMA table_info(team_attempts)').all().map((r) => r.name);
-    if (columns.includes('granted_operations') && columns.includes('granted_paths')) return;
-    if (!columns.includes('granted_operations')) {
-      app.db.exec("ALTER TABLE team_attempts ADD COLUMN granted_operations TEXT NOT NULL DEFAULT '[]'");
+    const additions: Array<[string, string]> = [
+      ['approval_revision', "ALTER TABLE team_attempts ADD COLUMN approval_revision INTEGER NOT NULL DEFAULT 0"],
+      ['authority', "ALTER TABLE team_attempts ADD COLUMN authority TEXT NOT NULL DEFAULT 'unknown'"],
+      ['granted_operations', "ALTER TABLE team_attempts ADD COLUMN granted_operations TEXT NOT NULL DEFAULT '[]'"],
+      ['granted_paths', "ALTER TABLE team_attempts ADD COLUMN granted_paths TEXT NOT NULL DEFAULT '[]'"],
+    ];
+    let upgraded = false;
+    for (const [name, sql] of additions) {
+      if (!columns.includes(name)) { app.db.exec(sql); upgraded = true; }
     }
-    if (!columns.includes('granted_paths')) {
-      app.db.exec("ALTER TABLE team_attempts ADD COLUMN granted_paths TEXT NOT NULL DEFAULT '[]'");
+    if (upgraded) {
+      app.db.exec("UPDATE team_attempts SET status = 'cancelled' WHERE status = 'active'");
     }
-    app.db.exec("UPDATE team_attempts SET status = 'cancelled' WHERE status = 'active'");
   },
 };

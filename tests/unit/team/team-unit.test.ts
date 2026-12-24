@@ -7,7 +7,7 @@ import { checkApproval, graphDigest, pathOverlaps, validatePlan, type PlanRevisi
 import { acquireReservation } from '../../../src/server/workspace/reservations.js';
 import { acquireTeamHold, cancelTeam, createTeamAttempt, getTeamAttempt, listChildren, releaseChildClaims, releaseTeamHold, setChildState } from '../../../src/server/team/store.js';
 import { schedulerTick, type SchedulerDeps } from '../../../src/server/team/scheduler.js';
-import { teamExecutionMigration } from '../../../src/server/db/migrations-team-execution.js';
+import { teamExecutionMigration, teamExecutionMigrationV47OriginalSql } from '../../../src/server/db/migrations-team-execution.js';
 import { vi } from 'vitest';
 
 const stateOf = (teamId: number, taskId: string) => listChildren(appRef, teamId).find((c) => c.taskId === taskId)!;
@@ -300,22 +300,92 @@ describe('attempt-4 regressions', () => {
     expect(app.statement("SELECT * FROM team_project_holds WHERE state = 'held'").all()).toHaveLength(0);
   });
 
-  it('v49 forward-upgrades a pre-grant team_attempts schema and cancels unbound attempts', () => {
+const teamExecutionV38Sql: readonly string[] = [
+  `CREATE TABLE team_attempts (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      project_id INTEGER NOT NULL,
+      revision INTEGER NOT NULL,
+      graph_digest TEXT NOT NULL,
+      approval_id TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'active',
+      generation INTEGER NOT NULL DEFAULT 1,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    )`,
+  `CREATE UNIQUE INDEX idx_team_attempts_digest
+      ON team_attempts (project_id, revision, graph_digest)`,
+  `CREATE TABLE team_children (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      team_id INTEGER NOT NULL REFERENCES team_attempts(id),
+      task_id TEXT NOT NULL,
+      role TEXT NOT NULL,
+      state TEXT NOT NULL DEFAULT 'queued',
+      checkpoint_revision TEXT,
+      operation_id TEXT,
+      launch_claimed_at TEXT,
+      candidate_id TEXT,
+      updated_at TEXT NOT NULL,
+      UNIQUE (team_id, task_id)
+    )`,
+  `CREATE INDEX idx_team_children_team ON team_children (team_id, state)`,
+  `CREATE TABLE team_project_holds (
+      project_id INTEGER PRIMARY KEY,
+      team_id INTEGER NOT NULL REFERENCES team_attempts(id),
+      state TEXT NOT NULL DEFAULT 'held',
+      acquired_at TEXT NOT NULL,
+      released_at TEXT
+    )`,
+  `CREATE TABLE team_path_claims (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      team_id INTEGER NOT NULL REFERENCES team_attempts(id),
+      child_id INTEGER NOT NULL REFERENCES team_children(id),
+      canonical_path TEXT NOT NULL,
+      kind TEXT NOT NULL,
+      state TEXT NOT NULL DEFAULT 'held',
+      acquired_at TEXT NOT NULL,
+      released_at TEXT
+    )`,
+  `CREATE INDEX idx_team_path_claims_team ON team_path_claims (team_id, state)`,
+  `UPDATE app_meta SET value = '38' WHERE key = 'schema_version'`
+];
+
+  it('v49 forward-upgrades the actual v38 schema and a fresh attempt then works', () => {
     const db = openDatabase({ path: ':memory:' });
-    runMigrations(db, allMigrations.slice(0, -1)); // through v48, before v49
-    // Simulate the attempt-1/attempt-2 shape: drop the granted columns
-    // by recreating the table without them, then record an attempt.
-    db.db.exec('ALTER TABLE team_attempts RENAME TO team_attempts_newcols');
-    db.db.exec(`CREATE TABLE team_attempts (
-      id INTEGER PRIMARY KEY AUTOINCREMENT, project_id INTEGER NOT NULL, revision INTEGER NOT NULL,
-      graph_digest TEXT NOT NULL, approval_id TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'active',
-      generation INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)`);
-    db.db.exec("INSERT INTO team_attempts (project_id, revision, graph_digest, approval_id, created_at, updated_at) VALUES (1, 1, 'd', 'x', 't', 't')");
+    runMigrations(db, allMigrations.filter((m) => m.version < 38));
+    runMigrations(db, [{ version: 38, name: 'team_execution', sql: teamExecutionV38Sql }]);
+    db.statement("INSERT INTO projects (id, alias, root_path, git_detected, registered_at) VALUES (1, 'proj', '/proj', 0, '2026-06-01T12:00:00.000Z')").run();
+    db.statement("INSERT INTO team_attempts (project_id, revision, graph_digest, approval_id, created_at, updated_at) VALUES (1, 1, 'd', 'x', 't', 't')").run();
     runMigrations(db, allMigrations);
-    const row = db.statement("SELECT granted_operations, granted_paths, status FROM team_attempts WHERE id = 1").get();
-    expect(row).toEqual({ granted_operations: '[]', granted_paths: '[]', status: 'cancelled' });
+    runMigrations(db, allMigrations); // second run: idempotent
+    expect(db.statement("SELECT status FROM team_attempts WHERE id = 1").get()).toEqual({ status: 'cancelled' });
+    const p = plan([task({ id: 'a' })]);
+    const team = createTeamAttempt(db, p, { approvalId: 'y', revision: 1, graphDigest: graphDigest(p), authority: 'user', grantedOperations: ['file.write'], grantedPaths: ['src'] }, ROOT);
+    expect(getTeamAttempt(db, team.id)!.grantedOperations).toEqual(['file.write']);
     expect(db.statement("SELECT value FROM app_meta WHERE key = 'schema_version'").get()).toEqual({ value: '49' });
-    runMigrations(db, allMigrations); // idempotent
     db.close();
   });
+
+  it('accepts the original v47 ledger as a known predecessor and upgrades it', () => {
+    const db = openDatabase({ path: ':memory:' });
+    runMigrations(db, allMigrations.filter((m) => m.version < 47));
+    runMigrations(db, [{ version: 47, name: 'team_execution', sql: teamExecutionMigrationV47OriginalSql }]);
+    db.statement("INSERT INTO projects (id, alias, root_path, git_detected, registered_at) VALUES (1, 'proj', '/proj', 0, '2026-06-01T12:00:00.000Z')").run();
+    db.statement("INSERT INTO team_attempts (project_id, revision, graph_digest, approval_id, approval_revision, authority, created_at, updated_at) VALUES (1, 1, 'd', 'x', 1, 'user', 't', 't')").run();
+    runMigrations(db, allMigrations);
+    runMigrations(db, allMigrations); // second run: idempotent
+    expect(db.statement("SELECT status FROM team_attempts WHERE id = 1").get()).toEqual({ status: 'cancelled' });
+    const p = plan([task({ id: 'a' })]);
+    const team = createTeamAttempt(db, p, { approvalId: 'y', revision: 1, graphDigest: graphDigest(p), authority: 'user', grantedOperations: ['file.write'], grantedPaths: ['src'] }, ROOT);
+    expect(getTeamAttempt(db, team.id)!.approvalRevision).toBe(1);
+    expect(db.statement("SELECT value FROM app_meta WHERE key = 'schema_version'").get()).toEqual({ value: '49' });
+    db.close();
+  });
+
+  it('still rejects unrelated checksum drift for version 47', () => {
+    const db = openDatabase({ path: ':memory:' });
+    runMigrations(db, [{ version: 47, name: 'team_execution', sql: ['CREATE TABLE bogus (id INTEGER)'] }]);
+    expect(() => runMigrations(db, allMigrations)).toThrow(/checksum mismatch/i);
+    db.close();
+  });
+
 });
