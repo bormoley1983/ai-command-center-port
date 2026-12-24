@@ -7,7 +7,7 @@ import { checkApproval, graphDigest, pathOverlaps, validatePlan, type PlanRevisi
 import { acquireReservation } from '../../../src/server/workspace/reservations.js';
 import { acquireTeamHold, cancelTeam, createTeamAttempt, getTeamAttempt, listChildren, releaseChildClaims, releaseTeamHold, setChildState } from '../../../src/server/team/store.js';
 import { schedulerTick, type SchedulerDeps } from '../../../src/server/team/scheduler.js';
-import { teamExecutionMigration, teamExecutionMigrationV47OriginalSql } from '../../../src/server/db/migrations-team-execution.js';
+import { teamExecutionMigration, teamExecutionMigrationV47OriginalSql, teamExecutionUpgrade2Migration } from '../../../src/server/db/migrations-team-execution.js';
 import { vi } from 'vitest';
 
 const stateOf = (teamId: number, taskId: string) => listChildren(appRef, teamId).find((c) => c.taskId === taskId)!;
@@ -235,7 +235,7 @@ describe('attempt-3 regressions', () => {
     for (const sql of teamExecutionMigration.sql) db.statement(sql).run();
     expect(db.statement("SELECT value FROM app_meta WHERE key = 'schema_version'").get()).toEqual({ value: '47' });
     runMigrations(db, allMigrations);
-    expect(db.statement("SELECT value FROM app_meta WHERE key = 'schema_version'").get()).toEqual({ value: '50' });
+    expect(db.statement("SELECT value FROM app_meta WHERE key = 'schema_version'").get()).toEqual({ value: '51' });
     db.close();
   });
 });
@@ -371,7 +371,7 @@ const teamExecutionV38Sql: readonly string[] = [
     const p = plan([task({ id: 'a' })]);
     const team = createTeamAttempt(db, p, { approvalId: 'y', revision: 1, graphDigest: graphDigest(p), authority: 'user', grantedOperations: ['file.write'], grantedPaths: ['src'] }, ROOT);
     expect(getTeamAttempt(db, team.id)!.grantedOperations).toEqual(['file.write']);
-    expect(db.statement("SELECT value FROM app_meta WHERE key = 'schema_version'").get()).toEqual({ value: '50' });
+    expect(db.statement("SELECT value FROM app_meta WHERE key = 'schema_version'").get()).toEqual({ value: '51' });
     db.close();
   });
 
@@ -387,7 +387,7 @@ const teamExecutionV38Sql: readonly string[] = [
     const p = plan([task({ id: 'a' })]);
     const team = createTeamAttempt(db, p, { approvalId: 'y', revision: 1, graphDigest: graphDigest(p), authority: 'user', grantedOperations: ['file.write'], grantedPaths: ['src'] }, ROOT);
     expect(getTeamAttempt(db, team.id)!.approvalRevision).toBe(1);
-    expect(db.statement("SELECT value FROM app_meta WHERE key = 'schema_version'").get()).toEqual({ value: '50' });
+    expect(db.statement("SELECT value FROM app_meta WHERE key = 'schema_version'").get()).toEqual({ value: '51' });
     db.close();
   });
 
@@ -467,7 +467,7 @@ const teamExecutionV38Sql: readonly string[] = [
     expect(db.statement("SELECT * FROM schema_migrations WHERE version = 49").all()).toHaveLength(0);
     runMigrations(db, allMigrations); // retry succeeds
     expect(db.statement("SELECT checksum FROM schema_migrations WHERE version = 47").get()).toEqual(before);
-    expect(db.statement("SELECT value FROM app_meta WHERE key = 'schema_version'").get()).toEqual({ value: '50' });
+    expect(db.statement("SELECT value FROM app_meta WHERE key = 'schema_version'").get()).toEqual({ value: '51' });
     db.close();
   });
 
@@ -476,7 +476,7 @@ const teamExecutionV38Sql: readonly string[] = [
   it.each([
     ['granted_paths', 'granted_operations', '["file.write"]', 'granted_operations'],
     ['granted_operations', 'granted_paths', '["src"]', 'granted_paths'],
-  ] as const)('v49 adds only the missing grant column when %s is already present', (dropColumn, keepColumn, keptValue, keptExpected) => {
+  ] as const)('v49 adds only the missing grant column when %s is absent', (dropColumn, keepColumn, keptValue) => {
     const db = openDatabase({ path: ':memory:' });
     runMigrations(db, allMigrations.filter((m) => m.version <= 48));
     db.db.exec(`ALTER TABLE team_attempts DROP COLUMN ${dropColumn}`);
@@ -486,11 +486,22 @@ const teamExecutionV38Sql: readonly string[] = [
     expect(db.statement(`SELECT ${keepColumn} AS v FROM team_attempts WHERE id = 1`).get()).toEqual({ v: keptValue });
     expect(db.statement(`SELECT ${dropColumn} AS v FROM team_attempts WHERE id = 1`).get()).toEqual({ v: '[]' });
     expect(db.statement("SELECT status FROM team_attempts WHERE id = 1").get()).toEqual({ status: 'cancelled' });
-    runMigrations(db, allMigrations); // v50 + second run preserve bindings
-    runMigrations(db, allMigrations);
+    // Bind a fresh attempt BEFORE the final rerun, so the rerun is
+    // proven to preserve an existing binding (not just a fresh insert).
+    runMigrations(db, allMigrations); // v50 + v51
     const p = plan([task({ id: 'a' })]);
     const team = createTeamAttempt(db, p, { approvalId: 'y', revision: 1, graphDigest: graphDigest(p), authority: 'user', grantedOperations: ['file.write'], grantedPaths: ['src'] }, ROOT);
-    expect(getTeamAttempt(db, team.id)!.grantedPaths).toEqual(['src']);
+    runMigrations(db, allMigrations); // rerun: all versions skipped
+    const reloaded = getTeamAttempt(db, team.id)!;
+    expect(reloaded.status).toBe('active');
+    expect(reloaded.approvalId).toBe('y');
+    expect(reloaded.approvalRevision).toBe(1);
+    expect(reloaded.graphDigest).toBe(graphDigest(p));
+    expect(reloaded.grantedOperations).toEqual(['file.write']);
+    expect(reloaded.grantedPaths).toEqual(['src']);
+    // The original unbound row stays cancelled with its retained value.
+    expect(db.statement("SELECT status FROM team_attempts WHERE id = 1").get()).toEqual({ status: 'cancelled' });
+    expect(db.statement(`SELECT ${keepColumn} AS v FROM team_attempts WHERE id = 1`).get()).toEqual({ v: keptValue });
     db.close();
   });
 
@@ -507,6 +518,33 @@ const teamExecutionV38Sql: readonly string[] = [
     runMigrations(db, allMigrations);
     expect(db.statement("SELECT state FROM team_children WHERE id = 1").get()).toEqual({ state: 'cancelled' });
     expect(db.statement("SELECT * FROM team_project_holds WHERE state = 'held'").all()).toHaveLength(0);
+    db.close();
+  });
+
+  // Review 74dafc96 [1]: attempt-6 databases recorded v50 (SQL-only
+  // checksum), so editing the v50 hook was silently skipped. v51
+  // must cancel ready children of cancelled attempts on upgrade.
+  it('v51 cancels ready children of cancelled attempts on an attempt-6 v50 ledger', () => {
+    const db = openDatabase({ path: ':memory:' });
+    runMigrations(db, allMigrations.filter((m) => m.version <= 49));
+    // Attempt-6 v50: same SQL (same checksum) but the pre-attempt-7
+    // hook, which did not treat ready as idle.
+    const parentV50 = { ...teamExecutionUpgrade2Migration, up: (app: AppDatabase) => { app.db.exec("UPDATE team_attempts SET status = 'cancelled' WHERE status = 'active'"); } };
+    runMigrations(db, [parentV50]);
+    db.statement("INSERT INTO projects (id, alias, root_path, git_detected, registered_at) VALUES (1, 'proj', '/proj', 0, '2026-06-01T12:00:00.000Z')").run();
+    db.statement("INSERT INTO team_attempts (project_id, revision, graph_digest, approval_id, approval_revision, authority, created_at, updated_at) VALUES (1, 1, 'd', 'x', 1, 'user', 't', 't')").run();
+    db.statement("UPDATE team_attempts SET status = 'cancelled' WHERE id = 1").run();
+    db.statement("INSERT INTO team_children (team_id, task_id, role, state, updated_at) VALUES (1, 'a', 'writer', 'ready', 't')").run();
+    db.statement("INSERT INTO team_children (team_id, task_id, role, state, updated_at) VALUES (1, 'b', 'writer', 'running', 't')").run();
+    db.statement("INSERT INTO team_project_holds (project_id, team_id, state, acquired_at) VALUES (1, 1, 'held', 't')").run();
+    db.statement("INSERT INTO team_path_claims (team_id, child_id, canonical_path, kind, state, acquired_at) VALUES (1, 2, '/proj/src/b.ts', 'file', 'held', 't')").run();
+    runMigrations(db, allMigrations); // v50 skipped (already recorded); v51 applies
+    runMigrations(db, allMigrations); // rerun: idempotent
+    expect(db.statement("SELECT state FROM team_children WHERE task_id = 'a'").get()).toEqual({ state: 'cancelled' });
+    expect(db.statement("SELECT state FROM team_children WHERE task_id = 'b'").get()).toEqual({ state: 'running' });
+    // Uncertain ownership: the running sibling's hold is retained.
+    expect(db.statement("SELECT * FROM team_project_holds WHERE state = 'held'").all()).toHaveLength(1);
+    expect(db.statement("SELECT value FROM app_meta WHERE key = 'schema_version'").get()).toEqual({ value: '51' });
     db.close();
   });
 

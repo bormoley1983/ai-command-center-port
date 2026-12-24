@@ -199,3 +199,21 @@ export const teamExecutionUpgrade2Migration: Migration = {
           AND NOT EXISTS (SELECT 1 FROM team_path_claims cl WHERE cl.team_id = team_attempts.id AND cl.state = 'held'))`);
   },
 };
+
+/**
+ * Third forward upgrade (ADR 0003: procedural changes get a new
+ * recorded version — v50's hook was edited in place in attempt 7
+ * to treat `ready` as idle, but its checksum is SQL-only, so
+ * databases already upgraded by attempt 6 skipped the change).
+ * Cancels `ready` children of cancelled attempts only; active
+ * teams and uncertain (starting/running/awaiting_decision/
+ * reconciliation_required) children and their holds are untouched.
+ */
+export const teamExecutionUpgrade3Migration: Migration = {
+  version: 51,
+  name: 'team_execution_upgrade_3',
+  sql: [`UPDATE app_meta SET value = '51' WHERE key = 'schema_version'`],
+  up: (app) => {
+    app.db.exec("UPDATE team_children SET state = 'cancelled' WHERE state = 'ready' AND team_id IN (SELECT id FROM team_attempts WHERE status = 'cancelled')");
+  },
+};
