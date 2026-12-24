@@ -10,7 +10,7 @@ import { withWriteTransaction } from '../db/transaction.js';
 import { resolve } from 'node:path';
 import { pathsOverlap } from '../workspace/identity.js';
 import type { PlanRevision } from './plan.js';
-import { checkGrantScope, graphDigest } from './plan.js';
+import { checkGrantScope, graphDigest, validatePlan } from './plan.js';
 
 export type ChildState =
   | 'queued' | 'waiting_for_dependency' | 'waiting_for_resource' | 'ready'
@@ -67,6 +67,7 @@ function toTeam(row: TeamRow): TeamAttemptRecord {
 export function createTeamAttempt(
   app: AppDatabase, plan: PlanRevision, approval: ApprovalBinding, projectRoot: string,
 ): TeamAttemptRecord {
+  validatePlan(plan, projectRoot);
   const digest = graphDigest(plan);
   if (approval.graphDigest !== digest || approval.revision !== plan.revision) {
     throw new Error('approval binding does not match the plan revision and graph digest');
@@ -161,12 +162,18 @@ export function acquireTeamHold(app: AppDatabase, projectId: number, teamId: num
 /** Owner-checked release: removes the row so the project can be re-held. */
 export function releaseTeamHold(app: AppDatabase, projectId: number, teamId: number): boolean {
   return withWriteTransaction(app, () => {
-    // Never release while the team still holds any claim: ownership
-    // is unresolved and M0 must stay excluded.
+    // Never release while the team still holds any claim, or while
+    // any child is in an unresolved state (starting/running/awaiting
+    // decision/reconciliation_required) — ownership is unresolved
+    // and M0 must stay excluded.
     const heldClaims = app.statement<{ n: number }>(
       "SELECT COUNT(*) AS n FROM team_path_claims WHERE team_id = ? AND state = 'held'",
     ).get(teamId);
     if (heldClaims !== undefined && heldClaims.n > 0) return false;
+    const unresolved = app.statement<{ n: number }>(
+      "SELECT COUNT(*) AS n FROM team_children WHERE team_id = ? AND state IN ('starting', 'running', 'awaiting_decision', 'reconciliation_required')",
+    ).get(teamId);
+    if (unresolved !== undefined && unresolved.n > 0) return false;
     const result = app.statement(
       "DELETE FROM team_project_holds WHERE project_id = ? AND team_id = ? AND state = 'held'",
     ).run(projectId, teamId);
@@ -215,12 +222,29 @@ export function claimChildSlot(
          AND state IN ('queued', 'waiting_for_dependency', 'waiting_for_resource')`,
     ).get(teamId, taskId);
     if (child === undefined) return { claimed: false, reason: 'ineligible' };
+    // Project hold, M0 exclusion, live-writer limit and nested
+    // claims are all rechecked in this one transaction: a release
+    // or an M0 reservation interleaved before the claim cannot
+    // produce a launch without a team hold.
+    const hold = app.statement<{ team_id: number }>(
+      "SELECT team_id FROM team_project_holds WHERE project_id = ? AND state = 'held'",
+    ).get(team.project_id);
+    if (hold !== undefined && hold.team_id !== teamId) return { claimed: false, reason: 'conflict' };
+    const m0 = app.statement<{ id: number }>(
+      "SELECT id FROM reservations WHERE project_id = ? AND state = 'held' LIMIT 1",
+    ).get(team.project_id);
+    if (m0 !== undefined) return { claimed: false, reason: 'conflict' };
+    if (hold === undefined) {
+      app.statement(
+        `INSERT INTO team_project_holds (project_id, team_id, state, acquired_at) VALUES (?, ?, 'held', ?)`,
+      ).run(team.project_id, teamId, now);
+    }
     if (request.isWriter && opts.writerTaskIds !== undefined) {
       const writerIds = [...opts.writerTaskIds];
       if (writerIds.length > 0) {
         const placeholders = writerIds.map(() => '?').join(',');
         const live = app.statement<{ n: number }>(
-          `SELECT COUNT(*) AS n FROM team_children WHERE team_id = ? AND state IN ('starting', 'running') AND task_id IN (${placeholders})`,
+          `SELECT COUNT(*) AS n FROM team_children WHERE team_id = ? AND state IN ('starting', 'running', 'awaiting_decision', 'reconciliation_required') AND task_id IN (${placeholders})`,
         ).get(teamId, ...writerIds);
         if (live !== undefined && live.n >= maxWriters) return { claimed: false, reason: 'slot' };
       }
@@ -315,7 +339,10 @@ export function cancelTeam(
     const active = listChildren(app, teamId).some(
       (c) => ['starting', 'running', 'awaiting_decision', 'reconciliation_required'].includes(c.state),
     );
-    if (!active) {
+    const heldClaims = app.statement<{ n: number }>(
+      "SELECT COUNT(*) AS n FROM team_path_claims WHERE team_id = ? AND state = 'held'",
+    ).get(teamId);
+    if (!active && (heldClaims?.n ?? 0) === 0) {
       app.statement(
         "DELETE FROM team_project_holds WHERE team_id = ? AND state = 'held'",
       ).run(teamId);

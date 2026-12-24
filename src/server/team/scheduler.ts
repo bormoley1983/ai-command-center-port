@@ -26,7 +26,7 @@ import {
 } from './plan.js';
 import { validateCheckpoint, type CheckpointComposer } from './checkpoint.js';
 import {
-  acquireTeamHold, cancelTeam as cancelTeamStore, claimChildSlot, getTeamAttempt,
+  cancelTeam as cancelTeamStore, claimChildSlot, getTeamAttempt,
   listChildren, markWaiting, settleChild,
   type ChildRecord, type CancelTraceEntry,
 } from './store.js';
@@ -77,7 +77,6 @@ export async function schedulerTick(
   }
   const nowFn = deps.now ?? (() => new Date());
   const writerTaskIds = new Set(plan.tasks.filter((t) => t.mode === 'writer').map((t) => t.id));
-  let holdAcquired = false;
 
   const ordered = [...plan.tasks].sort((a, b) => a.id.localeCompare(b.id));
   for (const task of ordered) {
@@ -105,10 +104,6 @@ export async function schedulerTick(
       checkpointRevision = outcome.revision;
     }
 
-    if (!holdAcquired) {
-      acquireTeamHold(app, plan.projectId, teamId);
-      holdAcquired = true;
-    }
     const claim = claimChildSlot(app, teamId, task.id, {
       paths: task.paths, resources: task.resources, isWriter: task.mode === 'writer',
     }, { now: nowFn(), checkpointRevision, projectRoot: deps.projectRoot, writerTaskIds });

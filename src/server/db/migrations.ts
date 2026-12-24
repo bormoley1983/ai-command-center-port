@@ -25,6 +25,13 @@ export interface Migration {
   name: string;
   /** SQL statements applied atomically in one transaction. */
   sql: readonly string[];
+  /**
+   * Optional procedural step run inside the same write transaction,
+   * after `sql`. For forward upgrades that must inspect the live
+   * schema (e.g. adding a column only when absent) — the checksum
+   * covers `sql` only and is unchanged by `up`.
+   */
+  up?: (app: AppDatabase) => void;
 }
 
 export interface MigrationRecord {
@@ -155,6 +162,7 @@ export function applyMigration(
     for (const sql of migration.sql) {
       app.db.exec(sql);
     }
+    migration.up?.(app);
     app
       .statement('INSERT INTO schema_migrations (version, name, checksum) VALUES (?, ?, ?)')
       .run(migration.version, migration.name, checksum);

@@ -114,11 +114,19 @@ export function validatePlan(plan: PlanRevision, projectRoot: string): void {
     if (task.role !== 'writer' && task.mode !== 'read-only') {
       throw new PlanValidationError(`role ${task.role} must be read-only (task ${task.id})`);
     }
+    if (task.mode !== 'read-only' && task.mode !== 'writer') {
+      throw new PlanValidationError(`unsupported mode for task ${task.id}: ${task.mode}`);
+    }
     if (task.role !== 'writer' && task.operations.some((op) => SHELL_OPERATIONS.has(op))) {
       throw new PlanValidationError(`role ${task.role} must not have shell access (task ${task.id})`);
     }
-    if (task.role !== 'writer' && task.operations.some((op) => !READ_OPERATIONS.has(op))) {
-      throw new PlanValidationError(`role ${task.role} must not perform write operations (task ${task.id})`);
+    // Mode, not role, governs the write gate: any read-only task
+    // may only perform read operations, whatever its role.
+    if (task.mode === 'read-only' && task.operations.some((op) => !READ_OPERATIONS.has(op))) {
+      throw new PlanValidationError(`read-only task ${task.id} must not perform write operations`);
+    }
+    if (task.operations.includes('file.write') && task.paths.length === 0) {
+      throw new PlanValidationError(`file.write task ${task.id} requires an approved destination path`);
     }
     if (task.mode === 'writer' && task.role !== 'writer') {
       throw new PlanValidationError(`only writer role may use writer mode (task ${task.id})`);
@@ -148,8 +156,11 @@ export function isWithinRoot(root: string, abs: string): boolean {
 
 /** Check a child task stays inside the approval grant (no widening). */
 export function checkGrantScope(task: TaskSpec, grant: ApprovalGrant, projectRoot: string): void {
-  if (task.role !== 'writer' && task.operations.some((op) => !READ_OPERATIONS.has(op))) {
-    throw new PlanValidationError(`role ${task.role} must not perform write operations (task ${task.id})`);
+  if (task.mode === 'read-only' && task.operations.some((op) => !READ_OPERATIONS.has(op))) {
+    throw new PlanValidationError(`read-only task ${task.id} must not perform write operations`);
+  }
+  if (task.operations.includes('file.write') && task.paths.length === 0) {
+    throw new PlanValidationError(`file.write task ${task.id} requires an approved destination path`);
   }
   for (const op of task.operations) {
     if (!grant.grantedOperations.includes(op)) {

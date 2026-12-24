@@ -169,7 +169,7 @@ describe('migration runner', () => {
     // F6-2 guarded-apply journal migration (v35, ADR 0014) and the F6-2
     // identity-safety journal extension (v36, review e432841b).
     // Order and identity:
-    expect(result.applied).toHaveLength(39);
+    expect(result.applied).toHaveLength(40);
     expect(result.applied[0]!.version).toBe(1);
     expect(result.applied[0]!.name).toBe('baseline');
     expect(result.applied[1]!.version).toBe(2);
@@ -236,14 +236,14 @@ describe('migration runner', () => {
     expect(result.applied[34]!.version).toBe(35);
     expect(result.applied[34]!.name).toBe('f6-apply');
     expect(result.applied[25]!.name).toBe('retry-schedule-owner-pid');
-    expect(appliedMigrations(app)).toHaveLength(39);
+    expect(appliedMigrations(app)).toHaveLength(40);
     // Baseline side effect visible; the latest migration keeps the marker
     // truthful (bumps it to '38') so it never disagrees with
     // schema_migrations.
     const meta = app
       .statement<{ value: string }>("SELECT value FROM app_meta WHERE key = 'schema_version'")
       .get()!;
-    expect(meta.value).toBe('48');
+    expect(meta.value).toBe('49');
   });
 
   it('is idempotent: re-running skips applied migrations', () => {
@@ -251,7 +251,7 @@ describe('migration runner', () => {
     runMigrations(app, allMigrations);
     const second = runMigrations(app, allMigrations);
     expect(second.applied).toHaveLength(0);
-    expect(second.skipped).toBe(39);
+    expect(second.skipped).toBe(40);
   });
 
   it('rolls back a failing migration completely and reports identity', () => {
@@ -401,7 +401,7 @@ describe('backup and restore', () => {
     // provider-retry-config).
     expect(appliedMigrations(restored).map((r) => r.version)).toEqual([
       1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26,
-      27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 47, 48,
+      27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 47, 48, 49,
     ]);
   });
 

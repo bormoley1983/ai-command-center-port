@@ -185,7 +185,11 @@ describe('scheduler (M1-4.1, M1-4.2)', () => {
     const p = plan([task({ id: 'a' })]);
     const { team, deps } = await setup(p, vi.fn(async () => 'cand-a'));
     acquireReservation(app, { projectId: 1, runId: 99 });
-    await expect(schedulerTick(app, p, team.id, deps)).rejects.toThrow(/M0 reservation/);
+    // The M0 reservation blocks the claim inside the transaction:
+    // the tick must not launch and must not take a team hold.
+    await expect(schedulerTick(app, p, team.id, deps)).resolves.toBeUndefined();
+    expect(deps.startChild).not.toHaveBeenCalled();
+    expect(stateOf(team.id, 'a').state).toBe('waiting_for_resource');
   });
 
   it('blocks a separate M0 writer while the team holds the project, and re-acquisition works after release', async () => {

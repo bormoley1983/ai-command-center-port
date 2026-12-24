@@ -79,3 +79,28 @@ export const teamExecutionRepairMigration: Migration = {
     `UPDATE app_meta SET value = '48' WHERE key = 'schema_version'`,
   ],
 };
+
+/**
+ * Forward upgrade for development databases whose team_attempts
+ * table predates the bound approved scopes (attempt-1 v38 and
+ * attempt-2 v47). Adds `granted_operations`/`granted_paths` only
+ * when absent. Attempts recorded before the columns existed have
+ * no bound approval scope, so they are safely cancelled rather
+ * than trusted. Current databases are a no-op.
+ */
+export const teamExecutionUpgradeMigration: Migration = {
+  version: 49,
+  name: 'team_execution_upgrade',
+  sql: [`UPDATE app_meta SET value = '49' WHERE key = 'schema_version'`],
+  up: (app) => {
+    const columns = app.statement<{ name: string }>('PRAGMA table_info(team_attempts)').all().map((r) => r.name);
+    if (columns.includes('granted_operations') && columns.includes('granted_paths')) return;
+    if (!columns.includes('granted_operations')) {
+      app.db.exec("ALTER TABLE team_attempts ADD COLUMN granted_operations TEXT NOT NULL DEFAULT '[]'");
+    }
+    if (!columns.includes('granted_paths')) {
+      app.db.exec("ALTER TABLE team_attempts ADD COLUMN granted_paths TEXT NOT NULL DEFAULT '[]'");
+    }
+    app.db.exec("UPDATE team_attempts SET status = 'cancelled' WHERE status = 'active'");
+  },
+};

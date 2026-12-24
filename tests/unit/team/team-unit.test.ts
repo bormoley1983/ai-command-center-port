@@ -4,6 +4,7 @@ import { runMigrations } from '../../../src/server/db/migrations.js';
 import { allMigrations } from '../../../src/server/db/migrations-baseline.js';
 import { FakeCheckpointComposer, validateCheckpoint } from '../../../src/server/team/checkpoint.js';
 import { checkApproval, graphDigest, pathOverlaps, validatePlan, type PlanRevision, type TaskSpec } from '../../../src/server/team/plan.js';
+import { acquireReservation } from '../../../src/server/workspace/reservations.js';
 import { acquireTeamHold, cancelTeam, createTeamAttempt, getTeamAttempt, listChildren, releaseChildClaims, releaseTeamHold, setChildState } from '../../../src/server/team/store.js';
 import { schedulerTick, type SchedulerDeps } from '../../../src/server/team/scheduler.js';
 import { teamExecutionMigration } from '../../../src/server/db/migrations-team-execution.js';
@@ -224,7 +225,97 @@ describe('attempt-3 regressions', () => {
     for (const sql of teamExecutionMigration.sql) db.statement(sql).run();
     expect(db.statement("SELECT value FROM app_meta WHERE key = 'schema_version'").get()).toEqual({ value: '47' });
     runMigrations(db, allMigrations);
-    expect(db.statement("SELECT value FROM app_meta WHERE key = 'schema_version'").get()).toEqual({ value: '48' });
+    expect(db.statement("SELECT value FROM app_meta WHERE key = 'schema_version'").get()).toEqual({ value: '49' });
+    db.close();
+  });
+});
+
+describe('attempt-4 regressions', () => {
+  let app: AppDatabase;
+  beforeEach(() => {
+    app = openDatabase({ path: ':memory:' }); appRef = app;
+    runMigrations(app, allMigrations);
+    app.statement("INSERT INTO projects (id, alias, root_path, git_detected, registered_at) VALUES (1, 'proj', '/proj', 0, '2026-06-01T12:00:00.000Z')").run();
+  });
+  const mk = (tasks: TaskSpec[]) => {
+    const p = plan(tasks);
+    const team = createTeamAttempt(app, p, { approvalId: 'x', revision: 1, graphDigest: graphDigest(p), authority: 'user', grantedOperations: ['file.write', 'file.read'], grantedPaths: ['src'] }, ROOT);
+    return { p, team };
+  };
+  const tickDeps = (p: PlanRevision, over: Partial<SchedulerDeps> = {}): SchedulerDeps => ({
+    projectRoot: ROOT,
+    grant: { approvalId: 'x', revision: 1, graphDigest: graphDigest(p), authority: 'user', grantedOperations: ['file.write', 'file.read'], grantedPaths: ['src'] },
+    composer: new FakeCheckpointComposer(), writerCapabilitiesSupported: true,
+    startChild: async () => 'cand-x', ...over,
+  });
+
+  it('rejects read-only mode write operations regardless of role, unknown modes, and file.write without destinations', () => {
+    expect(() => validatePlan(plan([task({ id: 'w', mode: 'read-only', operations: ['file.write'] })]), ROOT)).toThrow(/read-only/);
+    expect(() => validatePlan(plan([task({ id: 'u', mode: 'admin' as never })]), ROOT)).toThrow(/unsupported mode/);
+    expect(() => validatePlan(plan([task({ id: 'n', paths: [] })]), ROOT)).toThrow(/approved destination/);
+    // Creation revalidates too.
+    const p = plan([task({ id: 'n', paths: [] })]);
+    expect(() => createTeamAttempt(app, p, { approvalId: 'x', revision: 1, graphDigest: graphDigest(p), authority: 'user', grantedOperations: ['file.write'], grantedPaths: ['src'] }, ROOT)).toThrow(/approved destination/);
+  });
+
+  it('retains the writer slot for a reconciliation_required child', async () => {
+    const { team } = mk([task({ id: 'a', paths: ['src/a.ts'] }), task({ id: 'b', paths: ['src/b.ts'] }), task({ id: 'c', paths: ['src/c.ts'] })]);
+    const first = claimChildSlot(app, team.id, 'a', { paths: ['src/a.ts'], resources: [], isWriter: true }, { projectRoot: ROOT, writerTaskIds: new Set(['a', 'b', 'c']) });
+    expect(first.claimed).toBe(true);
+    setChildState(app, (first as { child: { id: number } }).child.id, 'reconciliation_required');
+    releaseChildClaims(app, (first as { child: { id: number } }).child.id);
+    const second = claimChildSlot(app, team.id, 'b', { paths: ['src/b.ts'], resources: [], isWriter: true }, { projectRoot: ROOT, writerTaskIds: new Set(['a', 'b', 'c']) });
+    expect(second.claimed).toBe(true);
+    const third = claimChildSlot(app, team.id, 'c', { paths: ['src/c.ts'], resources: [], isWriter: true }, { projectRoot: ROOT, writerTaskIds: new Set(['a', 'b', 'c']) });
+    expect(third).toEqual({ claimed: false, reason: 'slot' });
+  });
+
+  it('refuses hold release while a reconciliation_required child exists, even without claims', () => {
+    const { team } = mk([task({ id: 'a', paths: ['src/a.ts'] })]);
+    acquireTeamHold(app, 1, team.id);
+    setChildState(app, listChildren(app, team.id)[0]!.id, 'reconciliation_required');
+    expect(releaseTeamHold(app, 1, team.id)).toBe(false);
+    expect(app.statement("SELECT * FROM team_project_holds WHERE state = 'held'").all()).toHaveLength(1);
+  });
+
+  it('an M0 reservation taken during compose blocks the claim: no launch, no hold', async () => {
+    const { p, team } = mk([task({ id: 'base', paths: ['src/base.ts'] }), task({ id: 'a', paths: ['src/a.ts'], dependencies: ['base'] })]);
+    const base = listChildren(app, team.id).find((c) => c.taskId === 'base')!;
+    app.statement("UPDATE team_children SET state = 'candidate_ready', checkpoint_revision = 'cp-0', candidate_id = 'cand-base' WHERE id = ?").run(base.id);
+    const startChild = vi.fn(async () => 'cand-a');
+    const deps = tickDeps(p, {
+      startChild: startChild as never,
+      composer: {
+        compose(input: { teamId: number; eligibleCandidateIds: string[] }) {
+          app.statement("INSERT INTO cards (id, project_id, title, status, created_at, updated_at) VALUES (9001, 1, 'c', 'open', '2026-06-01T00:00:00.000Z', '2026-06-01T00:00:00.000Z')").run();
+          app.statement("INSERT INTO runs (id, card_id, project_id, goal, created_at, updated_at) VALUES (9001, 9001, 1, 'm0', '2026-06-01T00:00:00.000Z', '2026-06-01T00:00:00.000Z')").run();
+          acquireReservation(app, { projectId: 1, runId: 9001 });
+          return { revision: 'cp-1', teamId: input.teamId, includes: [...input.eligibleCandidateIds], immutable: true as const };
+        },
+      } as never,
+    });
+    await schedulerTick(app, p, team.id, deps);
+    expect(startChild).not.toHaveBeenCalled();
+    expect(stateOf(team.id, 'a').state).toBe('waiting_for_resource');
+    expect(app.statement("SELECT * FROM team_project_holds WHERE state = 'held'").all()).toHaveLength(0);
+  });
+
+  it('v49 forward-upgrades a pre-grant team_attempts schema and cancels unbound attempts', () => {
+    const db = openDatabase({ path: ':memory:' });
+    runMigrations(db, allMigrations.slice(0, -1)); // through v48, before v49
+    // Simulate the attempt-1/attempt-2 shape: drop the granted columns
+    // by recreating the table without them, then record an attempt.
+    db.db.exec('ALTER TABLE team_attempts RENAME TO team_attempts_newcols');
+    db.db.exec(`CREATE TABLE team_attempts (
+      id INTEGER PRIMARY KEY AUTOINCREMENT, project_id INTEGER NOT NULL, revision INTEGER NOT NULL,
+      graph_digest TEXT NOT NULL, approval_id TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'active',
+      generation INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)`);
+    db.db.exec("INSERT INTO team_attempts (project_id, revision, graph_digest, approval_id, created_at, updated_at) VALUES (1, 1, 'd', 'x', 't', 't')");
+    runMigrations(db, allMigrations);
+    const row = db.statement("SELECT granted_operations, granted_paths, status FROM team_attempts WHERE id = 1").get();
+    expect(row).toEqual({ granted_operations: '[]', granted_paths: '[]', status: 'cancelled' });
+    expect(db.statement("SELECT value FROM app_meta WHERE key = 'schema_version'").get()).toEqual({ value: '49' });
+    runMigrations(db, allMigrations); // idempotent
     db.close();
   });
 });
