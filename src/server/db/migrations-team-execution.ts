@@ -12,7 +12,7 @@ export const teamExecutionMigration: Migration = {
   version: 47,
   name: 'team_execution',
   sql: [
-    `CREATE TABLE team_attempts (
+    `CREATE TABLE IF NOT EXISTS team_attempts (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       project_id INTEGER NOT NULL,
       revision INTEGER NOT NULL,
@@ -20,14 +20,16 @@ export const teamExecutionMigration: Migration = {
       approval_id TEXT NOT NULL,
       approval_revision INTEGER NOT NULL,
       authority TEXT NOT NULL,
+      granted_operations TEXT NOT NULL DEFAULT '[]',
+      granted_paths TEXT NOT NULL DEFAULT '[]',
       status TEXT NOT NULL DEFAULT 'active',
       generation INTEGER NOT NULL DEFAULT 1,
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL
     )`,
-    `CREATE UNIQUE INDEX idx_team_attempts_digest
+    `CREATE UNIQUE INDEX IF NOT EXISTS idx_team_attempts_digest
       ON team_attempts (project_id, revision, graph_digest)`,
-    `CREATE TABLE team_children (
+    `CREATE TABLE IF NOT EXISTS team_children (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       team_id INTEGER NOT NULL REFERENCES team_attempts(id),
       task_id TEXT NOT NULL,
@@ -40,15 +42,15 @@ export const teamExecutionMigration: Migration = {
       updated_at TEXT NOT NULL,
       UNIQUE (team_id, task_id)
     )`,
-    `CREATE INDEX idx_team_children_team ON team_children (team_id, state)`,
-    `CREATE TABLE team_project_holds (
+    `CREATE INDEX IF NOT EXISTS idx_team_children_team ON team_children (team_id, state)`,
+    `CREATE TABLE IF NOT EXISTS team_project_holds (
       project_id INTEGER PRIMARY KEY,
       team_id INTEGER NOT NULL REFERENCES team_attempts(id),
       state TEXT NOT NULL DEFAULT 'held',
       acquired_at TEXT NOT NULL,
       released_at TEXT
     )`,
-    `CREATE TABLE team_path_claims (
+    `CREATE TABLE IF NOT EXISTS team_path_claims (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       team_id INTEGER NOT NULL REFERENCES team_attempts(id),
       child_id INTEGER NOT NULL REFERENCES team_children(id),
@@ -58,7 +60,22 @@ export const teamExecutionMigration: Migration = {
       acquired_at TEXT NOT NULL,
       released_at TEXT
     )`,
-    `CREATE INDEX idx_team_path_claims_team ON team_path_claims (team_id, state)`,
+    `CREATE INDEX IF NOT EXISTS idx_team_path_claims_team ON team_path_claims (team_id, state)`,
     `UPDATE app_meta SET value = '47' WHERE key = 'schema_version'`,
+  ],
+};
+
+/**
+ * Upgrade path for development databases that applied the superseded
+ * attempt-1 team migration (version 38) before this migration was
+ * renumbered to 47: v47 is idempotent (IF NOT EXISTS) so the runner
+ * completes cleanly, and this marker-only migration advances the
+ * schema marker. Fresh databases pass through it as a no-op.
+ */
+export const teamExecutionRepairMigration: Migration = {
+  version: 48,
+  name: 'team_execution_repair',
+  sql: [
+    `UPDATE app_meta SET value = '48' WHERE key = 'schema_version'`,
   ],
 };

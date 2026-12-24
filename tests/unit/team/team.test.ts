@@ -30,7 +30,7 @@ function plan(tasks: TaskSpec[]): PlanRevision {
 }
 
 function binding(p: PlanRevision) {
-  return { approvalId: 'appr-1', revision: p.revision, graphDigest: graphDigest(p), authority: 'user' };
+  return { approvalId: 'appr-1', revision: p.revision, graphDigest: graphDigest(p), authority: 'user', grantedOperations: ['file.write', 'file.read'], grantedPaths: ['src'] };
 }
 
 let app: AppDatabase;
@@ -59,9 +59,9 @@ function deferredStarts() {
 }
 
 async function setup(p: PlanRevision, startChild?: (t: TaskSpec, c: never) => Promise<string>) {
-  const team = createTeamAttempt(app, p, binding(p));
+  const team = createTeamAttempt(app, p, binding(p), ROOT);
   const deps = {
-    projectRoot: ROOT, grant: { ...binding(p), grantedOperations: ['file.write', 'file.read'], grantedPaths: ['src'] },
+    projectRoot: ROOT, grant: binding(p),
     composer: new FakeCheckpointComposer(), writerCapabilitiesSupported: true,
     startChild: startChild as never, now: () => new Date('2026-06-01T12:00:00.000Z'),
   };
@@ -211,12 +211,26 @@ describe('scheduler (M1-4.1, M1-4.2)', () => {
     expect(stateOf(team.id, 'a').state).toBe('queued');
   });
 
-  it('marks a rejected launch failed and releases its claims for the next tick', async () => {
+  it('retains claims on an uncertain rejected launch and blocks the overlap', async () => {
     const p = plan([task({ id: 'a' }), task({ id: 'b', paths: ['src/a.ts'] })]);
     const startChild = vi.fn()
       .mockImplementationOnce(async () => { throw new Error('boom'); })
       .mockResolvedValue('cand-b');
     const { team, deps } = await setup(p, startChild as never);
+    await schedulerTick(app, p, team.id, deps); await flush();
+    expect(stateOf(team.id, 'a').state).toBe('reconciliation_required');
+    expect(app.statement("SELECT COUNT(*) AS n FROM team_path_claims WHERE state = 'held'").get()).toEqual({ n: 1 });
+    await schedulerTick(app, p, team.id, deps); await flush();
+    expect(stateOf(team.id, 'b').state).toBe('waiting_for_resource');
+  });
+
+  it('marks a confirmed prelaunch failure failed and releases its claims', async () => {
+    const p = plan([task({ id: 'a' }), task({ id: 'b', paths: ['src/a.ts'] })]);
+    const startChild = vi.fn()
+      .mockImplementationOnce(async () => { throw new Error('boom'); })
+      .mockResolvedValue('cand-b');
+    const { team, deps } = await setup(p, startChild as never);
+    (deps as { onLaunchError?: () => 'confirmed_prelaunch' }).onLaunchError = () => 'confirmed_prelaunch';
     await schedulerTick(app, p, team.id, deps); await flush();
     expect(stateOf(team.id, 'a').state).toBe('failed');
     await schedulerTick(app, p, team.id, deps); await flush();

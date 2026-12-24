@@ -42,7 +42,10 @@ export function validateCheckpoint(
   if (record.immutable !== true || typeof record.revision !== 'string' || record.revision.length === 0) return false;
   if (record.teamId !== input.teamId) return false;
   const included = new Set(record.includes);
-  return requiredCandidateIds.every((id) => included.has(id));
+  // Exact-set validation: no missing and no extra (ineligible)
+  // candidates — the checkpoint must cover exactly the required set.
+  return included.size === requiredCandidateIds.length
+    && requiredCandidateIds.every((id) => included.has(id));
 }
 
 /** Deterministic fake for M1-4 testing: the revision is a pure

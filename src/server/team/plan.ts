@@ -81,6 +81,11 @@ export function pathOverlaps(a: string, b: string): boolean {
 
 const SHELL_OPERATIONS = new Set(['shell.exec', 'shell', 'process.exec']);
 
+/** Operations a read-only role may perform. Anything else is a write. */
+export const READ_OPERATIONS = new Set([
+  'file.read', 'file.list', 'git.status', 'git.log', 'git.diff', 'git.show',
+]);
+
 /**
  * Validate a plan before approval. Fails closed on missing or
  * duplicate task IDs, unknown dependencies, cycles, invalid scope
@@ -112,6 +117,9 @@ export function validatePlan(plan: PlanRevision, projectRoot: string): void {
     if (task.role !== 'writer' && task.operations.some((op) => SHELL_OPERATIONS.has(op))) {
       throw new PlanValidationError(`role ${task.role} must not have shell access (task ${task.id})`);
     }
+    if (task.role !== 'writer' && task.operations.some((op) => !READ_OPERATIONS.has(op))) {
+      throw new PlanValidationError(`role ${task.role} must not perform write operations (task ${task.id})`);
+    }
     if (task.mode === 'writer' && task.role !== 'writer') {
       throw new PlanValidationError(`only writer role may use writer mode (task ${task.id})`);
     }
@@ -140,6 +148,9 @@ export function isWithinRoot(root: string, abs: string): boolean {
 
 /** Check a child task stays inside the approval grant (no widening). */
 export function checkGrantScope(task: TaskSpec, grant: ApprovalGrant, projectRoot: string): void {
+  if (task.role !== 'writer' && task.operations.some((op) => !READ_OPERATIONS.has(op))) {
+    throw new PlanValidationError(`role ${task.role} must not perform write operations (task ${task.id})`);
+  }
   for (const op of task.operations) {
     if (!grant.grantedOperations.includes(op)) {
       throw new PlanValidationError(`operation ${op} for task ${task.id} is outside the granted scope`);

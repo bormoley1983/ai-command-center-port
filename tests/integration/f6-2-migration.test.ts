@@ -68,10 +68,10 @@ function schemaVersion(app: AppDatabase): string | undefined {
 }
 
 describe('F6-2 migrations 35–36 — guarded-apply journal extension', () => {
-  it('openDatabase applies all migrations and records the latest schema_version 47', () => {
+  it('openDatabase applies all migrations and records the latest schema_version 48', () => {
     const app = openDatabase({ path: ':memory:' });
     runMigrations(app, allMigrations);
-    expect(schemaVersion(app)).toBe('47');
+    expect(schemaVersion(app)).toBe('48');
   });
 
   it('operation_paths carries the F6-2 plan and checkpoint columns', () => {
@@ -154,7 +154,7 @@ describe('F6-2 migrations 35–36 — guarded-apply journal extension', () => {
       const second = openDatabase({ path: dbPath });
       runMigrations(second, allMigrations);
       try {
-        expect(schemaVersion(second)).toBe('47');
+        expect(schemaVersion(second)).toBe('48');
         const rows = second
           .prepare(
             `SELECT state, operation_type, order_index, expected_postimage_digest, expected_mode

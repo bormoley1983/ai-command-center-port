@@ -5,7 +5,23 @@ import { allMigrations } from '../../../src/server/db/migrations-baseline.js';
 import { FakeCheckpointComposer, validateCheckpoint } from '../../../src/server/team/checkpoint.js';
 import { checkApproval, graphDigest, pathOverlaps, validatePlan, type PlanRevision, type TaskSpec } from '../../../src/server/team/plan.js';
 import { acquireTeamHold, cancelTeam, createTeamAttempt, getTeamAttempt, listChildren, releaseChildClaims, releaseTeamHold, setChildState } from '../../../src/server/team/store.js';
-import { schedulerTick } from '../../../src/server/team/scheduler.js';
+import { schedulerTick, type SchedulerDeps } from '../../../src/server/team/scheduler.js';
+import { teamExecutionMigration } from '../../../src/server/db/migrations-team-execution.js';
+import { vi } from 'vitest';
+
+const stateOf = (teamId: number, taskId: string) => listChildren(appRef, teamId).find((c) => c.taskId === taskId)!;
+let appRef: AppDatabase;
+const flush = async () => { for (let i = 0; i < 5; i++) await Promise.resolve(); };
+function deferredStarts() {
+  const starts: string[] = [];
+  const pending = new Map<string, { resolve: (v: string) => void }>();
+  const startChild = vi.fn((task: TaskSpec) => {
+    starts.push(task.id);
+    return new Promise<string>((resolve) => pending.set(task.id, { resolve }));
+  });
+  const settle = async (id: string) => { pending.get(id)!.resolve(`cand-${id}`); await flush(); };
+  return { starts, pending, startChild, settle };
+}
 import { claimChildSlot } from '../../../src/server/team/store.js';
 
 const ROOT = '/proj';
@@ -55,27 +71,27 @@ describe('checkpoint validation', () => {
 describe('store branches', () => {
   it('acquireTeamHold is idempotent for the owner and rejects another team', () => {
     const p = plan([task({ id: 'a' })]);
-    const t1 = createTeamAttempt(app, p, { approvalId: 'x', revision: 1, graphDigest: graphDigest(p), authority: 'user' });
+    const t1 = createTeamAttempt(app, p, { approvalId: 'x', revision: 1, graphDigest: graphDigest(p), authority: 'user', grantedOperations: ['file.write', 'file.read'], grantedPaths: ['src'] }, ROOT);
     const p2 = plan([task({ id: 'b' })]);
-    const t2 = createTeamAttempt(app, p2, { approvalId: 'y', revision: 1, graphDigest: graphDigest(p2), authority: 'user' });
+    const t2 = createTeamAttempt(app, p2, { approvalId: 'y', revision: 1, graphDigest: graphDigest(p2), authority: 'user', grantedOperations: ['file.write', 'file.read'], grantedPaths: ['src'] }, ROOT);
     acquireTeamHold(app, 1, t1.id); acquireTeamHold(app, 1, t1.id);
     expect(() => acquireTeamHold(app, 1, t2.id)).toThrow(/already held by team/);
     expect(releaseTeamHold(app, 1, t2.id)).toBe(false);
   });
   it('cancelTeam leaves terminal children untouched', () => {
     const p = plan([task({ id: 'a' })]);
-    const team = createTeamAttempt(app, p, { approvalId: 'x', revision: 1, graphDigest: graphDigest(p), authority: 'user' });
+    const team = createTeamAttempt(app, p, { approvalId: 'x', revision: 1, graphDigest: graphDigest(p), authority: 'user', grantedOperations: ['file.write', 'file.read'], grantedPaths: ['src'] }, ROOT);
     setChildState(app, listChildren(app, team.id)[0]!.id, 'candidate_ready', { candidateId: 'cand-a' });
     expect(cancelTeam(app, team.id)).toEqual([]);
     expect(listChildren(app, team.id)[0]!.state).toBe('candidate_ready');
   });
   it('schedulerTick rejects an unknown project and a mismatched registered root', async () => {
     const p = plan([task({ id: 'a' })]);
-    const team = createTeamAttempt(app, p, { approvalId: 'x', revision: 1, graphDigest: graphDigest(p), authority: 'user' });
-    const deps = { projectRoot: ROOT, grant: { approvalId: 'x', revision: 1, graphDigest: graphDigest(p), authority: 'user', grantedOperations: ['file.write'], grantedPaths: ['src'] }, composer: new FakeCheckpointComposer(), writerCapabilitiesSupported: true, startChild: async () => 'cand-a' };
+    const team = createTeamAttempt(app, p, { approvalId: 'x', revision: 1, graphDigest: graphDigest(p), authority: 'user', grantedOperations: ['file.write', 'file.read'], grantedPaths: ['src'] }, ROOT);
+    const deps = { projectRoot: ROOT, grant: { approvalId: 'x', revision: 1, graphDigest: graphDigest(p), authority: 'user', grantedOperations: ['file.write', 'file.read'], grantedPaths: ['src'] }, composer: new FakeCheckpointComposer(), writerCapabilitiesSupported: true, startChild: async () => 'cand-a' };
     const p42 = { ...p, projectId: 42 };
     await expect(schedulerTick(app, p42, team.id, { ...deps, grant: { ...deps.grant, graphDigest: graphDigest(p42) } })).rejects.toThrow(/stored approval binding/);
-    const team42 = createTeamAttempt(app, p42, { approvalId: 'x', revision: 1, graphDigest: graphDigest(p42), authority: 'user' });
+    const team42 = createTeamAttempt(app, p42, { approvalId: 'x', revision: 1, graphDigest: graphDigest(p42), authority: 'user', grantedOperations: ['file.write', 'file.read'], grantedPaths: ['src'] }, ROOT);
     await expect(schedulerTick(app, p42, team42.id, { ...deps, grant: { ...deps.grant, graphDigest: graphDigest(p42) } })).rejects.toThrow(/project 42 not found/);
     await expect(schedulerTick(app, p, team.id, { ...deps, projectRoot: '/other' })).rejects.toThrow(/registered project identity/);
     await expect(schedulerTick(app, p, 9999, deps)).rejects.toThrow(/team attempt 9999 not found/);
@@ -88,17 +104,17 @@ describe('store branches', () => {
   });
   it('createTeamAttempt rejects a binding mismatch and getTeamAttempt misses cleanly', () => {
     const p = plan([task({ id: 'a' })]);
-    expect(() => createTeamAttempt(app, p, { approvalId: 'x', revision: 2, graphDigest: graphDigest(p), authority: 'user' }))
+    expect(() => createTeamAttempt(app, p, { approvalId: 'x', revision: 2, graphDigest: graphDigest(p), authority: 'user', grantedOperations: ['file.write', 'file.read'], grantedPaths: ['src'] }, ROOT))
       .toThrow(/approval binding/);
     expect(getTeamAttempt(app, 999)).toBeUndefined();
-    const team = createTeamAttempt(app, p, { approvalId: 'x', revision: 1, graphDigest: graphDigest(p), authority: 'user' });
+    const team = createTeamAttempt(app, p, { approvalId: 'x', revision: 1, graphDigest: graphDigest(p), authority: 'user', grantedOperations: ['file.write', 'file.read'], grantedPaths: ['src'] }, ROOT);
     expect(team.status).toBe('active');
     expect(team.generation).toBe(1);
     expect(listChildren(app, team.id)).toHaveLength(1);
   });
   it('setChildState supports checkpoint/candidate extras and releaseChildClaims is safe', () => {
     const p = plan([task({ id: 'a' })]);
-    const team = createTeamAttempt(app, p, { approvalId: 'x', revision: 1, graphDigest: graphDigest(p), authority: 'user' });
+    const team = createTeamAttempt(app, p, { approvalId: 'x', revision: 1, graphDigest: graphDigest(p), authority: 'user', grantedOperations: ['file.write', 'file.read'], grantedPaths: ['src'] }, ROOT);
     const child = listChildren(app, team.id)[0]!;
     setChildState(app, child.id, 'candidate_ready', { candidateId: 'cand-a', checkpointRevision: 'ckpt-1' });
     expect(listChildren(app, team.id)[0]!.candidateId).toBe('cand-a');
@@ -115,20 +131,100 @@ describe('scheduler/store remaining branches', () => {
   });
   it('tick on a cancelled team returns silently and claim on a starting child is ineligible', async () => {
     const p = plan([task({ id: 'a' })]);
-    const team = createTeamAttempt(app, p, { approvalId: 'x', revision: 1, graphDigest: graphDigest(p), authority: 'user' });
-    const deps = { projectRoot: ROOT, grant: { approvalId: 'x', revision: 1, graphDigest: graphDigest(p), authority: 'user', grantedOperations: ['file.write'], grantedPaths: ['src'] }, composer: new FakeCheckpointComposer(), writerCapabilitiesSupported: true, startChild: async () => 'cand-a' };
+    const team = createTeamAttempt(app, p, { approvalId: 'x', revision: 1, graphDigest: graphDigest(p), authority: 'user', grantedOperations: ['file.write', 'file.read'], grantedPaths: ['src'] }, ROOT);
+    const deps = { projectRoot: ROOT, grant: { approvalId: 'x', revision: 1, graphDigest: graphDigest(p), authority: 'user', grantedOperations: ['file.write', 'file.read'], grantedPaths: ['src'] }, composer: new FakeCheckpointComposer(), writerCapabilitiesSupported: true, startChild: async () => 'cand-a' };
     setChildState(app, listChildren(app, team.id)[0]!.id, 'starting');
-    expect(claimChildSlot(app, team.id, 'a', task({ id: 'a' }))).toEqual({ claimed: false, reason: 'ineligible' });
+    expect(claimChildSlot(app, team.id, 'a', { paths: ['src/a.ts'], resources: [], isWriter: true }, { projectRoot: ROOT })).toEqual({ claimed: false, reason: 'ineligible' });
     cancelTeam(app, team.id);
     await expect(schedulerTick(app, p, team.id, deps)).resolves.toBeUndefined();
   });
   it('cancelTeam reconciles a running child and bumps the generation', () => {
     const p = plan([task({ id: 'a' })]);
-    const team = createTeamAttempt(app, p, { approvalId: 'x', revision: 1, graphDigest: graphDigest(p), authority: 'user' });
+    const team = createTeamAttempt(app, p, { approvalId: 'x', revision: 1, graphDigest: graphDigest(p), authority: 'user', grantedOperations: ['file.write', 'file.read'], grantedPaths: ['src'] }, ROOT);
     setChildState(app, listChildren(app, team.id)[0]!.id, 'running');
     const trace = cancelTeam(app, team.id);
     expect(trace).toEqual([{ childId: 1, taskId: 'a', from: 'running', to: 'reconciliation_required' }]);
     expect(getTeamAttempt(app, team.id)!.generation).toBe(2);
     expect(getTeamAttempt(app, team.id)!.status).toBe('cancelled');
+  });
+});
+
+describe('attempt-3 regressions', () => {
+  let app: AppDatabase;
+  beforeEach(() => {
+    app = openDatabase({ path: ':memory:' }); appRef = app;
+    runMigrations(app, allMigrations);
+    app.statement("INSERT INTO projects (id, alias, root_path, git_detected, registered_at) VALUES (1, 'proj', '/proj', 0, '2026-06-01T12:00:00.000Z')").run();
+  });
+  const mk = (tasks: TaskSpec[]) => {
+    const p = plan(tasks);
+    const team = createTeamAttempt(app, p, { approvalId: 'x', revision: 1, graphDigest: graphDigest(p), authority: 'user', grantedOperations: ['file.write', 'file.read'], grantedPaths: ['src'] }, ROOT);
+    return { p, team };
+  };
+  const tickDeps = (p: PlanRevision, over: Partial<SchedulerDeps> = {}): SchedulerDeps => ({
+    projectRoot: ROOT,
+    grant: { approvalId: 'x', revision: 1, graphDigest: graphDigest(p), authority: 'user', grantedOperations: ['file.write', 'file.read'], grantedPaths: ['src'] },
+    composer: new FakeCheckpointComposer(), writerCapabilitiesSupported: true,
+    startChild: async () => 'cand-x', ...over,
+  });
+
+  it('enforces the writer limit inside the claim transaction across overlapping ticks', async () => {
+    const { p, team } = mk([task({ id: 'a', paths: ['src/a.ts'] }), task({ id: 'b', paths: ['src/b.ts'] }), task({ id: 'c', paths: ['src/c.ts'] })]);
+    const d = deferredStarts();
+    const deps = tickDeps(p, { startChild: d.startChild as never });
+    await Promise.all([schedulerTick(app, p, team.id, deps), schedulerTick(app, p, team.id, deps)]);
+    expect([...new Set(d.starts)].sort()).toEqual(['a', 'b']);
+    expect(d.starts).toHaveLength(2);
+    expect(stateOf(team.id, 'c').state).toBe('queued');
+  });
+
+  it('resolves relative and absolute spellings to one claim identity', () => {
+    const { team } = mk([task({ id: 'a', paths: ['src/foo.ts'] }), task({ id: 'b', paths: ['/proj/src/foo.ts'] })]);
+    const writerIds = new Set(['a', 'b']);
+    expect(claimChildSlot(app, team.id, 'a', { paths: ['src/foo.ts'], resources: [], isWriter: true }, { projectRoot: ROOT, writerTaskIds: writerIds })).toMatchObject({ claimed: true });
+    expect(claimChildSlot(app, team.id, 'b', { paths: ['/proj/src/foo.ts'], resources: [], isWriter: true }, { projectRoot: ROOT, writerTaskIds: writerIds })).toEqual({ claimed: false, reason: 'conflict' });
+  });
+
+  it('rejects a checkpoint containing extra ineligible candidates', () => {
+    const input = { teamId: 5, eligibleCandidateIds: ['cand-a'] };
+    expect(validateCheckpoint({ revision: 'r', teamId: 5, includes: ['cand-a', 'cand-zzz'], immutable: true }, input, ['cand-a'])).toBe(false);
+  });
+
+  it('rejects changed approved scopes and read-only write operations', async () => {
+    const { p, team } = mk([task({ id: 'a' })]);
+    const widened = tickDeps(p, { grant: { ...tickDeps(p).grant, grantedOperations: ['file.write', 'file.read', 'shell.exec'] } });
+    await expect(schedulerTick(app, p, team.id, widened)).rejects.toThrow(/stored approval binding/);
+    expect(() => mk([task({ id: 'r', role: 'reviewer', mode: 'read-only', operations: ['file.write'] })])).toThrow(/write operations/);
+    expect(() => validatePlan(plan([task({ id: 'r', role: 'reviewer', mode: 'read-only', operations: ['file.write'] })]), ROOT)).toThrow(/write operations/);
+  });
+
+  it('releases the hold on idle cancellation and guards release with held claims', async () => {
+    const { p, team } = mk([task({ id: 'a' })]);
+    const deps = tickDeps(p, { startChild: async () => 'cand-a' });
+    await schedulerTick(app, p, team.id, deps); await flush();
+    expect(stateOf(team.id, 'a').state).toBe('candidate_ready');
+    cancelTeam(app, team.id);
+    expect(app.statement("SELECT * FROM team_project_holds WHERE state = 'held'").all()).toHaveLength(0);
+
+    const second = mk([task({ id: 'a2' })]);
+    const d = deferredStarts();
+    await schedulerTick(app, second.p, second.team.id, tickDeps(second.p, { startChild: d.startChild as never }));
+    expect(releaseTeamHold(app, 1, second.team.id)).toBe(false); // held claim remains
+    cancelTeam(app, second.team.id);
+    // Ownership is unresolved (reconciliation_required + held claim):
+    // the hold must survive cancellation.
+    expect(app.statement("SELECT * FROM team_project_holds WHERE state = 'held'").all()).toHaveLength(1);
+  });
+
+  it('applies the v47 team migration idempotently (superseded-database upgrade)', () => {
+    const db = openDatabase({ path: ':memory:' });
+    runMigrations(db, allMigrations.slice(0, -1)); // through v47
+    // Re-running the v47 SQL must not fail: an attempt-1 database
+    // already has the tables when the runner reaches v47.
+    for (const sql of teamExecutionMigration.sql) db.statement(sql).run();
+    expect(db.statement("SELECT value FROM app_meta WHERE key = 'schema_version'").get()).toEqual({ value: '47' });
+    runMigrations(db, allMigrations);
+    expect(db.statement("SELECT value FROM app_meta WHERE key = 'schema_version'").get()).toEqual({ value: '48' });
+    db.close();
   });
 });
