@@ -149,6 +149,12 @@ export function appliedMigrations(app: AppDatabase): MigrationRecord[] {
  * migration identity and the underlying SQLite error attached as `cause`;
  * nothing is recorded, so the next run retries and surfaces the error again.
  */
+/** Checksums of the migration's declared predecessor SQL revisions. */
+function knownPredecessorChecksums(migration: Migration): string[] {
+  return (migration.predecessorSql ?? []).map((sql) =>
+    createHash('sha256').update(sql.join('\n;\n')).digest('hex'));
+}
+
 export function applyMigration(
   app: AppDatabase,
   migration: Migration,
@@ -161,7 +167,9 @@ export function applyMigration(
       .get(migration.version);
     if (row !== undefined) {
       app.db.exec('ROLLBACK');
-      if (row.checksum !== checksum) {
+      // A known predecessor checksum is accepted as a superset
+      // evolution, but the recorded history is preserved as-is.
+      if (row.checksum !== checksum && !knownPredecessorChecksums(migration).includes(row.checksum)) {
         throw checksumMismatchError(migration, row.checksum, checksum);
       }
       return 'skipped';
@@ -223,14 +231,12 @@ export function runMigrations(app: AppDatabase, migrations: readonly Migration[]
     const checksum = migrationChecksum(migration);
 
     if (existing) {
-      if (existing.checksum !== checksum) {
-        const predecessors = (migration.predecessorSql ?? []).map((sql) =>
-          createHash('sha256').update(sql.join('\n;\n')).digest('hex'));
-        if (!predecessors.includes(existing.checksum)) {
-          throw checksumMismatchError(migration, existing.checksum, checksum);
-        }
-        // Known superset evolution: re-record at the current checksum.
-        app.statement('UPDATE schema_migrations SET checksum = ? WHERE version = ?').run(checksum, migration.version);
+      // A known predecessor checksum is accepted as a superset
+      // evolution; the recorded checksum is left untouched —
+      // migration history is immutable and later schema changes
+      // land in new recorded versions.
+      if (existing.checksum !== checksum && !knownPredecessorChecksums(migration).includes(existing.checksum)) {
+        throw checksumMismatchError(migration, existing.checksum, checksum);
       }
       result.skipped += 1;
       continue;

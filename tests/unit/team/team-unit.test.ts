@@ -225,7 +225,7 @@ describe('attempt-3 regressions', () => {
     for (const sql of teamExecutionMigration.sql) db.statement(sql).run();
     expect(db.statement("SELECT value FROM app_meta WHERE key = 'schema_version'").get()).toEqual({ value: '47' });
     runMigrations(db, allMigrations);
-    expect(db.statement("SELECT value FROM app_meta WHERE key = 'schema_version'").get()).toEqual({ value: '49' });
+    expect(db.statement("SELECT value FROM app_meta WHERE key = 'schema_version'").get()).toEqual({ value: '50' });
     db.close();
   });
 });
@@ -361,7 +361,7 @@ const teamExecutionV38Sql: readonly string[] = [
     const p = plan([task({ id: 'a' })]);
     const team = createTeamAttempt(db, p, { approvalId: 'y', revision: 1, graphDigest: graphDigest(p), authority: 'user', grantedOperations: ['file.write'], grantedPaths: ['src'] }, ROOT);
     expect(getTeamAttempt(db, team.id)!.grantedOperations).toEqual(['file.write']);
-    expect(db.statement("SELECT value FROM app_meta WHERE key = 'schema_version'").get()).toEqual({ value: '49' });
+    expect(db.statement("SELECT value FROM app_meta WHERE key = 'schema_version'").get()).toEqual({ value: '50' });
     db.close();
   });
 
@@ -377,7 +377,7 @@ const teamExecutionV38Sql: readonly string[] = [
     const p = plan([task({ id: 'a' })]);
     const team = createTeamAttempt(db, p, { approvalId: 'y', revision: 1, graphDigest: graphDigest(p), authority: 'user', grantedOperations: ['file.write'], grantedPaths: ['src'] }, ROOT);
     expect(getTeamAttempt(db, team.id)!.approvalRevision).toBe(1);
-    expect(db.statement("SELECT value FROM app_meta WHERE key = 'schema_version'").get()).toEqual({ value: '49' });
+    expect(db.statement("SELECT value FROM app_meta WHERE key = 'schema_version'").get()).toEqual({ value: '50' });
     db.close();
   });
 
@@ -385,6 +385,79 @@ const teamExecutionV38Sql: readonly string[] = [
     const db = openDatabase({ path: ':memory:' });
     runMigrations(db, [{ version: 47, name: 'team_execution', sql: ['CREATE TABLE bogus (id INTEGER)'] }]);
     expect(() => runMigrations(db, allMigrations)).toThrow(/checksum mismatch/i);
+    db.close();
+  });
+
+  // Review 99320da1 [0]: a database already upgraded by the
+  // attempt-4 v49 (grant columns only) must be repaired by v50.
+  it('v50 repairs a database already upgraded by the original v49', () => {
+    const db = openDatabase({ path: ':memory:' });
+    runMigrations(db, allMigrations.filter((m) => m.version < 38));
+    runMigrations(db, [{ version: 38, name: 'team_execution', sql: teamExecutionV38Sql }]);
+    db.statement("INSERT INTO projects (id, alias, root_path, git_detected, registered_at) VALUES (1, 'proj', '/proj', 0, '2026-06-01T12:00:00.000Z')").run();
+    db.statement("INSERT INTO team_attempts (project_id, revision, graph_digest, approval_id, created_at, updated_at) VALUES (1, 1, 'd', 'x', 't', 't')").run();
+    // Attempt-4 state: only v49 applied (grant columns added, attempt cancelled).
+    runMigrations(db, allMigrations.filter((m) => m.version <= 49));
+    expect(() => db.statement("SELECT approval_revision FROM team_attempts").all()).toThrow(/no such column: approval_revision/);
+    runMigrations(db, allMigrations); // v50 repairs
+    runMigrations(db, allMigrations); // second run: idempotent
+    expect(db.statement("SELECT status FROM team_attempts WHERE id = 1").get()).toEqual({ status: 'cancelled' });
+    const p = plan([task({ id: 'a' })]);
+    const team = createTeamAttempt(db, p, { approvalId: 'y', revision: 1, graphDigest: graphDigest(p), authority: 'user', grantedOperations: ['file.write'], grantedPaths: ['src'] }, ROOT);
+    expect(getTeamAttempt(db, team.id)!.approvalRevision).toBe(1);
+    db.close();
+  });
+
+  // Review 99320da1 [1]: migration cancellation must clean up idle
+  // children and release proven-idle project holds.
+  it('upgrade cancels idle children and releases proven-idle holds', () => {
+    const db = openDatabase({ path: ':memory:' });
+    runMigrations(db, allMigrations.filter((m) => m.version < 38));
+    runMigrations(db, [{ version: 38, name: 'team_execution', sql: teamExecutionV38Sql }]);
+    db.statement("INSERT INTO projects (id, alias, root_path, git_detected, registered_at) VALUES (1, 'proj', '/proj', 0, '2026-06-01T12:00:00.000Z')").run();
+    db.statement("INSERT INTO team_attempts (project_id, revision, graph_digest, approval_id, created_at, updated_at) VALUES (1, 1, 'd', 'x', 't', 't')").run();
+    db.statement("INSERT INTO team_children (team_id, task_id, role, state, updated_at) VALUES (1, 'a', 'writer', 'queued', 't')").run();
+    db.statement("INSERT INTO team_project_holds (project_id, team_id, state, acquired_at) VALUES (1, 1, 'held', 't')").run();
+    runMigrations(db, allMigrations);
+    expect(db.statement("SELECT state FROM team_children WHERE id = 1").get()).toEqual({ state: 'cancelled' });
+    expect(db.statement("SELECT * FROM team_project_holds WHERE state = 'held'").all()).toHaveLength(0);
+    db.statement("INSERT INTO cards (id, project_id, title, status, created_at, updated_at) VALUES (9001, 1, 'c', 'open', '2026-06-01T00:00:00.000Z', '2026-06-01T00:00:00.000Z')").run();
+    db.statement("INSERT INTO runs (id, card_id, project_id, goal, created_at, updated_at) VALUES (9001, 9001, 1, 'm0', '2026-06-01T00:00:00.000Z', '2026-06-01T00:00:00.000Z')").run();
+    expect(() => acquireReservation(db, { projectId: 1, runId: 9001 })).not.toThrow();
+    db.close();
+  });
+
+  it('upgrade pauses uncertain children and retains their project hold', () => {
+    const db = openDatabase({ path: ':memory:' });
+    runMigrations(db, allMigrations.filter((m) => m.version < 38));
+    runMigrations(db, [{ version: 38, name: 'team_execution', sql: teamExecutionV38Sql }]);
+    db.statement("INSERT INTO projects (id, alias, root_path, git_detected, registered_at) VALUES (1, 'proj', '/proj', 0, '2026-06-01T12:00:00.000Z')").run();
+    db.statement("INSERT INTO team_attempts (project_id, revision, graph_digest, approval_id, created_at, updated_at) VALUES (1, 1, 'd', 'x', 't', 't')").run();
+    db.statement("INSERT INTO team_children (team_id, task_id, role, state, updated_at) VALUES (1, 'a', 'writer', 'running', 't')").run();
+    db.statement("INSERT INTO team_project_holds (project_id, team_id, state, acquired_at) VALUES (1, 1, 'held', 't')").run();
+    runMigrations(db, allMigrations);
+    expect(db.statement("SELECT state FROM team_children WHERE id = 1").get()).toEqual({ state: 'reconciliation_required' });
+    expect(db.statement("SELECT * FROM team_project_holds WHERE state = 'held'").all()).toHaveLength(1);
+    db.statement("INSERT INTO cards (id, project_id, title, status, created_at, updated_at) VALUES (9001, 1, 'c', 'open', '2026-06-01T00:00:00.000Z', '2026-06-01T00:00:00.000Z')").run();
+    db.statement("INSERT INTO runs (id, card_id, project_id, goal, created_at, updated_at) VALUES (9001, 9001, 1, 'm0', '2026-06-01T00:00:00.000Z', '2026-06-01T00:00:00.000Z')").run();
+    expect(() => acquireReservation(db, { projectId: 1, runId: 9001 })).toThrow(/project hold|reserved by run 1/i);
+    db.close();
+  });
+
+  // Review 99320da1 [2]: a failed v49 must not rewrite the recorded
+  // original v47 checksum; the retry then succeeds.
+  it('preserves the original v47 checksum when a later migration fails, then retries', () => {
+    const db = openDatabase({ path: ':memory:' });
+    runMigrations(db, allMigrations.filter((m) => m.version < 47));
+    runMigrations(db, [{ version: 47, name: 'team_execution', sql: teamExecutionMigrationV47OriginalSql }]);
+    const before = db.statement("SELECT checksum FROM schema_migrations WHERE version = 47").get() as { checksum: string };
+    const broken = allMigrations.map((m) => (m.version === 49 ? { ...m, up: () => { throw new Error('injected v49 failure'); } } : m));
+    expect(() => runMigrations(db, broken)).toThrow(/injected v49 failure/);
+    expect(db.statement("SELECT checksum FROM schema_migrations WHERE version = 47").get()).toEqual(before);
+    expect(db.statement("SELECT * FROM schema_migrations WHERE version = 49").all()).toHaveLength(0);
+    runMigrations(db, allMigrations); // retry succeeds
+    expect(db.statement("SELECT checksum FROM schema_migrations WHERE version = 47").get()).toEqual(before);
+    expect(db.statement("SELECT value FROM app_meta WHERE key = 'schema_version'").get()).toEqual({ value: '50' });
     db.close();
   });
 
