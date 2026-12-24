@@ -326,7 +326,7 @@ export function cancelTeam(
       .run(new Date().toISOString(), teamId);
     const trace: CancelTraceEntry[] = [];
     for (const child of listChildren(app, teamId)) {
-      if (['queued', 'waiting_for_dependency', 'waiting_for_resource'].includes(child.state)) {
+      if (['queued', 'waiting_for_dependency', 'waiting_for_resource', 'ready'].includes(child.state)) {
         setChildState(app, child.id, 'cancelled');
         trace.push({ childId: child.id, taskId: child.taskId, from: child.state, to: 'cancelled' });
       } else if (['starting', 'running', 'awaiting_decision'].includes(child.state)) {

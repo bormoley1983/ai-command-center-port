@@ -139,6 +139,16 @@ describe('scheduler/store remaining branches', () => {
     cancelTeam(app, team.id);
     await expect(schedulerTick(app, p, team.id, deps)).resolves.toBeUndefined();
   });
+  it('cancelTeam cancels a ready child and releases the idle project hold', () => {
+    const p = plan([task({ id: 'a' })]);
+    const team = createTeamAttempt(app, p, { approvalId: 'x', revision: 1, graphDigest: graphDigest(p), authority: 'user', grantedOperations: ['file.write'], grantedPaths: ['src'] }, ROOT);
+    acquireTeamHold(app, 1, team.id);
+    setChildState(app, listChildren(app, team.id)[0]!.id, 'ready');
+    const trace = cancelTeam(app, team.id);
+    expect(trace).toEqual([{ childId: 1, taskId: 'a', from: 'ready', to: 'cancelled' }]);
+    expect(listChildren(app, team.id)[0]!.state).toBe('cancelled');
+    expect(app.statement("SELECT * FROM team_project_holds WHERE state = 'held'").all()).toHaveLength(0);
+  });
   it('cancelTeam reconciles a running child and bumps the generation', () => {
     const p = plan([task({ id: 'a' })]);
     const team = createTeamAttempt(app, p, { approvalId: 'x', revision: 1, graphDigest: graphDigest(p), authority: 'user', grantedOperations: ['file.write', 'file.read'], grantedPaths: ['src'] }, ROOT);
@@ -458,6 +468,45 @@ const teamExecutionV38Sql: readonly string[] = [
     runMigrations(db, allMigrations); // retry succeeds
     expect(db.statement("SELECT checksum FROM schema_migrations WHERE version = 47").get()).toEqual(before);
     expect(db.statement("SELECT value FROM app_meta WHERE key = 'schema_version'").get()).toEqual({ value: '50' });
+    db.close();
+  });
+
+  // Review 4e6bbc68 [0]: v49 must handle each one-column partial
+  // shape, preserving existing values and cancelling unbound rows.
+  it.each([
+    ['granted_paths', 'granted_operations', '["file.write"]', 'granted_operations'],
+    ['granted_operations', 'granted_paths', '["src"]', 'granted_paths'],
+  ] as const)('v49 adds only the missing grant column when %s is already present', (dropColumn, keepColumn, keptValue, keptExpected) => {
+    const db = openDatabase({ path: ':memory:' });
+    runMigrations(db, allMigrations.filter((m) => m.version <= 48));
+    db.db.exec(`ALTER TABLE team_attempts DROP COLUMN ${dropColumn}`);
+    db.statement("INSERT INTO projects (id, alias, root_path, git_detected, registered_at) VALUES (1, 'proj', '/proj', 0, '2026-06-01T12:00:00.000Z')").run();
+    db.statement(`INSERT INTO team_attempts (project_id, revision, graph_digest, approval_id, ${keepColumn}, approval_revision, authority, created_at, updated_at) VALUES (1, 1, 'd', 'x', ?, 1, 'user', 't', 't')`).run(keptValue);
+    runMigrations(db, allMigrations.filter((m) => m.version <= 49));
+    expect(db.statement(`SELECT ${keepColumn} AS v FROM team_attempts WHERE id = 1`).get()).toEqual({ v: keptValue });
+    expect(db.statement(`SELECT ${dropColumn} AS v FROM team_attempts WHERE id = 1`).get()).toEqual({ v: '[]' });
+    expect(db.statement("SELECT status FROM team_attempts WHERE id = 1").get()).toEqual({ status: 'cancelled' });
+    runMigrations(db, allMigrations); // v50 + second run preserve bindings
+    runMigrations(db, allMigrations);
+    const p = plan([task({ id: 'a' })]);
+    const team = createTeamAttempt(db, p, { approvalId: 'y', revision: 1, graphDigest: graphDigest(p), authority: 'user', grantedOperations: ['file.write'], grantedPaths: ['src'] }, ROOT);
+    expect(getTeamAttempt(db, team.id)!.grantedPaths).toEqual(['src']);
+    db.close();
+  });
+
+  // Review 4e6bbc68 [1]: a ready child is an idle cancellable state
+  // for migration cleanup as well as for normal cancellation.
+  it('upgrade cancels a ready child and releases its proven-idle hold', () => {
+    const db = openDatabase({ path: ':memory:' });
+    runMigrations(db, allMigrations.filter((m) => m.version < 38));
+    runMigrations(db, [{ version: 38, name: 'team_execution', sql: teamExecutionV38Sql }]);
+    db.statement("INSERT INTO projects (id, alias, root_path, git_detected, registered_at) VALUES (1, 'proj', '/proj', 0, '2026-06-01T12:00:00.000Z')").run();
+    db.statement("INSERT INTO team_attempts (project_id, revision, graph_digest, approval_id, created_at, updated_at) VALUES (1, 1, 'd', 'x', 't', 't')").run();
+    db.statement("INSERT INTO team_children (team_id, task_id, role, state, updated_at) VALUES (1, 'a', 'writer', 'ready', 't')").run();
+    db.statement("INSERT INTO team_project_holds (project_id, team_id, state, acquired_at) VALUES (1, 1, 'held', 't')").run();
+    runMigrations(db, allMigrations);
+    expect(db.statement("SELECT state FROM team_children WHERE id = 1").get()).toEqual({ state: 'cancelled' });
+    expect(db.statement("SELECT * FROM team_project_holds WHERE state = 'held'").all()).toHaveLength(0);
     db.close();
   });
 

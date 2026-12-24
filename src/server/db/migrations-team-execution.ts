@@ -191,7 +191,7 @@ export const teamExecutionUpgrade2Migration: Migration = {
       app.db.exec("UPDATE team_attempts SET status = 'cancelled' WHERE status = 'active'");
     }
     // Cancellation cleanup for all cancelled attempts, legacy or new.
-    app.db.exec("UPDATE team_children SET state = 'cancelled' WHERE state IN ('queued', 'waiting_for_dependency', 'waiting_for_resource') AND team_id IN (SELECT id FROM team_attempts WHERE status = 'cancelled')");
+    app.db.exec("UPDATE team_children SET state = 'cancelled' WHERE state IN ('queued', 'waiting_for_dependency', 'waiting_for_resource', 'ready') AND team_id IN (SELECT id FROM team_attempts WHERE status = 'cancelled')");
     app.db.exec("UPDATE team_children SET state = 'reconciliation_required' WHERE state IN ('starting', 'running', 'awaiting_decision') AND team_id IN (SELECT id FROM team_attempts WHERE status = 'cancelled')");
     app.db.exec(`DELETE FROM team_project_holds WHERE team_id IN (
         SELECT id FROM team_attempts WHERE status = 'cancelled'
