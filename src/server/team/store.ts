@@ -1,206 +1,250 @@
 /**
- * M1-4 durable team store: attempts, children with persisted
- * readiness, launch claims, project-wide holds and nested
- * path/resource claims. All mutations run inside write
- * transactions so a claim and its state change commit together.
+ * M1-4 durable team state: attempts, children, project holds,
+ * nested claims. All claim/settlement transitions are conditional
+ * transactions that recheck team status, generation and current
+ * child eligibility — only the winning claim may launch.
  */
 import { randomUUID } from 'node:crypto';
 import type { AppDatabase } from '../db/database.js';
 import { withWriteTransaction } from '../db/transaction.js';
-import { canonicalPath, pathOverlaps, type PlanRevision, type TaskSpec } from './plan.js';
+import { pathsOverlap } from '../workspace/identity.js';
+import type { PlanRevision } from './plan.js';
+import { graphDigest } from './plan.js';
 
 export type ChildState =
   | 'queued' | 'waiting_for_dependency' | 'waiting_for_resource' | 'ready'
   | 'starting' | 'running' | 'awaiting_decision' | 'candidate_ready'
   | 'failed' | 'cancelled' | 'reconciliation_required';
 
-export interface TeamAttemptRecord {
-  id: number;
-  projectId: number;
-  revision: number;
-  graphDigest: string;
-  approvalId: string;
-  status: string;
-  generation: number;
-  createdAt: string;
-  updatedAt: string;
-}
-
 export interface ChildRecord {
-  id: number;
-  teamId: number;
-  taskId: string;
-  role: string;
-  state: ChildState;
-  checkpointRevision: string | null;
-  operationId: string | null;
-  launchClaimedAt: string | null;
-  candidateId: string | null;
-  updatedAt: string;
+  id: number; teamId: number; taskId: string; role: string;
+  state: ChildState; checkpointRevision: string | null;
+  operationId: string | null; candidateId: string | null;
 }
 
-export interface TeamDeps { now?: () => Date }
-
-export function createTeamAttempt(
-  app: AppDatabase,
-  plan: PlanRevision,
-  digest: string,
-  deps: TeamDeps = {},
-): TeamAttemptRecord {
-  const now = (deps.now?.() ?? new Date()).toISOString();
-  return withWriteTransaction(app, () => {
-    const id = Number(app
-      .statement(
-        `INSERT INTO team_attempts (project_id, revision, graph_digest, approval_id, status, generation, created_at, updated_at)
-         VALUES (?, ?, ?, ?, 'active', 1, ?, ?)`,
-      )
-      .run(plan.projectId, plan.revision, digest, plan.teamAttemptId, now, now).lastInsertRowid);
-    for (const task of plan.tasks) {
-      app.statement(
-        `INSERT INTO team_children (team_id, task_id, role, state, updated_at) VALUES (?, ?, ?, 'queued', ?)`,
-      ).run(id, task.id, task.role, now);
-    }
-    return getTeamAttempt(app, id);
-  });
+export interface TeamAttemptRecord {
+  id: number; projectId: number; revision: number; graphDigest: string;
+  approvalId: string; approvalRevision: number; authority: string;
+  status: string; generation: number;
 }
 
-export function getTeamAttempt(app: AppDatabase, id: number): TeamAttemptRecord {
-  const row = app.statement<Record<string, unknown>>(
-    'SELECT * FROM team_attempts WHERE id = ?',
-  ).get(id);
-  if (row === undefined) throw new Error(`team attempt ${String(id)} not found`);
+export interface ApprovalBinding {
+  approvalId: string; revision: number; graphDigest: string; authority: string;
+}
+
+interface ChildRow {
+  id: number; team_id: number; task_id: string; role: string; state: ChildState;
+  checkpoint_revision: string | null; operation_id: string | null; candidate_id: string | null;
+}
+interface TeamRow {
+  id: number; project_id: number; revision: number; graph_digest: string;
+  approval_id: string; approval_revision: number; authority: string;
+  status: string; generation: number;
+}
+
+function toChild(row: ChildRow): ChildRecord {
   return {
-    id: row.id as number, projectId: row.project_id as number,
-    revision: row.revision as number, graphDigest: row.graph_digest as string,
-    approvalId: row.approval_id as string, status: row.status as string,
-    generation: row.generation as number, createdAt: row.created_at as string,
-    updatedAt: row.updated_at as string,
+    id: row.id, teamId: row.team_id, taskId: row.task_id, role: row.role,
+    state: row.state, checkpointRevision: row.checkpoint_revision,
+    operationId: row.operation_id, candidateId: row.candidate_id,
+  };
+}
+function toTeam(row: TeamRow): TeamAttemptRecord {
+  return {
+    id: row.id, projectId: row.project_id, revision: row.revision,
+    graphDigest: row.graph_digest, approvalId: row.approval_id,
+    approvalRevision: row.approval_revision, authority: row.authority,
+    status: row.status, generation: row.generation,
   };
 }
 
+export function createTeamAttempt(
+  app: AppDatabase, plan: PlanRevision, approval: ApprovalBinding,
+): TeamAttemptRecord {
+  const digest = graphDigest(plan);
+  if (approval.graphDigest !== digest || approval.revision !== plan.revision) {
+    throw new Error('approval binding does not match the plan revision and graph digest');
+  }
+  const now = new Date().toISOString();
+  const id = Number(withWriteTransaction(app, () => {
+    const rowId = Number(app.statement(
+      `INSERT INTO team_attempts
+         (project_id, revision, graph_digest, approval_id, approval_revision, authority, status, generation, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, 'active', 1, ?, ?)`,
+    ).run(plan.projectId, plan.revision, digest, approval.approvalId, approval.revision, approval.authority, now, now).lastInsertRowid);
+    for (const task of plan.tasks) {
+      app.statement(
+        `INSERT INTO team_children (team_id, task_id, role, state, updated_at) VALUES (?, ?, ?, 'queued', ?)`,
+      ).run(rowId, task.id, task.role, now);
+    }
+    return rowId;
+  }));
+  return getTeamAttempt(app, id)!;
+}
+
+export function getTeamAttempt(app: AppDatabase, id: number): TeamAttemptRecord | undefined {
+  const row = app.statement<TeamRow>('SELECT * FROM team_attempts WHERE id = ?').get(id);
+  return row === undefined ? undefined : toTeam(row);
+}
+
 export function listChildren(app: AppDatabase, teamId: number): ChildRecord[] {
-  return app
-    .statement<Record<string, unknown>>(
-      'SELECT * FROM team_children WHERE team_id = ? ORDER BY id',
-    )
-    .all(teamId)
-    .map((row) => ({
-      id: row.id as number, teamId: row.team_id as number, taskId: row.task_id as string,
-      role: row.role as string, state: row.state as ChildState,
-      checkpointRevision: (row.checkpoint_revision as string | null) ?? null,
-      operationId: (row.operation_id as string | null) ?? null,
-      launchClaimedAt: (row.launch_claimed_at as string | null) ?? null,
-      candidateId: (row.candidate_id as string | null) ?? null,
-      updatedAt: row.updated_at as string,
-    }));
+  return app.statement<ChildRow>('SELECT * FROM team_children WHERE team_id = ? ORDER BY task_id')
+    .all(teamId).map(toChild);
 }
 
 export function setChildState(
   app: AppDatabase, childId: number, state: ChildState,
-  extra: Partial<Pick<ChildRecord, 'checkpointRevision' | 'operationId' | 'launchClaimedAt' | 'candidateId'>> = {},
-  deps: TeamDeps = {},
+  extra: Partial<Pick<ChildRecord, 'candidateId' | 'checkpointRevision'>> = {},
+  opts: { now?: Date } = {},
 ): void {
-  const now = (deps.now?.() ?? new Date()).toISOString();
-  withWriteTransaction(app, () => {
-    app.statement(
-      `UPDATE team_children SET state = ?, checkpoint_revision = COALESCE(?, checkpoint_revision),
-         operation_id = COALESCE(?, operation_id), launch_claimed_at = COALESCE(?, launch_claimed_at),
-         candidate_id = COALESCE(?, candidate_id), updated_at = ? WHERE id = ?`,
-    ).run(state, extra.checkpointRevision ?? null, extra.operationId ?? null,
-      extra.launchClaimedAt ?? null, extra.candidateId ?? null, now, childId);
-  });
+  const now = (opts.now ?? new Date()).toISOString();
+  const sets = ['state = ?', 'updated_at = ?'];
+  const params: Array<string | number | null> = [state, now];
+  if (extra.candidateId !== undefined) { sets.push('candidate_id = ?'); params.push(extra.candidateId); }
+  if (extra.checkpointRevision !== undefined) { sets.push('checkpoint_revision = ?'); params.push(extra.checkpointRevision); }
+  app.statement(`UPDATE team_children SET ${sets.join(', ')} WHERE id = ?`).run(...params, childId);
 }
 
-export function setTeamStatus(app: AppDatabase, teamId: number, status: string): void {
-  const now = new Date().toISOString();
-  withWriteTransaction(app, () => {
-    app.statement('UPDATE team_attempts SET status = ?, updated_at = ? WHERE id = ?').run(status, now, teamId);
-  });
+/** Record a consumed checkpoint on a child without changing readiness. */
+export function recordCheckpoint(app: AppDatabase, childId: number, revision: string): void {
+  app.statement('UPDATE team_children SET checkpoint_revision = ?, updated_at = ? WHERE id = ?')
+    .run(revision, new Date().toISOString(), childId);
 }
 
-/**
- * Acquire the project-wide team hold in one transaction. Fails when
- * another team holds the project or an independent M0 reservation is
- * held for it — a separate writer cannot enter while the team owns
- * the project (and vice versa at claim time).
- */
-export function acquireTeamHold(
-  app: AppDatabase, projectId: number, teamId: number, deps: TeamDeps = {},
-): void {
-  const now = (deps.now?.() ?? new Date()).toISOString();
+/** Owner-checked project-wide hold. Rejects an independent held M0
+ *  reservation or another team's hold. Idempotent for the same team. */
+export function acquireTeamHold(app: AppDatabase, projectId: number, teamId: number): void {
   withWriteTransaction(app, () => {
-    const existing = app
-      .statement<{ team_id: number }>("SELECT team_id FROM team_project_holds WHERE project_id = ? AND state = 'held'")
-      .get(projectId);
-    if (existing !== undefined && existing.team_id !== teamId) {
-      throw new Error(`project ${String(projectId)} is already held by team ${String(existing.team_id)}`);
+    const held = app.statement<{ team_id: number }>(
+      "SELECT team_id FROM team_project_holds WHERE project_id = ? AND state = 'held'",
+    ).get(projectId);
+    if (held !== undefined) {
+      if (held.team_id === teamId) return;
+      throw new Error(`project ${projectId} is already held by team ${held.team_id}`);
     }
-    if (existing !== undefined) return; // idempotent for the same team
-    const m0 = app
-      .statement<{ id: number }>("SELECT id FROM reservations WHERE project_id = ? AND state = 'held' LIMIT 1")
-      .get(projectId);
-    if (m0 !== undefined) {
-      throw new Error(`project ${String(projectId)} has an independent M0 reservation (id ${String(m0.id)})`);
-    }
+    const m0 = app.statement<{ id: number }>(
+      "SELECT id FROM reservations WHERE project_id = ? AND state = 'held' LIMIT 1",
+    ).get(projectId);
+    if (m0 !== undefined) throw new Error(`project ${projectId} has an active M0 reservation`);
     app.statement(
       `INSERT INTO team_project_holds (project_id, team_id, state, acquired_at) VALUES (?, ?, 'held', ?)`,
-    ).run(projectId, teamId, now);
+    ).run(projectId, teamId, new Date().toISOString());
   });
 }
 
-export function releaseTeamHold(app: AppDatabase, projectId: number): void {
-  withWriteTransaction(app, () => {
-    app.statement("UPDATE team_project_holds SET state = 'released', released_at = ? WHERE project_id = ? AND state = 'held'")
-      .run(new Date().toISOString(), projectId);
+/** Owner-checked release: removes the row so the project can be re-held. */
+export function releaseTeamHold(app: AppDatabase, projectId: number, teamId: number): boolean {
+  const result = app.statement(
+    "DELETE FROM team_project_holds WHERE project_id = ? AND team_id = ? AND state = 'held'",
+  ).run(projectId, teamId);
+  return result.changes === 1;
+}
+
+export type ClaimOutcome =
+  | { claimed: true; child: ChildRecord }
+  | { claimed: false; reason: 'ineligible' | 'conflict' };
+
+/**
+ * One conditional transaction: rechecks team status/generation and
+ * child eligibility, checks nested path/resource conflicts, inserts
+ * claims, and atomically moves the child to `starting` with a fresh
+ * operation ID. Only the winning claim may launch.
+ */
+export function claimChildSlot(
+  app: AppDatabase, teamId: number, taskId: string, task: { paths: string[]; resources: string[] },
+  opts: { now?: Date; checkpointRevision?: string | null } = {},
+): ClaimOutcome {
+  const now = (opts.now ?? new Date()).toISOString();
+  return withWriteTransaction(app, () => {
+    const team = app.statement<TeamRow>('SELECT * FROM team_attempts WHERE id = ?').get(teamId);
+    if (team === undefined || team.status !== 'active') return { claimed: false, reason: 'ineligible' };
+    const child = app.statement<ChildRow>(
+      `SELECT * FROM team_children WHERE team_id = ? AND task_id = ?
+         AND state IN ('queued', 'waiting_for_dependency', 'waiting_for_resource')`,
+    ).get(teamId, taskId);
+    if (child === undefined) return { claimed: false, reason: 'ineligible' };
+    const held = app.statement<{ canonical_path: string; kind: string }>(
+      "SELECT canonical_path, kind FROM team_path_claims WHERE state = 'held'",
+    ).all();
+    for (const candidate of [...task.paths.map((p) => ({ path: p, kind: 'path' })),
+      ...task.resources.map((r) => ({ path: r, kind: 'resource' }))]) {
+      for (const claim of held) {
+        if (claim.kind !== candidate.kind) continue;
+        if (candidate.kind === 'resource') {
+          if (claim.canonical_path === candidate.path) return { claimed: false, reason: 'conflict' };
+        } else if (pathsOverlap(claim.canonical_path, candidate.path)) {
+          return { claimed: false, reason: 'conflict' };
+        }
+      }
+    }
+    const operationId = `op-${randomUUID()}`;
+    for (const candidate of [...task.paths.map((p) => ({ path: p, kind: 'path' })),
+      ...task.resources.map((r) => ({ path: r, kind: 'resource' }))]) {
+      app.statement(
+        `INSERT INTO team_path_claims (team_id, child_id, canonical_path, kind, state, acquired_at) VALUES (?, ?, ?, ?, 'held', ?)`,
+      ).run(teamId, child.id, candidate.path, candidate.kind, now);
+    }
+    const updated = app.statement(
+      `UPDATE team_children SET state = 'starting', operation_id = ?, checkpoint_revision = COALESCE(?, checkpoint_revision),
+         launch_claimed_at = ?, updated_at = ?
+       WHERE id = ? AND state IN ('queued', 'waiting_for_dependency', 'waiting_for_resource')`,
+    ).run(operationId, opts.checkpointRevision ?? null, now, now, child.id);
+    if (updated.changes !== 1) return { claimed: false, reason: 'ineligible' };
+    const committed = app.statement<ChildRow>('SELECT * FROM team_children WHERE id = ?').get(child.id)!;
+    return { claimed: true, child: toChild(committed) };
   });
 }
 
 /**
- * Take-or-wait claim for nested path/resource claims. Granted only
- * when no held claim from a different child overlaps (path ancestor
- * relation or same resource name). Deterministic: callers claim in
- * task-id order; losers wait (no grant, no state change).
+ * Settle a launch only when generation, status and operation ID still
+ * match — stale completions after cancellation/restart are fenced.
+ * Returns false when fenced (state left untouched).
  */
-export function claimPaths(
-  app: AppDatabase, teamId: number, childId: number, task: TaskSpec, projectRoot: string,
+export function settleChild(
+  app: AppDatabase, teamId: number, childId: number, operationId: string,
+  generation: number, outcome: 'candidate_ready' | 'failed', candidateId?: string,
 ): boolean {
-  const now = new Date().toISOString();
   return withWriteTransaction(app, () => {
-    const held = app.statement<{ child_id: number; canonical_path: string; kind: string }>(
-      "SELECT child_id, canonical_path, kind FROM team_path_claims WHERE team_id = ? AND state = 'held'",
-    ).all(teamId);
-    for (const claim of task.paths) {
-      const abs = canonicalPath(projectRoot, claim);
-      if (held.some((h) => h.child_id !== childId && h.kind === 'path' && pathOverlaps(h.canonical_path, abs))) {
-        return false;
-      }
-    }
-    for (const resource of task.resources) {
-      if (held.some((h) => h.child_id !== childId && h.kind === 'resource' && h.canonical_path === resource)) {
-        return false;
-      }
-    }
-    for (const claim of task.paths) {
-      app.statement(
-        `INSERT INTO team_path_claims (team_id, child_id, canonical_path, kind, state, acquired_at) VALUES (?, ?, ?, 'path', 'held', ?)`,
-      ).run(teamId, childId, canonicalPath(projectRoot, claim), now);
-    }
-    for (const resource of task.resources) {
-      app.statement(
-        `INSERT INTO team_path_claims (team_id, child_id, canonical_path, kind, state, acquired_at) VALUES (?, ?, ?, 'resource', 'held', ?)`,
-      ).run(teamId, childId, resource, now);
-    }
+    const team = app.statement<TeamRow>('SELECT * FROM team_attempts WHERE id = ?').get(teamId);
+    const child = app.statement<ChildRow>('SELECT * FROM team_children WHERE id = ?').get(childId);
+    if (team === undefined || team.status !== 'active' || team.generation !== generation
+      || child === undefined || child.operation_id !== operationId
+      || !['starting', 'running'].includes(child.state)) return false;
+    app.statement('UPDATE team_children SET state = ?, candidate_id = ?, updated_at = ? WHERE id = ?')
+      .run(outcome, candidateId ?? null, new Date().toISOString(), childId);
+    app.statement("UPDATE team_path_claims SET state = 'released', released_at = ? WHERE child_id = ? AND state = 'held'")
+      .run(new Date().toISOString(), childId);
     return true;
   });
 }
 
 export function releaseChildClaims(app: AppDatabase, childId: number): void {
-  withWriteTransaction(app, () => {
-    app.statement("UPDATE team_path_claims SET state = 'released', released_at = ? WHERE child_id = ? AND state = 'held'")
-      .run(new Date().toISOString(), childId);
-  });
+  app.statement("UPDATE team_path_claims SET state = 'released', released_at = ? WHERE child_id = ? AND state = 'held'")
+    .run(new Date().toISOString(), childId);
 }
 
-export function newOperationId(): string {
-  return `op-${randomUUID()}`;
+export interface CancelTraceEntry { childId: number; taskId: string; from: ChildState; to: ChildState; }
+
+/** Cancel: bump generation (fencing in-flight launches), stop new
+ *  acquisition, reconcile active children, keep their claims. */
+export function cancelTeam(
+  app: AppDatabase, teamId: number,
+  // eslint-disable-next-line @typescript-eslint/no-unused-vars
+  _opts: { ownershipUnknown?: (child: ChildRecord) => boolean } = {},
+): CancelTraceEntry[] {
+  return withWriteTransaction(app, () => {
+    app.statement("UPDATE team_attempts SET status = 'cancelled', generation = generation + 1, updated_at = ? WHERE id = ?")
+      .run(new Date().toISOString(), teamId);
+    const trace: CancelTraceEntry[] = [];
+    for (const child of listChildren(app, teamId)) {
+      if (['queued', 'waiting_for_dependency', 'waiting_for_resource'].includes(child.state)) {
+        setChildState(app, child.id, 'cancelled');
+        trace.push({ childId: child.id, taskId: child.taskId, from: child.state, to: 'cancelled' });
+      } else if (['starting', 'running', 'awaiting_decision'].includes(child.state)) {
+        setChildState(app, child.id, 'reconciliation_required');
+        trace.push({ childId: child.id, taskId: child.taskId, from: child.state, to: 'reconciliation_required' });
+      }
+    }
+    return trace;
+  });
 }

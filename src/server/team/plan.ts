@@ -6,7 +6,7 @@
  * outside the granted scope, route or authority requires renewal.
  */
 import { createHash } from 'node:crypto';
-import { resolve, sep } from 'node:path';
+import { isAbsolute, relative, resolve, sep } from 'node:path';
 
 export type TaskRole = 'coordinator' | 'reviewer' | 'writer';
 export type TaskMode = 'read-only' | 'writer';
@@ -102,7 +102,7 @@ export function validatePlan(plan: PlanRevision, projectRoot: string): void {
     }
     for (const p of task.paths) {
       const abs = canonicalPath(projectRoot, p);
-      if (abs !== resolve(projectRoot) && !abs.startsWith(resolve(projectRoot) + sep)) {
+      if (!isWithinRoot(projectRoot, abs)) {
         throw new PlanValidationError(`task ${task.id} path escapes project scope: ${p}`);
       }
     }
@@ -131,6 +131,13 @@ export function validatePlan(plan: PlanRevision, projectRoot: string): void {
   for (const task of plan.tasks) visit(task.id);
 }
 
+
+/** True when `abs` is `root` or nested under it (component-wise). */
+export function isWithinRoot(root: string, abs: string): boolean {
+  const rel = relative(resolve(root), resolve(abs));
+  return rel === '' || (!rel.startsWith('..' + sep) && rel !== '..' && !isAbsolute(rel));
+}
+
 /** Check a child task stays inside the approval grant (no widening). */
 export function checkGrantScope(task: TaskSpec, grant: ApprovalGrant, projectRoot: string): void {
   for (const op of task.operations) {
@@ -140,7 +147,7 @@ export function checkGrantScope(task: TaskSpec, grant: ApprovalGrant, projectRoo
   }
   for (const p of task.paths) {
     const abs = canonicalPath(projectRoot, p);
-    if (!grant.grantedPaths.some((prefix) => abs === resolve(projectRoot, prefix) || abs.startsWith(resolve(projectRoot, prefix) + sep))) {
+    if (!grant.grantedPaths.some((prefix) => isWithinRoot(resolve(projectRoot, prefix), abs))) {
       throw new PlanValidationError(`path ${p} for task ${task.id} is outside the granted scope`);
     }
   }

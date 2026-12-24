@@ -69,7 +69,7 @@ describe('auth migration (version 2)', () => {
     const result = runMigrations(app, allMigrations);
     expect(result.applied.map((m) => m.version)).toEqual([
       1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26,
-      27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38,
+      27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 47,
     ]);
 
     expect(tableColumns('accounts')).toEqual(['id', 'username', 'created_at']);
@@ -115,7 +115,7 @@ describe('auth migration (version 2)', () => {
     const meta = app
       .statement<{ value: string }>("SELECT value FROM app_meta WHERE key = 'schema_version'")
       .get()!;
-    expect(meta.value).toBe('38');
+    expect(meta.value).toBe('47');
   });
 
   it('upgrades a version-1 database cleanly, preserving existing data', () => {
@@ -192,7 +192,7 @@ describe('auth migration (version 2)', () => {
     const meta = app
       .statement<{ value: string }>("SELECT value FROM app_meta WHERE key = 'schema_version'")
       .get()!;
-    expect(meta.value).toBe('38');
+    expect(meta.value).toBe('47');
 
     // The new tables are usable on the upgraded database.
     const accountId = insertAccount('owner');

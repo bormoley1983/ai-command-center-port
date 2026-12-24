@@ -1,52 +1,58 @@
 /**
- * M1-4 integration checkpoint contract (shared with M1-5).
+ * Integration checkpoint contract (shared with M1-5).
  *
- * Input: a team ID and the IDs of eligible child candidates.
- * Output: an immutable checkpoint, or a blocked reason. A child is
- * only ready when a checkpoint includes ALL of its predecessors'
- * contributions — child completion alone never satisfies readiness.
- * M1-5 implements real composition; M1-4 tests against this
- * deterministic fake.
+ * Input: a team ID plus the eligible child candidate IDs.
+ * Output: an immutable checkpoint (revision + the exact included
+ * candidate set) or a blocked reason. A dependent may start only
+ * against a checkpoint validated against this contract.
  */
+import { createHash } from 'node:crypto';
+
 export interface CheckpointInput {
   teamId: number;
   eligibleCandidateIds: string[];
 }
 
-export interface Checkpoint {
-  id: string;
+export interface CheckpointRecord {
   revision: string;
   teamId: number;
-  /** Candidate IDs included, in deterministic (sorted) order. */
   includes: string[];
+  immutable: true;
 }
 
-export type CheckpointResult =
-  | { status: 'composed'; checkpoint: Checkpoint }
-  | { status: 'blocked'; reason: string };
+export interface CheckpointBlocked {
+  status: 'blocked';
+  reason: string;
+}
+
+export type CheckpointOutcome = CheckpointRecord | CheckpointBlocked;
 
 export interface CheckpointComposer {
-  compose(input: CheckpointInput): CheckpointResult;
+  compose(input: CheckpointInput): CheckpointOutcome;
 }
 
-/** Deterministic fake composer for M1-4 tests. */
-export class FakeCheckpointComposer implements CheckpointComposer {
-  private counter = 0;
+/** Validate a composed checkpoint against the request: same team,
+ *  non-empty immutable revision, and every required candidate
+ *  included. Returns false for any foreign/missing handoff. */
+export function validateCheckpoint(
+  outcome: CheckpointOutcome, input: CheckpointInput, requiredCandidateIds: string[],
+): outcome is CheckpointRecord {
+  if ('status' in outcome && outcome.status === 'blocked') return false;
+  const record = outcome as CheckpointRecord;
+  if (record.immutable !== true || typeof record.revision !== 'string' || record.revision.length === 0) return false;
+  if (record.teamId !== input.teamId) return false;
+  const included = new Set(record.includes);
+  return requiredCandidateIds.every((id) => included.has(id));
+}
 
-  compose(input: CheckpointInput): CheckpointResult {
+/** Deterministic fake for M1-4 testing: the revision is a pure
+ *  function of the sorted input, so unchanged inputs give the same
+ *  checkpoint and no revision churn. */
+export class FakeCheckpointComposer implements CheckpointComposer {
+  compose(input: CheckpointInput): CheckpointOutcome {
     const includes = [...new Set(input.eligibleCandidateIds)].sort();
-    if (includes.length === 0) {
-      return { status: 'blocked', reason: 'no eligible child candidates' };
-    }
-    this.counter += 1;
-    return {
-      status: 'composed',
-      checkpoint: {
-        id: `ckpt-${String(input.teamId)}-${String(this.counter)}`,
-        revision: `r${String(this.counter)}`,
-        teamId: input.teamId,
-        includes,
-      },
-    };
+    const revision = `ckpt-${createHash('sha256')
+      .update(JSON.stringify({ teamId: input.teamId, includes })).digest('hex').slice(0, 16)}`;
+    return { revision, teamId: input.teamId, includes, immutable: true };
   }
 }

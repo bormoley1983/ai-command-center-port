@@ -9,7 +9,7 @@
 import type { Migration } from './migrations.js';
 
 export const teamExecutionMigration: Migration = {
-  version: 38,
+  version: 47,
   name: 'team_execution',
   sql: [
     `CREATE TABLE team_attempts (
@@ -18,6 +18,8 @@ export const teamExecutionMigration: Migration = {
       revision INTEGER NOT NULL,
       graph_digest TEXT NOT NULL,
       approval_id TEXT NOT NULL,
+      approval_revision INTEGER NOT NULL,
+      authority TEXT NOT NULL,
       status TEXT NOT NULL DEFAULT 'active',
       generation INTEGER NOT NULL DEFAULT 1,
       created_at TEXT NOT NULL,
@@ -57,6 +59,6 @@ export const teamExecutionMigration: Migration = {
       released_at TEXT
     )`,
     `CREATE INDEX idx_team_path_claims_team ON team_path_claims (team_id, state)`,
-    `UPDATE app_meta SET value = '38' WHERE key = 'schema_version'`,
+    `UPDATE app_meta SET value = '47' WHERE key = 'schema_version'`,
   ],
 };

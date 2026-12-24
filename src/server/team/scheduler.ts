@@ -1,167 +1,119 @@
 /**
- * M1-4 scheduler: deterministic, claim-before-side-effect ticks.
+ * M1-4 scheduler: deterministic, claim-before-side-effect.
  *
- * A tick acquires the project-wide team hold before any writer
- * starts, then walks children in task-id order: dependency
- * satisfaction via a checkpoint that includes ALL predecessors,
- * grant-scope and capability gates, a take-or-wait nested claim,
- * and only then a durable launch claim (operation ID + state)
- * before the start callback runs. Concurrent ticks cannot double
- * start: a claimed child is never re-claimed. Cancellation stops
- * new acquisitions and reconciles active children; unknown
- * ownership pauses the child in reconciliation_required and keeps
- * its claims.
+ * A tick validates the plan and the approval binding (against both
+ * the supplied grant and the stored attempt binding), acquires the
+ * project-wide hold, then processes tasks in deterministic task-id
+ * order. Dependency readiness requires a validated checkpoint
+ * including ALL predecessors. Launches happen only through
+ * claimChildSlot (one conditional transaction); the callback
+ * receives the committed launch record and settlement is fenced
+ * by generation + operation ID. Live writer slots (starting /
+ * running) are capped at two; candidate_ready children no longer
+ * hold slots or claims.
  */
+import { resolve } from 'node:path';
 import type { AppDatabase } from '../db/database.js';
-import { checkGrantScope, graphDigest, validatePlan, type ApprovalGrant, type PlanRevision, type TaskSpec } from './plan.js';
-import { newOperationId, acquireTeamHold, claimPaths, getTeamAttempt, listChildren, releaseChildClaims, setChildState, setTeamStatus, type ChildRecord } from './store.js';
-import type { CheckpointComposer } from './checkpoint.js';
+import { pathsEqual } from '../workspace/identity.js';
+import {
+  checkApproval, checkGrantScope, validatePlan,
+  type ApprovalGrant, type PlanRevision, type TaskSpec,
+} from './plan.js';
+import { validateCheckpoint, type CheckpointComposer } from './checkpoint.js';
+import {
+  acquireTeamHold, cancelTeam as cancelTeamStore, claimChildSlot, getTeamAttempt,
+  listChildren, recordCheckpoint, setChildState, settleChild,
+  type ChildRecord, type CancelTraceEntry,
+} from './store.js';
 
 export interface SchedulerDeps {
   projectRoot: string;
   grant: ApprovalGrant;
   composer: CheckpointComposer;
-  /** Side effect: starts the child. Returns its candidate ID. */
-  startChild: (task: TaskSpec, child: ChildRecord) => Promise<string>;
-  /** True only when OS + operation set pass capability evidence. */
   writerCapabilitiesSupported: boolean;
-  /** True when ownership/outcome of an active child is uncertain. */
-  ownershipUnknown?: (child: ChildRecord) => boolean;
+  startChild: (task: TaskSpec, child: ChildRecord) => Promise<string>;
   now?: () => Date;
 }
 
-export interface TraceEntry {
-  taskId: string;
-  from: string;
-  to: string;
-  reason: string;
-}
-
-const MAX_WRITERS = 2;
-
 export async function schedulerTick(
   app: AppDatabase, plan: PlanRevision, teamId: number, deps: SchedulerDeps,
-): Promise<TraceEntry[]> {
-  const trace: TraceEntry[] = [];
-  const attempt = getTeamAttempt(app, teamId);
-  if (attempt.status === 'cancelled') {
-    return reconcileCancelled(app, teamId, deps, trace);
-  }
-  // Validate and bind approval before any side effect.
+): Promise<void> {
   validatePlan(plan, deps.projectRoot);
-  if (attempt.graphDigest !== graphDigest(plan)) {
-    throw new Error('plan graph digest does not match the persisted team attempt');
+  const team = getTeamAttempt(app, teamId);
+  if (team === undefined) throw new Error(`team attempt ${teamId} not found`);
+  if (team.status !== 'active') return;
+  checkApproval(plan, deps.grant);
+  // Stored binding must match the supplied grant exactly.
+  if (team.approvalId !== deps.grant.approvalId || team.approvalRevision !== deps.grant.revision
+    || team.graphDigest !== deps.grant.graphDigest || team.authority !== deps.grant.authority) {
+    throw new Error('supplied grant does not match the stored approval binding');
   }
-  // The team holds the project-wide reservation before writers.
-  acquireTeamHold(app, plan.projectId, teamId, { now: deps.now });
+  // Verified workspace identity: the supplied root must be the
+  // registered project root (same canonical identity).
+  const project = app.statement<{ root_path: string }>('SELECT root_path FROM projects WHERE id = ?').get(plan.projectId);
+  if (project === undefined) throw new Error(`project ${plan.projectId} not found`);
+  if (!pathsEqual(resolve(deps.projectRoot), resolve(project.root_path))) {
+    throw new Error('project root does not match the registered project identity');
+  }
+  acquireTeamHold(app, plan.projectId, teamId);
+  const nowFn = deps.now ?? (() => new Date());
 
-  const byTaskId = new Map(plan.tasks.map((t) => [t.id, t]));
-  const children = listChildren(app, teamId);
-  const childByTaskId = new Map(children.map((c) => [c.taskId, c]));
-  let runningWriters = children.filter(
-    (c) => (c.state === 'starting' || c.state === 'running') && byTaskId.get(c.taskId)?.mode === 'writer',
-  ).length;
+  const byId = new Map(plan.tasks.map((t) => [t.id, t]));
+  let liveWriters = listChildren(app, teamId)
+    .filter((c) => ['starting', 'running'].includes(c.state) && byId.get(c.taskId)?.mode === 'writer').length;
 
-  for (const task of [...plan.tasks].sort((a, b) => (a.id < b.id ? -1 : 1))) {
-    const child = childByTaskId.get(task.id);
-    if (child === undefined) continue;
-    if (!['queued', 'waiting_for_dependency', 'waiting_for_resource', 'ready'].includes(child.state)) {
-      continue; // claimed / terminal / reconciliation states never re-start
-    }
-    const move = (to: ChildRecord['state'], reason: string): void => {
-      if (child.state !== to) {
-        trace.push({ taskId: task.id, from: child.state, to, reason });
-        setChildState(app, child.id, to, {}, { now: deps.now });
-      }
-    };
+  const ordered = [...plan.tasks].sort((a, b) => a.id.localeCompare(b.id));
+  for (const task of ordered) {
+    const child = listChildren(app, teamId).find((c) => c.taskId === task.id);
+    if (child === undefined || ['candidate_ready', 'failed', 'cancelled', 'reconciliation_required',
+      'starting', 'running', 'awaiting_decision', 'ready'].includes(child.state)) continue;
+    checkGrantScope(task, deps.grant, deps.projectRoot);
+    if (task.mode === 'writer' && !deps.writerCapabilitiesSupported) continue; // stays queued
 
-    // Dependencies: only a checkpoint including ALL predecessors.
-    const depChildren = task.dependencies.map((id) => childByTaskId.get(id)).filter((c) => c !== undefined);
+    // Dependency readiness: every predecessor candidate_ready, and
+    // a validated checkpoint including all predecessor candidates.
+    let checkpointRevision: string | null = null;
     if (task.dependencies.length > 0) {
-      if (depChildren.some((d) => d.state !== 'candidate_ready' || d.candidateId === null)) {
-        move('waiting_for_dependency', 'predecessor not candidate_ready');
+      const predecessors = task.dependencies.map((id) => listChildren(app, teamId).find((c) => c.taskId === id)!);
+      if (predecessors.some((p) => p.state !== 'candidate_ready' || !p.candidateId)) {
+        if (child.state !== 'waiting_for_dependency') setChildState(app, child.id, 'waiting_for_dependency', {}, { now: nowFn() });
         continue;
       }
-      const result = deps.composer.compose({
-        teamId,
-        eligibleCandidateIds: depChildren.map((d) => d.candidateId!).sort(),
-      });
-      if (result.status === 'blocked') {
-        move('waiting_for_dependency', `checkpoint blocked: ${result.reason}`);
+      const input = { teamId, eligibleCandidateIds: predecessors.map((p) => p.candidateId!) };
+      const outcome = deps.composer.compose(input);
+      if (!validateCheckpoint(outcome, input, input.eligibleCandidateIds)) {
+        if (child.state !== 'waiting_for_dependency') setChildState(app, child.id, 'waiting_for_dependency', {}, { now: nowFn() });
         continue;
       }
-      if (!depChildren.every((d) => result.checkpoint.includes.includes(d.candidateId!))) {
-        move('waiting_for_dependency', 'checkpoint does not include all predecessors');
-        continue;
-      }
-      setChildState(app, child.id, child.state, { checkpointRevision: result.checkpoint.revision }, { now: deps.now });
+      checkpointRevision = outcome.revision;
+      if (child.checkpointRevision !== checkpointRevision) recordCheckpoint(app, child.id, checkpointRevision);
     }
 
-    try {
-      checkGrantScope(task, deps.grant, deps.projectRoot);
-    } catch (error) {
-      move('failed', `grant scope: ${error instanceof Error ? error.message : String(error)}`);
+    if (task.mode === 'writer' && liveWriters >= 2) continue; // waits for a live slot
+
+    const claim = claimChildSlot(app, teamId, task.id, task, { now: nowFn(), checkpointRevision });
+    if (!claim.claimed) {
+      if (claim.reason === 'conflict' && child.state !== 'waiting_for_resource') {
+        setChildState(app, child.id, 'waiting_for_resource', {}, { now: nowFn() });
+      }
       continue;
     }
-    if (task.mode === 'writer' && !deps.writerCapabilitiesSupported) {
-      move('queued', 'writer mode unavailable: missing capability evidence');
-      continue;
-    }
-    if (task.mode === 'writer' && runningWriters >= MAX_WRITERS) {
-      move('waiting_for_resource', 'writer slot limit reached');
-      continue;
-    }
-    if (!claimPaths(app, teamId, child.id, task, deps.projectRoot)) {
-      move('waiting_for_resource', 'overlapping path or shared resource held');
-      continue;
-    }
-    // Durable launch claim BEFORE any process/agent side effect.
-    const operationId = newOperationId();
-    setChildState(app, child.id, 'starting', {
-      operationId, launchClaimedAt: (deps.now?.() ?? new Date()).toISOString(),
-    }, { now: deps.now });
-    trace.push({ taskId: task.id, from: child.state, to: 'starting', reason: `launch claim ${operationId}` });
-    try {
-      const candidateId = await deps.startChild(task, child);
-      setChildState(app, child.id, 'candidate_ready', { candidateId }, { now: deps.now });
-      // Refresh the snapshot entry so a dependent processed later in
-      // this same tick sees the candidate_ready state.
-      childByTaskId.set(task.id, listChildren(app, teamId).find((c) => c.id === child.id)!);
-      if (task.mode === 'writer') runningWriters += 1;
-    } catch (error) {
-      setChildState(app, child.id, 'failed', {}, { now: deps.now });
-      releaseChildClaims(app, child.id);
-      trace.push({ taskId: task.id, from: 'starting', to: 'failed', reason: error instanceof Error ? error.message : String(error) });
-    }
+    const committed = claim.child;
+    if (task.mode === 'writer') liveWriters += 1;
+    const generation = team.generation;
+    void deps.startChild(task, committed)
+      .then((candidateId) => {
+        settleChild(app, teamId, committed.id, committed.operationId!, generation, 'candidate_ready', candidateId);
+      })
+      .catch(() => {
+        settleChild(app, teamId, committed.id, committed.operationId!, generation, 'failed');
+      });
   }
-  return trace;
 }
 
 export function cancelTeam(
-  app: AppDatabase, teamId: number, deps: Pick<SchedulerDeps, 'ownershipUnknown'>,
-): TraceEntry[] {
-  setTeamStatus(app, teamId, 'cancelled');
-  return reconcileCancelled(app, teamId, deps, []);
-}
-
-function reconcileCancelled(
-  app: AppDatabase, teamId: number, deps: Pick<SchedulerDeps, 'ownershipUnknown'>, trace: TraceEntry[],
-): TraceEntry[] {
-  for (const child of listChildren(app, teamId)) {
-    if (child.state === 'running' || child.state === 'starting') {
-      if (deps.ownershipUnknown?.(child) === true) {
-        trace.push({ taskId: child.taskId, from: child.state, to: 'reconciliation_required', reason: 'unknown ownership after cancellation' });
-        setChildState(app, child.id, 'reconciliation_required');
-        // Claims are KEPT: affected paths stay reserved while uncertain.
-      } else {
-        trace.push({ taskId: child.taskId, from: child.state, to: 'cancelled', reason: 'cancelled' });
-        setChildState(app, child.id, 'cancelled');
-        releaseChildClaims(app, child.id);
-      }
-    } else if (['queued', 'waiting_for_dependency', 'waiting_for_resource', 'ready'].includes(child.state)) {
-      trace.push({ taskId: child.taskId, from: child.state, to: 'cancelled', reason: 'cancelled before start' });
-      setChildState(app, child.id, 'cancelled');
-    }
-  }
-  return trace;
+  app: AppDatabase, teamId: number,
+  opts: { ownershipUnknown?: (child: ChildRecord) => boolean } = {},
+): CancelTraceEntry[] {
+  return cancelTeamStore(app, teamId, opts);
 }

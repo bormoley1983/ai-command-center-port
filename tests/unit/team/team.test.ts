@@ -7,12 +7,11 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { openDatabase, type AppDatabase } from '../../../src/server/db/database.js';
 import { runMigrations } from '../../../src/server/db/migrations.js';
 import { allMigrations } from '../../../src/server/db/migrations-baseline.js';
-import {
-  FakeCheckpointComposer,
-} from '../../../src/server/team/checkpoint.js';
-import { checkApproval, graphDigest, validatePlan, type ApprovalGrant, type PlanRevision, type TaskSpec } from '../../../src/server/team/plan.js';
-import { schedulerTick, cancelTeam, type SchedulerDeps } from '../../../src/server/team/scheduler.js';
-import { acquireTeamHold, createTeamAttempt, listChildren } from '../../../src/server/team/store.js';
+import { FakeCheckpointComposer, type CheckpointComposer } from '../../../src/server/team/checkpoint.js';
+import { graphDigest, validatePlan, type PlanRevision, type TaskSpec } from '../../../src/server/team/plan.js';
+import { schedulerTick, cancelTeam } from '../../../src/server/team/scheduler.js';
+import { acquireTeamHold, createTeamAttempt, listChildren, releaseTeamHold } from '../../../src/server/team/store.js';
+import { acquireReservation } from '../../../src/server/workspace/reservations.js';
 
 const ROOT = '/proj';
 
@@ -30,11 +29,8 @@ function plan(tasks: TaskSpec[]): PlanRevision {
   };
 }
 
-function grantFor(p: PlanRevision): ApprovalGrant {
-  return {
-    approvalId: 'appr-1', revision: p.revision, graphDigest: graphDigest(p),
-    grantedOperations: ['file.write', 'file.read'], grantedPaths: ['src'], authority: 'user',
-  };
+function binding(p: PlanRevision) {
+  return { approvalId: 'appr-1', revision: p.revision, graphDigest: graphDigest(p), authority: 'user' };
 }
 
 let app: AppDatabase;
@@ -42,22 +38,37 @@ beforeEach(() => {
   app = openDatabase({ path: ':memory:' });
   runMigrations(app, allMigrations);
   app.statement("INSERT INTO projects (id, alias, root_path, git_detected, registered_at) VALUES (1, 'proj', ?, 0, '2026-06-01T12:00:00.000Z')").run(ROOT);
+  app.statement(`INSERT INTO cards (id, project_id, title, status, created_at, updated_at) VALUES (99, 1, 'm0 card', 'open', '2026-06-01T12:00:00.000Z', '2026-06-01T12:00:00.000Z')`).run();
+  app.statement(`INSERT INTO runs (id, card_id, project_id, goal, created_at, updated_at) VALUES (99, 99, 1, 'm0 run', '2026-06-01T12:00:00.000Z', '2026-06-01T12:00:00.000Z')`).run();
 });
 
-async function setup(p: PlanRevision) {
-  const team = createTeamAttempt(app, p, graphDigest(p));
+const stateOf = (teamId: number, taskId: string) =>
+  listChildren(app, teamId).find((c) => c.taskId === taskId)!;
+
+/** Deferred startChild: records starts and lets the test settle them. */
+function deferredStarts() {
   const starts: string[] = [];
-  const deps: SchedulerDeps = {
-    projectRoot: ROOT, grant: grantFor(p), composer: new FakeCheckpointComposer(),
-    writerCapabilitiesSupported: true,
-    startChild: vi.fn(async (t: TaskSpec) => { starts.push(t.id); return `cand-${t.id}`; }),
-    now: () => new Date('2026-06-01T12:00:00.000Z'),
-  };
-  return { team, deps, starts };
+  const pending = new Map<string, { resolve: (v: string) => void; reject: (e: Error) => void }>();
+  const startChild = vi.fn((t: TaskSpec, child: { operationId: string | null }) => {
+    starts.push(t.id);
+    expect(child.operationId).toBeTruthy(); // committed launch record
+    return new Promise<string>((resolve, reject) => pending.set(t.id, { resolve, reject }));
+  });
+  const settle = async (id: string) => { pending.get(id)!.resolve(`cand-${id}`); await Promise.resolve(); await Promise.resolve(); };
+  return { starts, pending, startChild, settle };
 }
 
-const stateOf = (teamId: number, taskId: string) =>
-  listChildren(app, teamId).find((c) => c.taskId === taskId)!.state;
+async function setup(p: PlanRevision, startChild?: (t: TaskSpec, c: never) => Promise<string>) {
+  const team = createTeamAttempt(app, p, binding(p));
+  const deps = {
+    projectRoot: ROOT, grant: { ...binding(p), grantedOperations: ['file.write', 'file.read'], grantedPaths: ['src'] },
+    composer: new FakeCheckpointComposer(), writerCapabilitiesSupported: true,
+    startChild: startChild as never, now: () => new Date('2026-06-01T12:00:00.000Z'),
+  };
+  return { team, deps };
+}
+
+const flush = async () => { for (let i = 0; i < 5; i++) await Promise.resolve(); };
 
 describe('plan validation (M1-4.1)', () => {
   it('rejects duplicate ids, unknown dependencies and cycles', () => {
@@ -74,91 +85,118 @@ describe('plan validation (M1-4.1)', () => {
       .toThrow(/shell/);
   });
 
-  it('binds approval to revision and digest', () => {
+  it('rejects a stale approval (wrong revision/digest) before launch', async () => {
     const p = plan([task({ id: 'a' })]);
-    const g = grantFor(p);
-    expect(() => checkApproval(p, g)).not.toThrow();
-    expect(() => checkApproval({ ...p, revision: 2 }, g)).toThrow(/revision/);
-    expect(() => checkApproval(plan([task({ id: 'a', paths: ['src/b.ts'] })]), g)).toThrow(/digest/);
+    const { team, deps } = await setup(p, vi.fn(async () => 'cand-a'));
+    deps.grant.revision = 99;
+    await expect(schedulerTick(app, p, team.id, deps)).rejects.toThrow(/revision/);
+    deps.grant.revision = 1;
+    deps.grant.graphDigest = 'bogus';
+    await expect(schedulerTick(app, p, team.id, deps)).rejects.toThrow(/digest/);
+    expect(deps.startChild).not.toHaveBeenCalled();
+  });
+
+  it('rejects a grant that does not match the stored approval binding', async () => {
+    const p = plan([task({ id: 'a' })]);
+    const { team, deps } = await setup(p, vi.fn(async () => 'cand-a'));
+    deps.grant.approvalId = 'someone-else';
+    await expect(schedulerTick(app, p, team.id, deps)).rejects.toThrow(/stored approval binding/);
   });
 });
 
 describe('scheduler (M1-4.1, M1-4.2)', () => {
-  it('runs two disjoint writers concurrently and waits on overlap', async () => {
-    const p = plan([
-      task({ id: 'a', paths: ['src/a.ts'] }),
-      task({ id: 'b', paths: ['src/b.ts'] }),
-      task({ id: 'c', paths: ['src/a.ts'] }),
-    ]);
-    const { team, deps, starts } = await setup(p);
+  it('starts two disjoint writers in flight before either settles', async () => {
+    const p = plan([task({ id: 'a', paths: ['src/a.ts'] }), task({ id: 'b', paths: ['src/b.ts'] })]);
+    const d = deferredStarts();
+    const { team, deps } = await setup(p, d.startChild as never);
     await schedulerTick(app, p, team.id, deps);
-    expect(starts.sort()).toEqual(['a', 'b']);
-    expect(stateOf(team.id, 'c')).toBe('waiting_for_resource');
+    expect(d.starts.sort()).toEqual(['a', 'b']);
+    expect(stateOf(team.id, 'a').state).toBe('starting');
+    expect(stateOf(team.id, 'b').state).toBe('starting');
+    await d.settle('a'); await d.settle('b'); await flush();
+    expect(stateOf(team.id, 'a').state).toBe('candidate_ready');
+    expect(stateOf(team.id, 'b').state).toBe('candidate_ready');
   });
 
-  it('waits on a shared verification resource', async () => {
+  it('concurrent ticks do not duplicate a start', async () => {
+    const p = plan([task({ id: 'a', paths: ['src/a.ts'] }), task({ id: 'b', paths: ['src/b.ts'] })]);
+    const d = deferredStarts();
+    const { team, deps } = await setup(p, d.startChild as never);
+    await Promise.all([schedulerTick(app, p, team.id, deps), schedulerTick(app, p, team.id, deps)]);
+    await d.settle('a'); await d.settle('b'); await flush();
+    expect(d.starts.sort()).toEqual(['a', 'b']);
+    await schedulerTick(app, p, team.id, deps);
+    expect(d.starts).toHaveLength(2);
+  });
+
+  it('waits on overlap and on a shared resource, then unblocks after handoff', async () => {
     const p = plan([
       task({ id: 'a', paths: ['src/a.ts'], resources: ['test-runner'] }),
-      task({ id: 'b', paths: ['src/b.ts'], resources: ['test-runner'] }),
+      task({ id: 'b', paths: ['src/a.ts'] }),
+      task({ id: 'c', paths: ['src/c.ts'], resources: ['test-runner'] }),
     ]);
-    const { team, deps, starts } = await setup(p);
+    const d = deferredStarts();
+    const { team, deps } = await setup(p, d.startChild as never);
     await schedulerTick(app, p, team.id, deps);
-    expect(starts).toEqual(['a']);
-    expect(stateOf(team.id, 'b')).toBe('waiting_for_resource');
+    expect(d.starts).toEqual(['a']);
+    expect(stateOf(team.id, 'b').state).toBe('waiting_for_resource');
+    expect(stateOf(team.id, 'c').state).toBe('waiting_for_resource');
+    await d.settle('a'); await flush();
+    await schedulerTick(app, p, team.id, deps);
+    expect(d.starts.sort()).toEqual(['a', 'b', 'c']);
   });
 
-  it('starts a dependent only after a checkpoint includes its predecessors', async () => {
+  it('starts a dependent only after a checkpoint including its predecessors, recording the revision', async () => {
     const p = plan([
       task({ id: 'a', paths: ['src/a.ts'] }),
       task({ id: 'b', paths: ['src/b.ts'], dependencies: ['a'] }),
     ]);
-    const { team, deps } = await setup(p);
+    const d = deferredStarts();
+    const { team, deps } = await setup(p, d.startChild as never);
     await schedulerTick(app, p, team.id, deps);
-    expect(stateOf(team.id, 'b')).toBe('candidate_ready');
-    const b = listChildren(app, team.id).find((c) => c.taskId === 'b')!;
-    expect(b.checkpointRevision).toBeTruthy();
+    expect(stateOf(team.id, 'b').state).toBe('waiting_for_dependency');
+    await d.settle('a'); await flush();
+    await schedulerTick(app, p, team.id, deps);
+    expect(d.starts).toContain('b');
+    expect(stateOf(team.id, 'b').checkpointRevision).toMatch(/^ckpt-/);
   });
 
-  it('waits when the checkpoint blocks', async () => {
+  it('waits when the checkpoint blocks or belongs to another team', async () => {
     const p = plan([
       task({ id: 'a', paths: ['src/a.ts'] }),
       task({ id: 'b', paths: ['src/b.ts'], dependencies: ['a'] }),
     ]);
-    const { team, deps } = await setup(p);
-    let blockedOnce = true;
-    deps.composer = {
-      compose: () => blockedOnce
-        ? (blockedOnce = false, { status: 'blocked' as const, reason: 'compose unavailable' })
-        : new FakeCheckpointComposer().compose({ teamId: team.id, eligibleCandidateIds: ['cand-a'] }),
-    };
+    const d = deferredStarts();
+    const { team, deps } = await setup(p, d.startChild as never);
     await schedulerTick(app, p, team.id, deps);
-    expect(stateOf(team.id, 'b')).toBe('waiting_for_dependency');
+    await d.settle('a'); await flush();
+    deps.composer = { compose: () => ({ status: 'blocked', reason: 'unavailable' }) } as unknown as CheckpointComposer;
     await schedulerTick(app, p, team.id, deps);
-    expect(stateOf(team.id, 'b')).toBe('candidate_ready');
+    expect(d.starts).toEqual(['a']);
+    deps.composer = { compose: (input: { teamId: number }) => ({ revision: 'ckpt-foreign', teamId: input.teamId + 999, includes: ['cand-a'], immutable: true }) } as unknown as CheckpointComposer;
+    await schedulerTick(app, p, team.id, deps);
+    expect(d.starts).toEqual(['a']);
+    deps.composer = new FakeCheckpointComposer();
+    await schedulerTick(app, p, team.id, deps);
+    expect(d.starts).toContain('b');
   });
 
   it('rejects an independent M0 reservation at hold acquisition', async () => {
     const p = plan([task({ id: 'a' })]);
-    const { team, deps } = await setup(p);
-    app.statement(
-      `INSERT INTO cards (id, project_id, title, status, created_at, updated_at) VALUES (99, 1, 'm0 card', 'open', '2026-06-01T12:00:00.000Z', '2026-06-01T12:00:00.000Z')`,
-    ).run();
-    app.statement(
-      `INSERT INTO runs (id, card_id, project_id, goal, created_at, updated_at) VALUES (99, 99, 1, 'm0 run', '2026-06-01T12:00:00.000Z', '2026-06-01T12:00:00.000Z')`,
-    ).run();
-    app.statement(
-      `INSERT INTO reservations (project_id, run_id, root_path, state, acquired_at) VALUES (1, 99, ?, 'held', ?)`,
-    ).run(ROOT, '2026-06-01T12:00:00.000Z');
+    const { team, deps } = await setup(p, vi.fn(async () => 'cand-a'));
+    acquireReservation(app, { projectId: 1, runId: 99 });
     await expect(schedulerTick(app, p, team.id, deps)).rejects.toThrow(/M0 reservation/);
   });
 
-  it('does not double-start on a second tick (durable launch claim)', async () => {
+  it('blocks a separate M0 writer while the team holds the project, and re-acquisition works after release', async () => {
     const p = plan([task({ id: 'a' })]);
-    const { team, deps } = await setup(p);
-    await schedulerTick(app, p, team.id, deps);
-    await schedulerTick(app, p, team.id, deps);
-    expect(deps.startChild).toHaveBeenCalledTimes(1);
-    expect(listChildren(app, team.id)[0]!.operationId).toBeTruthy();
+    const { team } = await setup(p, vi.fn(async () => 'cand-a'));
+    acquireTeamHold(app, 1, team.id);
+    expect(() => acquireReservation(app, { projectId: 1, runId: 99 })).toThrow();
+    expect(releaseTeamHold(app, 1, team.id)).toBe(true);
+    acquireTeamHold(app, 1, team.id);
+    acquireTeamHold(app, 1, team.id);
+    expect(app.statement("SELECT * FROM team_project_holds WHERE state = 'held'").all()).toHaveLength(1);
   });
 
   it('leaves writers queued when capability evidence is missing (M1-4.4)', async () => {
@@ -166,39 +204,67 @@ describe('scheduler (M1-4.1, M1-4.2)', () => {
       task({ id: 'a', paths: ['src/a.ts'] }),
       task({ id: 'r', role: 'reviewer', mode: 'read-only', operations: ['file.read'], paths: ['src/r.md'] }),
     ]);
-    const { team, deps, starts } = await setup(p);
+    const { team, deps } = await setup(p, vi.fn(async () => 'cand-x'));
     deps.writerCapabilitiesSupported = false;
     await schedulerTick(app, p, team.id, deps);
-    expect(starts).toEqual(['r']);
-    expect(stateOf(team.id, 'a')).toBe('queued');
+    expect(deps.startChild).toHaveBeenCalledTimes(1);
+    expect(stateOf(team.id, 'a').state).toBe('queued');
   });
 
-  it('acquires the project hold once, idempotently', async () => {
-    const p = plan([task({ id: 'a' })]);
-    const { team } = await setup(p);
-    acquireTeamHold(app, 1, team.id);
-    acquireTeamHold(app, 1, team.id);
-    const rows = app.statement("SELECT * FROM team_project_holds WHERE state = 'held'").all();
-    expect(rows).toHaveLength(1);
+  it('marks a rejected launch failed and releases its claims for the next tick', async () => {
+    const p = plan([task({ id: 'a' }), task({ id: 'b', paths: ['src/a.ts'] })]);
+    const startChild = vi.fn()
+      .mockImplementationOnce(async () => { throw new Error('boom'); })
+      .mockResolvedValue('cand-b');
+    const { team, deps } = await setup(p, startChild as never);
+    await schedulerTick(app, p, team.id, deps); await flush();
+    expect(stateOf(team.id, 'a').state).toBe('failed');
+    await schedulerTick(app, p, team.id, deps); await flush();
+    expect(stateOf(team.id, 'b').state).toBe('candidate_ready');
   });
 });
 
 describe('cancellation (M1-4.3)', () => {
-  it('pauses unknown-ownership children and keeps claims', async () => {
-    const p = plan([task({ id: 'a', paths: ['src/a.ts'] })]);
-    const { team, deps } = await setup(p);
-    deps.startChild = vi.fn(async () => { throw new Error('boom'); });
+  it('fences in-flight completions and stops queued work after cancel', async () => {
+    const p = plan([task({ id: 'a', paths: ['src/a.ts'] }), task({ id: 'b', paths: ['src/b.ts'] })]);
+    const d = deferredStarts();
+    const { team, deps } = await setup(p, d.startChild as never);
     await schedulerTick(app, p, team.id, deps);
-    expect(stateOf(team.id, 'a')).toBe('failed');
-    // Simulate a running child with unknown ownership at cancel time.
-    app.statement("UPDATE team_children SET state = 'running' WHERE team_id = ?").run(team.id);
-    app.statement(
-      `INSERT INTO team_path_claims (team_id, child_id, canonical_path, kind, state, acquired_at) VALUES (?, 1, ?, 'path', 'held', ?)`,
-    ).run(team.id, '/proj/src/a.ts', '2026-06-01T12:00:00.000Z');
-    const trace = cancelTeam(app, team.id, { ownershipUnknown: () => true });
-    expect(stateOf(team.id, 'a')).toBe('reconciliation_required');
-    expect(trace[0]!.to).toBe('reconciliation_required');
-    const held = app.statement("SELECT * FROM team_path_claims WHERE state = 'held'").all();
-    expect(held).toHaveLength(1);
+    const trace = cancelTeam(app, team.id);
+    expect(stateOf(team.id, 'a').state).toBe('reconciliation_required');
+    expect(stateOf(team.id, 'b').state).toBe('reconciliation_required');
+    expect(trace).toHaveLength(2);
+    // Late completion must be fenced: no state change, no restart.
+    await d.settle('a'); await d.settle('b'); await flush();
+    expect(stateOf(team.id, 'a').state).toBe('reconciliation_required');
+    await schedulerTick(app, p, team.id, deps);
+    expect(d.starts).toHaveLength(2);
+    expect(app.statement("SELECT * FROM team_path_claims WHERE state = 'held'").all()).toHaveLength(2);
+  });
+
+  it('restart after completion does not duplicate a start', async () => {
+    const p = plan([task({ id: 'a' })]);
+    const { team, deps } = await setup(p, vi.fn(async () => 'cand-a'));
+    await schedulerTick(app, p, team.id, deps); await flush();
+    expect(stateOf(team.id, 'a').state).toBe('candidate_ready');
+    await schedulerTick(app, p, team.id, deps);
+    expect(deps.startChild).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('live writer cap', () => {
+  it('caps live writers at two and starts the third after a settle (no deps.now)', async () => {
+    const p = plan([
+      task({ id: 'a', paths: ['src/a.ts'] }), task({ id: 'b', paths: ['src/b.ts'] }), task({ id: 'c', paths: ['src/c.ts'] }),
+    ]);
+    const d = deferredStarts();
+    const { team, deps } = await setup(p, d.startChild as never);
+    delete (deps as { now?: unknown }).now;
+    await schedulerTick(app, p, team.id, deps);
+    expect(d.starts.sort()).toEqual(['a', 'b']);
+    expect(stateOf(team.id, 'c').state).toBe('queued');
+    await d.settle('a'); await flush();
+    await schedulerTick(app, p, team.id, deps);
+    expect(d.starts).toContain('c');
   });
 });
