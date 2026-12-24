@@ -1,0 +1,62 @@
+/**
+ * Team execution migration (version 38) — M1-4 durable team state.
+ *
+ * Team attempts, children (persisted readiness), launch claims,
+ * project-wide team holds and nested path/resource claims. Child
+ * readiness and launch claims are durable BEFORE any process or
+ * agent side effect (the scheduler writes the claim, then starts).
+ */
+import type { Migration } from './migrations.js';
+
+export const teamExecutionMigration: Migration = {
+  version: 38,
+  name: 'team_execution',
+  sql: [
+    `CREATE TABLE team_attempts (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      project_id INTEGER NOT NULL,
+      revision INTEGER NOT NULL,
+      graph_digest TEXT NOT NULL,
+      approval_id TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'active',
+      generation INTEGER NOT NULL DEFAULT 1,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    )`,
+    `CREATE UNIQUE INDEX idx_team_attempts_digest
+      ON team_attempts (project_id, revision, graph_digest)`,
+    `CREATE TABLE team_children (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      team_id INTEGER NOT NULL REFERENCES team_attempts(id),
+      task_id TEXT NOT NULL,
+      role TEXT NOT NULL,
+      state TEXT NOT NULL DEFAULT 'queued',
+      checkpoint_revision TEXT,
+      operation_id TEXT,
+      launch_claimed_at TEXT,
+      candidate_id TEXT,
+      updated_at TEXT NOT NULL,
+      UNIQUE (team_id, task_id)
+    )`,
+    `CREATE INDEX idx_team_children_team ON team_children (team_id, state)`,
+    `CREATE TABLE team_project_holds (
+      project_id INTEGER PRIMARY KEY,
+      team_id INTEGER NOT NULL REFERENCES team_attempts(id),
+      state TEXT NOT NULL DEFAULT 'held',
+      acquired_at TEXT NOT NULL,
+      released_at TEXT
+    )`,
+    `CREATE TABLE team_path_claims (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      team_id INTEGER NOT NULL REFERENCES team_attempts(id),
+      child_id INTEGER NOT NULL REFERENCES team_children(id),
+      canonical_path TEXT NOT NULL,
+      kind TEXT NOT NULL,
+      state TEXT NOT NULL DEFAULT 'held',
+      acquired_at TEXT NOT NULL,
+      released_at TEXT
+    )`,
+    `CREATE INDEX idx_team_path_claims_team ON team_path_claims (team_id, state)`,
+    `UPDATE app_meta SET value = '38' WHERE key = 'schema_version'`,
+  ],
+};

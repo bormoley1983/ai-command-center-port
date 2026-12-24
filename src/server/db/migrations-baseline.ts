@@ -39,6 +39,7 @@ import { workerHandoffRemediationMigration } from './migrations-worker-handoff-r
 import { providerRetryConfigMigration } from './migrations-retry-config.js';
 import { f6ApplyIdentityMigration } from './migrations-f6-apply-identity.js';
 import { f6ResolutionsMigration } from './migrations-f6-resolutions.js';
+import { teamExecutionMigration } from './migrations-team-execution.js';
 import { f6ApplyMigration } from './migrations-f6-apply.js';
 import { f6IntentMigration } from './migrations-f6-intent.js';
 import { reviewDispatchRecoveryMigration } from './migrations-review-dispatch-recovery.js';
@@ -101,4 +102,5 @@ export const allMigrations: readonly Migration[] = [
   f6ApplyMigration,
   f6ApplyIdentityMigration,
   f6ResolutionsMigration,
+  teamExecutionMigration,
 ];
