@@ -803,6 +803,14 @@ export function acceptAggregate(app: AppDatabase, aggregateId: string, input: {
   override?: { by: string; reason: string; acknowledged?: string[] };
 }): AggregateRecord {
   if (!input.acceptedBy) throw new Error('acceptance requires an authenticated accepting actor (acceptedBy)');
+  if (input.runId !== undefined) {
+    const bound = getAggregateRow(app, aggregateId) as { project_id: number | null };
+    const run = app.statement<{ project_id: number }>('SELECT project_id FROM runs WHERE id = ?').get(input.runId);
+    if (!run) throw new Error(`run ${input.runId} not found`);
+    if (bound.project_id !== null && bound.project_id !== run.project_id) {
+      throw new Error(`run ${input.runId} belongs to project ${run.project_id}, not the aggregate's bound project ${bound.project_id}`);
+    }
+  }
   return withWriteTransaction(app, () => {
     const overrideHash = input.override ? hash({ by: input.override.by, reason: input.override.reason, acknowledged: [...(input.override.acknowledged ?? [])].sort() }) : undefined;
     const prior = intentLookup(app, 'accept', input.idempotencyKey, aggregateId, input.expectedRevision, input.expectedDigest, overrideHash);

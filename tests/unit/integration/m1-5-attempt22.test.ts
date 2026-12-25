@@ -53,6 +53,19 @@ function buildAccepted(db: any, projectId: number, runId: number) {
   return agg;
 }
 
+describe('attempt-22: run/project binding', () => {
+  it('refuses acceptance when the run belongs to a different project than the aggregate binding', () => {
+    const { db, projectId, runId } = setup();
+    // A second project and its own run.
+    const otherId = Number(db.statement(`INSERT INTO projects (alias, root_path, git_detected, registered_at, revision) VALUES ('other', 'C:\\other', 0, '2026-01-01', 1)`).run().lastInsertRowid);
+    const otherCard = Number(db.statement(`INSERT INTO cards (project_id, area, title, details, status, revision, created_at, updated_at) VALUES (?, 'default', 'other', '', 'open', 1, '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')`).run(otherId).lastInsertRowid);
+    const otherRun = Number(db.statement(`INSERT INTO runs (card_id, project_id, goal, state, created_at, updated_at) VALUES (?, ?, 'other', 'active', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')`).run(otherCard, otherId).lastInsertRowid);
+    const agg = buildAccepted(db, projectId, runId);
+    expect(() => acceptAggregate(db, agg.id, { acceptedBy: 'user-1', runId: otherRun, expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc-wrong' })).toThrow(/bound project/);
+    db.close();
+  });
+});
+
 describe('attempt-22: bridge guard branches', () => {
   it('refuses planning before acceptance', () => {
     const { sandbox, db, projectId, runId } = setup();
