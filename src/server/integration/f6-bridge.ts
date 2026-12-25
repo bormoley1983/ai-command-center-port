@@ -123,9 +123,11 @@ export function reconcileF6AppliedAggregates(app: AppDatabase): number {
   return reconciled;
 }
 
-export function applyAggregateViaF6(app: AppDatabase, aggregateId: string, options: F6BridgeOptions & { backend: ApplyBackend }): string {
-  reconcileF6AppliedAggregates(app);
-  const operationId = createAggregateF6Plan(app, aggregateId, options);
+/** Apply a previously planned operation: revalidates authority and
+ *  live identities, then applies through F6 applyOperation. Split
+ *  from applyAggregateViaF6 so the plan-then-apply TOCTOU window is
+ *  explicit and testable. */
+export function applyPlannedAggregate(app: AppDatabase, aggregateId: string, operationId: string, options: F6BridgeOptions & { backend: ApplyBackend }): string {
   // Revalidate authority immediately before mutation: a revocation or
   // evidence change between plan and apply must refuse, not write.
   const current = getAggregate(app, aggregateId);
@@ -147,4 +149,10 @@ export function applyAggregateViaF6(app: AppDatabase, aggregateId: string, optio
     app.prepare("UPDATE integration_aggregates SET status = 'applied', updated_at = ? WHERE id = ? AND status = 'accepted'").run(new Date().toISOString(), aggregateId);
   }
   return operationId;
+}
+
+export function applyAggregateViaF6(app: AppDatabase, aggregateId: string, options: F6BridgeOptions & { backend: ApplyBackend }): string {
+  reconcileF6AppliedAggregates(app);
+  const operationId = createAggregateF6Plan(app, aggregateId, options);
+  return applyPlannedAggregate(app, aggregateId, operationId, options);
 }
