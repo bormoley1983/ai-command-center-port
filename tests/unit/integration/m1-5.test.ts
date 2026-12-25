@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { openDatabase } from '../../../src/server/db/database.js';
 import { runMigrations } from '../../../src/server/db/migrations.js';
 import { allMigrations } from '../../../src/server/db/migrations-baseline.js';
-import {applyAggregate, acceptAggregate, createResolution, freezeAggregate, integrateCandidates, recordReview, recordVerification, registerCandidate, rejectAggregate, hash, approveTeamPlan} from '../../../src/server/integration/index.js';
+import {applyAggregate, acceptAggregate, createResolution, freezeAggregate, integrateCandidates, recordReview, recordVerification, registerCandidate, rejectAggregate, hash, approveTeamPlan, registerDispatchReceipt} from '../../../src/server/integration/index.js';
 import type { IntegrationFs } from '../../../src/server/integration/index.js';
 
 function freshDb() {
@@ -119,8 +119,11 @@ describe('M1-5.3 aggregate freeze, review, acceptance', () => {
     const { agg } = frozen(db);
     expect(agg.preimages).toEqual({ 'a.txt': base['a.txt'], 'b.txt': base['b.txt'] });
     expect(agg.postimages['a.txt']).toBe('ALPHA\nbeta\ngamma\n');
+    registerDispatchReceipt(db, { dispatchId: 'disp-1', aggregateId: agg.id, namespace: 'verification', key: 'intent-v', digest: 'stale', actor: 'worker-1', payloadHash: vReceipt('intent-v', 'stale', 'exec-1', 'worker-1', [{ kind: 'combined', status: 'passed' }]).payloadHash });
     expect(() => recordVerification(db, agg.id, { digest: 'stale', checks: [{ kind: 'combined', status: 'passed' }], verifiedBy: 'worker-1', intentKey: 'intent-v', executionId: 'exec-1' , receipt: vReceipt('intent-v', 'stale', 'exec-1', 'worker-1', [{ kind: 'combined', status: 'passed' }])})).toThrow(/digest/);
+    registerDispatchReceipt(db, { dispatchId: 'disp-1', aggregateId: agg.id, namespace: 'verification', key: 'intent-v', digest: agg.digest, actor: 'worker-1', payloadHash: vReceipt('intent-v', agg.digest, 'exec-1', 'worker-1', [{ kind: 'combined', status: 'passed' }]).payloadHash });
     recordVerification(db, agg.id, { digest: agg.digest, checks: [{ kind: 'combined', status: 'passed' }], verifiedBy: 'worker-1', intentKey: 'intent-v', executionId: 'exec-1' , receipt: vReceipt('intent-v', agg.digest, 'exec-1', 'worker-1', [{ kind: 'combined', status: 'passed' }])});
+    registerDispatchReceipt(db, { dispatchId: 'disp-1', aggregateId: agg.id, namespace: 'review', key: 'intent-r', digest: agg.digest, actor: 'reviewer-1', payloadHash: rReceipt('intent-r', agg.digest, 'rev-1', 'reviewer-1', 'approved', []).payloadHash });
     recordReview(db, agg.id, { readOnly: true, intentKey: 'intent-r', reviewId: 'rev-1', digest: agg.digest, reviewer: 'reviewer-1', outcome: 'approved', findings: [] , receipt: rReceipt('intent-r', agg.digest, 'rev-1', 'reviewer-1', 'approved', [])});
     const accepted = acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'k1' });
     expect(accepted.status).toBe('accepted');
@@ -133,7 +136,8 @@ describe('M1-5.3 aggregate freeze, review, acceptance', () => {
     expect(() => acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: 'stale', idempotencyKey: 'k1' })).toThrow(/digest/);
     const fs = memFs({ ...base });
     rejectAggregate(db, agg.id, { expectedRevision: agg.revision, idempotencyKey: 'k2' });
-    expect(() => applyAggregate(db, agg.id, { fs, idempotencyKey: 'k3' , expectedRevision: agg.revision, workspaceRoot: 'C:\\proj', acquireHold: () => () => {} })).toThrow(/rejected/);
+    db.statement(`INSERT OR IGNORE INTO projects (id, alias, root_path, git_detected, registered_at) VALUES (1, 'm1-5', ?, 0, '2026-01-01')`).run('C:\\proj');
+    expect(() => applyAggregate(db, agg.id, { fs, idempotencyKey: 'k3' , expectedRevision: agg.revision, projectId: 1, workspaceRoot: 'C:\\proj', acquireHold: () => () => {} })).toThrow(/rejected/);
     expect(fs.files.get('a.txt')).toBe(base['a.txt']);
     db.close();
   });
@@ -141,7 +145,9 @@ describe('M1-5.3 aggregate freeze, review, acceptance', () => {
   it('duplicate acceptance with the same idempotency key is a no-op', () => {
     const db = freshDb();
     const { agg } = frozen(db);
+    registerDispatchReceipt(db, { dispatchId: 'disp-1', aggregateId: agg.id, namespace: 'verification', key: 'intent-v', digest: agg.digest, actor: 'worker-1', payloadHash: vReceipt('intent-v', agg.digest, 'exec-1', 'worker-1', [{ kind: 'combined', status: 'passed' }]).payloadHash });
     recordVerification(db, agg.id, { digest: agg.digest, checks: [{ kind: 'combined', status: 'passed' }], verifiedBy: 'worker-1', intentKey: 'intent-v', executionId: 'exec-1' , receipt: vReceipt('intent-v', agg.digest, 'exec-1', 'worker-1', [{ kind: 'combined', status: 'passed' }])});
+    registerDispatchReceipt(db, { dispatchId: 'disp-1', aggregateId: agg.id, namespace: 'review', key: 'intent-r', digest: agg.digest, actor: 'r', payloadHash: rReceipt('intent-r', agg.digest, 'rev-1', 'r', 'approved', []).payloadHash });
     recordReview(db, agg.id, { readOnly: true, intentKey: 'intent-r', reviewId: 'rev-1', digest: agg.digest, reviewer: 'r', outcome: 'approved', findings: [] , receipt: rReceipt('intent-r', agg.digest, 'rev-1', 'r', 'approved', [])});
     acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'dup' });
     expect(acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'dup' }).status).toBe('accepted');
@@ -157,18 +163,23 @@ describe('M1-5.4 guarded apply with external edit and mid-apply fault', () => {
     const integ = integrateCandidates(db, { sessionId: 's1', teamId: 7, base, current: { ...base }, parentRevision: 'p1' });
     for (const pr of [1, 2, 3, 4, 5]) approveTeamPlan(db, { teamId: 7, planRevision: pr, approvedBy: 'user-1' });
     const agg = freezeAggregate(db, { sessionId: 's1', checkpointRevision: integ.revision, base });
+    registerDispatchReceipt(db, { dispatchId: 'disp-1', aggregateId: agg.id, namespace: 'verification', key: 'intent-v', digest: agg.digest, actor: 'worker-1', payloadHash: vReceipt('intent-v', agg.digest, 'exec-1', 'worker-1', [{ kind: 'combined', status: 'passed' }]).payloadHash });
     recordVerification(db, agg.id, { digest: agg.digest, checks: [{ kind: 'combined', status: 'passed' }], verifiedBy: 'worker-1', intentKey: 'intent-v', executionId: 'exec-1' , receipt: vReceipt('intent-v', agg.digest, 'exec-1', 'worker-1', [{ kind: 'combined', status: 'passed' }])});
+    registerDispatchReceipt(db, { dispatchId: 'disp-1', aggregateId: agg.id, namespace: 'review', key: 'intent-r', digest: agg.digest, actor: 'r', payloadHash: rReceipt('intent-r', agg.digest, 'rev-1', 'r', 'approved', []).payloadHash });
     recordReview(db, agg.id, { readOnly: true, intentKey: 'intent-r', reviewId: 'rev-1', digest: agg.digest, reviewer: 'r', outcome: 'approved', findings: [] , receipt: rReceipt('intent-r', agg.digest, 'rev-1', 'r', 'approved', [])});
     acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'k1' });
     const fs = memFs({ ...base });
     // External edit to a.txt after review: apply must refuse, preserving it.
     fs.write('a.txt', 'EXTERNAL\n');
-    expect(() => applyAggregate(db, agg.id, { fs, idempotencyKey: 'k2' , expectedRevision: agg.revision, workspaceRoot: 'C:\\proj', acquireHold: () => () => {} })).toThrow(/preimage/);
+    db.statement(`INSERT OR IGNORE INTO projects (id, alias, root_path, git_detected, registered_at) VALUES (1, 'm1-5', ?, 0, '2026-01-01')`).run('C:\\proj');
+    expect(() => applyAggregate(db, agg.id, { fs, idempotencyKey: 'k2' , expectedRevision: agg.revision, projectId: 1, workspaceRoot: 'C:\\proj', acquireHold: () => () => {} })).toThrow(/preimage/);
     expect(fs.files.get('a.txt')).toBe('EXTERNAL\n');
     fs.write('a.txt', base['a.txt']);
     // The preimage mismatch invalidated the acceptance (evidence epoch bumped):
     // fresh verification + review are required before re-acceptance.
+    registerDispatchReceipt(db, { dispatchId: 'disp-1', aggregateId: agg.id, namespace: 'verification', key: 'intent-v2', digest: agg.digest, actor: 'worker-1', payloadHash: vReceipt('intent-v2', agg.digest, 'exec-1b', 'worker-1', [{ kind: 'combined', status: 'passed' }]).payloadHash });
     recordVerification(db, agg.id, { digest: agg.digest, checks: [{ kind: 'combined', status: 'passed' }], verifiedBy: 'worker-1', intentKey: 'intent-v2', executionId: 'exec-1b' , receipt: vReceipt('intent-v2', agg.digest, 'exec-1b', 'worker-1', [{ kind: 'combined', status: 'passed' }])});
+    registerDispatchReceipt(db, { dispatchId: 'disp-1', aggregateId: agg.id, namespace: 'review', key: 'intent-r2', digest: agg.digest, actor: 'r', payloadHash: rReceipt('intent-r2', agg.digest, 'rev-1b', 'r', 'approved', []).payloadHash });
     recordReview(db, agg.id, { readOnly: true, intentKey: 'intent-r2', reviewId: 'rev-1b', digest: agg.digest, reviewer: 'r', outcome: 'approved', findings: [] , receipt: rReceipt('intent-r2', agg.digest, 'rev-1b', 'r', 'approved', [])});
     acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'k1b' });
     // Fault after first file write: rollback restores verified preimage.
@@ -179,7 +190,8 @@ describe('M1-5.4 guarded apply with external edit and mid-apply fault', () => {
       write: (p, c) => { writes += 1; if (writes === 2) throw new Error('simulated fault'); fs.write(p, c); },
       remove: (p) => fs.remove(p),
     };
-    expect(() => applyAggregate(db, agg.id, { fs: faulty, idempotencyKey: 'k3' , expectedRevision: agg.revision, workspaceRoot: 'C:\\proj', acquireHold: () => () => {} })).toThrow(/simulated fault/);
+    db.statement(`INSERT OR IGNORE INTO projects (id, alias, root_path, git_detected, registered_at) VALUES (1, 'm1-5', ?, 0, '2026-01-01')`).run('C:\\proj');
+    expect(() => applyAggregate(db, agg.id, { fs: faulty, idempotencyKey: 'k3' , expectedRevision: agg.revision, projectId: 1, workspaceRoot: 'C:\\proj', acquireHold: () => () => {} })).toThrow(/simulated fault/);
     expect(fs.files.get('a.txt')).toBe(base['a.txt']);
     db.close();
   });
@@ -190,11 +202,14 @@ describe('M1-5.4 guarded apply with external edit and mid-apply fault', () => {
     const integ = integrateCandidates(db, { sessionId: 's1', teamId: 7, base, current: { ...base }, parentRevision: 'p1' });
     for (const pr of [1, 2, 3, 4, 5]) approveTeamPlan(db, { teamId: 7, planRevision: pr, approvedBy: 'user-1' });
     const agg = freezeAggregate(db, { sessionId: 's1', checkpointRevision: integ.revision, base });
+    registerDispatchReceipt(db, { dispatchId: 'disp-1', aggregateId: agg.id, namespace: 'verification', key: 'intent-v', digest: agg.digest, actor: 'worker-1', payloadHash: vReceipt('intent-v', agg.digest, 'exec-1', 'worker-1', [{ kind: 'combined', status: 'passed' }]).payloadHash });
     recordVerification(db, agg.id, { digest: agg.digest, checks: [{ kind: 'combined', status: 'passed' }], verifiedBy: 'worker-1', intentKey: 'intent-v', executionId: 'exec-1' , receipt: vReceipt('intent-v', agg.digest, 'exec-1', 'worker-1', [{ kind: 'combined', status: 'passed' }])});
+    registerDispatchReceipt(db, { dispatchId: 'disp-1', aggregateId: agg.id, namespace: 'review', key: 'intent-r', digest: agg.digest, actor: 'r', payloadHash: rReceipt('intent-r', agg.digest, 'rev-1', 'r', 'approved', []).payloadHash });
     recordReview(db, agg.id, { readOnly: true, intentKey: 'intent-r', reviewId: 'rev-1', digest: agg.digest, reviewer: 'r', outcome: 'approved', findings: [] , receipt: rReceipt('intent-r', agg.digest, 'rev-1', 'r', 'approved', [])});
     acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'k1' });
     const fs = memFs({ ...base });
-    applyAggregate(db, agg.id, { fs, idempotencyKey: 'k2' , expectedRevision: agg.revision, workspaceRoot: 'C:\\proj', acquireHold: () => () => {} });
+    db.statement(`INSERT OR IGNORE INTO projects (id, alias, root_path, git_detected, registered_at) VALUES (1, 'm1-5', ?, 0, '2026-01-01')`).run('C:\\proj');
+    applyAggregate(db, agg.id, { fs, idempotencyKey: 'k2' , expectedRevision: agg.revision, projectId: 1, workspaceRoot: 'C:\\proj', acquireHold: () => () => {} });
     expect(fs.files.get('a.txt')).toBe('ALPHA\nbeta\ngamma\n');
     db.close();
   });

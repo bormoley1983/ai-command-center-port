@@ -210,7 +210,17 @@ export async function createServer(options: CreateServerOptions = {}): Promise<F
     // treated as abandoned by a second process after the 60s staleness
     // window. Fenced: only the recorded owner can renew.
     const owned = ownedDb;
-    const leaseTimer = setInterval(() => { try { renewOwnershipLease(owned, leaseOwnerId); } catch { /* db closing */ } }, 20_000);
+    const leaseTimer = setInterval(() => {
+      try {
+        if (!renewOwnershipLease(owned, leaseOwnerId)) {
+          // The lease was released or taken over: this process no
+          // longer owns the database. Fence by closing the server so
+          // a second owner is never shadowed by a zombie writer.
+          console.error(`ownership lease lost for ${leaseOwnerId}; closing server to prevent a zombie writer`);
+          void server.close();
+        }
+      } catch { /* db closing */ }
+    }, 20_000);
     leaseTimer.unref();
     server.addHook('onClose', () => clearInterval(leaseTimer));
     authDb = ownedDb;

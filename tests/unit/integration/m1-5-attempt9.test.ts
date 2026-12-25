@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { openDatabase } from '../../../src/server/db/database.js';
 import { runMigrations } from '../../../src/server/db/migrations.js';
 import { allMigrations } from '../../../src/server/db/migrations-baseline.js';
-import {registerCandidate, integrateCandidates, freezeAggregate, recordVerification, recordReview, acceptAggregate, applyAggregate, reconcileInterruptedApplies, recoverAtStartup, hash, approveTeamPlan} from '../../../src/server/integration/index.js';
+import {registerCandidate, integrateCandidates, freezeAggregate, recordVerification, recordReview, acceptAggregate, applyAggregate, reconcileInterruptedApplies, recoverAtStartup, hash, approveTeamPlan, registerDispatchReceipt} from '../../../src/server/integration/index.js';
 
 function freshDb(): any { const db = openDatabase({ path: ':memory:' }); runMigrations(db, allMigrations); return db; }
 const vReceipt = (_intentKey: string, digest: string, executionId: string, verifiedBy: string | undefined, checks: any[]) => ({ dispatchId: 'disp-1', payloadHash: hash({ executionId, verifiedBy: verifiedBy ?? null, checks, digest }) });
@@ -19,7 +19,9 @@ function acceptedAgg(db: any): any {
   const integ = integrateCandidates(db, { sessionId: 's', teamId: 7, base, current: { ...base }, parentRevision: 'p' });
   for (const pr of [1, 2, 3, 4, 5]) approveTeamPlan(db, { teamId: 7, planRevision: pr, approvedBy: 'user-1' });
   const agg = freezeAggregate(db, { sessionId: 's', checkpointRevision: integ.revision, base, teamId: 7 });
+  registerDispatchReceipt(db, { dispatchId: 'disp-1', aggregateId: agg.id, namespace: 'verification', key: 'intent-v-1', digest: agg.digest, actor: 'worker-1', payloadHash: vReceipt('intent-v-1', agg.digest, 'exec-1', 'worker-1', [{ kind: 'combined', status: 'passed' }]).payloadHash });
   recordVerification(db, agg.id, { digest: agg.digest, intentKey: 'intent-v-1', executionId: 'exec-1', verifiedBy: 'worker-1', checks: [{ kind: 'combined', status: 'passed' }] , receipt: vReceipt('intent-v-1', agg.digest, 'exec-1', 'worker-1', [{ kind: 'combined', status: 'passed' }])});
+  registerDispatchReceipt(db, { dispatchId: 'disp-1', aggregateId: agg.id, namespace: 'review', key: 'intent-r-1', digest: agg.digest, actor: 'rev-1', payloadHash: rReceipt('intent-r-1', agg.digest, 'rev-1', 'rev-1', 'approved', []).payloadHash });
   recordReview(db, agg.id, { digest: agg.digest, reviewer: 'rev-1', outcome: 'approved', findings: [], readOnly: true, intentKey: 'intent-r-1', reviewId: 'rev-1' , receipt: rReceipt('intent-r-1', agg.digest, 'rev-1', 'rev-1', 'approved', [])});
   return acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: `acc-${agg.id}` });
 }
@@ -59,11 +61,13 @@ describe('attempt-9: finding 3 — same-key retry reserves only a new attempt', 
     const db = freshDb(); const agg = acceptedAgg(db);
     const fs = memFs({ ...base });
     const throwing: any = { ...fs, write: () => { throw new Error('fault before mutation'); } };
-    expect(() => applyAggregate(db, agg.id, { fs: throwing, idempotencyKey: 'retry9', expectedRevision: agg.revision, workspaceRoot: 'C:\\proj', acquireHold: () => () => {} })).toThrow(/fault before mutation/);
+    db.statement(`INSERT OR IGNORE INTO projects (id, alias, root_path, git_detected, registered_at) VALUES (1, 'm1-5', ?, 0, '2026-01-01')`).run('C:\\proj');
+    expect(() => applyAggregate(db, agg.id, { fs: throwing, idempotencyKey: 'retry9', expectedRevision: agg.revision, projectId: 1, workspaceRoot: 'C:\\proj', acquireHold: () => () => {} })).toThrow(/fault before mutation/);
     // Reconcile the terminal rolled-back attempt (blocked-state path is
     // not in play: a pre-mutation fault leaves the op rolled-back).
     expect(reconcileInterruptedApplies(db, fs)).toEqual([]);
-    const applied = applyAggregate(db, agg.id, { fs, idempotencyKey: 'retry9', expectedRevision: agg.revision, workspaceRoot: 'C:\\proj', acquireHold: () => () => {} });
+    db.statement(`INSERT OR IGNORE INTO projects (id, alias, root_path, git_detected, registered_at) VALUES (1, 'm1-5', ?, 0, '2026-01-01')`).run('C:\\proj');
+    const applied = applyAggregate(db, agg.id, { fs, idempotencyKey: 'retry9', expectedRevision: agg.revision, projectId: 1, workspaceRoot: 'C:\\proj', acquireHold: () => () => {} });
     expect(applied.status).toBe('applied');
     expect(db.statement("SELECT COUNT(*) AS n FROM integration_intents WHERE namespace = 'apply' AND key = 'retry9'").get()?.n).toBe(1);
     expect(db.statement("SELECT COUNT(*) AS n FROM integration_apply_operations WHERE key = 'retry9'").get()?.n).toBe(1);
@@ -93,7 +97,9 @@ describe('attempt-9: override rules and reconciler journal branches', () => {
     const integ = integrateCandidates(db, { sessionId: 's' + suffix, teamId: 7, base, current: { ...base }, parentRevision: 'p' });
     for (const pr of [1, 2, 3, 4, 5]) approveTeamPlan(db, { teamId: 7, planRevision: pr, approvedBy: 'user-1' });
     const agg = freezeAggregate(db, { sessionId: 's' + suffix, checkpointRevision: integ.revision, base, teamId: 7 });
+    registerDispatchReceipt(db, { dispatchId: 'disp-1', aggregateId: agg.id, namespace: 'verification', key: 'intent-v-2', digest: agg.digest, actor: 'worker-x', payloadHash: vReceipt('intent-v-2', agg.digest, 'exec-x', 'worker-x', [{ kind: 'combined', status: 'failed' }]).payloadHash });
     recordVerification(db, agg.id, { digest: agg.digest, intentKey: 'intent-v-2', executionId: 'exec-x', verifiedBy: 'worker-x', checks: [{ kind: 'combined', status: 'failed' }] , receipt: vReceipt('intent-v-2', agg.digest, 'exec-x', 'worker-x', [{ kind: 'combined', status: 'failed' }])});
+    registerDispatchReceipt(db, { dispatchId: 'disp-1', aggregateId: agg.id, namespace: 'review', key: 'intent-r-2', digest: agg.digest, actor: 'rev-x', payloadHash: rReceipt('intent-r-2', agg.digest, 'rev-x', 'rev-x', 'approved', []).payloadHash });
     recordReview(db, agg.id, { digest: agg.digest, reviewer: 'rev-x', outcome: 'approved', findings: [], readOnly: true, intentKey: 'intent-r-2', reviewId: 'rev-x' , receipt: rReceipt('intent-r-2', agg.digest, 'rev-x', 'rev-x', 'approved', [])});
     return agg;
   }

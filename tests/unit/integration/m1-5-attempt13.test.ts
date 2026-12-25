@@ -2,7 +2,7 @@ import { describe, it, expect } from 'vitest';
 import { openDatabase } from '../../../src/server/db/database.js';
 import { runMigrations } from '../../../src/server/db/migrations.js';
 import { allMigrations } from '../../../src/server/db/migrations-baseline.js';
-import {registerCandidate, integrateCandidates, freezeAggregate, recordVerification, recordReview, acceptAggregate, applyAggregate, reconcileInterruptedApplies, hash, approveTeamPlan} from '../../../src/server/integration/index.js';
+import {registerCandidate, integrateCandidates, freezeAggregate, recordVerification, recordReview, acceptAggregate, applyAggregate, reconcileInterruptedApplies, hash, approveTeamPlan, registerDispatchReceipt} from '../../../src/server/integration/index.js';
 
 const vReceipt = (_intentKey: string, digest: string, executionId: string, verifiedBy: string | undefined, checks: any[]) => ({ dispatchId: 'disp-1', payloadHash: hash({ executionId, verifiedBy: verifiedBy ?? null, checks, digest }) });
 const rReceipt = (_intentKey: string, digest: string, reviewId: string, reviewer: string, outcome: string, findings: string[]) => ({ dispatchId: 'disp-1', payloadHash: hash({ reviewId, reviewer, outcome, findings, digest }) });
@@ -15,7 +15,9 @@ function frozenAgg(db: any) {
   return freezeAggregate(db, { sessionId: 's', checkpointRevision: integ.revision, base });
 }
 function evidence(db: any, agg: any, suffix = '') {
+  registerDispatchReceipt(db, { dispatchId: 'disp-1', aggregateId: agg.id, namespace: 'verification', key: `iv${suffix}`, digest: agg.digest, actor: 'worker-1', payloadHash: vReceipt(`iv${suffix}`, agg.digest, `exec-1${suffix}`, 'worker-1', [{ kind: 'combined', status: 'passed' }]).payloadHash });
   recordVerification(db, agg.id, { digest: agg.digest, intentKey: `iv${suffix}`, verifiedBy: 'worker-1', executionId: `exec-1${suffix}`, checks: [{ kind: 'combined', status: 'passed' }], receipt: vReceipt(`iv${suffix}`, agg.digest, `exec-1${suffix}`, 'worker-1', [{ kind: 'combined', status: 'passed' }]) });
+  registerDispatchReceipt(db, { dispatchId: 'disp-1', aggregateId: agg.id, namespace: 'review', key: `ir${suffix}`, digest: agg.digest, actor: 'rev-1', payloadHash: rReceipt(`ir${suffix}`, agg.digest, `rev-1${suffix}`, 'rev-1', 'approved', []).payloadHash });
   recordReview(db, agg.id, { digest: agg.digest, intentKey: `ir${suffix}`, reviewer: 'rev-1', outcome: 'approved', findings: [], readOnly: true, reviewId: `rev-1${suffix}`, receipt: rReceipt(`ir${suffix}`, agg.digest, `rev-1${suffix}`, 'rev-1', 'approved', []) });
 }
 
@@ -26,7 +28,8 @@ describe('attempt-13: recovery state machine', () => {
     expect(db.statement("SELECT state FROM integration_recovery_state WHERE key = 'accept:acc-rs'").get()?.state).toBe('accepted');
     const files = new Map(Object.entries(base));
     const fs: any = { read: (p: string) => files.get(p) ?? null, write: (p: string, c: string) => files.set(p, c), remove: (p: string) => files.delete(p), canonicalRoot: () => 'C:\\proj' };
-    applyAggregate(db, agg.id, { fs, idempotencyKey: 'apply-rs', expectedRevision: agg.revision, workspaceRoot: 'C:\\proj', acquireHold: () => () => {} });
+    db.statement(`INSERT OR IGNORE INTO projects (id, alias, root_path, git_detected, registered_at) VALUES (1, 'm1-5', ?, 0, '2026-01-01')`).run('C:\\proj');
+    applyAggregate(db, agg.id, { fs, idempotencyKey: 'apply-rs', expectedRevision: agg.revision, projectId: 1, workspaceRoot: 'C:\\proj', acquireHold: () => () => {} });
     expect(db.statement("SELECT state FROM integration_recovery_state WHERE key = 'apply-rs'").get()?.state).toBe('in-progress');
     db.close();
   });
@@ -49,7 +52,8 @@ describe('attempt-13: assertStillAuthorized guards', () => {
     db.statement(`INSERT INTO integration_overrides (aggregate_id, digest, epoch, by, reason, acknowledged_json, created_at) VALUES (?, ?, 0, 'user-1', 'r', '[]', '2026-01-01')`).run(agg.id, agg.digest);
     db.statement("DELETE FROM integration_checks WHERE aggregate_id = ?").run(agg.id);
     const fs: any = { read: (p: string) => base[p] ?? null, write: () => {}, remove: () => {}, canonicalRoot: () => 'C:\\proj' };
-    expect(() => applyAggregate(db, agg.id, { fs, idempotencyKey: 'apply-ov-e', expectedRevision: agg.revision, workspaceRoot: 'C:\\proj', acquireHold: () => () => {} })).toThrow(/override has no current-epoch evidence/);
+    db.statement(`INSERT OR IGNORE INTO projects (id, alias, root_path, git_detected, registered_at) VALUES (1, 'm1-5', ?, 0, '2026-01-01')`).run('C:\\proj');
+    expect(() => applyAggregate(db, agg.id, { fs, idempotencyKey: 'apply-ov-e', expectedRevision: agg.revision, projectId: 1, workspaceRoot: 'C:\\proj', acquireHold: () => () => {} })).toThrow(/override has no current-epoch evidence/);
     db.close();
   });
 
@@ -61,7 +65,8 @@ describe('attempt-13: assertStillAuthorized guards', () => {
     db.statement(`INSERT INTO integration_evidence_intents (aggregate_id, namespace, key, digest, epoch, actor, created_at) VALUES (?, 'verification', 'bad-intent', ?, 0, 'w', '2026-01-01')`).run(agg.id, agg.digest);
     db.statement(`INSERT INTO integration_evidence_intent_epoch (aggregate_id, namespace, key, digest, epoch, actor, created_at) VALUES (?, 'verification', 'bad-intent', ?, 0, 'w', '2026-01-01')`).run(agg.id, agg.digest);
     const fs: any = { read: (p: string) => base[p] ?? null, write: () => {}, remove: () => {}, canonicalRoot: () => 'C:\\proj' };
-    expect(() => applyAggregate(db, agg.id, { fs, idempotencyKey: 'apply-adv-e', expectedRevision: agg.revision, workspaceRoot: 'C:\\proj', acquireHold: () => () => {} })).toThrow(/no longer has current passing combined verification/);
+    db.statement(`INSERT OR IGNORE INTO projects (id, alias, root_path, git_detected, registered_at) VALUES (1, 'm1-5', ?, 0, '2026-01-01')`).run('C:\\proj');
+    expect(() => applyAggregate(db, agg.id, { fs, idempotencyKey: 'apply-adv-e', expectedRevision: agg.revision, projectId: 1, workspaceRoot: 'C:\\proj', acquireHold: () => () => {} })).toThrow(/no longer has current passing combined verification/);
     db.close();
   });
 });
@@ -75,7 +80,8 @@ describe('attempt-13: epoch advance between capture and authority check', () => 
     db.statement(`INSERT INTO integration_apply_operations (key, aggregate_id, session_id, expected_revision, expected_digest, state, workspace_root, created_at) VALUES ('adv-key', ?, 's', ?, ?, 'rolled-back', 'C:\\proj', '2026-01-01')`).run(agg.id, agg.revision, agg.digest);
     const files = new Map(Object.entries(base));
     const fs: any = { read: (p: string) => files.get(p) ?? null, write: (p: string, c: string) => files.set(p, c), remove: (p: string) => files.delete(p), canonicalRoot: () => 'C:\\proj' };
-    expect(() => applyAggregate(db, agg.id, { fs, idempotencyKey: 'adv-key', expectedRevision: agg.revision, workspaceRoot: 'C:\\proj', acquireHold: () => () => {} })).toThrow(/evidence epoch advanced/);
+    db.statement(`INSERT OR IGNORE INTO projects (id, alias, root_path, git_detected, registered_at) VALUES (1, 'm1-5', ?, 0, '2026-01-01')`).run('C:\\proj');
+    expect(() => applyAggregate(db, agg.id, { fs, idempotencyKey: 'adv-key', expectedRevision: agg.revision, projectId: 1, workspaceRoot: 'C:\\proj', acquireHold: () => () => {} })).toThrow(/evidence epoch advanced/);
     db.close();
   });
 });
@@ -86,7 +92,8 @@ describe('attempt-13: assertStillAuthorized check-shape branches', () => {
     acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc-nochecks' });
     db.statement("DELETE FROM integration_checks WHERE aggregate_id = ?").run(agg.id);
     const fs: any = { read: (p: string) => base[p] ?? null, write: () => {}, remove: () => {}, canonicalRoot: () => 'C:\\proj' };
-    expect(() => applyAggregate(db, agg.id, { fs, idempotencyKey: 'apply-nochecks', expectedRevision: agg.revision, workspaceRoot: 'C:\\proj', acquireHold: () => () => {} })).toThrow(/no longer has current passing combined verification/);
+    db.statement(`INSERT OR IGNORE INTO projects (id, alias, root_path, git_detected, registered_at) VALUES (1, 'm1-5', ?, 0, '2026-01-01')`).run('C:\\proj');
+    expect(() => applyAggregate(db, agg.id, { fs, idempotencyKey: 'apply-nochecks', expectedRevision: agg.revision, projectId: 1, workspaceRoot: 'C:\\proj', acquireHold: () => () => {} })).toThrow(/no longer has current passing combined verification/);
     db.close();
   });
 
@@ -99,7 +106,8 @@ describe('attempt-13: assertStillAuthorized check-shape branches', () => {
     db.statement(`INSERT INTO integration_evidence_intents (aggregate_id, namespace, key, digest, epoch, actor, created_at) VALUES (?, 'verification', 'unit-intent', ?, 0, 'w', '2026-01-01')`).run(agg.id, agg.digest);
     db.statement(`INSERT INTO integration_evidence_intent_epoch (aggregate_id, namespace, key, digest, epoch, actor, created_at) VALUES (?, 'verification', 'unit-intent', ?, 0, 'w', '2026-01-01')`).run(agg.id, agg.digest);
     const fs: any = { read: (p: string) => base[p] ?? null, write: () => {}, remove: () => {}, canonicalRoot: () => 'C:\\proj' };
-    expect(() => applyAggregate(db, agg.id, { fs, idempotencyKey: 'apply-noncombined', expectedRevision: agg.revision, workspaceRoot: 'C:\\proj', acquireHold: () => () => {} })).toThrow(/no longer has current passing combined verification/);
+    db.statement(`INSERT OR IGNORE INTO projects (id, alias, root_path, git_detected, registered_at) VALUES (1, 'm1-5', ?, 0, '2026-01-01')`).run('C:\\proj');
+    expect(() => applyAggregate(db, agg.id, { fs, idempotencyKey: 'apply-noncombined', expectedRevision: agg.revision, projectId: 1, workspaceRoot: 'C:\\proj', acquireHold: () => () => {} })).toThrow(/no longer has current passing combined verification/);
     db.close();
   });
 });
@@ -110,7 +118,8 @@ describe('attempt-13: assertStillAuthorized review-shape branches', () => {
     acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc-noreview' });
     db.statement("DELETE FROM integration_reviews WHERE aggregate_id = ?").run(agg.id);
     const fs: any = { read: (p: string) => base[p] ?? null, write: () => {}, remove: () => {}, canonicalRoot: () => 'C:\\proj' };
-    expect(() => applyAggregate(db, agg.id, { fs, idempotencyKey: 'apply-noreview', expectedRevision: agg.revision, workspaceRoot: 'C:\\proj', acquireHold: () => () => {} })).toThrow(/no longer has a latest approved review/);
+    db.statement(`INSERT OR IGNORE INTO projects (id, alias, root_path, git_detected, registered_at) VALUES (1, 'm1-5', ?, 0, '2026-01-01')`).run('C:\\proj');
+    expect(() => applyAggregate(db, agg.id, { fs, idempotencyKey: 'apply-noreview', expectedRevision: agg.revision, projectId: 1, workspaceRoot: 'C:\\proj', acquireHold: () => () => {} })).toThrow(/no longer has a latest approved review/);
     db.close();
   });
 });
@@ -130,7 +139,8 @@ describe('attempt-13: epoch-pinned evidence', () => {
     // Simulate a concurrent epoch bump (as a preimage-mismatch invalidation would do).
     db.statement('INSERT OR IGNORE INTO integration_evidence_epoch (aggregate_id, epoch, created_at) VALUES (?, 1, ?)').run(agg.id, new Date().toISOString());
     const fs: any = { read: (p: string) => base[p] ?? null, write: () => {}, remove: () => {}, canonicalRoot: () => 'C:\\proj' };
-    expect(() => applyAggregate(db, agg.id, { fs, idempotencyKey: 'apply-epoch', expectedRevision: agg.revision, workspaceRoot: 'C:\\proj', acquireHold: () => () => {} })).toThrow(/intent-backed verification evidence/);
+    db.statement(`INSERT OR IGNORE INTO projects (id, alias, root_path, git_detected, registered_at) VALUES (1, 'm1-5', ?, 0, '2026-01-01')`).run('C:\\proj');
+    expect(() => applyAggregate(db, agg.id, { fs, idempotencyKey: 'apply-epoch', expectedRevision: agg.revision, projectId: 1, workspaceRoot: 'C:\\proj', acquireHold: () => () => {} })).toThrow(/intent-backed verification evidence/);
     db.close();
   });
 

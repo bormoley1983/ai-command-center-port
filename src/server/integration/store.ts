@@ -52,7 +52,7 @@ export interface AggregateRecord {
   id: string; sessionId: string; checkpointRevision: string;
   candidateIds: string[]; resolutionIds: string[]; preimages: Tree; postimages: Tree;
   baseDigest: string; digest: string; status: string; revision: string;
-  plan_revision?: number | null; required_set_json?: string | null;
+  plan_revision?: number | null; required_set_json?: string | null; approval_generation?: number | null;
 }
 export interface IntegrationFs {
   read(path: string): string | null;
@@ -439,7 +439,7 @@ export function getAggregate(app: AppDatabase, id: string): AggregateRecord {
     candidateIds: parse<string[]>(r.candidate_ids_json, []), resolutionIds: parse<string[]>(r.resolution_ids_json, []),
     preimages: parse<Tree>(r.preimages_json, {}), postimages: parse<Tree>(r.postimages_json, {}),
     baseDigest: r.base_digest, digest: r.digest, status: r.status, revision: r.revision,
-    plan_revision: (r as any).plan_revision ?? null, required_set_json: (r as any).required_set_json ?? null };
+    plan_revision: (r as any).plan_revision ?? null, required_set_json: (r as any).required_set_json ?? null, approval_generation: (r as any).approval_generation ?? null };
 }
 
 export function freezeAggregate(app: AppDatabase, input: { sessionId: string; checkpointRevision: string; base: Tree; fs?: IntegrationFs; teamId?: number }): AggregateRecord {
@@ -505,19 +505,21 @@ export function freezeAggregate(app: AppDatabase, input: { sessionId: string; ch
     // A freeze is only meaningful under an independently created,
     // authorized plan approval. Freeze never manufactures its own
     // approval; a missing or revoked approval blocks the freeze.
+    let approvalGeneration: number | undefined;
     const freezeTeam = app.statement<{ team_id: number }>('SELECT team_id FROM integration_candidates WHERE id = ?').get(candidateIds[0]);
     if (freezeTeam) {
       const planRev = [...planRevs][0] as number;
-      const approval = app.statement<{ state: string }>('SELECT state FROM integration_plan_approvals WHERE team_id = ? AND plan_revision = ?').get(freezeTeam.team_id, planRev);
+      const approval = app.statement<{ state: string; generation: number }>('SELECT state, generation FROM integration_plan_approvals WHERE team_id = ? AND plan_revision = ?').get(freezeTeam.team_id, planRev);
       if (!approval || approval.state !== 'active') throw new Error(`freeze requires an active plan approval for team ${freezeTeam.team_id} plan revision ${planRev}`);
+      approvalGeneration = approval.generation;
     }
     const id = randomUUID(); const revision = hash({ digest, candidateIds, resolutionIds });
     app.statement(`INSERT INTO integration_aggregates
       (id, session_id, checkpoint_revision, candidate_ids_json, resolution_ids_json, preimages_json, postimages_json,
-       base_digest, digest, status, revision, plan_revision, required_set_json, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'frozen', ?, ?, ?, ?, ?)`).run(
+       base_digest, digest, status, revision, plan_revision, required_set_json, approval_generation, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'frozen', ?, ?, ?, ?, ?, ?)`).run(
       id, input.sessionId, input.checkpointRevision, JSON.stringify(candidateIds), JSON.stringify(resolutionIds),
-      JSON.stringify(preimages), JSON.stringify(postimages), baseDigest, digest, revision, [...planRevs][0] as number, JSON.stringify([...required].sort()), now(), now());
+      JSON.stringify(preimages), JSON.stringify(postimages), baseDigest, digest, revision, [...planRevs][0] as number, JSON.stringify([...required].sort()), approvalGeneration ?? null, now(), now());
     // A new freeze supersedes earlier unapplied aggregates for the same
     // session: their digest no longer represents the current combined
     // bytes, so they must not remain acceptable/applicable.
@@ -525,6 +527,34 @@ export function freezeAggregate(app: AppDatabase, input: { sessionId: string; ch
       WHERE session_id = ? AND id != ? AND digest != ? AND status IN ('frozen', 'accepted')`).run(now(), input.sessionId, id, digest);
     return getAggregate(app, id);
   });
+}
+
+/** Persist an F5 dispatch receipt record. Evidence recording
+ *  validates against this durable record, so a caller cannot
+ *  fabricate both a dispatchId and a matching payload hash. */
+export function registerDispatchReceipt(app: AppDatabase, input: {
+  dispatchId: string; aggregateId: string; namespace: 'verification' | 'review';
+  key: string; digest: string; actor: string | null; payloadHash: string;
+}): void {
+  if (!input.dispatchId || !input.payloadHash) throw new Error('dispatch receipt requires dispatchId and payloadHash');
+  // A dispatch id is scoped to its namespace and intent key, so a
+  // verification and a review may share a transport dispatch id.
+  const scoped = `${input.dispatchId}:${input.namespace}:${input.key}:${input.digest}`;
+  withWriteTransaction(app, () => {
+    const epoch = evidenceEpoch(app, input.aggregateId);
+    app.statement(`INSERT INTO integration_dispatch_receipts (dispatch_id, aggregate_id, namespace, key, digest, epoch, actor, payload_hash, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(dispatch_id) DO NOTHING`)
+      .run(scoped, input.aggregateId, input.namespace, input.key, input.digest, epoch, input.actor, input.payloadHash, now());
+  });
+}
+
+function assertDispatchReceipt(app: AppDatabase, aggregateId: string, namespace: 'verification' | 'review', input: { intentKey: string; digest: string }, receipt: { dispatchId: string; payloadHash: string }, actor: string | null): void {
+  const row = app.statement<{ aggregate_id: string; namespace: string; key: string; digest: string; epoch: number; actor: string | null; payload_hash: string }>(
+    'SELECT aggregate_id, namespace, key, digest, epoch, actor, payload_hash FROM integration_dispatch_receipts WHERE dispatch_id = ?').get(`${receipt.dispatchId}:${namespace}:${input.intentKey}:${input.digest}`);
+  if (!row) throw new Error(`${namespace} receipt dispatch ${receipt.dispatchId} has no durable F5 dispatch record`);
+  if (row.aggregate_id !== aggregateId || row.namespace !== namespace || row.key !== input.intentKey || row.digest !== input.digest || row.actor !== actor || row.payload_hash !== receipt.payloadHash || row.epoch !== evidenceEpoch(app, aggregateId)) {
+    throw new Error(`${namespace} receipt dispatch ${receipt.dispatchId} does not match this aggregate, digest, epoch, key or actor`);
+  }
 }
 
 export function recordVerification(app: AppDatabase, aggregateId: string, input: {
@@ -538,6 +568,7 @@ export function recordVerification(app: AppDatabase, aggregateId: string, input:
   const agg = getAggregate(app, aggregateId);
   if (input.digest !== agg.digest) throw new Error(`verification digest does not match aggregate digest for ${aggregateId}`);
   if (agg.status === 'accepted' || agg.status === 'applied') throw new Error(`aggregate ${aggregateId} is ${agg.status}; verification evidence is frozen at acceptance`);
+  assertDispatchReceipt(app, aggregateId, 'verification', input, input.receipt, input.verifiedBy ?? null);
   if (!input.checks.length) throw new Error('verification requires at least one check');
   if (!input.checks.some((c) => c.kind === 'combined')) throw new Error('verification requires a combined check for the aggregate digest');
   for (const check of input.checks) if (!['passed', 'failed', 'skipped'].includes(check.status)) throw new Error(`invalid check status ${check.status}`);
@@ -572,6 +603,7 @@ export function recordReview(app: AppDatabase, aggregateId: string, input: {
   const agg = getAggregate(app, aggregateId);
   if (input.digest !== agg.digest) throw new Error(`review digest does not match aggregate digest for ${aggregateId}`);
   if (agg.status === 'accepted' || agg.status === 'applied') throw new Error(`aggregate ${aggregateId} is ${agg.status}; review evidence is frozen at acceptance`);
+  assertDispatchReceipt(app, aggregateId, 'review', input, input.receipt, input.reviewer);
   if (!input.reviewer) throw new Error('review requires a reviewer identity');
   if (input.readOnly !== true) throw new Error('review must be read-only against the actual combined proposal');
   if (!input.reviewId) throw new Error('review requires an independent review id bound to the digest');
@@ -660,9 +692,12 @@ export function assertPlanSetCurrent(app: AppDatabase, agg: AggregateRecord): vo
   const teams = app.statement<{ team_id: number }>('SELECT DISTINCT team_id FROM integration_candidates WHERE id IN (SELECT value FROM json_each(?))').all(JSON.stringify(candidateIds)).map((r) => r.team_id);
   if (teams.length !== 1) throw new Error(`aggregate ${agg.id} candidate set does not belong to exactly one team`);
   const live = app.statement<{ id: string }>('SELECT id FROM integration_candidates WHERE team_id = ? AND plan_revision = ? ORDER BY id').all(teams[0], agg.plan_revision).map((r) => r.id);
-  const approval = app.statement<{ state: string }>('SELECT state FROM integration_plan_approvals WHERE team_id = ? AND plan_revision = ?').get(teams[0], agg.plan_revision);
+  const approval = app.statement<{ state: string; generation: number }>('SELECT state, generation FROM integration_plan_approvals WHERE team_id = ? AND plan_revision = ?').get(teams[0], agg.plan_revision);
   if (!approval) throw new Error(`aggregate ${agg.id} plan revision ${agg.plan_revision} has no approval record for team ${teams[0]}`);
   if (approval.state !== 'active') throw new Error(`aggregate ${agg.id} plan revision ${agg.plan_revision} was revoked for team ${teams[0]}`);
+  if (agg.approval_generation !== undefined && agg.approval_generation !== null && approval.generation !== agg.approval_generation) {
+    throw new Error(`aggregate ${agg.id} was frozen under plan approval generation ${agg.approval_generation}, but the current generation is ${approval.generation}; a new freeze, verification, review and acceptance are required`);
+  }
   const advanced = app.statement<{ count: number }>('SELECT COUNT(*) AS count FROM integration_candidates WHERE team_id = ? AND plan_revision > ?').get(teams[0], agg.plan_revision)?.count ?? 0;
   if (JSON.stringify(live) !== JSON.stringify(parse<string[]>(agg.required_set_json, [])) || advanced > 0) {
     throw new Error(`aggregate ${agg.id} required set is stale: live plan-${agg.plan_revision} registrations no longer match the frozen set`);
@@ -756,23 +791,24 @@ export function rejectAggregate(app: AppDatabase, aggregateId: string, input: {
 
 export function applyAggregate(app: AppDatabase, aggregateId: string, input: {
   fs: IntegrationFs; idempotencyKey: string; expectedRevision: string;
-  workspaceRoot: string; acquireHold: () => (() => void); projectId?: number;
+  workspaceRoot: string; acquireHold: () => (() => void); projectId: number;
 }): AggregateRecord {
   if (typeof input.fs.canonicalRoot !== 'function') throw new Error('apply requires an fs canonicalRoot identity probe');
   if (resolve(input.fs.canonicalRoot()) !== resolve(input.workspaceRoot)) {
     throw new Error('workspace root does not match the canonical project identity');
   }
-  if (input.projectId !== undefined) {
-    // Persisted M0 ownership: the registered project's canonical root
-    // must be the workspace being applied to, not merely a caller
-    // string. (Routing the mutations through F6 applyOperation remains
-    // a tracked follow-up; the guard journal below is the durable
-    // reconciliation record in the meantime.)
-    const project = app.statement<{ root_path: string }>('SELECT root_path FROM projects WHERE id = ?').get(input.projectId);
-    if (!project) throw new Error(`project ${input.projectId} not found`);
-    if (resolve(canonicalizePath(project.root_path)) !== resolve(input.fs.canonicalRoot())) {
-      throw new Error('registered project root does not match the canonical project identity');
-    }
+  // Persisted M0 ownership is mandatory: the registered project's
+  // canonical root must be the workspace being applied to, not merely
+  // a caller string. (Routing the mutations through F6 applyOperation
+  // remains a tracked follow-up; the guard journal below is the
+  // durable reconciliation record in the meantime.)
+  if (input.projectId === undefined || input.projectId === null) throw new Error('apply requires a registered projectId');
+  const project = app.statement<{ root_path: string }>('SELECT root_path FROM projects WHERE id = ?').get(input.projectId);
+  if (!project) throw new Error(`project ${input.projectId} not found`);
+  let registeredRoot: string;
+  try { registeredRoot = canonicalizePath(project.root_path); } catch { registeredRoot = resolve(project.root_path); }
+  if (resolve(registeredRoot) !== resolve(input.fs.canonicalRoot())) {
+    throw new Error('registered project root does not match the canonical project identity');
   }
   const release = input.acquireHold();
   try { return applyAggregateInner(app, aggregateId, { fs: input.fs, idempotencyKey: input.idempotencyKey, expectedRevision: input.expectedRevision, workspaceRoot: input.workspaceRoot }); } finally { release(); }
@@ -841,13 +877,19 @@ export function reconcileInterruptedApplies(app: AppDatabase, fs: IntegrationFs,
       // CAS on the operation state: only one reconciler wins. A row
       // already 'reclaiming' is claimed by a live reconciler and is
       // skipped unless its recovery-state heartbeat is stale (>60s).
-      const res = app.statement("UPDATE integration_apply_operations SET state = 'reclaiming' WHERE key = ? AND owner_token IS ? AND attempt_no = ? AND generation = ? AND (state != 'reclaiming' OR state = 'reclaiming')")
-        .run(op.key, op.owner_token ?? null, attemptNo, generation);
+      // State-qualified CAS: only the state observed by the scanner,
+      // and only explicitly recoverable states, can be claimed. A
+      // terminal transition after the scan makes the UPDATE a no-op.
+      if (!['in-progress', 'blocked', 'reclaiming'].includes(op.state)) return false;
+      const res = app.statement("UPDATE integration_apply_operations SET state = 'reclaiming' WHERE key = ? AND owner_token IS ? AND attempt_no = ? AND generation = ? AND state = ?")
+        .run(op.key, op.owner_token ?? null, attemptNo, generation, op.state);
       if ((res as unknown as { changes?: number }).changes !== 1) return false;
-      const rsRes = app.statement(`INSERT INTO integration_recovery_state (key, state, generation, owner_token, attempt_no, updated_at, claim_token) VALUES (?, 'reclaiming', ?, ?, ?, ?, ?)
-        ON CONFLICT(key) DO UPDATE SET state = 'reclaiming', generation = excluded.generation, owner_token = excluded.owner_token, attempt_no = excluded.attempt_no, updated_at = excluded.updated_at, claim_token = excluded.claim_token
-        WHERE integration_recovery_state.state != 'reclaiming' OR integration_recovery_state.updated_at < datetime('now', '-60 seconds')`)
-        .run(op.key, generation, op.owner_token ?? null, attemptNo, now(), claimToken);
+      // Recovery-state heartbeat uses SQLite datetime('now') format on
+      // both write and compare, so the 60s staleness test is valid.
+      const rsRes = app.statement(`INSERT INTO integration_recovery_state (key, state, generation, owner_token, attempt_no, updated_at, claim_token) VALUES (?, 'reclaiming', ?, ?, ?, datetime('now'), ?)
+        ON CONFLICT(key) DO UPDATE SET state = 'reclaiming', generation = excluded.generation, owner_token = excluded.owner_token, attempt_no = excluded.attempt_no, updated_at = datetime('now'), claim_token = excluded.claim_token
+        WHERE integration_recovery_state.state IN ('in-progress', 'blocked', 'reclaiming') AND (integration_recovery_state.state != 'reclaiming' OR integration_recovery_state.updated_at < datetime('now', '-60 seconds'))`)
+        .run(op.key, generation, op.owner_token ?? null, attemptNo, claimToken);
       return (rsRes as unknown as { changes?: number }).changes === 1;
     });
     if (!claim) continue;

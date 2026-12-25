@@ -2,9 +2,11 @@ import { describe, it, expect } from 'vitest';
 import { openDatabase } from '../../../src/server/db/database.js';
 import { runMigrations } from '../../../src/server/db/migrations.js';
 import { allMigrations } from '../../../src/server/db/migrations-baseline.js';
-import {registerCandidate, integrateCandidates, freezeAggregate, recordVerification, recordReview, acceptAggregate, applyAggregate, approveTeamPlan, revokeTeamPlan, acquireOwnershipLease, renewOwnershipLease, releaseOwnershipLease, reconcileInterruptedApplies, hash} from '../../../src/server/integration/index.js';
+import {registerCandidate, integrateCandidates, freezeAggregate, recordVerification, recordReview, acceptAggregate, applyAggregate, approveTeamPlan, revokeTeamPlan, acquireOwnershipLease, renewOwnershipLease, releaseOwnershipLease, reconcileInterruptedApplies, hash, registerDispatchReceipt} from '../../../src/server/integration/index.js';
 import type { IntegrationFs } from '../../../src/server/integration/index.js';
 
+const vReceipt = (_intentKey: string, digest: string, executionId: string, verifiedBy: string | undefined, checks: any[]) => ({ dispatchId: 'disp-1', payloadHash: hash({ executionId, verifiedBy: verifiedBy ?? null, checks, digest }) });
+const rReceipt = (_intentKey: string, digest: string, reviewId: string, reviewer: string, outcome: string, findings: string[]) => ({ dispatchId: 'disp-1', payloadHash: hash({ reviewId, reviewer, outcome, findings, digest }) });
 const base: Record<string, string> = { 'a.txt': 'alpha\nbeta\ngamma\n', 'b.txt': 'one\ntwo\n' };
 function freshDb(): any { const db: any = openDatabase({ path: ':memory:' }); runMigrations(db, allMigrations); return db; }
 function frozenAgg(db: any, approve = true) {
@@ -14,7 +16,9 @@ function frozenAgg(db: any, approve = true) {
   return freezeAggregate(db, { sessionId: 's', checkpointRevision: integ.revision, base });
 }
 function evidence(db: any, agg: any) {
+  registerDispatchReceipt(db, { dispatchId: 'disp-15', aggregateId: agg.id, namespace: 'verification', key: 'iv-15', digest: agg.digest, actor: 'worker-1', payloadHash: vReceipt('iv-15', agg.digest, 'exec-15', 'worker-1', [{ kind: 'combined', status: 'passed' }]).payloadHash });
   recordVerification(db, agg.id, { digest: agg.digest, intentKey: 'iv-15', verifiedBy: 'worker-1', executionId: 'exec-15', checks: [{ kind: 'combined', status: 'passed' }], receipt: { dispatchId: 'disp-15', payloadHash: hash({ executionId: 'exec-15', verifiedBy: 'worker-1', checks: [{ kind: 'combined', status: 'passed' }], digest: agg.digest }) } });
+  registerDispatchReceipt(db, { dispatchId: 'disp-15', aggregateId: agg.id, namespace: 'review', key: 'ir-15', digest: agg.digest, actor: 'rev-1', payloadHash: rReceipt('ir-15', agg.digest, 'rev-15', 'rev-1', 'approved', []).payloadHash });
   recordReview(db, agg.id, { digest: agg.digest, intentKey: 'ir-15', reviewer: 'rev-1', outcome: 'approved', findings: [], readOnly: true, reviewId: 'rev-15', receipt: { dispatchId: 'disp-15', payloadHash: hash({ reviewId: 'rev-15', reviewer: 'rev-1', outcome: 'approved', findings: [], digest: agg.digest }) } });
 }
 
@@ -61,7 +65,9 @@ describe('attempt-15: evidence receipts are required at record time', () => {
   it('recordVerification and recordReview without a receipt throw', () => {
     const db = freshDb();
     const agg = frozenAgg(db);
+    registerDispatchReceipt(db, { dispatchId: 'disp-1', aggregateId: agg.id, namespace: 'verification', key: 'iv-nr', digest: agg.digest, actor: 'w', payloadHash: vReceipt('iv-nr', agg.digest, 'e', 'w', [{ kind: 'combined', status: 'passed' }]).payloadHash });
     expect(() => recordVerification(db, agg.id, { digest: agg.digest, intentKey: 'iv-nr', verifiedBy: 'w', executionId: 'e', checks: [{ kind: 'combined', status: 'passed' }] } as never)).toThrow(/durable dispatch receipt/);
+    registerDispatchReceipt(db, { dispatchId: 'disp-1', aggregateId: agg.id, namespace: 'review', key: 'ir-nr', digest: agg.digest, actor: 'r', payloadHash: rReceipt('ir-nr', agg.digest, 'r1', 'r', 'approved', []).payloadHash });
     expect(() => recordReview(db, agg.id, { digest: agg.digest, intentKey: 'ir-nr', reviewer: 'r', outcome: 'approved', findings: [], readOnly: true, reviewId: 'r1' } as never)).toThrow(/durable dispatch receipt/);
     db.close();
   });
@@ -84,7 +90,8 @@ describe('attempt-15: reconciler distinguishes ENOENT from other read errors', (
       canonicalRoot: () => 'C:\\proj',
     };
     const agg = acceptedAgg(db);
-    applyAggregate(db, agg.id, { fs, workspaceRoot: 'C:\\proj', idempotencyKey: 'apply-15', expectedRevision: agg.revision, acquireHold: () => () => {} });
+    db.statement(`INSERT OR IGNORE INTO projects (id, alias, root_path, git_detected, registered_at) VALUES (1, 'm1-5', ?, 0, '2026-01-01')`).run('C:\\proj');
+    applyAggregate(db, agg.id, { fs, projectId: 1, workspaceRoot: 'C:\\proj', idempotencyKey: 'apply-15', expectedRevision: agg.revision, acquireHold: () => () => {} });
     expect(store.get('a.txt')).toBe('ALPHA\nbeta\ngamma\n');
     // Crash simulation: abandon the op, delete the file, and make reads throw ENOENT.
     db.statement("UPDATE integration_apply_operations SET state = 'in-progress' WHERE aggregate_id = ?").run(agg.id);
@@ -108,7 +115,8 @@ describe('attempt-15: reconciler distinguishes ENOENT from other read errors', (
       canonicalRoot: () => 'C:\\proj',
     };
     const agg = acceptedAgg(db);
-    applyAggregate(db, agg.id, { fs, workspaceRoot: 'C:\\proj', idempotencyKey: 'apply-15', expectedRevision: agg.revision, acquireHold: () => () => {} });
+    db.statement(`INSERT OR IGNORE INTO projects (id, alias, root_path, git_detected, registered_at) VALUES (1, 'm1-5', ?, 0, '2026-01-01')`).run('C:\\proj');
+    applyAggregate(db, agg.id, { fs, projectId: 1, workspaceRoot: 'C:\\proj', idempotencyKey: 'apply-15', expectedRevision: agg.revision, acquireHold: () => () => {} });
     db.statement("UPDATE integration_apply_operations SET state = 'in-progress' WHERE aggregate_id = ?").run(agg.id);
     db.statement("UPDATE integration_apply_journal SET state = 'pending' WHERE aggregate_id = ?").run(agg.id);
     const brokenFs: IntegrationFs = {

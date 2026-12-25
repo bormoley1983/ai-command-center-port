@@ -480,3 +480,18 @@ Addresses review 3ab94595 (7 findings) at HEAD 8157cbf:
 7. **Live Windows two-worker demonstration** — open. The demonstration remains scripted (`m1-5-two-worker-demo.test.ts`); a live two-process Windows run has not been recorded.
 
 Integration tests: 202 passing; `src/server/integration/store.ts` 97.77% lines / 92.46% branches. `tsc --noEmit` (excluding pre-existing `tests/ui` errors): 12 errors, down from 18 at the attempt-14 baseline.
+
+## Attempt-16 remediation (attempt-16)
+
+Addresses review cbeae4ca (8 findings) at HEAD 9c3eb1d:
+
+1. **Claim CAS** — recovery claim is now a state-qualified compare-and-swap over explicitly recoverable states (`in-progress`, `blocked`, `reclaiming`); a terminal transition between scan and claim makes the UPDATE a no-op. Test: terminal `applied` operation is never reclaimed.
+2. **Staleness format** — recovery-state heartbeat is written and compared in SQLite `datetime('now')` format on both sides, so the 60s staleness test is a valid comparison. Test: a reclaiming claim 120s old becomes reclaimable.
+3. **Receipt provenance** — evidence receipts are validated against durable F5 dispatch records (`integration_dispatch_receipts`, v63), scoped by dispatch/namespace/key/digest; recording without a registered record, or with a mismatched actor/digest/epoch, throws.
+4. **Approval generation binding** — freeze captures `approval_generation` (v63) on the aggregate; acceptance refuses when the live generation has advanced (re-approval after revoke).
+5. **Renewal failure fencing** — the lease timer now acts on a failed renewal: it logs and closes the server instead of continuing as a zombie writer.
+6. **Project ownership** — `applyAggregate` now requires a registered `projectId` and validates it against the persisted `projects` root. F6 `applyOperation` routing of the mutations themselves remains open.
+7. **Live Windows two-worker demonstration** — still open; requires real LiteLLM workers and a recorded two-process run, not available in this environment.
+8. **Coverage gate** — integration store: 97.57% lines / 92.2% branches; production `tsc --noEmit` clean (0 errors in `src/`). The full first-party coverage gate remains unmet (integration-scoped only).
+
+Integration + team + retention tests: 266 passing.

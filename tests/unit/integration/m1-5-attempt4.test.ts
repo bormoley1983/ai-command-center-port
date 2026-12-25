@@ -2,10 +2,10 @@ import { describe, expect, it } from 'vitest';
 import { openDatabase } from '../../../src/server/db/database.js';
 import { runMigrations } from '../../../src/server/db/migrations.js';
 import { allMigrations } from '../../../src/server/db/migrations-baseline.js';
-import {acceptAggregate, applyAggregate, applyJournalState, createResolution, DatabaseCheckpointComposer, rejectAggregate, freezeAggregate, getAggregate, integrateCandidates, recordReview, recordVerification, registerCandidate, setTeamContext, hash, approveTeamPlan} from '../../../src/server/integration/index.js';
+import {acceptAggregate, applyAggregate, applyJournalState, createResolution, DatabaseCheckpointComposer, rejectAggregate, freezeAggregate, getAggregate, integrateCandidates, recordReview, recordVerification, registerCandidate, setTeamContext, hash, approveTeamPlan, registerDispatchReceipt} from '../../../src/server/integration/index.js';
 import { validateCheckpoint } from '../../../src/server/team/checkpoint.js';
 
-function freshDb() { const db = openDatabase({ path: ':memory:' }); runMigrations(db, allMigrations); return db; }
+function freshDb() { const db = openDatabase({ path: ':memory:' }); runMigrations(db, allMigrations); db.statement(`INSERT OR IGNORE INTO projects (id, alias, root_path, git_detected, registered_at) VALUES (1, 'm1-5', 'C:\\proj', 0, '2026-01-01')`).run(); return db; }
 const vReceipt = (_intentKey: string, digest: string, executionId: string, verifiedBy: string | undefined, checks: any[]) => ({ dispatchId: 'disp-1', payloadHash: hash({ executionId, verifiedBy: verifiedBy ?? null, checks, digest }) });
 const rReceipt = (_intentKey: string, digest: string, reviewId: string, reviewer: string, outcome: string, findings: string[]) => ({ dispatchId: 'disp-1', payloadHash: hash({ reviewId, reviewer, outcome, findings, digest }) });
 const base = { 'a.txt': 'alpha\nbeta\ngamma\n', 'b.txt': 'one\ntwo\n' };
@@ -17,7 +17,9 @@ function accepted(db: ReturnType<typeof freshDb>, files?: Record<string, string 
   if (integ.status !== 'ok') throw new Error('expected ok');
   for (const pr of [1, 2, 3, 4, 5]) approveTeamPlan(db, { teamId: 7, planRevision: pr, approvedBy: 'user-1' });
   const agg = freezeAggregate(db, { sessionId: 's', checkpointRevision: integ.revision, base });
+  registerDispatchReceipt(db, { dispatchId: 'disp-1', aggregateId: agg.id, namespace: 'verification', key: 'intent-v-1', digest: agg.digest, actor: 'worker-1', payloadHash: vReceipt('intent-v-1', agg.digest, 'exec-1', 'worker-1', [{ kind: 'combined', status: 'passed' }]).payloadHash });
   recordVerification(db, agg.id, { digest: agg.digest, checks: [{ kind: 'combined', status: 'passed' }], verifiedBy: 'worker-1', intentKey: 'intent-v-1', executionId: 'exec-1' , receipt: vReceipt('intent-v-1', agg.digest, 'exec-1', 'worker-1', [{ kind: 'combined', status: 'passed' }])});
+  registerDispatchReceipt(db, { dispatchId: 'disp-1', aggregateId: agg.id, namespace: 'review', key: 'intent-r-1', digest: agg.digest, actor: 'r', payloadHash: rReceipt('intent-r-1', agg.digest, 'rev-1', 'r', 'approved', []).payloadHash });
   recordReview(db, agg.id, { digest: agg.digest, reviewer: 'r', outcome: 'approved', findings: [], readOnly: true, intentKey: 'intent-r-1', reviewId: 'rev-1' , receipt: rReceipt('intent-r-1', agg.digest, 'rev-1', 'r', 'approved', [])});
   return acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc' });
 }
@@ -28,10 +30,12 @@ describe('attempt-4 F1: attempted-path classification', () => {
     const files = new Map(Object.entries(base));
     const fs: any = { canonicalRoot: () => 'C:\\proj', read: (p: string) => files.get(p) ?? null,
       write: (p: string, c: string) => { files.set(p, c); throw new Error('write-then-throw'); }, remove: (p: string) => void files.delete(p) };
-    expect(() => applyAggregate(db, agg.id, { fs, idempotencyKey: 'ap', expectedRevision: agg.revision , workspaceRoot: 'C:\\proj', acquireHold: () => () => {} })).toThrow(/write-then-throw/);
+    db.statement(`INSERT OR IGNORE INTO projects (id, alias, root_path, git_detected, registered_at) VALUES (1, 'm1-5', ?, 0, '2026-01-01')`).run('C:\\proj');
+    expect(() => applyAggregate(db, agg.id, { fs, idempotencyKey: 'ap', expectedRevision: agg.revision , projectId: 1, workspaceRoot: 'C:\\proj', acquireHold: () => () => {} })).toThrow(/write-then-throw/);
     expect(applyJournalState(db, agg.id)['a.txt']).toBe('uncertain');
     const good: any = { canonicalRoot: () => 'C:\\proj', read: (p: string) => files.get(p) ?? null, write: (p: string, c: string) => void files.set(p, c), remove: (p: string) => void files.delete(p) };
-    expect(() => applyAggregate(db, agg.id, { fs: good, idempotencyKey: 'ap2', expectedRevision: agg.revision , workspaceRoot: 'C:\\proj', acquireHold: () => () => {} })).toThrow(/uncertain apply path/);
+    db.statement(`INSERT OR IGNORE INTO projects (id, alias, root_path, git_detected, registered_at) VALUES (1, 'm1-5', ?, 0, '2026-01-01')`).run('C:\\proj');
+    expect(() => applyAggregate(db, agg.id, { fs: good, idempotencyKey: 'ap2', expectedRevision: agg.revision , projectId: 1, workspaceRoot: 'C:\\proj', acquireHold: () => () => {} })).toThrow(/uncertain apply path/);
     db.close();
   });
   it('delete-then-throw: landed deletion is detected from observed bytes and rolled back', () => {
@@ -39,7 +43,8 @@ describe('attempt-4 F1: attempted-path classification', () => {
     const files = new Map(Object.entries(base));
     const fs: any = { canonicalRoot: () => 'C:\\proj', read: (p: string) => files.get(p) ?? null, write: (p: string, c: string) => void files.set(p, c),
       remove: (p: string) => { files.delete(p); throw new Error('delete-then-throw'); } };
-    expect(() => applyAggregate(db, agg.id, { fs, idempotencyKey: 'ap', expectedRevision: agg.revision , workspaceRoot: 'C:\\proj', acquireHold: () => () => {} })).toThrow(/delete-then-throw/);
+    db.statement(`INSERT OR IGNORE INTO projects (id, alias, root_path, git_detected, registered_at) VALUES (1, 'm1-5', ?, 0, '2026-01-01')`).run('C:\\proj');
+    expect(() => applyAggregate(db, agg.id, { fs, idempotencyKey: 'ap', expectedRevision: agg.revision , projectId: 1, workspaceRoot: 'C:\\proj', acquireHold: () => () => {} })).toThrow(/delete-then-throw/);
     expect(files.get('b.txt')).toBe(base['b.txt']);
     expect(applyJournalState(db, agg.id)['b.txt']).toBe('rolled_back');
     db.close();
@@ -54,14 +59,17 @@ describe('attempt-4 F1: attempted-path classification', () => {
     const integ = integrateCandidates(db2, { sessionId: 's', teamId: 7, base: b2, current: { ...b2 }, parentRevision: 'p' });
     for (const pr of [1, 2, 3, 4, 5]) approveTeamPlan(db2, { teamId: 7, planRevision: pr, approvedBy: 'user-1' });
     const agg2 = freezeAggregate(db2, { sessionId: 's', checkpointRevision: integ.revision, base: b2 });
+    registerDispatchReceipt(db2, { dispatchId: 'disp-1', aggregateId: agg2.id, namespace: 'verification', key: 'intent-v-2', digest: agg2.digest, actor: 'worker-1', payloadHash: vReceipt('intent-v-2', agg2.digest, 'exec-1', 'worker-1', [{ kind: 'combined', status: 'passed' }]).payloadHash });
     recordVerification(db2, agg2.id, { digest: agg2.digest, checks: [{ kind: 'combined', status: 'passed' }], verifiedBy: 'worker-1', intentKey: 'intent-v-2', executionId: 'exec-1' , receipt: vReceipt('intent-v-2', agg2.digest, 'exec-1', 'worker-1', [{ kind: 'combined', status: 'passed' }])});
+    registerDispatchReceipt(db2, { dispatchId: 'disp-1', aggregateId: agg2.id, namespace: 'review', key: 'intent-r-2', digest: agg2.digest, actor: 'r', payloadHash: rReceipt('intent-r-2', agg2.digest, 'rev-1', 'r', 'approved', []).payloadHash });
     recordReview(db2, agg2.id, { digest: agg2.digest, reviewer: 'r', outcome: 'approved', findings: [], readOnly: true, intentKey: 'intent-r-2', reviewId: 'rev-1' , receipt: rReceipt('intent-r-2', agg2.digest, 'rev-1', 'r', 'approved', [])});
     acceptAggregate(db2, agg2.id, { expectedRevision: agg2.revision, expectedDigest: agg2.digest, idempotencyKey: 'acc' });
     const files = new Map(Object.entries(b2));
     const fs: any = { canonicalRoot: () => 'C:\\proj', read: (p: string) => files.get(p) ?? null,
       write: (p: string, c: string) => { if (p === 'z.txt') { files.set('a.txt', 'EXTERNAL\n'); throw new Error('z fault'); } files.set(p, c); },
       remove: (p: string) => void files.delete(p) };
-    expect(() => applyAggregate(db2, agg2.id, { fs, idempotencyKey: 'ap', expectedRevision: agg2.revision , workspaceRoot: 'C:\\proj', acquireHold: () => () => {} })).toThrow(/z fault/);
+    db2.statement(`INSERT OR IGNORE INTO projects (id, alias, root_path, git_detected, registered_at) VALUES (1, 'm1-5', ?, 0, '2026-01-01')`).run('C:\\proj');
+    expect(() => applyAggregate(db2, agg2.id, { fs, idempotencyKey: 'ap', expectedRevision: agg2.revision , projectId: 1, workspaceRoot: 'C:\\proj', acquireHold: () => () => {} })).toThrow(/z fault/);
     expect(files.get('a.txt')).toBe('EXTERNAL\n'); // external edit preserved
     expect(applyJournalState(db2, agg2.id)['a.txt']).toBe('uncertain');
     db2.close();
@@ -75,19 +83,22 @@ describe('attempt-4 F2/F8: hold, canonical identity, immutable intents', () => {
     const fs: any = { canonicalRoot: () => 'C:\\proj', read: (p: string) => files.get(p) ?? null, write: (p: string, c: string) => void files.set(p, c),
       remove: (p: string) => void files.delete(p), canonicalRoot: () => 'C:\\proj' };
     let held = false;
-    const applied = applyAggregate(db, agg.id, { fs, idempotencyKey: 'ap', expectedRevision: agg.revision, workspaceRoot: 'C:\\proj', acquireHold: () => { held = true; return () => { held = false; }; } });
+    db.statement(`INSERT OR IGNORE INTO projects (id, alias, root_path, git_detected, registered_at) VALUES (1, 'm1-5', ?, 0, '2026-01-01')`).run('C:\\proj');
+    const applied = applyAggregate(db, agg.id, { fs, idempotencyKey: 'ap', expectedRevision: agg.revision, projectId: 1, workspaceRoot: 'C:\\proj', acquireHold: () => { held = true; return () => { held = false; }; } });
     expect(applied.status).toBe('applied'); expect(held).toBe(false);
     db.close();
     const db2 = freshDb(); const agg2 = accepted(db2);
     const fs2: any = { read: () => null, write: () => {}, remove: () => {}, canonicalRoot: () => 'D:\\other' };
-    expect(() => applyAggregate(db2, agg2.id, { fs: fs2, idempotencyKey: 'ap', expectedRevision: agg2.revision, workspaceRoot: 'C:\\proj' })).toThrow(/canonical project identity/);
+    db2.statement(`INSERT OR IGNORE INTO projects (id, alias, root_path, git_detected, registered_at) VALUES (1, 'm1-5', ?, 0, '2026-01-01')`).run('C:\\proj');
+    expect(() => applyAggregate(db2, agg2.id, { fs: fs2, idempotencyKey: 'ap', expectedRevision: agg2.revision, projectId: 1, workspaceRoot: 'C:\\proj' })).toThrow(/canonical project identity/);
     db2.close();
   });
   it('acceptance intent survives apply; replay with a different revision is refused', () => {
     const db = freshDb(); const agg = accepted(db);
     const files = new Map(Object.entries(base));
     const fs: any = { canonicalRoot: () => 'C:\\proj', read: (p: string) => files.get(p) ?? null, write: (p: string, c: string) => void files.set(p, c), remove: (p: string) => void files.delete(p) };
-    applyAggregate(db, agg.id, { fs, idempotencyKey: 'ap', expectedRevision: agg.revision , workspaceRoot: 'C:\\proj', acquireHold: () => () => {} });
+    db.statement(`INSERT OR IGNORE INTO projects (id, alias, root_path, git_detected, registered_at) VALUES (1, 'm1-5', ?, 0, '2026-01-01')`).run('C:\\proj');
+    applyAggregate(db, agg.id, { fs, idempotencyKey: 'ap', expectedRevision: agg.revision , projectId: 1, workspaceRoot: 'C:\\proj', acquireHold: () => () => {} });
     expect(() => acceptAggregate(db, agg.id, { expectedRevision: 'wrong', expectedDigest: agg.digest, idempotencyKey: 'acc' })).toThrow(/different expected revision/);
     db.close();
   });
@@ -136,7 +147,9 @@ describe('attempt-4 F5/F6/F7: composer, supersession, evidence authority', () =>
     const integ = integrateCandidates(db, { sessionId: 's', teamId: 7, base, current: { ...base }, parentRevision: 'p' });
     for (const pr of [1, 2, 3, 4, 5]) approveTeamPlan(db, { teamId: 7, planRevision: pr, approvedBy: 'user-1' });
     const first = freezeAggregate(db, { sessionId: 's', checkpointRevision: integ.revision, base });
+    registerDispatchReceipt(db, { dispatchId: 'disp-1', aggregateId: first.id, namespace: 'verification', key: 'intent-v-3', digest: first.digest, actor: 'worker-1', payloadHash: vReceipt('intent-v-3', first.digest, 'exec-1', 'worker-1', [{ kind: 'combined', status: 'passed' }]).payloadHash });
     recordVerification(db, first.id, { digest: first.digest, checks: [{ kind: 'combined', status: 'passed' }], verifiedBy: 'worker-1', intentKey: 'intent-v-3', executionId: 'exec-1' , receipt: vReceipt('intent-v-3', first.digest, 'exec-1', 'worker-1', [{ kind: 'combined', status: 'passed' }])});
+    registerDispatchReceipt(db, { dispatchId: 'disp-1', aggregateId: first.id, namespace: 'review', key: 'intent-r-3', digest: first.digest, actor: 'r', payloadHash: rReceipt('intent-r-3', first.digest, 'rev-1', 'r', 'approved', []).payloadHash });
     recordReview(db, first.id, { digest: first.digest, reviewer: 'r', outcome: 'approved', findings: [], readOnly: true, intentKey: 'intent-r-3', reviewId: 'rev-1' , receipt: rReceipt('intent-r-3', first.digest, 'rev-1', 'r', 'approved', [])});
     acceptAggregate(db, first.id, { expectedRevision: first.revision, expectedDigest: first.digest, idempotencyKey: 'acc' });
     registerCandidate(db, cand({ id: 'cand-b', childId: 'child-b', files: { 'b.txt': 'one\nTWO\n' } }));
@@ -146,7 +159,8 @@ describe('attempt-4 F5/F6/F7: composer, supersession, evidence authority', () =>
     expect(getAggregate(db, first.id).status).toBe('superseded');
     const files = new Map(Object.entries(base));
     const fs: any = { canonicalRoot: () => 'C:\\proj', read: (p: string) => files.get(p) ?? null, write: (p: string, c: string) => void files.set(p, c), remove: (p: string) => void files.delete(p) };
-    expect(() => applyAggregate(db, first.id, { fs, idempotencyKey: 'ap', expectedRevision: first.revision , workspaceRoot: 'C:\\proj', acquireHold: () => () => {} })).toThrow(/only an accepted/);
+    db.statement(`INSERT OR IGNORE INTO projects (id, alias, root_path, git_detected, registered_at) VALUES (1, 'm1-5', ?, 0, '2026-01-01')`).run('C:\\proj');
+    expect(() => applyAggregate(db, first.id, { fs, idempotencyKey: 'ap', expectedRevision: first.revision , projectId: 1, workspaceRoot: 'C:\\proj', acquireHold: () => () => {} })).toThrow(/only an accepted/);
     db.close();
   });
   it('verification requires a combined check and reviews must be read-only', () => {
@@ -155,7 +169,9 @@ describe('attempt-4 F5/F6/F7: composer, supersession, evidence authority', () =>
     const integ = integrateCandidates(db, { sessionId: 's', teamId: 7, base, current: { ...base }, parentRevision: 'p' });
     for (const pr of [1, 2, 3, 4, 5]) approveTeamPlan(db, { teamId: 7, planRevision: pr, approvedBy: 'user-1' });
     const agg = freezeAggregate(db, { sessionId: 's', checkpointRevision: integ.revision, base });
+    registerDispatchReceipt(db, { dispatchId: 'disp-1', aggregateId: agg.id, namespace: 'verification', key: 'intent-v-4', digest: agg.digest, actor: 'worker-1', payloadHash: vReceipt('intent-v-4', agg.digest, 'exec-1', 'worker-1', [{ kind: 'unit', status: 'passed' }]).payloadHash });
     expect(() => recordVerification(db, agg.id, { digest: agg.digest, checks: [{ kind: 'unit', status: 'passed' }], verifiedBy: 'worker-1', intentKey: 'intent-v-4', executionId: 'exec-1' , receipt: vReceipt('intent-v-4', agg.digest, 'exec-1', 'worker-1', [{ kind: 'unit', status: 'passed' }])})).toThrow(/combined check/);
+    registerDispatchReceipt(db, { dispatchId: 'disp-1', aggregateId: agg.id, namespace: 'review', key: 'intent-r-4', digest: agg.digest, actor: 'r', payloadHash: rReceipt('intent-r-4', agg.digest, 'r1', 'r', 'approved', []).payloadHash });
     expect(() => recordReview(db, agg.id, { digest: agg.digest, reviewer: 'r', outcome: 'approved', findings: [], intentKey: 'intent-r-4', readOnly: false, reviewId: 'r1' , receipt: rReceipt('intent-r-4', agg.digest, 'r1', 'r', 'approved', [])})).toThrow(/read-only/);
     db.close();
   });
@@ -191,14 +207,19 @@ describe('attempt-4 branch coverage: remaining guards', () => {
     const integ = integrateCandidates(db, { sessionId: 's', teamId: 7, base, current: { ...base }, parentRevision: 'p' });
     for (const pr of [1, 2, 3, 4, 5]) approveTeamPlan(db, { teamId: 7, planRevision: pr, approvedBy: 'user-1' });
     const agg = freezeAggregate(db, { sessionId: 's', checkpointRevision: integ.revision, base });
+    registerDispatchReceipt(db, { dispatchId: 'disp-1', aggregateId: agg.id, namespace: 'review', key: 'intent-r-5', digest: agg.digest, actor: '', payloadHash: rReceipt('intent-r-5', agg.digest, 'rev-1', '', 'approved', []).payloadHash });
     expect(() => recordReview(db, agg.id, { digest: agg.digest, reviewer: '', outcome: 'approved', findings: [], readOnly: true, intentKey: 'intent-r-5', reviewId: 'rev-1' , receipt: rReceipt('intent-r-5', agg.digest, 'rev-1', '', 'approved', [])})).toThrow(/reviewer/);
+    registerDispatchReceipt(db, { dispatchId: 'disp-1', aggregateId: agg.id, namespace: 'verification', key: 'intent-v-5', digest: agg.digest, actor: 'worker-1', payloadHash: vReceipt('intent-v-5', agg.digest, 'exec-1', 'worker-1', [{ kind: 'combined', status: 'weird' }]).payloadHash });
     expect(() => recordVerification(db, agg.id, { digest: agg.digest, checks: [{ kind: 'combined', status: 'weird' }], verifiedBy: 'worker-1', intentKey: 'intent-v-5', executionId: 'exec-1' , receipt: vReceipt('intent-v-5', agg.digest, 'exec-1', 'worker-1', [{ kind: 'combined', status: 'weird' }])})).toThrow(/invalid check status/);
+    registerDispatchReceipt(db, { dispatchId: 'disp-1', aggregateId: agg.id, namespace: 'verification', key: 'intent-v-6', digest: agg.digest, actor: 'worker-1', payloadHash: vReceipt('intent-v-6', agg.digest, 'exec-1', 'worker-1', [{ kind: 'combined', status: 'passed' }]).payloadHash });
     recordVerification(db, agg.id, { digest: agg.digest, checks: [{ kind: 'combined', status: 'passed' }], verifiedBy: 'worker-1', intentKey: 'intent-v-6', executionId: 'exec-1' , receipt: vReceipt('intent-v-6', agg.digest, 'exec-1', 'worker-1', [{ kind: 'combined', status: 'passed' }])});
+    registerDispatchReceipt(db, { dispatchId: 'disp-1', aggregateId: agg.id, namespace: 'review', key: 'intent-r-6', digest: agg.digest, actor: 'r', payloadHash: rReceipt('intent-r-6', agg.digest, 'rev-1', 'r', 'approved', []).payloadHash });
     recordReview(db, agg.id, { digest: agg.digest, reviewer: 'r', outcome: 'approved', findings: [], readOnly: true, intentKey: 'intent-r-6', reviewId: 'rev-1' , receipt: rReceipt('intent-r-6', agg.digest, 'rev-1', 'r', 'approved', [])});
     const acceptedAgg = acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc' });
     const files = new Map(Object.entries(base));
     const fs: any = { canonicalRoot: () => 'C:\\proj', read: (p: string) => files.get(p) ?? null, write: (p: string, c: string) => void files.set(p, c), remove: (p: string) => void files.delete(p) };
-    expect(applyAggregate(db, acceptedAgg.id, { fs, idempotencyKey: 'ap', expectedRevision: acceptedAgg.revision, workspaceRoot: 'C:\\proj', acquireHold: () => () => {} }).status).toBe('applied');
+    db.statement(`INSERT OR IGNORE INTO projects (id, alias, root_path, git_detected, registered_at) VALUES (1, 'm1-5', ?, 0, '2026-01-01')`).run('C:\\proj');
+    expect(applyAggregate(db, acceptedAgg.id, { fs, idempotencyKey: 'ap', expectedRevision: acceptedAgg.revision, projectId: 1, workspaceRoot: 'C:\\proj', acquireHold: () => () => {} }).status).toBe('applied');
     db.close();
   });
 });
@@ -233,7 +254,8 @@ describe('attempt-4 branch coverage: reconcilable blocked journal', () => {
     const fs: any = { canonicalRoot: () => 'C:\\proj', read: (p: string) => files.get(p) ?? null, write: (p: string, c: string) => void files.set(p, c), remove: (p: string) => void files.delete(p) };
     // Simulate a prior blocked attempt whose file still reads at the preimage.
     db.statement(`INSERT INTO integration_apply_journal (aggregate_id, rel_path, phase, preimage_json, postimage_json, state, created_at) VALUES (?, 'a.txt', 'intent', ?, ?, 'blocked', ?)`).run(agg.id, JSON.stringify(base['a.txt']), JSON.stringify('ALPHA\nbeta\ngamma\n'), new Date().toISOString());
-    expect(applyAggregate(db, agg.id, { fs, idempotencyKey: 'ap', expectedRevision: agg.revision , workspaceRoot: 'C:\\proj', acquireHold: () => () => {} }).status).toBe('applied');
+    db.statement(`INSERT OR IGNORE INTO projects (id, alias, root_path, git_detected, registered_at) VALUES (1, 'm1-5', ?, 0, '2026-01-01')`).run('C:\\proj');
+    expect(applyAggregate(db, agg.id, { fs, idempotencyKey: 'ap', expectedRevision: agg.revision , projectId: 1, workspaceRoot: 'C:\\proj', acquireHold: () => () => {} }).status).toBe('applied');
     expect(files.get('a.txt')).toBe('ALPHA\nbeta\ngamma\n');
     db.close();
   });

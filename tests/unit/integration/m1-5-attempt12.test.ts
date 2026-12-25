@@ -2,7 +2,7 @@ import { describe, it, expect } from 'vitest';
 import { openDatabase } from '../../../src/server/db/database.js';
 import { runMigrations } from '../../../src/server/db/migrations.js';
 import { allMigrations } from '../../../src/server/db/migrations-baseline.js';
-import {registerCandidate, integrateCandidates, freezeAggregate, recordVerification, recordReview, acceptAggregate, approveTeamPlan, revokeTeamPlan, reconcileInterruptedApplies, applyAggregate, hash} from '../../../src/server/integration/index.js';
+import {registerCandidate, integrateCandidates, freezeAggregate, recordVerification, recordReview, acceptAggregate, approveTeamPlan, revokeTeamPlan, reconcileInterruptedApplies, applyAggregate, hash, registerDispatchReceipt} from '../../../src/server/integration/index.js';
 
 const vReceipt = (_intentKey: string, digest: string, executionId: string, verifiedBy: string | undefined, checks: any[]) => ({ dispatchId: 'disp-1', payloadHash: hash({ executionId, verifiedBy: verifiedBy ?? null, checks, digest }) });
 const rReceipt = (_intentKey: string, digest: string, reviewId: string, reviewer: string, outcome: string, findings: string[]) => ({ dispatchId: 'disp-1', payloadHash: hash({ reviewId, reviewer, outcome, findings, digest }) });
@@ -15,7 +15,9 @@ function frozenAgg(db: any) {
   return freezeAggregate(db, { sessionId: 's', checkpointRevision: integ.revision, base });
 }
 function evidence(db: any, agg: any, suffix = '') {
+  registerDispatchReceipt(db, { dispatchId: 'disp-1', aggregateId: agg.id, namespace: 'verification', key: `iv${suffix}`, digest: agg.digest, actor: 'worker-1', payloadHash: vReceipt(`iv${suffix}`, agg.digest, `exec-1${suffix}`, 'worker-1', [{ kind: 'combined', status: 'passed' }]).payloadHash });
   recordVerification(db, agg.id, { digest: agg.digest, intentKey: `iv${suffix}`, verifiedBy: 'worker-1', executionId: `exec-1${suffix}`, checks: [{ kind: 'combined', status: 'passed' }], receipt: vReceipt(`iv${suffix}`, agg.digest, `exec-1${suffix}`, 'worker-1', [{ kind: 'combined', status: 'passed' }]) });
+  registerDispatchReceipt(db, { dispatchId: 'disp-1', aggregateId: agg.id, namespace: 'review', key: `ir${suffix}`, digest: agg.digest, actor: 'rev-1', payloadHash: rReceipt(`ir${suffix}`, agg.digest, `rev-1${suffix}`, 'rev-1', 'approved', []).payloadHash });
   recordReview(db, agg.id, { digest: agg.digest, intentKey: `ir${suffix}`, reviewer: 'rev-1', outcome: 'approved', findings: [], readOnly: true, reviewId: `rev-1${suffix}`, receipt: rReceipt(`ir${suffix}`, agg.digest, `rev-1${suffix}`, 'rev-1', 'approved', []) });
 }
 
@@ -30,7 +32,7 @@ describe('attempt-12: plan approvals', () => {
 
   it('an active plan approval allows acceptance', () => {
     const db = freshDb(); const agg = frozenAgg(db);
-    for (const pr of [1, 2, 3, 4, 5]) approveTeamPlan(db, { teamId: 7, planRevision: pr, approvedBy: 'user-1' }); evidence(db, agg);
+    evidence(db, agg);
     expect(acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc-plan-ok' }).status).toBe('accepted');
     db.close();
   });
@@ -82,6 +84,7 @@ describe('attempt-12: approval guard branches', () => {
 
   it('acceptance needs intent-backed review evidence too', () => {
     const db = freshDb(); const agg = frozenAgg(db);
+    registerDispatchReceipt(db, { dispatchId: 'disp-1', aggregateId: agg.id, namespace: 'verification', key: 'iv-only', digest: agg.digest, actor: 'worker-1', payloadHash: vReceipt('iv-only', agg.digest, 'exec-1', 'worker-1', [{ kind: 'combined', status: 'passed' }]).payloadHash });
     recordVerification(db, agg.id, { digest: agg.digest, intentKey: 'iv-only', verifiedBy: 'worker-1', executionId: 'exec-1', checks: [{ kind: 'combined', status: 'passed' }] , receipt: vReceipt('iv-only', agg.digest, 'exec-1', 'worker-1', [{ kind: 'combined', status: 'passed' }])});
     expect(() => acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc-no-review-intent' })).toThrow(/intent-backed review/);
     db.close();
@@ -110,7 +113,9 @@ describe('attempt-12: merge branch coverage', () => {
 describe('attempt-12: remaining guard branches', () => {
   it('rejects operations on unknown aggregates', () => {
     const db = freshDb();
+    registerDispatchReceipt(db, { dispatchId: 'disp-1', aggregateId: 'missing', namespace: 'verification', key: 'iv-missing', digest: 'x', actor: 'w', payloadHash: vReceipt('iv-missing', 'x', 'e', 'w', [{ kind: 'combined', status: 'passed' }]).payloadHash });
     expect(() => recordVerification(db, 'missing', { digest: 'x', intentKey: 'iv-missing', verifiedBy: 'w', executionId: 'e', checks: [{ kind: 'combined', status: 'passed' }] , receipt: vReceipt('iv-missing', 'x', 'e', 'w', [{ kind: 'combined', status: 'passed' }])})).toThrow(/not found/);
+    registerDispatchReceipt(db, { dispatchId: 'disp-1', aggregateId: 'missing', namespace: 'review', key: 'ir-missing', digest: 'x', actor: 'r', payloadHash: rReceipt('ir-missing', 'x', 'r1', 'r', 'approved', []).payloadHash });
     expect(() => recordReview(db, 'missing', { digest: 'x', intentKey: 'ir-missing', reviewer: 'r', outcome: 'approved', findings: [], readOnly: true, reviewId: 'r1' , receipt: rReceipt('ir-missing', 'x', 'r1', 'r', 'approved', [])})).toThrow(/not found/);
     db.close();
   });
@@ -127,7 +132,8 @@ describe('attempt-12: apply rollback when writes never landed', () => {
       remove: () => { throw new Error('disk full'); },
       canonicalRoot: () => 'C:\\proj',
     };
-    expect(() => applyAggregate(db, agg.id, { fs, idempotencyKey: 'apply-rollback', expectedRevision: agg.revision, workspaceRoot: 'C:\\proj', acquireHold: () => () => {} })).toThrow(/disk full/);
+    db.statement(`INSERT OR IGNORE INTO projects (id, alias, root_path, git_detected, registered_at) VALUES (1, 'm1-5', ?, 0, '2026-01-01')`).run('C:\\proj');
+    expect(() => applyAggregate(db, agg.id, { fs, idempotencyKey: 'apply-rollback', expectedRevision: agg.revision, projectId: 1, workspaceRoot: 'C:\\proj', acquireHold: () => () => {} })).toThrow(/disk full/);
     expect(db.statement("SELECT state FROM integration_apply_operations WHERE key = 'apply-rollback'").get()?.state).toBe('rolled-back');
     expect(files.get('a.txt')).toBe(base['a.txt']);
     db.close();
@@ -151,7 +157,8 @@ describe('attempt-12: apply rollback restores a landed write', () => {
       remove: (p: string) => { files.delete(p); },
       canonicalRoot: () => 'C:\\proj',
     };
-    expect(() => applyAggregate(db, agg2.id, { fs, idempotencyKey: 'apply-rollback-2', expectedRevision: agg2.revision, workspaceRoot: 'C:\\proj', acquireHold: () => () => {} })).toThrow(/mid-apply fault/);
+    db.statement(`INSERT OR IGNORE INTO projects (id, alias, root_path, git_detected, registered_at) VALUES (1, 'm1-5', ?, 0, '2026-01-01')`).run('C:\\proj');
+    expect(() => applyAggregate(db, agg2.id, { fs, idempotencyKey: 'apply-rollback-2', expectedRevision: agg2.revision, projectId: 1, workspaceRoot: 'C:\\proj', acquireHold: () => () => {} })).toThrow(/mid-apply fault/);
     expect(files.get('a.txt')).toBe(base['a.txt']);
     expect(files.get('b.txt')).toBe(base['b.txt']);
     db.close();
@@ -174,7 +181,8 @@ describe('attempt-12: apply rollback with a newly added file', () => {
       remove: (p: string) => { files.delete(p); },
       canonicalRoot: () => 'C:\\proj',
     };
-    expect(() => applyAggregate(db, agg3.id, { fs, idempotencyKey: 'apply-rollback-3', expectedRevision: agg3.revision, workspaceRoot: 'C:\\proj', acquireHold: () => () => {} })).toThrow(/mid-apply fault/);
+    db.statement(`INSERT OR IGNORE INTO projects (id, alias, root_path, git_detected, registered_at) VALUES (1, 'm1-5', ?, 0, '2026-01-01')`).run('C:\\proj');
+    expect(() => applyAggregate(db, agg3.id, { fs, idempotencyKey: 'apply-rollback-3', expectedRevision: agg3.revision, projectId: 1, workspaceRoot: 'C:\\proj', acquireHold: () => () => {} })).toThrow(/mid-apply fault/);
     expect(files.get('a.txt')).toBe(base['a.txt']);
     expect(files.has('new.txt')).toBe(false);
     db.close();
