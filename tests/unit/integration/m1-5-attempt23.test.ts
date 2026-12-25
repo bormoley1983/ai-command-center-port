@@ -73,6 +73,17 @@ describe('attempt-23: plan-then-apply split', () => {
     db.close();
   });
 
+  it('does not compensate an already-started operation on refusal', () => {
+    const { sandbox, db, projectId, runId } = setup();
+    const agg = buildAccepted(db, projectId, runId, { 'a.txt': 'ALPHA\nbeta\ngamma\n' }, { 'a.txt': 'alpha\nbeta\ngamma\n' });
+    const opId = createAggregateF6Plan(db, agg.id, { runId, projectId, contentOptions: { privateDataDir: join(sandbox, 'private') } });
+    db.statement("UPDATE operations SET status = 'in-progress' WHERE id = ?").run(opId);
+    expect(() => applyPlannedAggregate(db, agg.id, opId, { runId, projectId, backend: new FsBackend(), contentOptions: { privateDataDir: join(sandbox, 'private') } })).toThrow(/only an intent or started operation can apply/);
+    const row = db.statement('SELECT status FROM operations WHERE id = ?').get(opId) as any;
+    expect(row.status).toBe('in-progress');
+    db.close();
+  });
+
   it('refuses an unknown operationId', () => {
     const { sandbox, db, projectId, runId } = setup();
     const agg = buildAccepted(db, projectId, runId, { 'a.txt': 'ALPHA\nbeta\ngamma\n' }, { 'a.txt': 'alpha\nbeta\ngamma\n' });
