@@ -31,8 +31,8 @@ function acceptedAgg(db: any, session = 's', extra?: (agg: any) => void, suffix 
   const integ = integrateCandidates(db, { sessionId: session, teamId: 7, base, current: { ...base }, parentRevision: 'p' });
   const agg = freezeAggregate(db, { sessionId: session, checkpointRevision: integ.revision, base });
   aggRef = agg;
-  recordVerification(db, agg.id, { digest: agg.digest, executionId: 'exec-1', verifiedBy: 'worker-1', checks: [{ kind: 'combined', status: 'passed' }] });
-  recordReview(db, agg.id, { digest: agg.digest, reviewer: 'rev', outcome: 'approved', findings: [], readOnly: true, reviewId: 'rev-1' });
+  recordVerification(db, agg.id, { digest: agg.digest, intentKey: 'intent-v-1', executionId: 'exec-1', verifiedBy: 'worker-1', checks: [{ kind: 'combined', status: 'passed' }] });
+  recordReview(db, agg.id, { digest: agg.digest, reviewer: 'rev', outcome: 'approved', findings: [], readOnly: true, intentKey: 'intent-r-1', reviewId: 'rev-1' });
   extra?.(agg);
   return acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: `acc-${agg.id}` });
 }
@@ -56,7 +56,7 @@ describe('attempt-7: finding 1 — rolled-back terminal state and startup reconc
     const fs = memFs({ ...base });
     // Simulate crash after phase 1: reserve intent/op and journal directly.
     db.statement(`INSERT INTO integration_intents (namespace, key, aggregate_id, expected_revision, expected_digest, created_at) VALUES ('apply', 'crash1', ?, ?, ?, '2026-01-01')`).run(agg.id, agg.revision, agg.digest);
-    db.statement(`INSERT INTO integration_apply_operations (key, aggregate_id, session_id, expected_revision, expected_digest, state, created_at) VALUES ('crash1', ?, 's', ?, ?, 'in-progress', '2026-01-01')`).run(agg.id, agg.revision, agg.digest);
+    db.statement(`INSERT INTO integration_apply_operations (key, aggregate_id, session_id, expected_revision, expected_digest, state, workspace_root, created_at) VALUES ('crash1', ?, 's', ?, ?, 'in-progress', 'C:\\proj', '2026-01-01')`).run(agg.id, agg.revision, agg.digest);
     db.statement(`INSERT INTO integration_apply_journal (aggregate_id, rel_path, phase, preimage_json, postimage_json, state, created_at) VALUES (?, 'a.txt', 'intent', ?, ?, 'pending', '2026-01-01')`)
       .run(agg.id, JSON.stringify(base['a.txt']), JSON.stringify(agg.postimages['a.txt']));
     expect(reconcileInterruptedApplies(db, fs, { abandonedKeys: ['crash1'] })).toEqual(['crash1']);
@@ -71,10 +71,10 @@ describe('attempt-7: finding 3 — evidence binding and override', () => {
     registerCandidate(db, { id: 'cand-a', teamId: 7, childId: 'child-a', planRevision: 1, baseCheckpoint: 'p', files: { 'a.txt': 'ALPHA\nbeta\ngamma\n' }, checks: [] });
     const integ = integrateCandidates(db, { sessionId: 's', teamId: 7, base, current: { ...base }, parentRevision: 'p' });
     const agg = freezeAggregate(db, { sessionId: 's', checkpointRevision: integ.revision, base });
-    expect(() => recordVerification(db, agg.id, { digest: agg.digest, checks: [{ kind: 'combined', status: 'passed' }], verifiedBy: 'worker-1', executionId: '' })).toThrow(/execution id/);
-    expect(() => recordReview(db, agg.id, { digest: agg.digest, reviewer: 'r', outcome: 'approved', findings: [], readOnly: true, reviewId: '' })).toThrow(/review id/);
-    recordVerification(db, agg.id, { digest: agg.digest, executionId: 'same-id', verifiedBy: 'worker-1', checks: [{ kind: 'combined', status: 'passed' }] });
-    recordReview(db, agg.id, { digest: agg.digest, reviewer: 'r', outcome: 'approved', findings: [], readOnly: true, reviewId: 'same-id' });
+    expect(() => recordVerification(db, agg.id, { digest: agg.digest, checks: [{ kind: 'combined', status: 'passed' }], verifiedBy: 'worker-1', intentKey: 'intent-v-2', executionId: '' })).toThrow(/execution id/);
+    expect(() => recordReview(db, agg.id, { digest: agg.digest, reviewer: 'r', outcome: 'approved', findings: [], readOnly: true, intentKey: 'intent-r-2', reviewId: '' })).toThrow(/review id/);
+    recordVerification(db, agg.id, { digest: agg.digest, intentKey: 'intent-v-3', executionId: 'same-id', verifiedBy: 'worker-1', checks: [{ kind: 'combined', status: 'passed' }] });
+    recordReview(db, agg.id, { digest: agg.digest, reviewer: 'r', outcome: 'approved', findings: [], readOnly: true, intentKey: 'intent-r-3', reviewId: 'same-id' });
     expect(() => acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc-shared' })).toThrow(/independent review/);
     db.close();
   });
@@ -84,10 +84,10 @@ describe('attempt-7: finding 3 — evidence binding and override', () => {
     registerCandidate(db, { id: 'cand-a', teamId: 7, childId: 'child-a', planRevision: 1, baseCheckpoint: 'p', files: { 'a.txt': 'ALPHA\nbeta\ngamma\n' }, checks: [] });
     const integ = integrateCandidates(db, { sessionId: 's', teamId: 7, base, current: { ...base }, parentRevision: 'p' });
     const agg = freezeAggregate(db, { sessionId: 's', checkpointRevision: integ.revision, base });
-    recordVerification(db, agg.id, { digest: agg.digest, executionId: 'exec-1', verifiedBy: 'worker-1', checks: [{ kind: 'combined', status: 'failed' }] });
-    recordReview(db, agg.id, { digest: agg.digest, reviewer: 'r', outcome: 'approved', findings: [], readOnly: true, reviewId: 'rev-1' });
+    recordVerification(db, agg.id, { digest: agg.digest, intentKey: 'intent-v-4', executionId: 'exec-1', verifiedBy: 'worker-1', checks: [{ kind: 'combined', status: 'failed' }] });
+    recordReview(db, agg.id, { digest: agg.digest, reviewer: 'r', outcome: 'approved', findings: [], readOnly: true, intentKey: 'intent-r-4', reviewId: 'rev-1' });
     expect(() => acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc-adv' })).toThrow(/override/);
-    const accepted = acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc-adv', override: { by: 'user-1', reason: 'bounded correction verified manually', acknowledged: ['combined:failed'] } });
+    const accepted = acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc-adv', override: { by: 'user-1', reason: 'bounded correction verified manually', acknowledged: ['combined:failed:4e22aa55472a8391'] } });
     expect(accepted.status).toBe('accepted');
     expect(db.statement('SELECT COUNT(*) AS n FROM integration_overrides').get()?.n).toBe(1);
     db.close();
@@ -149,7 +149,7 @@ describe('attempt-7: finding 6 — prior v53 predecessor upgrade with real ledge
     db.statement('INSERT INTO schema_migrations (version, name, checksum) VALUES (53, ?, ?)').run('integration_intents_context_digest', checksum);
     db.statement(`INSERT INTO integration_processed (session_id, candidate_id, checkpoint_revision, input_digest, created_at) VALUES ('s', 'c1', 'rev1', 'd1', '2026-01-01')`).run();
     runMigrations(db, allMigrations);
-    expect(db.statement("SELECT value FROM app_meta WHERE key = 'schema_version'").get()?.value).toBe('58');
+    expect(db.statement("SELECT value FROM app_meta WHERE key = 'schema_version'").get()?.value).toBe('59');
     expect(db.statement("SELECT candidate_id FROM integration_processed").get()?.candidate_id).toBe('c1');
     db.close();
   });
@@ -160,14 +160,14 @@ describe('attempt-7: coverage of reconciler branches and project ownership', () 
     const db = freshDb(); const agg = acceptedAgg(db);
     const fs = memFs({ ...agg.postimages, 'b.txt': base['b.txt'] });
     db.statement(`INSERT INTO integration_intents (namespace, key, aggregate_id, expected_revision, expected_digest, created_at) VALUES ('apply', 'crash2', ?, ?, ?, '2026-01-01')`).run(agg.id, agg.revision, agg.digest);
-    db.statement(`INSERT INTO integration_apply_operations (key, aggregate_id, session_id, expected_revision, expected_digest, state, created_at) VALUES ('crash2', ?, 's', ?, ?, 'in-progress', '2026-01-01')`).run(agg.id, agg.revision, agg.digest);
+    db.statement(`INSERT INTO integration_apply_operations (key, aggregate_id, session_id, expected_revision, expected_digest, state, workspace_root, created_at) VALUES ('crash2', ?, 's', ?, ?, 'in-progress', 'C:\\proj', '2026-01-01')`).run(agg.id, agg.revision, agg.digest);
     db.statement(`INSERT INTO integration_apply_journal (aggregate_id, rel_path, phase, preimage_json, postimage_json, state, created_at) VALUES (?, 'a.txt', 'intent', ?, ?, 'pending', '2026-01-01')`)
       .run(agg.id, JSON.stringify(base['a.txt']), JSON.stringify(agg.postimages['a.txt']));
     expect(reconcileInterruptedApplies(db, fs, { abandonedKeys: ['crash2'] })).toEqual(['crash2']);
     expect(db.statement("SELECT state FROM integration_apply_operations WHERE key = 'crash2'").get()?.state).toBe('applied');
     // Mixed: one path preimage, one external edit -> uncertain.
     const agg2 = acceptedAgg(db, 's2', undefined, '-2');
-    db.statement(`INSERT INTO integration_apply_operations (key, aggregate_id, session_id, expected_revision, expected_digest, state, created_at) VALUES ('crash3', ?, 's2', ?, ?, 'in-progress', '2026-01-01')`).run(agg2.id, agg2.revision, agg2.digest);
+    db.statement(`INSERT INTO integration_apply_operations (key, aggregate_id, session_id, expected_revision, expected_digest, state, workspace_root, created_at) VALUES ('crash3', ?, 's2', ?, ?, 'in-progress', 'C:\\proj', '2026-01-01')`).run(agg2.id, agg2.revision, agg2.digest);
     db.statement(`INSERT INTO integration_apply_journal (aggregate_id, rel_path, phase, preimage_json, postimage_json, state, created_at) VALUES (?, 'a.txt', 'intent', ?, ?, 'pending', '2026-01-01')`)
       .run(agg2.id, JSON.stringify(base['a.txt']), JSON.stringify(agg2.postimages['a.txt']));
     const fs2 = memFs({ ...base, 'a.txt': 'EXTERNAL\n' });

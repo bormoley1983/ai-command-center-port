@@ -24,8 +24,8 @@ function acceptedAgg(db: any, session = 's', suffix = ''): any {
   const integ = integrateCandidates(db, { sessionId: session, teamId: 7, base, current: { ...base }, parentRevision: 'p' });
   const agg = freezeAggregate(db, { sessionId: session, checkpointRevision: integ.revision, base });
   aggRef = agg;
-  recordVerification(db, agg.id, { digest: agg.digest, executionId: 'exec-1', verifiedBy: 'worker-1', checks: [{ kind: 'combined', status: 'passed' }] });
-  recordReview(db, agg.id, { digest: agg.digest, reviewer: 'rev-1', outcome: 'approved', findings: [], readOnly: true, reviewId: 'rev-1' });
+  recordVerification(db, agg.id, { digest: agg.digest, intentKey: 'intent-v-1', executionId: 'exec-1', verifiedBy: 'worker-1', checks: [{ kind: 'combined', status: 'passed' }] });
+  recordReview(db, agg.id, { digest: agg.digest, reviewer: 'rev-1', outcome: 'approved', findings: [], readOnly: true, intentKey: 'intent-r-1', reviewId: 'rev-1' });
   return acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: `acc-${agg.id}` });
 }
 
@@ -75,9 +75,9 @@ describe('attempt-8: finding 5 — override reaches apply', () => {
     const integ = integrateCandidates(db, { sessionId: 's', teamId: 7, base, current: { ...base }, parentRevision: 'p' });
     const agg = freezeAggregate(db, { sessionId: 's', checkpointRevision: integ.revision, base });
     aggRef = agg;
-    recordVerification(db, agg.id, { digest: agg.digest, executionId: 'exec-1', verifiedBy: 'worker-1', checks: [{ kind: 'combined', status: 'failed' }] });
-    recordReview(db, agg.id, { digest: agg.digest, reviewer: 'rev-1', outcome: 'approved', findings: [], readOnly: true, reviewId: 'rev-1' });
-    const accepted = acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc-ov', override: { by: 'user-1', reason: 'bounded correction verified manually', acknowledged: ['combined:failed'] } });
+    recordVerification(db, agg.id, { digest: agg.digest, intentKey: 'intent-v-2', executionId: 'exec-1', verifiedBy: 'worker-1', checks: [{ kind: 'combined', status: 'failed' }] });
+    recordReview(db, agg.id, { digest: agg.digest, reviewer: 'rev-1', outcome: 'approved', findings: [], readOnly: true, intentKey: 'intent-r-2', reviewId: 'rev-1' });
+    const accepted = acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc-ov', override: { by: 'user-1', reason: 'bounded correction verified manually', acknowledged: ['combined:failed:4e22aa55472a8391'] } });
     const fs = memFs({ ...base });
     expect(applyAggregate(db, accepted.id, applyOpts(fs, 'ov-apply')).status).toBe('applied');
     expect(fs.files.get('a.txt')).toBe('ALPHA\nbeta\ngamma\n');
@@ -89,8 +89,8 @@ describe('attempt-8: finding 5 — override reaches apply', () => {
     registerCandidate(db, { id: 'cand-a', teamId: 7, childId: 'child-a', planRevision: 1, baseCheckpoint: 'p', files: { 'a.txt': 'ALPHA\nbeta\ngamma\n' }, checks: [] });
     const integ = integrateCandidates(db, { sessionId: 's', teamId: 7, base, current: { ...base }, parentRevision: 'p' });
     const agg = freezeAggregate(db, { sessionId: 's', checkpointRevision: integ.revision, base });
-    recordVerification(db, agg.id, { digest: agg.digest, executionId: 'exec-1', verifiedBy: 'worker-1', checks: [{ kind: 'combined', status: 'passed' }] });
-    expect(() => recordReview(db, agg.id, { digest: agg.digest, reviewer: 'worker-1', outcome: 'approved', findings: [], readOnly: true, reviewId: 'rev-1' })).toThrow(/independent of every/);
+    recordVerification(db, agg.id, { digest: agg.digest, intentKey: 'intent-v-3', executionId: 'exec-1', verifiedBy: 'worker-1', checks: [{ kind: 'combined', status: 'passed' }] });
+    expect(() => recordReview(db, agg.id, { digest: agg.digest, reviewer: 'worker-1', outcome: 'approved', findings: [], readOnly: true, intentKey: 'intent-r-3', reviewId: 'rev-1' })).toThrow(/independent of every/);
     db.close();
   });
 });
@@ -110,7 +110,7 @@ describe('attempt-8: findings 1+2 — workspace-scoped recovery of blocked and e
 
   it('an empty-diff in-progress operation is terminally rolled back on restart', () => {
     const db = freshDb(); const agg = acceptedAgg(db);
-    db.statement(`INSERT INTO integration_apply_operations (key, aggregate_id, session_id, expected_revision, expected_digest, state, created_at) VALUES ('empty1', ?, 's', ?, ?, 'in-progress', '2026-01-01')`).run(agg.id, agg.revision, agg.digest);
+    db.statement(`INSERT INTO integration_apply_operations (key, aggregate_id, session_id, expected_revision, expected_digest, state, workspace_root, created_at) VALUES ('empty1', ?, 's', ?, ?, 'in-progress', 'C:\\proj', '2026-01-01')`).run(agg.id, agg.revision, agg.digest);
     expect(reconcileInterruptedApplies(db, memFs({ ...base }), { abandonedKeys: ['empty1'] })).toEqual(['empty1']);
     expect(db.statement("SELECT state FROM integration_apply_operations WHERE key = 'empty1'").get()?.state).toBe('rolled-back');
     db.close();
@@ -129,7 +129,7 @@ describe('attempt-8: findings 1+2 — workspace-scoped recovery of blocked and e
 describe('attempt-8: reconciler without a canonical root probe', () => {
   it('still reconciles legacy operations when the fs has no canonicalRoot', () => {
     const db = freshDb(); const agg = acceptedAgg(db);
-    db.statement(`INSERT INTO integration_apply_operations (key, aggregate_id, session_id, expected_revision, expected_digest, state, created_at) VALUES ('legacy1', ?, 's', ?, ?, 'in-progress', '2026-01-01')`).run(agg.id, agg.revision, agg.digest);
+    db.statement(`INSERT INTO integration_apply_operations (key, aggregate_id, session_id, expected_revision, expected_digest, state, workspace_root, created_at) VALUES ('legacy1', ?, 's', ?, ?, 'in-progress', 'C:\\proj', '2026-01-01')`).run(agg.id, agg.revision, agg.digest);
     const noRoot: any = { read: (p: string) => base[p] ?? null };
     expect(reconcileInterruptedApplies(db, noRoot, { abandonedKeys: ['legacy1'] })).toEqual(['legacy1']);
     db.close();

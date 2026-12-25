@@ -22,8 +22,8 @@ describe('attempt-10: finding 6 — review outcome is adverse evidence', () => {
     registerCandidate(db, { id: 'cand-a', teamId: 7, childId: 'child-a', planRevision: 1, baseCheckpoint: 'p', files: { 'a.txt': 'ALPHA\nbeta\ngamma\n' }, checks: [] });
     const integ = integrateCandidates(db, { sessionId: 's', teamId: 7, base, current: { ...base }, parentRevision: 'p' });
     const agg = freezeAggregate(db, { sessionId: 's', checkpointRevision: integ.revision, base });
-    recordVerification(db, agg.id, { digest: agg.digest, verifiedBy: 'worker-1', executionId: 'exec-1', checks: [{ kind: 'combined', status: 'passed' }] });
-    recordReview(db, agg.id, { digest: agg.digest, reviewer: 'rev-1', outcome: 'rejected', findings: ['bad digest'], readOnly: true, reviewId: 'rev-1' });
+    recordVerification(db, agg.id, { digest: agg.digest, verifiedBy: 'worker-1', intentKey: 'intent-v-1', executionId: 'exec-1', checks: [{ kind: 'combined', status: 'passed' }] });
+    recordReview(db, agg.id, { digest: agg.digest, reviewer: 'rev-1', outcome: 'rejected', findings: ['bad digest'], readOnly: true, intentKey: 'intent-r-1', reviewId: 'rev-1' });
     expect(() => acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'ov-a', override: { by: 'user-1', reason: 'r', acknowledged: ['unrelated'] } })).toThrow(/acknowledge every adverse/);
     expect(acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'ov-b', override: { by: 'user-1', reason: 'r', acknowledged: ['review:rejected', 'review:findings:1:9a3af587cf5996ec'] } }).status).toBe('accepted');
     db.close();
@@ -34,7 +34,7 @@ describe('attempt-10: finding 6 — review outcome is adverse evidence', () => {
     registerCandidate(db, { id: 'cand-a', teamId: 7, childId: 'child-a', planRevision: 1, baseCheckpoint: 'p', files: { 'a.txt': 'ALPHA\nbeta\ngamma\n' }, checks: [] });
     const integ = integrateCandidates(db, { sessionId: 's', teamId: 7, base, current: { ...base }, parentRevision: 'p' });
     const agg = freezeAggregate(db, { sessionId: 's', checkpointRevision: integ.revision, base });
-    expect(() => recordVerification(db, agg.id, { digest: agg.digest, executionId: 'exec-1', checks: [{ kind: 'combined', status: 'passed' }] })).toThrow(/verified_by/);
+    expect(() => recordVerification(db, agg.id, { digest: agg.digest, intentKey: 'intent-v-2', executionId: 'exec-1', checks: [{ kind: 'combined', status: 'passed' }] })).toThrow(/verified_by/);
     db.close();
   });
 });
@@ -56,8 +56,8 @@ describe('attempt-10: finding 1 — abandonment proof via owner token', () => {
     registerCandidate(db, { id: 'cand-a', teamId: 7, childId: 'child-a', planRevision: 1, baseCheckpoint: 'p', files: { 'a.txt': 'ALPHA\nbeta\ngamma\n' }, checks: [] });
     const integ = integrateCandidates(db, { sessionId: 's', teamId: 7, base, current: { ...base }, parentRevision: 'p' });
     const agg = freezeAggregate(db, { sessionId: 's', checkpointRevision: integ.revision, base });
-    recordVerification(db, agg.id, { digest: agg.digest, verifiedBy: 'worker-1', executionId: 'exec-1', checks: [{ kind: 'combined', status: 'passed' }] });
-    recordReview(db, agg.id, { digest: agg.digest, reviewer: 'rev-1', outcome: 'approved', findings: [], readOnly: true, reviewId: 'rev-1' });
+    recordVerification(db, agg.id, { digest: agg.digest, verifiedBy: 'worker-1', intentKey: 'intent-v-3', executionId: 'exec-1', checks: [{ kind: 'combined', status: 'passed' }] });
+    recordReview(db, agg.id, { digest: agg.digest, reviewer: 'rev-1', outcome: 'approved', findings: [], readOnly: true, intentKey: 'intent-r-2', reviewId: 'rev-1' });
     const accepted = acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc-1' });
     expect(accepted.status).toBe('accepted');
     db.statement(`INSERT INTO integration_apply_operations (key, aggregate_id, session_id, expected_revision, expected_digest, state, workspace_root, owner_token, created_at) VALUES ('tok1', ?, 's', ?, ?, 'in-progress', 'C:\\proj', 'secret-token', '2026-01-01')`).run(agg.id, agg.revision, agg.digest);

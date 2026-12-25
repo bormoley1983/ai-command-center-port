@@ -41,8 +41,8 @@ describe('Windows two-worker demo: conflict, scoped resolution, combined apply',
     const resolved = integrateCandidates(db, { sessionId: 'demo', teamId: 7, base, current: { ...base }, parentRevision: 'ckpt-0' });
     expect(resolved.status).toBe('ok');
     const agg = freezeAggregate(db, { sessionId: 'demo', checkpointRevision: resolved.revision, base });
-    recordVerification(db, agg.id, { digest: agg.digest, checks: [{ kind: 'combined', status: 'passed' }], verifiedBy: 'worker-1', executionId: 'exec-1' });
-    recordReview(db, agg.id, { digest: agg.digest, reviewer: 'reviewer-1', outcome: 'approved', findings: [], readOnly: true, reviewId: 'rev-1' });
+    recordVerification(db, agg.id, { digest: agg.digest, checks: [{ kind: 'combined', status: 'passed' }], verifiedBy: 'worker-1', intentKey: 'intent-v-1', executionId: 'exec-1' });
+    recordReview(db, agg.id, { digest: agg.digest, reviewer: 'reviewer-1', outcome: 'approved', findings: [], readOnly: true, intentKey: 'intent-r-1', reviewId: 'rev-1' });
     // Stale digest must not apply (M1-A08).
     expect(() => acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: 'stale', idempotencyKey: 'acc-stale' })).toThrow(/digest/);
     const accepted = acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc' });

@@ -41,8 +41,8 @@ describe('branch coverage: validation and error paths', () => {
     const integ = integrateCandidates(db, { sessionId: 's', teamId: 7, base, current: { ...base }, parentRevision: 'p' });
     const agg = freezeAggregate(db, { sessionId: 's', checkpointRevision: integ.revision, base });
     expect(() => recordVerification(db, agg.id, { digest: agg.digest, checks: [] })).toThrow(/at least one/);
-    expect(() => recordReview(db, agg.id, { readOnly: true, reviewId: 'rev-1', digest: 'stale', reviewer: 'r', outcome: 'approved', findings: [] })).toThrow(/digest/);
-    expect(() => recordReview(db, 'nope', { readOnly: true, reviewId: 'rev-1', digest: agg.digest, reviewer: 'r', outcome: 'approved', findings: [] })).toThrow(/not found/);
+    expect(() => recordReview(db, agg.id, { readOnly: true, intentKey: 'intent-r-1', reviewId: 'rev-1', digest: 'stale', reviewer: 'r', outcome: 'approved', findings: [] })).toThrow(/digest/);
+    expect(() => recordReview(db, 'nope', { readOnly: true, intentKey: 'intent-r-2', reviewId: 'rev-1', digest: agg.digest, reviewer: 'r', outcome: 'approved', findings: [] })).toThrow(/not found/);
     expect(() => acceptAggregate(db, agg.id, { expectedRevision: 'bad', expectedDigest: agg.digest, idempotencyKey: 'k' })).toThrow(/revision/);
     expect(() => acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'k' })).toThrow(/verification/);
     db.close();
@@ -81,8 +81,8 @@ describe('branch coverage: apply uncertainty and blocked retry', () => {
     const db = freshDb(); registerCandidate(db, cand()); registerCandidate(db, cand({ id: 'cand-b', childId: 'child-b', files: { 'b.txt': 'one\nTWO\n' } }));
     const integ = integrateCandidates(db, { sessionId: 's', teamId: 7, base, current: { ...base }, parentRevision: 'p' });
     const agg = freezeAggregate(db, { sessionId: 's', checkpointRevision: integ.revision, base });
-    recordVerification(db, agg.id, { digest: agg.digest, checks: [{ kind: 'combined', status: 'passed' }], verifiedBy: 'worker-1', executionId: 'exec-1' });
-    recordReview(db, agg.id, { readOnly: true, reviewId: 'rev-1', digest: agg.digest, reviewer: 'r', outcome: 'approved', findings: [] });
+    recordVerification(db, agg.id, { digest: agg.digest, checks: [{ kind: 'combined', status: 'passed' }], verifiedBy: 'worker-1', intentKey: 'intent-v-1', executionId: 'exec-1' });
+    recordReview(db, agg.id, { readOnly: true, intentKey: 'intent-r-3', reviewId: 'rev-1', digest: agg.digest, reviewer: 'r', outcome: 'approved', findings: [] });
     acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc' });
     return { db, agg };
   }
@@ -109,8 +109,8 @@ describe('branch coverage: apply uncertainty and blocked retry', () => {
     files.set('a.txt', base['a.txt']);
     // Preimage mismatch invalidated the acceptance (evidence epoch bumped):
     // fresh verification + review are required before re-acceptance.
-    recordVerification(db, agg.id, { digest: agg.digest, checks: [{ kind: 'combined', status: 'passed' }], verifiedBy: 'worker-1', executionId: 'exec-1' });
-    recordReview(db, agg.id, { readOnly: true, reviewId: 'rev-1', digest: agg.digest, reviewer: 'r', outcome: 'approved', findings: [] });
+    recordVerification(db, agg.id, { digest: agg.digest, checks: [{ kind: 'combined', status: 'passed' }], verifiedBy: 'worker-1', intentKey: 'intent-v-2', executionId: 'exec-1' });
+    recordReview(db, agg.id, { readOnly: true, intentKey: 'intent-r-4', reviewId: 'rev-1', digest: agg.digest, reviewer: 'r', outcome: 'approved', findings: [] });
     acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc2' });
     expect(applyAggregate(db, agg.id, { fs, idempotencyKey: 'ap2', expectedRevision: agg.revision , workspaceRoot: 'C:\\proj', acquireHold: () => () => {} }).status).toBe('applied');
     db.close();
@@ -124,8 +124,8 @@ describe('branch coverage: deletion apply and rollback write fault', () => {
     registerCandidate(db, cand({ id: 'cand-b', childId: 'child-b', files: { 'a.txt': 'ALPHA\nbeta\ngamma\n' } }));
     const integ = integrateCandidates(db, { sessionId: 's', teamId: 7, base, current: { ...base }, parentRevision: 'p' });
     const agg = freezeAggregate(db, { sessionId: 's', checkpointRevision: integ.revision, base });
-    recordVerification(db, agg.id, { digest: agg.digest, checks: [{ kind: 'combined', status: 'passed' }], verifiedBy: 'worker-1', executionId: 'exec-1' });
-    recordReview(db, agg.id, { readOnly: true, reviewId: 'rev-1', digest: agg.digest, reviewer: 'r', outcome: 'approved', findings: [] });
+    recordVerification(db, agg.id, { digest: agg.digest, checks: [{ kind: 'combined', status: 'passed' }], verifiedBy: 'worker-1', intentKey: 'intent-v-3', executionId: 'exec-1' });
+    recordReview(db, agg.id, { readOnly: true, intentKey: 'intent-r-5', reviewId: 'rev-1', digest: agg.digest, reviewer: 'r', outcome: 'approved', findings: [] });
     acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc' });
     const files = new Map(Object.entries(base));
     const fs: any = { canonicalRoot: () => 'C:\\proj', read: (p: string) => files.get(p) ?? null, write: (p: string, c: string) => void files.set(p, c), remove: (p: string) => void files.delete(p) };
@@ -136,8 +136,8 @@ describe('branch coverage: deletion apply and rollback write fault', () => {
     const db2 = freshDb(); registerCandidate(db2, cand()); registerCandidate(db2, cand({ id: 'cand-b', childId: 'child-b', files: { 'b.txt': 'one\nTWO\n' } }));
     const i2 = integrateCandidates(db2, { sessionId: 's', teamId: 7, base, current: { ...base }, parentRevision: 'p' });
     const a2 = freezeAggregate(db2, { sessionId: 's', checkpointRevision: i2.revision, base });
-    recordVerification(db2, a2.id, { digest: a2.digest, checks: [{ kind: 'combined', status: 'passed' }], verifiedBy: 'worker-1', executionId: 'exec-1' });
-    recordReview(db2, a2.id, { readOnly: true, reviewId: 'rev-1', digest: a2.digest, reviewer: 'r', outcome: 'approved', findings: [] });
+    recordVerification(db2, a2.id, { digest: a2.digest, checks: [{ kind: 'combined', status: 'passed' }], verifiedBy: 'worker-1', intentKey: 'intent-v-4', executionId: 'exec-1' });
+    recordReview(db2, a2.id, { readOnly: true, intentKey: 'intent-r-6', reviewId: 'rev-1', digest: a2.digest, reviewer: 'r', outcome: 'approved', findings: [] });
     acceptAggregate(db2, a2.id, { expectedRevision: a2.revision, expectedDigest: a2.digest, idempotencyKey: 'acc' });
     const f2 = new Map(Object.entries(base)); let calls = 0;
     const faulty: any = { canonicalRoot: () => 'C:\\proj', read: (p: string) => f2.get(p) ?? null, write: (p: string, c: string) => { calls++; if (calls === 2 || calls === 3) throw new Error('fault'); f2.set(p, c); }, remove: (p: string) => void f2.delete(p) };
@@ -152,8 +152,8 @@ describe('branch coverage: apply idempotency and unresolved journal gate', () =>
     const db = freshDb(); registerCandidate(db, cand());
     const integ = integrateCandidates(db, { sessionId: 's', teamId: 7, base, current: { ...base }, parentRevision: 'p' });
     const agg = freezeAggregate(db, { sessionId: 's', checkpointRevision: integ.revision, base });
-    recordVerification(db, agg.id, { digest: agg.digest, checks: [{ kind: 'combined', status: 'passed' }], verifiedBy: 'worker-1', executionId: 'exec-1' });
-    recordReview(db, agg.id, { readOnly: true, reviewId: 'rev-1', digest: agg.digest, reviewer: 'r', outcome: 'approved', findings: [] });
+    recordVerification(db, agg.id, { digest: agg.digest, checks: [{ kind: 'combined', status: 'passed' }], verifiedBy: 'worker-1', intentKey: 'intent-v-5', executionId: 'exec-1' });
+    recordReview(db, agg.id, { readOnly: true, intentKey: 'intent-r-7', reviewId: 'rev-1', digest: agg.digest, reviewer: 'r', outcome: 'approved', findings: [] });
     acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc' });
     const files = new Map(Object.entries(base));
     const fs: any = { canonicalRoot: () => 'C:\\proj', read: (p: string) => files.get(p) ?? null, write: (p: string, c: string) => void files.set(p, c), remove: (p: string) => void files.delete(p) };
@@ -164,8 +164,8 @@ describe('branch coverage: apply idempotency and unresolved journal gate', () =>
     const db2 = freshDb(); registerCandidate(db2, cand()); registerCandidate(db2, cand({ id: 'cand-b', childId: 'child-b', files: { 'b.txt': 'one\nTWO\n' } }));
     const i2 = integrateCandidates(db2, { sessionId: 's', teamId: 7, base, current: { ...base }, parentRevision: 'p' });
     const a2 = freezeAggregate(db2, { sessionId: 's', checkpointRevision: i2.revision, base });
-    recordVerification(db2, a2.id, { digest: a2.digest, checks: [{ kind: 'combined', status: 'passed' }], verifiedBy: 'worker-1', executionId: 'exec-1' });
-    recordReview(db2, a2.id, { readOnly: true, reviewId: 'rev-1', digest: a2.digest, reviewer: 'r', outcome: 'approved', findings: [] });
+    recordVerification(db2, a2.id, { digest: a2.digest, checks: [{ kind: 'combined', status: 'passed' }], verifiedBy: 'worker-1', intentKey: 'intent-v-6', executionId: 'exec-1' });
+    recordReview(db2, a2.id, { readOnly: true, intentKey: 'intent-r-8', reviewId: 'rev-1', digest: a2.digest, reviewer: 'r', outcome: 'approved', findings: [] });
     acceptAggregate(db2, a2.id, { expectedRevision: a2.revision, expectedDigest: a2.digest, idempotencyKey: 'acc' });
     const f2 = new Map(Object.entries(base)); let lied = false;
     const lying: any = { canonicalRoot: () => 'C:\\proj', read: (p: string) => (p === 'b.txt' && lied ? 'WRONG' : f2.get(p) ?? null), write: (p: string, c: string) => { f2.set(p, c); if (p === 'b.txt') lied = true; }, remove: (p: string) => void f2.delete(p) };
@@ -181,8 +181,8 @@ describe('branch coverage: revision guard and pending journal', () => {
     const db = freshDb(); registerCandidate(db, cand());
     const integ = integrateCandidates(db, { sessionId: 's', teamId: 7, base, current: { ...base }, parentRevision: 'p' });
     const agg = freezeAggregate(db, { sessionId: 's', checkpointRevision: integ.revision, base });
-    recordVerification(db, agg.id, { digest: agg.digest, checks: [{ kind: 'combined', status: 'passed' }], verifiedBy: 'worker-1', executionId: 'exec-1' });
-    recordReview(db, agg.id, { readOnly: true, reviewId: 'rev-1', digest: agg.digest, reviewer: 'r', outcome: 'approved', findings: [] });
+    recordVerification(db, agg.id, { digest: agg.digest, checks: [{ kind: 'combined', status: 'passed' }], verifiedBy: 'worker-1', intentKey: 'intent-v-7', executionId: 'exec-1' });
+    recordReview(db, agg.id, { readOnly: true, intentKey: 'intent-r-9', reviewId: 'rev-1', digest: agg.digest, reviewer: 'r', outcome: 'approved', findings: [] });
     acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc' });
     const fs: any = { canonicalRoot: () => 'C:\\proj', read: (p: string) => (base as any)[p] ?? null, write: () => {}, remove: () => {} };
     expect(() => applyAggregate(db, agg.id, { fs, idempotencyKey: 'ap', expectedRevision: 'wrong' , workspaceRoot: 'C:\\proj', acquireHold: () => () => {} })).toThrow(/revision/);
@@ -199,8 +199,8 @@ describe('branch coverage: deletion rollback restore', () => {
     registerCandidate(db, cand({ id: 'cand-z', childId: 'child-z', files: { 'z.txt': 'new\n' } }));
     const integ = integrateCandidates(db, { sessionId: 's', teamId: 7, base: { ...base, 'z.txt': 'old\n' }, current: { ...base, 'z.txt': 'old\n' }, parentRevision: 'p' });
     const agg = freezeAggregate(db, { sessionId: 's', checkpointRevision: integ.revision, base: { ...base, 'z.txt': 'old\n' } });
-    recordVerification(db, agg.id, { digest: agg.digest, checks: [{ kind: 'combined', status: 'passed' }], verifiedBy: 'worker-1', executionId: 'exec-1' });
-    recordReview(db, agg.id, { readOnly: true, reviewId: 'rev-1', digest: agg.digest, reviewer: 'r', outcome: 'approved', findings: [] });
+    recordVerification(db, agg.id, { digest: agg.digest, checks: [{ kind: 'combined', status: 'passed' }], verifiedBy: 'worker-1', intentKey: 'intent-v-8', executionId: 'exec-1' });
+    recordReview(db, agg.id, { readOnly: true, intentKey: 'intent-r-10', reviewId: 'rev-1', digest: agg.digest, reviewer: 'r', outcome: 'approved', findings: [] });
     acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc' });
     const files = new Map(Object.entries({ ...base, 'z.txt': 'old\n' }));
     const fs: any = { canonicalRoot: () => 'C:\\proj', read: (p: string) => files.get(p) ?? null, write: (p: string, c: string) => { if (p === 'z.txt') throw new Error('z fault'); files.set(p, c); }, remove: (p: string) => void files.delete(p) };

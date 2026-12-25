@@ -19,8 +19,8 @@ function acceptedAgg(db: any): any {
   registerCandidate(db, { id: 'cand-a', teamId: 7, childId: 'child-a', planRevision: 1, baseCheckpoint: 'p', files: { 'a.txt': 'ALPHA\nbeta\ngamma\n', 'b.txt': 'ONE\ntwo\n' }, checks: [] });
   const integ = integrateCandidates(db, { sessionId: 's', teamId: 7, base, current: { ...base }, parentRevision: 'p' });
   const agg = freezeAggregate(db, { sessionId: 's', checkpointRevision: integ.revision, base, teamId: 7 });
-  recordVerification(db, agg.id, { digest: agg.digest, executionId: 'exec-1', verifiedBy: 'worker-1', checks: [{ kind: 'combined', status: 'passed' }] });
-  recordReview(db, agg.id, { digest: agg.digest, reviewer: 'rev-1', outcome: 'approved', findings: [], readOnly: true, reviewId: 'rev-1' });
+  recordVerification(db, agg.id, { digest: agg.digest, intentKey: 'intent-v-1', executionId: 'exec-1', verifiedBy: 'worker-1', checks: [{ kind: 'combined', status: 'passed' }] });
+  recordReview(db, agg.id, { digest: agg.digest, reviewer: 'rev-1', outcome: 'approved', findings: [], readOnly: true, intentKey: 'intent-r-1', reviewId: 'rev-1' });
   return acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: `acc-${agg.id}` });
 }
 
@@ -42,7 +42,7 @@ describe('attempt-9: finding 1 — live writer fencing', () => {
 describe('attempt-9: finding 2 — blocked attempts never mark the aggregate applied', () => {
   it('a second-path mismatch keeps the aggregate frozen after recovery', () => {
     const db = freshDb(); const agg = acceptedAgg(db);
-    db.statement(`INSERT INTO integration_apply_operations (key, aggregate_id, session_id, expected_revision, expected_digest, state, created_at) VALUES ('blk2', ?, 's', ?, ?, 'blocked', '2026-01-01')`).run(agg.id, agg.revision, agg.digest);
+    db.statement(`INSERT INTO integration_apply_operations (key, aggregate_id, session_id, expected_revision, expected_digest, state, workspace_root, created_at) VALUES ('blk2', ?, 's', ?, ?, 'blocked', 'C:\\proj', '2026-01-01')`).run(agg.id, agg.revision, agg.digest);
     db.statement(`INSERT INTO integration_apply_journal (aggregate_id, rel_path, phase, preimage_json, postimage_json, state, op_key, created_at) VALUES (?, 'a.txt', 'intent', ?, ?, 'pending', 'blk2', '2026-01-01'), (?, 'b.txt', 'intent', ?, ?, 'blocked', 'blk2', '2026-01-01')`)
       .run(agg.id, JSON.stringify(base['a.txt']), JSON.stringify(agg.postimages['a.txt']),
            agg.id, JSON.stringify(base['b.txt']), JSON.stringify(agg.postimages['b.txt']));
@@ -90,16 +90,16 @@ describe('attempt-9: override rules and reconciler journal branches', () => {
     registerCandidate(db, { id: 'cand-a' + suffix, teamId: 7, childId: 'child-a' + suffix, planRevision: 1, baseCheckpoint: 'p', files: { 'a.txt': 'ALPHA\nbeta\ngamma\n' }, checks: [] });
     const integ = integrateCandidates(db, { sessionId: 's' + suffix, teamId: 7, base, current: { ...base }, parentRevision: 'p' });
     const agg = freezeAggregate(db, { sessionId: 's' + suffix, checkpointRevision: integ.revision, base, teamId: 7 });
-    recordVerification(db, agg.id, { digest: agg.digest, executionId: 'exec-x', verifiedBy: 'worker-x', checks: [{ kind: 'combined', status: 'failed' }] });
-    recordReview(db, agg.id, { digest: agg.digest, reviewer: 'rev-x', outcome: 'approved', findings: [], readOnly: true, reviewId: 'rev-x' });
+    recordVerification(db, agg.id, { digest: agg.digest, intentKey: 'intent-v-2', executionId: 'exec-x', verifiedBy: 'worker-x', checks: [{ kind: 'combined', status: 'failed' }] });
+    recordReview(db, agg.id, { digest: agg.digest, reviewer: 'rev-x', outcome: 'approved', findings: [], readOnly: true, intentKey: 'intent-r-2', reviewId: 'rev-x' });
     return agg;
   }
 
   it('override must acknowledge every adverse check and come from a distinct user', () => {
     const db = freshDb(); const agg = adverseAgg(db);
     expect(() => acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'ov1', override: { by: 'user-1', reason: 'r' } })).toThrow(/acknowledge/);
-    expect(() => acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'ov2', override: { by: 'worker-x', reason: 'r', acknowledged: ['combined:failed'] } })).toThrow(/distinct/);
-    expect(acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'ov3', override: { by: 'user-1', reason: 'r', acknowledged: ['combined:failed'] } }).status).toBe('accepted');
+    expect(() => acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'ov2', override: { by: 'worker-x', reason: 'r', acknowledged: ['combined:failed:a48fa8f473bbf908'] } })).toThrow(/distinct/);
+    expect(acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'ov3', override: { by: 'user-1', reason: 'r', acknowledged: ['combined:failed:a48fa8f473bbf908'] } }).status).toBe('accepted');
     db.close();
   });
 

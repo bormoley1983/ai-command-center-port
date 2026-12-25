@@ -126,9 +126,9 @@ describe('M1-5.3 aggregate freeze, review, acceptance', () => {
     const { agg } = frozen(db);
     expect(agg.preimages).toEqual({ 'a.txt': base['a.txt'], 'b.txt': base['b.txt'] });
     expect(agg.postimages['a.txt']).toBe('ALPHA\nbeta\ngamma\n');
-    expect(() => recordVerification(db, agg.id, { digest: 'stale', checks: [{ kind: 'combined', status: 'passed' }], verifiedBy: 'worker-1', executionId: 'exec-1' })).toThrow(/digest/);
-    recordVerification(db, agg.id, { digest: agg.digest, checks: [{ kind: 'combined', status: 'passed' }], verifiedBy: 'worker-1', executionId: 'exec-1' });
-    recordReview(db, agg.id, { readOnly: true, reviewId: 'rev-1', digest: agg.digest, reviewer: 'reviewer-1', outcome: 'approved', findings: [] });
+    expect(() => recordVerification(db, agg.id, { digest: 'stale', checks: [{ kind: 'combined', status: 'passed' }], verifiedBy: 'worker-1', intentKey: 'intent-v', executionId: 'exec-1' })).toThrow(/digest/);
+    recordVerification(db, agg.id, { digest: agg.digest, checks: [{ kind: 'combined', status: 'passed' }], verifiedBy: 'worker-1', intentKey: 'intent-v', executionId: 'exec-1' });
+    recordReview(db, agg.id, { readOnly: true, intentKey: 'intent-r', reviewId: 'rev-1', digest: agg.digest, reviewer: 'reviewer-1', outcome: 'approved', findings: [] });
     const accepted = acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'k1' });
     expect(accepted.status).toBe('accepted');
     db.close();
@@ -148,8 +148,8 @@ describe('M1-5.3 aggregate freeze, review, acceptance', () => {
   it('duplicate acceptance with the same idempotency key is a no-op', () => {
     const db = freshDb();
     const { agg } = frozen(db);
-    recordVerification(db, agg.id, { digest: agg.digest, checks: [{ kind: 'combined', status: 'passed' }], verifiedBy: 'worker-1', executionId: 'exec-1' });
-    recordReview(db, agg.id, { readOnly: true, reviewId: 'rev-1', digest: agg.digest, reviewer: 'r', outcome: 'approved', findings: [] });
+    recordVerification(db, agg.id, { digest: agg.digest, checks: [{ kind: 'combined', status: 'passed' }], verifiedBy: 'worker-1', intentKey: 'intent-v', executionId: 'exec-1' });
+    recordReview(db, agg.id, { readOnly: true, intentKey: 'intent-r', reviewId: 'rev-1', digest: agg.digest, reviewer: 'r', outcome: 'approved', findings: [] });
     acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'dup' });
     expect(acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'dup' }).status).toBe('accepted');
     db.close();
@@ -163,8 +163,8 @@ describe('M1-5.4 guarded apply with external edit and mid-apply fault', () => {
     registerCandidate(db, candidate({ id: 'cand-b', childId: 'child-b', files: { 'b.txt': 'one\nTWO\n' } }));
     const integ = integrateCandidates(db, { sessionId: 's1', teamId: 7, base, current: { ...base }, parentRevision: 'p1' });
     const agg = freezeAggregate(db, { sessionId: 's1', checkpointRevision: integ.revision, base });
-    recordVerification(db, agg.id, { digest: agg.digest, checks: [{ kind: 'combined', status: 'passed' }], verifiedBy: 'worker-1', executionId: 'exec-1' });
-    recordReview(db, agg.id, { readOnly: true, reviewId: 'rev-1', digest: agg.digest, reviewer: 'r', outcome: 'approved', findings: [] });
+    recordVerification(db, agg.id, { digest: agg.digest, checks: [{ kind: 'combined', status: 'passed' }], verifiedBy: 'worker-1', intentKey: 'intent-v', executionId: 'exec-1' });
+    recordReview(db, agg.id, { readOnly: true, intentKey: 'intent-r', reviewId: 'rev-1', digest: agg.digest, reviewer: 'r', outcome: 'approved', findings: [] });
     acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'k1' });
     const fs = memFs({ ...base });
     // External edit to a.txt after review: apply must refuse, preserving it.
@@ -174,8 +174,8 @@ describe('M1-5.4 guarded apply with external edit and mid-apply fault', () => {
     fs.write('a.txt', base['a.txt']);
     // The preimage mismatch invalidated the acceptance (evidence epoch bumped):
     // fresh verification + review are required before re-acceptance.
-    recordVerification(db, agg.id, { digest: agg.digest, checks: [{ kind: 'combined', status: 'passed' }], verifiedBy: 'worker-1', executionId: 'exec-1' });
-    recordReview(db, agg.id, { readOnly: true, reviewId: 'rev-1', digest: agg.digest, reviewer: 'r', outcome: 'approved', findings: [] });
+    recordVerification(db, agg.id, { digest: agg.digest, checks: [{ kind: 'combined', status: 'passed' }], verifiedBy: 'worker-1', intentKey: 'intent-v2', executionId: 'exec-1b' });
+    recordReview(db, agg.id, { readOnly: true, intentKey: 'intent-r2', reviewId: 'rev-1b', digest: agg.digest, reviewer: 'r', outcome: 'approved', findings: [] });
     acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'k1b' });
     // Fault after first file write: rollback restores verified preimage.
     let writes = 0;
@@ -195,8 +195,8 @@ describe('M1-5.4 guarded apply with external edit and mid-apply fault', () => {
     registerCandidate(db, candidate());
     const integ = integrateCandidates(db, { sessionId: 's1', teamId: 7, base, current: { ...base }, parentRevision: 'p1' });
     const agg = freezeAggregate(db, { sessionId: 's1', checkpointRevision: integ.revision, base });
-    recordVerification(db, agg.id, { digest: agg.digest, checks: [{ kind: 'combined', status: 'passed' }], verifiedBy: 'worker-1', executionId: 'exec-1' });
-    recordReview(db, agg.id, { readOnly: true, reviewId: 'rev-1', digest: agg.digest, reviewer: 'r', outcome: 'approved', findings: [] });
+    recordVerification(db, agg.id, { digest: agg.digest, checks: [{ kind: 'combined', status: 'passed' }], verifiedBy: 'worker-1', intentKey: 'intent-v', executionId: 'exec-1' });
+    recordReview(db, agg.id, { readOnly: true, intentKey: 'intent-r', reviewId: 'rev-1', digest: agg.digest, reviewer: 'r', outcome: 'approved', findings: [] });
     acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'k1' });
     const fs = memFs({ ...base });
     applyAggregate(db, agg.id, { fs, idempotencyKey: 'k2' , expectedRevision: agg.revision, workspaceRoot: 'C:\\proj', acquireHold: () => () => {} });

@@ -369,3 +369,33 @@ base 4e9bb3b global 96.75% lines / 92.34% branches, head global
 96.76% lines / 92.3% branches; the same 7 pre-existing per-module
 violations appear on both (codex-transport.ts, codex.ts,
 workspace/reconciliation.ts).
+
+Remediation (attempt 12) — review bc78c8e6-5731-4891-8f09-5bbc811162fe
+
+- Recovery claims are generation-keyed (v59): `integration_apply_operations`
+  and `integration_apply_journal` carry a `generation`; the claim uses an
+  atomic `state = 'reclaiming'` UPDATE guarded by `owner_token IS ? AND
+  attempt_no = ? AND generation = ? AND state = ?` with a `changes === 1`
+  check, and every recovery write is generation-scoped. Retry rotates
+  both token and generation. Operations with a NULL `workspace_root` are
+  never probed; a throwing `fs.read` is classified uncertain.
+- Evidence is intent-backed (v59): `recordVerification`/`recordReview`
+  require an `intentKey` and write an `integration_evidence_intents`
+  row in the same transaction; acceptance and apply refuse evidence
+  without an intent row for the current digest and epoch.
+- Override acknowledgements bind failed/skipped checks by
+  `kind:status:<hash of {kind, status, detail, execution_id}>`; the
+  override actor is excluded against every current-epoch verifier and
+  reviewer, and the accept intent binds the override hash
+  (`integration_intents.override_hash`, v59).
+- Plan approvals are persisted (v59): `approveTeamPlan` /
+  `revokeTeamPlan` record `integration_plan_approvals`; acceptance and
+  apply refuse a revoked plan revision. Legacy aggregates with a NULL
+  plan binding remain accepted on the legacy path.
+- Remaining open: F6/M0 binding through content-store-backed operation
+  paths, legacy NULL-plan aggregate reconstruction, and the live
+  Windows two-worker F5/F6 demonstration with real LiteLLM workers.
+
+Developer evidence (attempt 12): 128 integration tests PASS; related
+suites PASS (database-init, team, f6-6, retention-inventory); `store.ts`
+95.82% lines / 90.5% branches / 100% functions; server tsc clean.

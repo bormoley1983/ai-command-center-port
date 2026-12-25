@@ -519,7 +519,7 @@ export function freezeAggregate(app: AppDatabase, input: { sessionId: string; ch
 }
 
 export function recordVerification(app: AppDatabase, aggregateId: string, input: {
-  digest: string; checks: CandidateCheck[]; executionId: string; verifiedBy?: string;
+  digest: string; checks: CandidateCheck[]; executionId: string; verifiedBy?: string; intentKey: string;
 }): void {
   const agg = getAggregate(app, aggregateId);
   if (input.digest !== agg.digest) throw new Error(`verification digest does not match aggregate digest for ${aggregateId}`);
@@ -529,9 +529,12 @@ export function recordVerification(app: AppDatabase, aggregateId: string, input:
   for (const check of input.checks) if (!['passed', 'failed', 'skipped'].includes(check.status)) throw new Error(`invalid check status ${check.status}`);
   if (!input.executionId) throw new Error('verification requires an observed combined execution id bound to the digest');
   if (!input.verifiedBy) throw new Error('verification requires a verified_by actor identity bound to the digest');
+  if (!input.intentKey) throw new Error('verification requires an intent key binding the observed execution to the digest');
   const priorReview = app.statement<{ reviewer: string }>('SELECT reviewer FROM integration_reviews WHERE aggregate_id = ? AND digest = ? AND epoch = ? ORDER BY id DESC LIMIT 1').get(aggregateId, input.digest, evidenceEpoch(app, aggregateId));
   if (priorReview && priorReview.reviewer === input.verifiedBy) throw new Error('verification actor must be independent of the review actor');
   withWriteTransaction(app, () => {
+    app.statement(`INSERT INTO integration_evidence_intents (aggregate_id, namespace, key, digest, epoch, actor, created_at)
+      VALUES (?, 'verification', ?, ?, ?, ?, ?)`).run(aggregateId, input.intentKey, agg.digest, evidenceEpoch(app, aggregateId), input.verifiedBy ?? null, now());
     for (const check of input.checks) {
       app.statement(`INSERT INTO integration_checks (aggregate_id, digest, kind, status, detail, epoch, execution_id, verified_by, created_at)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(aggregateId, agg.digest, check.kind, check.status, check.detail ?? null, evidenceEpoch(app, aggregateId), input.executionId, input.verifiedBy ?? null, now());
@@ -540,7 +543,7 @@ export function recordVerification(app: AppDatabase, aggregateId: string, input:
 }
 
 export function recordReview(app: AppDatabase, aggregateId: string, input: {
-  digest: string; reviewer: string; outcome: 'approved' | 'changes_requested' | 'rejected'; findings: string[]; readOnly?: boolean; reviewId: string;
+  digest: string; reviewer: string; outcome: 'approved' | 'changes_requested' | 'rejected'; findings: string[]; readOnly?: boolean; reviewId: string; intentKey: string;
 }): void {
   const agg = getAggregate(app, aggregateId);
   if (input.digest !== agg.digest) throw new Error(`review digest does not match aggregate digest for ${aggregateId}`);
@@ -548,29 +551,57 @@ export function recordReview(app: AppDatabase, aggregateId: string, input: {
   if (!input.reviewer) throw new Error('review requires a reviewer identity');
   if (input.readOnly !== true) throw new Error('review must be read-only against the actual combined proposal');
   if (!input.reviewId) throw new Error('review requires an independent review id bound to the digest');
+  if (!input.intentKey) throw new Error('review requires an intent key binding the independent review to the digest');
   const verifiers = app.statement<{ verified_by: string | null }>('SELECT verified_by FROM integration_checks WHERE aggregate_id = ? AND digest = ? AND epoch = ? AND verified_by IS NOT NULL').all(aggregateId, input.digest, evidenceEpoch(app, aggregateId));
   if (verifiers.some((v) => v.verified_by === input.reviewer)) throw new Error('reviewer must be independent of every current-epoch verification actor');
   withWriteTransaction(app, () => {
+    app.statement(`INSERT INTO integration_evidence_intents (aggregate_id, namespace, key, digest, epoch, actor, created_at)
+      VALUES (?, 'review', ?, ?, ?, ?, ?)`).run(aggregateId, input.intentKey, agg.digest, evidenceEpoch(app, aggregateId), input.reviewer, now());
     app.statement(`INSERT INTO integration_reviews (aggregate_id, digest, reviewer, outcome, findings_json, epoch, review_id, created_at)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`).run(aggregateId, agg.digest, input.reviewer, input.outcome, JSON.stringify(input.findings), evidenceEpoch(app, aggregateId), input.reviewId, now());
   });
 }
 
-interface IntentRow { aggregate_id: string; expected_revision: string; expected_digest: string }
+interface IntentRow { aggregate_id: string; expected_revision: string; expected_digest: string; override_hash: string | null }
 /** Immutable intent ledger: one record per (namespace, key), never
  *  overwritten, so an acceptance record survives a later apply. */
 function intentLookup(app: AppDatabase, namespace: string, key: string, aggregateId: string,
-  expectedRevision?: string, expectedDigest?: string): AggregateRecord | null {
-  const row = app.statement<IntentRow>('SELECT aggregate_id, expected_revision, expected_digest FROM integration_intents WHERE namespace = ? AND key = ?').get(namespace, key);
+  expectedRevision?: string, expectedDigest?: string, overrideHash?: string): AggregateRecord | null {
+  const row = app.statement<IntentRow>('SELECT aggregate_id, expected_revision, expected_digest, override_hash FROM integration_intents WHERE namespace = ? AND key = ?').get(namespace, key);
   if (!row) return null;
   if (row.aggregate_id !== aggregateId) throw new Error(`idempotency key ${key} already used for a different aggregate`);
   if (expectedRevision !== undefined && row.expected_revision !== expectedRevision) throw new Error(`idempotency key ${key} was recorded with a different expected revision`);
   if (expectedDigest !== undefined && row.expected_digest !== expectedDigest) throw new Error(`idempotency key ${key} was recorded with a different expected digest`);
+  if (overrideHash !== undefined && row.override_hash !== overrideHash) throw new Error(`idempotency key ${key} was recorded with a different override decision`);
   return getAggregate(app, row.aggregate_id);
 }
-function recordIntent(app: AppDatabase, namespace: string, key: string, aggregateId: string, expectedRevision: string, expectedDigest: string): void {
-  app.statement(`INSERT INTO integration_intents (namespace, key, aggregate_id, expected_revision, expected_digest, created_at)
-    VALUES (?, ?, ?, ?, ?, ?)`).run(namespace, key, aggregateId, expectedRevision, expectedDigest, now());
+function recordIntent(app: AppDatabase, namespace: string, key: string, aggregateId: string, expectedRevision: string, expectedDigest: string, overrideHash?: string): void {
+  app.statement(`INSERT INTO integration_intents (namespace, key, aggregate_id, expected_revision, expected_digest, override_hash, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?)`).run(namespace, key, aggregateId, expectedRevision, expectedDigest, overrideHash ?? null, now());
+}
+/** Evidence recorded against an intent is durable provenance: both a
+ *  verification and a review must have an intent row for the current
+ *  epoch/digest before acceptance or apply may rely on them. */
+function requireEvidenceIntents(app: AppDatabase, agg: AggregateRecord): void {
+  for (const namespace of ['verification', 'review'] as const) {
+    const row = app.statement<{ n: number }>('SELECT COUNT(*) AS n FROM integration_evidence_intents WHERE aggregate_id = ? AND namespace = ? AND digest = ? AND epoch = ?').get(agg.id, namespace, agg.digest, evidenceEpoch(app, agg.id))?.n ?? 0;
+    if (!row) throw new Error(`aggregate ${agg.id} has no intent-backed ${namespace} evidence for its current digest and epoch`);
+  }
+}
+export function approveTeamPlan(app: AppDatabase, input: { teamId: number; planRevision: number; approvedBy: string }): void {
+  if (!input.approvedBy) throw new Error('plan approval requires an approver identity');
+  withWriteTransaction(app, () => {
+    app.statement(`INSERT INTO integration_plan_approvals (team_id, plan_revision, approved_by, state, created_at)
+      VALUES (?, ?, ?, 'active', ?) ON CONFLICT(team_id, plan_revision) DO UPDATE SET approved_by = excluded.approved_by, state = 'active', created_at = excluded.created_at`)
+      .run(input.teamId, input.planRevision, input.approvedBy, now());
+  });
+}
+export function revokeTeamPlan(app: AppDatabase, input: { teamId: number; planRevision: number }): void {
+  withWriteTransaction(app, () => {
+    const row = app.statement<{ state: string }>('SELECT state FROM integration_plan_approvals WHERE team_id = ? AND plan_revision = ?').get(input.teamId, input.planRevision);
+    if (!row) throw new Error(`no approval record for team ${input.teamId} plan revision ${input.planRevision}; nothing to revoke`);
+    app.statement("UPDATE integration_plan_approvals SET state = 'revoked' WHERE team_id = ? AND plan_revision = ?").run(input.teamId, input.planRevision);
+  });
 }
 
 export function assertPlanSetCurrent(app: AppDatabase, agg: AggregateRecord): void {
@@ -579,6 +610,8 @@ export function assertPlanSetCurrent(app: AppDatabase, agg: AggregateRecord): vo
   const teams = app.statement<{ team_id: number }>('SELECT DISTINCT team_id FROM integration_candidates WHERE id IN (SELECT value FROM json_each(?))').all(JSON.stringify(candidateIds)).map((r) => r.team_id);
   if (teams.length !== 1) throw new Error(`aggregate ${agg.id} candidate set does not belong to exactly one team`);
   const live = app.statement<{ id: string }>('SELECT id FROM integration_candidates WHERE team_id = ? AND plan_revision = ? ORDER BY id').all(teams[0], agg.plan_revision).map((r) => r.id);
+  const approval = app.statement<{ state: string }>('SELECT state FROM integration_plan_approvals WHERE team_id = ? AND plan_revision = ?').get(teams[0], agg.plan_revision);
+  if (approval?.state === 'revoked') throw new Error(`aggregate ${agg.id} plan revision ${agg.plan_revision} was revoked for team ${teams[0]}`);
   const advanced = app.statement<{ count: number }>('SELECT COUNT(*) AS count FROM integration_candidates WHERE team_id = ? AND plan_revision > ?').get(teams[0], agg.plan_revision)?.count ?? 0;
   if (JSON.stringify(live) !== JSON.stringify(parse<string[]>(agg.required_set_json, [])) || advanced > 0) {
     throw new Error(`aggregate ${agg.id} required set is stale: live plan-${agg.plan_revision} registrations no longer match the frozen set`);
@@ -594,14 +627,16 @@ export function acceptAggregate(app: AppDatabase, aggregateId: string, input: {
   override?: { by: string; reason: string; acknowledged?: string[] };
 }): AggregateRecord {
   return withWriteTransaction(app, () => {
-    const prior = intentLookup(app, 'accept', input.idempotencyKey, aggregateId, input.expectedRevision, input.expectedDigest);
+    const overrideHash = input.override ? hash({ by: input.override.by, reason: input.override.reason, acknowledged: [...(input.override.acknowledged ?? [])].sort() }) : undefined;
+    const prior = intentLookup(app, 'accept', input.idempotencyKey, aggregateId, input.expectedRevision, input.expectedDigest, overrideHash);
     if (prior) return prior;
     const agg = getAggregate(app, aggregateId);
     if (agg.status !== 'frozen') throw new Error(`aggregate ${aggregateId} is ${agg.status}; only a frozen aggregate can be accepted`);
     if (input.expectedRevision !== agg.revision) throw new Error(`expected revision mismatch for aggregate ${aggregateId}`);
     if (input.expectedDigest !== agg.digest) throw new Error(`expected digest mismatch for aggregate ${aggregateId}`);
     assertPlanSetCurrent(app, agg);
-    const checks = app.statement<{ kind: string; status: string; execution_id: string }>('SELECT kind, status, execution_id FROM integration_checks WHERE aggregate_id = ? AND digest = ? AND epoch = ? ORDER BY id').all(aggregateId, agg.digest, evidenceEpoch(app, aggregateId));
+    requireEvidenceIntents(app, agg);
+    const checks = app.statement<{ kind: string; status: string; execution_id: string; detail: string | null }>('SELECT kind, status, execution_id, detail FROM integration_checks WHERE aggregate_id = ? AND digest = ? AND epoch = ? ORDER BY id').all(aggregateId, agg.digest, evidenceEpoch(app, aggregateId));
     const latestReview = app.statement<{ outcome: string; findings_json: string; review_id: string }>(
       'SELECT outcome, findings_json, review_id FROM integration_reviews WHERE aggregate_id = ? AND digest = ? AND epoch = ? ORDER BY id DESC LIMIT 1').get(aggregateId, agg.digest, evidenceEpoch(app, aggregateId));
     const clean = checks.length > 0 && checks.some((c) => c.kind === 'combined' && c.status === 'passed') && !checks.some((c) => c.status !== 'passed')
@@ -617,21 +652,22 @@ export function acceptAggregate(app: AppDatabase, aggregateId: string, input: {
       }
       if (!checks.length || !latestReview) throw new Error(`aggregate ${aggregateId} has no current-epoch evidence to override`);
       if (!input.override.acknowledged?.length) throw new Error(`override for ${aggregateId} must acknowledge the specific adverse evidence`);
-      const adverse = [...new Set(checks.filter((c) => c.status !== 'passed').map((c) => `${c.kind}:${c.status}`))];
+      const adverse = [...new Set(checks.filter((c) => c.status !== 'passed').map((c) => `${c.kind}:${c.status}:${hash({ kind: c.kind, status: c.status, detail: c.detail ?? null, execution_id: c.execution_id }).slice(0, 16)}`))];
       if (latestReview.outcome !== 'approved') adverse.push(`review:${latestReview.outcome}`);
       const reviewFindings = parse<string[]>(latestReview.findings_json, []);
       if (reviewFindings.length) adverse.push(`review:findings:${reviewFindings.length}:${hash(reviewFindings).slice(0, 16)}`);
       if (adverse.some((a) => !input.override!.acknowledged!.includes(a))) {
         throw new Error(`override for ${aggregateId} must acknowledge every adverse check: ${adverse.join(', ')}`);
       }
-      const actor = app.statement<{ verified_by: string | null }>('SELECT verified_by FROM integration_checks WHERE aggregate_id = ? AND epoch = ? AND verified_by IS NOT NULL LIMIT 1').get(aggregateId, evidenceEpoch(app, aggregateId));
-      if (actor?.verified_by === input.override.by || latestReview && (app.statement<{ reviewer: string }>('SELECT reviewer FROM integration_reviews WHERE aggregate_id = ? AND epoch = ? ORDER BY id DESC LIMIT 1').get(aggregateId, evidenceEpoch(app, aggregateId))?.reviewer === input.override.by)) {
-        throw new Error(`override for ${aggregateId} must come from a user distinct from the verification and review actors`);
-      }
+      const actors = new Set<string>([
+        ...app.statement<{ verified_by: string | null }>('SELECT DISTINCT verified_by FROM integration_checks WHERE aggregate_id = ? AND digest = ? AND epoch = ? AND verified_by IS NOT NULL').all(aggregateId, agg.digest, evidenceEpoch(app, aggregateId)).map((r) => r.verified_by as string),
+        ...app.statement<{ reviewer: string }>('SELECT DISTINCT reviewer FROM integration_reviews WHERE aggregate_id = ? AND digest = ? AND epoch = ?').all(aggregateId, agg.digest, evidenceEpoch(app, aggregateId)).map((r) => r.reviewer),
+      ]);
+      if (actors.has(input.override.by)) throw new Error(`override for ${aggregateId} must come from a user distinct from every current-epoch verification and review actor`);
       app.statement(`INSERT INTO integration_overrides (id, aggregate_id, digest, by, reason, epoch, acknowledged_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
         .run(randomUUID(), aggregateId, agg.digest, input.override.by, input.override.reason, evidenceEpoch(app, aggregateId), JSON.stringify(input.override.acknowledged), now());
     }
-    recordIntent(app, 'accept', input.idempotencyKey, aggregateId, agg.revision, agg.digest);
+    recordIntent(app, 'accept', input.idempotencyKey, aggregateId, agg.revision, agg.digest, overrideHash);
     app.statement("UPDATE integration_aggregates SET status = 'accepted', idempotency_key = ?, updated_at = ? WHERE id = ?").run(`accept:${input.idempotencyKey}`, now(), aggregateId);
     return getAggregate(app, aggregateId);
   });
@@ -680,6 +716,7 @@ export function applyAggregate(app: AppDatabase, aggregateId: string, input: {
  *  review or failed check invalidates the acceptance. */
 function assertStillAuthorized(app: AppDatabase, agg: AggregateRecord): void {
   assertPlanSetCurrent(app, agg);
+  requireEvidenceIntents(app, agg);
   const override = app.statement<{ by: string }>('SELECT by FROM integration_overrides WHERE aggregate_id = ? AND digest = ? AND epoch = ? LIMIT 1').get(agg.id, agg.digest, evidenceEpoch(app, agg.id));
   if (override) {
     // An explicit user override recorded for this exact digest and epoch
@@ -705,67 +742,77 @@ function assertStillAuthorized(app: AppDatabase, agg: AggregateRecord): void {
  *  observed bytes: all preimages -> terminal rolled-back; all
  *  postimages -> applied; anything else -> uncertain (blocked until an
  *  operator reconciles). Idempotent; leaves operations without fs
- *  evidence untouched. */
-export function reconcileInterruptedApplies(app: AppDatabase, fs: IntegrationFs, opts: { abandonedKeys?: readonly string[]; abandonedTokens?: readonly string[] } = {}): string[] {
+ *  evidence untouched.
+ *  Recovery claims are generation-keyed: an in-progress operation is
+ *  reclassified only when the caller proves abandonment for its exact
+ *  (key, generation) and the claim UPDATE flips it to a reclaiming
+ *  state in the same guarded statement, so a stale reader can never
+ *  finalize another writer's attempt. Operations with a NULL/legacy
+ *  workspace root are never probed against a foreign filesystem. */
+export function reconcileInterruptedApplies(app: AppDatabase, fs: IntegrationFs, opts: { abandonedKeys?: readonly string[]; abandonedTokens?: readonly string[]; abandonedGenerations?: readonly string[] } = {}): string[] {
   const reconciled: string[] = [];
   const abandoned = new Set(opts.abandonedKeys ?? []);
   const abandonedTokens = new Set(opts.abandonedTokens ?? []);
-  const fsRoot = typeof fs.canonicalRoot === 'function' ? resolve(fs.canonicalRoot()) : null;
-  for (const op of app.statement<{ key: string; aggregate_id: string; state: string; workspace_root: string | null; owner_token: string | null; attempt_no: number }>(
-    "SELECT key, aggregate_id, state, workspace_root, owner_token, attempt_no FROM integration_apply_operations WHERE state IN ('in-progress', 'blocked')").all()) {
-    // Fencing: an in-progress operation is a live writer. It is never
-    // reclassified unless the caller explicitly proves abandonment
-    // (e.g. startup recovery after a process restart, or a holder of
-    // the operation's owner token). Blocked operations already stopped
-    // writing and are always inspectable.
-    if (op.state === 'in-progress' && !abandoned.has(op.key) && !(op.owner_token && abandonedTokens.has(op.owner_token))) continue;
-    if (fsRoot && op.workspace_root && resolve(op.workspace_root) !== fsRoot) continue;
-    // Inspect every journal row of this exact attempt, not only
-    // pending rows: a blocked (preimage-mismatch) row means the
-    // aggregate's authority was retired and must never be marked applied.
-    const attemptNo = op.attempt_no ?? 0;
+  const abandonedGenerations = new Set(opts.abandonedGenerations ?? []);
+  let fsRoot: string | null = null;
+  try { fsRoot = typeof fs.canonicalRoot === 'function' ? resolve(fs.canonicalRoot()) : null; } catch { fsRoot = null; }
+  for (const op of app.statement<{ key: string; aggregate_id: string; state: string; workspace_root: string | null; owner_token: string | null; attempt_no: number; generation: number }>(
+    "SELECT key, aggregate_id, state, workspace_root, owner_token, attempt_no, generation FROM integration_apply_operations WHERE state IN ('in-progress', 'blocked')").all()) {
+    const generation = op.generation ?? 1;
+    const attemptNo = op.attempt_no ?? 1;
+    const claimed = abandoned.has(op.key) || (op.owner_token !== null && abandonedTokens.has(op.owner_token)) || abandonedGenerations.has(`${op.key}:${generation}`);
+    if (op.state === 'in-progress' && !claimed) continue;
+    if (!op.workspace_root) continue; // legacy/unscoped root: never probe a foreign filesystem
+    if (fsRoot && resolve(op.workspace_root) !== fsRoot) continue;
+    // Atomically claim this exact generation before any write: only one
+    // reconciler can win; a concurrent claim loses and is skipped.
+    const claim = withWriteTransaction(app, () => {
+      const res = app.statement("UPDATE integration_apply_operations SET state = 'reclaiming' WHERE key = ? AND owner_token IS ? AND attempt_no = ? AND generation = ? AND state = ?")
+        .run(op.key, op.owner_token ?? null, attemptNo, generation, op.state);
+      return (res as unknown as { changes?: number }).changes === 1;
+    });
+    if (!claim) continue;
     const rows = app.statement<{ rel_path: string; preimage_json: string; postimage_json: string; state: string }>(
-      "SELECT rel_path, preimage_json, postimage_json, state FROM integration_apply_journal WHERE aggregate_id = ? AND state IN ('pending', 'blocked') AND (op_key IS NULL OR op_key = ?) AND (attempt_no IS NULL OR attempt_no = ?)").all(op.aggregate_id, op.key, attemptNo);
+      "SELECT rel_path, preimage_json, postimage_json, state FROM integration_apply_journal WHERE aggregate_id = ? AND state IN ('pending', 'blocked') AND (op_key IS NULL OR op_key = ?) AND attempt_no = ? AND generation = ?").all(op.aggregate_id, op.key, attemptNo, generation);
+    const settleOp = (state: string, markAggregateApplied = false) => {
+      if (markAggregateApplied) app.statement("UPDATE integration_aggregates SET status = 'applied', updated_at = ? WHERE id = ?").run(now(), op.aggregate_id);
+      app.statement("UPDATE integration_apply_operations SET state = ?, finished_at = ? WHERE key = ? AND owner_token IS ? AND attempt_no = ? AND generation = ? AND state = 'reclaiming'")
+        .run(state, now(), op.key, op.owner_token ?? null, attemptNo, generation);
+    };
     if (!rows.length) {
-      withWriteTransaction(app, () => {
-        app.statement("UPDATE integration_apply_operations SET state = 'rolled-back', finished_at = ? WHERE key = ? AND owner_token IS ? AND attempt_no = ?").run(now(), op.key, op.owner_token ?? null, attemptNo);
-      });
+      withWriteTransaction(app, () => settleOp('rolled-back'));
       reconciled.push(op.key);
       continue;
     }
     const hasBlocked = rows.some((r) => r.state === 'blocked');
+    const observed: (string | null | undefined)[] = [];
     let allPre = true, allPost = true;
     for (const r of rows) {
-      let observed: string | null;
-      try { observed = fs.read(r.rel_path); } catch { observed = undefined as unknown as string; }
-      if (observed !== parse<string | null>(r.preimage_json, null)) allPre = false;
-      if (observed !== parse<string | null>(r.postimage_json, null)) allPost = false;
+      let o: string | null;
+      try { o = fs.read(r.rel_path); } catch { o = undefined as unknown as string; }
+      observed.push(o);
+      if (o !== parse<string | null>(r.preimage_json, null)) allPre = false;
+      if (o !== parse<string | null>(r.postimage_json, null)) allPost = false;
     }
     withWriteTransaction(app, () => {
       if (hasBlocked) {
-        // Retain the mismatch authority retirement: settle pending rows
-        // by observed bytes but leave the aggregate frozen.
-        for (const r of rows) {
-          const observed = fs.read(r.rel_path);
-          if (observed === parse<string | null>(r.preimage_json, null)) {
-            app.statement("UPDATE integration_apply_journal SET state = 'rolled_back' WHERE aggregate_id = ? AND rel_path = ? AND state = 'pending' AND (op_key IS NULL OR op_key = ?) AND (attempt_no IS NULL OR attempt_no = ?)").run(op.aggregate_id, r.rel_path, op.key, attemptNo);
-          } else if (observed === parse<string | null>(r.postimage_json, null)) {
-            app.statement("UPDATE integration_apply_journal SET state = 'applied' WHERE aggregate_id = ? AND rel_path = ? AND state = 'pending' AND (op_key IS NULL OR op_key = ?) AND (attempt_no IS NULL OR attempt_no = ?)").run(op.aggregate_id, r.rel_path, op.key, attemptNo);
-          } else {
-            app.statement("UPDATE integration_apply_journal SET state = 'uncertain' WHERE aggregate_id = ? AND rel_path = ? AND state = 'pending' AND (op_key IS NULL OR op_key = ?) AND (attempt_no IS NULL OR attempt_no = ?)").run(op.aggregate_id, r.rel_path, op.key, attemptNo);
-          }
+        for (let i = 0; i < rows.length; i++) {
+          const r = rows[i]!;
+          const next = observed[i] === parse<string | null>(r.preimage_json, null) ? 'rolled_back'
+            : observed[i] === parse<string | null>(r.postimage_json, null) ? 'applied' : 'uncertain';
+          app.statement("UPDATE integration_apply_journal SET state = ? WHERE aggregate_id = ? AND rel_path = ? AND state = 'pending' AND (op_key IS NULL OR op_key = ?) AND attempt_no = ? AND generation = ?")
+            .run(next, op.aggregate_id, r.rel_path, op.key, attemptNo, generation);
         }
-        app.statement("UPDATE integration_apply_operations SET state = ?, finished_at = ? WHERE key = ? AND owner_token IS ? AND attempt_no = ?").run(allPre || allPost ? 'rolled-back' : 'uncertain', now(), op.key, op.owner_token ?? null, attemptNo);
+        settleOp(allPre || allPost ? 'rolled-back' : 'uncertain');
       } else if (allPre) {
-        app.statement("UPDATE integration_apply_journal SET state = 'rolled_back' WHERE aggregate_id = ? AND state = 'pending' AND (op_key IS NULL OR op_key = ?) AND (attempt_no IS NULL OR attempt_no = ?)").run(op.aggregate_id, op.key, attemptNo);
-        app.statement("UPDATE integration_apply_operations SET state = 'rolled-back', finished_at = ? WHERE key = ? AND owner_token IS ? AND attempt_no = ?").run(now(), op.key, op.owner_token ?? null, attemptNo);
+        app.statement("UPDATE integration_apply_journal SET state = 'rolled_back' WHERE aggregate_id = ? AND state = 'pending' AND (op_key IS NULL OR op_key = ?) AND attempt_no = ? AND generation = ?").run(op.aggregate_id, op.key, attemptNo, generation);
+        settleOp('rolled-back');
       } else if (allPost) {
-        app.statement("UPDATE integration_apply_journal SET state = 'applied' WHERE aggregate_id = ? AND state = 'pending' AND (op_key IS NULL OR op_key = ?) AND (attempt_no IS NULL OR attempt_no = ?)").run(op.aggregate_id, op.key, attemptNo);
-        app.statement("UPDATE integration_aggregates SET status = 'applied', updated_at = ? WHERE id = ?").run(now(), op.aggregate_id);
-        app.statement("UPDATE integration_apply_operations SET state = 'applied', finished_at = ? WHERE key = ? AND owner_token IS ? AND attempt_no = ?").run(now(), op.key, op.owner_token ?? null, attemptNo);
+        app.statement("UPDATE integration_apply_journal SET state = 'applied' WHERE aggregate_id = ? AND state = 'pending' AND (op_key IS NULL OR op_key = ?) AND attempt_no = ? AND generation = ?").run(op.aggregate_id, op.key, attemptNo, generation);
+        settleOp('applied', true);
       } else {
-        app.statement("UPDATE integration_apply_journal SET state = 'uncertain' WHERE aggregate_id = ? AND state = 'pending' AND (op_key IS NULL OR op_key = ?) AND (attempt_no IS NULL OR attempt_no = ?)").run(op.aggregate_id, op.key, attemptNo);
-        app.statement("UPDATE integration_apply_operations SET state = 'uncertain', finished_at = ? WHERE key = ? AND owner_token IS ? AND attempt_no = ?").run(now(), op.key, op.owner_token ?? null, attemptNo);
+        app.statement("UPDATE integration_apply_journal SET state = 'uncertain' WHERE aggregate_id = ? AND state = 'pending' AND (op_key IS NULL OR op_key = ?) AND attempt_no = ? AND generation = ?").run(op.aggregate_id, op.key, attemptNo, generation);
+        settleOp('uncertain');
       }
     });
     reconciled.push(op.key);
@@ -775,16 +822,18 @@ export function reconcileInterruptedApplies(app: AppDatabase, fs: IntegrationFs,
 
 /** Startup recovery entry point: a process restart is proof of
  *  abandonment for every in-progress operation, so all of them are
- *  eligible for classification before writers are enabled. */
-export function recoverAtStartup(app: AppDatabase, fs: IntegrationFs, opts: { abandonedKeys?: readonly string[]; abandonedTokens?: readonly string[]; abandonAll?: boolean } = {}): string[] {
-  if (!opts.abandonAll && !(opts.abandonedKeys?.length || opts.abandonedTokens?.length)) {
-    throw new Error('recoverAtStartup requires explicit abandonment proof (abandonAll or abandonedKeys/abandonedTokens) so a live writer in another process is never reclassified');
+ *  eligible for classification before writers are enabled. Claims are
+ *  by generation, never by the bare idempotency key. */
+export function recoverAtStartup(app: AppDatabase, fs: IntegrationFs, opts: { abandonedKeys?: readonly string[]; abandonedTokens?: readonly string[]; abandonedGenerations?: readonly string[]; abandonAll?: boolean } = {}): string[] {
+  if (!opts.abandonAll && !(opts.abandonedKeys?.length || opts.abandonedTokens?.length || opts.abandonedGenerations?.length)) {
+    throw new Error('recoverAtStartup requires explicit abandonment proof (abandonAll or abandonedKeys/abandonedTokens/abandonedGenerations) so a live writer in another process is never reclassified');
   }
   if (opts.abandonAll) {
-    const keys = app.statement<{ key: string }>("SELECT key FROM integration_apply_operations WHERE state = 'in-progress'").all().map((r) => r.key);
-    return reconcileInterruptedApplies(app, fs, { abandonedKeys: keys });
+    const keys = app.statement<{ key: string; generation: number }>("SELECT key, generation FROM integration_apply_operations WHERE state = 'in-progress'").all()
+      .map((r) => `${r.key}:${r.generation ?? 1}`);
+    return reconcileInterruptedApplies(app, fs, { abandonedGenerations: keys });
   }
-  return reconcileInterruptedApplies(app, fs, { abandonedKeys: opts.abandonedKeys, abandonedTokens: opts.abandonedTokens });
+  return reconcileInterruptedApplies(app, fs, { abandonedKeys: opts.abandonedKeys, abandonedTokens: opts.abandonedTokens, abandonedGenerations: opts.abandonedGenerations });
 }
 
 function applyAggregateInner(app: AppDatabase, aggregateId: string, input: {
@@ -804,7 +853,7 @@ function applyAggregateInner(app: AppDatabase, aggregateId: string, input: {
         retrying = true;
         // Reconciled terminal state: this key may be retried as a new
         // attempt; the prior attempt's journal rows stay as audit.
-        app.statement("UPDATE integration_apply_operations SET state = 'in-progress', attempt_no = attempt_no + 1, owner_token = ?, finished_at = NULL WHERE key = ?").run(randomUUID(), input.idempotencyKey);
+        app.statement("UPDATE integration_apply_operations SET state = 'in-progress', attempt_no = attempt_no + 1, generation = generation + 1, owner_token = ?, finished_at = NULL WHERE key = ?").run(randomUUID(), input.idempotencyKey);
         // The retry is a new attempt under the same key; acceptance
         // authority is re-validated below (status/revision/evidence).
         // Fall through to the normal validation instead of throwing.
@@ -842,9 +891,10 @@ function applyAggregateInner(app: AppDatabase, aggregateId: string, input: {
     }
     for (const [path, post] of Object.entries(sortedTree(agg.postimages))) {
       assertSafePath(path);
-      const attemptNo = app.statement<{ attempt_no: number }>('SELECT attempt_no FROM integration_apply_operations WHERE key = ?').get(input.idempotencyKey)?.attempt_no ?? 1;
-      app.statement(`INSERT INTO integration_apply_journal (aggregate_id, rel_path, phase, preimage_json, postimage_json, state, op_key, attempt_no, created_at)
-        VALUES (?, ?, 'intent', ?, ?, 'pending', ?, ?, ?)`).run(aggregateId, path, JSON.stringify(agg.preimages[path] ?? null), JSON.stringify(post), input.idempotencyKey, attemptNo, now());
+      const attemptRow = app.statement<{ attempt_no: number; generation: number }>('SELECT attempt_no, generation FROM integration_apply_operations WHERE key = ?').get(input.idempotencyKey);
+      const attemptNo = attemptRow?.attempt_no ?? 1, generation = attemptRow?.generation ?? 1;
+      app.statement(`INSERT INTO integration_apply_journal (aggregate_id, rel_path, phase, preimage_json, postimage_json, state, op_key, attempt_no, generation, created_at)
+        VALUES (?, ?, 'intent', ?, ?, 'pending', ?, ?, ?, ?)`).run(aggregateId, path, JSON.stringify(agg.preimages[path] ?? null), JSON.stringify(post), input.idempotencyKey, attemptNo, generation, now());
     }
     return agg;
   });
