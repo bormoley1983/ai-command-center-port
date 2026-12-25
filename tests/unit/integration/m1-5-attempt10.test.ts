@@ -25,7 +25,7 @@ describe('attempt-10: finding 6 — review outcome is adverse evidence', () => {
     recordVerification(db, agg.id, { digest: agg.digest, verifiedBy: 'worker-1', executionId: 'exec-1', checks: [{ kind: 'combined', status: 'passed' }] });
     recordReview(db, agg.id, { digest: agg.digest, reviewer: 'rev-1', outcome: 'rejected', findings: ['bad digest'], readOnly: true, reviewId: 'rev-1' });
     expect(() => acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'ov-a', override: { by: 'user-1', reason: 'r', acknowledged: ['unrelated'] } })).toThrow(/acknowledge every adverse/);
-    expect(acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'ov-b', override: { by: 'user-1', reason: 'r', acknowledged: ['review:rejected', 'review:findings:1'] } }).status).toBe('accepted');
+    expect(acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'ov-b', override: { by: 'user-1', reason: 'r', acknowledged: ['review:rejected', 'review:findings:1:9a3af587cf5996ec'] } }).status).toBe('accepted');
     db.close();
   });
 

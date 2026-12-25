@@ -6,6 +6,7 @@ import Fastify, {
 import cookie from '@fastify/cookie';
 import { realpathSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
+import { resolve, sep } from 'node:path';
 import { config } from './config.js';
 import { registerRoutes } from './routes/index.js';
 import { openDatabase, type AppDatabase } from './db/database.js';
@@ -177,14 +178,22 @@ export async function createServer(options: CreateServerOptions = {}): Promise<F
     // every in-progress apply operation left by a previous process.
     // (A shared/external database is not recovered here: the owner
     // process is responsible for its own startup recovery.)
-    const root = process.cwd();
-    const startupFs: IntegrationFs = {
-      read: (p) => { try { return readFileSync(new URL(p, `file:///${root}/`).pathname, 'utf8'); } catch { return null; } },
-      write: (p, c) => { writeFileSync(new URL(p, `file:///${root}/`).pathname, c, 'utf8'); },
-      remove: (p) => { rmSync(new URL(p, `file:///${root}/`).pathname, { force: true }); },
-      canonicalRoot: () => realpathSync(root),
-    };
-    recoverAtStartup(ownedDb, startupFs, { abandonAll: true });
+    // Recovery is per registered project root; a null/legacy root
+    // fails closed as uncertain instead of guessing the cwd.
+    const projectRoots = ownedDb.statement<{ root_path: string }>('SELECT root_path FROM projects ORDER BY id').all();
+    for (const { root_path } of projectRoots) {
+      const startupFs: IntegrationFs = {
+        read: (p) => {
+          const full = resolve(root_path, p);
+          if (!full.startsWith(resolve(root_path) + sep)) throw new Error(`path ${p} escapes project root`);
+          return readFileSync(full, 'utf8'); // throws (never null) on failure
+        },
+        write: (p, c) => { writeFileSync(resolve(root_path, p), c, 'utf8'); },
+        remove: (p) => { rmSync(resolve(root_path, p), { force: true }); },
+        canonicalRoot: () => realpathSync(root_path),
+      };
+      recoverAtStartup(ownedDb, startupFs, { abandonAll: true });
+    }
     authDb = ownedDb;
   } else {
     authDb = options.db;

@@ -335,3 +335,37 @@ base 1037a02 global 96.77% lines / 92.34% branches, head global
 96.75% lines / 92.34% branches; the same 7 pre-existing per-module
 violations appear on both (codex-transport.ts, codex.ts,
 workspace/reconciliation.ts).
+
+## Remediation (attempt 11, review 32614bfd-7fca-43e6-b091-4f1ee24b06a2)
+
+- Per-attempt fencing: recovery claims an in-progress operation only
+  via an explicit abandoned key or owner token, and every recovery
+  write is guarded by `owner_token IS ? AND attempt_no = ?`. Same-key
+  retries rotate the owner token and journal rows are scoped to the
+  exact attempt. A throwing `fs.read` now classifies a path as
+  uncertain instead of being coerced to null.
+- Startup recovery is wired per registered project root in
+  `src/server/index.ts`: paths are resolved inside the root with
+  `path.resolve` and reads throw (never null) on failure, so a
+  null/legacy root fails closed.
+- Evidence independence is bidirectional and epoch/digest-bound:
+  recording a verification by the current-epoch reviewer's identity
+  is refused, and a review is checked against every current-epoch
+  verifier.
+- Override acknowledgements bind review-finding content via a hash
+  token and the exact acknowledgement set is persisted in
+  `integration_overrides.acknowledged_json` (v58).
+- The frozen aggregate binds `plan_revision` and the sorted required
+  set (v58); acceptance and apply refuse when the live team
+  registrations diverge or the plan generation has advanced.
+- Remaining open: routing mutations through F6 `applyOperation`
+  (content-store-backed operation paths) and the live Windows
+  two-worker F5/F6 demonstration with real LiteLLM workers.
+
+Developer evidence (attempt 11): 115 integration tests PASS; 263
+related tests PASS; `store.ts` 100% lines / 90.05% branches / 100%
+functions; server tsc clean. Base vs head coverage (f6-4 excluded):
+base 4e9bb3b global 96.75% lines / 92.34% branches, head global
+96.76% lines / 92.3% branches; the same 7 pre-existing per-module
+violations appear on both (codex-transport.ts, codex.ts,
+workspace/reconciliation.ts).

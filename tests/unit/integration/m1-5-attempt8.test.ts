@@ -90,7 +90,7 @@ describe('attempt-8: finding 5 — override reaches apply', () => {
     const integ = integrateCandidates(db, { sessionId: 's', teamId: 7, base, current: { ...base }, parentRevision: 'p' });
     const agg = freezeAggregate(db, { sessionId: 's', checkpointRevision: integ.revision, base });
     recordVerification(db, agg.id, { digest: agg.digest, executionId: 'exec-1', verifiedBy: 'worker-1', checks: [{ kind: 'combined', status: 'passed' }] });
-    expect(() => recordReview(db, agg.id, { digest: agg.digest, reviewer: 'worker-1', outcome: 'approved', findings: [], readOnly: true, reviewId: 'rev-1' })).toThrow(/independent of the verification actor/);
+    expect(() => recordReview(db, agg.id, { digest: agg.digest, reviewer: 'worker-1', outcome: 'approved', findings: [], readOnly: true, reviewId: 'rev-1' })).toThrow(/independent of every/);
     db.close();
   });
 });
