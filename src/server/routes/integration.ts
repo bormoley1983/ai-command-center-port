@@ -44,6 +44,9 @@ export async function integrationRoutes(server: FastifyInstance, options: Integr
   server.post('/api/v1/integration/:id/accept', { preHandler: guard }, async (request, reply) => {
     requireCsrf(request);
     const body = request.body as { expectedRevision?: string; expectedDigest?: string; idempotencyKey?: string; runId?: number };
+    // runId is required: without it no run_decisions row can be
+    // created, leaving an accepted aggregate the bridge refuses.
+    if (typeof body.runId !== 'number') return reply.code(400).send({ error: 'runId is required' });
     const actor = sessionActor(options.db, request, options.sessionDeps ?? {});
     const accepted = acceptAggregate(options.db, (request.params as { id: string }).id, {
       expectedRevision: body.expectedRevision ?? '', expectedDigest: body.expectedDigest ?? '',
@@ -55,10 +58,11 @@ export async function integrationRoutes(server: FastifyInstance, options: Integr
   server.post('/api/v1/integration/:id/apply', { preHandler: guard }, async (request, reply) => {
     requireCsrf(request);
     const body = request.body as { runId?: number; projectId?: number };
+    if (typeof body.runId !== 'number' || typeof body.projectId !== 'number') return reply.code(400).send({ error: 'runId and projectId are required' });
     const aggregateId = (request.params as { id: string }).id;
     const backend = options.applyBackend ?? getApplyBackend() ?? (() => { throw new Error('no identity-preserving mutation backend is available on this runtime (ADR 0014)'); })();
     const operationId = applyAggregateViaF6(options.db, aggregateId, {
-      runId: body.runId ?? 0, projectId: body.projectId ?? 0,
+      runId: body.runId, projectId: body.projectId,
       backend,
       contentOptions: options.privateDataDir ? { privateDataDir: options.privateDataDir } : {},
     });

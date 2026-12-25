@@ -124,10 +124,12 @@ function recoverProjectsAtStartup(db: AppDatabase, leaseOwnerId?: string): void 
       canonicalRoot: () => realpathSync(root_path),
     };
     recoverAtStartup(db, startupFs, { abandonAll: true, leaseOwnerId });
-    // Proactively reconcile completed F6 bridge operations whose
-    // aggregate transition was lost to a crash before this process.
-    reconcileF6AppliedAggregates(db);
   }
+  // Proactively reconcile completed F6 bridge operations whose
+  // aggregate transition was lost to a crash before this process.
+  // Runs once, independent of the project-roots loop, so it also
+  // fires when no project roots are registered.
+  reconcileF6AppliedAggregates(db);
 }
 
 export async function createServer(options: CreateServerOptions = {}): Promise<FastifyInstance> {
