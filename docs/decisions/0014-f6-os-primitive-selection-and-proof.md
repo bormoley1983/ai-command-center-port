@@ -139,6 +139,30 @@ F6-2 therefore ships the fully journaled apply/rollback engine, tested
 through its backend seam with real OS primitives in sandbox fixtures and
 injected faults, while the production path refuses and mutates nothing.
 
+### Proof progress (m1-5-adr0014-identity-proof, Windows 11 / Node 26.15.1)
+
+- **Handle identity proven on Windows:** `src/server/workspace/identity-probe.ts`
+  (`WindowsHandleIdentity`, koffi → `CreateFileW` +
+  `GetFileInformationByHandle`) verifies through the open handle that
+  (volumeSerial, fileIndex, links) == lstat (dev, ino, nlink); refuses
+  reparse points via `FILE_FLAG_OPEN_REPARSE_POINT` +
+  `FILE_ATTRIBUTE_REPARSE_POINT`; rename-over is refused (EPERM) while a
+  handle is open, and a fresh handle after close reports the new identity.
+  Fixture: `tests/integration/f6-adr0014-identity-probe.test.ts` (5 tests).
+- **Race window demonstrated, not fixed:** a `beforeMutation` hook that
+  swaps the target lets `SafeApplyBackend`'s pathname rename-over silently
+  replace the swapped file (fixture test), while a `beforeMutation`
+  failure leaves the pre-image intact. This proves obligation (1) is NOT
+  met by rename-over/unlink alone.
+- **POSIX still unavailable:** Node `node:fs` exposes no `openat` and no
+  `O_NOFOLLOW` constant on this runtime; `probeIdentityBoundPrimitive`
+  reports `available: false` there.
+- **Remaining before any enablement:** handle-bound deletion
+  (`NtSetInformationFile` FileDispositionInformationEx) and handle-bound
+  replacement proven per platform; Linux/macOS CI evidence for obligation
+  (2); workspace-scoped re-probe per obligation (3). `getApplyBackend()`
+  therefore remains `null` (fail-closed) after this iteration.
+
 ## 4. Consequences
 
 - Positive: one source of truth for primitive selection; the proof
