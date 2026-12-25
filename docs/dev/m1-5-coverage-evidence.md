@@ -104,7 +104,11 @@ real-syscall tests are guarded to Linux only
 integration suite runs only on `win32`/`linux`). The macOS CI matrix job
 still runs the full suite; it exercises the fail-closed paths, not the
 Linux-only syscalls. A macOS identity-bound backend would be a separate
-ADR 0014 proof obligation.
+ADR 0014 proof obligation. CI treatment: `.github/workflows/ci.yml`
+runs `npm test` (no coverage gate) on `macos-latest` and
+`npm run test:coverage` on `windows-latest` / `ubuntu-latest`. No macOS
+runner was available in the development environment, so the macOS
+test-suite result is CI-produced, not developer-supplied.
 
 ## Out of scope / residual
 

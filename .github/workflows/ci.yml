@@ -51,8 +51,17 @@ jobs:
         # advisories are triaged in docs/backlog.md (vitest major upgrade).
         run: npm audit --omit=dev --audit-level=moderate
 
+      # macOS is a tests-only platform: the identity-bound apply backend
+      # is Windows/Linux only (libc.so.6 + renameat2), so the per-module
+      # coverage gate (scripts/check-coverage.mjs) is enforced only on
+      # windows-latest / ubuntu-latest. See
+      # docs/dev/m1-5-coverage-evidence.md §"macOS disposition".
       - name: Run test suite and enforce coverage
+        if: matrix.os != 'macos-latest'
         run: npm run test:coverage
+      - name: Run test suite (macOS, no coverage gate)
+        if: matrix.os == 'macos-latest'
+        run: npm test
 
       - name: Upload coverage to Codecov
         uses: codecov/codecov-action@v4
