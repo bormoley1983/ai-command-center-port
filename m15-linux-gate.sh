@@ -12,7 +12,8 @@ node scripts/check-coverage.mjs; echo "GATE_EXIT:$?"
 python3 -c "
 import json
 d = json.load(open('coverage/coverage-summary.json'))
-for k in ('src/server/workspace/identity-probe.ts', 'src/server/workspace/posix-apply-backend.ts'):
+for suffix in ('src/server/workspace/identity-probe.ts', 'src/server/workspace/posix-apply-backend.ts'):
+    k = next(key for key in d if key.endswith(suffix))
     v = d[k]
     print(k, 'lines', v['lines']['pct'], 'branches', v['branches']['pct'])
 "
