@@ -56,3 +56,32 @@ two-worker composition (cand-a + cand-b), a conflicting combination
 with blocked descendant, a scoped resolution, frozen/verified/
 reviewed/accepted aggregate, rejection, external-edit refusal, and
 mid-apply rollback against an in-memory filesystem adapter.
+
+## Remediation (attempt 3, review aaf2c116-d722-406f-b890-de7a8cb64a03)
+
+- Apply journal is now committed before any filesystem write (phase 1),
+  with postimage re-read verification, rollback of verified postimages,
+  `uncertain`/`blocked` journal states, and re-apply gating until
+  reconciliation (M1-5.4).
+- Acceptance requires all checks for the exact digest to be `passed`
+  and the latest review to be `approved` with no findings; a later
+  rejection displaces an earlier approval.
+- Resolutions are bound to a specific open conflict (path + recorded
+  base) and invalidate the session's processed journal; unresolved
+  conflict replay reuses the persisted conflict ID; freeze requires
+  checkpoint ownership, no open conflicts, and binds resolution IDs,
+  base digest, candidate digests and pre/postimage identities.
+- Candidate graph validation rejects unknown/ineligible dependencies
+  and cycles, plan-revision mismatches; unsafe paths are rejected.
+  Same-gap insertions and insertion-at-edit-boundary now conflict.
+  Intent ledger is namespaced (`accept:`/`reject:`/`apply:`), apply
+  requires expected revision, reject only from `frozen`.
+- Tests: `tests/unit/integration/m1-5-remediation.test.ts` and
+  `m1-5-branches.test.ts` (persisted file-DB restart, evidence
+  authority, conflict binding, journal uncertainty, deletion rollback).
+  Developer-run: 180 tests pass (10 files); server tsc clean.
+  Coverage scoped to `src/server/integration/store.ts`: 100% lines,
+  96.59% statements, 86.61% branches — branch gate (90%) still open;
+  remaining uncovered branches are defensive `??`/ternary fallbacks
+  in unreachable-by-design paths. Full-codebase coverage and a
+  recorded Windows two-worker F5/F6 run remain unverified.
