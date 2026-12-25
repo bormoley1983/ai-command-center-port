@@ -52,7 +52,15 @@ function verifyExpected(rootDir: string, relPath: string, expected: MutationIden
   }
   if (expected === null) throw new Error(`expected ${relPath} to be absent but it exists`);
   if (!st.isFile()) throw new Error(`expected ${relPath} to be a file`);
-  if ((expected as { digest?: string }).digest !== digestOf(readFileSync(abs))) {
+  if (st.dev !== expected.dev || st.ino !== expected.ino || st.nlink !== expected.nlink) {
+    throw new Error(`identity dev/ino/nlink for ${relPath} changed since preflight`);
+  }
+  const expectedModeBits = (expected as { modeBits?: number }).modeBits;
+  if (expectedModeBits !== undefined && (st.mode & 0o777) !== expectedModeBits) {
+    throw new Error(`identity mode for ${relPath} changed since preflight`);
+  }
+  const expectedDigest = (expected as { digest?: string | null }).digest;
+  if (expectedDigest != null && expectedDigest !== digestOf(readFileSync(abs))) {
     throw new Error(`identity digest for ${relPath} changed since preflight`);
   }
 }

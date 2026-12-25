@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { createHash } from 'node:crypto';
-import { existsSync, lstatSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdtempSync, readFileSync, renameSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { openDatabase } from '../../../src/server/db/database.js';
@@ -38,6 +38,15 @@ describe('attempt-24: ADR 0014 SafeApplyBackend', () => {
     writeFileSync(join(root, 'a.txt'), 'tampered\n');
     expect(() => new SafeApplyBackend().writeFile({ rootDir: root, relPath: 'a.txt', content: Buffer.from('new\n'), mode: 0o644, expectedIdentity: expected, hooks })).toThrow(/digest.*changed/);
     expect(readFileSync(join(root, 'a.txt'), 'utf8')).toBe('tampered\n');
+  });
+
+  it('refuses a write after a same-content inode substitution', () => {
+    const root = mkdtempSync(join(tmpdir(), 'm15-safe-'));
+    writeFileSync(join(root, 'a.txt'), 'same\n');
+    const expected = identityOf(join(root, 'a.txt'));
+    writeFileSync(join(root, 'swap.txt'), 'same\n');
+    renameSync(join(root, 'swap.txt'), join(root, 'a.txt'));
+    expect(() => new SafeApplyBackend().writeFile({ rootDir: root, relPath: 'a.txt', content: Buffer.from('new\n'), mode: 0o644, expectedIdentity: expected, hooks })).toThrow(/dev\/ino\/nlink/);
   });
 
   it('creates only when the target is absent', () => {
