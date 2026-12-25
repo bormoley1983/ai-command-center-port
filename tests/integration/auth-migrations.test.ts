@@ -69,7 +69,7 @@ describe('auth migration (version 2)', () => {
     const result = runMigrations(app, allMigrations);
     expect(result.applied.map((m) => m.version)).toEqual([
       1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26,
-      27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56,
+      27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57,
     ]);
 
     expect(tableColumns('accounts')).toEqual(['id', 'username', 'created_at']);
@@ -115,7 +115,7 @@ describe('auth migration (version 2)', () => {
     const meta = app
       .statement<{ value: string }>("SELECT value FROM app_meta WHERE key = 'schema_version'")
       .get()!;
-    expect(meta.value).toBe('56');
+    expect(meta.value).toBe('57');
   });
 
   it('upgrades a version-1 database cleanly, preserving existing data', () => {
@@ -147,7 +147,7 @@ describe('auth migration (version 2)', () => {
     // F6-2 guarded-apply journal migration (v35, ADR 0014) and the F6-2
     // identity-safety journal extension (v36, review e432841b) are all
     // pending on a version-1 database and apply in version order.
-    expect(result.applied).toHaveLength(46);
+    expect(result.applied).toHaveLength(47);
     expect(result.applied[0]!.version).toBe(2);
     expect(result.applied[1]!.version).toBe(3);
     expect(result.applied[2]!.version).toBe(4);
@@ -192,7 +192,7 @@ describe('auth migration (version 2)', () => {
     const meta = app
       .statement<{ value: string }>("SELECT value FROM app_meta WHERE key = 'schema_version'")
       .get()!;
-    expect(meta.value).toBe('56');
+    expect(meta.value).toBe('57');
 
     // The new tables are usable on the upgraded database.
     const accountId = insertAccount('owner');

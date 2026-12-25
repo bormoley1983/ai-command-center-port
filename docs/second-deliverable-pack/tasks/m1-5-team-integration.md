@@ -275,3 +275,32 @@ functions; server tsc clean.
 Developer evidence (attempt 8): 98 integration tests PASS; 246 related
 tests PASS; store.ts 99.74% lines / 90.18% branches / 100% functions;
 server tsc clean. Pinned schema inventories bumped 55 -> 56.
+
+## Remediation (attempt 9, review a3b33b4d-c813-430b-9872-8e6cf3cd4dae)
+
+- Fenced recovery (v57 `owner_token`): in-progress operations are
+  never reclassified without abandonment proof; a new
+  `recoverAtStartup(app, fs)` treats every in-progress key as
+  abandoned. Blocked attempts are inspected over all pending and
+  blocked journal rows of the exact attempt (op_key); a blocked
+  aggregate is never marked applied.
+- Same-key retry reserves only a new attempt: a rolled-back key
+  retries with attempt_no + 1, revalidating status, revision and
+  current-epoch evidence, without a second intent or operation row.
+- Override rules: shared execution/review ids are rejected on both
+  clean and adverse branches; an override must acknowledge every
+  adverse `kind:status` and come from a user distinct from the
+  verification and review actors.
+- Required set validated at freeze against live candidate
+  registrations (v57 head `required_json` + `plan_revision`).
+- Remaining open: routing mutations through F6 `applyOperation`
+  (content-store-backed operation paths) and the live Windows
+  two-worker F5/F6 demonstration with real LiteLLM workers.
+
+Developer evidence (attempt 9): 105 integration tests PASS; 253
+related tests PASS; `store.ts` 99.28% lines / 90.25% branches / 100%
+functions; server tsc clean. Base vs head coverage (f6-4 excluded):
+base 64f54a9 global 96.78% lines / 92.35% branches, head global
+96.77% lines / 92.34% branches; the same 7 pre-existing per-module
+violations appear on both (codex-transport.ts, codex.ts,
+workspace/reconciliation.ts).

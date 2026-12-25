@@ -59,7 +59,7 @@ describe('attempt-7: finding 1 — rolled-back terminal state and startup reconc
     db.statement(`INSERT INTO integration_apply_operations (key, aggregate_id, session_id, expected_revision, expected_digest, state, created_at) VALUES ('crash1', ?, 's', ?, ?, 'in-progress', '2026-01-01')`).run(agg.id, agg.revision, agg.digest);
     db.statement(`INSERT INTO integration_apply_journal (aggregate_id, rel_path, phase, preimage_json, postimage_json, state, created_at) VALUES (?, 'a.txt', 'intent', ?, ?, 'pending', '2026-01-01')`)
       .run(agg.id, JSON.stringify(base['a.txt']), JSON.stringify(agg.postimages['a.txt']));
-    expect(reconcileInterruptedApplies(db, fs)).toEqual(['crash1']);
+    expect(reconcileInterruptedApplies(db, fs, { abandonedKeys: ['crash1'] })).toEqual(['crash1']);
     expect(db.statement("SELECT state FROM integration_apply_operations WHERE key = 'crash1'").get()?.state).toBe('rolled-back');
     db.close();
   });
@@ -87,7 +87,7 @@ describe('attempt-7: finding 3 — evidence binding and override', () => {
     recordVerification(db, agg.id, { digest: agg.digest, executionId: 'exec-1', checks: [{ kind: 'combined', status: 'failed' }] });
     recordReview(db, agg.id, { digest: agg.digest, reviewer: 'r', outcome: 'approved', findings: [], readOnly: true, reviewId: 'rev-1' });
     expect(() => acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc-adv' })).toThrow(/override/);
-    const accepted = acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc-adv', override: { by: 'user-1', reason: 'bounded correction verified manually' } });
+    const accepted = acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc-adv', override: { by: 'user-1', reason: 'bounded correction verified manually', acknowledged: ['combined:failed'] } });
     expect(accepted.status).toBe('accepted');
     expect(db.statement('SELECT COUNT(*) AS n FROM integration_overrides').get()?.n).toBe(1);
     db.close();
@@ -149,7 +149,7 @@ describe('attempt-7: finding 6 — prior v53 predecessor upgrade with real ledge
     db.statement('INSERT INTO schema_migrations (version, name, checksum) VALUES (53, ?, ?)').run('integration_intents_context_digest', checksum);
     db.statement(`INSERT INTO integration_processed (session_id, candidate_id, checkpoint_revision, input_digest, created_at) VALUES ('s', 'c1', 'rev1', 'd1', '2026-01-01')`).run();
     runMigrations(db, allMigrations);
-    expect(db.statement("SELECT value FROM app_meta WHERE key = 'schema_version'").get()?.value).toBe('56');
+    expect(db.statement("SELECT value FROM app_meta WHERE key = 'schema_version'").get()?.value).toBe('57');
     expect(db.statement("SELECT candidate_id FROM integration_processed").get()?.candidate_id).toBe('c1');
     db.close();
   });
@@ -163,7 +163,7 @@ describe('attempt-7: coverage of reconciler branches and project ownership', () 
     db.statement(`INSERT INTO integration_apply_operations (key, aggregate_id, session_id, expected_revision, expected_digest, state, created_at) VALUES ('crash2', ?, 's', ?, ?, 'in-progress', '2026-01-01')`).run(agg.id, agg.revision, agg.digest);
     db.statement(`INSERT INTO integration_apply_journal (aggregate_id, rel_path, phase, preimage_json, postimage_json, state, created_at) VALUES (?, 'a.txt', 'intent', ?, ?, 'pending', '2026-01-01')`)
       .run(agg.id, JSON.stringify(base['a.txt']), JSON.stringify(agg.postimages['a.txt']));
-    expect(reconcileInterruptedApplies(db, fs)).toEqual(['crash2']);
+    expect(reconcileInterruptedApplies(db, fs, { abandonedKeys: ['crash2'] })).toEqual(['crash2']);
     expect(db.statement("SELECT state FROM integration_apply_operations WHERE key = 'crash2'").get()?.state).toBe('applied');
     // Mixed: one path preimage, one external edit -> uncertain.
     const agg2 = acceptedAgg(db, 's2', undefined, '-2');
@@ -171,7 +171,7 @@ describe('attempt-7: coverage of reconciler branches and project ownership', () 
     db.statement(`INSERT INTO integration_apply_journal (aggregate_id, rel_path, phase, preimage_json, postimage_json, state, created_at) VALUES (?, 'a.txt', 'intent', ?, ?, 'pending', '2026-01-01')`)
       .run(agg2.id, JSON.stringify(base['a.txt']), JSON.stringify(agg2.postimages['a.txt']));
     const fs2 = memFs({ ...base, 'a.txt': 'EXTERNAL\n' });
-    expect(reconcileInterruptedApplies(db, fs2)).toEqual(['crash3']);
+    expect(reconcileInterruptedApplies(db, fs2, { abandonedKeys: ['crash3'] })).toEqual(['crash3']);
     expect(db.statement("SELECT state FROM integration_apply_operations WHERE key = 'crash3'").get()?.state).toBe('uncertain');
     db.close();
   });

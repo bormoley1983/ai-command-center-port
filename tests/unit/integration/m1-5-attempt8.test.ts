@@ -62,7 +62,7 @@ describe('attempt-8: finding 6 — freeze requires the active head', () => {
     const first = integrateCandidates(db, { sessionId: 's', teamId: 7, base, current: { ...base }, parentRevision: 'p' });
     registerCandidate(db, { id: 'cand-b', teamId: 7, childId: 'child-b', planRevision: 1, baseCheckpoint: 'p', files: { 'b.txt': 'ONE\ntwo\n' }, checks: [] });
     const full = integrateCandidates(db, { sessionId: 's', teamId: 7, base, current: { ...base }, parentRevision: 'p' });
-    expect(() => freezeAggregate(db, { sessionId: 's', checkpointRevision: first.revision, base })).toThrow(/not the current head/);
+    expect(() => freezeAggregate(db, { sessionId: 's', checkpointRevision: first.revision, base, teamId: 7 })).toThrow(/not the current head|required set/);
     expect(freezeAggregate(db, { sessionId: 's', checkpointRevision: full.revision, base }).candidateIds).toEqual(['cand-a', 'cand-b']);
     db.close();
   });
@@ -77,7 +77,7 @@ describe('attempt-8: finding 5 — override reaches apply', () => {
     aggRef = agg;
     recordVerification(db, agg.id, { digest: agg.digest, executionId: 'exec-1', checks: [{ kind: 'combined', status: 'failed' }] });
     recordReview(db, agg.id, { digest: agg.digest, reviewer: 'rev-1', outcome: 'approved', findings: [], readOnly: true, reviewId: 'rev-1' });
-    const accepted = acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc-ov', override: { by: 'user-1', reason: 'bounded correction verified manually' } });
+    const accepted = acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc-ov', override: { by: 'user-1', reason: 'bounded correction verified manually', acknowledged: ['combined:failed'] } });
     const fs = memFs({ ...base });
     expect(applyAggregate(db, accepted.id, applyOpts(fs, 'ov-apply')).status).toBe('applied');
     expect(fs.files.get('a.txt')).toBe('ALPHA\nbeta\ngamma\n');
@@ -111,7 +111,7 @@ describe('attempt-8: findings 1+2 — workspace-scoped recovery of blocked and e
   it('an empty-diff in-progress operation is terminally rolled back on restart', () => {
     const db = freshDb(); const agg = acceptedAgg(db);
     db.statement(`INSERT INTO integration_apply_operations (key, aggregate_id, session_id, expected_revision, expected_digest, state, created_at) VALUES ('empty1', ?, 's', ?, ?, 'in-progress', '2026-01-01')`).run(agg.id, agg.revision, agg.digest);
-    expect(reconcileInterruptedApplies(db, memFs({ ...base }))).toEqual(['empty1']);
+    expect(reconcileInterruptedApplies(db, memFs({ ...base }), { abandonedKeys: ['empty1'] })).toEqual(['empty1']);
     expect(db.statement("SELECT state FROM integration_apply_operations WHERE key = 'empty1'").get()?.state).toBe('rolled-back');
     db.close();
   });
@@ -131,7 +131,7 @@ describe('attempt-8: reconciler without a canonical root probe', () => {
     const db = freshDb(); const agg = acceptedAgg(db);
     db.statement(`INSERT INTO integration_apply_operations (key, aggregate_id, session_id, expected_revision, expected_digest, state, created_at) VALUES ('legacy1', ?, 's', ?, ?, 'in-progress', '2026-01-01')`).run(agg.id, agg.revision, agg.digest);
     const noRoot: any = { read: (p: string) => base[p] ?? null };
-    expect(reconcileInterruptedApplies(db, noRoot)).toEqual(['legacy1']);
+    expect(reconcileInterruptedApplies(db, noRoot, { abandonedKeys: ['legacy1'] })).toEqual(['legacy1']);
     db.close();
   });
 });
