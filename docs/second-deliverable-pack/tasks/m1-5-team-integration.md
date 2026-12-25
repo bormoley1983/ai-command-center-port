@@ -242,3 +242,36 @@ on the clean base (6075c6c) and the corrected head.
 Developer evidence (attempt 7): 89 integration tests PASS; 237 related
 tests PASS; `store.ts` 99.72% lines / 90.25% branches / 100%
 functions; server tsc clean.
+
+## Remediation (attempt 8, review 793c43ef-7c3e-48c9-9add-10237f446495)
+
+- Recovery ownership (v56): apply operations record workspace_root and
+  attempt_no; journal rows record op_key/attempt_no. The reconciler is
+  workspace-scoped (never reclassifies another project's operation
+  from foreign bytes), handles blocked as well as in-progress
+  operations, and terminally rolls back empty-diff interruptions.
+  Phase 1 reconciles before replay decisions, retries a reconciled
+  rolled-back key as a new attempt only after re-validating acceptance
+  authority, and re-checks both in-progress and uncertain operations
+  before reserving a writer. Freeze accepts an optional fs and
+  reconciles before its in-flight check.
+- Override authority: overrides store their epoch, and
+  assertStillAuthorized honors a current-epoch override for the exact
+  digest, so an overridden adverse result can apply; a stale epoch or
+  digest does not.
+- Evidence binding: verification stores an optional verified_by actor;
+  recordReview rejects a reviewer identical to the verification actor.
+  Execution and review ids remain stored per aggregate/digest/epoch.
+- Checkpoint head: complete compositions advance a per-session head;
+  freeze rejects a checkpoint that is not the current head, so a
+  stale A-only revision cannot supersede a completed A+B head.
+  Checkpoint trees, revision hashes, candidate digests and persisted
+  files are canonicalized once (sorted), and zero-contribution passes
+  create or rewrite no checkpoint rows.
+- Remaining open: full F6 applyOperation routing with M0 ownership
+  (projectId root verification remains), and the live Windows
+  two-worker F5/F6 demonstration.
+
+Developer evidence (attempt 8): 98 integration tests PASS; 246 related
+tests PASS; store.ts 99.74% lines / 90.18% branches / 100% functions;
+server tsc clean. Pinned schema inventories bumped 55 -> 56.

@@ -34,7 +34,7 @@ describe('attempt-6: finding 1 — only the phase-1 owner may perform effects', 
     const fs = memFs({ ...base }); fs.write('a.txt', 'EXTERNAL\n');
     expect(() => applyAggregate(db, agg.id, { fs, idempotencyKey: 'ap', expectedRevision: agg.revision, ...applyOpts })).toThrow(/preimage/);
     fs.write('a.txt', base['a.txt']);
-    expect(() => applyAggregate(db, agg.id, { fs, idempotencyKey: 'ap', expectedRevision: agg.revision, ...applyOpts })).toThrow(/already reserved/);
+    expect(() => applyAggregate(db, agg.id, { fs, idempotencyKey: 'ap', expectedRevision: agg.revision, ...applyOpts })).toThrow(/frozen|already reserved/);
     recordVerification(db, agg.id, { digest: agg.digest, checks: [{ kind: 'combined', status: 'passed' }], executionId: 'exec-1' });
     recordReview(db, agg.id, { digest: agg.digest, reviewer: 'r', outcome: 'approved', findings: [], readOnly: true, reviewId: 'rev-1' });
     acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc2' });
@@ -148,7 +148,7 @@ describe('attempt-6: finding 8 — historical attempt-4 v52 upgrade', () => {
     db.db.exec(`INSERT INTO integration_processed (session_id, candidate_id, checkpoint_revision, input_digest, created_at)
       VALUES ('s', 'cand-a', 'rev-1', 'digest-1', '2026-01-01T00:00:00.000Z')`);
     expect(() => runMigrations(db, allMigrations)).not.toThrow();
-    expect(db.statement<{ value: string }>("SELECT value FROM app_meta WHERE key = 'schema_version'").get()?.value).toBe('55');
+    expect(db.statement<{ value: string }>("SELECT value FROM app_meta WHERE key = 'schema_version'").get()?.value).toBe('56');
     const row = db.statement<any>('SELECT session_id, candidate_id, checkpoint_revision, input_digest FROM integration_processed').get();
     expect(row).toMatchObject({ session_id: 's', candidate_id: 'cand-a', checkpoint_revision: 'rev-1', input_digest: 'digest-1' });
     // Reopen-equivalent: a second migration run is idempotent.
