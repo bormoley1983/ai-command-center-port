@@ -32,7 +32,7 @@ describe('attempt-4 F1: attempted-path classification', () => {
     expect(() => applyAggregate(db, agg.id, { fs, idempotencyKey: 'ap', expectedRevision: agg.revision , workspaceRoot: 'C:\\proj', acquireHold: () => () => {} })).toThrow(/write-then-throw/);
     expect(applyJournalState(db, agg.id)['a.txt']).toBe('uncertain');
     const good: any = { canonicalRoot: () => 'C:\\proj', read: (p: string) => files.get(p) ?? null, write: (p: string, c: string) => void files.set(p, c), remove: (p: string) => void files.delete(p) };
-    expect(() => applyAggregate(db, agg.id, { fs: good, idempotencyKey: 'ap2', expectedRevision: agg.revision , workspaceRoot: 'C:\\proj', acquireHold: () => () => {} })).toThrow(/unresolved apply journal/);
+    expect(() => applyAggregate(db, agg.id, { fs: good, idempotencyKey: 'ap2', expectedRevision: agg.revision , workspaceRoot: 'C:\\proj', acquireHold: () => () => {} })).toThrow(/uncertain apply path/);
     db.close();
   });
   it('delete-then-throw: landed deletion is detected from observed bytes and rolled back', () => {

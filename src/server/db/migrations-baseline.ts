@@ -41,6 +41,7 @@ import { f6ApplyIdentityMigration } from './migrations-f6-apply-identity.js';
 import { f6ResolutionsMigration } from './migrations-f6-resolutions.js';
 import { integrationMigration } from './migrations-integration.js';
 import { integrationMigration53 } from './migrations-integration-53.js';
+import { integrationMigration54 } from './migrations-integration-54.js';
 import { teamExecutionMigration, teamExecutionRepairMigration, teamExecutionUpgrade2Migration, teamExecutionUpgrade3Migration, teamExecutionUpgradeMigration } from './migrations-team-execution.js';
 import { f6ApplyMigration } from './migrations-f6-apply.js';
 import { f6IntentMigration } from './migrations-f6-intent.js';
@@ -111,4 +112,5 @@ export const allMigrations: readonly Migration[] = [
   teamExecutionUpgrade3Migration,
   integrationMigration,
   integrationMigration53,
+  integrationMigration54,
 ];

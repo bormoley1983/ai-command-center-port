@@ -226,7 +226,7 @@ export function integrateCandidates(app: AppDatabase, input: IntegrateInput): In
     // affected set, and only when the recorded conflict base still matches
     // the integration base; a changed base invalidates them. A resolution
     // for A/B never substitutes content for a later candidate C.
-    interface BoundResolution { affected: string[]; files: Tree; conflictCurrent: string | null }
+    interface BoundResolution { id: string; affected: string[]; files: Tree; conflictCurrent: string | null }
     const resolutionsByPath = new Map<string, BoundResolution[]>();
     const resolutionRows = app.statement<any>(`SELECT * FROM integration_resolutions WHERE session_id = ? ORDER BY version`).all(input.sessionId);
     for (const r of resolutionRows) {
@@ -240,7 +240,7 @@ export function integrateCandidates(app: AppDatabase, input: IntegrateInput): In
       if (firstPath && conflict && (input.base[firstPath] ?? null) === parse<string | null>(conflict.base_json, null)) {
         for (const [path, content] of Object.entries(files)) {
           const list = resolutionsByPath.get(path) ?? [];
-          list.push({ affected: parse<string[]>(conflict.affected_json, []), files: { [path]: content }, conflictCurrent: parse<string | null>(conflict.current_json, null) });
+          list.push({ id: r.id, affected: parse<string[]>(conflict.affected_json, []), files: { [path]: content }, conflictCurrent: parse<string | null>(conflict.current_json, null) });
           resolutionsByPath.set(path, list);
         }
       }
@@ -251,23 +251,36 @@ export function integrateCandidates(app: AppDatabase, input: IntegrateInput): In
         .map((r) => [r.candidate_id, r.checkpoint_revision] as const));
     let tree: Tree = { ...input.current };
     let revision = input.parentRevision;
+    let stopped = false;
+    const consumedResolutionIds: string[] = [];
     const contributions: string[] = [];
     const conflicts: ConflictRecord[] = [];
     const blocked = new Set<string>();
 
     for (const c of ordered) {
       if (blocked.has(c.id)) continue;
-      if (input.stopAfter !== undefined && contributions.length >= input.stopAfter) break;
+      if (input.stopAfter !== undefined && contributions.length >= input.stopAfter) { stopped = true; break; }
       const next: Tree = { ...tree };
       let conflict: ConflictRecord | null = null;
+      // Merge against this candidate's actual recorded predecessor tree
+      // when it differs from the integration parent: a child reverting a
+      // predecessor edit must conflict, not be treated as unchanged
+      // against the global base.
+      let candidateBase: Tree = input.base;
+      if (c.baseCheckpoint !== input.parentRevision) {
+        const pred = app.statement<{ tree_json: string }>('SELECT tree_json FROM integration_checkpoints WHERE revision = ? AND session_id = ?').get(c.baseCheckpoint, input.sessionId);
+        if (pred) candidateBase = parse<Tree>(pred.tree_json, {});
+        else if (input.enforcePredecessor) throw new Error(`candidate ${c.id} records base checkpoint ${c.baseCheckpoint}, not the integration parent ${input.parentRevision}`);
+      }
       for (const [path, rawVal] of Object.entries(c.files)) {
         const bound = (resolutionsByPath.get(path) ?? []).find((r) => r.affected.includes(c.id) && r.conflictCurrent === (next[path] ?? null));
         if (bound) { // a bound resolution is authoritative final content for its conflict
+          if (!consumedResolutionIds.includes(bound.id)) consumedResolutionIds.push(bound.id);
           const resVal = bound.files[path]!;
           if (resVal === null) delete next[path]; else next[path] = resVal;
           continue;
         }
-        const merged = mergeFile(input.base[path] ?? null, next[path] ?? null, rawVal);
+        const merged = mergeFile(candidateBase[path] ?? null, next[path] ?? null, rawVal);
         if (merged === 'conflict') {
           const baseV = input.base[path] ?? null, currentV = next[path] ?? null;
           const existing = app.statement<any>(`SELECT * FROM integration_conflicts WHERE session_id = ? AND rel_path = ? AND base_json = ? AND current_json = ? AND candidate_json = ?`).get(
@@ -299,14 +312,23 @@ export function integrateCandidates(app: AppDatabase, input: IntegrateInput): In
       contributions.push(c.id);
       app.statement(`INSERT OR REPLACE INTO integration_processed (session_id, candidate_id, checkpoint_revision, input_digest, created_at)
         VALUES (?, ?, ?, ?, ?)`).run(input.sessionId, c.id, revision, inputDigest, now());
-      app.statement(`INSERT OR IGNORE INTO integration_checkpoints (revision, session_id, parent_revision, contributions_json, tree_json, created_at)
-        VALUES (?, ?, ?, ?, ?, ?)`).run(revision, input.sessionId, input.parentRevision, JSON.stringify(contributions), JSON.stringify(tree), now());
+      app.statement(`INSERT OR IGNORE INTO integration_checkpoints (revision, session_id, parent_revision, contributions_json, tree_json, complete, required_json, base_digest, consumed_json, created_at)
+        VALUES (?, ?, ?, ?, ?, 0, '[]', '', '[]', ?)`).run(revision, input.sessionId, input.parentRevision, JSON.stringify(contributions), JSON.stringify(tree), now());
     }
     // Persist the final composition as a checkpoint row so a later freeze
     // binds the actual tree, even when every candidate replayed from the
     // processed journal (no new revision was computed in this pass).
-    app.statement(`INSERT OR IGNORE INTO integration_checkpoints (revision, session_id, parent_revision, contributions_json, tree_json, created_at)
-      VALUES (?, ?, ?, ?, ?, ?)`).run(revision, input.sessionId, input.parentRevision, JSON.stringify(contributions), JSON.stringify(sortedTree(tree)), now());
+    // Completion markers: complete only when every ordered candidate was
+    // consumed with no conflict and no stopAfter interruption.
+    const complete = !stopped && !conflicts.length && contributions.length === ordered.length;
+    app.statement(`INSERT INTO integration_checkpoints (revision, session_id, parent_revision, contributions_json, tree_json, complete, required_json, base_digest, consumed_json, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(revision) DO UPDATE SET contributions_json = excluded.contributions_json,
+        tree_json = excluded.tree_json, complete = excluded.complete,
+        required_json = excluded.required_json, base_digest = excluded.base_digest,
+        consumed_json = excluded.consumed_json`)
+      .run(revision, input.sessionId, input.parentRevision, JSON.stringify(contributions), JSON.stringify(sortedTree(tree)),
+        complete ? 1 : 0, JSON.stringify(ordered.map((c) => c.id)), hash(identities(input.base)), JSON.stringify(consumedResolutionIds), now());
     return conflicts.length ? { status: 'blocked', revision, contributions, tree, conflicts }
       : { status: 'ok', revision, contributions, tree };
   });
@@ -401,14 +423,21 @@ export function getAggregate(app: AppDatabase, id: string): AggregateRecord {
 export function freezeAggregate(app: AppDatabase, input: { sessionId: string; checkpointRevision: string; base: Tree }): AggregateRecord {
   assertTree(input.base, 'base');
   return withWriteTransaction(app, () => {
-    const ckpt = app.statement<{ session_id: string; contributions_json: string; tree_json: string }>(
-      'SELECT session_id, contributions_json, tree_json FROM integration_checkpoints WHERE revision = ?').get(input.checkpointRevision);
+    const ckpt = app.statement<any>(
+      'SELECT session_id, contributions_json, tree_json, complete, required_json, base_digest, consumed_json FROM integration_checkpoints WHERE revision = ?').get(input.checkpointRevision);
     if (!ckpt) throw new Error(`checkpoint ${input.checkpointRevision} not found`);
     if (ckpt.session_id !== input.sessionId) throw new Error(`checkpoint ${input.checkpointRevision} belongs to session ${ckpt.session_id}, not ${input.sessionId}`);
     const open = app.statement<{ n: number }>("SELECT COUNT(*) AS n FROM integration_conflicts WHERE session_id = ? AND state = 'open'").get(input.sessionId)?.n ?? 0;
     if (open) throw new Error(`session ${input.sessionId} has ${open} open conflict(s); freeze requires a complete checkpoint`);
+    if (!ckpt.complete) throw new Error(`checkpoint ${input.checkpointRevision} is incomplete; freeze requires a complete composition`);
+    if (ckpt.base_digest && ckpt.base_digest !== hash(identities(input.base))) throw new Error(`freeze base does not match checkpoint ${input.checkpointRevision} base identity`);
     const candidateIds = parse<string[]>(ckpt.contributions_json, []);
     if (!candidateIds.length) throw new Error('cannot freeze an empty checkpoint');
+    if (JSON.stringify(candidateIds) !== JSON.stringify(parse<string[]>(ckpt.required_json, []))) {
+      throw new Error(`checkpoint ${input.checkpointRevision} contributions do not cover the required candidate set`);
+    }
+    const inFlight = app.statement<{ n: number }>("SELECT COUNT(*) AS n FROM integration_apply_operations WHERE session_id = ? AND state IN ('in-progress', 'uncertain')").get(input.sessionId)?.n ?? 0;
+    if (inFlight) throw new Error(`session ${input.sessionId} has ${inFlight} in-flight apply operation(s); freeze is serialized with apply`);
     const tree = parse<Tree>(ckpt.tree_json, {});
     const preimages: Tree = {}; const postimages: Tree = {};
     for (const path of new Set([...Object.keys(input.base), ...Object.keys(tree)])) {
@@ -421,12 +450,9 @@ export function freezeAggregate(app: AppDatabase, input: { sessionId: string; ch
       if (!row) throw new Error(`candidate ${id} in checkpoint not found`);
       return { id, digest: row.digest };
     });
-    // Only resolutions whose conflict affected set is fully consumed by
-    // this checkpoint's contributions belong to this aggregate.
-    const resolutionIds = app.statement<{ id: string; affected_json: string }>(
-      'SELECT r.id, c.affected_json FROM integration_resolutions r JOIN integration_conflicts c ON c.id = r.conflict_id WHERE r.session_id = ? AND c.state = ? ORDER BY r.version').all(input.sessionId, 'resolved')
-      .filter((r) => parse<string[]>(r.affected_json, []).every((id) => candidateIds.includes(id)))
-      .map((r) => r.id);
+    // Only resolutions actually consumed by this checkpoint's fold, in
+    // application order, belong to this aggregate.
+    const resolutionIds = parse<string[]>(ckpt.consumed_json ?? '[]', []);
     // M0 proposal-contract shape: canonical sha256 over ordered
     // candidate/resolution identities, base digest, and ordered
     // preimage/postimage identities.
@@ -459,8 +485,8 @@ export function recordVerification(app: AppDatabase, aggregateId: string, input:
   for (const check of input.checks) if (!['passed', 'failed', 'skipped'].includes(check.status)) throw new Error(`invalid check status ${check.status}`);
   withWriteTransaction(app, () => {
     for (const check of input.checks) {
-      app.statement(`INSERT INTO integration_checks (aggregate_id, digest, kind, status, detail, created_at)
-        VALUES (?, ?, ?, ?, ?, ?)`).run(aggregateId, agg.digest, check.kind, check.status, check.detail ?? null, now());
+      app.statement(`INSERT INTO integration_checks (aggregate_id, digest, kind, status, detail, epoch, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?)`).run(aggregateId, agg.digest, check.kind, check.status, check.detail ?? null, evidenceEpoch(app, aggregateId), now());
     }
   });
 }
@@ -474,8 +500,8 @@ export function recordReview(app: AppDatabase, aggregateId: string, input: {
   if (!input.reviewer) throw new Error('review requires a reviewer identity');
   if (input.readOnly !== true) throw new Error('review must be read-only against the actual combined proposal');
   withWriteTransaction(app, () => {
-    app.statement(`INSERT INTO integration_reviews (aggregate_id, digest, reviewer, outcome, findings_json, created_at)
-      VALUES (?, ?, ?, ?, ?, ?)`).run(aggregateId, agg.digest, input.reviewer, input.outcome, JSON.stringify(input.findings), now());
+    app.statement(`INSERT INTO integration_reviews (aggregate_id, digest, reviewer, outcome, findings_json, epoch, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?)`).run(aggregateId, agg.digest, input.reviewer, input.outcome, JSON.stringify(input.findings), evidenceEpoch(app, aggregateId), now());
   });
 }
 
@@ -496,6 +522,10 @@ function recordIntent(app: AppDatabase, namespace: string, key: string, aggregat
     VALUES (?, ?, ?, ?, ?, ?)`).run(namespace, key, aggregateId, expectedRevision, expectedDigest, now());
 }
 
+function evidenceEpoch(app: AppDatabase, aggregateId: string): number {
+  return app.statement<{ evidence_epoch: number | null }>('SELECT evidence_epoch FROM integration_aggregates WHERE id = ?').get(aggregateId)?.evidence_epoch ?? 0;
+}
+
 export function acceptAggregate(app: AppDatabase, aggregateId: string, input: {
   expectedRevision: string; expectedDigest: string; idempotencyKey: string;
 }): AggregateRecord {
@@ -506,12 +536,12 @@ export function acceptAggregate(app: AppDatabase, aggregateId: string, input: {
     if (agg.status !== 'frozen') throw new Error(`aggregate ${aggregateId} is ${agg.status}; only a frozen aggregate can be accepted`);
     if (input.expectedRevision !== agg.revision) throw new Error(`expected revision mismatch for aggregate ${aggregateId}`);
     if (input.expectedDigest !== agg.digest) throw new Error(`expected digest mismatch for aggregate ${aggregateId}`);
-    const checks = app.statement<{ kind: string; status: string }>('SELECT kind, status FROM integration_checks WHERE aggregate_id = ? AND digest = ?').all(aggregateId, agg.digest);
+    const checks = app.statement<{ kind: string; status: string }>('SELECT kind, status FROM integration_checks WHERE aggregate_id = ? AND digest = ? AND epoch = ?').all(aggregateId, agg.digest, evidenceEpoch(app, aggregateId));
     if (!checks.length || !checks.some((c) => c.kind === 'combined' && c.status === 'passed') || checks.some((c) => c.status !== 'passed')) {
       throw new Error(`aggregate ${aggregateId} requires current passing combined verification bound to its digest`);
     }
     const latestReview = app.statement<{ outcome: string; findings_json: string }>(
-      'SELECT outcome, findings_json FROM integration_reviews WHERE aggregate_id = ? AND digest = ? ORDER BY id DESC LIMIT 1').get(aggregateId, agg.digest);
+      'SELECT outcome, findings_json FROM integration_reviews WHERE aggregate_id = ? AND digest = ? AND epoch = ? ORDER BY id DESC LIMIT 1').get(aggregateId, agg.digest, evidenceEpoch(app, aggregateId));
     if (!latestReview || latestReview.outcome !== 'approved' || parse<string[]>(latestReview.findings_json, []).length) {
       throw new Error(`aggregate ${aggregateId} requires a latest approved review with no findings bound to its digest`);
     }
@@ -551,12 +581,12 @@ export function applyAggregate(app: AppDatabase, aggregateId: string, input: {
 /** Re-validate acceptance authority at apply time: a later adverse
  *  review or failed check invalidates the acceptance. */
 function assertStillAuthorized(app: AppDatabase, agg: AggregateRecord): void {
-  const checks = app.statement<{ kind: string; status: string }>('SELECT kind, status FROM integration_checks WHERE aggregate_id = ? AND digest = ?').all(agg.id, agg.digest);
+  const checks = app.statement<{ kind: string; status: string }>('SELECT kind, status FROM integration_checks WHERE aggregate_id = ? AND digest = ? AND epoch = ?').all(agg.id, agg.digest, evidenceEpoch(app, agg.id));
   if (!checks.length || !checks.some((c) => c.kind === 'combined' && c.status === 'passed') || checks.some((c) => c.status !== 'passed')) {
     throw new Error(`aggregate ${agg.id} no longer has current passing combined verification bound to its digest`);
   }
   const latestReview = app.statement<{ outcome: string; findings_json: string }>(
-    'SELECT outcome, findings_json FROM integration_reviews WHERE aggregate_id = ? AND digest = ? ORDER BY id DESC LIMIT 1').get(agg.id, agg.digest);
+    'SELECT outcome, findings_json FROM integration_reviews WHERE aggregate_id = ? AND digest = ? AND epoch = ? ORDER BY id DESC LIMIT 1').get(agg.id, agg.digest, evidenceEpoch(app, agg.id));
   if (!latestReview || latestReview.outcome !== 'approved' || parse<string[]>(latestReview.findings_json, []).length) {
     throw new Error(`aggregate ${agg.id} no longer has a latest approved review with no findings bound to its digest`);
   }
@@ -568,14 +598,27 @@ function applyAggregateInner(app: AppDatabase, aggregateId: string, input: {
   // Phase 1 (committed): durable journal intents before any fs write.
   const agg = withWriteTransaction(app, () => {
     const prior = intentLookup(app, 'apply', input.idempotencyKey, aggregateId, input.expectedRevision);
-    if (prior) return prior;
+    if (prior) {
+      const op = app.statement<{ state: string }>('SELECT state FROM integration_apply_operations WHERE key = ?').get(input.idempotencyKey);
+      if (op?.state === 'applied') return prior;
+      throw new Error(`apply key ${input.idempotencyKey} already reserved (state ${op?.state ?? 'unknown'}); only the phase-1 owner may perform effects — reconcile or re-accept with a new key`);
+    }
     const agg = getAggregate(app, aggregateId);
     if (agg.status !== 'accepted') throw new Error(`aggregate ${aggregateId} is ${agg.status}; only an accepted aggregate can be applied`);
     if (input.expectedRevision !== agg.revision) throw new Error(`expected revision mismatch for aggregate ${aggregateId}`);
     assertStillAuthorized(app, agg);
     // Reserve the apply intent in phase 1, before any filesystem effect,
     // so two aggregates sharing a key cannot both write.
+    // An uncertain path blocks every aggregate in the session, not only
+    // this one: a second writer must not overwrite unreconciled state.
+    // Checked before reserving the operation so a refusal leaves no
+    // in-flight record behind.
+    const sessionUncertain = app.statement<{ n: number }>(
+      "SELECT COUNT(*) AS n FROM integration_apply_journal j JOIN integration_aggregates a ON a.id = j.aggregate_id WHERE a.session_id = ? AND j.state = 'uncertain'").get(agg.sessionId)?.n ?? 0;
+    if (sessionUncertain) throw new Error(`session ${agg.sessionId} has ${sessionUncertain} uncertain apply path(s); reconcile before applying`);
     recordIntent(app, 'apply', input.idempotencyKey, aggregateId, agg.revision, agg.digest);
+    app.statement(`INSERT INTO integration_apply_operations (key, aggregate_id, session_id, expected_revision, expected_digest, state, created_at)
+      VALUES (?, ?, ?, ?, ?, 'in-progress', ?)`).run(input.idempotencyKey, aggregateId, agg.sessionId, agg.revision, agg.digest, now());
     const unresolved = app.statement<{ rel_path: string; state: string; preimage_json: string }>("SELECT rel_path, state, preimage_json FROM integration_apply_journal WHERE aggregate_id = ? AND state IN ('pending','uncertain','blocked')").all(aggregateId);
     if (unresolved.length) {
       const reconcilable = unresolved.filter((r) => r.state === 'blocked' && input.fs.read(r.rel_path) === parse<string | null>(r.preimage_json, null));
@@ -589,7 +632,9 @@ function applyAggregateInner(app: AppDatabase, aggregateId: string, input: {
     }
     return agg;
   });
-  if (agg.status === 'applied') return agg; // idempotent replay of a prior apply intent
+  // Prior-replay: a previously applied key returns the prior aggregate
+  // without performing any filesystem effect.
+  if (agg.status === 'applied') return agg;
   // The apply intent is already reserved; do not reserve it again.
   // Phase 2 (outside any transaction): guarded writes with verification.
   // Every attempted path is classified from observed bytes on failure:
@@ -606,7 +651,8 @@ function applyAggregateInner(app: AppDatabase, aggregateId: string, input: {
         // audit (no deletion) so reconciliation can see the blocked path.
         withWriteTransaction(app, () => {
           app.statement("UPDATE integration_apply_journal SET state = 'blocked' WHERE aggregate_id = ? AND rel_path = ?").run(aggregateId, path);
-          app.statement("UPDATE integration_aggregates SET status = 'frozen', updated_at = ? WHERE id = ?").run(now(), aggregateId);
+          app.statement("UPDATE integration_aggregates SET status = 'frozen', evidence_epoch = evidence_epoch + 1, updated_at = ? WHERE id = ?").run(now(), aggregateId);
+          app.statement("UPDATE integration_apply_operations SET state = 'blocked', finished_at = ? WHERE key = ?").run(now(), input.idempotencyKey);
         });
         throw new Error(`preimage mismatch for ${path}: original changed since review; re-review required`);
       }
@@ -626,12 +672,14 @@ function applyAggregateInner(app: AppDatabase, aggregateId: string, input: {
     withWriteTransaction(app, () => {
       app.statement("UPDATE integration_apply_journal SET state = 'rolled_back' WHERE aggregate_id = ? AND rel_path IN (SELECT rel_path FROM integration_apply_journal WHERE aggregate_id = ? AND state = 'pending')").run(aggregateId, aggregateId);
       for (const p of uncertain) app.statement("UPDATE integration_apply_journal SET state = 'uncertain' WHERE aggregate_id = ? AND rel_path = ?").run(aggregateId, p);
+      if (uncertain.size) app.statement("UPDATE integration_apply_operations SET state = 'uncertain', finished_at = ? WHERE key = ?").run(now(), input.idempotencyKey);
     });
     throw error;
   }
   return withWriteTransaction(app, () => {
     app.statement("UPDATE integration_apply_journal SET state = 'applied' WHERE aggregate_id = ? AND state = 'pending'").run(aggregateId);
     app.statement("UPDATE integration_aggregates SET status = 'applied', idempotency_key = ?, updated_at = ? WHERE id = ?").run(`apply:${input.idempotencyKey}`, now(), aggregateId);
+    app.statement("UPDATE integration_apply_operations SET state = 'applied', finished_at = ? WHERE key = ?").run(now(), input.idempotencyKey);
     return getAggregate(app, aggregateId);
   });
 }

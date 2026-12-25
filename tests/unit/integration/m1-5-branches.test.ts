@@ -107,7 +107,10 @@ describe('branch coverage: apply uncertainty and blocked retry', () => {
     files.set('a.txt', 'EXTERNAL');
     expect(() => applyAggregate(db, agg.id, { fs, idempotencyKey: 'ap1', expectedRevision: agg.revision , workspaceRoot: 'C:\\proj', acquireHold: () => () => {} })).toThrow(/preimage/);
     files.set('a.txt', base['a.txt']);
-    // Preimage mismatch invalidated the acceptance; re-accept before re-apply.
+    // Preimage mismatch invalidated the acceptance (evidence epoch bumped):
+    // fresh verification + review are required before re-acceptance.
+    recordVerification(db, agg.id, { digest: agg.digest, checks: [{ kind: 'combined', status: 'passed' }] });
+    recordReview(db, agg.id, { readOnly: true, digest: agg.digest, reviewer: 'r', outcome: 'approved', findings: [] });
     acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc2' });
     expect(applyAggregate(db, agg.id, { fs, idempotencyKey: 'ap2', expectedRevision: agg.revision , workspaceRoot: 'C:\\proj', acquireHold: () => () => {} }).status).toBe('applied');
     db.close();
@@ -167,7 +170,7 @@ describe('branch coverage: apply idempotency and unresolved journal gate', () =>
     const f2 = new Map(Object.entries(base)); let lied = false;
     const lying: any = { canonicalRoot: () => 'C:\\proj', read: (p: string) => (p === 'b.txt' && lied ? 'WRONG' : f2.get(p) ?? null), write: (p: string, c: string) => { f2.set(p, c); if (p === 'b.txt') lied = true; }, remove: (p: string) => void f2.delete(p) };
     expect(() => applyAggregate(db2, a2.id, { fs: lying, idempotencyKey: 'ap', expectedRevision: a2.revision , workspaceRoot: 'C:\\proj', acquireHold: () => () => {} })).toThrow(/postimage/);
-      expect(() => applyAggregate(db2, a2.id, { fs: fs2(f2), idempotencyKey: 'ap2', expectedRevision: a2.revision, workspaceRoot: 'C:\\proj', acquireHold: () => () => {} })).toThrow(/unresolved apply journal/);
+      expect(() => applyAggregate(db2, a2.id, { fs: fs2(f2), idempotencyKey: 'ap2', expectedRevision: a2.revision, workspaceRoot: 'C:\\proj', acquireHold: () => () => {} })).toThrow(/uncertain apply path/);
     db2.close();
     function fs2(m: Map<string, string>): any { return { canonicalRoot: () => 'C:\\proj', read: (p: string) => m.get(p) ?? null, write: (p: string, c: string) => void m.set(p, c), remove: (p: string) => void m.delete(p) }; }
   });

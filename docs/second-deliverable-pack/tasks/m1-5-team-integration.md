@@ -161,3 +161,42 @@ mid-apply rollback against an in-memory filesystem adapter.
   `workspace/reconciliation.ts`). A live Windows two-worker F5/F6
   demonstration with real LiteLLM workers remains unperformed — the
   recorded demonstration stays the deterministic in-memory one.
+
+## Remediation (attempt 6, review bbbe7a5d-8a72-4f5d-b420-4c84f42c53f7)
+
+- Apply operation ledger (v54 `integration_apply_operations`): the
+  apply intent and an in-progress operation are reserved in phase 1;
+  a duplicate key returns the prior aggregate only when the operation
+  is applied, and is refused while in-progress, blocked or uncertain
+  (only the phase-1 owner performs effects). Preimage mismatch bumps
+  an evidence epoch (`integration_aggregates.evidence_epoch` +
+  `epoch` on checks/reviews), so prior verification/review cannot
+  support re-acceptance — fresh evidence is required.
+- Checkpoint completion markers (v54): `complete`, `required_json`,
+  `base_digest`, `consumed_json`. Freeze refuses incomplete (prefix
+  or conflict-blocked) checkpoints, base mismatches, contribution
+  sets diverging from the required set, and any session with an
+  in-flight apply operation.
+- Predecessor-tree merges: when a candidate's `baseCheckpoint` is not
+  the integration parent, the merge base is the recorded predecessor
+  checkpoint tree; `enforcePredecessor` refuses unknown checkpoints.
+  Freeze binds only the consumed resolution IDs in application order.
+- Session-wide safety: an uncertain apply path blocks every aggregate
+  in the session (not just its own), and freeze is serialized with
+  in-flight apply operations.
+- Historical attempt-4 folded v52 is accepted via v52
+  `predecessorSql` and upgraded cleanly by v53's conditional
+  `ADD COLUMN` (procedural `up()`); v54 adds its columns/tables on
+  top. Pinned schema inventories bumped 53 → 54.
+- Remaining open: the live Windows two-worker F5/F6 demonstration
+  with real LiteLLM workers, and binding apply to the real F6 guarded
+  file-operation path with persisted M0 project ownership (the hold
+  remains caller-supplied via `acquireHold`).
+
+Developer evidence (attempt 6): 78 integration tests PASS; 226 related
+tests PASS; `store.ts` 99.39% lines / 90.21% branches / 100%
+functions; server tsc clean. Full run excluding f6-4: global coverage
+96.75% lines / 92.37% branches with 7 pre-existing per-module
+violations in untouched modules (codex-transport.ts, codex.ts,
+workspace/reconciliation.ts). f6-4: 1 failed / 77 passed identically
+on the clean base (6075c6c) and the corrected head.

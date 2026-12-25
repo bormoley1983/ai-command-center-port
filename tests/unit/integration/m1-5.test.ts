@@ -172,7 +172,10 @@ describe('M1-5.4 guarded apply with external edit and mid-apply fault', () => {
     expect(() => applyAggregate(db, agg.id, { fs, idempotencyKey: 'k2' , expectedRevision: agg.revision, workspaceRoot: 'C:\\proj', acquireHold: () => () => {} })).toThrow(/preimage/);
     expect(fs.files.get('a.txt')).toBe('EXTERNAL\n');
     fs.write('a.txt', base['a.txt']);
-    // The preimage mismatch invalidated the acceptance; re-accept.
+    // The preimage mismatch invalidated the acceptance (evidence epoch bumped):
+    // fresh verification + review are required before re-acceptance.
+    recordVerification(db, agg.id, { digest: agg.digest, checks: [{ kind: 'combined', status: 'passed' }] });
+    recordReview(db, agg.id, { readOnly: true, digest: agg.digest, reviewer: 'r', outcome: 'approved', findings: [] });
     acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'k1b' });
     // Fault after first file write: rollback restores verified preimage.
     let writes = 0;
