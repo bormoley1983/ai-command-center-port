@@ -187,6 +187,47 @@ injected faults, while the production path refuses and mutates nothing.
   review of this attempt plus an operator decision on the macOS gap.
   `getApplyBackend()` therefore remains `null` (fail-closed) until then.
 
+### Proof progress (attempt-3 remediation of review aa537811, Windows 11 + WSL Ubuntu / Node 26.15.1)
+
+Review `aa537811-02b0-44eb-ae79-520c4b20cb62` (REVIEW_FAILED) required
+identity to be bound at the mutation syscall, not just verified before it,
+and exact metadata evidence. Remediation:
+
+- **POSIX — identity bound at the syscall.**
+  `posix-apply-backend.ts` now uses `renameat2(RENAME_EXCHANGE)` for edit
+  (staged file ↔ target) and delete (target ↔ unique trash file), then
+  re-verifies the swapped inode through a fresh `O_NOFOLLOW` fd and
+  restores the exchange on mismatch — a substituted target is never
+  destroyed. Creates and moves to an absent destination use
+  `RENAME_NOREPLACE` from an `O_EXCL` staged file. Mode is set with
+  `fchmod` on the staged fd (umask-independent) and asserted on the
+  post-image. Swap fixtures (inode replacement in `beforeMutation` for
+  edit and delete; in-place tamper for move) demonstrate detection and
+  restoration on Linux.
+- **Windows — partially bound, honestly narrowed.** Deletion remains
+  fully handle-bound (`NtSetInformationFile` FileDispositionInformationEx
+  on a handle verified through `GetFileInformationByHandle`, held open
+  across the hook with post-hook re-verification). Replacement and move
+  verify identity through handles immediately before and after the
+  boundary hooks, then use `MoveFileExW` by pathname: rename-over is
+  blocked while any handle is open (probed), and `Nt`
+  `FileRenameInformation` (class 37) could not be made to succeed through
+  koffi in this environment despite a correctly encoded struct
+  (kernel returns `STATUS_OBJECT_NAME_INVALID`; documented limitation).
+  Identity is therefore NOT bound to the Windows replacement/move
+  syscall; a residual check-to-use window remains and is disclosed here.
+  Mode is represented by the readonly file attribute (set via
+  `SetFileAttributesW`, cleared after verification to allow replacement).
+- **Evidence:** `tests/integration/f6-adr0014-platform-backends.test.ts`
+  + `f6-adr0014-identity-probe.test.ts` — 18/18 PASS on Windows and
+  18/18 PASS on Linux (WSL Ubuntu, Node 26.15.1), including
+  beforeMutation swap fixtures and exact-mode assertions (POSIX under
+  restrictive umask 0o077; Windows readonly attribute).
+- **Enablement decision: still fail-closed.** Obligation (1) is met on
+  POSIX and for Windows deletion only; Windows replacement/move and
+  macOS remain unproven. `getApplyBackend()` stays `null` until all
+  advertised platforms are proven and independently reviewed.
+
 ## 4. Consequences
 
 - Positive: one source of truth for primitive selection; the proof

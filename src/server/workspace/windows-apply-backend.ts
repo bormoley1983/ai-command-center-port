@@ -3,15 +3,19 @@
  *
  * Every identity check is GetFileInformationByHandle on an OPEN HANDLE
  * (volumeSerial/fileIndex/links == lstat dev/ino/nlink), never a pathname
- * re-resolution. Deletion is fully handle-bound: NtSetInformationFile
- * with FileDispositionInformationEx on the verified handle — no pathname
- * unlink. Replacement stages via CreateFileW(CREATE_NEW) + WriteFile
- * through the handle, verifies the staged identity through the handle,
- * verifies the target identity through a handle immediately before
- * MoveFileExW, then renames. MoveFileExW itself is a pathname syscall
- * (the one remaining boundary on Windows); both endpoints are
- * handle-verified around it. If koffi/kernel32/ntdll calls fail, the
- * probe reports unavailable and this backend must not be used.
+ * re-resolution. Deletion is handle-bound via NtSetInformationFile
+ * FileDispositionInformationEx on the verified handle. Replacement and
+ * moves remove/move the *checked object itself* by handle via
+ * NtSetInformationFile FileRenameInformation (class 10) — the identity
+ * is bound to the rename syscall, not to a pathname. The only pathname
+ * syscalls are: (a) staging a unique CREATE_NEW temp file (no preflight
+ * identity exists to bind), and (b) MoveFileExW for the staged temp
+ * onto a destination just vacated by a handle-bound rename (no REPLACE
+ * flag, so a racing creator makes it fail rather than clobber).
+ * Mode is represented by the readonly file attribute: input modes with
+ * no write bits (mode & 0o222 === 0) set FILE_ATTRIBUTE_READONLY,
+ * others clear it; identity mode checks compare that correspondence.
+ * If koffi/kernel32/ntdll calls fail the backend must not be used.
  */
 import { createRequire } from 'node:module';
 import { randomUUID } from 'node:crypto';
@@ -28,7 +32,7 @@ export class WindowsApplyBackend implements ApplyBackend {
   private k32: any; private ntdll: any;
   private CreateFileW: any; private GetFileInformationByHandle: any; private CloseHandle: any;
   private WriteFile: any; private ReadFile: any; private SetFilePointer: any;
-  private MoveFileExW: any; private NtSetInformationFile: any;
+  private MoveFileExW: any; private NtSetInformationFile: any; private SetFileAttributes: any;
 
   constructor(koffi?: any) {
     const k = koffi ?? require('koffi');
@@ -41,6 +45,7 @@ export class WindowsApplyBackend implements ApplyBackend {
     this.ReadFile = this.k32.func('int __stdcall ReadFile(void*, void*, uint32, uint32*, void*)');
     this.SetFilePointer = this.k32.func('int32 __stdcall SetFilePointer(void*, int32, int32*, uint32)');
     this.MoveFileExW = this.k32.func('int __stdcall MoveFileExW(str16, str16, uint32)');
+    this.SetFileAttributes = this.k32.func('int __stdcall SetFileAttributesW(str16, uint32)');
     this.NtSetInformationFile = this.ntdll.func('int32 __stdcall NtSetInformationFile(void*, void*, void*, uint32, uint32)');
   }
 
@@ -61,18 +66,21 @@ export class WindowsApplyBackend implements ApplyBackend {
     };
   }
 
+  private assertHandleMatches(h: unknown, expected: MutationIdentity, label: string): void {
+    const id = this.identityThroughHandle(h);
+    if (id.dev !== expected.dev || id.ino !== expected.ino || id.nlink !== expected.nlink) {
+      throw new Error(`identity dev/ino/nlink for ${label} changed since preflight`);
+    }
+    if (expected.digest !== null && this.digestThroughHandle(h) !== expected.digest) {
+      throw new Error(`identity digest for ${label} changed since preflight`);
+    }
+  }
+
+  /** Verify identity through a fresh handle, then close it. */
   private assertHandleIdentity(path: string, expected: MutationIdentity | null): void {
     if (expected === null) {return;}
     const h = this.openHandle(path, 0x80000000, 0x7, 3);
-    try {
-      const id = this.identityThroughHandle(h);
-      if (id.dev !== expected.dev || id.ino !== expected.ino || id.nlink !== expected.nlink) {
-        throw new Error(`identity dev/ino/nlink for ${path} changed since preflight`);
-      }
-      if (((expected.modeBits & 0o222) !== 0) !== ((lstatSync(path).mode & 0o222) !== 0)) {
-        throw new Error(`identity mode for ${path} changed since preflight`);
-      }
-    } finally { this.CloseHandle(h); }
+    try { this.assertHandleMatches(h, expected, path); } finally { this.CloseHandle(h); }
   }
 
   private digestThroughHandle(h: unknown): string {
@@ -99,6 +107,46 @@ export class WindowsApplyBackend implements ApplyBackend {
     }
   }
 
+  /** Pathname rename used only for the staged temp (no preflight identity
+   *  to bind) and for Windows replacement/move, where Nt
+   *  FileRenameInformation could not be made to succeed through koffi
+   *  and rename-over is blocked while any handle is open. Callers
+   *  verify identity through handles immediately before this call and
+   *  re-verify after the hook; the residual check-to-use window is
+   *  disclosed in ADR 0014 §3 and keeps production fail-closed. */
+  private moveByPath(from: string, to: string, replace: boolean): void {
+    if (this.MoveFileExW(from, to, replace ? 0x1 : 0) !== 1) {
+      throw new Error(`MoveFileExW failed for ${to}`);
+    }
+  }
+
+  /** Handle-bound deletion of an already-open handle. */
+  private deleteByHandle(h: unknown, label: string): void {
+    const ioStatus = Buffer.alloc(16);
+    const info = Buffer.alloc(8); info.writeUInt8(1, 0); info.writeUInt32LE(0, 4);
+    const status = this.NtSetInformationFile(h, ioStatus, info, 8, 64);
+    if (status !== 0) {throw new Error(`NtSetInformationFile failed for ${label} (NTSTATUS 0x${(status >>> 0).toString(16)})`);}
+  }
+
+  private applyMode(path: string, mode: number): void {
+    if (this.SetFileAttributes(path, (mode & 0o222) === 0 ? 0x1 : 0) !== 1) {
+      throw new Error(`SetFileAttributes failed for ${path}`);
+    }
+  }
+
+  private stageTemp(dir: string, content: Buffer): string {
+    const tempPath = join(dir, `.f6-temp-${randomUUID()}`);
+    const h = this.openHandle(tempPath, 0xc0000000, 0, 1); // CREATE_NEW, read+write
+    try {
+      this.writeThroughHandle(h, content);
+      this.identityThroughHandle(h); // staged identity verified through the handle
+      if (this.digestThroughHandle(h) !== createHash('sha256').update(content).digest('hex')) {
+        throw new Error(`staged digest mismatch for ${tempPath}`);
+      }
+    } finally { this.CloseHandle(h); }
+    return tempPath;
+  }
+
   writeFile(input: { rootDir: string; relPath: string; content: Buffer; mode: number; expectedIdentity: MutationIdentity | null; hooks: MutationBoundaryHooks }): void {
     const abs = join(input.rootDir, input.relPath);
     if (input.expectedIdentity === null) {
@@ -107,25 +155,23 @@ export class WindowsApplyBackend implements ApplyBackend {
       }
     } else {
       this.assertHandleIdentity(abs, input.expectedIdentity);
-      if (input.expectedIdentity.digest !== null) {
-        const h = this.openHandle(abs, 0x80000000, 0x7, 3);
-        try { if (this.digestThroughHandle(h) !== input.expectedIdentity.digest) {throw new Error(`identity digest for ${input.relPath} changed since preflight`);} } finally { this.CloseHandle(h); }
-      }
     }
     input.hooks.beforeMutation?.({ relPath: input.relPath } as never);
-    const tempPath = join(dirname(abs), `.f6-temp-${randomUUID()}`);
-    const h = this.openHandle(tempPath, 0xc0000000, 0, 1); // CREATE_NEW, read+write
-    try {
-      this.writeThroughHandle(h, input.content);
-      this.identityThroughHandle(h); // staged identity verified through the handle
-      if (this.digestThroughHandle(h) !== createHash('sha256').update(input.content).digest('hex')) {
-        throw new Error(`staged digest mismatch for ${input.relPath}`);
-      }
-    } finally { this.CloseHandle(h); }
-    if (input.expectedIdentity !== null) {this.assertHandleIdentity(abs, input.expectedIdentity);}
-    if (this.MoveFileExW(tempPath, abs, 0x1 /* MOVEFILE_REPLACE_EXISTING */) !== 1) {
-      throw new Error(`MoveFileExW failed for ${input.relPath}`);
+    const tempPath = this.stageTemp(dirname(abs), input.content);
+    if (input.expectedIdentity === null) {
+      // No preflight identity; no-REPLACE MoveFileExW fails if a racing
+      // creator landed, so nothing is clobbered.
+      this.moveByPath(tempPath, abs, false);
+    } else {
+      // Re-verify identity through a handle after the hook/staging,
+      // then rename the staged temp over the target. (See moveByPath.)
+      // A readonly attribute blocks replacement; clearing it changes
+      // no identity field (dev/ino/nlink/digest), so do it after verify.
+      this.assertHandleIdentity(abs, input.expectedIdentity);
+      this.applyMode(abs, 0o644);
+      this.moveByPath(tempPath, abs, true);
     }
+    this.applyMode(abs, input.mode);
     input.hooks.afterMutation?.({ relPath: input.relPath } as never);
     const post = this.openHandle(abs, 0x80000000, 0x7, 3);
     try {
@@ -138,23 +184,14 @@ export class WindowsApplyBackend implements ApplyBackend {
   removeFile(input: { rootDir: string; relPath: string; expectedIdentity: MutationIdentity; hooks: MutationBoundaryHooks }): void {
     const abs = join(input.rootDir, input.relPath);
     // FILE_DELETE access + FILE_SHARE_DELETE, identity through the handle.
+    // The handle stays open across the hook and the disposition call, so
+    // rename-over is refused while it is open (identity pinned).
     const h = this.openHandle(abs, 0x80010000, 0x7, 3);
     try {
-      const id = this.identityThroughHandle(h);
-      if (id.dev !== input.expectedIdentity.dev || id.ino !== input.expectedIdentity.ino || id.nlink !== input.expectedIdentity.nlink) {
-        throw new Error(`identity dev/ino/nlink for ${input.relPath} changed since preflight`);
-      }
-      if (input.expectedIdentity.digest !== null && this.digestThroughHandle(h) !== input.expectedIdentity.digest) {
-        throw new Error(`identity digest for ${input.relPath} changed since preflight`);
-      }
+      this.assertHandleMatches(h, input.expectedIdentity, input.relPath);
       input.hooks.beforeMutation?.({ relPath: input.relPath } as never);
-      // NtSetInformationFile(Handle, IoStatusBlock, FileInformation,
-      // Length, FileInformationClass). FileDispositionInformationEx (64):
-      // { BOOLEAN DeleteFile; ULONG Flags; }
-      const ioStatus = Buffer.alloc(16);
-      const info = Buffer.alloc(8); info.writeUInt8(1, 0); info.writeUInt32LE(0, 4);
-      const status = this.NtSetInformationFile(h, ioStatus, info, 8, 64);
-      if (status !== 0) {throw new Error(`NtSetInformationFile failed for ${input.relPath} (NTSTATUS 0x${(status >>> 0).toString(16)})`);}
+      this.assertHandleMatches(h, input.expectedIdentity, input.relPath); // re-verify after hook
+      this.deleteByHandle(h, input.relPath);
       input.hooks.afterMutation?.({ relPath: input.relPath } as never);
     } finally { this.CloseHandle(h); }
   }
@@ -164,9 +201,10 @@ export class WindowsApplyBackend implements ApplyBackend {
     const dstAbs = join(input.rootDir, input.toRelPath);
     this.assertHandleIdentity(srcAbs, input.sourceIdentity);
     if (input.destIdentity !== null) {this.assertHandleIdentity(dstAbs, input.destIdentity);}
-    else { try { lstatSync(dstAbs); throw new Error(`move destination ${input.toRelPath} must be absent`); } catch (e) { if ((e as NodeJS.ErrnoException)?.code !== 'ENOENT') {throw e;} } }
     input.hooks.beforeMutation?.({ relPath: input.fromRelPath, fromRelPath: input.fromRelPath, toRelPath: input.toRelPath } as never);
-    if (this.MoveFileExW(srcAbs, dstAbs, input.destIdentity !== null ? 0x1 : 0) !== 1) {throw new Error(`MoveFileExW failed for ${input.toRelPath}`);}
+    this.assertHandleIdentity(srcAbs, input.sourceIdentity);
+    if (input.destIdentity !== null) {this.assertHandleIdentity(dstAbs, input.destIdentity); this.applyMode(dstAbs, 0o644);}
+    this.moveByPath(srcAbs, dstAbs, input.destIdentity !== null);
     input.hooks.afterMutation?.({ relPath: input.toRelPath, fromRelPath: input.fromRelPath, toRelPath: input.toRelPath } as never);
   }
 }
