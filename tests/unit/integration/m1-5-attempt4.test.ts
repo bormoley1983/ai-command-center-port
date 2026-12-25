@@ -18,8 +18,8 @@ function accepted(db: ReturnType<typeof freshDb>, files?: Record<string, string 
   const integ = integrateCandidates(db, { sessionId: 's', teamId: 7, base, current: { ...base }, parentRevision: 'p' });
   if (integ.status !== 'ok') throw new Error('expected ok');
   const agg = freezeAggregate(db, { sessionId: 's', checkpointRevision: integ.revision, base });
-  recordVerification(db, agg.id, { digest: agg.digest, checks: [{ kind: 'combined', status: 'passed' }] });
-  recordReview(db, agg.id, { digest: agg.digest, reviewer: 'r', outcome: 'approved', findings: [], readOnly: true });
+  recordVerification(db, agg.id, { digest: agg.digest, checks: [{ kind: 'combined', status: 'passed' }], executionId: 'exec-1' });
+  recordReview(db, agg.id, { digest: agg.digest, reviewer: 'r', outcome: 'approved', findings: [], readOnly: true, reviewId: 'rev-1' });
   return acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc' });
 }
 
@@ -54,8 +54,8 @@ describe('attempt-4 F1: attempted-path classification', () => {
     const b2 = { ...base, 'z.txt': 'old\n' };
     const integ = integrateCandidates(db2, { sessionId: 's', teamId: 7, base: b2, current: { ...b2 }, parentRevision: 'p' });
     const agg2 = freezeAggregate(db2, { sessionId: 's', checkpointRevision: integ.revision, base: b2 });
-    recordVerification(db2, agg2.id, { digest: agg2.digest, checks: [{ kind: 'combined', status: 'passed' }] });
-    recordReview(db2, agg2.id, { digest: agg2.digest, reviewer: 'r', outcome: 'approved', findings: [], readOnly: true });
+    recordVerification(db2, agg2.id, { digest: agg2.digest, checks: [{ kind: 'combined', status: 'passed' }], executionId: 'exec-1' });
+    recordReview(db2, agg2.id, { digest: agg2.digest, reviewer: 'r', outcome: 'approved', findings: [], readOnly: true, reviewId: 'rev-1' });
     acceptAggregate(db2, agg2.id, { expectedRevision: agg2.revision, expectedDigest: agg2.digest, idempotencyKey: 'acc' });
     const files = new Map(Object.entries(b2));
     const fs: any = { canonicalRoot: () => 'C:\\proj', read: (p: string) => files.get(p) ?? null,
@@ -135,8 +135,8 @@ describe('attempt-4 F5/F6/F7: composer, supersession, evidence authority', () =>
     registerCandidate(db, cand());
     const integ = integrateCandidates(db, { sessionId: 's', teamId: 7, base, current: { ...base }, parentRevision: 'p' });
     const first = freezeAggregate(db, { sessionId: 's', checkpointRevision: integ.revision, base });
-    recordVerification(db, first.id, { digest: first.digest, checks: [{ kind: 'combined', status: 'passed' }] });
-    recordReview(db, first.id, { digest: first.digest, reviewer: 'r', outcome: 'approved', findings: [], readOnly: true });
+    recordVerification(db, first.id, { digest: first.digest, checks: [{ kind: 'combined', status: 'passed' }], executionId: 'exec-1' });
+    recordReview(db, first.id, { digest: first.digest, reviewer: 'r', outcome: 'approved', findings: [], readOnly: true, reviewId: 'rev-1' });
     acceptAggregate(db, first.id, { expectedRevision: first.revision, expectedDigest: first.digest, idempotencyKey: 'acc' });
     registerCandidate(db, cand({ id: 'cand-b', childId: 'child-b', files: { 'b.txt': 'one\nTWO\n' } }));
     const integ2 = integrateCandidates(db, { sessionId: 's', teamId: 7, base, current: { ...base }, parentRevision: 'p' });
@@ -152,7 +152,7 @@ describe('attempt-4 F5/F6/F7: composer, supersession, evidence authority', () =>
     registerCandidate(db, cand());
     const integ = integrateCandidates(db, { sessionId: 's', teamId: 7, base, current: { ...base }, parentRevision: 'p' });
     const agg = freezeAggregate(db, { sessionId: 's', checkpointRevision: integ.revision, base });
-    expect(() => recordVerification(db, agg.id, { digest: agg.digest, checks: [{ kind: 'unit', status: 'passed' }] })).toThrow(/combined check/);
+    expect(() => recordVerification(db, agg.id, { digest: agg.digest, checks: [{ kind: 'unit', status: 'passed' }], executionId: 'exec-1' })).toThrow(/combined check/);
     expect(() => recordReview(db, agg.id, { digest: agg.digest, reviewer: 'r', outcome: 'approved', findings: [] })).toThrow(/read-only/);
     db.close();
   });
@@ -187,10 +187,10 @@ describe('attempt-4 branch coverage: remaining guards', () => {
     registerCandidate(db, cand());
     const integ = integrateCandidates(db, { sessionId: 's', teamId: 7, base, current: { ...base }, parentRevision: 'p' });
     const agg = freezeAggregate(db, { sessionId: 's', checkpointRevision: integ.revision, base });
-    expect(() => recordReview(db, agg.id, { digest: agg.digest, reviewer: '', outcome: 'approved', findings: [], readOnly: true })).toThrow(/reviewer/);
-    expect(() => recordVerification(db, agg.id, { digest: agg.digest, checks: [{ kind: 'combined', status: 'weird' }] })).toThrow(/invalid check status/);
-    recordVerification(db, agg.id, { digest: agg.digest, checks: [{ kind: 'combined', status: 'passed' }] });
-    recordReview(db, agg.id, { digest: agg.digest, reviewer: 'r', outcome: 'approved', findings: [], readOnly: true });
+    expect(() => recordReview(db, agg.id, { digest: agg.digest, reviewer: '', outcome: 'approved', findings: [], readOnly: true, reviewId: 'rev-1' })).toThrow(/reviewer/);
+    expect(() => recordVerification(db, agg.id, { digest: agg.digest, checks: [{ kind: 'combined', status: 'weird' }], executionId: 'exec-1' })).toThrow(/invalid check status/);
+    recordVerification(db, agg.id, { digest: agg.digest, checks: [{ kind: 'combined', status: 'passed' }], executionId: 'exec-1' });
+    recordReview(db, agg.id, { digest: agg.digest, reviewer: 'r', outcome: 'approved', findings: [], readOnly: true, reviewId: 'rev-1' });
     const acceptedAgg = acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc' });
     const files = new Map(Object.entries(base));
     const fs: any = { canonicalRoot: () => 'C:\\proj', read: (p: string) => files.get(p) ?? null, write: (p: string, c: string) => void files.set(p, c), remove: (p: string) => void files.delete(p) };

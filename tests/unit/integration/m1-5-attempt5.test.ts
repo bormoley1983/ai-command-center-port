@@ -23,8 +23,8 @@ function accepted(db: ReturnType<typeof freshDb>) {
   registerCandidate(db, cand());
   const integ = integrateCandidates(db, { sessionId: 's', teamId: 7, base, current: { ...base }, parentRevision: 'p' });
   const agg = freezeAggregate(db, { sessionId: 's', checkpointRevision: integ.revision, base });
-  recordVerification(db, agg.id, { digest: agg.digest, checks: [{ kind: 'combined', status: 'passed' }] });
-  recordReview(db, agg.id, { digest: agg.digest, reviewer: 'r', outcome: 'approved', findings: [], readOnly: true });
+  recordVerification(db, agg.id, { digest: agg.digest, checks: [{ kind: 'combined', status: 'passed' }], executionId: 'exec-1' });
+  recordReview(db, agg.id, { digest: agg.digest, reviewer: 'r', outcome: 'approved', findings: [], readOnly: true, reviewId: 'rev-1' });
   return acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc' });
 }
 
@@ -37,7 +37,7 @@ describe('attempt-5: forward migration v53 from prior v52', () => {
     runMigrations(db, allMigrations);
     expect(integrateCandidates(db, { sessionId: 's', teamId: 7, base, current: { ...base }, parentRevision: 'p', candidateIds: [] }).status).toBe('ok');
     expect(db.statement<{ n: number }>('SELECT COUNT(*) AS n FROM integration_candidates').get()?.n).toBe(1);
-    expect(db.statement<{ value: string }>("SELECT value FROM app_meta WHERE key = 'schema_version'").get()?.value).toBe('54');
+    expect(db.statement<{ value: string }>("SELECT value FROM app_meta WHERE key = 'schema_version'").get()?.value).toBe('55');
     const tables = db.statement<{ name: string }>("SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'integration_%' ORDER BY name").all().map((r) => r.name);
     expect(tables).toContain('integration_intents'); expect(tables).toContain('integration_team_context');
     db.close();
@@ -95,8 +95,8 @@ describe('attempt-5: apply authority', () => {
     // reconciled via a fresh freeze path — acceptance requires frozen
     // status, which it has, but the apply still blocks on the journal.
     fs.write('a.txt', base['a.txt']);
-    recordVerification(db, agg.id, { digest: agg.digest, checks: [{ kind: 'combined', status: 'passed' }] });
-    recordReview(db, agg.id, { digest: agg.digest, reviewer: 'r', outcome: 'approved', findings: [], readOnly: true });
+    recordVerification(db, agg.id, { digest: agg.digest, checks: [{ kind: 'combined', status: 'passed' }], executionId: 'exec-1' });
+    recordReview(db, agg.id, { digest: agg.digest, reviewer: 'r', outcome: 'approved', findings: [], readOnly: true, reviewId: 'rev-1' });
     acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc2' });
     expect(applyAggregate(db, agg.id, { fs, idempotencyKey: 'ap2', expectedRevision: agg.revision, ...applyOpts }).status).toBe('applied');
     db.close();
@@ -104,8 +104,8 @@ describe('attempt-5: apply authority', () => {
 
   it('verification and review evidence is frozen at acceptance', () => {
     const db = freshDb(); const agg = accepted(db);
-    expect(() => recordVerification(db, agg.id, { digest: agg.digest, checks: [{ kind: 'combined', status: 'passed' }] })).toThrow(/frozen at acceptance/);
-    expect(() => recordReview(db, agg.id, { digest: agg.digest, reviewer: 'r', outcome: 'approved', findings: [], readOnly: true })).toThrow(/frozen at acceptance/);
+    expect(() => recordVerification(db, agg.id, { digest: agg.digest, checks: [{ kind: 'combined', status: 'passed' }], executionId: 'exec-1' })).toThrow(/frozen at acceptance/);
+    expect(() => recordReview(db, agg.id, { digest: agg.digest, reviewer: 'r', outcome: 'approved', findings: [], readOnly: true, reviewId: 'rev-1' })).toThrow(/frozen at acceptance/);
     db.close();
   });
 
@@ -131,8 +131,8 @@ describe('attempt-5: branch coverage', () => {
     createResolution(db, { conflictId: out.conflicts[0]!.id, sessionId: 's', files: { 'a.txt': 'RES\nbeta\ngamma\n' }, approvedScope: ['a.txt'] });
     const integ1 = integrateCandidates(db, { sessionId: 's', teamId: 7, base, current: { ...base }, parentRevision: 'p' });
     const agg1 = freezeAggregate(db, { sessionId: 's', checkpointRevision: integ1.revision, base });
-    recordVerification(db, agg1.id, { digest: agg1.digest, checks: [{ kind: 'combined', status: 'passed' }] });
-    recordReview(db, agg1.id, { digest: agg1.digest, reviewer: 'r', outcome: 'approved', findings: [], readOnly: true });
+    recordVerification(db, agg1.id, { digest: agg1.digest, checks: [{ kind: 'combined', status: 'passed' }], executionId: 'exec-1' });
+    recordReview(db, agg1.id, { digest: agg1.digest, reviewer: 'r', outcome: 'approved', findings: [], readOnly: true, reviewId: 'rev-1' });
     acceptAggregate(db, agg1.id, { expectedRevision: agg1.revision, expectedDigest: agg1.digest, idempotencyKey: 'acc' });
     // Freeze a second aggregate (new digest) in the same session.
     registerCandidate(db, cand({ id: 'cand-z', childId: 'child-z', files: { 'b.txt': 'one\nTWO\n' } }));

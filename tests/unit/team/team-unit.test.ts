@@ -235,7 +235,7 @@ describe('attempt-3 regressions', () => {
     for (const sql of teamExecutionMigration.sql) db.statement(sql).run();
     expect(db.statement("SELECT value FROM app_meta WHERE key = 'schema_version'").get()).toEqual({ value: '47' });
     runMigrations(db, allMigrations);
-    expect(db.statement("SELECT value FROM app_meta WHERE key = 'schema_version'").get()).toEqual({ value: '54' });
+    expect(db.statement("SELECT value FROM app_meta WHERE key = 'schema_version'").get()).toEqual({ value: '55' });
     db.close();
   });
 });
@@ -371,7 +371,7 @@ const teamExecutionV38Sql: readonly string[] = [
     const p = plan([task({ id: 'a' })]);
     const team = createTeamAttempt(db, p, { approvalId: 'y', revision: 1, graphDigest: graphDigest(p), authority: 'user', grantedOperations: ['file.write'], grantedPaths: ['src'] }, ROOT);
     expect(getTeamAttempt(db, team.id)!.grantedOperations).toEqual(['file.write']);
-    expect(db.statement("SELECT value FROM app_meta WHERE key = 'schema_version'").get()).toEqual({ value: '54' });
+    expect(db.statement("SELECT value FROM app_meta WHERE key = 'schema_version'").get()).toEqual({ value: '55' });
     db.close();
   });
 
@@ -387,7 +387,7 @@ const teamExecutionV38Sql: readonly string[] = [
     const p = plan([task({ id: 'a' })]);
     const team = createTeamAttempt(db, p, { approvalId: 'y', revision: 1, graphDigest: graphDigest(p), authority: 'user', grantedOperations: ['file.write'], grantedPaths: ['src'] }, ROOT);
     expect(getTeamAttempt(db, team.id)!.approvalRevision).toBe(1);
-    expect(db.statement("SELECT value FROM app_meta WHERE key = 'schema_version'").get()).toEqual({ value: '54' });
+    expect(db.statement("SELECT value FROM app_meta WHERE key = 'schema_version'").get()).toEqual({ value: '55' });
     db.close();
   });
 
@@ -467,7 +467,7 @@ const teamExecutionV38Sql: readonly string[] = [
     expect(db.statement("SELECT * FROM schema_migrations WHERE version = 49").all()).toHaveLength(0);
     runMigrations(db, allMigrations); // retry succeeds
     expect(db.statement("SELECT checksum FROM schema_migrations WHERE version = 47").get()).toEqual(before);
-    expect(db.statement("SELECT value FROM app_meta WHERE key = 'schema_version'").get()).toEqual({ value: '54' });
+    expect(db.statement("SELECT value FROM app_meta WHERE key = 'schema_version'").get()).toEqual({ value: '55' });
     db.close();
   });
 
@@ -544,7 +544,7 @@ const teamExecutionV38Sql: readonly string[] = [
     expect(db.statement("SELECT state FROM team_children WHERE task_id = 'b'").get()).toEqual({ state: 'running' });
     // Uncertain ownership: the running sibling's hold is retained.
     expect(db.statement("SELECT * FROM team_project_holds WHERE state = 'held'").all()).toHaveLength(1);
-    expect(db.statement("SELECT value FROM app_meta WHERE key = 'schema_version'").get()).toEqual({ value: '54' });
+    expect(db.statement("SELECT value FROM app_meta WHERE key = 'schema_version'").get()).toEqual({ value: '55' });
     db.close();
   });
 

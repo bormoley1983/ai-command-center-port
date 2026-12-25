@@ -200,3 +200,45 @@ functions; server tsc clean. Full run excluding f6-4: global coverage
 violations in untouched modules (codex-transport.ts, codex.ts,
 workspace/reconciliation.ts). f6-4: 1 failed / 77 passed identically
 on the clean base (6075c6c) and the corrected head.
+
+## Remediation (attempt 7, review 6faf143d-2edb-4a3e-b2b6-da520120ebf6)
+
+- Verified rollback / fault before mutation now persists a terminal
+  `rolled-back` operation state; a new `reconcileInterruptedApplies`
+  startup reconciler classifies in-progress operations against
+  observed bytes (all preimages -> rolled-back, all postimages ->
+  applied, otherwise uncertain) and apply refuses while any other
+  operation is still in flight. Freeze refuses while any operation is
+  in-progress or uncertain, across sessions.
+- Persisted project ownership: `applyAggregate` with `projectId`
+  verifies the registered project's canonical root against the fs
+  identity. Routing mutations through F6 `applyOperation` (content-
+  store-backed operation paths) remains a tracked follow-up.
+- Evidence binding (v55): verification requires an `executionId` and
+  review requires a `reviewId`, both stored with the epoch/digest;
+  acceptance rejects shared execution/review ids and adverse
+  current-epoch evidence unless an explicit override decision is
+  recorded in `integration_overrides`.
+- Checkpoints are immutable (insert-only plus a same-composition
+  marker refinement) and complete only when every candidate
+  registered for the team was consumed; subset compositions are
+  prefixes and cannot freeze.
+- Conflicts persist the candidate's actual predecessor base and
+  `candidate_id`; resolution binding is checked against the
+  candidate's predecessor tree and running current.
+- The exact prior v53 SQL (commit 6075c6c) is registered as a v53
+  predecessor, so databases with its recorded checksum upgrade;
+  covered by a test inserting a real `schema_migrations` row.
+- `mergeFile` returns a tagged `MergeResult`; literal `conflict`
+  file content no longer collides with the conflict sentinel.
+- Base vs head coverage (identical conditions, f6-4 excluded): base
+  a615555 global 96.75% lines / 92.37% branches, head global
+  96.77% lines / 92.36% branches; the same 7 per-module violations
+  appear on both (codex-transport.ts, codex.ts,
+  workspace/reconciliation.ts). f6-4: 1 failed / 77 passed on both.
+- Remaining open: the live Windows two-worker F5/F6 demonstration
+  with real LiteLLM workers, and full F6 `applyOperation` routing.
+
+Developer evidence (attempt 7): 89 integration tests PASS; 237 related
+tests PASS; `store.ts` 99.72% lines / 90.25% branches / 100%
+functions; server tsc clean.
