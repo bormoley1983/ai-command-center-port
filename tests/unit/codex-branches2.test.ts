@@ -13,7 +13,7 @@ async function waitForSent(t: ScriptedCodexTransport, method: string) {
   for (let i = 0; i < 40; i++) {
     const seen = answered.get(t) ?? new Set<unknown>();
     const found = [...t.sent].reverse().find((m) => m.method === method && !seen.has(m));
-    if (found) return found;
+    if (found) {return found;}
     await new Promise((r) => setTimeout(r, 5));
   }
   throw new Error(`not observed: ${method}`);

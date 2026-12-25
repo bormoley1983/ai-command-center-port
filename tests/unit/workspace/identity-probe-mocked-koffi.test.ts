@@ -42,42 +42,42 @@ vi.mock('node:module', async (importOriginal) => {
 const fakeKoffi = (() => {
   const libc: any = {
     func: (sig: string) => {
-      if (sig.startsWith('int openat')) return (_dirfd: number, path: string, _flags: number, _mode: number) => {
+      if (sig.startsWith('int openat')) {return (_dirfd: number, path: string, _flags: number, _mode: number) => {
         state.lastPath = path;
         return state.posixOpenatFd;
-      };
-      if (sig.startsWith('int fstat')) return (_fd: number, buf: Buffer) => {
-        if (state.posixFstatRc !== 0) return state.posixFstatRc;
+      };}
+      if (sig.startsWith('int fstat')) {return (_fd: number, buf: Buffer) => {
+        if (state.posixFstatRc !== 0) {return state.posixFstatRc;}
         const st = lstatSync(state.lastPath);
         buf.writeBigUInt64LE(BigInt(state.posixDev < 0 ? st.dev : state.posixDev), 0);
         buf.writeBigUInt64LE(BigInt(state.posixIno < 0 ? st.ino : state.posixIno), 8);
         return 0;
-      };
-      if (sig.startsWith('int close')) return () => 0;
+      };}
+      if (sig.startsWith('int close')) {return () => 0;}
       throw new Error('unexpected libc sig ' + sig);
     },
   };
   const kernel32: any = {
     func: (sig: string) => {
-      if (sig.startsWith('void* __stdcall CreateFileW')) return () => (state.k32CreateOk ? 99 : 0);
-      if (sig.startsWith('int __stdcall GetFileInformationByHandle')) return (_h: number, buf: Buffer) => {
-        if (!state.k32InfoOk) return 0;
+      if (sig.startsWith('void* __stdcall CreateFileW')) {return () => (state.k32CreateOk ? 99 : 0);}
+      if (sig.startsWith('int __stdcall GetFileInformationByHandle')) {return (_h: number, buf: Buffer) => {
+        if (!state.k32InfoOk) {return 0;}
         buf.writeUInt32LE(state.k32Reparse ? 0x400 : 0, 0);
         buf.writeUInt32LE(state.k32Dev, 28);
         buf.writeUInt32LE(state.k32Nlink, 40);
         buf.writeUInt32LE(Math.floor(state.k32Ino / 2 ** 32), 44);
         buf.writeUInt32LE(state.k32Ino >>> 0, 48);
         return 1;
-      };
-      if (sig.startsWith('int __stdcall CloseHandle')) return () => { state.closeHandleCalls++; return 1; };
+      };}
+      if (sig.startsWith('int __stdcall CloseHandle')) {return () => { state.closeHandleCalls++; return 1; };}
       throw new Error('unexpected kernel32 sig ' + sig);
     },
   };
   return {
     load: (name: string) => {
-      if (state.loadError) throw state.loadError;
-      if (name === 'libc.so.6') return libc;
-      if (name === 'kernel32.dll') return kernel32;
+      if (state.loadError) {throw state.loadError;}
+      if (name === 'libc.so.6') {return libc;}
+      if (name === 'kernel32.dll') {return kernel32;}
       throw new Error('unknown library ' + name);
     },
   };
@@ -128,10 +128,10 @@ describe.skipIf(process.platform === 'win32')('identity-probe POSIX branch cover
 
 describe('identity-probe WindowsHandleIdentity (fake kernel32)', () => {
   it('returns handle identity and closes handles', () => {
-    const hi = new WindowsHandleIdentity({ load: (n: string) => { if (n !== 'kernel32.dll') throw new Error('bad lib'); return { func: (s: string) => {
-      if (s.startsWith('void*')) return () => 99;
-      if (s.startsWith('int __stdcall Get')) return (_h: number, buf: Buffer) => { buf.writeUInt32LE(0, 0); buf.writeUInt32LE(42, 28); buf.writeUInt32LE(3, 40); buf.writeUInt32LE(Math.floor(12345678901234 / 2 ** 32), 44); buf.writeUInt32LE(12345678901234 >>> 0, 48); return 1; };
-      if (s.startsWith('int __stdcall Close')) return () => 1;
+    const hi = new WindowsHandleIdentity({ load: (n: string) => { if (n !== 'kernel32.dll') {throw new Error('bad lib');} return { func: (s: string) => {
+      if (s.startsWith('void*')) {return () => 99;}
+      if (s.startsWith('int __stdcall Get')) {return (_h: number, buf: Buffer) => { buf.writeUInt32LE(0, 0); buf.writeUInt32LE(42, 28); buf.writeUInt32LE(3, 40); buf.writeUInt32LE(Math.floor(12345678901234 / 2 ** 32), 44); buf.writeUInt32LE(12345678901234 >>> 0, 48); return 1; };}
+      if (s.startsWith('int __stdcall Close')) {return () => 1;}
       throw new Error('unexpected ' + s);
     }}; } }, tmpDir());
     expect(hi.id).toBe('windows-handle-identity');
@@ -140,9 +140,9 @@ describe('identity-probe WindowsHandleIdentity (fake kernel32)', () => {
   });
   it('throws when CreateFileW fails, GetFileInformationByHandle fails, and on reparse points', () => {
     const mk = () => new WindowsHandleIdentity({ load: () => ({ func: (s: string) => {
-      if (s.startsWith('void*')) return () => state.k32CreateOk ? 99 : 0;
-      if (s.startsWith('int __stdcall Get')) return (_h: number, buf: Buffer) => state.k32InfoOk ? (buf.writeUInt32LE(state.k32Reparse ? 0x400 : 0, 0), buf.writeUInt32LE(42, 28), buf.writeUInt32LE(3, 40), buf.writeUInt32LE(0, 44), buf.writeUInt32LE(7, 48), 1) : 0;
-      if (s.startsWith('int __stdcall Close')) return () => 1;
+      if (s.startsWith('void*')) {return () => state.k32CreateOk ? 99 : 0;}
+      if (s.startsWith('int __stdcall Get')) {return (_h: number, buf: Buffer) => state.k32InfoOk ? (buf.writeUInt32LE(state.k32Reparse ? 0x400 : 0, 0), buf.writeUInt32LE(42, 28), buf.writeUInt32LE(3, 40), buf.writeUInt32LE(0, 44), buf.writeUInt32LE(7, 48), 1) : 0;}
+      if (s.startsWith('int __stdcall Close')) {return () => 1;}
       throw new Error('unexpected ' + s);
     } }) }, tmpDir());
     state.k32CreateOk = false;

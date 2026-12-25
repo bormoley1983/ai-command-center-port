@@ -35,13 +35,13 @@ function opts(s: ReturnType<typeof setup>) { return { runId: s.runId, projectId:
 
 function buildAccepted(db: any, projectId: number, runId: number, opts2: { includeDel?: boolean; includeNew?: boolean } = {}) {
   const base: Record<string, string> = { 'a.txt': 'alpha\nbeta\ngamma\n' };
-  if (opts2.includeDel) base['del.txt'] = 'to delete\n';
+  if (opts2.includeDel) {base['del.txt'] = 'to delete\n';}
   const files: Record<string, string | null> = { 'a.txt': 'ALPHA\nbeta\ngamma\n' };
-  if (opts2.includeDel) files['del.txt'] = null as unknown as string;
-  if (opts2.includeNew) files['new.txt'] = 'brand new\n';
+  if (opts2.includeDel) {files['del.txt'] = null as unknown as string;}
+  if (opts2.includeNew) {files['new.txt'] = 'brand new\n';}
   registerCandidate(db, { id: 'cand-' + Math.random().toString(36).slice(2, 8), teamId: 7, childId: 'child-a', planRevision: 3, baseCheckpoint: 'ckpt', files: files as any, checks: [{ kind: 'unit', status: 'passed' }] });
   const integ = integrateCandidates(db, { sessionId: 's', teamId: 7, base, current: { ...base }, parentRevision: 'p' });
-  for (const pr of [1, 2, 3, 4, 5]) approveTeamPlan(db, { teamId: 7, planRevision: pr, approvedBy: 'user-1' });
+  for (const pr of [1, 2, 3, 4, 5]) {approveTeamPlan(db, { teamId: 7, planRevision: pr, approvedBy: 'user-1' });}
   const agg = freezeAggregate(db, { sessionId: 's', checkpointRevision: integ.revision, base, projectId });
   const vChecks = [{ kind: 'combined', status: 'passed' }];
   const d1 = issueDispatch(db, { actor: 'worker-1' }).dispatchId;

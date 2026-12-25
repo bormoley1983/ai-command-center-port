@@ -33,10 +33,10 @@ const opts = (s: ReturnType<typeof setup>) => ({ runId: s.runId, projectId: s.pr
 function buildAccepted(db: any, projectId: number, runId: number, extra: { includeNew?: boolean } = {}, accept = true) {
   const base: Record<string, string> = { 'a.txt': 'alpha\nbeta\ngamma\n' };
   const files: Record<string, string> = { 'a.txt': 'ALPHA\nbeta\ngamma\n' };
-  if (extra.includeNew) files['new.txt'] = 'brand new\n';
+  if (extra.includeNew) {files['new.txt'] = 'brand new\n';}
   registerCandidate(db, { id: 'cand-' + Math.random().toString(36).slice(2, 8), teamId: 7, childId: 'child-a', planRevision: 3, baseCheckpoint: 'ckpt', files, checks: [{ kind: 'unit', status: 'passed' }] });
   const integ = integrateCandidates(db, { sessionId: 's', teamId: 7, base, current: { ...base }, parentRevision: 'p' });
-  for (const pr of [1, 2, 3, 4, 5]) approveTeamPlan(db, { teamId: 7, planRevision: pr, approvedBy: 'user-1' });
+  for (const pr of [1, 2, 3, 4, 5]) {approveTeamPlan(db, { teamId: 7, planRevision: pr, approvedBy: 'user-1' });}
   const agg = freezeAggregate(db, { sessionId: 's', checkpointRevision: integ.revision, base, projectId });
   const vChecks = [{ kind: 'combined', status: 'passed' }];
   const d1 = issueDispatch(db, { actor: 'worker-1' }).dispatchId;
@@ -45,7 +45,7 @@ function buildAccepted(db: any, projectId: number, runId: number, extra: { inclu
   const d2 = issueDispatch(db, { actor: 'rev-1' }).dispatchId;
   mintDispatchReceipt(db, { dispatchId: d2, aggregateId: agg.id, namespace: 'review', key: 'ir', digest: agg.digest, actor: 'rev-1', payload: { reviewId: 'r1', reviewer: 'rev-1', outcome: 'approved', findings: [], digest: agg.digest } });
   recordEvidenceFromDispatch(db, agg.id, { namespace: 'review', dispatchId: d2, reviewer: 'rev-1', outcome: 'approved', findings: [], reviewId: 'r1', intentKey: 'ir' });
-  if (accept) acceptAggregate(db, agg.id, { acceptedBy: 'user-1', runId, expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc-' + Math.random().toString(36).slice(2, 6) });
+  if (accept) {acceptAggregate(db, agg.id, { acceptedBy: 'user-1', runId, expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc-' + Math.random().toString(36).slice(2, 6) });}
   return agg;
 }
 function insertCompleted(s: ReturnType<typeof setup>, id: string, preflight: string, digest: string | null, decision: string | null, projectId: number) {

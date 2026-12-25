@@ -11,7 +11,7 @@ function fakeChild(pid = 4242) {
 }
 function emitter(exitCode: number | null, stdoutText = '') {
   const k = new EventEmitter() as any; k.stdout = new EventEmitter();
-  queueMicrotask(() => { if (stdoutText) k.stdout.emit('data', Buffer.from(stdoutText)); k.emit('exit', exitCode); });
+  queueMicrotask(() => { if (stdoutText) {k.stdout.emit('data', Buffer.from(stdoutText));} k.emit('exit', exitCode); });
   return k;
 }
 const realKill = process.kill;
@@ -23,7 +23,7 @@ describe('terminateChild windows bound-date doKill path', () => {
     const probe = emitter(0, '2026-01-01T00:00:00.000Z');
     const killer = emitter(0);
     const spawnFn = vi.fn().mockImplementationOnce(() => probe).mockImplementationOnce(() => killer) as never;
-    vi.spyOn(process, 'kill').mockImplementation(((pid: number) => { if (pid < 0) return true; const e = new Error('no') as NodeJS.ErrnoException; e.code = 'ESRCH'; throw e; }) as any);
+    vi.spyOn(process, 'kill').mockImplementation(((pid: number) => { if (pid < 0) {return true;} const e = new Error('no') as NodeJS.ErrnoException; e.code = 'ESRCH'; throw e; }) as any);
     await expect(terminateChild(c, spawnFn, true, '2026-01-01T00:00:00.000Z')).resolves.toBe(true);
   });
   it('probe match then killer error resolves false', async () => {

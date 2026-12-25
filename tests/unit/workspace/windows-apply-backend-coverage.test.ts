@@ -22,56 +22,56 @@ function makeFakeKoffi(behavior: { fail?: Record<string, boolean>; reparse?: boo
   const k32: any = {
     load: () => k32,
     func: (sig: string) => {
-      if (sig.startsWith('void* __stdcall CreateFileW')) return (_path: string, _acc: number, _share: number, _sec: unknown, creation: number, _flags: number, _tpl: unknown) => {
-        if (behavior.fail?.CreateFileW) return 0;
+      if (sig.startsWith('void* __stdcall CreateFileW')) {return (_path: string, _acc: number, _share: number, _sec: unknown, creation: number, _flags: number, _tpl: unknown) => {
+        if (behavior.fail?.CreateFileW) {return 0;}
         const path = _path;
-        if (creation === 1 && files.has(path)) return 0; // CREATE_NEW
-        if (creation === 3 && !files.has(path)) return 0; // OPEN_EXISTING
-        if (!files.has(path)) files.set(path, { content: Buffer.alloc(0), dev: 42, ino: nextIno++, nlink: 1 });
+        if (creation === 1 && files.has(path)) {return 0;} // CREATE_NEW
+        if (creation === 3 && !files.has(path)) {return 0;} // OPEN_EXISTING
+        if (!files.has(path)) {files.set(path, { content: Buffer.alloc(0), dev: 42, ino: nextIno++, nlink: 1 });}
         const h = nextHandle++; handles.set(h, { path, ptr: 0 }); return h;
-      };
-      if (sig.startsWith('int __stdcall GetFileInformationByHandle')) return (h: number, buf: Buffer) => {
-        if (behavior.fail?.GetFileInformationByHandle) return 0;
+      };}
+      if (sig.startsWith('int __stdcall GetFileInformationByHandle')) {return (h: number, buf: Buffer) => {
+        if (behavior.fail?.GetFileInformationByHandle) {return 0;}
         const entry = handles.get(h)?.path && files.get(handles.get(h)!.path);
-        if (!entry) return 0;
+        if (!entry) {return 0;}
         buf.writeUInt32LE(behavior.reparse ? 0x400 : 0, 0);
         buf.writeUInt32LE(entry.dev, 28); buf.writeUInt32LE(entry.nlink, 40);
         buf.writeUInt32LE(Math.floor(entry.ino / 2 ** 32), 44); buf.writeUInt32LE(entry.ino >>> 0, 48);
         return 1;
-      };
-      if (sig.startsWith('int __stdcall CloseHandle')) return () => 1;
-      if (sig.startsWith('int __stdcall WriteFile')) return (h: number, data: Buffer, _len: number, written: Buffer, _ov: unknown) => {
-        if (behavior.fail?.WriteFile) return 0;
+      };}
+      if (sig.startsWith('int __stdcall CloseHandle')) {return () => 1;}
+      if (sig.startsWith('int __stdcall WriteFile')) {return (h: number, data: Buffer, _len: number, written: Buffer, _ov: unknown) => {
+        if (behavior.fail?.WriteFile) {return 0;}
         const hd = handles.get(h)!; const f = files.get(hd.path)!;
         const next = Buffer.alloc(Math.max(f.content.length, hd.ptr + data.length));
         f.content.copy(next, 0); data.copy(next, hd.ptr); f.content = next;
         written.writeUInt32LE(data.length, 0); hd.ptr += data.length; return 1;
-      };
-      if (sig.startsWith('int __stdcall ReadFile')) return (h: number, chunk: Buffer, len: number, written: Buffer, _ov: unknown) => {
-        if (behavior.fail?.ReadFile) return 0;
+      };}
+      if (sig.startsWith('int __stdcall ReadFile')) {return (h: number, chunk: Buffer, len: number, written: Buffer, _ov: unknown) => {
+        if (behavior.fail?.ReadFile) {return 0;}
         const hd = handles.get(h)!; const f = files.get(hd.path)!;
         const n = Math.min(len, Math.max(0, f.content.length - hd.ptr));
         f.content.subarray(hd.ptr, hd.ptr + n).copy(chunk, 0);
         written.writeUInt32LE(n, 0); hd.ptr += n; return 1;
-      };
-      if (sig.startsWith('int32 __stdcall SetFilePointer')) return (h: number, off: number, _high: unknown, _method: number) => { const hd = handles.get(h)!; hd.ptr = off; return off; };
-      if (sig.startsWith('int __stdcall MoveFileExW')) return (from: string, to: string, replace: number) => {
-        if (behavior.fail?.MoveFileExW) return 0;
-        if (!files.has(from)) return 0;
-        if (files.has(to) && replace !== 1) return 0;
+      };}
+      if (sig.startsWith('int32 __stdcall SetFilePointer')) {return (h: number, off: number, _high: unknown, _method: number) => { const hd = handles.get(h)!; hd.ptr = off; return off; };}
+      if (sig.startsWith('int __stdcall MoveFileExW')) {return (from: string, to: string, replace: number) => {
+        if (behavior.fail?.MoveFileExW) {return 0;}
+        if (!files.has(from)) {return 0;}
+        if (files.has(to) && replace !== 1) {return 0;}
         files.set(to, files.get(from)!); files.delete(from); return 1;
-      };
-      if (sig.startsWith('int __stdcall SetFileAttributesW')) return () => (behavior.fail?.SetFileAttributes ? 0 : 1);
+      };}
+      if (sig.startsWith('int __stdcall SetFileAttributesW')) {return () => (behavior.fail?.SetFileAttributes ? 0 : 1);}
       throw new Error('unexpected k32 sig ' + sig);
     },
   };
   const ntdll: any = {
     load: () => ntdll,
     func: (sig: string) => {
-      if (sig.startsWith('int32 __stdcall NtSetInformationFile')) return (h: number) => {
-        if (behavior.fail?.NtSetInformationFile) return 0xc0000001;
+      if (sig.startsWith('int32 __stdcall NtSetInformationFile')) {return (h: number) => {
+        if (behavior.fail?.NtSetInformationFile) {return 0xc0000001;}
         files.delete(handles.get(h)!.path); return 0;
-      };
+      };}
       throw new Error('unexpected ntdll sig ' + sig);
     },
   };

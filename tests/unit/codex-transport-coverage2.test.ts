@@ -11,7 +11,7 @@ function fakeChild(pid = 4242) {
 }
 function killerEmitter(exitCode: number | null, stdoutText = '') {
   const k = new EventEmitter() as any; k.stdout = new EventEmitter();
-  if (stdoutText) k.stdout.emit('data', Buffer.from(stdoutText));
+  if (stdoutText) {k.stdout.emit('data', Buffer.from(stdoutText));}
   queueMicrotask(() => k.emit('exit', exitCode));
   return k;
 }
@@ -25,7 +25,7 @@ describe('terminateChild non-windows / misc', () => {
   });
   it('non-windows signals process group (fallback to direct kill on failure)', async () => {
     const c = fakeChild(); const spawnFn = vi.fn() as never;
-    vi.spyOn(process, 'kill').mockImplementation(((pid: number) => { if (pid < 0) throw new Error('no group'); return true; }) as any);
+    vi.spyOn(process, 'kill').mockImplementation(((pid: number) => { if (pid < 0) {throw new Error('no group');} return true; }) as any);
     await expect(terminateChild(c, spawnFn, false)).resolves.toBe(true);
     expect(c.kill).toHaveBeenCalledWith('SIGKILL');
   });
@@ -46,7 +46,7 @@ describe('terminateChild windows taskkill path', () => {
   it('taskkill exit 0 then ESRCH verifies success', async () => {
     const c = fakeChild(); const killer = killerEmitter(0);
     const spawnFn = vi.fn(() => killer) as never;
-    vi.spyOn(process, 'kill').mockImplementation(((pid: number, _sig?: string) => { if (pid < 0) return true; const e = new Error('no') as NodeJS.ErrnoException; e.code = 'ESRCH'; throw e; }) as any);
+    vi.spyOn(process, 'kill').mockImplementation(((pid: number, _sig?: string) => { if (pid < 0) {return true;} const e = new Error('no') as NodeJS.ErrnoException; e.code = 'ESRCH'; throw e; }) as any);
     await expect(terminateChild(c, spawnFn, true)).resolves.toBe(true);
   });
   it('taskkill error event resolves false', async () => {
@@ -71,7 +71,7 @@ describe('terminateChild windows bound-creation-date probe', () => {
   });
   it('probe code 2 and ESRCH resolves true', async () => {
     const c = fakeChild(); const probe = killerEmitter(2);
-    vi.spyOn(process, 'kill').mockImplementation(((pid: number) => { if (pid < 0) return true; const e = new Error('no') as NodeJS.ErrnoException; e.code = 'ESRCH'; throw e; }) as any);
+    vi.spyOn(process, 'kill').mockImplementation(((pid: number) => { if (pid < 0) {return true;} const e = new Error('no') as NodeJS.ErrnoException; e.code = 'ESRCH'; throw e; }) as any);
     await expect(terminateChild(c, vi.fn(() => probe) as never, true, '2026-01-01T00:00:00.000Z')).resolves.toBe(true);
   });
   it('probe error resolves false', async () => {
