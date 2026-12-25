@@ -128,18 +128,23 @@ export function reconcileF6AppliedAggregates(app: AppDatabase): number {
  *  from applyAggregateViaF6 so the plan-then-apply TOCTOU window is
  *  explicit and testable. */
 export function applyPlannedAggregate(app: AppDatabase, aggregateId: string, operationId: string, options: F6BridgeOptions & { backend: ApplyBackend }): string {
+  // Only an intent proven to belong to THIS aggregate may be
+  // compensated; a foreign operation must never be deleted.
+  let boundToAggregate = false;
   const refuse = (message: string): never => {
     // Compensate the just-planned intent so a post-plan refusal does
     // not strand the aggregate on the UNIQUE (run_id, proposal_digest)
     // constraint and block retries. Only pre-mutation intents are
     // removed; paths of an already-started operation are left alone.
-    try {
-      const row = app.prepare('SELECT status FROM operations WHERE id = ?').get(operationId) as { status?: string } | undefined;
-      if (row?.status === 'intent') {
-        app.prepare('DELETE FROM operation_paths WHERE operation_id = ?').run(operationId);
-        app.prepare("DELETE FROM operations WHERE id = ? AND status = 'intent'").run(operationId);
-      }
-    } catch { /* compensation is best-effort; the refusal still stands */ }
+    if (boundToAggregate) {
+      try {
+        const row = app.prepare('SELECT status FROM operations WHERE id = ?').get(operationId) as { status?: string } | undefined;
+        if (row?.status === 'intent') {
+          app.prepare('DELETE FROM operation_paths WHERE operation_id = ?').run(operationId);
+          app.prepare("DELETE FROM operations WHERE id = ? AND status = 'intent'").run(operationId);
+        }
+      } catch { /* compensation is best-effort; the refusal still stands */ }
+    }
     throw new Error(message);
   };
   // Bind the operation to this aggregate before trusting it: digest,
@@ -152,6 +157,7 @@ export function applyPlannedAggregate(app: AppDatabase, aggregateId: string, ope
   if (preflightAggregate !== aggregateId || boundOp!.proposal_digest !== getAggregate(app, aggregateId).digest || boundOp!.decision_id !== getAggregate(app, aggregateId).decisionId || boundOp!.project_id !== options.projectId) {
     refuse(`operation ${operationId} is not bound to aggregate ${aggregateId}`);
   }
+  boundToAggregate = true;
   // Revalidate authority immediately before mutation: a revocation or
   // evidence change between plan and apply must refuse, not write.
   const current = getAggregate(app, aggregateId);

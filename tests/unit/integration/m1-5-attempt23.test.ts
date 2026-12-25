@@ -80,16 +80,26 @@ describe('attempt-23: plan-then-apply split', () => {
     db.close();
   });
 
+  it('does not delete a foreign planned operation on binding refusal', () => {
+    const { sandbox, db, projectId, runId } = setup();
+    const agg = buildAccepted(db, projectId, runId, { 'a.txt': 'ALPHA\nbeta\ngamma\n' }, { 'a.txt': 'alpha\nbeta\ngamma\n' });
+    const opId = createAggregateF6Plan(db, agg.id, { runId, projectId, contentOptions: { privateDataDir: join(sandbox, 'private') } });
+    expect(() => applyPlannedAggregate(db, 'some-other-aggregate', opId, { runId, projectId, backend: new FsBackend(), contentOptions: { privateDataDir: join(sandbox, 'private') } })).toThrow(/not bound to aggregate/);
+    const row = db.statement('SELECT status FROM operations WHERE id = ?').get(opId) as any;
+    expect(row.status).toBe('intent');
+    db.close();
+  });
+
   it('refuses a foreign operationId and allows retry after a post-plan refusal', () => {
     const { sandbox, workspaceRoot, db, projectId, runId } = setup();
     const agg = buildAccepted(db, projectId, runId, { 'a.txt': 'ALPHA\nbeta\ngamma\n' }, { 'a.txt': 'alpha\nbeta\ngamma\n' });
     const opId = createAggregateF6Plan(db, agg.id, { runId, projectId, contentOptions: { privateDataDir: join(sandbox, 'private') } });
     expect(() => applyPlannedAggregate(db, 'some-other-aggregate', opId, { runId, projectId, backend: new FsBackend(), contentOptions: { privateDataDir: join(sandbox, 'private') } })).toThrow(/not bound to aggregate/);
-    const replanned = createAggregateF6Plan(db, agg.id, { runId, projectId, contentOptions: { privateDataDir: join(sandbox, 'private') } });
     writeFileSync(join(workspaceRoot, 'a.txt'), 'changed\n');
-    expect(() => applyPlannedAggregate(db, agg.id, replanned, { runId, projectId, backend: new FsBackend(), contentOptions: { privateDataDir: join(sandbox, 'private') } })).toThrow(/changed since planning/);
+    expect(() => applyPlannedAggregate(db, agg.id, opId, { runId, projectId, backend: new FsBackend(), contentOptions: { privateDataDir: join(sandbox, 'private') } })).toThrow(/changed since planning/);
     writeFileSync(join(workspaceRoot, 'a.txt'), 'alpha\nbeta\ngamma\n');
-    const retryId = applyAggregateViaF6(db, agg.id, { runId, projectId, backend: new FsBackend(), contentOptions: { privateDataDir: join(sandbox, 'private') } });
+    const replanned = createAggregateF6Plan(db, agg.id, { runId, projectId, contentOptions: { privateDataDir: join(sandbox, 'private') } });
+    const retryId = applyPlannedAggregate(db, agg.id, replanned, { runId, projectId, backend: new FsBackend(), contentOptions: { privateDataDir: join(sandbox, 'private') } });
     expect(retryId).toBeTruthy();
     expect(getAggregate(db, agg.id).status).toBe('applied');
     db.close();
