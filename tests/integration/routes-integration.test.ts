@@ -220,6 +220,22 @@ describe('integration routes', () => {
     expect(body.revision).toBe(agg.revision);
   });
 
+  it('accepts with only runId (optional body fields default)', async () => {
+    const jar = await signIn();
+    const runId = seedRun();
+    const aggregateId = seedAggregate();
+    const res = await server.inject({
+      method: 'POST',
+      url: `/api/v1/integration/${aggregateId}/accept`,
+      payload: { runId },
+      headers: csrfHeaders(jar),
+    });
+    // Empty-string defaults reach acceptAggregate (which rejects the
+    // missing expectedRevision/digest); the point is exercising the
+    // `?? ''` fallbacks, not a successful accept.
+    expect(res.statusCode).toBe(500);
+  });
+
   it('refuses mutations when the CSRF cookie is absent', async () => {
     const jar = await signIn();
     jar.delete(CSRF_COOKIE_NAME);

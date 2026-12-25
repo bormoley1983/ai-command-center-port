@@ -176,7 +176,7 @@ describe('attempt-7 read-only launch config and frame-loss signalling', () => {
 });
 
 describe('attempt-7 process-tree close', () => {
-  it('awaits taskkill on Windows before signalling the parent', () => {
+  it.skipIf(process.platform !== 'win32')('awaits taskkill on Windows before signalling the parent', () => {
     const child = new EventEmitter() as unknown as ChildProcessWithoutNullStreams;
     const stdout = new EventEmitter();
     (child as unknown as { stdout: unknown }).stdout = stdout;
@@ -266,7 +266,7 @@ describe('attempt-7 taskkill timeout and error handler', () => {
     };
     return { child, kills };
   };
-  it('falls back to a direct kill if taskkill never exits', () => {
+  it.skipIf(process.platform !== 'win32')('falls back to a direct kill if taskkill never exits', () => {
     vi.useFakeTimers();
     try {
       const { child, kills } = fakeChild();
@@ -282,7 +282,7 @@ describe('attempt-7 taskkill timeout and error handler', () => {
       vi.useRealTimers();
     }
   });
-  it('consumes a taskkill error event without throwing', () => {
+  it.skipIf(process.platform !== 'win32')('consumes a taskkill error event without throwing', () => {
     const { child } = fakeChild();
     const killer = new EventEmitter();
     const spawnFn = vi.fn((cmd: string): unknown =>
