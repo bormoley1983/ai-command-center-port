@@ -328,8 +328,8 @@ export function normalizeSummary(summary, rootDir) {
  * reports windows-apply-backend.ts >=90% (see docs/dev/m1-5-coverage-evidence.md).
  */
 const PLATFORM_GATED = new Map([
-  ['src/server/workspace/identity-probe.ts', ['linux', 'darwin', 'freebsd', 'openbsd', 'netbsd', 'sunos']],
-  ['src/server/workspace/posix-apply-backend.ts', ['linux', 'darwin', 'freebsd', 'openbsd', 'netbsd', 'sunos']],
+  ['src/server/workspace/identity-probe.ts', ['linux']],
+  ['src/server/workspace/posix-apply-backend.ts', ['linux']],
 ]);
 
 export function checkSummary(summary, thresholds = DEFAULT_THRESHOLDS, inventory, platform = process.platform) {

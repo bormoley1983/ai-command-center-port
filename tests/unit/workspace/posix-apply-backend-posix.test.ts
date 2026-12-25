@@ -20,7 +20,9 @@ const identityOf = (p: string) => {
 const root = () => mkdtempSync(join(tmpdir(), 'posix-apply-posix-'));
 const backend = () => new PosixApplyBackend();
 
-describe.skipIf(process.platform === 'win32')('PosixApplyBackend POSIX error paths (real files)', () => {
+// Real-file POSIX backend tests need libc.so.6 + renameat2 (Linux only);
+// macOS is not an advertised platform for the identity-bound backend.
+describe.skipIf(process.platform !== 'linux')('PosixApplyBackend POSIX error paths (real files)', () => {
   it('refuses an absent root directory', () => {
     expect(() => backend().writeFile({ rootDir: join(tmpdir(), 'posix-apply-no-such-root'), relPath: 'a.txt', content: Buffer.from('x'), mode: 0o644, expectedIdentity: null, hooks: {} })).toThrow(/openat root directory failed/);
   });

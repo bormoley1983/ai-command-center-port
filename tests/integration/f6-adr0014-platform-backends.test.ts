@@ -25,7 +25,12 @@ const identityOf = (p: string) => {
 };
 const backend = () => (process.platform === 'win32' ? new WindowsApplyBackend() : new PosixApplyBackend());
 
-describe('ADR 0014 platform identity-bound backends', () => {
+// Linux-only POSIX backend: PosixApplyBackend loads libc.so.6 and uses
+// renameat2, which are Linux-specific. macOS is not an advertised
+// platform for the identity-bound backend; probePlatformApplyBackend
+// fails closed there and production getApplyBackend() returns null.
+// This suite therefore runs only on the two proven platforms.
+describe.skipIf(process.platform !== 'win32' && process.platform !== 'linux')('ADR 0014 platform identity-bound backends', () => {
   it('workspace-scoped probe reports the platform primitive', () => {
     const dir = mkdtempSync(join(tmpdir(), 'adr0014-probe-'));
     const result = probePlatformApplyBackend(dir);

@@ -14,7 +14,9 @@ import { probeIdentityBoundPrimitive, probePlatformApplyBackend } from '../../..
 
 const digestOf = (p: string) => createHash('sha256').update(readFileSync(p)).digest('hex');
 
-describe.skipIf(process.platform === 'win32')('identity-probe POSIX (real files)', () => {
+// Real-syscall POSIX probes need libc.so.6 (Linux); macOS is not an
+// advertised platform for the identity-bound backend.
+describe.skipIf(process.platform !== 'linux')('identity-probe POSIX (real files)', () => {
   it('probes a real directory: openat+fstat identity matches lstat', () => {
     const dir = mkdtempSync(join(tmpdir(), 'identity-probe-posix-'));
     const result = probePlatformApplyBackend(dir);
