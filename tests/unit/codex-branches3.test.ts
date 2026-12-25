@@ -24,7 +24,7 @@ describe('verifyNodeReplIdentity branch gaps 3', () => {
   });
   it('rejects wrong basename, relative, missing, and non-canonicalizable commands', () => {
     expect(verifyNodeReplIdentity({ command: '/x/other' }, '/x/codex')).toMatch(/not the bundled/);
-    expect(verifyNodeReplIdentity({ command: 'node_repl.exe' }, '/x/codex')).toMatch(/not an absolute path/);
+    expect(verifyNodeReplIdentity({ command: process.platform === 'win32' ? 'node_repl.exe' : 'node_repl' }, '/x/codex')).toMatch(/not an absolute path/);
     expect(verifyNodeReplIdentity({ command: join(tmpdir(), process.platform === 'win32' ? 'definitely-missing-node_repl.exe' : 'definitely-missing-node_repl') }, '/x/codex')).toMatch(/does not resolve to a real file/);
     // Real file, but trusted binary's parent does not exist: realpathSync(trusted/..) throws.
     const dir = mkdtempSync(join(tmpdir(), 'repl2-'));
