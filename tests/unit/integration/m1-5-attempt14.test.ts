@@ -1,0 +1,151 @@
+import { describe, it, expect } from 'vitest';
+import { openDatabase } from '../../../src/server/db/database.js';
+import { runMigrations } from '../../../src/server/db/migrations.js';
+import { allMigrations } from '../../../src/server/db/migrations-baseline.js';
+import { registerCandidate, integrateCandidates, freezeAggregate, recordVerification, recordReview, acceptAggregate, applyAggregate, reconcileInterruptedApplies, recoverAtStartup, acquireOwnershipLease, releaseOwnershipLease, approveTeamPlan, revokeTeamPlan, hash } from '../../../src/server/integration/index.js';
+
+const base: Record<string, string> = { 'a.txt': 'alpha\nbeta\ngamma\n', 'b.txt': 'one\ntwo\n' };
+function freshDb(): any { const db: any = openDatabase({ path: ':memory:' }); runMigrations(db, allMigrations); return db; }
+function frozenAgg(db: any) {
+  registerCandidate(db, { id: 'cand-a', teamId: 7, childId: 'child-a', planRevision: 1, baseCheckpoint: 'p', files: { 'a.txt': 'ALPHA\nbeta\ngamma\n' }, checks: [] });
+  const integ = integrateCandidates(db, { sessionId: 's', teamId: 7, base, current: { ...base }, parentRevision: 'p' });
+  return freezeAggregate(db, { sessionId: 's', checkpointRevision: integ.revision, base });
+}
+function evidence(db: any, agg: any, suffix = '') {
+  recordVerification(db, agg.id, { digest: agg.digest, intentKey: `iv${suffix}`, verifiedBy: 'worker-1', executionId: `exec-1${suffix}`, checks: [{ kind: 'combined', status: 'passed' }] });
+  recordReview(db, agg.id, { digest: agg.digest, intentKey: `ir${suffix}`, reviewer: 'rev-1', outcome: 'approved', findings: [], readOnly: true, reviewId: `rev-1${suffix}` });
+}
+
+describe('attempt-14: ownership lease (finding 1)', () => {
+  it('abandonAll is refused while a fresh lease is held by another owner', () => {
+    const db = freshDb(); acquireOwnershipLease(db, 'server:111', ':memory:', 111);
+    const fs: any = { read: (p: string) => base[p] ?? null, canonicalRoot: () => 'C:\\proj' };
+    expect(() => recoverAtStartup(db, fs, { abandonAll: true })).toThrow(/ownership lease/);
+    releaseOwnershipLease(db, 'server:111');
+    expect(recoverAtStartup(db, fs, { abandonAll: true })).toEqual([]);
+    db.close();
+  });
+
+  it('a second owner cannot take a fresh lease', () => {
+    const db = freshDb(); acquireOwnershipLease(db, 'server:111', ':memory:', 111);
+    expect(() => acquireOwnershipLease(db, 'server:222', ':memory:', 222)).toThrow(/held by server:111/);
+    db.close();
+  });
+});
+
+describe('attempt-14: fail-closed canonical root (finding 2)', () => {
+  it('an fs whose canonicalRoot throws never reconciles', () => {
+    const db = freshDb(); const agg = frozenAgg(db); evidence(db, agg);
+    acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc-fc' });
+    db.statement(`INSERT INTO integration_apply_operations (key, aggregate_id, session_id, expected_revision, expected_digest, state, workspace_root, created_at) VALUES ('fc1', ?, 's', ?, ?, 'in-progress', 'C:\\\\proj', '2026-01-01')`).run(agg.id, agg.revision, agg.digest);
+    const fs: any = { read: (p: string) => base[p] ?? null, canonicalRoot: () => { throw new Error('no root'); } };
+    expect(reconcileInterruptedApplies(db, fs, { abandonedKeys: ['fc1'] })).toEqual([]);
+    expect(db.statement("SELECT state FROM integration_apply_operations WHERE key = 'fc1'").get()?.state).toBe('in-progress');
+    db.close();
+  });
+});
+
+describe('attempt-14: reclaiming stays visible (finding 3)', () => {
+  it('a reclaiming operation is reclaimed by the next scan', () => {
+    const db = freshDb(); const agg = frozenAgg(db); evidence(db, agg);
+    acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc-rc' });
+    db.statement(`INSERT INTO integration_apply_operations (key, aggregate_id, session_id, expected_revision, expected_digest, state, workspace_root, created_at) VALUES ('rc1', ?, 's', ?, ?, 'reclaiming', 'C:\\\\proj', '2026-01-01')`).run(agg.id, agg.revision, agg.digest);
+    const fs: any = { read: (p: string) => base[p] ?? null, canonicalRoot: () => 'C:\\proj' };
+    expect(reconcileInterruptedApplies(db, fs)).toEqual(['rc1']);
+    expect(db.statement("SELECT state FROM integration_apply_operations WHERE key = 'rc1'").get()?.state).toBe('rolled-back');
+    db.close();
+  });
+});
+
+describe('attempt-14: override hash enforced on replay (finding 7)', () => {
+  it('reusing an acceptance key with an override without the override throws', () => {
+    const db = freshDb(); const agg = frozenAgg(db);
+    recordVerification(db, agg.id, { digest: agg.digest, intentKey: 'iv7', verifiedBy: 'worker-1', executionId: 'exec-7', checks: [{ kind: 'combined', status: 'failed' }] });
+    recordReview(db, agg.id, { digest: agg.digest, intentKey: 'ir7', reviewer: 'rev-1', outcome: 'approved', findings: [], readOnly: true, reviewId: 'rev-1' });
+    const failedHash = hash({ kind: 'combined', status: 'failed', detail: null, execution_id: 'exec-7' }).slice(0, 16);
+    const accepted = acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc-ov7', override: { by: 'user-1', reason: 'r', acknowledged: [`combined:failed:${failedHash}`] } });
+    expect(accepted.status).toBe('accepted');
+    // Replay without the override decision must not silently return.
+    expect(() => acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc-ov7' })).toThrow(/different override decision/);
+    db.close();
+  });
+});
+
+describe('attempt-14: plan approval (finding 8)', () => {
+  it('revocation after freeze blocks acceptance even though freeze materialized the approval', () => {
+    const db = freshDb(); const agg = frozenAgg(db);
+    revokeTeamPlan(db, { teamId: 7, planRevision: 1 });
+    evidence(db, agg);
+    expect(() => acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc-revoked' })).toThrow(/revoked/);
+    db.close();
+  });
+
+  it('re-approval after revocation bumps the approval generation', () => {
+    const db = freshDb(); frozenAgg(db);
+    revokeTeamPlan(db, { teamId: 7, planRevision: 1 });
+    approveTeamPlan(db, { teamId: 7, planRevision: 1, approvedBy: 'user-2' });
+    expect(db.statement('SELECT generation, state FROM integration_plan_approvals WHERE team_id = 7 AND plan_revision = 1').get()).toEqual({ generation: 2, state: 'active' });
+    db.close();
+  });
+});
+
+describe('attempt-14: durable evidence receipts (finding 6)', () => {
+  it('receipt payload hashes are verified and persisted', () => {
+    const db = freshDb(); const agg = frozenAgg(db);
+    const checks = [{ kind: 'combined', status: 'passed' }];
+    const good = hash({ executionId: 'exec-r', verifiedBy: 'worker-1', checks, digest: agg.digest });
+    expect(() => recordVerification(db, agg.id, { digest: agg.digest, intentKey: 'iv-r', verifiedBy: 'worker-1', executionId: 'exec-r', checks, receipt: { dispatchId: 'd-1', payloadHash: 'wrong' } })).toThrow(/payload hash/);
+    recordVerification(db, agg.id, { digest: agg.digest, intentKey: 'iv-r', verifiedBy: 'worker-1', executionId: 'exec-r', checks, receipt: { dispatchId: 'd-1', payloadHash: good } });
+    expect(db.statement("SELECT dispatch_id FROM integration_evidence_receipts WHERE namespace = 'verification'").get()?.dispatch_id).toBe('d-1');
+    db.close();
+  });
+
+  it('once receipts exist, acceptance requires receipts for the current epoch', () => {
+    const db = freshDb(); const agg = frozenAgg(db);
+    recordVerification(db, agg.id, { digest: agg.digest, intentKey: 'iv-rcpt', verifiedBy: 'worker-1', executionId: 'exec-rcpt', checks: [{ kind: 'combined', status: 'passed' }], receipt: { payloadHash: hash({ executionId: 'exec-rcpt', verifiedBy: 'worker-1', checks: [{ kind: 'combined', status: 'passed' }], digest: agg.digest }) } });
+    recordReview(db, agg.id, { digest: agg.digest, intentKey: 'ir-rcpt', reviewer: 'rev-1', outcome: 'approved', findings: [], readOnly: true, reviewId: 'rev-1' });
+    expect(() => acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc-rcpt' })).toThrow(/durable receipt/);
+    db.close();
+  });
+});
+
+describe('attempt-14: review receipts and stale leases', () => {
+  it('a bad review receipt hash throws and a good one persists', () => {
+    const db = freshDb(); const agg = frozenAgg(db); evidence(db, agg, '-pre');
+    expect(() => recordReview(db, agg.id, { digest: agg.digest, intentKey: 'ir-bad', reviewer: 'rev-2', outcome: 'approved', findings: [], readOnly: true, reviewId: 'rev-2', receipt: { payloadHash: 'wrong' } })).toThrow(/payload hash/);
+    const good = hash({ reviewId: 'rev-2', reviewer: 'rev-2', outcome: 'approved', findings: [], digest: agg.digest });
+    recordReview(db, agg.id, { digest: agg.digest, intentKey: 'ir-good', reviewer: 'rev-2', outcome: 'approved', findings: [], readOnly: true, reviewId: 'rev-2', receipt: { dispatchId: 'd-9', payloadHash: good } });
+    expect(db.statement("SELECT review_id FROM integration_evidence_receipts WHERE namespace = 'review' AND key = 'ir-good'").get()?.review_id).toBe('rev-2');
+    db.close();
+  });
+
+  it('abandonAll passes when the only fresh lease is the caller\'s own', () => {
+    const db = freshDb(); acquireOwnershipLease(db, 'server:111', ':memory:', 111);
+    const fs: any = { read: (p: string) => base[p] ?? null, canonicalRoot: () => 'C:\\proj' };
+    expect(recoverAtStartup(db, fs, { abandonAll: true, leaseOwnerId: 'server:111' })).toEqual([]);
+    db.close();
+  });
+
+  it('a stale lease may be taken over', () => {
+    const db = freshDb(); acquireOwnershipLease(db, 'server:111', ':memory:', 111);
+    db.statement("UPDATE integration_ownership_leases SET heartbeat_at = datetime('now', '-120 seconds') WHERE owner_id = 'server:111'").run();
+    acquireOwnershipLease(db, 'server:222', ':memory:', 222);
+    expect(db.statement('SELECT owner_id FROM integration_ownership_leases WHERE released_at IS NULL').get()?.owner_id).toBe('server:222');
+    db.close();
+  });
+});
+
+describe('attempt-14: scoped phase-2 settlement (finding 4)', () => {
+  it('a failed apply settles only its own generation journal rows', () => {
+    const db = freshDb(); const agg = frozenAgg(db); evidence(db, agg);
+    acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc-scoped' });
+    // Plant a prior-generation pending row for the same aggregate.
+    db.statement(`INSERT INTO integration_apply_journal (aggregate_id, rel_path, phase, preimage_json, postimage_json, state, op_key, attempt_no, generation, created_at) VALUES (?, 'a.txt', 'intent', ?, ?, 'blocked', 'old-key', 1, 99, '2026-01-01')`).run(agg.id, JSON.stringify(base['a.txt']), JSON.stringify(agg.postimages['a.txt']));
+    const files = new Map(Object.entries(base));
+    const fs: any = { read: (p: string) => files.get(p) ?? null, write: () => { throw new Error('disk full'); }, remove: () => {}, canonicalRoot: () => 'C:\\proj' };
+    expect(() => applyAggregate(db, agg.id, { fs, idempotencyKey: 'apply-scoped', expectedRevision: agg.revision, workspaceRoot: 'C:\\proj', acquireHold: () => () => {} })).toThrow(/disk full/);
+    expect(db.statement("SELECT state FROM integration_apply_journal WHERE op_key = 'old-key'").get()?.state).toBe('blocked');
+    expect(db.statement("SELECT state FROM integration_apply_journal WHERE op_key = 'apply-scoped'").get()?.state).toBe('rolled_back');
+    db.close();
+  });
+});

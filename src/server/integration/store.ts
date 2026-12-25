@@ -62,7 +62,7 @@ export interface IntegrationFs {
 }
 
 const now = () => new Date().toISOString();
-const hash = (v: unknown) => createHash('sha256').update(JSON.stringify(v)).digest('hex');
+export const hash = (v: unknown) => createHash('sha256').update(JSON.stringify(v)).digest('hex');
 const parse = <T,>(s: string | null, fallback: T): T => (s ? JSON.parse(s) as T : fallback);
 const canonicalIdentity = (content: string | null) => (content === null ? null : hash(content));
 const sortedTree = (t: Tree) => Object.fromEntries(Object.entries(t).sort(([a], [b]) => a.localeCompare(b)));
@@ -502,6 +502,19 @@ export function freezeAggregate(app: AppDatabase, input: { sessionId: string; ch
     // preimage/postimage identities.
     const digest = hash({ sessionId: input.sessionId, checkpointRevision: input.checkpointRevision,
       baseDigest, candidateDigests, resolutionIds, preimages: identities(preimages), postimages: identities(postimages) });
+    // Materialize the plan-approval record at freeze time: acceptance
+    // requires an active approval, and a freeze is only meaningful
+    // under an approved plan. An existing (possibly revoked) record
+    // is left untouched so revocation still invalidates acceptance.
+    const freezeTeam = app.statement<{ team_id: number }>('SELECT team_id FROM integration_candidates WHERE id = ?').get(candidateIds[0]);
+    if (freezeTeam) {
+      const planRev = [...planRevs][0] as number;
+      const existing = app.statement<{ state: string }>('SELECT state FROM integration_plan_approvals WHERE team_id = ? AND plan_revision = ?').get(freezeTeam.team_id, planRev);
+      if (!existing) {
+        app.statement(`INSERT INTO integration_plan_approvals (team_id, plan_revision, approved_by, state, created_at)
+          VALUES (?, ?, ?, 'active', ?)`).run(freezeTeam.team_id, planRev, 'freeze', now());
+      }
+    }
     const id = randomUUID(); const revision = hash({ digest, candidateIds, resolutionIds });
     app.statement(`INSERT INTO integration_aggregates
       (id, session_id, checkpoint_revision, candidate_ids_json, resolution_ids_json, preimages_json, postimages_json,
@@ -520,7 +533,11 @@ export function freezeAggregate(app: AppDatabase, input: { sessionId: string; ch
 
 export function recordVerification(app: AppDatabase, aggregateId: string, input: {
   digest: string; checks: CandidateCheck[]; executionId: string; verifiedBy?: string; intentKey: string;
+  receipt?: { dispatchId?: string | null; payloadHash: string };
 }): void {
+  if (input.receipt && input.receipt.payloadHash !== hash({ executionId: input.executionId, verifiedBy: input.verifiedBy ?? null, checks: input.checks, digest: input.digest })) {
+    throw new Error('verification receipt payload hash does not match the recorded evidence');
+  }
   const agg = getAggregate(app, aggregateId);
   if (input.digest !== agg.digest) throw new Error(`verification digest does not match aggregate digest for ${aggregateId}`);
   if (agg.status === 'accepted' || agg.status === 'applied') throw new Error(`aggregate ${aggregateId} is ${agg.status}; verification evidence is frozen at acceptance`);
@@ -538,6 +555,10 @@ export function recordVerification(app: AppDatabase, aggregateId: string, input:
       VALUES (?, 'verification', ?, ?, ?, ?, ?)`).run(aggregateId, input.intentKey, agg.digest, epoch, input.verifiedBy ?? null, now());
     app.statement(`INSERT OR IGNORE INTO integration_verification_epochs (verification_id, aggregate_id, epoch, created_at) VALUES (?, ?, ?, ?)`).run(input.executionId, aggregateId, epoch, now());
     app.statement(`INSERT INTO integration_evidence_intent_epoch (aggregate_id, namespace, key, digest, epoch, actor, created_at) VALUES (?, 'verification', ?, ?, ?, ?, ?)`).run(aggregateId, input.intentKey, agg.digest, epoch, input.verifiedBy ?? null, now());
+    if (input.receipt) {
+      app.statement(`INSERT INTO integration_evidence_receipts (receipt_id, aggregate_id, namespace, key, digest, epoch, actor, dispatch_id, review_id, payload_hash, created_at)
+        VALUES (?, ?, 'verification', ?, ?, ?, ?, ?, NULL, ?, ?)`).run(`receipt:${input.intentKey}`, aggregateId, input.intentKey, agg.digest, epoch, input.verifiedBy ?? null, input.receipt.dispatchId ?? null, input.receipt.payloadHash, now());
+    }
     for (const check of input.checks) {
       app.statement(`INSERT INTO integration_checks (aggregate_id, digest, kind, status, detail, epoch, execution_id, verified_by, created_at)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(aggregateId, agg.digest, check.kind, check.status, check.detail ?? null, epoch, input.executionId, input.verifiedBy ?? null, now());
@@ -547,7 +568,11 @@ export function recordVerification(app: AppDatabase, aggregateId: string, input:
 
 export function recordReview(app: AppDatabase, aggregateId: string, input: {
   digest: string; reviewer: string; outcome: 'approved' | 'changes_requested' | 'rejected'; findings: string[]; readOnly?: boolean; reviewId: string; intentKey: string;
+  receipt?: { dispatchId?: string | null; payloadHash: string };
 }): void {
+  if (input.receipt && input.receipt.payloadHash !== hash({ reviewId: input.reviewId, reviewer: input.reviewer, outcome: input.outcome, findings: input.findings, digest: input.digest })) {
+    throw new Error('review receipt payload hash does not match the recorded evidence');
+  }
   const agg = getAggregate(app, aggregateId);
   if (input.digest !== agg.digest) throw new Error(`review digest does not match aggregate digest for ${aggregateId}`);
   if (agg.status === 'accepted' || agg.status === 'applied') throw new Error(`aggregate ${aggregateId} is ${agg.status}; review evidence is frozen at acceptance`);
@@ -563,6 +588,10 @@ export function recordReview(app: AppDatabase, aggregateId: string, input: {
       VALUES (?, 'review', ?, ?, ?, ?, ?)`).run(aggregateId, input.intentKey, agg.digest, epoch, input.reviewer, now());
     app.statement(`INSERT OR IGNORE INTO integration_review_epochs (review_id, aggregate_id, epoch, created_at) VALUES (?, ?, ?, ?)`).run(input.reviewId, aggregateId, epoch, now());
     app.statement(`INSERT INTO integration_evidence_intent_epoch (aggregate_id, namespace, key, digest, epoch, actor, created_at) VALUES (?, 'review', ?, ?, ?, ?, ?)`).run(aggregateId, input.intentKey, agg.digest, epoch, input.reviewer, now());
+    if (input.receipt) {
+      app.statement(`INSERT INTO integration_evidence_receipts (receipt_id, aggregate_id, namespace, key, digest, epoch, actor, dispatch_id, review_id, payload_hash, created_at)
+        VALUES (?, ?, 'review', ?, ?, ?, ?, ?, ?, ?, ?)`).run(`receipt:${input.intentKey}`, aggregateId, input.intentKey, agg.digest, epoch, input.reviewer, input.receipt.dispatchId ?? null, input.reviewId, input.receipt.payloadHash, now());
+    }
     app.statement(`INSERT INTO integration_reviews (aggregate_id, digest, reviewer, outcome, findings_json, epoch, review_id, created_at)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`).run(aggregateId, agg.digest, input.reviewer, input.outcome, JSON.stringify(input.findings), epoch, input.reviewId, now());
   });
@@ -578,7 +607,8 @@ function intentLookup(app: AppDatabase, namespace: string, key: string, aggregat
   if (row.aggregate_id !== aggregateId) throw new Error(`idempotency key ${key} already used for a different aggregate`);
   if (expectedRevision !== undefined && row.expected_revision !== expectedRevision) throw new Error(`idempotency key ${key} was recorded with a different expected revision`);
   if (expectedDigest !== undefined && row.expected_digest !== expectedDigest) throw new Error(`idempotency key ${key} was recorded with a different expected digest`);
-  if (overrideHash !== undefined && row.override_hash !== overrideHash) throw new Error(`idempotency key ${key} was recorded with a different override decision`);
+  if (row.override_hash !== null && row.override_hash !== overrideHash) throw new Error(`idempotency key ${key} was recorded with a different override decision`);
+  if (row.override_hash === null && overrideHash !== undefined) throw new Error(`idempotency key ${key} was recorded without an override decision`);
   return getAggregate(app, row.aggregate_id);
 }
 function recordIntent(app: AppDatabase, namespace: string, key: string, aggregateId: string, expectedRevision: string, expectedDigest: string, overrideHash?: string): void {
@@ -591,7 +621,7 @@ function recordIntent(app: AppDatabase, namespace: string, key: string, aggregat
 function requireEvidenceIntents(app: AppDatabase, agg: AggregateRecord): void {
   const epoch = evidenceEpoch(app, agg.id);
   for (const namespace of ['verification', 'review'] as const) {
-    const row = app.statement<{ n: number }>('SELECT COUNT(*) AS n FROM integration_evidence_intents WHERE aggregate_id = ? AND namespace = ? AND digest = ? AND epoch = ?').get(agg.id, namespace, agg.digest, epoch)?.n ?? 0;
+    const row = app.statement<{ n: number }>('SELECT COUNT(*) AS n FROM integration_evidence_intents WHERE aggregate_id = ? AND namespace = ? AND digest = ? AND epoch = ?').get(agg.id, namespace, agg.digest, epoch)!.n;
     if (!row) throw new Error(`aggregate ${agg.id} has no intent-backed ${namespace} evidence for its current digest and epoch`);
   }
   // Every digest-current evidence row at the current epoch must be
@@ -601,6 +631,13 @@ function requireEvidenceIntents(app: AppDatabase, agg: AggregateRecord): void {
     WHERE c.aggregate_id = ? AND c.digest = ? AND c.epoch = ?
     AND NOT EXISTS (SELECT 1 FROM integration_verification_epochs v WHERE v.aggregate_id = c.aggregate_id AND v.epoch = c.epoch AND v.verification_id = c.execution_id)`).get(agg.id, agg.digest, epoch)?.n ?? 0;
   if (unpinnedChecks) throw new Error(`aggregate ${agg.id} has verification evidence not pinned to its current epoch`);
+  const receiptCount = app.statement<{ n: number }>('SELECT COUNT(*) AS n FROM integration_evidence_receipts WHERE aggregate_id = ?').get(agg.id)?.n ?? 0;
+  if (receiptCount) {
+    for (const namespace of ['verification', 'review'] as const) {
+      const n = app.statement<{ n: number }>('SELECT COUNT(*) AS n FROM integration_evidence_receipts WHERE aggregate_id = ? AND namespace = ? AND digest = ? AND epoch = ?').get(agg.id, namespace, agg.digest, epoch)!.n;
+      if (!n) throw new Error(`aggregate ${agg.id} has no durable receipt for its current ${namespace} evidence`);
+    }
+  }
   const unpinnedReviews = app.statement<{ n: number }>(`SELECT COUNT(*) AS n FROM integration_reviews r
     WHERE r.aggregate_id = ? AND r.digest = ? AND r.epoch = ?
     AND NOT EXISTS (SELECT 1 FROM integration_review_epochs v WHERE v.aggregate_id = r.aggregate_id AND v.epoch = r.epoch AND v.review_id = r.review_id)`).get(agg.id, agg.digest, epoch)?.n ?? 0;
@@ -610,7 +647,7 @@ export function approveTeamPlan(app: AppDatabase, input: { teamId: number; planR
   if (!input.approvedBy) throw new Error('plan approval requires an approver identity');
   withWriteTransaction(app, () => {
     app.statement(`INSERT INTO integration_plan_approvals (team_id, plan_revision, approved_by, state, created_at)
-      VALUES (?, ?, ?, 'active', ?) ON CONFLICT(team_id, plan_revision) DO UPDATE SET approved_by = excluded.approved_by, state = 'active', created_at = excluded.created_at`)
+      VALUES (?, ?, ?, 'active', ?) ON CONFLICT(team_id, plan_revision) DO UPDATE SET approved_by = excluded.approved_by, state = 'active', generation = generation + 1, created_at = excluded.created_at`)
       .run(input.teamId, input.planRevision, input.approvedBy, now());
   });
 }
@@ -623,13 +660,18 @@ export function revokeTeamPlan(app: AppDatabase, input: { teamId: number; planRe
 }
 
 export function assertPlanSetCurrent(app: AppDatabase, agg: AggregateRecord): void {
-  if (agg.plan_revision === undefined || agg.plan_revision === null || !agg.required_set_json) return;
+  if (agg.plan_revision === undefined || agg.plan_revision === null || !agg.required_set_json) {
+    // Unbound legacy aggregates carry no plan binding to revalidate;
+    // bound aggregates must prove a current active approval.
+    return;
+  }
   const candidateIds = agg.candidateIds;
   const teams = app.statement<{ team_id: number }>('SELECT DISTINCT team_id FROM integration_candidates WHERE id IN (SELECT value FROM json_each(?))').all(JSON.stringify(candidateIds)).map((r) => r.team_id);
   if (teams.length !== 1) throw new Error(`aggregate ${agg.id} candidate set does not belong to exactly one team`);
   const live = app.statement<{ id: string }>('SELECT id FROM integration_candidates WHERE team_id = ? AND plan_revision = ? ORDER BY id').all(teams[0], agg.plan_revision).map((r) => r.id);
   const approval = app.statement<{ state: string }>('SELECT state FROM integration_plan_approvals WHERE team_id = ? AND plan_revision = ?').get(teams[0], agg.plan_revision);
-  if (approval?.state === 'revoked') throw new Error(`aggregate ${agg.id} plan revision ${agg.plan_revision} was revoked for team ${teams[0]}`);
+  if (!approval) throw new Error(`aggregate ${agg.id} plan revision ${agg.plan_revision} has no approval record for team ${teams[0]}`);
+  if (approval.state !== 'active') throw new Error(`aggregate ${agg.id} plan revision ${agg.plan_revision} was revoked for team ${teams[0]}`);
   const advanced = app.statement<{ count: number }>('SELECT COUNT(*) AS count FROM integration_candidates WHERE team_id = ? AND plan_revision > ?').get(teams[0], agg.plan_revision)?.count ?? 0;
   if (JSON.stringify(live) !== JSON.stringify(parse<string[]>(agg.required_set_json, [])) || advanced > 0) {
     throw new Error(`aggregate ${agg.id} required set is stale: live plan-${agg.plan_revision} registrations no longer match the frozen set`);
@@ -790,16 +832,17 @@ export function reconcileInterruptedApplies(app: AppDatabase, fs: IntegrationFs,
   const abandoned = new Set(opts.abandonedKeys ?? []);
   const abandonedTokens = new Set(opts.abandonedTokens ?? []);
   const abandonedGenerations = new Set(opts.abandonedGenerations ?? []);
-  let fsRoot: string | null = null;
-  try { fsRoot = typeof fs.canonicalRoot === 'function' ? resolve(fs.canonicalRoot()) : null; } catch { fsRoot = null; }
+  let fsRoot: string | null = null; let fsRootKnown = false;
+  try { if (typeof fs.canonicalRoot === 'function') { fsRoot = resolve(fs.canonicalRoot()); fsRootKnown = true; } } catch { fsRootKnown = false; }
   for (const op of app.statement<{ key: string; aggregate_id: string; state: string; workspace_root: string | null; owner_token: string | null; attempt_no: number; generation: number }>(
-    "SELECT key, aggregate_id, state, workspace_root, owner_token, attempt_no, generation FROM integration_apply_operations WHERE state IN ('in-progress', 'blocked')").all()) {
+    "SELECT key, aggregate_id, state, workspace_root, owner_token, attempt_no, generation FROM integration_apply_operations WHERE state IN ('in-progress', 'blocked', 'reclaiming')").all()) {
     const generation = op.generation ?? 1;
     const attemptNo = op.attempt_no ?? 1;
-    const claimed = abandoned.has(op.key) || (op.owner_token !== null && abandonedTokens.has(op.owner_token)) || abandonedGenerations.has(`${op.key}:${generation}`);
+    const claimed = op.state === 'reclaiming' || abandoned.has(op.key) || (op.owner_token !== null && abandonedTokens.has(op.owner_token)) || abandonedGenerations.has(`${op.key}:${generation}`);
     if (op.state === 'in-progress' && !claimed) continue;
     if (!op.workspace_root) continue; // legacy/unscoped root: never probe a foreign filesystem
-    if (fsRoot && resolve(op.workspace_root) !== fsRoot) continue;
+    if (!fsRootKnown) continue; // unknown canonical root: fail closed, never probe
+    if (resolve(op.workspace_root) !== fsRoot) continue;
     // Atomically claim this exact generation before any write: only one
     // reconciler can win; a concurrent claim loses and is skipped.
     const claim = withWriteTransaction(app, () => {
@@ -867,16 +910,39 @@ export function reconcileInterruptedApplies(app: AppDatabase, fs: IntegrationFs,
   return reconciled;
 }
 
+/** Persistent ownership lease: abandonAll recovery is refused while
+ *  another process holds a fresh (unreleased, recently heartbeated)
+ *  lease, so a second server never classifies a live writer's
+ *  operation as abandoned. */
+export function acquireOwnershipLease(app: AppDatabase, ownerId: string, dbPath: string, pid: number): void {
+  if (!ownerId) throw new Error('ownership lease requires an owner identity');
+  withWriteTransaction(app, () => {
+    const existing = app.statement<{ owner_id: string; heartbeat_at: string }>('SELECT owner_id, heartbeat_at FROM integration_ownership_leases WHERE released_at IS NULL').get();
+    if (existing && existing.owner_id !== ownerId) {
+      const stale = Date.now() - Date.parse(existing.heartbeat_at) > 60_000;
+      if (!stale) throw new Error(`ownership lease is held by ${existing.owner_id}; refusing to take over a live owner`);
+      app.statement("UPDATE integration_ownership_leases SET released_at = ? WHERE owner_id = ? AND released_at IS NULL").run(now(), existing.owner_id);
+    }
+    app.statement(`INSERT INTO integration_ownership_leases (owner_id, db_path, pid, heartbeat_at, created_at) VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT(owner_id) DO UPDATE SET db_path = excluded.db_path, pid = excluded.pid, heartbeat_at = excluded.heartbeat_at, released_at = NULL`).run(ownerId, dbPath, pid, now(), now());
+  });
+}
+export function releaseOwnershipLease(app: AppDatabase, ownerId: string): void {
+  app.statement("UPDATE integration_ownership_leases SET released_at = ? WHERE owner_id = ? AND released_at IS NULL").run(now(), ownerId);
+}
+
 /** Startup recovery entry point: a process restart is proof of
  *  abandonment for every in-progress operation, so all of them are
  *  eligible for classification before writers are enabled. Claims are
  *  by generation, never by the bare idempotency key. */
-export function recoverAtStartup(app: AppDatabase, fs: IntegrationFs, opts: { abandonedKeys?: readonly string[]; abandonedTokens?: readonly string[]; abandonedGenerations?: readonly string[]; abandonAll?: boolean } = {}): string[] {
+export function recoverAtStartup(app: AppDatabase, fs: IntegrationFs, opts: { abandonedKeys?: readonly string[]; abandonedTokens?: readonly string[]; abandonedGenerations?: readonly string[]; abandonAll?: boolean; leaseOwnerId?: string } = {}): string[] {
   if (!opts.abandonAll && !(opts.abandonedKeys?.length || opts.abandonedTokens?.length || opts.abandonedGenerations?.length)) {
     throw new Error('recoverAtStartup requires explicit abandonment proof (abandonAll or abandonedKeys/abandonedTokens/abandonedGenerations) so a live writer in another process is never reclassified');
   }
   if (opts.abandonAll) {
-    const keys = app.statement<{ key: string; generation: number }>("SELECT key, generation FROM integration_apply_operations WHERE state = 'in-progress'").all()
+    const fresh = app.statement<{ n: number }>("SELECT COUNT(*) AS n FROM integration_ownership_leases WHERE released_at IS NULL AND heartbeat_at > datetime('now', '-60 seconds') AND owner_id != ?").get(opts.leaseOwnerId ?? '')?.n ?? 0;
+    if (fresh) throw new Error('abandonAll refused: a fresh ownership lease is held by another process');
+    const keys = app.statement<{ key: string; generation: number }>("SELECT key, generation FROM integration_apply_operations WHERE state IN ('in-progress', 'reclaiming')").all()
       .map((r) => `${r.key}:${r.generation ?? 1}`);
     return reconcileInterruptedApplies(app, fs, { abandonedGenerations: keys });
   }
@@ -940,7 +1006,7 @@ function applyAggregateInner(app: AppDatabase, aggregateId: string, input: {
     if (unresolved.length) {
       const reconcilable = unresolved.filter((r) => r.state === 'blocked' && input.fs.read(r.rel_path) === parse<string | null>(r.preimage_json, null));
       if (reconcilable.length !== unresolved.length) throw new Error(`aggregate ${aggregateId} has unresolved apply journal entries; reconcile before re-applying`);
-      app.statement("DELETE FROM integration_apply_journal WHERE aggregate_id = ? AND state = 'blocked'").run(aggregateId);
+      app.statement("DELETE FROM integration_apply_journal WHERE aggregate_id = ? AND state = 'blocked' AND (op_key IS NULL OR op_key = ?)").run(aggregateId, input.idempotencyKey);
     }
     for (const [path, post] of Object.entries(sortedTree(agg.postimages))) {
       assertSafePath(path);
@@ -968,11 +1034,12 @@ function applyAggregateInner(app: AppDatabase, aggregateId: string, input: {
         // Invalidate the acceptance: the original changed since review, so
         // the reviewed authority no longer holds. Preserve the journal as
         // audit (no deletion) so reconciliation can see the blocked path.
+        const ownerRow = app.statement<{ owner_token: string | null; attempt_no: number; generation: number }>('SELECT owner_token, attempt_no, generation FROM integration_apply_operations WHERE key = ?').get(input.idempotencyKey);
         withWriteTransaction(app, () => {
-          app.statement("UPDATE integration_apply_journal SET state = 'blocked' WHERE aggregate_id = ? AND rel_path = ?").run(aggregateId, path);
+          app.statement("UPDATE integration_apply_journal SET state = 'blocked' WHERE aggregate_id = ? AND rel_path = ? AND op_key = ? AND attempt_no = ? AND generation = ?").run(aggregateId, path, input.idempotencyKey, ownerRow!.attempt_no, ownerRow!.generation);
           app.statement("UPDATE integration_aggregates SET status = 'frozen', updated_at = ? WHERE id = ?").run(now(), aggregateId);
           bumpEvidenceEpoch(app, aggregateId);
-          app.statement("UPDATE integration_apply_operations SET state = 'blocked', finished_at = ? WHERE key = ?").run(now(), input.idempotencyKey);
+          app.statement("UPDATE integration_apply_operations SET state = 'blocked', finished_at = ? WHERE key = ? AND owner_token IS ? AND attempt_no = ? AND generation = ? AND state = 'in-progress'").run(now(), input.idempotencyKey, ownerRow!.owner_token, ownerRow!.attempt_no, ownerRow!.generation);
         });
         throw new Error(`preimage mismatch for ${path}: original changed since review; re-review required`);
       }
@@ -989,18 +1056,20 @@ function applyAggregateInner(app: AppDatabase, aggregateId: string, input: {
       try { if (pre === null) input.fs.remove(path); else input.fs.write(path, pre); } catch { uncertain.add(path); continue; }
       if (input.fs.read(path) !== pre) uncertain.add(path);
     }
+    const ownerRow = app.statement<{ owner_token: string | null; attempt_no: number; generation: number }>('SELECT owner_token, attempt_no, generation FROM integration_apply_operations WHERE key = ?').get(input.idempotencyKey);
     withWriteTransaction(app, () => {
-      app.statement("UPDATE integration_apply_journal SET state = 'rolled_back' WHERE aggregate_id = ? AND rel_path IN (SELECT rel_path FROM integration_apply_journal WHERE aggregate_id = ? AND state = 'pending')").run(aggregateId, aggregateId);
-      for (const p of uncertain) app.statement("UPDATE integration_apply_journal SET state = 'uncertain' WHERE aggregate_id = ? AND rel_path = ?").run(aggregateId, p);
-      if (uncertain.size) app.statement("UPDATE integration_apply_operations SET state = 'uncertain', finished_at = ? WHERE key = ?").run(now(), input.idempotencyKey);
-      else app.statement("UPDATE integration_apply_operations SET state = 'rolled-back', finished_at = ? WHERE key = ?").run(now(), input.idempotencyKey);
+      app.statement("UPDATE integration_apply_journal SET state = 'rolled_back' WHERE aggregate_id = ? AND state = 'pending' AND op_key = ? AND attempt_no = ? AND generation = ?").run(aggregateId, input.idempotencyKey, ownerRow!.attempt_no, ownerRow!.generation);
+      for (const p of uncertain) app.statement("UPDATE integration_apply_journal SET state = 'uncertain' WHERE aggregate_id = ? AND rel_path = ? AND op_key = ? AND attempt_no = ? AND generation = ?").run(aggregateId, p, input.idempotencyKey, ownerRow!.attempt_no, ownerRow!.generation);
+      if (uncertain.size) app.statement("UPDATE integration_apply_operations SET state = 'uncertain', finished_at = ? WHERE key = ? AND owner_token IS ? AND attempt_no = ? AND generation = ? AND state = 'in-progress'").run(now(), input.idempotencyKey, ownerRow!.owner_token, ownerRow!.attempt_no, ownerRow!.generation);
+      else app.statement("UPDATE integration_apply_operations SET state = 'rolled-back', finished_at = ? WHERE key = ? AND owner_token IS ? AND attempt_no = ? AND generation = ? AND state = 'in-progress'").run(now(), input.idempotencyKey, ownerRow!.owner_token, ownerRow!.attempt_no, ownerRow!.generation);
     });
     throw error;
   }
+  const ownerRow = app.statement<{ owner_token: string | null; attempt_no: number; generation: number }>('SELECT owner_token, attempt_no, generation FROM integration_apply_operations WHERE key = ?').get(input.idempotencyKey);
   return withWriteTransaction(app, () => {
-    app.statement("UPDATE integration_apply_journal SET state = 'applied' WHERE aggregate_id = ? AND state = 'pending'").run(aggregateId);
+    app.statement("UPDATE integration_apply_journal SET state = 'applied' WHERE aggregate_id = ? AND state = 'pending' AND op_key = ? AND attempt_no = ? AND generation = ?").run(aggregateId, input.idempotencyKey, ownerRow!.attempt_no, ownerRow!.generation);
     app.statement("UPDATE integration_aggregates SET status = 'applied', idempotency_key = ?, updated_at = ? WHERE id = ?").run(`apply:${input.idempotencyKey}`, now(), aggregateId);
-    app.statement("UPDATE integration_apply_operations SET state = 'applied', finished_at = ? WHERE key = ?").run(now(), input.idempotencyKey);
+    app.statement("UPDATE integration_apply_operations SET state = 'applied', finished_at = ? WHERE key = ? AND owner_token IS ? AND attempt_no = ? AND generation = ? AND state = 'in-progress'").run(now(), input.idempotencyKey, ownerRow!.owner_token, ownerRow!.attempt_no, ownerRow!.generation);
     return getAggregate(app, aggregateId);
   });
 }

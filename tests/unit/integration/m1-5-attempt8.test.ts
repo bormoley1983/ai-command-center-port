@@ -131,7 +131,9 @@ describe('attempt-8: reconciler without a canonical root probe', () => {
     const db = freshDb(); const agg = acceptedAgg(db);
     db.statement(`INSERT INTO integration_apply_operations (key, aggregate_id, session_id, expected_revision, expected_digest, state, workspace_root, created_at) VALUES ('legacy1', ?, 's', ?, ?, 'in-progress', 'C:\\proj', '2026-01-01')`).run(agg.id, agg.revision, agg.digest);
     const noRoot: any = { read: (p: string) => base[p] ?? null };
-    expect(reconcileInterruptedApplies(db, noRoot, { abandonedKeys: ['legacy1'] })).toEqual(['legacy1']);
+    // Fail closed: an fs that cannot establish its canonical root is
+    // never probed, so the operation stays in-progress.
+    expect(reconcileInterruptedApplies(db, noRoot, { abandonedKeys: ['legacy1'] })).toEqual([]);
     db.close();
   });
 });

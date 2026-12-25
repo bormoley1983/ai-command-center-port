@@ -13,7 +13,7 @@ import { openDatabase, type AppDatabase } from './db/database.js';
 import { runMigrations } from './db/migrations.js';
 import { allMigrations } from './db/migrations-baseline.js';
 import { authRoutes } from './routes/auth.js';
-import { recoverAtStartup, type IntegrationFs } from './integration/store.js';
+import { recoverAtStartup, acquireOwnershipLease, releaseOwnershipLease, type IntegrationFs } from './integration/store.js';
 import { boardRoutes } from './routes/board.js';
 import { providerRoutes } from './routes/provider.js';
 import { collectDefaultCliProbeEvidence } from './provider/cli/probe-evidence.js';
@@ -108,7 +108,7 @@ export interface CreateServerOptions {
   isProcessAlive?: (pid: number) => boolean;
 }
 
-function recoverProjectsAtStartup(db: AppDatabase): void {
+function recoverProjectsAtStartup(db: AppDatabase, leaseOwnerId?: string): void {
   const projectRoots = db.statement<{ root_path: string }>('SELECT root_path FROM projects ORDER BY id').all();
   for (const { root_path } of projectRoots) {
     const startupFs: IntegrationFs = {
@@ -121,7 +121,7 @@ function recoverProjectsAtStartup(db: AppDatabase): void {
       remove: (p) => { rmSync(resolve(root_path, p), { force: true }); },
       canonicalRoot: () => realpathSync(root_path),
     };
-    recoverAtStartup(db, startupFs, { abandonAll: true });
+    recoverAtStartup(db, startupFs, { abandonAll: true, leaseOwnerId });
   }
 }
 
@@ -195,13 +195,17 @@ export async function createServer(options: CreateServerOptions = {}): Promise<F
   if (options.db === undefined) {
     ownedDb = openDatabase({ path: options.dbPath ?? config.dbPath });
     runMigrations(ownedDb, allMigrations);
+    // Ownership lease: recovery with abandonAll is refused while a
+    // fresh lease is held by another process.
+    const leaseOwnerId = `server:${process.pid}`;
+    acquireOwnershipLease(ownedDb, leaseOwnerId, options.dbPath ?? config.dbPath, process.pid);
     // Startup recovery: a fresh process is proof of abandonment for
     // every in-progress apply operation left by a previous process.
     // (A shared/external database is not recovered here: the owner
     // process is responsible for its own startup recovery.)
     // Recovery is per registered project root; a null/legacy root
     // fails closed as uncertain instead of guessing the cwd.
-    recoverProjectsAtStartup(ownedDb);
+    recoverProjectsAtStartup(ownedDb, leaseOwnerId);
     authDb = ownedDb;
   } else {
     authDb = options.db;
@@ -218,6 +222,7 @@ export async function createServer(options: CreateServerOptions = {}): Promise<F
   server.addHook('onClose', async () => {
     await drainRetryScheduler();
     if (ownedDb !== null) {
+      releaseOwnershipLease(ownedDb, `server:${process.pid}`);
       ownedDb.close();
     }
   });

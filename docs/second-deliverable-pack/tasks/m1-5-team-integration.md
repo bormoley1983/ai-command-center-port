@@ -276,6 +276,48 @@ Developer evidence (attempt 8): 98 integration tests PASS; 246 related
 tests PASS; store.ts 99.74% lines / 90.18% branches / 100% functions;
 server tsc clean. Pinned schema inventories bumped 55 -> 56.
 
+
+## Remediation (attempt 14, reviews de9786d463184dd293639ea4f9ad76ea and edde4654028c4968a3867ca6c80f5c4c)
+
+- Ownership/lease: `integration_ownership_leases` (v61) with
+  `acquireOwnershipLease` (fresh lease of another owner blocks; a
+  stale lease may be taken over). Startup `recoverAtStartup`
+  refuses `abandonAll` while a fresh lease of another owner is
+  held, and claims operations only through generation/attempt/
+  owner-token-scoped updates.
+- Unknown-root fail-closed: the reconciler reads
+  `canonicalRoot` only when it is a function; a throwing probe
+  or a missing probe leaves the operation unclaimed, and the
+  startup adapter throws (never null) for missing files, which
+  the reconciler classifies as uncertain.
+- Reclaiming visibility: recovery selection includes both
+  `in-progress` and `reclaiming` operations, and a stale
+  reconciler cannot settle a newer attempt (claim is fenced by
+  `integration_recovery_state`).
+- Scoped phase-2 settlement: journal and operation updates in
+  `applyAggregateInner` are scoped by `op_key`, `attempt_no`,
+  `generation`, `owner_token` and state; the blocked-row cleanup
+  deletes only the current attempt's blocked rows.
+- Durable evidence receipts: `integration_evidence_receipts`
+  (v61) records dispatch/reviewer payload hashes for
+  verification and review; `recordVerification`/`recordReview`
+  reject mismatched receipt hashes, and
+  `requireEvidenceIntents` demands a durable receipt per
+  namespace when any receipt exists. Accept/apply reject
+  evidence recorded after acceptance.
+- Override binding: the original override hash is compared on
+  every accept replay, not only when a new override is supplied.
+- Plan binding: freeze materializes an active plan approval;
+  `assertPlanSetCurrent` requires an active approval and a
+  current-only, generation-bound candidate set (a plan revision
+  above the aggregate's is rejected as stale/advanced).
+- F6 routing / M0 ownership / live Windows two-worker
+  demonstration remain open, as in the prior attempts.
+
+Developer evidence (attempt 14): 194 integration tests PASS;
+271 related tests PASS; store.ts 97.49% lines / 91.99%
+branches / 100% functions; server tsc clean.
+
 ## Remediation (attempt 9, review a3b33b4d-c813-430b-9872-8e6cf3cd4dae)
 
 - Fenced recovery (v57 `owner_token`): in-progress operations are

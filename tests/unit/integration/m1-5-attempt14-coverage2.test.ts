@@ -1,0 +1,83 @@
+import { describe, it, expect } from 'vitest';
+import { openDatabase } from '../../../src/server/db/database.js';
+import { runMigrations } from '../../../src/server/db/migrations.js';
+import { allMigrations } from '../../../src/server/db/migrations-baseline.js';
+import { registerCandidate, integrateCandidates, freezeAggregate, recordVerification, recordReview, acceptAggregate, applyAggregate, reconcileInterruptedApplies, hash } from '../../../src/server/integration/index.js';
+
+const base: Record<string, string> = { 'a.txt': 'alpha\nbeta\ngamma\n', 'b.txt': 'one\ntwo\n' };
+function freshDb(): any { const db: any = openDatabase({ path: ':memory:' }); runMigrations(db, allMigrations); return db; }
+function frozenAgg(db: any, suffix = '') {
+  registerCandidate(db, { id: `cand-a${suffix}`, teamId: 7, childId: `child-a${suffix}`, planRevision: 1, baseCheckpoint: 'p', files: { 'a.txt': 'ALPHA\nbeta\ngamma\n' }, checks: [] });
+  const integ = integrateCandidates(db, { sessionId: 's', teamId: 7, base, current: { ...base }, parentRevision: 'p' });
+  return freezeAggregate(db, { sessionId: 's', checkpointRevision: integ.revision, base });
+}
+function evidence(db: any, agg: any, suffix = '') {
+  recordVerification(db, agg.id, { digest: agg.digest, intentKey: `cv${suffix}`, verifiedBy: 'w', executionId: `e${suffix}`, checks: [{ kind: 'combined', status: 'passed' }] });
+  recordReview(db, agg.id, { digest: agg.digest, intentKey: `cr${suffix}`, reviewer: 'r', outcome: 'approved', findings: [], readOnly: true, reviewId: `r${suffix}` });
+}
+
+describe('attempt-14: intentLookup mismatch branches', () => {
+  it('reusing an accept key against another aggregate, revision, or digest throws', () => {
+    const db2 = freshDb(); const agg = frozenAgg(db2); evidence(db2, agg);
+    acceptAggregate(db2, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'dup-key2' });
+    expect(() => acceptAggregate(db2, agg.id, { expectedRevision: 'other', expectedDigest: agg.digest, idempotencyKey: 'dup-key2' })).toThrow(/different expected revision/);
+    expect(() => acceptAggregate(db2, agg.id, { expectedRevision: agg.revision, expectedDigest: 'other', idempotencyKey: 'dup-key2' })).toThrow(/different expected digest/);
+    db2.close();
+  });
+});
+
+describe('attempt-14: override evidence branches', () => {
+  it('override with no current-epoch evidence throws', () => {
+    const db = freshDb(); const agg = frozenAgg(db);
+    recordVerification(db, agg.id, { digest: agg.digest, intentKey: 'oe1', checks: [{ kind: 'combined', status: 'failed' }], verifiedBy: 'w', executionId: 'e' });
+    recordReview(db, agg.id, { digest: agg.digest, intentKey: 'oe2', reviewer: 'r', outcome: 'approved', findings: [], readOnly: true, reviewId: 'r1' });
+    db.statement("DELETE FROM integration_checks WHERE aggregate_id = ?").run(agg.id);
+    db.statement("DELETE FROM integration_reviews WHERE aggregate_id = ?").run(agg.id);
+    expect(() => acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'oe-acc', override: { by: 'user-1', reason: 'r', acknowledged: ['x'] } })).toThrow(/no current-epoch evidence/);
+    db.close();
+  });
+
+  it('an override accepted then applied refuses when checks were deleted', () => {
+    const db = freshDb(); const agg = frozenAgg(db);
+    const badHash = hash({ kind: 'combined', status: 'failed', detail: null, execution_id: 'e' }).slice(0, 16);
+    recordVerification(db, agg.id, { digest: agg.digest, intentKey: 'oe3', checks: [{ kind: 'combined', status: 'failed' }], verifiedBy: 'w', executionId: 'e' });
+    recordReview(db, agg.id, { digest: agg.digest, intentKey: 'oe4', reviewer: 'r', outcome: 'approved', findings: [], readOnly: true, reviewId: 'r1' });
+    acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'oe-acc2', override: { by: 'user-1', reason: 'r', acknowledged: [`combined:failed:${badHash}`] } });
+    db.statement("DELETE FROM integration_checks WHERE aggregate_id = ?").run(agg.id);
+    const fs: any = { read: (p: string) => base[p] ?? null, write: () => {}, remove: () => {}, canonicalRoot: () => 'C:\\proj' };
+    expect(() => applyAggregate(db, agg.id, { fs, idempotencyKey: 'oe-apply', expectedRevision: agg.revision, workspaceRoot: 'C:\\proj', acquireHold: () => () => {} })).toThrow(/override has no current-epoch evidence/);
+    db.close();
+  });
+});
+
+describe('attempt-14: reconciler skip branches', () => {
+  function plant(db: any, key: string, root: string | null, state = 'in-progress') {
+    const agg = frozenAgg(db, '-' + key);
+    db.statement(`INSERT INTO integration_apply_operations (key, aggregate_id, session_id, expected_revision, expected_digest, state, workspace_root, created_at) VALUES (?, ?, 's', ?, ?, ?, ?, '2026-01-01')`).run(key, agg.id, agg.revision, agg.digest, state, root);
+    return agg;
+  }
+  it('unclaimed in-progress operations are left alone', () => {
+    const db = freshDb(); plant(db, 'skip-unclaimed', 'C:\\proj');
+    const fs: any = { read: (p: string) => base[p] ?? null, canonicalRoot: () => 'C:\\proj' };
+    expect(reconcileInterruptedApplies(db, fs)).toEqual([]);
+    db.close();
+  });
+  it('NULL workspace roots are never probed', () => {
+    const db = freshDb(); plant(db, 'skip-nullroot', null);
+    const fs: any = { read: (p: string) => base[p] ?? null, canonicalRoot: () => 'C:\\proj' };
+    expect(reconcileInterruptedApplies(db, fs, { abandonedKeys: ['skip-nullroot'] })).toEqual([]);
+    db.close();
+  });
+  it('unknown canonical roots fail closed', () => {
+    const db = freshDb(); plant(db, 'skip-noroot', 'C:\\proj');
+    const fs: any = { read: (p: string) => base[p] ?? null };
+    expect(reconcileInterruptedApplies(db, fs, { abandonedKeys: ['skip-noroot'] })).toEqual([]);
+    db.close();
+  });
+  it('operations for a different root are skipped', () => {
+    const db = freshDb(); plant(db, 'skip-otherroot', 'C:\\other');
+    const fs: any = { read: (p: string) => base[p] ?? null, canonicalRoot: () => 'C:\\proj' };
+    expect(reconcileInterruptedApplies(db, fs, { abandonedKeys: ['skip-otherroot'] })).toEqual([]);
+    db.close();
+  });
+});
