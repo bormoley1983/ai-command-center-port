@@ -125,3 +125,39 @@ mid-apply rollback against an in-memory filesystem adapter.
   Known pre-existing failure unrelated to this slice:
   `tests/integration/f6-4-startup-reconciliation.test.ts` fails on
   the unmodified base (verified via `git stash`).
+
+## Remediation (attempt 5, review 348e3c1d-3d8c-44a0-b4d6-d9b9b71ad7b2)
+
+- Forward migration only: v52 restored byte-for-byte to the prior
+  reviewed shape; new v53 (`migrations-integration-53.ts`) adds
+  `integration_processed.input_digest`, `integration_intents` and
+  `integration_team_context`. A prior-v52 database upgrades in place
+  with populated rows preserved (attempt-5 test).
+- Resolution-aware replay: the processed-journal input digest now
+  includes the consumed resolution identities, so resolving a conflict
+  recomputes instead of replaying a pre-resolution revision; resolution
+  binding is checked against the running tree's recorded current, so a
+  newer predecessor edit invalidates an old resolution.
+- Checkpoint revisions are session-owned (session ID in the revision
+  hash) and the final composition is persisted, so identical inputs in
+  two sessions freeze independently; freeze only accepts resolutions
+  whose conflict affects are fully consumed by the checkpoint.
+- The composer enforces eligibility before plan checks and requires
+  each candidate's recorded `baseCheckpoint` to be the team parent or
+  an existing session checkpoint.
+- Apply requires `workspaceRoot` + `acquireHold` and a canonical-root
+  identity probe; acceptance is re-validated at apply time
+  (`assertStillAuthorized`), preimage mismatch invalidates acceptance
+  (status back to `frozen`, blocked journal retained), verification
+  and review evidence are frozen at acceptance, and the apply intent
+  is reserved in phase 1 before any filesystem effect.
+- Developer-run evidence (attempt 5): 59 integration tests pass;
+  related suites 205 pass; server tsc clean; `store.ts` 99.34% lines,
+  96.36% statements, 90.27% branches, 100% functions. Full run:
+  3264 pass / 1 pre-existing failure (`f6-4` startup reconciliation,
+  fails on the unmodified base); excluding it, global coverage is
+  96.74% lines / 92.38% branches, with 7 pre-existing per-module
+  violations in untouched modules (`codex-transport.ts`, `codex.ts`,
+  `workspace/reconciliation.ts`). A live Windows two-worker F5/F6
+  demonstration with real LiteLLM workers remains unperformed — the
+  recorded demonstration stays the deterministic in-memory one.

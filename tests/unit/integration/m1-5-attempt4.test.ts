@@ -27,20 +27,20 @@ describe('attempt-4 F1: attempted-path classification', () => {
   it('write-then-throw marks the path uncertain and blocks re-apply', () => {
     const db = freshDb(); const agg = accepted(db);
     const files = new Map(Object.entries(base));
-    const fs: any = { read: (p: string) => files.get(p) ?? null,
+    const fs: any = { canonicalRoot: () => 'C:\\proj', read: (p: string) => files.get(p) ?? null,
       write: (p: string, c: string) => { files.set(p, c); throw new Error('write-then-throw'); }, remove: (p: string) => void files.delete(p) };
-    expect(() => applyAggregate(db, agg.id, { fs, idempotencyKey: 'ap', expectedRevision: agg.revision })).toThrow(/write-then-throw/);
+    expect(() => applyAggregate(db, agg.id, { fs, idempotencyKey: 'ap', expectedRevision: agg.revision , workspaceRoot: 'C:\\proj', acquireHold: () => () => {} })).toThrow(/write-then-throw/);
     expect(applyJournalState(db, agg.id)['a.txt']).toBe('uncertain');
-    const good: any = { read: (p: string) => files.get(p) ?? null, write: (p: string, c: string) => void files.set(p, c), remove: (p: string) => void files.delete(p) };
-    expect(() => applyAggregate(db, agg.id, { fs: good, idempotencyKey: 'ap2', expectedRevision: agg.revision })).toThrow(/unresolved apply journal/);
+    const good: any = { canonicalRoot: () => 'C:\\proj', read: (p: string) => files.get(p) ?? null, write: (p: string, c: string) => void files.set(p, c), remove: (p: string) => void files.delete(p) };
+    expect(() => applyAggregate(db, agg.id, { fs: good, idempotencyKey: 'ap2', expectedRevision: agg.revision , workspaceRoot: 'C:\\proj', acquireHold: () => () => {} })).toThrow(/unresolved apply journal/);
     db.close();
   });
   it('delete-then-throw: landed deletion is detected from observed bytes and rolled back', () => {
     const db = freshDb(); const agg = accepted(db, { 'b.txt': null });
     const files = new Map(Object.entries(base));
-    const fs: any = { read: (p: string) => files.get(p) ?? null, write: (p: string, c: string) => void files.set(p, c),
+    const fs: any = { canonicalRoot: () => 'C:\\proj', read: (p: string) => files.get(p) ?? null, write: (p: string, c: string) => void files.set(p, c),
       remove: (p: string) => { files.delete(p); throw new Error('delete-then-throw'); } };
-    expect(() => applyAggregate(db, agg.id, { fs, idempotencyKey: 'ap', expectedRevision: agg.revision })).toThrow(/delete-then-throw/);
+    expect(() => applyAggregate(db, agg.id, { fs, idempotencyKey: 'ap', expectedRevision: agg.revision , workspaceRoot: 'C:\\proj', acquireHold: () => () => {} })).toThrow(/delete-then-throw/);
     expect(files.get('b.txt')).toBe(base['b.txt']);
     expect(applyJournalState(db, agg.id)['b.txt']).toBe('rolled_back');
     db.close();
@@ -58,10 +58,10 @@ describe('attempt-4 F1: attempted-path classification', () => {
     recordReview(db2, agg2.id, { digest: agg2.digest, reviewer: 'r', outcome: 'approved', findings: [], readOnly: true });
     acceptAggregate(db2, agg2.id, { expectedRevision: agg2.revision, expectedDigest: agg2.digest, idempotencyKey: 'acc' });
     const files = new Map(Object.entries(b2));
-    const fs: any = { read: (p: string) => files.get(p) ?? null,
+    const fs: any = { canonicalRoot: () => 'C:\\proj', read: (p: string) => files.get(p) ?? null,
       write: (p: string, c: string) => { if (p === 'z.txt') { files.set('a.txt', 'EXTERNAL\n'); throw new Error('z fault'); } files.set(p, c); },
       remove: (p: string) => void files.delete(p) };
-    expect(() => applyAggregate(db2, agg2.id, { fs, idempotencyKey: 'ap', expectedRevision: agg2.revision })).toThrow(/z fault/);
+    expect(() => applyAggregate(db2, agg2.id, { fs, idempotencyKey: 'ap', expectedRevision: agg2.revision , workspaceRoot: 'C:\\proj', acquireHold: () => () => {} })).toThrow(/z fault/);
     expect(files.get('a.txt')).toBe('EXTERNAL\n'); // external edit preserved
     expect(applyJournalState(db2, agg2.id)['a.txt']).toBe('uncertain');
     db2.close();
@@ -72,7 +72,7 @@ describe('attempt-4 F2/F8: hold, canonical identity, immutable intents', () => {
   it('acquires and releases the project hold around apply and rejects a foreign canonical root', () => {
     const db = freshDb(); const agg = accepted(db);
     const files = new Map(Object.entries(base));
-    const fs: any = { read: (p: string) => files.get(p) ?? null, write: (p: string, c: string) => void files.set(p, c),
+    const fs: any = { canonicalRoot: () => 'C:\\proj', read: (p: string) => files.get(p) ?? null, write: (p: string, c: string) => void files.set(p, c),
       remove: (p: string) => void files.delete(p), canonicalRoot: () => 'C:\\proj' };
     let held = false;
     const applied = applyAggregate(db, agg.id, { fs, idempotencyKey: 'ap', expectedRevision: agg.revision, workspaceRoot: 'C:\\proj', acquireHold: () => { held = true; return () => { held = false; }; } });
@@ -86,8 +86,8 @@ describe('attempt-4 F2/F8: hold, canonical identity, immutable intents', () => {
   it('acceptance intent survives apply; replay with a different revision is refused', () => {
     const db = freshDb(); const agg = accepted(db);
     const files = new Map(Object.entries(base));
-    const fs: any = { read: (p: string) => files.get(p) ?? null, write: (p: string, c: string) => void files.set(p, c), remove: (p: string) => void files.delete(p) };
-    applyAggregate(db, agg.id, { fs, idempotencyKey: 'ap', expectedRevision: agg.revision });
+    const fs: any = { canonicalRoot: () => 'C:\\proj', read: (p: string) => files.get(p) ?? null, write: (p: string, c: string) => void files.set(p, c), remove: (p: string) => void files.delete(p) };
+    applyAggregate(db, agg.id, { fs, idempotencyKey: 'ap', expectedRevision: agg.revision , workspaceRoot: 'C:\\proj', acquireHold: () => () => {} });
     expect(() => acceptAggregate(db, agg.id, { expectedRevision: 'wrong', expectedDigest: agg.digest, idempotencyKey: 'acc' })).toThrow(/different expected revision/);
     db.close();
   });
@@ -122,7 +122,7 @@ describe('attempt-4 F5/F6/F7: composer, supersession, evidence authority', () =>
     const db = freshDb();
     registerCandidate(db, cand());
     registerCandidate(db, cand({ id: 'cand-b', childId: 'child-b', files: { 'b.txt': 'one\nTWO\n' } }));
-    setTeamContext(db, { teamId: 7, sessionId: 's', base, current: { ...base }, parentRevision: 'p', planRevision: 3 });
+    setTeamContext(db, { teamId: 7, sessionId: 's', base, current: { ...base }, parentRevision: 'ckpt', planRevision: 3 });
     const composer = new DatabaseCheckpointComposer(db);
     const input = { teamId: 7, eligibleCandidateIds: ['cand-a', 'cand-b'] };
     const outcome = composer.compose(input);
@@ -143,8 +143,8 @@ describe('attempt-4 F5/F6/F7: composer, supersession, evidence authority', () =>
     freezeAggregate(db, { sessionId: 's', checkpointRevision: integ2.revision, base });
     expect(getAggregate(db, first.id).status).toBe('superseded');
     const files = new Map(Object.entries(base));
-    const fs: any = { read: (p: string) => files.get(p) ?? null, write: (p: string, c: string) => void files.set(p, c), remove: (p: string) => void files.delete(p) };
-    expect(() => applyAggregate(db, first.id, { fs, idempotencyKey: 'ap', expectedRevision: first.revision })).toThrow(/only an accepted/);
+    const fs: any = { canonicalRoot: () => 'C:\\proj', read: (p: string) => files.get(p) ?? null, write: (p: string, c: string) => void files.set(p, c), remove: (p: string) => void files.delete(p) };
+    expect(() => applyAggregate(db, first.id, { fs, idempotencyKey: 'ap', expectedRevision: first.revision , workspaceRoot: 'C:\\proj', acquireHold: () => () => {} })).toThrow(/only an accepted/);
     db.close();
   });
   it('verification requires a combined check and reviews must be read-only', () => {
@@ -163,7 +163,7 @@ describe('attempt-4 branch coverage: composer blocked path', () => {
     const db = freshDb();
     registerCandidate(db, cand());
     registerCandidate(db, cand({ id: 'cand-b', childId: 'child-b', files: { 'a.txt': 'alpha2\nbeta\ngamma\n' } }));
-    setTeamContext(db, { teamId: 7, sessionId: 's', base, current: { ...base }, parentRevision: 'p', planRevision: 3 });
+    setTeamContext(db, { teamId: 7, sessionId: 's', base, current: { ...base }, parentRevision: 'ckpt', planRevision: 3 });
     const outcome = new DatabaseCheckpointComposer(db).compose({ teamId: 7, eligibleCandidateIds: ['cand-a', 'cand-b'] });
     expect(outcome).toEqual(expect.objectContaining({ status: 'blocked' }));
     db.close();
@@ -174,7 +174,7 @@ describe('attempt-4 branch coverage: context without plan revision', () => {
   it('composer works when the team context has no plan revision recorded', () => {
     const db = freshDb();
     registerCandidate(db, cand());
-    setTeamContext(db, { teamId: 7, sessionId: 's', base, current: { ...base }, parentRevision: 'p' });
+    setTeamContext(db, { teamId: 7, sessionId: 's', base, current: { ...base }, parentRevision: 'ckpt' });
     const outcome = new DatabaseCheckpointComposer(db).compose({ teamId: 7, eligibleCandidateIds: ['cand-a'] });
     expect(outcome).toEqual(expect.objectContaining({ teamId: 7, includes: ['cand-a'], immutable: true }));
     db.close();
@@ -182,7 +182,7 @@ describe('attempt-4 branch coverage: context without plan revision', () => {
 });
 
 describe('attempt-4 branch coverage: remaining guards', () => {
-  it('rejects empty reviewer, invalid check status, and applies with workspaceRoot but no canonicalRoot probe', () => {
+  it('rejects empty reviewer, invalid check status, and applies under hold with canonical identity', () => {
     const db = freshDb();
     registerCandidate(db, cand());
     const integ = integrateCandidates(db, { sessionId: 's', teamId: 7, base, current: { ...base }, parentRevision: 'p' });
@@ -193,8 +193,8 @@ describe('attempt-4 branch coverage: remaining guards', () => {
     recordReview(db, agg.id, { digest: agg.digest, reviewer: 'r', outcome: 'approved', findings: [], readOnly: true });
     const acceptedAgg = acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc' });
     const files = new Map(Object.entries(base));
-    const fs: any = { read: (p: string) => files.get(p) ?? null, write: (p: string, c: string) => void files.set(p, c), remove: (p: string) => void files.delete(p) };
-    expect(applyAggregate(db, acceptedAgg.id, { fs, idempotencyKey: 'ap', expectedRevision: acceptedAgg.revision, workspaceRoot: 'C:\\proj' }).status).toBe('applied');
+    const fs: any = { canonicalRoot: () => 'C:\\proj', read: (p: string) => files.get(p) ?? null, write: (p: string, c: string) => void files.set(p, c), remove: (p: string) => void files.delete(p) };
+    expect(applyAggregate(db, acceptedAgg.id, { fs, idempotencyKey: 'ap', expectedRevision: acceptedAgg.revision, workspaceRoot: 'C:\\proj', acquireHold: () => () => {} }).status).toBe('applied');
     db.close();
   });
 });
@@ -225,10 +225,10 @@ describe('attempt-4 branch coverage: reconcilable blocked journal', () => {
   it('re-apply proceeds when every blocked entry reads back at its preimage', () => {
     const db = freshDb(); const agg = accepted(db);
     const files = new Map(Object.entries(base));
-    const fs: any = { read: (p: string) => files.get(p) ?? null, write: (p: string, c: string) => void files.set(p, c), remove: (p: string) => void files.delete(p) };
+    const fs: any = { canonicalRoot: () => 'C:\\proj', read: (p: string) => files.get(p) ?? null, write: (p: string, c: string) => void files.set(p, c), remove: (p: string) => void files.delete(p) };
     // Simulate a prior blocked attempt whose file still reads at the preimage.
     db.statement(`INSERT INTO integration_apply_journal (aggregate_id, rel_path, phase, preimage_json, postimage_json, state, created_at) VALUES (?, 'a.txt', 'intent', ?, ?, 'blocked', ?)`).run(agg.id, JSON.stringify(base['a.txt']), JSON.stringify('ALPHA\nbeta\ngamma\n'), new Date().toISOString());
-    expect(applyAggregate(db, agg.id, { fs, idempotencyKey: 'ap', expectedRevision: agg.revision }).status).toBe('applied');
+    expect(applyAggregate(db, agg.id, { fs, idempotencyKey: 'ap', expectedRevision: agg.revision , workspaceRoot: 'C:\\proj', acquireHold: () => () => {} }).status).toBe('applied');
     expect(files.get('a.txt')).toBe('ALPHA\nbeta\ngamma\n');
     db.close();
   });

@@ -62,8 +62,8 @@ describe('branch coverage: validation and error paths', () => {
     const db = freshDb(); registerCandidate(db, cand());
     const integ = integrateCandidates(db, { sessionId: 's', teamId: 7, base, current: { ...base }, parentRevision: 'p' });
     const agg = freezeAggregate(db, { sessionId: 's', checkpointRevision: integ.revision, base });
-    const fs = { read: (p: string) => (base as any)[p] ?? null, write: () => {}, remove: () => {} };
-    expect(() => applyAggregate(db, agg.id, { fs, idempotencyKey: 'k' , expectedRevision: agg.revision})).toThrow(/frozen/);
+    const fs = { canonicalRoot: () => 'C:\\proj', read: (p: string) => (base as any)[p] ?? null, write: () => {}, remove: () => {} };
+    expect(() => applyAggregate(db, agg.id, { fs, idempotencyKey: 'k' , expectedRevision: agg.revision, workspaceRoot: 'C:\\proj', acquireHold: () => () => {} })).toThrow(/frozen/);
     db.close();
   });
   it('deletion candidates merge and freeze postimage null', () => {
@@ -90,11 +90,12 @@ describe('branch coverage: apply uncertainty and blocked retry', () => {
     const { db, agg } = setup();
     const files = new Map(Object.entries(base)); let lied = false;
     const fs: any = {
+      canonicalRoot: () => 'C:\\proj',
       read: (p: string) => (p === 'b.txt' && lied ? 'WRONG' : files.get(p) ?? null),
       write: (p: string, c: string) => { files.set(p, c); if (p === 'b.txt') lied = true; },
       remove: (p: string) => void files.delete(p),
     };
-    expect(() => applyAggregate(db, agg.id, { fs, idempotencyKey: 'ap', expectedRevision: agg.revision })).toThrow(/postimage verification/);
+    expect(() => applyAggregate(db, agg.id, { fs, idempotencyKey: 'ap', expectedRevision: agg.revision , workspaceRoot: 'C:\\proj', acquireHold: () => () => {} })).toThrow(/postimage verification/);
     expect(files.get('a.txt')).toBe(base['a.txt']);
     expect(Object.values(applyJournalState(db, agg.id))).toContain('uncertain');
     db.close();
@@ -102,11 +103,13 @@ describe('branch coverage: apply uncertainty and blocked retry', () => {
   it('blocked preimage retry succeeds once the original is restored', () => {
     const { db, agg } = setup();
     const files = new Map(Object.entries(base));
-    const fs: any = { read: (p: string) => files.get(p) ?? null, write: (p: string, c: string) => void files.set(p, c), remove: (p: string) => void files.delete(p) };
+    const fs: any = { canonicalRoot: () => 'C:\\proj', read: (p: string) => files.get(p) ?? null, write: (p: string, c: string) => void files.set(p, c), remove: (p: string) => void files.delete(p) };
     files.set('a.txt', 'EXTERNAL');
-    expect(() => applyAggregate(db, agg.id, { fs, idempotencyKey: 'ap1', expectedRevision: agg.revision })).toThrow(/preimage/);
+    expect(() => applyAggregate(db, agg.id, { fs, idempotencyKey: 'ap1', expectedRevision: agg.revision , workspaceRoot: 'C:\\proj', acquireHold: () => () => {} })).toThrow(/preimage/);
     files.set('a.txt', base['a.txt']);
-    expect(applyAggregate(db, agg.id, { fs, idempotencyKey: 'ap2', expectedRevision: agg.revision }).status).toBe('applied');
+    // Preimage mismatch invalidated the acceptance; re-accept before re-apply.
+    acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc2' });
+    expect(applyAggregate(db, agg.id, { fs, idempotencyKey: 'ap2', expectedRevision: agg.revision , workspaceRoot: 'C:\\proj', acquireHold: () => () => {} }).status).toBe('applied');
     db.close();
   });
 });
@@ -122,8 +125,8 @@ describe('branch coverage: deletion apply and rollback write fault', () => {
     recordReview(db, agg.id, { readOnly: true, digest: agg.digest, reviewer: 'r', outcome: 'approved', findings: [] });
     acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc' });
     const files = new Map(Object.entries(base));
-    const fs: any = { read: (p: string) => files.get(p) ?? null, write: (p: string, c: string) => void files.set(p, c), remove: (p: string) => void files.delete(p) };
-    expect(applyAggregate(db, agg.id, { fs, idempotencyKey: 'ap', expectedRevision: agg.revision }).status).toBe('applied');
+    const fs: any = { canonicalRoot: () => 'C:\\proj', read: (p: string) => files.get(p) ?? null, write: (p: string, c: string) => void files.set(p, c), remove: (p: string) => void files.delete(p) };
+    expect(applyAggregate(db, agg.id, { fs, idempotencyKey: 'ap', expectedRevision: agg.revision , workspaceRoot: 'C:\\proj', acquireHold: () => () => {} }).status).toBe('applied');
     expect(files.has('b.txt')).toBe(false);
     db.close();
     // Rollback restore fault: writes succeed for a.txt, throw on b.txt, then rollback write also throws once.
@@ -134,8 +137,8 @@ describe('branch coverage: deletion apply and rollback write fault', () => {
     recordReview(db2, a2.id, { readOnly: true, digest: a2.digest, reviewer: 'r', outcome: 'approved', findings: [] });
     acceptAggregate(db2, a2.id, { expectedRevision: a2.revision, expectedDigest: a2.digest, idempotencyKey: 'acc' });
     const f2 = new Map(Object.entries(base)); let calls = 0;
-    const faulty: any = { read: (p: string) => f2.get(p) ?? null, write: (p: string, c: string) => { calls++; if (calls === 2 || calls === 3) throw new Error('fault'); f2.set(p, c); }, remove: (p: string) => void f2.delete(p) };
-    expect(() => applyAggregate(db2, a2.id, { fs: faulty, idempotencyKey: 'ap', expectedRevision: a2.revision })).toThrow(/fault/);
+    const faulty: any = { canonicalRoot: () => 'C:\\proj', read: (p: string) => f2.get(p) ?? null, write: (p: string, c: string) => { calls++; if (calls === 2 || calls === 3) throw new Error('fault'); f2.set(p, c); }, remove: (p: string) => void f2.delete(p) };
+    expect(() => applyAggregate(db2, a2.id, { fs: faulty, idempotencyKey: 'ap', expectedRevision: a2.revision , workspaceRoot: 'C:\\proj', acquireHold: () => () => {} })).toThrow(/fault/);
     expect(Object.values(applyJournalState(db2, a2.id))).toContain('uncertain');
     db2.close();
   });
@@ -150,10 +153,10 @@ describe('branch coverage: apply idempotency and unresolved journal gate', () =>
     recordReview(db, agg.id, { readOnly: true, digest: agg.digest, reviewer: 'r', outcome: 'approved', findings: [] });
     acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc' });
     const files = new Map(Object.entries(base));
-    const fs: any = { read: (p: string) => files.get(p) ?? null, write: (p: string, c: string) => void files.set(p, c), remove: (p: string) => void files.delete(p) };
-    expect(applyAggregate(db, agg.id, { fs, idempotencyKey: 'ap', expectedRevision: agg.revision }).status).toBe('applied');
-    expect(applyAggregate(db, agg.id, { fs, idempotencyKey: 'ap', expectedRevision: agg.revision }).status).toBe('applied');
-    expect(() => applyAggregate(db, agg.id, { fs, idempotencyKey: 'other' , expectedRevision: agg.revision})).toThrow(/only an accepted/);
+    const fs: any = { canonicalRoot: () => 'C:\\proj', read: (p: string) => files.get(p) ?? null, write: (p: string, c: string) => void files.set(p, c), remove: (p: string) => void files.delete(p) };
+    expect(applyAggregate(db, agg.id, { fs, idempotencyKey: 'ap', expectedRevision: agg.revision , workspaceRoot: 'C:\\proj', acquireHold: () => () => {} }).status).toBe('applied');
+    expect(applyAggregate(db, agg.id, { fs, idempotencyKey: 'ap', expectedRevision: agg.revision , workspaceRoot: 'C:\\proj', acquireHold: () => () => {} }).status).toBe('applied');
+    expect(() => applyAggregate(db, agg.id, { fs, idempotencyKey: 'other' , expectedRevision: agg.revision, workspaceRoot: 'C:\\proj', acquireHold: () => () => {} })).toThrow(/only an accepted/);
     db.close();
     const db2 = freshDb(); registerCandidate(db2, cand()); registerCandidate(db2, cand({ id: 'cand-b', childId: 'child-b', files: { 'b.txt': 'one\nTWO\n' } }));
     const i2 = integrateCandidates(db2, { sessionId: 's', teamId: 7, base, current: { ...base }, parentRevision: 'p' });
@@ -162,11 +165,11 @@ describe('branch coverage: apply idempotency and unresolved journal gate', () =>
     recordReview(db2, a2.id, { readOnly: true, digest: a2.digest, reviewer: 'r', outcome: 'approved', findings: [] });
     acceptAggregate(db2, a2.id, { expectedRevision: a2.revision, expectedDigest: a2.digest, idempotencyKey: 'acc' });
     const f2 = new Map(Object.entries(base)); let lied = false;
-    const lying: any = { read: (p: string) => (p === 'b.txt' && lied ? 'WRONG' : f2.get(p) ?? null), write: (p: string, c: string) => { f2.set(p, c); if (p === 'b.txt') lied = true; }, remove: (p: string) => void f2.delete(p) };
-    expect(() => applyAggregate(db2, a2.id, { fs: lying, idempotencyKey: 'ap', expectedRevision: a2.revision })).toThrow(/postimage/);
-    expect(() => applyAggregate(db2, a2.id, { fs: fs2(f2), idempotencyKey: 'ap2', expectedRevision: a2.revision })).toThrow(/unresolved apply journal/);
+    const lying: any = { canonicalRoot: () => 'C:\\proj', read: (p: string) => (p === 'b.txt' && lied ? 'WRONG' : f2.get(p) ?? null), write: (p: string, c: string) => { f2.set(p, c); if (p === 'b.txt') lied = true; }, remove: (p: string) => void f2.delete(p) };
+    expect(() => applyAggregate(db2, a2.id, { fs: lying, idempotencyKey: 'ap', expectedRevision: a2.revision , workspaceRoot: 'C:\\proj', acquireHold: () => () => {} })).toThrow(/postimage/);
+      expect(() => applyAggregate(db2, a2.id, { fs: fs2(f2), idempotencyKey: 'ap2', expectedRevision: a2.revision, workspaceRoot: 'C:\\proj', acquireHold: () => () => {} })).toThrow(/unresolved apply journal/);
     db2.close();
-    function fs2(m: Map<string, string>): any { return { read: (p: string) => m.get(p) ?? null, write: (p: string, c: string) => void m.set(p, c), remove: (p: string) => void m.delete(p) }; }
+    function fs2(m: Map<string, string>): any { return { canonicalRoot: () => 'C:\\proj', read: (p: string) => m.get(p) ?? null, write: (p: string, c: string) => void m.set(p, c), remove: (p: string) => void m.delete(p) }; }
   });
 });
 
@@ -178,10 +181,10 @@ describe('branch coverage: revision guard and pending journal', () => {
     recordVerification(db, agg.id, { digest: agg.digest, checks: [{ kind: 'combined', status: 'passed' }] });
     recordReview(db, agg.id, { readOnly: true, digest: agg.digest, reviewer: 'r', outcome: 'approved', findings: [] });
     acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc' });
-    const fs: any = { read: (p: string) => (base as any)[p] ?? null, write: () => {}, remove: () => {} };
-    expect(() => applyAggregate(db, agg.id, { fs, idempotencyKey: 'ap', expectedRevision: 'wrong' })).toThrow(/revision/);
+    const fs: any = { canonicalRoot: () => 'C:\\proj', read: (p: string) => (base as any)[p] ?? null, write: () => {}, remove: () => {} };
+    expect(() => applyAggregate(db, agg.id, { fs, idempotencyKey: 'ap', expectedRevision: 'wrong' , workspaceRoot: 'C:\\proj', acquireHold: () => () => {} })).toThrow(/revision/);
     db.statement(`INSERT INTO integration_apply_journal (aggregate_id, rel_path, phase, preimage_json, postimage_json, state, created_at) VALUES (?, 'a.txt', 'intent', ?, ?, 'pending', ?)`).run(agg.id, JSON.stringify(base['a.txt']), JSON.stringify('X'), new Date().toISOString());
-    expect(() => applyAggregate(db, agg.id, { fs, idempotencyKey: 'ap2' , expectedRevision: agg.revision})).toThrow(/unresolved apply journal/);
+    expect(() => applyAggregate(db, agg.id, { fs, idempotencyKey: 'ap2' , expectedRevision: agg.revision, workspaceRoot: 'C:\\proj', acquireHold: () => () => {} })).toThrow(/unresolved apply journal/);
     db.close();
   });
 });
@@ -197,8 +200,8 @@ describe('branch coverage: deletion rollback restore', () => {
     recordReview(db, agg.id, { readOnly: true, digest: agg.digest, reviewer: 'r', outcome: 'approved', findings: [] });
     acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc' });
     const files = new Map(Object.entries({ ...base, 'z.txt': 'old\n' }));
-    const fs: any = { read: (p: string) => files.get(p) ?? null, write: (p: string, c: string) => { if (p === 'z.txt') throw new Error('z fault'); files.set(p, c); }, remove: (p: string) => void files.delete(p) };
-    expect(() => applyAggregate(db, agg.id, { fs, idempotencyKey: 'ap', expectedRevision: agg.revision })).toThrow(/z fault/);
+    const fs: any = { canonicalRoot: () => 'C:\\proj', read: (p: string) => files.get(p) ?? null, write: (p: string, c: string) => { if (p === 'z.txt') throw new Error('z fault'); files.set(p, c); }, remove: (p: string) => void files.delete(p) };
+    expect(() => applyAggregate(db, agg.id, { fs, idempotencyKey: 'ap', expectedRevision: agg.revision , workspaceRoot: 'C:\\proj', acquireHold: () => () => {} })).toThrow(/z fault/);
     expect(files.get('a.txt')).toBe(base['a.txt']);
     db.close();
   });

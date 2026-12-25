@@ -25,6 +25,7 @@ function memFs(initial: Record<string, string>): IntegrationFs & { files: Map<st
   const files = new Map(Object.entries(initial));
   return {
     files,
+    canonicalRoot() { return 'C:\\proj'; },
     read(path: string) { return files.has(path) ? files.get(path)! : null; },
     write(path: string, content: string) { files.set(path, content); },
     remove(path: string) { files.delete(path); },
@@ -47,8 +48,12 @@ describe('M1-5.1 deterministic composition and restart recovery', () => {
     registerCandidate(db, candidate());
     registerCandidate(db, candidate({ id: 'cand-b', childId: 'child-b', files: { 'b.txt': 'one\nTWO\n' } }));
     const first = integrateCandidates(db, { sessionId: 's1', teamId: 7, base, current: { ...base }, parentRevision: 'parent-1' });
-    const second = integrateCandidates(db, { sessionId: 's2', teamId: 7, base, current: { ...base }, parentRevision: 'parent-1' });
+    const second = integrateCandidates(db, { sessionId: 's1', teamId: 7, base, current: { ...base }, parentRevision: 'parent-1' });
+    const otherSession = integrateCandidates(db, { sessionId: 's2', teamId: 7, base, current: { ...base }, parentRevision: 'parent-1' });
     expect(first).toEqual({ status: 'ok', revision: second.revision, contributions: ['cand-a', 'cand-b'], tree: { 'a.txt': 'ALPHA\nbeta\ngamma\n', 'b.txt': 'one\nTWO\n' } });
+    // Revisions are session-owned: the same inputs under another session
+    // produce a distinct, separately freezable checkpoint.
+    expect(otherSession.revision).not.toBe(first.revision);
     db.close();
   });
 
@@ -135,7 +140,7 @@ describe('M1-5.3 aggregate freeze, review, acceptance', () => {
     expect(() => acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: 'stale', idempotencyKey: 'k1' })).toThrow(/digest/);
     const fs = memFs({ ...base });
     rejectAggregate(db, agg.id, { expectedRevision: agg.revision, idempotencyKey: 'k2' });
-    expect(() => applyAggregate(db, agg.id, { fs, idempotencyKey: 'k3' , expectedRevision: agg.revision})).toThrow(/rejected/);
+    expect(() => applyAggregate(db, agg.id, { fs, idempotencyKey: 'k3' , expectedRevision: agg.revision, workspaceRoot: 'C:\\proj', acquireHold: () => () => {} })).toThrow(/rejected/);
     expect(fs.files.get('a.txt')).toBe(base['a.txt']);
     db.close();
   });
@@ -164,17 +169,20 @@ describe('M1-5.4 guarded apply with external edit and mid-apply fault', () => {
     const fs = memFs({ ...base });
     // External edit to a.txt after review: apply must refuse, preserving it.
     fs.write('a.txt', 'EXTERNAL\n');
-    expect(() => applyAggregate(db, agg.id, { fs, idempotencyKey: 'k2' , expectedRevision: agg.revision})).toThrow(/preimage/);
+    expect(() => applyAggregate(db, agg.id, { fs, idempotencyKey: 'k2' , expectedRevision: agg.revision, workspaceRoot: 'C:\\proj', acquireHold: () => () => {} })).toThrow(/preimage/);
     expect(fs.files.get('a.txt')).toBe('EXTERNAL\n');
     fs.write('a.txt', base['a.txt']);
+    // The preimage mismatch invalidated the acceptance; re-accept.
+    acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'k1b' });
     // Fault after first file write: rollback restores verified preimage.
     let writes = 0;
     const faulty: IntegrationFs = {
+      canonicalRoot: () => 'C:\\proj',
       read: (p) => fs.read(p),
       write: (p, c) => { writes += 1; if (writes === 2) throw new Error('simulated fault'); fs.write(p, c); },
       remove: (p) => fs.remove(p),
     };
-    expect(() => applyAggregate(db, agg.id, { fs: faulty, idempotencyKey: 'k3' , expectedRevision: agg.revision})).toThrow(/simulated fault/);
+    expect(() => applyAggregate(db, agg.id, { fs: faulty, idempotencyKey: 'k3' , expectedRevision: agg.revision, workspaceRoot: 'C:\\proj', acquireHold: () => () => {} })).toThrow(/simulated fault/);
     expect(fs.files.get('a.txt')).toBe(base['a.txt']);
     db.close();
   });
@@ -188,7 +196,7 @@ describe('M1-5.4 guarded apply with external edit and mid-apply fault', () => {
     recordReview(db, agg.id, { readOnly: true, digest: agg.digest, reviewer: 'r', outcome: 'approved', findings: [] });
     acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'k1' });
     const fs = memFs({ ...base });
-    applyAggregate(db, agg.id, { fs, idempotencyKey: 'k2' , expectedRevision: agg.revision});
+    applyAggregate(db, agg.id, { fs, idempotencyKey: 'k2' , expectedRevision: agg.revision, workspaceRoot: 'C:\\proj', acquireHold: () => () => {} });
     expect(fs.files.get('a.txt')).toBe('ALPHA\nbeta\ngamma\n');
     db.close();
   });

@@ -47,8 +47,8 @@ describe('Windows two-worker demo: conflict, scoped resolution, combined apply',
     expect(() => acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: 'stale', idempotencyKey: 'acc-stale' })).toThrow(/digest/);
     const accepted = acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc' });
     const files = new Map(Object.entries(base));
-    const fs = { read: (p: string) => files.get(p) ?? null, write: (p: string, c: string) => void files.set(p, c), remove: (p: string) => void files.delete(p) };
-    expect(applyAggregate(db, accepted.id, { fs, idempotencyKey: 'ap', expectedRevision: accepted.revision }).status).toBe('applied');
+    const fs = { canonicalRoot: () => 'C:\\proj', read: (p: string) => files.get(p) ?? null, write: (p: string, c: string) => void files.set(p, c), remove: (p: string) => void files.delete(p) };
+    expect(applyAggregate(db, accepted.id, { fs, idempotencyKey: 'ap', expectedRevision: accepted.revision , workspaceRoot: 'C:\\proj', acquireHold: () => () => {} }).status).toBe('applied');
     expect(files.get('app.txt')).toBe('TITLE\nbody\nfoot\n');
     expect(files.get('shared.txt')).toBe('one\ntwo\n'); // untouched original preserved
     db.close();

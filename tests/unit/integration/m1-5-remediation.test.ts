@@ -15,7 +15,7 @@ import type { IntegrationFs } from '../../../src/server/integration/index.js';
 function freshDb() { const db = openDatabase({ path: ':memory:' }); runMigrations(db, allMigrations); return db; }
 function memFs(initial: Record<string, string>): IntegrationFs & { files: Map<string, string> } {
   const files = new Map(Object.entries(initial));
-  return { files, read: (p) => files.get(p) ?? null, write: (p, c) => void files.set(p, c), remove: (p) => void files.delete(p) };
+  return { files, canonicalRoot: () => 'C:\\proj', read: (p) => files.get(p) ?? null, write: (p, c) => void files.set(p, c), remove: (p) => void files.delete(p) };
 }
 const base = { 'a.txt': 'alpha\nbeta\ngamma\n', 'b.txt': 'one\ntwo\n' };
 const cand = (over: Record<string, unknown> = {}) => ({ id: 'cand-a', teamId: 7, childId: 'child-a', planRevision: 3, baseCheckpoint: 'ckpt-base', files: { 'a.txt': 'ALPHA\nbeta\ngamma\n' }, checks: [{ kind: 'unit', status: 'passed' }], ...over });
@@ -56,7 +56,7 @@ describe('remediation: evidence authority', () => {
     const db = freshDb(); const { agg } = acceptedAgg(db);
     acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'shared' });
     const fs = memFs({ ...base });
-    const applied = applyAggregate(db, agg.id, { fs, idempotencyKey: 'shared', expectedRevision: agg.revision });
+    const applied = applyAggregate(db, agg.id, { fs, idempotencyKey: 'shared', expectedRevision: agg.revision , workspaceRoot: 'C:\\proj', acquireHold: () => () => {} });
     expect(applied.status).toBe('applied');
     expect(() => rejectAggregate(db, agg.id, { expectedRevision: agg.revision, idempotencyKey: 'r1' })).toThrow(/only a frozen/);
     db.close();
@@ -111,8 +111,8 @@ describe('remediation: durable journal and persisted restart', () => {
     const db = freshDb(); const { agg } = acceptedAgg(db);
     acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'a1' });
     const fs = memFs({ ...base }); let writes = 0;
-    const faulty: IntegrationFs = { read: (p) => fs.read(p), write: (p, c) => { writes++; if (writes === 2) throw new Error('fault'); fs.write(p, c); }, remove: (p) => fs.remove(p) };
-    expect(() => applyAggregate(db, agg.id, { fs: faulty, idempotencyKey: 'ap1', expectedRevision: agg.revision })).toThrow(/fault/);
+    const faulty: IntegrationFs = { canonicalRoot: () => 'C:\\proj', read: (p) => fs.read(p), write: (p, c) => { writes++; if (writes === 2) throw new Error('fault'); fs.write(p, c); }, remove: (p) => fs.remove(p) };
+    expect(() => applyAggregate(db, agg.id, { fs: faulty, idempotencyKey: 'ap1', expectedRevision: agg.revision , workspaceRoot: 'C:\\proj', acquireHold: () => () => {} })).toThrow(/fault/);
     expect(fs.files.get('a.txt')).toBe(base['a.txt']);
     expect(Object.values(applyJournalState(db, agg.id)).length).toBeGreaterThan(0);
     expect(Object.values(applyJournalState(db, agg.id))).not.toContain('applied');
