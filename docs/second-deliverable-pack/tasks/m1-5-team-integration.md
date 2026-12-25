@@ -17,3 +17,42 @@
 - **M1-5.4** Inject external edits and a mid-apply fault. Verify guarded rollback, blocked uncertain paths, and retained audit and child metrics.
 
 **Handoff.** Include the conflict/recovery matrix and a recorded Windows two-worker review and apply demonstration for M1b. [M0 acceptance contract](../../first-deliverable-pack/technical-specification.md) · [Upstream comparison](../../source-comparison.md)
+
+## Implementation (attempt 1)
+
+- `src/server/integration/store.ts` (migration v52, tables
+  `integration_*`): immutable candidate registration; deterministic
+  dependency-ordered three-way composition with a persisted processed
+  journal (restart replay rebuilds the tree without duplicate
+  contributions); conflicts persist base/current/candidate, affected
+  candidates and blocked descendants and resolve only via a separately
+  versioned, scope-checked resolution; frozen aggregates bind ordered
+  candidate IDs, preimages/postimages and an M0-shaped canonical
+  digest; verification and a separate read-only review bind to the
+  digest; acceptance requires expected revision + digest and prior
+  verification/approval, with idempotency keys; apply checks
+  preimages, journals each write, and rolls back verified postimages
+  on mid-apply faults. Checkpoint parent/ordered-contributions
+  behavior is implemented by `integration_checkpoints` and satisfies
+  the M1-4 `CheckpointComposer` contract shape (revision + includes).
+
+## Conflict / recovery matrix
+
+| Situation | Behavior |
+|---|---|
+| Disjoint line edits | Three-way merge combines both contributions |
+| Same-line edits | Conflict persisted (base/current/candidate); descendants blocked |
+| Restart / duplicate delivery | Processed journal replays deterministically; same revision |
+| Resolution outside scope | Refused; conflict stays open |
+| Stale digest acceptance | Refused; originals untouched |
+| External edit before apply | Preimage mismatch; re-review required |
+| Mid-apply fault | Verified postimages rolled back; journal marked rolled_back |
+| Rejection | Originals preserved; apply refused |
+
+## Demonstration (Windows, this slice)
+
+`tests/unit/integration/m1-5.test.ts` (10 tests) exercises a
+two-worker composition (cand-a + cand-b), a conflicting combination
+with blocked descendant, a scoped resolution, frozen/verified/
+reviewed/accepted aggregate, rejection, external-edit refusal, and
+mid-apply rollback against an in-memory filesystem adapter.
