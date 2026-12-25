@@ -15,7 +15,7 @@ function memFs(initial: Record<string, string> = {}, root = 'C:\\proj'): any {
     canonicalRoot: () => root };
 }
 function applyOpts(fs: any, key = 'k', rev?: string): any {
-  return { fs, idempotencyKey: key, expectedRevision: rev ?? aggRef.revision, projectId: 1, workspaceRoot: 'C:\\proj', acquireHold: () => () => {} };
+  return { legacyOnly: true, fs, idempotencyKey: key, expectedRevision: rev ?? aggRef.revision, projectId: 1, workspaceRoot: 'C:\\proj', acquireHold: () => () => {} };
 }
 let aggRef: any;
 function acceptedAgg(db: any, session = 's', suffix = ''): any {
@@ -139,7 +139,7 @@ describe('attempt-8: findings 1+2 — workspace-scoped recovery of blocked and e
   });
 });
 
-describe('attempt-8: reconciler without a canonical root probe', () => {
+describe('attempt-8: reconciler without a canonical root probe', () => { legacyOnly: true,
   it('still reconciles legacy operations when the fs has no canonicalRoot', () => {
     const db = freshDb(); const agg = acceptedAgg(db);
     db.statement(`INSERT INTO integration_apply_operations (key, aggregate_id, session_id, expected_revision, expected_digest, state, workspace_root, created_at) VALUES ('legacy1', ?, 's', ?, ?, 'in-progress', 'C:\\proj', '2026-01-01')`).run(agg.id, agg.revision, agg.digest);

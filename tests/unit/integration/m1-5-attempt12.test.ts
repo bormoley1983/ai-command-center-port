@@ -133,7 +133,7 @@ describe('attempt-12: apply rollback when writes never landed', () => {
       canonicalRoot: () => 'C:\\proj',
     };
     db.statement(`INSERT OR IGNORE INTO projects (id, alias, root_path, git_detected, registered_at) VALUES (1, 'm1-5', ?, 0, '2026-01-01')`).run('C:\\proj');
-    expect(() => applyAggregate(db, agg.id, { fs, idempotencyKey: 'apply-rollback', expectedRevision: agg.revision, projectId: 1, workspaceRoot: 'C:\\proj', acquireHold: () => () => {} })).toThrow(/disk full/);
+    expect(() => applyAggregate(db, agg.id, { legacyOnly: true, fs, idempotencyKey: 'apply-rollback', expectedRevision: agg.revision, projectId: 1, workspaceRoot: 'C:\\proj', acquireHold: () => () => {} })).toThrow(/disk full/);
     expect(db.statement("SELECT state FROM integration_apply_operations WHERE key = 'apply-rollback'").get()?.state).toBe('rolled-back');
     expect(files.get('a.txt')).toBe(base['a.txt']);
     db.close();
@@ -158,7 +158,7 @@ describe('attempt-12: apply rollback restores a landed write', () => {
       canonicalRoot: () => 'C:\\proj',
     };
     db.statement(`INSERT OR IGNORE INTO projects (id, alias, root_path, git_detected, registered_at) VALUES (1, 'm1-5', ?, 0, '2026-01-01')`).run('C:\\proj');
-    expect(() => applyAggregate(db, agg2.id, { fs, idempotencyKey: 'apply-rollback-2', expectedRevision: agg2.revision, projectId: 1, workspaceRoot: 'C:\\proj', acquireHold: () => () => {} })).toThrow(/mid-apply fault/);
+    expect(() => applyAggregate(db, agg2.id, { legacyOnly: true, fs, idempotencyKey: 'apply-rollback-2', expectedRevision: agg2.revision, projectId: 1, workspaceRoot: 'C:\\proj', acquireHold: () => () => {} })).toThrow(/mid-apply fault/);
     expect(files.get('a.txt')).toBe(base['a.txt']);
     expect(files.get('b.txt')).toBe(base['b.txt']);
     db.close();
@@ -182,7 +182,7 @@ describe('attempt-12: apply rollback with a newly added file', () => {
       canonicalRoot: () => 'C:\\proj',
     };
     db.statement(`INSERT OR IGNORE INTO projects (id, alias, root_path, git_detected, registered_at) VALUES (1, 'm1-5', ?, 0, '2026-01-01')`).run('C:\\proj');
-    expect(() => applyAggregate(db, agg3.id, { fs, idempotencyKey: 'apply-rollback-3', expectedRevision: agg3.revision, projectId: 1, workspaceRoot: 'C:\\proj', acquireHold: () => () => {} })).toThrow(/mid-apply fault/);
+    expect(() => applyAggregate(db, agg3.id, { legacyOnly: true, fs, idempotencyKey: 'apply-rollback-3', expectedRevision: agg3.revision, projectId: 1, workspaceRoot: 'C:\\proj', acquireHold: () => () => {} })).toThrow(/mid-apply fault/);
     expect(files.get('a.txt')).toBe(base['a.txt']);
     expect(files.has('new.txt')).toBe(false);
     db.close();

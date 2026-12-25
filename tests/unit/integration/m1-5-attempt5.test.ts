@@ -38,7 +38,7 @@ describe('attempt-5: forward migration v53 from prior v52', () => {
     runMigrations(db, allMigrations);
     expect(integrateCandidates(db, { sessionId: 's', teamId: 7, base, current: { ...base }, parentRevision: 'p', candidateIds: [] }).status).toBe('ok');
     expect(db.statement<{ n: number }>('SELECT COUNT(*) AS n FROM integration_candidates').get()?.n).toBe(1);
-    expect(db.statement<{ value: string }>("SELECT value FROM app_meta WHERE key = 'schema_version'").get()?.value).toBe('67');
+    expect(db.statement<{ value: string }>("SELECT value FROM app_meta WHERE key = 'schema_version'").get()?.value).toBe('68');
     const tables = db.statement<{ name: string }>("SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'integration_%' ORDER BY name").all().map((r) => r.name);
     expect(tables).toContain('integration_intents'); expect(tables).toContain('integration_team_context');
     db.close();
@@ -91,7 +91,7 @@ describe('attempt-5: apply authority', () => {
   it('preimage mismatch invalidates acceptance and preserves the blocked journal audit', () => {
     const db = freshDb(); const agg = accepted(db);
     const fs = memFs({ ...base }); fs.write('a.txt', 'EXTERNAL\n');
-    expect(() => applyAggregate(db, agg.id, { fs, idempotencyKey: 'ap', expectedRevision: agg.revision, ...applyOpts })).toThrow(/preimage/);
+    expect(() => applyAggregate(db, agg.id, { legacyOnly: true, fs, idempotencyKey: 'ap', expectedRevision: agg.revision, ...applyOpts })).toThrow(/preimage/);
     expect(getAggregate(db, agg.id).status).toBe('frozen');
     expect(fs.files.get('a.txt')).toBe('EXTERNAL\n');
     // Re-accepting the same digest after restoring is refused by the
@@ -104,7 +104,7 @@ describe('attempt-5: apply authority', () => {
     registerDispatchReceipt(db, { dispatchId: 'disp-1', aggregateId: agg.id, namespace: 'review', key: 'intent-r-2', digest: agg.digest, actor: 'r', payloadHash: rReceipt('intent-r-2', agg.digest, 'rev-1', 'r', 'approved', []).payloadHash });
     recordReview(db, agg.id, { digest: agg.digest, reviewer: 'r', outcome: 'approved', findings: [], readOnly: true, intentKey: 'intent-r-2', reviewId: 'rev-1' , receipt: rReceipt('intent-r-2', agg.digest, 'rev-1', 'r', 'approved', [])});
     acceptAggregate(db, agg.id, { acceptedBy: 'user-1', expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc2' });
-    expect(applyAggregate(db, agg.id, { fs, idempotencyKey: 'ap2', expectedRevision: agg.revision, ...applyOpts }).status).toBe('applied');
+    expect(applyAggregate(db, agg.id, { legacyOnly: true, fs, idempotencyKey: 'ap2', expectedRevision: agg.revision, ...applyOpts }).status).toBe('applied');
     db.close();
   });
 
@@ -121,7 +121,7 @@ describe('attempt-5: apply authority', () => {
     const db = freshDb(); const agg = accepted(db);
     const fs = memFs({ ...base }); let faulted = false;
     const faulty = { ...fs, write: (p: string, c: string) => { if (!faulted) { faulted = true; throw new Error('fault'); } fs.write(p, c); } };
-    expect(() => applyAggregate(db, agg.id, { fs: faulty, idempotencyKey: 'shared', expectedRevision: agg.revision, ...applyOpts })).toThrow(/fault/);
+    expect(() => applyAggregate(db, agg.id, { legacyOnly: true, fs: faulty, idempotencyKey: 'shared', expectedRevision: agg.revision, ...applyOpts })).toThrow(/fault/);
     const intents = db.statement<{ namespace: string; key: string }>('SELECT namespace, key FROM integration_intents').all();
     expect(intents).toContainEqual({ namespace: 'apply', key: 'shared' });
     db.close();
@@ -161,7 +161,7 @@ describe('attempt-5: apply-time authority re-check', () => {
     const db = freshDb(); const agg = accepted(db);
     db.statement(`INSERT INTO integration_reviews (aggregate_id, digest, reviewer, outcome, findings_json, created_at) VALUES (?, ?, 'r2', 'rejected', '["bad"]', ?)`).run(agg.id, agg.digest, new Date().toISOString());
     const fs = memFs({ ...base });
-    expect(() => applyAggregate(db, agg.id, { fs, idempotencyKey: 'ap', expectedRevision: agg.revision, ...applyOpts })).toThrow(/not pinned to its current epoch/);
+    expect(() => applyAggregate(db, agg.id, { legacyOnly: true, fs, idempotencyKey: 'ap', expectedRevision: agg.revision, ...applyOpts })).toThrow(/not pinned to its current epoch/);
     expect(fs.files.get('a.txt')).toBe(base['a.txt']);
     db.close();
   });

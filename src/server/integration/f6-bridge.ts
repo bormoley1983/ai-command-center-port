@@ -105,11 +105,16 @@ export function createAggregateF6Plan(app: AppDatabase, aggregateId: string, opt
  *  between the two. This reconciles completed bridge operations whose
  *  aggregate is still 'accepted' to 'applied'. Call it at startup. */
 export function reconcileF6AppliedAggregates(app: AppDatabase): number {
-  const rows = app.prepare(`SELECT id AS operationId, preflight_result AS preflightResult FROM operations WHERE status = 'completed' AND preflight_result LIKE '%m1-5-aggregate-preflight%'`).all() as Array<{ operationId: string; preflightResult: string }>;
+  const rows = app.prepare(`SELECT id, proposal_digest, decision_id, project_id, preflight_result FROM operations WHERE status = 'completed' AND preflight_result LIKE '%m1-5-aggregate-preflight%'`).all() as Array<{ id: string; proposal_digest: string | null; decision_id: string | null; project_id: number; preflight_result: string }>;
   let reconciled = 0;
   for (const row of rows) {
     try {
-      const parsed = JSON.parse(row.preflightResult) as { kind?: string; aggregateId?: string };
+      const parsed = JSON.parse(row.preflight_result) as { kind?: string; aggregateId?: string };
+      const agg = getAggregate(app, parsed.aggregateId ?? '');
+      if (parsed.kind !== 'm1-5-aggregate-preflight' || !parsed.aggregateId) continue;
+      if (agg.digest !== row.proposal_digest) continue;
+      if (agg.decisionId === null || agg.decisionId !== row.decision_id) continue;
+      if (agg.projectId !== undefined && agg.projectId !== row.project_id) continue;
       if (parsed.kind !== 'm1-5-aggregate-preflight' || !parsed.aggregateId) continue;
       const res = app.prepare("UPDATE integration_aggregates SET status = 'applied', updated_at = ? WHERE id = ? AND status = 'accepted'").run(new Date().toISOString(), parsed.aggregateId);
       if ((res as unknown as { changes?: number }).changes === 1) reconciled++;
@@ -121,6 +126,19 @@ export function reconcileF6AppliedAggregates(app: AppDatabase): number {
 export function applyAggregateViaF6(app: AppDatabase, aggregateId: string, options: F6BridgeOptions & { backend: ApplyBackend }): string {
   reconcileF6AppliedAggregates(app);
   const operationId = createAggregateF6Plan(app, aggregateId, options);
+  // Revalidate authority immediately before mutation: a revocation or
+  // evidence change between plan and apply must refuse, not write.
+  const current = getAggregate(app, aggregateId);
+  if (current.status !== 'accepted') throw new Error(`aggregate ${aggregateId} is no longer accepted (status ${current.status})`);
+  assertStillAuthorized(app, current);
+  const decision = current.decisionId ? app.prepare('SELECT id FROM run_decisions WHERE id = ?').get(current.decisionId) : undefined;
+  if (!decision) throw new Error(`aggregate ${aggregateId} acceptance decision no longer exists`);
+  const planned = app.prepare('SELECT rel_path, before_identity FROM operation_paths WHERE operation_id = ?').all(operationId) as Array<{ rel_path: string; before_identity: string }>;
+  const project = app.prepare('SELECT root_path AS rootPath FROM projects WHERE id = ?').get(options.projectId) as { rootPath: string } | undefined;
+  if (!project) throw new Error(`project ${options.projectId} not found`);
+  for (const p of planned) {
+    if (liveBeforeIdentity(join(project.rootPath, p.rel_path)) !== p.before_identity) throw new Error(`live identity for ${p.rel_path} changed since planning; refusing to apply`);
+  }
   applyOperation(app, operationId, { backend: options.backend, contentOptions: options.contentOptions ?? {} });
   // Only a completed F6 operation transitions the aggregate; a failed
   // or uncertain operation leaves it 'accepted' for retry/reconcile.

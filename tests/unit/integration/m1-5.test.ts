@@ -138,7 +138,7 @@ describe('M1-5.3 aggregate freeze, review, acceptance', () => {
     const fs = memFs({ ...base });
     rejectAggregate(db, agg.id, { expectedRevision: agg.revision, idempotencyKey: 'k2' });
     db.statement(`INSERT OR IGNORE INTO projects (id, alias, root_path, git_detected, registered_at) VALUES (1, 'm1-5', ?, 0, '2026-01-01')`).run('C:\\proj');
-    expect(() => applyAggregate(db, agg.id, { fs, idempotencyKey: 'k3' , expectedRevision: agg.revision, projectId: 1, workspaceRoot: 'C:\\proj', acquireHold: () => () => {} })).toThrow(/rejected/);
+    expect(() => applyAggregate(db, agg.id, { legacyOnly: true, fs, idempotencyKey: 'k3' , expectedRevision: agg.revision, projectId: 1, workspaceRoot: 'C:\\proj', acquireHold: () => () => {} })).toThrow(/rejected/);
     expect(fs.files.get('a.txt')).toBe(base['a.txt']);
     db.close();
   });
@@ -173,7 +173,7 @@ describe('M1-5.4 guarded apply with external edit and mid-apply fault', () => {
     // External edit to a.txt after review: apply must refuse, preserving it.
     fs.write('a.txt', 'EXTERNAL\n');
     db.statement(`INSERT OR IGNORE INTO projects (id, alias, root_path, git_detected, registered_at) VALUES (1, 'm1-5', ?, 0, '2026-01-01')`).run('C:\\proj');
-    expect(() => applyAggregate(db, agg.id, { fs, idempotencyKey: 'k2' , expectedRevision: agg.revision, projectId: 1, workspaceRoot: 'C:\\proj', acquireHold: () => () => {} })).toThrow(/preimage/);
+    expect(() => applyAggregate(db, agg.id, { legacyOnly: true, fs, idempotencyKey: 'k2' , expectedRevision: agg.revision, projectId: 1, workspaceRoot: 'C:\\proj', acquireHold: () => () => {} })).toThrow(/preimage/);
     expect(fs.files.get('a.txt')).toBe('EXTERNAL\n');
     fs.write('a.txt', base['a.txt']);
     // The preimage mismatch invalidated the acceptance (evidence epoch bumped):
@@ -192,7 +192,7 @@ describe('M1-5.4 guarded apply with external edit and mid-apply fault', () => {
       remove: (p) => fs.remove(p),
     };
     db.statement(`INSERT OR IGNORE INTO projects (id, alias, root_path, git_detected, registered_at) VALUES (1, 'm1-5', ?, 0, '2026-01-01')`).run('C:\\proj');
-    expect(() => applyAggregate(db, agg.id, { fs: faulty, idempotencyKey: 'k3' , expectedRevision: agg.revision, projectId: 1, workspaceRoot: 'C:\\proj', acquireHold: () => () => {} })).toThrow(/simulated fault/);
+    expect(() => applyAggregate(db, agg.id, { legacyOnly: true, fs: faulty, idempotencyKey: 'k3' , expectedRevision: agg.revision, projectId: 1, workspaceRoot: 'C:\\proj', acquireHold: () => () => {} })).toThrow(/simulated fault/);
     expect(fs.files.get('a.txt')).toBe(base['a.txt']);
     db.close();
   });
@@ -210,7 +210,7 @@ describe('M1-5.4 guarded apply with external edit and mid-apply fault', () => {
     acceptAggregate(db, agg.id, { acceptedBy: 'user-1', expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'k1' });
     const fs = memFs({ ...base });
     db.statement(`INSERT OR IGNORE INTO projects (id, alias, root_path, git_detected, registered_at) VALUES (1, 'm1-5', ?, 0, '2026-01-01')`).run('C:\\proj');
-    applyAggregate(db, agg.id, { fs, idempotencyKey: 'k2' , expectedRevision: agg.revision, projectId: 1, workspaceRoot: 'C:\\proj', acquireHold: () => () => {} });
+    applyAggregate(db, agg.id, { legacyOnly: true, fs, idempotencyKey: 'k2' , expectedRevision: agg.revision, projectId: 1, workspaceRoot: 'C:\\proj', acquireHold: () => () => {} });
     expect(fs.files.get('a.txt')).toBe('ALPHA\nbeta\ngamma\n');
     db.close();
   });

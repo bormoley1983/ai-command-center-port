@@ -51,7 +51,7 @@ const base = { 'app.txt': 'title\nbody\nfoot\n', 'shared.txt': 'one\ntwo\n' };
     const files = new Map(Object.entries(base));
     const fs = { canonicalRoot: () => 'C:\\proj', read: (p: string) => files.get(p) ?? null, write: (p: string, c: string) => void files.set(p, c), remove: (p: string) => void files.delete(p) };
     db.statement(`INSERT OR IGNORE INTO projects (id, alias, root_path, git_detected, registered_at) VALUES (1, 'm1-5', ?, 0, '2026-01-01')`).run('C:\\proj');
-    expect(applyAggregate(db, accepted.id, { fs, idempotencyKey: 'ap', expectedRevision: accepted.revision , projectId: 1, workspaceRoot: 'C:\\proj', acquireHold: () => () => {} }).status).toBe('applied');
+    expect(applyAggregate(db, accepted.id, { legacyOnly: true, fs, idempotencyKey: 'ap', expectedRevision: accepted.revision , projectId: 1, workspaceRoot: 'C:\\proj', acquireHold: () => () => {} }).status).toBe('applied');
     expect(files.get('app.txt')).toBe('TITLE\nbody\nfoot\n');
     expect(files.get('shared.txt')).toBe('one\ntwo\n'); // untouched original preserved
     db.close();

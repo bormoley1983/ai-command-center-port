@@ -62,12 +62,12 @@ describe('attempt-9: finding 3 — same-key retry reserves only a new attempt', 
     const fs = memFs({ ...base });
     const throwing: any = { ...fs, write: () => { throw new Error('fault before mutation'); } };
     db.statement(`INSERT OR IGNORE INTO projects (id, alias, root_path, git_detected, registered_at) VALUES (1, 'm1-5', ?, 0, '2026-01-01')`).run('C:\\proj');
-    expect(() => applyAggregate(db, agg.id, { fs: throwing, idempotencyKey: 'retry9', expectedRevision: agg.revision, projectId: 1, workspaceRoot: 'C:\\proj', acquireHold: () => () => {} })).toThrow(/fault before mutation/);
+    expect(() => applyAggregate(db, agg.id, { legacyOnly: true, fs: throwing, idempotencyKey: 'retry9', expectedRevision: agg.revision, projectId: 1, workspaceRoot: 'C:\\proj', acquireHold: () => () => {} })).toThrow(/fault before mutation/);
     // Reconcile the terminal rolled-back attempt (blocked-state path is
     // not in play: a pre-mutation fault leaves the op rolled-back).
     expect(reconcileInterruptedApplies(db, fs)).toEqual([]);
     db.statement(`INSERT OR IGNORE INTO projects (id, alias, root_path, git_detected, registered_at) VALUES (1, 'm1-5', ?, 0, '2026-01-01')`).run('C:\\proj');
-    const applied = applyAggregate(db, agg.id, { fs, idempotencyKey: 'retry9', expectedRevision: agg.revision, projectId: 1, workspaceRoot: 'C:\\proj', acquireHold: () => () => {} });
+    const applied = applyAggregate(db, agg.id, { legacyOnly: true, fs, idempotencyKey: 'retry9', expectedRevision: agg.revision, projectId: 1, workspaceRoot: 'C:\\proj', acquireHold: () => () => {} });
     expect(applied.status).toBe('applied');
     expect(db.statement("SELECT COUNT(*) AS n FROM integration_intents WHERE namespace = 'apply' AND key = 'retry9'").get()?.n).toBe(1);
     expect(db.statement("SELECT COUNT(*) AS n FROM integration_apply_operations WHERE key = 'retry9'").get()?.n).toBe(1);

@@ -547,6 +547,19 @@ export function freezeAggregate(app: AppDatabase, input: { sessionId: string; ch
 /** The F5 dispatch lifecycle writer: records that a dispatch was
  *  actually issued to an actor. Receipts may only be minted against
  *  a dispatch recorded here. */
+/** The only dispatch-issuance entry point: the server generates the
+ *  dispatchId and records the issuance (and lifecycle) atomically.
+ *  Callers cannot fabricate a dispatch record with a chosen id. */
+export function issueDispatch(app: AppDatabase, input: { actor: string }): { dispatchId: string } {
+  if (!input.actor) throw new Error('dispatch issuance requires an actor');
+  const dispatchId = randomUUID();
+  withWriteTransaction(app, () => {
+    app.statement(`INSERT INTO integration_dispatch_issue (dispatch_id, actor, issued_at) VALUES (?, ?, ?)`).run(dispatchId, input.actor, now());
+    app.statement(`INSERT OR IGNORE INTO integration_dispatch_lifecycle (dispatch_id, actor, event, recorded_at) VALUES (?, ?, 'dispatched', ?)`).run(dispatchId, input.actor, now());
+  });
+  return { dispatchId };
+}
+
 export function registerDispatchLifecycle(app: AppDatabase, input: { dispatchId: string; actor: string; event?: string }): void {
   if (!input.dispatchId || !input.actor) throw new Error('dispatch lifecycle requires dispatchId and actor');
   app.statement(`INSERT OR IGNORE INTO integration_dispatch_lifecycle (dispatch_id, actor, event, recorded_at) VALUES (?, ?, ?, ?)`)
@@ -560,9 +573,9 @@ export function mintDispatchReceipt(app: AppDatabase, input: {
 }): void {
   if (!input.dispatchId) throw new Error('dispatch receipt requires dispatchId');
   if (input.actor) {
-    const lifecycle = app.statement<{ actor: string }>('SELECT actor FROM integration_dispatch_lifecycle WHERE dispatch_id = ? AND event = ?').get(input.dispatchId, 'dispatched');
-    if (!lifecycle) throw new Error(`dispatch ${input.dispatchId} has no F5 lifecycle record; receipt minting requires a dispatched lifecycle entry`);
-    if (lifecycle.actor !== input.actor) throw new Error(`dispatch ${input.dispatchId} lifecycle actor ${lifecycle.actor} does not match receipt actor ${input.actor}`);
+    const issued = app.statement<{ actor: string }>('SELECT actor FROM integration_dispatch_issue WHERE dispatch_id = ?').get(input.dispatchId);
+    if (!issued) throw new Error(`dispatch ${input.dispatchId} was not issued through issueDispatch; receipt minting requires a server-issued dispatch`);
+    if (issued.actor !== input.actor) throw new Error(`dispatch ${input.dispatchId} issued actor ${issued.actor} does not match receipt actor ${input.actor}`);
   }
   registerDispatchReceipt(app, { dispatchId: input.dispatchId, aggregateId: input.aggregateId, namespace: input.namespace, key: input.key, digest: input.digest, actor: input.actor, payloadHash: hash(input.payload) });
 }
@@ -867,14 +880,17 @@ export function rejectAggregate(app: AppDatabase, aggregateId: string, input: {
   });
 }
 
-/** @deprecated Production apply must go through the F6 bridge
- *  (applyAggregateViaF6 in f6-bridge.ts), which revalidates authority,
- *  enforces preimages, and journals through F6 applyOperation. This
- *  IntegrationFs path is retained for legacy tests only. */
+/** Legacy IntegrationFs apply. Production mutations MUST go through
+ *  the F6 bridge (applyAggregateViaF6), which revalidates authority,
+ *  enforces preimages and journals through F6 applyOperation. This
+ *  path is retained for tests only and refuses unless the caller
+ *  explicitly acknowledges the legacy path with `legacyOnly: true`. */
 export function applyAggregate(app: AppDatabase, aggregateId: string, input: {
+  legacyOnly?: boolean;
   fs: IntegrationFs; idempotencyKey: string; expectedRevision: string;
   workspaceRoot: string; acquireHold: () => (() => void); projectId: number;
 }): AggregateRecord {
+  if (input.legacyOnly !== true) throw new Error('legacy IntegrationFs applyAggregate is test-only; production applies must use applyAggregateViaF6 with legacyOnly: true acknowledgement');
   if (typeof input.fs.canonicalRoot !== 'function') throw new Error('apply requires an fs canonicalRoot identity probe');
   if (resolve(input.fs.canonicalRoot()) !== resolve(input.workspaceRoot)) {
     throw new Error('workspace root does not match the canonical project identity');

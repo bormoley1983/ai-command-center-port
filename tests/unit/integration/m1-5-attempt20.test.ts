@@ -7,7 +7,7 @@ import { runMigrations } from '../../../src/server/db/migrations.js';
 import { allMigrations } from '../../../src/server/db/migrations-baseline.js';
 import {
   registerCandidate, integrateCandidates, freezeAggregate, acceptAggregate, approveTeamPlan,
-  registerDispatchLifecycle, mintDispatchReceipt, recordEvidenceFromDispatch,
+  issueDispatch, mintDispatchReceipt, recordEvidenceFromDispatch,
   createAggregateF6Plan, applyAggregateViaF6, reconcileF6AppliedAggregates, getAggregate,
 } from '../../../src/server/integration/index.js';
 import type { ApplyBackend, MutationBoundaryHooks } from '../../../src/server/workspace/apply.js';
@@ -44,12 +44,12 @@ function buildAccepted(db: any, projectId: number, runId: number) {
   for (const pr of [1, 2, 3, 4, 5]) approveTeamPlan(db, { teamId: 7, planRevision: pr, approvedBy: 'user-1' });
   const agg = freezeAggregate(db, { sessionId: 's', checkpointRevision: integ.revision, base, projectId });
   const vChecks = [{ kind: 'combined', status: 'passed' }];
-  registerDispatchLifecycle(db, { dispatchId: 'd1', actor: 'worker-1' });
-  mintDispatchReceipt(db, { dispatchId: 'd1', aggregateId: agg.id, namespace: 'verification', key: 'iv', digest: agg.digest, actor: 'worker-1', payload: { executionId: 'e', verifiedBy: 'worker-1', checks: vChecks, digest: agg.digest } });
-  recordEvidenceFromDispatch(db, agg.id, { namespace: 'verification', dispatchId: 'd1', verifiedBy: 'worker-1', executionId: 'e', checks: vChecks, intentKey: 'iv' });
-  registerDispatchLifecycle(db, { dispatchId: 'd2', actor: 'rev-1' });
-  mintDispatchReceipt(db, { dispatchId: 'd2', aggregateId: agg.id, namespace: 'review', key: 'ir', digest: agg.digest, actor: 'rev-1', payload: { reviewId: 'r1', reviewer: 'rev-1', outcome: 'approved', findings: [], digest: agg.digest } });
-  recordEvidenceFromDispatch(db, agg.id, { namespace: 'review', dispatchId: 'd2', reviewer: 'rev-1', outcome: 'approved', findings: [], reviewId: 'r1', intentKey: 'ir' });
+  const d1 = issueDispatch(db, { actor: 'worker-1' }).dispatchId;
+  mintDispatchReceipt(db, { dispatchId: d1, aggregateId: agg.id, namespace: 'verification', key: 'iv', digest: agg.digest, actor: 'worker-1', payload: { executionId: 'e', verifiedBy: 'worker-1', checks: vChecks, digest: agg.digest } });
+  recordEvidenceFromDispatch(db, agg.id, { namespace: 'verification', dispatchId: d1, verifiedBy: 'worker-1', executionId: 'e', checks: vChecks, intentKey: 'iv' });
+  const d2 = issueDispatch(db, { actor: 'rev-1' }).dispatchId;
+  mintDispatchReceipt(db, { dispatchId: d2, aggregateId: agg.id, namespace: 'review', key: 'ir', digest: agg.digest, actor: 'rev-1', payload: { reviewId: 'r1', reviewer: 'rev-1', outcome: 'approved', findings: [], digest: agg.digest } });
+  recordEvidenceFromDispatch(db, agg.id, { namespace: 'review', dispatchId: d2, reviewer: 'rev-1', outcome: 'approved', findings: [], reviewId: 'r1', intentKey: 'ir' });
   acceptAggregate(db, agg.id, { acceptedBy: 'user-1', runId, expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc' });
   return agg;
 }
@@ -66,9 +66,9 @@ describe('attempt-20: preflight enforcement, FK, lifecycle, crash reconciliation
   it('mints receipts only against a dispatched lifecycle record for the same actor', () => {
     const { db, projectId, runId } = setup();
     const agg = buildAccepted(db, projectId, runId);
-    expect(() => mintDispatchReceipt(db, { dispatchId: 'ghost', aggregateId: agg.id, namespace: 'verification', key: 'iv-ghost', digest: agg.digest, actor: 'worker-1', payload: { executionId: 'e' } })).toThrow(/no F5 lifecycle record/);
-    registerDispatchLifecycle(db, { dispatchId: 'd-x', actor: 'other' });
-    expect(() => mintDispatchReceipt(db, { dispatchId: 'd-x', aggregateId: agg.id, namespace: 'verification', key: 'iv-x', digest: agg.digest, actor: 'worker-1', payload: { executionId: 'e' } })).toThrow(/lifecycle actor/);
+    expect(() => mintDispatchReceipt(db, { dispatchId: 'ghost', aggregateId: agg.id, namespace: 'verification', key: 'iv-ghost', digest: agg.digest, actor: 'worker-1', payload: { executionId: 'e' } })).toThrow(/not issued through issueDispatch/);
+    const dX = issueDispatch(db, { actor: 'other' }).dispatchId;
+    expect(() => mintDispatchReceipt(db, { dispatchId: dX, aggregateId: agg.id, namespace: 'verification', key: 'iv-x', digest: agg.digest, actor: 'worker-1', payload: { executionId: 'e' } })).toThrow(/issued actor/);
     db.close();
   });
 

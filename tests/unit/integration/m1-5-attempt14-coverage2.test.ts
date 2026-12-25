@@ -55,7 +55,7 @@ describe('attempt-14: override evidence branches', () => {
     db.statement("DELETE FROM integration_checks WHERE aggregate_id = ?").run(agg.id);
     const fs: any = { read: (p: string) => base[p] ?? null, write: () => {}, remove: () => {}, canonicalRoot: () => 'C:\\proj' };
     db.statement(`INSERT OR IGNORE INTO projects (id, alias, root_path, git_detected, registered_at) VALUES (1, 'm1-5', ?, 0, '2026-01-01')`).run('C:\\proj');
-    expect(() => applyAggregate(db, agg.id, { fs, idempotencyKey: 'oe-apply', expectedRevision: agg.revision, projectId: 1, workspaceRoot: 'C:\\proj', acquireHold: () => () => {} })).toThrow(/override has no current-epoch evidence/);
+    expect(() => applyAggregate(db, agg.id, { legacyOnly: true, fs, idempotencyKey: 'oe-apply', expectedRevision: agg.revision, projectId: 1, workspaceRoot: 'C:\\proj', acquireHold: () => () => {} })).toThrow(/override has no current-epoch evidence/);
     db.close();
   });
 });

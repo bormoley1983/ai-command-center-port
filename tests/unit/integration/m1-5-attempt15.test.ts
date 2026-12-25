@@ -91,7 +91,7 @@ describe('attempt-15: reconciler distinguishes ENOENT from other read errors', (
     };
     const agg = acceptedAgg(db);
     db.statement(`INSERT OR IGNORE INTO projects (id, alias, root_path, git_detected, registered_at) VALUES (1, 'm1-5', ?, 0, '2026-01-01')`).run('C:\\proj');
-    applyAggregate(db, agg.id, { fs, projectId: 1, workspaceRoot: 'C:\\proj', idempotencyKey: 'apply-15', expectedRevision: agg.revision, acquireHold: () => () => {} });
+    applyAggregate(db, agg.id, { legacyOnly: true, fs, projectId: 1, workspaceRoot: 'C:\\proj', idempotencyKey: 'apply-15', expectedRevision: agg.revision, acquireHold: () => () => {} });
     expect(store.get('a.txt')).toBe('ALPHA\nbeta\ngamma\n');
     // Crash simulation: abandon the op, delete the file, and make reads throw ENOENT.
     db.statement("UPDATE integration_apply_operations SET state = 'in-progress' WHERE aggregate_id = ?").run(agg.id);
@@ -116,7 +116,7 @@ describe('attempt-15: reconciler distinguishes ENOENT from other read errors', (
     };
     const agg = acceptedAgg(db);
     db.statement(`INSERT OR IGNORE INTO projects (id, alias, root_path, git_detected, registered_at) VALUES (1, 'm1-5', ?, 0, '2026-01-01')`).run('C:\\proj');
-    applyAggregate(db, agg.id, { fs, projectId: 1, workspaceRoot: 'C:\\proj', idempotencyKey: 'apply-15', expectedRevision: agg.revision, acquireHold: () => () => {} });
+    applyAggregate(db, agg.id, { legacyOnly: true, fs, projectId: 1, workspaceRoot: 'C:\\proj', idempotencyKey: 'apply-15', expectedRevision: agg.revision, acquireHold: () => () => {} });
     db.statement("UPDATE integration_apply_operations SET state = 'in-progress' WHERE aggregate_id = ?").run(agg.id);
     db.statement("UPDATE integration_apply_journal SET state = 'pending' WHERE aggregate_id = ?").run(agg.id);
     const brokenFs: IntegrationFs = {

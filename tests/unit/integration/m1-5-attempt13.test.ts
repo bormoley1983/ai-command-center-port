@@ -29,7 +29,7 @@ describe('attempt-13: recovery state machine', () => {
     const files = new Map(Object.entries(base));
     const fs: any = { read: (p: string) => files.get(p) ?? null, write: (p: string, c: string) => files.set(p, c), remove: (p: string) => files.delete(p), canonicalRoot: () => 'C:\\proj' };
     db.statement(`INSERT OR IGNORE INTO projects (id, alias, root_path, git_detected, registered_at) VALUES (1, 'm1-5', ?, 0, '2026-01-01')`).run('C:\\proj');
-    applyAggregate(db, agg.id, { fs, idempotencyKey: 'apply-rs', expectedRevision: agg.revision, projectId: 1, workspaceRoot: 'C:\\proj', acquireHold: () => () => {} });
+    applyAggregate(db, agg.id, { legacyOnly: true, fs, idempotencyKey: 'apply-rs', expectedRevision: agg.revision, projectId: 1, workspaceRoot: 'C:\\proj', acquireHold: () => () => {} });
     expect(db.statement("SELECT state FROM integration_recovery_state WHERE key = 'apply-rs'").get()?.state).toBe('in-progress');
     db.close();
   });
@@ -53,7 +53,7 @@ describe('attempt-13: assertStillAuthorized guards', () => {
     db.statement("DELETE FROM integration_checks WHERE aggregate_id = ?").run(agg.id);
     const fs: any = { read: (p: string) => base[p] ?? null, write: () => {}, remove: () => {}, canonicalRoot: () => 'C:\\proj' };
     db.statement(`INSERT OR IGNORE INTO projects (id, alias, root_path, git_detected, registered_at) VALUES (1, 'm1-5', ?, 0, '2026-01-01')`).run('C:\\proj');
-    expect(() => applyAggregate(db, agg.id, { fs, idempotencyKey: 'apply-ov-e', expectedRevision: agg.revision, projectId: 1, workspaceRoot: 'C:\\proj', acquireHold: () => () => {} })).toThrow(/override has no current-epoch evidence/);
+    expect(() => applyAggregate(db, agg.id, { legacyOnly: true, fs, idempotencyKey: 'apply-ov-e', expectedRevision: agg.revision, projectId: 1, workspaceRoot: 'C:\\proj', acquireHold: () => () => {} })).toThrow(/override has no current-epoch evidence/);
     db.close();
   });
 
@@ -66,7 +66,7 @@ describe('attempt-13: assertStillAuthorized guards', () => {
     db.statement(`INSERT INTO integration_evidence_intent_epoch (aggregate_id, namespace, key, digest, epoch, actor, created_at) VALUES (?, 'verification', 'bad-intent', ?, 0, 'w', '2026-01-01')`).run(agg.id, agg.digest);
     const fs: any = { read: (p: string) => base[p] ?? null, write: () => {}, remove: () => {}, canonicalRoot: () => 'C:\\proj' };
     db.statement(`INSERT OR IGNORE INTO projects (id, alias, root_path, git_detected, registered_at) VALUES (1, 'm1-5', ?, 0, '2026-01-01')`).run('C:\\proj');
-    expect(() => applyAggregate(db, agg.id, { fs, idempotencyKey: 'apply-adv-e', expectedRevision: agg.revision, projectId: 1, workspaceRoot: 'C:\\proj', acquireHold: () => () => {} })).toThrow(/no longer has current passing combined verification/);
+    expect(() => applyAggregate(db, agg.id, { legacyOnly: true, fs, idempotencyKey: 'apply-adv-e', expectedRevision: agg.revision, projectId: 1, workspaceRoot: 'C:\\proj', acquireHold: () => () => {} })).toThrow(/no longer has current passing combined verification/);
     db.close();
   });
 });
@@ -81,7 +81,7 @@ describe('attempt-13: epoch advance between capture and authority check', () => 
     const files = new Map(Object.entries(base));
     const fs: any = { read: (p: string) => files.get(p) ?? null, write: (p: string, c: string) => files.set(p, c), remove: (p: string) => files.delete(p), canonicalRoot: () => 'C:\\proj' };
     db.statement(`INSERT OR IGNORE INTO projects (id, alias, root_path, git_detected, registered_at) VALUES (1, 'm1-5', ?, 0, '2026-01-01')`).run('C:\\proj');
-    expect(() => applyAggregate(db, agg.id, { fs, idempotencyKey: 'adv-key', expectedRevision: agg.revision, projectId: 1, workspaceRoot: 'C:\\proj', acquireHold: () => () => {} })).toThrow(/evidence epoch advanced/);
+    expect(() => applyAggregate(db, agg.id, { legacyOnly: true, fs, idempotencyKey: 'adv-key', expectedRevision: agg.revision, projectId: 1, workspaceRoot: 'C:\\proj', acquireHold: () => () => {} })).toThrow(/evidence epoch advanced/);
     db.close();
   });
 });
@@ -93,7 +93,7 @@ describe('attempt-13: assertStillAuthorized check-shape branches', () => {
     db.statement("DELETE FROM integration_checks WHERE aggregate_id = ?").run(agg.id);
     const fs: any = { read: (p: string) => base[p] ?? null, write: () => {}, remove: () => {}, canonicalRoot: () => 'C:\\proj' };
     db.statement(`INSERT OR IGNORE INTO projects (id, alias, root_path, git_detected, registered_at) VALUES (1, 'm1-5', ?, 0, '2026-01-01')`).run('C:\\proj');
-    expect(() => applyAggregate(db, agg.id, { fs, idempotencyKey: 'apply-nochecks', expectedRevision: agg.revision, projectId: 1, workspaceRoot: 'C:\\proj', acquireHold: () => () => {} })).toThrow(/no longer has current passing combined verification/);
+    expect(() => applyAggregate(db, agg.id, { legacyOnly: true, fs, idempotencyKey: 'apply-nochecks', expectedRevision: agg.revision, projectId: 1, workspaceRoot: 'C:\\proj', acquireHold: () => () => {} })).toThrow(/no longer has current passing combined verification/);
     db.close();
   });
 
@@ -107,7 +107,7 @@ describe('attempt-13: assertStillAuthorized check-shape branches', () => {
     db.statement(`INSERT INTO integration_evidence_intent_epoch (aggregate_id, namespace, key, digest, epoch, actor, created_at) VALUES (?, 'verification', 'unit-intent', ?, 0, 'w', '2026-01-01')`).run(agg.id, agg.digest);
     const fs: any = { read: (p: string) => base[p] ?? null, write: () => {}, remove: () => {}, canonicalRoot: () => 'C:\\proj' };
     db.statement(`INSERT OR IGNORE INTO projects (id, alias, root_path, git_detected, registered_at) VALUES (1, 'm1-5', ?, 0, '2026-01-01')`).run('C:\\proj');
-    expect(() => applyAggregate(db, agg.id, { fs, idempotencyKey: 'apply-noncombined', expectedRevision: agg.revision, projectId: 1, workspaceRoot: 'C:\\proj', acquireHold: () => () => {} })).toThrow(/no longer has current passing combined verification/);
+    expect(() => applyAggregate(db, agg.id, { legacyOnly: true, fs, idempotencyKey: 'apply-noncombined', expectedRevision: agg.revision, projectId: 1, workspaceRoot: 'C:\\proj', acquireHold: () => () => {} })).toThrow(/no longer has current passing combined verification/);
     db.close();
   });
 });
@@ -119,7 +119,7 @@ describe('attempt-13: assertStillAuthorized review-shape branches', () => {
     db.statement("DELETE FROM integration_reviews WHERE aggregate_id = ?").run(agg.id);
     const fs: any = { read: (p: string) => base[p] ?? null, write: () => {}, remove: () => {}, canonicalRoot: () => 'C:\\proj' };
     db.statement(`INSERT OR IGNORE INTO projects (id, alias, root_path, git_detected, registered_at) VALUES (1, 'm1-5', ?, 0, '2026-01-01')`).run('C:\\proj');
-    expect(() => applyAggregate(db, agg.id, { fs, idempotencyKey: 'apply-noreview', expectedRevision: agg.revision, projectId: 1, workspaceRoot: 'C:\\proj', acquireHold: () => () => {} })).toThrow(/no longer has a latest approved review/);
+    expect(() => applyAggregate(db, agg.id, { legacyOnly: true, fs, idempotencyKey: 'apply-noreview', expectedRevision: agg.revision, projectId: 1, workspaceRoot: 'C:\\proj', acquireHold: () => () => {} })).toThrow(/no longer has a latest approved review/);
     db.close();
   });
 });
@@ -140,7 +140,7 @@ describe('attempt-13: epoch-pinned evidence', () => {
     db.statement('INSERT OR IGNORE INTO integration_evidence_epoch (aggregate_id, epoch, created_at) VALUES (?, 1, ?)').run(agg.id, new Date().toISOString());
     const fs: any = { read: (p: string) => base[p] ?? null, write: () => {}, remove: () => {}, canonicalRoot: () => 'C:\\proj' };
     db.statement(`INSERT OR IGNORE INTO projects (id, alias, root_path, git_detected, registered_at) VALUES (1, 'm1-5', ?, 0, '2026-01-01')`).run('C:\\proj');
-    expect(() => applyAggregate(db, agg.id, { fs, idempotencyKey: 'apply-epoch', expectedRevision: agg.revision, projectId: 1, workspaceRoot: 'C:\\proj', acquireHold: () => () => {} })).toThrow(/intent-backed verification evidence/);
+    expect(() => applyAggregate(db, agg.id, { legacyOnly: true, fs, idempotencyKey: 'apply-epoch', expectedRevision: agg.revision, projectId: 1, workspaceRoot: 'C:\\proj', acquireHold: () => () => {} })).toThrow(/intent-backed verification evidence/);
     db.close();
   });
 

@@ -96,7 +96,7 @@ describe('attempt-16: mandatory registered project ownership', () => {
   it('apply without a projectId throws', () => {
     const db = freshDb(); const agg = frozen(db); evidence(db, agg);
     acceptAggregate(db, agg.id, { acceptedBy: 'user-1', expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc' });
-    expect(() => applyAggregate(db, agg.id, { fs: memFs(base), idempotencyKey: 'app', expectedRevision: agg.revision, workspaceRoot: 'C:\\proj', acquireHold: () => () => {}, projectId: undefined as never })).toThrow(/registered projectId/);
+    expect(() => applyAggregate(db, agg.id, { legacyOnly: true, fs: memFs(base), idempotencyKey: 'app', expectedRevision: agg.revision, workspaceRoot: 'C:\\proj', acquireHold: () => () => {}, projectId: undefined as never })).toThrow(/registered projectId/);
     db.close();
   });
 });

@@ -21,7 +21,7 @@ function memFs(initial: Record<string, string> = {}) {
   return fs;
 }
 function applyOpts(fs: any, key = 'k', rev?: string): any {
-  return { fs, idempotencyKey: key, expectedRevision: rev ?? aggRef.revision, projectId: 1, workspaceRoot: 'C:\\proj', acquireHold: () => () => {} };
+  return { legacyOnly: true, fs, idempotencyKey: key, expectedRevision: rev ?? aggRef.revision, projectId: 1, workspaceRoot: 'C:\\proj', acquireHold: () => () => {} };
 }
 let aggRef: any;
 
@@ -49,7 +49,7 @@ describe('attempt-7: finding 1 — rolled-back terminal state and startup reconc
     const op = db.statement("SELECT state FROM integration_apply_operations WHERE key = 'k'").get();
     expect(op?.state).toBe('rolled-back');
     // Freeze is not blocked by a terminal operation.
-    for (const pr of [1, 2, 3, 4, 5]) approveTeamPlan(db, { teamId: 7, planRevision: pr, approvedBy: 'user-1' });
+    for (const pr of [1, 2, 3, 4, 5]) approveTeamPlan(db, { legacyOnly: true, teamId: 7, planRevision: pr, approvedBy: 'user-1' });
     expect(() => freezeAggregate(db, { sessionId: 's', checkpointRevision: 'p', base , projectId: 1})).toThrow(/checkpoint|incomplete|required/);
     db.close();
   });
@@ -162,7 +162,7 @@ describe('attempt-7: finding 6 — prior v53 predecessor upgrade with real ledge
     db.statement('INSERT INTO schema_migrations (version, name, checksum) VALUES (53, ?, ?)').run('integration_intents_context_digest', checksum);
     db.statement(`INSERT INTO integration_processed (session_id, candidate_id, checkpoint_revision, input_digest, created_at) VALUES ('s', 'c1', 'rev1', 'd1', '2026-01-01')`).run();
     runMigrations(db, allMigrations);
-    expect(db.statement("SELECT value FROM app_meta WHERE key = 'schema_version'").get()?.value).toBe('67');
+    expect(db.statement("SELECT value FROM app_meta WHERE key = 'schema_version'").get()?.value).toBe('68');
     expect(db.statement("SELECT candidate_id FROM integration_processed").get()?.candidate_id).toBe('c1');
     db.close();
   });
@@ -197,11 +197,11 @@ describe('attempt-7: coverage of reconciler branches and project ownership', () 
     const other = mkdtempSync(join(tmpdir(), 'm15-other-'));
     const db = freshDb(); const agg = acceptedAgg(db);
     const fs = memFs({ ...base }); fs.canonicalRoot = () => good;
-    expect(() => applyAggregate(db, agg.id, { ...applyOpts(fs, 'own1', agg.revision), workspaceRoot: good, projectId: 999 })).toThrow(/project 999 not found/);
+    expect(() => applyAggregate(db, agg.id, { legacyOnly: true, ...applyOpts(fs, 'own1', agg.revision), workspaceRoot: good, projectId: 999 })).toThrow(/project 999 not found/);
     db.statement(`INSERT INTO projects (id, alias, root_path, git_detected, registered_at) VALUES (2, 'other', ?, 0, '2026-01-01')`).run(other);
-    expect(() => applyAggregate(db, agg.id, { ...applyOpts(fs, 'own2', agg.revision), workspaceRoot: good, projectId: 2 })).toThrow(/registered project root/);
+    expect(() => applyAggregate(db, agg.id, { legacyOnly: true, ...applyOpts(fs, 'own2', agg.revision), workspaceRoot: good, projectId: 2 })).toThrow(/registered project root/);
     db.statement(`UPDATE projects SET root_path = ? WHERE id = 2`).run(good);
-    expect(applyAggregate(db, agg.id, { ...applyOpts(fs, 'own3', agg.revision), workspaceRoot: good, projectId: 2 }).status).toBe('applied');
+    expect(applyAggregate(db, agg.id, { legacyOnly: true, ...applyOpts(fs, 'own3', agg.revision), workspaceRoot: good, projectId: 2 }).status).toBe('applied');
     db.close();
   });
 

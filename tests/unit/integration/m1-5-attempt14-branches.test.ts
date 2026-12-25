@@ -148,11 +148,11 @@ describe('attempt-14: receipt gate, frozen evidence, apply session guards', () =
     const fs: any = { read: (p: string) => base[p] ?? null, write: () => {}, remove: () => {}, canonicalRoot: () => 'C:\\proj' };
     db.statement(`INSERT INTO integration_apply_operations (key, aggregate_id, session_id, expected_revision, expected_digest, state, created_at) VALUES ('other-flight', ?, 's', ?, ?, 'in-progress', '2026-01-01')`).run(agg.id, agg.revision, agg.digest);
     db.statement(`INSERT OR IGNORE INTO projects (id, alias, root_path, git_detected, registered_at) VALUES (1, 'm1-5', ?, 0, '2026-01-01')`).run('C:\\proj');
-    expect(() => applyAggregate(db, agg.id, { fs, idempotencyKey: 'sg-apply', expectedRevision: agg.revision, projectId: 1, workspaceRoot: 'C:\\proj', acquireHold: () => () => {} })).toThrow(/another apply operation is in flight/);
+    expect(() => applyAggregate(db, agg.id, { legacyOnly: true, fs, idempotencyKey: 'sg-apply', expectedRevision: agg.revision, projectId: 1, workspaceRoot: 'C:\\proj', acquireHold: () => () => {} })).toThrow(/another apply operation is in flight/);
     db.statement("UPDATE integration_apply_operations SET state = 'applied' WHERE key = 'other-flight'").run();
     db.statement(`INSERT INTO integration_apply_journal (aggregate_id, rel_path, phase, state, created_at) VALUES (?, 'a.txt', 'intent', 'uncertain', '2026-01-01')`).run(agg.id);
     db.statement(`INSERT OR IGNORE INTO projects (id, alias, root_path, git_detected, registered_at) VALUES (1, 'm1-5', ?, 0, '2026-01-01')`).run('C:\\proj');
-    expect(() => applyAggregate(db, agg.id, { fs, idempotencyKey: 'sg-apply2', expectedRevision: agg.revision, projectId: 1, workspaceRoot: 'C:\\proj', acquireHold: () => () => {} })).toThrow(/uncertain apply path/);
+    expect(() => applyAggregate(db, agg.id, { legacyOnly: true, fs, idempotencyKey: 'sg-apply2', expectedRevision: agg.revision, projectId: 1, workspaceRoot: 'C:\\proj', acquireHold: () => () => {} })).toThrow(/uncertain apply path/);
     db.close();
   });
 });
@@ -257,7 +257,7 @@ describe('attempt-14: phase-2 classification branches', () => {
     const db = freshDb(); const agg = acceptedAgg(db);
     const fs = memFs({ ...base, 'b.txt': 'EXTERNAL\n' });
     db.statement(`INSERT OR IGNORE INTO projects (id, alias, root_path, git_detected, registered_at) VALUES (1, 'm1-5', ?, 0, '2026-01-01')`).run('C:\\proj');
-    expect(() => applyAggregate(db, agg.id, { fs, idempotencyKey: 'p2-mismatch', expectedRevision: agg.revision, projectId: 1, workspaceRoot: 'C:\\proj', acquireHold: () => () => {} })).toThrow(/preimage mismatch/);
+    expect(() => applyAggregate(db, agg.id, { legacyOnly: true, fs, idempotencyKey: 'p2-mismatch', expectedRevision: agg.revision, projectId: 1, workspaceRoot: 'C:\\proj', acquireHold: () => () => {} })).toThrow(/preimage mismatch/);
     expect(fs.files.get('b.txt')).toBe('EXTERNAL\n');
     expect(db.statement("SELECT state FROM integration_apply_operations WHERE key = 'p2-mismatch'").get()?.state).toBe('blocked');
     expect(db.statement('SELECT status FROM integration_aggregates WHERE id = ?').get(agg.id)?.status).toBe('frozen');
@@ -269,7 +269,7 @@ describe('attempt-14: phase-2 classification branches', () => {
     const fs = memFs({ ...base });
     fs.write = (p: string, c: string) => { if (p === 'b.txt' && c === agg.postimages['b.txt']) throw new Error('disk full'); if (p === 'a.txt' && c === base['a.txt']) throw new Error('rollback blocked'); fs.files.set(p, c); };
     db.statement(`INSERT OR IGNORE INTO projects (id, alias, root_path, git_detected, registered_at) VALUES (1, 'm1-5', ?, 0, '2026-01-01')`).run('C:\\proj');
-    expect(() => applyAggregate(db, agg.id, { fs, idempotencyKey: 'p2-uncertain', expectedRevision: agg.revision, projectId: 1, workspaceRoot: 'C:\\proj', acquireHold: () => () => {} })).toThrow(/disk full/);
+    expect(() => applyAggregate(db, agg.id, { legacyOnly: true, fs, idempotencyKey: 'p2-uncertain', expectedRevision: agg.revision, projectId: 1, workspaceRoot: 'C:\\proj', acquireHold: () => () => {} })).toThrow(/disk full/);
     expect(db.statement("SELECT state FROM integration_apply_operations WHERE key = 'p2-uncertain'").get()?.state).toBe('uncertain');
     db.close();
   });
@@ -279,7 +279,7 @@ describe('attempt-14: phase-2 classification branches', () => {
     const fs = memFs({ ...base });
     fs.write = (p: string, c: string) => { fs.files.set(p, c === agg.postimages['b.txt'] ? 'CORRUPT\n' : c); };
     db.statement(`INSERT OR IGNORE INTO projects (id, alias, root_path, git_detected, registered_at) VALUES (1, 'm1-5', ?, 0, '2026-01-01')`).run('C:\\proj');
-    expect(() => applyAggregate(db, agg.id, { fs, idempotencyKey: 'p2-verify', expectedRevision: agg.revision, projectId: 1, workspaceRoot: 'C:\\proj', acquireHold: () => () => {} })).toThrow(/postimage verification failed/);
+    expect(() => applyAggregate(db, agg.id, { legacyOnly: true, fs, idempotencyKey: 'p2-verify', expectedRevision: agg.revision, projectId: 1, workspaceRoot: 'C:\\proj', acquireHold: () => () => {} })).toThrow(/postimage verification failed/);
     expect(db.statement("SELECT state FROM integration_apply_operations WHERE key = 'p2-verify'").get()?.state).toBe('uncertain');
     db.close();
   });
@@ -308,7 +308,7 @@ describe('attempt-14: phase-2 rollback classification', () => {
     const fs = memFs2({ ...base });
     fs.write = (p: string, c: string) => { if (p === 'new.txt') throw new Error('disk full'); fs.files.set(p, c); };
     db.statement(`INSERT OR IGNORE INTO projects (id, alias, root_path, git_detected, registered_at) VALUES (1, 'm1-5', ?, 0, '2026-01-01')`).run('C:\\proj');
-    expect(() => applyAggregate(db, agg.id, { fs, idempotencyKey: 'rb-noland', expectedRevision: agg.revision, projectId: 1, workspaceRoot: 'C:\\proj', acquireHold: () => () => {} })).toThrow(/disk full/);
+    expect(() => applyAggregate(db, agg.id, { legacyOnly: true, fs, idempotencyKey: 'rb-noland', expectedRevision: agg.revision, projectId: 1, workspaceRoot: 'C:\\proj', acquireHold: () => () => {} })).toThrow(/disk full/);
     expect(db.statement("SELECT state FROM integration_apply_operations WHERE key = 'rb-noland'").get()?.state).toBe('rolled-back');
     expect(fs.files.get('a.txt')).toBe(base['a.txt']);
     db.close();
@@ -319,7 +319,7 @@ describe('attempt-14: phase-2 rollback classification', () => {
     const fs = memFs2({ ...base });
     fs.write = (p: string, c: string) => { fs.files.set(p, p === 'a.txt' ? 'EXTERNAL\n' : c); };
     db.statement(`INSERT OR IGNORE INTO projects (id, alias, root_path, git_detected, registered_at) VALUES (1, 'm1-5', ?, 0, '2026-01-01')`).run('C:\\proj');
-    expect(() => applyAggregate(db, agg.id, { fs, idempotencyKey: 'rb-external', expectedRevision: agg.revision, projectId: 1, workspaceRoot: 'C:\\proj', acquireHold: () => () => {} })).toThrow(/postimage verification failed/);
+    expect(() => applyAggregate(db, agg.id, { legacyOnly: true, fs, idempotencyKey: 'rb-external', expectedRevision: agg.revision, projectId: 1, workspaceRoot: 'C:\\proj', acquireHold: () => () => {} })).toThrow(/postimage verification failed/);
     expect(fs.files.get('a.txt')).toBe('EXTERNAL\n');
     expect(db.statement("SELECT state FROM integration_apply_operations WHERE key = 'rb-external'").get()?.state).toBe('uncertain');
     db.close();
@@ -330,7 +330,7 @@ describe('attempt-14: phase-2 rollback classification', () => {
     const fs = memFs2({ ...base });
     fs.write = (p: string, c: string) => { if (p === 'a.txt') throw new Error('disk full'); fs.files.set(p, c); };
     db.statement(`INSERT OR IGNORE INTO projects (id, alias, root_path, git_detected, registered_at) VALUES (1, 'm1-5', ?, 0, '2026-01-01')`).run('C:\\proj');
-    expect(() => applyAggregate(db, agg.id, { fs, idempotencyKey: 'rb-remove', expectedRevision: agg.revision, projectId: 1, workspaceRoot: 'C:\\proj', acquireHold: () => () => {} })).toThrow(/disk full/);
+    expect(() => applyAggregate(db, agg.id, { legacyOnly: true, fs, idempotencyKey: 'rb-remove', expectedRevision: agg.revision, projectId: 1, workspaceRoot: 'C:\\proj', acquireHold: () => () => {} })).toThrow(/disk full/);
     expect(fs.files.has('new.txt')).toBe(false);
     expect(db.statement("SELECT state FROM integration_apply_operations WHERE key = 'rb-remove'").get()?.state).toBe('rolled-back');
     db.close();
@@ -427,7 +427,7 @@ describe('attempt-14: guard branches', () => {
     const db = freshDb(); const agg = frozenAgg(db);
     const fs: any = { read: (p: string) => base[p] ?? null, write: () => {}, remove: () => {} };
     db.statement(`INSERT OR IGNORE INTO projects (id, alias, root_path, git_detected, registered_at) VALUES (1, 'm1-5', ?, 0, '2026-01-01')`).run('C:\\proj');
-    expect(() => applyAggregate(db, agg.id, { fs, idempotencyKey: 'k', expectedRevision: agg.revision, projectId: 1, workspaceRoot: 'C:\\proj', acquireHold: () => () => {} })).toThrow(/canonicalRoot/);
+    expect(() => applyAggregate(db, agg.id, { legacyOnly: true, fs, idempotencyKey: 'k', expectedRevision: agg.revision, projectId: 1, workspaceRoot: 'C:\\proj', acquireHold: () => () => {} })).toThrow(/canonicalRoot/);
     db.close();
   });
 

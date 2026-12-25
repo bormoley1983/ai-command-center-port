@@ -34,15 +34,15 @@ describe('attempt-6: finding 1 — only the phase-1 owner may perform effects', 
   it('same-key replay after a preimage mismatch is refused; new key after re-evidence applies', () => {
     const db = freshDb(); const agg = accepted(db);
     const fs = memFs({ ...base }); fs.write('a.txt', 'EXTERNAL\n');
-    expect(() => applyAggregate(db, agg.id, { fs, idempotencyKey: 'ap', expectedRevision: agg.revision, ...applyOpts })).toThrow(/preimage/);
+    expect(() => applyAggregate(db, agg.id, { legacyOnly: true, fs, idempotencyKey: 'ap', expectedRevision: agg.revision, ...applyOpts })).toThrow(/preimage/);
     fs.write('a.txt', base['a.txt']);
-    expect(() => applyAggregate(db, agg.id, { fs, idempotencyKey: 'ap', expectedRevision: agg.revision, ...applyOpts })).toThrow(/frozen|already reserved/);
+    expect(() => applyAggregate(db, agg.id, { legacyOnly: true, fs, idempotencyKey: 'ap', expectedRevision: agg.revision, ...applyOpts })).toThrow(/frozen|already reserved/);
     registerDispatchReceipt(db, { dispatchId: 'disp-1', aggregateId: agg.id, namespace: 'verification', key: 'intent-v-2', digest: agg.digest, actor: 'worker-1', payloadHash: vReceipt('intent-v-2', agg.digest, 'exec-1', 'worker-1', [{ kind: 'combined', status: 'passed' }]).payloadHash });
     recordVerification(db, agg.id, { digest: agg.digest, checks: [{ kind: 'combined', status: 'passed' }], verifiedBy: 'worker-1', intentKey: 'intent-v-2', executionId: 'exec-1' , receipt: vReceipt('intent-v-2', agg.digest, 'exec-1', 'worker-1', [{ kind: 'combined', status: 'passed' }])});
     registerDispatchReceipt(db, { dispatchId: 'disp-1', aggregateId: agg.id, namespace: 'review', key: 'intent-r-2', digest: agg.digest, actor: 'r', payloadHash: rReceipt('intent-r-2', agg.digest, 'rev-1', 'r', 'approved', []).payloadHash });
     recordReview(db, agg.id, { digest: agg.digest, reviewer: 'r', outcome: 'approved', findings: [], readOnly: true, intentKey: 'intent-r-2', reviewId: 'rev-1' , receipt: rReceipt('intent-r-2', agg.digest, 'rev-1', 'r', 'approved', [])});
     acceptAggregate(db, agg.id, { acceptedBy: 'user-1', expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc2' });
-    expect(applyAggregate(db, agg.id, { fs, idempotencyKey: 'ap2', expectedRevision: agg.revision, ...applyOpts }).status).toBe('applied');
+    expect(applyAggregate(db, agg.id, { legacyOnly: true, fs, idempotencyKey: 'ap2', expectedRevision: agg.revision, ...applyOpts }).status).toBe('applied');
     db.close();
   });
 
@@ -52,8 +52,8 @@ describe('attempt-6: finding 1 — only the phase-1 owner may perform effects', 
     const written = new Set<string>();
     const lying: any = { canonicalRoot: () => 'C:\\proj', read: (p: string) => (written.has(p) ? 'WRONG' : files.get(p) ?? null),
       write: (p: string, c: string) => { written.add(p); files.set(p, c); }, remove: (p: string) => void files.delete(p) };
-    expect(() => applyAggregate(db, agg.id, { fs: lying, idempotencyKey: 'ap', expectedRevision: agg.revision, ...applyOpts })).toThrow(/postimage/);
-    expect(() => applyAggregate(db, agg.id, { fs: memFs({ ...base }), idempotencyKey: 'ap', expectedRevision: agg.revision, ...applyOpts })).toThrow(/already reserved/);
+    expect(() => applyAggregate(db, agg.id, { legacyOnly: true, fs: lying, idempotencyKey: 'ap', expectedRevision: agg.revision, ...applyOpts })).toThrow(/postimage/);
+    expect(() => applyAggregate(db, agg.id, { legacyOnly: true, fs: memFs({ ...base }), idempotencyKey: 'ap', expectedRevision: agg.revision, ...applyOpts })).toThrow(/already reserved/);
     db.close();
   });
 
@@ -63,7 +63,7 @@ describe('attempt-6: finding 1 — only the phase-1 owner may perform effects', 
     const written = new Set<string>();
     const lying: any = { canonicalRoot: () => 'C:\\proj', read: (p: string) => (written.has(p) ? 'WRONG' : files.get(p) ?? null),
       write: (p: string, c: string) => { written.add(p); files.set(p, c); }, remove: (p: string) => void files.delete(p) };
-    expect(() => applyAggregate(db, agg.id, { fs: lying, idempotencyKey: 'ap', expectedRevision: agg.revision, ...applyOpts })).toThrow(/postimage/);
+    expect(() => applyAggregate(db, agg.id, { legacyOnly: true, fs: lying, idempotencyKey: 'ap', expectedRevision: agg.revision, ...applyOpts })).toThrow(/postimage/);
     registerCandidate(db, { id: 'cand-b', teamId: 7, childId: 'child-b', planRevision: 3, baseCheckpoint: 'ckpt', files: { 'b.txt': 'one\nTWO\n' }, checks: [{ kind: 'unit', status: 'passed' }] });
     const integ = integrateCandidates(db, { sessionId: 's', teamId: 7, base, current: { ...base }, parentRevision: 'p' });
     // The uncertain operation also serializes freeze; reconcile the op
@@ -78,7 +78,7 @@ describe('attempt-6: finding 1 — only the phase-1 owner may perform effects', 
     registerDispatchReceipt(db, { dispatchId: 'disp-1', aggregateId: agg2.id, namespace: 'review', key: 'intent-r-3', digest: agg2.digest, actor: 'r', payloadHash: rReceipt('intent-r-3', agg2.digest, 'rev-1', 'r', 'approved', []).payloadHash });
     recordReview(db, agg2.id, { digest: agg2.digest, reviewer: 'r', outcome: 'approved', findings: [], readOnly: true, intentKey: 'intent-r-3', reviewId: 'rev-1' , receipt: rReceipt('intent-r-3', agg2.digest, 'rev-1', 'r', 'approved', [])});
     acceptAggregate(db, agg2.id, { acceptedBy: 'user-1', expectedRevision: agg2.revision, expectedDigest: agg2.digest, idempotencyKey: 'acc2' });
-    expect(() => applyAggregate(db, agg2.id, { fs: memFs({ ...base }), idempotencyKey: 'ap2', expectedRevision: agg2.revision, ...applyOpts })).toThrow(/uncertain apply path/);
+    expect(() => applyAggregate(db, agg2.id, { legacyOnly: true, fs: memFs({ ...base }), idempotencyKey: 'ap2', expectedRevision: agg2.revision, ...applyOpts })).toThrow(/uncertain apply path/);
     db.close();
   });
 });
@@ -160,7 +160,7 @@ describe('attempt-6: finding 8 — historical attempt-4 v52 upgrade', () => {
     db.db.exec(`INSERT INTO integration_processed (session_id, candidate_id, checkpoint_revision, input_digest, created_at)
       VALUES ('s', 'cand-a', 'rev-1', 'digest-1', '2026-01-01T00:00:00.000Z')`);
     expect(() => runMigrations(db, allMigrations)).not.toThrow();
-    expect(db.statement<{ value: string }>("SELECT value FROM app_meta WHERE key = 'schema_version'").get()?.value).toBe('67');
+    expect(db.statement<{ value: string }>("SELECT value FROM app_meta WHERE key = 'schema_version'").get()?.value).toBe('68');
     const row = db.statement<any>('SELECT session_id, candidate_id, checkpoint_revision, input_digest FROM integration_processed').get();
     expect(row).toMatchObject({ session_id: 's', candidate_id: 'cand-a', checkpoint_revision: 'rev-1', input_digest: 'digest-1' });
     // Reopen-equivalent: a second migration run is idempotent.
@@ -173,7 +173,7 @@ describe('attempt-6: finding 2 — epoch retirement', () => {
   it('stale evidence is rejected after a preimage mismatch bumps the epoch', () => {
     const db = freshDb(); const agg = accepted(db);
     const fs = memFs({ ...base }); fs.write('a.txt', 'EXTERNAL\n');
-    expect(() => applyAggregate(db, agg.id, { fs, idempotencyKey: 'ap', expectedRevision: agg.revision, ...applyOpts })).toThrow(/preimage/);
+    expect(() => applyAggregate(db, agg.id, { legacyOnly: true, fs, idempotencyKey: 'ap', expectedRevision: agg.revision, ...applyOpts })).toThrow(/preimage/);
     expect(getAggregate(db, agg.id).status).toBe('frozen');
     // Re-accepting on the old (retired) evidence must fail.
     expect(() => acceptAggregate(db, agg.id, { acceptedBy: 'user-1', expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc-old' })).toThrow(/intent-backed verification evidence/);
@@ -203,7 +203,7 @@ describe('attempt-6: branch coverage', () => {
   it('a failed check at the current epoch invalidates apply-time authorization', () => {
     const db = freshDb(); const agg = accepted(db);
     db.statement(`INSERT INTO integration_checks (aggregate_id, digest, kind, status, epoch, created_at) VALUES (?, ?, 'combined', 'failed', 0, '2026-01-01T00:00:00.000Z')`).run(agg.id, agg.digest);
-    expect(() => applyAggregate(db, agg.id, { fs: memFs({ ...base }), idempotencyKey: 'ap', expectedRevision: agg.revision, ...applyOpts })).toThrow(/not pinned to its current epoch/);
+    expect(() => applyAggregate(db, agg.id, { legacyOnly: true, fs: memFs({ ...base }), idempotencyKey: 'ap', expectedRevision: agg.revision, ...applyOpts })).toThrow(/not pinned to its current epoch/);
     db.close();
   });
 });

@@ -9,7 +9,7 @@ import {
   registerCandidate, integrateCandidates, freezeAggregate, acceptAggregate, hash,
   approveTeamPlan, revokeTeamPlan, recordEvidenceFromDispatch, mintDispatchReceipt,
   createAggregateF6Plan, applyAggregateViaF6,
-  registerDispatchLifecycle } from '../../../src/server/integration/index.js';
+  issueDispatch } from '../../../src/server/integration/index.js';
 import type { ApplyBackend, MutationBoundaryHooks } from '../../../src/server/workspace/apply.js';
 
 class FsBackend implements ApplyBackend {
@@ -48,12 +48,12 @@ function buildAccepted(db: any, workspaceRoot: string, projectId: number, withDe
   for (const pr of [1, 2, 3, 4, 5]) approveTeamPlan(db, { teamId: 7, planRevision: pr, approvedBy: 'user-1' });
   const agg = freezeAggregate(db, { sessionId: 's', checkpointRevision: integ.revision, base, projectId });
   const vChecks = [{ kind: 'combined', status: 'passed' }];
-  registerDispatchLifecycle(db, { dispatchId: 'd1', actor: 'worker-1' });
-  mintDispatchReceipt(db, { dispatchId: 'd1', aggregateId: agg.id, namespace: 'verification', key: 'iv', digest: agg.digest, actor: 'worker-1', payload: { executionId: 'e', verifiedBy: 'worker-1', checks: vChecks, digest: agg.digest } });
-  recordEvidenceFromDispatch(db, agg.id, { namespace: 'verification', dispatchId: 'd1', verifiedBy: 'worker-1', executionId: 'e', checks: vChecks, intentKey: 'iv' });
-  registerDispatchLifecycle(db, { dispatchId: 'd2', actor: 'rev-1' });
-  mintDispatchReceipt(db, { dispatchId: 'd2', aggregateId: agg.id, namespace: 'review', key: 'ir', digest: agg.digest, actor: 'rev-1', payload: { reviewId: 'r1', reviewer: 'rev-1', outcome: 'approved', findings: [], digest: agg.digest } });
-  recordEvidenceFromDispatch(db, agg.id, { namespace: 'review', dispatchId: 'd2', reviewer: 'rev-1', outcome: 'approved', findings: [], reviewId: 'r1', intentKey: 'ir' });
+  const d1 = issueDispatch(db, { actor: 'worker-1' }).dispatchId;
+  mintDispatchReceipt(db, { dispatchId: d1, aggregateId: agg.id, namespace: 'verification', key: 'iv', digest: agg.digest, actor: 'worker-1', payload: { executionId: 'e', verifiedBy: 'worker-1', checks: vChecks, digest: agg.digest } });
+  recordEvidenceFromDispatch(db, agg.id, { namespace: 'verification', dispatchId: d1, verifiedBy: 'worker-1', executionId: 'e', checks: vChecks, intentKey: 'iv' });
+  const d2 = issueDispatch(db, { actor: 'rev-1' }).dispatchId;
+  mintDispatchReceipt(db, { dispatchId: d2, aggregateId: agg.id, namespace: 'review', key: 'ir', digest: agg.digest, actor: 'rev-1', payload: { reviewId: 'r1', reviewer: 'rev-1', outcome: 'approved', findings: [], digest: agg.digest } });
+  recordEvidenceFromDispatch(db, agg.id, { namespace: 'review', dispatchId: d2, reviewer: 'rev-1', outcome: 'approved', findings: [], reviewId: 'r1', intentKey: 'ir' });
   acceptAggregate(db, agg.id, { acceptedBy: 'user-1', runId, expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc' });
   return agg;
 }
@@ -113,12 +113,12 @@ describe('attempt-18: bridge branch coverage', () => {
     for (const pr of [1, 2, 3]) approveTeamPlan(db, { teamId: 7, planRevision: pr, approvedBy: 'user-1' });
     const agg = freezeAggregate(db, { sessionId: 's3', checkpointRevision: integ.revision, base: { 'a.txt': 'alpha\nbeta\ngamma\n' }, projectId });
     const vChecks = [{ kind: 'combined', status: 'passed' }];
-    registerDispatchLifecycle(db, { dispatchId: 'd1', actor: 'worker-1' });
-    mintDispatchReceipt(db, { dispatchId: 'd1', aggregateId: agg.id, namespace: 'verification', key: 'iv', digest: agg.digest, actor: 'worker-1', payload: { executionId: 'e', verifiedBy: 'worker-1', checks: vChecks, digest: agg.digest } });
-    recordEvidenceFromDispatch(db, agg.id, { namespace: 'verification', dispatchId: 'd1', verifiedBy: 'worker-1', executionId: 'e', checks: vChecks, intentKey: 'iv' });
-    registerDispatchLifecycle(db, { dispatchId: 'd2', actor: 'rev-1' });
-    mintDispatchReceipt(db, { dispatchId: 'd2', aggregateId: agg.id, namespace: 'review', key: 'ir', digest: agg.digest, actor: 'rev-1', payload: { reviewId: 'r1', reviewer: 'rev-1', outcome: 'approved', findings: [], digest: agg.digest } });
-    recordEvidenceFromDispatch(db, agg.id, { namespace: 'review', dispatchId: 'd2', reviewer: 'rev-1', outcome: 'approved', findings: [], reviewId: 'r1', intentKey: 'ir' });
+    const d1 = issueDispatch(db, { actor: 'worker-1' }).dispatchId;
+    mintDispatchReceipt(db, { dispatchId: d1, aggregateId: agg.id, namespace: 'verification', key: 'iv', digest: agg.digest, actor: 'worker-1', payload: { executionId: 'e', verifiedBy: 'worker-1', checks: vChecks, digest: agg.digest } });
+    recordEvidenceFromDispatch(db, agg.id, { namespace: 'verification', dispatchId: d1, verifiedBy: 'worker-1', executionId: 'e', checks: vChecks, intentKey: 'iv' });
+    const d2 = issueDispatch(db, { actor: 'rev-1' }).dispatchId;
+    mintDispatchReceipt(db, { dispatchId: d2, aggregateId: agg.id, namespace: 'review', key: 'ir', digest: agg.digest, actor: 'rev-1', payload: { reviewId: 'r1', reviewer: 'rev-1', outcome: 'approved', findings: [], digest: agg.digest } });
+    recordEvidenceFromDispatch(db, agg.id, { namespace: 'review', dispatchId: d2, reviewer: 'rev-1', outcome: 'approved', findings: [], reviewId: 'r1', intentKey: 'ir' });
     acceptAggregate(db, agg.id, { acceptedBy: 'user-1', runId, expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc' });
     const opId = applyAggregateViaF6(db, agg.id, { runId, projectId, backend: new FsBackend(), contentOptions: { privateDataDir: join(sandbox, 'private') } });
     expect(readFileSync(join(workspaceRoot, 'new.txt'), 'utf8')).toBe('fresh\n');

@@ -65,7 +65,7 @@ describe('remediation: evidence authority', () => {
     acceptAggregate(db, agg.id, { acceptedBy: 'user-1', expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'shared' });
     const fs = memFs({ ...base });
     db.statement(`INSERT OR IGNORE INTO projects (id, alias, root_path, git_detected, registered_at) VALUES (1, 'm1-5', ?, 0, '2026-01-01')`).run('C:\\proj');
-    const applied = applyAggregate(db, agg.id, { fs, idempotencyKey: 'shared', expectedRevision: agg.revision , projectId: 1, workspaceRoot: 'C:\\proj', acquireHold: () => () => {} });
+    const applied = applyAggregate(db, agg.id, { legacyOnly: true, fs, idempotencyKey: 'shared', expectedRevision: agg.revision , projectId: 1, workspaceRoot: 'C:\\proj', acquireHold: () => () => {} });
     expect(applied.status).toBe('applied');
     expect(() => rejectAggregate(db, agg.id, { expectedRevision: agg.revision, idempotencyKey: 'r1' })).toThrow(/only a frozen/);
     db.close();
@@ -125,7 +125,7 @@ describe('remediation: durable journal and persisted restart', () => {
     const fs = memFs({ ...base }); let writes = 0;
     const faulty: IntegrationFs = { canonicalRoot: () => 'C:\\proj', read: (p) => fs.read(p), write: (p, c) => { writes++; if (writes === 2) throw new Error('fault'); fs.write(p, c); }, remove: (p) => fs.remove(p) };
     db.statement(`INSERT OR IGNORE INTO projects (id, alias, root_path, git_detected, registered_at) VALUES (1, 'm1-5', ?, 0, '2026-01-01')`).run('C:\\proj');
-    expect(() => applyAggregate(db, agg.id, { fs: faulty, idempotencyKey: 'ap1', expectedRevision: agg.revision , projectId: 1, workspaceRoot: 'C:\\proj', acquireHold: () => () => {} })).toThrow(/fault/);
+    expect(() => applyAggregate(db, agg.id, { legacyOnly: true, fs: faulty, idempotencyKey: 'ap1', expectedRevision: agg.revision , projectId: 1, workspaceRoot: 'C:\\proj', acquireHold: () => () => {} })).toThrow(/fault/);
     expect(fs.files.get('a.txt')).toBe(base['a.txt']);
     expect(Object.values(applyJournalState(db, agg.id)).length).toBeGreaterThan(0);
     expect(Object.values(applyJournalState(db, agg.id))).not.toContain('applied');

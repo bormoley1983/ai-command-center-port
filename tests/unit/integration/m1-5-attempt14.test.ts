@@ -164,7 +164,7 @@ describe('attempt-14: scoped phase-2 settlement (finding 4)', () => {
     const files = new Map(Object.entries(base));
     const fs: any = { read: (p: string) => files.get(p) ?? null, write: () => { throw new Error('disk full'); }, remove: () => {}, canonicalRoot: () => 'C:\\proj' };
     db.statement(`INSERT OR IGNORE INTO projects (id, alias, root_path, git_detected, registered_at) VALUES (1, 'm1-5', ?, 0, '2026-01-01')`).run('C:\\proj');
-    expect(() => applyAggregate(db, agg.id, { fs, idempotencyKey: 'apply-scoped', expectedRevision: agg.revision, projectId: 1, workspaceRoot: 'C:\\proj', acquireHold: () => () => {} })).toThrow(/disk full/);
+    expect(() => applyAggregate(db, agg.id, { legacyOnly: true, fs, idempotencyKey: 'apply-scoped', expectedRevision: agg.revision, projectId: 1, workspaceRoot: 'C:\\proj', acquireHold: () => () => {} })).toThrow(/disk full/);
     expect(db.statement("SELECT state FROM integration_apply_journal WHERE op_key = 'old-key'").get()?.state).toBe('blocked');
     expect(db.statement("SELECT state FROM integration_apply_journal WHERE op_key = 'apply-scoped'").get()?.state).toBe('rolled_back');
     db.close();

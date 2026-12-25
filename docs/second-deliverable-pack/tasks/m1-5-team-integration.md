@@ -586,3 +586,26 @@ Integration + team + retention tests: 266 passing.
   (no dispatch creation/completion writer); live Windows two-worker
   acceptance unperformed; full first-party coverage gate unmet
   (integration scope only).
+
+## Attempt-21 remediation (review a395fc4594cf48f786231db1e8c73f20)
+
+- Production route: `src/server/routes/integration.ts` exposes
+  session-guarded, CSRF-gated POST /api/v1/integration/:id/accept and
+  /apply; the accepting actor comes from the verified session, and
+  apply goes through applyAggregateViaF6 (backend fails closed via
+  getApplyBackend until ADR 0014 proof).
+- Apply-time revalidation: applyAggregateViaF6 re-checks aggregate
+  status, assertStillAuthorized, the acceptance decision row, and every
+  planned path's live before-identity immediately before mutation.
+- Reconciler verification: reconcileF6AppliedAggregates now
+  cross-checks operation proposal_digest, decision_id and project_id
+  against the aggregate before flipping accepted -> applied.
+- Dispatch issuance: v68 integration_dispatch_issue; issueDispatch is
+  the server-generated issuance entry point; mintDispatchReceipt
+  requires an issued dispatch with a matching actor.
+- Legacy gate: applyAggregate refuses unless legacyOnly: true.
+- Verification: 346 related tests passing; integration coverage
+  96.08% lines / 89.75% branches (one uncovered branch is the
+  non-ENOENT throw in liveBeforeIdentity, needing fault injection);
+  tsc clean in src/. Still open: live Windows two-worker acceptance
+  with real LiteLLM dispatch; full first-party coverage gate.
