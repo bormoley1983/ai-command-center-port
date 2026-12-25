@@ -20,7 +20,7 @@
 import { createRequire } from 'node:module';
 import { randomUUID } from 'node:crypto';
 import { createHash } from 'node:crypto';
-import { lstatSync } from 'node:fs';
+import { lstatSync, unlinkSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import type { ApplyBackend, MutationBoundaryHooks, MutationIdentity } from './apply.js';
 
@@ -143,7 +143,12 @@ export class WindowsApplyBackend implements ApplyBackend {
       if (this.digestThroughHandle(h) !== createHash('sha256').update(content).digest('hex')) {
         throw new Error(`staged digest mismatch for ${tempPath}`);
       }
-    } finally { this.CloseHandle(h); }
+    } catch (e) {
+      this.CloseHandle(h);
+      try { unlinkSync(tempPath); } catch { /* already gone */ }
+      throw e;
+    }
+    this.CloseHandle(h);
     return tempPath;
   }
 
@@ -158,6 +163,7 @@ export class WindowsApplyBackend implements ApplyBackend {
     }
     input.hooks.beforeMutation?.({ relPath: input.relPath } as never);
     const tempPath = this.stageTemp(dirname(abs), input.content);
+    try {
     if (input.expectedIdentity === null) {
       // No preflight identity; no-REPLACE MoveFileExW fails if a racing
       // creator landed, so nothing is clobbered.
@@ -170,6 +176,10 @@ export class WindowsApplyBackend implements ApplyBackend {
       this.assertHandleIdentity(abs, input.expectedIdentity);
       this.applyMode(abs, 0o644);
       this.moveByPath(tempPath, abs, true);
+    }
+    } catch (e) {
+      try { unlinkSync(tempPath); } catch { /* already moved or gone */ }
+      throw e;
     }
     this.applyMode(abs, input.mode);
     input.hooks.afterMutation?.({ relPath: input.relPath } as never);

@@ -9,7 +9,7 @@
  */
 import { describe, expect, it } from 'vitest';
 import { createHash } from 'node:crypto';
-import { existsSync, lstatSync, mkdtempSync, readFileSync, renameSync, symlinkSync, writeFileSync, mkdirSync } from 'node:fs';
+import { existsSync, lstatSync, mkdtempSync, readFileSync, readdirSync, renameSync, symlinkSync, writeFileSync, mkdirSync } from 'node:fs';
 import { umask } from 'node:process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -160,6 +160,13 @@ describe('ADR 0014 platform identity-bound backends', () => {
         expect(lstatSync(join(root, 'c.txt')).mode & 0o777).toBe(0o600);
       } finally { umask(prev); }
     }
+  });
+
+  it('pre-rename failure (create onto existing directory) leaves no orphaned staging artifacts', () => {
+    const root = mkdtempSync(join(tmpdir(), 'adr0014-be-'));
+    mkdirSync(join(root, 'adir'));
+    expect(() => backend().writeFile({ rootDir: root, relPath: 'adir', content: Buffer.from('x\n'), mode: 0o644, expectedIdentity: null, hooks: {} })).toThrow();
+    expect(readdirSync(root).filter((n) => n.startsWith('.f6-'))).toEqual([]);
   });
 
   it('production apply stays fail-closed until all advertised platforms are proven', () => {

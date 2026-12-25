@@ -147,7 +147,11 @@ export class PosixApplyBackend implements ApplyBackend {
       }
       input.hooks.beforeMutation?.({ relPath: input.relPath } as never);
       // Stage via O_EXCL + fchmod (exact mode, umask-independent).
+      // Any failure before the mutation is committed removes the staged
+      // placeholder (ADR 0014 C10: no orphaned artifacts).
       const staged = this.createPlaceholder(parentFd, 'temp');
+      let committed = false;
+      try {
       try {
         let off = 0;
         while (off < input.content.length) {
@@ -164,6 +168,7 @@ export class PosixApplyBackend implements ApplyBackend {
       if (input.expectedIdentity === null) {
         // Absence enforced atomically; a racing creator makes this fail.
         this.rename2(parentFd, staged.name, parentFd, name, RENAME_NOREPLACE);
+        committed = true;
       } else {
         // Atomic exchange: whichever inode is at `name` now is swapped
         // with the staged file. Verify the swapped inode (now at
@@ -180,6 +185,7 @@ export class PosixApplyBackend implements ApplyBackend {
           throw new Error(`identity ${input.relPath} changed during exchange; restored pre-image`);
         }
         if (this.unlinkat(parentFd, staged.name, 0) !== 0) {throw new Error(`unlinkat of swapped pre-image failed for ${input.relPath}`);}
+        committed = true;
       }
       input.hooks.afterMutation?.({ relPath: input.relPath } as never);
       const post = this.openTarget(parentFd, name);
@@ -192,6 +198,10 @@ export class PosixApplyBackend implements ApplyBackend {
           throw new Error(`post-image mode mismatch for ${input.relPath}`);
         }
       } finally { this.closeFd(post); }
+      } catch (e) {
+        if (!committed) { try { this.unlinkat(parentFd, staged.name, 0); } catch { /* already gone */ } }
+        throw e;
+      }
     } finally { this.closeFd(parentFd); }
   }
 
