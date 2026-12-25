@@ -14,6 +14,7 @@ import { runMigrations } from './db/migrations.js';
 import { allMigrations } from './db/migrations-baseline.js';
 import { authRoutes } from './routes/auth.js';
 import { recoverAtStartup, acquireOwnershipLease, releaseOwnershipLease, renewOwnershipLease, type IntegrationFs } from './integration/store.js';
+import { reconcileF6AppliedAggregates } from './integration/f6-bridge.js';
 import { boardRoutes } from './routes/board.js';
 import { providerRoutes } from './routes/provider.js';
 import { collectDefaultCliProbeEvidence } from './provider/cli/probe-evidence.js';
@@ -122,6 +123,9 @@ function recoverProjectsAtStartup(db: AppDatabase, leaseOwnerId?: string): void 
       canonicalRoot: () => realpathSync(root_path),
     };
     recoverAtStartup(db, startupFs, { abandonAll: true, leaseOwnerId });
+    // Proactively reconcile completed F6 bridge operations whose
+    // aggregate transition was lost to a crash before this process.
+    reconcileF6AppliedAggregates(db);
   }
 }
 

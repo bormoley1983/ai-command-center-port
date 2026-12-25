@@ -39,7 +39,7 @@ describe('attempt-17: NULL approval_generation fails closed', () => {
   it('a bound aggregate with no generation bound cannot be accepted', () => {
     const db = freshDb(); const agg = frozen(db);
     db.statement('UPDATE integration_aggregates SET approval_generation = NULL WHERE id = ?').run(agg.id);
-    expect(() => acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc-nullgen' })).toThrow(/no approval generation bound/);
+    expect(() => acceptAggregate(db, agg.id, { acceptedBy: 'user-1', expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc-nullgen' })).toThrow(/no approval generation bound/);
     db.close();
   });
 });

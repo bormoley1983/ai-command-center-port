@@ -38,7 +38,7 @@ function setup() {
   return { sandbox, workspaceRoot, db, projectId, runId };
 }
 
-function buildAccepted(db: any, projectId: number) {
+function buildAccepted(db: any, projectId: number, runId: number) {
   const base = { 'a.txt': 'alpha\nbeta\ngamma\n' };
   registerCandidate(db, { id: 'cand-a', teamId: 7, childId: 'child-a', planRevision: 3, baseCheckpoint: 'ckpt', files: { 'a.txt': 'ALPHA\nbeta\ngamma\n' }, checks: [{ kind: 'unit', status: 'passed' }] });
   const integ = integrateCandidates(db, { sessionId: 's', teamId: 7, base, current: { ...base }, parentRevision: 'p' });
@@ -51,7 +51,7 @@ function buildAccepted(db: any, projectId: number) {
   registerDispatchLifecycle(db, { dispatchId: 'd2', actor: 'rev-1' });
   mintDispatchReceipt(db, { dispatchId: 'd2', aggregateId: agg.id, namespace: 'review', key: 'ir', digest: agg.digest, actor: 'rev-1', payload: { reviewId: 'r1', reviewer: 'rev-1', outcome: 'approved', findings: [], digest: agg.digest } });
   recordEvidenceFromDispatch(db, agg.id, { namespace: 'review', dispatchId: 'd2', reviewer: 'rev-1', outcome: 'approved', findings: [], reviewId: 'r1', intentKey: 'ir' });
-  acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc' });
+  acceptAggregate(db, agg.id, { acceptedBy: 'user-1', runId, expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc' });
   return agg;
 }
 
@@ -69,7 +69,7 @@ describe('attempt-19: mandatory project binding and F6 completion', () => {
 
   it('a completed F6 apply transitions the aggregate to applied and persists decision + preflight', () => {
     const { sandbox, workspaceRoot, db, projectId, runId } = setup();
-    const agg = buildAccepted(db, projectId);
+    const agg = buildAccepted(db, projectId, runId);
     const opId = applyAggregateViaF6(db, agg.id, { runId, projectId, backend: new FsBackend(), contentOptions: { privateDataDir: join(sandbox, 'private') } });
     expect(readFileSync(join(workspaceRoot, 'a.txt'), 'utf8')).toBe('ALPHA\nbeta\ngamma\n');
     expect(getAggregate(db, agg.id).status).toBe('applied');
@@ -84,7 +84,7 @@ describe('attempt-19: mandatory project binding and F6 completion', () => {
 
   it('planning requires the bound project and refuses a missing run', () => {
     const { sandbox, db, projectId, runId } = setup();
-    const agg = buildAccepted(db, projectId);
+    const agg = buildAccepted(db, projectId, runId);
     expect(() => createAggregateF6Plan(db, agg.id, { runId: runId + 999, projectId, contentOptions: { privateDataDir: join(sandbox, 'private') } })).toThrow();
     db.close();
   });
@@ -93,7 +93,7 @@ describe('attempt-19: mandatory project binding and F6 completion', () => {
 describe('attempt-19: bridge identity branches', () => {
   it('refuses planning when a directory replaces the approved preimage file', () => {
     const { sandbox, workspaceRoot, db, projectId, runId } = setup();
-    const agg = buildAccepted(db, projectId);
+    const agg = buildAccepted(db, projectId, runId);
     const { rmSync } = require('node:fs');
     rmSync(join(workspaceRoot, 'a.txt')); mkdirSync(join(workspaceRoot, 'a.txt'));
     expect(() => createAggregateF6Plan(db, agg.id, { runId, projectId, contentOptions: { privateDataDir: join(sandbox, 'private') } })).toThrow(/preflight refused/);

@@ -565,3 +565,24 @@ Integration + team + retention tests: 266 passing.
 - Still open: live Windows two-worker acceptance (real LiteLLM dispatch)
   not performed; full first-party coverage gate unmet (integration
   scope only).
+
+## Attempt-21 remediation (review 44a5830a)
+
+- Authenticated acceptance decision: v67 `decision_id` on
+  `integration_aggregates`; `acceptAggregate` requires `acceptedBy` and
+  creates a real `run_decisions` row (kind
+  `integration_aggregate_acceptance`) in the acceptance transaction when
+  a `runId` is supplied. The F6 bridge binds to `agg.decisionId` and
+  refuses aggregates without one.
+- Paths through the F6 API: `createAggregateF6Plan` now registers
+  operation paths via `recordOperationPaths` (identity objects, content
+  reference fences) instead of a direct INSERT.
+- Proactive crash reconciliation: `reconcileF6AppliedAggregates` is
+  called at server startup (owned-db path in src/server/index.ts).
+- Verification: 340 related tests passing; integration coverage 96.84%
+  lines / 90.93% branches (f6-bridge 91.42% / 78%); tsc clean in src/.
+- Still open: no production caller routes through `applyAggregateViaF6`
+  (no API route yet); F5 dispatch lifecycle remains caller-asserted
+  (no dispatch creation/completion writer); live Windows two-worker
+  acceptance unperformed; full first-party coverage gate unmet
+  (integration scope only).

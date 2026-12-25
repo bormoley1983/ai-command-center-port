@@ -26,7 +26,7 @@ function accepted(db: ReturnType<typeof freshDb>) {
   recordVerification(db, agg.id, { digest: agg.digest, checks: [{ kind: 'combined', status: 'passed' }], verifiedBy: 'worker-1', intentKey: 'intent-v-1', executionId: 'exec-1' , receipt: vReceipt('intent-v-1', agg.digest, 'exec-1', 'worker-1', [{ kind: 'combined', status: 'passed' }])});
   registerDispatchReceipt(db, { dispatchId: 'disp-1', aggregateId: agg.id, namespace: 'review', key: 'intent-r-1', digest: agg.digest, actor: 'r', payloadHash: rReceipt('intent-r-1', agg.digest, 'rev-1', 'r', 'approved', []).payloadHash });
   recordReview(db, agg.id, { digest: agg.digest, reviewer: 'r', outcome: 'approved', findings: [], readOnly: true, intentKey: 'intent-r-1', reviewId: 'rev-1' , receipt: rReceipt('intent-r-1', agg.digest, 'rev-1', 'r', 'approved', [])});
-  return acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc' });
+  return acceptAggregate(db, agg.id, { acceptedBy: 'user-1', expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc' });
 }
 
 describe('attempt-5: forward migration v53 from prior v52', () => {
@@ -38,7 +38,7 @@ describe('attempt-5: forward migration v53 from prior v52', () => {
     runMigrations(db, allMigrations);
     expect(integrateCandidates(db, { sessionId: 's', teamId: 7, base, current: { ...base }, parentRevision: 'p', candidateIds: [] }).status).toBe('ok');
     expect(db.statement<{ n: number }>('SELECT COUNT(*) AS n FROM integration_candidates').get()?.n).toBe(1);
-    expect(db.statement<{ value: string }>("SELECT value FROM app_meta WHERE key = 'schema_version'").get()?.value).toBe('66');
+    expect(db.statement<{ value: string }>("SELECT value FROM app_meta WHERE key = 'schema_version'").get()?.value).toBe('67');
     const tables = db.statement<{ name: string }>("SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'integration_%' ORDER BY name").all().map((r) => r.name);
     expect(tables).toContain('integration_intents'); expect(tables).toContain('integration_team_context');
     db.close();
@@ -103,7 +103,7 @@ describe('attempt-5: apply authority', () => {
     recordVerification(db, agg.id, { digest: agg.digest, checks: [{ kind: 'combined', status: 'passed' }], verifiedBy: 'worker-1', intentKey: 'intent-v-2', executionId: 'exec-1' , receipt: vReceipt('intent-v-2', agg.digest, 'exec-1', 'worker-1', [{ kind: 'combined', status: 'passed' }])});
     registerDispatchReceipt(db, { dispatchId: 'disp-1', aggregateId: agg.id, namespace: 'review', key: 'intent-r-2', digest: agg.digest, actor: 'r', payloadHash: rReceipt('intent-r-2', agg.digest, 'rev-1', 'r', 'approved', []).payloadHash });
     recordReview(db, agg.id, { digest: agg.digest, reviewer: 'r', outcome: 'approved', findings: [], readOnly: true, intentKey: 'intent-r-2', reviewId: 'rev-1' , receipt: rReceipt('intent-r-2', agg.digest, 'rev-1', 'r', 'approved', [])});
-    acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc2' });
+    acceptAggregate(db, agg.id, { acceptedBy: 'user-1', expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc2' });
     expect(applyAggregate(db, agg.id, { fs, idempotencyKey: 'ap2', expectedRevision: agg.revision, ...applyOpts }).status).toBe('applied');
     db.close();
   });
@@ -144,13 +144,13 @@ describe('attempt-5: branch coverage', () => {
     recordVerification(db, agg1.id, { digest: agg1.digest, checks: [{ kind: 'combined', status: 'passed' }], verifiedBy: 'worker-1', intentKey: 'intent-v-4', executionId: 'exec-1' , receipt: vReceipt('intent-v-4', agg1.digest, 'exec-1', 'worker-1', [{ kind: 'combined', status: 'passed' }])});
     registerDispatchReceipt(db, { dispatchId: 'disp-1', aggregateId: agg1.id, namespace: 'review', key: 'intent-r-4', digest: agg1.digest, actor: 'r', payloadHash: rReceipt('intent-r-4', agg1.digest, 'rev-1', 'r', 'approved', []).payloadHash });
     recordReview(db, agg1.id, { digest: agg1.digest, reviewer: 'r', outcome: 'approved', findings: [], readOnly: true, intentKey: 'intent-r-4', reviewId: 'rev-1' , receipt: rReceipt('intent-r-4', agg1.digest, 'rev-1', 'r', 'approved', [])});
-    acceptAggregate(db, agg1.id, { expectedRevision: agg1.revision, expectedDigest: agg1.digest, idempotencyKey: 'acc' });
+    acceptAggregate(db, agg1.id, { acceptedBy: 'user-1', expectedRevision: agg1.revision, expectedDigest: agg1.digest, idempotencyKey: 'acc' });
     // Freeze a second aggregate (new digest) in the same session.
     registerCandidate(db, cand({ id: 'cand-z', childId: 'child-z', files: { 'b.txt': 'one\nTWO\n' } }));
     const integ = integrateCandidates(db, { sessionId: 's', teamId: 7, base, current: { ...base }, parentRevision: 'p' });
     for (const pr of [1, 2, 3, 4, 5]) approveTeamPlan(db, { teamId: 7, planRevision: pr, approvedBy: 'user-1' });
     const agg2 = freezeAggregate(db, { sessionId: 's', checkpointRevision: integ.revision, base , projectId: 1});
-    expect(() => acceptAggregate(db, agg2.id, { expectedRevision: agg2.revision, expectedDigest: agg2.digest, idempotencyKey: 'acc' })).toThrow(/already used for a different aggregate/);
+    expect(() => acceptAggregate(db, agg2.id, { acceptedBy: 'user-1', expectedRevision: agg2.revision, expectedDigest: agg2.digest, idempotencyKey: 'acc' })).toThrow(/already used for a different aggregate/);
     expect(agg1.id).not.toBe(agg2.id);
     db.close();
   });

@@ -41,7 +41,7 @@ describe('attempt-14: ownership lease (finding 1)', () => {
 describe('attempt-14: fail-closed canonical root (finding 2)', () => {
   it('an fs whose canonicalRoot throws never reconciles', () => {
     const db = freshDb(); const agg = frozenAgg(db); evidence(db, agg);
-    acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc-fc' });
+    acceptAggregate(db, agg.id, { acceptedBy: 'user-1', expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc-fc' });
     db.statement(`INSERT INTO integration_apply_operations (key, aggregate_id, session_id, expected_revision, expected_digest, state, workspace_root, created_at) VALUES ('fc1', ?, 's', ?, ?, 'in-progress', 'C:\\\\proj', '2026-01-01')`).run(agg.id, agg.revision, agg.digest);
     const fs: any = { read: (p: string) => base[p] ?? null, canonicalRoot: () => { throw new Error('no root'); } };
     expect(reconcileInterruptedApplies(db, fs, { abandonedKeys: ['fc1'] })).toEqual([]);
@@ -53,7 +53,7 @@ describe('attempt-14: fail-closed canonical root (finding 2)', () => {
 describe('attempt-14: reclaiming stays visible (finding 3)', () => {
   it('a reclaiming operation is reclaimed by the next scan', () => {
     const db = freshDb(); const agg = frozenAgg(db); evidence(db, agg);
-    acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc-rc' });
+    acceptAggregate(db, agg.id, { acceptedBy: 'user-1', expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc-rc' });
     db.statement(`INSERT INTO integration_apply_operations (key, aggregate_id, session_id, expected_revision, expected_digest, state, workspace_root, created_at) VALUES ('rc1', ?, 's', ?, ?, 'reclaiming', 'C:\\\\proj', '2026-01-01')`).run(agg.id, agg.revision, agg.digest);
     const fs: any = { read: (p: string) => base[p] ?? null, canonicalRoot: () => 'C:\\proj' };
     expect(reconcileInterruptedApplies(db, fs)).toEqual(['rc1']);
@@ -70,10 +70,10 @@ describe('attempt-14: override hash enforced on replay (finding 7)', () => {
     registerDispatchReceipt(db, { dispatchId: 'disp-1', aggregateId: agg.id, namespace: 'review', key: 'ir7', digest: agg.digest, actor: 'rev-1', payloadHash: rReceipt('ir7', agg.digest, 'rev-1', 'rev-1', 'approved', []).payloadHash });
     recordReview(db, agg.id, { digest: agg.digest, intentKey: 'ir7', reviewer: 'rev-1', outcome: 'approved', findings: [], readOnly: true, reviewId: 'rev-1' , receipt: rReceipt('ir7', agg.digest, 'rev-1', 'rev-1', 'approved', [])});
     const failedHash = hash({ kind: 'combined', status: 'failed', detail: null, execution_id: 'exec-7' }).slice(0, 16);
-    const accepted = acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc-ov7', override: { by: 'user-1', reason: 'r', acknowledged: [`combined:failed:${failedHash}`] } });
+    const accepted = acceptAggregate(db, agg.id, { acceptedBy: 'user-1', expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc-ov7', override: { by: 'user-1', reason: 'r', acknowledged: [`combined:failed:${failedHash}`] } });
     expect(accepted.status).toBe('accepted');
     // Replay without the override decision must not silently return.
-    expect(() => acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc-ov7' })).toThrow(/different override decision/);
+    expect(() => acceptAggregate(db, agg.id, { acceptedBy: 'user-1', expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc-ov7' })).toThrow(/different override decision/);
     db.close();
   });
 });
@@ -83,7 +83,7 @@ describe('attempt-14: plan approval (finding 8)', () => {
     const db = freshDb(); const agg = frozenAgg(db);
     revokeTeamPlan(db, { teamId: 7, planRevision: 1 });
     evidence(db, agg);
-    expect(() => acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc-revoked' })).toThrow(/revoked/);
+    expect(() => acceptAggregate(db, agg.id, { acceptedBy: 'user-1', expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc-revoked' })).toThrow(/revoked/);
     db.close();
   });
 
@@ -114,7 +114,7 @@ describe('attempt-14: durable evidence receipts (finding 6)', () => {
     recordVerification(db, agg.id, { digest: agg.digest, intentKey: 'iv-rcpt', verifiedBy: 'worker-1', executionId: 'exec-rcpt', checks: [{ kind: 'combined', status: 'passed' }], receipt: vReceipt('iv-rcpt', agg.digest, 'exec-rcpt', 'worker-1', [{ kind: 'combined', status: 'passed' }]) });
     registerDispatchReceipt(db, { dispatchId: 'disp-1', aggregateId: agg.id, namespace: 'review', key: 'ir-rcpt', digest: agg.digest, actor: 'rev-1', payloadHash: rReceipt('ir-rcpt', agg.digest, 'rev-1', 'rev-1', 'approved', []).payloadHash });
     recordReview(db, agg.id, { digest: agg.digest, intentKey: 'ir-rcpt', reviewer: 'rev-1', outcome: 'approved', findings: [], readOnly: true, reviewId: 'rev-1' , receipt: rReceipt('ir-rcpt', agg.digest, 'rev-1', 'rev-1', 'approved', [])});
-    expect(acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc-rcpt' }).status).toBe('accepted');
+    expect(acceptAggregate(db, agg.id, { acceptedBy: 'user-1', expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc-rcpt' }).status).toBe('accepted');
     db.close();
     const db2 = freshDb(); const agg2 = frozenAgg(db2);
     registerDispatchReceipt(db2, { dispatchId: 'disp-1', aggregateId: agg2.id, namespace: 'verification', key: 'iv-rcpt2', digest: agg2.digest, actor: 'worker-1', payloadHash: vReceipt('iv-rcpt2', agg2.digest, 'exec-rcpt2', 'worker-1', [{ kind: 'combined', status: 'passed' }]).payloadHash });
@@ -122,7 +122,7 @@ describe('attempt-14: durable evidence receipts (finding 6)', () => {
     registerDispatchReceipt(db2, { dispatchId: 'disp-1', aggregateId: agg2.id, namespace: 'review', key: 'ir-rcpt2', digest: agg2.digest, actor: 'rev-1', payloadHash: rReceipt('ir-rcpt2', agg2.digest, 'rev-1', 'rev-1', 'approved', []).payloadHash });
     recordReview(db2, agg2.id, { digest: agg2.digest, intentKey: 'ir-rcpt2', reviewer: 'rev-1', outcome: 'approved', findings: [], readOnly: true, reviewId: 'rev-1' , receipt: rReceipt('ir-rcpt2', agg2.digest, 'rev-1', 'rev-1', 'approved', [])});
     db2.statement('DELETE FROM integration_evidence_receipts WHERE aggregate_id = ?').run(agg2.id);
-    expect(() => acceptAggregate(db2, agg2.id, { expectedRevision: agg2.revision, expectedDigest: agg2.digest, idempotencyKey: 'acc-rcpt2' })).toThrow(/durable receipt/);
+    expect(() => acceptAggregate(db2, agg2.id, { acceptedBy: 'user-1', expectedRevision: agg2.revision, expectedDigest: agg2.digest, idempotencyKey: 'acc-rcpt2' })).toThrow(/durable receipt/);
     db2.close();
   });
 });
@@ -158,7 +158,7 @@ describe('attempt-14: review receipts and stale leases', () => {
 describe('attempt-14: scoped phase-2 settlement (finding 4)', () => {
   it('a failed apply settles only its own generation journal rows', () => {
     const db = freshDb(); const agg = frozenAgg(db); evidence(db, agg);
-    acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc-scoped' });
+    acceptAggregate(db, agg.id, { acceptedBy: 'user-1', expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc-scoped' });
     // Plant a prior-generation pending row for the same aggregate.
     db.statement(`INSERT INTO integration_apply_journal (aggregate_id, rel_path, phase, preimage_json, postimage_json, state, op_key, attempt_no, generation, created_at) VALUES (?, 'a.txt', 'intent', ?, ?, 'blocked', 'old-key', 1, 99, '2026-01-01')`).run(agg.id, JSON.stringify(base['a.txt']), JSON.stringify(agg.postimages['a.txt']));
     const files = new Map(Object.entries(base));

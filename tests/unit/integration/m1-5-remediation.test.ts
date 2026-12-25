@@ -42,7 +42,7 @@ describe('remediation: evidence authority', () => {
     recordVerification(db2, a2.id, { digest: a2.digest, checks: [{ kind: 'combined', status: 'failed' }], verifiedBy: 'worker-1', intentKey: 'intent-v-2', executionId: 'exec-1' , receipt: vReceipt('intent-v-2', a2.digest, 'exec-1', 'worker-1', [{ kind: 'combined', status: 'failed' }])});
     registerDispatchReceipt(db2, { dispatchId: 'disp-1', aggregateId: a2.id, namespace: 'review', key: 'intent-r-2', digest: a2.digest, actor: 'r', payloadHash: rReceipt('intent-r-2', a2.digest, 'rev-1', 'r', 'approved', []).payloadHash });
     recordReview(db2, a2.id, { readOnly: true, intentKey: 'intent-r-2', reviewId: 'rev-1', digest: a2.digest, reviewer: 'r', outcome: 'approved', findings: [] , receipt: rReceipt('intent-r-2', a2.digest, 'rev-1', 'r', 'approved', [])});
-    expect(() => acceptAggregate(db2, a2.id, { expectedRevision: a2.revision, expectedDigest: a2.digest, idempotencyKey: 'k' })).toThrow(/verification/);
+    expect(() => acceptAggregate(db2, a2.id, { acceptedBy: 'user-1', expectedRevision: a2.revision, expectedDigest: a2.digest, idempotencyKey: 'k' })).toThrow(/verification/);
     expect(agg.id).toBeTruthy(); db.close(); db2.close();
   });
   it('a later rejection displaces an earlier approval', () => {
@@ -57,12 +57,12 @@ describe('remediation: evidence authority', () => {
     recordReview(db, agg.id, { readOnly: true, intentKey: 'intent-r-3', reviewId: 'rev-1', digest: agg.digest, reviewer: 'r', outcome: 'approved', findings: [] , receipt: rReceipt('intent-r-3', agg.digest, 'rev-1', 'r', 'approved', [])});
     registerDispatchReceipt(db, { dispatchId: 'disp-1', aggregateId: agg.id, namespace: 'review', key: 'intent-r2', digest: agg.digest, actor: 'r2', payloadHash: rReceipt('intent-r2', agg.digest, 'rev-1', 'r2', 'rejected', ['bad']).payloadHash });
     recordReview(db, agg.id, { readOnly: true, intentKey: 'intent-r2', reviewId: 'rev-1', digest: agg.digest, reviewer: 'r2', outcome: 'rejected', findings: ['bad'] , receipt: rReceipt('intent-r2', agg.digest, 'rev-1', 'r2', 'rejected', ['bad'])});
-    expect(() => acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'k' })).toThrow(/review/);
+    expect(() => acceptAggregate(db, agg.id, { acceptedBy: 'user-1', expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'k' })).toThrow(/review/);
     db.close();
   });
   it('acceptance key cannot be reused for apply; applied aggregate cannot be rejected', () => {
     const db = freshDb(); const { agg } = acceptedAgg(db);
-    acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'shared' });
+    acceptAggregate(db, agg.id, { acceptedBy: 'user-1', expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'shared' });
     const fs = memFs({ ...base });
     db.statement(`INSERT OR IGNORE INTO projects (id, alias, root_path, git_detected, registered_at) VALUES (1, 'm1-5', ?, 0, '2026-01-01')`).run('C:\\proj');
     const applied = applyAggregate(db, agg.id, { fs, idempotencyKey: 'shared', expectedRevision: agg.revision , projectId: 1, workspaceRoot: 'C:\\proj', acquireHold: () => () => {} });
@@ -121,7 +121,7 @@ describe('remediation: conflicts, freeze, validation', () => {
 describe('remediation: durable journal and persisted restart', () => {
   it('mid-apply fault leaves a committed journal with rolled_back state', () => {
     const db = freshDb(); const { agg } = acceptedAgg(db);
-    acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'a1' });
+    acceptAggregate(db, agg.id, { acceptedBy: 'user-1', expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'a1' });
     const fs = memFs({ ...base }); let writes = 0;
     const faulty: IntegrationFs = { canonicalRoot: () => 'C:\\proj', read: (p) => fs.read(p), write: (p, c) => { writes++; if (writes === 2) throw new Error('fault'); fs.write(p, c); }, remove: (p) => fs.remove(p) };
     db.statement(`INSERT OR IGNORE INTO projects (id, alias, root_path, git_detected, registered_at) VALUES (1, 'm1-5', ?, 0, '2026-01-01')`).run('C:\\proj');

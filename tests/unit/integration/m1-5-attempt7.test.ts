@@ -36,7 +36,7 @@ function acceptedAgg(db: any, session = 's', extra?: (agg: any) => void, suffix 
   registerDispatchReceipt(db, { dispatchId: 'disp-1', aggregateId: agg.id, namespace: 'review', key: 'intent-r-1', digest: agg.digest, actor: 'rev', payloadHash: rReceipt('intent-r-1', agg.digest, 'rev-1', 'rev', 'approved', []).payloadHash });
   recordReview(db, agg.id, { digest: agg.digest, reviewer: 'rev', outcome: 'approved', findings: [], readOnly: true, intentKey: 'intent-r-1', reviewId: 'rev-1' , receipt: rReceipt('intent-r-1', agg.digest, 'rev-1', 'rev', 'approved', [])});
   extra?.(agg);
-  return acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: `acc-${agg.id}` });
+  return acceptAggregate(db, agg.id, { acceptedBy: 'user-1', expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: `acc-${agg.id}` });
 }
 
 describe('attempt-7: finding 1 — rolled-back terminal state and startup reconciler', () => {
@@ -83,7 +83,7 @@ describe('attempt-7: finding 3 — evidence binding and override', () => {
     recordVerification(db, agg.id, { digest: agg.digest, intentKey: 'intent-v-3', executionId: 'same-id', verifiedBy: 'worker-1', checks: [{ kind: 'combined', status: 'passed' }] , receipt: vReceipt('intent-v-3', agg.digest, 'same-id', 'worker-1', [{ kind: 'combined', status: 'passed' }])});
     registerDispatchReceipt(db, { dispatchId: 'disp-1', aggregateId: agg.id, namespace: 'review', key: 'intent-r-3', digest: agg.digest, actor: 'r', payloadHash: rReceipt('intent-r-3', agg.digest, 'same-id', 'r', 'approved', []).payloadHash });
     recordReview(db, agg.id, { digest: agg.digest, reviewer: 'r', outcome: 'approved', findings: [], readOnly: true, intentKey: 'intent-r-3', reviewId: 'same-id' , receipt: rReceipt('intent-r-3', agg.digest, 'same-id', 'r', 'approved', [])});
-    expect(() => acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc-shared' })).toThrow(/independent review/);
+    expect(() => acceptAggregate(db, agg.id, { acceptedBy: 'user-1', expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc-shared' })).toThrow(/independent review/);
     db.close();
   });
 
@@ -97,8 +97,8 @@ describe('attempt-7: finding 3 — evidence binding and override', () => {
     recordVerification(db, agg.id, { digest: agg.digest, intentKey: 'intent-v-4', executionId: 'exec-1', verifiedBy: 'worker-1', checks: [{ kind: 'combined', status: 'failed' }] , receipt: vReceipt('intent-v-4', agg.digest, 'exec-1', 'worker-1', [{ kind: 'combined', status: 'failed' }])});
     registerDispatchReceipt(db, { dispatchId: 'disp-1', aggregateId: agg.id, namespace: 'review', key: 'intent-r-4', digest: agg.digest, actor: 'r', payloadHash: rReceipt('intent-r-4', agg.digest, 'rev-1', 'r', 'approved', []).payloadHash });
     recordReview(db, agg.id, { digest: agg.digest, reviewer: 'r', outcome: 'approved', findings: [], readOnly: true, intentKey: 'intent-r-4', reviewId: 'rev-1' , receipt: rReceipt('intent-r-4', agg.digest, 'rev-1', 'r', 'approved', [])});
-    expect(() => acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc-adv' })).toThrow(/override/);
-    const accepted = acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc-adv', override: { by: 'user-1', reason: 'bounded correction verified manually', acknowledged: ['combined:failed:4e22aa55472a8391'] } });
+    expect(() => acceptAggregate(db, agg.id, { acceptedBy: 'user-1', expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc-adv' })).toThrow(/override/);
+    const accepted = acceptAggregate(db, agg.id, { acceptedBy: 'user-1', expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc-adv', override: { by: 'user-1', reason: 'bounded correction verified manually', acknowledged: ['combined:failed:4e22aa55472a8391'] } });
     expect(accepted.status).toBe('accepted');
     expect(db.statement('SELECT COUNT(*) AS n FROM integration_overrides').get()?.n).toBe(1);
     db.close();
@@ -162,7 +162,7 @@ describe('attempt-7: finding 6 — prior v53 predecessor upgrade with real ledge
     db.statement('INSERT INTO schema_migrations (version, name, checksum) VALUES (53, ?, ?)').run('integration_intents_context_digest', checksum);
     db.statement(`INSERT INTO integration_processed (session_id, candidate_id, checkpoint_revision, input_digest, created_at) VALUES ('s', 'c1', 'rev1', 'd1', '2026-01-01')`).run();
     runMigrations(db, allMigrations);
-    expect(db.statement("SELECT value FROM app_meta WHERE key = 'schema_version'").get()?.value).toBe('66');
+    expect(db.statement("SELECT value FROM app_meta WHERE key = 'schema_version'").get()?.value).toBe('67');
     expect(db.statement("SELECT candidate_id FROM integration_processed").get()?.candidate_id).toBe('c1');
     db.close();
   });

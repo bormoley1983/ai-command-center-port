@@ -1,10 +1,10 @@
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash } from 'node:crypto';
 import { lstatSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { AppDatabase } from '../db/database.js';
 import { storeProposedContent, type ContentStoreOptions } from '../workspace/content-store.js';
 import { applyOperation, type ApplyBackend } from '../workspace/apply.js';
-import { recordApplyPlan, recordOperationIntent } from '../workspace/operations.js';
+import { recordApplyPlan, recordOperationIntent, recordOperationPaths } from '../workspace/operations.js';
 import { assertStillAuthorized, getAggregate } from './store.js';
 
 /**
@@ -85,15 +85,17 @@ export function createAggregateF6Plan(app: AppDatabase, aggregateId: string, opt
   // preimage vs live identity vs staged postimage) for every path,
   // persisted on the operation itself via recordOperationIntent.
   const preflightResult = { kind: 'm1-5-aggregate-preflight', aggregateId: agg.id, digest: agg.digest, paths: paths.map((p) => ({ relPath: p.relPath, preimage: preimages[p.relPath] ?? null, beforeIdentity: p.beforeIdentity, operationType: p.operationType, expectedPostimageDigest: p.expectedPostimageDigest })) };
-  // operations.decision_id references run_decisions(id): record a real
-  // acceptance decision rather than linking the aggregate id directly.
-  const decisionId = randomUUID();
-  app.prepare(`INSERT INTO run_decisions (id, run_id, actor, kind, decision, target_digest, expected_run_version, reason, created_at, outcome) VALUES (?, ?, ?, 'integration_aggregate_acceptance', 'apply', ?, 0, 'accepted aggregate applied through the F6 bridge', ?, 'recorded')`)
-    .run(decisionId, options.runId, 'integration-bridge', agg.digest, new Date().toISOString());
-  const intent = recordOperationIntent(app, { kind: 'file_apply', runId: options.runId, projectId: options.projectId, proposalDigest: agg.digest, decisionId, preflightResult });
-  for (const p of paths) {
-    app.prepare(`INSERT INTO operation_paths (operation_id, rel_path, before_identity, after_identity, state) VALUES (?, ?, ?, NULL, 'pending')`).run(intent.id, p.relPath, p.beforeIdentity);
-  }
+  // Bind to the acceptance decision created inside acceptAggregate by
+  // the authenticated accepting actor — never mint one here.
+  if (!agg.decisionId) throw new Error(`aggregate ${aggregateId} has no acceptance decision; re-accept with an authenticated actor`);
+  const intent = recordOperationIntent(app, { kind: 'file_apply', runId: options.runId, projectId: options.projectId, proposalDigest: agg.digest, decisionId: agg.decisionId, preflightResult });
+  // Register paths through the F6 path API so content-store reference
+  // fences and claim release apply.
+  recordOperationPaths(app, intent.id, paths.map((p) => ({
+    relPath: p.relPath,
+    beforeIdentity: JSON.parse(p.beforeIdentity) as Record<string, unknown>,
+    afterIdentity: p.operationType === 'delete' ? { kind: 'absent' } : { kind: 'file', digest: p.expectedPostimageDigest },
+  })), options.contentOptions ?? {});
   recordApplyPlan(app, intent.id, paths.map((p, i) => ({ relPath: p.relPath, operationType: p.operationType, orderIndex: i, expectedPostimageDigest: p.expectedPostimageDigest })));
   return intent.id;
 }

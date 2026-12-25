@@ -37,7 +37,7 @@ function setup() {
   return { sandbox, workspaceRoot, db, projectId, runId };
 }
 
-function buildAccepted(db: any, projectId: number) {
+function buildAccepted(db: any, projectId: number, runId: number) {
   const base = { 'a.txt': 'alpha\nbeta\ngamma\n' };
   registerCandidate(db, { id: 'cand-a', teamId: 7, childId: 'child-a', planRevision: 3, baseCheckpoint: 'ckpt', files: { 'a.txt': 'ALPHA\nbeta\ngamma\n' }, checks: [{ kind: 'unit', status: 'passed' }] });
   const integ = integrateCandidates(db, { sessionId: 's', teamId: 7, base, current: { ...base }, parentRevision: 'p' });
@@ -50,22 +50,22 @@ function buildAccepted(db: any, projectId: number) {
   registerDispatchLifecycle(db, { dispatchId: 'd2', actor: 'rev-1' });
   mintDispatchReceipt(db, { dispatchId: 'd2', aggregateId: agg.id, namespace: 'review', key: 'ir', digest: agg.digest, actor: 'rev-1', payload: { reviewId: 'r1', reviewer: 'rev-1', outcome: 'approved', findings: [], digest: agg.digest } });
   recordEvidenceFromDispatch(db, agg.id, { namespace: 'review', dispatchId: 'd2', reviewer: 'rev-1', outcome: 'approved', findings: [], reviewId: 'r1', intentKey: 'ir' });
-  acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc' });
+  acceptAggregate(db, agg.id, { acceptedBy: 'user-1', runId, expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc' });
   return agg;
 }
 
 describe('attempt-20: preflight enforcement, FK, lifecycle, crash reconciliation', () => {
   it('refuses planning when the live file no longer matches the approved preimage', () => {
     const { sandbox, workspaceRoot, db, projectId, runId } = setup();
-    const agg = buildAccepted(db, projectId);
+    const agg = buildAccepted(db, projectId, runId);
     writeFileSync(join(workspaceRoot, 'a.txt'), 'TAMPERED\n');
     expect(() => createAggregateF6Plan(db, agg.id, { runId, projectId, contentOptions: { privateDataDir: join(sandbox, 'private') } })).toThrow(/does not match the approved preimage/);
     db.close();
   });
 
   it('mints receipts only against a dispatched lifecycle record for the same actor', () => {
-    const { db, projectId } = setup();
-    const agg = buildAccepted(db, projectId);
+    const { db, projectId, runId } = setup();
+    const agg = buildAccepted(db, projectId, runId);
     expect(() => mintDispatchReceipt(db, { dispatchId: 'ghost', aggregateId: agg.id, namespace: 'verification', key: 'iv-ghost', digest: agg.digest, actor: 'worker-1', payload: { executionId: 'e' } })).toThrow(/no F5 lifecycle record/);
     registerDispatchLifecycle(db, { dispatchId: 'd-x', actor: 'other' });
     expect(() => mintDispatchReceipt(db, { dispatchId: 'd-x', aggregateId: agg.id, namespace: 'verification', key: 'iv-x', digest: agg.digest, actor: 'worker-1', payload: { executionId: 'e' } })).toThrow(/lifecycle actor/);
@@ -74,7 +74,7 @@ describe('attempt-20: preflight enforcement, FK, lifecycle, crash reconciliation
 
   it('reconciles a completed F6 operation whose aggregate transition was lost', () => {
     const { sandbox, db, projectId, runId } = setup();
-    const agg = buildAccepted(db, projectId);
+    const agg = buildAccepted(db, projectId, runId);
     applyAggregateViaF6(db, agg.id, { runId, projectId, backend: new FsBackend(), contentOptions: { privateDataDir: join(sandbox, 'private') } });
     expect(getAggregate(db, agg.id).status).toBe('applied');
     // Simulate a crash between F6 completion and the aggregate transition:
@@ -86,12 +86,12 @@ describe('attempt-20: preflight enforcement, FK, lifecycle, crash reconciliation
 
   it('records a real run_decisions row for the F6 operation', () => {
     const { sandbox, db, projectId, runId } = setup();
-    const agg = buildAccepted(db, projectId);
+    const agg = buildAccepted(db, projectId, runId);
     const opId = applyAggregateViaF6(db, agg.id, { runId, projectId, backend: new FsBackend(), contentOptions: { privateDataDir: join(sandbox, 'private') } });
     const op = db.statement('SELECT decision_id FROM operations WHERE id = ?').get(opId) as any;
     expect(op.decision_id).toBeTruthy();
-    const decision = db.statement('SELECT kind, target_digest FROM run_decisions WHERE id = ?').get(op.decision_id) as any;
-    expect(decision.kind).toBe('integration_aggregate_acceptance');
+    const decision = db.statement('SELECT kind, decision, target_digest FROM run_decisions WHERE id = ?').get(op.decision_id) as any;
+    expect(decision.kind).toBe('integration_aggregate_acceptance'); expect(decision.decision).toBe('accept');
     expect(decision.target_digest).toBe(agg.digest);
     db.close();
   });

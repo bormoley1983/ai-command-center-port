@@ -52,7 +52,7 @@ export interface AggregateRecord {
   id: string; sessionId: string; checkpointRevision: string;
   candidateIds: string[]; resolutionIds: string[]; preimages: Tree; postimages: Tree;
   baseDigest: string; digest: string; status: string; revision: string;
-  plan_revision?: number | null; required_set_json?: string | null; approval_generation?: number | null;
+  plan_revision?: number | null; required_set_json?: string | null; approval_generation?: number | null; decisionId?: string | null;
   projectId?: number | null;
 }
 export interface IntegrationFs {
@@ -440,7 +440,7 @@ export function getAggregate(app: AppDatabase, id: string): AggregateRecord {
     candidateIds: parse<string[]>(r.candidate_ids_json, []), resolutionIds: parse<string[]>(r.resolution_ids_json, []),
     preimages: parse<Tree>(r.preimages_json, {}), postimages: parse<Tree>(r.postimages_json, {}),
     baseDigest: r.base_digest, digest: r.digest, status: r.status, revision: r.revision,
-    plan_revision: (r as any).plan_revision ?? null, required_set_json: (r as any).required_set_json ?? null, approval_generation: (r as any).approval_generation ?? null,
+    plan_revision: (r as any).plan_revision ?? null, required_set_json: (r as any).required_set_json ?? null, approval_generation: (r as any).approval_generation ?? null, decisionId: (r as any).decision_id ?? null,
     projectId: (r as any).project_id ?? null };
 }
 
@@ -786,9 +786,10 @@ export function recordEvidenceFromDispatch(app: AppDatabase, aggregateId: string
 }
 
 export function acceptAggregate(app: AppDatabase, aggregateId: string, input: {
-  expectedRevision: string; expectedDigest: string; idempotencyKey: string;
+  expectedRevision: string; expectedDigest: string; idempotencyKey: string; acceptedBy: string; runId?: number;
   override?: { by: string; reason: string; acknowledged?: string[] };
 }): AggregateRecord {
+  if (!input.acceptedBy) throw new Error('acceptance requires an authenticated accepting actor (acceptedBy)');
   return withWriteTransaction(app, () => {
     const overrideHash = input.override ? hash({ by: input.override.by, reason: input.override.reason, acknowledged: [...(input.override.acknowledged ?? [])].sort() }) : undefined;
     const prior = intentLookup(app, 'accept', input.idempotencyKey, aggregateId, input.expectedRevision, input.expectedDigest, overrideHash);
@@ -831,7 +832,19 @@ export function acceptAggregate(app: AppDatabase, aggregateId: string, input: {
         .run(randomUUID(), aggregateId, agg.digest, input.override.by, input.override.reason, evidenceEpoch(app, aggregateId), JSON.stringify(input.override.acknowledged), now());
     }
     recordIntent(app, 'accept', input.idempotencyKey, aggregateId, agg.revision, agg.digest, overrideHash);
-    app.statement("UPDATE integration_aggregates SET status = 'accepted', idempotency_key = ?, updated_at = ? WHERE id = ?").run(`accept:${input.idempotencyKey}`, now(), aggregateId);
+    // The acceptance decision is created HERE, in the acceptance
+    // transaction, by the authenticated actor — the F6 bridge binds
+    // to this row and never mints its own decision.
+    // The acceptance decision is created HERE, in the acceptance
+    // transaction, by the authenticated actor — the F6 bridge binds
+    // to this row and never mints its own decision. run_decisions.run_id
+    // is a real FK, so the row is created when the caller supplies a run.
+    const decisionId = input.runId !== undefined ? randomUUID() : null;
+    if (decisionId && input.runId !== undefined) {
+      app.statement(`INSERT INTO run_decisions (id, run_id, kind, decision, target_digest, actor, expected_run_version, reason, created_at, outcome) VALUES (?, ?, 'integration_aggregate_acceptance', 'accept', ?, ?, 0, ?, ?, 'recorded')`)
+        .run(decisionId, input.runId, agg.digest, input.acceptedBy, `acceptance of aggregate ${aggregateId}`, now());
+    }
+    app.statement("UPDATE integration_aggregates SET status = 'accepted', idempotency_key = ?, decision_id = ?, updated_at = ? WHERE id = ?").run(`accept:${input.idempotencyKey}`, decisionId, now(), aggregateId);
     const nonTerminal = app.statement<{ n: number }>("SELECT COUNT(*) AS n FROM integration_apply_operations WHERE aggregate_id = ? AND state IN ('in-progress', 'blocked', 'reclaiming')").get(aggregateId)?.n ?? 0;
     if (!nonTerminal) app.statement(`INSERT INTO integration_recovery_state (key, state, generation, owner_token, attempt_no, updated_at) VALUES (?, 'accepted', 1, NULL, 1, ?)
       ON CONFLICT(key) DO UPDATE SET state = 'accepted', updated_at = excluded.updated_at`).run(`accept:${input.idempotencyKey}`, now());

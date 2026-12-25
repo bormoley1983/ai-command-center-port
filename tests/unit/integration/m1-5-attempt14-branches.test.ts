@@ -47,13 +47,13 @@ describe('attempt-14: freeze and accept guard branches', () => {
   it('accept rejects a non-frozen aggregate and shared execution/review ids', () => {
     const db = freshDb(); const agg = frozenAgg(db);
     rejectAggregate(db, agg.id, { expectedRevision: agg.revision, idempotencyKey: 'rej-1' });
-    expect(() => acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc-after-reject' })).toThrow(/only a frozen aggregate/);
+    expect(() => acceptAggregate(db, agg.id, { acceptedBy: 'user-1', expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc-after-reject' })).toThrow(/only a frozen aggregate/);
     const agg2 = frozenAgg(db, '-2');
     registerDispatchReceipt(db, { dispatchId: 'disp-1', aggregateId: agg2.id, namespace: 'verification', key: 'sh1', digest: agg2.digest, actor: 'w', payloadHash: vReceipt('sh1', agg2.digest, 'same-id', 'w', [{ kind: 'combined', status: 'passed' }]).payloadHash });
     recordVerification(db, agg2.id, { digest: agg2.digest, intentKey: 'sh1', checks: [{ kind: 'combined', status: 'passed' }], verifiedBy: 'w', executionId: 'same-id' , receipt: vReceipt('sh1', agg2.digest, 'same-id', 'w', [{ kind: 'combined', status: 'passed' }])});
     registerDispatchReceipt(db, { dispatchId: 'disp-1', aggregateId: agg2.id, namespace: 'review', key: 'sh2', digest: agg2.digest, actor: 'r', payloadHash: rReceipt('sh2', agg2.digest, 'same-id', 'r', 'approved', []).payloadHash });
     recordReview(db, agg2.id, { digest: agg2.digest, intentKey: 'sh2', reviewer: 'r', outcome: 'approved', findings: [], readOnly: true, reviewId: 'same-id' , receipt: rReceipt('sh2', agg2.digest, 'same-id', 'r', 'approved', [])});
-    expect(() => acceptAggregate(db, agg2.id, { expectedRevision: agg2.revision, expectedDigest: agg2.digest, idempotencyKey: 'acc-shared' })).toThrow(/share an execution id/);
+    expect(() => acceptAggregate(db, agg2.id, { acceptedBy: 'user-1', expectedRevision: agg2.revision, expectedDigest: agg2.digest, idempotencyKey: 'acc-shared' })).toThrow(/share an execution id/);
     db.close();
   });
 
@@ -63,8 +63,8 @@ describe('attempt-14: freeze and accept guard branches', () => {
     recordVerification(db, agg.id, { digest: agg.digest, intentKey: 'ov1', checks: [{ kind: 'combined', status: 'failed' }], verifiedBy: 'worker-1', executionId: 'e1' , receipt: vReceipt('ov1', agg.digest, 'e1', 'worker-1', [{ kind: 'combined', status: 'failed' }])});
     registerDispatchReceipt(db, { dispatchId: 'disp-1', aggregateId: agg.id, namespace: 'review', key: 'ov2', digest: agg.digest, actor: 'rev-1', payloadHash: rReceipt('ov2', agg.digest, 'r1', 'rev-1', 'approved', []).payloadHash });
     recordReview(db, agg.id, { digest: agg.digest, intentKey: 'ov2', reviewer: 'rev-1', outcome: 'approved', findings: [], readOnly: true, reviewId: 'r1' , receipt: rReceipt('ov2', agg.digest, 'r1', 'rev-1', 'approved', [])});
-    expect(() => acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'ov-noack', override: { by: 'user-1', reason: 'r' } })).toThrow(/acknowledge the specific adverse evidence/);
-    expect(() => acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'ov-actor', override: { by: 'worker-1', reason: 'r', acknowledged: ['combined:failed:whatever'] } })).toThrow(/acknowledge every adverse check/);
+    expect(() => acceptAggregate(db, agg.id, { acceptedBy: 'user-1', expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'ov-noack', override: { by: 'user-1', reason: 'r' } })).toThrow(/acknowledge the specific adverse evidence/);
+    expect(() => acceptAggregate(db, agg.id, { acceptedBy: 'user-1', expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'ov-actor', override: { by: 'worker-1', reason: 'r', acknowledged: ['combined:failed:whatever'] } })).toThrow(/acknowledge every adverse check/);
     db.close();
   });
 });
@@ -118,7 +118,7 @@ describe('attempt-14: receipt gate, frozen evidence, apply session guards', () =
     recordVerification(db, agg.id, { digest: agg.digest, intentKey: 'br2', checks: [{ kind: 'combined', status: 'passed' }], verifiedBy: 'w', executionId: 'e' , receipt: vReceipt('br2', agg.digest, 'e', 'w', [{ kind: 'combined', status: 'passed' }])});
     registerDispatchReceipt(db, { dispatchId: 'disp-1', aggregateId: agg.id, namespace: 'review', key: 'br3', digest: agg.digest, actor: 'r', payloadHash: rReceipt('br3', agg.digest, 'r1', 'r', 'approved', []).payloadHash });
     recordReview(db, agg.id, { digest: agg.digest, intentKey: 'br3', reviewer: 'r', outcome: 'approved', findings: [], readOnly: true, reviewId: 'r1' , receipt: rReceipt('br3', agg.digest, 'r1', 'r', 'approved', [])});
-    acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'br-acc' });
+    acceptAggregate(db, agg.id, { acceptedBy: 'user-1', expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'br-acc' });
     registerDispatchReceipt(db, { dispatchId: 'disp-1', aggregateId: agg.id, namespace: 'verification', key: 'br4', digest: agg.digest, actor: 'w2', payloadHash: vReceipt('br4', agg.digest, 'e2', 'w2', [{ kind: 'combined', status: 'passed' }]).payloadHash });
     expect(() => recordVerification(db, agg.id, { digest: agg.digest, intentKey: 'br4', checks: [{ kind: 'combined', status: 'passed' }], verifiedBy: 'w2', executionId: 'e2' , receipt: vReceipt('br4', agg.digest, 'e2', 'w2', [{ kind: 'combined', status: 'passed' }])})).toThrow(/frozen at acceptance/);
     registerDispatchReceipt(db, { dispatchId: 'disp-1', aggregateId: agg.id, namespace: 'review', key: 'br5', digest: agg.digest, actor: 'r2', payloadHash: rReceipt('br5', agg.digest, 'r2', 'r2', 'approved', []).payloadHash });
@@ -134,7 +134,7 @@ describe('attempt-14: receipt gate, frozen evidence, apply session guards', () =
     registerDispatchReceipt(db, { dispatchId: 'disp-1', aggregateId: agg.id, namespace: 'review', key: 'rg2', digest: agg.digest, actor: 'r', payloadHash: rReceipt('rg2', agg.digest, 'r1', 'r', 'approved', []).payloadHash });
     recordReview(db, agg.id, { digest: agg.digest, intentKey: 'rg2', reviewer: 'r', outcome: 'approved', findings: [], readOnly: true, reviewId: 'r1' , receipt: rReceipt('rg2', agg.digest, 'r1', 'r', 'approved', [])});
     db.statement("DELETE FROM integration_evidence_receipts WHERE namespace = 'review' AND aggregate_id = ?").run(agg.id);
-    expect(() => acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'rg-acc' })).toThrow(/no durable receipt for its current review/);
+    expect(() => acceptAggregate(db, agg.id, { acceptedBy: 'user-1', expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'rg-acc' })).toThrow(/no durable receipt for its current review/);
     db.close();
   });
 
@@ -144,7 +144,7 @@ describe('attempt-14: receipt gate, frozen evidence, apply session guards', () =
     recordVerification(db, agg.id, { digest: agg.digest, intentKey: 'sg1', checks: [{ kind: 'combined', status: 'passed' }], verifiedBy: 'w', executionId: 'e' , receipt: vReceipt('sg1', agg.digest, 'e', 'w', [{ kind: 'combined', status: 'passed' }])});
     registerDispatchReceipt(db, { dispatchId: 'disp-1', aggregateId: agg.id, namespace: 'review', key: 'sg2', digest: agg.digest, actor: 'r', payloadHash: rReceipt('sg2', agg.digest, 'r1', 'r', 'approved', []).payloadHash });
     recordReview(db, agg.id, { digest: agg.digest, intentKey: 'sg2', reviewer: 'r', outcome: 'approved', findings: [], readOnly: true, reviewId: 'r1' , receipt: rReceipt('sg2', agg.digest, 'r1', 'r', 'approved', [])});
-    acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'sg-acc' });
+    acceptAggregate(db, agg.id, { acceptedBy: 'user-1', expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'sg-acc' });
     const fs: any = { read: (p: string) => base[p] ?? null, write: () => {}, remove: () => {}, canonicalRoot: () => 'C:\\proj' };
     db.statement(`INSERT INTO integration_apply_operations (key, aggregate_id, session_id, expected_revision, expected_digest, state, created_at) VALUES ('other-flight', ?, 's', ?, ?, 'in-progress', '2026-01-01')`).run(agg.id, agg.revision, agg.digest);
     db.statement(`INSERT OR IGNORE INTO projects (id, alias, root_path, git_detected, registered_at) VALUES (1, 'm1-5', ?, 0, '2026-01-01')`).run('C:\\proj');
@@ -164,8 +164,8 @@ describe('attempt-14: intentLookup override-null branch', () => {
     recordVerification(db, agg.id, { digest: agg.digest, intentKey: 'pn1', checks: [{ kind: 'combined', status: 'passed' }], verifiedBy: 'w', executionId: 'e' , receipt: vReceipt('pn1', agg.digest, 'e', 'w', [{ kind: 'combined', status: 'passed' }])});
     registerDispatchReceipt(db, { dispatchId: 'disp-1', aggregateId: agg.id, namespace: 'review', key: 'pn2', digest: agg.digest, actor: 'r', payloadHash: rReceipt('pn2', agg.digest, 'r1', 'r', 'approved', []).payloadHash });
     recordReview(db, agg.id, { digest: agg.digest, intentKey: 'pn2', reviewer: 'r', outcome: 'approved', findings: [], readOnly: true, reviewId: 'r1' , receipt: rReceipt('pn2', agg.digest, 'r1', 'r', 'approved', [])});
-    acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'pn-key' });
-    expect(() => acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'pn-key', override: { by: 'user-1', reason: 'r', acknowledged: [] } })).toThrow(/without an override decision/);
+    acceptAggregate(db, agg.id, { acceptedBy: 'user-1', expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'pn-key' });
+    expect(() => acceptAggregate(db, agg.id, { acceptedBy: 'user-1', expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'pn-key', override: { by: 'user-1', reason: 'r', acknowledged: [] } })).toThrow(/without an override decision/);
     db.close();
   });
 });
@@ -219,7 +219,7 @@ describe('attempt-14: freeze/plan-set edge branches', () => {
     registerDispatchReceipt(db, { dispatchId: 'disp-1', aggregateId: agg.id, namespace: 'review', key: 'vb2', digest: agg.digest, actor: 'r', payloadHash: rReceipt('vb2', agg.digest, 'r1', 'r', 'approved', []).payloadHash });
     recordReview(db, agg.id, { digest: agg.digest, intentKey: 'vb2', reviewer: 'r', outcome: 'approved', findings: [], readOnly: true, reviewId: 'r1' , receipt: rReceipt('vb2', agg.digest, 'r1', 'r', 'approved', [])});
     db.statement('DELETE FROM integration_candidates').run();
-    expect(() => acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'vanished' })).toThrow(/exactly one team/);
+    expect(() => acceptAggregate(db, agg.id, { acceptedBy: 'user-1', expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'vanished' })).toThrow(/exactly one team/);
     db.close();
   });
 });
@@ -245,7 +245,7 @@ describe('attempt-14: phase-2 classification branches', () => {
     recordVerification(db, agg.id, { digest: agg.digest, intentKey: 'p2v', checks: [{ kind: 'combined', status: 'passed' }], verifiedBy: 'w', executionId: 'e' , receipt: vReceipt('p2v', agg.digest, 'e', 'w', [{ kind: 'combined', status: 'passed' }])});
     registerDispatchReceipt(db, { dispatchId: 'disp-1', aggregateId: agg.id, namespace: 'review', key: 'p2r', digest: agg.digest, actor: 'r', payloadHash: rReceipt('p2r', agg.digest, 'r1', 'r', 'approved', []).payloadHash });
     recordReview(db, agg.id, { digest: agg.digest, intentKey: 'p2r', reviewer: 'r', outcome: 'approved', findings: [], readOnly: true, reviewId: 'r1' , receipt: rReceipt('p2r', agg.digest, 'r1', 'r', 'approved', [])});
-    acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'p2-acc' });
+    acceptAggregate(db, agg.id, { acceptedBy: 'user-1', expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'p2-acc' });
     return agg;
   }
   function memFs(initial: Record<string, string>) {
@@ -295,7 +295,7 @@ describe('attempt-14: phase-2 rollback classification', () => {
     recordVerification(db, agg.id, { digest: agg.digest, intentKey: 'rbv', checks: [{ kind: 'combined', status: 'passed' }], verifiedBy: 'w', executionId: 'e' , receipt: vReceipt('rbv', agg.digest, 'e', 'w', [{ kind: 'combined', status: 'passed' }])});
     registerDispatchReceipt(db, { dispatchId: 'disp-1', aggregateId: agg.id, namespace: 'review', key: 'rbr', digest: agg.digest, actor: 'r', payloadHash: rReceipt('rbr', agg.digest, 'r1', 'r', 'approved', []).payloadHash });
     recordReview(db, agg.id, { digest: agg.digest, intentKey: 'rbr', reviewer: 'r', outcome: 'approved', findings: [], readOnly: true, reviewId: 'r1' , receipt: rReceipt('rbr', agg.digest, 'r1', 'r', 'approved', [])});
-    acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'rb-acc' });
+    acceptAggregate(db, agg.id, { acceptedBy: 'user-1', expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'rb-acc' });
     return agg;
   }
   function memFs2(initial: Record<string, string>) {
@@ -437,8 +437,8 @@ describe('attempt-14: guard branches', () => {
     recordVerification(db, agg.id, { digest: agg.digest, intentKey: 'gw1', checks: [{ kind: 'combined', status: 'passed' }], verifiedBy: 'w', executionId: 'e' , receipt: vReceipt('gw1', agg.digest, 'e', 'w', [{ kind: 'combined', status: 'passed' }])});
     registerDispatchReceipt(db, { dispatchId: 'disp-1', aggregateId: agg.id, namespace: 'review', key: 'gw2', digest: agg.digest, actor: 'r', payloadHash: rReceipt('gw2', agg.digest, 'r1', 'r', 'approved', []).payloadHash });
     recordReview(db, agg.id, { digest: agg.digest, intentKey: 'gw2', reviewer: 'r', outcome: 'approved', findings: [], readOnly: true, reviewId: 'r1' , receipt: rReceipt('gw2', agg.digest, 'r1', 'r', 'approved', [])});
-    expect(() => acceptAggregate(db, agg.id, { expectedRevision: 'nope', expectedDigest: agg.digest, idempotencyKey: 'gw-a' })).toThrow(/revision/);
-    expect(() => acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: 'nope', idempotencyKey: 'gw-b' })).toThrow(/digest/);
+    expect(() => acceptAggregate(db, agg.id, { acceptedBy: 'user-1', expectedRevision: 'nope', expectedDigest: agg.digest, idempotencyKey: 'gw-a' })).toThrow(/revision/);
+    expect(() => acceptAggregate(db, agg.id, { acceptedBy: 'user-1', expectedRevision: agg.revision, expectedDigest: 'nope', idempotencyKey: 'gw-b' })).toThrow(/digest/);
     db.close();
   });
 
@@ -449,7 +449,7 @@ describe('attempt-14: guard branches', () => {
     recordVerification(db, agg.id, { digest: agg.digest, intentKey: 'ga1', checks: [{ kind: 'combined', status: 'passed' }], verifiedBy: 'w', executionId: 'e' , receipt: vReceipt('ga1', agg.digest, 'e', 'w', [{ kind: 'combined', status: 'passed' }])});
     registerDispatchReceipt(db, { dispatchId: 'disp-1', aggregateId: agg.id, namespace: 'review', key: 'ga2', digest: agg.digest, actor: 'r', payloadHash: rReceipt('ga2', agg.digest, 'r1', 'r', 'approved', []).payloadHash });
     recordReview(db, agg.id, { digest: agg.digest, intentKey: 'ga2', reviewer: 'r', outcome: 'approved', findings: [], readOnly: true, reviewId: 'r1' , receipt: rReceipt('ga2', agg.digest, 'r1', 'r', 'approved', [])});
-    expect(() => acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'ga-a' })).toThrow(/stale|advanced/);
+    expect(() => acceptAggregate(db, agg.id, { acceptedBy: 'user-1', expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'ga-a' })).toThrow(/stale|advanced/);
     db.close();
   });
 

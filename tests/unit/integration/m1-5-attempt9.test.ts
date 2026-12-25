@@ -23,7 +23,7 @@ function acceptedAgg(db: any): any {
   recordVerification(db, agg.id, { digest: agg.digest, intentKey: 'intent-v-1', executionId: 'exec-1', verifiedBy: 'worker-1', checks: [{ kind: 'combined', status: 'passed' }] , receipt: vReceipt('intent-v-1', agg.digest, 'exec-1', 'worker-1', [{ kind: 'combined', status: 'passed' }])});
   registerDispatchReceipt(db, { dispatchId: 'disp-1', aggregateId: agg.id, namespace: 'review', key: 'intent-r-1', digest: agg.digest, actor: 'rev-1', payloadHash: rReceipt('intent-r-1', agg.digest, 'rev-1', 'rev-1', 'approved', []).payloadHash });
   recordReview(db, agg.id, { digest: agg.digest, reviewer: 'rev-1', outcome: 'approved', findings: [], readOnly: true, intentKey: 'intent-r-1', reviewId: 'rev-1' , receipt: rReceipt('intent-r-1', agg.digest, 'rev-1', 'rev-1', 'approved', [])});
-  return acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: `acc-${agg.id}` });
+  return acceptAggregate(db, agg.id, { acceptedBy: 'user-1', expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: `acc-${agg.id}` });
 }
 
 describe('attempt-9: finding 1 — live writer fencing', () => {
@@ -106,9 +106,9 @@ describe('attempt-9: override rules and reconciler journal branches', () => {
 
   it('override must acknowledge every adverse check and come from a distinct user', () => {
     const db = freshDb(); const agg = adverseAgg(db);
-    expect(() => acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'ov1', override: { by: 'user-1', reason: 'r' } })).toThrow(/acknowledge/);
-    expect(() => acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'ov2', override: { by: 'worker-x', reason: 'r', acknowledged: ['combined:failed:a48fa8f473bbf908'] } })).toThrow(/distinct/);
-    expect(acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'ov3', override: { by: 'user-1', reason: 'r', acknowledged: ['combined:failed:a48fa8f473bbf908'] } }).status).toBe('accepted');
+    expect(() => acceptAggregate(db, agg.id, { acceptedBy: 'user-1', expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'ov1', override: { by: 'user-1', reason: 'r' } })).toThrow(/acknowledge/);
+    expect(() => acceptAggregate(db, agg.id, { acceptedBy: 'user-1', expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'ov2', override: { by: 'worker-x', reason: 'r', acknowledged: ['combined:failed:a48fa8f473bbf908'] } })).toThrow(/distinct/);
+    expect(acceptAggregate(db, agg.id, { acceptedBy: 'user-1', expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'ov3', override: { by: 'user-1', reason: 'r', acknowledged: ['combined:failed:a48fa8f473bbf908'] } }).status).toBe('accepted');
     db.close();
   });
 

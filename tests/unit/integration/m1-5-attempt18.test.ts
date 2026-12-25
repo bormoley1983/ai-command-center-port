@@ -40,7 +40,7 @@ function setupWorkspace(withDelete: boolean) {
   return { sandbox, workspaceRoot, db, projectId, runId };
 }
 
-function buildAccepted(db: any, workspaceRoot: string, projectId: number, withDelete: boolean) {
+function buildAccepted(db: any, workspaceRoot: string, projectId: number, withDelete: boolean, runId: number) {
   const files: Record<string, string | null> = { 'a.txt': 'ALPHA\nbeta\ngamma\n', ...(withDelete ? { 'gone.txt': null } : {}) }; // null -> deletion postimage
   registerCandidate(db, { id: 'cand-a', teamId: 7, childId: 'child-a', planRevision: 3, baseCheckpoint: 'ckpt', files: files as Record<string, string>, checks: [{ kind: 'unit', status: 'passed' }] });
   const base = { 'a.txt': 'alpha\nbeta\ngamma\n', ...(withDelete ? { 'gone.txt': 'obsolete\n' } : {}) };
@@ -54,14 +54,14 @@ function buildAccepted(db: any, workspaceRoot: string, projectId: number, withDe
   registerDispatchLifecycle(db, { dispatchId: 'd2', actor: 'rev-1' });
   mintDispatchReceipt(db, { dispatchId: 'd2', aggregateId: agg.id, namespace: 'review', key: 'ir', digest: agg.digest, actor: 'rev-1', payload: { reviewId: 'r1', reviewer: 'rev-1', outcome: 'approved', findings: [], digest: agg.digest } });
   recordEvidenceFromDispatch(db, agg.id, { namespace: 'review', dispatchId: 'd2', reviewer: 'rev-1', outcome: 'approved', findings: [], reviewId: 'r1', intentKey: 'ir' });
-  acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc' });
+  acceptAggregate(db, agg.id, { acceptedBy: 'user-1', runId, expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc' });
   return agg;
 }
 
 describe('attempt-18: F6 bridge through recordOperationIntent', () => {
   it('applies edits through the intent API', () => {
     const { sandbox, workspaceRoot, db, projectId, runId } = setupWorkspace(false);
-    const agg = buildAccepted(db, workspaceRoot, projectId, false);
+    const agg = buildAccepted(db, workspaceRoot, projectId, false, runId);
     const opId = applyAggregateViaF6(db, agg.id, { runId, projectId, backend: new FsBackend(), contentOptions: { privateDataDir: join(sandbox, 'private') } });
     expect(readFileSync(join(workspaceRoot, 'a.txt'), 'utf8')).toBe('ALPHA\nbeta\ngamma\n');
     expect((db.statement('SELECT status FROM operations WHERE id = ?').get(opId) as any).status).toBe('completed');
@@ -70,7 +70,7 @@ describe('attempt-18: F6 bridge through recordOperationIntent', () => {
 
   it('carries deletion postimages as F6 delete operations', () => {
     const { sandbox, workspaceRoot, db, projectId, runId } = setupWorkspace(true);
-    const agg = buildAccepted(db, workspaceRoot, projectId, true);
+    const agg = buildAccepted(db, workspaceRoot, projectId, true, runId);
     const opId = createAggregateF6Plan(db, agg.id, { runId, projectId, contentOptions: { privateDataDir: join(sandbox, 'private') } });
     const rows = db.statement("SELECT rel_path, operation_type, state FROM operation_paths WHERE operation_id = ?").all(opId) as any[];
     const types = Object.fromEntries(rows.map((r: any) => [r.rel_path, r.operation_type]));
@@ -81,14 +81,14 @@ describe('attempt-18: F6 bridge through recordOperationIntent', () => {
 
   it('refuses a projectId different from the aggregate binding', () => {
     const { sandbox, workspaceRoot, db, projectId, runId } = setupWorkspace(false);
-    const agg = buildAccepted(db, workspaceRoot, projectId, false);
+    const agg = buildAccepted(db, workspaceRoot, projectId, false, runId);
     expect(() => createAggregateF6Plan(db, agg.id, { runId, projectId: projectId + 999, contentOptions: { privateDataDir: join(sandbox, 'private') } })).toThrow(/bound to project/);
     db.close();
   });
 
   it('revalidates authority: a revoked plan blocks F6 planning', () => {
     const { sandbox, workspaceRoot, db, projectId, runId } = setupWorkspace(false);
-    const agg = buildAccepted(db, workspaceRoot, projectId, false);
+    const agg = buildAccepted(db, workspaceRoot, projectId, false, runId);
     revokeTeamPlan(db, { teamId: 7, planRevision: 3 });
     expect(() => createAggregateF6Plan(db, agg.id, { runId, projectId, contentOptions: { privateDataDir: join(sandbox, 'private') } })).toThrow(/revoked|approval/);
     db.close();
@@ -119,7 +119,7 @@ describe('attempt-18: bridge branch coverage', () => {
     registerDispatchLifecycle(db, { dispatchId: 'd2', actor: 'rev-1' });
     mintDispatchReceipt(db, { dispatchId: 'd2', aggregateId: agg.id, namespace: 'review', key: 'ir', digest: agg.digest, actor: 'rev-1', payload: { reviewId: 'r1', reviewer: 'rev-1', outcome: 'approved', findings: [], digest: agg.digest } });
     recordEvidenceFromDispatch(db, agg.id, { namespace: 'review', dispatchId: 'd2', reviewer: 'rev-1', outcome: 'approved', findings: [], reviewId: 'r1', intentKey: 'ir' });
-    acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc' });
+    acceptAggregate(db, agg.id, { acceptedBy: 'user-1', runId, expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc' });
     const opId = applyAggregateViaF6(db, agg.id, { runId, projectId, backend: new FsBackend(), contentOptions: { privateDataDir: join(sandbox, 'private') } });
     expect(readFileSync(join(workspaceRoot, 'new.txt'), 'utf8')).toBe('fresh\n');
     expect((db.statement('SELECT status FROM operations WHERE id = ?').get(opId) as any).status).toBe('completed');
@@ -128,7 +128,7 @@ describe('attempt-18: bridge branch coverage', () => {
 
   it('throws when the requested project does not exist', () => {
     const { sandbox, workspaceRoot, db, projectId, runId } = setupWorkspace(false);
-    const agg = buildAccepted(db, workspaceRoot, projectId, false);
+    const agg = buildAccepted(db, workspaceRoot, projectId, false, runId);
     // unbind by using a fresh aggregate without project binding is not
     // possible through freeze here; instead plan against a missing run
     expect(() => createAggregateF6Plan(db, agg.id, { runId: 424242, projectId, contentOptions: { privateDataDir: join(sandbox, 'private') } })).toThrow(/Run 424242 not found/);

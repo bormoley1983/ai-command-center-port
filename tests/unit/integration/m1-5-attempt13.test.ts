@@ -24,7 +24,7 @@ function evidence(db: any, agg: any, suffix = '') {
 describe('attempt-13: recovery state machine', () => {
   it('apply writes a recovery_state row for its attempt and acceptance records accepted state', () => {
     const db = freshDb(); const agg = frozenAgg(db); evidence(db, agg);
-    acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc-rs' });
+    acceptAggregate(db, agg.id, { acceptedBy: 'user-1', expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc-rs' });
     expect(db.statement("SELECT state FROM integration_recovery_state WHERE key = 'accept:acc-rs'").get()?.state).toBe('accepted');
     const files = new Map(Object.entries(base));
     const fs: any = { read: (p: string) => files.get(p) ?? null, write: (p: string, c: string) => files.set(p, c), remove: (p: string) => files.delete(p), canonicalRoot: () => 'C:\\proj' };
@@ -36,7 +36,7 @@ describe('attempt-13: recovery state machine', () => {
 
   it('reconciling an abandoned in-progress operation moves recovery_state to rolled-back', () => {
     const db = freshDb(); const agg = frozenAgg(db); evidence(db, agg);
-    acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc-rs2' });
+    acceptAggregate(db, agg.id, { acceptedBy: 'user-1', expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc-rs2' });
     db.statement(`INSERT INTO integration_apply_operations (key, aggregate_id, session_id, expected_revision, expected_digest, state, workspace_root, created_at) VALUES ('rs-op', ?, 's', ?, ?, 'in-progress', 'C:\\proj', '2026-01-01')`).run(agg.id, agg.revision, agg.digest);
     const fs: any = { read: (p: string) => base[p] ?? null, canonicalRoot: () => 'C:\\proj' };
     expect(reconcileInterruptedApplies(db, fs, { abandonedKeys: ['rs-op'] })).toEqual(['rs-op']);
@@ -48,7 +48,7 @@ describe('attempt-13: recovery state machine', () => {
 describe('attempt-13: assertStillAuthorized guards', () => {
   it('apply refuses when an override exists but current-epoch evidence is gone', () => {
     const db = freshDb(); const agg = frozenAgg(db); evidence(db, agg);
-    acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc-ov-e' });
+    acceptAggregate(db, agg.id, { acceptedBy: 'user-1', expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc-ov-e' });
     db.statement(`INSERT INTO integration_overrides (aggregate_id, digest, epoch, by, reason, acknowledged_json, created_at) VALUES (?, ?, 0, 'user-1', 'r', '[]', '2026-01-01')`).run(agg.id, agg.digest);
     db.statement("DELETE FROM integration_checks WHERE aggregate_id = ?").run(agg.id);
     const fs: any = { read: (p: string) => base[p] ?? null, write: () => {}, remove: () => {}, canonicalRoot: () => 'C:\\proj' };
@@ -59,7 +59,7 @@ describe('attempt-13: assertStillAuthorized guards', () => {
 
   it('apply refuses when a current-epoch check has become adverse after acceptance', () => {
     const db = freshDb(); const agg = frozenAgg(db); evidence(db, agg);
-    acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc-adv-e' });
+    acceptAggregate(db, agg.id, { acceptedBy: 'user-1', expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc-adv-e' });
     db.statement(`INSERT INTO integration_checks (aggregate_id, digest, epoch, kind, status, execution_id, verified_by, created_at) VALUES (?, ?, 0, 'combined', 'failed', 'bad', 'w', '2026-01-01')`).run(agg.id, agg.digest);
     db.statement(`INSERT INTO integration_verification_epochs (verification_id, aggregate_id, epoch, created_at) VALUES ('bad', ?, 0, '2026-01-01')`).run(agg.id);
     db.statement(`INSERT INTO integration_evidence_intents (aggregate_id, namespace, key, digest, epoch, actor, created_at) VALUES (?, 'verification', 'bad-intent', ?, 0, 'w', '2026-01-01')`).run(agg.id, agg.digest);
@@ -75,7 +75,7 @@ describe('attempt-13: epoch advance between capture and authority check', () => 
   it('apply refuses when the evidence epoch advances during the phase-1 retry update', () => {
     const db = freshDb(); const agg = frozenAgg(db); evidence(db, agg);
     db.statement(`CREATE TRIGGER epoch_bump AFTER INSERT ON integration_recovery_state WHEN NEW.key = 'adv-key' BEGIN INSERT OR IGNORE INTO integration_evidence_epoch (aggregate_id, epoch, created_at) VALUES ('${agg.id}', 1, '2026-01-01'); END`).run();
-    acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc-eadv' });
+    acceptAggregate(db, agg.id, { acceptedBy: 'user-1', expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc-eadv' });
     db.statement(`INSERT INTO integration_intents (namespace, key, aggregate_id, expected_revision, expected_digest, created_at) VALUES ('apply', 'adv-key', ?, ?, ?, '2026-01-01')`).run(agg.id, agg.revision, agg.digest);
     db.statement(`INSERT INTO integration_apply_operations (key, aggregate_id, session_id, expected_revision, expected_digest, state, workspace_root, created_at) VALUES ('adv-key', ?, 's', ?, ?, 'rolled-back', 'C:\\proj', '2026-01-01')`).run(agg.id, agg.revision, agg.digest);
     const files = new Map(Object.entries(base));
@@ -89,7 +89,7 @@ describe('attempt-13: epoch advance between capture and authority check', () => 
 describe('attempt-13: assertStillAuthorized check-shape branches', () => {
   it('apply refuses when current-epoch checks were deleted despite intent rows', () => {
     const db = freshDb(); const agg = frozenAgg(db); evidence(db, agg);
-    acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc-nochecks' });
+    acceptAggregate(db, agg.id, { acceptedBy: 'user-1', expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc-nochecks' });
     db.statement("DELETE FROM integration_checks WHERE aggregate_id = ?").run(agg.id);
     const fs: any = { read: (p: string) => base[p] ?? null, write: () => {}, remove: () => {}, canonicalRoot: () => 'C:\\proj' };
     db.statement(`INSERT OR IGNORE INTO projects (id, alias, root_path, git_detected, registered_at) VALUES (1, 'm1-5', ?, 0, '2026-01-01')`).run('C:\\proj');
@@ -99,7 +99,7 @@ describe('attempt-13: assertStillAuthorized check-shape branches', () => {
 
   it('apply refuses when the only current-epoch check is a non-combined kind', () => {
     const db = freshDb(); const agg = frozenAgg(db); evidence(db, agg);
-    acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc-noncombined' });
+    acceptAggregate(db, agg.id, { acceptedBy: 'user-1', expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc-noncombined' });
     db.statement("DELETE FROM integration_checks WHERE aggregate_id = ?").run(agg.id);
     db.statement(`INSERT INTO integration_checks (aggregate_id, digest, epoch, kind, status, execution_id, verified_by, created_at) VALUES (?, ?, 0, 'unit', 'passed', 'unit-1', 'w', '2026-01-01')`).run(agg.id, agg.digest);
     db.statement(`INSERT INTO integration_verification_epochs (verification_id, aggregate_id, epoch, created_at) VALUES ('unit-1', ?, 0, '2026-01-01')`).run(agg.id);
@@ -115,7 +115,7 @@ describe('attempt-13: assertStillAuthorized check-shape branches', () => {
 describe('attempt-13: assertStillAuthorized review-shape branches', () => {
   it('apply refuses when current-epoch review rows were deleted despite intent rows', () => {
     const db = freshDb(); const agg = frozenAgg(db); evidence(db, agg);
-    acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc-noreview' });
+    acceptAggregate(db, agg.id, { acceptedBy: 'user-1', expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc-noreview' });
     db.statement("DELETE FROM integration_reviews WHERE aggregate_id = ?").run(agg.id);
     const fs: any = { read: (p: string) => base[p] ?? null, write: () => {}, remove: () => {}, canonicalRoot: () => 'C:\\proj' };
     db.statement(`INSERT OR IGNORE INTO projects (id, alias, root_path, git_detected, registered_at) VALUES (1, 'm1-5', ?, 0, '2026-01-01')`).run('C:\\proj');
@@ -129,13 +129,13 @@ describe('attempt-13: epoch-pinned evidence', () => {
     const db = freshDb(); const agg = frozenAgg(db);
     db.statement(`INSERT INTO integration_checks (aggregate_id, digest, epoch, kind, status, execution_id, verified_by, created_at) VALUES (?, ?, 0, 'combined', 'passed', 'x', 'w', '2026-01-01')`).run(agg.id, agg.digest);
     db.statement(`INSERT INTO integration_reviews (aggregate_id, digest, epoch, review_id, reviewer, outcome, findings_json, created_at) VALUES (?, ?, 0, 'r', 'rev', 'approved', '[]', '2026-01-01')`).run(agg.id, agg.digest);
-    expect(() => acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc-unpinned' })).toThrow(/intent-backed|not pinned/);
+    expect(() => acceptAggregate(db, agg.id, { acceptedBy: 'user-1', expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc-unpinned' })).toThrow(/intent-backed|not pinned/);
     db.close();
   });
 
   it('apply refuses when the current epoch has no intent-backed evidence', () => {
     const db = freshDb(); const agg = frozenAgg(db); evidence(db, agg);
-    acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc-epoch' });
+    acceptAggregate(db, agg.id, { acceptedBy: 'user-1', expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc-epoch' });
     // Simulate a concurrent epoch bump (as a preimage-mismatch invalidation would do).
     db.statement('INSERT OR IGNORE INTO integration_evidence_epoch (aggregate_id, epoch, created_at) VALUES (?, 1, ?)').run(agg.id, new Date().toISOString());
     const fs: any = { read: (p: string) => base[p] ?? null, write: () => {}, remove: () => {}, canonicalRoot: () => 'C:\\proj' };

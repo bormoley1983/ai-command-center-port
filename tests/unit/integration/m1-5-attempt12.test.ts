@@ -26,14 +26,14 @@ describe('attempt-12: plan approvals', () => {
     const db = freshDb(); const agg = frozenAgg(db);
     for (const pr of [1, 2, 3, 4, 5]) approveTeamPlan(db, { teamId: 7, planRevision: pr, approvedBy: 'user-1' }); revokeTeamPlan(db, { teamId: 7, planRevision: 1 });
     evidence(db, agg);
-    expect(() => acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc-plan' })).toThrow(/revoked/);
+    expect(() => acceptAggregate(db, agg.id, { acceptedBy: 'user-1', expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc-plan' })).toThrow(/revoked/);
     db.close();
   });
 
   it('an active plan approval allows acceptance', () => {
     const db = freshDb(); const agg = frozenAgg(db);
     evidence(db, agg);
-    expect(acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc-plan-ok' }).status).toBe('accepted');
+    expect(acceptAggregate(db, agg.id, { acceptedBy: 'user-1', expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc-plan-ok' }).status).toBe('accepted');
     db.close();
   });
 });
@@ -44,7 +44,7 @@ describe('attempt-12: intent-backed evidence', () => {
     // Insert evidence rows directly, bypassing the intent ledger.
     db.statement(`INSERT INTO integration_checks (aggregate_id, digest, epoch, kind, status, execution_id, verified_by, created_at) VALUES (?, ?, 0, 'combined', 'passed', 'x', 'w', '2026-01-01')`).run(agg.id, agg.digest);
     db.statement(`INSERT INTO integration_reviews (aggregate_id, digest, epoch, review_id, reviewer, outcome, findings_json, created_at) VALUES (?, ?, 0, 'r', 'rev', 'approved', '[]', '2026-01-01')`).run(agg.id, agg.digest);
-    expect(() => acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc-no-intent' })).toThrow(/intent-backed/);
+    expect(() => acceptAggregate(db, agg.id, { acceptedBy: 'user-1', expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc-no-intent' })).toThrow(/intent-backed/);
     db.close();
   });
 });
@@ -52,7 +52,7 @@ describe('attempt-12: intent-backed evidence', () => {
 describe('attempt-12: generation-keyed recovery', () => {
   it('an abandoned claim for an older generation does not settle a newer attempt', () => {
     const db = freshDb(); const agg = frozenAgg(db); evidence(db, agg);
-    acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc-gen' });
+    acceptAggregate(db, agg.id, { acceptedBy: 'user-1', expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc-gen' });
     db.statement(`INSERT INTO integration_apply_operations (key, aggregate_id, session_id, expected_revision, expected_digest, state, workspace_root, attempt_no, generation, owner_token, created_at) VALUES ('gen1', ?, 's', ?, ?, 'in-progress', 'C:\\\\proj', 2, 2, 'tok-new', '2026-01-01')`).run(agg.id, agg.revision, agg.digest);
     db.statement(`INSERT INTO integration_apply_journal (aggregate_id, rel_path, phase, preimage_json, postimage_json, state, op_key, attempt_no, generation, created_at) VALUES (?, 'a.txt', 'intent', ?, ?, 'pending', 'gen1', 2, 2, '2026-01-01')`).run(agg.id, JSON.stringify(base['a.txt']), JSON.stringify(agg.postimages['a.txt']));
     const fs: any = { read: (p: string) => base[p] ?? null, canonicalRoot: () => 'C:\\proj' };
@@ -64,7 +64,7 @@ describe('attempt-12: generation-keyed recovery', () => {
 
   it('an abandoned generation claim settles only its own journal rows', () => {
     const db = freshDb(); const agg = frozenAgg(db); evidence(db, agg);
-    acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc-gen2' });
+    acceptAggregate(db, agg.id, { acceptedBy: 'user-1', expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc-gen2' });
     db.statement(`INSERT INTO integration_apply_operations (key, aggregate_id, session_id, expected_revision, expected_digest, state, workspace_root, attempt_no, generation, owner_token, created_at) VALUES ('gen2', ?, 's', ?, ?, 'in-progress', 'C:\\\\proj', 1, 1, 'tok-old', '2026-01-01')`).run(agg.id, agg.revision, agg.digest);
     db.statement(`INSERT INTO integration_apply_journal (aggregate_id, rel_path, phase, preimage_json, postimage_json, state, op_key, attempt_no, generation, created_at) VALUES (?, 'a.txt', 'intent', ?, ?, 'pending', 'gen2', 1, 1, '2026-01-01')`).run(agg.id, JSON.stringify(base['a.txt']), JSON.stringify(agg.postimages['a.txt']));
     const fs: any = { read: (p: string) => base[p] ?? null, canonicalRoot: () => 'C:\\proj' };
@@ -86,7 +86,7 @@ describe('attempt-12: approval guard branches', () => {
     const db = freshDb(); const agg = frozenAgg(db);
     registerDispatchReceipt(db, { dispatchId: 'disp-1', aggregateId: agg.id, namespace: 'verification', key: 'iv-only', digest: agg.digest, actor: 'worker-1', payloadHash: vReceipt('iv-only', agg.digest, 'exec-1', 'worker-1', [{ kind: 'combined', status: 'passed' }]).payloadHash });
     recordVerification(db, agg.id, { digest: agg.digest, intentKey: 'iv-only', verifiedBy: 'worker-1', executionId: 'exec-1', checks: [{ kind: 'combined', status: 'passed' }] , receipt: vReceipt('iv-only', agg.digest, 'exec-1', 'worker-1', [{ kind: 'combined', status: 'passed' }])});
-    expect(() => acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc-no-review-intent' })).toThrow(/intent-backed review/);
+    expect(() => acceptAggregate(db, agg.id, { acceptedBy: 'user-1', expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc-no-review-intent' })).toThrow(/intent-backed review/);
     db.close();
   });
 });
@@ -124,7 +124,7 @@ describe('attempt-12: remaining guard branches', () => {
 describe('attempt-12: apply rollback when writes never landed', () => {
   it('rolls back cleanly when every write fails before mutating', () => {
     const db = freshDb(); const agg = frozenAgg(db); evidence(db, agg);
-    acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc-rollback' });
+    acceptAggregate(db, agg.id, { acceptedBy: 'user-1', expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc-rollback' });
     const files = new Map(Object.entries(base));
     const fs: any = {
       read: (p: string) => files.get(p) ?? null,
@@ -148,7 +148,7 @@ describe('attempt-12: apply rollback restores a landed write', () => {
     for (const pr of [1, 2, 3, 4, 5]) approveTeamPlan(db, { teamId: 7, planRevision: pr, approvedBy: 'user-1' });
     const agg2 = freezeAggregate(db, { sessionId: 's', checkpointRevision: integ.revision, base , projectId: 1});
     evidence(db, agg2);
-    acceptAggregate(db, agg2.id, { expectedRevision: agg2.revision, expectedDigest: agg2.digest, idempotencyKey: 'acc-rollback-2' });
+    acceptAggregate(db, agg2.id, { acceptedBy: 'user-1', expectedRevision: agg2.revision, expectedDigest: agg2.digest, idempotencyKey: 'acc-rollback-2' });
     const files = new Map(Object.entries(base));
     let writes = 0;
     const fs: any = {
@@ -173,7 +173,7 @@ describe('attempt-12: apply rollback with a newly added file', () => {
     for (const pr of [1, 2, 3, 4, 5]) approveTeamPlan(db, { teamId: 7, planRevision: pr, approvedBy: 'user-1' });
     const agg3 = freezeAggregate(db, { sessionId: 's', checkpointRevision: integ.revision, base , projectId: 1});
     evidence(db, agg3);
-    acceptAggregate(db, agg3.id, { expectedRevision: agg3.revision, expectedDigest: agg3.digest, idempotencyKey: 'acc-rollback-3' });
+    acceptAggregate(db, agg3.id, { acceptedBy: 'user-1', expectedRevision: agg3.revision, expectedDigest: agg3.digest, idempotencyKey: 'acc-rollback-3' });
     const files = new Map(Object.entries(base));
     const fs: any = {
       read: (p: string) => files.get(p) ?? null,

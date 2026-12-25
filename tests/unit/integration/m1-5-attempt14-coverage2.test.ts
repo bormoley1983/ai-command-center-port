@@ -24,9 +24,9 @@ function evidence(db: any, agg: any, suffix = '') {
 describe('attempt-14: intentLookup mismatch branches', () => {
   it('reusing an accept key against another aggregate, revision, or digest throws', () => {
     const db2 = freshDb(); const agg = frozenAgg(db2); evidence(db2, agg);
-    acceptAggregate(db2, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'dup-key2' });
-    expect(() => acceptAggregate(db2, agg.id, { expectedRevision: 'other', expectedDigest: agg.digest, idempotencyKey: 'dup-key2' })).toThrow(/different expected revision/);
-    expect(() => acceptAggregate(db2, agg.id, { expectedRevision: agg.revision, expectedDigest: 'other', idempotencyKey: 'dup-key2' })).toThrow(/different expected digest/);
+    acceptAggregate(db2, agg.id, { acceptedBy: 'user-1', expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'dup-key2' });
+    expect(() => acceptAggregate(db2, agg.id, { acceptedBy: 'user-1', expectedRevision: 'other', expectedDigest: agg.digest, idempotencyKey: 'dup-key2' })).toThrow(/different expected revision/);
+    expect(() => acceptAggregate(db2, agg.id, { acceptedBy: 'user-1', expectedRevision: agg.revision, expectedDigest: 'other', idempotencyKey: 'dup-key2' })).toThrow(/different expected digest/);
     db2.close();
   });
 });
@@ -40,7 +40,7 @@ describe('attempt-14: override evidence branches', () => {
     recordReview(db, agg.id, { digest: agg.digest, intentKey: 'oe2', reviewer: 'r', outcome: 'approved', findings: [], readOnly: true, reviewId: 'r1' , receipt: rReceipt('oe2', agg.digest, 'r1', 'r', 'approved', [])});
     db.statement("DELETE FROM integration_checks WHERE aggregate_id = ?").run(agg.id);
     db.statement("DELETE FROM integration_reviews WHERE aggregate_id = ?").run(agg.id);
-    expect(() => acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'oe-acc', override: { by: 'user-1', reason: 'r', acknowledged: ['x'] } })).toThrow(/no current-epoch evidence/);
+    expect(() => acceptAggregate(db, agg.id, { acceptedBy: 'user-1', expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'oe-acc', override: { by: 'user-1', reason: 'r', acknowledged: ['x'] } })).toThrow(/no current-epoch evidence/);
     db.close();
   });
 
@@ -51,7 +51,7 @@ describe('attempt-14: override evidence branches', () => {
     recordVerification(db, agg.id, { digest: agg.digest, intentKey: 'oe3', checks: [{ kind: 'combined', status: 'failed' }], verifiedBy: 'w', executionId: 'e' , receipt: vReceipt('oe3', agg.digest, 'e', 'w', [{ kind: 'combined', status: 'failed' }])});
     registerDispatchReceipt(db, { dispatchId: 'disp-1', aggregateId: agg.id, namespace: 'review', key: 'oe4', digest: agg.digest, actor: 'r', payloadHash: rReceipt('oe4', agg.digest, 'r1', 'r', 'approved', []).payloadHash });
     recordReview(db, agg.id, { digest: agg.digest, intentKey: 'oe4', reviewer: 'r', outcome: 'approved', findings: [], readOnly: true, reviewId: 'r1' , receipt: rReceipt('oe4', agg.digest, 'r1', 'r', 'approved', [])});
-    acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'oe-acc2', override: { by: 'user-1', reason: 'r', acknowledged: [`combined:failed:${badHash}`] } });
+    acceptAggregate(db, agg.id, { acceptedBy: 'user-1', expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'oe-acc2', override: { by: 'user-1', reason: 'r', acknowledged: [`combined:failed:${badHash}`] } });
     db.statement("DELETE FROM integration_checks WHERE aggregate_id = ?").run(agg.id);
     const fs: any = { read: (p: string) => base[p] ?? null, write: () => {}, remove: () => {}, canonicalRoot: () => 'C:\\proj' };
     db.statement(`INSERT OR IGNORE INTO projects (id, alias, root_path, git_detected, registered_at) VALUES (1, 'm1-5', ?, 0, '2026-01-01')`).run('C:\\proj');

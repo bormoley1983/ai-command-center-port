@@ -50,7 +50,7 @@ describe('attempt-17: F6 bridge applies an accepted aggregate through applyOpera
     recordEvidenceFromDispatch(db, agg.id, { namespace: 'verification', dispatchId: 'd1', verifiedBy: 'worker-1', executionId: 'e', checks: vChecks, intentKey: 'iv' });
     registerDispatchReceipt(db, { dispatchId: 'd2', aggregateId: agg.id, namespace: 'review', key: 'ir', digest: agg.digest, actor: 'rev-1', payloadHash: hash({ reviewId: 'r1', reviewer: 'rev-1', outcome: 'approved', findings: [], digest: agg.digest }) });
     recordEvidenceFromDispatch(db, agg.id, { namespace: 'review', dispatchId: 'd2', reviewer: 'rev-1', outcome: 'approved', findings: [], reviewId: 'r1', intentKey: 'ir' });
-    acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc' });
+    acceptAggregate(db, agg.id, { acceptedBy: 'user-1', runId, expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc' });
     const opId = applyAggregateViaF6(db, agg.id, { runId, projectId, backend: new FsBackend(), contentOptions: { privateDataDir: join(sandbox, 'private') } });
     expect(readFileSync(join(workspaceRoot, 'a.txt'), 'utf8')).toBe('ALPHA\nbeta\ngamma\n');
     const row = db.statement('SELECT status FROM operations WHERE id = ?').get(opId) as any;

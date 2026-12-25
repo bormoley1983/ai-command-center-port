@@ -126,7 +126,7 @@ describe('M1-5.3 aggregate freeze, review, acceptance', () => {
     recordVerification(db, agg.id, { digest: agg.digest, checks: [{ kind: 'combined', status: 'passed' }], verifiedBy: 'worker-1', intentKey: 'intent-v', executionId: 'exec-1' , receipt: vReceipt('intent-v', agg.digest, 'exec-1', 'worker-1', [{ kind: 'combined', status: 'passed' }])});
     registerDispatchReceipt(db, { dispatchId: 'disp-1', aggregateId: agg.id, namespace: 'review', key: 'intent-r', digest: agg.digest, actor: 'reviewer-1', payloadHash: rReceipt('intent-r', agg.digest, 'rev-1', 'reviewer-1', 'approved', []).payloadHash });
     recordReview(db, agg.id, { readOnly: true, intentKey: 'intent-r', reviewId: 'rev-1', digest: agg.digest, reviewer: 'reviewer-1', outcome: 'approved', findings: [] , receipt: rReceipt('intent-r', agg.digest, 'rev-1', 'reviewer-1', 'approved', [])});
-    const accepted = acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'k1' });
+    const accepted = acceptAggregate(db, agg.id, { acceptedBy: 'user-1', expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'k1' });
     expect(accepted.status).toBe('accepted');
     db.close();
   });
@@ -134,7 +134,7 @@ describe('M1-5.3 aggregate freeze, review, acceptance', () => {
   it('a stale-digest acceptance does not apply; rejection preserves originals', () => {
     const db = freshDb();
     const { agg } = frozen(db);
-    expect(() => acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: 'stale', idempotencyKey: 'k1' })).toThrow(/digest/);
+    expect(() => acceptAggregate(db, agg.id, { acceptedBy: 'user-1', expectedRevision: agg.revision, expectedDigest: 'stale', idempotencyKey: 'k1' })).toThrow(/digest/);
     const fs = memFs({ ...base });
     rejectAggregate(db, agg.id, { expectedRevision: agg.revision, idempotencyKey: 'k2' });
     db.statement(`INSERT OR IGNORE INTO projects (id, alias, root_path, git_detected, registered_at) VALUES (1, 'm1-5', ?, 0, '2026-01-01')`).run('C:\\proj');
@@ -150,8 +150,8 @@ describe('M1-5.3 aggregate freeze, review, acceptance', () => {
     recordVerification(db, agg.id, { digest: agg.digest, checks: [{ kind: 'combined', status: 'passed' }], verifiedBy: 'worker-1', intentKey: 'intent-v', executionId: 'exec-1' , receipt: vReceipt('intent-v', agg.digest, 'exec-1', 'worker-1', [{ kind: 'combined', status: 'passed' }])});
     registerDispatchReceipt(db, { dispatchId: 'disp-1', aggregateId: agg.id, namespace: 'review', key: 'intent-r', digest: agg.digest, actor: 'r', payloadHash: rReceipt('intent-r', agg.digest, 'rev-1', 'r', 'approved', []).payloadHash });
     recordReview(db, agg.id, { readOnly: true, intentKey: 'intent-r', reviewId: 'rev-1', digest: agg.digest, reviewer: 'r', outcome: 'approved', findings: [] , receipt: rReceipt('intent-r', agg.digest, 'rev-1', 'r', 'approved', [])});
-    acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'dup' });
-    expect(acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'dup' }).status).toBe('accepted');
+    acceptAggregate(db, agg.id, { acceptedBy: 'user-1', expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'dup' });
+    expect(acceptAggregate(db, agg.id, { acceptedBy: 'user-1', expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'dup' }).status).toBe('accepted');
     db.close();
   });
 });
@@ -168,7 +168,7 @@ describe('M1-5.4 guarded apply with external edit and mid-apply fault', () => {
     recordVerification(db, agg.id, { digest: agg.digest, checks: [{ kind: 'combined', status: 'passed' }], verifiedBy: 'worker-1', intentKey: 'intent-v', executionId: 'exec-1' , receipt: vReceipt('intent-v', agg.digest, 'exec-1', 'worker-1', [{ kind: 'combined', status: 'passed' }])});
     registerDispatchReceipt(db, { dispatchId: 'disp-1', aggregateId: agg.id, namespace: 'review', key: 'intent-r', digest: agg.digest, actor: 'r', payloadHash: rReceipt('intent-r', agg.digest, 'rev-1', 'r', 'approved', []).payloadHash });
     recordReview(db, agg.id, { readOnly: true, intentKey: 'intent-r', reviewId: 'rev-1', digest: agg.digest, reviewer: 'r', outcome: 'approved', findings: [] , receipt: rReceipt('intent-r', agg.digest, 'rev-1', 'r', 'approved', [])});
-    acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'k1' });
+    acceptAggregate(db, agg.id, { acceptedBy: 'user-1', expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'k1' });
     const fs = memFs({ ...base });
     // External edit to a.txt after review: apply must refuse, preserving it.
     fs.write('a.txt', 'EXTERNAL\n');
@@ -182,7 +182,7 @@ describe('M1-5.4 guarded apply with external edit and mid-apply fault', () => {
     recordVerification(db, agg.id, { digest: agg.digest, checks: [{ kind: 'combined', status: 'passed' }], verifiedBy: 'worker-1', intentKey: 'intent-v2', executionId: 'exec-1b' , receipt: vReceipt('intent-v2', agg.digest, 'exec-1b', 'worker-1', [{ kind: 'combined', status: 'passed' }])});
     registerDispatchReceipt(db, { dispatchId: 'disp-1', aggregateId: agg.id, namespace: 'review', key: 'intent-r2', digest: agg.digest, actor: 'r', payloadHash: rReceipt('intent-r2', agg.digest, 'rev-1b', 'r', 'approved', []).payloadHash });
     recordReview(db, agg.id, { readOnly: true, intentKey: 'intent-r2', reviewId: 'rev-1b', digest: agg.digest, reviewer: 'r', outcome: 'approved', findings: [] , receipt: rReceipt('intent-r2', agg.digest, 'rev-1b', 'r', 'approved', [])});
-    acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'k1b' });
+    acceptAggregate(db, agg.id, { acceptedBy: 'user-1', expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'k1b' });
     // Fault after first file write: rollback restores verified preimage.
     let writes = 0;
     const faulty: IntegrationFs = {
@@ -207,7 +207,7 @@ describe('M1-5.4 guarded apply with external edit and mid-apply fault', () => {
     recordVerification(db, agg.id, { digest: agg.digest, checks: [{ kind: 'combined', status: 'passed' }], verifiedBy: 'worker-1', intentKey: 'intent-v', executionId: 'exec-1' , receipt: vReceipt('intent-v', agg.digest, 'exec-1', 'worker-1', [{ kind: 'combined', status: 'passed' }])});
     registerDispatchReceipt(db, { dispatchId: 'disp-1', aggregateId: agg.id, namespace: 'review', key: 'intent-r', digest: agg.digest, actor: 'r', payloadHash: rReceipt('intent-r', agg.digest, 'rev-1', 'r', 'approved', []).payloadHash });
     recordReview(db, agg.id, { readOnly: true, intentKey: 'intent-r', reviewId: 'rev-1', digest: agg.digest, reviewer: 'r', outcome: 'approved', findings: [] , receipt: rReceipt('intent-r', agg.digest, 'rev-1', 'r', 'approved', [])});
-    acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'k1' });
+    acceptAggregate(db, agg.id, { acceptedBy: 'user-1', expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'k1' });
     const fs = memFs({ ...base });
     db.statement(`INSERT OR IGNORE INTO projects (id, alias, root_path, git_detected, registered_at) VALUES (1, 'm1-5', ?, 0, '2026-01-01')`).run('C:\\proj');
     applyAggregate(db, agg.id, { fs, idempotencyKey: 'k2' , expectedRevision: agg.revision, projectId: 1, workspaceRoot: 'C:\\proj', acquireHold: () => () => {} });

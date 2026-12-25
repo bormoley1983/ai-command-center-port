@@ -77,7 +77,7 @@ describe('attempt-15: reconciler distinguishes ENOENT from other read errors', (
   function acceptedAgg(db: any) {
     const agg = frozenAgg(db);
     evidence(db, agg);
-    acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc-15' });
+    acceptAggregate(db, agg.id, { acceptedBy: 'user-1', expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc-15' });
     return agg;
   }
   it('a new file that is absent (ENOENT) matches a null preimage and settles rolled-back', () => {
