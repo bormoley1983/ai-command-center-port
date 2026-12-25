@@ -505,3 +505,21 @@ Integration + team + retention tests: 266 passing.
 - Finding 2 (partial): `createAggregateF6Plan`/`applyAggregateViaF6` (src/server/integration/f6-bridge.ts) route accepted aggregates through F6 applyOperation with content-store staging and live before_identity records; attempt17-f6 test applies through a real temp workspace. The IntegrationFs applyAggregate path remains for non-F6 callers.
 - Finding 3: recorded Windows two-worker demonstration — tests/unit/integration/m1-5-two-worker-demo.test.ts passes (1 test) on Windows; workers are simulated in-process, not live LiteLLM dispatch.
 - Finding 6: integration-scoped coverage 97.08% lines / 91.58% branches; full first-party gate remains unmet and is carried forward.
+
+## Attempt-18 remediation (review 2711588fb0804b46bcaa04e94960f88b)
+
+- Project binding: v65 `project_id` on `integration_aggregates`; `freezeAggregate`
+  validates a supplied `projectId`; the F6 bridge refuses a requested project
+  different from the aggregate's persisted binding.
+- F6 intent/authorization: `createAggregateF6Plan` revalidates M1-5 authority
+  via `assertStillAuthorized` and creates operations through
+  `recordOperationIntent` (run/project validation, UNIQUE run+digest).
+- Deletions: postimage null/absent paths are planned as F6 `delete` operations
+  with live before-identities; mixed and create plans covered by tests.
+- Receipt provenance: `mintDispatchReceipt` computes payload hashes server-side;
+  `recordEvidenceFromDispatch` is the production ingestion entry point.
+- Open: dispatch identity remains caller-asserted at mint time (no F5
+  dispatcher lifecycle writer yet); live Windows two-worker acceptance not
+  performed; legacy `IntegrationFs` `applyAggregate` still callable for
+  non-F6 tests (deprecated for production); full first-party coverage gate
+  unmet (integration scope only).

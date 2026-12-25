@@ -53,6 +53,7 @@ export interface AggregateRecord {
   candidateIds: string[]; resolutionIds: string[]; preimages: Tree; postimages: Tree;
   baseDigest: string; digest: string; status: string; revision: string;
   plan_revision?: number | null; required_set_json?: string | null; approval_generation?: number | null;
+  projectId?: number | null;
 }
 export interface IntegrationFs {
   read(path: string): string | null;
@@ -439,10 +440,11 @@ export function getAggregate(app: AppDatabase, id: string): AggregateRecord {
     candidateIds: parse<string[]>(r.candidate_ids_json, []), resolutionIds: parse<string[]>(r.resolution_ids_json, []),
     preimages: parse<Tree>(r.preimages_json, {}), postimages: parse<Tree>(r.postimages_json, {}),
     baseDigest: r.base_digest, digest: r.digest, status: r.status, revision: r.revision,
-    plan_revision: (r as any).plan_revision ?? null, required_set_json: (r as any).required_set_json ?? null, approval_generation: (r as any).approval_generation ?? null };
+    plan_revision: (r as any).plan_revision ?? null, required_set_json: (r as any).required_set_json ?? null, approval_generation: (r as any).approval_generation ?? null,
+    projectId: (r as any).project_id ?? null };
 }
 
-export function freezeAggregate(app: AppDatabase, input: { sessionId: string; checkpointRevision: string; base: Tree; fs?: IntegrationFs; teamId?: number }): AggregateRecord {
+export function freezeAggregate(app: AppDatabase, input: { sessionId: string; checkpointRevision: string; base: Tree; fs?: IntegrationFs; teamId?: number; projectId?: number }): AggregateRecord {
   assertTree(input.base, 'base');
   return withWriteTransaction(app, () => {
     if (input.fs) reconcileInterruptedApplies(app, input.fs);
@@ -513,13 +515,17 @@ export function freezeAggregate(app: AppDatabase, input: { sessionId: string; ch
       if (!approval || approval.state !== 'active') throw new Error(`freeze requires an active plan approval for team ${freezeTeam.team_id} plan revision ${planRev}`);
       approvalGeneration = approval.generation;
     }
+    if (input.projectId !== undefined) {
+      const proj = app.statement('SELECT id FROM projects WHERE id = ?').get(input.projectId);
+      if (!proj) throw new Error(`freeze requires a registered projectId (project ${input.projectId} not found)`);
+    }
     const id = randomUUID(); const revision = hash({ digest, candidateIds, resolutionIds });
     app.statement(`INSERT INTO integration_aggregates
       (id, session_id, checkpoint_revision, candidate_ids_json, resolution_ids_json, preimages_json, postimages_json,
-       base_digest, digest, status, revision, plan_revision, required_set_json, approval_generation, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'frozen', ?, ?, ?, ?, ?, ?)`).run(
+       base_digest, digest, status, revision, plan_revision, required_set_json, approval_generation, project_id, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'frozen', ?, ?, ?, ?, ?, ?, ?)`).run(
       id, input.sessionId, input.checkpointRevision, JSON.stringify(candidateIds), JSON.stringify(resolutionIds),
-      JSON.stringify(preimages), JSON.stringify(postimages), baseDigest, digest, revision, [...planRevs][0] as number, JSON.stringify([...required].sort()), approvalGeneration ?? null, now(), now());
+      JSON.stringify(preimages), JSON.stringify(postimages), baseDigest, digest, revision, [...planRevs][0] as number, JSON.stringify([...required].sort()), approvalGeneration ?? null, input.projectId ?? null, now(), now());
     // A new freeze supersedes earlier unapplied aggregates for the same
     // session: their digest no longer represents the current combined
     // bytes, so they must not remain acceptable/applicable.
@@ -532,6 +538,19 @@ export function freezeAggregate(app: AppDatabase, input: { sessionId: string; ch
 /** Persist an F5 dispatch receipt record. Evidence recording
  *  validates against this durable record, so a caller cannot
  *  fabricate both a dispatchId and a matching payload hash. */
+/** Server-side receipt minting: the payload hash is computed here
+ *  from the canonical evidence fields, never supplied by the caller.
+ *  Production ingestion registers receipts through this function
+ *  (recordEvidenceFromDispatch), not by hand-writing hashes. */
+export function mintDispatchReceipt(app: AppDatabase, input: {
+  dispatchId: string; aggregateId: string; namespace: 'verification' | 'review';
+  key: string; digest: string; actor: string | null;
+  payload: Record<string, unknown>;
+}): void {
+  if (!input.dispatchId) throw new Error('dispatch receipt requires dispatchId');
+  registerDispatchReceipt(app, { dispatchId: input.dispatchId, aggregateId: input.aggregateId, namespace: input.namespace, key: input.key, digest: input.digest, actor: input.actor, payloadHash: hash(input.payload) });
+}
+
 export function registerDispatchReceipt(app: AppDatabase, input: {
   dispatchId: string; aggregateId: string; namespace: 'verification' | 'review';
   key: string; digest: string; actor: string | null; payloadHash: string;
@@ -846,7 +865,7 @@ export function applyAggregate(app: AppDatabase, aggregateId: string, input: {
 
 /** Re-validate acceptance authority at apply time: a later adverse
  *  review or failed check invalidates the acceptance. */
-function assertStillAuthorized(app: AppDatabase, agg: AggregateRecord, expectedEpoch?: number): void {
+export function assertStillAuthorized(app: AppDatabase, agg: AggregateRecord, expectedEpoch?: number): void {
   if (expectedEpoch !== undefined && evidenceEpoch(app, agg.id) !== expectedEpoch) {
     throw new Error(`aggregate ${agg.id} evidence epoch advanced from ${expectedEpoch} to ${evidenceEpoch(app, agg.id)}; re-review and acceptance are required`);
   }
