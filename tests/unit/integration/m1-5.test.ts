@@ -123,7 +123,7 @@ describe('M1-5.3 aggregate freeze, review, acceptance', () => {
     expect(agg.postimages['a.txt']).toBe('ALPHA\nbeta\ngamma\n');
     expect(() => recordVerification(db, agg.id, { digest: 'stale', checks: [{ kind: 'combined', status: 'passed' }] })).toThrow(/digest/);
     recordVerification(db, agg.id, { digest: agg.digest, checks: [{ kind: 'combined', status: 'passed' }] });
-    recordReview(db, agg.id, { digest: agg.digest, reviewer: 'reviewer-1', outcome: 'approved', findings: [] });
+    recordReview(db, agg.id, { readOnly: true, digest: agg.digest, reviewer: 'reviewer-1', outcome: 'approved', findings: [] });
     const accepted = acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'k1' });
     expect(accepted.status).toBe('accepted');
     db.close();
@@ -135,7 +135,7 @@ describe('M1-5.3 aggregate freeze, review, acceptance', () => {
     expect(() => acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: 'stale', idempotencyKey: 'k1' })).toThrow(/digest/);
     const fs = memFs({ ...base });
     rejectAggregate(db, agg.id, { expectedRevision: agg.revision, idempotencyKey: 'k2' });
-    expect(() => applyAggregate(db, agg.id, { fs, idempotencyKey: 'k3' })).toThrow(/rejected/);
+    expect(() => applyAggregate(db, agg.id, { fs, idempotencyKey: 'k3' , expectedRevision: agg.revision})).toThrow(/rejected/);
     expect(fs.files.get('a.txt')).toBe(base['a.txt']);
     db.close();
   });
@@ -144,7 +144,7 @@ describe('M1-5.3 aggregate freeze, review, acceptance', () => {
     const db = freshDb();
     const { agg } = frozen(db);
     recordVerification(db, agg.id, { digest: agg.digest, checks: [{ kind: 'combined', status: 'passed' }] });
-    recordReview(db, agg.id, { digest: agg.digest, reviewer: 'r', outcome: 'approved', findings: [] });
+    recordReview(db, agg.id, { readOnly: true, digest: agg.digest, reviewer: 'r', outcome: 'approved', findings: [] });
     acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'dup' });
     expect(acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'dup' }).status).toBe('accepted');
     db.close();
@@ -159,12 +159,12 @@ describe('M1-5.4 guarded apply with external edit and mid-apply fault', () => {
     const integ = integrateCandidates(db, { sessionId: 's1', teamId: 7, base, current: { ...base }, parentRevision: 'p1' });
     const agg = freezeAggregate(db, { sessionId: 's1', checkpointRevision: integ.revision, base });
     recordVerification(db, agg.id, { digest: agg.digest, checks: [{ kind: 'combined', status: 'passed' }] });
-    recordReview(db, agg.id, { digest: agg.digest, reviewer: 'r', outcome: 'approved', findings: [] });
+    recordReview(db, agg.id, { readOnly: true, digest: agg.digest, reviewer: 'r', outcome: 'approved', findings: [] });
     acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'k1' });
     const fs = memFs({ ...base });
     // External edit to a.txt after review: apply must refuse, preserving it.
     fs.write('a.txt', 'EXTERNAL\n');
-    expect(() => applyAggregate(db, agg.id, { fs, idempotencyKey: 'k2' })).toThrow(/preimage/);
+    expect(() => applyAggregate(db, agg.id, { fs, idempotencyKey: 'k2' , expectedRevision: agg.revision})).toThrow(/preimage/);
     expect(fs.files.get('a.txt')).toBe('EXTERNAL\n');
     fs.write('a.txt', base['a.txt']);
     // Fault after first file write: rollback restores verified preimage.
@@ -174,7 +174,7 @@ describe('M1-5.4 guarded apply with external edit and mid-apply fault', () => {
       write: (p, c) => { writes += 1; if (writes === 2) throw new Error('simulated fault'); fs.write(p, c); },
       remove: (p) => fs.remove(p),
     };
-    expect(() => applyAggregate(db, agg.id, { fs: faulty, idempotencyKey: 'k3' })).toThrow(/simulated fault/);
+    expect(() => applyAggregate(db, agg.id, { fs: faulty, idempotencyKey: 'k3' , expectedRevision: agg.revision})).toThrow(/simulated fault/);
     expect(fs.files.get('a.txt')).toBe(base['a.txt']);
     db.close();
   });
@@ -185,10 +185,10 @@ describe('M1-5.4 guarded apply with external edit and mid-apply fault', () => {
     const integ = integrateCandidates(db, { sessionId: 's1', teamId: 7, base, current: { ...base }, parentRevision: 'p1' });
     const agg = freezeAggregate(db, { sessionId: 's1', checkpointRevision: integ.revision, base });
     recordVerification(db, agg.id, { digest: agg.digest, checks: [{ kind: 'combined', status: 'passed' }] });
-    recordReview(db, agg.id, { digest: agg.digest, reviewer: 'r', outcome: 'approved', findings: [] });
+    recordReview(db, agg.id, { readOnly: true, digest: agg.digest, reviewer: 'r', outcome: 'approved', findings: [] });
     acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'k1' });
     const fs = memFs({ ...base });
-    applyAggregate(db, agg.id, { fs, idempotencyKey: 'k2' });
+    applyAggregate(db, agg.id, { fs, idempotencyKey: 'k2' , expectedRevision: agg.revision});
     expect(fs.files.get('a.txt')).toBe('ALPHA\nbeta\ngamma\n');
     db.close();
   });

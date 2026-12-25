@@ -74,6 +74,8 @@ const EXPECTED_TABLES = [
   'integration_checks',
   'integration_reviews',
   'integration_apply_journal',
+  'integration_intents',
+  'integration_team_context',
 ];
 
 let app: AppDatabase;
@@ -97,7 +99,7 @@ function tableNames(): string[] {
 }
 
 describe('retention contract — pinned schema inventory (ADR 0010 §2)', () => {
-  it('creates exactly the 51 inventoried tables — no more, no less', () => {
+  it('creates exactly the 53 inventoried tables — no more, no less', () => {
     expect(tableNames()).toEqual([...EXPECTED_TABLES].sort());
   });
 

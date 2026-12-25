@@ -18,7 +18,8 @@ export const integrationMigration: Migration = {
        depends_on_json TEXT NOT NULL DEFAULT '[]', created_at TEXT NOT NULL)`,
     `CREATE TABLE IF NOT EXISTS integration_processed (
        session_id TEXT NOT NULL, candidate_id TEXT NOT NULL,
-       checkpoint_revision TEXT NOT NULL, created_at TEXT NOT NULL,
+       checkpoint_revision TEXT NOT NULL, input_digest TEXT NOT NULL DEFAULT '',
+       created_at TEXT NOT NULL,
        PRIMARY KEY (session_id, candidate_id))`,
     `CREATE TABLE IF NOT EXISTS integration_checkpoints (
        revision TEXT PRIMARY KEY, session_id TEXT NOT NULL,
@@ -54,6 +55,16 @@ export const integrationMigration: Migration = {
        id INTEGER PRIMARY KEY AUTOINCREMENT, aggregate_id TEXT NOT NULL,
        rel_path TEXT NOT NULL, phase TEXT NOT NULL, preimage_json TEXT,
        postimage_json TEXT, state TEXT NOT NULL, created_at TEXT NOT NULL)`,
+    `CREATE TABLE IF NOT EXISTS integration_intents (
+       namespace TEXT NOT NULL, key TEXT NOT NULL, aggregate_id TEXT NOT NULL,
+       expected_revision TEXT NOT NULL, expected_digest TEXT NOT NULL,
+       created_at TEXT NOT NULL, PRIMARY KEY (namespace, key))`,
+    `CREATE TABLE IF NOT EXISTS integration_team_context (
+       team_id INTEGER PRIMARY KEY, session_id TEXT NOT NULL,
+       base_json TEXT NOT NULL, current_json TEXT NOT NULL,
+       parent_revision TEXT NOT NULL, plan_revision INTEGER,
+       updated_at TEXT NOT NULL)`,
     `UPDATE app_meta SET value = '52' WHERE key = 'schema_version'`,
   ],
 };
+

@@ -85,3 +85,43 @@ mid-apply rollback against an in-memory filesystem adapter.
   remaining uncovered branches are defensive `??`/ternary fallbacks
   in unreachable-by-design paths. Full-codebase coverage and a
   recorded Windows two-worker F5/F6 run remain unverified.
+
+## Remediation (attempt 4, review 76cbfdd3-7286-4f58-b744-5da74fe488e0)
+
+- Apply now classifies attempted paths from observed bytes on
+  write/remove-then-throw: observed == preimage → rolled back;
+  observed == postimage → preimage restored and re-read verified;
+  otherwise (intervening/external edit) → `uncertain` and never
+  overwritten. `applyAggregate` takes an optional `workspaceRoot`
+  and `acquireHold`; an `IntegrationFs.canonicalRoot()` probe must
+  match the workspace root before any write, and the hold is held
+  for the whole apply and released in `finally`.
+- Resolutions are bound per candidate (conflict `affected_json` plus
+  recorded base match); a bound resolution is authoritative final
+  content for that candidate only, not a session-wide substitution.
+- The processed journal is keyed by an input digest over session,
+  parent revision, base/current identities, plan revision, candidate
+  IDs and candidate digests, so an unrelated tree/base change
+  recomputes instead of replaying a stale checkpoint.
+- `DatabaseCheckpointComposer` implements the scheduler's
+  `CheckpointComposer` contract (`compose({teamId, eligibleCandidateIds})`)
+  reading persisted team context via `setTeamContext`; it blocks on
+  missing context, conflicts, or a contribution set that is not
+  exactly the eligible set. All schema changes are folded into the
+  v52 migration (`integration_intents`, `integration_team_context`,
+  `integration_processed.input_digest`) so schema-version-pinned
+  suites are unaffected.
+- A newer freeze with a different digest supersedes earlier
+  frozen/accepted aggregates in the session. Verification requires
+  a `combined` check; review requires a non-empty reviewer and
+  `readOnly: true`; acceptance requires a passing combined check.
+  Intent ledger rows are immutable and replay validates expected
+  revision/digest; `applyAggregate` requires `expectedRevision`.
+- Developer-run evidence (attempt 4): 198 tests pass (12 files),
+  server tsc clean; `src/server/integration/store.ts` coverage
+  99.65% lines, 96.37% statements, 90.0% branches, 100% functions.
+  Two-worker demonstration: `tests/unit/integration/m1-5-two-worker-demo.test.ts`
+  and `docs/second-deliverable-pack/tasks/m1-5-two-worker-demo.md`.
+  Known pre-existing failure unrelated to this slice:
+  `tests/integration/f6-4-startup-reconciliation.test.ts` fails on
+  the unmodified base (verified via `git stash`).

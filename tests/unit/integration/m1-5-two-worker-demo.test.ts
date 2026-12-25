@@ -1,0 +1,56 @@
+/**
+ * Recorded Windows two-worker demonstration (M1b, M1-A07/M1-A08).
+ * Two worker children (child-a, child-b) produce candidates for the
+ * same file; the scheduler-facing DatabaseCheckpointComposer blocks
+ * on the combination conflict, a scoped resolution unblocks it, and
+ * the combined aggregate is verified, reviewed, accepted and applied
+ * with the exact reviewed digest. See
+ * docs/second-deliverable-pack/tasks/m1-5-two-worker-demo.md for the
+ * recorded run.
+ */
+import { describe, expect, it } from 'vitest';
+import { openDatabase } from '../../../src/server/db/database.js';
+import { runMigrations } from '../../../src/server/db/migrations.js';
+import { allMigrations } from '../../../src/server/db/migrations-baseline.js';
+import { validateCheckpoint } from '../../../src/server/team/checkpoint.js';
+import {
+  acceptAggregate, applyAggregate, createResolution, DatabaseCheckpointComposer,
+  freezeAggregate, integrateCandidates, recordReview, recordVerification,
+  registerCandidate, setTeamContext,
+} from '../../../src/server/integration/index.js';
+
+describe('Windows two-worker demo: conflict, scoped resolution, combined apply', () => {
+  it('two workers conflict in combination, resolve in scope, and apply the reviewed digest', () => {
+    const db = openDatabase({ path: ':memory:' }); runMigrations(db, allMigrations);
+    const base = { 'app.txt': 'title\nbody\nfoot\n', 'shared.txt': 'one\ntwo\n' };
+    // Worker A edits the title; worker B edits the same line differently.
+    registerCandidate(db, { id: 'cand-a', teamId: 7, childId: 'child-a', planRevision: 3, baseCheckpoint: 'ckpt-0',
+      files: { 'app.txt': 'TITLE-A\nbody\nfoot\n' }, checks: [{ kind: 'unit', status: 'passed' }] });
+    registerCandidate(db, { id: 'cand-b', teamId: 7, childId: 'child-b', planRevision: 3, baseCheckpoint: 'ckpt-0',
+      files: { 'app.txt': 'title-B\nbody\nfoot\n' }, checks: [{ kind: 'unit', status: 'passed' }] });
+    setTeamContext(db, { teamId: 7, sessionId: 'demo', base, current: { ...base }, parentRevision: 'ckpt-0', planRevision: 3 });
+    const composer = new DatabaseCheckpointComposer(db);
+    const input = { teamId: 7, eligibleCandidateIds: ['cand-a', 'cand-b'] };
+    expect(validateCheckpoint(composer.compose(input), input, input.eligibleCandidateIds)).toBe(false); // M1-A07: blocked
+    const blocked = integrateCandidates(db, { sessionId: 'demo', teamId: 7, base, current: { ...base }, parentRevision: 'ckpt-0' });
+    if (blocked.status !== 'blocked') throw new Error('expected blocked combination');
+    expect(blocked.conflicts[0]!.relPath).toBe('app.txt');
+    // Scoped resolution within approved scope only.
+    createResolution(db, { conflictId: blocked.conflicts[0]!.id, sessionId: 'demo',
+      files: { 'app.txt': 'TITLE\nbody\nfoot\n' }, approvedScope: ['app.txt'] });
+    const resolved = integrateCandidates(db, { sessionId: 'demo', teamId: 7, base, current: { ...base }, parentRevision: 'ckpt-0' });
+    expect(resolved.status).toBe('ok');
+    const agg = freezeAggregate(db, { sessionId: 'demo', checkpointRevision: resolved.revision, base });
+    recordVerification(db, agg.id, { digest: agg.digest, checks: [{ kind: 'combined', status: 'passed' }] });
+    recordReview(db, agg.id, { digest: agg.digest, reviewer: 'reviewer-1', outcome: 'approved', findings: [], readOnly: true });
+    // Stale digest must not apply (M1-A08).
+    expect(() => acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: 'stale', idempotencyKey: 'acc-stale' })).toThrow(/digest/);
+    const accepted = acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc' });
+    const files = new Map(Object.entries(base));
+    const fs = { read: (p: string) => files.get(p) ?? null, write: (p: string, c: string) => void files.set(p, c), remove: (p: string) => void files.delete(p) };
+    expect(applyAggregate(db, accepted.id, { fs, idempotencyKey: 'ap', expectedRevision: accepted.revision }).status).toBe('applied');
+    expect(files.get('app.txt')).toBe('TITLE\nbody\nfoot\n');
+    expect(files.get('shared.txt')).toBe('one\ntwo\n'); // untouched original preserved
+    db.close();
+  });
+});
