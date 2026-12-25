@@ -2,17 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { openDatabase } from '../../../src/server/db/database.js';
 import { runMigrations } from '../../../src/server/db/migrations.js';
 import { allMigrations } from '../../../src/server/db/migrations-baseline.js';
-import {
-  applyAggregate,
-  acceptAggregate,
-  createResolution,
-  freezeAggregate,
-  integrateCandidates,
-  recordReview,
-  recordVerification,
-  registerCandidate,
-  rejectAggregate,
-} from '../../../src/server/integration/index.js';
+import {applyAggregate, acceptAggregate, createResolution, freezeAggregate, integrateCandidates, recordReview, recordVerification, registerCandidate, rejectAggregate, hash, approveTeamPlan} from '../../../src/server/integration/index.js';
 import type { IntegrationFs } from '../../../src/server/integration/index.js';
 
 function freshDb() {
@@ -32,6 +22,8 @@ function memFs(initial: Record<string, string>): IntegrationFs & { files: Map<st
   };
 }
 
+const vReceipt = (_intentKey: string, digest: string, executionId: string, verifiedBy: string | undefined, checks: any[]) => ({ dispatchId: 'disp-1', payloadHash: hash({ executionId, verifiedBy: verifiedBy ?? null, checks, digest }) });
+const rReceipt = (_intentKey: string, digest: string, reviewId: string, reviewer: string, outcome: string, findings: string[]) => ({ dispatchId: 'disp-1', payloadHash: hash({ reviewId, reviewer, outcome, findings, digest }) });
 const base = { 'a.txt': 'alpha\nbeta\ngamma\n', 'b.txt': 'one\ntwo\n' };
 
 function candidate(over: Record<string, unknown> = {}) {
@@ -117,6 +109,7 @@ describe('M1-5.3 aggregate freeze, review, acceptance', () => {
     registerCandidate(db, candidate());
     registerCandidate(db, candidate({ id: 'cand-b', childId: 'child-b', files: { 'b.txt': 'one\nTWO\n' } }));
     const integ = integrateCandidates(db, { sessionId: 's1', teamId: 7, base, current: { ...base }, parentRevision: 'p1' });
+    for (const pr of [1, 2, 3, 4, 5]) approveTeamPlan(db, { teamId: 7, planRevision: pr, approvedBy: 'user-1' });
     const agg = freezeAggregate(db, { sessionId: 's1', checkpointRevision: integ.revision, base });
     return { integ, agg };
   }
@@ -126,9 +119,9 @@ describe('M1-5.3 aggregate freeze, review, acceptance', () => {
     const { agg } = frozen(db);
     expect(agg.preimages).toEqual({ 'a.txt': base['a.txt'], 'b.txt': base['b.txt'] });
     expect(agg.postimages['a.txt']).toBe('ALPHA\nbeta\ngamma\n');
-    expect(() => recordVerification(db, agg.id, { digest: 'stale', checks: [{ kind: 'combined', status: 'passed' }], verifiedBy: 'worker-1', intentKey: 'intent-v', executionId: 'exec-1' })).toThrow(/digest/);
-    recordVerification(db, agg.id, { digest: agg.digest, checks: [{ kind: 'combined', status: 'passed' }], verifiedBy: 'worker-1', intentKey: 'intent-v', executionId: 'exec-1' });
-    recordReview(db, agg.id, { readOnly: true, intentKey: 'intent-r', reviewId: 'rev-1', digest: agg.digest, reviewer: 'reviewer-1', outcome: 'approved', findings: [] });
+    expect(() => recordVerification(db, agg.id, { digest: 'stale', checks: [{ kind: 'combined', status: 'passed' }], verifiedBy: 'worker-1', intentKey: 'intent-v', executionId: 'exec-1' , receipt: vReceipt('intent-v', 'stale', 'exec-1', 'worker-1', [{ kind: 'combined', status: 'passed' }])})).toThrow(/digest/);
+    recordVerification(db, agg.id, { digest: agg.digest, checks: [{ kind: 'combined', status: 'passed' }], verifiedBy: 'worker-1', intentKey: 'intent-v', executionId: 'exec-1' , receipt: vReceipt('intent-v', agg.digest, 'exec-1', 'worker-1', [{ kind: 'combined', status: 'passed' }])});
+    recordReview(db, agg.id, { readOnly: true, intentKey: 'intent-r', reviewId: 'rev-1', digest: agg.digest, reviewer: 'reviewer-1', outcome: 'approved', findings: [] , receipt: rReceipt('intent-r', agg.digest, 'rev-1', 'reviewer-1', 'approved', [])});
     const accepted = acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'k1' });
     expect(accepted.status).toBe('accepted');
     db.close();
@@ -148,8 +141,8 @@ describe('M1-5.3 aggregate freeze, review, acceptance', () => {
   it('duplicate acceptance with the same idempotency key is a no-op', () => {
     const db = freshDb();
     const { agg } = frozen(db);
-    recordVerification(db, agg.id, { digest: agg.digest, checks: [{ kind: 'combined', status: 'passed' }], verifiedBy: 'worker-1', intentKey: 'intent-v', executionId: 'exec-1' });
-    recordReview(db, agg.id, { readOnly: true, intentKey: 'intent-r', reviewId: 'rev-1', digest: agg.digest, reviewer: 'r', outcome: 'approved', findings: [] });
+    recordVerification(db, agg.id, { digest: agg.digest, checks: [{ kind: 'combined', status: 'passed' }], verifiedBy: 'worker-1', intentKey: 'intent-v', executionId: 'exec-1' , receipt: vReceipt('intent-v', agg.digest, 'exec-1', 'worker-1', [{ kind: 'combined', status: 'passed' }])});
+    recordReview(db, agg.id, { readOnly: true, intentKey: 'intent-r', reviewId: 'rev-1', digest: agg.digest, reviewer: 'r', outcome: 'approved', findings: [] , receipt: rReceipt('intent-r', agg.digest, 'rev-1', 'r', 'approved', [])});
     acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'dup' });
     expect(acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'dup' }).status).toBe('accepted');
     db.close();
@@ -162,9 +155,10 @@ describe('M1-5.4 guarded apply with external edit and mid-apply fault', () => {
     registerCandidate(db, candidate());
     registerCandidate(db, candidate({ id: 'cand-b', childId: 'child-b', files: { 'b.txt': 'one\nTWO\n' } }));
     const integ = integrateCandidates(db, { sessionId: 's1', teamId: 7, base, current: { ...base }, parentRevision: 'p1' });
+    for (const pr of [1, 2, 3, 4, 5]) approveTeamPlan(db, { teamId: 7, planRevision: pr, approvedBy: 'user-1' });
     const agg = freezeAggregate(db, { sessionId: 's1', checkpointRevision: integ.revision, base });
-    recordVerification(db, agg.id, { digest: agg.digest, checks: [{ kind: 'combined', status: 'passed' }], verifiedBy: 'worker-1', intentKey: 'intent-v', executionId: 'exec-1' });
-    recordReview(db, agg.id, { readOnly: true, intentKey: 'intent-r', reviewId: 'rev-1', digest: agg.digest, reviewer: 'r', outcome: 'approved', findings: [] });
+    recordVerification(db, agg.id, { digest: agg.digest, checks: [{ kind: 'combined', status: 'passed' }], verifiedBy: 'worker-1', intentKey: 'intent-v', executionId: 'exec-1' , receipt: vReceipt('intent-v', agg.digest, 'exec-1', 'worker-1', [{ kind: 'combined', status: 'passed' }])});
+    recordReview(db, agg.id, { readOnly: true, intentKey: 'intent-r', reviewId: 'rev-1', digest: agg.digest, reviewer: 'r', outcome: 'approved', findings: [] , receipt: rReceipt('intent-r', agg.digest, 'rev-1', 'r', 'approved', [])});
     acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'k1' });
     const fs = memFs({ ...base });
     // External edit to a.txt after review: apply must refuse, preserving it.
@@ -174,8 +168,8 @@ describe('M1-5.4 guarded apply with external edit and mid-apply fault', () => {
     fs.write('a.txt', base['a.txt']);
     // The preimage mismatch invalidated the acceptance (evidence epoch bumped):
     // fresh verification + review are required before re-acceptance.
-    recordVerification(db, agg.id, { digest: agg.digest, checks: [{ kind: 'combined', status: 'passed' }], verifiedBy: 'worker-1', intentKey: 'intent-v2', executionId: 'exec-1b' });
-    recordReview(db, agg.id, { readOnly: true, intentKey: 'intent-r2', reviewId: 'rev-1b', digest: agg.digest, reviewer: 'r', outcome: 'approved', findings: [] });
+    recordVerification(db, agg.id, { digest: agg.digest, checks: [{ kind: 'combined', status: 'passed' }], verifiedBy: 'worker-1', intentKey: 'intent-v2', executionId: 'exec-1b' , receipt: vReceipt('intent-v2', agg.digest, 'exec-1b', 'worker-1', [{ kind: 'combined', status: 'passed' }])});
+    recordReview(db, agg.id, { readOnly: true, intentKey: 'intent-r2', reviewId: 'rev-1b', digest: agg.digest, reviewer: 'r', outcome: 'approved', findings: [] , receipt: rReceipt('intent-r2', agg.digest, 'rev-1b', 'r', 'approved', [])});
     acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'k1b' });
     // Fault after first file write: rollback restores verified preimage.
     let writes = 0;
@@ -194,9 +188,10 @@ describe('M1-5.4 guarded apply with external edit and mid-apply fault', () => {
     const db = freshDb();
     registerCandidate(db, candidate());
     const integ = integrateCandidates(db, { sessionId: 's1', teamId: 7, base, current: { ...base }, parentRevision: 'p1' });
+    for (const pr of [1, 2, 3, 4, 5]) approveTeamPlan(db, { teamId: 7, planRevision: pr, approvedBy: 'user-1' });
     const agg = freezeAggregate(db, { sessionId: 's1', checkpointRevision: integ.revision, base });
-    recordVerification(db, agg.id, { digest: agg.digest, checks: [{ kind: 'combined', status: 'passed' }], verifiedBy: 'worker-1', intentKey: 'intent-v', executionId: 'exec-1' });
-    recordReview(db, agg.id, { readOnly: true, intentKey: 'intent-r', reviewId: 'rev-1', digest: agg.digest, reviewer: 'r', outcome: 'approved', findings: [] });
+    recordVerification(db, agg.id, { digest: agg.digest, checks: [{ kind: 'combined', status: 'passed' }], verifiedBy: 'worker-1', intentKey: 'intent-v', executionId: 'exec-1' , receipt: vReceipt('intent-v', agg.digest, 'exec-1', 'worker-1', [{ kind: 'combined', status: 'passed' }])});
+    recordReview(db, agg.id, { readOnly: true, intentKey: 'intent-r', reviewId: 'rev-1', digest: agg.digest, reviewer: 'r', outcome: 'approved', findings: [] , receipt: rReceipt('intent-r', agg.digest, 'rev-1', 'r', 'approved', [])});
     acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'k1' });
     const fs = memFs({ ...base });
     applyAggregate(db, agg.id, { fs, idempotencyKey: 'k2' , expectedRevision: agg.revision, workspaceRoot: 'C:\\proj', acquireHold: () => () => {} });

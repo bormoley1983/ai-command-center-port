@@ -4,16 +4,19 @@ import { runMigrations } from '../../../src/server/db/migrations.js';
 import { allMigrations } from '../../../src/server/db/migrations-baseline.js';
 import { registerCandidate, integrateCandidates, freezeAggregate, recordVerification, recordReview, acceptAggregate, applyAggregate, reconcileInterruptedApplies, recoverAtStartup, acquireOwnershipLease, releaseOwnershipLease, approveTeamPlan, revokeTeamPlan, hash } from '../../../src/server/integration/index.js';
 
+const vReceipt = (_intentKey: string, digest: string, executionId: string, verifiedBy: string | undefined, checks: any[]) => ({ dispatchId: 'disp-1', payloadHash: hash({ executionId, verifiedBy: verifiedBy ?? null, checks, digest }) });
+const rReceipt = (_intentKey: string, digest: string, reviewId: string, reviewer: string, outcome: string, findings: string[]) => ({ dispatchId: 'disp-1', payloadHash: hash({ reviewId, reviewer, outcome, findings, digest }) });
 const base: Record<string, string> = { 'a.txt': 'alpha\nbeta\ngamma\n', 'b.txt': 'one\ntwo\n' };
 function freshDb(): any { const db: any = openDatabase({ path: ':memory:' }); runMigrations(db, allMigrations); return db; }
 function frozenAgg(db: any) {
   registerCandidate(db, { id: 'cand-a', teamId: 7, childId: 'child-a', planRevision: 1, baseCheckpoint: 'p', files: { 'a.txt': 'ALPHA\nbeta\ngamma\n' }, checks: [] });
   const integ = integrateCandidates(db, { sessionId: 's', teamId: 7, base, current: { ...base }, parentRevision: 'p' });
+  for (const pr of [1, 2, 3, 4, 5]) approveTeamPlan(db, { teamId: 7, planRevision: pr, approvedBy: 'user-1' });
   return freezeAggregate(db, { sessionId: 's', checkpointRevision: integ.revision, base });
 }
 function evidence(db: any, agg: any, suffix = '') {
-  recordVerification(db, agg.id, { digest: agg.digest, intentKey: `iv${suffix}`, verifiedBy: 'worker-1', executionId: `exec-1${suffix}`, checks: [{ kind: 'combined', status: 'passed' }] });
-  recordReview(db, agg.id, { digest: agg.digest, intentKey: `ir${suffix}`, reviewer: 'rev-1', outcome: 'approved', findings: [], readOnly: true, reviewId: `rev-1${suffix}` });
+  recordVerification(db, agg.id, { digest: agg.digest, intentKey: `iv${suffix}`, verifiedBy: 'worker-1', executionId: `exec-1${suffix}`, checks: [{ kind: 'combined', status: 'passed' }], receipt: vReceipt(`iv${suffix}`, agg.digest, `exec-1${suffix}`, 'worker-1', [{ kind: 'combined', status: 'passed' }]) });
+  recordReview(db, agg.id, { digest: agg.digest, intentKey: `ir${suffix}`, reviewer: 'rev-1', outcome: 'approved', findings: [], readOnly: true, reviewId: `rev-1${suffix}`, receipt: rReceipt(`ir${suffix}`, agg.digest, `rev-1${suffix}`, 'rev-1', 'approved', []) });
 }
 
 describe('attempt-14: ownership lease (finding 1)', () => {
@@ -60,8 +63,8 @@ describe('attempt-14: reclaiming stays visible (finding 3)', () => {
 describe('attempt-14: override hash enforced on replay (finding 7)', () => {
   it('reusing an acceptance key with an override without the override throws', () => {
     const db = freshDb(); const agg = frozenAgg(db);
-    recordVerification(db, agg.id, { digest: agg.digest, intentKey: 'iv7', verifiedBy: 'worker-1', executionId: 'exec-7', checks: [{ kind: 'combined', status: 'failed' }] });
-    recordReview(db, agg.id, { digest: agg.digest, intentKey: 'ir7', reviewer: 'rev-1', outcome: 'approved', findings: [], readOnly: true, reviewId: 'rev-1' });
+    recordVerification(db, agg.id, { digest: agg.digest, intentKey: 'iv7', verifiedBy: 'worker-1', executionId: 'exec-7', checks: [{ kind: 'combined', status: 'failed' }] , receipt: vReceipt('iv7', agg.digest, 'exec-7', 'worker-1', [{ kind: 'combined', status: 'failed' }])});
+    recordReview(db, agg.id, { digest: agg.digest, intentKey: 'ir7', reviewer: 'rev-1', outcome: 'approved', findings: [], readOnly: true, reviewId: 'rev-1' , receipt: rReceipt('ir7', agg.digest, 'rev-1', 'rev-1', 'approved', [])});
     const failedHash = hash({ kind: 'combined', status: 'failed', detail: null, execution_id: 'exec-7' }).slice(0, 16);
     const accepted = acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc-ov7', override: { by: 'user-1', reason: 'r', acknowledged: [`combined:failed:${failedHash}`] } });
     expect(accepted.status).toBe('accepted');
@@ -100,19 +103,25 @@ describe('attempt-14: durable evidence receipts (finding 6)', () => {
     db.close();
   });
 
-  it('once receipts exist, acceptance requires receipts for the current epoch', () => {
+  it('acceptance requires durable receipts for the current epoch', () => {
     const db = freshDb(); const agg = frozenAgg(db);
-    recordVerification(db, agg.id, { digest: agg.digest, intentKey: 'iv-rcpt', verifiedBy: 'worker-1', executionId: 'exec-rcpt', checks: [{ kind: 'combined', status: 'passed' }], receipt: { payloadHash: hash({ executionId: 'exec-rcpt', verifiedBy: 'worker-1', checks: [{ kind: 'combined', status: 'passed' }], digest: agg.digest }) } });
-    recordReview(db, agg.id, { digest: agg.digest, intentKey: 'ir-rcpt', reviewer: 'rev-1', outcome: 'approved', findings: [], readOnly: true, reviewId: 'rev-1' });
-    expect(() => acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc-rcpt' })).toThrow(/durable receipt/);
+    recordVerification(db, agg.id, { digest: agg.digest, intentKey: 'iv-rcpt', verifiedBy: 'worker-1', executionId: 'exec-rcpt', checks: [{ kind: 'combined', status: 'passed' }], receipt: vReceipt('iv-rcpt', agg.digest, 'exec-rcpt', 'worker-1', [{ kind: 'combined', status: 'passed' }]) });
+    recordReview(db, agg.id, { digest: agg.digest, intentKey: 'ir-rcpt', reviewer: 'rev-1', outcome: 'approved', findings: [], readOnly: true, reviewId: 'rev-1' , receipt: rReceipt('ir-rcpt', agg.digest, 'rev-1', 'rev-1', 'approved', [])});
+    expect(acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc-rcpt' }).status).toBe('accepted');
     db.close();
+    const db2 = freshDb(); const agg2 = frozenAgg(db2);
+    recordVerification(db2, agg2.id, { digest: agg2.digest, intentKey: 'iv-rcpt2', verifiedBy: 'worker-1', executionId: 'exec-rcpt2', checks: [{ kind: 'combined', status: 'passed' }], receipt: vReceipt('iv-rcpt2', agg2.digest, 'exec-rcpt2', 'worker-1', [{ kind: 'combined', status: 'passed' }]) });
+    recordReview(db2, agg2.id, { digest: agg2.digest, intentKey: 'ir-rcpt2', reviewer: 'rev-1', outcome: 'approved', findings: [], readOnly: true, reviewId: 'rev-1' , receipt: rReceipt('ir-rcpt2', agg2.digest, 'rev-1', 'rev-1', 'approved', [])});
+    db2.statement('DELETE FROM integration_evidence_receipts WHERE aggregate_id = ?').run(agg2.id);
+    expect(() => acceptAggregate(db2, agg2.id, { expectedRevision: agg2.revision, expectedDigest: agg2.digest, idempotencyKey: 'acc-rcpt2' })).toThrow(/durable receipt/);
+    db2.close();
   });
 });
 
 describe('attempt-14: review receipts and stale leases', () => {
   it('a bad review receipt hash throws and a good one persists', () => {
     const db = freshDb(); const agg = frozenAgg(db); evidence(db, agg, '-pre');
-    expect(() => recordReview(db, agg.id, { digest: agg.digest, intentKey: 'ir-bad', reviewer: 'rev-2', outcome: 'approved', findings: [], readOnly: true, reviewId: 'rev-2', receipt: { payloadHash: 'wrong' } })).toThrow(/payload hash/);
+    expect(() => recordReview(db, agg.id, { digest: agg.digest, intentKey: 'ir-bad', reviewer: 'rev-2', outcome: 'approved', findings: [], readOnly: true, reviewId: 'rev-2', receipt: { dispatchId: 'disp-1', payloadHash: 'wrong' } })).toThrow(/payload hash/);
     const good = hash({ reviewId: 'rev-2', reviewer: 'rev-2', outcome: 'approved', findings: [], digest: agg.digest });
     recordReview(db, agg.id, { digest: agg.digest, intentKey: 'ir-good', reviewer: 'rev-2', outcome: 'approved', findings: [], readOnly: true, reviewId: 'rev-2', receipt: { dispatchId: 'd-9', payloadHash: good } });
     expect(db.statement("SELECT review_id FROM integration_evidence_receipts WHERE namespace = 'review' AND key = 'ir-good'").get()?.review_id).toBe('rev-2');

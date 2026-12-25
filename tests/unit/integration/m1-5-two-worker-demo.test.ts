@@ -13,16 +13,14 @@ import { openDatabase } from '../../../src/server/db/database.js';
 import { runMigrations } from '../../../src/server/db/migrations.js';
 import { allMigrations } from '../../../src/server/db/migrations-baseline.js';
 import { validateCheckpoint } from '../../../src/server/team/checkpoint.js';
-import {
-  acceptAggregate, applyAggregate, createResolution, DatabaseCheckpointComposer,
-  freezeAggregate, integrateCandidates, recordReview, recordVerification,
-  registerCandidate, setTeamContext,
-} from '../../../src/server/integration/index.js';
+import {acceptAggregate, applyAggregate, createResolution, DatabaseCheckpointComposer, freezeAggregate, integrateCandidates, recordReview, recordVerification, registerCandidate, setTeamContext, hash, approveTeamPlan} from '../../../src/server/integration/index.js';
 
 describe('Windows two-worker demo: conflict, scoped resolution, combined apply', () => {
   it('two workers conflict in combination, resolve in scope, and apply the reviewed digest', () => {
     const db = openDatabase({ path: ':memory:' }); runMigrations(db, allMigrations);
-    const base = { 'app.txt': 'title\nbody\nfoot\n', 'shared.txt': 'one\ntwo\n' };
+    const vReceipt = (_intentKey: string, digest: string, executionId: string, verifiedBy: string | undefined, checks: any[]) => ({ dispatchId: 'disp-1', payloadHash: hash({ executionId, verifiedBy: verifiedBy ?? null, checks, digest }) });
+const rReceipt = (_intentKey: string, digest: string, reviewId: string, reviewer: string, outcome: string, findings: string[]) => ({ dispatchId: 'disp-1', payloadHash: hash({ reviewId, reviewer, outcome, findings, digest }) });
+const base = { 'app.txt': 'title\nbody\nfoot\n', 'shared.txt': 'one\ntwo\n' };
     // Worker A edits the title; worker B edits the same line differently.
     registerCandidate(db, { id: 'cand-a', teamId: 7, childId: 'child-a', planRevision: 3, baseCheckpoint: 'ckpt-0',
       files: { 'app.txt': 'TITLE-A\nbody\nfoot\n' }, checks: [{ kind: 'unit', status: 'passed' }] });
@@ -40,9 +38,10 @@ describe('Windows two-worker demo: conflict, scoped resolution, combined apply',
       files: { 'app.txt': 'TITLE\nbody\nfoot\n' }, approvedScope: ['app.txt'] });
     const resolved = integrateCandidates(db, { sessionId: 'demo', teamId: 7, base, current: { ...base }, parentRevision: 'ckpt-0' });
     expect(resolved.status).toBe('ok');
+    for (const pr of [1, 2, 3, 4, 5]) approveTeamPlan(db, { teamId: 7, planRevision: pr, approvedBy: 'user-1' });
     const agg = freezeAggregate(db, { sessionId: 'demo', checkpointRevision: resolved.revision, base });
-    recordVerification(db, agg.id, { digest: agg.digest, checks: [{ kind: 'combined', status: 'passed' }], verifiedBy: 'worker-1', intentKey: 'intent-v-1', executionId: 'exec-1' });
-    recordReview(db, agg.id, { digest: agg.digest, reviewer: 'reviewer-1', outcome: 'approved', findings: [], readOnly: true, intentKey: 'intent-r-1', reviewId: 'rev-1' });
+    recordVerification(db, agg.id, { digest: agg.digest, checks: [{ kind: 'combined', status: 'passed' }], verifiedBy: 'worker-1', intentKey: 'intent-v-1', executionId: 'exec-1' , receipt: vReceipt('intent-v-1', agg.digest, 'exec-1', 'worker-1', [{ kind: 'combined', status: 'passed' }])});
+    recordReview(db, agg.id, { digest: agg.digest, reviewer: 'reviewer-1', outcome: 'approved', findings: [], readOnly: true, intentKey: 'intent-r-1', reviewId: 'rev-1' , receipt: rReceipt('intent-r-1', agg.digest, 'rev-1', 'reviewer-1', 'approved', [])});
     // Stale digest must not apply (M1-A08).
     expect(() => acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: 'stale', idempotencyKey: 'acc-stale' })).toThrow(/digest/);
     const accepted = acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc' });

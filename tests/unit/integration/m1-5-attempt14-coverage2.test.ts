@@ -2,18 +2,21 @@ import { describe, it, expect } from 'vitest';
 import { openDatabase } from '../../../src/server/db/database.js';
 import { runMigrations } from '../../../src/server/db/migrations.js';
 import { allMigrations } from '../../../src/server/db/migrations-baseline.js';
-import { registerCandidate, integrateCandidates, freezeAggregate, recordVerification, recordReview, acceptAggregate, applyAggregate, reconcileInterruptedApplies, hash } from '../../../src/server/integration/index.js';
+import {registerCandidate, integrateCandidates, freezeAggregate, recordVerification, recordReview, acceptAggregate, applyAggregate, reconcileInterruptedApplies, hash, approveTeamPlan} from '../../../src/server/integration/index.js';
 
+const vReceipt = (_intentKey: string, digest: string, executionId: string, verifiedBy: string | undefined, checks: any[]) => ({ dispatchId: 'disp-1', payloadHash: hash({ executionId, verifiedBy: verifiedBy ?? null, checks, digest }) });
+const rReceipt = (_intentKey: string, digest: string, reviewId: string, reviewer: string, outcome: string, findings: string[]) => ({ dispatchId: 'disp-1', payloadHash: hash({ reviewId, reviewer, outcome, findings, digest }) });
 const base: Record<string, string> = { 'a.txt': 'alpha\nbeta\ngamma\n', 'b.txt': 'one\ntwo\n' };
 function freshDb(): any { const db: any = openDatabase({ path: ':memory:' }); runMigrations(db, allMigrations); return db; }
 function frozenAgg(db: any, suffix = '') {
   registerCandidate(db, { id: `cand-a${suffix}`, teamId: 7, childId: `child-a${suffix}`, planRevision: 1, baseCheckpoint: 'p', files: { 'a.txt': 'ALPHA\nbeta\ngamma\n' }, checks: [] });
   const integ = integrateCandidates(db, { sessionId: 's', teamId: 7, base, current: { ...base }, parentRevision: 'p' });
+  for (const pr of [1, 2, 3, 4, 5]) approveTeamPlan(db, { teamId: 7, planRevision: pr, approvedBy: 'user-1' });
   return freezeAggregate(db, { sessionId: 's', checkpointRevision: integ.revision, base });
 }
 function evidence(db: any, agg: any, suffix = '') {
-  recordVerification(db, agg.id, { digest: agg.digest, intentKey: `cv${suffix}`, verifiedBy: 'w', executionId: `e${suffix}`, checks: [{ kind: 'combined', status: 'passed' }] });
-  recordReview(db, agg.id, { digest: agg.digest, intentKey: `cr${suffix}`, reviewer: 'r', outcome: 'approved', findings: [], readOnly: true, reviewId: `r${suffix}` });
+  recordVerification(db, agg.id, { digest: agg.digest, intentKey: `cv${suffix}`, verifiedBy: 'w', executionId: `e${suffix}`, checks: [{ kind: 'combined', status: 'passed' }], receipt: vReceipt(`cv${suffix}`, agg.digest, `e${suffix}`, 'w', [{ kind: 'combined', status: 'passed' }]) });
+  recordReview(db, agg.id, { digest: agg.digest, intentKey: `cr${suffix}`, reviewer: 'r', outcome: 'approved', findings: [], readOnly: true, reviewId: `r${suffix}`, receipt: rReceipt(`cr${suffix}`, agg.digest, `r${suffix}`, 'r', 'approved', []) });
 }
 
 describe('attempt-14: intentLookup mismatch branches', () => {
@@ -29,8 +32,8 @@ describe('attempt-14: intentLookup mismatch branches', () => {
 describe('attempt-14: override evidence branches', () => {
   it('override with no current-epoch evidence throws', () => {
     const db = freshDb(); const agg = frozenAgg(db);
-    recordVerification(db, agg.id, { digest: agg.digest, intentKey: 'oe1', checks: [{ kind: 'combined', status: 'failed' }], verifiedBy: 'w', executionId: 'e' });
-    recordReview(db, agg.id, { digest: agg.digest, intentKey: 'oe2', reviewer: 'r', outcome: 'approved', findings: [], readOnly: true, reviewId: 'r1' });
+    recordVerification(db, agg.id, { digest: agg.digest, intentKey: 'oe1', checks: [{ kind: 'combined', status: 'failed' }], verifiedBy: 'w', executionId: 'e' , receipt: vReceipt('oe1', agg.digest, 'e', 'w', [{ kind: 'combined', status: 'failed' }])});
+    recordReview(db, agg.id, { digest: agg.digest, intentKey: 'oe2', reviewer: 'r', outcome: 'approved', findings: [], readOnly: true, reviewId: 'r1' , receipt: rReceipt('oe2', agg.digest, 'r1', 'r', 'approved', [])});
     db.statement("DELETE FROM integration_checks WHERE aggregate_id = ?").run(agg.id);
     db.statement("DELETE FROM integration_reviews WHERE aggregate_id = ?").run(agg.id);
     expect(() => acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'oe-acc', override: { by: 'user-1', reason: 'r', acknowledged: ['x'] } })).toThrow(/no current-epoch evidence/);
@@ -40,8 +43,8 @@ describe('attempt-14: override evidence branches', () => {
   it('an override accepted then applied refuses when checks were deleted', () => {
     const db = freshDb(); const agg = frozenAgg(db);
     const badHash = hash({ kind: 'combined', status: 'failed', detail: null, execution_id: 'e' }).slice(0, 16);
-    recordVerification(db, agg.id, { digest: agg.digest, intentKey: 'oe3', checks: [{ kind: 'combined', status: 'failed' }], verifiedBy: 'w', executionId: 'e' });
-    recordReview(db, agg.id, { digest: agg.digest, intentKey: 'oe4', reviewer: 'r', outcome: 'approved', findings: [], readOnly: true, reviewId: 'r1' });
+    recordVerification(db, agg.id, { digest: agg.digest, intentKey: 'oe3', checks: [{ kind: 'combined', status: 'failed' }], verifiedBy: 'w', executionId: 'e' , receipt: vReceipt('oe3', agg.digest, 'e', 'w', [{ kind: 'combined', status: 'failed' }])});
+    recordReview(db, agg.id, { digest: agg.digest, intentKey: 'oe4', reviewer: 'r', outcome: 'approved', findings: [], readOnly: true, reviewId: 'r1' , receipt: rReceipt('oe4', agg.digest, 'r1', 'r', 'approved', [])});
     acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'oe-acc2', override: { by: 'user-1', reason: 'r', acknowledged: [`combined:failed:${badHash}`] } });
     db.statement("DELETE FROM integration_checks WHERE aggregate_id = ?").run(agg.id);
     const fs: any = { read: (p: string) => base[p] ?? null, write: () => {}, remove: () => {}, canonicalRoot: () => 'C:\\proj' };

@@ -2,18 +2,21 @@ import { describe, it, expect } from 'vitest';
 import { openDatabase } from '../../../src/server/db/database.js';
 import { runMigrations } from '../../../src/server/db/migrations.js';
 import { allMigrations } from '../../../src/server/db/migrations-baseline.js';
-import { registerCandidate, integrateCandidates, freezeAggregate, recordVerification, recordReview, acceptAggregate, applyAggregate, reconcileInterruptedApplies } from '../../../src/server/integration/index.js';
+import {registerCandidate, integrateCandidates, freezeAggregate, recordVerification, recordReview, acceptAggregate, applyAggregate, reconcileInterruptedApplies, hash, approveTeamPlan} from '../../../src/server/integration/index.js';
 
+const vReceipt = (_intentKey: string, digest: string, executionId: string, verifiedBy: string | undefined, checks: any[]) => ({ dispatchId: 'disp-1', payloadHash: hash({ executionId, verifiedBy: verifiedBy ?? null, checks, digest }) });
+const rReceipt = (_intentKey: string, digest: string, reviewId: string, reviewer: string, outcome: string, findings: string[]) => ({ dispatchId: 'disp-1', payloadHash: hash({ reviewId, reviewer, outcome, findings, digest }) });
 const base: Record<string, string> = { 'a.txt': 'alpha\nbeta\ngamma\n', 'b.txt': 'one\ntwo\n' };
 function freshDb(): any { const db: any = openDatabase({ path: ':memory:' }); runMigrations(db, allMigrations); return db; }
 function frozenAgg(db: any) {
   registerCandidate(db, { id: 'cand-a', teamId: 7, childId: 'child-a', planRevision: 1, baseCheckpoint: 'p', files: { 'a.txt': 'ALPHA\nbeta\ngamma\n' }, checks: [] });
   const integ = integrateCandidates(db, { sessionId: 's', teamId: 7, base, current: { ...base }, parentRevision: 'p' });
+  for (const pr of [1, 2, 3, 4, 5]) approveTeamPlan(db, { teamId: 7, planRevision: pr, approvedBy: 'user-1' });
   return freezeAggregate(db, { sessionId: 's', checkpointRevision: integ.revision, base });
 }
 function evidence(db: any, agg: any, suffix = '') {
-  recordVerification(db, agg.id, { digest: agg.digest, intentKey: `iv${suffix}`, verifiedBy: 'worker-1', executionId: `exec-1${suffix}`, checks: [{ kind: 'combined', status: 'passed' }] });
-  recordReview(db, agg.id, { digest: agg.digest, intentKey: `ir${suffix}`, reviewer: 'rev-1', outcome: 'approved', findings: [], readOnly: true, reviewId: `rev-1${suffix}` });
+  recordVerification(db, agg.id, { digest: agg.digest, intentKey: `iv${suffix}`, verifiedBy: 'worker-1', executionId: `exec-1${suffix}`, checks: [{ kind: 'combined', status: 'passed' }], receipt: vReceipt(`iv${suffix}`, agg.digest, `exec-1${suffix}`, 'worker-1', [{ kind: 'combined', status: 'passed' }]) });
+  recordReview(db, agg.id, { digest: agg.digest, intentKey: `ir${suffix}`, reviewer: 'rev-1', outcome: 'approved', findings: [], readOnly: true, reviewId: `rev-1${suffix}`, receipt: rReceipt(`ir${suffix}`, agg.digest, `rev-1${suffix}`, 'rev-1', 'approved', []) });
 }
 
 describe('attempt-13: recovery state machine', () => {

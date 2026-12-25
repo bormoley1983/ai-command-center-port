@@ -2,24 +2,27 @@ import { describe, it, expect } from 'vitest';
 import { openDatabase } from '../../../src/server/db/database.js';
 import { runMigrations } from '../../../src/server/db/migrations.js';
 import { allMigrations } from '../../../src/server/db/migrations-baseline.js';
-import { registerCandidate, integrateCandidates, freezeAggregate, recordVerification, recordReview, acceptAggregate, approveTeamPlan, revokeTeamPlan, reconcileInterruptedApplies, applyAggregate } from '../../../src/server/integration/index.js';
+import {registerCandidate, integrateCandidates, freezeAggregate, recordVerification, recordReview, acceptAggregate, approveTeamPlan, revokeTeamPlan, reconcileInterruptedApplies, applyAggregate, hash} from '../../../src/server/integration/index.js';
 
+const vReceipt = (_intentKey: string, digest: string, executionId: string, verifiedBy: string | undefined, checks: any[]) => ({ dispatchId: 'disp-1', payloadHash: hash({ executionId, verifiedBy: verifiedBy ?? null, checks, digest }) });
+const rReceipt = (_intentKey: string, digest: string, reviewId: string, reviewer: string, outcome: string, findings: string[]) => ({ dispatchId: 'disp-1', payloadHash: hash({ reviewId, reviewer, outcome, findings, digest }) });
 const base: Record<string, string> = { 'a.txt': 'alpha\nbeta\ngamma\n', 'b.txt': 'one\ntwo\n' };
 function freshDb(): any { const db: any = openDatabase({ path: ':memory:' }); runMigrations(db, allMigrations); return db; }
 function frozenAgg(db: any) {
   registerCandidate(db, { id: 'cand-a', teamId: 7, childId: 'child-a', planRevision: 1, baseCheckpoint: 'p', files: { 'a.txt': 'ALPHA\nbeta\ngamma\n' }, checks: [] });
   const integ = integrateCandidates(db, { sessionId: 's', teamId: 7, base, current: { ...base }, parentRevision: 'p' });
+  for (const pr of [1, 2, 3, 4, 5]) approveTeamPlan(db, { teamId: 7, planRevision: pr, approvedBy: 'user-1' });
   return freezeAggregate(db, { sessionId: 's', checkpointRevision: integ.revision, base });
 }
 function evidence(db: any, agg: any, suffix = '') {
-  recordVerification(db, agg.id, { digest: agg.digest, intentKey: `iv${suffix}`, verifiedBy: 'worker-1', executionId: `exec-1${suffix}`, checks: [{ kind: 'combined', status: 'passed' }] });
-  recordReview(db, agg.id, { digest: agg.digest, intentKey: `ir${suffix}`, reviewer: 'rev-1', outcome: 'approved', findings: [], readOnly: true, reviewId: `rev-1${suffix}` });
+  recordVerification(db, agg.id, { digest: agg.digest, intentKey: `iv${suffix}`, verifiedBy: 'worker-1', executionId: `exec-1${suffix}`, checks: [{ kind: 'combined', status: 'passed' }], receipt: vReceipt(`iv${suffix}`, agg.digest, `exec-1${suffix}`, 'worker-1', [{ kind: 'combined', status: 'passed' }]) });
+  recordReview(db, agg.id, { digest: agg.digest, intentKey: `ir${suffix}`, reviewer: 'rev-1', outcome: 'approved', findings: [], readOnly: true, reviewId: `rev-1${suffix}`, receipt: rReceipt(`ir${suffix}`, agg.digest, `rev-1${suffix}`, 'rev-1', 'approved', []) });
 }
 
 describe('attempt-12: plan approvals', () => {
   it('a revoked plan approval blocks acceptance', () => {
     const db = freshDb(); const agg = frozenAgg(db);
-    approveTeamPlan(db, { teamId: 7, planRevision: 1, approvedBy: 'user-1' }); revokeTeamPlan(db, { teamId: 7, planRevision: 1 });
+    for (const pr of [1, 2, 3, 4, 5]) approveTeamPlan(db, { teamId: 7, planRevision: pr, approvedBy: 'user-1' }); revokeTeamPlan(db, { teamId: 7, planRevision: 1 });
     evidence(db, agg);
     expect(() => acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc-plan' })).toThrow(/revoked/);
     db.close();
@@ -27,7 +30,7 @@ describe('attempt-12: plan approvals', () => {
 
   it('an active plan approval allows acceptance', () => {
     const db = freshDb(); const agg = frozenAgg(db);
-    approveTeamPlan(db, { teamId: 7, planRevision: 1, approvedBy: 'user-1' }); evidence(db, agg);
+    for (const pr of [1, 2, 3, 4, 5]) approveTeamPlan(db, { teamId: 7, planRevision: pr, approvedBy: 'user-1' }); evidence(db, agg);
     expect(acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc-plan-ok' }).status).toBe('accepted');
     db.close();
   });
@@ -79,7 +82,7 @@ describe('attempt-12: approval guard branches', () => {
 
   it('acceptance needs intent-backed review evidence too', () => {
     const db = freshDb(); const agg = frozenAgg(db);
-    recordVerification(db, agg.id, { digest: agg.digest, intentKey: 'iv-only', verifiedBy: 'worker-1', executionId: 'exec-1', checks: [{ kind: 'combined', status: 'passed' }] });
+    recordVerification(db, agg.id, { digest: agg.digest, intentKey: 'iv-only', verifiedBy: 'worker-1', executionId: 'exec-1', checks: [{ kind: 'combined', status: 'passed' }] , receipt: vReceipt('iv-only', agg.digest, 'exec-1', 'worker-1', [{ kind: 'combined', status: 'passed' }])});
     expect(() => acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc-no-review-intent' })).toThrow(/intent-backed review/);
     db.close();
   });
@@ -98,6 +101,7 @@ describe('attempt-12: merge branch coverage', () => {
   it('freeze accepts an fs for interrupted-apply reconciliation', () => {
     const db = freshDb(); const agg = frozenAgg(db);
     const fs: any = { read: () => null, canonicalRoot: () => 'C:\\proj' };
+    for (const pr of [1, 2, 3, 4, 5]) approveTeamPlan(db, { teamId: 7, planRevision: pr, approvedBy: 'user-1' });
     expect(() => freezeAggregate(db, { sessionId: 's', checkpointRevision: agg.checkpointRevision, base, fs })).not.toThrow();
     db.close();
   });
@@ -106,8 +110,8 @@ describe('attempt-12: merge branch coverage', () => {
 describe('attempt-12: remaining guard branches', () => {
   it('rejects operations on unknown aggregates', () => {
     const db = freshDb();
-    expect(() => recordVerification(db, 'missing', { digest: 'x', intentKey: 'iv-missing', verifiedBy: 'w', executionId: 'e', checks: [{ kind: 'combined', status: 'passed' }] })).toThrow(/not found/);
-    expect(() => recordReview(db, 'missing', { digest: 'x', intentKey: 'ir-missing', reviewer: 'r', outcome: 'approved', findings: [], readOnly: true, reviewId: 'r1' })).toThrow(/not found/);
+    expect(() => recordVerification(db, 'missing', { digest: 'x', intentKey: 'iv-missing', verifiedBy: 'w', executionId: 'e', checks: [{ kind: 'combined', status: 'passed' }] , receipt: vReceipt('iv-missing', 'x', 'e', 'w', [{ kind: 'combined', status: 'passed' }])})).toThrow(/not found/);
+    expect(() => recordReview(db, 'missing', { digest: 'x', intentKey: 'ir-missing', reviewer: 'r', outcome: 'approved', findings: [], readOnly: true, reviewId: 'r1' , receipt: rReceipt('ir-missing', 'x', 'r1', 'r', 'approved', [])})).toThrow(/not found/);
     db.close();
   });
 });
@@ -135,6 +139,7 @@ describe('attempt-12: apply rollback restores a landed write', () => {
     const db = freshDb();
     registerCandidate(db, { id: 'cand-2', teamId: 7, childId: 'child-2', planRevision: 1, baseCheckpoint: 'p', files: { 'a.txt': 'ALPHA\nbeta\ngamma\n', 'b.txt': 'ONE\ntwo\n' }, checks: [] });
     const integ = integrateCandidates(db, { sessionId: 's', teamId: 7, base, current: { ...base }, parentRevision: 'p' });
+    for (const pr of [1, 2, 3, 4, 5]) approveTeamPlan(db, { teamId: 7, planRevision: pr, approvedBy: 'user-1' });
     const agg2 = freezeAggregate(db, { sessionId: 's', checkpointRevision: integ.revision, base });
     evidence(db, agg2);
     acceptAggregate(db, agg2.id, { expectedRevision: agg2.revision, expectedDigest: agg2.digest, idempotencyKey: 'acc-rollback-2' });
@@ -158,6 +163,7 @@ describe('attempt-12: apply rollback with a newly added file', () => {
     const db = freshDb();
     registerCandidate(db, { id: 'cand-3', teamId: 7, childId: 'child-3', planRevision: 1, baseCheckpoint: 'p', files: { 'a.txt': 'ALPHA\nbeta\ngamma\n', 'new.txt': 'brand new\n' }, checks: [] });
     const integ = integrateCandidates(db, { sessionId: 's', teamId: 7, base, current: { ...base }, parentRevision: 'p' });
+    for (const pr of [1, 2, 3, 4, 5]) approveTeamPlan(db, { teamId: 7, planRevision: pr, approvedBy: 'user-1' });
     const agg3 = freezeAggregate(db, { sessionId: 's', checkpointRevision: integ.revision, base });
     evidence(db, agg3);
     acceptAggregate(db, agg3.id, { expectedRevision: agg3.revision, expectedDigest: agg3.digest, idempotencyKey: 'acc-rollback-3' });

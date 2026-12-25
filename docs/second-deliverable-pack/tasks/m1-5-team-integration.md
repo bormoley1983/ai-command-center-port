@@ -466,3 +466,17 @@ suites PASS (database-init, team, f6-6, retention-inventory); `store.ts`
 
 Developer evidence (attempt 13): 131 integration tests PASS (incl. 3
 new epoch-pinning tests); related suites PASS; server tsc clean.
+
+## Attempt-15 remediation (attempt-15)
+
+Addresses review 3ab94595 (7 findings) at HEAD 8157cbf:
+
+1. **Lease heartbeat renewal** — `renewOwnershipLease` (fenced: owner-only, unreleased leases) + 20s unref'd interval in `createServer` for the owned database. Tests: owner refresh, non-owner and released refusal, identity required.
+2. **Receipts required** — `recordVerification`/`recordReview` now require a durable dispatch receipt (`dispatchId` + payload hash); acceptance demands receipts for every current-epoch evidence row unconditionally. Test fixtures migrated to computed `vReceipt`/`rReceipt` helpers.
+3. **No freeze-manufactured approval** — `freezeAggregate` requires an independently created, active plan approval and throws otherwise; no approval row is inserted at freeze time.
+4. **Claim exclusivity** — recovery claims are fenced by a per-claim `claim_token` (v62 migration); a fresh reclaiming claim blocks a second reconciler until its heartbeat is stale (>60s).
+5. **ENOENT distinction** — reconciler maps `ENOENT` reads to known absence (null) and other error codes to uncertain.
+6. **F6 routing** — open. `IntegrationFs` still resolves roots from caller-supplied paths; project-id-to-root binding is enforced only where `projectId` is supplied. Needs the F6 project registry wiring.
+7. **Live Windows two-worker demonstration** — open. The demonstration remains scripted (`m1-5-two-worker-demo.test.ts`); a live two-process Windows run has not been recorded.
+
+Integration tests: 202 passing; `src/server/integration/store.ts` 97.77% lines / 92.46% branches. `tsc --noEmit` (excluding pre-existing `tests/ui` errors): 12 errors, down from 18 at the attempt-14 baseline.

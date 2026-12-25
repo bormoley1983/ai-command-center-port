@@ -13,7 +13,7 @@ import { openDatabase, type AppDatabase } from './db/database.js';
 import { runMigrations } from './db/migrations.js';
 import { allMigrations } from './db/migrations-baseline.js';
 import { authRoutes } from './routes/auth.js';
-import { recoverAtStartup, acquireOwnershipLease, releaseOwnershipLease, type IntegrationFs } from './integration/store.js';
+import { recoverAtStartup, acquireOwnershipLease, releaseOwnershipLease, renewOwnershipLease, type IntegrationFs } from './integration/store.js';
 import { boardRoutes } from './routes/board.js';
 import { providerRoutes } from './routes/provider.js';
 import { collectDefaultCliProbeEvidence } from './provider/cli/probe-evidence.js';
@@ -206,6 +206,13 @@ export async function createServer(options: CreateServerOptions = {}): Promise<F
     // Recovery is per registered project root; a null/legacy root
     // fails closed as uncertain instead of guessing the cwd.
     recoverProjectsAtStartup(ownedDb, leaseOwnerId);
+    // Keep the ownership lease fresh so a long-running server is not
+    // treated as abandoned by a second process after the 60s staleness
+    // window. Fenced: only the recorded owner can renew.
+    const owned = ownedDb;
+    const leaseTimer = setInterval(() => { try { renewOwnershipLease(owned, leaseOwnerId); } catch { /* db closing */ } }, 20_000);
+    leaseTimer.unref();
+    server.addHook('onClose', () => clearInterval(leaseTimer));
     authDb = ownedDb;
   } else {
     authDb = options.db;
