@@ -2907,7 +2907,9 @@ describe('attempt-11 default tree snapshot fails closed', () => {
     const invocation = await driveToRunning(adapter, transport, startRequest());
     const cancelling = adapter.cancel(invocation);
     transport.deliverExit(0);
-    await expect(cancelling).rejects.toThrow(/process tree snapshot unavailable/);
+    // Windows surfaces the PowerShell snapshot failure; other platforms
+    // surface the generic stop-not-confirmed failure. Both stay uncertain.
+    await expect(cancelling).rejects.toThrow(/process tree/);
     expect(adapter.get('inv-codex-1').status).toBe('uncertain');
   });
 });
