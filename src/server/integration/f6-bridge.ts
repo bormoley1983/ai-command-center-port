@@ -128,18 +128,42 @@ export function reconcileF6AppliedAggregates(app: AppDatabase): number {
  *  from applyAggregateViaF6 so the plan-then-apply TOCTOU window is
  *  explicit and testable. */
 export function applyPlannedAggregate(app: AppDatabase, aggregateId: string, operationId: string, options: F6BridgeOptions & { backend: ApplyBackend }): string {
+  const refuse = (message: string): never => {
+    // Compensate the just-planned intent so a post-plan refusal does
+    // not strand the aggregate on the UNIQUE (run_id, proposal_digest)
+    // constraint and block retries. Only pre-mutation intents are
+    // removed; paths of an already-started operation are left alone.
+    try {
+      const row = app.prepare('SELECT status FROM operations WHERE id = ?').get(operationId) as { status?: string } | undefined;
+      if (row?.status === 'intent') {
+        app.prepare('DELETE FROM operation_paths WHERE operation_id = ?').run(operationId);
+        app.prepare("DELETE FROM operations WHERE id = ? AND status = 'intent'").run(operationId);
+      }
+    } catch { /* compensation is best-effort; the refusal still stands */ }
+    throw new Error(message);
+  };
+  // Bind the operation to this aggregate before trusting it: digest,
+  // acceptance decision, project, and preflight evidence must all
+  // match, so a foreign operationId cannot be applied against it.
+  const boundOp = app.prepare('SELECT proposal_digest, decision_id, project_id, preflight_result, status FROM operations WHERE id = ?').get(operationId) as { proposal_digest: string | null; decision_id: string | null; project_id: number; preflight_result: string | null; status: string } | undefined;
+  if (!boundOp) refuse(`operation ${operationId} not found`);
+  let preflightAggregate: string | null = null;
+  try { preflightAggregate = (JSON.parse(boundOp!.preflight_result ?? '{}') as { aggregateId?: string }).aggregateId ?? null; } catch { /* malformed evidence refuses below */ }
+  if (preflightAggregate !== aggregateId || boundOp!.proposal_digest !== getAggregate(app, aggregateId).digest || boundOp!.decision_id !== getAggregate(app, aggregateId).decisionId || boundOp!.project_id !== options.projectId) {
+    refuse(`operation ${operationId} is not bound to aggregate ${aggregateId}`);
+  }
   // Revalidate authority immediately before mutation: a revocation or
   // evidence change between plan and apply must refuse, not write.
   const current = getAggregate(app, aggregateId);
-  if (current.status !== 'accepted') throw new Error(`aggregate ${aggregateId} is no longer accepted (status ${current.status})`);
-  assertStillAuthorized(app, current);
+  if (current.status !== 'accepted') refuse(`aggregate ${aggregateId} is no longer accepted (status ${current.status})`);
+  try { assertStillAuthorized(app, current); } catch (e) { refuse((e as Error).message); }
   const decision = current.decisionId ? app.prepare('SELECT id FROM run_decisions WHERE id = ?').get(current.decisionId) : undefined;
-  if (!decision) throw new Error(`aggregate ${aggregateId} acceptance decision no longer exists`);
+  if (!decision) refuse(`aggregate ${aggregateId} acceptance decision no longer exists`);
   const planned = app.prepare('SELECT rel_path, before_identity FROM operation_paths WHERE operation_id = ?').all(operationId) as Array<{ rel_path: string; before_identity: string }>;
   const project = app.prepare('SELECT root_path AS rootPath FROM projects WHERE id = ?').get(options.projectId) as { rootPath: string } | undefined;
-  if (!project) throw new Error(`project ${options.projectId} not found`);
+  if (!project) refuse(`project ${options.projectId} not found`);
   for (const p of planned) {
-    if (liveBeforeIdentity(join(project.rootPath, p.rel_path)) !== p.before_identity) throw new Error(`live identity for ${p.rel_path} changed since planning; refusing to apply`);
+    if (liveBeforeIdentity(join(project!.rootPath, p.rel_path)) !== p.before_identity) refuse(`live identity for ${p.rel_path} changed since planning; refusing to apply`);
   }
   applyOperation(app, operationId, { backend: options.backend, contentOptions: options.contentOptions ?? {} });
   // Only a completed F6 operation transitions the aggregate; a failed
