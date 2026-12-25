@@ -495,3 +495,13 @@ Addresses review cbeae4ca (8 findings) at HEAD 9c3eb1d:
 8. **Coverage gate** — integration store: 97.57% lines / 92.2% branches; production `tsc --noEmit` clean (0 errors in `src/`). The full first-party coverage gate remains unmet (integration-scoped only).
 
 Integration + team + retention tests: 266 passing.
+
+## Attempt-17 (review 5ab6cfa2 remediation)
+
+- Finding 0: v64 normalizes legacy ISO-8601 recovery timestamps to SQLite datetime format (attempt17 test pins the conversion).
+- Finding 4: bound aggregates with NULL approval_generation now fail closed at acceptance.
+- Finding 5: renewal catch distinguishes orderly shutdown (leaseClosing flag) from live renewal errors, which now close the server.
+- Finding 1 (partial): `recordEvidenceFromDispatch` is the production ingestion entry point; evidence can only be recorded through a dispatch registered with a durable F5 record. The external F5 dispatcher remains the only writer of dispatch records.
+- Finding 2 (partial): `createAggregateF6Plan`/`applyAggregateViaF6` (src/server/integration/f6-bridge.ts) route accepted aggregates through F6 applyOperation with content-store staging and live before_identity records; attempt17-f6 test applies through a real temp workspace. The IntegrationFs applyAggregate path remains for non-F6 callers.
+- Finding 3: recorded Windows two-worker demonstration — tests/unit/integration/m1-5-two-worker-demo.test.ts passes (1 test) on Windows; workers are simulated in-process, not live LiteLLM dispatch.
+- Finding 6: integration-scoped coverage 97.08% lines / 91.58% branches; full first-party gate remains unmet and is carried forward.

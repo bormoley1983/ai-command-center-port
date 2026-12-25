@@ -210,6 +210,7 @@ export async function createServer(options: CreateServerOptions = {}): Promise<F
     // treated as abandoned by a second process after the 60s staleness
     // window. Fenced: only the recorded owner can renew.
     const owned = ownedDb;
+    let leaseClosing = false;
     const leaseTimer = setInterval(() => {
       try {
         if (!renewOwnershipLease(owned, leaseOwnerId)) {
@@ -219,10 +220,18 @@ export async function createServer(options: CreateServerOptions = {}): Promise<F
           console.error(`ownership lease lost for ${leaseOwnerId}; closing server to prevent a zombie writer`);
           void server.close();
         }
-      } catch { /* db closing */ }
+      } catch (e) {
+        // Suppress only during an orderly shutdown (the onClose hook
+        // below sets leaseClosing first); a live renewal error is a
+        // real fencing failure and must also close the server.
+        if (!leaseClosing) {
+          console.error(`ownership lease renewal failed for ${leaseOwnerId}: ${(e as Error).message}; closing server`);
+          void server.close();
+        }
+      }
     }, 20_000);
     leaseTimer.unref();
-    server.addHook('onClose', () => clearInterval(leaseTimer));
+    server.addHook('onClose', () => { leaseClosing = true; clearInterval(leaseTimer); });
     authDb = ownedDb;
   } else {
     authDb = options.db;

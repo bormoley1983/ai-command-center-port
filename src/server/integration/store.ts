@@ -695,6 +695,9 @@ export function assertPlanSetCurrent(app: AppDatabase, agg: AggregateRecord): vo
   const approval = app.statement<{ state: string; generation: number }>('SELECT state, generation FROM integration_plan_approvals WHERE team_id = ? AND plan_revision = ?').get(teams[0], agg.plan_revision);
   if (!approval) throw new Error(`aggregate ${agg.id} plan revision ${agg.plan_revision} has no approval record for team ${teams[0]}`);
   if (approval.state !== 'active') throw new Error(`aggregate ${agg.id} plan revision ${agg.plan_revision} was revoked for team ${teams[0]}`);
+  if (agg.plan_revision !== undefined && agg.plan_revision !== null && (agg.approval_generation === undefined || agg.approval_generation === null)) {
+    throw new Error(`aggregate ${agg.id} has no approval generation bound (frozen before generation binding); a new freeze, verification, review and acceptance are required`);
+  }
   if (agg.approval_generation !== undefined && agg.approval_generation !== null && approval.generation !== agg.approval_generation) {
     throw new Error(`aggregate ${agg.id} was frozen under plan approval generation ${agg.approval_generation}, but the current generation is ${approval.generation}; a new freeze, verification, review and acceptance are required`);
   }
@@ -718,6 +721,33 @@ function bumpEvidenceEpoch(app: AppDatabase, aggregateId: string): number {
   app.statement('INSERT INTO integration_evidence_epoch (aggregate_id, epoch, created_at) VALUES (?, ?, ?)').run(aggregateId, next, now());
   app.statement('UPDATE integration_aggregates SET evidence_epoch = ?, updated_at = ? WHERE id = ?').run(next, now(), aggregateId);
   return next;
+}
+
+/** Production F5 dispatch-ingestion entry point: record evidence
+ *  only through a dispatch that was first registered with the
+ *  durable record its actor/digest/epoch claim. Callers cannot
+ *  bypass registerDispatchReceipt: recordVerification/recordReview
+ *  refuse any dispatchId with no matching durable record. This is
+ *  the boundary the external F5 dispatcher writes through; the
+ *  integration store itself never fabricates dispatch records. */
+export function recordEvidenceFromDispatch(app: AppDatabase, aggregateId: string, input:
+  | { namespace: 'verification'; dispatchId: string; verifiedBy: string; executionId: string; checks: unknown[]; intentKey: string }
+  | { namespace: 'review'; dispatchId: string; reviewer: string; outcome: 'approved' | 'changes_requested' | 'rejected'; findings: string[]; reviewId: string; intentKey: string }
+): void {
+  const agg = getAggregate(app, aggregateId);
+  if (input.namespace === 'verification') {
+    recordVerification(app, aggregateId, {
+      digest: agg.digest, intentKey: input.intentKey, verifiedBy: input.verifiedBy,
+      executionId: input.executionId, checks: input.checks as never,
+      receipt: { dispatchId: input.dispatchId, payloadHash: hash({ executionId: input.executionId, verifiedBy: input.verifiedBy, checks: input.checks, digest: agg.digest }) },
+    });
+  } else {
+    recordReview(app, aggregateId, {
+      digest: agg.digest, intentKey: input.intentKey, reviewer: input.reviewer,
+      outcome: input.outcome, findings: input.findings, readOnly: true, reviewId: input.reviewId,
+      receipt: { dispatchId: input.dispatchId, payloadHash: hash({ reviewId: input.reviewId, reviewer: input.reviewer, outcome: input.outcome, findings: input.findings, digest: agg.digest }) },
+    });
+  }
 }
 
 export function acceptAggregate(app: AppDatabase, aggregateId: string, input: {
