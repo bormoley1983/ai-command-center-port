@@ -35,15 +35,17 @@ function liveBeforeIdentity(abs: string): string {
       return JSON.stringify({ kind: 'file', size: st.size, mode: st.mode, nlink: st.nlink, executable: (st.mode & 0o111) !== 0, digest: createHash('sha256').update(readFileSync(abs)).digest('hex') });
     }
     return JSON.stringify({ kind: 'absent' });
-  } catch {
-    return JSON.stringify({ kind: 'absent' });
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException)?.code === 'ENOENT') return JSON.stringify({ kind: 'absent' });
+    throw e; // only a proven absence may be recorded; other I/O errors refuse
   }
 }
 
 export function createAggregateF6Plan(app: AppDatabase, aggregateId: string, options: F6BridgeOptions): string {
   const agg = getAggregate(app, aggregateId);
   if (agg.status !== 'accepted') throw new Error(`aggregate ${aggregateId} must be accepted before F6 planning (status ${agg.status})`);
-  if (agg.projectId !== undefined && agg.projectId !== null && agg.projectId !== options.projectId) {
+  if (agg.projectId === undefined || agg.projectId === null) throw new Error(`aggregate ${aggregateId} has no bound projectId`);
+  if (agg.projectId !== options.projectId) {
     throw new Error(`aggregate ${aggregateId} is bound to project ${agg.projectId}, not project ${options.projectId}`);
   }
   assertStillAuthorized(app, agg);
@@ -66,7 +68,11 @@ export function createAggregateF6Plan(app: AppDatabase, aggregateId: string, opt
     const staged = storeProposedContent(app, postimage, options.contentOptions ?? {});
     paths.push({ relPath, beforeIdentity, operationType: beforeIdentity.includes('"absent"') ? 'create' : 'edit', expectedPostimageDigest: staged.digest });
   }
-  const intent = recordOperationIntent(app, { kind: 'file_apply', runId: options.runId, projectId: options.projectId, proposalDigest: agg.digest });
+  // Durable preflight evidence: the three-way comparison (approved
+  // preimage vs live identity vs staged postimage) for every path,
+  // persisted on the operation itself via recordOperationIntent.
+  const preflightResult = { kind: 'm1-5-aggregate-preflight', aggregateId: agg.id, digest: agg.digest, paths: paths.map((p) => ({ relPath: p.relPath, preimage: preimages[p.relPath] ?? null, beforeIdentity: p.beforeIdentity, operationType: p.operationType, expectedPostimageDigest: p.expectedPostimageDigest })) };
+  const intent = recordOperationIntent(app, { kind: 'file_apply', runId: options.runId, projectId: options.projectId, proposalDigest: agg.digest, decisionId: agg.id, preflightResult });
   for (const p of paths) {
     app.prepare(`INSERT INTO operation_paths (operation_id, rel_path, before_identity, after_identity, state) VALUES (?, ?, ?, NULL, 'pending')`).run(intent.id, p.relPath, p.beforeIdentity);
   }
@@ -77,5 +83,11 @@ export function createAggregateF6Plan(app: AppDatabase, aggregateId: string, opt
 export function applyAggregateViaF6(app: AppDatabase, aggregateId: string, options: F6BridgeOptions & { backend: ApplyBackend }): string {
   const operationId = createAggregateF6Plan(app, aggregateId, options);
   applyOperation(app, operationId, { backend: options.backend, contentOptions: options.contentOptions ?? {} });
+  // Only a completed F6 operation transitions the aggregate; a failed
+  // or uncertain operation leaves it 'accepted' for retry/reconcile.
+  const op = app.prepare('SELECT status FROM operations WHERE id = ?').get(operationId) as { status: string } | undefined;
+  if (op?.status === 'completed') {
+    app.prepare("UPDATE integration_aggregates SET status = 'applied', updated_at = ? WHERE id = ? AND status = 'accepted'").run(new Date().toISOString(), aggregateId);
+  }
   return operationId;
 }

@@ -8,6 +8,7 @@ import type { IntegrationFs } from '../../../src/server/integration/index.js';
 function freshDb() {
   const db = openDatabase({ path: ':memory:' });
   runMigrations(db, allMigrations);
+  db.statement(`INSERT OR IGNORE INTO projects (id, alias, root_path, git_detected, registered_at) VALUES (1, 'm1-5', 'C:\\proj', 0, '2026-01-01')`).run();
   return db;
 }
 
@@ -110,7 +111,7 @@ describe('M1-5.3 aggregate freeze, review, acceptance', () => {
     registerCandidate(db, candidate({ id: 'cand-b', childId: 'child-b', files: { 'b.txt': 'one\nTWO\n' } }));
     const integ = integrateCandidates(db, { sessionId: 's1', teamId: 7, base, current: { ...base }, parentRevision: 'p1' });
     for (const pr of [1, 2, 3, 4, 5]) approveTeamPlan(db, { teamId: 7, planRevision: pr, approvedBy: 'user-1' });
-    const agg = freezeAggregate(db, { sessionId: 's1', checkpointRevision: integ.revision, base });
+    const agg = freezeAggregate(db, { sessionId: 's1', checkpointRevision: integ.revision, base , projectId: 1});
     return { integ, agg };
   }
 
@@ -162,7 +163,7 @@ describe('M1-5.4 guarded apply with external edit and mid-apply fault', () => {
     registerCandidate(db, candidate({ id: 'cand-b', childId: 'child-b', files: { 'b.txt': 'one\nTWO\n' } }));
     const integ = integrateCandidates(db, { sessionId: 's1', teamId: 7, base, current: { ...base }, parentRevision: 'p1' });
     for (const pr of [1, 2, 3, 4, 5]) approveTeamPlan(db, { teamId: 7, planRevision: pr, approvedBy: 'user-1' });
-    const agg = freezeAggregate(db, { sessionId: 's1', checkpointRevision: integ.revision, base });
+    const agg = freezeAggregate(db, { sessionId: 's1', checkpointRevision: integ.revision, base , projectId: 1});
     registerDispatchReceipt(db, { dispatchId: 'disp-1', aggregateId: agg.id, namespace: 'verification', key: 'intent-v', digest: agg.digest, actor: 'worker-1', payloadHash: vReceipt('intent-v', agg.digest, 'exec-1', 'worker-1', [{ kind: 'combined', status: 'passed' }]).payloadHash });
     recordVerification(db, agg.id, { digest: agg.digest, checks: [{ kind: 'combined', status: 'passed' }], verifiedBy: 'worker-1', intentKey: 'intent-v', executionId: 'exec-1' , receipt: vReceipt('intent-v', agg.digest, 'exec-1', 'worker-1', [{ kind: 'combined', status: 'passed' }])});
     registerDispatchReceipt(db, { dispatchId: 'disp-1', aggregateId: agg.id, namespace: 'review', key: 'intent-r', digest: agg.digest, actor: 'r', payloadHash: rReceipt('intent-r', agg.digest, 'rev-1', 'r', 'approved', []).payloadHash });
@@ -201,7 +202,7 @@ describe('M1-5.4 guarded apply with external edit and mid-apply fault', () => {
     registerCandidate(db, candidate());
     const integ = integrateCandidates(db, { sessionId: 's1', teamId: 7, base, current: { ...base }, parentRevision: 'p1' });
     for (const pr of [1, 2, 3, 4, 5]) approveTeamPlan(db, { teamId: 7, planRevision: pr, approvedBy: 'user-1' });
-    const agg = freezeAggregate(db, { sessionId: 's1', checkpointRevision: integ.revision, base });
+    const agg = freezeAggregate(db, { sessionId: 's1', checkpointRevision: integ.revision, base , projectId: 1});
     registerDispatchReceipt(db, { dispatchId: 'disp-1', aggregateId: agg.id, namespace: 'verification', key: 'intent-v', digest: agg.digest, actor: 'worker-1', payloadHash: vReceipt('intent-v', agg.digest, 'exec-1', 'worker-1', [{ kind: 'combined', status: 'passed' }]).payloadHash });
     recordVerification(db, agg.id, { digest: agg.digest, checks: [{ kind: 'combined', status: 'passed' }], verifiedBy: 'worker-1', intentKey: 'intent-v', executionId: 'exec-1' , receipt: vReceipt('intent-v', agg.digest, 'exec-1', 'worker-1', [{ kind: 'combined', status: 'passed' }])});
     registerDispatchReceipt(db, { dispatchId: 'disp-1', aggregateId: agg.id, namespace: 'review', key: 'intent-r', digest: agg.digest, actor: 'r', payloadHash: rReceipt('intent-r', agg.digest, 'rev-1', 'r', 'approved', []).payloadHash });

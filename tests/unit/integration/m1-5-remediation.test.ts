@@ -21,7 +21,7 @@ function acceptedAgg(db: ReturnType<typeof freshDb>) {
   registerCandidate(db, cand()); registerCandidate(db, cand({ id: 'cand-b', childId: 'child-b', files: { 'b.txt': 'one\nTWO\n' } }));
   const integ = integrateCandidates(db, { sessionId: 's1', teamId: 7, base, current: { ...base }, parentRevision: 'p1' });
   for (const pr of [1, 2, 3, 4, 5]) approveTeamPlan(db, { teamId: 7, planRevision: pr, approvedBy: 'user-1' });
-  const agg = freezeAggregate(db, { sessionId: 's1', checkpointRevision: integ.revision, base });
+  const agg = freezeAggregate(db, { sessionId: 's1', checkpointRevision: integ.revision, base , projectId: 1});
   registerDispatchReceipt(db, { dispatchId: 'disp-1', aggregateId: agg.id, namespace: 'verification', key: 'intent-v-1', digest: agg.digest, actor: 'worker-1', payloadHash: vReceipt('intent-v-1', agg.digest, 'exec-1', 'worker-1', [{ kind: 'combined', status: 'passed' }]).payloadHash });
   recordVerification(db, agg.id, { digest: agg.digest, checks: [{ kind: 'combined', status: 'passed' }], verifiedBy: 'worker-1', intentKey: 'intent-v-1', executionId: 'exec-1' , receipt: vReceipt('intent-v-1', agg.digest, 'exec-1', 'worker-1', [{ kind: 'combined', status: 'passed' }])});
   registerDispatchReceipt(db, { dispatchId: 'disp-1', aggregateId: agg.id, namespace: 'review', key: 'intent-r-1', digest: agg.digest, actor: 'r', payloadHash: rReceipt('intent-r-1', agg.digest, 'rev-1', 'r', 'approved', []).payloadHash });
@@ -37,7 +37,7 @@ describe('remediation: evidence authority', () => {
     registerCandidate(db2, cand());
     const integ = integrateCandidates(db2, { sessionId: 's1', teamId: 7, base, current: { ...base }, parentRevision: 'p1' });
     for (const pr of [1, 2, 3, 4, 5]) approveTeamPlan(db2, { teamId: 7, planRevision: pr, approvedBy: 'user-1' });
-    const a2 = freezeAggregate(db2, { sessionId: 's1', checkpointRevision: integ.revision, base });
+    const a2 = freezeAggregate(db2, { sessionId: 's1', checkpointRevision: integ.revision, base , projectId: 1});
     registerDispatchReceipt(db2, { dispatchId: 'disp-1', aggregateId: a2.id, namespace: 'verification', key: 'intent-v-2', digest: a2.digest, actor: 'worker-1', payloadHash: vReceipt('intent-v-2', a2.digest, 'exec-1', 'worker-1', [{ kind: 'combined', status: 'failed' }]).payloadHash });
     recordVerification(db2, a2.id, { digest: a2.digest, checks: [{ kind: 'combined', status: 'failed' }], verifiedBy: 'worker-1', intentKey: 'intent-v-2', executionId: 'exec-1' , receipt: vReceipt('intent-v-2', a2.digest, 'exec-1', 'worker-1', [{ kind: 'combined', status: 'failed' }])});
     registerDispatchReceipt(db2, { dispatchId: 'disp-1', aggregateId: a2.id, namespace: 'review', key: 'intent-r-2', digest: a2.digest, actor: 'r', payloadHash: rReceipt('intent-r-2', a2.digest, 'rev-1', 'r', 'approved', []).payloadHash });
@@ -50,7 +50,7 @@ describe('remediation: evidence authority', () => {
     registerCandidate(db, cand());
     const integ = integrateCandidates(db, { sessionId: 's1', teamId: 7, base, current: { ...base }, parentRevision: 'p1' });
     for (const pr of [1, 2, 3, 4, 5]) approveTeamPlan(db, { teamId: 7, planRevision: pr, approvedBy: 'user-1' });
-    const agg = freezeAggregate(db, { sessionId: 's1', checkpointRevision: integ.revision, base });
+    const agg = freezeAggregate(db, { sessionId: 's1', checkpointRevision: integ.revision, base , projectId: 1});
     registerDispatchReceipt(db, { dispatchId: 'disp-1', aggregateId: agg.id, namespace: 'verification', key: 'intent-v-3', digest: agg.digest, actor: 'worker-1', payloadHash: vReceipt('intent-v-3', agg.digest, 'exec-1', 'worker-1', [{ kind: 'combined', status: 'passed' }]).payloadHash });
     recordVerification(db, agg.id, { digest: agg.digest, checks: [{ kind: 'combined', status: 'passed' }], verifiedBy: 'worker-1', intentKey: 'intent-v-3', executionId: 'exec-1' , receipt: vReceipt('intent-v-3', agg.digest, 'exec-1', 'worker-1', [{ kind: 'combined', status: 'passed' }])});
     registerDispatchReceipt(db, { dispatchId: 'disp-1', aggregateId: agg.id, namespace: 'review', key: 'intent-r-3', digest: agg.digest, actor: 'r', payloadHash: rReceipt('intent-r-3', agg.digest, 'rev-1', 'r', 'approved', []).payloadHash });
@@ -81,7 +81,7 @@ describe('remediation: conflicts, freeze, validation', () => {
     expect(o1.status).toBe('blocked'); expect(o2.status).toBe('blocked');
     if (o1.status === 'blocked' && o2.status === 'blocked') expect(o2.conflicts[0]!.id).toBe(o1.conflicts[0]!.id);
     for (const pr of [1, 2, 3, 4, 5]) approveTeamPlan(db, { teamId: 7, planRevision: pr, approvedBy: 'user-1' });
-    expect(() => freezeAggregate(db, { sessionId: 's1', checkpointRevision: o1.revision, base })).toThrow(/open conflict/);
+    expect(() => freezeAggregate(db, { sessionId: 's1', checkpointRevision: o1.revision, base , projectId: 1})).toThrow(/open conflict/);
     db.close();
   });
   it('freeze requires checkpoint ownership and binds resolution ids and base digest', () => {
@@ -92,9 +92,9 @@ describe('remediation: conflicts, freeze, validation', () => {
     createResolution(db, { conflictId: out.conflicts[0]!.id, sessionId: 's1', files: { 'a.txt': 'RES\nbeta\ngamma\n' }, approvedScope: ['a.txt'] });
     const resolved = integrateCandidates(db, { sessionId: 's1', teamId: 7, base, current: { ...base }, parentRevision: 'p1' });
     for (const pr of [1, 2, 3, 4, 5]) approveTeamPlan(db, { teamId: 7, planRevision: pr, approvedBy: 'user-1' });
-    expect(() => freezeAggregate(db, { sessionId: 'other', checkpointRevision: resolved.revision, base })).toThrow(/session/);
+    expect(() => freezeAggregate(db, { sessionId: 'other', checkpointRevision: resolved.revision, base , projectId: 1})).toThrow(/session/);
     for (const pr of [1, 2, 3, 4, 5]) approveTeamPlan(db, { teamId: 7, planRevision: pr, approvedBy: 'user-1' });
-    const agg = freezeAggregate(db, { sessionId: 's1', checkpointRevision: resolved.revision, base });
+    const agg = freezeAggregate(db, { sessionId: 's1', checkpointRevision: resolved.revision, base , projectId: 1});
     expect(agg.resolutionIds.length).toBe(1); expect(agg.postimages['a.txt']).toBe('RES\nbeta\ngamma\n'); expect(agg.baseDigest).toBeTruthy();
     db.close();
   });

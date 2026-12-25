@@ -17,7 +17,7 @@ function frozen(db: any) {
   registerCandidate(db, { id: 'cand-a', teamId: 7, childId: 'child-a', planRevision: 3, baseCheckpoint: 'ckpt', files: { 'a.txt': 'ALPHA\nbeta\ngamma\n' }, checks: [{ kind: 'unit', status: 'passed' }] });
   const integ = integrateCandidates(db, { sessionId: 's', teamId: 7, base, current: { ...base }, parentRevision: 'p' });
   for (const pr of [1, 2, 3, 4, 5]) approveTeamPlan(db, { teamId: 7, planRevision: pr, approvedBy: 'user-1' });
-  return freezeAggregate(db, { sessionId: 's', checkpointRevision: integ.revision, base });
+  return freezeAggregate(db, { sessionId: 's', checkpointRevision: integ.revision, base , projectId: 1});
 }
 
 describe('attempt-17: legacy recovery timestamps normalized by v64', () => {

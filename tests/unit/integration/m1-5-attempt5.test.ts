@@ -21,7 +21,7 @@ function accepted(db: ReturnType<typeof freshDb>) {
   registerCandidate(db, cand());
   const integ = integrateCandidates(db, { sessionId: 's', teamId: 7, base, current: { ...base }, parentRevision: 'p' });
   for (const pr of [1, 2, 3, 4, 5]) approveTeamPlan(db, { teamId: 7, planRevision: pr, approvedBy: 'user-1' });
-  const agg = freezeAggregate(db, { sessionId: 's', checkpointRevision: integ.revision, base });
+  const agg = freezeAggregate(db, { sessionId: 's', checkpointRevision: integ.revision, base , projectId: 1});
   registerDispatchReceipt(db, { dispatchId: 'disp-1', aggregateId: agg.id, namespace: 'verification', key: 'intent-v-1', digest: agg.digest, actor: 'worker-1', payloadHash: vReceipt('intent-v-1', agg.digest, 'exec-1', 'worker-1', [{ kind: 'combined', status: 'passed' }]).payloadHash });
   recordVerification(db, agg.id, { digest: agg.digest, checks: [{ kind: 'combined', status: 'passed' }], verifiedBy: 'worker-1', intentKey: 'intent-v-1', executionId: 'exec-1' , receipt: vReceipt('intent-v-1', agg.digest, 'exec-1', 'worker-1', [{ kind: 'combined', status: 'passed' }])});
   registerDispatchReceipt(db, { dispatchId: 'disp-1', aggregateId: agg.id, namespace: 'review', key: 'intent-r-1', digest: agg.digest, actor: 'r', payloadHash: rReceipt('intent-r-1', agg.digest, 'rev-1', 'r', 'approved', []).payloadHash });
@@ -61,7 +61,7 @@ describe('attempt-5: resolution-aware replay', () => {
     expect((second as { tree: Record<string, string> }).tree['a.txt']).toBe('RES\nbeta\ngamma\n');
     expect((second as { tree: Record<string, string> }).tree['y.txt']).toBe('y1\nY2\n');
     for (const pr of [1, 2, 3, 4, 5]) approveTeamPlan(db, { teamId: 7, planRevision: pr, approvedBy: 'user-1' });
-    const agg = freezeAggregate(db, { sessionId: 's', checkpointRevision: second.revision, base });
+    const agg = freezeAggregate(db, { sessionId: 's', checkpointRevision: second.revision, base , projectId: 1});
     expect(agg.postimages['a.txt']).toBe('RES\nbeta\ngamma\n');
     expect(agg.resolutionIds).toHaveLength(1);
     db.close();
@@ -73,9 +73,9 @@ describe('attempt-5: resolution-aware replay', () => {
     const b = integrateCandidates(db, { sessionId: 's2', teamId: 7, base, current: { ...base }, parentRevision: 'p' });
     expect(a.revision).not.toBe(b.revision);
     for (const pr of [1, 2, 3, 4, 5]) approveTeamPlan(db, { teamId: 7, planRevision: pr, approvedBy: 'user-1' });
-    expect(freezeAggregate(db, { sessionId: 's1', checkpointRevision: a.revision, base }).sessionId).toBe('s1');
+    expect(freezeAggregate(db, { sessionId: 's1', checkpointRevision: a.revision, base , projectId: 1}).sessionId).toBe('s1');
     for (const pr of [1, 2, 3, 4, 5]) approveTeamPlan(db, { teamId: 7, planRevision: pr, approvedBy: 'user-1' });
-    expect(freezeAggregate(db, { sessionId: 's2', checkpointRevision: b.revision, base }).sessionId).toBe('s2');
+    expect(freezeAggregate(db, { sessionId: 's2', checkpointRevision: b.revision, base , projectId: 1}).sessionId).toBe('s2');
     db.close();
   });
 
@@ -139,7 +139,7 @@ describe('attempt-5: branch coverage', () => {
     createResolution(db, { conflictId: out.conflicts[0]!.id, sessionId: 's', files: { 'a.txt': 'RES\nbeta\ngamma\n' }, approvedScope: ['a.txt'] });
     const integ1 = integrateCandidates(db, { sessionId: 's', teamId: 7, base, current: { ...base }, parentRevision: 'p' });
     for (const pr of [1, 2, 3, 4, 5]) approveTeamPlan(db, { teamId: 7, planRevision: pr, approvedBy: 'user-1' });
-    const agg1 = freezeAggregate(db, { sessionId: 's', checkpointRevision: integ1.revision, base });
+    const agg1 = freezeAggregate(db, { sessionId: 's', checkpointRevision: integ1.revision, base , projectId: 1});
     registerDispatchReceipt(db, { dispatchId: 'disp-1', aggregateId: agg1.id, namespace: 'verification', key: 'intent-v-4', digest: agg1.digest, actor: 'worker-1', payloadHash: vReceipt('intent-v-4', agg1.digest, 'exec-1', 'worker-1', [{ kind: 'combined', status: 'passed' }]).payloadHash });
     recordVerification(db, agg1.id, { digest: agg1.digest, checks: [{ kind: 'combined', status: 'passed' }], verifiedBy: 'worker-1', intentKey: 'intent-v-4', executionId: 'exec-1' , receipt: vReceipt('intent-v-4', agg1.digest, 'exec-1', 'worker-1', [{ kind: 'combined', status: 'passed' }])});
     registerDispatchReceipt(db, { dispatchId: 'disp-1', aggregateId: agg1.id, namespace: 'review', key: 'intent-r-4', digest: agg1.digest, actor: 'r', payloadHash: rReceipt('intent-r-4', agg1.digest, 'rev-1', 'r', 'approved', []).payloadHash });
@@ -149,7 +149,7 @@ describe('attempt-5: branch coverage', () => {
     registerCandidate(db, cand({ id: 'cand-z', childId: 'child-z', files: { 'b.txt': 'one\nTWO\n' } }));
     const integ = integrateCandidates(db, { sessionId: 's', teamId: 7, base, current: { ...base }, parentRevision: 'p' });
     for (const pr of [1, 2, 3, 4, 5]) approveTeamPlan(db, { teamId: 7, planRevision: pr, approvedBy: 'user-1' });
-    const agg2 = freezeAggregate(db, { sessionId: 's', checkpointRevision: integ.revision, base });
+    const agg2 = freezeAggregate(db, { sessionId: 's', checkpointRevision: integ.revision, base , projectId: 1});
     expect(() => acceptAggregate(db, agg2.id, { expectedRevision: agg2.revision, expectedDigest: agg2.digest, idempotencyKey: 'acc' })).toThrow(/already used for a different aggregate/);
     expect(agg1.id).not.toBe(agg2.id);
     db.close();

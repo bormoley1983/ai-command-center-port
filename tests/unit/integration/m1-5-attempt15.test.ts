@@ -8,12 +8,12 @@ import type { IntegrationFs } from '../../../src/server/integration/index.js';
 const vReceipt = (_intentKey: string, digest: string, executionId: string, verifiedBy: string | undefined, checks: any[]) => ({ dispatchId: 'disp-1', payloadHash: hash({ executionId, verifiedBy: verifiedBy ?? null, checks, digest }) });
 const rReceipt = (_intentKey: string, digest: string, reviewId: string, reviewer: string, outcome: string, findings: string[]) => ({ dispatchId: 'disp-1', payloadHash: hash({ reviewId, reviewer, outcome, findings, digest }) });
 const base: Record<string, string> = { 'a.txt': 'alpha\nbeta\ngamma\n', 'b.txt': 'one\ntwo\n' };
-function freshDb(): any { const db: any = openDatabase({ path: ':memory:' }); runMigrations(db, allMigrations); return db; }
+function freshDb(): any { const db: any = openDatabase({ path: ':memory:' }); runMigrations(db, allMigrations); db.statement(`INSERT OR IGNORE INTO projects (id, alias, root_path, git_detected, registered_at) VALUES (1, 'm1-5', 'C:\\proj', 0, '2026-01-01')`).run(); return db; }
 function frozenAgg(db: any, approve = true) {
   registerCandidate(db, { id: 'cand-a', teamId: 7, childId: 'child-a', planRevision: 1, baseCheckpoint: 'p', files: { 'a.txt': 'ALPHA\nbeta\ngamma\n' }, checks: [] });
   const integ = integrateCandidates(db, { sessionId: 's', teamId: 7, base, current: { ...base }, parentRevision: 'p' });
   if (approve) approveTeamPlan(db, { teamId: 7, planRevision: 1, approvedBy: 'user-1' });
-  return freezeAggregate(db, { sessionId: 's', checkpointRevision: integ.revision, base });
+  return freezeAggregate(db, { sessionId: 's', checkpointRevision: integ.revision, base , projectId: 1});
 }
 function evidence(db: any, agg: any) {
   registerDispatchReceipt(db, { dispatchId: 'disp-15', aggregateId: agg.id, namespace: 'verification', key: 'iv-15', digest: agg.digest, actor: 'worker-1', payloadHash: vReceipt('iv-15', agg.digest, 'exec-15', 'worker-1', [{ kind: 'combined', status: 'passed' }]).payloadHash });
@@ -44,10 +44,10 @@ describe('attempt-15: freeze requires an independently created approval', () => 
     const db = freshDb();
     registerCandidate(db, { id: 'cand-a', teamId: 7, childId: 'child-a', planRevision: 1, baseCheckpoint: 'p', files: { 'a.txt': 'ALPHA\nbeta\ngamma\n' }, checks: [] });
     const integ = integrateCandidates(db, { sessionId: 's', teamId: 7, base, current: { ...base }, parentRevision: 'p' });
-    expect(() => freezeAggregate(db, { sessionId: 's', checkpointRevision: integ.revision, base })).toThrow(/active plan approval/);
+    expect(() => freezeAggregate(db, { sessionId: 's', checkpointRevision: integ.revision, base , projectId: 1})).toThrow(/active plan approval/);
     expect(db.statement("SELECT COUNT(*) AS n FROM integration_plan_approvals").get()!.n).toBe(0);
     approveTeamPlan(db, { teamId: 7, planRevision: 1, approvedBy: 'user-1' });
-    expect(freezeAggregate(db, { sessionId: 's', checkpointRevision: integ.revision, base }).status).toBe('frozen');
+    expect(freezeAggregate(db, { sessionId: 's', checkpointRevision: integ.revision, base , projectId: 1}).status).toBe('frozen');
     db.close();
   });
   it('a revoked approval blocks freeze', () => {
@@ -56,7 +56,7 @@ describe('attempt-15: freeze requires an independently created approval', () => 
     revokeTeamPlan(db, { teamId: 7, planRevision: 1 });
     registerCandidate(db, { id: 'cand-a', teamId: 7, childId: 'child-a', planRevision: 1, baseCheckpoint: 'p', files: { 'a.txt': 'ALPHA\nbeta\ngamma\n' }, checks: [] });
     const integ = integrateCandidates(db, { sessionId: 's', teamId: 7, base, current: { ...base }, parentRevision: 'p' });
-    expect(() => freezeAggregate(db, { sessionId: 's', checkpointRevision: integ.revision, base })).toThrow(/active plan approval/);
+    expect(() => freezeAggregate(db, { sessionId: 's', checkpointRevision: integ.revision, base , projectId: 1})).toThrow(/active plan approval/);
     db.close();
   });
 });

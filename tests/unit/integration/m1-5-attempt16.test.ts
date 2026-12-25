@@ -19,7 +19,7 @@ function frozen(db: any) {
   registerCandidate(db, cand());
   const integ = integrateCandidates(db, { sessionId: 's', teamId: 7, base, current: { ...base }, parentRevision: 'p' });
   for (const pr of [1, 2, 3, 4, 5]) approveTeamPlan(db, { teamId: 7, planRevision: pr, approvedBy: 'user-1' });
-  return freezeAggregate(db, { sessionId: 's', checkpointRevision: integ.revision, base });
+  return freezeAggregate(db, { sessionId: 's', checkpointRevision: integ.revision, base , projectId: 1});
 }
 function memFs(initial: Record<string, string>) {
   const files = new Map(Object.entries(initial));

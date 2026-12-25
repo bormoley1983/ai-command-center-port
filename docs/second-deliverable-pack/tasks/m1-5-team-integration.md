@@ -523,3 +523,23 @@ Integration + team + retention tests: 266 passing.
   performed; legacy `IntegrationFs` `applyAggregate` still callable for
   non-F6 tests (deprecated for production); full first-party coverage gate
   unmet (integration scope only).
+
+## Attempt-19 remediation (review 2711588fb0804b46bcaa04e94960f88b, findings 1-3)
+
+- Project binding mandatory: `freezeAggregate` requires a `projectId` and
+  validates it against the `projects` table; the F6 bridge refuses planning
+  for an aggregate with no bound project or a mismatched requested project.
+- F6 completion: `applyAggregateViaF6` transitions the aggregate to
+  `applied` only when the F6 operation completes; durable three-way
+  preflight evidence (approved preimage, live before-identity, staged
+  postimage) is persisted on the operation via `recordOperationIntent`
+  with `decisionId` set to the aggregate id.
+- Identity safety: live before-identity recording treats only proven
+  ENOENT absence as `absent`; other I/O errors refuse planning.
+- Verification: 335 related tests passing; integration coverage 97.17%
+  lines / 91.49% branches; tsc clean in src/.
+- Still open: dispatch identity remains caller-asserted at mint time (no
+  F5 dispatcher lifecycle writer); live Windows two-worker acceptance
+  (real LiteLLM dispatch) not performed; legacy `IntegrationFs`
+  `applyAggregate` still callable (deprecated for production); full
+  first-party coverage gate unmet (integration scope only).

@@ -18,6 +18,7 @@ import {acceptAggregate, applyAggregate, createResolution, DatabaseCheckpointCom
 describe('Windows two-worker demo: conflict, scoped resolution, combined apply', () => {
   it('two workers conflict in combination, resolve in scope, and apply the reviewed digest', () => {
     const db = openDatabase({ path: ':memory:' }); runMigrations(db, allMigrations);
+    db.statement(`INSERT OR IGNORE INTO projects (id, alias, root_path, git_detected, registered_at) VALUES (1, 'm1-5', 'C:\\proj', 0, '2026-01-01')`).run();
     const vReceipt = (_intentKey: string, digest: string, executionId: string, verifiedBy: string | undefined, checks: any[]) => ({ dispatchId: 'disp-1', payloadHash: hash({ executionId, verifiedBy: verifiedBy ?? null, checks, digest }) });
 const rReceipt = (_intentKey: string, digest: string, reviewId: string, reviewer: string, outcome: string, findings: string[]) => ({ dispatchId: 'disp-1', payloadHash: hash({ reviewId, reviewer, outcome, findings, digest }) });
 const base = { 'app.txt': 'title\nbody\nfoot\n', 'shared.txt': 'one\ntwo\n' };
@@ -39,7 +40,7 @@ const base = { 'app.txt': 'title\nbody\nfoot\n', 'shared.txt': 'one\ntwo\n' };
     const resolved = integrateCandidates(db, { sessionId: 'demo', teamId: 7, base, current: { ...base }, parentRevision: 'ckpt-0' });
     expect(resolved.status).toBe('ok');
     for (const pr of [1, 2, 3, 4, 5]) approveTeamPlan(db, { teamId: 7, planRevision: pr, approvedBy: 'user-1' });
-    const agg = freezeAggregate(db, { sessionId: 'demo', checkpointRevision: resolved.revision, base });
+    const agg = freezeAggregate(db, { sessionId: 'demo', checkpointRevision: resolved.revision, base , projectId: 1});
     registerDispatchReceipt(db, { dispatchId: 'disp-1', aggregateId: agg.id, namespace: 'verification', key: 'intent-v-1', digest: agg.digest, actor: 'worker-1', payloadHash: vReceipt('intent-v-1', agg.digest, 'exec-1', 'worker-1', [{ kind: 'combined', status: 'passed' }]).payloadHash });
     recordVerification(db, agg.id, { digest: agg.digest, checks: [{ kind: 'combined', status: 'passed' }], verifiedBy: 'worker-1', intentKey: 'intent-v-1', executionId: 'exec-1' , receipt: vReceipt('intent-v-1', agg.digest, 'exec-1', 'worker-1', [{ kind: 'combined', status: 'passed' }])});
     registerDispatchReceipt(db, { dispatchId: 'disp-1', aggregateId: agg.id, namespace: 'review', key: 'intent-r-1', digest: agg.digest, actor: 'reviewer-1', payloadHash: rReceipt('intent-r-1', agg.digest, 'rev-1', 'reviewer-1', 'approved', []).payloadHash });

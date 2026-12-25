@@ -37,10 +37,10 @@ describe('branch coverage: validation and error paths', () => {
     const db = freshDb(); registerCandidate(db, cand());
     expect(() => getAggregate(db, 'nope')).toThrow(/not found/);
     for (const pr of [1, 2, 3, 4, 5]) approveTeamPlan(db, { teamId: 7, planRevision: pr, approvedBy: 'user-1' });
-    expect(() => freezeAggregate(db, { sessionId: 's', checkpointRevision: 'nope', base })).toThrow(/checkpoint.*not found/);
+    expect(() => freezeAggregate(db, { sessionId: 's', checkpointRevision: 'nope', base , projectId: 1})).toThrow(/checkpoint.*not found/);
     const integ = integrateCandidates(db, { sessionId: 's', teamId: 7, base, current: { ...base }, parentRevision: 'p' });
     for (const pr of [1, 2, 3, 4, 5]) approveTeamPlan(db, { teamId: 7, planRevision: pr, approvedBy: 'user-1' });
-    const agg = freezeAggregate(db, { sessionId: 's', checkpointRevision: integ.revision, base });
+    const agg = freezeAggregate(db, { sessionId: 's', checkpointRevision: integ.revision, base , projectId: 1});
     registerDispatchReceipt(db, { dispatchId: 'disp-1', aggregateId: agg.id, namespace: 'verification', key: 'empty-checks', digest: agg.digest, actor: 'w', payloadHash: vReceipt('empty-checks', agg.digest, 'e', 'w', []).payloadHash });
     expect(() => recordVerification(db, agg.id, { digest: agg.digest, intentKey: 'empty-checks', executionId: 'e', verifiedBy: 'w', checks: [], receipt: vReceipt('empty-checks', agg.digest, 'e', 'w', []) })).toThrow(/at least one/);
     registerDispatchReceipt(db, { dispatchId: 'disp-1', aggregateId: agg.id, namespace: 'review', key: 'intent-r-1', digest: 'stale', actor: 'r', payloadHash: rReceipt('intent-r-1', 'stale', 'rev-1', 'r', 'approved', []).payloadHash });
@@ -66,7 +66,7 @@ describe('branch coverage: validation and error paths', () => {
     const db = freshDb(); registerCandidate(db, cand());
     const integ = integrateCandidates(db, { sessionId: 's', teamId: 7, base, current: { ...base }, parentRevision: 'p' });
     for (const pr of [1, 2, 3, 4, 5]) approveTeamPlan(db, { teamId: 7, planRevision: pr, approvedBy: 'user-1' });
-    const agg = freezeAggregate(db, { sessionId: 's', checkpointRevision: integ.revision, base });
+    const agg = freezeAggregate(db, { sessionId: 's', checkpointRevision: integ.revision, base , projectId: 1});
     const fs = { canonicalRoot: () => 'C:\\proj', read: (p: string) => (base as any)[p] ?? null, write: () => {}, remove: () => {} };
     db.statement(`INSERT OR IGNORE INTO projects (id, alias, root_path, git_detected, registered_at) VALUES (1, 'm1-5', ?, 0, '2026-01-01')`).run('C:\\proj');
     expect(() => applyAggregate(db, agg.id, { fs, idempotencyKey: 'k' , expectedRevision: agg.revision, projectId: 1, workspaceRoot: 'C:\\proj', acquireHold: () => () => {} })).toThrow(/frozen/);
@@ -77,7 +77,7 @@ describe('branch coverage: validation and error paths', () => {
     const integ = integrateCandidates(db, { sessionId: 's', teamId: 7, base, current: { ...base }, parentRevision: 'p' });
     expect((integ as any).tree['b.txt']).toBeUndefined();
     for (const pr of [1, 2, 3, 4, 5]) approveTeamPlan(db, { teamId: 7, planRevision: pr, approvedBy: 'user-1' });
-    const agg = freezeAggregate(db, { sessionId: 's', checkpointRevision: integ.revision, base });
+    const agg = freezeAggregate(db, { sessionId: 's', checkpointRevision: integ.revision, base , projectId: 1});
     expect(agg.postimages['b.txt']).toBeNull();
     db.close();
   });
@@ -88,7 +88,7 @@ describe('branch coverage: apply uncertainty and blocked retry', () => {
     const db = freshDb(); registerCandidate(db, cand()); registerCandidate(db, cand({ id: 'cand-b', childId: 'child-b', files: { 'b.txt': 'one\nTWO\n' } }));
     const integ = integrateCandidates(db, { sessionId: 's', teamId: 7, base, current: { ...base }, parentRevision: 'p' });
     for (const pr of [1, 2, 3, 4, 5]) approveTeamPlan(db, { teamId: 7, planRevision: pr, approvedBy: 'user-1' });
-    const agg = freezeAggregate(db, { sessionId: 's', checkpointRevision: integ.revision, base });
+    const agg = freezeAggregate(db, { sessionId: 's', checkpointRevision: integ.revision, base , projectId: 1});
     registerDispatchReceipt(db, { dispatchId: 'disp-1', aggregateId: agg.id, namespace: 'verification', key: 'intent-v-1', digest: agg.digest, actor: 'worker-1', payloadHash: vReceipt('intent-v-1', agg.digest, 'exec-1', 'worker-1', [{ kind: 'combined', status: 'passed' }]).payloadHash });
     recordVerification(db, agg.id, { digest: agg.digest, checks: [{ kind: 'combined', status: 'passed' }], verifiedBy: 'worker-1', intentKey: 'intent-v-1', executionId: 'exec-1' , receipt: vReceipt('intent-v-1', agg.digest, 'exec-1', 'worker-1', [{ kind: 'combined', status: 'passed' }])});
     registerDispatchReceipt(db, { dispatchId: 'disp-1', aggregateId: agg.id, namespace: 'review', key: 'intent-r-3', digest: agg.digest, actor: 'r', payloadHash: rReceipt('intent-r-3', agg.digest, 'rev-1', 'r', 'approved', []).payloadHash });
@@ -139,7 +139,7 @@ describe('branch coverage: deletion apply and rollback write fault', () => {
     registerCandidate(db, cand({ id: 'cand-b', childId: 'child-b', files: { 'a.txt': 'ALPHA\nbeta\ngamma\n' } }));
     const integ = integrateCandidates(db, { sessionId: 's', teamId: 7, base, current: { ...base }, parentRevision: 'p' });
     for (const pr of [1, 2, 3, 4, 5]) approveTeamPlan(db, { teamId: 7, planRevision: pr, approvedBy: 'user-1' });
-    const agg = freezeAggregate(db, { sessionId: 's', checkpointRevision: integ.revision, base });
+    const agg = freezeAggregate(db, { sessionId: 's', checkpointRevision: integ.revision, base , projectId: 1});
     registerDispatchReceipt(db, { dispatchId: 'disp-1', aggregateId: agg.id, namespace: 'verification', key: 'intent-v-3', digest: agg.digest, actor: 'worker-1', payloadHash: vReceipt('intent-v-3', agg.digest, 'exec-1', 'worker-1', [{ kind: 'combined', status: 'passed' }]).payloadHash });
     recordVerification(db, agg.id, { digest: agg.digest, checks: [{ kind: 'combined', status: 'passed' }], verifiedBy: 'worker-1', intentKey: 'intent-v-3', executionId: 'exec-1' , receipt: vReceipt('intent-v-3', agg.digest, 'exec-1', 'worker-1', [{ kind: 'combined', status: 'passed' }])});
     registerDispatchReceipt(db, { dispatchId: 'disp-1', aggregateId: agg.id, namespace: 'review', key: 'intent-r-5', digest: agg.digest, actor: 'r', payloadHash: rReceipt('intent-r-5', agg.digest, 'rev-1', 'r', 'approved', []).payloadHash });
@@ -155,7 +155,7 @@ describe('branch coverage: deletion apply and rollback write fault', () => {
     const db2 = freshDb(); registerCandidate(db2, cand()); registerCandidate(db2, cand({ id: 'cand-b', childId: 'child-b', files: { 'b.txt': 'one\nTWO\n' } }));
     const i2 = integrateCandidates(db2, { sessionId: 's', teamId: 7, base, current: { ...base }, parentRevision: 'p' });
     for (const pr of [1, 2, 3, 4, 5]) approveTeamPlan(db2, { teamId: 7, planRevision: pr, approvedBy: 'user-1' });
-    const a2 = freezeAggregate(db2, { sessionId: 's', checkpointRevision: i2.revision, base });
+    const a2 = freezeAggregate(db2, { sessionId: 's', checkpointRevision: i2.revision, base , projectId: 1});
     registerDispatchReceipt(db2, { dispatchId: 'disp-1', aggregateId: a2.id, namespace: 'verification', key: 'intent-v-4', digest: a2.digest, actor: 'worker-1', payloadHash: vReceipt('intent-v-4', a2.digest, 'exec-1', 'worker-1', [{ kind: 'combined', status: 'passed' }]).payloadHash });
     recordVerification(db2, a2.id, { digest: a2.digest, checks: [{ kind: 'combined', status: 'passed' }], verifiedBy: 'worker-1', intentKey: 'intent-v-4', executionId: 'exec-1' , receipt: vReceipt('intent-v-4', a2.digest, 'exec-1', 'worker-1', [{ kind: 'combined', status: 'passed' }])});
     registerDispatchReceipt(db2, { dispatchId: 'disp-1', aggregateId: a2.id, namespace: 'review', key: 'intent-r-6', digest: a2.digest, actor: 'r', payloadHash: rReceipt('intent-r-6', a2.digest, 'rev-1', 'r', 'approved', []).payloadHash });
@@ -175,7 +175,7 @@ describe('branch coverage: apply idempotency and unresolved journal gate', () =>
     const db = freshDb(); registerCandidate(db, cand());
     const integ = integrateCandidates(db, { sessionId: 's', teamId: 7, base, current: { ...base }, parentRevision: 'p' });
     for (const pr of [1, 2, 3, 4, 5]) approveTeamPlan(db, { teamId: 7, planRevision: pr, approvedBy: 'user-1' });
-    const agg = freezeAggregate(db, { sessionId: 's', checkpointRevision: integ.revision, base });
+    const agg = freezeAggregate(db, { sessionId: 's', checkpointRevision: integ.revision, base , projectId: 1});
     registerDispatchReceipt(db, { dispatchId: 'disp-1', aggregateId: agg.id, namespace: 'verification', key: 'intent-v-5', digest: agg.digest, actor: 'worker-1', payloadHash: vReceipt('intent-v-5', agg.digest, 'exec-1', 'worker-1', [{ kind: 'combined', status: 'passed' }]).payloadHash });
     recordVerification(db, agg.id, { digest: agg.digest, checks: [{ kind: 'combined', status: 'passed' }], verifiedBy: 'worker-1', intentKey: 'intent-v-5', executionId: 'exec-1' , receipt: vReceipt('intent-v-5', agg.digest, 'exec-1', 'worker-1', [{ kind: 'combined', status: 'passed' }])});
     registerDispatchReceipt(db, { dispatchId: 'disp-1', aggregateId: agg.id, namespace: 'review', key: 'intent-r-7', digest: agg.digest, actor: 'r', payloadHash: rReceipt('intent-r-7', agg.digest, 'rev-1', 'r', 'approved', []).payloadHash });
@@ -193,7 +193,7 @@ describe('branch coverage: apply idempotency and unresolved journal gate', () =>
     const db2 = freshDb(); registerCandidate(db2, cand()); registerCandidate(db2, cand({ id: 'cand-b', childId: 'child-b', files: { 'b.txt': 'one\nTWO\n' } }));
     const i2 = integrateCandidates(db2, { sessionId: 's', teamId: 7, base, current: { ...base }, parentRevision: 'p' });
     for (const pr of [1, 2, 3, 4, 5]) approveTeamPlan(db2, { teamId: 7, planRevision: pr, approvedBy: 'user-1' });
-    const a2 = freezeAggregate(db2, { sessionId: 's', checkpointRevision: i2.revision, base });
+    const a2 = freezeAggregate(db2, { sessionId: 's', checkpointRevision: i2.revision, base , projectId: 1});
     registerDispatchReceipt(db2, { dispatchId: 'disp-1', aggregateId: a2.id, namespace: 'verification', key: 'intent-v-6', digest: a2.digest, actor: 'worker-1', payloadHash: vReceipt('intent-v-6', a2.digest, 'exec-1', 'worker-1', [{ kind: 'combined', status: 'passed' }]).payloadHash });
     recordVerification(db2, a2.id, { digest: a2.digest, checks: [{ kind: 'combined', status: 'passed' }], verifiedBy: 'worker-1', intentKey: 'intent-v-6', executionId: 'exec-1' , receipt: vReceipt('intent-v-6', a2.digest, 'exec-1', 'worker-1', [{ kind: 'combined', status: 'passed' }])});
     registerDispatchReceipt(db2, { dispatchId: 'disp-1', aggregateId: a2.id, namespace: 'review', key: 'intent-r-8', digest: a2.digest, actor: 'r', payloadHash: rReceipt('intent-r-8', a2.digest, 'rev-1', 'r', 'approved', []).payloadHash });
@@ -215,7 +215,7 @@ describe('branch coverage: revision guard and pending journal', () => {
     const db = freshDb(); registerCandidate(db, cand());
     const integ = integrateCandidates(db, { sessionId: 's', teamId: 7, base, current: { ...base }, parentRevision: 'p' });
     for (const pr of [1, 2, 3, 4, 5]) approveTeamPlan(db, { teamId: 7, planRevision: pr, approvedBy: 'user-1' });
-    const agg = freezeAggregate(db, { sessionId: 's', checkpointRevision: integ.revision, base });
+    const agg = freezeAggregate(db, { sessionId: 's', checkpointRevision: integ.revision, base , projectId: 1});
     registerDispatchReceipt(db, { dispatchId: 'disp-1', aggregateId: agg.id, namespace: 'verification', key: 'intent-v-7', digest: agg.digest, actor: 'worker-1', payloadHash: vReceipt('intent-v-7', agg.digest, 'exec-1', 'worker-1', [{ kind: 'combined', status: 'passed' }]).payloadHash });
     recordVerification(db, agg.id, { digest: agg.digest, checks: [{ kind: 'combined', status: 'passed' }], verifiedBy: 'worker-1', intentKey: 'intent-v-7', executionId: 'exec-1' , receipt: vReceipt('intent-v-7', agg.digest, 'exec-1', 'worker-1', [{ kind: 'combined', status: 'passed' }])});
     registerDispatchReceipt(db, { dispatchId: 'disp-1', aggregateId: agg.id, namespace: 'review', key: 'intent-r-9', digest: agg.digest, actor: 'r', payloadHash: rReceipt('intent-r-9', agg.digest, 'rev-1', 'r', 'approved', []).payloadHash });
@@ -238,7 +238,7 @@ describe('branch coverage: deletion rollback restore', () => {
     registerCandidate(db, cand({ id: 'cand-z', childId: 'child-z', files: { 'z.txt': 'new\n' } }));
     const integ = integrateCandidates(db, { sessionId: 's', teamId: 7, base: { ...base, 'z.txt': 'old\n' }, current: { ...base, 'z.txt': 'old\n' }, parentRevision: 'p' });
     for (const pr of [1, 2, 3, 4, 5]) approveTeamPlan(db, { teamId: 7, planRevision: pr, approvedBy: 'user-1' });
-    const agg = freezeAggregate(db, { sessionId: 's', checkpointRevision: integ.revision, base: { ...base, 'z.txt': 'old\n' } });
+    const agg = freezeAggregate(db, { sessionId: 's', checkpointRevision: integ.revision, base: { ...base, 'z.txt': 'old\n' } , projectId: 1});
     registerDispatchReceipt(db, { dispatchId: 'disp-1', aggregateId: agg.id, namespace: 'verification', key: 'intent-v-8', digest: agg.digest, actor: 'worker-1', payloadHash: vReceipt('intent-v-8', agg.digest, 'exec-1', 'worker-1', [{ kind: 'combined', status: 'passed' }]).payloadHash });
     recordVerification(db, agg.id, { digest: agg.digest, checks: [{ kind: 'combined', status: 'passed' }], verifiedBy: 'worker-1', intentKey: 'intent-v-8', executionId: 'exec-1' , receipt: vReceipt('intent-v-8', agg.digest, 'exec-1', 'worker-1', [{ kind: 'combined', status: 'passed' }])});
     registerDispatchReceipt(db, { dispatchId: 'disp-1', aggregateId: agg.id, namespace: 'review', key: 'intent-r-10', digest: agg.digest, actor: 'r', payloadHash: rReceipt('intent-r-10', agg.digest, 'rev-1', 'r', 'approved', []).payloadHash });

@@ -31,6 +31,7 @@ function setupWorkspace(withDelete: boolean) {
   writeFileSync(join(workspaceRoot, 'a.txt'), 'alpha\nbeta\ngamma\n');
   if (withDelete) writeFileSync(join(workspaceRoot, 'gone.txt'), 'obsolete\n');
   const db: any = openDatabase({ path: ':memory:' }); runMigrations(db, allMigrations);
+  db.statement(`INSERT OR IGNORE INTO projects (id, alias, root_path, git_detected, registered_at) VALUES (1, 'm1-5', 'C:\proj', 0, '2026-01-01')`).run();
   db.exec('PRAGMA foreign_keys = OFF');
   db.statement(`INSERT INTO projects (alias, root_path, git_detected, registered_at, revision) VALUES ('m15', ?, 0, '2026-01-01', 1)`).run(workspaceRoot);
   const projectId = Number((db.statement('SELECT last_insert_rowid() AS id').get() as any).id);

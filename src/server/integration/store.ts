@@ -444,8 +444,10 @@ export function getAggregate(app: AppDatabase, id: string): AggregateRecord {
     projectId: (r as any).project_id ?? null };
 }
 
-export function freezeAggregate(app: AppDatabase, input: { sessionId: string; checkpointRevision: string; base: Tree; fs?: IntegrationFs; teamId?: number; projectId?: number }): AggregateRecord {
+export function freezeAggregate(app: AppDatabase, input: { sessionId: string; checkpointRevision: string; base: Tree; fs?: IntegrationFs; teamId?: number; projectId: number }): AggregateRecord {
   assertTree(input.base, 'base');
+  if (!input.projectId) throw new Error('freezeAggregate requires a projectId: aggregates are bound to a registered project at freeze');
+  if (!app.statement('SELECT id FROM projects WHERE id = ?').get(input.projectId)) throw new Error(`project ${input.projectId} not found`);
   return withWriteTransaction(app, () => {
     if (input.fs) reconcileInterruptedApplies(app, input.fs);
     const ckpt = app.statement<any>(
