@@ -399,3 +399,28 @@ Remediation (attempt 12) — review bc78c8e6-5731-4891-8f09-5bbc811162fe
 Developer evidence (attempt 12): 128 integration tests PASS; related
 suites PASS (database-init, team, f6-6, retention-inventory); `store.ts`
 95.82% lines / 90.5% branches / 100% functions; server tsc clean.
+
+## Remediation (attempt 13, review 3b593b7fd1a84831a4820aeae8ebae12)
+
+- Epoch-pinned evidence (v60): `integration_evidence_epoch` is the
+  authoritative epoch ledger (seeded at 0, advanced only via
+  `bumpEvidenceEpoch`); `recordVerification`/`recordReview` pin every
+  row into `integration_verification_epochs`/`integration_review_epochs`
+  and the epoch-keyed `integration_evidence_intent_epoch` ledger in the
+  same transaction. Acceptance and apply refuse digest-current rows
+  that lack an epoch pin, so directly inserted evidence cannot
+  authorize anything. `applyAggregateInner` captures the expected
+  evidence epoch before phase 1 and `assertStillAuthorized` rejects if
+  it advanced.
+- Recovery state machine (v60): claims write `integration_recovery_state`
+  (`reclaiming`, generation/attempt/token) inside the claim
+  transaction; journal settlement is fenced on that row still being
+  `reclaiming` for the same generation and attempt, and settle writes
+  move the row atomically with the same guards.
+- Per-project startup recovery: `recoverProjectsAtStartup` runs the
+  per-registered-root loop for the owned database and, when
+  `recoverSharedDb: true`, for a caller-supplied `db` (opt-in only, so
+  the default owner-process contract is unchanged).
+
+Developer evidence (attempt 13): 131 integration tests PASS (incl. 3
+new epoch-pinning tests); related suites PASS; server tsc clean.

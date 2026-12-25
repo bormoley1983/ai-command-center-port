@@ -37,7 +37,7 @@ describe('attempt-5: forward migration v53 from prior v52', () => {
     runMigrations(db, allMigrations);
     expect(integrateCandidates(db, { sessionId: 's', teamId: 7, base, current: { ...base }, parentRevision: 'p', candidateIds: [] }).status).toBe('ok');
     expect(db.statement<{ n: number }>('SELECT COUNT(*) AS n FROM integration_candidates').get()?.n).toBe(1);
-    expect(db.statement<{ value: string }>("SELECT value FROM app_meta WHERE key = 'schema_version'").get()?.value).toBe('59');
+    expect(db.statement<{ value: string }>("SELECT value FROM app_meta WHERE key = 'schema_version'").get()?.value).toBe('60');
     const tables = db.statement<{ name: string }>("SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'integration_%' ORDER BY name").all().map((r) => r.name);
     expect(tables).toContain('integration_intents'); expect(tables).toContain('integration_team_context');
     db.close();
@@ -149,7 +149,7 @@ describe('attempt-5: apply-time authority re-check', () => {
     const db = freshDb(); const agg = accepted(db);
     db.statement(`INSERT INTO integration_reviews (aggregate_id, digest, reviewer, outcome, findings_json, created_at) VALUES (?, ?, 'r2', 'rejected', '["bad"]', ?)`).run(agg.id, agg.digest, new Date().toISOString());
     const fs = memFs({ ...base });
-    expect(() => applyAggregate(db, agg.id, { fs, idempotencyKey: 'ap', expectedRevision: agg.revision, ...applyOpts })).toThrow(/no longer has a latest approved review/);
+    expect(() => applyAggregate(db, agg.id, { fs, idempotencyKey: 'ap', expectedRevision: agg.revision, ...applyOpts })).toThrow(/not pinned to its current epoch/);
     expect(fs.files.get('a.txt')).toBe(base['a.txt']);
     db.close();
   });

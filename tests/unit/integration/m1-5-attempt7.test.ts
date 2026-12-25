@@ -149,7 +149,7 @@ describe('attempt-7: finding 6 — prior v53 predecessor upgrade with real ledge
     db.statement('INSERT INTO schema_migrations (version, name, checksum) VALUES (53, ?, ?)').run('integration_intents_context_digest', checksum);
     db.statement(`INSERT INTO integration_processed (session_id, candidate_id, checkpoint_revision, input_digest, created_at) VALUES ('s', 'c1', 'rev1', 'd1', '2026-01-01')`).run();
     runMigrations(db, allMigrations);
-    expect(db.statement("SELECT value FROM app_meta WHERE key = 'schema_version'").get()?.value).toBe('59');
+    expect(db.statement("SELECT value FROM app_meta WHERE key = 'schema_version'").get()?.value).toBe('60');
     expect(db.statement("SELECT candidate_id FROM integration_processed").get()?.candidate_id).toBe('c1');
     db.close();
   });

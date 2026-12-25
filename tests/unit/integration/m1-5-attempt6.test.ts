@@ -148,7 +148,7 @@ describe('attempt-6: finding 8 — historical attempt-4 v52 upgrade', () => {
     db.db.exec(`INSERT INTO integration_processed (session_id, candidate_id, checkpoint_revision, input_digest, created_at)
       VALUES ('s', 'cand-a', 'rev-1', 'digest-1', '2026-01-01T00:00:00.000Z')`);
     expect(() => runMigrations(db, allMigrations)).not.toThrow();
-    expect(db.statement<{ value: string }>("SELECT value FROM app_meta WHERE key = 'schema_version'").get()?.value).toBe('59');
+    expect(db.statement<{ value: string }>("SELECT value FROM app_meta WHERE key = 'schema_version'").get()?.value).toBe('60');
     const row = db.statement<any>('SELECT session_id, candidate_id, checkpoint_revision, input_digest FROM integration_processed').get();
     expect(row).toMatchObject({ session_id: 's', candidate_id: 'cand-a', checkpoint_revision: 'rev-1', input_digest: 'digest-1' });
     // Reopen-equivalent: a second migration run is idempotent.
@@ -190,7 +190,7 @@ describe('attempt-6: branch coverage', () => {
   it('a failed check at the current epoch invalidates apply-time authorization', () => {
     const db = freshDb(); const agg = accepted(db);
     db.statement(`INSERT INTO integration_checks (aggregate_id, digest, kind, status, epoch, created_at) VALUES (?, ?, 'combined', 'failed', 0, '2026-01-01T00:00:00.000Z')`).run(agg.id, agg.digest);
-    expect(() => applyAggregate(db, agg.id, { fs: memFs({ ...base }), idempotencyKey: 'ap', expectedRevision: agg.revision, ...applyOpts })).toThrow(/no longer has current passing combined verification/);
+    expect(() => applyAggregate(db, agg.id, { fs: memFs({ ...base }), idempotencyKey: 'ap', expectedRevision: agg.revision, ...applyOpts })).toThrow(/not pinned to its current epoch/);
     db.close();
   });
 });

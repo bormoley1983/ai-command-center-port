@@ -80,6 +80,10 @@ export interface CreateServerOptions {
   db?: AppDatabase | null;
   /** Path opened + owned when `db` is unset (default: config.dbPath). */
   dbPath?: string;
+  /** Run per-project startup recovery against a caller-supplied `db`
+   *  (default: false — the owner process is responsible). Opt in only
+   *  when this process is the sole service instance for that database. */
+  recoverSharedDb?: boolean;
   /** Login rate limiter (tests inject a fake clock). */
   rateLimiter?: LoginRateLimiter;
   /** Secure attribute for session/CSRF cookies — HTTPS only (F1: false). */
@@ -102,6 +106,23 @@ export interface CreateServerOptions {
    * (crashed) owner without a real process.
    */
   isProcessAlive?: (pid: number) => boolean;
+}
+
+function recoverProjectsAtStartup(db: AppDatabase): void {
+  const projectRoots = db.statement<{ root_path: string }>('SELECT root_path FROM projects ORDER BY id').all();
+  for (const { root_path } of projectRoots) {
+    const startupFs: IntegrationFs = {
+      read: (p) => {
+        const full = resolve(root_path, p);
+        if (!full.startsWith(resolve(root_path) + sep)) throw new Error(`path ${p} escapes project root`);
+        return readFileSync(full, 'utf8'); // throws (never null) on failure
+      },
+      write: (p, c) => { writeFileSync(resolve(root_path, p), c, 'utf8'); },
+      remove: (p) => { rmSync(resolve(root_path, p), { force: true }); },
+      canonicalRoot: () => realpathSync(root_path),
+    };
+    recoverAtStartup(db, startupFs, { abandonAll: true });
+  }
 }
 
 export async function createServer(options: CreateServerOptions = {}): Promise<FastifyInstance> {
@@ -180,23 +201,11 @@ export async function createServer(options: CreateServerOptions = {}): Promise<F
     // process is responsible for its own startup recovery.)
     // Recovery is per registered project root; a null/legacy root
     // fails closed as uncertain instead of guessing the cwd.
-    const projectRoots = ownedDb.statement<{ root_path: string }>('SELECT root_path FROM projects ORDER BY id').all();
-    for (const { root_path } of projectRoots) {
-      const startupFs: IntegrationFs = {
-        read: (p) => {
-          const full = resolve(root_path, p);
-          if (!full.startsWith(resolve(root_path) + sep)) throw new Error(`path ${p} escapes project root`);
-          return readFileSync(full, 'utf8'); // throws (never null) on failure
-        },
-        write: (p, c) => { writeFileSync(resolve(root_path, p), c, 'utf8'); },
-        remove: (p) => { rmSync(resolve(root_path, p), { force: true }); },
-        canonicalRoot: () => realpathSync(root_path),
-      };
-      recoverAtStartup(ownedDb, startupFs, { abandonAll: true });
-    }
+    recoverProjectsAtStartup(ownedDb);
     authDb = ownedDb;
   } else {
     authDb = options.db;
+    if (authDb && options.recoverSharedDb) recoverProjectsAtStartup(authDb);
   }
   // Round-8 P2-4: the scheduler drain handle (set when the scheduler is
   // created below). The owned-db close AWAITS it — an in-flight scheduler pass
