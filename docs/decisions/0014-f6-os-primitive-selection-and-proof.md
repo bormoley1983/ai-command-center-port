@@ -193,17 +193,25 @@ Review `aa537811-02b0-44eb-ae79-520c4b20cb62` (REVIEW_FAILED) required
 identity to be bound at the mutation syscall, not just verified before it,
 and exact metadata evidence. Remediation:
 
-- **POSIX — identity bound at the syscall.**
-  `posix-apply-backend.ts` now uses `renameat2(RENAME_EXCHANGE)` for edit
-  (staged file ↔ target) and delete (target ↔ unique trash file), then
-  re-verifies the swapped inode through a fresh `O_NOFOLLOW` fd and
-  restores the exchange on mismatch — a substituted target is never
-  destroyed. Creates and moves to an absent destination use
-  `RENAME_NOREPLACE` from an `O_EXCL` staged file. Mode is set with
-  `fchmod` on the staged fd (umask-independent) and asserted on the
-  post-image. Swap fixtures (inode replacement in `beforeMutation` for
-  edit and delete; in-place tamper for move) demonstrate detection and
-  restoration on Linux.
+- **POSIX — identity bound at the exchange, with a disclosed residual
+  window.** `posix-apply-backend.ts` uses `renameat2(RENAME_EXCHANGE)`
+  for edit (staged file ↔ target) and delete (target ↔ unique trash
+  file), then re-verifies the swapped inode through a fresh
+  `O_NOFOLLOW` fd and restores the exchange on mismatch — a target
+  substituted *before* the exchange is never destroyed. `RENAME_EXCHANGE`
+  itself is not identity-conditional (it swaps whatever inode currently
+  occupies the name), and the post-exchange `unlinkat` of the trash
+  name is by name, so a replacement between post-exchange verification
+  and `unlinkat` could still cause an unintended inode to be removed.
+  No POSIX primitive binds identity to unlink-by-name; this residual
+  window is disclosed, the fixtures inject swaps at `beforeMutation`
+  only, and POSIX obligation (1) is therefore **not yet fully proven**
+  pending either a stronger primitive or an explicit scoping decision.
+  Creates and moves to an absent destination use `RENAME_NOREPLACE` from
+  an `O_EXCL` staged file. Mode is set with `fchmod` on the staged fd
+  (umask-independent) and asserted on the post-image. Swap fixtures
+  (inode replacement in `beforeMutation` for edit and delete; in-place
+  tamper for move) demonstrate detection and restoration on Linux.
 - **Windows — partially bound, honestly narrowed.** Deletion remains
   fully handle-bound (`NtSetInformationFile` FileDispositionInformationEx
   on a handle verified through `GetFileInformationByHandle`, held open
@@ -223,10 +231,16 @@ and exact metadata evidence. Remediation:
   18/18 PASS on Linux (WSL Ubuntu, Node 26.15.1), including
   beforeMutation swap fixtures and exact-mode assertions (POSIX under
   restrictive umask 0o077; Windows readonly attribute).
-- **Enablement decision: still fail-closed.** Obligation (1) is met on
-  POSIX and for Windows deletion only; Windows replacement/move and
-  macOS remain unproven. `getApplyBackend()` stays `null` until all
-  advertised platforms are proven and independently reviewed.
+- **Enablement decision: still fail-closed.** Obligation (1) is met
+  only for Windows deletion; POSIX carries the residual verify-to-unlink
+  window above, Windows replacement/move are pathname-bound, and macOS
+  remains unproven. Attempt-4 (commit 982f5e5) closed the orphan-staging
+  finding (pre-rename failures now clean up staged artifacts, fixture
+  verified on both platforms, 19/19) and re-probed Windows rename-over
+  via `SetFileInformationByHandle` (class 37) — still unsuccessful.
+  Review `d3b80e9b-7a92-4488-b20d-0963f12bd754` (REVIEW_FAILED) keeps
+  the two High findings open. `getApplyBackend()` stays `null` until
+  all advertised platforms are proven and independently reviewed.
 
 ## 4. Consequences
 
