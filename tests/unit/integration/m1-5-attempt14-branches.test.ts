@@ -11,7 +11,7 @@ function freshDb(): any { const db: any = openDatabase({ path: ':memory:' }); ru
 function frozenAgg(db: any, suffix = '') {
   registerCandidate(db, { id: 'cand-a' + suffix, teamId: 7, childId: 'child-a' + suffix, planRevision: 1, baseCheckpoint: 'p', files: { 'a.txt': 'ALPHA\nbeta\ngamma\n' }, checks: [] });
   const integ = integrateCandidates(db, { sessionId: 's', teamId: 7, base, current: { ...base }, parentRevision: 'p' });
-  for (const pr of [1, 2, 3, 4, 5]) approveTeamPlan(db, { teamId: 7, planRevision: pr, approvedBy: 'user-1' });
+  for (const pr of [1, 2, 3, 4, 5]) {approveTeamPlan(db, { teamId: 7, planRevision: pr, approvedBy: 'user-1' });}
   return freezeAggregate(db, { sessionId: 's', checkpointRevision: integ.revision, base , projectId: 1});
 }
 
@@ -20,7 +20,7 @@ describe('attempt-14: freeze and accept guard branches', () => {
     const db = freshDb(); const agg = frozenAgg(db);
     db.statement(`INSERT INTO integration_apply_operations (key, aggregate_id, session_id, expected_revision, expected_digest, state, created_at) VALUES ('flight', ?, 's', ?, ?, 'in-progress', '2026-01-01')`).run(agg.id, agg.revision, agg.digest);
     const integ2 = integrateCandidates(db, { sessionId: 's2', teamId: 7, base, current: { ...base }, parentRevision: 'p' });
-    for (const pr of [1, 2, 3, 4, 5]) approveTeamPlan(db, { teamId: 7, planRevision: pr, approvedBy: 'user-1' });
+    for (const pr of [1, 2, 3, 4, 5]) {approveTeamPlan(db, { teamId: 7, planRevision: pr, approvedBy: 'user-1' });}
     expect(() => freezeAggregate(db, { sessionId: 's2', checkpointRevision: integ2.revision, base , projectId: 1})).toThrow(/in-flight/);
     db.close();
   });
@@ -29,7 +29,7 @@ describe('attempt-14: freeze and accept guard branches', () => {
     const db = freshDb();
     registerCandidate(db, { id: 'cand-a', teamId: 7, childId: 'child-a', planRevision: 1, baseCheckpoint: 'p', files: { 'a.txt': 'ALPHA\nbeta\ngamma\n' }, checks: [] });
     const integ = integrateCandidates(db, { sessionId: 's', teamId: 7, base, current: { ...base }, parentRevision: 'p' });
-    for (const pr of [1, 2, 3, 4, 5]) approveTeamPlan(db, { teamId: 7, planRevision: pr, approvedBy: 'user-1' });
+    for (const pr of [1, 2, 3, 4, 5]) {approveTeamPlan(db, { teamId: 7, planRevision: pr, approvedBy: 'user-1' });}
     expect(() => freezeAggregate(db, { sessionId: 's', checkpointRevision: integ.revision, base: { 'a.txt': 'different\n' } , projectId: 1})).toThrow(/base does not match/);
     db.close();
   });
@@ -39,7 +39,7 @@ describe('attempt-14: freeze and accept guard branches', () => {
     registerCandidate(db, { id: 'cand-a', teamId: 7, childId: 'child-a', planRevision: 1, baseCheckpoint: 'p', files: { 'a.txt': 'ALPHA\nbeta\ngamma\n' }, checks: [] });
     const integ = integrateCandidates(db, { sessionId: 's', teamId: 7, base, current: { ...base }, parentRevision: 'p' });
     registerCandidate(db, { id: 'cand-late', teamId: 7, childId: 'child-late', planRevision: 1, baseCheckpoint: 'p', files: { 'b.txt': 'ONE\ntwo\n' }, checks: [] });
-    for (const pr of [1, 2, 3, 4, 5]) approveTeamPlan(db, { teamId: 7, planRevision: pr, approvedBy: 'user-1' });
+    for (const pr of [1, 2, 3, 4, 5]) {approveTeamPlan(db, { teamId: 7, planRevision: pr, approvedBy: 'user-1' });}
     expect(() => freezeAggregate(db, { sessionId: 's', checkpointRevision: integ.revision, base , projectId: 1})).toThrow(/required set does not match/);
     db.close();
   });
@@ -86,7 +86,7 @@ describe('attempt-14: merge and resolution guards', () => {
     registerCandidate(db, { id: 'mc-a', teamId: 7, childId: 'ch-a', planRevision: 1, baseCheckpoint: 'p', files: { 'a.txt': 'ALPHA\nbeta\ngamma\n' }, checks: [] });
     const integ = integrateCandidates(db, { sessionId: 's', teamId: 7, base, current: { ...base, 'a.txt': 'EXTERNAL\nbeta\ngamma\n' }, parentRevision: 'p' });
     expect(integ.status).not.toBe('complete');
-    for (const pr of [1, 2, 3, 4, 5]) approveTeamPlan(db, { teamId: 7, planRevision: pr, approvedBy: 'user-1' });
+    for (const pr of [1, 2, 3, 4, 5]) {approveTeamPlan(db, { teamId: 7, planRevision: pr, approvedBy: 'user-1' });}
     expect(() => freezeAggregate(db, { sessionId: 's', checkpointRevision: integ.revision, base , projectId: 1})).toThrow(/not found|open conflict/);
     const conflict: any = db.statement("SELECT * FROM integration_conflicts WHERE session_id = 's'").get();
     expect(conflict).toBeTruthy();
@@ -101,9 +101,9 @@ describe('attempt-14: merge and resolution guards', () => {
 
   it('freeze refuses wrong-session and unknown checkpoints', () => {
     const db = freshDb(); const agg = frozenAgg(db);
-    for (const pr of [1, 2, 3, 4, 5]) approveTeamPlan(db, { teamId: 7, planRevision: pr, approvedBy: 'user-1' });
+    for (const pr of [1, 2, 3, 4, 5]) {approveTeamPlan(db, { teamId: 7, planRevision: pr, approvedBy: 'user-1' });}
     expect(() => freezeAggregate(db, { sessionId: 'nope', checkpointRevision: agg.checkpointRevision, base , projectId: 1})).toThrow(/belongs to session/);
-    for (const pr of [1, 2, 3, 4, 5]) approveTeamPlan(db, { teamId: 7, planRevision: pr, approvedBy: 'user-1' });
+    for (const pr of [1, 2, 3, 4, 5]) {approveTeamPlan(db, { teamId: 7, planRevision: pr, approvedBy: 'user-1' });}
     expect(() => freezeAggregate(db, { sessionId: 's', checkpointRevision: 'missing', base , projectId: 1})).toThrow(/not found/);
     db.close();
   });
@@ -207,7 +207,7 @@ describe('attempt-14: freeze/plan-set edge branches', () => {
   it('freeze refuses an empty checkpoint', () => {
     const db = freshDb();
     const integ = integrateCandidates(db, { sessionId: 's', teamId: 7, base, current: { ...base }, parentRevision: 'p' });
-    for (const pr of [1, 2, 3, 4, 5]) approveTeamPlan(db, { teamId: 7, planRevision: pr, approvedBy: 'user-1' });
+    for (const pr of [1, 2, 3, 4, 5]) {approveTeamPlan(db, { teamId: 7, planRevision: pr, approvedBy: 'user-1' });}
     expect(() => freezeAggregate(db, { sessionId: 's', checkpointRevision: integ.revision, base , projectId: 1})).toThrow(/not found|empty checkpoint/);
     db.close();
   });
@@ -239,7 +239,7 @@ describe('attempt-14: phase-2 classification branches', () => {
     registerCandidate(db, { id: 'p2-a', teamId: 7, childId: 'ch-a', planRevision: 1, baseCheckpoint: 'p', files: { 'a.txt': 'ALPHA\nbeta\ngamma\n' }, checks: [] });
     registerCandidate(db, { id: 'p2-b', teamId: 7, childId: 'ch-b', planRevision: 1, baseCheckpoint: 'p', files: { 'b.txt': 'ONE\ntwo\n' }, checks: [] });
     const integ = integrateCandidates(db, { sessionId: 's', teamId: 7, base, current: { ...base }, parentRevision: 'p' });
-    for (const pr of [1, 2, 3, 4, 5]) approveTeamPlan(db, { teamId: 7, planRevision: pr, approvedBy: 'user-1' });
+    for (const pr of [1, 2, 3, 4, 5]) {approveTeamPlan(db, { teamId: 7, planRevision: pr, approvedBy: 'user-1' });}
     const agg = freezeAggregate(db, { sessionId: 's', checkpointRevision: integ.revision, base , projectId: 1});
     registerDispatchReceipt(db, { dispatchId: 'disp-1', aggregateId: agg.id, namespace: 'verification', key: 'p2v', digest: agg.digest, actor: 'w', payloadHash: vReceipt('p2v', agg.digest, 'e', 'w', [{ kind: 'combined', status: 'passed' }]).payloadHash });
     recordVerification(db, agg.id, { digest: agg.digest, intentKey: 'p2v', checks: [{ kind: 'combined', status: 'passed' }], verifiedBy: 'w', executionId: 'e' , receipt: vReceipt('p2v', agg.digest, 'e', 'w', [{ kind: 'combined', status: 'passed' }])});
@@ -267,7 +267,7 @@ describe('attempt-14: phase-2 classification branches', () => {
   it('a write fault with a failing rollback marks the path uncertain', () => {
     const db = freshDb(); const agg = acceptedAgg(db);
     const fs = memFs({ ...base });
-    fs.write = (p: string, c: string) => { if (p === 'b.txt' && c === agg.postimages['b.txt']) throw new Error('disk full'); if (p === 'a.txt' && c === base['a.txt']) throw new Error('rollback blocked'); fs.files.set(p, c); };
+    fs.write = (p: string, c: string) => { if (p === 'b.txt' && c === agg.postimages['b.txt']) {throw new Error('disk full');} if (p === 'a.txt' && c === base['a.txt']) {throw new Error('rollback blocked');} fs.files.set(p, c);; return fs.files; };
     db.statement(`INSERT OR IGNORE INTO projects (id, alias, root_path, git_detected, registered_at) VALUES (1, 'm1-5', ?, 0, '2026-01-01')`).run('C:\\proj');
     expect(() => applyAggregate(db, agg.id, { legacyOnly: true, fs, idempotencyKey: 'p2-uncertain', expectedRevision: agg.revision, projectId: 1, workspaceRoot: 'C:\\proj', acquireHold: () => () => {} })).toThrow(/disk full/);
     expect(db.statement("SELECT state FROM integration_apply_operations WHERE key = 'p2-uncertain'").get()?.state).toBe('uncertain');
@@ -277,7 +277,7 @@ describe('attempt-14: phase-2 classification branches', () => {
   it('postimage verification failure marks the path uncertain', () => {
     const db = freshDb(); const agg = acceptedAgg(db);
     const fs = memFs({ ...base });
-    fs.write = (p: string, c: string) => { fs.files.set(p, c === agg.postimages['b.txt'] ? 'CORRUPT\n' : c); };
+    fs.write = (p: string, c: string) => { fs.files.set(p, c === agg.postimages['b.txt'] ? 'CORRUPT\n' : c);; return fs.files; };
     db.statement(`INSERT OR IGNORE INTO projects (id, alias, root_path, git_detected, registered_at) VALUES (1, 'm1-5', ?, 0, '2026-01-01')`).run('C:\\proj');
     expect(() => applyAggregate(db, agg.id, { legacyOnly: true, fs, idempotencyKey: 'p2-verify', expectedRevision: agg.revision, projectId: 1, workspaceRoot: 'C:\\proj', acquireHold: () => () => {} })).toThrow(/postimage verification failed/);
     expect(db.statement("SELECT state FROM integration_apply_operations WHERE key = 'p2-verify'").get()?.state).toBe('uncertain');
@@ -289,7 +289,7 @@ describe('attempt-14: phase-2 rollback classification', () => {
   function acceptedAgg2(db: any) {
     registerCandidate(db, { id: 'rb-a', teamId: 7, childId: 'ch-a', planRevision: 1, baseCheckpoint: 'p', files: { 'a.txt': 'ALPHA\nbeta\ngamma\n', 'new.txt': 'CREATED\n' }, checks: [] });
     const integ = integrateCandidates(db, { sessionId: 's', teamId: 7, base, current: { ...base }, parentRevision: 'p' });
-    for (const pr of [1, 2, 3, 4, 5]) approveTeamPlan(db, { teamId: 7, planRevision: pr, approvedBy: 'user-1' });
+    for (const pr of [1, 2, 3, 4, 5]) {approveTeamPlan(db, { teamId: 7, planRevision: pr, approvedBy: 'user-1' });}
     const agg = freezeAggregate(db, { sessionId: 's', checkpointRevision: integ.revision, base , projectId: 1});
     registerDispatchReceipt(db, { dispatchId: 'disp-1', aggregateId: agg.id, namespace: 'verification', key: 'rbv', digest: agg.digest, actor: 'w', payloadHash: vReceipt('rbv', agg.digest, 'e', 'w', [{ kind: 'combined', status: 'passed' }]).payloadHash });
     recordVerification(db, agg.id, { digest: agg.digest, intentKey: 'rbv', checks: [{ kind: 'combined', status: 'passed' }], verifiedBy: 'w', executionId: 'e' , receipt: vReceipt('rbv', agg.digest, 'e', 'w', [{ kind: 'combined', status: 'passed' }])});
@@ -306,7 +306,7 @@ describe('attempt-14: phase-2 rollback classification', () => {
   it('a fault before the mutation lands rolls the operation back cleanly', () => {
     const db = freshDb(); const agg = acceptedAgg2(db);
     const fs = memFs2({ ...base });
-    fs.write = (p: string, c: string) => { if (p === 'new.txt') throw new Error('disk full'); fs.files.set(p, c); };
+    fs.write = (p: string, c: string) => { if (p === 'new.txt') {throw new Error('disk full');} fs.files.set(p, c);; return fs.files; };
     db.statement(`INSERT OR IGNORE INTO projects (id, alias, root_path, git_detected, registered_at) VALUES (1, 'm1-5', ?, 0, '2026-01-01')`).run('C:\\proj');
     expect(() => applyAggregate(db, agg.id, { legacyOnly: true, fs, idempotencyKey: 'rb-noland', expectedRevision: agg.revision, projectId: 1, workspaceRoot: 'C:\\proj', acquireHold: () => () => {} })).toThrow(/disk full/);
     expect(db.statement("SELECT state FROM integration_apply_operations WHERE key = 'rb-noland'").get()?.state).toBe('rolled-back');
@@ -317,7 +317,7 @@ describe('attempt-14: phase-2 rollback classification', () => {
   it('an externally edited path after a write is preserved and marked uncertain', () => {
     const db = freshDb(); const agg = acceptedAgg2(db);
     const fs = memFs2({ ...base });
-    fs.write = (p: string, c: string) => { fs.files.set(p, p === 'a.txt' ? 'EXTERNAL\n' : c); };
+    fs.write = (p: string, c: string) => { fs.files.set(p, p === 'a.txt' ? 'EXTERNAL\n' : c);; return fs.files; };
     db.statement(`INSERT OR IGNORE INTO projects (id, alias, root_path, git_detected, registered_at) VALUES (1, 'm1-5', ?, 0, '2026-01-01')`).run('C:\\proj');
     expect(() => applyAggregate(db, agg.id, { legacyOnly: true, fs, idempotencyKey: 'rb-external', expectedRevision: agg.revision, projectId: 1, workspaceRoot: 'C:\\proj', acquireHold: () => () => {} })).toThrow(/postimage verification failed/);
     expect(fs.files.get('a.txt')).toBe('EXTERNAL\n');
@@ -328,7 +328,7 @@ describe('attempt-14: phase-2 rollback classification', () => {
   it('rollback removes a newly created file', () => {
     const db = freshDb(); const agg = acceptedAgg2(db);
     const fs = memFs2({ ...base });
-    fs.write = (p: string, c: string) => { if (p === 'a.txt') throw new Error('disk full'); fs.files.set(p, c); };
+    fs.write = (p: string, c: string) => { if (p === 'a.txt') {throw new Error('disk full');} fs.files.set(p, c);; return fs.files; };
     db.statement(`INSERT OR IGNORE INTO projects (id, alias, root_path, git_detected, registered_at) VALUES (1, 'm1-5', ?, 0, '2026-01-01')`).run('C:\\proj');
     expect(() => applyAggregate(db, agg.id, { legacyOnly: true, fs, idempotencyKey: 'rb-remove', expectedRevision: agg.revision, projectId: 1, workspaceRoot: 'C:\\proj', acquireHold: () => () => {} })).toThrow(/disk full/);
     expect(fs.files.has('new.txt')).toBe(false);
@@ -341,7 +341,7 @@ describe('attempt-14: reconciler classification branches', () => {
   function planted(db: any, key: string, state: string, rows: Array<[string, string | null, string | null, string]>) {
     const agg = frozenAgg(db, '-' + key);
     db.statement(`INSERT INTO integration_apply_operations (key, aggregate_id, session_id, expected_revision, expected_digest, state, workspace_root, created_at) VALUES (?, ?, 's', ?, ?, ?, 'C:\\proj', '2026-01-01')`).run(key, agg.id, agg.revision, agg.digest, state);
-    for (const [path, pre, post, jstate] of rows) db.statement(`INSERT INTO integration_apply_journal (aggregate_id, rel_path, phase, preimage_json, postimage_json, state, op_key, attempt_no, generation, created_at) VALUES (?, ?, 'intent', ?, ?, ?, ?, 1, 1, '2026-01-01')`).run(agg.id, path, JSON.stringify(pre), JSON.stringify(post), jstate, key);
+    for (const [path, pre, post, jstate] of rows) {db.statement(`INSERT INTO integration_apply_journal (aggregate_id, rel_path, phase, preimage_json, postimage_json, state, op_key, attempt_no, generation, created_at) VALUES (?, ?, 'intent', ?, ?, ?, ?, 1, 1, '2026-01-01')`).run(agg.id, path, JSON.stringify(pre), JSON.stringify(post), jstate, key);}
     return agg;
   }
   it('all postimages settle as applied', () => {
@@ -382,7 +382,7 @@ describe('attempt-14: guard branches', () => {
     expect(() => recordVerification(db, agg.id, { digest: agg.digest, intentKey: 'g3', checks: [{ kind: 'combined', status: 'weird' as never }], verifiedBy: 'w', executionId: 'e' , receipt: vReceipt('g3', agg.digest, 'e', 'w', [{ kind: 'combined', status: 'weird' as never }])})).toThrow(/invalid check status/);
     registerDispatchReceipt(db, { dispatchId: 'disp-1', aggregateId: agg.id, namespace: 'verification', key: 'g4', digest: agg.digest, actor: 'w', payloadHash: vReceipt('g4', agg.digest, '', 'w', [{ kind: 'combined', status: 'passed' }]).payloadHash });
     expect(() => recordVerification(db, agg.id, { digest: agg.digest, intentKey: 'g4', checks: [{ kind: 'combined', status: 'passed' }], verifiedBy: 'w', executionId: '' , receipt: vReceipt('g4', agg.digest, '', 'w', [{ kind: 'combined', status: 'passed' }])})).toThrow(/execution id/);
-    registerDispatchReceipt(db, { dispatchId: 'disp-1', aggregateId: agg.id, namespace: 'verification', key: 'g5', digest: agg.digest, actor: undefined, payloadHash: vReceipt('g5', agg.digest, 'e', undefined, [{ kind: 'combined', status: 'passed' }]).payloadHash });
+    registerDispatchReceipt(db, { dispatchId: 'disp-1', aggregateId: agg.id, namespace: 'verification', key: 'g5', digest: agg.digest, actor: null, payloadHash: vReceipt('g5', agg.digest, 'e', undefined, [{ kind: 'combined', status: 'passed' }]).payloadHash });
     expect(() => recordVerification(db, agg.id, { digest: agg.digest, intentKey: 'g5', checks: [{ kind: 'combined', status: 'passed' }], executionId: 'e' , receipt: vReceipt('g5', agg.digest, 'e', undefined, [{ kind: 'combined', status: 'passed' }])})).toThrow(/verified_by/);
     registerDispatchReceipt(db, { dispatchId: 'disp-1', aggregateId: agg.id, namespace: 'verification', key: '', digest: agg.digest, actor: 'w', payloadHash: vReceipt('', agg.digest, 'e', 'w', [{ kind: 'combined', status: 'passed' }]).payloadHash });
     expect(() => recordVerification(db, agg.id, { digest: agg.digest, intentKey: '', checks: [{ kind: 'combined', status: 'passed' }], verifiedBy: 'w', executionId: 'e' , receipt: vReceipt('', agg.digest, 'e', 'w', [{ kind: 'combined', status: 'passed' }])})).toThrow(/intent key/);
@@ -458,7 +458,7 @@ describe('attempt-14: guard branches', () => {
     registerCandidate(db, { id: 'c1', teamId: 7, childId: 'ch1', planRevision: 1, baseCheckpoint: 'p', files: { 'a.txt': 'ALPHA\nbeta\ngamma\n' }, checks: [] });
     registerCandidate(db, { id: 'c2', teamId: 7, childId: 'ch2', planRevision: 2, baseCheckpoint: 'p', files: { 'b.txt': 'ONE\ntwo\n' }, checks: [] });
     const integ = integrateCandidates(db, { sessionId: 's', teamId: 7, base, current: { ...base }, parentRevision: 'p' });
-    for (const pr of [1, 2, 3, 4, 5]) approveTeamPlan(db, { teamId: 7, planRevision: pr, approvedBy: 'user-1' });
+    for (const pr of [1, 2, 3, 4, 5]) {approveTeamPlan(db, { teamId: 7, planRevision: pr, approvedBy: 'user-1' });}
     expect(() => freezeAggregate(db, { sessionId: 's', checkpointRevision: integ.revision, base , projectId: 1})).toThrow(/exactly one plan revision/);
     db.close();
   });

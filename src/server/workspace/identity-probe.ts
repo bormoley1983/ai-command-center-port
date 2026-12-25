@@ -1,3 +1,4 @@
+/* eslint-disable @typescript-eslint/no-explicit-any -- DB-row access / koffi FFI interop: row and native-function shapes are untyped at this boundary. */
 /**
  * ADR 0014 §3 obligation (1) capability probe: can this runtime bind a
  * file's identity through an OPEN HANDLE (Windows CreateFileW +

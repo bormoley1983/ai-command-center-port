@@ -11,7 +11,7 @@ function freshDb(): any { const db: any = openDatabase({ path: ':memory:' }); ru
 function frozenAgg(db: any) {
   registerCandidate(db, { id: 'cand-a', teamId: 7, childId: 'child-a', planRevision: 1, baseCheckpoint: 'p', files: { 'a.txt': 'ALPHA\nbeta\ngamma\n' }, checks: [] });
   const integ = integrateCandidates(db, { sessionId: 's', teamId: 7, base, current: { ...base }, parentRevision: 'p' });
-  for (const pr of [1, 2, 3, 4, 5]) approveTeamPlan(db, { teamId: 7, planRevision: pr, approvedBy: 'user-1' });
+  for (const pr of [1, 2, 3, 4, 5]) {approveTeamPlan(db, { teamId: 7, planRevision: pr, approvedBy: 'user-1' });}
   return freezeAggregate(db, { sessionId: 's', checkpointRevision: integ.revision, base , projectId: 1});
 }
 function evidence(db: any, agg: any, suffix = '') {
@@ -24,7 +24,7 @@ function evidence(db: any, agg: any, suffix = '') {
 describe('attempt-12: plan approvals', () => {
   it('a revoked plan approval blocks acceptance', () => {
     const db = freshDb(); const agg = frozenAgg(db);
-    for (const pr of [1, 2, 3, 4, 5]) approveTeamPlan(db, { teamId: 7, planRevision: pr, approvedBy: 'user-1' }); revokeTeamPlan(db, { teamId: 7, planRevision: 1 });
+    for (const pr of [1, 2, 3, 4, 5]) {approveTeamPlan(db, { teamId: 7, planRevision: pr, approvedBy: 'user-1' });} revokeTeamPlan(db, { teamId: 7, planRevision: 1 });
     evidence(db, agg);
     expect(() => acceptAggregate(db, agg.id, { acceptedBy: 'user-1', expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc-plan' })).toThrow(/revoked/);
     db.close();
@@ -104,7 +104,7 @@ describe('attempt-12: merge branch coverage', () => {
   it('freeze accepts an fs for interrupted-apply reconciliation', () => {
     const db = freshDb(); const agg = frozenAgg(db);
     const fs: any = { read: () => null, canonicalRoot: () => 'C:\\proj' };
-    for (const pr of [1, 2, 3, 4, 5]) approveTeamPlan(db, { teamId: 7, planRevision: pr, approvedBy: 'user-1' });
+    for (const pr of [1, 2, 3, 4, 5]) {approveTeamPlan(db, { teamId: 7, planRevision: pr, approvedBy: 'user-1' });}
     expect(() => freezeAggregate(db, { sessionId: 's', checkpointRevision: agg.checkpointRevision, base, fs , projectId: 1})).not.toThrow();
     db.close();
   });
@@ -145,15 +145,14 @@ describe('attempt-12: apply rollback restores a landed write', () => {
     const db = freshDb();
     registerCandidate(db, { id: 'cand-2', teamId: 7, childId: 'child-2', planRevision: 1, baseCheckpoint: 'p', files: { 'a.txt': 'ALPHA\nbeta\ngamma\n', 'b.txt': 'ONE\ntwo\n' }, checks: [] });
     const integ = integrateCandidates(db, { sessionId: 's', teamId: 7, base, current: { ...base }, parentRevision: 'p' });
-    for (const pr of [1, 2, 3, 4, 5]) approveTeamPlan(db, { teamId: 7, planRevision: pr, approvedBy: 'user-1' });
+    for (const pr of [1, 2, 3, 4, 5]) {approveTeamPlan(db, { teamId: 7, planRevision: pr, approvedBy: 'user-1' });}
     const agg2 = freezeAggregate(db, { sessionId: 's', checkpointRevision: integ.revision, base , projectId: 1});
     evidence(db, agg2);
     acceptAggregate(db, agg2.id, { acceptedBy: 'user-1', expectedRevision: agg2.revision, expectedDigest: agg2.digest, idempotencyKey: 'acc-rollback-2' });
     const files = new Map(Object.entries(base));
-    let writes = 0;
     const fs: any = {
       read: (p: string) => files.get(p) ?? null,
-      write: (p: string, c: string) => { if (p === 'b.txt' && c.startsWith('ONE')) throw new Error('mid-apply fault'); files.set(p, c); },
+      write: (p: string, c: string) => { if (p === 'b.txt' && c.startsWith('ONE')) {throw new Error('mid-apply fault');} files.set(p, c); },
       remove: (p: string) => { files.delete(p); },
       canonicalRoot: () => 'C:\\proj',
     };
@@ -170,14 +169,14 @@ describe('attempt-12: apply rollback with a newly added file', () => {
     const db = freshDb();
     registerCandidate(db, { id: 'cand-3', teamId: 7, childId: 'child-3', planRevision: 1, baseCheckpoint: 'p', files: { 'a.txt': 'ALPHA\nbeta\ngamma\n', 'new.txt': 'brand new\n' }, checks: [] });
     const integ = integrateCandidates(db, { sessionId: 's', teamId: 7, base, current: { ...base }, parentRevision: 'p' });
-    for (const pr of [1, 2, 3, 4, 5]) approveTeamPlan(db, { teamId: 7, planRevision: pr, approvedBy: 'user-1' });
+    for (const pr of [1, 2, 3, 4, 5]) {approveTeamPlan(db, { teamId: 7, planRevision: pr, approvedBy: 'user-1' });}
     const agg3 = freezeAggregate(db, { sessionId: 's', checkpointRevision: integ.revision, base , projectId: 1});
     evidence(db, agg3);
     acceptAggregate(db, agg3.id, { acceptedBy: 'user-1', expectedRevision: agg3.revision, expectedDigest: agg3.digest, idempotencyKey: 'acc-rollback-3' });
     const files = new Map(Object.entries(base));
     const fs: any = {
       read: (p: string) => files.get(p) ?? null,
-      write: (p: string, c: string) => { if (p === 'new.txt') throw new Error('mid-apply fault'); files.set(p, c); },
+      write: (p: string, c: string) => { if (p === 'new.txt') {throw new Error('mid-apply fault');} files.set(p, c); },
       remove: (p: string) => { files.delete(p); },
       canonicalRoot: () => 'C:\\proj',
     };

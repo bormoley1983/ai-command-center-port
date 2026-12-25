@@ -36,21 +36,21 @@ function liveBeforeIdentity(abs: string): string {
     }
     return JSON.stringify({ kind: 'absent' });
   } catch (e) {
-    if ((e as NodeJS.ErrnoException)?.code === 'ENOENT') return JSON.stringify({ kind: 'absent' });
+    if ((e as NodeJS.ErrnoException)?.code === 'ENOENT') {return JSON.stringify({ kind: 'absent' });}
     throw e; // only a proven absence may be recorded; other I/O errors refuse
   }
 }
 
 export function createAggregateF6Plan(app: AppDatabase, aggregateId: string, options: F6BridgeOptions): string {
   const agg = getAggregate(app, aggregateId);
-  if (agg.status !== 'accepted') throw new Error(`aggregate ${aggregateId} must be accepted before F6 planning (status ${agg.status})`);
-  if (agg.projectId === undefined || agg.projectId === null) throw new Error(`aggregate ${aggregateId} has no bound projectId`);
+  if (agg.status !== 'accepted') {throw new Error(`aggregate ${aggregateId} must be accepted before F6 planning (status ${agg.status})`);}
+  if (agg.projectId === undefined || agg.projectId === null) {throw new Error(`aggregate ${aggregateId} has no bound projectId`);}
   if (agg.projectId !== options.projectId) {
     throw new Error(`aggregate ${aggregateId} is bound to project ${agg.projectId}, not project ${options.projectId}`);
   }
   assertStillAuthorized(app, agg);
   const project = app.prepare('SELECT root_path AS rootPath FROM projects WHERE id = ?').get(options.projectId) as { rootPath: string } | undefined;
-  if (!project) throw new Error(`project ${options.projectId} not found`);
+  if (!project) {throw new Error(`project ${options.projectId} not found`);}
   const postimages = agg.postimages as Record<string, string | null>;
   const preimages = agg.preimages as Record<string, string | null>;
   const paths: Array<{ relPath: string; beforeIdentity: string; operationType: string; expectedPostimageDigest: string | null }> = [];
@@ -66,9 +66,9 @@ export function createAggregateF6Plan(app: AppDatabase, aggregateId: string, opt
     const preimage = preimages[relPath] ?? null;
     const isAbsent = beforeIdentity === JSON.stringify({ kind: 'absent' });
     if (preimage === null) {
-      if (!isAbsent) throw new Error(`aggregate ${aggregateId} preflight refused: ${relPath} is expected absent but a live file exists`);
+      if (!isAbsent) {throw new Error(`aggregate ${aggregateId} preflight refused: ${relPath} is expected absent but a live file exists`);}
     } else {
-      if (isAbsent) throw new Error(`aggregate ${aggregateId} preflight refused: ${relPath} is expected to contain the approved preimage but is absent`);
+      if (isAbsent) {throw new Error(`aggregate ${aggregateId} preflight refused: ${relPath} is expected to contain the approved preimage but is absent`);}
       const live = JSON.parse(beforeIdentity) as { digest?: string };
       if (live.digest !== createHash('sha256').update(preimage).digest('hex')) {
         throw new Error(`aggregate ${aggregateId} preflight refused: ${relPath} does not match the approved preimage`);
@@ -87,7 +87,7 @@ export function createAggregateF6Plan(app: AppDatabase, aggregateId: string, opt
   const preflightResult = { kind: 'm1-5-aggregate-preflight', aggregateId: agg.id, digest: agg.digest, paths: paths.map((p) => ({ relPath: p.relPath, preimage: preimages[p.relPath] ?? null, beforeIdentity: p.beforeIdentity, operationType: p.operationType, expectedPostimageDigest: p.expectedPostimageDigest })) };
   // Bind to the acceptance decision created inside acceptAggregate by
   // the authenticated accepting actor — never mint one here.
-  if (!agg.decisionId) throw new Error(`aggregate ${aggregateId} has no acceptance decision; re-accept with an authenticated actor`);
+  if (!agg.decisionId) {throw new Error(`aggregate ${aggregateId} has no acceptance decision; re-accept with an authenticated actor`);}
   const intent = recordOperationIntent(app, { kind: 'file_apply', runId: options.runId, projectId: options.projectId, proposalDigest: agg.digest, decisionId: agg.decisionId, preflightResult });
   // Register paths through the F6 path API so content-store reference
   // fences and claim release apply.
@@ -111,13 +111,13 @@ export function reconcileF6AppliedAggregates(app: AppDatabase): number {
     try {
       const parsed = JSON.parse(row.preflight_result) as { kind?: string; aggregateId?: string };
       const agg = getAggregate(app, parsed.aggregateId ?? '');
-      if (parsed.kind !== 'm1-5-aggregate-preflight' || !parsed.aggregateId) continue;
-      if (agg.digest !== row.proposal_digest) continue;
-      if (agg.decisionId === null || agg.decisionId !== row.decision_id) continue;
-      if (agg.projectId !== undefined && agg.projectId !== row.project_id) continue;
-      if (parsed.kind !== 'm1-5-aggregate-preflight' || !parsed.aggregateId) continue;
+      if (parsed.kind !== 'm1-5-aggregate-preflight' || !parsed.aggregateId) {continue;}
+      if (agg.digest !== row.proposal_digest) {continue;}
+      if (agg.decisionId === null || agg.decisionId !== row.decision_id) {continue;}
+      if (agg.projectId !== undefined && agg.projectId !== row.project_id) {continue;}
+      if (parsed.kind !== 'm1-5-aggregate-preflight' || !parsed.aggregateId) {continue;}
       const res = app.prepare("UPDATE integration_aggregates SET status = 'applied', updated_at = ? WHERE id = ? AND status = 'accepted'").run(new Date().toISOString(), parsed.aggregateId);
-      if ((res as unknown as { changes?: number }).changes === 1) reconciled++;
+      if ((res as unknown as { changes?: number }).changes === 1) {reconciled++;}
     } catch { /* malformed preflight evidence: leave untouched */ }
   }
   return reconciled;
@@ -151,7 +151,7 @@ export function applyPlannedAggregate(app: AppDatabase, aggregateId: string, ope
   // acceptance decision, project, and preflight evidence must all
   // match, so a foreign operationId cannot be applied against it.
   const boundOp = app.prepare('SELECT proposal_digest, decision_id, project_id, preflight_result, status FROM operations WHERE id = ?').get(operationId) as { proposal_digest: string | null; decision_id: string | null; project_id: number; preflight_result: string | null; status: string } | undefined;
-  if (!boundOp) refuse(`operation ${operationId} not found`);
+  if (!boundOp) {refuse(`operation ${operationId} not found`);}
   let preflightAggregate: string | null = null;
   try { preflightAggregate = (JSON.parse(boundOp!.preflight_result ?? '{}') as { aggregateId?: string }).aggregateId ?? null; } catch { /* malformed evidence refuses below */ }
   if (preflightAggregate !== aggregateId || boundOp!.proposal_digest !== getAggregate(app, aggregateId).digest || boundOp!.decision_id !== getAggregate(app, aggregateId).decisionId || boundOp!.project_id !== options.projectId) {
@@ -161,15 +161,15 @@ export function applyPlannedAggregate(app: AppDatabase, aggregateId: string, ope
   // Revalidate authority immediately before mutation: a revocation or
   // evidence change between plan and apply must refuse, not write.
   const current = getAggregate(app, aggregateId);
-  if (current.status !== 'accepted') refuse(`aggregate ${aggregateId} is no longer accepted (status ${current.status})`);
+  if (current.status !== 'accepted') {refuse(`aggregate ${aggregateId} is no longer accepted (status ${current.status})`);}
   try { assertStillAuthorized(app, current); } catch (e) { refuse((e as Error).message); }
   const decision = current.decisionId ? app.prepare('SELECT id FROM run_decisions WHERE id = ?').get(current.decisionId) : undefined;
-  if (!decision) refuse(`aggregate ${aggregateId} acceptance decision no longer exists`);
+  if (!decision) {refuse(`aggregate ${aggregateId} acceptance decision no longer exists`);}
   const planned = app.prepare('SELECT rel_path, before_identity FROM operation_paths WHERE operation_id = ?').all(operationId) as Array<{ rel_path: string; before_identity: string }>;
   const project = app.prepare('SELECT root_path AS rootPath FROM projects WHERE id = ?').get(options.projectId) as { rootPath: string } | undefined;
-  if (!project) refuse(`project ${options.projectId} not found`);
+  if (!project) {refuse(`project ${options.projectId} not found`);}
   for (const p of planned) {
-    if (liveBeforeIdentity(join(project!.rootPath, p.rel_path)) !== p.before_identity) refuse(`live identity for ${p.rel_path} changed since planning; refusing to apply`);
+    if (liveBeforeIdentity(join(project!.rootPath, p.rel_path)) !== p.before_identity) {refuse(`live identity for ${p.rel_path} changed since planning; refusing to apply`);}
   }
   // Durable hold: fences the window between revalidation and F6
   // mutation. A second apply for this operation (or project) that

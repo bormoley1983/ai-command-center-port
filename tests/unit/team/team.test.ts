@@ -68,7 +68,7 @@ async function setup(p: PlanRevision, startChild?: (t: TaskSpec, c: never) => Pr
   return { team, deps };
 }
 
-const flush = async () => { for (let i = 0; i < 5; i++) await Promise.resolve(); };
+const flush = async () => { for (let i = 0; i < 5; i++) {await Promise.resolve();} };
 
 describe('plan validation (M1-4.1)', () => {
   it('rejects duplicate ids, unknown dependencies and cycles', () => {

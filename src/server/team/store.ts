@@ -146,13 +146,13 @@ export function acquireTeamHold(app: AppDatabase, projectId: number, teamId: num
       "SELECT team_id FROM team_project_holds WHERE project_id = ? AND state = 'held'",
     ).get(projectId);
     if (held !== undefined) {
-      if (held.team_id === teamId) return;
+      if (held.team_id === teamId) {return;}
       throw new Error(`project ${projectId} is already held by team ${held.team_id}`);
     }
     const m0 = app.statement<{ id: number }>(
       "SELECT id FROM reservations WHERE project_id = ? AND state = 'held' LIMIT 1",
     ).get(projectId);
-    if (m0 !== undefined) throw new Error(`project ${projectId} has an active M0 reservation`);
+    if (m0 !== undefined) {throw new Error(`project ${projectId} has an active M0 reservation`);}
     app.statement(
       `INSERT INTO team_project_holds (project_id, team_id, state, acquired_at) VALUES (?, ?, 'held', ?)`,
     ).run(projectId, teamId, new Date().toISOString());
@@ -169,11 +169,11 @@ export function releaseTeamHold(app: AppDatabase, projectId: number, teamId: num
     const heldClaims = app.statement<{ n: number }>(
       "SELECT COUNT(*) AS n FROM team_path_claims WHERE team_id = ? AND state = 'held'",
     ).get(teamId);
-    if (heldClaims !== undefined && heldClaims.n > 0) return false;
+    if (heldClaims !== undefined && heldClaims.n > 0) {return false;}
     const unresolved = app.statement<{ n: number }>(
       "SELECT COUNT(*) AS n FROM team_children WHERE team_id = ? AND state IN ('starting', 'running', 'awaiting_decision', 'reconciliation_required')",
     ).get(teamId);
-    if (unresolved !== undefined && unresolved.n > 0) return false;
+    if (unresolved !== undefined && unresolved.n > 0) {return false;}
     const result = app.statement(
       "DELETE FROM team_project_holds WHERE project_id = ? AND team_id = ? AND state = 'held'",
     ).run(projectId, teamId);
@@ -216,12 +216,12 @@ export function claimChildSlot(
   ];
   return withWriteTransaction(app, () => {
     const team = app.statement<TeamRow>('SELECT * FROM team_attempts WHERE id = ?').get(teamId);
-    if (team === undefined || team.status !== 'active') return { claimed: false, reason: 'ineligible' };
+    if (team?.status !== 'active') {return { claimed: false, reason: 'ineligible' };}
     const child = app.statement<ChildRow>(
       `SELECT * FROM team_children WHERE team_id = ? AND task_id = ?
          AND state IN ('queued', 'waiting_for_dependency', 'waiting_for_resource')`,
     ).get(teamId, taskId);
-    if (child === undefined) return { claimed: false, reason: 'ineligible' };
+    if (child === undefined) {return { claimed: false, reason: 'ineligible' };}
     // Project hold, M0 exclusion, live-writer limit and nested
     // claims are all rechecked in this one transaction: a release
     // or an M0 reservation interleaved before the claim cannot
@@ -229,11 +229,11 @@ export function claimChildSlot(
     const hold = app.statement<{ team_id: number }>(
       "SELECT team_id FROM team_project_holds WHERE project_id = ? AND state = 'held'",
     ).get(team.project_id);
-    if (hold !== undefined && hold.team_id !== teamId) return { claimed: false, reason: 'conflict' };
+    if (hold !== undefined && hold.team_id !== teamId) {return { claimed: false, reason: 'conflict' };}
     const m0 = app.statement<{ id: number }>(
       "SELECT id FROM reservations WHERE project_id = ? AND state = 'held' LIMIT 1",
     ).get(team.project_id);
-    if (m0 !== undefined) return { claimed: false, reason: 'conflict' };
+    if (m0 !== undefined) {return { claimed: false, reason: 'conflict' };}
     if (hold === undefined) {
       app.statement(
         `INSERT INTO team_project_holds (project_id, team_id, state, acquired_at) VALUES (?, ?, 'held', ?)`,
@@ -246,7 +246,7 @@ export function claimChildSlot(
         const live = app.statement<{ n: number }>(
           `SELECT COUNT(*) AS n FROM team_children WHERE team_id = ? AND state IN ('starting', 'running', 'awaiting_decision', 'reconciliation_required') AND task_id IN (${placeholders})`,
         ).get(teamId, ...writerIds);
-        if (live !== undefined && live.n >= maxWriters) return { claimed: false, reason: 'slot' };
+        if (live !== undefined && live.n >= maxWriters) {return { claimed: false, reason: 'slot' };}
       }
     }
     const held = app.statement<{ canonical_path: string; kind: string }>(
@@ -254,9 +254,9 @@ export function claimChildSlot(
     ).all();
     for (const candidate of candidates) {
       for (const claim of held) {
-        if (claim.kind !== candidate.kind) continue;
+        if (claim.kind !== candidate.kind) {continue;}
         if (candidate.kind === 'resource') {
-          if (claim.canonical_path === candidate.path) return { claimed: false, reason: 'conflict' };
+          if (claim.canonical_path === candidate.path) {return { claimed: false, reason: 'conflict' };}
         } else if (pathsOverlap(claim.canonical_path, candidate.path)) {
           return { claimed: false, reason: 'conflict' };
         }
@@ -273,7 +273,7 @@ export function claimChildSlot(
          launch_claimed_at = ?, updated_at = ?
        WHERE id = ? AND state IN ('queued', 'waiting_for_dependency', 'waiting_for_resource')`,
     ).run(operationId, opts.checkpointRevision ?? null, now, now, child.id);
-    if (updated.changes !== 1) return { claimed: false, reason: 'ineligible' };
+    if (updated.changes !== 1) {return { claimed: false, reason: 'ineligible' };}
     const committed = app.statement<ChildRow>('SELECT * FROM team_children WHERE id = ?').get(child.id)!;
     return { claimed: true, child: toChild(committed) };
   });
@@ -292,9 +292,9 @@ export function settleChild(
   return withWriteTransaction(app, () => {
     const team = app.statement<TeamRow>('SELECT * FROM team_attempts WHERE id = ?').get(teamId);
     const child = app.statement<ChildRow>('SELECT * FROM team_children WHERE id = ?').get(childId);
-    if (team === undefined || team.status !== 'active' || team.generation !== generation
-      || child === undefined || child.operation_id !== operationId
-      || !['starting', 'running'].includes(child.state)) return false;
+    if (team?.status !== 'active' || team?.generation !== generation
+      || child?.operation_id !== operationId
+      || !['starting', 'running'].includes(child.state)) {return false;}
     app.statement('UPDATE team_children SET state = ?, candidate_id = ?, updated_at = ? WHERE id = ?')
       .run(outcome, candidateId ?? null, new Date().toISOString(), childId);
     // Only a confirmed outcome releases ownership; uncertain starts
@@ -318,7 +318,7 @@ export interface CancelTraceEntry { childId: number; taskId: string; from: Child
  *  acquisition, reconcile active children, keep their claims. */
 export function cancelTeam(
   app: AppDatabase, teamId: number,
-  // eslint-disable-next-line @typescript-eslint/no-unused-vars
+   
   _opts: { ownershipUnknown?: (child: ChildRecord) => boolean } = {},
 ): CancelTraceEntry[] {
   return withWriteTransaction(app, () => {

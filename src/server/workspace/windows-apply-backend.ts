@@ -1,3 +1,4 @@
+/* eslint-disable @typescript-eslint/no-explicit-any -- DB-row access / koffi FFI interop: row and native-function shapes are untyped at this boundary. */
 /**
  * ADR 0014 §3 Windows identity-bound backend (koffi -> kernel32/ntdll).
  *

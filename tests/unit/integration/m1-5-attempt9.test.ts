@@ -17,7 +17,7 @@ function memFs(initial: Record<string, string> = {}): any {
 function acceptedAgg(db: any): any {
   registerCandidate(db, { id: 'cand-a', teamId: 7, childId: 'child-a', planRevision: 1, baseCheckpoint: 'p', files: { 'a.txt': 'ALPHA\nbeta\ngamma\n', 'b.txt': 'ONE\ntwo\n' }, checks: [] });
   const integ = integrateCandidates(db, { sessionId: 's', teamId: 7, base, current: { ...base }, parentRevision: 'p' });
-  for (const pr of [1, 2, 3, 4, 5]) approveTeamPlan(db, { teamId: 7, planRevision: pr, approvedBy: 'user-1' });
+  for (const pr of [1, 2, 3, 4, 5]) {approveTeamPlan(db, { teamId: 7, planRevision: pr, approvedBy: 'user-1' });}
   const agg = freezeAggregate(db, { sessionId: 's', checkpointRevision: integ.revision, base, teamId: 7 , projectId: 1});
   registerDispatchReceipt(db, { dispatchId: 'disp-1', aggregateId: agg.id, namespace: 'verification', key: 'intent-v-1', digest: agg.digest, actor: 'worker-1', payloadHash: vReceipt('intent-v-1', agg.digest, 'exec-1', 'worker-1', [{ kind: 'combined', status: 'passed' }]).payloadHash });
   recordVerification(db, agg.id, { digest: agg.digest, intentKey: 'intent-v-1', executionId: 'exec-1', verifiedBy: 'worker-1', checks: [{ kind: 'combined', status: 'passed' }] , receipt: vReceipt('intent-v-1', agg.digest, 'exec-1', 'worker-1', [{ kind: 'combined', status: 'passed' }])});
@@ -82,10 +82,10 @@ describe('attempt-9: finding 7 — required set is validated against live regist
     registerCandidate(db, { id: 'cand-a', teamId: 7, childId: 'child-a', planRevision: 1, baseCheckpoint: 'p', files: { 'a.txt': 'ALPHA\nbeta\ngamma\n' }, checks: [] });
     const first = integrateCandidates(db, { sessionId: 's', teamId: 7, base, current: { ...base }, parentRevision: 'p' });
     registerCandidate(db, { id: 'cand-b', teamId: 7, childId: 'child-b', planRevision: 1, baseCheckpoint: 'p', files: { 'b.txt': 'ONE\ntwo\n' }, checks: [] });
-    for (const pr of [1, 2, 3, 4, 5]) approveTeamPlan(db, { teamId: 7, planRevision: pr, approvedBy: 'user-1' });
+    for (const pr of [1, 2, 3, 4, 5]) {approveTeamPlan(db, { teamId: 7, planRevision: pr, approvedBy: 'user-1' });}
     expect(() => freezeAggregate(db, { sessionId: 's', checkpointRevision: first.revision, base, teamId: 7 , projectId: 1})).toThrow(/required set|not the current head/);
     const full = integrateCandidates(db, { sessionId: 's', teamId: 7, base, current: { ...base }, parentRevision: 'p' });
-    for (const pr of [1, 2, 3, 4, 5]) approveTeamPlan(db, { teamId: 7, planRevision: pr, approvedBy: 'user-1' });
+    for (const pr of [1, 2, 3, 4, 5]) {approveTeamPlan(db, { teamId: 7, planRevision: pr, approvedBy: 'user-1' });}
     expect(freezeAggregate(db, { sessionId: 's', checkpointRevision: full.revision, base, teamId: 7 , projectId: 1}).candidateIds).toEqual(['cand-a', 'cand-b']);
     db.close();
   });
@@ -95,7 +95,7 @@ describe('attempt-9: override rules and reconciler journal branches', () => {
   function adverseAgg(db: any, suffix = ''): any {
     registerCandidate(db, { id: 'cand-a' + suffix, teamId: 7, childId: 'child-a' + suffix, planRevision: 1, baseCheckpoint: 'p', files: { 'a.txt': 'ALPHA\nbeta\ngamma\n' }, checks: [] });
     const integ = integrateCandidates(db, { sessionId: 's' + suffix, teamId: 7, base, current: { ...base }, parentRevision: 'p' });
-    for (const pr of [1, 2, 3, 4, 5]) approveTeamPlan(db, { teamId: 7, planRevision: pr, approvedBy: 'user-1' });
+    for (const pr of [1, 2, 3, 4, 5]) {approveTeamPlan(db, { teamId: 7, planRevision: pr, approvedBy: 'user-1' });}
     const agg = freezeAggregate(db, { sessionId: 's' + suffix, checkpointRevision: integ.revision, base, teamId: 7 , projectId: 1});
     registerDispatchReceipt(db, { dispatchId: 'disp-1', aggregateId: agg.id, namespace: 'verification', key: 'intent-v-2', digest: agg.digest, actor: 'worker-x', payloadHash: vReceipt('intent-v-2', agg.digest, 'exec-x', 'worker-x', [{ kind: 'combined', status: 'failed' }]).payloadHash });
     recordVerification(db, agg.id, { digest: agg.digest, intentKey: 'intent-v-2', executionId: 'exec-x', verifiedBy: 'worker-x', checks: [{ kind: 'combined', status: 'failed' }] , receipt: vReceipt('intent-v-2', agg.digest, 'exec-x', 'worker-x', [{ kind: 'combined', status: 'failed' }])});

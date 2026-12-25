@@ -29,7 +29,7 @@ function refuseSymlinkedAncestors(rootDir: string, relPath: string): void {
     try {
       st = lstatSync(current);
     } catch (e) {
-      if ((e as NodeJS.ErrnoException)?.code === 'ENOENT') return; // not yet created: no link to traverse
+      if ((e as NodeJS.ErrnoException)?.code === 'ENOENT') {return;} // not yet created: no link to traverse
       throw e;
     }
     if (st.isSymbolicLink()) {
@@ -45,13 +45,13 @@ function verifyExpected(rootDir: string, relPath: string, expected: MutationIden
     st = lstatSync(abs);
   } catch (e) {
     if ((e as NodeJS.ErrnoException)?.code === 'ENOENT') {
-      if (expected !== null) throw new Error(`expected ${relPath} to exist but it is absent`);
+      if (expected !== null) {throw new Error(`expected ${relPath} to exist but it is absent`);}
       return;
     }
     throw e;
   }
-  if (expected === null) throw new Error(`expected ${relPath} to be absent but it exists`);
-  if (!st.isFile()) throw new Error(`expected ${relPath} to be a file`);
+  if (expected === null) {throw new Error(`expected ${relPath} to be absent but it exists`);}
+  if (!st.isFile()) {throw new Error(`expected ${relPath} to be a file`);}
   if (st.dev !== expected.dev || st.ino !== expected.ino || st.nlink !== expected.nlink) {
     throw new Error(`identity dev/ino/nlink for ${relPath} changed since preflight`);
   }
@@ -60,7 +60,7 @@ function verifyExpected(rootDir: string, relPath: string, expected: MutationIden
     throw new Error(`identity mode for ${relPath} changed since preflight`);
   }
   const expectedDigest = (expected as { digest?: string | null }).digest;
-  if (expectedDigest != null && expectedDigest !== digestOf(readFileSync(abs))) {
+  if (expectedDigest !== null && expectedDigest !== undefined && expectedDigest !== digestOf(readFileSync(abs))) {
     throw new Error(`identity digest for ${relPath} changed since preflight`);
   }
 }

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { mkdtempSync, mkdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, realpathSync, rmSync, writeFileSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { openDatabase } from '../../../src/server/db/database.js';
@@ -8,7 +8,7 @@ import { allMigrations } from '../../../src/server/db/migrations-baseline.js';
 import {
   registerCandidate, integrateCandidates, freezeAggregate, acceptAggregate, approveTeamPlan,
   issueDispatch, mintDispatchReceipt, recordEvidenceFromDispatch,
-  createAggregateF6Plan, applyPlannedAggregate, applyAggregateViaF6, getAggregate,
+  createAggregateF6Plan, applyPlannedAggregate, getAggregate,
 } from '../../../src/server/integration/index.js';
 import type { ApplyBackend, MutationBoundaryHooks } from '../../../src/server/workspace/apply.js';
 
@@ -39,7 +39,7 @@ function setup() {
 function buildAccepted(db: any, projectId: number, runId: number, files: Record<string, string>, base: Record<string, string>) {
   registerCandidate(db, { id: 'cand-a', teamId: 7, childId: 'child-a', planRevision: 3, baseCheckpoint: 'ckpt', files, checks: [{ kind: 'unit', status: 'passed' }] });
   const integ = integrateCandidates(db, { sessionId: 's', teamId: 7, base, current: { ...base }, parentRevision: 'p' });
-  for (const pr of [1, 2, 3, 4, 5]) approveTeamPlan(db, { teamId: 7, planRevision: pr, approvedBy: 'user-1' });
+  for (const pr of [1, 2, 3, 4, 5]) {approveTeamPlan(db, { teamId: 7, planRevision: pr, approvedBy: 'user-1' });}
   const agg = freezeAggregate(db, { sessionId: 's', checkpointRevision: integ.revision, base, projectId });
   const vChecks = [{ kind: 'combined', status: 'passed' }];
   const d1 = issueDispatch(db, { actor: 'worker-1' }).dispatchId;
@@ -122,7 +122,6 @@ describe('attempt-23: plan-then-apply split', () => {
     const opId = createAggregateF6Plan(db, agg.id, { runId, projectId, contentOptions: { privateDataDir: join(sandbox, 'private') } });
     applyPlannedAggregate(db, agg.id, opId, { runId, projectId, backend: new FsBackend(), contentOptions: { privateDataDir: join(sandbox, 'private') } });
     expect(getAggregate(db, agg.id).status).toBe('applied');
-    const { readFileSync } = require('node:fs');
     expect(readFileSync(join(workspaceRoot, 'a.txt'), 'utf8')).toBe('ALPHA\nbeta\ngamma\n');
     db.close();
   });

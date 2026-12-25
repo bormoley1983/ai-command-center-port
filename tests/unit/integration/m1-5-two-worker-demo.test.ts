@@ -32,14 +32,14 @@ const base = { 'app.txt': 'title\nbody\nfoot\n', 'shared.txt': 'one\ntwo\n' };
     const input = { teamId: 7, eligibleCandidateIds: ['cand-a', 'cand-b'] };
     expect(validateCheckpoint(composer.compose(input), input, input.eligibleCandidateIds)).toBe(false); // M1-A07: blocked
     const blocked = integrateCandidates(db, { sessionId: 'demo', teamId: 7, base, current: { ...base }, parentRevision: 'ckpt-0' });
-    if (blocked.status !== 'blocked') throw new Error('expected blocked combination');
+    if (blocked.status !== 'blocked') {throw new Error('expected blocked combination');}
     expect(blocked.conflicts[0]!.relPath).toBe('app.txt');
     // Scoped resolution within approved scope only.
     createResolution(db, { conflictId: blocked.conflicts[0]!.id, sessionId: 'demo',
       files: { 'app.txt': 'TITLE\nbody\nfoot\n' }, approvedScope: ['app.txt'] });
     const resolved = integrateCandidates(db, { sessionId: 'demo', teamId: 7, base, current: { ...base }, parentRevision: 'ckpt-0' });
     expect(resolved.status).toBe('ok');
-    for (const pr of [1, 2, 3, 4, 5]) approveTeamPlan(db, { teamId: 7, planRevision: pr, approvedBy: 'user-1' });
+    for (const pr of [1, 2, 3, 4, 5]) {approveTeamPlan(db, { teamId: 7, planRevision: pr, approvedBy: 'user-1' });}
     const agg = freezeAggregate(db, { sessionId: 'demo', checkpointRevision: resolved.revision, base , projectId: 1});
     registerDispatchReceipt(db, { dispatchId: 'disp-1', aggregateId: agg.id, namespace: 'verification', key: 'intent-v-1', digest: agg.digest, actor: 'worker-1', payloadHash: vReceipt('intent-v-1', agg.digest, 'exec-1', 'worker-1', [{ kind: 'combined', status: 'passed' }]).payloadHash });
     recordVerification(db, agg.id, { digest: agg.digest, checks: [{ kind: 'combined', status: 'passed' }], verifiedBy: 'worker-1', intentKey: 'intent-v-1', executionId: 'exec-1' , receipt: vReceipt('intent-v-1', agg.digest, 'exec-1', 'worker-1', [{ kind: 'combined', status: 'passed' }])});

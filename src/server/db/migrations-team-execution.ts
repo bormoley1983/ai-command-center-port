@@ -151,7 +151,7 @@ export const teamExecutionUpgradeMigration: Migration = {
   sql: [`UPDATE app_meta SET value = '49' WHERE key = 'schema_version'`],
   up: (app) => {
     const columns = app.statement<{ name: string }>('PRAGMA table_info(team_attempts)').all().map((r) => r.name);
-    if (columns.includes('granted_operations') && columns.includes('granted_paths')) return;
+    if (columns.includes('granted_operations') && columns.includes('granted_paths')) {return;}
     if (!columns.includes('granted_operations')) {
       app.db.exec("ALTER TABLE team_attempts ADD COLUMN granted_operations TEXT NOT NULL DEFAULT '[]'");
     }

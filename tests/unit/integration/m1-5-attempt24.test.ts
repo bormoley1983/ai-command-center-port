@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { createHash } from 'node:crypto';
-import { existsSync, lstatSync, mkdtempSync, readFileSync, renameSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdtempSync, readFileSync, renameSync, symlinkSync, writeFileSync, mkdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { openDatabase } from '../../../src/server/db/database.js';
@@ -17,7 +17,7 @@ import {
 const digest = (c: string) => createHash('sha256').update(c).digest('hex');
 const identityOf = (path: string) => {
   const st = lstatSync(path);
-  return { dev: st.dev, ino: st.ino, nlink: st.nlink, digest: digest(readFileSync(path, 'utf8')), mode: st.mode };
+  return { dev: st.dev, ino: st.ino, nlink: st.nlink, digest: digest(readFileSync(path, 'utf8')), mode: st.mode, modeBits: st.mode & 0o777 };
 };
 const hooks: any = {};
 
@@ -75,7 +75,6 @@ describe('attempt-24: durable apply hold', () => {
   it('refuses applyPlannedAggregate while a hold is already held', () => {
     const sandbox = mkdtempSync(join(tmpdir(), 'm15-hold-'));
     const workspaceRoot = join(sandbox, 'workspace');
-    const { mkdirSync } = require('node:fs');
     mkdirSync(workspaceRoot, { recursive: true });
     writeFileSync(join(workspaceRoot, 'a.txt'), 'alpha\nbeta\ngamma\n');
     const db: any = openDatabase({ path: ':memory:' }); runMigrations(db, allMigrations);
@@ -86,7 +85,7 @@ describe('attempt-24: durable apply hold', () => {
     const base = { 'a.txt': 'alpha\nbeta\ngamma\n' };
     registerCandidate(db, { id: 'cand-a', teamId: 7, childId: 'child-a', planRevision: 3, baseCheckpoint: 'ckpt', files: { 'a.txt': 'ALPHA\nbeta\ngamma\n' }, checks: [{ kind: 'unit', status: 'passed' }] });
     const integ = integrateCandidates(db, { sessionId: 's', teamId: 7, base, current: { ...base }, parentRevision: 'p' });
-    for (const pr of [1, 2, 3, 4, 5]) approveTeamPlan(db, { teamId: 7, planRevision: pr, approvedBy: 'user-1' });
+    for (const pr of [1, 2, 3, 4, 5]) {approveTeamPlan(db, { teamId: 7, planRevision: pr, approvedBy: 'user-1' });}
     const agg = freezeAggregate(db, { sessionId: 's', checkpointRevision: integ.revision, base, projectId });
     const vChecks = [{ kind: 'combined', status: 'passed' }];
     const d1 = issueDispatch(db, { actor: 'worker-1' }).dispatchId;

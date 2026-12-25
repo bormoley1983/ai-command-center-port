@@ -37,10 +37,10 @@ export interface CheckpointComposer {
 export function validateCheckpoint(
   outcome: CheckpointOutcome, input: CheckpointInput, requiredCandidateIds: string[],
 ): outcome is CheckpointRecord {
-  if ('status' in outcome && outcome.status === 'blocked') return false;
+  if ('status' in outcome && outcome.status === 'blocked') {return false;}
   const record = outcome as CheckpointRecord;
-  if (record.immutable !== true || typeof record.revision !== 'string' || record.revision.length === 0) return false;
-  if (record.teamId !== input.teamId) return false;
+  if (record.immutable !== true || typeof record.revision !== 'string' || record.revision.length === 0) {return false;}
+  if (record.teamId !== input.teamId) {return false;}
   const included = new Set(record.includes);
   // Exact-set validation: no missing and no extra (ineligible)
   // candidates — the checkpoint must cover exactly the required set.

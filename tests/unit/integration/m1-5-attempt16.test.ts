@@ -18,7 +18,7 @@ const cand = (over: Record<string, unknown> = {}) => ({ id: 'cand-a', teamId: 7,
 function frozen(db: any) {
   registerCandidate(db, cand());
   const integ = integrateCandidates(db, { sessionId: 's', teamId: 7, base, current: { ...base }, parentRevision: 'p' });
-  for (const pr of [1, 2, 3, 4, 5]) approveTeamPlan(db, { teamId: 7, planRevision: pr, approvedBy: 'user-1' });
+  for (const pr of [1, 2, 3, 4, 5]) {approveTeamPlan(db, { teamId: 7, planRevision: pr, approvedBy: 'user-1' });}
   return freezeAggregate(db, { sessionId: 's', checkpointRevision: integ.revision, base , projectId: 1});
 }
 function memFs(initial: Record<string, string>) {
@@ -39,7 +39,7 @@ describe('attempt-16: claim CAS and staleness format', () => {
     db.statement(`INSERT INTO integration_apply_operations (key, aggregate_id, session_id, expected_revision, expected_digest, state, workspace_root, owner_token, attempt_no, generation, created_at)
       VALUES ('op-term', ?, 's', ?, ?, 'applied', 'C:\\\\proj', NULL, 1, 1, datetime('now'))`).run(agg.id, agg.revision, agg.digest);
     const fs = memFs(base);
-    const out = reconcileInterruptedApplies(db, fs, ['op-term']);
+    const out = reconcileInterruptedApplies(db, fs, { abandonedKeys: ['op-term'] });
     expect(out).not.toContain('op-term');
     expect(db.statement("SELECT state FROM integration_apply_operations WHERE key = 'op-term'").get()?.state).toBe('applied');
     db.close();
@@ -51,7 +51,7 @@ describe('attempt-16: claim CAS and staleness format', () => {
     db.statement(`INSERT INTO integration_apply_operations (key, aggregate_id, session_id, expected_revision, expected_digest, state, workspace_root, owner_token, attempt_no, generation, created_at)
       VALUES ('op-stale', ?, 's', ?, ?, 'reclaiming', 'C:\\\\proj', NULL, 1, 1, datetime('now'))`).run(agg.id, agg.revision, agg.digest);
     db.statement(`INSERT INTO integration_recovery_state (key, state, generation, owner_token, attempt_no, updated_at, claim_token) VALUES ('op-stale', 'reclaiming', 1, NULL, 1, datetime('now', '-120 seconds'), 'old-claim')`).run();
-    const out = reconcileInterruptedApplies(db, memFs(base), ['op-stale']);
+    const out = reconcileInterruptedApplies(db, memFs(base), { abandonedKeys: ['op-stale'] });
     expect(out).toContain('op-stale');
     db.close();
   });

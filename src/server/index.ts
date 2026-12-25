@@ -116,7 +116,7 @@ function recoverProjectsAtStartup(db: AppDatabase, leaseOwnerId?: string): void 
     const startupFs: IntegrationFs = {
       read: (p) => {
         const full = resolve(root_path, p);
-        if (!full.startsWith(resolve(root_path) + sep)) throw new Error(`path ${p} escapes project root`);
+        if (!full.startsWith(resolve(root_path) + sep)) {throw new Error(`path ${p} escapes project root`);}
         return readFileSync(full, 'utf8'); // throws (never null) on failure
       },
       write: (p, c) => { writeFileSync(resolve(root_path, p), c, 'utf8'); },
@@ -242,7 +242,7 @@ export async function createServer(options: CreateServerOptions = {}): Promise<F
     authDb = ownedDb;
   } else {
     authDb = options.db;
-    if (authDb && options.recoverSharedDb) recoverProjectsAtStartup(authDb);
+    if (authDb && options.recoverSharedDb) {recoverProjectsAtStartup(authDb);}
   }
   // Round-8 P2-4: the scheduler drain handle (set when the scheduler is
   // created below). The owned-db close AWAITS it — an in-flight scheduler pass

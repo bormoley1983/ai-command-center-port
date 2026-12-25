@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { mkdtempSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, realpathSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { openDatabase } from '../../../src/server/db/database.js';
@@ -20,7 +20,6 @@ class FsBackend implements ApplyBackend {
     input.hooks.afterMutation?.({ relPath: input.relPath, fromRelPath: undefined, toRelPath: undefined } as never);
   }
   removeFile(input: { rootDir: string; relPath: string; hooks: MutationBoundaryHooks }): void {
-    const { rmSync } = require('node:fs');
     rmSync(join(input.rootDir, input.relPath), { force: true });
     void input;
   }
@@ -34,7 +33,7 @@ describe('attempt-17: F6 bridge applies an accepted aggregate through applyOpera
     mkdirSync(workspaceRoot, { recursive: true });
     writeFileSync(join(workspaceRoot, 'a.txt'), 'alpha\nbeta\ngamma\n');
     const db: any = openDatabase({ path: ':memory:' }); runMigrations(db, allMigrations);
-  db.statement(`INSERT OR IGNORE INTO projects (id, alias, root_path, git_detected, registered_at) VALUES (1, 'm1-5', 'C:\proj', 0, '2026-01-01')`).run();
+  db.statement(`INSERT OR IGNORE INTO projects (id, alias, root_path, git_detected, registered_at) VALUES (1, 'm1-5', 'C:\\proj', 0, '2026-01-01')`).run();
     db.exec('PRAGMA foreign_keys = OFF');
     db.statement(`INSERT INTO projects (alias, root_path, git_detected, registered_at, revision) VALUES ('m15', ?, 0, '2026-01-01', 1)`).run(workspaceRoot);
     const projectId = Number((db.statement('SELECT last_insert_rowid() AS id').get() as any).id);
@@ -43,7 +42,7 @@ describe('attempt-17: F6 bridge applies an accepted aggregate through applyOpera
     const base = { 'a.txt': 'alpha\nbeta\ngamma\n' };
     registerCandidate(db, { id: 'cand-a', teamId: 7, childId: 'child-a', planRevision: 3, baseCheckpoint: 'ckpt', files: { 'a.txt': 'ALPHA\nbeta\ngamma\n' }, checks: [{ kind: 'unit', status: 'passed' }] });
     const integ = integrateCandidates(db, { sessionId: 's', teamId: 7, base, current: { ...base }, parentRevision: 'p' });
-    for (const pr of [1, 2, 3, 4, 5]) approveTeamPlan(db, { teamId: 7, planRevision: pr, approvedBy: 'user-1' });
+    for (const pr of [1, 2, 3, 4, 5]) {approveTeamPlan(db, { teamId: 7, planRevision: pr, approvedBy: 'user-1' });}
     const agg = freezeAggregate(db, { sessionId: 's', checkpointRevision: integ.revision, base, projectId });
     const vChecks = [{ kind: 'combined', status: 'passed' }];
     registerDispatchReceipt(db, { dispatchId: 'd1', aggregateId: agg.id, namespace: 'verification', key: 'iv', digest: agg.digest, actor: 'worker-1', payloadHash: hash({ executionId: 'e', verifiedBy: 'worker-1', checks: vChecks, digest: agg.digest }) });

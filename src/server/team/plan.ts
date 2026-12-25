@@ -54,7 +54,7 @@ export class PlanValidationError extends Error {
 }
 
 function canonical(value: unknown): string {
-  if (Array.isArray(value)) return `[${value.map(canonical).join(',')}]`;
+  if (Array.isArray(value)) {return `[${value.map(canonical).join(',')}]`;}
   if (value !== null && typeof value === 'object') {
     return `{${Object.entries(value as Record<string, unknown>)
       .sort(([a], [b]) => (a < b ? -1 : 1))
@@ -98,12 +98,12 @@ export function validatePlan(plan: PlanRevision, projectRoot: string): void {
     if (typeof task.id !== 'string' || task.id.length === 0) {
       throw new PlanValidationError('task id must be a non-empty string');
     }
-    if (seen.has(task.id)) throw new PlanValidationError(`duplicate task id: ${task.id}`);
+    if (seen.has(task.id)) {throw new PlanValidationError(`duplicate task id: ${task.id}`);}
     seen.add(task.id);
   }
   for (const task of plan.tasks) {
     for (const dep of task.dependencies) {
-      if (!seen.has(dep)) throw new PlanValidationError(`task ${task.id} depends on unknown task ${dep}`);
+      if (!seen.has(dep)) {throw new PlanValidationError(`task ${task.id} depends on unknown task ${dep}`);}
     }
     for (const p of task.paths) {
       const abs = canonicalPath(projectRoot, p);
@@ -137,14 +137,14 @@ export function validatePlan(plan: PlanRevision, projectRoot: string): void {
   const visiting = new Set<string>();
   const done = new Set<string>();
   const visit = (id: string): void => {
-    if (done.has(id)) return;
-    if (visiting.has(id)) throw new PlanValidationError(`dependency cycle involving task ${id}`);
+    if (done.has(id)) {return;}
+    if (visiting.has(id)) {throw new PlanValidationError(`dependency cycle involving task ${id}`);}
     visiting.add(id);
-    for (const dep of byId.get(id)!.dependencies) visit(dep);
+    for (const dep of byId.get(id)!.dependencies) {visit(dep);}
     visiting.delete(id);
     done.add(id);
   };
-  for (const task of plan.tasks) visit(task.id);
+  for (const task of plan.tasks) {visit(task.id);}
 }
 
 

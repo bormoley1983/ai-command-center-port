@@ -12,7 +12,7 @@ import { vi } from 'vitest';
 
 const stateOf = (teamId: number, taskId: string) => listChildren(appRef, teamId).find((c) => c.taskId === taskId)!;
 let appRef: AppDatabase;
-const flush = async () => { for (let i = 0; i < 5; i++) await Promise.resolve(); };
+const flush = async () => { for (let i = 0; i < 5; i++) {await Promise.resolve();} };
 function deferredStarts() {
   const starts: string[] = [];
   const pending = new Map<string, { resolve: (v: string) => void }>();
@@ -232,7 +232,7 @@ describe('attempt-3 regressions', () => {
     runMigrations(db, allMigrations.slice(0, -1)); // through v47
     // Re-running the v47 SQL must not fail: an attempt-1 database
     // already has the tables when the runner reaches v47.
-    for (const sql of teamExecutionMigration.sql) db.statement(sql).run();
+    for (const sql of teamExecutionMigration.sql) {db.statement(sql).run();}
     expect(db.statement("SELECT value FROM app_meta WHERE key = 'schema_version'").get()).toEqual({ value: '47' });
     runMigrations(db, allMigrations);
     expect(db.statement("SELECT value FROM app_meta WHERE key = 'schema_version'").get()).toEqual({ value: '69' });

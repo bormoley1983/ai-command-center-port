@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { mkdtempSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, realpathSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { openDatabase } from '../../../src/server/db/database.js';
@@ -18,7 +18,6 @@ class FsBackend implements ApplyBackend {
     writeFileSync(join(input.rootDir, input.relPath), input.content);
   }
   removeFile(input: { rootDir: string; relPath: string }): void {
-    const { rmSync } = require('node:fs');
     rmSync(join(input.rootDir, input.relPath), { force: true });
   }
   moveFile(): void { throw new Error('not used'); }
@@ -41,7 +40,7 @@ function buildAccepted(db: any, projectId: number, runId: number) {
   const base = { 'a.txt': 'alpha\nbeta\ngamma\n' };
   registerCandidate(db, { id: 'cand-a', teamId: 7, childId: 'child-a', planRevision: 3, baseCheckpoint: 'ckpt', files: { 'a.txt': 'ALPHA\nbeta\ngamma\n' }, checks: [{ kind: 'unit', status: 'passed' }] });
   const integ = integrateCandidates(db, { sessionId: 's', teamId: 7, base, current: { ...base }, parentRevision: 'p' });
-  for (const pr of [1, 2, 3, 4, 5]) approveTeamPlan(db, { teamId: 7, planRevision: pr, approvedBy: 'user-1' });
+  for (const pr of [1, 2, 3, 4, 5]) {approveTeamPlan(db, { teamId: 7, planRevision: pr, approvedBy: 'user-1' });}
   const agg = freezeAggregate(db, { sessionId: 's', checkpointRevision: integ.revision, base, projectId });
   const vChecks = [{ kind: 'combined', status: 'passed' }];
   const d1 = issueDispatch(db, { actor: 'worker-1' }).dispatchId;

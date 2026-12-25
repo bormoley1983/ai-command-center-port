@@ -79,7 +79,7 @@ describe('M1-5.2 conflicts in combination', () => {
     registerCandidate(db, candidate({ id: 'cand-c', childId: 'child-c', dependsOn: ['cand-b'], files: { 'b.txt': 'one\nTWO\n' } }));
     const out = integrateCandidates(db, { sessionId: 's1', teamId: 7, base, current: { ...base }, parentRevision: 'p1' });
     expect(out.status).toBe('blocked');
-    if (out.status !== 'blocked') throw new Error('expected blocked');
+    if (out.status !== 'blocked') {throw new Error('expected blocked');}
     expect(out).toMatchObject({ status: 'blocked', conflicts: [{ relPath: 'a.txt' }] });
     const conflict = out.conflicts[0]!;
     expect(conflict.blockedDescendants).toContain('cand-c');
@@ -98,7 +98,7 @@ describe('M1-5.2 conflicts in combination', () => {
     registerCandidate(db, candidate({ id: 'cand-a', files: { 'a.txt': 'ALPHA\nbeta\ngamma\n' } }));
     registerCandidate(db, candidate({ id: 'cand-b', childId: 'child-b', files: { 'a.txt': 'alpha2\nbeta\ngamma\n' } }));
     const out = integrateCandidates(db, { sessionId: 's1', teamId: 7, base, current: { ...base }, parentRevision: 'p1' });
-    if (out.status !== 'blocked') throw new Error('expected blocked');
+    if (out.status !== 'blocked') {throw new Error('expected blocked');}
     const conflict = out.conflicts[0]!;
     expect(() => createResolution(db, { conflictId: conflict.id, sessionId: 's1', files: { 'secret.txt': 'x' }, approvedScope: ['a.txt'] })).toThrow(/scope/);
     db.close();
@@ -110,7 +110,7 @@ describe('M1-5.3 aggregate freeze, review, acceptance', () => {
     registerCandidate(db, candidate());
     registerCandidate(db, candidate({ id: 'cand-b', childId: 'child-b', files: { 'b.txt': 'one\nTWO\n' } }));
     const integ = integrateCandidates(db, { sessionId: 's1', teamId: 7, base, current: { ...base }, parentRevision: 'p1' });
-    for (const pr of [1, 2, 3, 4, 5]) approveTeamPlan(db, { teamId: 7, planRevision: pr, approvedBy: 'user-1' });
+    for (const pr of [1, 2, 3, 4, 5]) {approveTeamPlan(db, { teamId: 7, planRevision: pr, approvedBy: 'user-1' });}
     const agg = freezeAggregate(db, { sessionId: 's1', checkpointRevision: integ.revision, base , projectId: 1});
     return { integ, agg };
   }
@@ -162,7 +162,7 @@ describe('M1-5.4 guarded apply with external edit and mid-apply fault', () => {
     registerCandidate(db, candidate());
     registerCandidate(db, candidate({ id: 'cand-b', childId: 'child-b', files: { 'b.txt': 'one\nTWO\n' } }));
     const integ = integrateCandidates(db, { sessionId: 's1', teamId: 7, base, current: { ...base }, parentRevision: 'p1' });
-    for (const pr of [1, 2, 3, 4, 5]) approveTeamPlan(db, { teamId: 7, planRevision: pr, approvedBy: 'user-1' });
+    for (const pr of [1, 2, 3, 4, 5]) {approveTeamPlan(db, { teamId: 7, planRevision: pr, approvedBy: 'user-1' });}
     const agg = freezeAggregate(db, { sessionId: 's1', checkpointRevision: integ.revision, base , projectId: 1});
     registerDispatchReceipt(db, { dispatchId: 'disp-1', aggregateId: agg.id, namespace: 'verification', key: 'intent-v', digest: agg.digest, actor: 'worker-1', payloadHash: vReceipt('intent-v', agg.digest, 'exec-1', 'worker-1', [{ kind: 'combined', status: 'passed' }]).payloadHash });
     recordVerification(db, agg.id, { digest: agg.digest, checks: [{ kind: 'combined', status: 'passed' }], verifiedBy: 'worker-1', intentKey: 'intent-v', executionId: 'exec-1' , receipt: vReceipt('intent-v', agg.digest, 'exec-1', 'worker-1', [{ kind: 'combined', status: 'passed' }])});
@@ -188,7 +188,7 @@ describe('M1-5.4 guarded apply with external edit and mid-apply fault', () => {
     const faulty: IntegrationFs = {
       canonicalRoot: () => 'C:\\proj',
       read: (p) => fs.read(p),
-      write: (p, c) => { writes += 1; if (writes === 2) throw new Error('simulated fault'); fs.write(p, c); },
+      write: (p, c) => { writes += 1; if (writes === 2) {throw new Error('simulated fault');} fs.write(p, c); },
       remove: (p) => fs.remove(p),
     };
     db.statement(`INSERT OR IGNORE INTO projects (id, alias, root_path, git_detected, registered_at) VALUES (1, 'm1-5', ?, 0, '2026-01-01')`).run('C:\\proj');
@@ -201,7 +201,7 @@ describe('M1-5.4 guarded apply with external edit and mid-apply fault', () => {
     const db = freshDb();
     registerCandidate(db, candidate());
     const integ = integrateCandidates(db, { sessionId: 's1', teamId: 7, base, current: { ...base }, parentRevision: 'p1' });
-    for (const pr of [1, 2, 3, 4, 5]) approveTeamPlan(db, { teamId: 7, planRevision: pr, approvedBy: 'user-1' });
+    for (const pr of [1, 2, 3, 4, 5]) {approveTeamPlan(db, { teamId: 7, planRevision: pr, approvedBy: 'user-1' });}
     const agg = freezeAggregate(db, { sessionId: 's1', checkpointRevision: integ.revision, base , projectId: 1});
     registerDispatchReceipt(db, { dispatchId: 'disp-1', aggregateId: agg.id, namespace: 'verification', key: 'intent-v', digest: agg.digest, actor: 'worker-1', payloadHash: vReceipt('intent-v', agg.digest, 'exec-1', 'worker-1', [{ kind: 'combined', status: 'passed' }]).payloadHash });
     recordVerification(db, agg.id, { digest: agg.digest, checks: [{ kind: 'combined', status: 'passed' }], verifiedBy: 'worker-1', intentKey: 'intent-v', executionId: 'exec-1' , receipt: vReceipt('intent-v', agg.digest, 'exec-1', 'worker-1', [{ kind: 'combined', status: 'passed' }])});

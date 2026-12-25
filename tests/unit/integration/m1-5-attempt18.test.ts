@@ -1,12 +1,12 @@
 import { describe, expect, it } from 'vitest';
-import { mkdtempSync, mkdirSync, readFileSync, realpathSync, writeFileSync, existsSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, realpathSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { openDatabase } from '../../../src/server/db/database.js';
 import { runMigrations } from '../../../src/server/db/migrations.js';
 import { allMigrations } from '../../../src/server/db/migrations-baseline.js';
 import {
-  registerCandidate, integrateCandidates, freezeAggregate, acceptAggregate, hash,
+  registerCandidate, integrateCandidates, freezeAggregate, acceptAggregate,
   approveTeamPlan, revokeTeamPlan, recordEvidenceFromDispatch, mintDispatchReceipt,
   createAggregateF6Plan, applyAggregateViaF6,
   issueDispatch } from '../../../src/server/integration/index.js';
@@ -18,7 +18,6 @@ class FsBackend implements ApplyBackend {
     writeFileSync(join(input.rootDir, input.relPath), input.content);
   }
   removeFile(input: { rootDir: string; relPath: string }): void {
-    const { rmSync } = require('node:fs');
     rmSync(join(input.rootDir, input.relPath), { force: true });
   }
   moveFile(): void { throw new Error('not used'); }
@@ -29,9 +28,9 @@ function setupWorkspace(withDelete: boolean) {
   const workspaceRoot = join(sandbox, 'workspace');
   mkdirSync(workspaceRoot, { recursive: true });
   writeFileSync(join(workspaceRoot, 'a.txt'), 'alpha\nbeta\ngamma\n');
-  if (withDelete) writeFileSync(join(workspaceRoot, 'gone.txt'), 'obsolete\n');
+  if (withDelete) {writeFileSync(join(workspaceRoot, 'gone.txt'), 'obsolete\n');}
   const db: any = openDatabase({ path: ':memory:' }); runMigrations(db, allMigrations);
-  db.statement(`INSERT OR IGNORE INTO projects (id, alias, root_path, git_detected, registered_at) VALUES (1, 'm1-5', 'C:\proj', 0, '2026-01-01')`).run();
+  db.statement(`INSERT OR IGNORE INTO projects (id, alias, root_path, git_detected, registered_at) VALUES (1, 'm1-5', 'C:\\proj', 0, '2026-01-01')`).run();
   db.exec('PRAGMA foreign_keys = OFF');
   db.statement(`INSERT INTO projects (alias, root_path, git_detected, registered_at, revision) VALUES ('m15', ?, 0, '2026-01-01', 1)`).run(workspaceRoot);
   const projectId = Number((db.statement('SELECT last_insert_rowid() AS id').get() as any).id);
@@ -40,12 +39,12 @@ function setupWorkspace(withDelete: boolean) {
   return { sandbox, workspaceRoot, db, projectId, runId };
 }
 
-function buildAccepted(db: any, workspaceRoot: string, projectId: number, withDelete: boolean, runId: number) {
+function buildAccepted(db: any, _workspaceRoot: string, projectId: number, withDelete: boolean, runId: number) {
   const files: Record<string, string | null> = { 'a.txt': 'ALPHA\nbeta\ngamma\n', ...(withDelete ? { 'gone.txt': null } : {}) }; // null -> deletion postimage
   registerCandidate(db, { id: 'cand-a', teamId: 7, childId: 'child-a', planRevision: 3, baseCheckpoint: 'ckpt', files: files as Record<string, string>, checks: [{ kind: 'unit', status: 'passed' }] });
   const base = { 'a.txt': 'alpha\nbeta\ngamma\n', ...(withDelete ? { 'gone.txt': 'obsolete\n' } : {}) };
   const integ = integrateCandidates(db, { sessionId: 's', teamId: 7, base, current: { ...base }, parentRevision: 'p' });
-  for (const pr of [1, 2, 3, 4, 5]) approveTeamPlan(db, { teamId: 7, planRevision: pr, approvedBy: 'user-1' });
+  for (const pr of [1, 2, 3, 4, 5]) {approveTeamPlan(db, { teamId: 7, planRevision: pr, approvedBy: 'user-1' });}
   const agg = freezeAggregate(db, { sessionId: 's', checkpointRevision: integ.revision, base, projectId });
   const vChecks = [{ kind: 'combined', status: 'passed' }];
   const d1 = issueDispatch(db, { actor: 'worker-1' }).dispatchId;
@@ -95,10 +94,10 @@ describe('attempt-18: F6 bridge through recordOperationIntent', () => {
   });
 
   it('refuses planning for a non-accepted aggregate', () => {
-    const { sandbox, workspaceRoot, db, projectId, runId } = setupWorkspace(false);
+    const { sandbox, db, projectId, runId } = setupWorkspace(false);
     registerCandidate(db, { id: 'cand-x', teamId: 7, childId: 'cx', planRevision: 1, baseCheckpoint: 'ckpt', files: { 'a.txt': 'ALPHA\n' }, checks: [{ kind: 'unit', status: 'passed' }] });
     const integ = integrateCandidates(db, { sessionId: 's2', teamId: 7, base: { 'a.txt': 'alpha\n' }, current: { 'a.txt': 'alpha\n' }, parentRevision: 'p' });
-    for (const pr of [1, 2, 3]) approveTeamPlan(db, { teamId: 7, planRevision: pr, approvedBy: 'user-1' });
+    for (const pr of [1, 2, 3]) {approveTeamPlan(db, { teamId: 7, planRevision: pr, approvedBy: 'user-1' });}
     const agg = freezeAggregate(db, { sessionId: 's2', checkpointRevision: integ.revision, base: { 'a.txt': 'alpha\n' }, projectId });
     expect(() => createAggregateF6Plan(db, agg.id, { runId, projectId, contentOptions: { privateDataDir: join(sandbox, 'private') } })).toThrow(/must be accepted/);
     db.close();
@@ -110,7 +109,7 @@ describe('attempt-18: bridge branch coverage', () => {
     const { sandbox, workspaceRoot, db, projectId, runId } = setupWorkspace(false);
     registerCandidate(db, { id: 'cand-new', teamId: 7, childId: 'cn', planRevision: 3, baseCheckpoint: 'ckpt', files: { 'a.txt': 'alpha\nbeta\ngamma\n', 'new.txt': 'fresh\n' }, checks: [{ kind: 'unit', status: 'passed' }] });
     const integ = integrateCandidates(db, { sessionId: 's3', teamId: 7, base: { 'a.txt': 'alpha\nbeta\ngamma\n' }, current: { 'a.txt': 'alpha\nbeta\ngamma\n' }, parentRevision: 'p' });
-    for (const pr of [1, 2, 3]) approveTeamPlan(db, { teamId: 7, planRevision: pr, approvedBy: 'user-1' });
+    for (const pr of [1, 2, 3]) {approveTeamPlan(db, { teamId: 7, planRevision: pr, approvedBy: 'user-1' });}
     const agg = freezeAggregate(db, { sessionId: 's3', checkpointRevision: integ.revision, base: { 'a.txt': 'alpha\nbeta\ngamma\n' }, projectId });
     const vChecks = [{ kind: 'combined', status: 'passed' }];
     const d1 = issueDispatch(db, { actor: 'worker-1' }).dispatchId;
