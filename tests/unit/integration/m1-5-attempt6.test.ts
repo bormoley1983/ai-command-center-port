@@ -160,7 +160,7 @@ describe('attempt-6: finding 8 — historical attempt-4 v52 upgrade', () => {
     db.db.exec(`INSERT INTO integration_processed (session_id, candidate_id, checkpoint_revision, input_digest, created_at)
       VALUES ('s', 'cand-a', 'rev-1', 'digest-1', '2026-01-01T00:00:00.000Z')`);
     expect(() => runMigrations(db, allMigrations)).not.toThrow();
-    expect(db.statement<{ value: string }>("SELECT value FROM app_meta WHERE key = 'schema_version'").get()?.value).toBe('65');
+    expect(db.statement<{ value: string }>("SELECT value FROM app_meta WHERE key = 'schema_version'").get()?.value).toBe('66');
     const row = db.statement<any>('SELECT session_id, candidate_id, checkpoint_revision, input_digest FROM integration_processed').get();
     expect(row).toMatchObject({ session_id: 's', candidate_id: 'cand-a', checkpoint_revision: 'rev-1', input_digest: 'digest-1' });
     // Reopen-equivalent: a second migration run is idempotent.

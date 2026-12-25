@@ -89,6 +89,7 @@ const EXPECTED_TABLES = [
   'integration_ownership_leases',
   'integration_evidence_receipts',
   'integration_dispatch_receipts',
+  'integration_dispatch_lifecycle',
 ];
 
 let app: AppDatabase;
@@ -120,7 +121,7 @@ describe('retention contract — pinned schema inventory (ADR 0010 §2)', () => 
     const meta = app.statement("SELECT value FROM app_meta WHERE key = 'schema_version'").get() as {
       value: string;
     };
-    expect(meta.value).toBe('65');
+    expect(meta.value).toBe('66');
   });
 
   it('enforces foreign keys per connection (the reference-counted deletion boundary)', () => {

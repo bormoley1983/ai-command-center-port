@@ -53,6 +53,7 @@ import { integrationMigration62 } from './migrations-integration-62.js';
 import { integrationMigration63 } from './migrations-integration-63.js';
 import { integrationMigration64 } from './migrations-integration-64.js';
 import { integrationMigration65 } from './migrations-integration-65.js';
+import { integrationMigration66 } from './migrations-integration-66.js';
 import { teamExecutionMigration, teamExecutionRepairMigration, teamExecutionUpgrade2Migration, teamExecutionUpgrade3Migration, teamExecutionUpgradeMigration } from './migrations-team-execution.js';
 import { f6ApplyMigration } from './migrations-f6-apply.js';
 import { f6IntentMigration } from './migrations-f6-intent.js';
@@ -135,4 +136,5 @@ export const allMigrations: readonly Migration[] = [
   integrationMigration63,
   integrationMigration64,
   integrationMigration65,
+  integrationMigration66,
 ];

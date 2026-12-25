@@ -9,7 +9,7 @@ import {
   registerCandidate, integrateCandidates, freezeAggregate, acceptAggregate, hash,
   approveTeamPlan, recordEvidenceFromDispatch, mintDispatchReceipt,
   applyAggregateViaF6, getAggregate, createAggregateF6Plan,
-} from '../../../src/server/integration/index.js';
+  registerDispatchLifecycle } from '../../../src/server/integration/index.js';
 import type { ApplyBackend, MutationBoundaryHooks } from '../../../src/server/workspace/apply.js';
 
 class FsBackend implements ApplyBackend {
@@ -45,8 +45,10 @@ function buildAccepted(db: any, projectId: number) {
   for (const pr of [1, 2, 3, 4, 5]) approveTeamPlan(db, { teamId: 7, planRevision: pr, approvedBy: 'user-1' });
   const agg = freezeAggregate(db, { sessionId: 's', checkpointRevision: integ.revision, base, projectId });
   const vChecks = [{ kind: 'combined', status: 'passed' }];
+  registerDispatchLifecycle(db, { dispatchId: 'd1', actor: 'worker-1' });
   mintDispatchReceipt(db, { dispatchId: 'd1', aggregateId: agg.id, namespace: 'verification', key: 'iv', digest: agg.digest, actor: 'worker-1', payload: { executionId: 'e', verifiedBy: 'worker-1', checks: vChecks, digest: agg.digest } });
   recordEvidenceFromDispatch(db, agg.id, { namespace: 'verification', dispatchId: 'd1', verifiedBy: 'worker-1', executionId: 'e', checks: vChecks, intentKey: 'iv' });
+  registerDispatchLifecycle(db, { dispatchId: 'd2', actor: 'rev-1' });
   mintDispatchReceipt(db, { dispatchId: 'd2', aggregateId: agg.id, namespace: 'review', key: 'ir', digest: agg.digest, actor: 'rev-1', payload: { reviewId: 'r1', reviewer: 'rev-1', outcome: 'approved', findings: [], digest: agg.digest } });
   recordEvidenceFromDispatch(db, agg.id, { namespace: 'review', dispatchId: 'd2', reviewer: 'rev-1', outcome: 'approved', findings: [], reviewId: 'r1', intentKey: 'ir' });
   acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc' });
@@ -72,7 +74,8 @@ describe('attempt-19: mandatory project binding and F6 completion', () => {
     expect(readFileSync(join(workspaceRoot, 'a.txt'), 'utf8')).toBe('ALPHA\nbeta\ngamma\n');
     expect(getAggregate(db, agg.id).status).toBe('applied');
     const op = db.statement('SELECT decision_id, preflight_result FROM operations WHERE id = ?').get(opId) as any;
-    expect(op.decision_id).toBe(agg.id);
+    expect(op.decision_id).toBeTruthy();
+    expect((db.statement('SELECT target_digest FROM run_decisions WHERE id = ?').get(op.decision_id) as any).target_digest).toBe(agg.digest);
     const preflight = JSON.parse(op.preflight_result);
     expect(preflight.kind).toBe('m1-5-aggregate-preflight');
     expect(preflight.paths[0].relPath).toBe('a.txt');
@@ -88,16 +91,12 @@ describe('attempt-19: mandatory project binding and F6 completion', () => {
 });
 
 describe('attempt-19: bridge identity branches', () => {
-  it('treats a non-file live path as absent (create)', () => {
+  it('refuses planning when a directory replaces the approved preimage file', () => {
     const { sandbox, workspaceRoot, db, projectId, runId } = setup();
-    // Replace a.txt with a directory: live identity must be 'absent'.
+    const agg = buildAccepted(db, projectId);
     const { rmSync } = require('node:fs');
     rmSync(join(workspaceRoot, 'a.txt')); mkdirSync(join(workspaceRoot, 'a.txt'));
-    const agg = buildAccepted(db, projectId);
-    const opId = createAggregateF6Plan(db, agg.id, { runId, projectId, contentOptions: { privateDataDir: join(sandbox, 'private') } });
-    const row = db.statement("SELECT operation_type FROM operation_paths WHERE operation_id = ? AND rel_path = 'a.txt'").get(opId) as any;
-    expect(row.operation_type).toBe('create');
-    expect(() => lstatSync(join(workspaceRoot, 'a.txt')).isDirectory()).not.toThrow();
+    expect(() => createAggregateF6Plan(db, agg.id, { runId, projectId, contentOptions: { privateDataDir: join(sandbox, 'private') } })).toThrow(/preflight refused/);
     db.close();
   });
 });

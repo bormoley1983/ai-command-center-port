@@ -544,12 +544,26 @@ export function freezeAggregate(app: AppDatabase, input: { sessionId: string; ch
  *  from the canonical evidence fields, never supplied by the caller.
  *  Production ingestion registers receipts through this function
  *  (recordEvidenceFromDispatch), not by hand-writing hashes. */
+/** The F5 dispatch lifecycle writer: records that a dispatch was
+ *  actually issued to an actor. Receipts may only be minted against
+ *  a dispatch recorded here. */
+export function registerDispatchLifecycle(app: AppDatabase, input: { dispatchId: string; actor: string; event?: string }): void {
+  if (!input.dispatchId || !input.actor) throw new Error('dispatch lifecycle requires dispatchId and actor');
+  app.statement(`INSERT OR IGNORE INTO integration_dispatch_lifecycle (dispatch_id, actor, event, recorded_at) VALUES (?, ?, ?, ?)`)
+    .run(input.dispatchId, input.actor, input.event ?? 'dispatched', now());
+}
+
 export function mintDispatchReceipt(app: AppDatabase, input: {
   dispatchId: string; aggregateId: string; namespace: 'verification' | 'review';
   key: string; digest: string; actor: string | null;
   payload: Record<string, unknown>;
 }): void {
   if (!input.dispatchId) throw new Error('dispatch receipt requires dispatchId');
+  if (input.actor) {
+    const lifecycle = app.statement<{ actor: string }>('SELECT actor FROM integration_dispatch_lifecycle WHERE dispatch_id = ? AND event = ?').get(input.dispatchId, 'dispatched');
+    if (!lifecycle) throw new Error(`dispatch ${input.dispatchId} has no F5 lifecycle record; receipt minting requires a dispatched lifecycle entry`);
+    if (lifecycle.actor !== input.actor) throw new Error(`dispatch ${input.dispatchId} lifecycle actor ${lifecycle.actor} does not match receipt actor ${input.actor}`);
+  }
   registerDispatchReceipt(app, { dispatchId: input.dispatchId, aggregateId: input.aggregateId, namespace: input.namespace, key: input.key, digest: input.digest, actor: input.actor, payloadHash: hash(input.payload) });
 }
 
@@ -840,6 +854,10 @@ export function rejectAggregate(app: AppDatabase, aggregateId: string, input: {
   });
 }
 
+/** @deprecated Production apply must go through the F6 bridge
+ *  (applyAggregateViaF6 in f6-bridge.ts), which revalidates authority,
+ *  enforces preimages, and journals through F6 applyOperation. This
+ *  IntegrationFs path is retained for legacy tests only. */
 export function applyAggregate(app: AppDatabase, aggregateId: string, input: {
   fs: IntegrationFs; idempotencyKey: string; expectedRevision: string;
   workspaceRoot: string; acquireHold: () => (() => void); projectId: number;

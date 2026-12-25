@@ -543,3 +543,25 @@ Integration + team + retention tests: 266 passing.
   (real LiteLLM dispatch) not performed; legacy `IntegrationFs`
   `applyAggregate` still callable (deprecated for production); full
   first-party coverage gate unmet (integration scope only).
+
+## Attempt-20 remediation (review 74815d8ec1e2466298ea695e7736da4a)
+
+- Preflight enforcement: `createAggregateF6Plan` verifies the live file
+  against the approved preimage (SHA-256 digest) at plan time and refuses
+  on absent/digest mismatch.
+- Decision foreign key: the bridge inserts a real `run_decisions` row
+  (kind `integration_aggregate_acceptance`) and uses its id as the
+  operation `decisionId`.
+- F5 lifecycle provenance: v66 `integration_dispatch_lifecycle`;
+  `registerDispatchLifecycle` records dispatched actors; `mintDispatchReceipt`
+  now requires a lifecycle record for the same dispatch and actor.
+- Crash recovery: `reconcileF6AppliedAggregates` flips aggregates still
+  `accepted` when their F6 operation already completed; invoked at the
+  start of `applyAggregateViaF6`.
+- Legacy `applyAggregate` (IntegrationFs) marked `@deprecated` for
+  production use.
+- Verification: 335 related tests passing; integration coverage 97.17%
+  lines / 91.49% branches; tsc clean in src/.
+- Still open: live Windows two-worker acceptance (real LiteLLM dispatch)
+  not performed; full first-party coverage gate unmet (integration
+  scope only).

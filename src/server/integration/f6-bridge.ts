@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { lstatSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { AppDatabase } from '../db/database.js';
@@ -61,6 +61,19 @@ export function createAggregateF6Plan(app: AppDatabase, aggregateId: string, opt
     const postimage = postimages[relPath];
     const abs = join(project.rootPath, relPath);
     const beforeIdentity = liveBeforeIdentity(abs);
+    // Enforce the approved preimage against the live file at plan time:
+    // a changed original refuses here (re-review flow), never planned over.
+    const preimage = preimages[relPath] ?? null;
+    const isAbsent = beforeIdentity === JSON.stringify({ kind: 'absent' });
+    if (preimage === null) {
+      if (!isAbsent) throw new Error(`aggregate ${aggregateId} preflight refused: ${relPath} is expected absent but a live file exists`);
+    } else {
+      if (isAbsent) throw new Error(`aggregate ${aggregateId} preflight refused: ${relPath} is expected to contain the approved preimage but is absent`);
+      const live = JSON.parse(beforeIdentity) as { digest?: string };
+      if (live.digest !== createHash('sha256').update(preimage).digest('hex')) {
+        throw new Error(`aggregate ${aggregateId} preflight refused: ${relPath} does not match the approved preimage`);
+      }
+    }
     if (postimage === undefined || postimage === null) {
       paths.push({ relPath, beforeIdentity, operationType: 'delete', expectedPostimageDigest: null });
       continue;
@@ -72,7 +85,12 @@ export function createAggregateF6Plan(app: AppDatabase, aggregateId: string, opt
   // preimage vs live identity vs staged postimage) for every path,
   // persisted on the operation itself via recordOperationIntent.
   const preflightResult = { kind: 'm1-5-aggregate-preflight', aggregateId: agg.id, digest: agg.digest, paths: paths.map((p) => ({ relPath: p.relPath, preimage: preimages[p.relPath] ?? null, beforeIdentity: p.beforeIdentity, operationType: p.operationType, expectedPostimageDigest: p.expectedPostimageDigest })) };
-  const intent = recordOperationIntent(app, { kind: 'file_apply', runId: options.runId, projectId: options.projectId, proposalDigest: agg.digest, decisionId: agg.id, preflightResult });
+  // operations.decision_id references run_decisions(id): record a real
+  // acceptance decision rather than linking the aggregate id directly.
+  const decisionId = randomUUID();
+  app.prepare(`INSERT INTO run_decisions (id, run_id, actor, kind, decision, target_digest, expected_run_version, reason, created_at, outcome) VALUES (?, ?, ?, 'integration_aggregate_acceptance', 'apply', ?, 0, 'accepted aggregate applied through the F6 bridge', ?, 'recorded')`)
+    .run(decisionId, options.runId, 'integration-bridge', agg.digest, new Date().toISOString());
+  const intent = recordOperationIntent(app, { kind: 'file_apply', runId: options.runId, projectId: options.projectId, proposalDigest: agg.digest, decisionId, preflightResult });
   for (const p of paths) {
     app.prepare(`INSERT INTO operation_paths (operation_id, rel_path, before_identity, after_identity, state) VALUES (?, ?, ?, NULL, 'pending')`).run(intent.id, p.relPath, p.beforeIdentity);
   }
@@ -80,7 +98,26 @@ export function createAggregateF6Plan(app: AppDatabase, aggregateId: string, opt
   return intent.id;
 }
 
+/** Crash recovery for the F6/aggregate boundary: an F6 operation
+ *  can complete without the aggregate transition if the process dies
+ *  between the two. This reconciles completed bridge operations whose
+ *  aggregate is still 'accepted' to 'applied'. Call it at startup. */
+export function reconcileF6AppliedAggregates(app: AppDatabase): number {
+  const rows = app.prepare(`SELECT id AS operationId, preflight_result AS preflightResult FROM operations WHERE status = 'completed' AND preflight_result LIKE '%m1-5-aggregate-preflight%'`).all() as Array<{ operationId: string; preflightResult: string }>;
+  let reconciled = 0;
+  for (const row of rows) {
+    try {
+      const parsed = JSON.parse(row.preflightResult) as { kind?: string; aggregateId?: string };
+      if (parsed.kind !== 'm1-5-aggregate-preflight' || !parsed.aggregateId) continue;
+      const res = app.prepare("UPDATE integration_aggregates SET status = 'applied', updated_at = ? WHERE id = ? AND status = 'accepted'").run(new Date().toISOString(), parsed.aggregateId);
+      if ((res as unknown as { changes?: number }).changes === 1) reconciled++;
+    } catch { /* malformed preflight evidence: leave untouched */ }
+  }
+  return reconciled;
+}
+
 export function applyAggregateViaF6(app: AppDatabase, aggregateId: string, options: F6BridgeOptions & { backend: ApplyBackend }): string {
+  reconcileF6AppliedAggregates(app);
   const operationId = createAggregateF6Plan(app, aggregateId, options);
   applyOperation(app, operationId, { backend: options.backend, contentOptions: options.contentOptions ?? {} });
   // Only a completed F6 operation transitions the aggregate; a failed
