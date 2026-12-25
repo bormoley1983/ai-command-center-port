@@ -2519,7 +2519,9 @@ describe('M1-1a.3 coverage remediation batch 5 (all-lowercase source path)', () 
     return mkdtempSync(join(tmpdir().toLowerCase(), 'cli-cov5-')).toLowerCase();
   }
 
-  it('sourcePath already equals the canonical import key in both merge paths', async () => {
+  // Windows-only: the fixture relies on a case-insensitive filesystem
+  // (lowercased spelling of a created temp dir denotes the same path).
+  it.skipIf(process.platform !== 'win32')('sourcePath already equals the canonical import key in both merge paths', async () => {
     const { FileCliApprovalStore } =
       await import('../../src/server/provider/cli/approval-store.js');
     const { DatabaseSync } = await sqlite();
