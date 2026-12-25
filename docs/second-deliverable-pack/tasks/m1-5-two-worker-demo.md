@@ -35,3 +35,41 @@ composition/review/apply contract; it does not launch real subprocess
 workers or a live server. `tests/integration/f6-4-startup-reconciliation.test.ts`
 has one pre-existing failure on the unmodified base (verified via
 `git stash`); it is unrelated to this slice.
+
+## Live Windows two-worker demonstration (m1-5-live-two-worker-demo)
+
+Developer-run live evidence, Windows 11, Node 26.15.1, starting HEAD
+`8dd8a986008f98289271b1cc0c823aad541f4b60` (branch
+`feat/m1-5-team-integration`). Harness:
+`scripts/live-two-worker-demo/run-live-demo.ts` + `worker.mjs`.
+Command:
+
+```
+npx tsx scripts/live-two-worker-demo/run-live-demo.ts
+```
+
+Two real `node` worker processes dispatched to LiteLLM at
+`http://192.168.100.49:4000` (model `glimmer:single-low`; API key
+read from environment only, never recorded). Worker `child-b` was
+interrupted on first launch (exit 42, no candidate) and reconciled
+by respawn. Observed PASS:
+
+- counts: dispatched 4, interrupted 1, respawns 1, candidates 2
+  (child-a first line `TITLE-A`, child-b first line `title-B`)
+- combination conflict blocked on `app.txt`; scoped resolution
+  (`approvedScope: ['app.txt']`) composed successfully
+- separate read-only reviewer worker process approved via LiteLLM
+- stale-digest acceptance refused (M1-A08); exact-digest acceptance
+  and apply to a real temp directory passed exact-byte check
+  (`app.txt` = `TITLE\nbody\nfoot\n`, 16 bytes; `shared.txt` unchanged)
+- aggregate `503a5b2e-6922-4c6f-9c60-a5afa9220570`, digest
+  `0ac2cfa5be221ca4ecd78e52e9f66a253aa817b5e5bbc64e43f4da35efb2e34e`
+
+Regression checks (developer-run):
+`npx vitest run tests/unit/integration/m1-5-two-worker-demo.test.ts`
+— PASS, 1 test. `npx tsc --noEmit -p tsconfig.live-demo.json` — only
+pre-existing error `src/server/workspace/safe-apply-backend.ts(3,34)`
+(TS6133, untouched file). Limitations: apply uses the documented
+`legacyOnly` test path; production F6 apply remains fail-closed
+pending ADR 0014 §3 proof (separate iteration). Endpoint is plain
+HTTP on a private LAN host, as in prior F6-6 evidence.
