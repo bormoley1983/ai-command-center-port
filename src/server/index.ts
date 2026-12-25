@@ -4,7 +4,7 @@ import Fastify, {
   type FastifyServerOptions,
 } from 'fastify';
 import cookie from '@fastify/cookie';
-import { realpathSync } from 'node:fs';
+import { realpathSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { config } from './config.js';
 import { registerRoutes } from './routes/index.js';
@@ -12,6 +12,7 @@ import { openDatabase, type AppDatabase } from './db/database.js';
 import { runMigrations } from './db/migrations.js';
 import { allMigrations } from './db/migrations-baseline.js';
 import { authRoutes } from './routes/auth.js';
+import { recoverAtStartup, type IntegrationFs } from './integration/store.js';
 import { boardRoutes } from './routes/board.js';
 import { providerRoutes } from './routes/provider.js';
 import { collectDefaultCliProbeEvidence } from './provider/cli/probe-evidence.js';
@@ -172,6 +173,18 @@ export async function createServer(options: CreateServerOptions = {}): Promise<F
   if (options.db === undefined) {
     ownedDb = openDatabase({ path: options.dbPath ?? config.dbPath });
     runMigrations(ownedDb, allMigrations);
+    // Startup recovery: a fresh process is proof of abandonment for
+    // every in-progress apply operation left by a previous process.
+    // (A shared/external database is not recovered here: the owner
+    // process is responsible for its own startup recovery.)
+    const root = process.cwd();
+    const startupFs: IntegrationFs = {
+      read: (p) => { try { return readFileSync(new URL(p, `file:///${root}/`).pathname, 'utf8'); } catch { return null; } },
+      write: (p, c) => { writeFileSync(new URL(p, `file:///${root}/`).pathname, c, 'utf8'); },
+      remove: (p) => { rmSync(new URL(p, `file:///${root}/`).pathname, { force: true }); },
+      canonicalRoot: () => realpathSync(root),
+    };
+    recoverAtStartup(ownedDb, startupFs, { abandonAll: true });
     authDb = ownedDb;
   } else {
     authDb = options.db;

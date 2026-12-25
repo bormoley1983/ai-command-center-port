@@ -304,3 +304,34 @@ base 64f54a9 global 96.78% lines / 92.35% branches, head global
 96.77% lines / 92.34% branches; the same 7 pre-existing per-module
 violations appear on both (codex-transport.ts, codex.ts,
 workspace/reconciliation.ts).
+
+## Remediation (attempt 10, review cd7ac3bd-6073-42b5-b5e9-ca21dfeae9ef)
+
+- Fencing: apply operations now carry a fresh random `owner_token`
+  (never the idempotency key). `reconcileInterruptedApplies` accepts
+  abandonment by key or owner token; `recoverAtStartup` requires
+  explicit proof (`abandonAll`, or specific keys/tokens) and is now
+  wired into server startup in `src/server/index.ts` for the owned
+  database (fresh-process abandonment). Blocked-branch journal
+  updates are scoped to the exact attempt via `op_key`.
+- Evidence actors: `recordVerification` requires a `verified_by`
+  identity; the reviewer/verification independence check is enforced
+  at record time.
+- Overrides: adverse evidence now includes review outcome and
+  findings (`review:<outcome>`, `review:findings:<n>`), so a passed
+  check with a rejected review cannot be overridden by unrelated
+  acknowledgement text.
+- Freeze derives the team from the checkpoint's own candidates and
+  validates the required set against live registrations regardless
+  of any caller-supplied `teamId`.
+- Remaining open: routing mutations through F6 `applyOperation`
+  (content-store-backed operation paths) and the live Windows
+  two-worker F5/F6 demonstration with real LiteLLM workers.
+
+Developer evidence (attempt 10): 109 integration tests PASS; 257
+related tests PASS; `store.ts` 99.3% lines / 90.24% branches / 100%
+functions; server tsc clean. Base vs head coverage (f6-4 excluded):
+base 1037a02 global 96.77% lines / 92.34% branches, head global
+96.75% lines / 92.34% branches; the same 7 pre-existing per-module
+violations appear on both (codex-transport.ts, codex.ts,
+workspace/reconciliation.ts).

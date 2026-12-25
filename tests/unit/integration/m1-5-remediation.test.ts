@@ -23,7 +23,7 @@ function acceptedAgg(db: ReturnType<typeof freshDb>) {
   registerCandidate(db, cand()); registerCandidate(db, cand({ id: 'cand-b', childId: 'child-b', files: { 'b.txt': 'one\nTWO\n' } }));
   const integ = integrateCandidates(db, { sessionId: 's1', teamId: 7, base, current: { ...base }, parentRevision: 'p1' });
   const agg = freezeAggregate(db, { sessionId: 's1', checkpointRevision: integ.revision, base });
-  recordVerification(db, agg.id, { digest: agg.digest, checks: [{ kind: 'combined', status: 'passed' }], executionId: 'exec-1' });
+  recordVerification(db, agg.id, { digest: agg.digest, checks: [{ kind: 'combined', status: 'passed' }], verifiedBy: 'worker-1', executionId: 'exec-1' });
   recordReview(db, agg.id, { readOnly: true, reviewId: 'rev-1', digest: agg.digest, reviewer: 'r', outcome: 'approved', findings: [] });
   return { agg };
 }
@@ -36,7 +36,7 @@ describe('remediation: evidence authority', () => {
     registerCandidate(db2, cand());
     const integ = integrateCandidates(db2, { sessionId: 's1', teamId: 7, base, current: { ...base }, parentRevision: 'p1' });
     const a2 = freezeAggregate(db2, { sessionId: 's1', checkpointRevision: integ.revision, base });
-    recordVerification(db2, a2.id, { digest: a2.digest, checks: [{ kind: 'combined', status: 'failed' }], executionId: 'exec-1' });
+    recordVerification(db2, a2.id, { digest: a2.digest, checks: [{ kind: 'combined', status: 'failed' }], verifiedBy: 'worker-1', executionId: 'exec-1' });
     recordReview(db2, a2.id, { readOnly: true, reviewId: 'rev-1', digest: a2.digest, reviewer: 'r', outcome: 'approved', findings: [] });
     expect(() => acceptAggregate(db2, a2.id, { expectedRevision: a2.revision, expectedDigest: a2.digest, idempotencyKey: 'k' })).toThrow(/verification/);
     expect(agg.id).toBeTruthy(); db.close(); db2.close();
@@ -46,7 +46,7 @@ describe('remediation: evidence authority', () => {
     registerCandidate(db, cand());
     const integ = integrateCandidates(db, { sessionId: 's1', teamId: 7, base, current: { ...base }, parentRevision: 'p1' });
     const agg = freezeAggregate(db, { sessionId: 's1', checkpointRevision: integ.revision, base });
-    recordVerification(db, agg.id, { digest: agg.digest, checks: [{ kind: 'combined', status: 'passed' }], executionId: 'exec-1' });
+    recordVerification(db, agg.id, { digest: agg.digest, checks: [{ kind: 'combined', status: 'passed' }], verifiedBy: 'worker-1', executionId: 'exec-1' });
     recordReview(db, agg.id, { readOnly: true, reviewId: 'rev-1', digest: agg.digest, reviewer: 'r', outcome: 'approved', findings: [] });
     recordReview(db, agg.id, { readOnly: true, reviewId: 'rev-1', digest: agg.digest, reviewer: 'r2', outcome: 'rejected', findings: ['bad'] });
     expect(() => acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'k' })).toThrow(/review/);

@@ -31,7 +31,7 @@ function acceptedAgg(db: any, session = 's', extra?: (agg: any) => void, suffix 
   const integ = integrateCandidates(db, { sessionId: session, teamId: 7, base, current: { ...base }, parentRevision: 'p' });
   const agg = freezeAggregate(db, { sessionId: session, checkpointRevision: integ.revision, base });
   aggRef = agg;
-  recordVerification(db, agg.id, { digest: agg.digest, executionId: 'exec-1', checks: [{ kind: 'combined', status: 'passed' }] });
+  recordVerification(db, agg.id, { digest: agg.digest, executionId: 'exec-1', verifiedBy: 'worker-1', checks: [{ kind: 'combined', status: 'passed' }] });
   recordReview(db, agg.id, { digest: agg.digest, reviewer: 'rev', outcome: 'approved', findings: [], readOnly: true, reviewId: 'rev-1' });
   extra?.(agg);
   return acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: `acc-${agg.id}` });
@@ -71,9 +71,9 @@ describe('attempt-7: finding 3 — evidence binding and override', () => {
     registerCandidate(db, { id: 'cand-a', teamId: 7, childId: 'child-a', planRevision: 1, baseCheckpoint: 'p', files: { 'a.txt': 'ALPHA\nbeta\ngamma\n' }, checks: [] });
     const integ = integrateCandidates(db, { sessionId: 's', teamId: 7, base, current: { ...base }, parentRevision: 'p' });
     const agg = freezeAggregate(db, { sessionId: 's', checkpointRevision: integ.revision, base });
-    expect(() => recordVerification(db, agg.id, { digest: agg.digest, checks: [{ kind: 'combined', status: 'passed' }], executionId: '' })).toThrow(/execution id/);
+    expect(() => recordVerification(db, agg.id, { digest: agg.digest, checks: [{ kind: 'combined', status: 'passed' }], verifiedBy: 'worker-1', executionId: '' })).toThrow(/execution id/);
     expect(() => recordReview(db, agg.id, { digest: agg.digest, reviewer: 'r', outcome: 'approved', findings: [], readOnly: true, reviewId: '' })).toThrow(/review id/);
-    recordVerification(db, agg.id, { digest: agg.digest, executionId: 'same-id', checks: [{ kind: 'combined', status: 'passed' }] });
+    recordVerification(db, agg.id, { digest: agg.digest, executionId: 'same-id', verifiedBy: 'worker-1', checks: [{ kind: 'combined', status: 'passed' }] });
     recordReview(db, agg.id, { digest: agg.digest, reviewer: 'r', outcome: 'approved', findings: [], readOnly: true, reviewId: 'same-id' });
     expect(() => acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc-shared' })).toThrow(/independent review/);
     db.close();
@@ -84,7 +84,7 @@ describe('attempt-7: finding 3 — evidence binding and override', () => {
     registerCandidate(db, { id: 'cand-a', teamId: 7, childId: 'child-a', planRevision: 1, baseCheckpoint: 'p', files: { 'a.txt': 'ALPHA\nbeta\ngamma\n' }, checks: [] });
     const integ = integrateCandidates(db, { sessionId: 's', teamId: 7, base, current: { ...base }, parentRevision: 'p' });
     const agg = freezeAggregate(db, { sessionId: 's', checkpointRevision: integ.revision, base });
-    recordVerification(db, agg.id, { digest: agg.digest, executionId: 'exec-1', checks: [{ kind: 'combined', status: 'failed' }] });
+    recordVerification(db, agg.id, { digest: agg.digest, executionId: 'exec-1', verifiedBy: 'worker-1', checks: [{ kind: 'combined', status: 'failed' }] });
     recordReview(db, agg.id, { digest: agg.digest, reviewer: 'r', outcome: 'approved', findings: [], readOnly: true, reviewId: 'rev-1' });
     expect(() => acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc-adv' })).toThrow(/override/);
     const accepted = acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc-adv', override: { by: 'user-1', reason: 'bounded correction verified manually', acknowledged: ['combined:failed'] } });

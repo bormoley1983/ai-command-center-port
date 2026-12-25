@@ -32,7 +32,8 @@ describe('attempt-9: finding 1 — live writer fencing', () => {
       .run(agg.id, JSON.stringify(base['a.txt']), JSON.stringify(agg.postimages['a.txt']));
     expect(reconcileInterruptedApplies(db, memFs({ ...base }))).toEqual([]);
     expect(db.statement("SELECT state FROM integration_apply_operations WHERE key = 'live1'").get()?.state).toBe('in-progress');
-    expect(recoverAtStartup(db, memFs({ ...base }))).toEqual(['live1']);
+    expect(() => recoverAtStartup(db, memFs({ ...base }))).toThrow(/explicit abandonment proof/);
+    expect(recoverAtStartup(db, memFs({ ...base }), { abandonAll: true })).toEqual(['live1']);
     expect(db.statement("SELECT state FROM integration_apply_operations WHERE key = 'live1'").get()?.state).toBe('rolled-back');
     db.close();
   });
@@ -89,7 +90,7 @@ describe('attempt-9: override rules and reconciler journal branches', () => {
     registerCandidate(db, { id: 'cand-a' + suffix, teamId: 7, childId: 'child-a' + suffix, planRevision: 1, baseCheckpoint: 'p', files: { 'a.txt': 'ALPHA\nbeta\ngamma\n' }, checks: [] });
     const integ = integrateCandidates(db, { sessionId: 's' + suffix, teamId: 7, base, current: { ...base }, parentRevision: 'p' });
     const agg = freezeAggregate(db, { sessionId: 's' + suffix, checkpointRevision: integ.revision, base, teamId: 7 });
-    recordVerification(db, agg.id, { digest: agg.digest, executionId: 'exec-x', verifiedBy: 'worker-x', checks: [{ kind: 'combined', status: 'failed' }] });
+    recordVerification(db, agg.id, { digest: agg.digest, executionId: 'exec-x', verifiedBy: 'worker-1', verifiedBy: 'worker-x', checks: [{ kind: 'combined', status: 'failed' }] });
     recordReview(db, agg.id, { digest: agg.digest, reviewer: 'rev-x', outcome: 'approved', findings: [], readOnly: true, reviewId: 'rev-x' });
     return agg;
   }

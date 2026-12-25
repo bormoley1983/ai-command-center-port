@@ -1,0 +1,68 @@
+import { describe, expect, it } from 'vitest';
+import { openDatabase } from '../../../src/server/db/database.js';
+import { runMigrations } from '../../../src/server/db/migrations.js';
+import { allMigrations } from '../../../src/server/db/migrations-baseline.js';
+import {
+  registerCandidate, integrateCandidates, freezeAggregate, recordVerification, recordReview,
+  acceptAggregate, recoverAtStartup, reconcileInterruptedApplies,
+} from '../../../src/server/integration/index.js';
+
+function freshDb(): any { const db = openDatabase({ path: ':memory:' }); runMigrations(db, allMigrations); return db; }
+const base: Record<string, string> = { 'a.txt': 'alpha\nbeta\ngamma\n', 'b.txt': 'one\ntwo\n' };
+function memFs(initial: Record<string, string> = {}): any {
+  const files = new Map(Object.entries(initial));
+  return { files, read: (p: string) => files.get(p) ?? null,
+    write: (p: string, c: string) => { files.set(p, c); }, remove: (p: string) => { files.delete(p); },
+    canonicalRoot: () => 'C:\\proj' };
+}
+
+describe('attempt-10: finding 6 — review outcome is adverse evidence', () => {
+  it('a passed check with a rejected review requires acknowledging the review tokens', () => {
+    const db = freshDb();
+    registerCandidate(db, { id: 'cand-a', teamId: 7, childId: 'child-a', planRevision: 1, baseCheckpoint: 'p', files: { 'a.txt': 'ALPHA\nbeta\ngamma\n' }, checks: [] });
+    const integ = integrateCandidates(db, { sessionId: 's', teamId: 7, base, current: { ...base }, parentRevision: 'p' });
+    const agg = freezeAggregate(db, { sessionId: 's', checkpointRevision: integ.revision, base });
+    recordVerification(db, agg.id, { digest: agg.digest, verifiedBy: 'worker-1', executionId: 'exec-1', checks: [{ kind: 'combined', status: 'passed' }] });
+    recordReview(db, agg.id, { digest: agg.digest, reviewer: 'rev-1', outcome: 'rejected', findings: ['bad digest'], readOnly: true, reviewId: 'rev-1' });
+    expect(() => acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'ov-a', override: { by: 'user-1', reason: 'r', acknowledged: ['unrelated'] } })).toThrow(/acknowledge every adverse/);
+    expect(acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'ov-b', override: { by: 'user-1', reason: 'r', acknowledged: ['review:rejected', 'review:findings:1'] } }).status).toBe('accepted');
+    db.close();
+  });
+
+  it('verification requires a verified_by actor', () => {
+    const db = freshDb();
+    registerCandidate(db, { id: 'cand-a', teamId: 7, childId: 'child-a', planRevision: 1, baseCheckpoint: 'p', files: { 'a.txt': 'ALPHA\nbeta\ngamma\n' }, checks: [] });
+    const integ = integrateCandidates(db, { sessionId: 's', teamId: 7, base, current: { ...base }, parentRevision: 'p' });
+    const agg = freezeAggregate(db, { sessionId: 's', checkpointRevision: integ.revision, base });
+    expect(() => recordVerification(db, agg.id, { digest: agg.digest, executionId: 'exec-1', checks: [{ kind: 'combined', status: 'passed' }] })).toThrow(/verified_by/);
+    db.close();
+  });
+});
+
+describe('attempt-10: finding 7 — freeze derives the team from the checkpoint', () => {
+  it('freezing A without a caller teamId after registering B still refuses', () => {
+    const db = freshDb();
+    registerCandidate(db, { id: 'cand-a', teamId: 7, childId: 'child-a', planRevision: 1, baseCheckpoint: 'p', files: { 'a.txt': 'ALPHA\nbeta\ngamma\n' }, checks: [] });
+    const first = integrateCandidates(db, { sessionId: 's', teamId: 7, base, current: { ...base }, parentRevision: 'p' });
+    registerCandidate(db, { id: 'cand-b', teamId: 7, childId: 'child-b', planRevision: 1, baseCheckpoint: 'p', files: { 'b.txt': 'ONE\ntwo\n' }, checks: [] });
+    expect(() => freezeAggregate(db, { sessionId: 's', checkpointRevision: first.revision, base })).toThrow(/required set/);
+    db.close();
+  });
+});
+
+describe('attempt-10: finding 1 — abandonment proof via owner token', () => {
+  it('an in-progress op with a random owner token is reclassified only by key or token proof', () => {
+    const db = freshDb();
+    registerCandidate(db, { id: 'cand-a', teamId: 7, childId: 'child-a', planRevision: 1, baseCheckpoint: 'p', files: { 'a.txt': 'ALPHA\nbeta\ngamma\n' }, checks: [] });
+    const integ = integrateCandidates(db, { sessionId: 's', teamId: 7, base, current: { ...base }, parentRevision: 'p' });
+    const agg = freezeAggregate(db, { sessionId: 's', checkpointRevision: integ.revision, base });
+    recordVerification(db, agg.id, { digest: agg.digest, verifiedBy: 'worker-1', executionId: 'exec-1', checks: [{ kind: 'combined', status: 'passed' }] });
+    recordReview(db, agg.id, { digest: agg.digest, reviewer: 'rev-1', outcome: 'approved', findings: [], readOnly: true, reviewId: 'rev-1' });
+    const accepted = acceptAggregate(db, agg.id, { expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc-1' });
+    expect(accepted.status).toBe('accepted');
+    db.statement(`INSERT INTO integration_apply_operations (key, aggregate_id, session_id, expected_revision, expected_digest, state, workspace_root, owner_token, created_at) VALUES ('tok1', ?, 's', ?, ?, 'in-progress', 'C:\\proj', 'secret-token', '2026-01-01')`).run(agg.id, agg.revision, agg.digest);
+    expect(reconcileInterruptedApplies(db, memFs({ ...base }), { abandonedTokens: ['wrong'] })).toEqual([]);
+    expect(reconcileInterruptedApplies(db, memFs({ ...base }), { abandonedTokens: ['secret-token'] })).toEqual(['tok1']);
+    db.close();
+  });
+});
