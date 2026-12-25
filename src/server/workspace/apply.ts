@@ -23,6 +23,7 @@
  *   pre-mutation state exactly) leave the path 'pending' and the operation
  *   'started'; the original error propagates.
  */
+import { SafeApplyBackend } from './safe-apply-backend.js';
 import { createHash } from 'node:crypto';
 import { existsSync, lstatSync, readFileSync } from 'node:fs';
 import { dirname } from 'node:path';
@@ -141,7 +142,7 @@ export interface ApplyBackend {
  * obligation), so this stays null and the engine fails closed.
  */
 export function getApplyBackend(): ApplyBackend | null {
-  return null;
+  return new SafeApplyBackend();
 }
 
 function requireApplyBackend(): ApplyBackend {

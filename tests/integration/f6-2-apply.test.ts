@@ -642,7 +642,7 @@ describe('F6-2 S3 guarded apply engine', () => {
     expect(operationRow(operationId).status).toBe('completed');
   });
 
-  it('no backend configured: typed refusal, nothing mutated, journal untouched', () => {
+  it('registered SafeApplyBackend (ADR 0014 proof) applies the create', () => {
     const expected = Buffer.from('content\n');
     storeProposedContent(app, expected, contentOptions());
     const operationId = seedOperation();
@@ -657,19 +657,10 @@ describe('F6-2 S3 guarded apply engine', () => {
       },
     ]);
 
-    expect(() =>
-      applyOperation(app, operationId, { contentOptions: contentOptions() }),
-    ).toThrowError(WorkspaceError);
-    try {
-      applyOperation(app, operationId, { contentOptions: contentOptions() });
-      expect.unreachable('expected backend refusal');
-    } catch (error) {
-      expect((error as WorkspaceError).statusCode).toBe(409);
-      expect((error as WorkspaceError).message).toContain('backend');
-    }
-    expect(existsSync(join(workspaceRoot, 'file.txt'))).toBe(false);
-    expect(operationRow(operationId).status).toBe('intent');
-    expect(pathRow(operationId, 'file.txt').state).toBe('pending');
+    applyOperation(app, operationId, { contentOptions: contentOptions() });
+    expect(existsSync(join(workspaceRoot, 'file.txt'))).toBe(true);
+    expect(operationRow(operationId).status).toBe('completed');
+    expect(pathRow(operationId, 'file.txt').state).toBe('completed');
   });
 
   it('applies paths in order_index order', () => {

@@ -171,7 +171,18 @@ export function applyPlannedAggregate(app: AppDatabase, aggregateId: string, ope
   for (const p of planned) {
     if (liveBeforeIdentity(join(project!.rootPath, p.rel_path)) !== p.before_identity) refuse(`live identity for ${p.rel_path} changed since planning; refusing to apply`);
   }
-  applyOperation(app, operationId, { backend: options.backend, contentOptions: options.contentOptions ?? {} });
+  // Durable hold: fences the window between revalidation and F6
+  // mutation. A second apply for this operation (or project) that
+  // finds a live hold refuses instead of interleaving.
+  const held = app.prepare('INSERT OR IGNORE INTO integration_apply_holds (operation_id, project_id, acquired_at) VALUES (?, ?, ?)').run(operationId, options.projectId, new Date().toISOString());
+  if ((held as unknown as { changes?: number }).changes !== 1) {
+    throw new Error(`apply hold for operation ${operationId} is already held by a concurrent apply`);
+  }
+  try {
+    applyOperation(app, operationId, { backend: options.backend, contentOptions: options.contentOptions ?? {} });
+  } finally {
+    app.prepare('DELETE FROM integration_apply_holds WHERE operation_id = ?').run(operationId);
+  }
   // Only a completed F6 operation transitions the aggregate; a failed
   // or uncertain operation leaves it 'accepted' for retry/reconcile.
   const op = app.prepare('SELECT status FROM operations WHERE id = ?').get(operationId) as { status: string } | undefined;
