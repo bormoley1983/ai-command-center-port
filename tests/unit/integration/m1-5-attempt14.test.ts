@@ -42,7 +42,7 @@ describe('attempt-14: fail-closed canonical root (finding 2)', () => {
   it('an fs whose canonicalRoot throws never reconciles', () => {
     const db = freshDb(); const agg = frozenAgg(db); evidence(db, agg);
     acceptAggregate(db, agg.id, { acceptedBy: 'user-1', expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc-fc' });
-    db.statement(`INSERT INTO integration_apply_operations (key, aggregate_id, session_id, expected_revision, expected_digest, state, workspace_root, created_at) VALUES ('fc1', ?, 's', ?, ?, 'in-progress', 'C:\\\\proj', '2026-01-01')`).run(agg.id, agg.revision, agg.digest);
+    db.statement(`INSERT INTO integration_apply_operations (key, aggregate_id, session_id, expected_revision, expected_digest, state, workspace_root, created_at) VALUES ('fc1', ?, 's', ?, ?, 'in-progress', 'C:\\proj', '2026-01-01')`).run(agg.id, agg.revision, agg.digest);
     const fs: any = { read: (p: string) => base[p] ?? null, canonicalRoot: () => { throw new Error('no root'); } };
     expect(reconcileInterruptedApplies(db, fs, { abandonedKeys: ['fc1'] })).toEqual([]);
     expect(db.statement("SELECT state FROM integration_apply_operations WHERE key = 'fc1'").get()?.state).toBe('in-progress');
@@ -54,7 +54,7 @@ describe('attempt-14: reclaiming stays visible (finding 3)', () => {
   it('a reclaiming operation is reclaimed by the next scan', () => {
     const db = freshDb(); const agg = frozenAgg(db); evidence(db, agg);
     acceptAggregate(db, agg.id, { acceptedBy: 'user-1', expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc-rc' });
-    db.statement(`INSERT INTO integration_apply_operations (key, aggregate_id, session_id, expected_revision, expected_digest, state, workspace_root, created_at) VALUES ('rc1', ?, 's', ?, ?, 'reclaiming', 'C:\\\\proj', '2026-01-01')`).run(agg.id, agg.revision, agg.digest);
+    db.statement(`INSERT INTO integration_apply_operations (key, aggregate_id, session_id, expected_revision, expected_digest, state, workspace_root, created_at) VALUES ('rc1', ?, 's', ?, ?, 'reclaiming', 'C:\\proj', '2026-01-01')`).run(agg.id, agg.revision, agg.digest);
     const fs: any = { read: (p: string) => base[p] ?? null, canonicalRoot: () => 'C:\\proj' };
     expect(reconcileInterruptedApplies(db, fs)).toEqual(['rc1']);
     expect(db.statement("SELECT state FROM integration_apply_operations WHERE key = 'rc1'").get()?.state).toBe('rolled-back');

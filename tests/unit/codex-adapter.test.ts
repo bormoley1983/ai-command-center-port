@@ -3344,8 +3344,9 @@ describe('attempt-13 node_repl identity and elicitation gating', () => {
     const { tmpdir } = await import('node:os');
     const { writeFileSync } = await import('node:fs');
     const dir = mkdtempSync(join(tmpdir(), 'cli-codex-repl-'));
-    const bin = join(dir, 'codex.exe');
-    const repl = join(dir, 'node_repl.exe');
+    const ext = process.platform === 'win32' ? '.exe' : '';
+    const bin = join(dir, `codex${ext}`);
+    const repl = join(dir, `node_repl${ext}`);
     writeFileSync(bin, 'x');
     writeFileSync(repl, 'x');
     expect(verifyNodeReplIdentity(undefined, bin)).toBeNull();
@@ -3353,11 +3354,11 @@ describe('attempt-13 node_repl identity and elicitation gating', () => {
     expect(verifyNodeReplIdentity({ command: repl, args: ['--x'] }, bin)).toMatch(
       /launch arguments/,
     );
-    expect(verifyNodeReplIdentity({ command: join(dir, '..', 'node_repl.exe') }, bin)).toMatch(
+    expect(verifyNodeReplIdentity({ command: join(dir, '..', `node_repl${ext}`) }, bin)).toMatch(
       /does not resolve/,
     );
     expect(verifyNodeReplIdentity({ command: 'python' }, bin)).toMatch(/not the bundled/);
-    expect(verifyNodeReplIdentity({ command: 'node_repl.exe' }, bin)).toMatch(/not an absolute/);
+    expect(verifyNodeReplIdentity({ command: `node_repl${ext}` }, bin)).toMatch(/not an absolute/);
     expect(verifyNodeReplIdentity({}, bin)).toMatch(/does not declare a command/);
   });
 

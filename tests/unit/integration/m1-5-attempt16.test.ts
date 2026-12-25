@@ -37,7 +37,7 @@ describe('attempt-16: claim CAS and staleness format', () => {
     const db = freshDb(); const agg = frozen(db); evidence(db, agg);
     acceptAggregate(db, agg.id, { acceptedBy: 'user-1', expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc' });
     db.statement(`INSERT INTO integration_apply_operations (key, aggregate_id, session_id, expected_revision, expected_digest, state, workspace_root, owner_token, attempt_no, generation, created_at)
-      VALUES ('op-term', ?, 's', ?, ?, 'applied', 'C:\\\\proj', NULL, 1, 1, datetime('now'))`).run(agg.id, agg.revision, agg.digest);
+      VALUES ('op-term', ?, 's', ?, ?, 'applied', 'C:\\proj', NULL, 1, 1, datetime('now'))`).run(agg.id, agg.revision, agg.digest);
     const fs = memFs(base);
     const out = reconcileInterruptedApplies(db, fs, { abandonedKeys: ['op-term'] });
     expect(out).not.toContain('op-term');
@@ -49,7 +49,7 @@ describe('attempt-16: claim CAS and staleness format', () => {
     const db = freshDb(); const agg = frozen(db); evidence(db, agg);
     acceptAggregate(db, agg.id, { acceptedBy: 'user-1', expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc' });
     db.statement(`INSERT INTO integration_apply_operations (key, aggregate_id, session_id, expected_revision, expected_digest, state, workspace_root, owner_token, attempt_no, generation, created_at)
-      VALUES ('op-stale', ?, 's', ?, ?, 'reclaiming', 'C:\\\\proj', NULL, 1, 1, datetime('now'))`).run(agg.id, agg.revision, agg.digest);
+      VALUES ('op-stale', ?, 's', ?, ?, 'reclaiming', 'C:\\proj', NULL, 1, 1, datetime('now'))`).run(agg.id, agg.revision, agg.digest);
     db.statement(`INSERT INTO integration_recovery_state (key, state, generation, owner_token, attempt_no, updated_at, claim_token) VALUES ('op-stale', 'reclaiming', 1, NULL, 1, datetime('now', '-120 seconds'), 'old-claim')`).run();
     const out = reconcileInterruptedApplies(db, memFs(base), { abandonedKeys: ['op-stale'] });
     expect(out).toContain('op-stale');

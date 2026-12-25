@@ -53,7 +53,7 @@ describe('attempt-12: generation-keyed recovery', () => {
   it('an abandoned claim for an older generation does not settle a newer attempt', () => {
     const db = freshDb(); const agg = frozenAgg(db); evidence(db, agg);
     acceptAggregate(db, agg.id, { acceptedBy: 'user-1', expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc-gen' });
-    db.statement(`INSERT INTO integration_apply_operations (key, aggregate_id, session_id, expected_revision, expected_digest, state, workspace_root, attempt_no, generation, owner_token, created_at) VALUES ('gen1', ?, 's', ?, ?, 'in-progress', 'C:\\\\proj', 2, 2, 'tok-new', '2026-01-01')`).run(agg.id, agg.revision, agg.digest);
+    db.statement(`INSERT INTO integration_apply_operations (key, aggregate_id, session_id, expected_revision, expected_digest, state, workspace_root, attempt_no, generation, owner_token, created_at) VALUES ('gen1', ?, 's', ?, ?, 'in-progress', 'C:\\proj', 2, 2, 'tok-new', '2026-01-01')`).run(agg.id, agg.revision, agg.digest);
     db.statement(`INSERT INTO integration_apply_journal (aggregate_id, rel_path, phase, preimage_json, postimage_json, state, op_key, attempt_no, generation, created_at) VALUES (?, 'a.txt', 'intent', ?, ?, 'pending', 'gen1', 2, 2, '2026-01-01')`).run(agg.id, JSON.stringify(base['a.txt']), JSON.stringify(agg.postimages['a.txt']));
     const fs: any = { read: (p: string) => base[p] ?? null, canonicalRoot: () => 'C:\\proj' };
     // Only generation 1 is declared abandoned; generation 2 is live.
@@ -65,7 +65,7 @@ describe('attempt-12: generation-keyed recovery', () => {
   it('an abandoned generation claim settles only its own journal rows', () => {
     const db = freshDb(); const agg = frozenAgg(db); evidence(db, agg);
     acceptAggregate(db, agg.id, { acceptedBy: 'user-1', expectedRevision: agg.revision, expectedDigest: agg.digest, idempotencyKey: 'acc-gen2' });
-    db.statement(`INSERT INTO integration_apply_operations (key, aggregate_id, session_id, expected_revision, expected_digest, state, workspace_root, attempt_no, generation, owner_token, created_at) VALUES ('gen2', ?, 's', ?, ?, 'in-progress', 'C:\\\\proj', 1, 1, 'tok-old', '2026-01-01')`).run(agg.id, agg.revision, agg.digest);
+    db.statement(`INSERT INTO integration_apply_operations (key, aggregate_id, session_id, expected_revision, expected_digest, state, workspace_root, attempt_no, generation, owner_token, created_at) VALUES ('gen2', ?, 's', ?, ?, 'in-progress', 'C:\\proj', 1, 1, 'tok-old', '2026-01-01')`).run(agg.id, agg.revision, agg.digest);
     db.statement(`INSERT INTO integration_apply_journal (aggregate_id, rel_path, phase, preimage_json, postimage_json, state, op_key, attempt_no, generation, created_at) VALUES (?, 'a.txt', 'intent', ?, ?, 'pending', 'gen2', 1, 1, '2026-01-01')`).run(agg.id, JSON.stringify(base['a.txt']), JSON.stringify(agg.postimages['a.txt']));
     const fs: any = { read: (p: string) => base[p] ?? null, canonicalRoot: () => 'C:\\proj' };
     expect(reconcileInterruptedApplies(db, fs, { abandonedGenerations: ['gen2:1'] })).toEqual(['gen2']);
