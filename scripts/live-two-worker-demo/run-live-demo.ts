@@ -60,12 +60,19 @@ async function main() {
     const out = join(dir, `${id}-candidate.json`);
     const env = { LIVE_DEMO_WORKER_ID: id, LIVE_DEMO_ROLE: 'worker', LIVE_DEMO_PROMPT_FILE: promptFile, LIVE_DEMO_OUTPUT: out };
     let code = await runWorker(interruptFirst ? { ...env, LIVE_DEMO_INTERRUPT: '1' } : env);
-    if (code === 42) { counts.interrupted++; counts.respawns++; log(`${id} interrupted (exit 42); reconciling via respawn`); code = await runWorker(env); }
+    if (code === 42) { counts.interrupted++; counts.respawns++; log(`${id} interrupted after LiteLLM dispatch (exit 42, no durable candidate); reconciling via respawn`); code = await runWorker(env); }
     if (code !== 0 || !existsSync(out)) throw new Error(`worker ${id} failed exit=${code} (LiteLLM dispatch unavailable or model output unusable)`);
     const parsed = readJson(out);
-    if (typeof parsed.files?.['app.txt'] !== 'string') throw new Error(`worker ${id} produced no app.txt candidate`);
+    const candidate = parsed.files?.['app.txt'];
+    if (typeof candidate !== 'string') throw new Error(`worker ${id} produced no app.txt candidate`);
+    // Models may omit the trailing newline; normalize before validating.
+    const normalized = candidate.replace(/\n$/, '');
+    const lines = normalized.split('\n');
+    if (lines[0] !== line || lines.slice(1).join('\n') !== base['app.txt'].replace(/\n$/, '').split('\n').slice(1).join('\n')) {
+      throw new Error(`worker ${id} candidate invalid: first line must be ${JSON.stringify(line)} and remaining lines must match base; got ${JSON.stringify(candidate)}`);
+    }
     counts.candidates++;
-    return parsed.files['app.txt'] as string;
+    return normalized;
   };
 
   const [contentA, contentB] = await Promise.all([

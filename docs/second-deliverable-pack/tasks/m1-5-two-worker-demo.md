@@ -65,6 +65,19 @@ by respawn. Observed PASS:
 - aggregate `503a5b2e-6922-4c6f-9c60-a5afa9220570`, digest
   `0ac2cfa5be221ca4ecd78e52e9f66a253aa817b5e5bbc64e43f4da35efb2e34e`
 
+Remediation after review `74294b038987442e9ccac525a1a8ef1f`
+(REVIEW_FAILED, 2 findings): child-b interruption now occurs after
+the LiteLLM request completes but before any durable candidate is
+written (ambiguous post-dispatch outcome), reconciled by respawn;
+and candidates are validated (first line exactly `TITLE-A`/`title-B`,
+remaining lines match base, trailing-newline tolerant) before
+registration. Re-run developer evidence: same command — PASS,
+counts dispatched 4, interrupted 1, respawns 1, candidates 2;
+aggregate `208abbfe-acee-4d50-aa82-7346462afa87`, digest
+`6b7b87a99228c2a3e7df968404e98c132391a78a8145837525e45b23d2495874`,
+finalAppBytes 16. Regression: `npx vitest run
+tests/unit/integration/m1-5-two-worker-demo.test.ts` — PASS, 1 test.
+
 Regression checks (developer-run):
 `npx vitest run tests/unit/integration/m1-5-two-worker-demo.test.ts`
 — PASS, 1 test. `npx tsc --noEmit -p tsconfig.live-demo.json` — only

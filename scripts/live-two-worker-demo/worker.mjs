@@ -6,11 +6,9 @@
 // LIVE_DEMO_OUTPUT, LIVE_DEMO_PROMPT_FILE, LIVE_DEMO_INTERRUPT=1
 import { readFileSync, writeFileSync, existsSync } from 'node:fs';
 const env = process.env;
-if (env.LIVE_DEMO_INTERRUPT === '1' && !existsSync(env.LIVE_DEMO_OUTPUT)) {
-  // Simulated interruption: die before producing any candidate.
-  process.stderr.write('worker interrupted before dispatch\n');
-  process.exit(42);
-}
+// LIVE_DEMO_INTERRUPT is honoured AFTER the LiteLLM dispatch below:
+// the request is made but the process dies before writing any
+// durable candidate, modelling an ambiguous post-dispatch outcome.
 const key = env.LIVE_DEMO_KEY || Object.entries(env).find(([k, v]) => /_API_KEY$/.test(k) && v)?.[1];
 if (!key) { console.error('no LiteLLM API key in environment'); process.exit(2); }
 const endpoint = (env.LIVE_DEMO_ENDPOINT || 'http://192.168.100.49:4000').replace(/\/$/, '');
@@ -22,6 +20,10 @@ const res = await fetch(`${endpoint}/v1/chat/completions`, {
   body: JSON.stringify({ model, max_tokens: 512, messages: [{ role: 'user', content: prompt }] }),
 });
 if (!res.ok) { console.error(`LiteLLM HTTP ${res.status}`); process.exit(3); }
+if (env.LIVE_DEMO_INTERRUPT === '1' && !existsSync(env.LIVE_DEMO_OUTPUT)) {
+  process.stderr.write('worker interrupted after dispatch, before writing candidate\n');
+  process.exit(42);
+}
 const body = await res.json();
 const content = body?.choices?.[0]?.message?.content ?? '';
 // Extract first JSON object from the model reply (models may add prose).
