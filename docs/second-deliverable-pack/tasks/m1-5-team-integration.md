@@ -609,3 +609,14 @@ Integration + team + retention tests: 266 passing.
   non-ENOENT throw in liveBeforeIdentity, needing fault injection);
   tsc clean in src/. Still open: live Windows two-worker acceptance
   with real LiteLLM dispatch; full first-party coverage gate.
+
+## Attempt 25 — ADR 0014 production gate remediation (review 65872fc9)
+
+- Restored fail-closed production backend: `getApplyBackend()` returns
+  `null` again, so the engine and `src/server/routes/integration.ts`
+  refuse to mutate until the ADR 0014 §3 identity-bound primitive
+  proof obligation (1)-(3) is met on this Node runtime.
+  `SafeApplyBackend` remains available only as an explicitly injected
+  demonstration primitive (tests / future proven backend), with
+  dev/ino/nlink/mode identity binding from attempt-24.
+- Verification: 367 related tests passing.

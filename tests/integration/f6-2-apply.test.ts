@@ -58,6 +58,7 @@ import {
   type MutationIdentity,
 } from '../../src/server/workspace/apply.js';
 import { WorkspaceError } from '../../src/server/workspace/errors.js';
+import { SafeApplyBackend } from '../../src/server/workspace/safe-apply-backend.js';
 
 function sha256(bytes: Buffer | string): string {
   return createHash('sha256').update(bytes).digest('hex');
@@ -642,7 +643,7 @@ describe('F6-2 S3 guarded apply engine', () => {
     expect(operationRow(operationId).status).toBe('completed');
   });
 
-  it('registered SafeApplyBackend (ADR 0014 proof) applies the create', () => {
+  it('injected SafeApplyBackend (ADR 0014 demonstration primitive) applies the create', () => {
     const expected = Buffer.from('content\n');
     storeProposedContent(app, expected, contentOptions());
     const operationId = seedOperation();
@@ -657,7 +658,7 @@ describe('F6-2 S3 guarded apply engine', () => {
       },
     ]);
 
-    applyOperation(app, operationId, { contentOptions: contentOptions() });
+    applyOperation(app, operationId, { backend: new SafeApplyBackend(), contentOptions: contentOptions() });
     expect(existsSync(join(workspaceRoot, 'file.txt'))).toBe(true);
     expect(operationRow(operationId).status).toBe('completed');
     expect(pathRow(operationId, 'file.txt').state).toBe('completed');

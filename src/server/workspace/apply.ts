@@ -23,7 +23,6 @@
  *   pre-mutation state exactly) leave the path 'pending' and the operation
  *   'started'; the original error propagates.
  */
-import { SafeApplyBackend } from './safe-apply-backend.js';
 import { createHash } from 'node:crypto';
 import { existsSync, lstatSync, readFileSync } from 'node:fs';
 import { dirname } from 'node:path';
@@ -142,7 +141,13 @@ export interface ApplyBackend {
  * obligation), so this stays null and the engine fails closed.
  */
 export function getApplyBackend(): ApplyBackend | null {
-  return new SafeApplyBackend();
+  // ADR 0014 §3: SafeApplyBackend is a pathname-based demonstration
+  // primitive only (check-then-act rename/unlink, not bound to the
+  // checked identity). Until the identity-bound primitive proof
+  // obligation (1)-(3) is met on this Node runtime, production
+  // apply must fail closed — injected backends (tests / future
+  // proven primitives) remain available via ApplyOperationDeps.
+  return null;
 }
 
 function requireApplyBackend(): ApplyBackend {

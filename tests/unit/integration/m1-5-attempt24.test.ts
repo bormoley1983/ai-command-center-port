@@ -66,10 +66,8 @@ describe('attempt-24: ADR 0014 SafeApplyBackend', () => {
     expect(existsSync(join(real, 'victim.txt'))).toBe(true);
   });
 
-  it('getApplyBackend now returns the demonstrated backend', () => {
-    const backend = getApplyBackend();
-    expect(backend).not.toBeNull();
-    expect(backend!.id).toBe('safe-apply-backend');
+  it('getApplyBackend stays fail-closed (ADR 0014 §3) until the identity-bound proof obligation is met', () => {
+    expect(getApplyBackend()).toBeNull();
   });
 });
 
