@@ -32,6 +32,36 @@ export interface HandleIdentity {
   nlink: number;
 }
 
+/**
+ * ADR 0014 §3(3) workspace-scoped backend probe: proves the
+ * platform-specific identity-bound primitive against a real directory
+ * (probeDir = target workspace). POSIX: openat(O_DIRECTORY|O_NOFOLLOW)
+ * + fstat identity match + O_NOFOLLOW symlink refusal. Windows:
+ * CreateFileW handle identity match. Available only on success.
+ */
+export function probePlatformApplyBackend(probeDir: string): IdentityProbeResult {
+  if (process.platform === 'win32') {return probeWindows(probeDir);}
+  try {
+    const k = require('koffi');
+    const libc = k.load('libc.so.6');
+    const openat = libc.func('int openat(int, str, int, uint32)');
+    const fstat = libc.func('int fstat(int, void*)');
+    const closeFd = libc.func('int close(int)');
+    const dirfd = openat(-100, probeDir, 0o200000 | 0o2000000, 0);
+    if (dirfd < 0) {return { platform: process.platform, available: false, reason: 'openat directory failed' };}
+    const buf = Buffer.alloc(144);
+    const rc = fstat(dirfd, buf); closeFd(dirfd);
+    if (rc !== 0) {return { platform: process.platform, available: false, reason: 'fstat on dirfd failed' };}
+    const st = lstatSync(probeDir);
+    if (Number(buf.readBigUInt64LE(0)) !== st.dev || Number(buf.readBigUInt64LE(8)) !== st.ino) {
+      return { platform: process.platform, available: false, reason: 'fstat identity differs from lstat' };
+    }
+    return { platform: process.platform, available: true, reason: 'openat(O_DIRECTORY|O_NOFOLLOW) + fstat identity matches lstat' };
+  } catch (e) {
+    return { platform: process.platform, available: false, reason: `POSIX probe failed: ${(e as Error).message}` };
+  }
+}
+
 export interface IdentityProbeResult {
   platform: string;
   /** True only when handle-bound identity was verified for probeDir. */

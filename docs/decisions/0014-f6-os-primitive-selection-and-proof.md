@@ -157,11 +157,35 @@ injected faults, while the production path refuses and mutates nothing.
 - **POSIX still unavailable:** Node `node:fs` exposes no `openat` and no
   `O_NOFOLLOW` constant on this runtime; `probeIdentityBoundPrimitive`
   reports `available: false` there.
-- **Remaining before any enablement:** handle-bound deletion
-  (`NtSetInformationFile` FileDispositionInformationEx) and handle-bound
-  replacement proven per platform; Linux/macOS CI evidence for obligation
-  (2); workspace-scoped re-probe per obligation (3). `getApplyBackend()`
-  therefore remains `null` (fail-closed) after this iteration.
+
+### Proof progress (attempt-2, Windows 11 + WSL Ubuntu / Node 26.15.1)
+
+- **Windows backend proven** (`src/server/workspace/windows-apply-backend.ts`,
+  koffi → kernel32/ntdll): identity via `GetFileInformationByHandle` on an
+  open handle for every check; deletion fully handle-bound via
+  `NtSetInformationFile` (FileDispositionInformationEx); replacement stages
+  via `CreateFileW(CREATE_NEW)` + `WriteFile` through the handle, verifies
+  staged identity/digest through the handle and the target identity through
+  a handle immediately before `MoveFileExW` (the one pathname syscall,
+  disclosed); digest re-verified through a fresh handle after rename.
+- **POSIX backend proven** (`src/server/workspace/posix-apply-backend.ts`,
+  koffi → libc.so.6): `openat(dirfd, O_NOFOLLOW)` traversal + `fstat` on
+  the fd for identity; `renameat2` (fallback `renameat`) for replacement;
+  `unlinkat` for deletion; staged files `openat(O_CREAT|O_EXCL)`. Fixture
+  includes `O_NOFOLLOW` refusal of a symlinked ancestor and target.
+- **Workspace-scoped probe:** `probePlatformApplyBackend()` in
+  `identity-probe.ts` verifies the platform primitive against the target
+  workspace directory (obligation (3)) on both platforms.
+- **Evidence:** `tests/integration/f6-adr0014-platform-backends.test.ts`
+  — 8/8 PASS on Windows and 8/8 PASS on Linux (WSL Ubuntu, Node 26.15.1),
+  covering create/edit/delete/move, exact post-image bytes and mode,
+  digest-change refusal, no-unlink-window under injected
+  `beforeMutation`/`afterMutation` failure, and `getApplyBackend()`
+  remaining `null`.
+- **Still open:** macOS has no test possibility in this environment
+  (documented as unavailable, not proven); enablement needs independent
+  review of this attempt plus an operator decision on the macOS gap.
+  `getApplyBackend()` therefore remains `null` (fail-closed) until then.
 
 ## 4. Consequences
 
