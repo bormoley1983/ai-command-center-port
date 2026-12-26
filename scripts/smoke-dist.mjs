@@ -77,7 +77,7 @@ function shutdownAndExit(code, message) {
     if (!allTerminated) {
       console.error(
         'smoke:dist FAILED: a spawned child did not terminate within 10s; retaining temp dirs: ' +
-          smokeDirs.join(', '),
+          ownedSmokeDirs.join(', '),
       );
       process.exit(1);
     }
