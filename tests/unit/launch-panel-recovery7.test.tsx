@@ -881,3 +881,95 @@ describe('review-7 panel residual branch coverage 2', () => {
     );
   });
 });
+
+describe('review-7 panel branch top-up', () => {
+  function baseFetch(overrides: Record<string, unknown>): void {
+    vi.stubGlobal('fetch', (async (input: unknown): Promise<Response> => {
+      const url = String(input);
+      if (url.endsWith('/launch-mode')) {
+        return jsonResponse({
+          ok: true,
+          data: { projectId: 7, mode: 'yolo', revision: 3 },
+        });
+      }
+      if (url.endsWith('/launch-settings-summary')) {
+        return jsonResponse({
+          ok: true,
+          data: {
+            rows: [{ field: 'model', inherited: 'a', requested: 'b', effective: 'b', reason: 'r' }],
+            workerModel: 'm',
+            reviewerModel: 'm',
+            localOnly: true,
+            localOnlyProminent: true,
+            providerConfigured: true,
+            gitDetected: true,
+            settingsRevision: 1,
+            limits: { maxReviewCycles: 1, retryWindowSeconds: 60 },
+            assignment: { coordinator: null, worker: null, reviewer: 'rev' },
+          },
+        });
+      }
+      const hit = Object.entries(overrides).find(([suffix]) => url.endsWith(suffix));
+      if (hit) {
+        return hit[1] as Response;
+      }
+      return jsonResponse({ ok: false }, 404);
+    }) as unknown as typeof fetch);
+  }
+
+  it('renders YOLO, local-only, unresolved assignment, queue and placement-only receipt', async () => {
+    baseFetch({
+      '/task-launches': jsonResponse(
+        {
+          ok: true,
+          data: { ...receipt, placementOnly: true, planningIntentId: null },
+          dispatch: { planningIntentId: 5, runId: 2, dispatched: false },
+        },
+        201,
+      ),
+    });
+    // mount with a queued card
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    await act(async () => {
+      root!.render(
+        createElement(LaunchModePanel, {
+          projectId: 7,
+          cards: [{ id: 1, title: 'Q', revision: 1, inQueue: true, queueOrder: 2 }],
+        }),
+      );
+    });
+    expect(container.querySelector('[data-testid="local-only-notice"]')).toBeTruthy();
+    expect(container.querySelector('[data-testid="launch-assignment"]')?.textContent).toContain(
+      'unresolved',
+    );
+    expect(container.querySelector('[data-testid="launch-queue"]')?.textContent).toContain('Q');
+    expect(
+      (container.querySelector('[data-testid="save-placement"]') as HTMLElement).textContent,
+    ).toContain('Queue only');
+    await setGoal('Place me');
+    await act(async () => {
+      (container.querySelector('[data-testid="save-placement"]') as HTMLButtonElement).click();
+    });
+    expect(container.querySelector('[data-testid="launch-receipt"]')?.textContent).toContain(
+      'Placement saved',
+    );
+    expect(container.querySelector('[data-testid="launch-receipt"]')?.textContent).toContain(
+      'released',
+    );
+  });
+
+  it('load failure surfaces an error', async () => {
+    vi.stubGlobal('fetch', (async (): Promise<Response> => {
+      throw new Error('offline');
+    }) as unknown as typeof fetch);
+    await mount();
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    expect(container.querySelector('[data-testid="launch-error"]')?.textContent).toContain(
+      'Server unreachable',
+    );
+  });
+});
