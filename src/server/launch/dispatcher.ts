@@ -17,6 +17,7 @@ import type { AppDatabase } from '../db/database.js';
 import {
   claimPlanningIntent,
   getFrozenRequest,
+  getPlanningIntent,
   holdPlanningIntent,
   markPlanningIntentDispatched,
   releasePlanningIntent,
@@ -30,7 +31,7 @@ export interface DispatchResult {
   runId: number;
   dispatched: boolean;
   held?: boolean;
-  outcome?: PlanRunOutcomeKind;
+  outcome?: PlanRunOutcomeKind | 'already-claimed';
 }
 
 export async function dispatchPlanningIntent(
@@ -40,6 +41,26 @@ export async function dispatchPlanningIntent(
 ): Promise<DispatchResult | null> {
   const intent = claimPlanningIntent(app, planningIntentId, deps);
   if (intent === null) {
+    // Exclusive ownership: an already-claimed intent belongs to an
+    // in-flight (or crashed) dispatch — never steal it or release it.
+    // Held/terminal/missing intents have no dispatch to recover here.
+    const existing = getPlanningIntent(app, planningIntentId);
+    if (existing?.state === 'held') {
+      return {
+        planningIntentId: existing.id,
+        runId: existing.runId,
+        dispatched: false,
+        held: true,
+      };
+    }
+    if (existing?.state === 'claimed') {
+      return {
+        planningIntentId: existing.id,
+        runId: existing.runId,
+        dispatched: false,
+        outcome: 'already-claimed',
+      };
+    }
     return null;
   }
   const run = getRun(app, intent.runId);

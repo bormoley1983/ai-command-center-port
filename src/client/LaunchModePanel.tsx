@@ -25,10 +25,10 @@ import {
   errorMessage,
 } from './launch-api.js';
 
-let launchKeySeq = 0;
 function nextKey(prefix: string): string {
-  launchKeySeq += 1;
-  return `${prefix}-${Date.now()}-${launchKeySeq}`;
+  // Random action IDs: two tabs submitting identical input in the same
+  // millisecond must never share an idempotency key.
+  return `${prefix}-${globalThis.crypto.randomUUID()}`;
 }
 
 export interface LaunchCardOption {
@@ -37,6 +37,7 @@ export interface LaunchCardOption {
   revision: number;
   inQueue?: boolean;
   queueOrder?: number | null;
+  draftGoal?: string | null;
 }
 
 interface LaunchPayload {
@@ -71,6 +72,7 @@ export function LaunchModePanel({
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const pendingKeyRef = useRef<string | null>(null);
+  const recoveringRef = useRef(false);
 
   useEffect(() => {
     void (async (): Promise<void> => {
@@ -86,14 +88,24 @@ export function LaunchModePanel({
         setError(errorMessage(err, 'Failed to load launch settings'));
       }
       // Recover a dropped launch response, if any: only an opaque key is
-      // stored; the receipt comes from the authenticated lookup.
+      // stored; the receipt comes from the authenticated lookup. A
+      // recovery error (offline, 500) keeps the pending reference.
       const stored = window.sessionStorage.getItem(pendingStorageKey(projectId));
       if (stored !== null) {
-        const recovered = await recoverTaskLaunch(projectId, stored);
-        window.sessionStorage.removeItem(pendingStorageKey(projectId));
-        if (recovered !== null) {
-          setReceipt(recovered);
-          setRevision(recovered.modeRevision);
+        recoveringRef.current = true;
+        setBusy(true);
+        try {
+          const recovered = await recoverTaskLaunch(projectId, stored);
+          window.sessionStorage.removeItem(pendingStorageKey(projectId));
+          if (recovered !== null) {
+            setReceipt(recovered);
+            setRevision(recovered.modeRevision);
+          }
+        } catch (err) {
+          setError(errorMessage(err, 'Launch recovery failed; retry later'));
+        } finally {
+          recoveringRef.current = false;
+          setBusy(false);
         }
       }
     })();
@@ -126,7 +138,7 @@ export function LaunchModePanel({
   }
 
   async function launch(payload: LaunchPayload): Promise<void> {
-    if (revision === null) {
+    if (revision === null || recoveringRef.current) {
       return;
     }
     const key = pendingKeyRef.current ?? nextKey('task-launch');
@@ -176,7 +188,7 @@ export function LaunchModePanel({
     await launch({
       cardId: card.id,
       expectedCardRevision: card.revision,
-      goal: goal.trim() || card.title,
+      goal: goal.trim() !== '' ? goal.trim() : (card.draftGoal ?? card.title),
       inQueue: true,
       startPlanning,
       expectedModeRevision: revision,

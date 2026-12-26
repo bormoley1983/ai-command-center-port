@@ -150,3 +150,35 @@ clean; `npm run test:coverage` global 97.1% lines / 93.35% branches, all
 212 production modules >=90%; `npm run build` + `npm run smoke:dist` PASS;
 UI baseline (compare + strict axe) 4 passed after `--update-snapshots`
 refresh with `UI_COMPARE_SCREENSHOTS=1`.
+
+## Review 3 remediation (request bc5cf0e2-65d6-43f4-b8fc-04a203b824da, REVIEW_FAILED)
+
+All six findings addressed:
+
+1. **YOLO hold on the by-ID path**: `claimPlanningIntent` now re-checks
+   mode/revision inside the claim transaction and holds a YOLO intent
+   whose mode was disabled; dispatch reports `held` with no provider call.
+2. **Exclusive versioned ownership**: claims are pending-only CAS
+   (`state = 'pending'`); a second claimer gets null and dispatch reports
+   `already-claimed` without stealing or releasing the in-flight claim.
+   `markPlanningIntentDispatched` only emits the event when its guarded
+   transition affects a row.
+3. **Settings-revision binding**: planning launches require
+   `expectedSettingsRevision`; null is normalized to revision 0 (no
+   provider) and compared, so null-to-configured previews are rejected
+   with 409. Placement-only launches are exempt.
+4. **Pending-action recovery**: `recoverTaskLaunch` returns null only on
+   a confirmed 404 and throws on offline/500; the panel keeps the pending
+   reference on recovery error and blocks new launches while recovery is
+   in flight.
+5. **Random action IDs**: `nextKey` uses `crypto.randomUUID()`, so two
+   tabs submitting identical input in the same millisecond never share a
+   key.
+6. **Saved draft goal**: cards expose `draftGoal` (latest draft run's
+   goal) via `CARD_SELECT`; existing-card launches use the saved draft
+   goal before falling back to the title, so long goals survive reload.
+
+Verification: focused 4 files 72 passed; typecheck/lint clean;
+`npm run test:coverage` global 97.1% lines / 93.31% branches, all 212
+modules >=90%; build + smoke:dist PASS; UI compare+strict-axe 4 passed
+twice after snapshot refresh.

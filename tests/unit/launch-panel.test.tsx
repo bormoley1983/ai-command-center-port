@@ -647,6 +647,45 @@ describe('LaunchModePanel', () => {
     );
   });
 
+  it('keeps the pending reference when recovery fails (offline/500) instead of dropping it', async () => {
+    window.sessionStorage.setItem('launch-pending:7', 'task-launch-keepme');
+    vi.stubGlobal('fetch', async (input: unknown, init?: RequestInit): Promise<Response> => {
+      calls.push({ url: String(input), init });
+      if (String(input).includes('/task-launches/recovery')) {
+        return jsonResponse({ ok: false, error: { message: 'Server exploded' } }, 500);
+      }
+      if (String(input).endsWith('/launch-mode')) {
+        return jsonResponse({ ok: true, data: { projectId: 7, mode: 'manual', revision: 1 } });
+      }
+      if (String(input).endsWith('/launch-settings-summary')) {
+        return jsonResponse({
+          ok: true,
+          data: {
+            rows: [],
+            workerModel: null,
+            reviewerModel: null,
+            localOnly: false,
+            localOnlyProminent: true,
+            providerConfigured: false,
+            gitDetected: true,
+            limits: { maxReviewCycles: 1, retryWindowSeconds: 60 },
+          },
+        });
+      }
+      return jsonResponse({ ok: false }, 404);
+    });
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    await act(async () => {
+      root!.render(createElement(LaunchModePanel, { projectId: 7 }));
+    });
+    expect(window.sessionStorage.getItem('launch-pending:7')).toBe('task-launch-keepme');
+    expect(container.querySelector('[data-testid="launch-error"]')?.textContent).toContain(
+      'Server exploded',
+    );
+  });
+
   it('shows the persisted queue in order and Place only does not start planning', async () => {
     container = document.createElement('div');
     document.body.appendChild(container);

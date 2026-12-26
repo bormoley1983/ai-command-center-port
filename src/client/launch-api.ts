@@ -168,7 +168,12 @@ export async function recoverTaskLaunch(
       { credentials: 'same-origin' },
     )) as { data: TaskLaunchReceipt };
     return payload.data;
-  } catch {
-    return null;
+  } catch (err) {
+    // Only a confirmed absence retires the pending action; offline or
+    // server errors keep it so a retry cannot create a second launch.
+    if (err instanceof BoardApiError && err.status === 404) {
+      return null;
+    }
+    throw err;
   }
 }

@@ -55,6 +55,7 @@ export interface CardRecord {
   revision: number;
   inQueue: boolean;
   queueOrder: number | null;
+  draftGoal: string | null;
   createdAt: string;
   updatedAt: string;
 }

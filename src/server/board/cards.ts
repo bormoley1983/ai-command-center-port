@@ -58,6 +58,7 @@ export interface CardRecord {
   revision: number;
   inQueue: boolean;
   queueOrder: number | null;
+  draftGoal: string | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -72,6 +73,7 @@ interface CardRow {
   revision: number;
   inQueue: number;
   queueOrder: number | null;
+  draftGoal: string | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -79,6 +81,8 @@ interface CardRow {
 const CARD_SELECT = `
   SELECT id, project_id AS projectId, area, title, details, status,
          revision, in_queue AS inQueue, queue_order AS queueOrder,
+         (SELECT r.goal FROM runs r WHERE r.card_id = cards.id
+            AND r.state = 'draft' ORDER BY r.id DESC LIMIT 1) AS draftGoal,
          created_at AS createdAt, updated_at AS updatedAt
   FROM cards
 `;
@@ -163,6 +167,7 @@ export function createCard(app: AppDatabase, input: CreateCardInput, deps: CardD
       revision: 1,
       inQueue: false,
       queueOrder: null,
+      draftGoal: null,
       createdAt: now,
       updatedAt: now,
     };
@@ -273,6 +278,7 @@ export function updateCard(
       revision: nextRevision,
       inQueue: row.inQueue === 1,
       queueOrder: row.queueOrder,
+      draftGoal: row.draftGoal,
       createdAt: row.createdAt,
       updatedAt: now,
     };

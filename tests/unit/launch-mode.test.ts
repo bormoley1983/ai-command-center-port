@@ -103,6 +103,7 @@ describe('MODE-03/04 placement only (Manual, no provider setup)', () => {
         goal: 'Do the thing',
         inQueue: true,
         startPlanning: true,
+        expectedSettingsRevision: 0,
         expectedModeRevision: 1,
       },
       deps,
@@ -152,6 +153,7 @@ describe('MODE-05/06 foreground rule and revisions', () => {
         goal: 'First',
         inQueue: false,
         startPlanning: true,
+        expectedSettingsRevision: 1,
         expectedModeRevision: 1,
       },
       deps,
@@ -167,6 +169,7 @@ describe('MODE-05/06 foreground rule and revisions', () => {
           goal: 'Second',
           inQueue: false,
           startPlanning: true,
+          expectedSettingsRevision: 1,
           expectedModeRevision: 1,
         },
         deps,
@@ -219,6 +222,7 @@ describe('MODE-07/08 YOLO intents', () => {
         goal: 'Go',
         inQueue: true,
         startPlanning: true,
+        expectedSettingsRevision: 0,
         expectedModeRevision: 2,
       },
       deps,
@@ -237,6 +241,7 @@ describe('MODE-07/08 YOLO intents', () => {
         goal: 'Go',
         inQueue: true,
         startPlanning: true,
+        expectedSettingsRevision: 0,
         expectedModeRevision: 1,
       },
       deps,
@@ -264,6 +269,7 @@ describe('configured provider + dispatcher', () => {
         goal: 'Go',
         inQueue: false,
         startPlanning: true,
+        expectedSettingsRevision: 1,
         expectedModeRevision: 1,
       },
       deps,
@@ -284,6 +290,7 @@ describe('configured provider + dispatcher', () => {
         goal: 'Go',
         inQueue: false,
         startPlanning: true,
+        expectedSettingsRevision: 0,
         expectedModeRevision: 1,
       },
       deps,
@@ -315,7 +322,14 @@ describe('configured provider + dispatcher', () => {
     const receipt = createTaskLaunch(
       app,
       projectId,
-      { title: 'Frozen', goal: 'go', inQueue: false, startPlanning: true, expectedModeRevision: 1 },
+      {
+        title: 'Frozen',
+        goal: 'go',
+        inQueue: false,
+        startPlanning: true,
+        expectedSettingsRevision: 1,
+        expectedModeRevision: 1,
+      },
       deps,
     );
     expect(receipt.frozenRequest.localOnly).toBe(true);
@@ -374,6 +388,7 @@ describe('configured provider + dispatcher', () => {
           goal: 'go',
           inQueue: false,
           startPlanning: true,
+          expectedSettingsRevision: 1,
           expectedModeRevision: 1,
         },
         deps,
@@ -437,6 +452,7 @@ describe('error factories + store guard rails', () => {
         goal: 'Go',
         inQueue: false,
         startPlanning: true,
+        expectedSettingsRevision: 1,
         expectedModeRevision: 1,
       },
       deps,
@@ -452,7 +468,14 @@ describe('error factories + store guard rails', () => {
     const receipt = createTaskLaunch(
       app,
       projectId,
-      { title: 'Fail', goal: 'Go', inQueue: false, startPlanning: true, expectedModeRevision: 1 },
+      {
+        title: 'Fail',
+        goal: 'Go',
+        inQueue: false,
+        startPlanning: true,
+        expectedSettingsRevision: 1,
+        expectedModeRevision: 1,
+      },
       deps,
     );
     const { planRun } = await import('../../src/server/runs/planner.js');
@@ -467,7 +490,14 @@ describe('error factories + store guard rails', () => {
     const receipt = createTaskLaunch(
       app,
       projectId,
-      { title: 'Gone', goal: 'Go', inQueue: false, startPlanning: true, expectedModeRevision: 1 },
+      {
+        title: 'Gone',
+        goal: 'Go',
+        inQueue: false,
+        startPlanning: true,
+        expectedSettingsRevision: 1,
+        expectedModeRevision: 1,
+      },
       deps,
     );
     app.statement('PRAGMA foreign_keys = OFF');
@@ -498,13 +528,27 @@ describe('by-ID dispatch, goal binding, settings-revision binding', () => {
     const a = createTaskLaunch(
       app,
       projectId,
-      { title: 'A', goal: 'Goal A', inQueue: false, startPlanning: true, expectedModeRevision: 1 },
+      {
+        title: 'A',
+        goal: 'Goal A',
+        inQueue: false,
+        startPlanning: true,
+        expectedSettingsRevision: 1,
+        expectedModeRevision: 1,
+      },
       deps,
     );
     const b = createTaskLaunch(
       app,
       projectId,
-      { title: 'B', goal: 'Goal B', inQueue: false, startPlanning: true, expectedModeRevision: 1 },
+      {
+        title: 'B',
+        goal: 'Goal B',
+        inQueue: false,
+        startPlanning: true,
+        expectedSettingsRevision: 1,
+        expectedModeRevision: 1,
+      },
       deps,
     );
     const result = await dispatchPlanningIntent(app, b.planningIntentId!, deps as never);
@@ -519,7 +563,14 @@ describe('by-ID dispatch, goal binding, settings-revision binding', () => {
     const receipt = createTaskLaunch(
       app,
       projectId,
-      { title: 'PF', goal: 'Go', inQueue: false, startPlanning: true, expectedModeRevision: 1 },
+      {
+        title: 'PF',
+        goal: 'Go',
+        inQueue: false,
+        startPlanning: true,
+        expectedSettingsRevision: 1,
+        expectedModeRevision: 1,
+      },
       deps,
     );
     const { planRun } = await import('../../src/server/runs/planner.js');
@@ -557,6 +608,7 @@ describe('by-ID dispatch, goal binding, settings-revision binding', () => {
           goal: 'Different goal',
           inQueue: false,
           startPlanning: true,
+          expectedSettingsRevision: 1,
           expectedModeRevision: 1,
         },
         deps,
@@ -584,18 +636,228 @@ describe('by-ID dispatch, goal binding, settings-revision binding', () => {
   });
 });
 
-describe('claimPlanningIntent by ID', () => {
-  it('claims a pending intent and reclaims a claimed one; terminal intents are null', async () => {
+describe('review-3 regressions: YOLO hold, settings null/absent, draftGoal, ownership', () => {
+  it('holds a YOLO intent by ID after YOLO is disabled, with no provider call', async () => {
+    configureProvider();
+    setLaunchMode(app, projectId, { mode: 'yolo', expectedRevision: 1 }, deps);
+    const receipt = createTaskLaunch(
+      app,
+      projectId,
+      {
+        title: 'YoloHold',
+        goal: 'Go',
+        inQueue: true,
+        startPlanning: true,
+        expectedSettingsRevision: 1,
+        expectedModeRevision: 2,
+      },
+      deps,
+    );
+    expect(receipt.planningIntentId).not.toBeNull();
+    setLaunchMode(app, projectId, { mode: 'manual', expectedRevision: 2 }, deps);
+    const { planRun } = await import('../../src/server/runs/planner.js');
+    vi.mocked(planRun).mockClear();
+    const result = await dispatchPlanningIntent(app, receipt.planningIntentId!, deps as never);
+    expect(result).toMatchObject({ held: true, dispatched: false });
+    expect(vi.mocked(planRun)).not.toHaveBeenCalled();
+    expect(listPlanningIntents(app)[0]?.state).toBe('held');
+  });
+
+  it('rejects a null preview revision once provider settings exist (null is revision 0)', () => {
+    configureProvider();
+    expect(() =>
+      createTaskLaunch(
+        app,
+        projectId,
+        {
+          title: 'NullToConfigured',
+          goal: 'Go',
+          inQueue: false,
+          startPlanning: true,
+          expectedSettingsRevision: null,
+          expectedModeRevision: 1,
+        },
+        deps,
+      ),
+    ).toThrow(/Provider settings changed/);
+  });
+
+  it('rejects an absent settings revision when starting planning', () => {
+    expect(() =>
+      createTaskLaunch(
+        app,
+        projectId,
+        {
+          title: 'AbsentRevision',
+          goal: 'Go',
+          inQueue: false,
+          startPlanning: true,
+          expectedModeRevision: 1,
+        },
+        deps,
+      ),
+    ).toThrow(/required/);
+  });
+
+  it('exposes the saved draft goal on the card so a long goal survives reload', () => {
+    const longGoal = `Plan the migration for ${'a very long component name '.repeat(6)}now`;
+    const receipt = createTaskLaunch(
+      app,
+      projectId,
+      {
+        title: 'LongGoal',
+        goal: longGoal,
+        inQueue: false,
+        startPlanning: false,
+        expectedModeRevision: 1,
+      },
+      deps,
+    );
+    expect(getCard(app, receipt.cardId)?.draftGoal).toBe(longGoal);
+    const relaunched = createTaskLaunch(
+      app,
+      projectId,
+      {
+        cardId: receipt.cardId,
+        expectedCardRevision: getCard(app, receipt.cardId)!.revision,
+        goal: longGoal,
+        inQueue: false,
+        startPlanning: false,
+        expectedModeRevision: 1,
+      },
+      deps,
+    );
+    expect(relaunched.placementOnly).toBe(true);
+  });
+
+  it('placement-only launches ignore a stale settings revision (no planning to bind)', () => {
+    const receipt = createTaskLaunch(
+      app,
+      projectId,
+      {
+        title: 'PlacementOnlyStale',
+        goal: 'Go',
+        inQueue: false,
+        startPlanning: false,
+        expectedSettingsRevision: 42,
+        expectedModeRevision: 1,
+      },
+      deps,
+    );
+    expect(receipt.placementOnly).toBe(true);
+  });
+
+  it('claiming a held intent returns null', async () => {
+    configureProvider();
+    setLaunchMode(app, projectId, { mode: 'yolo', expectedRevision: 1 }, deps);
+    const receipt = createTaskLaunch(
+      app,
+      projectId,
+      {
+        title: 'HeldClaim',
+        goal: 'Go',
+        inQueue: true,
+        startPlanning: true,
+        expectedSettingsRevision: 1,
+        expectedModeRevision: 2,
+      },
+      deps,
+    );
+    setLaunchMode(app, projectId, { mode: 'manual', expectedRevision: 2 }, deps);
+    await dispatchPlanningIntent(app, receipt.planningIntentId!, deps as never);
+    expect(listPlanningIntents(app)[0]?.state).toBe('held');
+    expect(claimPlanningIntent(app, receipt.planningIntentId!, deps)).toBeNull();
+  });
+
+  it('dispatch on an already-claimed intent reports already-claimed and keeps the claim', async () => {
     configureProvider();
     const receipt = createTaskLaunch(
       app,
       projectId,
-      { title: 'Claim', goal: 'Go', inQueue: false, startPlanning: true, expectedModeRevision: 1 },
+      {
+        title: 'Owned',
+        goal: 'Go',
+        inQueue: false,
+        startPlanning: true,
+        expectedSettingsRevision: 1,
+        expectedModeRevision: 1,
+      },
+      deps,
+    );
+    expect(claimPlanningIntent(app, receipt.planningIntentId!, deps)?.state).toBe('claimed');
+    const { planRun } = await import('../../src/server/runs/planner.js');
+    vi.mocked(planRun).mockClear();
+    const result = await dispatchPlanningIntent(app, receipt.planningIntentId!, deps as never);
+    expect(result).toMatchObject({ dispatched: false, outcome: 'already-claimed' });
+    expect(vi.mocked(planRun)).not.toHaveBeenCalled();
+    expect(listPlanningIntents(app)[0]?.state).toBe('claimed');
+  });
+});
+
+describe('store edge branches', () => {
+  it('first queued card gets queue_order 1 (MAX over empty set)', () => {
+    const receipt = createTaskLaunch(
+      app,
+      projectId,
+      {
+        title: 'FirstQueued',
+        goal: 'Go',
+        inQueue: true,
+        startPlanning: false,
+        expectedModeRevision: 1,
+      },
+      deps,
+    );
+    expect(getCard(app, receipt.cardId)?.queueOrder).toBe(1);
+  });
+
+  it('assignment error names a dangling reviewer override', () => {
+    configureProvider();
+    app
+      .statement('UPDATE provider_settings SET role_overrides_json = ? WHERE id = 1')
+      .run(JSON.stringify({ reviewer: 'missing-alias' }));
+    expect(() =>
+      createTaskLaunch(
+        app,
+        projectId,
+        {
+          title: 'BadReviewer',
+          goal: 'Go',
+          inQueue: false,
+          startPlanning: true,
+          expectedSettingsRevision: 1,
+          expectedModeRevision: 1,
+        },
+        deps,
+      ),
+    ).toThrow(/reviewer=unresolved/);
+  });
+
+  it('getFrozenRequest returns null for an unknown task launch', () => {
+    expect(getFrozenRequest(app, 999999)).toBeNull();
+  });
+});
+
+describe('claimPlanningIntent by ID', () => {
+  it('claims a pending intent exclusively; claimed and terminal intents are null', async () => {
+    configureProvider();
+    const receipt = createTaskLaunch(
+      app,
+      projectId,
+      {
+        title: 'Claim',
+        goal: 'Go',
+        inQueue: false,
+        startPlanning: true,
+        expectedSettingsRevision: 1,
+        expectedModeRevision: 1,
+      },
       deps,
     );
     const id = receipt.planningIntentId!;
     expect(claimPlanningIntent(app, id, deps)?.state).toBe('claimed');
-    expect(claimPlanningIntent(app, id, deps)?.state).toBe('claimed');
+    // Exclusive ownership: a second claimer never steals the claim.
+    expect(claimPlanningIntent(app, id, deps)).toBeNull();
     markPlanningIntentDispatched(app, id, deps);
     expect(claimPlanningIntent(app, id, deps)).toBeNull();
     expect(claimPlanningIntent(app, 999999, deps)).toBeNull();
@@ -765,6 +1027,7 @@ describe('store foreground-run reuse and conflicts', () => {
         goal: 'a',
         inQueue: false,
         startPlanning: true,
+        expectedSettingsRevision: 1,
         expectedModeRevision: 1,
       },
       deps,
@@ -781,7 +1044,14 @@ describe('store foreground-run reuse and conflicts', () => {
     const receipt = createTaskLaunch(
       app,
       projectId,
-      { title: 'Filter', goal: 'go', inQueue: false, startPlanning: true, expectedModeRevision: 1 },
+      {
+        title: 'Filter',
+        goal: 'go',
+        inQueue: false,
+        startPlanning: true,
+        expectedSettingsRevision: 1,
+        expectedModeRevision: 1,
+      },
       deps,
     );
     expect(listPlanningIntents(app, receipt.runId)).toHaveLength(1);

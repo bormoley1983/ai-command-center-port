@@ -684,6 +684,7 @@ export function Board(): JSX.Element {
                           revision: card.revision,
                           inQueue: card.inQueue,
                           queueOrder: card.queueOrder,
+                          draftGoal: card.draftGoal,
                         }))
                       : []
                   }

@@ -264,13 +264,17 @@ export function createTaskLaunch(
       localOnly: summary.localOnly,
     };
 
-    if (
-      input.expectedSettingsRevision !== undefined &&
-      input.expectedSettingsRevision !== null &&
-      settings !== null &&
-      input.expectedSettingsRevision !== settings.revision
-    ) {
-      throw staleSettingsRevisionError(input.expectedSettingsRevision, settings.revision);
+    if (input.startPlanning) {
+      // The preview revision is required for planning, and null is a real
+      // setup state (no provider configured, revision 0) — never bypassed.
+      if (input.expectedSettingsRevision === undefined) {
+        throw invalidLaunchError('expectedSettingsRevision is required when starting planning');
+      }
+      const expected = input.expectedSettingsRevision ?? 0;
+      const actual = settings?.revision ?? 0;
+      if (expected !== actual) {
+        throw staleSettingsRevisionError(expected, actual);
+      }
     }
     const placementOnly = !input.startPlanning || settings === null;
     if (
@@ -563,14 +567,43 @@ export function claimPlanningIntent(
     const row = app
       .statement<PlanningIntentRow>('SELECT * FROM planning_intents WHERE id = ?')
       .get(planningIntentId);
-    if (row === undefined || (row.state !== 'pending' && row.state !== 'claimed')) {
+    if (row?.state !== 'pending') {
       return null;
     }
-    app
+    // Re-check mode at the ownership boundary: a YOLO intent created
+    // under an older mode revision holds if YOLO has since been disabled.
+    const projectId = app
+      .statement<{ project_id: number }>('SELECT project_id FROM runs WHERE id = ?')
+      .get(row.run_id)?.project_id;
+    if (projectId !== undefined && row.mode === 'yolo') {
+      const current = getLaunchMode(app, projectId);
+      if (current.mode !== 'yolo' || current.revision !== row.mode_revision) {
+        app.statement("UPDATE planning_intents SET state = 'held' WHERE id = ?").run(row.id);
+        const runExists =
+          app.statement('SELECT 1 AS one FROM runs WHERE id = ?').get(row.run_id) !== undefined;
+        if (runExists) {
+          appendEvent(
+            app,
+            {
+              type: 'planning.held',
+              actor: deps.actor,
+              runId: row.run_id,
+              payload: { planningIntentId: row.id, runId: row.run_id, reason: 'mode-changed' },
+            },
+            { now: deps.now },
+          );
+        }
+        return null;
+      }
+    }
+    const claimed = app
       .statement(
-        "UPDATE planning_intents SET state = 'claimed', claimed_at = ? WHERE id = ? AND state IN ('pending', 'claimed')",
+        "UPDATE planning_intents SET state = 'claimed', claimed_at = ? WHERE id = ? AND state = 'pending'",
       )
       .run(now, row.id);
+    if (claimed.changes === 0) {
+      return null;
+    }
     const runExists =
       app.statement('SELECT 1 AS one FROM runs WHERE id = ?').get(row.run_id) !== undefined;
     if (runExists) {
@@ -631,12 +664,12 @@ export function markPlanningIntentDispatched(
     const row = app
       .statement<{ run_id: number }>('SELECT run_id FROM planning_intents WHERE id = ?')
       .get(planningIntentId);
-    app
+    const transitioned = app
       .statement(
         "UPDATE planning_intents SET state = 'dispatched', dispatched_at = ? WHERE id = ? AND state = 'claimed'",
       )
       .run(now, planningIntentId);
-    if (row !== undefined) {
+    if (transitioned.changes > 0 && row !== undefined) {
       appendEvent(
         app,
         {

@@ -171,6 +171,7 @@ describe('launch routes', () => {
       goal: 'Do it',
       inQueue: true,
       startPlanning: true,
+      expectedSettingsRevision: 0,
       expectedModeRevision: 1,
     };
     const first = await server.inject({
@@ -218,6 +219,7 @@ describe('launch routes', () => {
         goal: 'Do it',
         inQueue: true,
         startPlanning: true,
+        expectedSettingsRevision: 1,
         expectedModeRevision: 1,
       },
     });
@@ -325,6 +327,7 @@ describe('launch routes', () => {
       goal: 'Do it',
       inQueue: false,
       startPlanning: true,
+      expectedSettingsRevision: 1,
       expectedModeRevision: 1,
     };
     const first = await server.inject({
