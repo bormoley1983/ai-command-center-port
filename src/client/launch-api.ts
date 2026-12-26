@@ -1,0 +1,145 @@
+/**
+ * Client launch API (P02): mode switch, settings summary, task launches.
+ * Same contract as board-api: CSRF double-submit + caller-owned
+ * idempotency keys (retry re-sends the same key).
+ */
+import { readCsrfToken } from './auth.js';
+import { BoardApiError } from './board-api.js';
+
+export type LaunchMode = 'manual' | 'yolo';
+
+export interface LaunchModeRecord {
+  projectId: number;
+  mode: LaunchMode;
+  revision: number;
+}
+
+export interface LaunchSettingRow {
+  field: string;
+  inherited: string;
+  requested: string;
+  effective: string;
+  reason: string;
+}
+
+export interface LaunchSettingsSummary {
+  rows: LaunchSettingRow[];
+  workerModel: string | null;
+  reviewerModel: string | null;
+  localOnly: boolean;
+  localOnlyProminent: boolean;
+  providerConfigured: boolean;
+  gitDetected: boolean;
+  limits: { maxReviewCycles: number; retryWindowSeconds: number };
+}
+
+export interface TaskLaunchReceipt {
+  receiptId: string;
+  projectId: number;
+  cardId: number;
+  runId: number;
+  mode: LaunchMode;
+  modeRevision: number;
+  placementOnly: boolean;
+  planningIntentId: number | null;
+  reason?: string;
+  settingsSummary: LaunchSettingsSummary;
+  frozenRequest: Record<string, unknown>;
+  createdAt: string;
+}
+
+async function requestJson(url: string, init: RequestInit): Promise<unknown> {
+  let response: Response;
+  try {
+    response = await fetch(url, init);
+  } catch {
+    throw new BoardApiError(
+      0,
+      'UNREACHABLE',
+      'Server unreachable. Check that the local service is running.',
+      undefined,
+      true,
+    );
+  }
+  let payload: unknown = null;
+  try {
+    payload = await response.json();
+  } catch {
+    payload = null;
+  }
+  if (!response.ok) {
+    const error = (payload as { error?: { code?: string; message?: string } } | null)?.error;
+    throw new BoardApiError(
+      response.status,
+      error?.code ?? 'http-error',
+      error?.message ?? `Request failed (${response.status})`,
+      undefined,
+      response.status >= 500,
+    );
+  }
+  return payload;
+}
+
+function mutationHeaders(key: string): Record<string, string> {
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    'X-CSRF-Token': readCsrfToken() ?? '',
+  };
+  headers['idempotency-key'] = key;
+  return headers;
+}
+
+export function errorMessage(err: unknown, fallback: string): string {
+  return err instanceof Error ? err.message : fallback;
+}
+
+export async function getLaunchMode(projectId: number): Promise<LaunchModeRecord> {
+  const payload = (await requestJson(`/api/v1/projects/${projectId}/launch-mode`, {
+    credentials: 'same-origin',
+  })) as { data: LaunchModeRecord };
+  return payload.data;
+}
+
+export async function setLaunchMode(
+  key: string,
+  projectId: number,
+  input: { mode: LaunchMode; expectedRevision: number },
+): Promise<LaunchModeRecord> {
+  const payload = (await requestJson(`/api/v1/projects/${projectId}/launch-mode`, {
+    method: 'PUT',
+    credentials: 'same-origin',
+    headers: mutationHeaders(key),
+    body: JSON.stringify(input),
+  })) as { data: LaunchModeRecord };
+  return payload.data;
+}
+
+export async function getLaunchSettingsSummary(projectId: number): Promise<LaunchSettingsSummary> {
+  const payload = (await requestJson(`/api/v1/projects/${projectId}/launch-settings-summary`, {
+    credentials: 'same-origin',
+  })) as { data: LaunchSettingsSummary };
+  return payload.data;
+}
+
+export async function createTaskLaunch(
+  key: string,
+  projectId: number,
+  input: {
+    title?: string;
+    details?: string;
+    cardId?: number;
+    expectedCardRevision?: number;
+    goal: string;
+    inQueue: boolean;
+    startPlanning: boolean;
+    expectedModeRevision: number;
+  },
+): Promise<TaskLaunchReceipt> {
+  const payload = (await requestJson(`/api/v1/projects/${projectId}/task-launches`, {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers: mutationHeaders(key),
+    body: JSON.stringify(input),
+  })) as { data: TaskLaunchReceipt };
+  return payload.data;
+}

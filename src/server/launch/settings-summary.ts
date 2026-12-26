@@ -1,0 +1,165 @@
+/**
+ * Run settings summary (P02): the effective settings shown BEFORE a launch.
+ * Pure function over persisted provider settings + project facts; no I/O,
+ * so domain tests pin every row. Each row records inherited/requested/
+ * effective/reason so a launch never hides what it will do.
+ */
+import type { ProviderSettings } from '../provider/settings.js';
+import { resolveModelForRole } from '../provider/settings.js';
+
+export interface LaunchSettingRow {
+  field: string;
+  inherited: string;
+  requested: string;
+  effective: string;
+  reason: string;
+}
+
+export interface LaunchSettingsSummary {
+  rows: LaunchSettingRow[];
+  workerModel: string | null;
+  reviewerModel: string | null;
+  coordinatorModel: string | null;
+  localOnly: boolean;
+  localOnlyProminent: boolean;
+  providerConfigured: boolean;
+  gitDetected: boolean;
+  limits: { maxReviewCycles: number; retryWindowSeconds: number };
+}
+
+export function buildLaunchSettingsSummary(input: {
+  settings: ProviderSettings | null;
+  gitDetected: boolean;
+  requestedRoute?: 'local-only' | 'any';
+}): LaunchSettingsSummary {
+  const { settings, gitDetected } = input;
+  const requestedRoute = input.requestedRoute ?? 'any';
+  const roleModel = (role: 'coordinator' | 'worker' | 'reviewer'): string | null =>
+    settings === null ? null : safeResolve(settings, role);
+
+  const localOnly =
+    requestedRoute === 'local-only' ||
+    (settings?.models.some((m) => m.operatorConfirmedLocal) ?? false);
+  const rows: LaunchSettingRow[] = [
+    {
+      field: 'provider',
+      inherited: settings ? settings.endpoint : 'none configured',
+      requested: 'project default',
+      effective: settings ? settings.endpoint : 'not configured',
+      reason: settings ? 'inherited from provider settings' : 'no provider settings saved',
+    },
+    {
+      field: 'worker model',
+      inherited: roleModel('worker') ?? 'none',
+      requested: 'project default',
+      effective: roleModel('worker') ?? 'none',
+      reason: 'role override or default model',
+    },
+    {
+      field: 'reviewer model',
+      inherited: roleModel('reviewer') ?? 'none',
+      requested: 'project default',
+      effective: roleModel('reviewer') ?? 'none',
+      reason: 'role override or default model',
+    },
+    {
+      field: 'model',
+      inherited: settings ? settings.defaultModel : 'none',
+      requested: 'project default',
+      effective: settings ? settings.defaultModel : 'none',
+      reason: 'default model from provider settings',
+    },
+    {
+      field: 'effort',
+      inherited: 'default',
+      requested: 'default',
+      effective: 'default',
+      reason: 'effort is not configured; provider default applies',
+    },
+    {
+      field: 'speed',
+      inherited: 'default',
+      requested: 'default',
+      effective: 'default',
+      reason: 'speed is not configured; provider default applies',
+    },
+    {
+      field: 'disclosure',
+      inherited: 'operator only',
+      requested: 'operator only',
+      effective: 'operator only',
+      reason: 'goal and plan are shown to the signed-in operator only',
+    },
+    {
+      field: 'access',
+      inherited: 'project workspace only',
+      requested: 'project workspace only',
+      effective: 'project workspace only',
+      reason: 'plan read scope is confined to the project root',
+    },
+    {
+      field: 'containment',
+      inherited: 'local service',
+      requested: 'local service',
+      effective: 'local service',
+      reason: 'work runs through this local service; no external write path',
+    },
+    {
+      field: 'consent',
+      inherited: 'required for commands',
+      requested: 'required for commands',
+      effective: 'required for commands',
+      reason: 'every planned command still needs explicit approval',
+    },
+    {
+      field: 'Git',
+      inherited: gitDetected ? 'Git detected' : 'no Git',
+      requested: 'project detection',
+      effective: gitDetected ? 'Git detected' : 'no Git',
+      reason: 'registration-time Git recognition',
+    },
+    {
+      field: 'limits',
+      inherited: '1 review cycle (default)',
+      requested: 'default',
+      effective: '1 review cycle (default)',
+      reason: 'review-cycle cap from run policy',
+    },
+    {
+      field: 'retry',
+      inherited: settings?.retryConfig ? 'operator retry window' : 'ADR 0008 defaults',
+      requested: 'default',
+      effective: settings?.retryConfig ? 'operator retry window' : 'ADR 0008 defaults',
+      reason: 'retry timing inherited from provider settings',
+    },
+    {
+      field: 'review cycles',
+      inherited: '1',
+      requested: '1',
+      effective: '1',
+      reason: 'bounded independent review',
+    },
+  ];
+  return {
+    rows,
+    workerModel: roleModel('worker'),
+    reviewerModel: roleModel('reviewer'),
+    coordinatorModel: roleModel('coordinator'),
+    localOnly,
+    localOnlyProminent: true,
+    providerConfigured: settings !== null,
+    gitDetected,
+    limits: { maxReviewCycles: 1, retryWindowSeconds: 60 },
+  };
+}
+
+function safeResolve(
+  settings: ProviderSettings,
+  role: 'coordinator' | 'worker' | 'reviewer',
+): string | null {
+  try {
+    return resolveModelForRole(settings, role);
+  } catch {
+    return null;
+  }
+}

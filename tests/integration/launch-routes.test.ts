@@ -1,0 +1,355 @@
+/**
+ * P02 launch routes integration tests: auth/CSRF guards, mode switch,
+ * task-launch idempotent replay (exactly one card/run per key).
+ */
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import Fastify, { type FastifyInstance } from 'fastify';
+import cookie from '@fastify/cookie';
+import { openDatabase, type AppDatabase } from '../../src/server/db/database.js';
+import { runMigrations } from '../../src/server/db/migrations.js';
+import { allMigrations } from '../../src/server/db/migrations-baseline.js';
+import { createAccount } from '../../src/server/auth/account-store.js';
+import {
+  CALIBRATION_LADDER,
+  SCRYPT_P,
+  SCRYPT_R,
+  hashPassword,
+} from '../../src/server/auth/credentials.js';
+import { authRoutes } from '../../src/server/routes/auth.js';
+import { launchRoutes } from '../../src/server/routes/launch.js';
+import { LoginRateLimiter } from '../../src/server/auth/rate-limit.js';
+import { SESSION_COOKIE_NAME } from '../../src/server/auth/sessions.js';
+import { CSRF_COOKIE_NAME } from '../../src/server/auth/csrf.js';
+import { mapErrorToEnvelope, sendError } from '../../src/server/errors.js';
+
+const FLOOR = { n: CALIBRATION_LADDER[0]!, r: SCRYPT_R, p: SCRYPT_P };
+let app: AppDatabase;
+let sandboxRoot: string;
+let projectId: number;
+
+beforeEach(() => {
+  app = openDatabase({ path: ':memory:' });
+  runMigrations(app, allMigrations);
+  sandboxRoot = mkdtempSync(join(tmpdir(), 'acc-launch-routes-'));
+  const root = join(sandboxRoot, 'proj');
+  mkdirSync(root, { recursive: true });
+  app
+    .statement(
+      'INSERT INTO projects (alias, root_path, git_detected, registered_at, revision) VALUES (?, ?, 1, ?, 1)',
+    )
+    .run('Alpha', root, '2026-12-26T00:00:00.000Z');
+  projectId = 1;
+});
+afterEach(() => {
+  app.close();
+  rmSync(sandboxRoot, { recursive: true, force: true });
+});
+
+async function buildServer(): Promise<FastifyInstance> {
+  await createAccount(app, { username: 'owner', credential: await hashPassword('horse', FLOOR) });
+  const server = Fastify({ logger: false });
+  await server.register(cookie, { secret: 'unit-test-cookie-signing-value' });
+  server.setErrorHandler((error, _request, reply) => {
+    const mapping = mapErrorToEnvelope(error);
+    return sendError(reply, mapping.statusCode, mapping.code, mapping.message, mapping.retryable);
+  });
+  await server.register(authRoutes, {
+    db: app,
+    rateLimiter: new LoginRateLimiter(),
+    cookieSecure: false,
+  });
+  await server.register(launchRoutes, { db: app });
+  await server.ready();
+  return server;
+}
+
+type Jar = Map<string, string>;
+function mergeCookies(jar: Jar, res: { headers: Record<string, unknown> }): void {
+  const raw = res.headers['set-cookie'];
+  const list = raw === undefined ? [] : Array.isArray(raw) ? raw : [raw];
+  for (const entry of list) {
+    const first = String(entry).split(';')[0] ?? '';
+    const eq = first.indexOf('=');
+    if (eq <= 0) {
+      continue;
+    }
+    const name = first.slice(0, eq).trim();
+    const value = first.slice(eq + 1).trim();
+    if (value === '') {
+      jar.delete(name);
+    } else {
+      jar.set(name, value);
+    }
+  }
+}
+async function signIn(server: FastifyInstance): Promise<Jar> {
+  const jar: Jar = new Map();
+  mergeCookies(
+    jar,
+    await server.inject({
+      method: 'GET',
+      url: '/api/v1/session',
+      headers: { cookie: [...jar.entries()].map(([k, v]) => `${k}=${v}`).join('; ') },
+    }),
+  );
+  const login = await server.inject({
+    method: 'POST',
+    url: '/api/v1/session',
+    payload: { username: 'owner', password: 'horse' },
+    headers: {
+      cookie: [...jar.entries()].map(([k, v]) => `${k}=${v}`).join('; '),
+      'x-csrf-token': jar.get(CSRF_COOKIE_NAME) ?? '',
+    },
+  });
+  mergeCookies(jar, login);
+  if (login.statusCode !== 200 || !jar.has(SESSION_COOKIE_NAME)) {
+    throw new Error(`sign-in failed ${login.statusCode}`);
+  }
+  return jar;
+}
+function mutHeaders(jar: Jar, key?: string): Record<string, string> {
+  const headers: Record<string, string> = {
+    cookie: [...jar.entries()].map(([k, v]) => `${k}=${v}`).join('; '),
+    'x-csrf-token': jar.get(CSRF_COOKIE_NAME) ?? '',
+  };
+  if (key !== undefined) {
+    headers['idempotency-key'] = key;
+  }
+  return headers;
+}
+
+describe('launch routes', () => {
+  it('401 without session, 403 without CSRF', async () => {
+    const server = await buildServer();
+    expect(
+      (await server.inject({ method: 'GET', url: `/api/v1/projects/${projectId}/launch-mode` }))
+        .statusCode,
+    ).toBe(401);
+    const jar = await signIn(server);
+    expect(
+      (
+        await server.inject({
+          method: 'PUT',
+          url: `/api/v1/projects/${projectId}/launch-mode`,
+          headers: { cookie: [...jar.entries()].map(([k, v]) => `${k}=${v}`).join('; ') },
+          payload: { mode: 'yolo', expectedRevision: 1 },
+        })
+      ).statusCode,
+    ).toBe(403);
+    await server.close();
+  });
+
+  it('switches mode and returns settings summary', async () => {
+    const server = await buildServer();
+    const jar = await signIn(server);
+    const switched = await server.inject({
+      method: 'PUT',
+      url: `/api/v1/projects/${projectId}/launch-mode`,
+      headers: mutHeaders(jar, 'k-mode-1'),
+      payload: { mode: 'yolo', expectedRevision: 1 },
+    });
+    expect(switched.statusCode).toBe(201);
+    expect(switched.json().data).toEqual({ projectId, mode: 'yolo', revision: 2 });
+    const summary = await server.inject({
+      method: 'GET',
+      url: `/api/v1/projects/${projectId}/launch-settings-summary`,
+      headers: { cookie: [...jar.entries()].map(([k, v]) => `${k}=${v}`).join('; ') },
+    });
+    expect(summary.statusCode).toBe(200);
+    expect(summary.json().data.localOnlyProminent).toBe(true);
+    await server.close();
+  });
+
+  it('task-launch replay with the same key returns one receipt, one card, one run', async () => {
+    const server = await buildServer();
+    const jar = await signIn(server);
+    const payload = {
+      title: 'T',
+      goal: 'Do it',
+      inQueue: true,
+      startPlanning: true,
+      expectedModeRevision: 1,
+    };
+    const first = await server.inject({
+      method: 'POST',
+      url: `/api/v1/projects/${projectId}/task-launches`,
+      headers: mutHeaders(jar, 'k-launch-1'),
+      payload,
+    });
+    expect(first.statusCode).toBe(201);
+    const second = await server.inject({
+      method: 'POST',
+      url: `/api/v1/projects/${projectId}/task-launches`,
+      headers: mutHeaders(jar, 'k-launch-1'),
+      payload,
+    });
+    expect(second.statusCode).toBe(200);
+    expect(second.json().data.receiptId).toBe(first.json().data.receiptId);
+    expect(app.statement<{ c: number }>('SELECT COUNT(*) AS c FROM cards').get()?.c).toBe(1);
+    expect(app.statement<{ c: number }>('SELECT COUNT(*) AS c FROM runs').get()?.c).toBe(1);
+    await server.close();
+  });
+
+  it('validation: unknown project 404, bad mode 400, missing key 400, bad revision 400', async () => {
+    const server = await buildServer();
+    const jar = await signIn(server);
+    const cookieHeader = { cookie: [...jar.entries()].map(([k, v]) => `${k}=${v}`).join('; ') };
+    expect(
+      (
+        await server.inject({
+          method: 'GET',
+          url: '/api/v1/projects/999/launch-mode',
+          headers: cookieHeader,
+        })
+      ).statusCode,
+    ).toBe(404);
+    expect(
+      (
+        await server.inject({
+          method: 'GET',
+          url: '/api/v1/projects/999/launch-settings-summary',
+          headers: cookieHeader,
+        })
+      ).statusCode,
+    ).toBe(404);
+    expect(
+      (
+        await server.inject({
+          method: 'PUT',
+          url: `/api/v1/projects/${projectId}/launch-mode`,
+          headers: mutHeaders(jar),
+          payload: { mode: 'yolo', expectedRevision: 1 },
+        })
+      ).statusCode,
+    ).toBe(400);
+    expect(
+      (
+        await server.inject({
+          method: 'PUT',
+          url: `/api/v1/projects/${projectId}/launch-mode`,
+          headers: mutHeaders(jar, 'k-bad'),
+          payload: { mode: 'auto', expectedRevision: 1 },
+        })
+      ).statusCode,
+    ).toBe(400);
+    expect(
+      (
+        await server.inject({
+          method: 'PUT',
+          url: `/api/v1/projects/${projectId}/launch-mode`,
+          headers: mutHeaders(jar, 'k-bad2'),
+          payload: { mode: 'yolo' },
+        })
+      ).statusCode,
+    ).toBe(400);
+    expect(
+      (
+        await server.inject({
+          method: 'POST',
+          url: `/api/v1/projects/${projectId}/task-launches`,
+          headers: mutHeaders(jar),
+          payload: { goal: 'x' },
+        })
+      ).statusCode,
+    ).toBe(400);
+    await server.close();
+  });
+
+  it('summary honours route=local-only and launch coerces loose body fields', async () => {
+    const server = await buildServer();
+    const jar = await signIn(server);
+    const cookieHeader = { cookie: [...jar.entries()].map(([k, v]) => `${k}=${v}`).join('; ') };
+    const summary = await server.inject({
+      method: 'GET',
+      url: `/api/v1/projects/${projectId}/launch-settings-summary?route=local-only`,
+      headers: cookieHeader,
+    });
+    expect(summary.statusCode).toBe(200);
+    const res = await server.inject({
+      method: 'POST',
+      url: `/api/v1/projects/${projectId}/task-launches`,
+      headers: mutHeaders(jar, 'k-coerce'),
+      payload: {
+        cardId: 'nope',
+        expectedCardRevision: 'x',
+        title: 'Coerced card',
+        details: true,
+        goal: 'Coerce',
+        inQueue: 'yes',
+        startPlanning: 1,
+        expectedModeRevision: 1,
+        requestedRoute: 'local-only',
+      },
+    });
+    expect(res.statusCode).toBe(201);
+    expect(
+      JSON.parse(res.body).data.requestedRoute ??
+        JSON.parse(res.body).data.frozenRequest.requestedRoute,
+    ).toBe('local-only');
+    await server.close();
+  });
+
+  it('POST without a body is a 400 and numeric card relaunch coerces cleanly', async () => {
+    const server = await buildServer();
+    const jar = await signIn(server);
+    const noBody = await server.inject({
+      method: 'POST',
+      url: `/api/v1/projects/${projectId}/task-launches`,
+      headers: mutHeaders(jar, 'k-nobody'),
+    });
+    expect(noBody.statusCode).toBe(400);
+    const first = await server.inject({
+      method: 'POST',
+      url: `/api/v1/projects/${projectId}/task-launches`,
+      headers: mutHeaders(jar, 'k-num-1'),
+      payload: {
+        title: 'Numeric',
+        goal: 'first',
+        inQueue: false,
+        startPlanning: false,
+        expectedModeRevision: 1,
+      },
+    });
+    expect(first.statusCode).toBe(201);
+    const cardId = JSON.parse(first.body).data.cardId;
+    const relaunch = await server.inject({
+      method: 'POST',
+      url: `/api/v1/projects/${projectId}/task-launches`,
+      headers: mutHeaders(jar, 'k-num-2'),
+      payload: {
+        cardId,
+        expectedCardRevision: 1,
+        details: 'typed',
+        goal: 'again',
+        inQueue: false,
+        startPlanning: false,
+        expectedModeRevision: 1,
+        requestedRoute: 'local-only',
+      },
+    });
+    expect(relaunch.statusCode).toBe(201);
+    await server.close();
+  });
+
+  it('rejects a stale mode revision with 409', async () => {
+    const server = await buildServer();
+    const jar = await signIn(server);
+    const res = await server.inject({
+      method: 'POST',
+      url: `/api/v1/projects/${projectId}/task-launches`,
+      headers: mutHeaders(jar, 'k-stale'),
+      payload: {
+        title: 'T',
+        goal: 'x',
+        inQueue: false,
+        startPlanning: false,
+        expectedModeRevision: 99,
+      },
+    });
+    expect(res.statusCode).toBe(409);
+    await server.close();
+  });
+});

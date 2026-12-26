@@ -59,6 +59,7 @@ import {
 } from './board-api.js';
 import { useEventPolling, type PollingStatus } from './board-polling.js';
 import { RunsPanel } from './RunsPanel.js';
+import { LaunchModePanel } from './LaunchModePanel.js';
 import { getRun } from './runs-api.js';
 import { RetentionPanel } from './RetentionPanel.js';
 import { RecoveryPanel } from './RecoveryPanel.js';
@@ -672,6 +673,8 @@ export function Board(): JSX.Element {
                       .join(' · ')}
                   </p>
                 </section>
+
+                <LaunchModePanel projectId={detail.project.id} />
 
                 <section aria-label="Default area" data-testid="default-area">
                   <h3>Default area</h3>

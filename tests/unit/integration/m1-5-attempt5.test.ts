@@ -164,7 +164,7 @@ describe('attempt-5: forward migration v53 from prior v52', () => {
       db
         .statement<{ value: string }>("SELECT value FROM app_meta WHERE key = 'schema_version'")
         .get()?.value,
-    ).toBe('69');
+    ).toBe('70');
     const tables = db
       .statement<{ name: string }>(
         "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'integration_%' ORDER BY name",

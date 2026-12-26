@@ -57,6 +57,7 @@ import { integrationMigration66 } from './migrations-integration-66.js';
 import { integrationMigration67 } from './migrations-integration-67.js';
 import { integrationMigration68 } from './migrations-integration-68.js';
 import { integrationMigration69 } from './migrations-integration-69.js';
+import { startModeMigration } from './migrations-start-mode.js';
 import {
   teamExecutionMigration,
   teamExecutionRepairMigration,
@@ -149,4 +150,5 @@ export const allMigrations: readonly Migration[] = [
   integrationMigration67,
   integrationMigration68,
   integrationMigration69,
+  startModeMigration,
 ];

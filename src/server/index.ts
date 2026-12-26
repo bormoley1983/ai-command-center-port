@@ -23,6 +23,7 @@ import {
 import { reconcileF6AppliedAggregates } from './integration/f6-bridge.js';
 import { boardRoutes } from './routes/board.js';
 import { providerRoutes } from './routes/provider.js';
+import { launchRoutes } from './routes/launch.js';
 import { collectDefaultCliProbeEvidence } from './provider/cli/probe-evidence.js';
 import { runRoutes } from './routes/runs.js';
 import { metricsRoutes } from './routes/metrics.js';
@@ -472,6 +473,10 @@ export async function createServer(options: CreateServerOptions = {}): Promise<F
       sessionDeps: options.sessionDeps,
     });
     // F3 provider settings: same session-guarded shape as the board.
+    await server.register(launchRoutes, {
+      db: authDb,
+      sessionDeps: options.sessionDeps,
+    });
     await server.register(providerRoutes, {
       db: authDb,
       sessionDeps: options.sessionDeps,

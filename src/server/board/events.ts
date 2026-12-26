@@ -44,6 +44,14 @@ export const EVENT_TYPES: Readonly<Record<string, number>> = Object.freeze({
   'plan.revision-frozen': 1,
   'question.asked': 1,
   'question.answered': 1,
+  // P02 start mode / launch transaction.
+  'launch.mode-changed': 1,
+  'launch.requested': 1,
+  'launch.placement-saved': 1,
+  'planning.requested': 1,
+  'planning.claimed': 1,
+  'planning.held': 1,
+  'planning.dispatched': 1,
   'decision.recorded': 1,
   // F5-1 verified review chain (proposal/check creation + service-owned
   // reviewer invocations). Versioned payloads; stable event identities;

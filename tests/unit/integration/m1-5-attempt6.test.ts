@@ -621,7 +621,7 @@ describe('attempt-6: finding 8 — historical attempt-4 v52 upgrade', () => {
       db
         .statement<{ value: string }>("SELECT value FROM app_meta WHERE key = 'schema_version'")
         .get()?.value,
-    ).toBe('69');
+    ).toBe('70');
     const row = db
       .statement<any>(
         'SELECT session_id, candidate_id, checkpoint_revision, input_digest FROM integration_processed',

@@ -1,0 +1,473 @@
+/**
+ * Launch service (P02 D1b). The single writer for launch-mode, queue
+ * placement and the launch transaction.
+ *
+ * - setLaunchMode: one write transaction; mode revision bumps on every
+ *   committed switch. Idempotency is layered by the route (runIdempotent).
+ * - createTaskLaunch: called inside the route's idempotency transaction
+ *   (nested withWriteTransaction is supported). It composes the existing
+ *   transaction-aware createCard/createRun helpers, then writes the frozen
+ *   request, event and planning intent in the same unit — exactly one
+ *   card/run/intent/history entry per idempotency key.
+ * - Single foreground run per card: a non-terminal run (other than a
+ *   reusable draft with no pending planning intent) refuses with 409.
+ * - Placement-only (Manual, or missing provider setup) saves the card in
+ *   Queued with NO planning intent — movement alone never launches.
+ * - YOLO eligible queue entries create the planning intent together with
+ *   placement; the dispatcher claims it later (see dispatcher.ts).
+ */
+import { randomUUID } from 'node:crypto';
+import type { AppDatabase } from '../db/database.js';
+import { withWriteTransaction } from '../db/transaction.js';
+import { appendEvent } from '../board/events.js';
+import { createCard, getCard } from '../board/cards.js';
+import { createRun, listRunsForCard } from '../runs/store.js';
+import { isTerminalRunState } from '../runs/lifecycle.js';
+import { loadProviderSettings } from '../provider/settings.js';
+import { buildLaunchSettingsSummary, type LaunchSettingsSummary } from './settings-summary.js';
+import {
+  foregroundRunConflictError,
+  invalidLaunchError,
+  launchCardNotFoundError,
+  launchProjectNotFoundError,
+  staleCardRevisionError,
+  staleModeRevisionError,
+} from './errors.js';
+
+export type LaunchMode = 'manual' | 'yolo';
+
+export interface LaunchModeRecord {
+  projectId: number;
+  mode: LaunchMode;
+  revision: number;
+}
+
+export function getLaunchMode(app: AppDatabase, projectId: number): LaunchModeRecord {
+  const row = app
+    .statement<{ launch_mode: string; launch_mode_revision: number }>(
+      'SELECT launch_mode, launch_mode_revision FROM projects WHERE id = ?',
+    )
+    .get(projectId);
+  if (row === undefined) {
+    throw launchProjectNotFoundError(projectId);
+  }
+  return {
+    projectId,
+    mode: row.launch_mode === 'yolo' ? 'yolo' : 'manual',
+    revision: row.launch_mode_revision,
+  };
+}
+
+export interface LaunchDeps {
+  actor: string;
+  now?: () => Date;
+}
+
+export function setLaunchMode(
+  app: AppDatabase,
+  projectId: number,
+  input: { mode: LaunchMode; expectedRevision: number },
+  deps: LaunchDeps,
+): LaunchModeRecord {
+  return withWriteTransaction(app, () => {
+    const current = getLaunchMode(app, projectId);
+    if (input.expectedRevision !== current.revision) {
+      throw staleModeRevisionError(input.expectedRevision, current.revision);
+    }
+    const next = current.revision + 1;
+    app
+      .statement('UPDATE projects SET launch_mode = ?, launch_mode_revision = ? WHERE id = ?')
+      .run(input.mode, next, projectId);
+    appendEvent(
+      app,
+      {
+        type: 'launch.mode-changed',
+        actor: deps.actor,
+        payload: { projectId, from: current.mode, to: input.mode, revision: next },
+      },
+      { now: deps.now },
+    );
+    return { projectId, mode: input.mode, revision: next };
+  });
+}
+
+export interface TaskLaunchInput {
+  /** Existing card variant. */
+  cardId?: number;
+  expectedCardRevision?: number;
+  /** New card variant. */
+  title?: string;
+  details?: string;
+  goal: string;
+  inQueue: boolean;
+  /** Explicit launch intent (Start / Create-and-plan / YOLO queue entry). */
+  startPlanning: boolean;
+  expectedModeRevision: number;
+  requestedRoute?: 'local-only' | 'any';
+}
+
+export interface TaskLaunchReceipt {
+  receiptId: string;
+  projectId: number;
+  cardId: number;
+  runId: number;
+  mode: LaunchMode;
+  modeRevision: number;
+  placementOnly: boolean;
+  planningIntentId: number | null;
+  reason?: string;
+  settingsSummary: LaunchSettingsSummary;
+  frozenRequest: Record<string, unknown>;
+  createdAt: string;
+}
+
+export function createTaskLaunch(
+  app: AppDatabase,
+  projectId: number,
+  input: TaskLaunchInput,
+  deps: LaunchDeps,
+): TaskLaunchReceipt {
+  const goal = input.goal.trim();
+  if (goal === '') {
+    throw invalidLaunchError('goal must not be empty');
+  }
+  if (input.cardId === undefined && (input.title === undefined || input.title.trim() === '')) {
+    throw invalidLaunchError('title is required for a new card');
+  }
+  if (input.cardId !== undefined && input.expectedCardRevision === undefined) {
+    throw invalidLaunchError('expectedCardRevision is required for an existing card');
+  }
+  const now = (deps.now?.() ?? new Date()).toISOString();
+
+  return withWriteTransaction(app, () => {
+    const modeRecord = getLaunchMode(app, projectId);
+    if (input.expectedModeRevision !== modeRecord.revision) {
+      throw staleModeRevisionError(input.expectedModeRevision, modeRecord.revision);
+    }
+    const projectRow = app
+      .statement<{ git_detected: number }>('SELECT git_detected FROM projects WHERE id = ?')
+      .get(projectId);
+    let cardId: number;
+    if (input.cardId !== undefined) {
+      const card = getCard(app, input.cardId);
+      if (card?.projectId !== projectId) {
+        throw launchCardNotFoundError(input.cardId);
+      }
+      if (input.expectedCardRevision === undefined || card.revision !== input.expectedCardRevision) {
+        throw staleCardRevisionError(input.expectedCardRevision ?? -1, card.revision);
+      }
+      cardId = card.id;
+      // Foreground-run rule.
+      const runs = listRunsForCard(app, cardId);
+      const active = runs.find((r) => !isTerminalRunState(r.state));
+      if (active !== undefined) {
+        const pendingIntent = app
+          .statement<{ id: number }>(
+            "SELECT id FROM planning_intents WHERE run_id = ? AND state = 'pending'",
+          )
+          .get(active.id);
+        const reusable =
+          active.state === 'draft' && pendingIntent === undefined && !input.startPlanning;
+        if (!reusable) {
+          throw foregroundRunConflictError(cardId, active.id, active.state);
+        }
+      }
+      if (input.inQueue) {
+        const queueOrder =
+          (app
+            .statement<{ m: number | null }>(
+              'SELECT MAX(queue_order) AS m FROM cards WHERE project_id = ? AND in_queue = 1',
+            )
+            .get(projectId)?.m ?? 0) + 1;
+        app
+          .statement(
+            'UPDATE cards SET in_queue = 1, queue_order = ?, revision = ?, updated_at = ? WHERE id = ?',
+          )
+          .run(queueOrder, card.revision + 1, now, cardId);
+        appendEvent(
+          app,
+          {
+            type: 'launch.placement-saved',
+            actor: deps.actor,
+            payload: { cardId, projectId, inQueue: true, mode: modeRecord.mode },
+          },
+          { now: deps.now },
+        );
+      }
+    } else {
+      const card = createCard(
+        app,
+        {
+          projectId,
+          title: input.title!.trim(),
+          details: input.details?.trim() ?? '',
+        },
+        { actor: deps.actor, now: deps.now },
+      );
+      cardId = card.id;
+      if (input.inQueue) {
+        const queueOrder =
+          (app
+            .statement<{ m: number | null }>(
+              'SELECT MAX(queue_order) AS m FROM cards WHERE project_id = ? AND in_queue = 1',
+            )
+            .get(projectId)?.m ?? 0) + 1;
+        app
+          .statement('UPDATE cards SET in_queue = 1, queue_order = ? WHERE id = ?')
+          .run(queueOrder, cardId);
+      }
+    }
+
+    // Draft run (new; reusable-draft path above only reaches here when
+    // startPlanning is false and the run is already draft — create a new
+    // run only when no draft exists, else reuse it).
+    const existingDraft = listRunsForCard(app, cardId).find((r) => r.state === 'draft');
+    const run = existingDraft ?? createRun(app, { cardId, projectId, goal }, deps);
+
+    const settings = loadProviderSettings(app);
+    const summary = buildLaunchSettingsSummary({
+      settings,
+      gitDetected: projectRow?.git_detected === 1,
+      requestedRoute: input.requestedRoute,
+    });
+    const frozenRequest: Record<string, unknown> = {
+      goal,
+      projectId,
+      cardId,
+      runId: run.id,
+      mode: modeRecord.mode,
+      modeRevision: modeRecord.revision,
+      requestedRoute: input.requestedRoute ?? 'any',
+      settingsRevision: settings?.revision ?? null,
+      workerModel: summary.workerModel,
+      reviewerModel: summary.reviewerModel,
+    };
+
+    const placementOnly = !input.startPlanning || settings === null;
+    const receiptId = randomUUID();
+    const launchResult = app
+      .statement(
+        `INSERT INTO task_launches
+           (receipt_id, idempotency_key, project_id, card_id, run_id, goal, mode,
+            mode_revision, settings_summary_json, frozen_request_json, placement_only, created_at)
+         VALUES (?, '', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        receiptId,
+        projectId,
+        cardId,
+        run.id,
+        goal,
+        modeRecord.mode,
+        modeRecord.revision,
+        JSON.stringify(summary),
+        JSON.stringify(frozenRequest),
+        placementOnly ? 1 : 0,
+        now,
+      );
+    const taskLaunchId = Number(launchResult.lastInsertRowid);
+
+    let planningIntentId: number | null = null;
+    if (!placementOnly) {
+      const intentResult = app
+        .statement(
+          `INSERT INTO planning_intents (task_launch_id, run_id, mode, mode_revision, state, created_at)
+           VALUES (?, ?, ?, ?, 'pending', ?)`,
+        )
+        .run(taskLaunchId, run.id, modeRecord.mode, modeRecord.revision, now);
+      planningIntentId = Number(intentResult.lastInsertRowid);
+      appendEvent(
+        app,
+        {
+          type: 'planning.requested',
+          actor: deps.actor,
+          runId: run.id,
+          payload: { runId: run.id, cardId, projectId, planningIntentId, mode: modeRecord.mode },
+        },
+        { now: deps.now },
+      );
+    }
+
+    appendEvent(
+      app,
+      {
+        type: placementOnly ? 'launch.placement-saved' : 'launch.requested',
+        actor: deps.actor,
+        runId: run.id,
+        payload: {
+          receiptId,
+          taskLaunchId,
+          runId: run.id,
+          cardId,
+          projectId,
+          mode: modeRecord.mode,
+          placementOnly,
+          planningIntentId,
+          reason:
+            placementOnly && settings === null && input.startPlanning
+              ? 'provider-not-configured'
+              : undefined,
+        },
+      },
+      { now: deps.now },
+    );
+
+    return {
+      receiptId,
+      projectId,
+      cardId,
+      runId: run.id,
+      mode: modeRecord.mode,
+      modeRevision: modeRecord.revision,
+      placementOnly,
+      planningIntentId,
+      ...(placementOnly && settings === null && input.startPlanning
+        ? { reason: 'provider-not-configured' }
+        : {}),
+      settingsSummary: summary,
+      frozenRequest,
+      createdAt: now,
+    };
+  });
+}
+
+export interface PlanningIntentRecord {
+  id: number;
+  taskLaunchId: number;
+  runId: number;
+  mode: LaunchMode;
+  modeRevision: number;
+  state: string;
+  createdAt: string;
+  claimedAt: string | null;
+  dispatchedAt: string | null;
+}
+
+interface PlanningIntentRow {
+  id: number;
+  task_launch_id: number;
+  run_id: number;
+  mode: string;
+  mode_revision: number;
+  state: string;
+  created_at: string;
+  claimed_at: string | null;
+  dispatched_at: string | null;
+}
+
+export function listPlanningIntents(app: AppDatabase, runId?: number): PlanningIntentRecord[] {
+  const rows: PlanningIntentRow[] =
+    runId === undefined
+      ? app.statement<PlanningIntentRow>('SELECT * FROM planning_intents ORDER BY id').all()
+      : app
+          .statement<PlanningIntentRow>(
+            'SELECT * FROM planning_intents WHERE run_id = ? ORDER BY id',
+          )
+          .all(runId);
+  return rows.map((r: PlanningIntentRow) => ({
+    id: r.id,
+    taskLaunchId: r.task_launch_id,
+    runId: r.run_id,
+    mode: r.mode === 'yolo' ? 'yolo' : 'manual',
+    modeRevision: r.mode_revision,
+    state: r.state,
+    createdAt: r.created_at,
+    claimedAt: r.claimed_at,
+    dispatchedAt: r.dispatched_at,
+  }));
+}
+
+export function claimNextPlanningIntent(
+  app: AppDatabase,
+  deps: LaunchDeps,
+): PlanningIntentRecord | null {
+  const now = (deps.now?.() ?? new Date()).toISOString();
+  return withWriteTransaction(app, () => {
+    const row = app
+      .statement<PlanningIntentRow>(
+        "SELECT * FROM planning_intents WHERE state = 'pending' ORDER BY id LIMIT 1",
+      )
+      .get();
+    if (row === undefined) {
+      return null;
+    }
+    // Re-check mode at the ownership boundary: a YOLO intent created under
+    // an older mode revision holds if YOLO has since been disabled.
+    const projectId = app
+      .statement<{ project_id: number }>('SELECT project_id FROM runs WHERE id = ?')
+      .get(row.run_id)?.project_id;
+    if (projectId !== undefined && row.mode === 'yolo') {
+      const current = getLaunchMode(app, projectId);
+      if (current.mode !== 'yolo' || current.revision !== row.mode_revision) {
+        app.statement("UPDATE planning_intents SET state = 'held' WHERE id = ?").run(row.id);
+        appendEvent(
+          app,
+          {
+            type: 'planning.held',
+            actor: deps.actor,
+            runId: row.run_id,
+            payload: { planningIntentId: row.id, runId: row.run_id, reason: 'mode-changed' },
+          },
+          { now: deps.now },
+        );
+        return null;
+      }
+    }
+    app
+      .statement(
+        "UPDATE planning_intents SET state = 'claimed', claimed_at = ? WHERE id = ? AND state = 'pending'",
+      )
+      .run(now, row.id);
+    appendEvent(
+      app,
+      {
+        type: 'planning.claimed',
+        actor: deps.actor,
+        runId: row.run_id,
+        payload: { planningIntentId: row.id, runId: row.run_id },
+      },
+      { now: deps.now },
+    );
+    return {
+      id: row.id,
+      taskLaunchId: row.task_launch_id,
+      runId: row.run_id,
+      mode: 'yolo',
+      modeRevision: row.mode_revision,
+      state: 'claimed',
+      createdAt: row.created_at,
+      claimedAt: now,
+      dispatchedAt: null,
+    };
+  });
+}
+
+export function markPlanningIntentDispatched(
+  app: AppDatabase,
+  planningIntentId: number,
+  deps: LaunchDeps,
+): void {
+  const now = (deps.now?.() ?? new Date()).toISOString();
+  withWriteTransaction(app, () => {
+    const row = app
+      .statement<{ run_id: number }>('SELECT run_id FROM planning_intents WHERE id = ?')
+      .get(planningIntentId);
+    app
+      .statement(
+        "UPDATE planning_intents SET state = 'dispatched', dispatched_at = ? WHERE id = ? AND state = 'claimed'",
+      )
+      .run(now, planningIntentId);
+    if (row !== undefined) {
+      appendEvent(
+        app,
+        {
+          type: 'planning.dispatched',
+          actor: deps.actor,
+          runId: row.run_id,
+          payload: { planningIntentId, runId: row.run_id },
+        },
+        { now: deps.now },
+      );
+    }
+  });
+}
