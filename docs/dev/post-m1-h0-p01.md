@@ -42,6 +42,24 @@ start-mode). No unmerged-PR files were bundled.
 - Tests: `tests/unit/provider-api.test.ts`,
   `tests/unit/provider-settings-view.test.tsx` (fake fetch only).
 
+## CI closeout (p01-closeout-ci)
+
+- Run 51941545232 on `d153699`: Lint and Format failed on prettier in
+  `tests/unit/provider-settings-view.test.tsx` and
+  `tests/unit/shell-provider-nav.test.tsx`; UI capture repeatability failed
+  with 4× unexpected `GET /api/v1/provider/availability` (Board readiness
+  fetch added by P01, unmocked in `tests/ui/baseline.browser.ts`).
+  Baseline `develop` (`a2dee32`, runs 51937307741/51937307685) was green.
+- Fix: prettier reformat of the two test files; availability fixture
+  (`providers: {}`, `litellm: { available: false }`) in the UI harness.
+- Local verification: `format:check` PASS, `lint` PASS, targeted vitest
+  24/24 PASS, UI capture 4/4 PASS with `--update-snapshots=all` and
+  4/4 PASS on repeat compare with `--update-snapshots=none`
+  (`UI_COMPARE_SCREENSHOTS=1 UI_STRICT_AXE=1`).
+- macOS pending jobs on the dispatch head (Test, Capability probes, E2E)
+  and E2E windows were still running at dispatch; superseded by the
+  closeout push — re-check on the new head.
+
 ## Live checks not run
 
 - No live LiteLLM operator instance was available in this session;

@@ -251,8 +251,9 @@ describe('ProviderSettings', () => {
 
   it('non-409 save failure shows the error and keeps the draft', async () => {
     handler = async (url, init): Promise<Response> => {
-      if (init?.method === 'PUT')
-        {return json({ code: 'invalid', message: 'bad endpoint' }, false, 400);}
+      if (init?.method === 'PUT') {
+        return json({ code: 'invalid', message: 'bad endpoint' }, false, 400);
+      }
       return url.includes('availability')
         ? json(availability)
         : json({ settings, hasApiKey: true });
@@ -273,10 +274,11 @@ describe('ProviderSettings', () => {
   it('an earlier probe cannot overwrite a later probe', async () => {
     const resolvers: Array<(r: Response) => void> = [];
     handler = async (url): Promise<Response> => {
-      if (url.includes('probe'))
-        {return new Promise<Response>((res) => {
+      if (url.includes('probe')) {
+        return new Promise<Response>((res) => {
           resolvers.push(res);
-        });}
+        });
+      }
       return url.includes('availability')
         ? json(availability)
         : json({ settings, hasApiKey: true });
@@ -581,9 +583,11 @@ describe('ProviderSettings', () => {
     root = undefined;
     // non-Error save rejection -> fallback; probe with empty denialReason
     handler = async (url, init): Promise<Response> => {
-      if (init?.method === 'PUT') {throw 'save-boom';}
-      if (url.includes('probe'))
-        {return json({
+      if (init?.method === 'PUT') {
+        throw 'save-boom';
+      }
+      if (url.includes('probe')) {
+        return json({
           endpoint: settings.endpoint,
           probedAt: 't',
           extraAliasGates: [],
@@ -600,7 +604,8 @@ describe('ProviderSettings', () => {
               denialReason: '',
             },
           ],
-        });}
+        });
+      }
       return url.includes('availability')
         ? json(availability)
         : json({ settings, hasApiKey: true });

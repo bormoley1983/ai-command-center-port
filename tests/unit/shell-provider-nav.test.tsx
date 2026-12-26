@@ -27,11 +27,18 @@ describe('SignedInShell provider nav', () => {
   it('opens Provider setup from the header nav', async () => {
     vi.stubGlobal('fetch', (async (input: unknown): Promise<Response> => {
       const url = String(input);
-      if (url.includes('provider/settings')) {return json({ settings: null, hasApiKey: true });}
-      if (url.includes('provider/availability'))
-        {return json({ providers: {}, litellm: { available: false } });}
-      if (url.includes('/events')) {return json({ events: [], nextCursor: 0 });}
-      if (url.includes('/projects')) {return json({ projects: [] });}
+      if (url.includes('provider/settings')) {
+        return json({ settings: null, hasApiKey: true });
+      }
+      if (url.includes('provider/availability')) {
+        return json({ providers: {}, litellm: { available: false } });
+      }
+      if (url.includes('/events')) {
+        return json({ events: [], nextCursor: 0 });
+      }
+      if (url.includes('/projects')) {
+        return json({ projects: [] });
+      }
       return json({ name: 'app', version: '1.0.0', apiVersion: 'v1' });
     }) as unknown as typeof fetch);
     root = createRoot(container);
