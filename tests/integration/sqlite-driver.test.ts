@@ -458,6 +458,8 @@ describe('backup and restore', () => {
   /** Create a valid backup at `bakPath` holding one row in `table`. */
   function makeBackup(bakPath: string, table: string, value: string): void {
     const source = openDatabase({ path: join(dir, `${table}-source.db`) });
+    // A restorable backup must carry a validated migration registry.
+    runMigrations(source, allMigrations);
     source.db.exec(`CREATE TABLE ${table} (v TEXT)`);
     source.statement(`INSERT INTO ${table} (v) VALUES (?)`).run(value);
     backupDatabase(source, bakPath);
