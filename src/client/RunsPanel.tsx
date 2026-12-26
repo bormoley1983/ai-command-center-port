@@ -46,6 +46,7 @@ import {
   listRuns,
   planRun,
   resumeRun,
+  proceedRun,
   type CycleCapOptions,
   type CycleDecision,
   type PlanRevisionRecord,
@@ -267,6 +268,24 @@ export function RunsPanel(props: RunsPanelProps): JSX.Element {
         // run's failed-transition event) and surfaces through the
         // refetched detail — it is NOT held in component state (F3
         // review P3, gap 12), so reopening a failed run recovers it.
+        await loadDetail(run.id);
+      }),
+    );
+  };
+
+  const handleProceed = async (): Promise<void> => {
+    if (
+      detail === null ||
+      detail.nextAction?.kind !== 'release-approved-step' ||
+      detail.nextAction.releaseId === undefined ||
+      detail.nextAction.expectedRunVersion === undefined
+    )
+      {return;}
+    const run = detail.run;
+    const releaseId = detail.nextAction.releaseId;
+    const expectedRunVersion = detail.nextAction.expectedRunVersion;
+    await onSubmit('proceed', () =>
+      proceedRun(run.id, releaseId, expectedRunVersion).then(async () => {
         await loadDetail(run.id);
       }),
     );
@@ -790,6 +809,19 @@ export function RunsPanel(props: RunsPanelProps): JSX.Element {
                   data-testid="reject-terminate-plan"
                 >
                   {busy ? 'Working…' : 'Reject & terminate'}
+                </button>
+              </div>
+            )}
+
+            {detail?.nextAction?.kind === 'release-approved-step' && (
+              <div className="decision-controls">
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void handleProceed()}
+                  data-testid="proceed-approved-plan"
+                >
+                  Proceed — run approved plan
                 </button>
               </div>
             )}

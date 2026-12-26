@@ -96,6 +96,12 @@ import {
   type CycleDecision,
 } from '../review/cycle-decisions.js';
 import { cycleDecisionError, DispatchBridgeConflictError } from '../review/errors.js';
+import {
+  claimRelease,
+  getLatestRelease,
+  getNextAction,
+  proceedRelease,
+} from '../launch/release.js';
 import { buildProposalDiff } from '../workspace/fix-diff.js';
 import type { ProbeDeps } from '../provider/probe.js';
 import {
@@ -370,8 +376,90 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
       // a cap pause even while the confirmation fetch is pending or
       // failing (a cap pause exits only through a cycle decision).
       cycleCapPause: isCycleCapPause(db, id),
+      nextAction: getNextAction(db, id),
     };
   });
+
+  // P03: typed next-action read + explicit Proceed / automatic claim.
+  server.get<IdParams>('/api/v1/runs/:id/next-action', { preHandler: guard }, async (request) => {
+    const id = parseIdParam(request.params.id);
+    if (getRun(db, id) === undefined) {
+      throw runNotFoundError(id);
+    }
+    return { nextAction: getNextAction(db, id), release: getLatestRelease(db, id) };
+  });
+
+  server.post<{ Body: { releaseId: number; expectedRunVersion: number }; Params: { id: string } }>(
+    '/api/v1/runs/:id/proceed',
+    {
+      preHandler: guard,
+      schema: {
+        body: {
+          type: 'object' as const,
+          required: ['releaseId', 'expectedRunVersion'] as const,
+          additionalProperties: false,
+          properties: {
+            releaseId: { type: 'integer', minimum: 1 },
+            expectedRunVersion: { type: 'integer', minimum: 0 },
+          },
+        },
+      },
+    },
+    async (request, reply) => {
+      assertCsrf(request);
+      const id = parseIdParam(request.params.id);
+      if (getRun(db, id) === undefined) {
+        throw runNotFoundError(id);
+      }
+      try {
+        const out = proceedRelease(db, request.body.releaseId, request.body.expectedRunVersion, {
+          actor: actorFor(request),
+          now: opts.now,
+        });
+        return reply
+          .code(out.duplicate ? 200 : 201)
+          .send({ ok: true, data: out, duplicate: out.duplicate });
+      } catch (err) {
+        throw new RunError(409, err instanceof Error ? err.message : 'proceed failed');
+      }
+    },
+  );
+
+  server.post<{ Body: { releaseId: number }; Params: { id: string } }>(
+    '/api/v1/runs/:id/release-claim',
+    {
+      preHandler: guard,
+      schema: {
+        body: {
+          type: 'object' as const,
+          required: ['releaseId'] as const,
+          additionalProperties: false,
+          properties: { releaseId: { type: 'integer', minimum: 1 } },
+        },
+      },
+    },
+    async (request, reply) => {
+      assertCsrf(request);
+      const id = parseIdParam(request.params.id);
+      if (getRun(db, id) === undefined) {
+        throw runNotFoundError(id);
+      }
+      const out = claimRelease(db, request.body.releaseId, {
+        actor: actorFor(request),
+        now: opts.now,
+      });
+      if (out === null) {
+        return reply.code(409).send({
+          ok: false,
+          error: {
+            code: 'release-not-claimable',
+            message: 'release is not a pending YOLO release under the current mode revision',
+          },
+        });
+      }
+      return reply.code(201).send({ ok: true, data: out });
+    },
+  );
 
   // --- GET /api/v1/runs/:id/events: the per-run event stream --------------
   server.get<{ Querystring: { after?: number; limit?: number }; Params: { id: string } }>(

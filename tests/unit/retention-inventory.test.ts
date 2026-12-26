@@ -92,6 +92,7 @@ const EXPECTED_TABLES = [
   'integration_dispatch_issue',
   'integration_apply_holds',
   'integration_dispatch_lifecycle',
+  'execution_releases',
   'planning_intents',
   'task_launches',
 ];
@@ -117,7 +118,7 @@ function tableNames(): string[] {
 }
 
 describe('retention contract — pinned schema inventory (ADR 0010 §2)', () => {
-  it('creates exactly the 70 inventoried tables — no more, no less', () => {
+  it('creates exactly the 71 inventoried tables — no more, no less', () => {
     expect(tableNames()).toEqual([...EXPECTED_TABLES].sort());
   });
 
@@ -125,7 +126,7 @@ describe('retention contract — pinned schema inventory (ADR 0010 §2)', () => 
     const meta = app.statement("SELECT value FROM app_meta WHERE key = 'schema_version'").get() as {
       value: string;
     };
-    expect(meta.value).toBe('71');
+    expect(meta.value).toBe('72');
   });
 
   it('enforces foreign keys per connection (the reference-counted deletion boundary)', () => {

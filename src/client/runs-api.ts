@@ -165,6 +165,7 @@ export interface RunDetail {
    * only (no scope escalation). Omitted otherwise.
    */
   fixCycle?: FixCycleContext;
+  nextAction?: { kind: string; releaseId?: number; expectedRunVersion?: number; state?: string };
 }
 
 // --- F5-2 cycle-cap options + fix-cycle delivery ----------------------------
@@ -341,6 +342,18 @@ async function mutate<T>(url: string, key: string, body: unknown): Promise<T> {
 
 export function listRuns(cardId: number): Promise<{ runs: RunRecord[] }> {
   return request(`/api/v1/runs?cardId=${String(cardId)}`, { method: 'GET' });
+}
+
+export function proceedRun(
+  runId: number,
+  releaseId: number,
+  expectedRunVersion: number,
+): Promise<{ ok: boolean; data: { run: RunRecord; duplicate: boolean }; duplicate: boolean }> {
+  return mutate(
+    `/api/v1/runs/${String(runId)}/proceed`,
+    `proceed-${String(runId)}-${String(releaseId)}-${String(expectedRunVersion)}`,
+    { releaseId, expectedRunVersion },
+  );
 }
 
 export function getRun(runId: number): Promise<RunDetail> {
