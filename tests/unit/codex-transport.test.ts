@@ -1,5 +1,5 @@
 import { EventEmitter } from 'node:events';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ScriptedCodexTransport } from '../../src/server/provider/cli/codex-transport.js';
 
 describe('scripted Codex transport', () => {
@@ -176,28 +176,31 @@ describe('attempt-7 read-only launch config and frame-loss signalling', () => {
 });
 
 describe('attempt-7 process-tree close', () => {
-  it('awaits taskkill on Windows before signalling the parent', () => {
-    const child = new EventEmitter() as unknown as ChildProcessWithoutNullStreams;
-    const stdout = new EventEmitter();
-    (child as unknown as { stdout: unknown }).stdout = stdout;
-    (child as unknown as { stdin: unknown }).stdin = { write: (): void => undefined };
-    (child as unknown as { killed: boolean }).killed = false;
-    (child as unknown as { pid: number }).pid = 4242;
-    const kills: string[] = [];
-    (child as unknown as { kill: (s: string) => void }).kill = (s: string): void => {
-      kills.push(s);
-      (child as unknown as { killed: boolean }).killed = true;
-    };
-    const killer = new EventEmitter();
-    const spawnFn = vi.fn((cmd: string): unknown =>
-      cmd === 'taskkill' ? killer : child,
-    ) as unknown as never;
-    const transport = spawnStdioTransport('/fake/codex', spawnFn);
-    transport.close();
-    expect(kills).toEqual([]); // parent not signalled until taskkill exits
-    (killer as EventEmitter).emit('exit', 0);
-    expect(kills).toEqual(['SIGKILL']);
-  });
+  it.skipIf(process.platform !== 'win32')(
+    'awaits taskkill on Windows before signalling the parent',
+    () => {
+      const child = new EventEmitter() as unknown as ChildProcessWithoutNullStreams;
+      const stdout = new EventEmitter();
+      (child as unknown as { stdout: unknown }).stdout = stdout;
+      (child as unknown as { stdin: unknown }).stdin = { write: (): void => undefined };
+      (child as unknown as { killed: boolean }).killed = false;
+      (child as unknown as { pid: number }).pid = 4242;
+      const kills: string[] = [];
+      (child as unknown as { kill: (s: string) => void }).kill = (s: string): void => {
+        kills.push(s);
+        (child as unknown as { killed: boolean }).killed = true;
+      };
+      const killer = new EventEmitter();
+      const spawnFn = vi.fn((cmd: string): unknown =>
+        cmd === 'taskkill' ? killer : child,
+      ) as unknown as never;
+      const transport = spawnStdioTransport('/fake/codex', spawnFn);
+      transport.close();
+      expect(kills).toEqual([]); // parent not signalled until taskkill exits
+      (killer as EventEmitter).emit('exit', 0);
+      expect(kills).toEqual(['SIGKILL']);
+    },
+  );
 
   it('killProcessGroup falls back to the direct child when the group signal fails', async () => {
     const { killProcessGroup } = await import('../../src/server/provider/cli/codex-transport.js');
@@ -266,31 +269,37 @@ describe('attempt-7 taskkill timeout and error handler', () => {
     };
     return { child, kills };
   };
-  it('falls back to a direct kill if taskkill never exits', () => {
-    vi.useFakeTimers();
-    try {
-      const { child, kills } = fakeChild();
+  it.skipIf(process.platform !== 'win32')(
+    'falls back to a direct kill if taskkill never exits',
+    () => {
+      vi.useFakeTimers();
+      try {
+        const { child, kills } = fakeChild();
+        const killer = new EventEmitter();
+        const spawnFn = vi.fn((cmd: string): unknown =>
+          cmd === 'taskkill' ? killer : child,
+        ) as unknown as never;
+        spawnStdioTransport('/fake/codex', spawnFn).close();
+        expect(kills).toEqual([]);
+        vi.advanceTimersByTime(5_001);
+        expect(kills).toEqual(['SIGKILL']);
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
+  it.skipIf(process.platform !== 'win32')(
+    'consumes a taskkill error event without throwing',
+    () => {
+      const { child } = fakeChild();
       const killer = new EventEmitter();
       const spawnFn = vi.fn((cmd: string): unknown =>
         cmd === 'taskkill' ? killer : child,
       ) as unknown as never;
       spawnStdioTransport('/fake/codex', spawnFn).close();
-      expect(kills).toEqual([]);
-      vi.advanceTimersByTime(5_001);
-      expect(kills).toEqual(['SIGKILL']);
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-  it('consumes a taskkill error event without throwing', () => {
-    const { child } = fakeChild();
-    const killer = new EventEmitter();
-    const spawnFn = vi.fn((cmd: string): unknown =>
-      cmd === 'taskkill' ? killer : child,
-    ) as unknown as never;
-    spawnStdioTransport('/fake/codex', spawnFn).close();
-    expect(() => (killer as EventEmitter).emit('error', new Error('boom'))).not.toThrow();
-  });
+      expect(() => (killer as EventEmitter).emit('error', new Error('boom'))).not.toThrow();
+    },
+  );
 });
 
 describe('attempt-7 custom overrides and pid-less close', () => {
@@ -484,41 +493,57 @@ describe('attempt-9 terminateChild non-Windows paths', () => {
 });
 
 describe('attempt-9 terminateChild Windows killer completion', () => {
-  it('resolves once when the killer exits after the child was killed', async () => {
-    const { terminateChild } = await import('../../src/server/provider/cli/codex-transport.js');
-    const killer = new EventEmitter() as unknown as ChildProcessWithoutNullStreams;
-    const child = new EventEmitter() as unknown as ChildProcessWithoutNullStreams;
-    (child as unknown as { killed: boolean }).killed = false;
-    (child as unknown as { pid: number }).pid = 777;
-    (child as unknown as { kill: () => void }).kill = (): void => {
-      (child as unknown as { killed: boolean }).killed = true;
-    };
-    const pending = terminateChild(child, (() => killer) as unknown as never, true);
-    (killer as unknown as EventEmitter).emit('exit', 0);
-    (killer as unknown as EventEmitter).emit('exit', 0);
-    await expect(pending).resolves.toBe(true);
-    expect((child as unknown as { killed: boolean }).killed).toBe(true);
-  });
-  it('awaits killer exit before resolving on Windows', async () => {
-    const { terminateChild } = await import('../../src/server/provider/cli/codex-transport.js');
-    const killer = new EventEmitter() as unknown as ChildProcessWithoutNullStreams;
-    const child = new EventEmitter() as unknown as ChildProcessWithoutNullStreams;
-    (child as unknown as { killed: boolean }).killed = false;
-    (child as unknown as { pid: number }).pid = 778;
-    (child as unknown as { kill: () => void }).kill = (): void => {
-      (child as unknown as { killed: boolean }).killed = true;
-    };
-    const pending = terminateChild(child, (() => killer) as unknown as never, true);
-    let resolved = false;
-    void pending.then(() => {
-      resolved = true;
+  // The Windows killer path is exercised through spawnFn mocks; the
+  // only real OS interaction left is process.kill(pid, 0) liveness
+  // probing, so mock it for the whole lifecycle (ESRCH = dead).
+  let killSpy: ReturnType<typeof vi.spyOn>;
+  beforeEach(() => {
+    killSpy = vi.spyOn(process, 'kill').mockImplementation((): true => {
+      const err = new Error('no such process') as NodeJS.ErrnoException;
+      err.code = 'ESRCH';
+      throw err;
     });
-    await new Promise((r) => setTimeout(r, 10));
-    expect(resolved).toBe(false);
-    (killer as unknown as EventEmitter).emit('exit', 0);
-    await pending;
-    expect(resolved).toBe(true);
   });
+  afterEach(() => {
+    killSpy.mockRestore();
+  });
+  {
+    it('resolves once when the killer exits after the child was killed', async () => {
+      const { terminateChild } = await import('../../src/server/provider/cli/codex-transport.js');
+      const killer = new EventEmitter() as unknown as ChildProcessWithoutNullStreams;
+      const child = new EventEmitter() as unknown as ChildProcessWithoutNullStreams;
+      (child as unknown as { killed: boolean }).killed = false;
+      (child as unknown as { pid: number }).pid = 777;
+      (child as unknown as { kill: () => void }).kill = (): void => {
+        (child as unknown as { killed: boolean }).killed = true;
+      };
+      const pending = terminateChild(child, (() => killer) as unknown as never, true);
+      (killer as unknown as EventEmitter).emit('exit', 0);
+      (killer as unknown as EventEmitter).emit('exit', 0);
+      await expect(pending).resolves.toBe(true);
+      expect((child as unknown as { killed: boolean }).killed).toBe(true);
+    });
+    it('awaits killer exit before resolving on Windows', async () => {
+      const { terminateChild } = await import('../../src/server/provider/cli/codex-transport.js');
+      const killer = new EventEmitter() as unknown as ChildProcessWithoutNullStreams;
+      const child = new EventEmitter() as unknown as ChildProcessWithoutNullStreams;
+      (child as unknown as { killed: boolean }).killed = false;
+      (child as unknown as { pid: number }).pid = 778;
+      (child as unknown as { kill: () => void }).kill = (): void => {
+        (child as unknown as { killed: boolean }).killed = true;
+      };
+      const pending = terminateChild(child, (() => killer) as unknown as never, true);
+      let resolved = false;
+      void pending.then(() => {
+        resolved = true;
+      });
+      await new Promise((r) => setTimeout(r, 10));
+      expect(resolved).toBe(false);
+      (killer as unknown as EventEmitter).emit('exit', 0);
+      await pending;
+      expect(resolved).toBe(true);
+    });
+  }
 });
 
 describe('attempt-9 real transport surface', () => {

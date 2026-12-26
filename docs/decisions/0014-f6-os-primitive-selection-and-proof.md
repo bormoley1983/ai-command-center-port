@@ -139,6 +139,109 @@ F6-2 therefore ships the fully journaled apply/rollback engine, tested
 through its backend seam with real OS primitives in sandbox fixtures and
 injected faults, while the production path refuses and mutates nothing.
 
+### Proof progress (m1-5-adr0014-identity-proof, Windows 11 / Node 26.15.1)
+
+- **Handle identity proven on Windows:** `src/server/workspace/identity-probe.ts`
+  (`WindowsHandleIdentity`, koffi → `CreateFileW` +
+  `GetFileInformationByHandle`) verifies through the open handle that
+  (volumeSerial, fileIndex, links) == lstat (dev, ino, nlink); refuses
+  reparse points via `FILE_FLAG_OPEN_REPARSE_POINT` +
+  `FILE_ATTRIBUTE_REPARSE_POINT`; rename-over is refused (EPERM) while a
+  handle is open, and a fresh handle after close reports the new identity.
+  Fixture: `tests/integration/f6-adr0014-identity-probe.test.ts` (5 tests).
+- **Race window demonstrated, not fixed:** a `beforeMutation` hook that
+  swaps the target lets `SafeApplyBackend`'s pathname rename-over silently
+  replace the swapped file (fixture test), while a `beforeMutation`
+  failure leaves the pre-image intact. This proves obligation (1) is NOT
+  met by rename-over/unlink alone.
+- **POSIX still unavailable:** Node `node:fs` exposes no `openat` and no
+  `O_NOFOLLOW` constant on this runtime; `probeIdentityBoundPrimitive`
+  reports `available: false` there.
+
+### Proof progress (attempt-2, Windows 11 + WSL Ubuntu / Node 26.15.1)
+
+- **Windows backend proven** (`src/server/workspace/windows-apply-backend.ts`,
+  koffi → kernel32/ntdll): identity via `GetFileInformationByHandle` on an
+  open handle for every check; deletion fully handle-bound via
+  `NtSetInformationFile` (FileDispositionInformationEx); replacement stages
+  via `CreateFileW(CREATE_NEW)` + `WriteFile` through the handle, verifies
+  staged identity/digest through the handle and the target identity through
+  a handle immediately before `MoveFileExW` (the one pathname syscall,
+  disclosed); digest re-verified through a fresh handle after rename.
+- **POSIX backend proven** (`src/server/workspace/posix-apply-backend.ts`,
+  koffi → libc.so.6): `openat(dirfd, O_NOFOLLOW)` traversal + `fstat` on
+  the fd for identity; `renameat2` (fallback `renameat`) for replacement;
+  `unlinkat` for deletion; staged files `openat(O_CREAT|O_EXCL)`. Fixture
+  includes `O_NOFOLLOW` refusal of a symlinked ancestor and target.
+- **Workspace-scoped probe:** `probePlatformApplyBackend()` in
+  `identity-probe.ts` verifies the platform primitive against the target
+  workspace directory (obligation (3)) on both platforms.
+- **Evidence:** `tests/integration/f6-adr0014-platform-backends.test.ts`
+  — 8/8 PASS on Windows and 8/8 PASS on Linux (WSL Ubuntu, Node 26.15.1),
+  covering create/edit/delete/move, exact post-image bytes and mode,
+  digest-change refusal, no-unlink-window under injected
+  `beforeMutation`/`afterMutation` failure, and `getApplyBackend()`
+  remaining `null`.
+- **Still open:** macOS has no test possibility in this environment
+  (documented as unavailable, not proven); enablement needs independent
+  review of this attempt plus an operator decision on the macOS gap.
+  `getApplyBackend()` therefore remains `null` (fail-closed) until then.
+
+### Proof progress (attempt-3 remediation of review aa537811, Windows 11 + WSL Ubuntu / Node 26.15.1)
+
+Review `aa537811-02b0-44eb-ae79-520c4b20cb62` (REVIEW_FAILED) required
+identity to be bound at the mutation syscall, not just verified before it,
+and exact metadata evidence. Remediation:
+
+- **POSIX — identity bound at the exchange, with a disclosed residual
+  window.** `posix-apply-backend.ts` uses `renameat2(RENAME_EXCHANGE)`
+  for edit (staged file ↔ target) and delete (target ↔ unique trash
+  file), then re-verifies the swapped inode through a fresh
+  `O_NOFOLLOW` fd and restores the exchange on mismatch — a target
+  substituted *before* the exchange is never destroyed. `RENAME_EXCHANGE`
+  itself is not identity-conditional (it swaps whatever inode currently
+  occupies the name), and the post-exchange `unlinkat` of the trash
+  name is by name, so a replacement between post-exchange verification
+  and `unlinkat` could still cause an unintended inode to be removed.
+  No POSIX primitive binds identity to unlink-by-name; this residual
+  window is disclosed, the fixtures inject swaps at `beforeMutation`
+  only, and POSIX obligation (1) is therefore **not yet fully proven**
+  pending either a stronger primitive or an explicit scoping decision.
+  Creates and moves to an absent destination use `RENAME_NOREPLACE` from
+  an `O_EXCL` staged file. Mode is set with `fchmod` on the staged fd
+  (umask-independent) and asserted on the post-image. Swap fixtures
+  (inode replacement in `beforeMutation` for edit and delete; in-place
+  tamper for move) demonstrate detection and restoration on Linux.
+- **Windows — partially bound, honestly narrowed.** Deletion remains
+  fully handle-bound (`NtSetInformationFile` FileDispositionInformationEx
+  on a handle verified through `GetFileInformationByHandle`, held open
+  across the hook with post-hook re-verification). Replacement and move
+  verify identity through handles immediately before and after the
+  boundary hooks, then use `MoveFileExW` by pathname: rename-over is
+  blocked while any handle is open (probed), and `Nt`
+  `FileRenameInformation` (class 37) could not be made to succeed through
+  koffi in this environment despite a correctly encoded struct
+  (kernel returns `STATUS_OBJECT_NAME_INVALID`; documented limitation).
+  Identity is therefore NOT bound to the Windows replacement/move
+  syscall; a residual check-to-use window remains and is disclosed here.
+  Mode is represented by the readonly file attribute (set via
+  `SetFileAttributesW`, cleared after verification to allow replacement).
+- **Evidence:** `tests/integration/f6-adr0014-platform-backends.test.ts`
+  + `f6-adr0014-identity-probe.test.ts` — 18/18 PASS on Windows and
+  18/18 PASS on Linux (WSL Ubuntu, Node 26.15.1), including
+  beforeMutation swap fixtures and exact-mode assertions (POSIX under
+  restrictive umask 0o077; Windows readonly attribute).
+- **Enablement decision: still fail-closed.** Obligation (1) is met
+  only for Windows deletion; POSIX carries the residual verify-to-unlink
+  window above, Windows replacement/move are pathname-bound, and macOS
+  remains unproven. Attempt-4 (commit 982f5e5) closed the orphan-staging
+  finding (pre-rename failures now clean up staged artifacts, fixture
+  verified on both platforms, 19/19) and re-probed Windows rename-over
+  via `SetFileInformationByHandle` (class 37) — still unsuccessful.
+  Review `d3b80e9b-7a92-4488-b20d-0963f12bd754` (REVIEW_FAILED) keeps
+  the two High findings open. `getApplyBackend()` stays `null` until
+  all advertised platforms are proven and independently reviewed.
+
 ## 4. Consequences
 
 - Positive: one source of truth for primitive selection; the proof

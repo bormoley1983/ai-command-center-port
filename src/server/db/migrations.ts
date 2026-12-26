@@ -25,6 +25,21 @@ export interface Migration {
   name: string;
   /** SQL statements applied atomically in one transaction. */
   sql: readonly string[];
+  /**
+   * Optional procedural step run inside the same write transaction,
+   * after `sql`. For forward upgrades that must inspect the live
+   * schema (e.g. adding a column only when absent) — the checksum
+   * covers `sql` only and is unchanged by `up`.
+   */
+  up?: (app: AppDatabase) => void;
+  /**
+   * SQL of known predecessor revisions of this migration whose
+   * checksums are accepted as a verified superset evolution: a
+   * database recorded with one of these checksums is re-recorded
+   * at the current checksum and skipped, not treated as drift.
+   * Unrelated checksum drift still throws.
+   */
+  predecessorSql?: readonly (readonly string[])[];
 }
 
 export interface MigrationRecord {
@@ -134,6 +149,13 @@ export function appliedMigrations(app: AppDatabase): MigrationRecord[] {
  * migration identity and the underlying SQLite error attached as `cause`;
  * nothing is recorded, so the next run retries and surfaces the error again.
  */
+/** Checksums of the migration's declared predecessor SQL revisions. */
+function knownPredecessorChecksums(migration: Migration): string[] {
+  return (migration.predecessorSql ?? []).map((sql) =>
+    createHash('sha256').update(sql.join('\n;\n')).digest('hex'),
+  );
+}
+
 export function applyMigration(
   app: AppDatabase,
   migration: Migration,
@@ -146,7 +168,12 @@ export function applyMigration(
       .get(migration.version);
     if (row !== undefined) {
       app.db.exec('ROLLBACK');
-      if (row.checksum !== checksum) {
+      // A known predecessor checksum is accepted as a superset
+      // evolution, but the recorded history is preserved as-is.
+      if (
+        row.checksum !== checksum &&
+        !knownPredecessorChecksums(migration).includes(row.checksum)
+      ) {
         throw checksumMismatchError(migration, row.checksum, checksum);
       }
       return 'skipped';
@@ -155,6 +182,7 @@ export function applyMigration(
     for (const sql of migration.sql) {
       app.db.exec(sql);
     }
+    migration.up?.(app);
     app
       .statement('INSERT INTO schema_migrations (version, name, checksum) VALUES (?, ?, ?)')
       .run(migration.version, migration.name, checksum);
@@ -207,7 +235,14 @@ export function runMigrations(app: AppDatabase, migrations: readonly Migration[]
     const checksum = migrationChecksum(migration);
 
     if (existing) {
-      if (existing.checksum !== checksum) {
+      // A known predecessor checksum is accepted as a superset
+      // evolution; the recorded checksum is left untouched —
+      // migration history is immutable and later schema changes
+      // land in new recorded versions.
+      if (
+        existing.checksum !== checksum &&
+        !knownPredecessorChecksums(migration).includes(existing.checksum)
+      ) {
         throw checksumMismatchError(migration, existing.checksum, checksum);
       }
       result.skipped += 1;

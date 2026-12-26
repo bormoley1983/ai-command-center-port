@@ -141,6 +141,12 @@ export interface ApplyBackend {
  * obligation), so this stays null and the engine fails closed.
  */
 export function getApplyBackend(): ApplyBackend | null {
+  // ADR 0014 §3: SafeApplyBackend is a pathname-based demonstration
+  // primitive only (check-then-act rename/unlink, not bound to the
+  // checked identity). Until the identity-bound primitive proof
+  // obligation (1)-(3) is met on this Node runtime, production
+  // apply must fail closed — injected backends (tests / future
+  // proven primitives) remain available via ApplyOperationDeps.
   return null;
 }
 

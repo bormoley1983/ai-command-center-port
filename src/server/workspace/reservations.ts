@@ -181,6 +181,24 @@ export function acquireReservation(
       throw invalidReservationError(`project ${String(input.projectId)} not found`);
     }
 
+    // M1-4: a team execution attempt holds the project exclusively.
+    // An independent M0 run must not enter while a team owns it.
+    const teamHoldTable = app
+      .statement<{ name: string }>(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'team_project_holds'",
+      )
+      .get();
+    if (teamHoldTable !== undefined) {
+      const teamHold = app
+        .statement<{ team_id: number }>(
+          "SELECT team_id FROM team_project_holds WHERE project_id = ? AND state = 'held' LIMIT 1",
+        )
+        .get(input.projectId);
+      if (teamHold !== undefined) {
+        throw reservationConflictError(input.runId, teamHold.team_id);
+      }
+    }
+
     const existing = app
       .statement<ReservationRow>(
         `SELECT ${RESERVATION_COLUMNS} FROM reservations

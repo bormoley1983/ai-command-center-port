@@ -39,6 +39,31 @@ import { workerHandoffRemediationMigration } from './migrations-worker-handoff-r
 import { providerRetryConfigMigration } from './migrations-retry-config.js';
 import { f6ApplyIdentityMigration } from './migrations-f6-apply-identity.js';
 import { f6ResolutionsMigration } from './migrations-f6-resolutions.js';
+import { integrationMigration } from './migrations-integration.js';
+import { integrationMigration53 } from './migrations-integration-53.js';
+import { integrationMigration54 } from './migrations-integration-54.js';
+import { integrationMigration55 } from './migrations-integration-55.js';
+import { integrationMigration56 } from './migrations-integration-56.js';
+import { integrationMigration57 } from './migrations-integration-57.js';
+import { integrationMigration58 } from './migrations-integration-58.js';
+import { integrationMigration59 } from './migrations-integration-59.js';
+import { integrationMigration60 } from './migrations-integration-60.js';
+import { integrationMigration61 } from './migrations-integration-61.js';
+import { integrationMigration62 } from './migrations-integration-62.js';
+import { integrationMigration63 } from './migrations-integration-63.js';
+import { integrationMigration64 } from './migrations-integration-64.js';
+import { integrationMigration65 } from './migrations-integration-65.js';
+import { integrationMigration66 } from './migrations-integration-66.js';
+import { integrationMigration67 } from './migrations-integration-67.js';
+import { integrationMigration68 } from './migrations-integration-68.js';
+import { integrationMigration69 } from './migrations-integration-69.js';
+import {
+  teamExecutionMigration,
+  teamExecutionRepairMigration,
+  teamExecutionUpgrade2Migration,
+  teamExecutionUpgrade3Migration,
+  teamExecutionUpgradeMigration,
+} from './migrations-team-execution.js';
 import { f6ApplyMigration } from './migrations-f6-apply.js';
 import { f6IntentMigration } from './migrations-f6-intent.js';
 import { reviewDispatchRecoveryMigration } from './migrations-review-dispatch-recovery.js';
@@ -101,4 +126,27 @@ export const allMigrations: readonly Migration[] = [
   f6ApplyMigration,
   f6ApplyIdentityMigration,
   f6ResolutionsMigration,
+  teamExecutionMigration,
+  teamExecutionRepairMigration,
+  teamExecutionUpgradeMigration,
+  teamExecutionUpgrade2Migration,
+  teamExecutionUpgrade3Migration,
+  integrationMigration,
+  integrationMigration53,
+  integrationMigration54,
+  integrationMigration55,
+  integrationMigration56,
+  integrationMigration57,
+  integrationMigration58,
+  integrationMigration59,
+  integrationMigration60,
+  integrationMigration61,
+  integrationMigration62,
+  integrationMigration63,
+  integrationMigration64,
+  integrationMigration65,
+  integrationMigration66,
+  integrationMigration67,
+  integrationMigration68,
+  integrationMigration69,
 ];

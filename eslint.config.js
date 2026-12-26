@@ -7,6 +7,7 @@ export default [
   js.configs.recommended,
   {
     files: ['**/*.ts', '**/*.tsx'],
+    ignores: ['scripts/**'],
     languageOptions: {
       parser: typescriptParser,
       parserOptions: {
@@ -39,6 +40,37 @@ export default [
     },
   },
   {
+    // scripts/ are not part of any tsconfig (they run via tsx); lint them
+    // without type-aware parsing instead of failing on parserOptions.project.
+    files: ['scripts/**/*.ts'],
+    languageOptions: {
+      parser: typescriptParser,
+      parserOptions: {
+        ecmaVersion: 'latest',
+        sourceType: 'module',
+      },
+      globals: {
+        ...globals.node,
+        ...globals.browser,
+      },
+    },
+    plugins: {
+      '@typescript-eslint': typescriptEslint,
+    },
+    rules: {
+      ...typescriptEslint.configs.recommended.rules,
+      'no-undef': 'off',
+      '@typescript-eslint/no-unused-vars': ['error', { argsIgnorePattern: '^_' }],
+      '@typescript-eslint/explicit-function-return-type': 'warn',
+      '@typescript-eslint/no-explicit-any': 'warn',
+      // prefer-nullish-coalescing and prefer-optional-chain require
+      // type information; scripts are linted without a tsconfig project.
+      'no-console': ['warn', { allow: ['warn', 'error'] }],
+      eqeqeq: ['error', 'always'],
+      curly: ['error', 'all'],
+    },
+  },
+  {
     files: ['**/*.mjs'],
     languageOptions: {
       ecmaVersion: 'latest',
@@ -56,6 +88,15 @@ export default [
     files: ['**/*.test.ts', '**/*.spec.ts'],
     rules: {
       '@typescript-eslint/no-explicit-any': 'off',
+      'no-console': 'off',
+    },
+  },
+  {
+    // Tests and CLI scripts use untyped helper functions by convention;
+    // production src/ remains subject to explicit-function-return-type.
+    files: ['**/*.test.ts', '**/*.spec.ts', 'scripts/**/*.ts'],
+    rules: {
+      '@typescript-eslint/explicit-function-return-type': 'off',
       'no-console': 'off',
     },
   },

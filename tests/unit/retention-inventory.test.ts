@@ -61,6 +61,37 @@ const EXPECTED_TABLES = [
   'verification_resources',
   'worker_handoffs',
   'worker_handoff_usage',
+  'team_attempts',
+  'team_children',
+  'team_path_claims',
+  'team_project_holds',
+  'integration_candidates',
+  'integration_processed',
+  'integration_checkpoints',
+  'integration_conflicts',
+  'integration_resolutions',
+  'integration_aggregates',
+  'integration_checks',
+  'integration_reviews',
+  'integration_apply_journal',
+  'integration_apply_operations',
+  'integration_overrides',
+  'integration_session_heads',
+  'integration_intents',
+  'integration_team_context',
+  'integration_plan_approvals',
+  'integration_evidence_intents',
+  'integration_evidence_epoch',
+  'integration_evidence_intent_epoch',
+  'integration_verification_epochs',
+  'integration_review_epochs',
+  'integration_recovery_state',
+  'integration_ownership_leases',
+  'integration_evidence_receipts',
+  'integration_dispatch_receipts',
+  'integration_dispatch_issue',
+  'integration_apply_holds',
+  'integration_dispatch_lifecycle',
 ];
 
 let app: AppDatabase;
@@ -84,15 +115,15 @@ function tableNames(): string[] {
 }
 
 describe('retention contract — pinned schema inventory (ADR 0010 §2)', () => {
-  it('creates exactly the 37 inventoried tables — no more, no less', () => {
+  it('creates exactly the 68 inventoried tables — no more, no less', () => {
     expect(tableNames()).toEqual([...EXPECTED_TABLES].sort());
   });
 
-  it('tracks the schema marker at version 37 (the verified head)', () => {
+  it('tracks the schema marker at version 38 (the verified head)', () => {
     const meta = app.statement("SELECT value FROM app_meta WHERE key = 'schema_version'").get() as {
       value: string;
     };
-    expect(meta.value).toBe('37');
+    expect(meta.value).toBe('69');
   });
 
   it('enforces foreign keys per connection (the reference-counted deletion boundary)', () => {
