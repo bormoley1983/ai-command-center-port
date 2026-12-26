@@ -58,27 +58,47 @@ async function terminateAllChildren() {
   return ownedChildren.size === 0;
 }
 
-// Guaranteed cleanup on any unexpected rejection (e.g. a rawGet that
-// throws or a malformed 403 body that breaks JSON.parse): terminate
-// every spawned server and remove temp dirs before exiting non-zero.
-async function failWithCleanup(reason) {
+// Single guarded shutdown path for every exit: terminate all
+// children first, then remove temp dirs only if every child was
+// confirmed terminated (a live child's database must not be deleted
+// from under it). Cleanup errors are reported, never thrown, so the
+// primary diagnostic is preserved.
+async function shutdownAndExit(code, message) {
   const allTerminated = await terminateAllChildren();
-  cleanupSmokeDirs();
-  console.error(`smoke:dist FAILED (unexpected error): ${String(reason)}`);
+  if (allTerminated) {
+    cleanupSmokeDirs();
+  } else {
+    console.error('smoke:dist: retaining temp dirs (a spawned child did not terminate within 10s)');
+  }
+  if (message) console.error(message);
   if (!allTerminated) {
     console.error('smoke:dist FAILED: a spawned child did not terminate within 10s');
   }
-  process.exit(1);
+  process.exit(code);
 }
-process.on('unhandledRejection', (reason) => void failWithCleanup(reason));
-process.on('uncaughtException', (reason) => void failWithCleanup(reason));
+// Guaranteed cleanup on any unexpected rejection (e.g. a rawGet that
+// throws or a malformed 403 body that breaks JSON.parse).
+process.on(
+  'unhandledRejection',
+  (reason) => void shutdownAndExit(1, `smoke:dist FAILED (unexpected error): ${String(reason)}`),
+);
+process.on(
+  'uncaughtException',
+  (reason) => void shutdownAndExit(1, `smoke:dist FAILED (unexpected error): ${String(reason)}`),
+);
 function freshSmokeDb() {
   const dir = mkdtempSync(join(tmpdir(), 'smoke-dist-'));
   ownedSmokeDirs.push(dir);
   return join(dir, 'smoke.sqlite');
 }
 function cleanupSmokeDirs() {
-  for (const dir of ownedSmokeDirs) rmSync(dir, { recursive: true, force: true });
+  for (const dir of ownedSmokeDirs) {
+    try {
+      rmSync(dir, { recursive: true, force: true });
+    } catch (err) {
+      console.error(`smoke:dist: could not remove temp dir ${dir}: ${String(err)}`);
+    }
+  }
   ownedSmokeDirs.length = 0;
 }
 import { request } from 'node:http';
@@ -92,13 +112,10 @@ const LOOPBACK_HOST_HEADER = `${HOST}:${PORT}`;
 let serverStderr = '';
 
 async function fail(message) {
-  await terminateAllChildren();
-  cleanupSmokeDirs();
-  console.error(`smoke:dist FAILED: ${message}`);
   if (serverStderr) {
     console.error(`--- server stderr ---\n${serverStderr}`);
   }
-  process.exit(1);
+  await shutdownAndExit(1, `smoke:dist FAILED: ${message}`);
 }
 
 function rawGet(pathname, hostHeader, host = HOST, port = PORT) {
@@ -407,11 +424,6 @@ for (const mode of ['development', 'test', 'production']) {
   }
 }
 
-if (!(await terminateAllChildren())) {
-  cleanupSmokeDirs();
-  console.error('smoke:dist FAILED: a spawned child did not terminate within 10s');
-  process.exit(1);
-}
-cleanupSmokeDirs();
 console.log('smoke:dist OK');
+await shutdownAndExit(0);
 process.exit(0);
