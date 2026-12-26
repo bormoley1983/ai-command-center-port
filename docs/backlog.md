@@ -62,6 +62,18 @@ See the [second deliverable pack](second-deliverable-pack/README.md) for M1 scop
 - [ ] **A4 Team orchestration:** parallel/delegated agents with coordinator autonomy within limits; per-agent Git worktrees or staged copies, locks and shared progress.
 - [ ] **A5 Review and merge:** agent conflict resolution with user review, configurable cycles, and user final acceptance.
 
+## Proposed work after M1-6
+
+See the [post-M1 design](post-m1-design/README.md) and [ordered PR queue](post-m1-design/delivery.md). Check a row when the linked user tests pass on the integrated revision. The release requirements below still apply.
+
+- [ ] **H0-H4** Reconcile the actual candidate and the M0, M1a and M1b decisions, including each disabled mode and unresolved independent finding.
+- [ ] **P02/P03 modes** Add the [Manual/YOLO switch](post-m1-design/start-mode.md) with Start and Proceed on eligible cards and a deliberate queue-entry trigger in YOLO. Run the ten mode cases before enabling automatic starts.
+- [ ] **P01-P04** Deliver browser setup and probe, one launch per intent, service-owned execution and ordinary review through analysis acceptance. Test with both CLIs disabled.
+- [ ] **P05-P06** Prove production workspace operations on each supported target, then close the reviewed-write, conflict and restart journeys. Keep production writes disabled pending proof.
+- [ ] **P07-P09** Deliver cross-project attention, task history, drafts, pending questions and coordinator recovery. Reconcile M1-3 state with the proposed board.
+- [ ] **D3-D7** Schedule remaining document, agent, team, history, settings and input gaps by dependency. Apply M2 and M3 gates to each affected screen.
+- [ ] **D8** Record decisions for W09, W23 and W27-W29 separately. Keep authenticated HTTPS LAN and offline verification in the release matrix.
+
 ## M2 — Safety and routing
 
 - [ ] **S1 Access policies:** inventory upstream access and approvals; implement project defaults and task overrides with effective protections displayed.
