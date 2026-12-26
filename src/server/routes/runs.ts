@@ -52,7 +52,7 @@ import {
   type DecisionKind,
 } from '../runs/store.js';
 import { answerRunQuestion, applyDecision, askRunQuestion, planRun } from '../runs/planner.js';
-import { invalidRunInputError, runNotFoundError } from '../runs/errors.js';
+import { RunError, invalidRunInputError, runNotFoundError } from '../runs/errors.js';
 import { loadProviderSettings, evaluateLocalOnlyRoute } from '../provider/settings.js';
 import { localOnlyDenialError, providerNotConfiguredError } from '../provider/errors.js';
 import type { RoleCallDeps } from '../provider/client.js';
@@ -495,6 +495,43 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
         if (!evaluation.allowed) {
           throw localOnlyDenialError(evaluation.alias, evaluation.classification);
         }
+      }
+      const owned = db
+        .statement<{ state: string; sent_at: string | null }>(
+          'SELECT state, sent_at FROM planning_intents WHERE run_id = ? ORDER BY id DESC LIMIT 1',
+        )
+        .get(runId);
+      // A dispatched intent stays the durable record of a sent launch.
+      // It blocks ordinary planning while the run is not back in
+      // `planning`; `planning` alone is not proof of rejection (an
+      // in-flight send after a crash also lands there). Replan is
+      // allowed only with an authoritative durable rejected-plan
+      // decision for this run; planRun then enforces
+      // expectedStateVersion and the caller's routing policy.
+      const hasRejectedPlan =
+        owned?.state === 'dispatched' &&
+        existing.state === 'planning' &&
+        db
+          .statement<{ id: string }>(
+            "SELECT id FROM run_decisions WHERE run_id = ? AND kind = 'plan' AND decision = 'reject' LIMIT 1",
+          )
+          .get(runId) !== undefined;
+      if (
+        owned !== undefined &&
+        !hasRejectedPlan &&
+        (owned.state === 'pending' || owned.state === 'claimed' || owned.state === 'dispatched')
+      ) {
+        throw new RunError(
+          409,
+          `Run ${String(runId)} is owned by a planning intent (${owned.state}); use the launch Continue path, not the ordinary plan route.`,
+        );
+      }
+      if (owned?.state === 'failed') {
+        // Frozen routing: a failed launch-owned run needs a new launch attempt, not a direct plan with caller-supplied localOnly.
+        throw new RunError(
+          409,
+          `Run ${String(runId)} launch planning failed; start a new launch attempt instead.`,
+        );
       }
       const outcome = await runIdempotentAsync(
         db,

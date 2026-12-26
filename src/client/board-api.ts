@@ -53,6 +53,9 @@ export interface CardRecord {
   details: string;
   status: CardStatus;
   revision: number;
+  inQueue: boolean;
+  queueOrder: number | null;
+  draftGoal: string | null;
   createdAt: string;
   updatedAt: string;
 }

@@ -59,6 +59,7 @@ import {
 } from './board-api.js';
 import { useEventPolling, type PollingStatus } from './board-polling.js';
 import { RunsPanel } from './RunsPanel.js';
+import { LaunchModePanel } from './LaunchModePanel.js';
 import { getRun } from './runs-api.js';
 import { RetentionPanel } from './RetentionPanel.js';
 import { RecoveryPanel } from './RecoveryPanel.js';
@@ -672,6 +673,22 @@ export function Board(): JSX.Element {
                       .join(' · ')}
                   </p>
                 </section>
+
+                <LaunchModePanel
+                  projectId={detail.project.id}
+                  cards={
+                    cards.length > 0 && detail.project.id === selectedProjectId
+                      ? cards.map((card) => ({
+                          id: card.id,
+                          title: card.title,
+                          revision: card.revision,
+                          inQueue: card.inQueue,
+                          queueOrder: card.queueOrder,
+                          draftGoal: card.draftGoal,
+                        }))
+                      : []
+                  }
+                />
 
                 <section aria-label="Default area" data-testid="default-area">
                   <h3>Default area</h3>

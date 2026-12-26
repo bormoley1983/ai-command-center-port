@@ -56,6 +56,9 @@ export interface CardRecord {
   details: string;
   status: CardStatus;
   revision: number;
+  inQueue: boolean;
+  queueOrder: number | null;
+  draftGoal: string | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -68,13 +71,19 @@ interface CardRow {
   details: string;
   status: string;
   revision: number;
+  inQueue: number;
+  queueOrder: number | null;
+  draftGoal: string | null;
   createdAt: string;
   updatedAt: string;
 }
 
 const CARD_SELECT = `
   SELECT id, project_id AS projectId, area, title, details, status,
-         revision, created_at AS createdAt, updated_at AS updatedAt
+         revision, in_queue AS inQueue, queue_order AS queueOrder,
+         (SELECT r.goal FROM runs r WHERE r.card_id = cards.id
+            AND r.state = 'draft' ORDER BY r.id DESC LIMIT 1) AS draftGoal,
+         created_at AS createdAt, updated_at AS updatedAt
   FROM cards
 `;
 
@@ -156,6 +165,9 @@ export function createCard(app: AppDatabase, input: CreateCardInput, deps: CardD
       details,
       status: 'open' as const,
       revision: 1,
+      inQueue: false,
+      queueOrder: null,
+      draftGoal: null,
       createdAt: now,
       updatedAt: now,
     };
@@ -264,6 +276,9 @@ export function updateCard(
       details: nextDetails,
       status: nextStatus,
       revision: nextRevision,
+      inQueue: row.inQueue === 1,
+      queueOrder: row.queueOrder,
+      draftGoal: row.draftGoal,
       createdAt: row.createdAt,
       updatedAt: now,
     };
@@ -276,11 +291,17 @@ export function listCards(app: AppDatabase, projectId?: number): CardRecord[] {
     projectId === undefined
       ? app.statement<CardRow>(`${CARD_SELECT} ORDER BY id`).all()
       : app.statement<CardRow>(`${CARD_SELECT} WHERE project_id = ? ORDER BY id`).all(projectId);
-  return rows.map((row) => ({ ...row, status: row.status as CardStatus }));
+  return rows.map((row) => ({
+    ...row,
+    inQueue: row.inQueue === 1,
+    status: row.status as CardStatus,
+  }));
 }
 
 /** One card by id, or undefined. */
 export function getCard(app: AppDatabase, cardId: number): CardRecord | undefined {
   const row = app.statement<CardRow>(`${CARD_SELECT} WHERE id = ?`).get(cardId);
-  return row === undefined ? undefined : { ...row, status: row.status as CardStatus };
+  return row === undefined
+    ? undefined
+    : { ...row, inQueue: row.inQueue === 1, status: row.status as CardStatus };
 }
