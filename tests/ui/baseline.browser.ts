@@ -155,6 +155,11 @@ for (const width of [1440, 768, 390, 320]) {
         '/api/v1/retention/cleanup-intents': { intents: [] },
         '/api/v1/metrics/projection': showMetricsRecords ? populatedMetrics : metrics,
         '/api/v1/metrics/flow-issues': { issues: [] },
+        // P01 Board readiness banner fetches availability on mount.
+        '/api/v1/provider/availability': {
+          providers: {},
+          litellm: { available: false },
+        },
         // F6-5 RecoveryPanel polls this when a project is populated.
         '/api/v1/recovery': {
           operations: [],

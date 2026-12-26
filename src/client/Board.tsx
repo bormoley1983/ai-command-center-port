@@ -35,6 +35,7 @@
  * the settings storage milestone — deliberately NOT localStorage (A6).
  */
 import { useCallback, useEffect, useRef, useState, type JSX } from 'react';
+import { getProviderAvailability, type ProviderAvailability } from './provider-api.js';
 import {
   BoardApiError,
   createCard,
@@ -467,6 +468,23 @@ export function Board(): JSX.Element {
   const errorStrip = loadError ?? mutation.error;
   // During a retry the error is cleared but the strip stays visible
   // (busy feedback, K2) — it shows the pending label instead.
+  // P01 readiness: LiteLLM configured? (probe verdict lives in Provider setup)
+  const [readiness, setReadiness] = useState<ProviderAvailability | null>(null);
+  useEffect(() => {
+    let cancelled = false;
+    void getProviderAvailability()
+      .then((a) => {
+        if (!cancelled) {
+          setReadiness(a);
+        }
+      })
+      .catch(() => {
+        /* readiness is advisory; board still works */
+      });
+    return (): void => {
+      cancelled = true;
+    };
+  }, []);
   const stripVisible = errorStrip !== null || (mutation.busy && mutation.pending !== null);
 
   return (
@@ -478,6 +496,17 @@ export function Board(): JSX.Element {
         </span>
       </header>
 
+      {readiness?.litellm !== undefined && !readiness.litellm.available && (
+        <p role="status" data-testid="board-provider-readiness">
+          No provider configured — choose a model in Provider setup to start planning.
+        </p>
+      )}
+      {readiness?.litellm !== undefined && readiness.litellm.available && (
+        <p role="status" data-testid="board-provider-readiness">
+          Provider configured: {readiness.litellm.destination ?? 'LiteLLM'} — test readiness in
+          Provider setup.
+        </p>
+      )}
       {stripVisible && (
         <div className="error-strip" role="alert" data-testid="error-strip">
           {errorStrip !== null ? (
