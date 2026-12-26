@@ -111,24 +111,26 @@ export function LaunchModePanel({
     }
   }
 
+  // Retire only the resolved key: a key-scoped call must never remove
+  // a different durable pending/recorded key (e.g. recorded A when
+  // pending B is resolved, or vice versa). Unscoped calls are kept
+  // for callers that own the whole recovery state.
   function retireRecorded(key?: string): void {
-    if (key === undefined || recordedKeyRef.current === key) {
+    const scoped = key !== undefined;
+    if (!scoped || recordedKeyRef.current === key) {
       recordedKeyRef.current = null;
       setRecovery('idle');
-      if (
-        window.sessionStorage.getItem(recordedStorageKey(projectId)) === key ||
-        key === undefined
-      ) {
-        window.sessionStorage.removeItem(recordedStorageKey(projectId));
-      }
     }
-    if (key === undefined || ambiguousRef.current?.key === key) {
+    if (!scoped || window.sessionStorage.getItem(recordedStorageKey(projectId)) === key) {
+      window.sessionStorage.removeItem(recordedStorageKey(projectId));
+    }
+    if (!scoped || ambiguousRef.current?.key === key) {
       ambiguousRef.current = null;
     }
-    if (key === undefined || window.sessionStorage.getItem(pendingStorageKey(projectId)) === key) {
+    if (!scoped || window.sessionStorage.getItem(pendingStorageKey(projectId)) === key) {
       window.sessionStorage.removeItem(pendingStorageKey(projectId));
     }
-    if (key === undefined) {
+    if (!scoped) {
       uncertainRef.current = false;
       recordedReceiptRef.current = null;
       window.sessionStorage.removeItem(pendingStorageKey(projectId));
@@ -155,7 +157,7 @@ export function LaunchModePanel({
 
   function handleRecovered(recovered: RecoveredLaunch | null, stored: string): void {
     if (recovered === null) {
-      retireRecorded();
+      retireRecorded(stored);
       return;
     }
     recordedReceiptRef.current = recovered.receipt;
@@ -168,7 +170,7 @@ export function LaunchModePanel({
       return;
     }
     if (recovered.planningIntentState === 'superseded') {
-      retireRecorded();
+      retireRecorded(stored);
       return;
     }
     if (recovered.uncertain) {
@@ -189,7 +191,7 @@ export function LaunchModePanel({
         `Launch recorded; planning status: ${recovered.planningIntentState}. Use Continue to resume the recorded launch.`,
       );
     } else {
-      retireRecorded();
+      retireRecorded(stored);
     }
   }
 
@@ -300,12 +302,17 @@ export function LaunchModePanel({
             }
           }
           if (recovered === null) {
-            retireRecorded();
+            // Only the first candidate was checked for absence in a
+            // way that resolves it; preserve any other durable key.
+            retireRecorded(used);
           } else {
             handleRecovered(recovered, used);
           }
         } catch (err) {
-          lockRecorded(unique[0]!);
+          // Preserve an existing distinct recorded key on lookup error.
+          if (recordedStored === null) {
+            lockRecorded(unique[0]!);
+          }
           setRecovery('unresolved');
           setError(errorMessage(err, 'Launch recovery failed; retry later'));
         } finally {
@@ -548,21 +555,25 @@ export function LaunchModePanel({
               const goal =
                 (r.frozenRequest?.goal as string) ?? r.settingsSummary.rows?.[0]?.field ?? 'Card';
               const existing = cards.find((c) => c.id === r.cardId);
-              const cardOption: LaunchCardOption =
-                existing ??
-                (await (async (): Promise<LaunchCardOption> => {
-                  try {
-                    const fetched = await getCard(r.cardId);
-                    return {
-                      id: fetched.card.id,
-                      title: fetched.card.title,
-                      revision: fetched.card.revision,
-                      draftGoal: fetched.card.draftGoal ?? goal,
-                    };
-                  } catch {
-                    return { id: r.cardId, title: goal, revision: 1, draftGoal: goal };
-                  }
-                })());
+              let cardOption: LaunchCardOption | null = existing ?? null;
+              if (cardOption === null) {
+                try {
+                  const fetched = await getCard(r.cardId);
+                  cardOption = {
+                    id: fetched.card.id,
+                    title: fetched.card.title,
+                    revision: fetched.card.revision,
+                    draftGoal: fetched.card.draftGoal ?? goal,
+                  };
+                } catch {
+                  // Fail closed: never guess a revision after a lookup error.
+                  setError(
+                    'Card lookup failed; refresh the page and retry before starting a new attempt.',
+                  );
+                  return;
+                }
+              }
+              retireRecorded();
               // Preserve the original goal even if the card was edited.
               await launchExistingCard({ ...cardOption, draftGoal: goal }, true);
             })();

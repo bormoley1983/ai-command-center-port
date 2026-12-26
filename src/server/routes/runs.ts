@@ -503,15 +503,23 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
         .get(runId);
       // A dispatched intent stays the durable record of a sent launch.
       // It blocks ordinary planning while the run is not back in
-      // `planning` (the only state a plan-rejection returns it to);
-      // in `planning` after a rejection, a deliberate version-checked
-      // replan is allowed and planRun enforces expectedStateVersion
-      // and the caller's routing (localOnly) policy above.
+      // `planning`; `planning` alone is not proof of rejection (an
+      // in-flight send after a crash also lands there). Replan is
+      // allowed only with an authoritative durable rejected-plan
+      // decision for this run; planRun then enforces
+      // expectedStateVersion and the caller's routing policy.
+      const hasRejectedPlan =
+        owned?.state === 'dispatched' &&
+        existing.state === 'planning' &&
+        db
+          .statement<{ id: string }>(
+            "SELECT id FROM run_decisions WHERE run_id = ? AND kind = 'plan' AND decision = 'reject' LIMIT 1",
+          )
+          .get(runId) !== undefined;
       if (
         owned !== undefined &&
-        (owned.state === 'pending' ||
-          owned.state === 'claimed' ||
-          (owned.state === 'dispatched' && existing.state !== 'planning'))
+        !hasRejectedPlan &&
+        (owned.state === 'pending' || owned.state === 'claimed' || owned.state === 'dispatched')
       ) {
         throw new RunError(
           409,

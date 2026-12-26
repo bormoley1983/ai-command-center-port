@@ -31,6 +31,7 @@ import { startLitellmFake, type LitellmFake } from '../../src/server/provider/fa
 import { createTaskLaunch, getPlanningIntent } from '../../src/server/launch/store.js';
 import { dispatchPlanningIntent } from '../../src/server/launch/dispatcher.js';
 import { updateCard } from '../../src/server/board/cards.js';
+import { saveProviderSettings } from '../../src/server/provider/settings.js';
 import type { RoleCallDeps } from '../../src/server/provider/client.js';
 
 const FLOOR = { n: CALIBRATION_LADDER[0]!, r: SCRYPT_R, p: SCRYPT_P };
@@ -356,6 +357,63 @@ describe('review-8 real-route failed retry', () => {
     expect((retry.json() as { data: { runId: number } }).data.runId).not.toBe(
       (first.json() as { data: { runId: number } }).data.runId,
     );
+    await server.close();
+  });
+});
+
+describe('review-9 replan requires rejected-plan marker', () => {
+  it('dispatched + sent planning run without rejection is blocked after restart with zero coordinator calls', async () => {
+    saveProviderSettings(
+      app,
+      {
+        endpoint: 'https://litellm.example.com:4000',
+        defaultModel: 'local-main',
+        models: [{ alias: 'local-main', classification: 'local', operatorConfirmedLocal: true }],
+        roleOverrides: {},
+        reviewerAlternatives: [],
+      },
+      0,
+    );
+    const receipt = createTaskLaunch(
+      app,
+      1,
+      {
+        title: 'In flight',
+        goal: 'Do it',
+        inQueue: false,
+        startPlanning: true,
+        expectedModeRevision: 1,
+        expectedSettingsRevision: 1,
+      },
+      { actor: 'owner' },
+    );
+    app
+      .statement(
+        "UPDATE planning_intents SET state='dispatched', claimed_at='2026-12-26T10:00:00.000Z', sent_at='2026-12-26T10:00:01.000Z', generation=1 WHERE id=?",
+      )
+      .run(receipt.planningIntentId);
+    app.statement("UPDATE runs SET state='planning' WHERE id = ?").run(receipt.runId);
+    let calls = 0;
+    const server = await build({
+      fetchImpl: (async () => {
+        calls++;
+        return new Response('{}', { status: 200 });
+      }) as never,
+    });
+    const jar = await signIn(server);
+    const version = (
+      app
+        .statement<{ state_version: number }>('SELECT state_version FROM runs WHERE id = ?')
+        .get(receipt.runId) as { state_version: number }
+    ).state_version;
+    const res = await server.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${receipt.runId}/plan`,
+      payload: { expectedStateVersion: version },
+      headers: headers(jar, randomUUID()),
+    });
+    expect(res.statusCode).toBe(409);
+    expect(calls).toBe(0);
     await server.close();
   });
 });

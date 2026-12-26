@@ -1372,7 +1372,7 @@ describe('review-8 branch top-up', () => {
       container.querySelector('[data-testid="launch-error"]')?.textContent ?? '',
     ).not.toContain('Failed');
   });
-  it('retry-failed getCard failure uses revision 1 fallback', async () => {
+  it('retry-failed getCard failure fails closed and does not launch', async () => {
     vi.stubGlobal('fetch', (async (input: unknown): Promise<Response> => {
       const url = String(input);
       if (url.endsWith('/launch-mode')) {
@@ -1430,7 +1430,9 @@ describe('review-8 branch top-up', () => {
     await act(async () => {
       await new Promise((r) => setTimeout(r, 0));
     });
-    expect(container.querySelector('[data-testid="launch-receipt"]')).toBeTruthy();
+    expect(container.querySelector('[data-testid="launch-error"]')?.textContent).toContain(
+      'refresh',
+    );
   });
   it('500 on launch locks ambiguous; refresh failure after 409 keeps preview', async () => {
     let launches = 0;
@@ -1520,5 +1522,156 @@ describe('review-8 branch top-up', () => {
     });
     expect(window.sessionStorage.getItem('launch-recorded:7')).toBe('recorded-hit');
     expect(container.querySelector('[data-testid="continue-recorded-launch"]')).toBeTruthy();
+  });
+});
+
+describe('review-9 key-scoped retirement', () => {
+  function baseFetch(recovery: (key: string) => Response): typeof fetch {
+    return (async (input: unknown, init?: RequestInit): Promise<Response> => {
+      const url = String(input);
+      if (url.endsWith('/launch-mode')) {
+        return jsonResponse({ ok: true, data: { projectId: 7, mode: 'manual', revision: 1 } });
+      }
+      if (url.endsWith('/launch-settings-summary')) {
+        return jsonResponse({
+          ok: true,
+          data: {
+            rows: [],
+            workerModel: 'm',
+            reviewerModel: 'm',
+            localOnly: false,
+            localOnlyProminent: true,
+            providerConfigured: true,
+            gitDetected: true,
+            settingsRevision: 1,
+            limits: { maxReviewCycles: 1, retryWindowSeconds: 60 },
+          },
+        });
+      }
+      if (url.endsWith('/task-launches/recovery')) {
+        const k = String((init?.headers as Record<string, string>)['idempotency-key']);
+        return recovery(k);
+      }
+      return jsonResponse({ ok: false }, 404);
+    }) as unknown as typeof fetch;
+  }
+  it('A-success/B-pending reload: 404 for B then dispatched A retires only A, pending B preserved', async () => {
+    vi.stubGlobal(
+      'fetch',
+      baseFetch((k) =>
+        k === 'key-b'
+          ? jsonResponse({ ok: false }, 404)
+          : jsonResponse({
+              ok: true,
+              data: receipt,
+              planningIntentState: 'dispatched',
+              planningIntentUncertain: false,
+            }),
+      ),
+    );
+    window.sessionStorage.setItem('launch-pending:7', 'key-b');
+    window.sessionStorage.setItem('launch-recorded:7', 'key-a');
+    await mount();
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    expect(window.sessionStorage.getItem('launch-recorded:7')).toBeNull();
+    expect(window.sessionStorage.getItem('launch-pending:7')).toBe('key-b');
+  });
+  it('A-success/B-pending reload: 404 for B removes only B, recorded A preserved', async () => {
+    vi.stubGlobal(
+      'fetch',
+      baseFetch(() => jsonResponse({ ok: false }, 404)),
+    );
+    window.sessionStorage.setItem('launch-pending:7', 'key-b');
+    window.sessionStorage.setItem('launch-recorded:7', 'key-a');
+    await mount();
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    expect(window.sessionStorage.getItem('launch-recorded:7')).toBe('key-a');
+    expect(window.sessionStorage.getItem('launch-pending:7')).toBeNull();
+  });
+  it('retry-failed: transient getCard failure does not POST launch even if revision-1 card would be valid', async () => {
+    let launches = 0;
+    let cardCalls = 0;
+    vi.stubGlobal('fetch', (async (input: unknown, _init?: RequestInit): Promise<Response> => {
+      const url = String(input);
+      if (url.endsWith('/launch-mode')) {
+        return jsonResponse({ ok: true, data: { projectId: 7, mode: 'manual', revision: 1 } });
+      }
+      if (url.endsWith('/launch-settings-summary')) {
+        return jsonResponse({
+          ok: true,
+          data: {
+            rows: [],
+            workerModel: 'm',
+            reviewerModel: 'm',
+            localOnly: false,
+            localOnlyProminent: true,
+            providerConfigured: true,
+            gitDetected: true,
+            settingsRevision: 1,
+            limits: { maxReviewCycles: 1, retryWindowSeconds: 60 },
+          },
+        });
+      }
+      if (url.endsWith('/task-launches/recovery')) {
+        return jsonResponse({
+          ok: true,
+          data: { ...receipt, frozenRequest: { goal: 'G' } },
+          planningIntentState: 'failed',
+          planningIntentUncertain: false,
+        });
+      }
+      if (url.endsWith('/cards/1')) {
+        cardCalls++;
+        if (cardCalls === 1) {
+          return jsonResponse({ ok: false }, 500);
+        }
+        return jsonResponse({
+          ok: true,
+          card: {
+            id: 1,
+            projectId: 7,
+            area: 'd',
+            title: 'T',
+            details: '',
+            status: 'open',
+            revision: 1,
+            inQueue: false,
+            queueOrder: null,
+            draftGoal: 'G',
+          },
+          attempts: [],
+        });
+      }
+      if (url.endsWith('/task-launches')) {
+        launches++;
+        return jsonResponse({ ok: true, data: receipt }, 201);
+      }
+      return jsonResponse({ ok: false }, 404);
+    }) as unknown as typeof fetch);
+    window.sessionStorage.setItem('launch-recorded:7', 'k-failed');
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    await act(async () => {
+      root!.render(createElement(LaunchModePanel, { projectId: 7, cards: [] as never }));
+    });
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    await act(async () => {
+      (container.querySelector('[data-testid="retry-failed-launch"]') as HTMLButtonElement).click();
+    });
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    expect(launches).toBe(0);
+    expect(cardCalls).toBe(1);
+    expect(container.querySelector('[data-testid="launch-error"]')?.textContent).toContain(
+      'refresh',
+    );
   });
 });
