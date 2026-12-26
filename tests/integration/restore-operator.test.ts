@@ -4,7 +4,7 @@
  * and roll back on failure.
  */
 import { execFile } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -112,6 +112,64 @@ describe('restore-operator', () => {
       }),
     ).toThrow(/final verification failed/);
     expect(markerOf(dbPath)).toBe('live');
+  });
+
+  it('gap3: removes the owned staging directory after success, corrupt input and migration refusal', () => {
+    const tempRoot = mkdtempSync(join(tmpdir(), 'restore-operator-root-'));
+    let stagingDir = '';
+    const capture = {
+      onStagingDir: (d: string) => {
+        stagingDir = d;
+      },
+    };
+    try {
+      seed(dbPath, 'live');
+      seed(backupPath, 'backup');
+      runRestoreOperator(backupPath, dbPath, { ...capture, tempRoot });
+      expect(stagingDir.startsWith(tempRoot)).toBe(true);
+      expect(existsSync(stagingDir)).toBe(false);
+      expect(markerOf(dbPath)).toBe('backup');
+
+      writeFileSync(backupPath, 'corrupt');
+      expect(() => runRestoreOperator(backupPath, dbPath, { ...capture, tempRoot })).toThrow();
+      expect(existsSync(stagingDir)).toBe(false);
+      expect(markerOf(dbPath)).toBe('backup');
+
+      rmSync(backupPath, { force: true });
+      seed(backupPath, 'backup2');
+      const db = openDatabase({ path: backupPath });
+      db.exec('DROP TABLE app_meta');
+      db.close();
+      expect(() => runRestoreOperator(backupPath, dbPath, { ...capture, tempRoot })).toThrow();
+      expect(existsSync(stagingDir)).toBe(false);
+      expect(markerOf(dbPath)).toBe('backup');
+    } finally {
+      rmSync(tempRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('gap3: retains and reports the recovery staging directory when rollback fails', () => {
+    seed(dbPath, 'live');
+    seed(backupPath, 'backup');
+    let retainedDir = '';
+    let thrown: Error | undefined;
+    try {
+      runRestoreOperator(backupPath, dbPath, {
+        onInstalled: () => writeFileSync(dbPath, 'corrupt-installed'),
+        onBeforeRollback: (dir) => {
+          retainedDir = dir;
+          rmSync(join(dir, 'saved'), { force: true });
+        },
+      });
+    } catch (err) {
+      thrown = err as Error;
+    }
+    expect(thrown).toBeDefined();
+    expect(thrown!.message).toContain(retainedDir);
+    expect(existsSync(retainedDir)).toBe(true);
+    // Source backup preserved untouched.
+    expect(markerOf(backupPath)).toBe('backup');
+    rmSync(retainedDir, { recursive: true, force: true });
   });
 
   it('CLI: restores via the published command and refuses a corrupt backup', async () => {

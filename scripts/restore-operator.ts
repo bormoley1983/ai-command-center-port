@@ -42,10 +42,16 @@ export const EXPECTED_SCHEMA_VERSION = String(Math.max(...allMigrations.map((m) 
 export const REQUIRED_TABLES = ['schema_migrations', 'app_meta'] as const;
 
 export interface RestoreOperatorHooks {
+  /** Isolated temporary root for the owned staging directory (default: OS temp dir). */
+  tempRoot?: string;
+  /** Test hook: called with the owned staging directory path. */
+  onStagingDir?: (stagingDir: string) => void;
   /** Test hook: called after the private copy is made. */
   onPrivateCopy?: () => void;
   /** Test hook: called after install, before final verification. */
   onInstalled?: () => void;
+  /** Test hook: called with the retained staging directory before rollback. */
+  onBeforeRollback?: (retainedStagingDir: string) => void;
 }
 
 function verifyDatabase(app: AppDatabase, context: string): void {
@@ -77,7 +83,8 @@ export function runRestoreOperator(
   targetPath: string,
   hooks: RestoreOperatorHooks = {},
 ): void {
-  const stagingDir = mkdtempSync(join(tmpdir(), 'restore-operator-'));
+  const stagingDir = mkdtempSync(join(hooks.tempRoot ?? tmpdir(), 'restore-operator-'));
+  hooks.onStagingDir?.(stagingDir);
   const privateCopy = join(stagingDir, 'private.sqlite');
   try {
     // Copy the backup once; all later steps use this private copy.
@@ -107,7 +114,17 @@ export function runRestoreOperator(
       }
     } catch (err) {
       if (retained) {
-        restoreSavedOriginal(retained, targetPath);
+        hooks.onBeforeRollback?.(retained);
+        try {
+          restoreSavedOriginal(retained, targetPath);
+        } catch (rollbackErr) {
+          // Rollback failed: retain the recovery files and report their
+          // paths so an operator can restore the saved original manually.
+          throw new Error(
+            `restore-operator: final verification failed and rollback failed; recovery files retained at ${retained} (saved original: ${join(retained, 'saved')}); verification error: ${err instanceof Error ? err.message : String(err)}; rollback error: ${rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr)}`,
+            { cause: rollbackErr },
+          );
+        }
       }
       throw new Error(
         `restore-operator: final verification failed; original restored: ${err instanceof Error ? err.message : String(err)}`,
@@ -118,13 +135,29 @@ export function runRestoreOperator(
       `restore-operator: restored ${backupPath} -> ${targetPath} (schema_version ${EXPECTED_SCHEMA_VERSION})`,
     );
     if (retained && existsSync(retained)) {
-      rmSync(retained, { force: true, recursive: true });
+      try {
+        rmSync(retained, { force: true, recursive: true });
+      } catch (cleanupErr) {
+        // The installed database is verified; only the retained recovery
+        // copy could not be removed. Report its path instead of hiding it.
+        console.error(
+          `restore-operator: restored, but could not remove retained staging directory ${retained}: ${cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr)}`,
+        );
+      }
     }
   } finally {
-    // Best-effort cleanup of the private staging copy (handles are
-    // closed above). A retained recovery staging dir is handled above
-    // via restoreSavedOriginal / the success path.
-    rmSync(stagingDir, { force: true, recursive: true });
+    // Remove the owned staging directory (handles are closed above).
+    // A retained recovery staging dir is handled above via
+    // restoreSavedOriginal / the success path. On rollback failure the
+    // retained dir is intentionally NOT removed; this only owns the
+    // private copy staging directory.
+    try {
+      rmSync(stagingDir, { force: true, recursive: true });
+    } catch (cleanupErr) {
+      console.error(
+        `restore-operator: could not remove staging directory ${stagingDir}: ${cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr)}`,
+      );
+    }
   }
 }
 
