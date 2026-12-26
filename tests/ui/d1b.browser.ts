@@ -3,6 +3,8 @@ import { expect, test } from '@playwright/test';
 // reload recovery — exactly one persisted card/run/intent/history entry.
 test('D1b dropped response retry and reload recovers one launch', async ({ page, baseURL }) => {
   const counts = { cards: 0, runs: 0, intents: 0, history: 0 };
+  const createKeys: string[] = [];
+  const recoveryKeys: string[] = [];
   const seenKeys = new Set<string>();
   let dropped = false;
   await page.route('**/*', async (route) => {
@@ -31,17 +33,21 @@ test('D1b dropped response retry and reload recovers one launch', async ({ page,
     };
     if (url.pathname === '/api/v1/projects/1/task-launches' && req.method() === 'POST') {
       const key = req.headers()['idempotency-key'] ?? '';
-      if (!dropped) {
-        dropped = true;
-        await route.abort();
-        return;
-      }
+      expect(key).not.toBe('');
+      createKeys.push(key);
       if (!seenKeys.has(key)) {
+        // Commit the first request (card/run/intent/history) BEFORE
+        // dropping its response, so the retry exercises replay.
         seenKeys.add(key);
         counts.cards++;
         counts.runs++;
         counts.intents++;
         counts.history++;
+      }
+      if (!dropped) {
+        dropped = true;
+        await route.abort();
+        return;
       }
       await route.fulfill({
         status: 201,
@@ -54,6 +60,16 @@ test('D1b dropped response retry and reload recovers one launch', async ({ page,
       return;
     }
     if (url.pathname === '/api/v1/projects/1/task-launches/recovery') {
+      const key = req.headers()['idempotency-key'] ?? '';
+      recoveryKeys.push(key);
+      // Only the committed key recovers; any other key is a miss.
+      if (!seenKeys.has(key)) {
+        await route.fulfill({
+          status: 404,
+          json: { ok: false, error: { code: 'not-found', message: 'no such launch' } },
+        });
+        return;
+      }
       await route.fulfill({
         json: {
           ok: true,
@@ -129,5 +145,11 @@ test('D1b dropped response retry and reload recovers one launch', async ({ page,
   await page.reload();
   await expect(page.getByTestId('launch-receipt')).toContainText('Planning requested');
   expect(seenKeys.size).toBe(1);
+  expect(createKeys.length).toBeGreaterThanOrEqual(2);
+  expect(new Set(createKeys).size).toBe(1);
+  expect(createKeys[0]).toBeTruthy();
+  expect(recoveryKeys.length).toBeGreaterThanOrEqual(1);
+  expect(new Set(recoveryKeys).size).toBe(1);
+  expect(recoveryKeys[0]).toBe(createKeys[0]);
   expect(counts).toEqual({ cards: 1, runs: 1, intents: 1, history: 1 });
 });

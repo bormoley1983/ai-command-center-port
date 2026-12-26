@@ -278,3 +278,13 @@ Verification: focused 4 files 102 passed; typecheck/lint clean;
 Verification: focused launch suite 5 files / 103 passed; typecheck,
 lint, format:check clean. Full coverage/build/smoke/UI results recorded
 in the review request for the remediated HEAD.
+
+## Review-8 remediation (f5096d245e8d4516bfd4a4db183c46f1)
+
+- Finding 0 (blocking): ambiguous planning send now stores `{key, payload}` together in `ambiguousRef`, independent of placements; Continue replays exactly that key/body. Regression: `tests/unit/launch-panel-recovery7.test.tsx` Continue-after-placement-B asserts identical key and complete body.
+- Finding 1: "Start new attempt" uses the `cards`-prop current revision, falls back to `getCard`, preserves the frozen goal, and never uses revision 0. Real-route tests in `tests/integration/launch-replan-retry.test.ts` cover provider failure + reload-equivalent retry on a new card and a previously revised (live revision > 3) card: same card, new run, one fresh intent; stale revision 0 is 409.
+- Finding 2: ordinary plan route blocks pending/claimed and dispatched non-planning intents, but allows a deliberate version-checked replan when a dispatched intent's run is back in `planning` after a plan rejection (planRun enforces `expectedStateVersion` and local-only routing). Launch-created replan test requires revision 2 with exactly one additional coordinator call. `launch-runs-guard7` now uses the live `planning` state and the run's actual current `state_version`.
+- Finding 3: successful ambiguous retry retires only A's matching storage keys; mount recovery prefers a distinct pending key and falls back to recorded, and `retireRecorded`/`retirePending` clear only matching entries. Regression covers successful retry A followed by pending planning B on reload.
+- Finding 4: recovery no longer overwrites freshly loaded mode+revision with the receipt's historical revision; supersession reloads mode+revision+summary together; only genuinely uncertain (dropped/5xx) planning sends are ambiguous-locked, definitive 4xx rejections refresh preview and are never replayed. Regressions cover changed-mode reload (revision 3), supersession, and settings 409.
+- Finding 5: `tests/ui/d1b.browser.ts` commits the first POST (key + counts) before aborting, requires identical nonempty create/retry/recovery keys, recovery only for the committed key, and exactly one card/run/intent/history; a changed retry key would recount and fail. Persisted-service verification is in `launch-replan-retry.test.ts` (real launch route + DB).
+- Finding 6: verification rerun at the corrected final SHA — see commit message / task result for `test:coverage`, focused vitest, typecheck, lint, format:check, build, smoke:dist, and strict UI run.

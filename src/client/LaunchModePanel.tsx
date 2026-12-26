@@ -16,6 +16,8 @@ import type {
   LaunchSettingsSummary,
   TaskLaunchReceipt,
 } from './launch-api.js';
+import { BoardApiError } from './board-api.js';
+import { getCard } from './board-api.js';
 import {
   continueTaskLaunch,
   createTaskLaunch,
@@ -90,8 +92,9 @@ export function LaunchModePanel({
   >('idle');
   const recoveryStateRef = useRef<'idle' | 'unresolved' | 'continuation' | 'failed'>('idle');
   const uncertainRef = useRef(false);
-  const ambiguousKeyRef = useRef<string | null>(null);
-  const lastPayloadRef = useRef<LaunchPayload | null>(null);
+  // Ambiguous planning send: key and its immutable payload stored together,
+  // independently of placements / later payloads.
+  const ambiguousRef = useRef<{ key: string; payload: LaunchPayload } | null>(null);
   const recordedReceiptRef = useRef<TaskLaunchReceipt | null>(null);
 
   function setRecovery(next: 'idle' | 'unresolved' | 'continuation' | 'failed'): void {
@@ -99,18 +102,51 @@ export function LaunchModePanel({
     setRecoveryState(next);
   }
 
-  function retirePending(): void {
-    pendingKeyRef.current = null;
+  function retirePending(key?: string): void {
+    if (key === undefined || pendingKeyRef.current === key) {
+      pendingKeyRef.current = null;
+    }
+    if (key === undefined || window.sessionStorage.getItem(pendingStorageKey(projectId)) === key) {
+      window.sessionStorage.removeItem(pendingStorageKey(projectId));
+    }
   }
 
-  function retireRecorded(): void {
-    recordedKeyRef.current = null;
-    ambiguousKeyRef.current = null;
-    uncertainRef.current = false;
-    recordedReceiptRef.current = null;
-    setRecovery('idle');
-    window.sessionStorage.removeItem(recordedStorageKey(projectId));
-    window.sessionStorage.removeItem(pendingStorageKey(projectId));
+  function retireRecorded(key?: string): void {
+    if (key === undefined || recordedKeyRef.current === key) {
+      recordedKeyRef.current = null;
+      setRecovery('idle');
+      if (
+        window.sessionStorage.getItem(recordedStorageKey(projectId)) === key ||
+        key === undefined
+      ) {
+        window.sessionStorage.removeItem(recordedStorageKey(projectId));
+      }
+    }
+    if (key === undefined || ambiguousRef.current?.key === key) {
+      ambiguousRef.current = null;
+    }
+    if (key === undefined || window.sessionStorage.getItem(pendingStorageKey(projectId)) === key) {
+      window.sessionStorage.removeItem(pendingStorageKey(projectId));
+    }
+    if (key === undefined) {
+      uncertainRef.current = false;
+      recordedReceiptRef.current = null;
+      window.sessionStorage.removeItem(pendingStorageKey(projectId));
+    }
+  }
+
+  async function refreshModeAndSummary(): Promise<void> {
+    try {
+      const [m, s] = await Promise.all([
+        getLaunchMode(projectId),
+        getLaunchSettingsSummary(projectId),
+      ]);
+      setMode(m.mode);
+      setRevision(m.revision);
+      setSummary(s);
+    } catch {
+      /* keep current preview on refresh failure */
+    }
   }
   function lockRecorded(key: string): void {
     recordedKeyRef.current = key;
@@ -124,7 +160,7 @@ export function LaunchModePanel({
     }
     recordedReceiptRef.current = recovered.receipt;
     setReceipt(recovered.receipt);
-    setRevision(recovered.receipt.modeRevision);
+    // Keep freshly loaded mode+revision together; receipt revision is historical.
     if (recovered.planningIntentState === 'failed') {
       lockRecorded(stored);
       setRecovery('failed');
@@ -165,13 +201,12 @@ export function LaunchModePanel({
     setBusy(true);
     setError(null);
     try {
-      if (ambiguousKeyRef.current !== null && lastPayloadRef.current !== null) {
-        const retryKey = ambiguousKeyRef.current;
-        ambiguousKeyRef.current = null;
-        const result = await createTaskLaunch(retryKey, projectId, lastPayloadRef.current);
+      if (ambiguousRef.current !== null) {
+        const { key: retryKey, payload } = ambiguousRef.current;
+        ambiguousRef.current = null;
+        const result = await createTaskLaunch(retryKey, projectId, payload);
         setReceipt(result.receipt);
         setDispatch(result.dispatch ?? null);
-        setRevision(result.receipt.modeRevision);
         if (
           result.dispatch?.outcome === 'uncertain' ||
           result.dispatch?.outcome === 'already-claimed'
@@ -179,8 +214,9 @@ export function LaunchModePanel({
           uncertainRef.current = true;
           setRecovery('unresolved');
         } else {
-          // Keep the recorded key so a reload recovers the receipt
-          // (handleRecovered retires it once dispatched); hide Continue.
+          // Successful retry: A is committed; retire only A's keys so a
+          // later in-flight planning B keeps its pending reference.
+          retireRecorded(retryKey);
           setRecovery('idle');
         }
         return;
@@ -192,12 +228,13 @@ export function LaunchModePanel({
       }
       const continued = await continueTaskLaunch(projectId, key);
       if ((continued as { superseded?: boolean }).superseded) {
-        retireRecorded();
+        retireRecorded(key);
         const fresh = (continued as { freshSettingsSummary?: LaunchSettingsSummary })
           .freshSettingsSummary;
         if (fresh) {
           setSummary(fresh);
         }
+        await refreshModeAndSummary();
         setError(
           `Recorded launch superseded (${(continued as { supersededReason?: string }).supersededReason ?? 'settings changed'}). Fresh preview loaded; start a new launch when ready.`,
         );
@@ -210,7 +247,6 @@ export function LaunchModePanel({
       }
       setReceipt(continued.receipt);
       setDispatch((continued.dispatch ?? null) as LaunchDispatchResult | null);
-      setRevision(continued.receipt.modeRevision);
       const outcome = (continued.dispatch as LaunchDispatchResult | null)?.outcome;
       if (outcome === 'uncertain' || outcome === 'already-claimed') {
         uncertainRef.current = true;
@@ -219,7 +255,7 @@ export function LaunchModePanel({
           'Recorded launch is still in flight or its outcome is uncertain. Do not relaunch; Continue re-checks its status.',
         );
       } else {
-        retireRecorded();
+        retireRecorded(key);
       }
     } catch (err) {
       setError(errorMessage(err, 'Launch recovery failed; retry later'));
@@ -244,16 +280,30 @@ export function LaunchModePanel({
       // Recover a dropped launch response, if any: only an opaque key is
       // stored; the receipt comes from the authenticated lookup. A
       // recovery error (offline, 500) keeps the pending reference.
-      const stored =
-        window.sessionStorage.getItem(recordedStorageKey(projectId)) ??
-        window.sessionStorage.getItem(pendingStorageKey(projectId));
-      if (stored !== null) {
+      const pendingStored = window.sessionStorage.getItem(pendingStorageKey(projectId));
+      const recordedStored = window.sessionStorage.getItem(recordedStorageKey(projectId));
+      const candidates = [pendingStored, recordedStored].filter((v): v is string => v !== null);
+      const unique = [...new Set(candidates)];
+      if (unique.length > 0) {
         recoveringRef.current = true;
         setBusy(true);
         try {
-          handleRecovered(await recoverTaskLaunch(projectId, stored), stored);
+          let recovered: RecoveredLaunch | null = null;
+          let used = unique[0]!;
+          for (const candidate of unique) {
+            recovered = await recoverTaskLaunch(projectId, candidate);
+            if (recovered !== null) {
+              used = candidate;
+              break;
+            }
+          }
+          if (recovered === null) {
+            retireRecorded();
+          } else {
+            handleRecovered(recovered, used);
+          }
         } catch (err) {
-          lockRecorded(stored);
+          lockRecorded(unique[0]!);
           setRecovery('unresolved');
           setError(errorMessage(err, 'Launch recovery failed; retry later'));
         } finally {
@@ -308,7 +358,6 @@ export function LaunchModePanel({
 
   async function launchWithKey(key: string, payload: LaunchPayload): Promise<void> {
     pendingKeyRef.current = key;
-    lastPayloadRef.current = payload;
     window.sessionStorage.setItem(pendingStorageKey(projectId), key);
     setBusy(true);
     setError(null);
@@ -317,7 +366,10 @@ export function LaunchModePanel({
       if (!(recordedReceiptRef.current !== null && !payload.startPlanning)) {
         setReceipt(result.receipt);
         setDispatch(result.dispatch ?? null);
-        setRevision(result.receipt.modeRevision);
+      }
+      if (payload.startPlanning) {
+        // A new planning attempt supersedes any older ambiguous send.
+        ambiguousRef.current = null;
       }
       const outcome = result.dispatch?.outcome;
       if (outcome === 'uncertain' || outcome === 'already-claimed') {
@@ -325,8 +377,7 @@ export function LaunchModePanel({
         uncertainRef.current = true;
         setRecovery('unresolved');
       } else {
-        retirePending();
-        window.sessionStorage.removeItem(pendingStorageKey(projectId));
+        retirePending(key);
         if (payload.startPlanning && result.dispatch?.outcome === 'provider-failed') {
           lockRecorded(key);
           setRecovery('failed');
@@ -336,19 +387,25 @@ export function LaunchModePanel({
         }
       }
     } catch (err) {
-      if (payload.startPlanning) {
-        // Dropped/ambiguous: lock immediately to original key; Continue retries same key.
+      const definitive = err instanceof BoardApiError && err.status >= 400 && err.status < 500;
+      if (payload.startPlanning && !definitive) {
+        // Genuinely uncertain (dropped/5xx): lock key+immutable payload
+        // together; Continue retries exactly this request.
         lockRecorded(key);
-        ambiguousKeyRef.current = key;
+        ambiguousRef.current = { key, payload };
         setRecovery('unresolved');
+      } else {
+        retirePending(key);
+        if (definitive) {
+          // Definitive validation/stale rejection: never replay; refresh
+          // current mode+revision and preview together.
+          await refreshModeAndSummary();
+        }
       }
       const msg = errorMessage(err, 'Launch failed');
       if (msg.includes('Provider settings changed')) {
-        try {
-          setSummary(await getLaunchSettingsSummary(projectId));
-        } catch {
-          /* keep old preview */
-        }
+        setError(`${msg} Preview refreshed; review the new values before retrying.`);
+      } else if (definitive && payload.startPlanning) {
         setError(`${msg} Preview refreshed; review the new values before retrying.`);
       } else {
         setError(msg);
@@ -485,15 +542,28 @@ export function LaunchModePanel({
           onClick={() => {
             const r = receipt;
             retireRecorded();
-            void launchExistingCard(
-              {
-                id: r.cardId,
-                title: (r.frozenRequest?.goal as string) ?? 'Card',
-                revision: 0,
-                draftGoal: (r.frozenRequest?.goal as string) ?? undefined,
-              },
-              true,
-            );
+            void (async (): Promise<void> => {
+              const goal =
+                (r.frozenRequest?.goal as string) ?? r.settingsSummary.rows?.[0]?.field ?? 'Card';
+              const existing = cards.find((c) => c.id === r.cardId);
+              const cardOption: LaunchCardOption =
+                existing ??
+                (await (async (): Promise<LaunchCardOption> => {
+                  try {
+                    const fetched = await getCard(r.cardId);
+                    return {
+                      id: fetched.card.id,
+                      title: fetched.card.title,
+                      revision: fetched.card.revision,
+                      draftGoal: fetched.card.draftGoal ?? goal,
+                    };
+                  } catch {
+                    return { id: r.cardId, title: goal, revision: 1, draftGoal: goal };
+                  }
+                })());
+              // Preserve the original goal even if the card was edited.
+              await launchExistingCard({ ...cardOption, draftGoal: goal }, true);
+            })();
           }}
         >
           Start new attempt on same card

@@ -93,6 +93,8 @@ describe('review-7 ordinary plan route durable ownership', () => {
         "UPDATE planning_intents SET state='claimed', claimed_at='2026-12-26T10:00:00.000Z', sent_at='2026-12-26T10:00:01.000Z', generation=1 WHERE id=?",
       )
       .run(receipt.planningIntentId);
+    // Live planning state: run already moved to planning by the claim.
+    app.statement("UPDATE runs SET state='planning' WHERE id = ?").run(receipt.runId);
     let providerCalls = 0;
     const server = Fastify({ logger: false });
     await server.register(cookie, { secret: 'unit-test-cookie-signing-value' });
@@ -138,7 +140,14 @@ describe('review-7 ordinary plan route durable ownership', () => {
         'x-csrf-token': jar.get(CSRF_COOKIE_NAME) ?? '',
         'idempotency-key': 'ordinary-plan-1',
       },
-      payload: { expectedStateVersion: 0, localOnly: true },
+      payload: {
+        expectedStateVersion: (
+          app
+            .statement<{ state_version: number }>('SELECT state_version FROM runs WHERE id = ?')
+            .get(receipt.runId) as { state_version: number }
+        ).state_version,
+        localOnly: true,
+      },
     });
     expect(res.statusCode).toBe(409);
     expect(providerCalls).toBe(0);

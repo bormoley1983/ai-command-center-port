@@ -973,3 +973,315 @@ describe('review-7 panel branch top-up', () => {
     );
   });
 });
+
+describe('review-8 ambiguous payload integrity', () => {
+  function baseStub(
+    dropFirst: boolean,
+    calls: Array<{ key: string; body: Record<string, unknown> }>,
+  ): void {
+    let dropped = false;
+    vi.stubGlobal('fetch', (async (input: unknown, init?: RequestInit): Promise<Response> => {
+      const url = String(input);
+      if (url.endsWith('/launch-mode')) {
+        return jsonResponse({ ok: true, data: { projectId: 7, mode: 'manual', revision: 1 } });
+      }
+      if (url.endsWith('/launch-settings-summary')) {
+        return jsonResponse({
+          ok: true,
+          data: {
+            rows: [],
+            workerModel: 'm',
+            reviewerModel: 'm',
+            localOnly: false,
+            localOnlyProminent: true,
+            providerConfigured: true,
+            gitDetected: true,
+            settingsRevision: 1,
+            limits: { maxReviewCycles: 1, retryWindowSeconds: 60 },
+          },
+        });
+      }
+      if (url.endsWith('/task-launches/recovery')) {
+        return jsonResponse({
+          ok: true,
+          data: { ...receipt, frozenRequest: { goal: 'Plan me' } },
+          planningIntentState: 'pending',
+          planningIntentUncertain: false,
+        });
+      }
+      if (url.endsWith('/task-launches')) {
+        const k = String((init?.headers as Record<string, string>)['idempotency-key']);
+        calls.push({ key: k, body: JSON.parse(String(init?.body)) as Record<string, unknown> });
+        if (dropFirst && !dropped) {
+          dropped = true;
+          throw new Error('dropped');
+        }
+        const body = calls[calls.length - 1]!.body;
+        return jsonResponse(
+          {
+            ok: true,
+            data: {
+              ...receipt,
+              placementOnly: !body.startPlanning,
+              planningIntentId: body.startPlanning ? 5 : null,
+            },
+            dispatch: body.startPlanning
+              ? { planningIntentId: 5, runId: 2, dispatched: true, outcome: 'plan-submitted' }
+              : undefined,
+          },
+          201,
+        );
+      }
+      return jsonResponse({ ok: false }, 404);
+    }) as unknown as typeof fetch);
+  }
+  it('Continue before remount retries original A body+key after placement B', async () => {
+    const calls: Array<{ key: string; body: Record<string, unknown> }> = [];
+    baseStub(true, calls);
+    await mount();
+    await setGoal('Plan me');
+    await act(async () => {
+      (container.querySelector('[data-testid="create-and-plan"]') as HTMLButtonElement).click();
+    });
+    expect(calls).toHaveLength(1);
+    const aKey = calls[0]!.key;
+    await act(async () => {
+      (container.querySelector('[data-testid="place-card-1"]') as HTMLButtonElement).click();
+    });
+    expect(calls).toHaveLength(2);
+    expect(calls[1]!.body.cardId).toBe(1);
+    await act(async () => {
+      (
+        container.querySelector('[data-testid="continue-recorded-launch"]') as HTMLButtonElement
+      ).click();
+    });
+    expect(calls).toHaveLength(3);
+    expect(calls[2]!.key).toBe(aKey);
+    expect(calls[2]!.body).toEqual(calls[0]!.body);
+  });
+  it('successful retry A then pending planning B: reload recovers B, not A', async () => {
+    const calls: Array<{ key: string; body: Record<string, unknown> }> = [];
+    baseStub(true, calls);
+    await mount();
+    await setGoal('Plan me');
+    await act(async () => {
+      (container.querySelector('[data-testid="create-and-plan"]') as HTMLButtonElement).click();
+    });
+    await act(async () => {
+      (
+        container.querySelector('[data-testid="continue-recorded-launch"]') as HTMLButtonElement
+      ).click();
+    });
+    // Planning B in flight: pending key present, response delayed (we just seed pending)
+    window.sessionStorage.setItem('launch-pending:7', 'key-B');
+    act(() => root!.unmount());
+    root = undefined;
+    container.remove();
+    await mount();
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    // Recovery should have targeted pending B (receipt shown, continuation state)
+    expect(window.sessionStorage.getItem('launch-recorded:7')).toBe('key-B');
+    expect(container.querySelector('[data-testid="continue-recorded-launch"]')).toBeTruthy();
+  });
+  it('reload under changed mode keeps fresh revision 3 for deliberate Start', async () => {
+    let modeRev = 3;
+    vi.stubGlobal('fetch', (async (input: unknown): Promise<Response> => {
+      const url = String(input);
+      if (url.endsWith('/launch-mode')) {
+        return jsonResponse({
+          ok: true,
+          data: { projectId: 7, mode: 'manual', revision: modeRev },
+        });
+      }
+      if (url.endsWith('/launch-settings-summary')) {
+        return jsonResponse({
+          ok: true,
+          data: {
+            rows: [],
+            workerModel: 'm',
+            reviewerModel: 'm',
+            localOnly: false,
+            localOnlyProminent: true,
+            providerConfigured: true,
+            gitDetected: true,
+            settingsRevision: 1,
+            limits: { maxReviewCycles: 1, retryWindowSeconds: 60 },
+          },
+        });
+      }
+      if (url.endsWith('/task-launches/recovery')) {
+        return jsonResponse({
+          ok: true,
+          data: { ...receipt, modeRevision: 2 },
+          planningIntentState: 'dispatched',
+          planningIntentUncertain: false,
+        });
+      }
+      if (url.endsWith('/task-launches')) {
+        return jsonResponse(
+          {
+            ok: true,
+            data: { ...receipt, modeRevision: modeRev },
+            dispatch: {
+              planningIntentId: 5,
+              runId: 2,
+              dispatched: true,
+              outcome: 'plan-submitted',
+            },
+          },
+          201,
+        );
+      }
+      return jsonResponse({ ok: false }, 404);
+    }) as unknown as typeof fetch);
+    window.sessionStorage.setItem('launch-recorded:7', 'k-old');
+    await mount();
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    // dispatched recovery retires; deliberate start must use revision 3, not receipt's 2
+    const bodies: Array<Record<string, unknown>> = [];
+    const origFetch = globalThis.fetch;
+    vi.stubGlobal('fetch', (async (input: unknown, init?: RequestInit) => {
+      if (String(input).endsWith('/task-launches') && init?.method === 'POST') {
+        bodies.push(JSON.parse(String(init.body)));
+      }
+      return (origFetch as typeof fetch)(input as never, init);
+    }) as unknown as typeof fetch);
+    await setGoal('Fresh plan');
+    await act(async () => {
+      (container.querySelector('[data-testid="create-and-plan"]') as HTMLButtonElement).click();
+    });
+    expect(bodies[0]?.expectedModeRevision).toBe(3);
+  });
+  it('settings 409 is definitive: no ambiguous lock, next Start uses refreshed preview', async () => {
+    let launches = 0;
+    const bodies: Array<Record<string, unknown>> = [];
+    vi.stubGlobal('fetch', (async (input: unknown, init?: RequestInit): Promise<Response> => {
+      const url = String(input);
+      if (url.endsWith('/launch-mode')) {
+        return jsonResponse({ ok: true, data: { projectId: 7, mode: 'manual', revision: 1 } });
+      }
+      if (url.endsWith('/launch-settings-summary')) {
+        return jsonResponse({
+          ok: true,
+          data: {
+            rows: [],
+            workerModel: 'm',
+            reviewerModel: 'm',
+            localOnly: false,
+            localOnlyProminent: true,
+            providerConfigured: true,
+            gitDetected: true,
+            settingsRevision: launches === 0 ? 1 : 2,
+            limits: { maxReviewCycles: 1, retryWindowSeconds: 60 },
+          },
+        });
+      }
+      if (url.endsWith('/task-launches')) {
+        launches++;
+        bodies.push(JSON.parse(String(init?.body)));
+        if (launches === 1) {
+          return jsonResponse(
+            {
+              ok: false,
+              error: {
+                code: 'launch-error',
+                message: 'Provider settings changed (expected 1, found 2)',
+              },
+            },
+            409,
+          );
+        }
+        return jsonResponse(
+          {
+            ok: true,
+            data: receipt,
+            dispatch: {
+              planningIntentId: 5,
+              runId: 2,
+              dispatched: true,
+              outcome: 'plan-submitted',
+            },
+          },
+          201,
+        );
+      }
+      return jsonResponse({ ok: false }, 404);
+    }) as unknown as typeof fetch);
+    await mount();
+    await setGoal('Plan me');
+    await act(async () => {
+      (container.querySelector('[data-testid="create-and-plan"]') as HTMLButtonElement).click();
+    });
+    expect(window.sessionStorage.getItem('launch-recorded:7')).toBeNull();
+    expect(container.querySelector('[data-testid="continue-recorded-launch"]')).toBeNull();
+    await act(async () => {
+      (container.querySelector('[data-testid="create-and-plan"]') as HTMLButtonElement).click();
+    });
+    expect(bodies[1]?.expectedSettingsRevision).toBe(2);
+    expect(bodies[1]?.expectedModeRevision).toBe(1);
+  });
+  it('retry-failed uses cards-prop current revision, not 0', async () => {
+    const bodies: Array<Record<string, unknown>> = [];
+    vi.stubGlobal('fetch', (async (input: unknown, init?: RequestInit): Promise<Response> => {
+      const url = String(input);
+      if (url.endsWith('/launch-mode')) {
+        return jsonResponse({ ok: true, data: { projectId: 7, mode: 'manual', revision: 1 } });
+      }
+      if (url.endsWith('/launch-settings-summary')) {
+        return jsonResponse({
+          ok: true,
+          data: {
+            rows: [],
+            workerModel: 'm',
+            reviewerModel: 'm',
+            localOnly: false,
+            localOnlyProminent: true,
+            providerConfigured: true,
+            gitDetected: true,
+            settingsRevision: 1,
+            limits: { maxReviewCycles: 1, retryWindowSeconds: 60 },
+          },
+        });
+      }
+      if (url.endsWith('/task-launches/recovery')) {
+        return jsonResponse({
+          ok: true,
+          data: { ...receipt, frozenRequest: { goal: 'Plan me' } },
+          planningIntentState: 'failed',
+          planningIntentUncertain: false,
+        });
+      }
+      if (url.endsWith('/task-launches')) {
+        bodies.push(JSON.parse(String(init?.body)));
+        return jsonResponse(
+          {
+            ok: true,
+            data: { ...receipt, frozenRequest: { goal: 'Plan me' } },
+            dispatch: {
+              planningIntentId: 9,
+              runId: 3,
+              dispatched: true,
+              outcome: 'plan-submitted',
+            },
+          },
+          201,
+        );
+      }
+      return jsonResponse({ ok: false }, 404);
+    }) as unknown as typeof fetch);
+    window.sessionStorage.setItem('launch-recorded:7', 'k-failed');
+    await mount();
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    await act(async () => {
+      (container.querySelector('[data-testid="retry-failed-launch"]') as HTMLButtonElement).click();
+    });
+    expect(bodies[0]?.expectedCardRevision).toBe(1);
+    expect(bodies[0]?.goal).toBe('Plan me');
+  });
+});

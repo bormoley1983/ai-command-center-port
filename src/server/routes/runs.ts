@@ -501,9 +501,17 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
           'SELECT state, sent_at FROM planning_intents WHERE run_id = ? ORDER BY id DESC LIMIT 1',
         )
         .get(runId);
+      // A dispatched intent stays the durable record of a sent launch.
+      // It blocks ordinary planning while the run is not back in
+      // `planning` (the only state a plan-rejection returns it to);
+      // in `planning` after a rejection, a deliberate version-checked
+      // replan is allowed and planRun enforces expectedStateVersion
+      // and the caller's routing (localOnly) policy above.
       if (
         owned !== undefined &&
-        (owned.state === 'pending' || owned.state === 'claimed' || owned.state === 'dispatched')
+        (owned.state === 'pending' ||
+          owned.state === 'claimed' ||
+          (owned.state === 'dispatched' && existing.state !== 'planning'))
       ) {
         throw new RunError(
           409,
