@@ -62,6 +62,12 @@ describe('M1-A04 populated M0 upgrade', () => {
     const attempt = startAttempt(app, first.id, deps);
     const eventsBefore = readEvents(app, { afterSeq: 0 });
     const lastSeqBefore = eventsBefore.events.at(-1)!.seq;
+    const preUpgradeSnapshot = eventsBefore.events.map((e) => ({
+      seq: e.seq,
+      eventId: e.eventId,
+      type: e.type,
+      actor: e.actor,
+    }));
 
     // Upgrade: apply the full registry over the populated v4 database.
     runMigrations(app, allMigrations);
@@ -101,13 +107,24 @@ describe('M1-A04 populated M0 upgrade', () => {
     expect(attempts.map((a) => a.id)).toContain(attempt.id);
     expect(attempts.find((a) => a.id === attempt.id)!.status).toBe('running');
 
-    // History + cursor continuity: no event lost, seq strictly increasing.
-    const after = readEvents(app, { afterSeq: lastSeqBefore });
-    expect(after.events.length).toBeGreaterThan(0);
-    expect(after.events[0]!.seq).toBeGreaterThan(lastSeqBefore);
+    // History + cursor continuity: the pre-upgrade event prefix is
+    // byte-identical (no event lost or rewritten), and the post-upgrade
+    // suffix continues strictly above the pre-upgrade cursor.
     const all = readEvents(app, { afterSeq: 0 });
+    const prefix = all.events.slice(0, preUpgradeSnapshot.length).map((e) => ({
+      seq: e.seq,
+      eventId: e.eventId,
+      type: e.type,
+      actor: e.actor,
+    }));
+    expect(prefix).toEqual(preUpgradeSnapshot);
+    const suffix = all.events.slice(preUpgradeSnapshot.length);
+    expect(suffix.length).toBeGreaterThan(0);
+    expect(suffix[0]!.seq).toBeGreaterThan(lastSeqBefore);
     const seqs = all.events.map((e) => e.seq);
     expect(seqs).toEqual([...seqs].sort((a, b) => a - b));
     expect(new Set(seqs).size).toBe(seqs.length);
+    // Decision identity: the running attempt keeps its id across the upgrade.
+    expect(attempts.find((a) => a.id === attempt.id)!.cardId).toBe(first.id);
   });
 });

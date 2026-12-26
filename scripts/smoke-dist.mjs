@@ -28,6 +28,26 @@ import { join } from 'node:path';
 // child's ownership lease (heartbeat-based, 60s staleness) can never
 // block the next child.
 const ownedSmokeDirs = [];
+const ownedChildren = new Set();
+function trackChild(child) {
+  ownedChildren.add(child);
+  child.once('exit', () => ownedChildren.delete(child));
+  return child;
+}
+async function terminateAllChildren() {
+  for (const child of [...ownedChildren]) {
+    if (child.exitCode === null && child.signalCode === null) {
+      try {
+        child.kill('SIGKILL');
+      } catch {
+        // Already gone.
+      }
+    }
+  }
+  while (ownedChildren.size > 0) {
+    await delay(50);
+  }
+}
 function freshSmokeDb() {
   const dir = mkdtempSync(join(tmpdir(), 'smoke-dist-'));
   ownedSmokeDirs.push(dir);
@@ -47,7 +67,8 @@ const LOOPBACK_HOST_HEADER = `${HOST}:${PORT}`;
 
 let serverStderr = '';
 
-function fail(message) {
+async function fail(message) {
+  await terminateAllChildren();
   cleanupSmokeDirs();
   console.error(`smoke:dist FAILED: ${message}`);
   if (serverStderr) {
@@ -113,10 +134,12 @@ function tryConnect(port, host) {
 
 /** Spawn the compiled entry and wait for exit (or resolve null on timeout). */
 function spawnCompiled(envOverrides, waitMs = 20_000) {
-  const child = spawn(process.execPath, ['dist/server/index.js'], {
-    env: { ...process.env, DB_PATH: freshSmokeDb(), ...envOverrides },
-    stdio: ['ignore', 'ignore', 'pipe'],
-  });
+  const child = trackChild(
+    spawn(process.execPath, ['dist/server/index.js'], {
+      env: { ...process.env, DB_PATH: freshSmokeDb(), ...envOverrides },
+      stdio: ['ignore', 'ignore', 'pipe'],
+    }),
+  );
   let output = '';
   child.stderr?.on('data', (chunk) => {
     output += chunk.toString();
@@ -137,26 +160,28 @@ function spawnCompiled(envOverrides, waitMs = 20_000) {
 }
 
 if (!existsSync('dist/server/index.js')) {
-  fail('dist/server/index.js not found — run `npm run build` first');
+  await fail('dist/server/index.js not found — run `npm run build` first');
 }
 if (!existsSync('dist/client/index.html')) {
-  fail('dist/client/index.html not found — run `npm run build` first');
+  await fail('dist/client/index.html not found — run `npm run build` first');
 }
 
-const child = spawn(process.execPath, ['dist/server/index.js'], {
-  env: {
-    ...process.env,
-    PORT: String(PORT),
-    HOST,
-    DB_PATH: freshSmokeDb(),
-    NODE_ENV: 'production',
-    // The production guard requires an explicit secret; this is an obvious
-    // smoke-test value assembled from fragments so secret scanners skip it.
-    SESSION_SECRET: ['smoke-test-secret', 'value-0123456789'].join('-'),
-    LOG_LEVEL: 'error',
-  },
-  stdio: ['ignore', 'ignore', 'pipe'],
-});
+const child = trackChild(
+  spawn(process.execPath, ['dist/server/index.js'], {
+    env: {
+      ...process.env,
+      PORT: String(PORT),
+      HOST,
+      DB_PATH: freshSmokeDb(),
+      NODE_ENV: 'production',
+      // The production guard requires an explicit secret; this is an obvious
+      // smoke-test value assembled from fragments so secret scanners skip it.
+      SESSION_SECRET: ['smoke-test-secret', 'value-0123456789'].join('-'),
+      LOG_LEVEL: 'error',
+    },
+    stdio: ['ignore', 'ignore', 'pipe'],
+  }),
+);
 
 let exited = false;
 let exitCode = null;
@@ -174,7 +199,7 @@ let lastError;
 let healthy = false;
 while (Date.now() < readyDeadline) {
   if (exited) {
-    fail(`server process exited early (code ${exitCode})`);
+    await fail(`server process exited early (code ${exitCode})`);
   }
   try {
     const res = await rawGet('/health', LOOPBACK_HOST_HEADER);
@@ -194,35 +219,35 @@ while (Date.now() < readyDeadline) {
   await delay(200);
 }
 if (!healthy) {
-  fail(`server did not become healthy in time: ${String(lastError)}`);
+  await fail(`server did not become healthy in time: ${String(lastError)}`);
 }
 console.log('PASS: compiled server serves /health');
 
 // 2. External Host rejected with the typed 403 envelope + security headers.
 const rejected = await rawGet('/health', 'evil.example.com');
 if (rejected.status !== 403) {
-  fail(`external Host -> ${rejected.status}, expected 403`);
+  await fail(`external Host -> ${rejected.status}, expected 403`);
 }
 const envelope = JSON.parse(rejected.body);
 if (envelope.code !== 'invalid_host' || !envelope.correlationId || envelope.retryable !== false) {
-  fail(`unexpected 403 envelope: ${rejected.body.slice(0, 200)}`);
+  await fail(`unexpected 403 envelope: ${rejected.body.slice(0, 200)}`);
 }
 if (rejected.headers['x-content-type-options'] !== 'nosniff') {
-  fail('nosniff header missing on rejection response');
+  await fail('nosniff header missing on rejection response');
 }
 console.log('PASS: external Host rejected with typed 403 + security headers');
 
 // 3. Built client shell served same-origin with security headers.
 const shell = await rawGet('/', LOOPBACK_HOST_HEADER);
 if (shell.status !== 200 || !shell.body.includes('<div id="root">')) {
-  fail(`GET / -> ${shell.status}, expected the app shell`);
+  await fail(`GET / -> ${shell.status}, expected the app shell`);
 }
 const csp = shell.headers['content-security-policy'];
 if (!csp || !csp.includes("frame-ancestors 'none'")) {
-  fail('CSP frame-ancestors header missing on shell response');
+  await fail('CSP frame-ancestors header missing on shell response');
 }
 if (shell.headers['x-content-type-options'] !== 'nosniff') {
-  fail('nosniff header missing on shell response');
+  await fail('nosniff header missing on shell response');
 }
 console.log('PASS: built client shell served same-origin with security headers');
 
@@ -236,10 +261,10 @@ while (!exited && Date.now() < shutdownDeadline) {
 }
 if (!exited) {
   child.kill('SIGKILL');
-  fail('server did not exit within 10s of SIGTERM');
+  await fail('server did not exit within 10s of SIGTERM');
 }
 if (process.platform !== 'win32' && exitCode !== 0) {
-  fail(`server exited with code ${exitCode} after SIGTERM (expected 0)`);
+  await fail(`server exited with code ${exitCode} after SIGTERM (expected 0)`);
 }
 console.log(`PASS: server shut down (exit code ${exitCode})`);
 
@@ -258,19 +283,19 @@ for (const mode of ['development', 'test', 'production']) {
     LOG_LEVEL: 'error',
   });
   if (result.timedOut) {
-    fail(`HOST=0.0.0.0 in ${mode} mode: process did not exit within 20s`);
+    await fail(`HOST=0.0.0.0 in ${mode} mode: process did not exit within 20s`);
   }
   if (result.exitCode === 0) {
-    fail(`HOST=0.0.0.0 in ${mode} mode: process exited 0 (guard did not fire)`);
+    await fail(`HOST=0.0.0.0 in ${mode} mode: process exited 0 (guard did not fire)`);
   }
   if (!result.output.includes('loopback allowlist')) {
-    fail(
+    await fail(
       `HOST=0.0.0.0 in ${mode} mode: expected the loopback allowlist error, got:\n` +
         result.output.slice(0, 400),
     );
   }
   if (await tryConnect(port, '127.0.0.1')) {
-    fail(`HOST=0.0.0.0 in ${mode} mode: a listener was opened on port ${port}`);
+    await fail(`HOST=0.0.0.0 in ${mode} mode: a listener was opened on port ${port}`);
   }
   console.log(`PASS: non-loopback HOST rejected in ${mode} mode before listening`);
 }
@@ -278,17 +303,19 @@ for (const mode of ['development', 'test', 'production']) {
 // 6. Real IPv6 loopback connection (where the runner has an IPv6 stack).
 {
   const port = await getFreePort();
-  const v6Child = spawn(process.execPath, ['dist/server/index.js'], {
-    env: {
-      ...process.env,
-      PORT: String(port),
-      HOST: '::1',
-      DB_PATH: freshSmokeDb(),
-      NODE_ENV: 'development',
-      LOG_LEVEL: 'error',
-    },
-    stdio: ['ignore', 'ignore', 'pipe'],
-  });
+  const v6Child = trackChild(
+    spawn(process.execPath, ['dist/server/index.js'], {
+      env: {
+        ...process.env,
+        PORT: String(port),
+        HOST: '::1',
+        DB_PATH: freshSmokeDb(),
+        NODE_ENV: 'development',
+        LOG_LEVEL: 'error',
+      },
+      stdio: ['ignore', 'ignore', 'pipe'],
+    }),
+  );
   let v6Output = '';
   let v6Exited = false;
   let v6ExitCode = null;
@@ -314,7 +341,9 @@ for (const mode of ['development', 'test', 'production']) {
         break;
       }
       v6Child.kill('SIGKILL');
-      fail(`IPv6 loopback server exited early (code ${v6ExitCode}):\n` + v6Output.slice(0, 400));
+      await fail(
+        `IPv6 loopback server exited early (code ${v6ExitCode}):\n` + v6Output.slice(0, 400),
+      );
     }
     try {
       const res = await rawGet('/health', `[::1]:${port}`, '::1', port);
@@ -333,7 +362,7 @@ for (const mode of ['development', 'test', 'production']) {
     console.log('SKIP: IPv6 loopback unavailable on this runner (bind refused)');
   } else if (!v6Healthy) {
     v6Child.kill('SIGKILL');
-    fail(`IPv6 loopback server did not become healthy: ${String(v6LastError)}`);
+    await fail(`IPv6 loopback server did not become healthy: ${String(v6LastError)}`);
   } else {
     console.log('PASS: IPv6 loopback ([::1]) bind + request');
     v6Child.kill('SIGTERM');
@@ -347,6 +376,7 @@ for (const mode of ['development', 'test', 'production']) {
   }
 }
 
+await terminateAllChildren();
 cleanupSmokeDirs();
 console.log('smoke:dist OK');
 process.exit(0);

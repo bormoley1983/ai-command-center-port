@@ -139,7 +139,7 @@ digest refused (M1-A08); exact-byte apply 16 bytes. Aggregate
 `5e2a515f2881040d63bacf6b209c998d0e7f4c5f6c7c7cf62d399958051725cf`.
 
 Deterministic traces for the remaining A05–A08 behaviours:
-`tests/unit/integration/m1-5-attempt{20,21,22,23}.test.ts` plus
+`tests/unit/integration/m1-5-attempt{20,21,22,23,5,6,7}.test.ts` (preflight/lifecycle/crash reconciliation, dispatch provenance + apply revalidation, run/project binding, plan-then-apply split, forward migration v53, owner-only effects + predecessor-tree merges, predecessor enforcement / project ownership) plus
 `m0-10-restore-drill.test.ts`, `backup-drill.test.ts`,
 `m1-0-fixture-inventory.test.ts` — 35 tests across 7 files PASS in
 the remediation run. Limitation: apply uses the documented
@@ -201,13 +201,11 @@ wal_checkpoint(TRUNCATE);"` then `PRAGMA integrity_check;` before
   while the live app is open; close the app, then
   `restoreDatabase(backupPath, dbPath)` — it stages beside the target,
   validates integrity + schema/migration metadata read-only, refuses a
-  live write lock, moves the original aside (never deletes), replaces,
-  and rolls back on failure. Restart and re-run
+  live write lock, moves the original aside (never deletes) until the replacement rename succeeds, then removes the saved copy — **but** clears stale `.pre-restore` / `.restore-staged` leftovers at the start of each restore, so a failed restore's saved original can be lost on the _next_ attempt; keep an independent backup outside the target directory until the restore is verified. Restart and re-run
   `runMigrations(app, allMigrations)`. Configured default path:
   `./data/dev.sqlite` (override `DB_PATH`).
 - Candidate drill: `tests/integration/m1-6-backup-restore-drill.test.ts`
-  (remediation-3, PASS 3/3: corrupt-target restore, corrupt-backup
-  refusal with target untouched, restart round-trip) plus
+  (remediation-4, PASS 4/4: corrupt-target restore, corrupt-backup refusal with target untouched, interrupted-restore stale-artifact recovery, restart round-trip) plus
   `tests/integration/m0-10-restore-drill.test.ts`
   PASS (remediation batch of 35 tests incl. `backup-drill.test.ts`):
   restores exact bytes after corruption/deletion, refuses tampered
@@ -222,7 +220,7 @@ wal_checkpoint(TRUNCATE);"` then `PRAGMA integrity_check;` before
   child's ownership lease (60s staleness) blocked the next child.
   `scripts/smoke-dist.mjs` now gives each child a fresh `DB_PATH`;
   `npm run smoke:dist` PASSes all 8 checks (incl. IPv6 `[::1]`).
-  CI `Test (windows-latest)` shows the same fix on its next run.
+  CI outcome at `9a76f93` (run 51898360290): `Test (windows-latest)` **success** (smoke fix verified), `Test (ubuntu-latest)` success, coverage gate success; `Test (macos-latest)` **failed** with 2 tests, both fixed in remediation-4: `tests/unit/codex-transport.test.ts` Windows-killer describe now `skipIf(process.platform !== 'win32')`, and `tests/unit/integration/m1-5-attempt7.test.ts` now `realpathSync`-normalises tmpdir paths (macOS `/var` -> `/private/var` symlink). Local reruns PASS (43 tests incl. restore drill).
 - Coverage reports: `npm run test:coverage` writes
   `coverage/coverage-summary.json` + `coverage-final.json` (git-ignored
   artefacts); the gate prints global metrics and the 202-module

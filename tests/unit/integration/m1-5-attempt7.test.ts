@@ -615,11 +615,13 @@ describe('attempt-7: coverage of reconciler branches and project ownership', () 
   });
 
   it('applyAggregate verifies persisted project ownership when projectId is given', async () => {
-    const { mkdtempSync } = await import('node:fs');
+    const { mkdtempSync, realpathSync } = await import('node:fs');
     const { tmpdir } = await import('node:os');
     const { join } = await import('node:path');
-    const good = mkdtempSync(join(tmpdir(), 'm15-good-'));
-    const other = mkdtempSync(join(tmpdir(), 'm15-other-'));
+    // realpath: macOS tmpdir() is a symlink (/var -> /private/var), and
+    // applyAggregate compares the stored root against canonicalRoot().
+    const good = realpathSync(mkdtempSync(join(tmpdir(), 'm15-good-')));
+    const other = realpathSync(mkdtempSync(join(tmpdir(), 'm15-other-')));
     const db = freshDb();
     const agg = acceptedAgg(db);
     const fs = memFs({ ...base });

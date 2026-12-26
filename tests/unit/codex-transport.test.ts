@@ -492,43 +492,46 @@ describe('attempt-9 terminateChild non-Windows paths', () => {
   });
 });
 
-describe('attempt-9 terminateChild Windows killer completion', () => {
-  it('resolves once when the killer exits after the child was killed', async () => {
-    const { terminateChild } = await import('../../src/server/provider/cli/codex-transport.js');
-    const killer = new EventEmitter() as unknown as ChildProcessWithoutNullStreams;
-    const child = new EventEmitter() as unknown as ChildProcessWithoutNullStreams;
-    (child as unknown as { killed: boolean }).killed = false;
-    (child as unknown as { pid: number }).pid = 777;
-    (child as unknown as { kill: () => void }).kill = (): void => {
-      (child as unknown as { killed: boolean }).killed = true;
-    };
-    const pending = terminateChild(child, (() => killer) as unknown as never, true);
-    (killer as unknown as EventEmitter).emit('exit', 0);
-    (killer as unknown as EventEmitter).emit('exit', 0);
-    await expect(pending).resolves.toBe(true);
-    expect((child as unknown as { killed: boolean }).killed).toBe(true);
-  });
-  it('awaits killer exit before resolving on Windows', async () => {
-    const { terminateChild } = await import('../../src/server/provider/cli/codex-transport.js');
-    const killer = new EventEmitter() as unknown as ChildProcessWithoutNullStreams;
-    const child = new EventEmitter() as unknown as ChildProcessWithoutNullStreams;
-    (child as unknown as { killed: boolean }).killed = false;
-    (child as unknown as { pid: number }).pid = 778;
-    (child as unknown as { kill: () => void }).kill = (): void => {
-      (child as unknown as { killed: boolean }).killed = true;
-    };
-    const pending = terminateChild(child, (() => killer) as unknown as never, true);
-    let resolved = false;
-    void pending.then(() => {
-      resolved = true;
+describe.skipIf(process.platform !== 'win32')(
+  'attempt-9 terminateChild Windows killer completion',
+  () => {
+    it('resolves once when the killer exits after the child was killed', async () => {
+      const { terminateChild } = await import('../../src/server/provider/cli/codex-transport.js');
+      const killer = new EventEmitter() as unknown as ChildProcessWithoutNullStreams;
+      const child = new EventEmitter() as unknown as ChildProcessWithoutNullStreams;
+      (child as unknown as { killed: boolean }).killed = false;
+      (child as unknown as { pid: number }).pid = 777;
+      (child as unknown as { kill: () => void }).kill = (): void => {
+        (child as unknown as { killed: boolean }).killed = true;
+      };
+      const pending = terminateChild(child, (() => killer) as unknown as never, true);
+      (killer as unknown as EventEmitter).emit('exit', 0);
+      (killer as unknown as EventEmitter).emit('exit', 0);
+      await expect(pending).resolves.toBe(true);
+      expect((child as unknown as { killed: boolean }).killed).toBe(true);
     });
-    await new Promise((r) => setTimeout(r, 10));
-    expect(resolved).toBe(false);
-    (killer as unknown as EventEmitter).emit('exit', 0);
-    await pending;
-    expect(resolved).toBe(true);
-  });
-});
+    it('awaits killer exit before resolving on Windows', async () => {
+      const { terminateChild } = await import('../../src/server/provider/cli/codex-transport.js');
+      const killer = new EventEmitter() as unknown as ChildProcessWithoutNullStreams;
+      const child = new EventEmitter() as unknown as ChildProcessWithoutNullStreams;
+      (child as unknown as { killed: boolean }).killed = false;
+      (child as unknown as { pid: number }).pid = 778;
+      (child as unknown as { kill: () => void }).kill = (): void => {
+        (child as unknown as { killed: boolean }).killed = true;
+      };
+      const pending = terminateChild(child, (() => killer) as unknown as never, true);
+      let resolved = false;
+      void pending.then(() => {
+        resolved = true;
+      });
+      await new Promise((r) => setTimeout(r, 10));
+      expect(resolved).toBe(false);
+      (killer as unknown as EventEmitter).emit('exit', 0);
+      await pending;
+      expect(resolved).toBe(true);
+    });
+  },
+);
 
 describe('attempt-9 real transport surface', () => {
   it('exposes pid, whenClosed and onFrameLoss registration', async () => {

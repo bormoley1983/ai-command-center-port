@@ -3,10 +3,11 @@
  * disposable upgraded database, using the real entry points
  * `backupDatabase` / `restoreDatabase` (src/server/db/database.ts).
  * Covers: stop writers, backup, corrupt target, restore, restart
- * verification, corrupt-backup refusal, and original preservation.
+ * verification, corrupt-backup refusal, and interrupted-restore
+ * recovery (stale .pre-restore artifacts).
  */
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { writeFileSync } from 'node:fs';
+import { existsSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { backupDatabase, openDatabase, restoreDatabase } from '../../src/server/db/database.js';
 import { runMigrations } from '../../src/server/db/migrations.js';
@@ -59,6 +60,22 @@ describe('M1-6 backup/restore drill', () => {
     writeFileSync(backupPath, 'corrupt-not-a-database');
     expect(() => restoreDatabase(backupPath, dbPath)).toThrow();
     expect(markerOf(dbPath)).toBe('live');
+  });
+
+  it('survives an interrupted restore: stale .pre-restore artifacts are cleared and a fresh restore succeeds', () => {
+    seed(dbPath, 'before');
+    const app = openDatabase({ path: dbPath });
+    backupDatabase(app, backupPath);
+    app.close();
+    // Simulate a crashed previous restore that left recovery artifacts.
+    writeFileSync(`${dbPath}.pre-restore`, 'stale saved original');
+    writeFileSync(`${dbPath}.restore-staged`, 'stale staged copy');
+    writeFileSync(dbPath, 'corrupted');
+    restoreDatabase(backupPath, dbPath);
+    expect(markerOf(dbPath)).toBe('before');
+    // Successful restore removes the stale artifacts.
+    expect(existsSync(`${dbPath}.pre-restore`)).toBe(false);
+    expect(existsSync(`${dbPath}.restore-staged`)).toBe(false);
   });
 
   it('round-trips through restart after restore', () => {
