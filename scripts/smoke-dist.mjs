@@ -63,18 +63,32 @@ async function terminateAllChildren() {
 // confirmed terminated (a live child's database must not be deleted
 // from under it). Cleanup errors are reported, never thrown, so the
 // primary diagnostic is preserved.
-async function shutdownAndExit(code, message) {
-  const allTerminated = await terminateAllChildren();
-  if (allTerminated) {
-    cleanupSmokeDirs();
-  } else {
-    console.error('smoke:dist: retaining temp dirs (a spawned child did not terminate within 10s)');
-  }
-  if (message) console.error(message);
-  if (!allTerminated) {
-    console.error('smoke:dist FAILED: a spawned child did not terminate within 10s');
-  }
-  process.exit(code);
+// Single guarded shutdown path for every exit: terminate all
+// children first, then remove temp dirs only if every child was
+// confirmed terminated (a live child's database must not be deleted
+// from under it). Cleanup errors are reported, never thrown, so the
+// primary diagnostic is preserved. An unconfirmed termination is
+// always a failure exit — success is printed only after confirmation.
+let shutdownPromise = null;
+function shutdownAndExit(code, message) {
+  if (shutdownPromise) return shutdownPromise;
+  shutdownPromise = (async () => {
+    const allTerminated = await terminateAllChildren();
+    if (allTerminated) {
+      cleanupSmokeDirs();
+    } else {
+      console.error(
+        'smoke:dist: retaining temp dirs (a spawned child did not terminate within 10s)',
+      );
+    }
+    if (message) console.error(message);
+    if (!allTerminated) {
+      console.error('smoke:dist FAILED: a spawned child did not terminate within 10s');
+      process.exit(1);
+    }
+    process.exit(code);
+  })();
+  return shutdownPromise;
 }
 // Guaranteed cleanup on any unexpected rejection (e.g. a rawGet that
 // throws or a malformed 403 body that breaks JSON.parse).
@@ -424,6 +438,4 @@ for (const mode of ['development', 'test', 'production']) {
   }
 }
 
-console.log('smoke:dist OK');
-await shutdownAndExit(0);
-process.exit(0);
+await shutdownAndExit(0, 'smoke:dist OK');

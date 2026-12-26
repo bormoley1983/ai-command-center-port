@@ -107,6 +107,49 @@ describe('M1-6 backup/restore drill', () => {
     expect(markerOf(independentPath)).toBe('original');
   });
 
+  it('refuses a valid foreign SQLite database (no schema_migrations) and preserves the live marker', () => {
+    seed(dbPath, 'live');
+    // A perfectly valid SQLite database that is not an application backup.
+    const foreign = openDatabase({ path: backupPath });
+    foreign.statement('CREATE TABLE foreign_data (k TEXT PRIMARY KEY, v TEXT)').run();
+    foreign.statement("INSERT INTO foreign_data VALUES ('k', 'foreign')").run();
+    foreign.close();
+    expect(() => restoreDatabase(backupPath, dbPath)).toThrow(/schema_migrations/);
+    expect(markerOf(dbPath)).toBe('live');
+  });
+
+  it('refuses a backup with a tampered migration checksum and preserves the live marker', () => {
+    seed(dbPath, 'live');
+    seed(backupPath, 'backup');
+    const tampered = openDatabase({ path: backupPath });
+    tampered
+      .statement('UPDATE schema_migrations SET checksum = ? WHERE version = 1')
+      .run('0'.repeat(64));
+    tampered.close();
+    expect(() => restoreDatabase(backupPath, dbPath)).toThrow(/checksum mismatch/);
+    expect(markerOf(dbPath)).toBe('live');
+  });
+
+  it('refuses a reserved .pre-restore / .restore-staged path as the backup source', () => {
+    seed(dbPath, 'live');
+    // Staging clears the target's reserved paths before validation, so
+    // passing one as the source must never be accepted.
+    expect(() => restoreDatabase(`${dbPath}.pre-restore`, dbPath)).toThrow();
+    expect(() => restoreDatabase(`${dbPath}.restore-staged`, dbPath)).toThrow();
+    expect(markerOf(dbPath)).toBe('live');
+  });
+
+  it('restores a valid upgrade backup and verifies the marker after restart', () => {
+    seed(dbPath, 'old');
+    seed(backupPath, 'upgraded');
+    writeFileSync(dbPath, 'corrupt');
+    restoreDatabase(backupPath, dbPath);
+    const reopened = openDatabase({ path: dbPath });
+    runMigrations(reopened, allMigrations);
+    expect(reopened.statement<{ v: string }>('SELECT v FROM drill').get()!.v).toBe('upgraded');
+    reopened.close();
+  });
+
   it('round-trips through restart after restore', () => {
     seed(dbPath, 'v1');
     const app = openDatabase({ path: dbPath });

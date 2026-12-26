@@ -13,7 +13,9 @@
  * `serialize()/deserialize()` was found unreliable in Node 26 and is not used.
  */
 import { copyFileSync, existsSync, mkdirSync, renameSync, rmSync, statSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
+import { allMigrations } from './migrations-baseline.js';
 import { dirname, resolve } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 
@@ -391,16 +393,40 @@ function validateBackupFile(path: string): void {
     if (integrity?.integrity_check !== 'ok') {
       throw new Error(`integrity_check did not return ok (got ${JSON.stringify(integrity)})`);
     }
-    // The schema must be queryable; if the database carries migration
-    // records, they must be readable and well-shaped.
+    // The schema must be queryable, and the file must be an application
+    // database: `schema_migrations` is required, and every recorded
+    // version/checksum must match the migration registry (current or
+    // declared predecessor SQL). A foreign SQLite database that merely
+    // passes integrity_check is not a restorable backup.
     db.prepare('SELECT COUNT(*) AS c FROM sqlite_master').get();
     const tables = db
       .prepare(
         "SELECT COUNT(*) AS c FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations'",
       )
       .get() as { c?: number } | undefined;
-    if ((tables?.c ?? 0) > 0) {
-      db.prepare('SELECT version, checksum FROM schema_migrations').all();
+    if ((tables?.c ?? 0) === 0) {
+      throw new Error('backup has no schema_migrations table (not an application backup)');
+    }
+    const byVersion = new Map(allMigrations.map((m) => [m.version, m]));
+    const rows = db
+      .prepare('SELECT version, checksum FROM schema_migrations ORDER BY version')
+      .all() as unknown as readonly { version: number; checksum: string }[];
+    for (const row of rows) {
+      const migration = byVersion.get(row.version);
+      if (!migration) {
+        throw new Error(`backup records unknown migration version ${row.version}`);
+      }
+      const accepted = [
+        createHash('sha256').update(migration.sql.join('\n;\n')).digest('hex'),
+        ...(migration.predecessorSql ?? []).map((sql) =>
+          createHash('sha256').update(sql.join('\n;\n')).digest('hex'),
+        ),
+      ];
+      if (!accepted.includes(row.checksum)) {
+        throw new Error(
+          `backup migration ${row.version} checksum mismatch (not a verified backup)`,
+        );
+      }
     }
   } finally {
     db.close();
