@@ -270,6 +270,24 @@ describe('M1-6 backup/restore drill', () => {
       expect(() => restoreDatabase(alias, dbPath)).toThrow(/ambiguous filesystem alias/);
       expect(markerOf(dbPath)).toBe('live');
       expect(markerOf(backupPath)).toBe('backup');
+      // The actual sidecar (the symlink target) is untouched, checked
+      // before reopening live, which could clean sidecars up.
+      expect(readFileSync(`${dbPath}-wal`, 'utf8')).toBe('dummy wal');
+    },
+  );
+
+  it.runIf(process.platform !== 'win32')(
+    'refuses a source that is a symlink alias of a target -shm sidecar',
+    () => {
+      seed(dbPath, 'live');
+      seed(backupPath, 'backup');
+      writeFileSync(`${dbPath}-shm`, 'dummy shm');
+      const alias = join(sandbox.root, 'shm-alias');
+      symlinkSync(`${dbPath}-shm`, alias);
+      expect(() => restoreDatabase(alias, dbPath)).toThrow(/ambiguous filesystem alias/);
+      expect(markerOf(dbPath)).toBe('live');
+      expect(markerOf(backupPath)).toBe('backup');
+      expect(readFileSync(`${dbPath}-shm`, 'utf8')).toBe('dummy shm');
     },
   );
 
