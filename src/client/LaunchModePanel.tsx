@@ -179,7 +179,9 @@ export function LaunchModePanel({
           uncertainRef.current = true;
           setRecovery('unresolved');
         } else {
-          retireRecorded();
+          // Keep the recorded key so a reload recovers the receipt
+          // (handleRecovered retires it once dispatched); hide Continue.
+          setRecovery('idle');
         }
         return;
       }
