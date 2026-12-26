@@ -4,6 +4,15 @@ The agreed scope is in the [specification](specification.md); the [port map](por
 
 See the [implementation inventory and next work](dev/roadmap-checkpoint.md) for merged features, separate branches, release blockers and remaining MVP work. Checkboxes below track acceptance.
 
+## Original app workflows
+
+See the [29-workflow review](dev/original-app-parity.md) for user-visible gaps. The [delivery plan](dev/parity-delivery-plan.md) proposes these follow-ups against the existing milestones.
+
+- [ ] **D1-D3** Connect provider setup, launch, review and verified outcome. Restore board triage, conversations and attachments. Start with D1a-D1c and track the D1d write gate separately.
+- [ ] **D4-D5** Plan reusable agents, project handoffs, team choices and quota handling alongside S1, S2, S4 and S5.
+- [ ] **D6-D7** Schedule archive and restore, usage drill-down, host recovery, input and preferences.
+- [ ] **D8** Record decisions on support records, project tools, device access, relay and legacy data before adding optional integrations. R1 covers authenticated LAN.
+
 ## Source reuse gates
 
 - [x] **U1 Test assets:** adapt relevant upstream Modes, Approvals, CommandCenter and Routing cases into platform-independent tests with sanitized fixtures and source attribution; do not reuse the macOS-only verification script as CI. _(Done for F0: full 45-scenario triage recorded in docs/upstream-test-triage.md — the F0-portable upstream behavior (temp-dir fixture isolation) is hardened by the sanitized Git env (sanitizedGitEnv: allowlisted system vars, no inherited GIT_*/credential overrides, deterministic identity, null'd config, LC_ALL=C) and verified by the conflicting-variables test in tests/integration/fixture-harness.test.ts (fixture ops stay sandboxed; injected config/identity never reach Git; the other repo is untouched). The remaining 44 scenarios all require later features (F2–F6) and are moved to their owning milestones with explicit acceptance tests in the triage doc; the macOS-only microphone scenario stays rejected per U1. No upstream code is copied — behavioral adaptation only, Apache-2.0 reference at revision 91cad1c8f82579df35cc81f33a08ed49f6217dbd.)_

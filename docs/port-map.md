@@ -1,5 +1,7 @@
 # Port map
 
+The [workflow comparison](dev/original-app-parity.md) supplements this implementation map with pinned desktop, phone and browser evidence. See the [delivery plan](dev/parity-delivery-plan.md) for the proposed board mapping and user tests.
+
 Source links are pinned to the reviewed commit. The table maps source responsibilities across the roadmap. The [first deliverable pack](first-deliverable-pack/README.md) defines which responsibilities and tests ship in M0. The [backlog](backlog.md) gives implementation order, the [reuse plan](source-reuse.md) records source decisions, and [compatibility](compatibility.md) sets evidence for later interoperability.
 
 | Source reference | Proposed responsibility | Acceptance evidence |

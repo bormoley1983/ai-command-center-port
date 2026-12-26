@@ -39,7 +39,7 @@ Initially install with Node.js and Git plus repository setup commands. An option
 
 ## 4. Board and task lifecycle
 
-A user creates a project by selecting a local folder or cloning a Git repository, creates/selects an area, and adds a card. The card shows status, assigned agents, active access policy, routing preset, progress, events, pending approvals, review and final outcome. The source's exact stage vocabulary and mapping require inventory before implementation; preserve the source workflow concept without promising database compatibility.
+A user creates a project by selecting a local folder or cloning a Git repository, creates/selects an area, and adds a card. The card shows status, assigned agents, active access policy, routing preset, progress, events, pending approvals, review and final outcome. The [source stage inventory and proposed browser mapping](dev/parity-delivery-plan.md#board-and-card-behavior) document how the original board relates to card and run states. The [workflow review](dev/original-app-parity.md) records remaining gaps and optional scope.
 
 Minimum run lifecycle: draft → planning → awaiting plan approval → executing → review → awaiting user acceptance → accepted or rejected, with paused, interrupted, failed and cancelled outcomes as appropriate. Persist explicit state transitions with timestamps and causal events. A reviewer checks the result at least once by default, may request changes when configured, and cannot self-approve final user acceptance. Make failures and disabled integrations visible.
 
