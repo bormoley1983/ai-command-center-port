@@ -1674,4 +1674,52 @@ describe('review-9 key-scoped retirement', () => {
       'refresh',
     );
   });
+  it('pending B 404 then recorded A 500: Continue retries A and B stays retired', async () => {
+    const recoveryCalls: string[] = [];
+    let aCalls = 0;
+    vi.stubGlobal(
+      'fetch',
+      baseFetch((k) => {
+        recoveryCalls.push(k);
+        if (k === 'key-b') {
+          return jsonResponse({ ok: false }, 404);
+        }
+        aCalls++;
+        if (aCalls === 1) {
+          return jsonResponse({ ok: false }, 500);
+        }
+        return jsonResponse({
+          ok: true,
+          data: receipt,
+          planningIntentState: 'pending',
+          planningIntentUncertain: false,
+        });
+      }),
+    );
+    window.sessionStorage.setItem('launch-pending:7', 'key-b');
+    window.sessionStorage.setItem('launch-recorded:7', 'key-a');
+    await mount();
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    expect(recoveryCalls).toEqual(['key-b', 'key-a']);
+    expect(window.sessionStorage.getItem('launch-pending:7')).toBeNull();
+    expect(window.sessionStorage.getItem('launch-recorded:7')).toBe('key-a');
+    const cont = await act(async () => {
+      await new Promise((r) => setTimeout(r, 0));
+      return container.querySelector(
+        '[data-testid="continue-recorded-launch"]',
+      ) as HTMLButtonElement;
+    });
+    expect(cont).toBeTruthy();
+    await act(async () => {
+      cont.click();
+    });
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    expect(recoveryCalls).toEqual(['key-b', 'key-a', 'key-a']);
+    expect(window.sessionStorage.getItem('launch-pending:7')).toBeNull();
+    expect(window.sessionStorage.getItem('launch-recorded:7')).toBe('key-a');
+  });
 });

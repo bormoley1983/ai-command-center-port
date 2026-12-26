@@ -291,15 +291,19 @@ export function LaunchModePanel({
       if (unique.length > 0) {
         recoveringRef.current = true;
         setBusy(true);
+        let failedCandidate = unique[0]!;
+        const absent: string[] = [];
         try {
           let recovered: RecoveredLaunch | null = null;
           let used = unique[0]!;
           for (const candidate of unique) {
+            failedCandidate = candidate;
             recovered = await recoverTaskLaunch(projectId, candidate);
             if (recovered !== null) {
               used = candidate;
               break;
             }
+            absent.push(candidate);
           }
           if (recovered === null) {
             // Only the first candidate was checked for absence in a
@@ -309,10 +313,14 @@ export function LaunchModePanel({
             handleRecovered(recovered, used);
           }
         } catch (err) {
-          // Preserve an existing distinct recorded key on lookup error.
-          if (recordedStored === null) {
-            lockRecorded(unique[0]!);
+          // Confirmed-absent candidates stay retired; lock the
+          // candidate whose lookup actually failed so Continue
+          // retries it (e.g. recorded A after pending B 404ed),
+          // even when a distinct recorded key already exists.
+          for (const candidate of absent) {
+            retireRecorded(candidate);
           }
+          lockRecorded(failedCandidate);
           setRecovery('unresolved');
           setError(errorMessage(err, 'Launch recovery failed; retry later'));
         } finally {
