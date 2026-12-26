@@ -69,6 +69,12 @@ import {
   MAX_ALIAS_LENGTH,
 } from '../workspace/registration.js';
 import { exclusionsForProject } from '../workspace/exclusions.js';
+import {
+  getAttention,
+  getDesk,
+  MAX_PAGE_LIMIT,
+  type AttentionReason,
+} from '../board/projection.js';
 
 /** Filesystem paths in the registration body are bounded generously. */
 const MAX_PATH_LENGTH = 4096;
@@ -546,6 +552,90 @@ export async function boardRoutes(
         { now: opts.now },
       );
       return reply.code(200).send({ attempt: outcome.result, duplicate: outcome.duplicate });
+    },
+  );
+
+  // --- P07 D2a/D2b projections (read-only, session-guarded) ---
+  server.get<{
+    Querystring: {
+      projectId?: string;
+      area?: string;
+      assignee?: string;
+      state?: string;
+      pageToken?: string;
+      limit?: string;
+    };
+  }>('/api/v1/desk', { preHandler: guard }, async (request) => {
+    if (request.query.projectId === undefined) {
+      throw invalidIdError('projectId');
+    }
+    const limit = request.query.limit === undefined ? undefined : Number(request.query.limit);
+    if (limit !== undefined && !Number.isSafeInteger(limit)) {
+      throw invalidIdError('limit');
+    }
+    return getDesk(db, {
+      actor: actorFor(request),
+      projectId: parseIdParam(request.query.projectId),
+      area: request.query.area,
+      assignee: request.query.assignee,
+      state: request.query.state,
+      pageToken: request.query.pageToken,
+      limit,
+    });
+  });
+  server.get<{
+    Querystring: { projectId?: string; reason?: string; pageToken?: string; limit?: string };
+  }>('/api/v1/attention', { preHandler: guard }, async (request) => {
+    const limit = request.query.limit === undefined ? undefined : Number(request.query.limit);
+    if (limit !== undefined && !Number.isSafeInteger(limit)) {
+      throw invalidIdError('limit');
+    }
+    if (
+      request.query.reason !== undefined &&
+      !['recovery', 'approval', 'answer', 'review'].includes(request.query.reason)
+    ) {
+      throw invalidIdError('reason');
+    }
+    return getAttention(db, {
+      actor: actorFor(request),
+      projectId:
+        request.query.projectId === undefined ? undefined : parseIdParam(request.query.projectId),
+      reason: request.query.reason as AttentionReason | undefined,
+      pageToken: request.query.pageToken,
+      limit,
+    });
+  });
+  // Guarded read body: conversation/question search only via POST body (never URL/logs).
+  server.post<{
+    Body: { q: string; projectId?: number; reason?: string; pageToken?: string; limit?: number };
+  }>(
+    '/api/v1/attention/search',
+    {
+      preHandler: guard,
+      schema: {
+        body: {
+          type: 'object' as const,
+          required: ['q'] as const,
+          additionalProperties: false,
+          properties: {
+            q: { type: 'string', minLength: 1, maxLength: 200 },
+            projectId: { type: 'integer', minimum: 1 },
+            reason: { type: 'string', enum: ['recovery', 'approval', 'answer', 'review'] },
+            pageToken: { type: 'string', minLength: 1, maxLength: 512 },
+            limit: { type: 'integer', minimum: 1, maximum: MAX_PAGE_LIMIT },
+          },
+        },
+      },
+    },
+    async (request) => {
+      return getAttention(db, {
+        actor: actorFor(request),
+        projectId: request.body.projectId,
+        reason: request.body.reason as AttentionReason | undefined,
+        pageToken: request.body.pageToken,
+        limit: request.body.limit,
+        text: request.body.q,
+      });
     },
   );
 

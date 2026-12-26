@@ -1,0 +1,147 @@
+/**
+ * @vitest-environment jsdom
+ */
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { act, createElement } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { fetchAttention, fetchDesk, searchAttention } from '../../src/client/projection-api.js';
+import { AttentionPanel } from '../../src/client/AttentionPanel.js';
+
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+const ok = (body: unknown): Response =>
+  ({ ok: true, status: 200, json: async () => body }) as Response;
+let fetchMock: ReturnType<typeof vi.fn>;
+beforeEach(() => {
+  fetchMock = vi.fn();
+  vi.stubGlobal('fetch', fetchMock);
+});
+afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.useRealTimers();
+});
+
+describe('projection client api', () => {
+  it('builds query URLs and posts guarded search body', async () => {
+    fetchMock.mockResolvedValue(ok({ items: [], next: null, asOfSeq: 1 }));
+    await fetchDesk(7, { area: 'core', limit: 10, pageToken: 't' });
+    expect(fetchMock).toHaveBeenCalledWith(
+      '/api/v1/desk?projectId=7&area=core&pageToken=t&limit=10',
+      expect.objectContaining({ credentials: 'same-origin' }),
+    );
+    await fetchAttention();
+    expect(fetchMock).toHaveBeenLastCalledWith('/api/v1/attention', expect.anything());
+    await fetchDesk(7, { assignee: 'w', state: 'waiting' });
+    expect(fetchMock).toHaveBeenLastCalledWith(
+      '/api/v1/desk?projectId=7&assignee=w&state=waiting',
+      expect.anything(),
+    );
+    await fetchAttention({ projectId: 7, reason: 'answer', pageToken: 'p', limit: 5 });
+    expect(fetchMock).toHaveBeenLastCalledWith(
+      '/api/v1/attention?projectId=7&reason=answer&pageToken=p&limit=5',
+      expect.anything(),
+    );
+    await searchAttention('secret', { projectId: 7 });
+    const [url, init] = fetchMock.mock.calls.at(-1)!;
+    expect(url).toBe('/api/v1/attention/search');
+    expect(JSON.parse(String(init.body))).toEqual({ q: 'secret', projectId: 7 });
+    fetchMock.mockResolvedValue({ ok: false, status: 401, json: async () => ({}) } as Response);
+    await expect(fetchDesk(1)).rejects.toThrow('unauthorized');
+    fetchMock.mockResolvedValue({ ok: false, status: 500, json: async () => ({}) } as Response);
+    await expect(fetchAttention()).rejects.toThrow('API returned 500');
+  });
+  it('renders attention and navigates by stable identity', async () => {
+    vi.useFakeTimers();
+    fetchMock.mockResolvedValue(
+      ok({
+        asOfSeq: 3,
+        items: [
+          {
+            requestId: 'question-9',
+            reason: 'answer',
+            summary: 'Pick one?',
+            cardId: 42,
+            runId: 11,
+          },
+        ],
+      }),
+    );
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root: Root = createRoot(container);
+    const onNavigate = vi.fn();
+    await act(async () => {
+      root.render(createElement(AttentionPanel, { projectId: 7, onNavigate }));
+    });
+    expect(container.textContent).toContain('Pick one?');
+    const button = container.querySelector('button')!;
+    await act(async () => {
+      button.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    expect(onNavigate).toHaveBeenCalledWith(
+      expect.objectContaining({ cardId: 42 }),
+      expect.objectContaining({ projectId: 7 }),
+    );
+    await act(async () => {
+      root.unmount();
+    });
+    container.remove();
+  });
+  it('renders empty state and ignores stale snapshots', async () => {
+    vi.useFakeTimers();
+    fetchMock
+      .mockResolvedValueOnce(
+        ok({
+          asOfSeq: 5,
+          items: [{ requestId: 'q1', reason: 'answer', summary: 'First?', cardId: 1, runId: 1 }],
+        }),
+      )
+      .mockResolvedValue(
+        ok({
+          asOfSeq: 5,
+          items: [{ requestId: 'q2', reason: 'answer', summary: 'Second?', cardId: 2, runId: 2 }],
+        }),
+      );
+    const c1 = document.createElement('div');
+    document.body.appendChild(c1);
+    const r1: Root = createRoot(c1);
+    await act(async () => {
+      r1.render(createElement(AttentionPanel, { projectId: 7, onNavigate: vi.fn() }));
+    });
+    await act(async () => {
+      vi.advanceTimersByTime(3000);
+    });
+    expect(c1.textContent).toContain('First?');
+    expect(c1.textContent).not.toContain('Second?');
+    await act(async () => {
+      r1.unmount();
+    });
+    c1.remove();
+    fetchMock.mockResolvedValueOnce(ok({ asOfSeq: 5, items: [] }));
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root: Root = createRoot(container);
+    await act(async () => {
+      root.render(createElement(AttentionPanel, { projectId: 7, onNavigate: vi.fn() }));
+    });
+    expect(container.textContent).toContain('No pending attention.');
+    await act(async () => {
+      root.unmount();
+    });
+    container.remove();
+  });
+  it('shows error state when fetch fails', async () => {
+    vi.useFakeTimers();
+    fetchMock.mockRejectedValue(new Error('down'));
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root: Root = createRoot(container);
+    await act(async () => {
+      root.render(createElement(AttentionPanel, { projectId: null, onNavigate: vi.fn() }));
+    });
+    expect(container.textContent).toContain('Attention unavailable');
+    await act(async () => {
+      root.unmount();
+    });
+    container.remove();
+  });
+});

@@ -1,0 +1,227 @@
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import Fastify, { type FastifyInstance } from 'fastify';
+import cookie from '@fastify/cookie';
+import { openDatabase, type AppDatabase } from '../../src/server/db/database.js';
+import { runMigrations } from '../../src/server/db/migrations.js';
+import { allMigrations } from '../../src/server/db/migrations-baseline.js';
+import { createAccount } from '../../src/server/auth/account-store.js';
+import {
+  CALIBRATION_LADDER,
+  SCRYPT_P,
+  SCRYPT_R,
+  hashPassword,
+} from '../../src/server/auth/credentials.js';
+import { authRoutes } from '../../src/server/routes/auth.js';
+import { boardRoutes } from '../../src/server/routes/board.js';
+import { LoginRateLimiter } from '../../src/server/auth/rate-limit.js';
+import { mapErrorToEnvelope, sendError } from '../../src/server/errors.js';
+import { createCard } from '../../src/server/board/cards.js';
+import { createRun, savePlanRevision, transitionRun } from '../../src/server/runs/store.js';
+import { askRunQuestion } from '../../src/server/runs/planner.js';
+import { registerProject } from '../../src/server/workspace/registration.js';
+import { CSRF_COOKIE_NAME } from '../../src/server/auth/csrf.js';
+
+const FLOOR = { n: CALIBRATION_LADDER[0]!, r: SCRYPT_R, p: SCRYPT_P };
+const PASSWORD = 'horse';
+const USERNAME = 'owner';
+type Jar = Map<string, string>;
+let app: AppDatabase;
+let root: string;
+beforeEach(() => {
+  app = openDatabase({ path: ':memory:' });
+  runMigrations(app, allMigrations);
+  root = mkdtempSync(join(tmpdir(), 'acc-p07-'));
+});
+afterEach(() => {
+  app.close();
+  rmSync(root, { recursive: true, force: true });
+});
+function headers(jar: Jar, extra: Record<string, string> = {}): Record<string, string> {
+  const c = [...jar.entries()].map(([k, v]) => `${k}=${v}`).join('; ');
+  return c ? { cookie: c, ...extra } : extra;
+}
+function merge(jar: Jar, res: { headers: Record<string, unknown> }) {
+  const raw = res.headers['set-cookie'];
+  const list = raw === undefined ? [] : Array.isArray(raw) ? raw : [raw];
+  for (const e of list) {
+    const [kv] = String(e).split(';');
+    const i = kv.indexOf('=');
+    jar.set(kv.slice(0, i).trim(), kv.slice(i + 1).trim());
+  }
+}
+async function build() {
+  const s = Fastify({ logger: false });
+  await s.register(cookie, { secret: 'unit-test-cookie-signing-value' });
+  s.setErrorHandler((err, _r, reply) => {
+    const m = mapErrorToEnvelope(err);
+    return sendError(reply, m.statusCode, m.code, m.message, m.retryable);
+  });
+  await s.register(authRoutes, {
+    db: app,
+    rateLimiter: new LoginRateLimiter(),
+    cookieSecure: false,
+  });
+  await s.register(boardRoutes, { db: app });
+  await s.ready();
+  return s;
+}
+async function signIn(s: FastifyInstance): Promise<Jar> {
+  const jar: Jar = new Map();
+  merge(jar, await s.inject({ method: 'GET', url: '/api/v1/session', headers: headers(jar) }));
+  const login = await s.inject({
+    method: 'POST',
+    url: '/api/v1/session',
+    payload: { username: USERNAME, password: PASSWORD },
+    headers: headers(jar, { 'x-csrf-token': jar.get(CSRF_COOKIE_NAME) ?? '' }),
+  });
+  merge(jar, login);
+  expect(login.statusCode).toBe(200);
+  return jar;
+}
+async function seedWaiting(projectId: number, title: string) {
+  const card = createCard(app, { projectId, title }, { actor: USERNAME });
+  const run = createRun(app, { cardId: card.id, projectId, goal: 'do work' }, { actor: USERNAME });
+  let r = transitionRun(
+    app,
+    run.id,
+    { to: 'planning', expectedStateVersion: 1, reason: 'start' },
+    { actor: USERNAME },
+  );
+  const rev = savePlanRevision(
+    app,
+    {
+      runId: run.id,
+      plan: {
+        goal: 'do work',
+        steps: [],
+        roleAssignments: { coordinator: 'coord', worker: 'worker-1', reviewer: 'rev' },
+        readScope: [],
+        commands: [],
+      },
+    },
+    { actor: USERNAME },
+  );
+  r = transitionRun(
+    app,
+    run.id,
+    { to: 'awaiting_plan_approval', expectedStateVersion: r.stateVersion, reason: 'plan' },
+    { actor: USERNAME },
+  );
+  r = transitionRun(
+    app,
+    run.id,
+    { to: 'executing', expectedStateVersion: r.stateVersion, reason: 'approved' },
+    { actor: USERNAME },
+  );
+  const asked = askRunQuestion(
+    app,
+    {
+      runId: run.id,
+      planRevisionId: rev.id,
+      question: 'Which label should I use?',
+      expectedStateVersion: r.stateVersion,
+    },
+    { actor: USERNAME },
+  );
+  return { card, run: asked.run, question: asked.question };
+}
+describe('P07 projections', () => {
+  it('red: waiting task in another project is hidden from desk but visible in attention', async () => {
+    await createAccount(app, {
+      username: USERNAME,
+      credential: await hashPassword(PASSWORD, FLOOR),
+    });
+    const { mkdirSync } = await import('node:fs');
+    const dirA = join(root, 'a');
+    const dirB = join(root, 'b');
+    mkdirSync(dirA);
+    mkdirSync(dirB);
+    const pA = registerProject(app, { path: dirA, alias: 'A' }, { isReadable: () => true });
+    const pB = registerProject(app, { path: dirB, alias: 'B' }, { isReadable: () => true });
+    const waiting = await seedWaiting(pB.id, 'Waiting elsewhere');
+    await seedWaiting(pA.id, 'Local waiting');
+    const s = await build();
+    const jar = await signIn(s);
+    const desk = await s.inject({
+      method: 'GET',
+      url: `/api/v1/desk?projectId=${pA.id}`,
+      headers: headers(jar),
+    });
+    expect(desk.statusCode).toBe(200);
+    const d = desk.json() as any;
+    expect(d.items.map((i: any) => i.cardId)).not.toContain(waiting.card.id);
+    expect(d.counts.pending).toBe(1);
+    const att = await s.inject({
+      method: 'GET',
+      url: '/api/v1/attention?reason=answer',
+      headers: headers(jar),
+    });
+    const a = att.json() as any;
+    expect(
+      a.items.some(
+        (i: any) =>
+          i.cardId === waiting.card.id && i.actionRef === `question-${waiting.question.id}`,
+      ),
+    ).toBe(true);
+    // pagination bounded + token
+    const page = await s.inject({
+      method: 'GET',
+      url: `/api/v1/desk?projectId=${pA.id}&limit=1`,
+      headers: headers(jar),
+    });
+    const pg = page.json() as any;
+    expect(pg.items).toHaveLength(1);
+    const bad = await s.inject({
+      method: 'GET',
+      url: `/api/v1/desk?projectId=${pA.id}&limit=999`,
+      headers: headers(jar),
+    });
+    expect((bad.json() as any).items.length).toBeLessThanOrEqual(100);
+    // guarded body search only
+    const search = await s.inject({
+      method: 'POST',
+      url: '/api/v1/attention/search',
+      payload: { q: 'Which label' },
+      headers: headers(jar),
+    });
+    expect(search.statusCode).toBe(200);
+    expect((search.json() as any).items.length).toBe(2);
+    const unauth = await s.inject({ method: 'GET', url: '/api/v1/attention' });
+    expect(unauth.statusCode).toBe(401);
+    expect(
+      (
+        await s.inject({
+          method: 'GET',
+          url: `/api/v1/desk?projectId=${pA.id}&limit=abc`,
+          headers: headers(jar),
+        })
+      ).statusCode,
+    ).toBe(400);
+    expect(
+      (
+        await s.inject({
+          method: 'GET',
+          url: '/api/v1/attention?reason=bogus',
+          headers: headers(jar),
+        })
+      ).statusCode,
+    ).toBe(400);
+    expect(
+      (await s.inject({ method: 'GET', url: '/api/v1/desk', headers: headers(jar) })).statusCode,
+    ).toBe(400);
+    expect(
+      (
+        await s.inject({
+          method: 'POST',
+          url: '/api/v1/attention/search',
+          payload: { q: 'x', limit: 101 },
+          headers: headers(jar),
+        })
+      ).statusCode,
+    ).toBe(400);
+    await s.close();
+  });
+});

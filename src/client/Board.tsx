@@ -63,6 +63,7 @@ import { LaunchModePanel } from './LaunchModePanel.js';
 import { getRun } from './runs-api.js';
 import { RetentionPanel } from './RetentionPanel.js';
 import { RecoveryPanel } from './RecoveryPanel.js';
+import { AttentionPanel } from './AttentionPanel.js';
 import './styles/board.css';
 
 /** The card lifecycle transitions mirrored from the server
@@ -497,6 +498,13 @@ export function Board(): JSX.Element {
         </span>
       </header>
 
+      <AttentionPanel
+        projectId={selectedProjectId}
+        onNavigate={(item) => {
+          setSelectedProjectId(item.projectId);
+          setView({ name: 'card', cardId: item.cardId });
+        }}
+      />
       {readiness?.litellm !== undefined && !readiness.litellm.available && (
         <p role="status" data-testid="board-provider-readiness">
           No provider configured — choose a model in Provider setup to start planning.

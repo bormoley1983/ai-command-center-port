@@ -1,0 +1,203 @@
+import { describe, expect, it } from 'vitest';
+import { openDatabase, type AppDatabase } from '../../src/server/db/database.js';
+import { runMigrations } from '../../src/server/db/migrations.js';
+import { allMigrations } from '../../src/server/db/migrations-baseline.js';
+import { registerProject } from '../../src/server/workspace/registration.js';
+import { createCard } from '../../src/server/board/cards.js';
+import { createRun, savePlanRevision, transitionRun } from '../../src/server/runs/store.js';
+import { askRunQuestion } from '../../src/server/runs/planner.js';
+import { clampLimit, getAttention, getDesk } from '../../src/server/board/projection.js';
+
+function setup(): { app: AppDatabase; projectId: number } {
+  const app = openDatabase({ path: ':memory:' });
+  runMigrations(app, allMigrations);
+  const p = registerProject(app, { path: process.cwd(), alias: 'A' }, { isReadable: () => true });
+  return { app, projectId: p.id };
+}
+function runTo(
+  app: AppDatabase,
+  projectId: number,
+  title: string,
+  target:
+    'awaiting_plan_approval' | 'awaiting_answer' | 'awaiting_acceptance' | 'recovery_required',
+  area = 'core',
+) {
+  const card = createCard(app, { projectId, title, area }, { actor: 'o' });
+  const run = createRun(app, { cardId: card.id, projectId, goal: 'g' }, { actor: 'o' });
+  let r = transitionRun(
+    app,
+    run.id,
+    { to: 'planning', expectedStateVersion: 1, reason: 's' },
+    { actor: 'o' },
+  );
+  const rev = savePlanRevision(
+    app,
+    {
+      runId: run.id,
+      plan: {
+        goal: 'g',
+        steps: [],
+        roleAssignments: { coordinator: 'coord', worker: 'worker-1', reviewer: 'rev' },
+        readScope: [],
+        commands: [],
+      },
+    },
+    { actor: 'o' },
+  );
+  const step = (
+    to: Parameters<typeof transitionRun>[2]['to'],
+    extra: Record<string, unknown> = {},
+  ): void => {
+    r = transitionRun(
+      app,
+      run.id,
+      { to, expectedStateVersion: r.stateVersion, reason: 'x', ...extra },
+      { actor: 'o' },
+    );
+  };
+  if (target === 'awaiting_plan_approval') {
+    step('awaiting_plan_approval');
+  } else if (target === 'awaiting_answer') {
+    step('awaiting_plan_approval');
+    step('executing');
+    r = askRunQuestion(
+      app,
+      {
+        runId: run.id,
+        planRevisionId: rev.id,
+        question: 'Pick one?',
+        expectedStateVersion: r.stateVersion,
+      },
+      { actor: 'o' },
+    ).run;
+  } else if (target === 'awaiting_acceptance') {
+    step('awaiting_plan_approval');
+    step('executing');
+    step('reviewing');
+    step('awaiting_acceptance');
+  } else if (target === 'recovery_required') {
+    step('awaiting_plan_approval');
+    step('executing');
+    step('recovery_required');
+  }
+  return { card, run: r };
+}
+describe('projection service', () => {
+  it('clamps and validates limits', () => {
+    expect(clampLimit(undefined)).toBe(50);
+    expect(clampLimit(999)).toBe(100);
+    expect(() => clampLimit(0)).toThrow(/positive integer/);
+  });
+  it('filters desk by area/state/assignee, paginates by token, rebuilds on bad token', () => {
+    const { app, projectId } = setup();
+    const a = runTo(app, projectId, 'approval', 'awaiting_plan_approval');
+    runTo(app, projectId, 'other', 'awaiting_plan_approval', 'docs');
+    createCard(app, { projectId, title: 'plain', area: 'core' }, { actor: 'o' });
+    const byArea = getDesk(app, { actor: 'o', projectId, area: 'core' });
+    expect(byArea.items.map((i) => i.cardId)).toContain(a.card.id);
+    expect(byArea.items.every((i) => i.area === 'core')).toBe(true);
+    expect(getDesk(app, { actor: 'o', projectId, state: 'waiting' }).items).toHaveLength(2);
+    expect(getDesk(app, { actor: 'o', projectId, assignee: 'worker-1' }).items).toHaveLength(2);
+    expect(getDesk(app, { actor: 'o', projectId, assignee: 'nobody' }).items).toHaveLength(0);
+    expect(getDesk(app, { actor: 'o', projectId, state: 'done' }).items).toHaveLength(0);
+    expect(() => getDesk(app, { actor: 'o', projectId, limit: 0 })).toThrow();
+    const p1 = getDesk(app, { actor: 'o', projectId, limit: 1 });
+    expect(p1.next).not.toBeNull();
+    const p2 = getDesk(app, { actor: 'o', projectId, limit: 1, pageToken: p1.next! });
+    expect(p2.items[0]!.cardId).not.toBe(p1.items[0]!.cardId);
+    const rebuilt = getDesk(app, { actor: 'o', projectId, pageToken: 'garbage' });
+    expect(rebuilt.items[0]!.cardId).toBe(p1.items[0]!.cardId);
+    expect(() => getDesk(app, { actor: 'o', projectId: 999 })).toThrow();
+    app.close();
+  });
+  it('orders attention by priority then enqueue sequence', () => {
+    const { app, projectId } = setup();
+    const q = runTo(app, projectId, 'q', 'awaiting_answer');
+    runTo(app, projectId, 'rev', 'awaiting_acceptance');
+    runTo(app, projectId, 'rec', 'recovery_required');
+    runTo(app, projectId, 'appr', 'awaiting_plan_approval');
+    const att = getAttention(app, { actor: 'o' });
+    expect(att.items.map((i) => i.reason)).toEqual(['recovery', 'approval', 'answer', 'review']);
+    expect(att.items.find((i) => i.reason === 'answer')!.requestId).toBe(`question-${q.card.id}`);
+    expect(getAttention(app, { actor: 'o', reason: 'answer' }).items).toHaveLength(1);
+    expect(getAttention(app, { actor: 'o', text: 'Pick one?' }).items).toHaveLength(1);
+    expect(getAttention(app, { actor: 'o', text: 'nope' }).items).toHaveLength(0);
+    expect(() => getAttention(app, { actor: 'o', projectId: 42 })).toThrow();
+    const p1 = getAttention(app, { actor: 'o', limit: 2 });
+    const p2 = getAttention(app, { actor: 'o', limit: 2, pageToken: p1.next! });
+    expect(p2.items).toHaveLength(2);
+    expect(p1.items.map((i) => i.requestId)).not.toEqual(p2.items.map((i) => i.requestId));
+    expect(getAttention(app, { actor: 'o', projectId }).items).toHaveLength(4);
+    expect(getAttention(app, { actor: 'o', pageToken: 'bad' }).items).toHaveLength(4);
+    app.close();
+  });
+  it('non-attention runs project with no reason; title search matches', () => {
+    const { app, projectId } = setup();
+    const card = createCard(app, { projectId, title: 'Uniqueness marker' }, { actor: 'o' });
+    const run = createRun(app, { cardId: card.id, projectId, goal: 'g' }, { actor: 'o' });
+    let r = transitionRun(
+      app,
+      run.id,
+      { to: 'planning', expectedStateVersion: 1, reason: 's' },
+      { actor: 'o' },
+    );
+    savePlanRevision(
+      app,
+      {
+        runId: run.id,
+        plan: {
+          goal: 'g',
+          steps: [],
+          roleAssignments: { coordinator: 'c', worker: 'w', reviewer: 'r' },
+          readScope: [],
+          commands: [],
+        },
+      },
+      { actor: 'o' },
+    );
+    r = transitionRun(
+      app,
+      run.id,
+      { to: 'awaiting_plan_approval', expectedStateVersion: r.stateVersion, reason: 'p' },
+      { actor: 'o' },
+    );
+    transitionRun(
+      app,
+      run.id,
+      { to: 'executing', expectedStateVersion: r.stateVersion, reason: 'go' },
+      { actor: 'o' },
+    );
+    const desk = getDesk(app, { actor: 'o', projectId });
+    expect(desk.items[0]!.reason).toBeNull();
+    expect(desk.items[0]!.allowedActions).toEqual(['open']);
+    expect(getAttention(app, { actor: 'o' }).items).toHaveLength(0);
+    expect(getAttention(app, { actor: 'o', text: 'uniqueness' }).items).toHaveLength(0);
+    app.close();
+  });
+  it('done lane and malformed role assignments degrade to null assignee', () => {
+    const { app, projectId } = setup();
+    const done = createCard(app, { projectId, title: 'done one' }, { actor: 'o' });
+    app.statement("UPDATE cards SET status = 'done' WHERE id = ?").run(done.id);
+    const card = createCard(app, { projectId, title: 'bad roles' }, { actor: 'o' });
+    const run = createRun(app, { cardId: card.id, projectId, goal: 'g' }, { actor: 'o' });
+    app
+      .statement(
+        "INSERT INTO plan_revisions (run_id, revision, schema_version, goal, steps_json, role_assignments_json, read_scope_json, commands_json, created_at) VALUES (?, 1, 1, 'g', '[]', '{bad', '[]', '[]', '2026-01-01T00:00:00Z')",
+      )
+      .run(run.id);
+    const desk = getDesk(app, { actor: 'o', projectId });
+    expect(desk.items.find((i) => i.cardId === done.id)!.lane).toBe('done');
+    expect(desk.items.find((i) => i.cardId === card.id)!.assignee).toBeNull();
+    app.close();
+  });
+  it('queued cards sort before inbox', () => {
+    const { app, projectId } = setup();
+    const plain = createCard(app, { projectId, title: 'plain' }, { actor: 'o' });
+    const queued = createCard(app, { projectId, title: 'queued' }, { actor: 'o' });
+    app.statement('UPDATE cards SET in_queue = 1, queue_order = 1 WHERE id = ?').run(queued.id);
+    const desk = getDesk(app, { actor: 'o', projectId });
+    expect(desk.items[0]!.cardId).toBe(queued.id);
+    expect(desk.items[1]!.cardId).toBe(plain.id);
+    app.close();
+  });
+});
