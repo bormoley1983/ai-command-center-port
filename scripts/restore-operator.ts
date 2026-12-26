@@ -15,6 +15,9 @@
  * rename succeeds. After restore this script re-opens the target,
  * re-runs `runMigrations` and verifies the schema marker.
  */
+import { copyFileSync, mkdtempSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { parseArgs } from 'node:util';
 import { openDatabase } from '../src/server/db/database.js';
 import { restoreDatabase } from '../src/server/db/database.js';
@@ -31,6 +34,21 @@ const { values } = parseArgs({
 if (!values.backup || !values.target) {
   console.error('usage: npx tsx scripts/restore-operator.ts --backup <path> --target <path>');
   process.exit(2);
+}
+// Prove migration and schema compatibility on a private staged copy
+// FIRST: if this fails, the target (and any .pre-restore artifact)
+// is untouched. Only then replace the target.
+const stagedCopy = join(mkdtempSync(join(tmpdir(), 'restore-operator-')), 'staged.sqlite');
+copyFileSync(values.backup, stagedCopy);
+const probe = openDatabase({ path: stagedCopy });
+runMigrations(probe, allMigrations);
+const probeMarker = probe
+  .statement<{ value: string }>("SELECT value FROM app_meta WHERE key = 'schema_version'")
+  .get();
+probe.close();
+if (!probeMarker?.value) {
+  console.error('restore-operator: staged copy has no schema_version marker; refusing restore');
+  process.exit(1);
 }
 restoreDatabase(values.backup, values.target);
 const app = openDatabase({ path: values.target });

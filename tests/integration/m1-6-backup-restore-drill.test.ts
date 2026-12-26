@@ -139,6 +139,40 @@ describe('M1-6 backup/restore drill', () => {
     expect(markerOf(dbPath)).toBe('live');
   });
 
+  it('refuses a distinct valid backup placed at a reserved path and preserves both markers', () => {
+    seed(dbPath, 'live');
+    seed(`${dbPath}.pre-restore`, 'reserved-copy');
+    expect(() => restoreDatabase(`${dbPath}.pre-restore`, dbPath)).toThrow(/reserved restore path/);
+    expect(markerOf(dbPath)).toBe('live');
+    expect(markerOf(`${dbPath}.pre-restore`)).toBe('reserved-copy');
+    seed(`${dbPath}.restore-staged`, 'staged-copy');
+    expect(() => restoreDatabase(`${dbPath}.restore-staged`, dbPath)).toThrow(
+      /reserved restore path/,
+    );
+    expect(markerOf(`${dbPath}.restore-staged`)).toBe('staged-copy');
+    expect(markerOf(dbPath)).toBe('live');
+  });
+
+  it('refuses a backup with an empty schema_migrations registry and preserves the live marker', () => {
+    seed(dbPath, 'live');
+    seed(backupPath, 'backup');
+    const emptied = openDatabase({ path: backupPath });
+    emptied.statement('DELETE FROM schema_migrations').run();
+    emptied.close();
+    expect(() => restoreDatabase(backupPath, dbPath)).toThrow(/empty or non-baseline/);
+    expect(markerOf(dbPath)).toBe('live');
+  });
+
+  it('refuses a backup with a non-contiguous migration history', () => {
+    seed(dbPath, 'live');
+    seed(backupPath, 'backup');
+    const gapped = openDatabase({ path: backupPath });
+    gapped.statement('DELETE FROM schema_migrations WHERE version = 3').run();
+    gapped.close();
+    expect(() => restoreDatabase(backupPath, dbPath)).toThrow(/not a registry prefix/);
+    expect(markerOf(dbPath)).toBe('live');
+  });
+
   it('restores a valid upgrade backup and verifies the marker after restart', () => {
     seed(dbPath, 'old');
     seed(backupPath, 'upgraded');

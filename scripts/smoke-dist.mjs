@@ -74,18 +74,15 @@ function shutdownAndExit(code, message) {
   if (shutdownPromise) return shutdownPromise;
   shutdownPromise = (async () => {
     const allTerminated = await terminateAllChildren();
-    if (allTerminated) {
-      cleanupSmokeDirs();
-    } else {
-      console.error(
-        'smoke:dist: retaining temp dirs (a spawned child did not terminate within 10s)',
-      );
-    }
-    if (message) console.error(message);
     if (!allTerminated) {
-      console.error('smoke:dist FAILED: a spawned child did not terminate within 10s');
+      console.error(
+        'smoke:dist FAILED: a spawned child did not terminate within 10s; retaining temp dirs: ' +
+          smokeDirs.join(', '),
+      );
       process.exit(1);
     }
+    cleanupSmokeDirs();
+    if (message) console.log(message);
     process.exit(code);
   })();
   return shutdownPromise;

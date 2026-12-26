@@ -257,6 +257,21 @@ export function restoreDatabase(backupPath: string, targetPath: string): void {
   const savedPath = `${resolvedTarget}.pre-restore`;
   const sidecarSuffixes = ['-wal', '-shm'] as const;
 
+  // Reject reserved aliases BEFORE any cleanup: a caller that passes
+  // the staging/saved/sidecar path as the source must never cause a
+  // real recovery copy to be deleted. Compare canonical paths so
+  // platform-equivalent spellings (case, separators) cannot slip past.
+  const reserved = new Set(
+    [resolvedTarget, stagedPath, savedPath, ...sidecarSuffixes.map((s) => resolvedTarget + s)].map(
+      (p) => p.toLowerCase(),
+    ),
+  );
+  if (reserved.has(resolve(backupPath).toLowerCase())) {
+    throw new Error(
+      `Backup source must not be the target or a reserved restore path: ${backupPath}`,
+    );
+  }
+
   // Clear leftovers from a previously crashed restore.
   rmSync(stagedPath, { force: true });
   rmSync(savedPath, { force: true });
@@ -411,6 +426,21 @@ function validateBackupFile(path: string): void {
     const rows = db
       .prepare('SELECT version, checksum FROM schema_migrations ORDER BY version')
       .all() as unknown as readonly { version: number; checksum: string }[];
+    // Require a complete supported history: non-empty and a prefix of
+    // the registry in order (the registry itself skips some numbers).
+    // An empty registry or a partial history is not an application
+    // backup, even if every checksum matches.
+    if (rows.length === 0 || rows[0]!.version !== 1) {
+      throw new Error('backup has an empty or non-baseline schema_migrations history');
+    }
+    rows.forEach((row, index) => {
+      const expected = allMigrations[index]?.version;
+      if (row.version !== expected) {
+        throw new Error(
+          `backup schema_migrations history is not a registry prefix (expected ${expected}, got ${row.version})`,
+        );
+      }
+    });
     for (const row of rows) {
       const migration = byVersion.get(row.version);
       if (!migration) {
