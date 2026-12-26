@@ -12,6 +12,7 @@ import {
   linkSync,
   mkdirSync,
   readdirSync,
+  readFileSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -268,11 +269,11 @@ describe('M1-6 backup/restore drill', () => {
       const alias = join(sandbox.root, 'wal-alias');
       symlinkSync(`${dbPath}-wal`, alias, process.platform === 'win32' ? 'file' : undefined);
       expect(() => restoreDatabase(alias, dbPath)).toThrow(/ambiguous filesystem alias/);
+      // The actual sidecar (the symlink target) is untouched — check its
+      // bytes before reopening live, which could clean sidecars up.
+      expect(readFileSync(`${dbPath}-wal`, 'utf8')).toBe('dummy wal');
       expect(markerOf(dbPath)).toBe('live');
       expect(markerOf(backupPath)).toBe('backup');
-      // The actual sidecar (the symlink target) is untouched, checked
-      // before reopening live, which could clean sidecars up.
-      expect(readFileSync(`${dbPath}-wal`, 'utf8')).toBe('dummy wal');
     },
   );
 
@@ -285,9 +286,9 @@ describe('M1-6 backup/restore drill', () => {
       const alias = join(sandbox.root, 'shm-alias');
       symlinkSync(`${dbPath}-shm`, alias);
       expect(() => restoreDatabase(alias, dbPath)).toThrow(/ambiguous filesystem alias/);
+      expect(readFileSync(`${dbPath}-shm`, 'utf8')).toBe('dummy shm');
       expect(markerOf(dbPath)).toBe('live');
       expect(markerOf(backupPath)).toBe('backup');
-      expect(readFileSync(`${dbPath}-shm`, 'utf8')).toBe('dummy shm');
     },
   );
 
