@@ -55,14 +55,14 @@ after restart.
 
 ## Feature / mode matrix
 
-| Capability                                     | Windows                                                         | Linux                                | macOS                                                                                                                               |
-| ---------------------------------------------- | --------------------------------------------------------------- | ------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------- |
-| Web UI, board, LiteLLM single-worker (M0)      | Supported                                                       | Supported                            | Supported (tests-only CI job)                                                                                                       |
-| Codex / Claude CLI adapters                    | Supported, binary-gated smoke                                   | Supported                            | Supported (no live smoke run in this environment)                                                                                   |
-| Team execution, two-worker demo                | Supported (live LiteLLM demo)                                   | Supported (deterministic tests)      | Supported (deterministic tests)                                                                                                     |
-| Identity-bound F6 apply backends (ADR 0014 §3) | **Disabled** — `getApplyBackend()` returns `null` (fail-closed) | **Disabled** — same fail-closed gate | **Disabled / not advertised** — `PosixApplyBackend` needs Linux `libc.so.6` + `renameat2`; `probePlatformApplyBackend` fails closed |
-| `legacyOnly` test apply path                   | Enabled for tests/demo only                                     | Enabled for tests only               | Enabled for tests only                                                                                                              |
-| Coverage gate (≥90% global + per-module)       | Enforced (`npm run test:coverage`)                              | Enforced                             | Not enforced — `npm test` only (operator disposition 2026-12-26; CI-produced/pending)                                               |
+| Capability                                     | Windows                                                                             | Linux                                | macOS                                                                                                                               |
+| ---------------------------------------------- | ----------------------------------------------------------------------------------- | ------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------- |
+| Web UI, board, LiteLLM single-worker (M0)      | Supported                                                                           | Supported                            | Supported (tests-only CI job)                                                                                                       |
+| Codex / Claude CLI adapters                    | **Disabled on this machine** — Codex 0.180.0 ≠ pinned 0.179.0; Claude not installed | Supported                            | Supported (no live smoke run in this environment)                                                                                   |
+| Team execution, two-worker demo                | Supported (live LiteLLM demo)                                                       | Supported (deterministic tests)      | Supported (deterministic tests)                                                                                                     |
+| Identity-bound F6 apply backends (ADR 0014 §3) | **Disabled** — `getApplyBackend()` returns `null` (fail-closed)                     | **Disabled** — same fail-closed gate | **Disabled / not advertised** — `PosixApplyBackend` needs Linux `libc.so.6` + `renameat2`; `probePlatformApplyBackend` fails closed |
+| `legacyOnly` test apply path                   | Enabled for tests/demo only                                                         | Enabled for tests only               | Enabled for tests only                                                                                                              |
+| Coverage gate (≥90% global + per-module)       | Enforced (`npm run test:coverage`)                                                  | Enforced                             | Not enforced — `npm test` only (operator disposition 2026-12-26; CI-produced/pending)                                               |
 
 Disabled-capability causes: ADR 0014 §3 obligations (1)–(3) are not yet
 proven — Windows replacement/move remain pathname-bound (`MoveFileExW`)
@@ -75,39 +75,63 @@ there.
 
 ## M1-A01–A09 mapping
 
-| Case                                                                | Evidence on candidate revision                                                                                           | Status                                                                                |
-| ------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------- |
-| M1-A01 provider status / LiteLLM fallback                           | `tests/integration/provider-probe-routes.test.ts` (session/CSRF, 409 when unconfigured); full-suite PASS                 | Automated PASS                                                                        |
-| M1-A02 malformed/duplicate events, mid-turn termination, local-only | `tests/unit/f6-6-m0-01-05-evidence.test.ts` (M0 evidence checklist); retry-dispatch / command-routes tests in full suite | Automated PASS (checklist-style M0 evidence)                                          |
-| M1-A03 clone SSH/HTTPS, credential rejection                        | Clone tests in full suite; no live SSH/HTTPS clone run in this environment                                               | Automated PASS; live clone not demonstrated here                                      |
-| M1-A04 M0 DB upgrade, multi-area board                              | `tests/integration/board-persistence.test.ts`, `auth-migrations.test.ts` (full suite PASS)                               | Automated PASS                                                                        |
-| M1-A05 two disjoint writes, overlap, worker bound                   | `tests/unit/integration/m1-5-two-worker-demo.test.ts` (deterministic) + live demo below                                  | PASS (live, Windows)                                                                  |
-| M1-A06 restart reconciliation, pause on unproven ownership          | `tests/integration/f6-4-startup-reconciliation.test.ts` (78/78, full suite PASS)                                         | Automated PASS                                                                        |
-| M1-A07 conflicting child proposals, fresh review                    | Live demo: conflict on `app.txt` blocked, scoped resolution composed; deterministic demo test                            | PASS (live, Windows)                                                                  |
-| M1-A08 exact-digest acceptance, exact bytes                         | Live demo: stale-digest refused, exact-digest apply 16 bytes exact; deterministic demo test                              | PASS (live, Windows; `legacyOnly` path only)                                          |
-| M1-A09 M0 workflow, both CLIs disabled                              | `tests/unit/f6-6-m0-09-10-evidence.test.ts` + local-only retry-schedule tests in full suite                              | Automated PASS (checklist-style M0 evidence; no live both-CLIs-disabled run recorded) |
+| Case                                                                | Evidence on candidate revision                                                                                                                                                                                                                                                  | Status                                                                                |
+| ------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------- |
+| M1-A01 provider status / LiteLLM fallback                           | `tests/integration/provider-probe-routes.test.ts` (session/CSRF, 409 when unconfigured); full-suite PASS                                                                                                                                                                        | Automated PASS                                                                        |
+| M1-A02 malformed/duplicate events, mid-turn termination, local-only | `tests/unit/f6-6-m0-01-05-evidence.test.ts` (M0 evidence checklist); retry-dispatch / command-routes tests in full suite                                                                                                                                                        | Automated PASS (checklist-style M0 evidence)                                          |
+| M1-A03 clone SSH/HTTPS, credential rejection                        | Clone tests in full suite; no live SSH/HTTPS clone run in this environment                                                                                                                                                                                                      | Automated PASS; live clone not demonstrated here                                      |
+| M1-A04 M0 DB upgrade, multi-area board                              | `tests/integration/board-persistence.test.ts`, `auth-migrations.test.ts`, `m1-0-fixture-inventory.test.ts`, `m0-10-restore-drill.test.ts` (full suite + remediation batch PASS); no single test upgrades a _populated_ M0 fixture with an active approval and restart — partial | Automated PASS                                                                        |
+| M1-A05 two disjoint writes, overlap, worker bound                   | `tests/unit/integration/m1-5-two-worker-demo.test.ts` (deterministic) + live demo below                                                                                                                                                                                         | PASS (live, Windows)                                                                  |
+| M1-A06 restart reconciliation, pause on unproven ownership          | `tests/integration/f6-4-startup-reconciliation.test.ts` (78/78, full suite PASS)                                                                                                                                                                                                | Automated PASS                                                                        |
+| M1-A07 conflicting child proposals, fresh review                    | Live demo: conflict on `app.txt` blocked, scoped resolution composed; deterministic demo test                                                                                                                                                                                   | PASS (live, Windows)                                                                  |
+| M1-A08 exact-digest acceptance, exact bytes                         | Live demo: stale-digest refused, exact-digest apply 16 bytes exact; deterministic demo test                                                                                                                                                                                     | PASS (live, Windows; `legacyOnly` path only)                                          |
+| M1-A09 M0 workflow, both CLIs disabled                              | `tests/unit/f6-6-m0-09-10-evidence.test.ts` + local-only retry-schedule tests in full suite                                                                                                                                                                                     | Automated PASS (checklist-style M0 evidence; no live both-CLIs-disabled run recorded) |
 
-## M1a provider / onboarding smoke
+## M1a provider / onboarding smoke (remediation run, HEAD 1c04c0d)
 
-- `tests/integration/provider-probe-routes.test.ts` — PASS (in subset above).
-- `tests/integration/codex-windows-smoke.test.ts` — binary-gated
-  (`describe.skip` when the Codex binary is absent); it was in the
-  skipped file in the subset run, so **installed-auth read-only result
-  was not demonstrated live in this run**. Claude installed-auth smoke:
-  not run (no binary in this environment). Onboarding UI smoke: not
-  separately run; covered by `tests/unit` onboarding tests in the full
-  suite. These are recorded as unavailable-mode gaps, not passes.
+- `tests/integration/provider-probe-routes.test.ts` — PASS (fake/provider
+  configuration guards only; does not prove malformed-stream handling).
+- `tests/integration/codex-windows-smoke.test.ts` with
+  `CODEX_SMOKE_BINARY=.../OpenAI/Codex/bin/codex.exe` — **FAIL**:
+  probe returned `incompatible-version` (installed codex-cli 0.180.0
+  vs pinned `PINNED_CODEX_VERSION = '0.179.0'`). Expected fail-closed
+  behaviour for a mismatched binary; Codex is **disabled on this
+  machine** until the pin is re-verified and bumped.
+- Claude: binary not installed — **disabled**.
+- Onboarding browser flow: `npm run test:e2e:dev` PASS (1 test).
+  Full `npm run test:e2e`: 92 passed, 1 failed (webkit metrics
+  rejected-filter test); isolated rerun PASS — flaky, not counted as
+  a clean full-matrix pass.
+- Live HTTPS/SSH clone with credential rejection / collision /
+  cancellation / interrupted-publish recovery: **not demonstrated**
+  (no live remote); deterministic tests only.
+- M1-A09 / M0-11: `docs/f6-6-m0-11-checklist.md` requires an operator
+  run on Windows with internet disabled against a local LiteLLM/model.
+  **Not performed** (disabling internet mid-session is not safe to
+  automate here); `f6-6-m0-09-10-evidence.test.ts` only checks document
+  text. Full M0 sign-off is **open**; both release gates stay NO-GO.
 
-## M1b two-worker evidence
+## M1b two-worker evidence (remediation rerun, HEAD 1c04c0d)
 
-`docs/second-deliverable-pack/tasks/m1-5-two-worker-demo.md` — live
-Windows evidence: `npx tsx scripts/live-two-worker-demo/run-live-demo.ts`,
-counts dispatched 4, interrupted 1, respawns 1, candidates 2, conflict on
-`app.txt` blocked, scoped resolution, separate read-only reviewer via
-LiteLLM, stale-digest refused, exact-byte apply (16 bytes). Deterministic
-regression: `tests/unit/integration/m1-5-two-worker-demo.test.ts` PASS
-(1 test, in subset above). Limitation: apply uses the documented
-`legacyOnly` test path; production F6 apply stays fail-closed.
+`npx tsx scripts/live-two-worker-demo/run-live-demo.ts` rerun on the
+candidate (LiteLLM `http://192.168.100.49:4000`, model
+`glimmer:single-low`, Node 26.15.1): **PASS** — dispatched 4,
+interrupted 1, respawns 1, candidates 2 (child-a `TITLE-A`, child-b
+`title-B`); conflict on `app.txt` blocked; scoped resolution composed
+(revision `341e4abd…`); separate read-only reviewer approved; stale
+digest refused (M1-A08); exact-byte apply 16 bytes. Aggregate
+`5c2971b3-f98a-41a3-b59c-ecff1fe2101d`, digest
+`5e2a515f2881040d63bacf6b209c998d0e7f4c5f6c7c7cf62d399958051725cf`.
+
+Deterministic traces for the remaining A05–A08 behaviours:
+`tests/unit/integration/m1-5-attempt{20,21,22,23}.test.ts` plus
+`m0-10-restore-drill.test.ts`, `backup-drill.test.ts`,
+`m1-0-fixture-inventory.test.ts` — 35 tests across 7 files PASS in
+the remediation run. Limitation: apply uses the documented
+`legacyOnly` test path; production F6 apply stays fail-closed. The
+earlier live run in `m1-5-two-worker-demo.md` was from starting HEAD
+`8dd8a986`; the run above pins the remediated behaviour to this
+candidate.
 
 ## Independent review outcome
 
@@ -127,17 +151,20 @@ regression: `tests/unit/integration/m1-5-two-worker-demo.test.ts` PASS
 
 ## Go / no-go (M1-6.2)
 
-- **M1a: GO (conditional)** — deterministic suite, coverage gate, provider
-  probe and migration evidence pass on Windows and Linux; live
-  installed-auth smoke for Codex/Claude and live SSH/HTTPS clone were not
-  demonstrated in this environment (see above) — re-verify on a
-  teammate machine with both CLIs installed before external release.
+- **M1a: NO-GO pending prerequisites.** Full M0 sign-off (M0-11
+  offline operator run) is open; installed Codex is incompatible
+  (0.180.0 vs pinned 0.179.0), Claude is absent, and live clone /
+  malformed-stream / mid-turn-termination demonstrations were not
+  performed. The deterministic suite and coverage gate pass, but do
+  not substitute for these. Owner: operator (M0-11 run) + provider
+  pin re-verification; rerun the enabled-mode matrix afterwards.
 - **M1b: NO-GO for production F6 apply; GO for the team-execution demo /
   legacyOnly path only.** Two-worker conflict/recovery/acceptance is
-  demonstrated live on Windows, but ADR 0014 §3 proof is incomplete and
-  `getApplyBackend()` returns `null`. Rollout gate: production apply
-  stays disabled (fail-closed) until a handle-bound primitive passes
-  independent review; the enabled-mode matrix above must be rerun then.
+  demonstrated live on Windows at this candidate, but ADR 0014 §3 proof
+  is incomplete and `getApplyBackend()` returns `null`. Rollout gate:
+  production apply stays disabled (fail-closed) until a handle-bound
+  primitive passes independent review; the enabled-mode matrix must be
+  rerun then.
 
 ## Recovery / restore procedure
 
@@ -154,12 +181,28 @@ wal_checkpoint(TRUNCATE);"` then `PRAGMA integrity_check;` before
   reservations/workspaces, and pauses the affected capability if
   ownership cannot be established (`docs/dev/f6-4-startup-reconciliation.md`).
 
+- Candidate drill: `tests/integration/m0-10-restore-drill.test.ts`
+  PASS (remediation batch of 35 tests incl. `backup-drill.test.ts`):
+  restores exact bytes after corruption/deletion, refuses tampered
+  content-store bytes leaving the target untouched. Operator action on
+  a reconciliation pause: investigate the recorded ownership evidence
+  (recovery panel / audit events) and do not resume blindly.
+
 ## Limitations
 
-- `npm run smoke:dist` fails locally on Windows ("IPv6 loopback server
-  exited early") and CI `Test (windows-latest)` fails only at the same
-  Smoke step; coverage step passes. Environment-specific, not a
-  coverage/typecheck failure.
+- `npm run smoke:dist` **fixed in remediation**: root cause was not IPv6
+  — every smoke child shared `./data/dev.sqlite`, so a SIGTERM-killed
+  child's ownership lease (60s staleness) blocked the next child.
+  `scripts/smoke-dist.mjs` now gives each child a fresh `DB_PATH`;
+  `npm run smoke:dist` PASSes all 8 checks (incl. IPv6 `[::1]`).
+  CI `Test (windows-latest)` shows the same fix on its next run.
+- Coverage reports: `npm run test:coverage` writes
+  `coverage/coverage-summary.json` + `coverage-final.json` (git-ignored
+  artefacts); the gate prints global metrics and the 202-module
+  inventory result. The two Linux-gated modules
+  (`identity-probe.ts`, `posix-apply-backend.ts`) are reported in
+  `docs/dev/m1-5-coverage-evidence.md` (Linux: 97.95%/96.42% and
+  100%/95.45% lines/branches).
 - `npm ci` blocks `koffi@3.5.1` install scripts by npm policy; ADR 0014
   fixtures still pass 19/19 on Windows (prebuilt bindings present).
 - macOS result is CI-produced/pending (tests-only job).

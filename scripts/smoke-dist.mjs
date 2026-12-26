@@ -20,7 +20,16 @@
  * Exits non-zero on the first failure. Requires `npm run build` first.
  */
 import { spawn } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { existsSync, mkdtempSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+// Each spawned server gets its own database so a forcibly terminated
+// child's ownership lease (heartbeat-based, 60s staleness) can never
+// block the next child.
+function freshSmokeDb() {
+  return join(mkdtempSync(join(tmpdir(), 'smoke-dist-')), 'smoke.sqlite');
+}
 import { request } from 'node:http';
 import { connect, createServer as createNetServer } from 'node:net';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -97,7 +106,7 @@ function tryConnect(port, host) {
 /** Spawn the compiled entry and wait for exit (or resolve null on timeout). */
 function spawnCompiled(envOverrides, waitMs = 20_000) {
   const child = spawn(process.execPath, ['dist/server/index.js'], {
-    env: { ...process.env, ...envOverrides },
+    env: { ...process.env, DB_PATH: freshSmokeDb(), ...envOverrides },
     stdio: ['ignore', 'ignore', 'pipe'],
   });
   let output = '';
@@ -131,6 +140,7 @@ const child = spawn(process.execPath, ['dist/server/index.js'], {
     ...process.env,
     PORT: String(PORT),
     HOST,
+    DB_PATH: freshSmokeDb(),
     NODE_ENV: 'production',
     // The production guard requires an explicit secret; this is an obvious
     // smoke-test value assembled from fragments so secret scanners skip it.
@@ -265,6 +275,7 @@ for (const mode of ['development', 'test', 'production']) {
       ...process.env,
       PORT: String(port),
       HOST: '::1',
+      DB_PATH: freshSmokeDb(),
       NODE_ENV: 'development',
       LOG_LEVEL: 'error',
     },
