@@ -29,7 +29,11 @@ if (!proof) {
   );
   process.exit(1);
 }
-const allPassed = proof.checks.every((c) => c.passed);
+const allPassed =
+  proof.checks.every((c) => c.passed) &&
+  proof.probe.available &&
+  proof.sameVolume &&
+  !proof.crossVolumeEnabled;
 console.log(
   JSON.stringify(
     {

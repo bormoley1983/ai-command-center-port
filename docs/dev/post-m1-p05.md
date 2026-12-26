@@ -18,13 +18,23 @@ application (P06) code is included.
 - Fixtures: `tests/integration/p05-platform-proof.test.ts` (red case
   first: target swap during write), `tests/unit/workspace/platform-proof.test.ts`
   (enablement gate).
-- Fresh per-workspace probe: every collection calls
-  `probePlatformApplyBackend(workspaceDir)` — never cached, never taken
-  from a temp dir. A probe of one directory does not enable another.
-- Restart reconciliation: after an edit, the proof re-reads only from
-  disk (`readLiveIdentity` + `classifyPath`) and requires
-  `confirmed-postimage` (applied), `confirmed-preimage` (reverted) and
-  `uncertain` (divergent bytes).
+- Fresh per-workspace probe: every collection probes the **canonical
+  (realpath)** workspace — symlinks / `..` segments cannot redirect it
+  — never cached, never taken from a temp dir. A probe of one directory
+  does not enable another. The fixture root is created inside the
+  canonical directory and `sameVolume` is the honest `dev` comparison;
+  if the probe is unavailable or volumes differ, no backend operation
+  runs and `npm run proof:p05` exits non-zero.
+- Restart reconciliation: each phase seeds an in-flight operation in a
+  fresh file-backed store, closes it, reopens it on a new connection and
+  runs `reconcileStartupOperations` — `confirmed-postimage` (applied),
+  `confirmed-preimage` (reverted), `uncertain` (divergent bytes) and a
+  delete tombstone (`confirmed-postimage` for an absent target with a
+  recorded absent postimage). No in-memory state crosses the reopen.
+- Enablement is bound to evidence: `hasCompleteCheckSet()` requires
+  exactly the ten required check ids, each with its expected operation
+  and passed, and `evaluateEnablement()` can require an expected
+  platform + workspace identity (canonical dir, dev, ino).
 
 ## Red case
 
@@ -45,13 +55,34 @@ identity-bound backends.
 Cross-volume rename: **disabled** (`crossVolumeEnabled: false` in every
 proof). Before/after-mutation failure fixtures pass on both proven
 platforms (pre-image preserved before, verified post-image kept after).
+Move is proven by identity (dev/ino/nlink/mode/digest preserved, source
+absent), not bytes alone; the swap red case requires the exact
+substituted identity to survive at the target.
 
 Evidence commands (developer-run):
 
 ```sh
-npx vitest run tests/integration/p05-platform-proof.test.ts tests/integration/f6-adr0014-platform-backends.test.ts tests/integration/f6-adr0014-identity-probe.test.ts  # Windows: 23 passed; Linux (WSL): 23 passed
-npm run proof:p05 -- <workspaceDir>
+npx vitest run tests/integration/p05-platform-proof.test.ts tests/unit/workspace/platform-proof.test.ts tests/integration/f6-adr0014-platform-backends.test.ts tests/integration/f6-adr0014-identity-probe.test.ts tests/integration/f6-4-startup-reconciliation.test.ts  # Windows: 117 passed; Linux (WSL): 117 passed
+npm run proof:p05 -- <isolated-workspace>
+npm run test:coverage
 ```
+
+Proof receipts (developer-run, revision-pinned to the remediation SHA):
+
+- Windows (win32): `npm run proof:p05 -- <worktree>` exit 0, 10/10
+  checks passed, `enabled: false`, restart post/pre/divergent =
+  confirmed-postimage/confirmed-preimage/uncertain, delete tombstone =
+  confirmed-postimage. Workspace volume identifier (sanitized): `dev`
+  differs per host; proof records the canonical dir + dev + ino.
+- Linux (WSL Ubuntu): `tsx scripts/p05-platform-proof.ts /tmp/p05-linux-ws`
+  exit 0, 10/10 checks passed, `enabled: false`, same restart outcomes.
+  Workspace identity: canonicalDir `/tmp/p05-linux-ws`, dev 73, ino 16.
+- Coverage (Windows full gate): global lines 97.14%, branches 93.35%,
+  functions 99.02%, statements 97.11%; `coverage:check`: all 205
+  production modules meet 90% thresholds. Full suite: 3716 passed,
+  36 skipped (3752). Skips are pre-existing platform-conditional suites
+  (e.g. Windows-only / Linux-only / macOS-only tests on the host running
+  them), not P05 checks; P05 tests run on both Windows and Linux.
 
 ## Missing proofs / disabled operations
 
@@ -68,4 +99,7 @@ verify-to-`unlinkat` window). `getApplyBackend()` remains `null`.
 Full CI gate per `docs/post-m1-design/delivery.md` is recorded in the
 review request / result handoff for the final SHA (clean install, lint,
 type check, format, build, coverage 90% lines/branches globally and per
-first-party module, distribution smoke; browser jobs where applicable).
+first-party module, distribution smoke). Browser jobs were not run for
+this slice: it adds no UI/client code (server-only proof harness and
+script); `npm run build` covers the client bundle. macOS and the
+unresolved syscall windows remain explicitly disabled.

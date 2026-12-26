@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { mkdtempSync, existsSync, rmSync } from 'node:fs';
+import { mkdtempSync, existsSync, mkdirSync, rmSync, realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -35,6 +35,7 @@ describe.skipIf(!runs)('P05 platform proof (ADR 0014)', () => {
     try {
       const proof = collectPlatformProof(ws, platformBackend()!);
       expect(proof.workspaceDir).toBe(ws);
+      expect(proof.workspaceIdentity.canonicalDir).toBe(realpathSync(ws));
       expect(proof.probe.platform).toBe(process.platform);
       expect(proof.probe.available).toBe(true);
       expect(proof.sameVolume).toBe(true);
@@ -42,6 +43,28 @@ describe.skipIf(!runs)('P05 platform proof (ADR 0014)', () => {
       expect(proof.restart.classification).toBe('confirmed-postimage');
       expect(proof.restart.preimageClassification).toBe('confirmed-preimage');
       expect(proof.restart.divergentClassification).toBe('uncertain');
+      expect(proof.restart.deleteTombstone).toBe('confirmed-postimage');
+      expect(
+        proof.checks.find((c) => c.id === 'after-mutation-failure-postimage-verified')?.passed,
+      ).toBe(true);
+      expect(proof.checks.find((c) => c.id === 'move')?.evidence).toMatch(/identity/);
+    } finally {
+      rmSync(ws, { recursive: true, force: true });
+    }
+  });
+
+  it('probes the canonical workspace for a ..-segment path, not the raw input', () => {
+    const ws = mkdtempSync(join(tmpdir(), 'p05-ws-'));
+    try {
+      mkdirSync(join(ws, 'sub'), { recursive: true });
+      const proof = collectPlatformProof(join(ws, 'sub', '..'), platformBackend()!);
+      expect(proof.workspaceIdentity.canonicalDir).toBe(realpathSync(ws));
+      expect(proof.probe.available).toBe(true);
+      expect(proof.sameVolume).toBe(true);
+      expect(
+        proof.checks.every((c) => c.passed),
+        JSON.stringify(proof.checks),
+      ).toBe(true);
     } finally {
       rmSync(ws, { recursive: true, force: true });
     }
