@@ -10,8 +10,10 @@
  * task-launches — never a global oldest-pending sweep, so one project's
  * Start can never consume another project's intent. Provider failures
  * are truthful: a provider-failed outcome releases the intent instead
- * of marking it dispatched; thrown errors release as well. A crash
- * after send may leave a claimed intent; recovery reclaims it by ID.
+ * of marking it dispatched. The send boundary is persisted before the
+ * provider call and completion/release are fenced by ownership
+ * generation; a thrown error or crash after send holds the claim for
+ * reconciliation rather than risking a duplicate send.
  */
 import type { AppDatabase } from '../db/database.js';
 import {
@@ -20,6 +22,7 @@ import {
   getPlanningIntent,
   holdPlanningIntent,
   markPlanningIntentDispatched,
+  markPlanningIntentSent,
   releasePlanningIntent,
 } from './store.js';
 import { getRun } from '../runs/store.js';
@@ -31,7 +34,7 @@ export interface DispatchResult {
   runId: number;
   dispatched: boolean;
   held?: boolean;
-  outcome?: PlanRunOutcomeKind | 'already-claimed';
+  outcome?: PlanRunOutcomeKind | 'already-claimed' | 'uncertain';
 }
 
 export async function dispatchPlanningIntent(
@@ -54,11 +57,13 @@ export async function dispatchPlanningIntent(
       };
     }
     if (existing?.state === 'claimed') {
+      // A sent claim's outcome is uncertain — never retry the send;
+      // a fresh unsent claim belongs to an in-flight dispatch.
       return {
         planningIntentId: existing.id,
         runId: existing.runId,
         dispatched: false,
-        outcome: 'already-claimed',
+        outcome: existing.sentAt !== null ? 'uncertain' : 'already-claimed',
       };
     }
     return null;
@@ -66,7 +71,13 @@ export async function dispatchPlanningIntent(
   const run = getRun(app, intent.runId);
   const settings = loadProviderSettings(app);
   if (run === undefined || settings === null) {
-    releasePlanningIntent(app, intent.id, deps, run === undefined ? { withEvent: false } : {});
+    releasePlanningIntent(
+      app,
+      intent.id,
+      deps,
+      run === undefined ? { withEvent: false } : {},
+      intent.generation,
+    );
     return { planningIntentId: intent.id, runId: intent.runId, dispatched: false };
   }
   const frozen = getFrozenRequest(app, intent.taskLaunchId);
@@ -75,8 +86,18 @@ export async function dispatchPlanningIntent(
     typeof frozen.settingsRevision === 'number' &&
     frozen.settingsRevision !== settings.revision
   ) {
-    holdPlanningIntent(app, intent.id, deps, 'settings-changed');
+    holdPlanningIntent(app, intent.id, deps, 'settings-changed', intent.generation);
     return { planningIntentId: intent.id, runId: intent.runId, dispatched: false, held: true };
+  }
+  // Send boundary: persist that this generation is about to call the
+  // provider, before the call. A superseded claim stops here — no send.
+  if (!markPlanningIntentSent(app, intent.id, intent.generation, deps)) {
+    return {
+      planningIntentId: intent.id,
+      runId: intent.runId,
+      dispatched: false,
+      outcome: 'already-claimed',
+    };
   }
   let outcome: PlanRunOutcomeKind;
   try {
@@ -91,13 +112,27 @@ export async function dispatchPlanningIntent(
       deps,
     ));
   } catch {
-    releasePlanningIntent(app, intent.id, deps);
-    return { planningIntentId: intent.id, runId: intent.runId, dispatched: false };
+    // The provider call may have been sent before the failure; hold the
+    // claim for reconciliation instead of releasing it for a duplicate.
+    return {
+      planningIntentId: intent.id,
+      runId: intent.runId,
+      dispatched: false,
+      outcome: 'uncertain',
+    };
   }
   if (outcome !== 'plan-submitted') {
-    releasePlanningIntent(app, intent.id, deps);
+    // The provider answered (failure outcome): releasing is safe.
+    releasePlanningIntent(app, intent.id, deps, {}, intent.generation);
     return { planningIntentId: intent.id, runId: intent.runId, dispatched: false, outcome };
   }
-  markPlanningIntentDispatched(app, intent.id, deps);
+  if (!markPlanningIntentDispatched(app, intent.id, deps, intent.generation)) {
+    return {
+      planningIntentId: intent.id,
+      runId: intent.runId,
+      dispatched: false,
+      outcome: 'already-claimed',
+    };
+  }
   return { planningIntentId: intent.id, runId: intent.runId, dispatched: true, outcome };
 }

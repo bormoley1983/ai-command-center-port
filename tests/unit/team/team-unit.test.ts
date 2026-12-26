@@ -577,7 +577,7 @@ describe('attempt-3 regressions', () => {
     });
     runMigrations(db, allMigrations);
     expect(db.statement("SELECT value FROM app_meta WHERE key = 'schema_version'").get()).toEqual({
-      value: '70',
+      value: '71',
     });
     db.close();
   });
@@ -828,7 +828,7 @@ describe('attempt-4 regressions', () => {
     );
     expect(getTeamAttempt(db, team.id)!.grantedOperations).toEqual(['file.write']);
     expect(db.statement("SELECT value FROM app_meta WHERE key = 'schema_version'").get()).toEqual({
-      value: '70',
+      value: '71',
     });
     db.close();
   });
@@ -869,7 +869,7 @@ describe('attempt-4 regressions', () => {
     );
     expect(getTeamAttempt(db, team.id)!.approvalRevision).toBe(1);
     expect(db.statement("SELECT value FROM app_meta WHERE key = 'schema_version'").get()).toEqual({
-      value: '70',
+      value: '71',
     });
     db.close();
   });
@@ -1041,7 +1041,7 @@ describe('attempt-4 regressions', () => {
       before,
     );
     expect(db.statement("SELECT value FROM app_meta WHERE key = 'schema_version'").get()).toEqual({
-      value: '70',
+      value: '71',
     });
     db.close();
   });
@@ -1196,7 +1196,7 @@ describe('attempt-4 regressions', () => {
       db.statement("SELECT * FROM team_project_holds WHERE state = 'held'").all(),
     ).toHaveLength(1);
     expect(db.statement("SELECT value FROM app_meta WHERE key = 'schema_version'").get()).toEqual({
-      value: '70',
+      value: '71',
     });
     db.close();
   });

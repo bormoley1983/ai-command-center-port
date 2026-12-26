@@ -17,12 +17,14 @@ import type {
   TaskLaunchReceipt,
 } from './launch-api.js';
 import {
+  continueTaskLaunch,
   createTaskLaunch,
   getLaunchMode,
   getLaunchSettingsSummary,
   recoverTaskLaunch,
   setLaunchMode,
   errorMessage,
+  type RecoveredLaunch,
 } from './launch-api.js';
 
 function nextKey(prefix: string): string {
@@ -73,7 +75,44 @@ export function LaunchModePanel({
   const [busy, setBusy] = useState(false);
   const pendingKeyRef = useRef<string | null>(null);
   const recoveringRef = useRef(false);
-  const recoveryFailedRef = useRef(false);
+  // Explicit recovery states: 'unresolved' (lookup failed or send
+  // uncertain — retry lookup only), 'continuation' (recorded launch
+  // with an unfinished intent — continue by key, never fresh POST),
+  // 'idle' (nothing pending).
+  const recoveryStateRef = useRef<'idle' | 'unresolved' | 'continuation'>('idle');
+
+  function retirePending(): void {
+    pendingKeyRef.current = null;
+    recoveryStateRef.current = 'idle';
+    window.sessionStorage.removeItem(pendingStorageKey(projectId));
+  }
+
+  function handleRecovered(recovered: RecoveredLaunch | null, stored: string): void {
+    if (recovered === null) {
+      retirePending();
+      return;
+    }
+    setReceipt(recovered.receipt);
+    setRevision(recovered.receipt.modeRevision);
+    if (recovered.uncertain) {
+      pendingKeyRef.current = stored;
+      recoveryStateRef.current = 'unresolved';
+      setError(
+        'Launch recorded; planning outcome is uncertain and held for reconciliation. Do not relaunch.',
+      );
+    } else if (
+      recovered.planningIntentState === 'pending' ||
+      recovered.planningIntentState === 'claimed'
+    ) {
+      pendingKeyRef.current = stored;
+      recoveryStateRef.current = 'continuation';
+      setError(
+        `Launch recorded; planning status: ${recovered.planningIntentState}. Start again to continue the recorded launch.`,
+      );
+    } else {
+      retirePending();
+    }
+  }
 
   useEffect(() => {
     void (async (): Promise<void> => {
@@ -96,32 +135,12 @@ export function LaunchModePanel({
         recoveringRef.current = true;
         setBusy(true);
         try {
-          const recovered = await recoverTaskLaunch(projectId, stored);
-          if (recovered !== null) {
-            setReceipt(recovered.receipt);
-            setRevision(recovered.receipt.modeRevision);
-            // An unfinished intent is still owned by this key: keep the
-            // pending reference so the next Start replays the same
-            // launch (duplicate recovery) instead of creating a second.
-            if (
-              recovered.planningIntentState === 'pending' ||
-              recovered.planningIntentState === 'claimed'
-            ) {
-              pendingKeyRef.current = stored;
-              setError(
-                `Launch recorded; planning status: ${recovered.planningIntentState}. Start again to continue it.`,
-              );
-            } else {
-              window.sessionStorage.removeItem(pendingStorageKey(projectId));
-            }
-          } else {
-            window.sessionStorage.removeItem(pendingStorageKey(projectId));
-          }
+          handleRecovered(await recoverTaskLaunch(projectId, stored), stored);
         } catch (err) {
           // Lock the unresolved action to its original key: the next
           // click must retry recovery, never allocate a fresh key.
           pendingKeyRef.current = stored;
-          recoveryFailedRef.current = true;
+          recoveryStateRef.current = 'unresolved';
           setError(errorMessage(err, 'Launch recovery failed; retry later'));
         } finally {
           recoveringRef.current = false;
@@ -161,31 +180,23 @@ export function LaunchModePanel({
     if (revision === null || recoveringRef.current) {
       return;
     }
-    if (recoveryFailedRef.current && pendingKeyRef.current !== null) {
-      // Retry recovery first; never POST a fresh launch for an
-      // unresolved action.
+    if (recoveryStateRef.current !== 'idle' && pendingKeyRef.current !== null) {
+      // A recorded launch owns this key: unresolved actions retry the
+      // lookup, continuations resume by key — never a fresh POST, and
+      // never the current form payload.
       try {
-        const recovered = await recoverTaskLaunch(projectId, pendingKeyRef.current);
-        if (recovered !== null) {
-          setReceipt(recovered.receipt);
-          setRevision(recovered.receipt.modeRevision);
-          if (
-            recovered.planningIntentState === 'pending' ||
-            recovered.planningIntentState === 'claimed'
-          ) {
-            setError(
-              `Launch recorded; planning status: ${recovered.planningIntentState}. Start again to continue it.`,
-            );
-          } else {
-            pendingKeyRef.current = null;
-            recoveryFailedRef.current = false;
-            window.sessionStorage.removeItem(pendingStorageKey(projectId));
-          }
-        } else {
-          pendingKeyRef.current = null;
-          recoveryFailedRef.current = false;
-          window.sessionStorage.removeItem(pendingStorageKey(projectId));
+        if (recoveryStateRef.current === 'continuation') {
+          const continued = await continueTaskLaunch(projectId, pendingKeyRef.current);
+          setReceipt(continued.receipt);
+          setDispatch((continued.dispatch ?? null) as LaunchDispatchResult | null);
+          setRevision(continued.receipt.modeRevision);
+          retirePending();
+          return;
         }
+        handleRecovered(
+          await recoverTaskLaunch(projectId, pendingKeyRef.current),
+          pendingKeyRef.current,
+        );
       } catch (err) {
         setError(errorMessage(err, 'Launch recovery failed; retry later'));
       }
@@ -203,9 +214,7 @@ export function LaunchModePanel({
       setRevision(result.receipt.modeRevision);
       // Completed: retire the pending reference so a deliberate identical
       // re-create gets a fresh key and does not replay this receipt.
-      recoveryFailedRef.current = false;
-      pendingKeyRef.current = null;
-      window.sessionStorage.removeItem(pendingStorageKey(projectId));
+      retirePending();
     } catch (err) {
       // Keep the pending reference: a reload recovers via lookup.
       setError(errorMessage(err, 'Launch failed'));

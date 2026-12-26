@@ -818,6 +818,106 @@ describe('LaunchModePanel', () => {
     );
   });
 
+  it('500 then pending then Continue resumes by key, never a fresh launch', async () => {
+    window.sessionStorage.setItem('launch-pending:7', 'task-launch-original');
+    let recoveryCalls = 0;
+    vi.stubGlobal('fetch', async (input: unknown, init?: RequestInit): Promise<Response> => {
+      calls.push({ url: String(input), init });
+      if (String(input).includes('/task-launches/recovery')) {
+        recoveryCalls += 1;
+        if (recoveryCalls === 1) {
+          return jsonResponse({ ok: false, error: { message: 'Offline' } }, 500);
+        }
+        return jsonResponse({
+          ok: true,
+          data: {
+            receiptId: 'r-original',
+            projectId: 7,
+            cardId: 1,
+            runId: 2,
+            mode: 'manual',
+            modeRevision: 1,
+            placementOnly: false,
+            planningIntentId: 5,
+            settingsSummary: {},
+            frozenRequest: {},
+            createdAt: '2026-12-26T10:00:00.000Z',
+          },
+          planningIntentState: 'pending',
+          planningIntentUncertain: false,
+        });
+      }
+      if (String(input).endsWith('/task-launches/continue')) {
+        return jsonResponse({
+          ok: true,
+          data: {
+            receiptId: 'r-original',
+            projectId: 7,
+            cardId: 1,
+            runId: 2,
+            mode: 'manual',
+            modeRevision: 1,
+            placementOnly: false,
+            planningIntentId: 5,
+            settingsSummary: {},
+            frozenRequest: {},
+            createdAt: '2026-12-26T10:00:00.000Z',
+          },
+          dispatch: { planningIntentId: 5, runId: 2, dispatched: true },
+        });
+      }
+      if (String(input).endsWith('/launch-mode')) {
+        return jsonResponse({ ok: true, data: { projectId: 7, mode: 'manual', revision: 1 } });
+      }
+      if (String(input).endsWith('/launch-settings-summary')) {
+        return jsonResponse({
+          ok: true,
+          data: {
+            rows: [],
+            workerModel: null,
+            reviewerModel: null,
+            localOnly: false,
+            localOnlyProminent: true,
+            providerConfigured: false,
+            gitDetected: true,
+            limits: { maxReviewCycles: 1, retryWindowSeconds: 60 },
+          },
+        });
+      }
+      return jsonResponse({ ok: false }, 404);
+    });
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    await act(async () => {
+      root!.render(
+        createElement(LaunchModePanel, {
+          projectId: 7,
+          cards: [{ id: 1, title: 'Card', revision: 1 }],
+        }),
+      );
+    });
+    expect(recoveryCalls).toBe(1);
+    const start = container.querySelector('[data-testid="start-card-1"]') as HTMLButtonElement;
+    await act(async () => {
+      start.click();
+    });
+    expect(recoveryCalls).toBe(2);
+    // Second click: continuation by key, not a fresh launch POST.
+    await act(async () => {
+      start.click();
+    });
+    const continueCalls = calls.filter((c) => c.url.endsWith('/task-launches/continue'));
+    expect(continueCalls).toHaveLength(1);
+    expect(JSON.parse(String(continueCalls[0]!.init?.body))).toEqual({
+      key: 'task-launch-original',
+    });
+    expect(
+      calls.filter((c) => c.init?.method === 'POST' && c.url.endsWith('/task-launches')),
+    ).toHaveLength(0);
+    expect(window.sessionStorage.getItem('launch-pending:7')).toBeNull();
+  });
+
   it('existing-card Start uses the card draft goal, never the shared new-card field', async () => {
     container = document.createElement('div');
     document.body.appendChild(container);

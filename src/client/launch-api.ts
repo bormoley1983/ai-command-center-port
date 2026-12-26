@@ -161,6 +161,22 @@ export async function createTaskLaunch(
 export interface RecoveredLaunch {
   receipt: TaskLaunchReceipt;
   planningIntentState: string | null;
+  /** Claimed after the send boundary: outcome uncertain, never resend. */
+  uncertain: boolean;
+}
+
+/** Dedicated continuation bound to a recorded launch's idempotency key. */
+export async function continueTaskLaunch(
+  projectId: number,
+  key: string,
+): Promise<{ receipt: TaskLaunchReceipt; dispatch: unknown }> {
+  const payload = (await requestJson(`/api/v1/projects/${projectId}/task-launches/continue`, {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ key }),
+  })) as { data: TaskLaunchReceipt; dispatch: unknown };
+  return { receipt: payload.data, dispatch: payload.dispatch };
 }
 
 /** Authenticated recovery lookup for a launch whose response was dropped. */
@@ -172,8 +188,16 @@ export async function recoverTaskLaunch(
     const payload = (await requestJson(
       `/api/v1/projects/${projectId}/task-launches/recovery?key=${encodeURIComponent(key)}`,
       { credentials: 'same-origin' },
-    )) as { data: TaskLaunchReceipt; planningIntentState: string | null };
-    return { receipt: payload.data, planningIntentState: payload.planningIntentState ?? null };
+    )) as {
+      data: TaskLaunchReceipt;
+      planningIntentState: string | null;
+      planningIntentUncertain?: boolean;
+    };
+    return {
+      receipt: payload.data,
+      planningIntentState: payload.planningIntentState ?? null,
+      uncertain: payload.planningIntentUncertain === true,
+    };
   } catch (err) {
     // Only a confirmed absence retires the pending action; offline or
     // server errors keep it so a retry cannot create a second launch.

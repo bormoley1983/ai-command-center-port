@@ -299,13 +299,108 @@ export async function launchRoutes(
           error: { code: 'launch-not-found', message: 'No launch recorded for this key' },
         });
       }
-      const intentState =
+      const intentRow =
         receipt.planningIntentId === undefined || receipt.planningIntentId === null
-          ? null
-          : (app
-              .statement<{ state: string }>('SELECT state FROM planning_intents WHERE id = ?')
-              .get(receipt.planningIntentId)?.state ?? null);
-      return reply.send({ ok: true, data: receipt, planningIntentState: intentState });
+          ? undefined
+          : app
+              .statement<{ state: string; sent_at: string | null }>(
+                'SELECT state, sent_at FROM planning_intents WHERE id = ?',
+              )
+              .get(receipt.planningIntentId);
+      return reply.send({
+        ok: true,
+        data: receipt,
+        planningIntentState: intentRow?.state ?? null,
+        planningIntentUncertain: intentRow?.state === 'claimed' && intentRow.sent_at !== null,
+      });
+    },
+  );
+
+  // Dedicated continuation for a recorded launch, bound to its
+  // idempotency key — independent of editable form state. Re-checks
+  // current mode/settings against the frozen receipt before dispatch.
+  server.post<{ Params: { projectId: string } }>(
+    '/api/v1/projects/:projectId/task-launches/continue',
+    { preHandler: guard },
+    async (req, reply) => {
+      assertCsrf(req);
+      const key = (req.body as Record<string, unknown> | undefined)?.key;
+      if (typeof key !== 'string' || key === '') {
+        return reply.status(400).send({
+          ok: false,
+          error: { code: 'launch-key-required', message: 'Body field key is required' },
+        });
+      }
+      const row = app
+        .statement<{ result: string }>(
+          "SELECT result FROM idempotency_keys WHERE key = ? AND resource_type = 'task.launch'",
+        )
+        .get(key);
+      if (row === undefined) {
+        return reply.status(404).send({
+          ok: false,
+          error: { code: 'launch-not-found', message: 'No launch recorded for this key' },
+        });
+      }
+      const receipt = JSON.parse(row.result) as {
+        projectId?: number;
+        mode?: string;
+        placementOnly?: boolean;
+        planningIntentId?: number | null;
+        frozenRequest?: { settingsRevision?: number | null };
+      };
+      if (receipt.projectId !== Number(req.params.projectId)) {
+        return reply.status(404).send({
+          ok: false,
+          error: { code: 'launch-not-found', message: 'No launch recorded for this key' },
+        });
+      }
+      if (
+        receipt.placementOnly === true ||
+        receipt.planningIntentId === null ||
+        receipt.planningIntentId === undefined
+      ) {
+        return reply.send({ ok: true, data: receipt, dispatch: null });
+      }
+      const currentMode = getLaunchMode(app, Number(req.params.projectId));
+      if (receipt.mode !== undefined && currentMode.mode !== receipt.mode) {
+        return reply.status(409).send({
+          ok: false,
+          error: {
+            code: 'launch-mode-changed',
+            message: 'Launch mode changed since this launch was recorded',
+          },
+        });
+      }
+      const frozenRevision = receipt.frozenRequest?.settingsRevision;
+      if (typeof frozenRevision === 'number') {
+        const settings = loadProviderSettings(app);
+        if ((settings?.revision ?? 0) !== frozenRevision) {
+          return reply.status(409).send({
+            ok: false,
+            error: {
+              code: 'launch-settings-changed',
+              message: 'Provider settings changed since this launch was recorded',
+            },
+          });
+        }
+      }
+      const intent = getPlanningIntent(app, receipt.planningIntentId);
+      if (intent === null || intent.state === 'dispatched') {
+        return reply.send({
+          ok: true,
+          data: receipt,
+          dispatch: {
+            planningIntentId: receipt.planningIntentId,
+            dispatched: intent?.state === 'dispatched',
+          },
+        });
+      }
+      const dispatch = await dispatchPlanningIntent(app, intent.id, {
+        actor: actorFor(req),
+        now: opts.now,
+      });
+      return reply.send({ ok: true, data: receipt, dispatch });
     },
   );
 }

@@ -570,7 +570,7 @@ describe('attempt-7: finding 6 — prior v53 predecessor upgrade with real ledge
     runMigrations(db, allMigrations);
     expect(
       db.statement("SELECT value FROM app_meta WHERE key = 'schema_version'").get()?.value,
-    ).toBe('70');
+    ).toBe('71');
     expect(db.statement('SELECT candidate_id FROM integration_processed').get()?.candidate_id).toBe(
       'c1',
     );

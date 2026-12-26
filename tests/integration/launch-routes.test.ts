@@ -361,6 +361,191 @@ describe('launch routes', () => {
     await server.close();
   });
 
+  it('continue resumes the recorded launch by key after a dropped response', async () => {
+    const { saveProviderSettings } = await import('../../src/server/provider/settings.js');
+    await saveProviderSettings(
+      app,
+      {
+        endpoint: 'https://litellm.example.com:4000',
+        defaultModel: 'local-main',
+        models: [{ alias: 'local-main', classification: 'local', operatorConfirmedLocal: true }],
+        roleOverrides: {},
+        reviewerAlternatives: [],
+      },
+      0,
+      { now: () => new Date('2026-12-26T10:00:00.000Z') },
+    );
+    const server = await buildServer();
+    const jar = await signIn(server);
+    const created = await server.inject({
+      method: 'POST',
+      url: `/api/v1/projects/${projectId}/task-launches`,
+      headers: mutHeaders(jar, 'k-continue-1'),
+      payload: {
+        title: 'Continue me',
+        goal: 'Do it',
+        inQueue: false,
+        startPlanning: true,
+        expectedSettingsRevision: 1,
+        expectedModeRevision: 1,
+      },
+    });
+    expect(created.statusCode).toBe(201);
+    const receipt = created.json().data;
+    expect(receipt.planningIntentId).not.toBeNull();
+    const continued = await server.inject({
+      method: 'POST',
+      url: `/api/v1/projects/${projectId}/task-launches/continue`,
+      headers: mutHeaders(jar, 'k-continue-resume'),
+      payload: { key: 'k-continue-1' },
+    });
+    expect(continued.statusCode).toBe(200);
+    expect(continued.json().data.receiptId).toBe(receipt.receiptId);
+    expect(continued.json().data.cardId).toBe(receipt.cardId);
+    const cards = app.statement('SELECT COUNT(*) AS n FROM cards').get() as { n: number };
+    const runs = app.statement('SELECT COUNT(*) AS n FROM runs').get() as { n: number };
+    expect(cards.n).toBe(1);
+    expect(runs.n).toBe(1);
+    await server.close();
+  });
+
+  it('continue refuses after the launch mode changed', async () => {
+    const { saveProviderSettings } = await import('../../src/server/provider/settings.js');
+    await saveProviderSettings(
+      app,
+      {
+        endpoint: 'https://litellm.example.com:4000',
+        defaultModel: 'local-main',
+        models: [{ alias: 'local-main', classification: 'local', operatorConfirmedLocal: true }],
+        roleOverrides: {},
+        reviewerAlternatives: [],
+      },
+      0,
+      { now: () => new Date('2026-12-26T10:00:00.000Z') },
+    );
+    const server = await buildServer();
+    const jar = await signIn(server);
+    const created = await server.inject({
+      method: 'POST',
+      url: `/api/v1/projects/${projectId}/task-launches`,
+      headers: mutHeaders(jar, 'k-continue-mode'),
+      payload: {
+        title: 'Mode guarded',
+        goal: 'Do it',
+        inQueue: false,
+        startPlanning: true,
+        expectedSettingsRevision: 1,
+        expectedModeRevision: 1,
+      },
+    });
+    expect(created.statusCode).toBe(201);
+    await server.inject({
+      method: 'PUT',
+      url: `/api/v1/projects/${projectId}/launch-mode`,
+      headers: mutHeaders(jar, 'k-continue-switch'),
+      payload: { mode: 'yolo', expectedRevision: 1 },
+    });
+    const continued = await server.inject({
+      method: 'POST',
+      url: `/api/v1/projects/${projectId}/task-launches/continue`,
+      headers: mutHeaders(jar, 'k-continue-mode-resume'),
+      payload: { key: 'k-continue-mode' },
+    });
+    expect(continued.statusCode).toBe(409);
+    expect(continued.json().error.code).toBe('launch-mode-changed');
+    await server.close();
+  });
+
+  it('continue on a placement-only launch returns the receipt without dispatch', async () => {
+    const server = await buildServer();
+    const jar = await signIn(server);
+    const created = await server.inject({
+      method: 'POST',
+      url: `/api/v1/projects/${projectId}/task-launches`,
+      headers: mutHeaders(jar, 'k-continue-place'),
+      payload: {
+        title: 'Place only',
+        goal: 'Do it',
+        inQueue: true,
+        startPlanning: false,
+        expectedModeRevision: 1,
+      },
+    });
+    expect(created.statusCode).toBe(201);
+    const continued = await server.inject({
+      method: 'POST',
+      url: `/api/v1/projects/${projectId}/task-launches/continue`,
+      headers: mutHeaders(jar, 'k-continue-place-resume'),
+      payload: { key: 'k-continue-place' },
+    });
+    expect(continued.statusCode).toBe(200);
+    expect(continued.json().dispatch).toBeNull();
+    await server.close();
+  });
+
+  it('continue rejects unknown and missing keys', async () => {
+    const server = await buildServer();
+    const jar = await signIn(server);
+    const unknown = await server.inject({
+      method: 'POST',
+      url: `/api/v1/projects/${projectId}/task-launches/continue`,
+      headers: mutHeaders(jar, 'k-continue-unknown'),
+      payload: { key: 'no-such-key' },
+    });
+    expect(unknown.statusCode).toBe(404);
+    const missing = await server.inject({
+      method: 'POST',
+      url: `/api/v1/projects/${projectId}/task-launches/continue`,
+      headers: mutHeaders(jar, 'k-continue-missing'),
+      payload: {},
+    });
+    expect(missing.statusCode).toBe(400);
+    await server.close();
+  });
+
+  it('continue on an already-dispatched intent is a no-op success', async () => {
+    const { saveProviderSettings } = await import('../../src/server/provider/settings.js');
+    await saveProviderSettings(
+      app,
+      {
+        endpoint: 'https://litellm.example.com:4000',
+        defaultModel: 'local-main',
+        models: [{ alias: 'local-main', classification: 'local', operatorConfirmedLocal: true }],
+        roleOverrides: {},
+        reviewerAlternatives: [],
+      },
+      0,
+      { now: () => new Date('2026-12-26T10:00:00.000Z') },
+    );
+    const server = await buildServer();
+    const jar = await signIn(server);
+    const created = await server.inject({
+      method: 'POST',
+      url: `/api/v1/projects/${projectId}/task-launches`,
+      headers: mutHeaders(jar, 'k-continue-done'),
+      payload: {
+        title: 'Done',
+        goal: 'Do it',
+        inQueue: false,
+        startPlanning: true,
+        expectedSettingsRevision: 1,
+        expectedModeRevision: 1,
+      },
+    });
+    expect(created.statusCode).toBe(201);
+    const intentId = created.json().data.planningIntentId as number;
+    app.statement("UPDATE planning_intents SET state = 'dispatched' WHERE id = ?").run(intentId);
+    const continued = await server.inject({
+      method: 'POST',
+      url: `/api/v1/projects/${projectId}/task-launches/continue`,
+      headers: mutHeaders(jar, 'k-continue-done-resume'),
+      payload: { key: 'k-continue-done' },
+    });
+    expect(continued.statusCode).toBe(200);
+    expect(continued.json().dispatch).toEqual({ planningIntentId: intentId, dispatched: true });
+    await server.close();
+  });
+
   it('recovery lookup without a key is a 400', async () => {
     const server = await buildServer();
     const jar = await signIn(server);

@@ -15,6 +15,7 @@ import {
   createTaskLaunch,
   getFrozenRequest,
   getLaunchMode,
+  getPlanningIntent,
   listPlanningIntents,
   setLaunchMode,
 } from '../../src/server/launch/store.js';
@@ -33,7 +34,12 @@ vi.mock('../../src/server/runs/planner.js', async (importOriginal) => {
 });
 import { saveProviderSettings } from '../../src/server/provider/settings.js';
 import { dispatchPlanningIntent } from '../../src/server/launch/dispatcher.js';
-import { markPlanningIntentDispatched } from '../../src/server/launch/store.js';
+import {
+  holdPlanningIntent,
+  markPlanningIntentDispatched,
+  markPlanningIntentSent,
+  releasePlanningIntent,
+} from '../../src/server/launch/store.js';
 
 function configureProvider(): void {
   saveProviderSettings(
@@ -442,6 +448,115 @@ describe('error factories + store guard rails', () => {
     ).toThrow(/Project not found/);
   });
 
+  it('a sent intent is never reclaimed by the lease; a slow live call cannot be duplicated', async () => {
+    configureProvider();
+    const receipt = createTaskLaunch(
+      app,
+      projectId,
+      {
+        title: 'Slow',
+        goal: 'Go slowly',
+        inQueue: false,
+        startPlanning: true,
+        expectedSettingsRevision: 1,
+        expectedModeRevision: 1,
+      },
+      deps,
+    );
+    const { planRun } = await import('../../src/server/runs/planner.js');
+    vi.mocked(planRun).mockClear();
+    let releaseFirst!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+    vi.mocked(planRun).mockImplementationOnce(async () => {
+      await gate;
+      return { outcome: 'plan-submitted' } as never;
+    });
+    const first = dispatchPlanningIntent(app, receipt.planningIntentId!, deps as never);
+    // Wait until the send boundary is persisted, then age the claim
+    // past the lease and attempt a second dispatch.
+    for (let i = 0; i < 50 && listPlanningIntents(app)[0]?.sentAt === null; i += 1) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    expect(listPlanningIntents(app)[0]?.state).toBe('claimed');
+    expect(listPlanningIntents(app)[0]?.sentAt).not.toBeNull();
+    app.statement("UPDATE planning_intents SET claimed_at = '2020-01-01T00:00:00.000Z'").run();
+    const second = await dispatchPlanningIntent(app, receipt.planningIntentId!, deps as never);
+    expect(second).toMatchObject({ dispatched: false, outcome: 'uncertain' });
+    expect(vi.mocked(planRun)).toHaveBeenCalledTimes(1);
+    releaseFirst();
+    const firstResult = await first;
+    expect(firstResult).toMatchObject({ dispatched: true });
+    expect(vi.mocked(planRun)).toHaveBeenCalledTimes(1);
+    expect(listPlanningIntents(app)[0]?.state).toBe('dispatched');
+  });
+
+  it('a claim superseded during the provider call cannot complete the dispatch', async () => {
+    configureProvider();
+    const receipt = createTaskLaunch(
+      app,
+      projectId,
+      {
+        title: 'Superseded',
+        goal: 'Go',
+        inQueue: false,
+        startPlanning: true,
+        expectedSettingsRevision: 1,
+        expectedModeRevision: 1,
+      },
+      deps,
+    );
+    const { planRun } = await import('../../src/server/runs/planner.js');
+    vi.mocked(planRun).mockClear();
+    let releaseGate!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      releaseGate = resolve;
+    });
+    vi.mocked(planRun).mockImplementationOnce(async () => {
+      await gate;
+      return { outcome: 'plan-submitted' } as never;
+    });
+    const pending = dispatchPlanningIntent(app, receipt.planningIntentId!, deps as never);
+    for (let i = 0; i < 50 && listPlanningIntents(app)[0]?.sentAt === null; i += 1) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    // Ownership changes hands while the provider call is in flight.
+    app.statement("UPDATE planning_intents SET state = 'held'").run();
+    releaseGate();
+    const result = await pending;
+    expect(result).toMatchObject({ dispatched: false, outcome: 'already-claimed' });
+    expect(listPlanningIntents(app)[0]?.state).toBe('held');
+    expect(vi.mocked(planRun)).toHaveBeenCalledTimes(1);
+  });
+
+  it('a thrown provider error after the send boundary holds the claim for reconciliation', async () => {
+    configureProvider();
+    const receipt = createTaskLaunch(
+      app,
+      projectId,
+      {
+        title: 'Crashy',
+        goal: 'Go',
+        inQueue: false,
+        startPlanning: true,
+        expectedSettingsRevision: 1,
+        expectedModeRevision: 1,
+      },
+      deps,
+    );
+    const { planRun } = await import('../../src/server/runs/planner.js');
+    vi.mocked(planRun).mockClear();
+    vi.mocked(planRun).mockRejectedValueOnce(new Error('sent then died'));
+    const result = await dispatchPlanningIntent(app, receipt.planningIntentId!, deps as never);
+    expect(result).toMatchObject({ dispatched: false, outcome: 'uncertain' });
+    expect(listPlanningIntents(app)[0]?.state).toBe('claimed');
+    expect(listPlanningIntents(app)[0]?.sentAt).not.toBeNull();
+    const again = await dispatchPlanningIntent(app, receipt.planningIntentId!, deps as never);
+    expect(again).toMatchObject({ dispatched: false, outcome: 'uncertain' });
+    expect(vi.mocked(planRun)).toHaveBeenCalledTimes(1);
+  });
+
   it('dispatcher dispatches a claimed intent when planRun succeeds', async () => {
     configureProvider();
     const receipt = createTaskLaunch(
@@ -463,7 +578,7 @@ describe('error factories + store guard rails', () => {
     expect(listPlanningIntents(app)[0]?.state).toBe('dispatched');
   });
 
-  it('releases the intent when planRun fails so a retry is recoverable', async () => {
+  it('holds the intent when planRun throws (send may have happened)', async () => {
     configureProvider();
     const receipt = createTaskLaunch(
       app,
@@ -481,8 +596,35 @@ describe('error factories + store guard rails', () => {
     const { planRun } = await import('../../src/server/runs/planner.js');
     vi.mocked(planRun).mockRejectedValueOnce(new Error('planner boom'));
     const result = await dispatchPlanningIntent(app, receipt.planningIntentId!, deps as never);
-    expect(result).toMatchObject({ planningIntentId: receipt.planningIntentId, dispatched: false });
+    expect(result).toMatchObject({
+      planningIntentId: receipt.planningIntentId,
+      dispatched: false,
+      outcome: 'uncertain',
+    });
+    expect(listPlanningIntents(app)[0]?.state).toBe('claimed');
+  });
+
+  it('releases the intent on a provider-failed outcome (provider answered)', async () => {
+    configureProvider();
+    const receipt = createTaskLaunch(
+      app,
+      projectId,
+      {
+        title: 'Answered fail',
+        goal: 'Go',
+        inQueue: false,
+        startPlanning: true,
+        expectedSettingsRevision: 1,
+        expectedModeRevision: 1,
+      },
+      deps,
+    );
+    const { planRun } = await import('../../src/server/runs/planner.js');
+    vi.mocked(planRun).mockResolvedValueOnce({ outcome: 'provider-failed' } as never);
+    const result = await dispatchPlanningIntent(app, receipt.planningIntentId!, deps as never);
+    expect(result).toMatchObject({ dispatched: false, outcome: 'provider-failed' });
     expect(listPlanningIntents(app)[0]?.state).toBe('pending');
+    expect(listPlanningIntents(app)[0]?.sentAt).toBeNull();
   });
 
   it('releases the intent when the run no longer exists', async () => {
@@ -861,6 +1003,129 @@ describe('claimPlanningIntent by ID', () => {
     markPlanningIntentDispatched(app, id, deps);
     expect(claimPlanningIntent(app, id, deps)).toBeNull();
     expect(claimPlanningIntent(app, 999999, deps)).toBeNull();
+  });
+
+  it('claimNext claims an orphaned intent without an event', () => {
+    configureProvider();
+    const receipt = createTaskLaunch(
+      app,
+      projectId,
+      {
+        title: 'Orphan',
+        goal: 'Go',
+        inQueue: false,
+        startPlanning: true,
+        expectedSettingsRevision: 1,
+        expectedModeRevision: 1,
+      },
+      deps,
+    );
+    app.statement('PRAGMA foreign_keys = OFF');
+    app.statement('DELETE FROM runs WHERE id = ?').run(receipt.runId);
+    app.statement('PRAGMA foreign_keys = ON');
+    expect(claimNextPlanningIntent(app, deps)?.state).toBe('claimed');
+  });
+
+  it('missing intents and null claimed_at claims are handled', () => {
+    expect(getPlanningIntent(app, 99999)).toBeNull();
+    expect(claimPlanningIntent(app, 99999, deps)).toBeNull();
+    configureProvider();
+    const receipt = createTaskLaunch(
+      app,
+      projectId,
+      {
+        title: 'NullClaim',
+        goal: 'Go',
+        inQueue: false,
+        startPlanning: true,
+        expectedSettingsRevision: 1,
+        expectedModeRevision: 1,
+      },
+      deps,
+    );
+    claimPlanningIntent(app, receipt.planningIntentId!, deps);
+    app
+      .statement('UPDATE planning_intents SET claimed_at = NULL WHERE id = ?')
+      .run(receipt.planningIntentId);
+    expect(claimPlanningIntent(app, receipt.planningIntentId!, deps)).toBeNull();
+  });
+
+  it('hold and release fence on generation and clear send state', () => {
+    configureProvider();
+    const receipt = createTaskLaunch(
+      app,
+      projectId,
+      {
+        title: 'HoldRel',
+        goal: 'Go',
+        inQueue: false,
+        startPlanning: true,
+        expectedSettingsRevision: 1,
+        expectedModeRevision: 1,
+      },
+      deps,
+    );
+    const claimed = claimPlanningIntent(app, receipt.planningIntentId!, deps)!;
+    markPlanningIntentSent(app, receipt.planningIntentId!, claimed.generation, deps);
+    holdPlanningIntent(app, receipt.planningIntentId!, deps, 'test-hold', claimed.generation + 9);
+    expect(listPlanningIntents(app)[0]?.state).toBe('claimed');
+    holdPlanningIntent(app, receipt.planningIntentId!, deps, 'test-hold', claimed.generation);
+    expect(listPlanningIntents(app)[0]?.state).toBe('held');
+    const second = createTaskLaunch(
+      app,
+      projectId,
+      {
+        title: 'HoldRel2',
+        goal: 'Go again',
+        inQueue: false,
+        startPlanning: true,
+        expectedSettingsRevision: 1,
+        expectedModeRevision: 1,
+      },
+      deps,
+    );
+    const claimed2 = claimPlanningIntent(app, second.planningIntentId!, deps)!;
+    markPlanningIntentSent(app, second.planningIntentId!, claimed2.generation, deps);
+    releasePlanningIntent(app, second.planningIntentId!, deps, {}, claimed2.generation + 9);
+    expect(listPlanningIntents(app).find((i) => i.id === second.planningIntentId)?.state).toBe(
+      'claimed',
+    );
+    releasePlanningIntent(app, second.planningIntentId!, deps, {}, claimed2.generation);
+    const after = listPlanningIntents(app).find((i) => i.id === second.planningIntentId)!;
+    expect(after.state).toBe('pending');
+    expect(after.sentAt).toBeNull();
+    expect(after.claimedAt).toBeNull();
+  });
+
+  it('send and dispatch fences reject a superseded generation', () => {
+    configureProvider();
+    const receipt = createTaskLaunch(
+      app,
+      projectId,
+      {
+        title: 'Fence',
+        goal: 'Go',
+        inQueue: false,
+        startPlanning: true,
+        expectedSettingsRevision: 1,
+        expectedModeRevision: 1,
+      },
+      deps,
+    );
+    const claimed = claimPlanningIntent(app, receipt.planningIntentId!, deps)!;
+    expect(markPlanningIntentSent(app, receipt.planningIntentId!, claimed.generation, deps)).toBe(
+      true,
+    );
+    expect(
+      markPlanningIntentSent(app, receipt.planningIntentId!, claimed.generation + 9, deps),
+    ).toBe(false);
+    expect(
+      markPlanningIntentDispatched(app, receipt.planningIntentId!, deps, claimed.generation + 9),
+    ).toBe(false);
+    expect(
+      markPlanningIntentDispatched(app, receipt.planningIntentId!, deps, claimed.generation),
+    ).toBe(true);
+    expect(listPlanningIntents(app)[0]?.state).toBe('dispatched');
   });
 
   it('reclaims a stale claim past the lease but never a fresh one', () => {

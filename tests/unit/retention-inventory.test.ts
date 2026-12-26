@@ -125,7 +125,7 @@ describe('retention contract — pinned schema inventory (ADR 0010 §2)', () => 
     const meta = app.statement("SELECT value FROM app_meta WHERE key = 'schema_version'").get() as {
       value: string;
     };
-    expect(meta.value).toBe('70');
+    expect(meta.value).toBe('71');
   });
 
   it('enforces foreign keys per connection (the reference-counted deletion boundary)', () => {

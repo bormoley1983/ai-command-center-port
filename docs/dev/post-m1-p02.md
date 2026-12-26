@@ -206,3 +206,21 @@ Verification: focused 4 files 80 passed; typecheck/lint clean;
 `npm run test:coverage` global 97.07% lines / 93.28% branches, all 212
 modules >=90%; build + smoke:dist PASS; UI compare+strict-axe 4 passed
 twice after snapshot refresh.
+
+## Review-5 remediation (c13fabc2, HEAD 840c998f)
+
+Send boundary and ownership fencing (migration v71): `planning_intents`
+gains `generation` (bumped per claim) and `sent_at`. The dispatcher
+persists the send boundary before the provider call and fences
+completion/release on the claiming generation; a thrown error after
+the boundary holds the claim for reconciliation, and sent intents are
+never reclaimed by the lease alone. Panel recovery is an explicit
+state machine (unresolved / continuation / idle); continuations resume
+through the dedicated authenticated `POST .../task-launches/continue`
+bound to the recorded idempotency key, with current mode/settings
+checks against the frozen receipt — never a fresh POST from form state.
+
+Verification: focused 4 files 92 passed; schema-70 assertions updated
+to 71 (79 passed); typecheck/lint clean; `npm run test:coverage`
+global 97.05% lines / 93.28% branches, all 213 modules >=90%; build +
+smoke:dist PASS; UI compare+strict-axe 4 passed twice.

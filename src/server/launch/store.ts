@@ -388,6 +388,10 @@ export interface PlanningIntentRecord {
   createdAt: string;
   claimedAt: string | null;
   dispatchedAt: string | null;
+  /** Ownership generation: bumped on every claim; completion/release CAS on it. */
+  generation: number;
+  /** Send boundary: set immediately before the provider call; non-null means send is uncertain. */
+  sentAt: string | null;
 }
 
 interface PlanningIntentRow {
@@ -400,6 +404,8 @@ interface PlanningIntentRow {
   created_at: string;
   claimed_at: string | null;
   dispatched_at: string | null;
+  generation: number;
+  sent_at: string | null;
 }
 
 export function getFrozenRequest(
@@ -421,11 +427,16 @@ export function holdPlanningIntent(
   planningIntentId: number,
   deps: LaunchDeps,
   reason: string,
+  generation?: number,
 ): void {
   withWriteTransaction(app, () => {
+    const where =
+      generation === undefined
+        ? "id = ? AND state = 'claimed'"
+        : "id = ? AND state = 'claimed' AND generation = ?";
     app
-      .statement("UPDATE planning_intents SET state = 'held' WHERE id = ? AND state = 'claimed'")
-      .run(planningIntentId);
+      .statement(`UPDATE planning_intents SET state = 'held' WHERE ${where}`)
+      .run(...(generation === undefined ? [planningIntentId] : [planningIntentId, generation]));
     appendEvent(
       app,
       { type: 'planning.held', actor: deps.actor, payload: { planningIntentId, reason } },
@@ -439,13 +450,18 @@ export function releasePlanningIntent(
   planningIntentId: number,
   deps: LaunchDeps,
   opts: { withEvent?: boolean } = {},
+  generation?: number,
 ): void {
   withWriteTransaction(app, () => {
+    const where =
+      generation === undefined
+        ? "id = ? AND state = 'claimed'"
+        : "id = ? AND state = 'claimed' AND generation = ?";
     const row = app
       .statement<{ run_id: number }>(
-        "UPDATE planning_intents SET state = 'pending' WHERE id = ? AND state = 'claimed' RETURNING run_id",
+        `UPDATE planning_intents SET state = 'pending', claimed_at = NULL, sent_at = NULL WHERE ${where} RETURNING run_id`,
       )
-      .get(planningIntentId);
+      .get(...(generation === undefined ? [planningIntentId] : [planningIntentId, generation]));
     if (row !== undefined && opts.withEvent !== false) {
       appendEvent(
         app,
@@ -480,6 +496,8 @@ export function listPlanningIntents(app: AppDatabase, runId?: number): PlanningI
     createdAt: r.created_at,
     claimedAt: r.claimed_at,
     dispatchedAt: r.dispatched_at,
+    generation: r.generation,
+    sentAt: r.sent_at,
   }));
 }
 
@@ -521,7 +539,7 @@ export function claimNextPlanningIntent(
     }
     app
       .statement(
-        "UPDATE planning_intents SET state = 'claimed', claimed_at = ? WHERE id = ? AND state = 'pending'",
+        "UPDATE planning_intents SET state = 'claimed', claimed_at = ?, generation = generation + 1, sent_at = NULL WHERE id = ? AND state = 'pending'",
       )
       .run(now, row.id);
     // Orphaned intents (run deleted out-of-band) cannot append an event
@@ -550,6 +568,8 @@ export function claimNextPlanningIntent(
       createdAt: row.created_at,
       claimedAt: now,
       dispatchedAt: null,
+      generation: row.generation + 1,
+      sentAt: null,
     };
   });
 }
@@ -610,9 +630,14 @@ export function claimPlanningIntent(
         return null;
       }
     }
+    // A sent intent's outcome is uncertain: never reclaim it by time
+    // alone. Only an unsent stale claim may be taken over.
+    if (row.state === 'claimed' && row.sent_at !== null) {
+      return null;
+    }
     const claimed = app
       .statement(
-        "UPDATE planning_intents SET state = 'claimed', claimed_at = ? WHERE id = ? AND state IN ('pending', 'claimed')",
+        "UPDATE planning_intents SET state = 'claimed', claimed_at = ?, generation = generation + 1, sent_at = NULL WHERE id = ? AND state IN ('pending', 'claimed')",
       )
       .run(now, row.id);
     if (claimed.changes === 0) {
@@ -642,6 +667,8 @@ export function claimPlanningIntent(
       createdAt: row.created_at,
       claimedAt: now,
       dispatchedAt: null,
+      generation: row.generation + 1,
+      sentAt: null,
     };
   });
 }
@@ -665,24 +692,56 @@ export function getPlanningIntent(
         createdAt: row.created_at,
         claimedAt: row.claimed_at,
         dispatchedAt: row.dispatched_at,
+        generation: row.generation,
+        sentAt: row.sent_at,
       };
+}
+
+/**
+ * Record the send boundary for the claiming generation. Returns false
+ * when the claim was superseded — the caller must not send.
+ */
+export function markPlanningIntentSent(
+  app: AppDatabase,
+  planningIntentId: number,
+  generation: number,
+  deps: LaunchDeps,
+): boolean {
+  const now = (deps.now?.() ?? new Date()).toISOString();
+  const result = app
+    .statement(
+      "UPDATE planning_intents SET sent_at = ? WHERE id = ? AND state = 'claimed' AND generation = ?",
+    )
+    .run(now, planningIntentId, generation);
+  return Number(result.changes) === 1;
 }
 
 export function markPlanningIntentDispatched(
   app: AppDatabase,
   planningIntentId: number,
   deps: LaunchDeps,
-): void {
+  generation?: number,
+): boolean {
   const now = (deps.now?.() ?? new Date()).toISOString();
+  let transitionedChanges = 0;
   withWriteTransaction(app, () => {
     const row = app
       .statement<{ run_id: number }>('SELECT run_id FROM planning_intents WHERE id = ?')
       .get(planningIntentId);
+    const where =
+      generation === undefined
+        ? "id = ? AND state = 'claimed'"
+        : "id = ? AND state = 'claimed' AND generation = ?";
     const transitioned = app
       .statement(
-        "UPDATE planning_intents SET state = 'dispatched', dispatched_at = ? WHERE id = ? AND state = 'claimed'",
+        `UPDATE planning_intents SET state = 'dispatched', dispatched_at = ? WHERE ${where}`,
       )
-      .run(now, planningIntentId);
+      .run(
+        ...(generation === undefined
+          ? [now, planningIntentId]
+          : [now, planningIntentId, generation]),
+      );
+    transitionedChanges = Number(transitioned.changes);
     if (transitioned.changes > 0 && row !== undefined) {
       appendEvent(
         app,
@@ -696,4 +755,5 @@ export function markPlanningIntentDispatched(
       );
     }
   });
+  return transitionedChanges > 0;
 }
