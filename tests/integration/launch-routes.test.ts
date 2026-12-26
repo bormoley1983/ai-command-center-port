@@ -246,16 +246,18 @@ describe('launch routes', () => {
     });
     expect(created.statusCode).toBe(201);
     const recovered = await server.inject({
-      method: 'GET',
-      url: `/api/v1/projects/${projectId}/task-launches/recovery?key=k-recovery-1`,
-      headers: { cookie: [...jar.entries()].map(([k, v]) => `${k}=${v}`).join('; ') },
+      method: 'POST',
+      url: `/api/v1/projects/${projectId}/task-launches/recovery`,
+      headers: mutHeaders(jar, 'k-recovery-1-resume'),
+      payload: { key: 'k-recovery-1' },
     });
     expect(recovered.statusCode).toBe(200);
     expect(recovered.json().data.receiptId).toBe(created.json().data.receiptId);
     const missing = await server.inject({
-      method: 'GET',
-      url: `/api/v1/projects/${projectId}/task-launches/recovery?key=nope`,
-      headers: { cookie: [...jar.entries()].map(([k, v]) => `${k}=${v}`).join('; ') },
+      method: 'POST',
+      url: `/api/v1/projects/${projectId}/task-launches/recovery`,
+      headers: mutHeaders(jar, 'k-recovery-nope'),
+      payload: { key: 'nope' },
     });
     expect(missing.statusCode).toBe(404);
     await server.close();
@@ -325,9 +327,10 @@ describe('launch routes', () => {
     });
     expect(created.statusCode).toBe(201);
     const recovered = await server.inject({
-      method: 'GET',
-      url: `/api/v1/projects/${projectId}/task-launches/recovery?key=k-state-1`,
-      headers: { cookie: [...jar.entries()].map(([k, v]) => `${k}=${v}`).join('; ') },
+      method: 'POST',
+      url: `/api/v1/projects/${projectId}/task-launches/recovery`,
+      headers: mutHeaders(jar, 'k-state-1-resume'),
+      payload: { key: 'k-state-1' },
     });
     expect(recovered.statusCode).toBe(200);
     expect(['pending', 'claimed', 'dispatched', 'held']).toContain(
@@ -353,9 +356,10 @@ describe('launch routes', () => {
     });
     expect(created.statusCode).toBe(201);
     const other = await server.inject({
-      method: 'GET',
-      url: `/api/v1/projects/${projectId + 99}/task-launches/recovery?key=k-xproj`,
-      headers: { cookie: [...jar.entries()].map(([k, v]) => `${k}=${v}`).join('; ') },
+      method: 'POST',
+      url: `/api/v1/projects/${projectId + 99}/task-launches/recovery`,
+      headers: mutHeaders(jar, 'k-xproj-resume'),
+      payload: { key: 'k-xproj' },
     });
     expect(other.statusCode).toBe(404);
     await server.close();
@@ -550,9 +554,10 @@ describe('launch routes', () => {
     const server = await buildServer();
     const jar = await signIn(server);
     const res = await server.inject({
-      method: 'GET',
+      method: 'POST',
       url: `/api/v1/projects/${projectId}/task-launches/recovery`,
-      headers: { cookie: [...jar.entries()].map(([k, v]) => `${k}=${v}`).join('; ') },
+      headers: mutHeaders(jar, 'k-recovery-nokey'),
+      payload: {},
     });
     expect(res.statusCode).toBe(400);
     await server.close();

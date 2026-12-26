@@ -224,3 +224,21 @@ Verification: focused 4 files 92 passed; schema-70 assertions updated
 to 71 (79 passed); typecheck/lint clean; `npm run test:coverage`
 global 97.05% lines / 93.28% branches, all 213 modules >=90%; build +
 smoke:dist PASS; UI compare+strict-axe 4 passed twice.
+
+## Review-6 remediation
+
+CSRF: `continueTaskLaunch` and `recoverTaskLaunch` use
+`mutationHeaders` (CSRF header + idempotency key); recovery moved to
+a guarded POST body-based lookup so the key never appears in URLs.
+Key preservation: the panel keeps the recorded key on uncertain /
+already-claimed dispatch outcomes; only the explicit Continue button
+resumes (lookup-only when uncertain), and new planning Starts are
+refused while a recorded launch is unfinished. Claimed-run guard:
+`createTaskLaunch` refuses a second intent while any intent for the
+run is claimed, regardless of lease expiry. Sent ownership: the
+`sent_at` check now precedes the YOLO drift hold in
+`claimPlanningIntent`.
+
+Verification: focused 4 files 102 passed; typecheck/lint clean;
+`npm run test:coverage` all 213 modules >=90% (97.05% lines /
+93.28% branches); build + smoke:dist PASS; UI strict-axe 4 passed.

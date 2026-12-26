@@ -264,18 +264,19 @@ export async function launchRoutes(
     },
   );
 
-  // Authenticated recovery lookup: a client whose response was dropped
-  // re-asks for its pending launch by idempotency key (opaque — no goal
-  // text in the query beyond the key) and retires the pending action.
-  server.get<{ Params: { projectId: string }; Querystring: { key?: string } }>(
+  // Authenticated, CSRF-guarded recovery lookup: a client whose
+  // response was dropped re-asks for its pending launch by
+  // idempotency key in the body (never in the URL).
+  server.post<{ Params: { projectId: string } }>(
     '/api/v1/projects/:projectId/task-launches/recovery',
     { preHandler: guard },
     async (req, reply) => {
-      const key = typeof req.query.key === 'string' ? req.query.key : '';
-      if (key === '') {
+      assertCsrf(req);
+      const key = (req.body as Record<string, unknown> | undefined)?.key;
+      if (typeof key !== 'string' || key === '') {
         return reply.status(400).send({
           ok: false,
-          error: { code: 'launch-key-required', message: 'Query parameter key is required' },
+          error: { code: 'launch-key-required', message: 'Body field key is required' },
         });
       }
       const row = app

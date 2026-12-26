@@ -77,26 +77,44 @@ export function LaunchModePanel({
   const recoveringRef = useRef(false);
   // Explicit recovery states: 'unresolved' (lookup failed or send
   // uncertain — retry lookup only), 'continuation' (recorded launch
-  // with an unfinished intent — continue by key, never fresh POST),
-  // 'idle' (nothing pending).
+  // with an unfinished intent — resume only via the Continue button),
+  // 'idle' (nothing pending). The recorded key is kept separate from
+  // the in-flight pending key so new placement actions never
+  // overwrite it.
+  const recordedKeyRef = useRef<string | null>(null);
+  const [recoveryState, setRecoveryState] = useState<'idle' | 'unresolved' | 'continuation'>(
+    'idle',
+  );
   const recoveryStateRef = useRef<'idle' | 'unresolved' | 'continuation'>('idle');
+  const uncertainRef = useRef(false);
+
+  function setRecovery(next: 'idle' | 'unresolved' | 'continuation'): void {
+    recoveryStateRef.current = next;
+    setRecoveryState(next);
+  }
 
   function retirePending(): void {
     pendingKeyRef.current = null;
-    recoveryStateRef.current = 'idle';
+  }
+
+  function retireRecorded(): void {
+    recordedKeyRef.current = null;
+    uncertainRef.current = false;
+    setRecovery('idle');
     window.sessionStorage.removeItem(pendingStorageKey(projectId));
   }
 
   function handleRecovered(recovered: RecoveredLaunch | null, stored: string): void {
     if (recovered === null) {
-      retirePending();
+      retireRecorded();
       return;
     }
     setReceipt(recovered.receipt);
     setRevision(recovered.receipt.modeRevision);
     if (recovered.uncertain) {
-      pendingKeyRef.current = stored;
-      recoveryStateRef.current = 'unresolved';
+      recordedKeyRef.current = stored;
+      uncertainRef.current = true;
+      setRecovery('unresolved');
       setError(
         'Launch recorded; planning outcome is uncertain and held for reconciliation. Do not relaunch.',
       );
@@ -104,13 +122,48 @@ export function LaunchModePanel({
       recovered.planningIntentState === 'pending' ||
       recovered.planningIntentState === 'claimed'
     ) {
-      pendingKeyRef.current = stored;
-      recoveryStateRef.current = 'continuation';
+      recordedKeyRef.current = stored;
+      uncertainRef.current = false;
+      setRecovery('continuation');
       setError(
-        `Launch recorded; planning status: ${recovered.planningIntentState}. Start again to continue the recorded launch.`,
+        `Launch recorded; planning status: ${recovered.planningIntentState}. Use Continue to resume the recorded launch.`,
       );
     } else {
-      retirePending();
+      retireRecorded();
+    }
+  }
+
+  async function continueRecorded(): Promise<void> {
+    if (recoveringRef.current || recordedKeyRef.current === null) {
+      return;
+    }
+    const key = recordedKeyRef.current;
+    setBusy(true);
+    setError(null);
+    try {
+      if (uncertainRef.current || recoveryStateRef.current === 'unresolved') {
+        // Uncertain sends are lookup-only: never resend.
+        handleRecovered(await recoverTaskLaunch(projectId, key), key);
+        return;
+      }
+      const continued = await continueTaskLaunch(projectId, key);
+      setReceipt(continued.receipt);
+      setDispatch((continued.dispatch ?? null) as LaunchDispatchResult | null);
+      setRevision(continued.receipt.modeRevision);
+      const outcome = (continued.dispatch as LaunchDispatchResult | null)?.outcome;
+      if (outcome === 'uncertain' || outcome === 'already-claimed') {
+        uncertainRef.current = true;
+        setRecovery('unresolved');
+        setError(
+          'Recorded launch is still in flight or its outcome is uncertain. Do not relaunch; Continue re-checks its status.',
+        );
+      } else {
+        retireRecorded();
+      }
+    } catch (err) {
+      setError(errorMessage(err, 'Launch recovery failed; retry later'));
+    } finally {
+      setBusy(false);
     }
   }
 
@@ -137,10 +190,10 @@ export function LaunchModePanel({
         try {
           handleRecovered(await recoverTaskLaunch(projectId, stored), stored);
         } catch (err) {
-          // Lock the unresolved action to its original key: the next
-          // click must retry recovery, never allocate a fresh key.
-          pendingKeyRef.current = stored;
-          recoveryStateRef.current = 'unresolved';
+          // Lock the unresolved action to its original key: only the
+          // Continue button retries recovery for it.
+          recordedKeyRef.current = stored;
+          setRecovery('unresolved');
           setError(errorMessage(err, 'Launch recovery failed; retry later'));
         } finally {
           recoveringRef.current = false;
@@ -180,29 +233,15 @@ export function LaunchModePanel({
     if (revision === null || recoveringRef.current) {
       return;
     }
-    if (recoveryStateRef.current !== 'idle' && pendingKeyRef.current !== null) {
-      // A recorded launch owns this key: unresolved actions retry the
-      // lookup, continuations resume by key — never a fresh POST, and
-      // never the current form payload.
-      try {
-        if (recoveryStateRef.current === 'continuation') {
-          const continued = await continueTaskLaunch(projectId, pendingKeyRef.current);
-          setReceipt(continued.receipt);
-          setDispatch((continued.dispatch ?? null) as LaunchDispatchResult | null);
-          setRevision(continued.receipt.modeRevision);
-          retirePending();
-          return;
-        }
-        handleRecovered(
-          await recoverTaskLaunch(projectId, pendingKeyRef.current),
-          pendingKeyRef.current,
-        );
-      } catch (err) {
-        setError(errorMessage(err, 'Launch recovery failed; retry later'));
-      }
+    // A recorded unfinished launch is resumed only by its explicit
+    // Continue button. New planning Starts are refused while one is
+    // outstanding; placement-only actions use their own fresh key and
+    // never touch the recorded launch.
+    if (recoveryStateRef.current !== 'idle' && payload.startPlanning) {
+      setError('A recorded launch is still unfinished. Use Continue to resume it first.');
       return;
     }
-    const key = pendingKeyRef.current ?? nextKey('task-launch');
+    const key = nextKey('task-launch');
     pendingKeyRef.current = key;
     window.sessionStorage.setItem(pendingStorageKey(projectId), key);
     setBusy(true);
@@ -212,9 +251,21 @@ export function LaunchModePanel({
       setReceipt(result.receipt);
       setDispatch(result.dispatch ?? null);
       setRevision(result.receipt.modeRevision);
-      // Completed: retire the pending reference so a deliberate identical
-      // re-create gets a fresh key and does not replay this receipt.
-      retirePending();
+      const outcome = result.dispatch?.outcome;
+      if (outcome === 'uncertain' || outcome === 'already-claimed') {
+        // Preserve the reference until the send is confirmed: a reload
+        // must recover this launch, not start a duplicate.
+        recordedKeyRef.current = key;
+        uncertainRef.current = true;
+        setRecovery('unresolved');
+      } else {
+        // Completed: retire the pending reference so a deliberate
+        // identical re-create gets a fresh key.
+        retirePending();
+        if (recordedKeyRef.current === null) {
+          window.sessionStorage.removeItem(pendingStorageKey(projectId));
+        }
+      }
     } catch (err) {
       // Keep the pending reference: a reload recovers via lookup.
       setError(errorMessage(err, 'Launch failed'));
@@ -332,6 +383,16 @@ export function LaunchModePanel({
       >
         {mode === 'yolo' ? 'Queue only (no start)' : 'Save placement only'}
       </button>
+      {recoveryState !== 'idle' && (
+        <button
+          type="button"
+          disabled={busy}
+          onClick={() => void continueRecorded()}
+          data-testid="continue-recorded-launch"
+        >
+          Continue recorded launch
+        </button>
+      )}
       {cards.length > 0 && (
         <ul data-testid="launch-card-list">
           {cards.map((card) => (

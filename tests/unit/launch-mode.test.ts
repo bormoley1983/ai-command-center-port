@@ -1097,6 +1097,84 @@ describe('claimPlanningIntent by ID', () => {
     expect(after.claimedAt).toBeNull();
   });
 
+  it('a claimed run refuses a second intent, even after the lease expires', () => {
+    configureProvider();
+    const card = createCard(app, { projectId, title: 'Busy card', details: '' }, deps);
+    const receipt = createTaskLaunch(
+      app,
+      projectId,
+      {
+        cardId: card.id,
+        expectedCardRevision: card.revision,
+        goal: 'Original goal',
+        inQueue: false,
+        startPlanning: true,
+        expectedSettingsRevision: 1,
+        expectedModeRevision: 1,
+      },
+      deps,
+    );
+    claimPlanningIntent(app, receipt.planningIntentId!, deps);
+    expect(() =>
+      createTaskLaunch(
+        app,
+        projectId,
+        {
+          cardId: card.id,
+          expectedCardRevision: card.revision,
+          goal: 'Original goal',
+          inQueue: false,
+          startPlanning: true,
+          expectedSettingsRevision: 1,
+          expectedModeRevision: 1,
+        },
+        deps,
+      ),
+    ).toThrow();
+    app.statement("UPDATE planning_intents SET claimed_at = '2020-01-01T00:00:00.000Z'").run();
+    expect(() =>
+      createTaskLaunch(
+        app,
+        projectId,
+        {
+          cardId: card.id,
+          expectedCardRevision: card.revision,
+          goal: 'Original goal',
+          inQueue: false,
+          startPlanning: true,
+          expectedSettingsRevision: 1,
+          expectedModeRevision: 1,
+        },
+        deps,
+      ),
+    ).toThrow();
+  });
+
+  it('a sent claim survives a YOLO mode change past the lease', async () => {
+    configureProvider();
+    setLaunchMode(app, projectId, { mode: 'yolo', expectedRevision: 1 }, deps);
+    const receipt = createTaskLaunch(
+      app,
+      projectId,
+      {
+        title: 'Yolo sent',
+        goal: 'Go',
+        inQueue: true,
+        startPlanning: true,
+        expectedSettingsRevision: 1,
+        expectedModeRevision: 2,
+      },
+      deps,
+    );
+    const claimed = claimPlanningIntent(app, receipt.planningIntentId!, deps)!;
+    markPlanningIntentSent(app, receipt.planningIntentId!, claimed.generation, deps);
+    app.statement("UPDATE planning_intents SET claimed_at = '2020-01-01T00:00:00.000Z'").run();
+    setLaunchMode(app, projectId, { mode: 'manual', expectedRevision: 2 }, deps);
+    // Replay / re-claim must not hold the sent claim.
+    expect(claimPlanningIntent(app, receipt.planningIntentId!, deps)).toBeNull();
+    expect(listPlanningIntents(app)[0]?.state).toBe('claimed');
+  });
+
   it('send and dispatch fences reject a superseded generation', () => {
     configureProvider();
     const receipt = createTaskLaunch(

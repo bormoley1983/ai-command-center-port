@@ -175,6 +175,17 @@ export function createTaskLaunch(
             "SELECT id FROM planning_intents WHERE run_id = ? AND state = 'pending'",
           )
           .get(active.id);
+        // A claimed intent is owned by a live or crashed dispatch.
+        // Never mint a second intent for the same run: the recorded
+        // launch is recoverable only through its own continuation.
+        const claimedIntent = app
+          .statement<{ id: number }>(
+            "SELECT id FROM planning_intents WHERE run_id = ? AND state = 'claimed'",
+          )
+          .get(active.id);
+        if (claimedIntent !== undefined) {
+          throw foregroundRunConflictError(cardId, active.id, active.state);
+        }
         // An idle draft saved by placement (or by a Start that found the
         // provider unconfigured) is Start-able: reuse it and mint the
         // planning intent now. Only a pending intent or a non-draft
@@ -604,6 +615,12 @@ export function claimPlanningIntent(
         return null;
       }
     }
+    // Sent ownership wins over every other check: a claim past the
+    // send boundary may still be completing, so it must never be
+    // held or reclaimed here. Only unsent stale claims fall through.
+    if (row.state === 'claimed' && row.sent_at !== null) {
+      return null;
+    }
     // Re-check mode at the ownership boundary: a YOLO intent created
     // under an older mode revision holds if YOLO has since been disabled.
     const projectId = app
@@ -629,11 +646,6 @@ export function claimPlanningIntent(
         }
         return null;
       }
-    }
-    // A sent intent's outcome is uncertain: never reclaim it by time
-    // alone. Only an unsent stale claim may be taken over.
-    if (row.state === 'claimed' && row.sent_at !== null) {
-      return null;
     }
     const claimed = app
       .statement(

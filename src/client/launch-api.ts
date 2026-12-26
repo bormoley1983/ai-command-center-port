@@ -129,7 +129,7 @@ export interface LaunchDispatchResult {
   runId: number;
   dispatched: boolean;
   held?: boolean;
-  outcome?: 'plan-submitted' | 'provider-failed';
+  outcome?: 'plan-submitted' | 'provider-failed' | 'already-claimed' | 'uncertain';
 }
 
 export async function createTaskLaunch(
@@ -173,7 +173,7 @@ export async function continueTaskLaunch(
   const payload = (await requestJson(`/api/v1/projects/${projectId}/task-launches/continue`, {
     method: 'POST',
     credentials: 'same-origin',
-    headers: { 'Content-Type': 'application/json' },
+    headers: mutationHeaders(key),
     body: JSON.stringify({ key }),
   })) as { data: TaskLaunchReceipt; dispatch: unknown };
   return { receipt: payload.data, dispatch: payload.dispatch };
@@ -185,10 +185,13 @@ export async function recoverTaskLaunch(
   key: string,
 ): Promise<RecoveredLaunch | null> {
   try {
-    const payload = (await requestJson(
-      `/api/v1/projects/${projectId}/task-launches/recovery?key=${encodeURIComponent(key)}`,
-      { credentials: 'same-origin' },
-    )) as {
+    // The key never travels in a URL: guarded body-based lookup.
+    const payload = (await requestJson(`/api/v1/projects/${projectId}/task-launches/recovery`, {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: mutationHeaders(key),
+      body: JSON.stringify({ key }),
+    })) as {
       data: TaskLaunchReceipt;
       planningIntentState: string | null;
       planningIntentUncertain?: boolean;

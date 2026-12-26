@@ -4,13 +4,55 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { BoardApiError } from '../../src/client/board-api.js';
 import {
+  continueTaskLaunch,
   errorMessage,
   getLaunchMode,
   getLaunchSettingsSummary,
+  recoverTaskLaunch,
 } from '../../src/client/launch-api.js';
 
 afterEach(() => {
   vi.unstubAllGlobals();
+});
+
+describe('recovery and continuation requests', () => {
+  it('send the key in the body with CSRF, never in the URL', async () => {
+    const fetchMock = vi.fn(async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        ok: true,
+        data: {
+          receiptId: 'r-1',
+          projectId: 3,
+          cardId: 1,
+          runId: 2,
+          mode: 'manual',
+          modeRevision: 1,
+          placementOnly: false,
+          planningIntentId: 5,
+          settingsSummary: {},
+          frozenRequest: {},
+          createdAt: '2026-12-26T10:00:00.000Z',
+        },
+        planningIntentState: 'pending',
+        planningIntentUncertain: false,
+        dispatch: null,
+      }),
+    }));
+    vi.stubGlobal('fetch', fetchMock);
+    document.cookie = 'acc_csrf=tok-123';
+    await recoverTaskLaunch(3, 'secret-key');
+    await continueTaskLaunch(3, 'secret-key');
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    for (const call of fetchMock.mock.calls) {
+      const [url, init] = call as [string, RequestInit];
+      expect(url).not.toContain('secret-key');
+      expect(init.method).toBe('POST');
+      expect(init.headers).toMatchObject({ 'X-CSRF-Token': 'tok-123' });
+      expect(JSON.parse(String(init.body))).toEqual({ key: 'secret-key' });
+    }
+  });
 });
 
 describe('launch-api error mapping', () => {
