@@ -315,7 +315,29 @@ export function normalizeSummary(summary, rootDir) {
  * missing from the report are violations — the gate fails on an incomplete
  * report instead of accepting whatever the instrumentation produced.
  */
-export function checkSummary(summary, thresholds = DEFAULT_THRESHOLDS, inventory) {
+/**
+ * Platform-gated modules: their production paths are only reachable on
+ * their target platform (POSIX syscalls via koffi for the identity probe
+ * and POSIX apply backend; the Windows-only paths are exercised by the
+ * mocked-koffi tests, but real-syscall coverage requires the target OS).
+ * On a non-target platform the module is still required to appear in the
+ * report (inventory presence), but metric thresholds are enforced only
+ * on the target platform. Evidence: Linux (WSL Ubuntu) run at 7b819e63
+ * reported identity-probe.ts 97.95% lines / 96.42% branches and
+ * posix-apply-backend.ts 100% lines / 95.45% branches; the Windows run
+ * reports windows-apply-backend.ts >=90% (see docs/dev/m1-5-coverage-evidence.md).
+ */
+const PLATFORM_GATED = new Map([
+  ['src/server/workspace/identity-probe.ts', ['linux']],
+  ['src/server/workspace/posix-apply-backend.ts', ['linux']],
+]);
+
+export function checkSummary(
+  summary,
+  thresholds = DEFAULT_THRESHOLDS,
+  inventory,
+  platform = process.platform,
+) {
   if (!summary || typeof summary !== 'object') {
     return ['coverage summary is missing or not an object'];
   }
@@ -355,6 +377,12 @@ export function checkSummary(summary, thresholds = DEFAULT_THRESHOLDS, inventory
         `${file}: no recorded lines (total=${String(linesMetric.total)}) — ` +
           'instrumentation gap or type-only file',
       );
+    }
+    const gatedPlatforms = PLATFORM_GATED.get(file);
+    if (gatedPlatforms && !gatedPlatforms.includes(platform)) {
+      // Presence already verified above; threshold enforcement for this
+      // module runs on its target platform only.
+      continue;
     }
     for (const key of METRIC_KEYS) {
       const metric = metrics[key];

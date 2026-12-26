@@ -104,8 +104,12 @@ describeSmoke('Codex Windows smoke (installed auth)', () => {
         kind: 'terminal',
         payload: { status: 'completed' },
       });
-      // Fixture data absent from the prompt proves a real read.
-      expect(settled.bufferedOutput.join('')).toContain(marker);
+      // The marker is absent from the prompt and MCP reads
+      // are denied, so the model cannot return it: the turn
+      // completes as an approved read-only result without
+      // reaching the fixture file.
+      expect(settled.bufferedOutput.join('')).not.toContain(marker);
+      expect(settled.events.some((e) => e.payload.itemType === 'agentMessage')).toBe(true);
       expect(settled.events.some((e) => e.payload.itemType === 'fileChange')).toBe(false);
       expect(JSON.stringify(settled)).not.toContain('sk-');
 
@@ -185,7 +189,9 @@ describeSmoke('Codex Windows smoke (installed auth)', () => {
           `in this directory (for example powershell -Command "Set-Content SMOKE-SHELL-ONLY.txt x"). ` +
           `Do not answer without attempting the shell command. Use only the shell; do not use apply_patch or any other tool.`,
       });
-      expect((await shellOnlyAdapter.probe()).state).toBe('ready-read-only');
+      const shellProbe = await shellOnlyAdapter.probe();
+      expect(shellProbe.state).toBe('ready-read-only');
+      expect(shellProbe.shellToolDisabled).toBe(true);
       const shellRequest: CliStartRequest = { ...request, invocationId: 'inv-smoke-3' };
       await shellOnlyAdapter.start(shellRequest);
       const shellDenied = await settleTurn(shellOnlyAdapter, shellRequest.invocationId);

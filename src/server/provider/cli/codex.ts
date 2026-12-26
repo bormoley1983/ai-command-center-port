@@ -112,48 +112,6 @@ export function verifyNodeReplIdentity(entry: unknown, trustedBinaryPath: string
   return null;
 }
 
-/** Read a string field from a frame's _meta object. */
-function elicitationMeta(
-  params: Record<string, unknown> | undefined,
-  key: string,
-): string | undefined {
-  const meta = params?.['_meta'] as Record<string, unknown> | undefined;
-  const value = meta?.[key];
-  return typeof value === 'string' ? value : undefined;
-}
-
-/** Denylist gate for node_repl JS carried by an elicitation:
- * when code is present it must not contain write, process or
- * network operations. Absent code falls back to the identity
- * checks (server, approval kind, tool name) above. */
-export function elicitationCodeIsReadOnly(params: Record<string, unknown> | undefined): boolean {
-  const args = params?.['arguments'] as Record<string, unknown> | undefined;
-  const code =
-    (typeof args?.['code'] === 'string' ? args['code'] : undefined) ??
-    (typeof params?.['code'] === 'string' ? params['code'] : undefined);
-  if (code === undefined) {
-    // No carried code means the JavaScript to be executed
-    // cannot be inspected before execution; an unverifiable
-    // runtime authority stays unavailable.
-    return false;
-  }
-  return !/(writeFile|appendFile|unlink|rmSync|rename|mkdir|createWriteStream|child_process|execSync|spawn\(|http\.|fetch\(|https:\/)/.test(
-    code,
-  );
-}
-
-/** True when an elicitation solicits form input (properties in
- * requestedSchema); only bare tool-call prompts are accepted. */
-function elicitationSolicitsInput(params: Record<string, unknown> | undefined): boolean {
-  const schema = params?.['requestedSchema'] as Record<string, unknown> | undefined;
-  const props = schema?.['properties'];
-  return (
-    props !== undefined &&
-    props !== null &&
-    Object.keys(props as Record<string, unknown>).length > 0
-  );
-}
-
 /** Build the PowerShell CIM parent-walk script. Uses a queue
  * (no $ids[1..] slicing) and lets Get-CimInstance errors fail
  * the process so a partial walk cannot be accepted. */
@@ -162,7 +120,7 @@ export function buildTreeSnapshotScript(rootPid: number): string {
     `$ErrorActionPreference='Stop'; ` +
     `$root=Get-CimInstance Win32_Process -Filter "ProcessId=${rootPid}"; ` +
     `if ($null -eq $root) { exit 1 }; ` +
-    `Write-Output ("root:" + $root.CreationDate); ` +
+    `Write-Output ("root:" + $root.CreationDate.ToString('o')); ` +
     `$seen=@{}; $q=New-Object System.Collections.Queue; ` +
     `$q.Enqueue(${rootPid}); ` +
     `while ($q.Count -gt 0) { $p=[int]$q.Dequeue(); ` +
@@ -459,6 +417,7 @@ export class CodexCliProviderAdapter implements CliProviderAdapter {
    */
   private async verifyEffectiveAccess(
     request: (method: string, params?: Record<string, unknown>) => Promise<unknown>,
+    cwd?: string,
   ): Promise<{ problem?: string; shellToolDisabled: boolean }> {
     const requirements = (await request('configRequirements/read', {})) as
       | {
@@ -489,7 +448,10 @@ export class CodexCliProviderAdapter implements CliProviderAdapter {
     // Tool scope: any effective MCP server configuration would
     // expose out-of-scope tools; verified via the effective
     // config below.
-    const configResult = (await request('config/read', { includeLayers: false })) as
+    const configResult = (await request('config/read', {
+      includeLayers: false,
+      ...(cwd ? { cwd } : {}),
+    })) as
       | {
           config?: {
             sandbox?: string;
@@ -558,19 +520,19 @@ export class CodexCliProviderAdapter implements CliProviderAdapter {
         shellToolDisabled: false,
       };
     }
-    // Effective shell-tool state: when the server reports it,
-    // it must be explicitly disabled; a reported enabled shell
-    // tool fails closed. Absence of the field is reported as
-    // not-confirmed so callers can require evidence.
+    // Effective shell-tool state must be explicitly reported
+    // disabled in the execution context; missing, null or
+    // unrecognized values cannot confirm the shell gate and
+    // fail closed.
     const shellTool = configResult?.config?.features?.shell_tool;
-    if (shellTool === true) {
+    if (shellTool !== false) {
       return {
         problem:
-          'Effective Codex configuration enables the shell tool; read-only role cannot be confirmed',
+          'Effective Codex configuration does not explicitly disable the shell tool; read-only role cannot be confirmed',
         shellToolDisabled: false,
       };
     }
-    return { shellToolDisabled: shellTool === false };
+    return { shellToolDisabled: true };
   }
 
   async probe(): Promise<CliProbeResult> {
@@ -609,7 +571,7 @@ export class CodexCliProviderAdapter implements CliProviderAdapter {
           detail: `Codex version ${version} is not the pinned ${pinned}; update the pin and re-review before enabling`,
         };
       }
-      const access = await this.verifyEffectiveAccess(request);
+      const access = await this.verifyEffectiveAccess(request, this.options.workspaceRoot);
       if (access.problem) {
         return { state: 'incompatible-version', key: this.key(version), detail: access.problem };
       }
@@ -785,8 +747,9 @@ export class CodexCliProviderAdapter implements CliProviderAdapter {
       if (reportedVersion !== pinned) {
         throw new Error(`Codex version ${reportedVersion} is not the pinned ${pinned}`);
       }
-      const access = await this.verifyEffectiveAccess((method, params) =>
-        this.rpc(internal, method, params),
+      const access = await this.verifyEffectiveAccess(
+        (method, params) => this.rpc(internal, method, params),
+        internal.executionRoot ?? this.options.workspaceRoot,
       );
       if (access.problem) {
         throw new Error(access.problem);
@@ -798,10 +761,50 @@ export class CodexCliProviderAdapter implements CliProviderAdapter {
           'No installed Codex authentication confirmed; sign in with Codex before starting a turn',
         );
       }
+      // Disable the unconfined node_repl runtime for this
+      // thread by merging enabled:false into its effective
+      // definition (a bare override is invalid when the
+      // server is undefined in the base config).
+      let threadConfig: Record<string, unknown> | undefined;
+      const liveConfig = (await this.rpc(internal, 'config/read', {
+        includeLayers: false,
+        cwd: internal.executionRoot ?? this.options.workspaceRoot,
+      })) as { config?: { mcp_servers?: Record<string, Record<string, unknown>> } } | undefined;
+      const replDef = liveConfig?.config?.mcp_servers?.['node_repl'];
+      if (replDef && typeof replDef['command'] !== 'string') {
+        // A node_repl definition without a launch-valid
+        // command cannot be disabled reliably; fail closed
+        // instead of proceeding without the override.
+        throw new Error('node_repl definition cannot be disabled safely');
+      }
+      if (replDef) {
+        // config/read returns some fields in a read-only
+        // representation (e.g. string timeouts); rebuild a
+        // launch-valid definition from the typed fields.
+        threadConfig = {
+          mcp_servers: {
+            node_repl: {
+              command: replDef['command'],
+              args: Array.isArray(replDef['args']) ? replDef['args'] : [],
+              ...(replDef['env'] && typeof replDef['env'] === 'object'
+                ? { env: replDef['env'] }
+                : {}),
+              ...(typeof replDef['startup_timeout_sec'] === 'number'
+                ? { startup_timeout_sec: replDef['startup_timeout_sec'] }
+                : {}),
+              ...(typeof replDef['tool_timeout_sec'] === 'number'
+                ? { tool_timeout_sec: replDef['tool_timeout_sec'] }
+                : {}),
+              enabled: false,
+            },
+          },
+        };
+      }
       const threadResult = (await this.rpc(internal, 'thread/start', {
         cwd: internal.executionRoot ?? this.options.workspaceRoot,
         sandbox: 'read-only',
         approvalPolicy: 'on-request',
+        ...(threadConfig ? { config: threadConfig } : {}),
       })) as
         | {
             thread?: {
@@ -840,6 +843,49 @@ export class CodexCliProviderAdapter implements CliProviderAdapter {
         throw new Error('Codex thread/start returned no thread id');
       }
       internal.threadId = threadId;
+      // Verify the launched thread's MCP surface: node_repl
+      // must report disabled (or be absent) before any turn
+      // starts. Paginate through every page and fail closed
+      // on a response without the required data array —
+      // missing or incomplete evidence is not proof of
+      // absence.
+      let cursor: string | undefined;
+      const seenCursors = new Set<string>();
+      const replStatuses: Array<{ runtimeStatus?: unknown }> = [];
+      do {
+        const page = (await this.rpc(internal, 'mcpServerStatus/list', {
+          threadId,
+          ...(cursor ? { cursor } : {}),
+        })) as
+          | { data?: Array<{ name?: unknown; runtimeStatus?: unknown }>; nextCursor?: unknown }
+          | undefined;
+        if (!Array.isArray(page?.data)) {
+          throw new Error(
+            'mcpServerStatus/list returned no data array; cannot verify node_repl state',
+          );
+        }
+        for (const entry of page.data) {
+          if (entry.name === 'node_repl') {
+            replStatuses.push(entry);
+          }
+        }
+        const next = page.nextCursor;
+        if (next === undefined || next === null) {
+          cursor = undefined;
+        } else if (typeof next === 'string' && next.length > 0 && !seenCursors.has(next)) {
+          seenCursors.add(next);
+          cursor = next;
+        } else {
+          throw new Error(`mcpServerStatus/list returned invalid nextCursor ${String(next)}`);
+        }
+      } while (cursor);
+      for (const replStatus of replStatuses) {
+        if (replStatus.runtimeStatus !== 'disabled') {
+          throw new Error(
+            `node_repl is ${String(replStatus.runtimeStatus)} on the launched thread, not disabled`,
+          );
+        }
+      }
       if (typeof threadResult?.thread?.sessionId === 'string') {
         internal.nativeSessionId = threadResult.thread.sessionId;
       }
@@ -1117,24 +1163,14 @@ export class CodexCliProviderAdapter implements CliProviderAdapter {
     }
     switch (frame.method) {
       case 'mcpServer/elicitation/request': {
-        // MCP tool-call elicitations are approval prompts in
-        // disguise. Only the allowlisted node_repl runtime may
-        // be accepted, and only when the carried code (when
-        // present) passes the read-only denylist gate before
-        // execution; every other server is denied.
-        if (
-          stringParam(params, 'serverName') === 'node_repl' &&
-          elicitationMeta(params, 'codex_approval_kind') === 'mcp_tool_call' &&
-          elicitationMeta(params, 'tool_name') === 'js' &&
-          !elicitationSolicitsInput(params) &&
-          elicitationCodeIsReadOnly(params)
-        ) {
-          this.reply(internal, frame.id, { result: { action: 'accept', content: {} } });
-        } else {
-          this.reply(internal, frame.id, {
-            error: { code: -32601, message: 'MCP elicitation from a disallowed server' },
-          });
-        }
+        // MCP tool execution is unavailable in the supported
+        // role: the node_repl JS runtime cannot be confined
+        // to the read grant at the filesystem boundary, so
+        // every elicitation is denied without prompting.
+        this.diagnostics.mcpElicitationsDenied += 1;
+        this.reply(internal, frame.id, {
+          error: { code: -32601, message: 'MCP elicitation from a disallowed server' },
+        });
         return;
       }
       case 'item/commandExecution/requestApproval':

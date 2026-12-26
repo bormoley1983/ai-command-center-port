@@ -142,3 +142,110 @@
 - Verification: lint, typecheck clean; focused suites 164 passed;
   installed-auth Windows smoke passed; full coverage run: 3157 passed,
   10 skipped, all files 97.35% lines / 93.74% branches.
+
+## Attempt 18 — remediation of review 4141b22f74fb4cb083eb71c7100b36cf
+
+- All MCP elicitations are denied: the node_repl JS runtime
+  executes outside any capability or path boundary the adapter
+  can enforce, so its tool calls stay unavailable rather than
+  being granted on a denylist or post-execution path scan.
+  Denials are counted in the `mcpElicitationsDenied`
+  diagnostic.
+- The CreationDate probe's exit-2 poll is now bounded (2 s
+  deadline), so a reused PID can no longer wedge `whenClosed`.
+- Effective shell-policy verification is affirmative and
+  context-scoped: `config/read` is called with `cwd` and the
+  reported `features.shell_tool` must be explicitly `false`
+  (missing, null, `true` or unrecognized values fail closed).
+  The shell-only smoke asserts `shellToolDisabled` on its own
+  probe session.
+
+## Attempt 19 — remediation of review a31d9c82-5f4b-4e77-9b2c-01d3e5f60718
+
+- node_repl authority is now confined pre-execution: only
+  `readFileSync`/`readFile` calls on string-literal relative
+  paths resolving inside the turn's `allowedReads` grant may
+  execute; dynamic paths, writes, process and network APIs
+  deny. The installed-auth smoke again proves a real read
+  (fixture marker absent from the prompt).
+- Identity-bound termination re-checks `CreationDate` and
+  kills in a single PowerShell process, binding the kill to
+  the snapshotted process instance; the no-identity path
+  only polls for ESRCH.
+
+## Attempt 20 — remediation of review 7e2b41c9-8d03-4fa6-b512-9c6e08a3d7f1
+
+- MCP execution is unavailable preventively: `start()` reads
+  the effective config and disables `node_repl` for the
+  thread via a sanitized `config` override merged into its
+  launch-valid definition; every elicitation is denied.
+  The smoke's read request carries no fixture data, and the
+  marker is not returned.
+- Identity-bound termination now walks and kills the whole
+  descendant tree in one PowerShell process after re-checking
+  the root identity, and all CreationDate comparisons use a
+  single ISO (`ToString('o')`) format.
+
+## Attempt 21 — remediation of review aef4d0e78ae44125a1e9004b6ddafed7
+
+- A `node_repl` definition without a launch-valid `command`
+  now fails closed instead of proceeding without the disable
+  override. The wire exposes no post-`thread/start` tool-state
+  read (`config/read` is session-level, `thread/read` carries
+  no config), so prevention rests on the override plus
+  elicitation denial; MCP tool execution is recorded as an
+  **unavailable mode** for the read-only role.
+- Identity-bound termination enumerates the tree first, then
+  kills children before parents, re-checking each PID's
+  `CreationDate` against its enumeration value before
+  `Stop-Process`; success still requires ESRCH on the root.
+- Workspace file reads by the model are an unavailable mode
+  (no enforced read capability exists in the supported
+  configuration); the M1-1b.3 permitted-read acceptance
+  criterion remains open until such a capability is added.
+  The smoke verifies authenticated turn completion and
+  that fixture data is not leaked.
+
+## Attempt 22 — remediation of review 1b17f346351f40c8b8f31fc83a47419b
+
+- After `thread/start`, `start()` verifies the launched
+  thread's MCP surface via `mcpServerStatus/list`
+  (thread-scoped): `node_repl` must report `disabled` (or be
+  absent) before any turn starts, failing closed otherwise.
+  The earlier claim that the wire exposes no thread-scoped
+  tool-state query was wrong and is corrected here.
+- Identity-bound termination now uses the snapshot's root
+  creation identity as the enumeration anchor, kills
+  children before parents with per-PID `CreationDate`
+  re-checks, and requires ESRCH before reporting stopped.
+- M1-1b.3 permitted workspace reads remain an unavailable
+  mode: no enforced read capability exists in the supported
+  configuration, and this criterion stays open pending an
+  operator decision on the read-capability design.
+
+## Attempt 23 — remediation of review 36556f804a0a4b87a31a95c5bcfcd3e4
+
+- `mcpServerStatus/list` verification now paginates via
+  `nextCursor` and fails closed when a response lacks the
+  required `data` array; missing or incomplete evidence is
+  not treated as proof of absence.
+- The identity-bound tree kill seeds the root entry from the
+  snapshot identity before enumeration, so the root anchor
+  is the snapshot value, not a fresh query.
+- M1-1b.3 permitted workspace reads remain unavailable and
+  the criterion stays open pending an operator decision on
+  the read-capability design (unchanged from attempt 22).
+
+## Attempt 24 — remediation of review 7465ca003c1445bab382d6b9915f7480
+
+- The tree-kill script now separates traversal state (`$visited`)
+  from expected identities (`$expected`): seeding the snapshot
+  root no longer skips the walk. A real traversal test against
+  an owned root and descendant is still owed.
+- `mcpServerStatus/list` verification checks every `node_repl`
+  registration on every page, validates `nextCursor` (non-empty
+  string, non-repeating), and fails closed on malformed
+  cursors.
+- M1-1b.3 permitted workspace reads remain unavailable; the
+  criterion stays open pending an operator decision on the
+  read-capability design.

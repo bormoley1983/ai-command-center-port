@@ -23,6 +23,7 @@ import {
   copyFileSync,
   renameSync,
   mkdirSync,
+  readdirSync,
 } from 'node:fs';
 import type { PathLike } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -169,7 +170,7 @@ describe('migration runner', () => {
     // F6-2 guarded-apply journal migration (v35, ADR 0014) and the F6-2
     // identity-safety journal extension (v36, review e432841b).
     // Order and identity:
-    expect(result.applied).toHaveLength(37);
+    expect(result.applied).toHaveLength(allMigrations.length);
     expect(result.applied[0]!.version).toBe(1);
     expect(result.applied[0]!.name).toBe('baseline');
     expect(result.applied[1]!.version).toBe(2);
@@ -236,14 +237,14 @@ describe('migration runner', () => {
     expect(result.applied[34]!.version).toBe(35);
     expect(result.applied[34]!.name).toBe('f6-apply');
     expect(result.applied[25]!.name).toBe('retry-schedule-owner-pid');
-    expect(appliedMigrations(app)).toHaveLength(37);
+    expect(appliedMigrations(app)).toHaveLength(allMigrations.length);
     // Baseline side effect visible; the latest migration keeps the marker
-    // truthful (bumps it to '37') so it never disagrees with
+    // truthful (bumps it to '38') so it never disagrees with
     // schema_migrations.
     const meta = app
       .statement<{ value: string }>("SELECT value FROM app_meta WHERE key = 'schema_version'")
       .get()!;
-    expect(meta.value).toBe('37');
+    expect(meta.value).toBe(String(Math.max(...allMigrations.map((m) => m.version))));
   });
 
   it('is idempotent: re-running skips applied migrations', () => {
@@ -251,7 +252,7 @@ describe('migration runner', () => {
     runMigrations(app, allMigrations);
     const second = runMigrations(app, allMigrations);
     expect(second.applied).toHaveLength(0);
-    expect(second.skipped).toBe(37);
+    expect(second.skipped).toBe(allMigrations.length);
   });
 
   it('rolls back a failing migration completely and reports identity', () => {
@@ -399,10 +400,9 @@ describe('backup and restore', () => {
     // review-dispatch-bridge-intent + review-completion-snapshot +
     // retry-schedule-invocation-link + retry-schedule-owner-pid +
     // provider-retry-config).
-    expect(appliedMigrations(restored).map((r) => r.version)).toEqual([
-      1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26,
-      27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37,
-    ]);
+    expect(appliedMigrations(restored).map((r) => r.version)).toEqual(
+      allMigrations.map((m) => m.version),
+    );
   });
 
   it('backup reflects only committed data (concurrent open writer transaction)', () => {
@@ -459,6 +459,8 @@ describe('backup and restore', () => {
   /** Create a valid backup at `bakPath` holding one row in `table`. */
   function makeBackup(bakPath: string, table: string, value: string): void {
     const source = openDatabase({ path: join(dir, `${table}-source.db`) });
+    // A restorable backup must carry a validated migration registry.
+    runMigrations(source, allMigrations);
     source.db.exec(`CREATE TABLE ${table} (v TEXT)`);
     source.statement(`INSERT INTO ${table} (v) VALUES (?)`).run(value);
     backupDatabase(source, bakPath);
@@ -636,15 +638,16 @@ describe('backup and restore', () => {
     const bakPath = join(dir, 'src.db');
     makeBackup(bakPath, 'fresh', 'from-backup');
 
-    // Fail only the success-cleanup removal of the saved original (the
-    // third rmSync call: two leftover-cleanup calls run first). The
-    // restore itself must still succeed — the target is already correct.
-    let rmCalls = 0;
+    // Fail only the success-cleanup removal of this restore's staging
+    // directory. The restore itself must still succeed — the target is
+    // already correct.
     const actualFs = await vi.importActual<typeof import('node:fs')>('node:fs');
     const realRm = actualFs.rmSync;
     vi.mocked(rmSync).mockImplementation(((target: PathLike, options?: unknown): void => {
-      rmCalls += 1;
-      if (rmCalls > 2 && String(target).endsWith('.pre-restore')) {
+      if (
+        String(target).includes('.restore-staging-') &&
+        (options as { recursive?: boolean })?.recursive
+      ) {
         throw new Error('simulated cleanup failure');
       }
       realRm(target, options as Parameters<typeof realRm>[1]);
@@ -659,9 +662,13 @@ describe('backup and restore', () => {
       ]);
     } finally {
       await resetFsMocks();
-      // The swallowed cleanup failure may leave the saved original behind;
+      // The swallowed cleanup failure may leave the staging dir behind;
       // remove it so the temp directory cleans up.
-      rmSync(`${dbPath}.pre-restore`, { force: true });
+      for (const n of readdirSync(dir)) {
+        if (n.includes('.restore-staging-')) {
+          rmSync(join(dir, n), { recursive: true, force: true });
+        }
+      }
     }
   });
 
@@ -695,13 +702,19 @@ describe('backup and restore', () => {
 
       expect(() => restoreDatabase(bakPath, dbPath)).toThrow(/manual recovery required/);
 
-      // The original and the validated backup are preserved for recovery.
-      expect(existsSync(`${dbPath}.pre-restore`)).toBe(true);
-      expect(existsSync(`${dbPath}.restore-staged`)).toBe(true);
+      // The original and the validated backup are preserved for recovery
+      // inside this restore's own staging directory.
+      const staging = readdirSync(dir).find((n) => n.includes('.restore-staging-'));
+      expect(staging).toBeDefined();
+      expect(existsSync(join(dir, staging!, 'saved'))).toBe(true);
+      expect(existsSync(join(dir, staging!, 'staged'))).toBe(true);
     } finally {
       await resetFsMocks();
-      rmSync(`${dbPath}.pre-restore`, { force: true });
-      rmSync(`${dbPath}.restore-staged`, { force: true });
+      for (const n of readdirSync(dir)) {
+        if (n.includes('.restore-staging-')) {
+          rmSync(join(dir, n), { recursive: true, force: true });
+        }
+      }
     }
   });
 
@@ -722,7 +735,7 @@ describe('backup and restore', () => {
       await resetFsMocks();
     }
 
-    expect(existsSync(`${freshTarget}.restore-staged`)).toBe(false);
+    expect(readdirSync(dir).filter((n) => n.includes('.restore-staging-'))).toHaveLength(0);
     expect(existsSync(freshTarget)).toBe(false);
   });
 
@@ -750,7 +763,7 @@ describe('backup and restore', () => {
     // sidecars for the restored file).
     expect(existsSync(`${dbPath}-wal`)).toBe(false);
     expect(existsSync(`${dbPath}-shm`)).toBe(false);
-    expect(existsSync(`${dbPath}.pre-restore`)).toBe(false);
+    expect(readdirSync(dir).filter((n) => n.includes('.restore-staging-'))).toHaveLength(0);
 
     const restored = openDatabase({ path: dbPath });
     app = restored;

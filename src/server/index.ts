@@ -4,20 +4,30 @@ import Fastify, {
   type FastifyServerOptions,
 } from 'fastify';
 import cookie from '@fastify/cookie';
-import { realpathSync } from 'node:fs';
+import { realpathSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
+import { resolve, sep } from 'node:path';
 import { config } from './config.js';
 import { registerRoutes } from './routes/index.js';
 import { openDatabase, type AppDatabase } from './db/database.js';
 import { runMigrations } from './db/migrations.js';
 import { allMigrations } from './db/migrations-baseline.js';
 import { authRoutes } from './routes/auth.js';
+import {
+  recoverAtStartup,
+  acquireOwnershipLease,
+  releaseOwnershipLease,
+  renewOwnershipLease,
+  type IntegrationFs,
+} from './integration/store.js';
+import { reconcileF6AppliedAggregates } from './integration/f6-bridge.js';
 import { boardRoutes } from './routes/board.js';
 import { providerRoutes } from './routes/provider.js';
 import { collectDefaultCliProbeEvidence } from './provider/cli/probe-evidence.js';
 import { runRoutes } from './routes/runs.js';
 import { metricsRoutes } from './routes/metrics.js';
 import { recoveryRoutes } from './routes/recovery.js';
+import { integrationRoutes } from './routes/integration.js';
 import { LoginRateLimiter } from './auth/rate-limit.js';
 import type { SessionDeps } from './auth/sessions.js';
 import { reconcileStaleReservations } from './workspace/reservations.js';
@@ -78,6 +88,10 @@ export interface CreateServerOptions {
   db?: AppDatabase | null;
   /** Path opened + owned when `db` is unset (default: config.dbPath). */
   dbPath?: string;
+  /** Run per-project startup recovery against a caller-supplied `db`
+   *  (default: false — the owner process is responsible). Opt in only
+   *  when this process is the sole service instance for that database. */
+  recoverSharedDb?: boolean;
   /** Login rate limiter (tests inject a fake clock). */
   rateLimiter?: LoginRateLimiter;
   /** Secure attribute for session/CSRF cookies — HTTPS only (F1: false). */
@@ -100,6 +114,36 @@ export interface CreateServerOptions {
    * (crashed) owner without a real process.
    */
   isProcessAlive?: (pid: number) => boolean;
+}
+
+function recoverProjectsAtStartup(db: AppDatabase, leaseOwnerId?: string): void {
+  const projectRoots = db
+    .statement<{ root_path: string }>('SELECT root_path FROM projects ORDER BY id')
+    .all();
+  for (const { root_path } of projectRoots) {
+    const startupFs: IntegrationFs = {
+      read: (p) => {
+        const full = resolve(root_path, p);
+        if (!full.startsWith(resolve(root_path) + sep)) {
+          throw new Error(`path ${p} escapes project root`);
+        }
+        return readFileSync(full, 'utf8'); // throws (never null) on failure
+      },
+      write: (p, c) => {
+        writeFileSync(resolve(root_path, p), c, 'utf8');
+      },
+      remove: (p) => {
+        rmSync(resolve(root_path, p), { force: true });
+      },
+      canonicalRoot: () => realpathSync(root_path),
+    };
+    recoverAtStartup(db, startupFs, { abandonAll: true, leaseOwnerId });
+  }
+  // Proactively reconcile completed F6 bridge operations whose
+  // aggregate transition was lost to a crash before this process.
+  // Runs once, independent of the project-roots loop, so it also
+  // fires when no project roots are registered.
+  reconcileF6AppliedAggregates(db);
 }
 
 export async function createServer(options: CreateServerOptions = {}): Promise<FastifyInstance> {
@@ -172,9 +216,56 @@ export async function createServer(options: CreateServerOptions = {}): Promise<F
   if (options.db === undefined) {
     ownedDb = openDatabase({ path: options.dbPath ?? config.dbPath });
     runMigrations(ownedDb, allMigrations);
+    // Ownership lease: recovery with abandonAll is refused while a
+    // fresh lease is held by another process.
+    const leaseOwnerId = `server:${process.pid}`;
+    acquireOwnershipLease(ownedDb, leaseOwnerId, options.dbPath ?? config.dbPath, process.pid);
+    // Startup recovery: a fresh process is proof of abandonment for
+    // every in-progress apply operation left by a previous process.
+    // (A shared/external database is not recovered here: the owner
+    // process is responsible for its own startup recovery.)
+    // Recovery is per registered project root; a null/legacy root
+    // fails closed as uncertain instead of guessing the cwd.
+    recoverProjectsAtStartup(ownedDb, leaseOwnerId);
+    // Keep the ownership lease fresh so a long-running server is not
+    // treated as abandoned by a second process after the 60s staleness
+    // window. Fenced: only the recorded owner can renew.
+    const owned = ownedDb;
+    let leaseClosing = false;
+    const leaseTimer = setInterval(() => {
+      try {
+        if (!renewOwnershipLease(owned, leaseOwnerId)) {
+          // The lease was released or taken over: this process no
+          // longer owns the database. Fence by closing the server so
+          // a second owner is never shadowed by a zombie writer.
+          console.error(
+            `ownership lease lost for ${leaseOwnerId}; closing server to prevent a zombie writer`,
+          );
+          void server.close();
+        }
+      } catch (e) {
+        // Suppress only during an orderly shutdown (the onClose hook
+        // below sets leaseClosing first); a live renewal error is a
+        // real fencing failure and must also close the server.
+        if (!leaseClosing) {
+          console.error(
+            `ownership lease renewal failed for ${leaseOwnerId}: ${(e as Error).message}; closing server`,
+          );
+          void server.close();
+        }
+      }
+    }, 20_000);
+    leaseTimer.unref();
+    server.addHook('onClose', () => {
+      leaseClosing = true;
+      clearInterval(leaseTimer);
+    });
     authDb = ownedDb;
   } else {
     authDb = options.db;
+    if (authDb && options.recoverSharedDb) {
+      recoverProjectsAtStartup(authDb);
+    }
   }
   // Round-8 P2-4: the scheduler drain handle (set when the scheduler is
   // created below). The owned-db close AWAITS it — an in-flight scheduler pass
@@ -187,6 +278,7 @@ export async function createServer(options: CreateServerOptions = {}): Promise<F
   server.addHook('onClose', async () => {
     await drainRetryScheduler();
     if (ownedDb !== null) {
+      releaseOwnershipLease(ownedDb, `server:${process.pid}`);
       ownedDb.close();
     }
   });
@@ -400,6 +492,11 @@ export async function createServer(options: CreateServerOptions = {}): Promise<F
     // F6-5 recovery view (read-only): durable recovery status behind
     // the session guard; recovery actions stay on their guarded routes.
     await server.register(recoveryRoutes, {
+      db: authDb,
+      sessionDeps: options.sessionDeps,
+    });
+    // M1-5 integration: session-guarded acceptance and F6 apply.
+    await server.register(integrationRoutes, {
       db: authDb,
       sessionDeps: options.sessionDeps,
     });

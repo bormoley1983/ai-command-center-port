@@ -58,4 +58,5 @@ export declare function checkSummary(
   summary: unknown,
   thresholds?: Thresholds,
   inventory?: readonly string[],
+  platform?: string,
 ): string[];
