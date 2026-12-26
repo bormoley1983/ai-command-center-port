@@ -530,7 +530,7 @@ describe('ProviderSettings', () => {
 
   it('covers non-Error throws, empty models, probed CLIs and empty denial', async () => {
     // load throws a string -> fallback message
-    handler = async () => {
+    handler = async (): Promise<Response> => {
       throw 'boom';
     };
     vi.stubGlobal('fetch', handler as unknown as typeof fetch);
