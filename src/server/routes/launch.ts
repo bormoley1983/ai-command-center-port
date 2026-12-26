@@ -13,12 +13,17 @@ import { csrfFailedError } from '../auth/errors.js';
 import { requireSession } from './auth.js';
 import { runIdempotent } from '../board/idempotency.js';
 import { LaunchError } from '../launch/errors.js';
-import { getLaunchMode, setLaunchMode, createTaskLaunch } from '../launch/store.js';
+import {
+  getLaunchMode,
+  getPlanningIntent,
+  setLaunchMode,
+  createTaskLaunch,
+} from '../launch/store.js';
 import type { LaunchMode } from '../launch/store.js';
 import { loadProviderSettings } from '../provider/settings.js';
 import { getProject } from '../workspace/registration.js';
 import { buildLaunchSettingsSummary } from '../launch/settings-summary.js';
-import { dispatchNextPlanningIntent } from '../launch/dispatcher.js';
+import { dispatchPlanningIntent } from '../launch/dispatcher.js';
 
 export async function launchRoutes(
   server: FastifyInstance,
@@ -217,21 +222,35 @@ export async function launchRoutes(
                   expectedModeRevision:
                     typeof body.expectedModeRevision === 'number' ? body.expectedModeRevision : -1,
                   requestedRoute: body.requestedRoute === 'local-only' ? 'local-only' : 'any',
+                  expectedSettingsRevision:
+                    typeof body.expectedSettingsRevision === 'number'
+                      ? body.expectedSettingsRevision
+                      : body.expectedSettingsRevision === null
+                        ? null
+                        : undefined,
                 },
                 { actor, now: opts.now },
               ),
           },
           { now: opts.now },
         );
-        // Explicit Start only: dispatch the just-committed intent through
-        // the existing planning gates. No automatic scheduling.
+        // Explicit Start only: dispatch the just-committed intent by ID
+        // through the existing planning gates. No global sweeps, no
+        // automatic scheduling. Duplicate Starts recover a still-pending
+        // or claimed intent instead of skipping dispatch.
         let dispatch: unknown;
-        if (
-          !outcome.duplicate &&
-          !outcome.result.placementOnly &&
-          outcome.result.planningIntentId !== null
-        ) {
-          dispatch = await dispatchNextPlanningIntent(app, { actor, now: opts.now });
+        if (!outcome.result.placementOnly && outcome.result.planningIntentId !== null) {
+          if (outcome.duplicate) {
+            const intent = getPlanningIntent(app, outcome.result.planningIntentId);
+            if (intent !== null && (intent.state === 'pending' || intent.state === 'claimed')) {
+              dispatch = await dispatchPlanningIntent(app, intent.id, { actor, now: opts.now });
+            }
+          } else {
+            dispatch = await dispatchPlanningIntent(app, outcome.result.planningIntentId, {
+              actor,
+              now: opts.now,
+            });
+          }
         }
         return reply.code(outcome.duplicate ? 200 : 201).send({
           ok: true,
@@ -242,6 +261,42 @@ export async function launchRoutes(
       } catch (err) {
         return launchErrorReply(err, reply as never);
       }
+    },
+  );
+
+  // Authenticated recovery lookup: a client whose response was dropped
+  // re-asks for its pending launch by idempotency key (opaque — no goal
+  // text in the query beyond the key) and retires the pending action.
+  server.get<{ Params: { projectId: string }; Querystring: { key?: string } }>(
+    '/api/v1/projects/:projectId/task-launches/recovery',
+    { preHandler: guard },
+    async (req, reply) => {
+      const key = typeof req.query.key === 'string' ? req.query.key : '';
+      if (key === '') {
+        return reply.status(400).send({
+          ok: false,
+          error: { code: 'launch-key-required', message: 'Query parameter key is required' },
+        });
+      }
+      const row = app
+        .statement<{ result: string }>(
+          "SELECT result FROM idempotency_keys WHERE key = ? AND resource_type = 'task.launch'",
+        )
+        .get(key);
+      if (row === undefined) {
+        return reply.status(404).send({
+          ok: false,
+          error: { code: 'launch-not-found', message: 'No launch recorded for this key' },
+        });
+      }
+      const receipt = JSON.parse(row.result) as { projectId?: number };
+      if (receipt.projectId !== Number(req.params.projectId)) {
+        return reply.status(404).send({
+          ok: false,
+          error: { code: 'launch-not-found', message: 'No launch recorded for this key' },
+        });
+      }
+      return reply.send({ ok: true, data: receipt });
     },
   );
 }

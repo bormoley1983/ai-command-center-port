@@ -227,6 +227,126 @@ describe('launch routes', () => {
     await server.close();
   });
 
+  it('recovery lookup returns the stored receipt by opaque key and 404s otherwise', async () => {
+    const server = await buildServer();
+    const jar = await signIn(server);
+    const created = await server.inject({
+      method: 'POST',
+      url: `/api/v1/projects/${projectId}/task-launches`,
+      headers: mutHeaders(jar, 'k-recovery-1'),
+      payload: {
+        title: 'Rec',
+        goal: 'Do it',
+        inQueue: false,
+        startPlanning: false,
+        expectedModeRevision: 1,
+      },
+    });
+    expect(created.statusCode).toBe(201);
+    const recovered = await server.inject({
+      method: 'GET',
+      url: `/api/v1/projects/${projectId}/task-launches/recovery?key=k-recovery-1`,
+      headers: { cookie: [...jar.entries()].map(([k, v]) => `${k}=${v}`).join('; ') },
+    });
+    expect(recovered.statusCode).toBe(200);
+    expect(recovered.json().data.receiptId).toBe(created.json().data.receiptId);
+    const missing = await server.inject({
+      method: 'GET',
+      url: `/api/v1/projects/${projectId}/task-launches/recovery?key=nope`,
+      headers: { cookie: [...jar.entries()].map(([k, v]) => `${k}=${v}`).join('; ') },
+    });
+    expect(missing.statusCode).toBe(404);
+    await server.close();
+  });
+
+  it('stale expectedSettingsRevision is a 409 via the route', async () => {
+    const { saveProviderSettings } = await import('../../src/server/provider/settings.js');
+    await saveProviderSettings(
+      app,
+      {
+        endpoint: 'https://litellm.example.com:4000',
+        defaultModel: 'local-main',
+        models: [{ alias: 'local-main', classification: 'local', operatorConfirmedLocal: true }],
+        roleOverrides: {},
+        reviewerAlternatives: [],
+      },
+      0,
+      { now: () => new Date('2026-12-26T10:00:00.000Z') },
+    );
+    const server = await buildServer();
+    const jar = await signIn(server);
+    const res = await server.inject({
+      method: 'POST',
+      url: `/api/v1/projects/${projectId}/task-launches`,
+      headers: mutHeaders(jar, 'k-stale-settings'),
+      payload: {
+        title: 'Stale',
+        goal: 'Do it',
+        inQueue: false,
+        startPlanning: true,
+        expectedModeRevision: 1,
+        expectedSettingsRevision: 42,
+      },
+    });
+    expect(res.statusCode).toBe(409);
+    await server.close();
+  });
+
+  it('recovery lookup without a key is a 400', async () => {
+    const server = await buildServer();
+    const jar = await signIn(server);
+    const res = await server.inject({
+      method: 'GET',
+      url: `/api/v1/projects/${projectId}/task-launches/recovery`,
+      headers: { cookie: [...jar.entries()].map(([k, v]) => `${k}=${v}`).join('; ') },
+    });
+    expect(res.statusCode).toBe(400);
+    await server.close();
+  });
+
+  it('a duplicate Start replays the receipt and recovers dispatch for a pending intent', async () => {
+    const { saveProviderSettings } = await import('../../src/server/provider/settings.js');
+    await saveProviderSettings(
+      app,
+      {
+        endpoint: 'https://litellm.example.com:4000',
+        defaultModel: 'local-main',
+        models: [{ alias: 'local-main', classification: 'local', operatorConfirmedLocal: true }],
+        roleOverrides: {},
+        reviewerAlternatives: [],
+      },
+      0,
+      { now: () => new Date('2026-12-26T10:00:00.000Z') },
+    );
+    const server = await buildServer();
+    const jar = await signIn(server);
+    const payload = {
+      title: 'Dup',
+      goal: 'Do it',
+      inQueue: false,
+      startPlanning: true,
+      expectedModeRevision: 1,
+    };
+    const first = await server.inject({
+      method: 'POST',
+      url: `/api/v1/projects/${projectId}/task-launches`,
+      headers: mutHeaders(jar, 'k-dup-start'),
+      payload,
+    });
+    expect(first.statusCode).toBe(201);
+    expect(first.json().dispatch).toBeDefined();
+    const duplicate = await server.inject({
+      method: 'POST',
+      url: `/api/v1/projects/${projectId}/task-launches`,
+      headers: mutHeaders(jar, 'k-dup-start'),
+      payload,
+    });
+    expect(duplicate.statusCode).toBe(200);
+    expect(duplicate.json().data.receiptId).toBe(first.json().data.receiptId);
+    expect(duplicate.json().dispatch).toBeDefined();
+    await server.close();
+  });
+
   it('same idempotency key at a different project URL is a 409, not a replay', async () => {
     const server = await buildServer();
     const jar = await signIn(server);
@@ -385,7 +505,7 @@ describe('launch routes', () => {
         cardId,
         expectedCardRevision: 1,
         details: 'typed',
-        goal: 'again',
+        goal: 'first',
         inQueue: false,
         startPlanning: false,
         expectedModeRevision: 1,

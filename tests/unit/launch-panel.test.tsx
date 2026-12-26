@@ -276,7 +276,8 @@ describe('LaunchModePanel', () => {
     );
   });
 
-  it('Starts an existing card with its revision and reuses the idempotency key on retry', async () => {
+  it('Starts an existing card with its revision; a deliberate second Start uses a fresh key', async () => {
+    window.sessionStorage.clear();
     container = document.createElement('div');
     document.body.appendChild(container);
     root = createRoot(container);
@@ -301,36 +302,69 @@ describe('LaunchModePanel', () => {
     const secondBody = JSON.parse(String(launchCalls[1]!.init?.body));
     expect(firstBody).toMatchObject({ cardId: 42, expectedCardRevision: 3, startPlanning: true });
     expect(secondBody).toEqual(firstBody);
-    expect(launchCalls[0]!.init?.headers).toEqual(launchCalls[1]!.init?.headers);
+    // Completed launches retire the pending reference: distinct keys.
+    expect(launchCalls[0]!.init?.headers).not.toEqual(launchCalls[1]!.init?.headers);
+    expect(window.sessionStorage.getItem('launch-pending:7')).toBeNull();
   });
 
-  it('reuses a sessionStorage-stored idempotency key for the same payload', async () => {
-    window.sessionStorage.clear();
-    const scope =
-      '7:{"title":"Stored","goal":"Stored","inQueue":true,"startPlanning":true,"expectedModeRevision":1,"requestedRoute":"any"}';
-    window.sessionStorage.setItem(`launch-key:${scope}`, 'task-launch-stored');
+  it('recovers a dropped launch response via the authenticated lookup on mount', async () => {
+    window.sessionStorage.setItem('launch-pending:7', 'task-launch-abc');
+    const original = globalThis.fetch;
+    vi.stubGlobal('fetch', async (input: unknown, init?: RequestInit): Promise<Response> => {
+      calls.push({ url: String(input), init });
+      if (String(input).includes('/task-launches/recovery')) {
+        return jsonResponse({
+          ok: true,
+          data: {
+            receiptId: 'r-recovered',
+            projectId: 7,
+            cardId: 1,
+            runId: 2,
+            mode: 'manual',
+            modeRevision: 1,
+            placementOnly: false,
+            planningIntentId: 5,
+            settingsSummary: {},
+            frozenRequest: {},
+            createdAt: '2026-12-26T10:00:00.000Z',
+          },
+        });
+      }
+      if (String(input).endsWith('/launch-mode')) {
+        return jsonResponse({ ok: true, data: { projectId: 7, mode: 'manual', revision: 1 } });
+      }
+      if (String(input).endsWith('/launch-settings-summary')) {
+        return jsonResponse({
+          ok: true,
+          data: {
+            rows: [],
+            workerModel: null,
+            reviewerModel: null,
+            localOnly: false,
+            localOnlyProminent: true,
+            providerConfigured: false,
+            gitDetected: true,
+            limits: { maxReviewCycles: 1, retryWindowSeconds: 60 },
+          },
+        });
+      }
+      return jsonResponse({ ok: false }, 404);
+    });
     container = document.createElement('div');
     document.body.appendChild(container);
     root = createRoot(container);
     await act(async () => {
       root!.render(createElement(LaunchModePanel, { projectId: 7 }));
     });
-    const goal = container.querySelector('[data-testid="launch-goal"]') as HTMLInputElement;
-    await act(async () => {
-      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
-      setter.call(goal, 'Stored');
-      goal.dispatchEvent(new Event('input', { bubbles: true }));
-    });
-    const plan = container.querySelector('[data-testid="create-and-plan"]') as HTMLButtonElement;
-    await act(async () => {
-      plan.click();
-    });
-    const launchCalls = calls.filter((c) => c.url.endsWith('/task-launches'));
-    expect(launchCalls).toHaveLength(1);
-    expect(JSON.stringify(launchCalls[0]!.init?.headers)).toContain('task-launch-stored');
+    expect(container.querySelector('[data-testid="launch-receipt"]')?.textContent).toContain(
+      'r-recovered',
+    );
+    expect(window.sessionStorage.getItem('launch-pending:7')).toBeNull();
+    vi.stubGlobal('fetch', original);
   });
 
-  it('Start on an existing card prefers the typed goal over the card title', async () => {
+  it('cancels a YOLO switch without sending a switch request when confirm is declined', async () => {
+    const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(false);
     container = document.createElement('div');
     document.body.appendChild(container);
     root = createRoot(container);
@@ -338,23 +372,311 @@ describe('LaunchModePanel', () => {
       root!.render(
         createElement(LaunchModePanel, {
           projectId: 7,
-          cards: [{ id: 9, title: 'Card title', revision: 2 }],
+          cards: [{ id: 1, title: 'Card', revision: 1 }],
         }),
       );
     });
-    const goal = container.querySelector('[data-testid="launch-goal"]') as HTMLInputElement;
+    const yolo = container.querySelector('[data-testid="launch-mode-yolo"]') as HTMLInputElement;
     await act(async () => {
-      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
-      setter.call(goal, 'Typed goal');
-      goal.dispatchEvent(new Event('input', { bubbles: true }));
+      yolo.click();
     });
-    const start = container.querySelector('[data-testid="start-card-9"]') as HTMLButtonElement;
+    expect(calls.filter((c) => c.init?.method === 'PUT')).toHaveLength(0);
+    expect(container.textContent).toContain('Manual');
+    confirmSpy.mockRestore();
+  });
+
+  it('surfaces a launch error when the server rejects the request', async () => {
+    vi.stubGlobal('fetch', async (input: unknown, init?: RequestInit): Promise<Response> => {
+      calls.push({ url: String(input), init });
+      if (String(input).endsWith('/launch-mode')) {
+        return jsonResponse({ ok: true, data: { projectId: 7, mode: 'manual', revision: 1 } });
+      }
+      if (String(input).endsWith('/launch-settings-summary')) {
+        return jsonResponse({
+          ok: true,
+          data: {
+            rows: [],
+            workerModel: null,
+            reviewerModel: null,
+            localOnly: false,
+            localOnlyProminent: true,
+            providerConfigured: false,
+            gitDetected: true,
+            limits: { maxReviewCycles: 1, retryWindowSeconds: 60 },
+          },
+        });
+      }
+      if (String(input).endsWith('/task-launches')) {
+        return jsonResponse({ ok: false, error: { message: 'Stale card revision' } }, 409);
+      }
+      return jsonResponse({ ok: false }, 404);
+    });
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    await act(async () => {
+      root!.render(
+        createElement(LaunchModePanel, {
+          projectId: 7,
+          cards: [{ id: 1, title: 'Card', revision: 1 }],
+        }),
+      );
+    });
+    const start = container.querySelector('[data-testid="start-card-1"]') as HTMLButtonElement;
     await act(async () => {
       start.click();
     });
+    expect(container.querySelector('[data-testid="launch-error"]')?.textContent).toContain(
+      'Stale card revision',
+    );
+  });
+
+  it('renders the assignment line and surfaces a failed dispatch outcome', async () => {
+    vi.stubGlobal('fetch', async (input: unknown, init?: RequestInit): Promise<Response> => {
+      calls.push({ url: String(input), init });
+      if (String(input).endsWith('/launch-mode')) {
+        return jsonResponse({ ok: true, data: { projectId: 7, mode: 'manual', revision: 1 } });
+      }
+      if (String(input).endsWith('/launch-settings-summary')) {
+        return jsonResponse({
+          ok: true,
+          data: {
+            rows: [],
+            workerModel: 'local-main',
+            reviewerModel: 'local-main',
+            coordinatorModel: 'local-main',
+            settingsRevision: 4,
+            assignment: { coordinator: 'local-main', worker: 'local-main', reviewer: 'local-main' },
+            localOnly: true,
+            localOnlyProminent: true,
+            providerConfigured: true,
+            gitDetected: true,
+            limits: { maxReviewCycles: 2, retryWindowSeconds: 45 },
+          },
+        });
+      }
+      if (String(input).endsWith('/task-launches')) {
+        return jsonResponse(
+          {
+            ok: true,
+            data: {
+              receiptId: 'r-dispatch',
+              projectId: 7,
+              cardId: 1,
+              runId: 2,
+              mode: 'manual',
+              modeRevision: 1,
+              placementOnly: false,
+              planningIntentId: 9,
+              settingsSummary: {},
+              frozenRequest: {},
+              createdAt: '2026-12-26T10:00:00.000Z',
+            },
+            dispatch: {
+              planningIntentId: 9,
+              runId: 2,
+              dispatched: false,
+              outcome: 'provider-failed',
+            },
+          },
+          201,
+        );
+      }
+      return jsonResponse({ ok: false }, 404);
+    });
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    await act(async () => {
+      root!.render(
+        createElement(LaunchModePanel, {
+          projectId: 7,
+          cards: [{ id: 1, title: 'Card', revision: 1 }],
+        }),
+      );
+    });
+    expect(container.querySelector('[data-testid="launch-assignment"]')?.textContent).toContain(
+      'Coordinator: local-main',
+    );
+    const start = container.querySelector('[data-testid="start-card-1"]') as HTMLButtonElement;
+    await act(async () => {
+      start.click();
+    });
+    expect(container.querySelector('[data-testid="launch-receipt"]')?.textContent).toContain(
+      'Dispatch not completed (provider-failed)',
+    );
+  });
+
+  it('renders unresolved assignment roles, held dispatch, and queue cards without an order', async () => {
+    vi.stubGlobal('fetch', async (input: unknown, init?: RequestInit): Promise<Response> => {
+      calls.push({ url: String(input), init });
+      if (String(input).endsWith('/launch-mode')) {
+        return jsonResponse({ ok: true, data: { projectId: 7, mode: 'manual', revision: 1 } });
+      }
+      if (String(input).endsWith('/launch-settings-summary')) {
+        return jsonResponse({
+          ok: true,
+          data: {
+            rows: [],
+            workerModel: null,
+            reviewerModel: null,
+            coordinatorModel: null,
+            assignment: { coordinator: null, worker: null, reviewer: null },
+            localOnly: false,
+            localOnlyProminent: true,
+            providerConfigured: false,
+            gitDetected: false,
+            limits: { maxReviewCycles: 1, retryWindowSeconds: 60 },
+          },
+        });
+      }
+      if (String(input).endsWith('/task-launches')) {
+        return jsonResponse(
+          {
+            ok: true,
+            data: {
+              receiptId: 'r-held',
+              projectId: 7,
+              cardId: 1,
+              runId: 2,
+              mode: 'manual',
+              modeRevision: 1,
+              placementOnly: true,
+              planningIntentId: 3,
+              settingsSummary: {},
+              frozenRequest: {},
+              createdAt: '2026-12-26T10:00:00.000Z',
+            },
+            dispatch: { planningIntentId: 3, runId: 2, dispatched: false, held: true },
+          },
+          201,
+        );
+      }
+      return jsonResponse({ ok: false }, 404);
+    });
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    await act(async () => {
+      root!.render(
+        createElement(LaunchModePanel, {
+          projectId: 7,
+          cards: [
+            { id: 2, title: 'Ordered', revision: 1, inQueue: true, queueOrder: 1 },
+            { id: 1, title: 'Unordered', revision: 1, inQueue: true },
+          ],
+        }),
+      );
+    });
+    const queue = container.querySelector('[data-testid="launch-queue"]')?.textContent ?? '';
+    expect(queue.indexOf('Ordered')).toBeLessThan(queue.indexOf('Unordered'));
+    expect(container.querySelector('[data-testid="launch-assignment"]')?.textContent).toContain(
+      'unresolved',
+    );
+    const place = container.querySelector('[data-testid="place-card-1"]') as HTMLButtonElement;
+    await act(async () => {
+      place.click();
+    });
+    const receipt = container.querySelector('[data-testid="launch-receipt"]')?.textContent ?? '';
+    expect(receipt).toContain('Placement saved');
+    expect(receipt).toContain('Dispatch held');
+  });
+
+  it('shows a successful dispatch outcome when planning was submitted', async () => {
+    vi.stubGlobal('fetch', async (input: unknown, init?: RequestInit): Promise<Response> => {
+      calls.push({ url: String(input), init });
+      if (String(input).endsWith('/launch-mode')) {
+        return jsonResponse({ ok: true, data: { projectId: 7, mode: 'manual', revision: 1 } });
+      }
+      if (String(input).endsWith('/launch-settings-summary')) {
+        return jsonResponse({
+          ok: true,
+          data: {
+            rows: [],
+            workerModel: 'local-main',
+            reviewerModel: 'local-main',
+            localOnly: true,
+            localOnlyProminent: true,
+            providerConfigured: true,
+            gitDetected: true,
+            limits: { maxReviewCycles: 1, retryWindowSeconds: 60 },
+          },
+        });
+      }
+      if (String(input).endsWith('/task-launches')) {
+        return jsonResponse(
+          {
+            ok: true,
+            data: {
+              receiptId: 'r-ok',
+              projectId: 7,
+              cardId: 1,
+              runId: 2,
+              mode: 'manual',
+              modeRevision: 1,
+              placementOnly: false,
+              planningIntentId: 3,
+              settingsSummary: {},
+              frozenRequest: {},
+              createdAt: '2026-12-26T10:00:00.000Z',
+            },
+            dispatch: { planningIntentId: 3, runId: 2, dispatched: true },
+          },
+          201,
+        );
+      }
+      return jsonResponse({ ok: false }, 404);
+    });
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    await act(async () => {
+      root!.render(
+        createElement(LaunchModePanel, {
+          projectId: 7,
+          cards: [{ id: 1, title: 'Card', revision: 1 }],
+        }),
+      );
+    });
+    const start = container.querySelector('[data-testid="start-card-1"]') as HTMLButtonElement;
+    await act(async () => {
+      start.click();
+    });
+    expect(container.querySelector('[data-testid="launch-receipt"]')?.textContent).toContain(
+      'Dispatch: plan-submitted',
+    );
+  });
+
+  it('shows the persisted queue in order and Place only does not start planning', async () => {
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    await act(async () => {
+      root!.render(
+        createElement(LaunchModePanel, {
+          projectId: 7,
+          cards: [
+            { id: 2, title: 'Second', revision: 1, inQueue: true, queueOrder: 2 },
+            { id: 1, title: 'First', revision: 1, inQueue: true, queueOrder: 1 },
+            { id: 3, title: 'Unqueued', revision: 1, inQueue: false },
+          ],
+        }),
+      );
+    });
+    const queue = container.querySelector('[data-testid="launch-queue"]')?.textContent ?? '';
+    expect(queue.indexOf('First')).toBeLessThan(queue.indexOf('Second'));
+    expect(queue).not.toContain('Unqueued');
+    const place = container.querySelector('[data-testid="place-card-1"]') as HTMLButtonElement;
+    await act(async () => {
+      place.click();
+    });
     const launchCalls = calls.filter((c) => c.url.endsWith('/task-launches'));
     expect(launchCalls).toHaveLength(1);
-    expect(JSON.parse(String(launchCalls[0]!.init?.body)).goal).toBe('Typed goal');
+    expect(JSON.parse(String(launchCalls[0]!.init?.body))).toMatchObject({
+      cardId: 1,
+      startPlanning: false,
+      inQueue: true,
+    });
   });
 
   it('guards launches and mode switches while the initial load is pending', async () => {

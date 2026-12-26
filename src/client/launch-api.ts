@@ -26,10 +26,13 @@ export interface LaunchSettingsSummary {
   rows: LaunchSettingRow[];
   workerModel: string | null;
   reviewerModel: string | null;
+  coordinatorModel?: string | null;
   localOnly: boolean;
   localOnlyProminent: boolean;
   providerConfigured: boolean;
   gitDetected: boolean;
+  settingsRevision?: number | null;
+  assignment?: { coordinator: string | null; worker: string | null; reviewer: string | null };
   limits: { maxReviewCycles: number; retryWindowSeconds: number };
 }
 
@@ -121,6 +124,14 @@ export async function getLaunchSettingsSummary(projectId: number): Promise<Launc
   return payload.data;
 }
 
+export interface LaunchDispatchResult {
+  planningIntentId: number;
+  runId: number;
+  dispatched: boolean;
+  held?: boolean;
+  outcome?: 'plan-submitted' | 'provider-failed';
+}
+
 export async function createTaskLaunch(
   key: string,
   projectId: number,
@@ -134,13 +145,30 @@ export async function createTaskLaunch(
     startPlanning: boolean;
     expectedModeRevision: number;
     requestedRoute?: 'any' | 'local-only';
+    expectedSettingsRevision?: number | null;
   },
-): Promise<TaskLaunchReceipt> {
+): Promise<{ receipt: TaskLaunchReceipt; dispatch?: LaunchDispatchResult }> {
   const payload = (await requestJson(`/api/v1/projects/${projectId}/task-launches`, {
     method: 'POST',
     credentials: 'same-origin',
     headers: mutationHeaders(key),
     body: JSON.stringify(input),
-  })) as { data: TaskLaunchReceipt };
-  return payload.data;
+  })) as { data: TaskLaunchReceipt; dispatch?: LaunchDispatchResult };
+  return { receipt: payload.data, dispatch: payload.dispatch };
+}
+
+/** Authenticated recovery lookup for a launch whose response was dropped. */
+export async function recoverTaskLaunch(
+  projectId: number,
+  key: string,
+): Promise<TaskLaunchReceipt | null> {
+  try {
+    const payload = (await requestJson(
+      `/api/v1/projects/${projectId}/task-launches/recovery?key=${encodeURIComponent(key)}`,
+      { credentials: 'same-origin' },
+    )) as { data: TaskLaunchReceipt };
+    return payload.data;
+  } catch {
+    return null;
+  }
 }

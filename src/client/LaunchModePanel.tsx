@@ -1,17 +1,26 @@
 /**
  * Start-mode panel (P02): Manual/YOLO switch (placement only — never
- * launches), Create-and-plan, Start on an existing card, and the
+ * launches), Create-and-plan, Start/place on existing cards, and the
  * run-settings summary shown before launch. Local-only routing is shown
- * prominently, never hidden. Idempotency keys are retained per payload
- * (sessionStorage) so a retry after a lost response replays the same
- * receipt instead of creating a duplicate.
+ * prominently, never hidden. Launches bind the preview's settings
+ * revision at commit. A launch whose response is dropped leaves only an
+ * opaque pending reference (key, no goal text) in sessionStorage; on
+ * mount the panel recovers the receipt via the authenticated lookup and
+ * retires the reference. Completed launches clear the reference, so a
+ * deliberate identical re-create uses a fresh key.
  */
 import { useEffect, useRef, useState, type JSX } from 'react';
-import type { LaunchMode, LaunchSettingsSummary, TaskLaunchReceipt } from './launch-api.js';
+import type {
+  LaunchDispatchResult,
+  LaunchMode,
+  LaunchSettingsSummary,
+  TaskLaunchReceipt,
+} from './launch-api.js';
 import {
   createTaskLaunch,
   getLaunchMode,
   getLaunchSettingsSummary,
+  recoverTaskLaunch,
   setLaunchMode,
   errorMessage,
 } from './launch-api.js';
@@ -26,6 +35,8 @@ export interface LaunchCardOption {
   id: number;
   title: string;
   revision: number;
+  inQueue?: boolean;
+  queueOrder?: number | null;
 }
 
 interface LaunchPayload {
@@ -37,6 +48,11 @@ interface LaunchPayload {
   startPlanning: boolean;
   expectedModeRevision: number;
   requestedRoute?: 'any' | 'local-only';
+  expectedSettingsRevision?: number | null;
+}
+
+function pendingStorageKey(projectId: number): string {
+  return `launch-pending:${String(projectId)}`;
 }
 
 export function LaunchModePanel({
@@ -51,9 +67,10 @@ export function LaunchModePanel({
   const [summary, setSummary] = useState<LaunchSettingsSummary | null>(null);
   const [goal, setGoal] = useState('');
   const [receipt, setReceipt] = useState<TaskLaunchReceipt | null>(null);
+  const [dispatch, setDispatch] = useState<LaunchDispatchResult | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  const keyCache = useRef(new Map<string, string>());
+  const pendingKeyRef = useRef<string | null>(null);
 
   useEffect(() => {
     void (async (): Promise<void> => {
@@ -67,6 +84,17 @@ export function LaunchModePanel({
         setSummary(s);
       } catch (err) {
         setError(errorMessage(err, 'Failed to load launch settings'));
+      }
+      // Recover a dropped launch response, if any: only an opaque key is
+      // stored; the receipt comes from the authenticated lookup.
+      const stored = window.sessionStorage.getItem(pendingStorageKey(projectId));
+      if (stored !== null) {
+        const recovered = await recoverTaskLaunch(projectId, stored);
+        window.sessionStorage.removeItem(pendingStorageKey(projectId));
+        if (recovered !== null) {
+          setReceipt(recovered);
+          setRevision(recovered.modeRevision);
+        }
       }
     })();
   }, [projectId]);
@@ -97,34 +125,26 @@ export function LaunchModePanel({
     }
   }
 
-  function keyFor(payload: LaunchPayload): string {
-    const scope = `${projectId}:${JSON.stringify(payload)}`;
-    const cached = keyCache.current.get(scope);
-    if (cached !== undefined) {
-      return cached;
-    }
-    const stored = window.sessionStorage.getItem(`launch-key:${scope}`);
-    if (stored !== null) {
-      keyCache.current.set(scope, stored);
-      return stored;
-    }
-    const key = nextKey('task-launch');
-    keyCache.current.set(scope, key);
-    window.sessionStorage.setItem(`launch-key:${scope}`, key);
-    return key;
-  }
-
   async function launch(payload: LaunchPayload): Promise<void> {
     if (revision === null) {
       return;
     }
+    const key = pendingKeyRef.current ?? nextKey('task-launch');
+    pendingKeyRef.current = key;
+    window.sessionStorage.setItem(pendingStorageKey(projectId), key);
     setBusy(true);
     setError(null);
     try {
-      const result = await createTaskLaunch(keyFor(payload), projectId, payload);
-      setReceipt(result);
-      setRevision(result.modeRevision);
+      const result = await createTaskLaunch(key, projectId, payload);
+      setReceipt(result.receipt);
+      setDispatch(result.dispatch ?? null);
+      setRevision(result.receipt.modeRevision);
+      // Completed: retire the pending reference so a deliberate identical
+      // re-create gets a fresh key and does not replay this receipt.
+      pendingKeyRef.current = null;
+      window.sessionStorage.removeItem(pendingStorageKey(projectId));
     } catch (err) {
+      // Keep the pending reference: a reload recovers via lookup.
       setError(errorMessage(err, 'Launch failed'));
     } finally {
       setBusy(false);
@@ -145,10 +165,11 @@ export function LaunchModePanel({
       startPlanning,
       expectedModeRevision: revision,
       requestedRoute: summary?.localOnly ? 'local-only' : 'any',
+      expectedSettingsRevision: summary?.settingsRevision ?? null,
     });
   }
 
-  async function startExistingCard(card: LaunchCardOption): Promise<void> {
+  async function launchExistingCard(card: LaunchCardOption, startPlanning: boolean): Promise<void> {
     if (revision === null) {
       return;
     }
@@ -157,11 +178,19 @@ export function LaunchModePanel({
       expectedCardRevision: card.revision,
       goal: goal.trim() || card.title,
       inQueue: true,
-      startPlanning: true,
+      startPlanning,
       expectedModeRevision: revision,
       requestedRoute: summary?.localOnly ? 'local-only' : 'any',
+      expectedSettingsRevision: summary?.settingsRevision ?? null,
     });
   }
+
+  const queuedCards = [...cards]
+    .filter((card) => card.inQueue)
+    .sort(
+      (a, b) =>
+        (a.queueOrder ?? Number.MAX_SAFE_INTEGER) - (b.queueOrder ?? Number.MAX_SAFE_INTEGER),
+    );
 
   return (
     <section aria-label="Start mode" data-testid="launch-mode-panel">
@@ -198,6 +227,13 @@ export function LaunchModePanel({
           Local-only routing: models run locally only. This is prominent, never hidden.
         </p>
       )}
+      {summary?.assignment && (
+        <p data-testid="launch-assignment">
+          Coordinator: {summary.assignment.coordinator ?? 'unresolved'} · Worker:{' '}
+          {summary.assignment.worker ?? 'unresolved'} · Reviewer:{' '}
+          {summary.assignment.reviewer ?? 'unresolved'}
+        </p>
+      )}
       <label htmlFor="launch-goal">Goal</label>
       <input
         id="launch-goal"
@@ -219,7 +255,7 @@ export function LaunchModePanel({
         onClick={() => void createAndPlan(false)}
         data-testid="save-placement"
       >
-        Save placement only
+        {mode === 'yolo' ? 'Queue only (no start)' : 'Save placement only'}
       </button>
       {cards.length > 0 && (
         <ul data-testid="launch-card-list">
@@ -229,14 +265,29 @@ export function LaunchModePanel({
               <button
                 type="button"
                 disabled={busy}
-                onClick={() => void startExistingCard(card)}
+                onClick={() => void launchExistingCard(card, true)}
                 data-testid={`start-card-${card.id}`}
               >
                 Start
+              </button>{' '}
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void launchExistingCard(card, false)}
+                data-testid={`place-card-${card.id}`}
+              >
+                Place only
               </button>
             </li>
           ))}
         </ul>
+      )}
+      {queuedCards.length > 0 && (
+        <ol data-testid="launch-queue">
+          {queuedCards.map((card) => (
+            <li key={card.id}>{card.title}</li>
+          ))}
+        </ol>
       )}
       {error !== null && (
         <p data-testid="launch-error" role="alert">
@@ -248,6 +299,12 @@ export function LaunchModePanel({
           {receipt.placementOnly
             ? `Placement saved (receipt ${receipt.receiptId}) — no planning started.`
             : `Planning requested (receipt ${receipt.receiptId}, run ${receipt.runId}).`}
+          {dispatch !== null &&
+            (dispatch.dispatched
+              ? ` Dispatch: ${dispatch.outcome ?? 'plan-submitted'}.`
+              : dispatch.held
+                ? ' Dispatch held: settings changed since launch.'
+                : ` Dispatch not completed (${dispatch.outcome ?? 'released'}); Start again to retry.`)}
         </p>
       )}
       {summary !== null && (

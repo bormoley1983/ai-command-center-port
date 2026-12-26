@@ -53,6 +53,8 @@ export interface CardRecord {
   details: string;
   status: CardStatus;
   revision: number;
+  inQueue: boolean;
+  queueOrder: number | null;
   createdAt: string;
   updatedAt: string;
 }

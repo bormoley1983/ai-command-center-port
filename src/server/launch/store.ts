@@ -21,7 +21,7 @@ import type { AppDatabase } from '../db/database.js';
 import { withWriteTransaction } from '../db/transaction.js';
 import { appendEvent } from '../board/events.js';
 import { createCard, getCard } from '../board/cards.js';
-import { createRun, listRunsForCard } from '../runs/store.js';
+import { createRun, getRun, listRunsForCard } from '../runs/store.js';
 import { isTerminalRunState } from '../runs/lifecycle.js';
 import { loadProviderSettings } from '../provider/settings.js';
 import { buildLaunchSettingsSummary, type LaunchSettingsSummary } from './settings-summary.js';
@@ -32,6 +32,7 @@ import {
   launchProjectNotFoundError,
   staleCardRevisionError,
   staleModeRevisionError,
+  staleSettingsRevisionError,
 } from './errors.js';
 
 export type LaunchMode = 'manual' | 'yolo';
@@ -104,6 +105,8 @@ export interface TaskLaunchInput {
   startPlanning: boolean;
   expectedModeRevision: number;
   requestedRoute?: 'local-only' | 'any';
+  /** Settings revision from the launch preview; stale values reject. */
+  expectedSettingsRevision?: number | null;
 }
 
 export interface TaskLaunchReceipt {
@@ -176,6 +179,15 @@ export function createTaskLaunch(
         const reusable = active.state === 'draft' && pendingIntent === undefined;
         if (!reusable) {
           throw foregroundRunConflictError(cardId, active.id, active.state);
+        }
+        // Bind the draft to the accepted goal: the planner plans the
+        // run's stored goal, so a changed goal must refuse, not silently
+        // plan the old one under a new receipt.
+        const draftRun = getRun(app, active.id);
+        if (draftRun !== undefined && draftRun.goal !== goal) {
+          throw invalidLaunchError(
+            'goal differs from the saved draft for this card. Save a new placement or Start with the saved goal.',
+          );
         }
       }
       if (input.inQueue) {
@@ -252,14 +264,24 @@ export function createTaskLaunch(
       localOnly: summary.localOnly,
     };
 
+    if (
+      input.expectedSettingsRevision !== undefined &&
+      input.expectedSettingsRevision !== null &&
+      settings !== null &&
+      input.expectedSettingsRevision !== settings.revision
+    ) {
+      throw staleSettingsRevisionError(input.expectedSettingsRevision, settings.revision);
+    }
     const placementOnly = !input.startPlanning || settings === null;
     if (
       input.startPlanning &&
       settings !== null &&
-      (summary.workerModel === null || summary.reviewerModel === null)
+      (summary.workerModel === null ||
+        summary.reviewerModel === null ||
+        summary.coordinatorModel === null)
     ) {
       throw invalidLaunchError(
-        `provider assignment incomplete: worker=${summary.workerModel ?? 'unresolved'}, reviewer=${summary.reviewerModel ?? 'unresolved'}. Configure role assignments before planning.`,
+        `provider assignment incomplete: coordinator=${summary.coordinatorModel ?? 'unresolved'}, worker=${summary.workerModel ?? 'unresolved'}, reviewer=${summary.reviewerModel ?? 'unresolved'}. Configure role assignments before planning.`,
       );
     }
     const receiptId = randomUUID();
@@ -523,6 +545,80 @@ export function claimNextPlanningIntent(
       dispatchedAt: null,
     };
   });
+}
+
+/**
+ * Claim one specific committed intent (not the global oldest pending).
+ * Claimed intents can be reclaimed by their owner Start/recovery path;
+ * pending intents claim normally. Returns null when the intent is in a
+ * terminal state (dispatched/held) or does not exist.
+ */
+export function claimPlanningIntent(
+  app: AppDatabase,
+  planningIntentId: number,
+  deps: LaunchDeps,
+): PlanningIntentRecord | null {
+  const now = (deps.now?.() ?? new Date()).toISOString();
+  return withWriteTransaction(app, () => {
+    const row = app
+      .statement<PlanningIntentRow>('SELECT * FROM planning_intents WHERE id = ?')
+      .get(planningIntentId);
+    if (row === undefined || (row.state !== 'pending' && row.state !== 'claimed')) {
+      return null;
+    }
+    app
+      .statement(
+        "UPDATE planning_intents SET state = 'claimed', claimed_at = ? WHERE id = ? AND state IN ('pending', 'claimed')",
+      )
+      .run(now, row.id);
+    const runExists =
+      app.statement('SELECT 1 AS one FROM runs WHERE id = ?').get(row.run_id) !== undefined;
+    if (runExists) {
+      appendEvent(
+        app,
+        {
+          type: 'planning.claimed',
+          actor: deps.actor,
+          runId: row.run_id,
+          payload: { planningIntentId: row.id, runId: row.run_id },
+        },
+        { now: deps.now },
+      );
+    }
+    return {
+      id: row.id,
+      taskLaunchId: row.task_launch_id,
+      runId: row.run_id,
+      mode: row.mode as LaunchMode,
+      modeRevision: row.mode_revision,
+      state: 'claimed',
+      createdAt: row.created_at,
+      claimedAt: now,
+      dispatchedAt: null,
+    };
+  });
+}
+
+export function getPlanningIntent(
+  app: AppDatabase,
+  planningIntentId: number,
+): PlanningIntentRecord | null {
+  const row = app
+    .statement<PlanningIntentRow>('SELECT * FROM planning_intents WHERE id = ?')
+    .get(planningIntentId);
+  return row === undefined
+    ? null
+    : {
+        id: row.id,
+        taskLaunchId: row.task_launch_id,
+        runId: row.run_id,
+        mode: row.mode as LaunchMode,
+        modeRevision: row.mode_revision,
+        state: row.state as PlanningIntentRecord['state'],
+        createdAt: row.created_at,
+        claimedAt: row.claimed_at,
+        dispatchedAt: row.dispatched_at,
+      };
 }
 
 export function markPlanningIntentDispatched(

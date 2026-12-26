@@ -17,6 +17,13 @@ export function launchProjectNotFoundError(id: number): LaunchError {
 export function launchCardNotFoundError(id: number): LaunchError {
   return new LaunchError(404, `Card not found: ${String(id)}`);
 }
+export function staleSettingsRevisionError(expected: number, actual: number): LaunchError {
+  return new LaunchError(
+    409,
+    `Provider settings changed since the launch preview was shown (expected revision ${String(expected)}, found ${String(actual)}). Reload the preview and confirm again.`,
+  );
+}
+
 export function staleModeRevisionError(expected: number, actual: number): LaunchError {
   return new LaunchError(
     409,

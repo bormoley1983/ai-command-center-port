@@ -682,6 +682,8 @@ export function Board(): JSX.Element {
                           id: card.id,
                           title: card.title,
                           revision: card.revision,
+                          inQueue: card.inQueue,
+                          queueOrder: card.queueOrder,
                         }))
                       : []
                   }

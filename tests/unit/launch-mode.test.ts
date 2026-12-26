@@ -11,6 +11,7 @@ import { createCard, getCard } from '../../src/server/board/cards.js';
 import { listRunsForCard } from '../../src/server/runs/store.js';
 import {
   claimNextPlanningIntent,
+  claimPlanningIntent,
   createTaskLaunch,
   getFrozenRequest,
   getLaunchMode,
@@ -31,7 +32,7 @@ vi.mock('../../src/server/runs/planner.js', async (importOriginal) => {
   return { ...actual, planRun: vi.fn(async () => ({ outcome: 'plan-submitted' })) };
 });
 import { saveProviderSettings } from '../../src/server/provider/settings.js';
-import { dispatchNextPlanningIntent } from '../../src/server/launch/dispatcher.js';
+import { dispatchPlanningIntent } from '../../src/server/launch/dispatcher.js';
 import { markPlanningIntentDispatched } from '../../src/server/launch/store.js';
 
 function configureProvider(): void {
@@ -292,7 +293,10 @@ describe('configured provider + dispatcher', () => {
         "INSERT INTO planning_intents (task_launch_id, run_id, mode, mode_revision, state, created_at) VALUES (1, ?, 'manual', 1, 'pending', ?)",
       )
       .run(receipt.runId, '2026-12-26T10:00:00.000Z');
-    const result = await dispatchNextPlanningIntent(app, deps);
+    const seededIntentId = Number(
+      app.statement<{ last: number }>('SELECT last_insert_rowid() AS last').get()?.last,
+    );
+    const result = await dispatchPlanningIntent(app, seededIntentId, deps);
     expect(result?.dispatched).toBe(false);
     // No provider settings: the claimed intent is released back to
     // pending (recoverable) rather than left claimed indefinitely.
@@ -300,7 +304,7 @@ describe('configured provider + dispatcher', () => {
     expect(() =>
       markPlanningIntentDispatched(app, listPlanningIntents(app)[0]!.id, deps),
     ).not.toThrow();
-    await expect(dispatchNextPlanningIntent(app, deps)).resolves.toMatchObject({
+    await expect(dispatchPlanningIntent(app, seededIntentId, deps)).resolves.toMatchObject({
       runId: receipt.runId,
       dispatched: false,
     });
@@ -337,7 +341,7 @@ describe('configured provider + dispatcher', () => {
       1,
       deps,
     );
-    const result = await dispatchNextPlanningIntent(app, deps);
+    const result = await dispatchPlanningIntent(app, receipt.planningIntentId!, deps);
     expect(result).toMatchObject({ dispatched: false, held: true });
     expect(listPlanningIntents(app)[0]?.state).toBe('held');
   });
@@ -438,7 +442,7 @@ describe('error factories + store guard rails', () => {
       deps,
     );
     expect(receipt.planningIntentId).not.toBeNull();
-    const result = await dispatchNextPlanningIntent(app, deps as never);
+    const result = await dispatchPlanningIntent(app, receipt.planningIntentId!, deps as never);
     expect(result?.dispatched).toBe(true);
     expect(listPlanningIntents(app)[0]?.state).toBe('dispatched');
   });
@@ -453,7 +457,7 @@ describe('error factories + store guard rails', () => {
     );
     const { planRun } = await import('../../src/server/runs/planner.js');
     vi.mocked(planRun).mockRejectedValueOnce(new Error('planner boom'));
-    const result = await dispatchNextPlanningIntent(app, deps as never);
+    const result = await dispatchPlanningIntent(app, receipt.planningIntentId!, deps as never);
     expect(result).toMatchObject({ planningIntentId: receipt.planningIntentId, dispatched: false });
     expect(listPlanningIntents(app)[0]?.state).toBe('pending');
   });
@@ -479,9 +483,139 @@ describe('error factories + store guard rails', () => {
       )
       .run(launchRow!.id, receipt.runId, '2026-12-26T10:00:00.000Z');
     app.statement('PRAGMA foreign_keys = ON');
-    const result = await dispatchNextPlanningIntent(app, deps as never);
+    const orphanIntentId = Number(
+      app.statement<{ last: number }>('SELECT last_insert_rowid() AS last').get()?.last,
+    );
+    const result = await dispatchPlanningIntent(app, orphanIntentId, deps as never);
     expect(result).toMatchObject({ dispatched: false });
     expect(listPlanningIntents(app)[0]?.state).toBe('pending');
+  });
+});
+
+describe('by-ID dispatch, goal binding, settings-revision binding', () => {
+  it('dispatching B by ID never consumes a pending intent for A', async () => {
+    configureProvider();
+    const a = createTaskLaunch(
+      app,
+      projectId,
+      { title: 'A', goal: 'Goal A', inQueue: false, startPlanning: true, expectedModeRevision: 1 },
+      deps,
+    );
+    const b = createTaskLaunch(
+      app,
+      projectId,
+      { title: 'B', goal: 'Goal B', inQueue: false, startPlanning: true, expectedModeRevision: 1 },
+      deps,
+    );
+    const result = await dispatchPlanningIntent(app, b.planningIntentId!, deps as never);
+    expect(result).toMatchObject({ planningIntentId: b.planningIntentId, dispatched: true });
+    expect(listPlanningIntents(app).find((i) => i.id === a.planningIntentId!)?.state).toBe(
+      'pending',
+    );
+  });
+
+  it('provider-failed outcome releases the intent instead of marking it dispatched', async () => {
+    configureProvider();
+    const receipt = createTaskLaunch(
+      app,
+      projectId,
+      { title: 'PF', goal: 'Go', inQueue: false, startPlanning: true, expectedModeRevision: 1 },
+      deps,
+    );
+    const { planRun } = await import('../../src/server/runs/planner.js');
+    vi.mocked(planRun).mockResolvedValueOnce({
+      outcome: 'provider-failed',
+      run: { id: receipt.runId } as never,
+      providerFailure: 'down',
+    });
+    const result = await dispatchPlanningIntent(app, receipt.planningIntentId!, deps as never);
+    expect(result).toMatchObject({ dispatched: false, outcome: 'provider-failed' });
+    expect(listPlanningIntents(app)[0]?.state).toBe('pending');
+  });
+
+  it('Start with a different goal than the saved draft is refused', () => {
+    configureProvider();
+    const first = createTaskLaunch(
+      app,
+      projectId,
+      {
+        title: 'Draft',
+        goal: 'Saved goal',
+        inQueue: false,
+        startPlanning: false,
+        expectedModeRevision: 1,
+      },
+      deps,
+    );
+    expect(() =>
+      createTaskLaunch(
+        app,
+        projectId,
+        {
+          cardId: first.cardId,
+          expectedCardRevision: getCard(app, first.cardId)!.revision,
+          goal: 'Different goal',
+          inQueue: false,
+          startPlanning: true,
+          expectedModeRevision: 1,
+        },
+        deps,
+      ),
+    ).toThrow(/goal differs/);
+  });
+
+  it('stale expectedSettingsRevision rejects the launch with 409', () => {
+    configureProvider();
+    expect(() =>
+      createTaskLaunch(
+        app,
+        projectId,
+        {
+          title: 'Stale',
+          goal: 'Go',
+          inQueue: false,
+          startPlanning: true,
+          expectedModeRevision: 1,
+          expectedSettingsRevision: 99,
+        },
+        deps,
+      ),
+    ).toThrow(/Provider settings changed/);
+  });
+});
+
+describe('claimPlanningIntent by ID', () => {
+  it('claims a pending intent and reclaims a claimed one; terminal intents are null', async () => {
+    configureProvider();
+    const receipt = createTaskLaunch(
+      app,
+      projectId,
+      { title: 'Claim', goal: 'Go', inQueue: false, startPlanning: true, expectedModeRevision: 1 },
+      deps,
+    );
+    const id = receipt.planningIntentId!;
+    expect(claimPlanningIntent(app, id, deps)?.state).toBe('claimed');
+    expect(claimPlanningIntent(app, id, deps)?.state).toBe('claimed');
+    markPlanningIntentDispatched(app, id, deps);
+    expect(claimPlanningIntent(app, id, deps)).toBeNull();
+    expect(claimPlanningIntent(app, 999999, deps)).toBeNull();
+  });
+
+  it('accepts a null expectedSettingsRevision (summary did not expose one)', () => {
+    const receipt = createTaskLaunch(
+      app,
+      projectId,
+      {
+        title: 'NullSettings',
+        goal: 'Go',
+        inQueue: false,
+        startPlanning: false,
+        expectedModeRevision: 1,
+        expectedSettingsRevision: null,
+      },
+      deps,
+    );
+    expect(receipt.receiptId).toBeTypeOf('string');
   });
 });
 

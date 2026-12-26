@@ -110,3 +110,43 @@ reconciliation.ts` is only covered by the excluded f6-4 tests; its
   unmodified `tests/ui/baseline.browser.ts` (identical to develop HEAD).
 - A queue-order bug found by the coverage tests (new-card inQueue
   hardcoded `queue_order = 1`) was fixed to MAX(queue_order)+1.
+
+## Review 2 remediation (request 27932bb8-038b-4306-a831-ee805030869b, REVIEW_FAILED)
+
+All six findings addressed:
+
+1. **By-ID dispatch**: `claimPlanningIntent(app, planningIntentId)` claims/
+   reclaims exactly one committed intent; `dispatchPlanningIntent(app,
+planningIntentId)` is the only dispatch entry point. Fresh creates dispatch
+   their own intent ID; duplicate Starts recover via `getPlanningIntent` +
+   dispatch by ID. Test: dispatching B leaves pending intent A untouched.
+2. **Settings-revision binding**: client binds the previewed
+   `settingsRevision` as `expectedSettingsRevision`; server rejects stale
+   revisions with 409 (`staleSettingsRevisionError`) and refuses launches
+   with unresolved coordinator. Frozen requests record `coordinatorModel`,
+   `assignment`, `settingsRevision`; dispatch holds on settings drift.
+   Panel renders the assignment line.
+3. **Draft goal binding**: reusing an active draft with a different goal
+   throws `invalidLaunchError('goal differs...')`; same-goal reuse stays
+   idempotent.
+4. **Dispatch truthfulness**: `planRun` resolving `provider-failed` releases
+   the intent to `pending` (returned `dispatched: false, outcome:
+'provider-failed'`); thrown errors release likewise; terminal claims
+   return null; duplicate POSTs recover dispatch; the panel surfaces
+   dispatch outcomes (success / held / not completed).
+5. **Pending-action recovery**: the panel stores only the opaque key under
+   `launch-pending:<projectId>` (no goal text), recovers on mount via
+   `GET .../task-launches/recovery?key=`, retires on resolution; a
+   deliberate second identical create gets a fresh key. Tests cover dropped
+   response recovery and fresh keys after completion.
+6. **Queue surface**: cards now expose persisted `inQueue`/`queueOrder`
+   (read path via `CARD_SELECT`), the panel shows the persisted queue in
+   order, and Place only sends `startPlanning: false` without starting
+   planning. YOLO primary actions are labelled Queue for planning /
+   Queue only.
+
+Verification after remediation: `npm run typecheck` clean; `npm run lint`
+clean; `npm run test:coverage` global 97.1% lines / 93.35% branches, all
+212 production modules >=90%; `npm run build` + `npm run smoke:dist` PASS;
+UI baseline (compare + strict axe) 4 passed after `--update-snapshots`
+refresh with `UI_COMPARE_SCREENSHOTS=1`.
