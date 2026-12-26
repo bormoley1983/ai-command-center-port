@@ -32,7 +32,8 @@
     "prepare": "husky",
     "launch": "npm run build && npm start",
     "test:container": "node tests/containers/verify.mjs",
-    "test:ui": "playwright test --config playwright.ui.config.ts"
+    "test:ui": "playwright test --config playwright.ui.config.ts",
+    "proof:p05": "tsx scripts/p05-platform-proof.ts"
   },
   "dependencies": {
     "@fastify/cookie": "11.1.5",
