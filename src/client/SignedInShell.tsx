@@ -13,6 +13,7 @@
  */
 import { useEffect, useState, type JSX } from 'react';
 import { Board } from './Board.js';
+import { ProviderSettings } from './ProviderSettings.js';
 import { MetricsDashboard } from './MetricsDashboard.js';
 import { logout } from './auth.js';
 
@@ -38,7 +39,7 @@ export function SignedInShell({ username, onSignedOut }: SignedInShellProps): JS
   const [signingOut, setSigningOut] = useState(false);
   const [logoutError, setLogoutError] = useState<string | null>(null);
   // F5-4 slice 8: the shell hosts the board AND the metrics dashboard.
-  const [view, setView] = useState<'board' | 'metrics'>('board');
+  const [view, setView] = useState<'board' | 'metrics' | 'provider'>('board');
 
   useEffect(() => {
     let cancelled = false;
@@ -113,6 +114,14 @@ export function SignedInShell({ username, onSignedOut }: SignedInShellProps): JS
           </button>
           <button
             type="button"
+            aria-pressed={view === 'provider'}
+            onClick={() => setView('provider')}
+            data-testid="view-provider"
+          >
+            Provider setup
+          </button>
+          <button
+            type="button"
             aria-pressed={view === 'metrics'}
             onClick={() => setView('metrics')}
             data-testid="view-metrics"
@@ -153,6 +162,7 @@ export function SignedInShell({ username, onSignedOut }: SignedInShellProps): JS
         <Board />
       </div>
       {view === 'metrics' && <MetricsDashboard />}
+      {view === 'provider' && <ProviderSettings />}
     </section>
   );
 }
