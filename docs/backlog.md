@@ -64,7 +64,9 @@ See the [second deliverable pack](second-deliverable-pack/README.md) for M1 scop
 
 ## Proposed work after M1-6
 
-See the [post-M1 design](post-m1-design/README.md) and [ordered PR queue](post-m1-design/delivery.md). Check a row when the linked user tests pass on the integrated revision. The release requirements below still apply.
+See the [overall development plan](dev/overall-development-plan.md) for current status, implementation order and acceptance references.
+
+The [post-M1 design](post-m1-design/README.md) and [ordered PR queue](post-m1-design/delivery.md) describe the work below. Check a row when the linked user tests pass on the integrated revision. The release requirements below still apply.
 
 - [ ] **H0-H4** Reconcile the actual candidate and the M0, M1a and M1b decisions, including each disabled mode and unresolved independent finding.
 - [ ] **P02/P03 modes** Add the [Manual/YOLO switch](post-m1-design/start-mode.md) with Start and Proceed on eligible cards and a deliberate queue-entry trigger in YOLO. Run the ten mode cases before enabling automatic starts.

@@ -1,5 +1,7 @@
 # Development status
 
+[Overall development plan](overall-development-plan.md) tracks the current development item, implementation sequence and release gates.
+
 See the [M0-M3 checkpoint and next work](roadmap-checkpoint.md) for the review of develop and PR #33. F0-F6 and the M1-0 contracts have merged. M0 acceptance and M1 release verification remain open.
 
 Compare the [original user workflows](original-app-parity.md) and [planned browser journeys](parity-delivery-plan.md) before scheduling further UI work.
