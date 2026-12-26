@@ -56,6 +56,9 @@ export function buildLaunchSettingsSummary(input: {
       );
     });
   const localOnly = requestedRoute === 'local-only' || allResolvedLocal;
+  const coordinatorLocal =
+    settings?.models.some((m) => m.alias === assignment.coordinator && m.operatorConfirmedLocal) ===
+    true;
   const retryWindowSeconds = settings?.retryConfig?.fallbackDelaySeconds ?? 60;
   const rows: LaunchSettingRow[] = [
     {
@@ -102,10 +105,12 @@ export function buildLaunchSettingsSummary(input: {
     },
     {
       field: 'disclosure',
-      inherited: 'operator only',
-      requested: 'operator only',
-      effective: 'operator only',
-      reason: 'goal and plan are shown to the signed-in operator only',
+      inherited: coordinatorLocal ? 'operator + local coordinator' : 'operator + coordinator route',
+      requested: coordinatorLocal ? 'operator + local coordinator' : 'operator + coordinator route',
+      effective: coordinatorLocal ? 'operator + local coordinator' : 'operator + coordinator route',
+      reason: coordinatorLocal
+        ? 'goal is sent to the local coordinator only; plan shown to operator'
+        : 'goal is sent to the configured coordinator route (not operator-only); plan shown to operator',
     },
     {
       field: 'access',

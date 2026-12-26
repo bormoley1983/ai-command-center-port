@@ -333,7 +333,7 @@ describe('launch routes', () => {
       payload: { key: 'k-state-1' },
     });
     expect(recovered.statusCode).toBe(200);
-    expect(['pending', 'claimed', 'dispatched', 'held']).toContain(
+    expect(['pending', 'claimed', 'dispatched', 'held', 'failed']).toContain(
       recovered.json().planningIntentState,
     );
     await server.close();
@@ -410,6 +410,218 @@ describe('launch routes', () => {
     const runs = app.statement('SELECT COUNT(*) AS n FROM runs').get() as { n: number };
     expect(cards.n).toBe(1);
     expect(runs.n).toBe(1);
+    await server.close();
+  });
+
+  it('review-7: continue reports failed intent terminally, and supersedes pending unsent intent on settings change', async () => {
+    const { saveProviderSettings } = await import('../../src/server/provider/settings.js');
+    const cfg = {
+      endpoint: 'https://litellm.example.com:4000',
+      defaultModel: 'local-main',
+      models: [
+        { alias: 'local-main', classification: 'local' as const, operatorConfirmedLocal: true },
+      ],
+      roleOverrides: {},
+      reviewerAlternatives: [],
+    };
+    await saveProviderSettings(app, cfg, 0);
+    const server = await buildServer();
+    const jar = await signIn(server);
+    const failed = await server.inject({
+      method: 'POST',
+      url: `/api/v1/projects/${projectId}/task-launches`,
+      headers: mutHeaders(jar, 'k-failed-1'),
+      payload: {
+        title: 'Will fail',
+        goal: 'Do it',
+        inQueue: false,
+        startPlanning: true,
+        expectedSettingsRevision: 1,
+        expectedModeRevision: 1,
+      },
+    });
+    expect(failed.statusCode).toBe(201);
+    const contFailed = await server.inject({
+      method: 'POST',
+      url: `/api/v1/projects/${projectId}/task-launches/continue`,
+      headers: mutHeaders(jar, 'k-failed-cont'),
+      payload: { key: 'k-failed-1' },
+    });
+    expect(contFailed.statusCode).toBe(200);
+    expect(contFailed.json().planningIntentState).toBe('failed');
+    // Pending unsent intent superseded after settings edit: reset the
+    // failed intent to pending/unsent (crash-before-send state).
+    app
+      .statement(
+        "UPDATE planning_intents SET state='pending', sent_at=NULL, claimed_at=NULL WHERE id=?",
+      )
+      .run(failed.json().data.planningIntentId);
+    await saveProviderSettings(app, cfg, 1);
+    const cont = await server.inject({
+      method: 'POST',
+      url: `/api/v1/projects/${projectId}/task-launches/continue`,
+      headers: mutHeaders(jar, 'k-pending-cont'),
+      payload: { key: 'k-failed-1' },
+    });
+    expect(cont.statusCode).toBe(200);
+    expect(cont.json().superseded).toBe(true);
+    expect(cont.json().freshSettingsSummary.settingsRevision).toBe(2);
+    expect(
+      app
+        .statement<{ state: string }>('SELECT state FROM planning_intents WHERE id = ?')
+        .get(failed.json().data.planningIntentId)?.state,
+    ).toBe('superseded');
+    await server.close();
+  });
+
+  it('review-7: continue 409s preserve sent ownership; dispatched intent returns dispatched', async () => {
+    const { saveProviderSettings } = await import('../../src/server/provider/settings.js');
+    const cfg = {
+      endpoint: 'https://litellm.example.com:4000',
+      defaultModel: 'local-main',
+      models: [
+        { alias: 'local-main', classification: 'local' as const, operatorConfirmedLocal: true },
+      ],
+      roleOverrides: {},
+      reviewerAlternatives: [],
+    };
+    await saveProviderSettings(app, cfg, 0);
+    const server = await buildServer();
+    const jar = await signIn(server);
+    const created = await server.inject({
+      method: 'POST',
+      url: `/api/v1/projects/${projectId}/task-launches`,
+      headers: mutHeaders(jar, 'k-sent-1'),
+      payload: {
+        title: 'Sent',
+        goal: 'Do it',
+        inQueue: false,
+        startPlanning: true,
+        expectedSettingsRevision: 1,
+        expectedModeRevision: 1,
+      },
+    });
+    expect(created.statusCode).toBe(201);
+    const intentId = created.json().data.planningIntentId as number;
+    app
+      .statement(
+        "UPDATE planning_intents SET state='claimed', sent_at='2026-12-26T10:00:00.000Z', claimed_at='2026-12-26T10:00:00.000Z', generation=1 WHERE id=?",
+      )
+      .run(intentId);
+    await saveProviderSettings(app, cfg, 1);
+    const contSettings = await server.inject({
+      method: 'POST',
+      url: `/api/v1/projects/${projectId}/task-launches/continue`,
+      headers: mutHeaders(jar, 'k-sent-cont2'),
+      payload: { key: 'k-sent-1' },
+    });
+    expect(contSettings.statusCode).toBe(409);
+    expect(contSettings.json().error.code).toBe('launch-settings-changed');
+    await server.inject({
+      method: 'PUT',
+      url: `/api/v1/projects/${projectId}/launch-mode`,
+      headers: mutHeaders(jar, 'k-sent-switch'),
+      payload: { mode: 'yolo', expectedRevision: 1 },
+    });
+    const contMode = await server.inject({
+      method: 'POST',
+      url: `/api/v1/projects/${projectId}/task-launches/continue`,
+      headers: mutHeaders(jar, 'k-sent-cont1'),
+      payload: { key: 'k-sent-1' },
+    });
+    expect(contMode.statusCode).toBe(409);
+    expect(contMode.json().error.code).toBe('launch-mode-changed');
+    expect(
+      app
+        .statement<{ state: string }>('SELECT state FROM planning_intents WHERE id = ?')
+        .get(intentId)?.state,
+    ).toBe('claimed');
+    app
+      .statement(
+        "UPDATE planning_intents SET state='dispatched', dispatched_at='2026-12-26T10:01:00.000Z' WHERE id=?",
+      )
+      .run(intentId);
+    await server.inject({
+      method: 'PUT',
+      url: `/api/v1/projects/${projectId}/launch-mode`,
+      headers: mutHeaders(jar, 'k-sent-switch2'),
+      payload: { mode: 'manual', expectedRevision: 2 },
+    });
+    const contDone = await server.inject({
+      method: 'POST',
+      url: `/api/v1/projects/${projectId}/task-launches/continue`,
+      headers: mutHeaders(jar, 'k-sent-cont3'),
+      payload: { key: 'k-sent-1' },
+    });
+    expect(contDone.statusCode).toBe(409);
+    expect(contDone.json().error.code).toBe('launch-settings-changed');
+    await server.close();
+  });
+
+  it('review-7: mode-changed supersede of pending unsent intent and missing intent', async () => {
+    const { saveProviderSettings } = await import('../../src/server/provider/settings.js');
+    const cfg = {
+      endpoint: 'https://litellm.example.com:4000',
+      defaultModel: 'local-main',
+      models: [
+        { alias: 'local-main', classification: 'local' as const, operatorConfirmedLocal: true },
+      ],
+      roleOverrides: {},
+      reviewerAlternatives: [],
+    };
+    await saveProviderSettings(app, cfg, 0);
+    const server = await buildServer();
+    const jar = await signIn(server);
+    const created = await server.inject({
+      method: 'POST',
+      url: `/api/v1/projects/${projectId}/task-launches`,
+      headers: mutHeaders(jar, 'k-mode-super'),
+      payload: {
+        title: 'Mode super',
+        goal: 'Do it',
+        inQueue: false,
+        startPlanning: true,
+        expectedSettingsRevision: 1,
+        expectedModeRevision: 1,
+      },
+    });
+    expect(created.statusCode).toBe(201);
+    const intentId = created.json().data.planningIntentId as number;
+    app
+      .statement(
+        "UPDATE planning_intents SET state='pending', sent_at=NULL, claimed_at=NULL WHERE id=?",
+      )
+      .run(intentId);
+    await server.inject({
+      method: 'PUT',
+      url: `/api/v1/projects/${projectId}/launch-mode`,
+      headers: mutHeaders(jar, 'k-mode-super-switch'),
+      payload: { mode: 'yolo', expectedRevision: 1 },
+    });
+    const cont = await server.inject({
+      method: 'POST',
+      url: `/api/v1/projects/${projectId}/task-launches/continue`,
+      headers: mutHeaders(jar, 'k-mode-super-cont'),
+      payload: { key: 'k-mode-super' },
+    });
+    expect(cont.statusCode).toBe(200);
+    expect(cont.json().superseded).toBe(true);
+    expect(cont.json().supersededReason).toBe('launch-mode-changed');
+    app.statement('DELETE FROM planning_intents WHERE id = ?').run(intentId);
+    await server.inject({
+      method: 'PUT',
+      url: `/api/v1/projects/${projectId}/launch-mode`,
+      headers: mutHeaders(jar, 'k-mode-super-back'),
+      payload: { mode: 'manual', expectedRevision: 2 },
+    });
+    const contMissing = await server.inject({
+      method: 'POST',
+      url: `/api/v1/projects/${projectId}/task-launches/continue`,
+      headers: mutHeaders(jar, 'k-mode-super-cont2'),
+      payload: { key: 'k-mode-super' },
+    });
+    expect(contMissing.statusCode).toBe(200);
+    expect(contMissing.json().dispatch.dispatched).toBe(false);
     await server.close();
   });
 
@@ -603,7 +815,10 @@ describe('launch routes', () => {
     });
     expect(duplicate.statusCode).toBe(200);
     expect(duplicate.json().data.receiptId).toBe(first.json().data.receiptId);
-    expect(duplicate.json().dispatch).toBeDefined();
+    // First dispatch finalized the intent as failed (unreachable provider
+    // in this fixture), so the duplicate must not resurrect a send.
+    expect(duplicate.json().dispatch).toBeUndefined();
+    expect(first.json().dispatch.outcome).toBe('provider-failed');
     await server.close();
   });
 

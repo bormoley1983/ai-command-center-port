@@ -488,6 +488,66 @@ export function releasePlanningIntent(
   });
 }
 
+export function failPlanningIntent(
+  app: AppDatabase,
+  planningIntentId: number,
+  deps: LaunchDeps,
+  reason: string,
+  generation?: number,
+): boolean {
+  return withWriteTransaction(app, () => {
+    const where =
+      generation === undefined
+        ? "id = ? AND state = 'claimed'"
+        : "id = ? AND state = 'claimed' AND generation = ?";
+    const row = app
+      .statement<{ run_id: number }>(
+        `UPDATE planning_intents SET state = 'failed' WHERE ${where} RETURNING run_id`,
+      )
+      .get(...(generation === undefined ? [planningIntentId] : [planningIntentId, generation]));
+    if (row !== undefined) {
+      appendEvent(
+        app,
+        {
+          type: 'planning.failed',
+          actor: deps.actor,
+          runId: row.run_id,
+          payload: { planningIntentId, runId: row.run_id, reason },
+        },
+        { now: deps.now },
+      );
+    }
+    return row !== undefined;
+  });
+}
+export function supersedePlanningIntent(
+  app: AppDatabase,
+  planningIntentId: number,
+  deps: LaunchDeps,
+  reason: string,
+): boolean {
+  return withWriteTransaction(app, () => {
+    // Only unsent intents may be superseded; sent claims keep ownership.
+    const row = app
+      .statement<{ run_id: number }>(
+        `UPDATE planning_intents SET state = 'superseded', claimed_at = NULL WHERE id = ? AND state IN ('pending','claimed') AND sent_at IS NULL RETURNING run_id`,
+      )
+      .get(planningIntentId);
+    if (row !== undefined) {
+      appendEvent(
+        app,
+        {
+          type: 'planning.superseded',
+          actor: deps.actor,
+          runId: row.run_id,
+          payload: { planningIntentId, runId: row.run_id, reason },
+        },
+        { now: deps.now },
+      );
+    }
+    return row !== undefined;
+  });
+}
 export function listPlanningIntents(app: AppDatabase, runId?: number): PlanningIntentRecord[] {
   const rows: PlanningIntentRow[] =
     runId === undefined

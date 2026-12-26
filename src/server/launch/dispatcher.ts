@@ -22,6 +22,7 @@ import {
   getPlanningIntent,
   holdPlanningIntent,
   markPlanningIntentDispatched,
+  failPlanningIntent,
   markPlanningIntentSent,
   releasePlanningIntent,
 } from './store.js';
@@ -122,8 +123,9 @@ export async function dispatchPlanningIntent(
     };
   }
   if (outcome !== 'plan-submitted') {
-    // The provider answered (failure outcome): releasing is safe.
-    releasePlanningIntent(app, intent.id, deps, {}, intent.generation);
+    // Terminal provider failure: finalize the intent as failed rather
+    // than releasing it to pending for a spurious Continue claim.
+    failPlanningIntent(app, intent.id, deps, outcome, intent.generation);
     return { planningIntentId: intent.id, runId: intent.runId, dispatched: false, outcome };
   }
   if (!markPlanningIntentDispatched(app, intent.id, deps, intent.generation)) {

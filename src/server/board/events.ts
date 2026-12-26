@@ -53,6 +53,8 @@ export const EVENT_TYPES: Readonly<Record<string, number>> = Object.freeze({
   'planning.held': 1,
   'planning.dispatched': 1,
   'planning.released': 1,
+  'planning.failed': 1,
+  'planning.superseded': 1,
   'decision.recorded': 1,
   // F5-1 verified review chain (proposal/check creation + service-owned
   // reviewer invocations). Versioned payloads; stable event identities;

@@ -57,6 +57,9 @@ interface LaunchPayload {
 function pendingStorageKey(projectId: number): string {
   return `launch-pending:${String(projectId)}`;
 }
+function recordedStorageKey(projectId: number): string {
+  return `launch-recorded:${String(projectId)}`;
+}
 
 export function LaunchModePanel({
   projectId,
@@ -82,13 +85,16 @@ export function LaunchModePanel({
   // the in-flight pending key so new placement actions never
   // overwrite it.
   const recordedKeyRef = useRef<string | null>(null);
-  const [recoveryState, setRecoveryState] = useState<'idle' | 'unresolved' | 'continuation'>(
-    'idle',
-  );
-  const recoveryStateRef = useRef<'idle' | 'unresolved' | 'continuation'>('idle');
+  const [recoveryState, setRecoveryState] = useState<
+    'idle' | 'unresolved' | 'continuation' | 'failed'
+  >('idle');
+  const recoveryStateRef = useRef<'idle' | 'unresolved' | 'continuation' | 'failed'>('idle');
   const uncertainRef = useRef(false);
+  const ambiguousKeyRef = useRef<string | null>(null);
+  const lastPayloadRef = useRef<LaunchPayload | null>(null);
+  const recordedReceiptRef = useRef<TaskLaunchReceipt | null>(null);
 
-  function setRecovery(next: 'idle' | 'unresolved' | 'continuation'): void {
+  function setRecovery(next: 'idle' | 'unresolved' | 'continuation' | 'failed'): void {
     recoveryStateRef.current = next;
     setRecoveryState(next);
   }
@@ -99,9 +105,16 @@ export function LaunchModePanel({
 
   function retireRecorded(): void {
     recordedKeyRef.current = null;
+    ambiguousKeyRef.current = null;
     uncertainRef.current = false;
+    recordedReceiptRef.current = null;
     setRecovery('idle');
+    window.sessionStorage.removeItem(recordedStorageKey(projectId));
     window.sessionStorage.removeItem(pendingStorageKey(projectId));
+  }
+  function lockRecorded(key: string): void {
+    recordedKeyRef.current = key;
+    window.sessionStorage.setItem(recordedStorageKey(projectId), key);
   }
 
   function handleRecovered(recovered: RecoveredLaunch | null, stored: string): void {
@@ -109,10 +122,21 @@ export function LaunchModePanel({
       retireRecorded();
       return;
     }
+    recordedReceiptRef.current = recovered.receipt;
     setReceipt(recovered.receipt);
     setRevision(recovered.receipt.modeRevision);
+    if (recovered.planningIntentState === 'failed') {
+      lockRecorded(stored);
+      setRecovery('failed');
+      setError('Planning failed for the recorded launch. Start a new attempt on the same card.');
+      return;
+    }
+    if (recovered.planningIntentState === 'superseded') {
+      retireRecorded();
+      return;
+    }
     if (recovered.uncertain) {
-      recordedKeyRef.current = stored;
+      lockRecorded(stored);
       uncertainRef.current = true;
       setRecovery('unresolved');
       setError(
@@ -122,7 +146,7 @@ export function LaunchModePanel({
       recovered.planningIntentState === 'pending' ||
       recovered.planningIntentState === 'claimed'
     ) {
-      recordedKeyRef.current = stored;
+      lockRecorded(stored);
       uncertainRef.current = false;
       setRecovery('continuation');
       setError(
@@ -141,12 +165,47 @@ export function LaunchModePanel({
     setBusy(true);
     setError(null);
     try {
+      if (ambiguousKeyRef.current !== null && lastPayloadRef.current !== null) {
+        const retryKey = ambiguousKeyRef.current;
+        ambiguousKeyRef.current = null;
+        const result = await createTaskLaunch(retryKey, projectId, lastPayloadRef.current);
+        setReceipt(result.receipt);
+        setDispatch(result.dispatch ?? null);
+        setRevision(result.receipt.modeRevision);
+        if (
+          result.dispatch?.outcome === 'uncertain' ||
+          result.dispatch?.outcome === 'already-claimed'
+        ) {
+          uncertainRef.current = true;
+          setRecovery('unresolved');
+        } else {
+          retireRecorded();
+        }
+        return;
+      }
       if (uncertainRef.current || recoveryStateRef.current === 'unresolved') {
         // Uncertain sends are lookup-only: never resend.
         handleRecovered(await recoverTaskLaunch(projectId, key), key);
         return;
       }
       const continued = await continueTaskLaunch(projectId, key);
+      if ((continued as { superseded?: boolean }).superseded) {
+        retireRecorded();
+        const fresh = (continued as { freshSettingsSummary?: LaunchSettingsSummary })
+          .freshSettingsSummary;
+        if (fresh) {
+          setSummary(fresh);
+        }
+        setError(
+          `Recorded launch superseded (${(continued as { supersededReason?: string }).supersededReason ?? 'settings changed'}). Fresh preview loaded; start a new launch when ready.`,
+        );
+        return;
+      }
+      if ((continued as { planningIntentState?: string }).planningIntentState === 'failed') {
+        setRecovery('failed');
+        setError('Planning failed for the recorded launch. Start a new attempt on the same card.');
+        return;
+      }
       setReceipt(continued.receipt);
       setDispatch((continued.dispatch ?? null) as LaunchDispatchResult | null);
       setRevision(continued.receipt.modeRevision);
@@ -183,16 +242,16 @@ export function LaunchModePanel({
       // Recover a dropped launch response, if any: only an opaque key is
       // stored; the receipt comes from the authenticated lookup. A
       // recovery error (offline, 500) keeps the pending reference.
-      const stored = window.sessionStorage.getItem(pendingStorageKey(projectId));
+      const stored =
+        window.sessionStorage.getItem(recordedStorageKey(projectId)) ??
+        window.sessionStorage.getItem(pendingStorageKey(projectId));
       if (stored !== null) {
         recoveringRef.current = true;
         setBusy(true);
         try {
           handleRecovered(await recoverTaskLaunch(projectId, stored), stored);
         } catch (err) {
-          // Lock the unresolved action to its original key: only the
-          // Continue button retries recovery for it.
-          recordedKeyRef.current = stored;
+          lockRecorded(stored);
           setRecovery('unresolved');
           setError(errorMessage(err, 'Launch recovery failed; retry later'));
         } finally {
@@ -242,33 +301,56 @@ export function LaunchModePanel({
       return;
     }
     const key = nextKey('task-launch');
+    await launchWithKey(key, payload);
+  }
+
+  async function launchWithKey(key: string, payload: LaunchPayload): Promise<void> {
     pendingKeyRef.current = key;
+    lastPayloadRef.current = payload;
     window.sessionStorage.setItem(pendingStorageKey(projectId), key);
     setBusy(true);
     setError(null);
     try {
       const result = await createTaskLaunch(key, projectId, payload);
-      setReceipt(result.receipt);
-      setDispatch(result.dispatch ?? null);
-      setRevision(result.receipt.modeRevision);
+      if (!(recordedReceiptRef.current !== null && !payload.startPlanning)) {
+        setReceipt(result.receipt);
+        setDispatch(result.dispatch ?? null);
+        setRevision(result.receipt.modeRevision);
+      }
       const outcome = result.dispatch?.outcome;
       if (outcome === 'uncertain' || outcome === 'already-claimed') {
-        // Preserve the reference until the send is confirmed: a reload
-        // must recover this launch, not start a duplicate.
-        recordedKeyRef.current = key;
+        lockRecorded(key);
         uncertainRef.current = true;
         setRecovery('unresolved');
       } else {
-        // Completed: retire the pending reference so a deliberate
-        // identical re-create gets a fresh key.
         retirePending();
-        if (recordedKeyRef.current === null) {
-          window.sessionStorage.removeItem(pendingStorageKey(projectId));
+        window.sessionStorage.removeItem(pendingStorageKey(projectId));
+        if (payload.startPlanning && result.dispatch?.outcome === 'provider-failed') {
+          lockRecorded(key);
+          setRecovery('failed');
+          setError('Planning failed. Start a new attempt on the same card.');
+        } else if (recordedKeyRef.current === null) {
+          // placement-only success must not erase recorded launch
         }
       }
     } catch (err) {
-      // Keep the pending reference: a reload recovers via lookup.
-      setError(errorMessage(err, 'Launch failed'));
+      if (payload.startPlanning) {
+        // Dropped/ambiguous: lock immediately to original key; Continue retries same key.
+        lockRecorded(key);
+        ambiguousKeyRef.current = key;
+        setRecovery('unresolved');
+      }
+      const msg = errorMessage(err, 'Launch failed');
+      if (msg.includes('Provider settings changed')) {
+        try {
+          setSummary(await getLaunchSettingsSummary(projectId));
+        } catch {
+          /* keep old preview */
+        }
+        setError(`${msg} Preview refreshed; review the new values before retrying.`);
+      } else {
+        setError(msg);
+      }
     } finally {
       setBusy(false);
     }
@@ -391,6 +473,28 @@ export function LaunchModePanel({
           data-testid="continue-recorded-launch"
         >
           Continue recorded launch
+        </button>
+      )}
+      {recoveryState === 'failed' && receipt !== null && (
+        <button
+          type="button"
+          disabled={busy}
+          data-testid="retry-failed-launch"
+          onClick={() => {
+            const r = receipt;
+            retireRecorded();
+            void launchExistingCard(
+              {
+                id: r.cardId,
+                title: (r.frozenRequest?.goal as string) ?? 'Card',
+                revision: 0,
+                draftGoal: (r.frozenRequest?.goal as string) ?? undefined,
+              },
+              true,
+            );
+          }}
+        >
+          Start new attempt on same card
         </button>
       )}
       {cards.length > 0 && (

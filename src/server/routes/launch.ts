@@ -17,6 +17,7 @@ import {
   getLaunchMode,
   getPlanningIntent,
   setLaunchMode,
+  supersedePlanningIntent,
   createTaskLaunch,
 } from '../launch/store.js';
 import type { LaunchMode } from '../launch/store.js';
@@ -364,7 +365,38 @@ export async function launchRoutes(
         return reply.send({ ok: true, data: receipt, dispatch: null });
       }
       const currentMode = getLaunchMode(app, Number(req.params.projectId));
-      if (receipt.mode !== undefined && currentMode.mode !== receipt.mode) {
+      const frozenRevision = receipt.frozenRequest?.settingsRevision;
+      const settingsChanged =
+        typeof frozenRevision === 'number' &&
+        (loadProviderSettings(app)?.revision ?? 0) !== frozenRevision;
+      const modeChanged = receipt.mode !== undefined && currentMode.mode !== receipt.mode;
+      const intent = getPlanningIntent(app, receipt.planningIntentId);
+      if (
+        (modeChanged || settingsChanged) &&
+        intent !== null &&
+        (intent.state === 'pending' || intent.state === 'claimed') &&
+        intent.sentAt === null
+      ) {
+        const reason = modeChanged ? 'launch-mode-changed' : 'launch-settings-changed';
+        if (
+          supersedePlanningIntent(app, intent.id, { actor: actorFor(req), now: opts.now }, reason)
+        ) {
+          const project = getProject(app, Number(req.params.projectId));
+          return reply.send({
+            ok: true,
+            data: receipt,
+            superseded: true,
+            supersededReason: reason,
+            freshSettingsSummary: buildLaunchSettingsSummary({
+              settings: loadProviderSettings(app),
+              gitDetected: project?.gitDetected ?? false,
+              requestedRoute: 'any',
+            }),
+            dispatch: { planningIntentId: intent.id, dispatched: false, outcome: 'superseded' },
+          });
+        }
+      }
+      if (modeChanged) {
         return reply.status(409).send({
           ok: false,
           error: {
@@ -373,20 +405,15 @@ export async function launchRoutes(
           },
         });
       }
-      const frozenRevision = receipt.frozenRequest?.settingsRevision;
-      if (typeof frozenRevision === 'number') {
-        const settings = loadProviderSettings(app);
-        if ((settings?.revision ?? 0) !== frozenRevision) {
-          return reply.status(409).send({
-            ok: false,
-            error: {
-              code: 'launch-settings-changed',
-              message: 'Provider settings changed since this launch was recorded',
-            },
-          });
-        }
+      if (settingsChanged) {
+        return reply.status(409).send({
+          ok: false,
+          error: {
+            code: 'launch-settings-changed',
+            message: `Provider settings changed since this launch was recorded (frozen revision ${String(frozenRevision)}, current revision ${String(loadProviderSettings(app)?.revision ?? 0)}). Reload the preview and confirm again.`,
+          },
+        });
       }
-      const intent = getPlanningIntent(app, receipt.planningIntentId);
       if (intent === null || intent.state === 'dispatched') {
         return reply.send({
           ok: true,
@@ -395,6 +422,14 @@ export async function launchRoutes(
             planningIntentId: receipt.planningIntentId,
             dispatched: intent?.state === 'dispatched',
           },
+        });
+      }
+      if (intent.state === 'failed') {
+        return reply.send({
+          ok: true,
+          data: receipt,
+          planningIntentState: 'failed',
+          dispatch: { planningIntentId: intent.id, dispatched: false, outcome: 'failed' },
         });
       }
       const dispatch = await dispatchPlanningIntent(app, intent.id, {

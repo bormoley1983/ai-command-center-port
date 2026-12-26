@@ -46,7 +46,7 @@ describe('recovery and continuation requests', () => {
     await continueTaskLaunch(3, 'secret-key');
     expect(fetchMock).toHaveBeenCalledTimes(2);
     for (const call of fetchMock.mock.calls) {
-      const [url, init] = call as [string, RequestInit];
+      const [url, init] = call as unknown as [string, RequestInit];
       expect(url).not.toContain('secret-key');
       expect(init.method).toBe('POST');
       expect(init.headers).toMatchObject({ 'X-CSRF-Token': 'tok-123' });

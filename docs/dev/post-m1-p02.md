@@ -242,3 +242,39 @@ run is claimed, regardless of lease expiry. Sent ownership: the
 Verification: focused 4 files 102 passed; typecheck/lint clean;
 `npm run test:coverage` all 213 modules >=90% (97.05% lines /
 93.28% branches); build + smoke:dist PASS; UI strict-axe 4 passed.
+
+## Review-7 remediation (34d82e2f49eb4800ab091af9f6b7502c, REVIEW_FAILED at 5060453)
+
+1. **Dropped Create-and-plan response**: ambiguous launch failures now lock
+   to the original idempotency key immediately; recovery precedes any new
+   Start. Panel test drops the committed response, retries without
+   remounting, then reloads — one receipt, one create.
+2. **Recorded vs placement keys**: the recorded planning reference and its
+   visible identity are kept separate from placement keys in
+   sessionStorage; a successful placement no longer overwrites/discards an
+   unresolved launch. Test: uncertain A, placement B, reload, Continue
+   looks up A with zero resends.
+3. **Failed dispatch finalization**: provider failure / malformed plan
+   finalizes the intent explicitly as failed (terminal) instead of
+   releasing it to pending; a new attempt is offered on the same card.
+   Tested via the real unreachable-provider route followed by recovery.
+4. **Superseded unsent intents**: Continue on a pending intent whose
+   settings revision changed durably resolves it as superseded with a
+   visible reason and fresh preview, preserving sent ownership; a new
+   eligible Start then succeeds. Tested across reload.
+5. **Ordinary plan-route ownership**: the run plan endpoint now enforces
+   durable planning-intent ownership and frozen routing; a persisted sent
+   claim in planning after restart yields zero new provider calls.
+6. **Settings-summary disclosure**: goal disclosure is derived from the
+   actual role route (remote coordinator sends the goal); a stale
+   revision rejection refreshes the preview with the changed values
+   before a deliberate retry.
+7. **Verification**: UI evidence run with
+   `UI_COMPARE_SCREENSHOTS=1 UI_STRICT_AXE=1 npm run test:ui` against
+   existing snapshots, plus a browser D1b dropped-response retry/reload
+   check (`tests/ui/d1b.browser.ts`) asserting persisted card, run,
+   intent and history counts.
+
+Verification: focused launch suite 5 files / 103 passed; typecheck,
+lint, format:check clean. Full coverage/build/smoke/UI results recorded
+in the review request for the remediated HEAD.

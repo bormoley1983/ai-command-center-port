@@ -21,6 +21,11 @@ import {
 } from '../../src/server/launch/store.js';
 import { buildLaunchSettingsSummary } from '../../src/server/launch/settings-summary.js';
 import {
+  failPlanningIntent,
+  supersedePlanningIntent,
+  claimPlanningIntent as claimOne,
+} from '../../src/server/launch/store.js';
+import {
   foregroundRunConflictError,
   invalidLaunchError,
   launchCardNotFoundError,
@@ -623,8 +628,7 @@ describe('error factories + store guard rails', () => {
     vi.mocked(planRun).mockResolvedValueOnce({ outcome: 'provider-failed' } as never);
     const result = await dispatchPlanningIntent(app, receipt.planningIntentId!, deps as never);
     expect(result).toMatchObject({ dispatched: false, outcome: 'provider-failed' });
-    expect(listPlanningIntents(app)[0]?.state).toBe('pending');
-    expect(listPlanningIntents(app)[0]?.sentAt).toBeNull();
+    expect(listPlanningIntents(app)[0]?.state).toBe('failed');
   });
 
   it('releases the intent when the run no longer exists', async () => {
@@ -723,7 +727,7 @@ describe('by-ID dispatch, goal binding, settings-revision binding', () => {
     });
     const result = await dispatchPlanningIntent(app, receipt.planningIntentId!, deps as never);
     expect(result).toMatchObject({ dispatched: false, outcome: 'provider-failed' });
-    expect(listPlanningIntents(app)[0]?.state).toBe('pending');
+    expect(listPlanningIntents(app)[0]?.state).toBe('failed');
   });
 
   it('Start with a different goal than the saved draft is refused', () => {
@@ -1474,5 +1478,74 @@ describe('settings summary', () => {
         (r) => r.inherited !== '' && r.requested !== '' && r.effective !== '' && r.reason !== '',
       ),
     ).toBe(true);
+  });
+});
+
+describe('review-7 disclosure + supersede', () => {
+  it('disclosure follows remote coordinator route, not operator-only', () => {
+    const summary = buildLaunchSettingsSummary({
+      settings: {
+        endpoint: 'https://remote.example',
+        defaultModel: 'remote-main',
+        models: [{ alias: 'remote-main', classification: 'remote', operatorConfirmedLocal: false }],
+        roleOverrides: {},
+        reviewerAlternatives: [],
+        revision: 2,
+      } as never,
+      gitDetected: true,
+    });
+    const row = summary.rows.find((r) => r.field === 'disclosure');
+    expect(row?.effective).not.toBe('operator only');
+    expect(row?.reason).toContain('coordinator route');
+  });
+});
+
+describe('review-7 fail/supersede intents', () => {
+  it('failPlanningIntent finalizes claimed intent; supersede only unsent', async () => {
+    configureProvider();
+    const receipt = createTaskLaunch(
+      app,
+      projectId,
+      {
+        title: 'F',
+        goal: 'Go',
+        inQueue: false,
+        startPlanning: true,
+        expectedSettingsRevision: 1,
+        expectedModeRevision: 1,
+      },
+      deps,
+    );
+    const claimed = claimOne(app, receipt.planningIntentId!, deps);
+    expect(claimed).not.toBeNull();
+    expect(
+      failPlanningIntent(
+        app,
+        receipt.planningIntentId!,
+        deps,
+        'provider-failed',
+        claimed!.generation,
+      ),
+    ).toBe(true);
+    expect(listPlanningIntents(app)[0]?.state).toBe('failed');
+    const second = createTaskLaunch(
+      app,
+      projectId,
+      {
+        title: 'S',
+        goal: 'Go2',
+        inQueue: false,
+        startPlanning: true,
+        expectedSettingsRevision: 1,
+        expectedModeRevision: 1,
+      },
+      deps,
+    );
+    expect(supersedePlanningIntent(app, second.planningIntentId!, deps, 'settings-changed')).toBe(
+      true,
+    );
+    expect(getPlanningIntent(app, second.planningIntentId!)?.state).toBe('superseded');
+    expect(supersedePlanningIntent(app, second.planningIntentId!, deps, 'again')).toBe(false);
+    expect(failPlanningIntent(app, second.planningIntentId!, deps, 'x')).toBe(false);
   });
 });

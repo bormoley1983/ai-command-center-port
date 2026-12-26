@@ -169,14 +169,35 @@ export interface RecoveredLaunch {
 export async function continueTaskLaunch(
   projectId: number,
   key: string,
-): Promise<{ receipt: TaskLaunchReceipt; dispatch: unknown }> {
+): Promise<{
+  receipt: TaskLaunchReceipt;
+  dispatch: unknown;
+  superseded?: boolean;
+  supersededReason?: string;
+  freshSettingsSummary?: LaunchSettingsSummary;
+  planningIntentState?: string;
+}> {
   const payload = (await requestJson(`/api/v1/projects/${projectId}/task-launches/continue`, {
     method: 'POST',
     credentials: 'same-origin',
     headers: mutationHeaders(key),
     body: JSON.stringify({ key }),
-  })) as { data: TaskLaunchReceipt; dispatch: unknown };
-  return { receipt: payload.data, dispatch: payload.dispatch };
+  })) as {
+    data: TaskLaunchReceipt;
+    dispatch: unknown;
+    superseded?: boolean;
+    supersededReason?: string;
+    freshSettingsSummary?: LaunchSettingsSummary;
+    planningIntentState?: string;
+  };
+  return {
+    receipt: payload.data,
+    dispatch: payload.dispatch,
+    superseded: payload.superseded,
+    supersededReason: payload.supersededReason,
+    freshSettingsSummary: payload.freshSettingsSummary,
+    planningIntentState: payload.planningIntentState,
+  };
 }
 
 /** Authenticated recovery lookup for a launch whose response was dropped. */
