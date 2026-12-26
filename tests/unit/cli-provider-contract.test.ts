@@ -2521,43 +2521,46 @@ describe('M1-1a.3 coverage remediation batch 5 (all-lowercase source path)', () 
 
   // Windows-only: the fixture relies on a case-insensitive filesystem
   // (lowercased spelling of a created temp dir denotes the same path).
-  it.skipIf(process.platform !== 'win32')('sourcePath already equals the canonical import key in both merge paths', async () => {
-    const { FileCliApprovalStore } =
-      await import('../../src/server/provider/cli/approval-store.js');
-    const { DatabaseSync } = await sqlite();
-    const entry = (c: string): never => ({ nativeCorrelation: c, hostKey: `k-${c}` }) as never;
-    const mkFile = (file: string, snap: unknown): void => {
-      const raw = new DatabaseSync(file);
-      raw.exec(
-        'CREATE TABLE approval_snapshot (id INTEGER PRIMARY KEY CHECK (id = 1), data TEXT NOT NULL)',
+  it.skipIf(process.platform !== 'win32')(
+    'sourcePath already equals the canonical import key in both merge paths',
+    async () => {
+      const { FileCliApprovalStore } =
+        await import('../../src/server/provider/cli/approval-store.js');
+      const { DatabaseSync } = await sqlite();
+      const entry = (c: string): never => ({ nativeCorrelation: c, hostKey: `k-${c}` }) as never;
+      const mkFile = (file: string, snap: unknown): void => {
+        const raw = new DatabaseSync(file);
+        raw.exec(
+          'CREATE TABLE approval_snapshot (id INTEGER PRIMARY KEY CHECK (id = 1), data TEXT NOT NULL)',
+        );
+        raw
+          .prepare('INSERT INTO approval_snapshot (id, data) VALUES (1, ?)')
+          .run(JSON.stringify(snap));
+        raw.close();
+      };
+      // Normal merge path (second insertMarker guard).
+      const dir1 = lowercaseDir();
+      const path1 = join(dir1, 'a.db');
+      expect(path1).toBe(path1.toLowerCase());
+      mkFile(path1, { pending: [entry('from-src')], decided: [] });
+      mkFile(`${path1}.db`, { pending: [], decided: [] });
+      expect(
+        new FileCliApprovalStore(path1).load().pending.map((r) => r.nativeCorrelation),
+      ).toEqual(['from-src']);
+      // Existing-marker early-return path (first insertMarker guard).
+      const dir2 = lowercaseDir();
+      const path2 = join(dir2, 'a.db');
+      mkFile(path2, { pending: [entry('must-not-reimport')], decided: [] });
+      mkFile(`${path2}.db`, { pending: [], decided: [] });
+      const sib = new DatabaseSync(`${path2}.db`);
+      sib.exec(
+        'CREATE TABLE IF NOT EXISTS approval_imports (source TEXT PRIMARY KEY, imported_at INTEGER NOT NULL)',
       );
-      raw
-        .prepare('INSERT INTO approval_snapshot (id, data) VALUES (1, ?)')
-        .run(JSON.stringify(snap));
-      raw.close();
-    };
-    // Normal merge path (second insertMarker guard).
-    const dir1 = lowercaseDir();
-    const path1 = join(dir1, 'a.db');
-    expect(path1).toBe(path1.toLowerCase());
-    mkFile(path1, { pending: [entry('from-src')], decided: [] });
-    mkFile(`${path1}.db`, { pending: [], decided: [] });
-    expect(new FileCliApprovalStore(path1).load().pending.map((r) => r.nativeCorrelation)).toEqual([
-      'from-src',
-    ]);
-    // Existing-marker early-return path (first insertMarker guard).
-    const dir2 = lowercaseDir();
-    const path2 = join(dir2, 'a.db');
-    mkFile(path2, { pending: [entry('must-not-reimport')], decided: [] });
-    mkFile(`${path2}.db`, { pending: [], decided: [] });
-    const sib = new DatabaseSync(`${path2}.db`);
-    sib.exec(
-      'CREATE TABLE IF NOT EXISTS approval_imports (source TEXT PRIMARY KEY, imported_at INTEGER NOT NULL)',
-    );
-    sib
-      .prepare('INSERT INTO approval_imports (source, imported_at) VALUES (?, ?)')
-      .run(path2, Date.now());
-    sib.close();
-    expect(new FileCliApprovalStore(path2).load().pending).toEqual([]);
-  });
+      sib
+        .prepare('INSERT INTO approval_imports (source, imported_at) VALUES (?, ?)')
+        .run(path2, Date.now());
+      sib.close();
+      expect(new FileCliApprovalStore(path2).load().pending).toEqual([]);
+    },
+  );
 });

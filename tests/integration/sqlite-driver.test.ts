@@ -399,7 +399,9 @@ describe('backup and restore', () => {
     // review-dispatch-bridge-intent + review-completion-snapshot +
     // retry-schedule-invocation-link + retry-schedule-owner-pid +
     // provider-retry-config).
-    expect(appliedMigrations(restored).map((r) => r.version)).toEqual(allMigrations.map((m) => m.version));
+    expect(appliedMigrations(restored).map((r) => r.version)).toEqual(
+      allMigrations.map((m) => m.version),
+    );
   });
 
   it('backup reflects only committed data (concurrent open writer transaction)', () => {

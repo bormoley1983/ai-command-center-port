@@ -332,7 +332,12 @@ const PLATFORM_GATED = new Map([
   ['src/server/workspace/posix-apply-backend.ts', ['linux']],
 ]);
 
-export function checkSummary(summary, thresholds = DEFAULT_THRESHOLDS, inventory, platform = process.platform) {
+export function checkSummary(
+  summary,
+  thresholds = DEFAULT_THRESHOLDS,
+  inventory,
+  platform = process.platform,
+) {
   if (!summary || typeof summary !== 'object') {
     return ['coverage summary is missing or not an object'];
   }

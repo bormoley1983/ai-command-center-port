@@ -3,11 +3,19 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { terminateChild } from '../../src/server/provider/cli/codex-transport.js';
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 
-type Fake = ChildProcessWithoutNullStreams & { pid: number; killed: boolean; kill: ReturnType<typeof vi.fn> };
+type Fake = ChildProcessWithoutNullStreams & {
+  pid: number;
+  killed: boolean;
+  kill: ReturnType<typeof vi.fn>;
+};
 function fakeChild(pid = 4242): Fake {
   const child = new EventEmitter() as unknown as Fake;
-  child.pid = pid; child.killed = false;
-  child.kill = vi.fn(() => { child.killed = true; return true; }) as never;
+  child.pid = pid;
+  child.killed = false;
+  child.kill = vi.fn(() => {
+    child.killed = true;
+    return true;
+  }) as never;
   (child as never as { stdout: unknown }).stdout = new EventEmitter();
   (child as never as { stderr: unknown }).stderr = new EventEmitter();
   return child;
@@ -18,7 +26,11 @@ function hanging(): EventEmitter & { stdout: EventEmitter } {
   return k;
 }
 const realKill = process.kill;
-afterEach(() => { process.kill = realKill; vi.useRealTimers(); vi.restoreAllMocks(); });
+afterEach(() => {
+  process.kill = realKill;
+  vi.useRealTimers();
+  vi.restoreAllMocks();
+});
 
 describe('terminateChild fake-timer fallbacks', () => {
   it('taskkill never exits: 5s fallback signals group (killed=false) and resolves false', async () => {
@@ -26,7 +38,9 @@ describe('terminateChild fake-timer fallbacks', () => {
     const c = fakeChild();
     const killer = hanging();
     vi.spyOn(process, 'kill').mockImplementation(((pid: number) => {
-      if (pid < 0) { return true; }
+      if (pid < 0) {
+        return true;
+      }
       return true;
     }) as never);
     const p = terminateChild(c, vi.fn(() => killer) as never, true);
@@ -39,7 +53,9 @@ describe('terminateChild fake-timer fallbacks', () => {
     const c = fakeChild();
     const killer = hanging();
     vi.spyOn(process, 'kill').mockImplementation(((pid: number) => {
-      if (pid < 0) { throw Object.assign(new Error('no group'), { code: 'ESRCH' }); }
+      if (pid < 0) {
+        throw Object.assign(new Error('no group'), { code: 'ESRCH' });
+      }
       throw Object.assign(new Error('gone'), { code: 'ESRCH' });
     }) as never);
     const p = terminateChild(c, vi.fn(() => killer) as never, true);

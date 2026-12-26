@@ -10,10 +10,14 @@ function fakeKoffi(script: {
 }): any {
   const make = (name: string): ((...args: unknown[]) => unknown) => {
     return (...args: unknown[]): unknown => {
-      if (name.includes('CreateFileW')) {return script.createFile === undefined ? 0x1234n : script.createFile;}
+      if (name.includes('CreateFileW')) {
+        return script.createFile === undefined ? 0x1234n : script.createFile;
+      }
       if (name.includes('GetFileInformationByHandle')) {
         const buf = args[1] as Buffer;
-        if (script.getInfo !== undefined && script.getInfo !== 1) {return script.getInfo;}
+        if (script.getInfo !== undefined && script.getInfo !== 1) {
+          return script.getInfo;
+        }
         buf.writeUInt32LE(script.attributes ?? 0, 0);
         buf.writeUInt32LE(0x11223344, 28); // volumeSerial
         buf.writeUInt32LE(2, 40); // numberOfLinks
@@ -22,7 +26,9 @@ function fakeKoffi(script: {
         return 1;
       }
       if (name.includes('CloseHandle')) {
-        if (script.throwOnClose) {throw new Error('close boom');}
+        if (script.throwOnClose) {
+          throw new Error('close boom');
+        }
         return 1;
       }
       return 0;

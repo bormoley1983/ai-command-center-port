@@ -35,17 +35,31 @@ export interface CheckpointComposer {
  *  non-empty immutable revision, and every required candidate
  *  included. Returns false for any foreign/missing handoff. */
 export function validateCheckpoint(
-  outcome: CheckpointOutcome, input: CheckpointInput, requiredCandidateIds: string[],
+  outcome: CheckpointOutcome,
+  input: CheckpointInput,
+  requiredCandidateIds: string[],
 ): outcome is CheckpointRecord {
-  if ('status' in outcome && outcome.status === 'blocked') {return false;}
+  if ('status' in outcome && outcome.status === 'blocked') {
+    return false;
+  }
   const record = outcome as CheckpointRecord;
-  if (record.immutable !== true || typeof record.revision !== 'string' || record.revision.length === 0) {return false;}
-  if (record.teamId !== input.teamId) {return false;}
+  if (
+    record.immutable !== true ||
+    typeof record.revision !== 'string' ||
+    record.revision.length === 0
+  ) {
+    return false;
+  }
+  if (record.teamId !== input.teamId) {
+    return false;
+  }
   const included = new Set(record.includes);
   // Exact-set validation: no missing and no extra (ineligible)
   // candidates — the checkpoint must cover exactly the required set.
-  return included.size === requiredCandidateIds.length
-    && requiredCandidateIds.every((id) => included.has(id));
+  return (
+    included.size === requiredCandidateIds.length &&
+    requiredCandidateIds.every((id) => included.has(id))
+  );
 }
 
 /** Deterministic fake for M1-4 testing: the revision is a pure
@@ -55,7 +69,9 @@ export class FakeCheckpointComposer implements CheckpointComposer {
   compose(input: CheckpointInput): CheckpointOutcome {
     const includes = [...new Set(input.eligibleCandidateIds)].sort();
     const revision = `ckpt-${createHash('sha256')
-      .update(JSON.stringify({ teamId: input.teamId, includes })).digest('hex').slice(0, 16)}`;
+      .update(JSON.stringify({ teamId: input.teamId, includes }))
+      .digest('hex')
+      .slice(0, 16)}`;
     return { revision, teamId: input.teamId, includes, immutable: true };
   }
 }

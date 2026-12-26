@@ -54,7 +54,9 @@ export class PlanValidationError extends Error {
 }
 
 function canonical(value: unknown): string {
-  if (Array.isArray(value)) {return `[${value.map(canonical).join(',')}]`;}
+  if (Array.isArray(value)) {
+    return `[${value.map(canonical).join(',')}]`;
+  }
   if (value !== null && typeof value === 'object') {
     return `{${Object.entries(value as Record<string, unknown>)
       .sort(([a], [b]) => (a < b ? -1 : 1))
@@ -83,7 +85,12 @@ const SHELL_OPERATIONS = new Set(['shell.exec', 'shell', 'process.exec']);
 
 /** Operations a read-only role may perform. Anything else is a write. */
 export const READ_OPERATIONS = new Set([
-  'file.read', 'file.list', 'git.status', 'git.log', 'git.diff', 'git.show',
+  'file.read',
+  'file.list',
+  'git.status',
+  'git.log',
+  'git.diff',
+  'git.show',
 ]);
 
 /**
@@ -98,12 +105,16 @@ export function validatePlan(plan: PlanRevision, projectRoot: string): void {
     if (typeof task.id !== 'string' || task.id.length === 0) {
       throw new PlanValidationError('task id must be a non-empty string');
     }
-    if (seen.has(task.id)) {throw new PlanValidationError(`duplicate task id: ${task.id}`);}
+    if (seen.has(task.id)) {
+      throw new PlanValidationError(`duplicate task id: ${task.id}`);
+    }
     seen.add(task.id);
   }
   for (const task of plan.tasks) {
     for (const dep of task.dependencies) {
-      if (!seen.has(dep)) {throw new PlanValidationError(`task ${task.id} depends on unknown task ${dep}`);}
+      if (!seen.has(dep)) {
+        throw new PlanValidationError(`task ${task.id} depends on unknown task ${dep}`);
+      }
     }
     for (const p of task.paths) {
       const abs = canonicalPath(projectRoot, p);
@@ -118,7 +129,9 @@ export function validatePlan(plan: PlanRevision, projectRoot: string): void {
       throw new PlanValidationError(`unsupported mode for task ${task.id}: ${task.mode}`);
     }
     if (task.role !== 'writer' && task.operations.some((op) => SHELL_OPERATIONS.has(op))) {
-      throw new PlanValidationError(`role ${task.role} must not have shell access (task ${task.id})`);
+      throw new PlanValidationError(
+        `role ${task.role} must not have shell access (task ${task.id})`,
+      );
     }
     // Mode, not role, governs the write gate: any read-only task
     // may only perform read operations, whatever its role.
@@ -126,7 +139,9 @@ export function validatePlan(plan: PlanRevision, projectRoot: string): void {
       throw new PlanValidationError(`read-only task ${task.id} must not perform write operations`);
     }
     if (task.operations.includes('file.write') && task.paths.length === 0) {
-      throw new PlanValidationError(`file.write task ${task.id} requires an approved destination path`);
+      throw new PlanValidationError(
+        `file.write task ${task.id} requires an approved destination path`,
+      );
     }
     if (task.mode === 'writer' && task.role !== 'writer') {
       throw new PlanValidationError(`only writer role may use writer mode (task ${task.id})`);
@@ -137,16 +152,23 @@ export function validatePlan(plan: PlanRevision, projectRoot: string): void {
   const visiting = new Set<string>();
   const done = new Set<string>();
   const visit = (id: string): void => {
-    if (done.has(id)) {return;}
-    if (visiting.has(id)) {throw new PlanValidationError(`dependency cycle involving task ${id}`);}
+    if (done.has(id)) {
+      return;
+    }
+    if (visiting.has(id)) {
+      throw new PlanValidationError(`dependency cycle involving task ${id}`);
+    }
     visiting.add(id);
-    for (const dep of byId.get(id)!.dependencies) {visit(dep);}
+    for (const dep of byId.get(id)!.dependencies) {
+      visit(dep);
+    }
     visiting.delete(id);
     done.add(id);
   };
-  for (const task of plan.tasks) {visit(task.id);}
+  for (const task of plan.tasks) {
+    visit(task.id);
+  }
 }
-
 
 /** True when `abs` is `root` or nested under it (component-wise). */
 export function isWithinRoot(root: string, abs: string): boolean {
@@ -160,11 +182,15 @@ export function checkGrantScope(task: TaskSpec, grant: ApprovalGrant, projectRoo
     throw new PlanValidationError(`read-only task ${task.id} must not perform write operations`);
   }
   if (task.operations.includes('file.write') && task.paths.length === 0) {
-    throw new PlanValidationError(`file.write task ${task.id} requires an approved destination path`);
+    throw new PlanValidationError(
+      `file.write task ${task.id} requires an approved destination path`,
+    );
   }
   for (const op of task.operations) {
     if (!grant.grantedOperations.includes(op)) {
-      throw new PlanValidationError(`operation ${op} for task ${task.id} is outside the granted scope`);
+      throw new PlanValidationError(
+        `operation ${op} for task ${task.id} is outside the granted scope`,
+      );
     }
   }
   for (const p of task.paths) {
@@ -177,9 +203,13 @@ export function checkGrantScope(task: TaskSpec, grant: ApprovalGrant, projectRoo
 
 export function checkApproval(plan: PlanRevision, grant: ApprovalGrant): void {
   if (grant.revision !== plan.revision) {
-    throw new PlanValidationError('approval revision does not match the plan revision; renewed approval required');
+    throw new PlanValidationError(
+      'approval revision does not match the plan revision; renewed approval required',
+    );
   }
   if (grant.graphDigest !== graphDigest(plan)) {
-    throw new PlanValidationError('approval graph digest does not match the plan; renewed approval required');
+    throw new PlanValidationError(
+      'approval graph digest does not match the plan; renewed approval required',
+    );
   }
 }

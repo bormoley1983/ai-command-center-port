@@ -50,13 +50,39 @@ function fileMetrics(
 }
 
 describe('checkSummary platform gating', () => {
-  const lowPosix = { lines: { pct: 40, covered: 20, total: 49 }, branches: { pct: 30, covered: 8, total: 28 }, functions: { pct: 33, covered: 2, total: 6 }, statements: { pct: 34, covered: 21, total: 61 } };
+  const lowPosix = {
+    lines: { pct: 40, covered: 20, total: 49 },
+    branches: { pct: 30, covered: 8, total: 28 },
+    functions: { pct: 33, covered: 2, total: 6 },
+    statements: { pct: 34, covered: 21, total: 61 },
+  };
   it('does not enforce POSIX module thresholds on win32 but still requires presence', () => {
-    expect(checkSummary({ 'src/server/workspace/identity-probe.ts': lowPosix }, DEFAULT_THRESHOLDS, undefined, 'win32')).toEqual([]);
-    expect(checkSummary({ 'src/server/index.ts': fileMetrics(100, 100, 100, 100) }, DEFAULT_THRESHOLDS, ['src/server/workspace/identity-probe.ts'], 'win32')).toContain('src/server/workspace/identity-probe.ts: missing from the coverage report (production inventory)');
+    expect(
+      checkSummary(
+        { 'src/server/workspace/identity-probe.ts': lowPosix },
+        DEFAULT_THRESHOLDS,
+        undefined,
+        'win32',
+      ),
+    ).toEqual([]);
+    expect(
+      checkSummary(
+        { 'src/server/index.ts': fileMetrics(100, 100, 100, 100) },
+        DEFAULT_THRESHOLDS,
+        ['src/server/workspace/identity-probe.ts'],
+        'win32',
+      ),
+    ).toContain(
+      'src/server/workspace/identity-probe.ts: missing from the coverage report (production inventory)',
+    );
   });
   it('enforces POSIX module thresholds on linux', () => {
-    const v = checkSummary({ 'src/server/workspace/identity-probe.ts': lowPosix }, DEFAULT_THRESHOLDS, undefined, 'linux');
+    const v = checkSummary(
+      { 'src/server/workspace/identity-probe.ts': lowPosix },
+      DEFAULT_THRESHOLDS,
+      undefined,
+      'linux',
+    );
     expect(v.length).toBeGreaterThanOrEqual(3);
     expect(v.some((x) => x.includes('identity-probe.ts: lines'))).toBe(true);
   });

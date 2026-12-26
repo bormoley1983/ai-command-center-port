@@ -21,14 +21,23 @@ import { resolve } from 'node:path';
 import type { AppDatabase } from '../db/database.js';
 import { pathsEqual } from '../workspace/identity.js';
 import {
-  checkApproval, checkGrantScope, validatePlan,
-  type ApprovalGrant, type PlanRevision, type TaskSpec,
+  checkApproval,
+  checkGrantScope,
+  validatePlan,
+  type ApprovalGrant,
+  type PlanRevision,
+  type TaskSpec,
 } from './plan.js';
 import { validateCheckpoint, type CheckpointComposer } from './checkpoint.js';
 import {
-  cancelTeam as cancelTeamStore, claimChildSlot, getTeamAttempt,
-  listChildren, markWaiting, settleChild,
-  type ChildRecord, type CancelTraceEntry,
+  cancelTeam as cancelTeamStore,
+  claimChildSlot,
+  getTeamAttempt,
+  listChildren,
+  markWaiting,
+  settleChild,
+  type ChildRecord,
+  type CancelTraceEntry,
 } from './store.js';
 
 export interface SchedulerDeps {
@@ -39,7 +48,11 @@ export interface SchedulerDeps {
   startChild: (task: TaskSpec, child: ChildRecord) => Promise<string>;
   /** Classify a rejected launch: confirmed prelaunch failure, or
    *  uncertain (default). Uncertain launches keep claims held. */
-  onLaunchError?: (task: TaskSpec, child: ChildRecord, error: unknown) => 'confirmed_prelaunch' | 'uncertain';
+  onLaunchError?: (
+    task: TaskSpec,
+    child: ChildRecord,
+    error: unknown,
+  ) => 'confirmed_prelaunch' | 'uncertain';
   now?: () => Date;
 }
 
@@ -48,30 +61,48 @@ function sameSet(a: string[], b: string[]): boolean {
 }
 
 export async function schedulerTick(
-  app: AppDatabase, plan: PlanRevision, teamId: number, deps: SchedulerDeps,
+  app: AppDatabase,
+  plan: PlanRevision,
+  teamId: number,
+  deps: SchedulerDeps,
 ): Promise<void> {
   validatePlan(plan, deps.projectRoot);
   const team = getTeamAttempt(app, teamId);
-  if (team === undefined) {throw new Error(`team attempt ${teamId} not found`);}
-  if (team.status !== 'active') {return;}
+  if (team === undefined) {
+    throw new Error(`team attempt ${teamId} not found`);
+  }
+  if (team.status !== 'active') {
+    return;
+  }
   checkApproval(plan, deps.grant);
   // Stored binding must match the supplied grant exactly, including
   // the immutable approved scopes persisted at attempt creation.
-  if (team.approvalId !== deps.grant.approvalId || team.approvalRevision !== deps.grant.revision
-    || team.graphDigest !== deps.grant.graphDigest || team.authority !== deps.grant.authority
-    || !sameSet(team.grantedOperations, deps.grant.grantedOperations)
-    || !sameSet(team.grantedPaths, deps.grant.grantedPaths)) {
+  if (
+    team.approvalId !== deps.grant.approvalId ||
+    team.approvalRevision !== deps.grant.revision ||
+    team.graphDigest !== deps.grant.graphDigest ||
+    team.authority !== deps.grant.authority ||
+    !sameSet(team.grantedOperations, deps.grant.grantedOperations) ||
+    !sameSet(team.grantedPaths, deps.grant.grantedPaths)
+  ) {
     throw new Error('supplied grant does not match the stored approval binding');
   }
   const storedGrant: ApprovalGrant = {
-    approvalId: team.approvalId, revision: team.approvalRevision,
-    graphDigest: team.graphDigest, authority: team.authority,
-    grantedOperations: team.grantedOperations, grantedPaths: team.grantedPaths,
+    approvalId: team.approvalId,
+    revision: team.approvalRevision,
+    graphDigest: team.graphDigest,
+    authority: team.authority,
+    grantedOperations: team.grantedOperations,
+    grantedPaths: team.grantedPaths,
   };
   // Verified workspace identity: the supplied root must be the
   // registered project root (same canonical identity).
-  const project = app.statement<{ root_path: string }>('SELECT root_path FROM projects WHERE id = ?').get(plan.projectId);
-  if (project === undefined) {throw new Error(`project ${plan.projectId} not found`);}
+  const project = app
+    .statement<{ root_path: string }>('SELECT root_path FROM projects WHERE id = ?')
+    .get(plan.projectId);
+  if (project === undefined) {
+    throw new Error(`project ${plan.projectId} not found`);
+  }
   if (!pathsEqual(resolve(deps.projectRoot), resolve(project.root_path))) {
     throw new Error('project root does not match the registered project identity');
   }
@@ -81,14 +112,31 @@ export async function schedulerTick(
   const ordered = [...plan.tasks].sort((a, b) => a.id.localeCompare(b.id));
   for (const task of ordered) {
     const child = listChildren(app, teamId).find((c) => c.taskId === task.id);
-    if (child === undefined || ['candidate_ready', 'failed', 'cancelled', 'reconciliation_required',
-      'starting', 'running', 'awaiting_decision', 'ready'].includes(child.state)) {continue;}
+    if (
+      child === undefined ||
+      [
+        'candidate_ready',
+        'failed',
+        'cancelled',
+        'reconciliation_required',
+        'starting',
+        'running',
+        'awaiting_decision',
+        'ready',
+      ].includes(child.state)
+    ) {
+      continue;
+    }
     checkGrantScope(task, storedGrant, deps.projectRoot);
-    if (task.mode === 'writer' && !deps.writerCapabilitiesSupported) {continue;} // stays queued
+    if (task.mode === 'writer' && !deps.writerCapabilitiesSupported) {
+      continue;
+    } // stays queued
 
     let checkpointRevision: string | null = null;
     if (task.dependencies.length > 0) {
-      const predecessors = task.dependencies.map((id) => listChildren(app, teamId).find((c) => c.taskId === id)!);
+      const predecessors = task.dependencies.map((id) =>
+        listChildren(app, teamId).find((c) => c.taskId === id)!,
+      );
       if (predecessors.some((p) => p.state !== 'candidate_ready' || !p.candidateId)) {
         markWaiting(app, child.id, 'waiting_for_dependency', { now: nowFn() });
         continue;
@@ -104,33 +152,61 @@ export async function schedulerTick(
       checkpointRevision = outcome.revision;
     }
 
-    const claim = claimChildSlot(app, teamId, task.id, {
-      paths: task.paths, resources: task.resources, isWriter: task.mode === 'writer',
-    }, { now: nowFn(), checkpointRevision, projectRoot: deps.projectRoot, writerTaskIds });
+    const claim = claimChildSlot(
+      app,
+      teamId,
+      task.id,
+      {
+        paths: task.paths,
+        resources: task.resources,
+        isWriter: task.mode === 'writer',
+      },
+      { now: nowFn(), checkpointRevision, projectRoot: deps.projectRoot, writerTaskIds },
+    );
     if (!claim.claimed) {
-      if (claim.reason === 'conflict') {markWaiting(app, child.id, 'waiting_for_resource', { now: nowFn() });}
+      if (claim.reason === 'conflict') {
+        markWaiting(app, child.id, 'waiting_for_resource', { now: nowFn() });
+      }
       continue; // 'slot' (writer cap) or 'ineligible': leave state as-is
     }
     const committed = claim.child;
     const generation = team.generation;
-    void deps.startChild(task, committed)
+    void deps
+      .startChild(task, committed)
       .then((candidateId) => {
-        settleChild(app, teamId, committed.id, committed.operationId!, generation, 'candidate_ready', candidateId);
+        settleChild(
+          app,
+          teamId,
+          committed.id,
+          committed.operationId!,
+          generation,
+          'candidate_ready',
+          candidateId,
+        );
       })
       .catch((error: unknown) => {
         const classification = deps.onLaunchError?.(task, committed, error) ?? 'uncertain';
         if (classification === 'confirmed_prelaunch') {
           settleChild(app, teamId, committed.id, committed.operationId!, generation, 'failed');
         } else {
-          settleChild(app, teamId, committed.id, committed.operationId!, generation,
-            'reconciliation_required', undefined, { releaseClaims: false });
+          settleChild(
+            app,
+            teamId,
+            committed.id,
+            committed.operationId!,
+            generation,
+            'reconciliation_required',
+            undefined,
+            { releaseClaims: false },
+          );
         }
       });
   }
 }
 
 export function cancelTeam(
-  app: AppDatabase, teamId: number,
+  app: AppDatabase,
+  teamId: number,
   opts: { ownershipUnknown?: (child: ChildRecord) => boolean } = {},
 ): CancelTraceEntry[] {
   return cancelTeamStore(app, teamId, opts);

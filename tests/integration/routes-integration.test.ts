@@ -56,7 +56,11 @@ beforeEach(async () => {
     const mapping = mapErrorToEnvelope(error);
     return sendError(reply, mapping.statusCode, mapping.code, mapping.message, mapping.retryable);
   });
-  await server.register(authRoutes, { db: app, rateLimiter: new LoginRateLimiter(), cookieSecure: false });
+  await server.register(authRoutes, {
+    db: app,
+    rateLimiter: new LoginRateLimiter(),
+    cookieSecure: false,
+  });
   await server.register(integrationRoutes, { db: app });
   await server.ready();
 });
@@ -72,11 +76,16 @@ function mergeCookies(jar: Jar, res: { headers: Record<string, unknown> }): void
   for (const entry of list) {
     const first = String(entry).split(';')[0] ?? '';
     const eq = first.indexOf('=');
-    if (eq <= 0) {continue;}
+    if (eq <= 0) {
+      continue;
+    }
     const name = first.slice(0, eq).trim();
     const value = first.slice(eq + 1).trim();
-    if (value === '') {jar.delete(name);}
-    else {jar.set(name, value);}
+    if (value === '') {
+      jar.delete(name);
+    } else {
+      jar.set(name, value);
+    }
   }
 }
 
@@ -87,7 +96,11 @@ function headersWith(jar: Jar, extra: Record<string, string> = {}): Record<strin
 
 async function signIn(): Promise<Jar> {
   const jar: Jar = new Map();
-  const status = await server.inject({ method: 'GET', url: '/api/v1/session', headers: headersWith(jar) });
+  const status = await server.inject({
+    method: 'GET',
+    url: '/api/v1/session',
+    headers: headersWith(jar),
+  });
   mergeCookies(jar, status);
   const login = await server.inject({
     method: 'POST',
@@ -107,15 +120,21 @@ function csrfHeaders(jar: Jar): Record<string, string> {
 }
 
 function seedRun(): number {
-  app.statement(
-    "INSERT INTO projects (id, alias, root_path, git_detected, registered_at) VALUES (1, 'fixture', ?, 0, ?)",
-  ).run('/fixture', NOW);
-  app.statement(
-    "INSERT INTO cards (id, project_id, area, title, details, status, revision, created_at, updated_at) VALUES (1, 1, 'default', 't', '', 'open', 1, ?, ?)",
-  ).run(NOW, NOW);
-  app.statement(
-    "INSERT INTO runs (id, card_id, project_id, goal, created_at, updated_at) VALUES (1, 1, 1, 'g', ?, ?)",
-  ).run(NOW, NOW);
+  app
+    .statement(
+      "INSERT INTO projects (id, alias, root_path, git_detected, registered_at) VALUES (1, 'fixture', ?, 0, ?)",
+    )
+    .run('/fixture', NOW);
+  app
+    .statement(
+      "INSERT INTO cards (id, project_id, area, title, details, status, revision, created_at, updated_at) VALUES (1, 1, 'default', 't', '', 'open', 1, ?, ?)",
+    )
+    .run(NOW, NOW);
+  app
+    .statement(
+      "INSERT INTO runs (id, card_id, project_id, goal, created_at, updated_at) VALUES (1, 1, 1, 'g', ?, ?)",
+    )
+    .run(NOW, NOW);
   return 1;
 }
 
@@ -136,29 +155,89 @@ function seedAggregate(): string {
     current: { 'a.txt': 'alpha\nbeta\ngamma\n' },
     parentRevision: 'p',
   });
-  if (integ.status !== 'ok') {throw new Error('expected ok integration');}
-  for (const pr of [1, 2, 3, 4, 5]) {approveTeamPlan(app, { teamId: 7, planRevision: pr, approvedBy: 'user-1' });}
-  const agg = freezeAggregate(app, { sessionId: 's', checkpointRevision: integ.revision, base: { 'a.txt': 'alpha\nbeta\ngamma\n' }, projectId: 1 });
+  if (integ.status !== 'ok') {
+    throw new Error('expected ok integration');
+  }
+  for (const pr of [1, 2, 3, 4, 5]) {
+    approveTeamPlan(app, { teamId: 7, planRevision: pr, approvedBy: 'user-1' });
+  }
+  const agg = freezeAggregate(app, {
+    sessionId: 's',
+    checkpointRevision: integ.revision,
+    base: { 'a.txt': 'alpha\nbeta\ngamma\n' },
+    projectId: 1,
+  });
   const vReceipt = {
     dispatchId: 'disp-1',
-    payloadHash: hash({ executionId: 'exec-1', verifiedBy: 'worker-1', checks: [{ kind: 'combined', status: 'passed' }], digest: agg.digest }),
+    payloadHash: hash({
+      executionId: 'exec-1',
+      verifiedBy: 'worker-1',
+      checks: [{ kind: 'combined', status: 'passed' }],
+      digest: agg.digest,
+    }),
   };
-  registerDispatchReceipt(app, { dispatchId: 'disp-1', aggregateId: agg.id, namespace: 'verification', key: 'intent-v-1', digest: agg.digest, actor: 'worker-1', payloadHash: vReceipt.payloadHash });
-  recordVerification(app, agg.id, { digest: agg.digest, checks: [{ kind: 'combined', status: 'passed' }], verifiedBy: 'worker-1', intentKey: 'intent-v-1', executionId: 'exec-1', receipt: vReceipt });
+  registerDispatchReceipt(app, {
+    dispatchId: 'disp-1',
+    aggregateId: agg.id,
+    namespace: 'verification',
+    key: 'intent-v-1',
+    digest: agg.digest,
+    actor: 'worker-1',
+    payloadHash: vReceipt.payloadHash,
+  });
+  recordVerification(app, agg.id, {
+    digest: agg.digest,
+    checks: [{ kind: 'combined', status: 'passed' }],
+    verifiedBy: 'worker-1',
+    intentKey: 'intent-v-1',
+    executionId: 'exec-1',
+    receipt: vReceipt,
+  });
   const rReceipt = {
     dispatchId: 'disp-1',
-    payloadHash: hash({ reviewId: 'rev-1', reviewer: 'r', outcome: 'approved', findings: [], digest: agg.digest }),
+    payloadHash: hash({
+      reviewId: 'rev-1',
+      reviewer: 'r',
+      outcome: 'approved',
+      findings: [],
+      digest: agg.digest,
+    }),
   };
-  registerDispatchReceipt(app, { dispatchId: 'disp-1', aggregateId: agg.id, namespace: 'review', key: 'intent-r-1', digest: agg.digest, actor: 'r', payloadHash: rReceipt.payloadHash });
-  recordReview(app, agg.id, { digest: agg.digest, reviewer: 'r', outcome: 'approved', findings: [], readOnly: true, intentKey: 'intent-r-1', reviewId: 'rev-1', receipt: rReceipt });
+  registerDispatchReceipt(app, {
+    dispatchId: 'disp-1',
+    aggregateId: agg.id,
+    namespace: 'review',
+    key: 'intent-r-1',
+    digest: agg.digest,
+    actor: 'r',
+    payloadHash: rReceipt.payloadHash,
+  });
+  recordReview(app, agg.id, {
+    digest: agg.digest,
+    reviewer: 'r',
+    outcome: 'approved',
+    findings: [],
+    readOnly: true,
+    intentKey: 'intent-r-1',
+    reviewId: 'rev-1',
+    receipt: rReceipt,
+  });
   return agg.id;
 }
 
 describe('integration routes', () => {
   it('refuses anonymous accept and apply with 401', async () => {
-    const accept = await server.inject({ method: 'POST', url: '/api/v1/integration/x/accept', payload: { runId: 1 } });
+    const accept = await server.inject({
+      method: 'POST',
+      url: '/api/v1/integration/x/accept',
+      payload: { runId: 1 },
+    });
     expect(accept.statusCode).toBe(401);
-    const apply = await server.inject({ method: 'POST', url: '/api/v1/integration/x/apply', payload: { runId: 1, projectId: 1 } });
+    const apply = await server.inject({
+      method: 'POST',
+      url: '/api/v1/integration/x/apply',
+      payload: { runId: 1, projectId: 1 },
+    });
     expect(apply.statusCode).toBe(401);
   });
 
@@ -289,14 +368,21 @@ describe('integration routes with an explicit applyBackend', () => {
       const mapping = mapErrorToEnvelope(error);
       return sendError(reply, mapping.statusCode, mapping.code, mapping.message, mapping.retryable);
     });
-    await backendServer.register(authRoutes, { db: backendDb, rateLimiter: new LoginRateLimiter(), cookieSecure: false });
+    await backendServer.register(authRoutes, {
+      db: backendDb,
+      rateLimiter: new LoginRateLimiter(),
+      cookieSecure: false,
+    });
     const stubBackend = {
       id: 'stub-backend',
       writeFile: () => undefined,
       removeFile: () => undefined,
       moveFile: () => undefined,
     };
-    await backendServer.register(integrationRoutes, { db: backendDb, applyBackend: stubBackend as never });
+    await backendServer.register(integrationRoutes, {
+      db: backendDb,
+      applyBackend: stubBackend as never,
+    });
     await backendServer.ready();
     jar = await signInOn(backendServer, backendDb);
   });
@@ -321,7 +407,11 @@ describe('integration routes with an explicit applyBackend', () => {
 
 async function signInOn(server: FastifyInstance, _db: AppDatabase): Promise<Jar> {
   const localJar: Jar = new Map();
-  const status = await server.inject({ method: 'GET', url: '/api/v1/session', headers: headersWith(localJar) });
+  const status = await server.inject({
+    method: 'GET',
+    url: '/api/v1/session',
+    headers: headersWith(localJar),
+  });
   mergeCookies(localJar, status);
   const login = await server.inject({
     method: 'POST',

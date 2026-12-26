@@ -28,41 +28,73 @@ export interface IntegrationRoutesOptions {
 
 function sessionActor(db: AppDatabase, request: FastifyRequest, sessionDeps: SessionDeps): number {
   const verification = verifySession(db, request.cookies[SESSION_COOKIE_NAME] ?? '', sessionDeps);
-  if (!verification.valid) {throw new Error('no authenticated session');}
+  if (!verification.valid) {
+    throw new Error('no authenticated session');
+  }
   return verification.session.accountId;
 }
 
 function requireCsrf(request: FastifyRequest): void {
   const cookie = request.cookies[CSRF_COOKIE_NAME];
   const header = request.headers[CSRF_HEADER_NAME] as string | undefined;
-  if (!cookie || !header || !verifyCsrfToken(cookie, header)) {throw csrfFailedError();}
+  if (!cookie || !header || !verifyCsrfToken(cookie, header)) {
+    throw csrfFailedError();
+  }
 }
 
-export async function integrationRoutes(server: FastifyInstance, options: IntegrationRoutesOptions): Promise<void> {
+export async function integrationRoutes(
+  server: FastifyInstance,
+  options: IntegrationRoutesOptions,
+): Promise<void> {
   const guard = requireSession(options.db, options.sessionDeps ?? {});
 
   server.post('/api/v1/integration/:id/accept', { preHandler: guard }, async (request, reply) => {
     requireCsrf(request);
-    const body = request.body as { expectedRevision?: string; expectedDigest?: string; idempotencyKey?: string; runId?: number };
+    const body = request.body as {
+      expectedRevision?: string;
+      expectedDigest?: string;
+      idempotencyKey?: string;
+      runId?: number;
+    };
     // runId is required: without it no run_decisions row can be
     // created, leaving an accepted aggregate the bridge refuses.
-    if (typeof body.runId !== 'number') {return reply.code(400).send({ error: 'runId is required' });}
+    if (typeof body.runId !== 'number') {
+      return reply.code(400).send({ error: 'runId is required' });
+    }
     const actor = sessionActor(options.db, request, options.sessionDeps ?? {});
     const accepted = acceptAggregate(options.db, (request.params as { id: string }).id, {
-      expectedRevision: body.expectedRevision ?? '', expectedDigest: body.expectedDigest ?? '',
-      idempotencyKey: body.idempotencyKey ?? '', acceptedBy: `account:${actor}`, runId: body.runId,
+      expectedRevision: body.expectedRevision ?? '',
+      expectedDigest: body.expectedDigest ?? '',
+      idempotencyKey: body.idempotencyKey ?? '',
+      acceptedBy: `account:${actor}`,
+      runId: body.runId,
     });
-    return reply.send({ status: 'accepted', aggregateId: accepted.id, revision: accepted.revision, decisionId: accepted.decisionId ?? null });
+    return reply.send({
+      status: 'accepted',
+      aggregateId: accepted.id,
+      revision: accepted.revision,
+      decisionId: accepted.decisionId ?? null,
+    });
   });
 
   server.post('/api/v1/integration/:id/apply', { preHandler: guard }, async (request, reply) => {
     requireCsrf(request);
     const body = request.body as { runId?: number; projectId?: number };
-    if (typeof body.runId !== 'number' || typeof body.projectId !== 'number') {return reply.code(400).send({ error: 'runId and projectId are required' });}
+    if (typeof body.runId !== 'number' || typeof body.projectId !== 'number') {
+      return reply.code(400).send({ error: 'runId and projectId are required' });
+    }
     const aggregateId = (request.params as { id: string }).id;
-    const backend = options.applyBackend ?? getApplyBackend() ?? ((): never => { throw new Error('no identity-preserving mutation backend is available on this runtime (ADR 0014)'); })();
+    const backend =
+      options.applyBackend ??
+      getApplyBackend() ??
+      ((): never => {
+        throw new Error(
+          'no identity-preserving mutation backend is available on this runtime (ADR 0014)',
+        );
+      })();
     const operationId = applyAggregateViaF6(options.db, aggregateId, {
-      runId: body.runId, projectId: body.projectId,
+      runId: body.runId,
+      projectId: body.projectId,
       backend,
       contentOptions: options.privateDataDir ? { privateDataDir: options.privateDataDir } : {},
     });

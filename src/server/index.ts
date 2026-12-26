@@ -13,7 +13,13 @@ import { openDatabase, type AppDatabase } from './db/database.js';
 import { runMigrations } from './db/migrations.js';
 import { allMigrations } from './db/migrations-baseline.js';
 import { authRoutes } from './routes/auth.js';
-import { recoverAtStartup, acquireOwnershipLease, releaseOwnershipLease, renewOwnershipLease, type IntegrationFs } from './integration/store.js';
+import {
+  recoverAtStartup,
+  acquireOwnershipLease,
+  releaseOwnershipLease,
+  renewOwnershipLease,
+  type IntegrationFs,
+} from './integration/store.js';
 import { reconcileF6AppliedAggregates } from './integration/f6-bridge.js';
 import { boardRoutes } from './routes/board.js';
 import { providerRoutes } from './routes/provider.js';
@@ -111,16 +117,24 @@ export interface CreateServerOptions {
 }
 
 function recoverProjectsAtStartup(db: AppDatabase, leaseOwnerId?: string): void {
-  const projectRoots = db.statement<{ root_path: string }>('SELECT root_path FROM projects ORDER BY id').all();
+  const projectRoots = db
+    .statement<{ root_path: string }>('SELECT root_path FROM projects ORDER BY id')
+    .all();
   for (const { root_path } of projectRoots) {
     const startupFs: IntegrationFs = {
       read: (p) => {
         const full = resolve(root_path, p);
-        if (!full.startsWith(resolve(root_path) + sep)) {throw new Error(`path ${p} escapes project root`);}
+        if (!full.startsWith(resolve(root_path) + sep)) {
+          throw new Error(`path ${p} escapes project root`);
+        }
         return readFileSync(full, 'utf8'); // throws (never null) on failure
       },
-      write: (p, c) => { writeFileSync(resolve(root_path, p), c, 'utf8'); },
-      remove: (p) => { rmSync(resolve(root_path, p), { force: true }); },
+      write: (p, c) => {
+        writeFileSync(resolve(root_path, p), c, 'utf8');
+      },
+      remove: (p) => {
+        rmSync(resolve(root_path, p), { force: true });
+      },
       canonicalRoot: () => realpathSync(root_path),
     };
     recoverAtStartup(db, startupFs, { abandonAll: true, leaseOwnerId });
@@ -224,7 +238,9 @@ export async function createServer(options: CreateServerOptions = {}): Promise<F
           // The lease was released or taken over: this process no
           // longer owns the database. Fence by closing the server so
           // a second owner is never shadowed by a zombie writer.
-          console.error(`ownership lease lost for ${leaseOwnerId}; closing server to prevent a zombie writer`);
+          console.error(
+            `ownership lease lost for ${leaseOwnerId}; closing server to prevent a zombie writer`,
+          );
           void server.close();
         }
       } catch (e) {
@@ -232,17 +248,24 @@ export async function createServer(options: CreateServerOptions = {}): Promise<F
         // below sets leaseClosing first); a live renewal error is a
         // real fencing failure and must also close the server.
         if (!leaseClosing) {
-          console.error(`ownership lease renewal failed for ${leaseOwnerId}: ${(e as Error).message}; closing server`);
+          console.error(
+            `ownership lease renewal failed for ${leaseOwnerId}: ${(e as Error).message}; closing server`,
+          );
           void server.close();
         }
       }
     }, 20_000);
     leaseTimer.unref();
-    server.addHook('onClose', () => { leaseClosing = true; clearInterval(leaseTimer); });
+    server.addHook('onClose', () => {
+      leaseClosing = true;
+      clearInterval(leaseTimer);
+    });
     authDb = ownedDb;
   } else {
     authDb = options.db;
-    if (authDb && options.recoverSharedDb) {recoverProjectsAtStartup(authDb);}
+    if (authDb && options.recoverSharedDb) {
+      recoverProjectsAtStartup(authDb);
+    }
   }
   // Round-8 P2-4: the scheduler drain handle (set when the scheduler is
   // created below). The owned-db close AWAITS it — an in-flight scheduler pass

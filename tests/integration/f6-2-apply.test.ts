@@ -658,7 +658,10 @@ describe('F6-2 S3 guarded apply engine', () => {
       },
     ]);
 
-    applyOperation(app, operationId, { backend: new SafeApplyBackend(), contentOptions: contentOptions() });
+    applyOperation(app, operationId, {
+      backend: new SafeApplyBackend(),
+      contentOptions: contentOptions(),
+    });
     expect(existsSync(join(workspaceRoot, 'file.txt'))).toBe(true);
     expect(operationRow(operationId).status).toBe('completed');
     expect(pathRow(operationId, 'file.txt').state).toBe('completed');

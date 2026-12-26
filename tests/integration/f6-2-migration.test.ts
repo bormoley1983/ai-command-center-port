@@ -154,7 +154,9 @@ describe('F6-2 migrations 35–36 — guarded-apply journal extension', () => {
       const second = openDatabase({ path: dbPath });
       runMigrations(second, allMigrations);
       try {
-        expect(schemaVersion(second)).toBe(String(Math.max(...allMigrations.map((m) => m.version))));
+        expect(schemaVersion(second)).toBe(
+          String(Math.max(...allMigrations.map((m) => m.version))),
+        );
         const rows = second
           .prepare(
             `SELECT state, operation_type, order_index, expected_postimage_digest, expected_mode

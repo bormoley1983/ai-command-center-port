@@ -41,7 +41,9 @@ export interface HandleIdentity {
  * CreateFileW handle identity match. Available only on success.
  */
 export function probePlatformApplyBackend(probeDir: string): IdentityProbeResult {
-  if (process.platform === 'win32') {return probeWindows(probeDir);}
+  if (process.platform === 'win32') {
+    return probeWindows(probeDir);
+  }
   try {
     const k = require('koffi');
     const libc = k.load('libc.so.6');
@@ -49,17 +51,34 @@ export function probePlatformApplyBackend(probeDir: string): IdentityProbeResult
     const fstat = libc.func('int fstat(int, void*)');
     const closeFd = libc.func('int close(int)');
     const dirfd = openat(-100, probeDir, 0o200000 | 0o2000000, 0);
-    if (dirfd < 0) {return { platform: process.platform, available: false, reason: 'openat directory failed' };}
+    if (dirfd < 0) {
+      return { platform: process.platform, available: false, reason: 'openat directory failed' };
+    }
     const buf = Buffer.alloc(144);
-    const rc = fstat(dirfd, buf); closeFd(dirfd);
-    if (rc !== 0) {return { platform: process.platform, available: false, reason: 'fstat on dirfd failed' };}
+    const rc = fstat(dirfd, buf);
+    closeFd(dirfd);
+    if (rc !== 0) {
+      return { platform: process.platform, available: false, reason: 'fstat on dirfd failed' };
+    }
     const st = lstatSync(probeDir);
     if (Number(buf.readBigUInt64LE(0)) !== st.dev || Number(buf.readBigUInt64LE(8)) !== st.ino) {
-      return { platform: process.platform, available: false, reason: 'fstat identity differs from lstat' };
+      return {
+        platform: process.platform,
+        available: false,
+        reason: 'fstat identity differs from lstat',
+      };
     }
-    return { platform: process.platform, available: true, reason: 'openat(O_DIRECTORY|O_NOFOLLOW) + fstat identity matches lstat' };
+    return {
+      platform: process.platform,
+      available: true,
+      reason: 'openat(O_DIRECTORY|O_NOFOLLOW) + fstat identity matches lstat',
+    };
   } catch (e) {
-    return { platform: process.platform, available: false, reason: `POSIX probe failed: ${(e as Error).message}` };
+    return {
+      platform: process.platform,
+      available: false,
+      reason: `POSIX probe failed: ${(e as Error).message}`,
+    };
   }
 }
 
@@ -82,7 +101,9 @@ export interface IdentityBoundPrimitive {
 const OFFSETS = { volumeSerial: 28, numberOfLinks: 40, fileIndexHigh: 44, fileIndexLow: 48 };
 
 export function probeIdentityBoundPrimitive(probeDir: string): IdentityProbeResult {
-  if (process.platform === 'win32') {return probeWindows(probeDir);}
+  if (process.platform === 'win32') {
+    return probeWindows(probeDir);
+  }
   // POSIX: Node fs has no openat and no O_NOFOLLOW constant on this runtime.
   const hasNoFollow = typeof (fsConstants as Record<string, unknown>).O_NOFOLLOW === 'number';
   return {
@@ -99,19 +120,40 @@ function probeWindows(probeDir: string): IdentityProbeResult {
   try {
     koffi = require('koffi');
   } catch (e) {
-    return { platform: 'win32', available: false, reason: `koffi unavailable: ${(e as Error).message}` };
+    return {
+      platform: 'win32',
+      available: false,
+      reason: `koffi unavailable: ${(e as Error).message}`,
+    };
   }
   try {
     const probe = new WindowsHandleIdentity(koffi, probeDir);
     const handleIdentity = probe.openAndVerify(probeDir);
     const st = lstatSync(probeDir);
     probe.close();
-    if (handleIdentity.dev !== st.dev || handleIdentity.ino !== st.ino || handleIdentity.nlink !== st.nlink) {
-      return { platform: 'win32', available: false, reason: `handle identity (${JSON.stringify(handleIdentity)}) differs from lstat (${st.dev}/${st.ino}/${st.nlink})` };
+    if (
+      handleIdentity.dev !== st.dev ||
+      handleIdentity.ino !== st.ino ||
+      handleIdentity.nlink !== st.nlink
+    ) {
+      return {
+        platform: 'win32',
+        available: false,
+        reason: `handle identity (${JSON.stringify(handleIdentity)}) differs from lstat (${st.dev}/${st.ino}/${st.nlink})`,
+      };
     }
-    return { platform: 'win32', available: true, reason: 'CreateFileW handle identity matches lstat dev/ino/nlink', handleIdentity };
+    return {
+      platform: 'win32',
+      available: true,
+      reason: 'CreateFileW handle identity matches lstat dev/ino/nlink',
+      handleIdentity,
+    };
   } catch (e) {
-    return { platform: 'win32', available: false, reason: `Windows handle probe failed: ${(e as Error).message}` };
+    return {
+      platform: 'win32',
+      available: false,
+      reason: `Windows handle probe failed: ${(e as Error).message}`,
+    };
   }
 }
 
@@ -120,12 +162,18 @@ export class WindowsHandleIdentity implements IdentityBoundPrimitive {
   readonly id = 'windows-handle-identity';
   private handles: unknown[] = [];
   private kernel32: any;
-  private CreateFileW: any; private GetFileInformationByHandle: any; private CloseHandle: any;
+  private CreateFileW: any;
+  private GetFileInformationByHandle: any;
+  private CloseHandle: any;
 
   constructor(koffi: any, _probeDir: string) {
     this.kernel32 = koffi.load('kernel32.dll');
-    this.CreateFileW = this.kernel32.func('void* __stdcall CreateFileW(str16, uint32, uint32, void*, uint32, uint32, void*)');
-    this.GetFileInformationByHandle = this.kernel32.func('int __stdcall GetFileInformationByHandle(void*, void*)');
+    this.CreateFileW = this.kernel32.func(
+      'void* __stdcall CreateFileW(str16, uint32, uint32, void*, uint32, uint32, void*)',
+    );
+    this.GetFileInformationByHandle = this.kernel32.func(
+      'int __stdcall GetFileInformationByHandle(void*, void*)',
+    );
     this.CloseHandle = this.kernel32.func('int __stdcall CloseHandle(void*)');
   }
 
@@ -137,20 +185,36 @@ export class WindowsHandleIdentity implements IdentityBoundPrimitive {
     // FILE_FLAG_OPEN_REPARSE_POINT (0x00200000) opens the reparse point
     // itself so its FILE_ATTRIBUTE_REPARSE_POINT bit can be checked.
     const h = this.CreateFileW(path, 0xc0000000, 0x7, null, 3, 128 | 0x02000000 | 0x00200000, null);
-    if (!h || h === 0n || h === 0) {throw new Error(`CreateFileW failed for ${path}`);}
+    if (!h || h === 0n || h === 0) {
+      throw new Error(`CreateFileW failed for ${path}`);
+    }
     this.handles.push(h);
     const buf = Buffer.alloc(256);
-    if (this.GetFileInformationByHandle(h, buf) !== 1) { this.close(); throw new Error(`GetFileInformationByHandle failed for ${path}`); }
-    if ((buf.readUInt32LE(0) & 0x400) !== 0) { this.close(); throw new Error(`refusing reparse point ${path}`); }
+    if (this.GetFileInformationByHandle(h, buf) !== 1) {
+      this.close();
+      throw new Error(`GetFileInformationByHandle failed for ${path}`);
+    }
+    if ((buf.readUInt32LE(0) & 0x400) !== 0) {
+      this.close();
+      throw new Error(`refusing reparse point ${path}`);
+    }
     return {
       dev: buf.readUInt32LE(OFFSETS.volumeSerial),
-      ino: (buf.readUInt32LE(OFFSETS.fileIndexHigh) >>> 0) * 2 ** 32 + (buf.readUInt32LE(OFFSETS.fileIndexLow) >>> 0),
+      ino:
+        (buf.readUInt32LE(OFFSETS.fileIndexHigh) >>> 0) * 2 ** 32 +
+        (buf.readUInt32LE(OFFSETS.fileIndexLow) >>> 0),
       nlink: buf.readUInt32LE(OFFSETS.numberOfLinks),
     };
   }
 
   close(): void {
-    for (const h of this.handles) { try { this.CloseHandle(h); } catch { /* best effort */ } }
+    for (const h of this.handles) {
+      try {
+        this.CloseHandle(h);
+      } catch {
+        /* best effort */
+      }
+    }
     this.handles = [];
   }
 }

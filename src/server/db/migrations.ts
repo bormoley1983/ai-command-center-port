@@ -152,7 +152,8 @@ export function appliedMigrations(app: AppDatabase): MigrationRecord[] {
 /** Checksums of the migration's declared predecessor SQL revisions. */
 function knownPredecessorChecksums(migration: Migration): string[] {
   return (migration.predecessorSql ?? []).map((sql) =>
-    createHash('sha256').update(sql.join('\n;\n')).digest('hex'));
+    createHash('sha256').update(sql.join('\n;\n')).digest('hex'),
+  );
 }
 
 export function applyMigration(
@@ -169,7 +170,10 @@ export function applyMigration(
       app.db.exec('ROLLBACK');
       // A known predecessor checksum is accepted as a superset
       // evolution, but the recorded history is preserved as-is.
-      if (row.checksum !== checksum && !knownPredecessorChecksums(migration).includes(row.checksum)) {
+      if (
+        row.checksum !== checksum &&
+        !knownPredecessorChecksums(migration).includes(row.checksum)
+      ) {
         throw checksumMismatchError(migration, row.checksum, checksum);
       }
       return 'skipped';
@@ -235,7 +239,10 @@ export function runMigrations(app: AppDatabase, migrations: readonly Migration[]
       // evolution; the recorded checksum is left untouched —
       // migration history is immutable and later schema changes
       // land in new recorded versions.
-      if (existing.checksum !== checksum && !knownPredecessorChecksums(migration).includes(existing.checksum)) {
+      if (
+        existing.checksum !== checksum &&
+        !knownPredecessorChecksums(migration).includes(existing.checksum)
+      ) {
         throw checksumMismatchError(migration, existing.checksum, checksum);
       }
       result.skipped += 1;

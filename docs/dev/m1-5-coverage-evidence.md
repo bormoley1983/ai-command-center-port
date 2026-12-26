@@ -18,8 +18,17 @@ Final HEAD for this evidence: `8dbd7c2eb8d8dcf2c348dfdb463f016420552dbe`.
 | Per-module gate | `node scripts/check-coverage.mjs` | exit 0 — "all 202 production modules meet 90% thresholds (inventory complete, metrics valid)" |
 
 Global coverage (Windows): Statements 97.17% (12568/12934), Branches
-93.42% (9038/9674), Functions 99.03% (2160/2181), Lines 97.44%
-(12025/12340).
+93.42% (9038/9674), Functions 99.03% (2160/2181), Lines 97.13%
+(12339/12703). Re-verified at rebased HEAD `3b25b5f3e1db8fc4efc9b0e28393627ed63d2cc6`
+and again after Prettier formatting (80 files, no semantic change): same
+3642 passed / 32 skipped, same global metrics except Lines 97.13%
+(12339/12703), per-module gate PASS. Format check (`npm run format:check`)
+now PASS. Limitation: `npm run smoke:dist` fails locally on Windows with
+"IPv6 loopback server exited early" (environment-specific, unrelated to
+coverage/typecheck); CI `Test (windows-latest)` failed only at the same
+Smoke step while its coverage step passed. macOS CI result is
+CI-produced/pending (tests-only job; coverage gate on Windows/Ubuntu),
+per operator disposition 2026-12-26.
 
 ### Linux (WSL Ubuntu, Node v26.15.1, npm 11.20.0)
 

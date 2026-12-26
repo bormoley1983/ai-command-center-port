@@ -1,6 +1,13 @@
 import { describe, expect, it } from 'vitest';
 import { createHash, randomUUID } from 'node:crypto';
-import { lstatSync, mkdtempSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
+import {
+  lstatSync,
+  mkdtempSync,
+  mkdirSync,
+  readFileSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { SafeApplyBackend } from '../../src/server/workspace/safe-apply-backend.js';
@@ -26,14 +33,28 @@ describe('SafeApplyBackend verification branches', () => {
     const root = mkdtempSync(join(tmpdir(), 'safe-apply-'));
     writeFileSync(join(root, 'a.txt'), 'old\n');
     expect(() =>
-      backend.writeFile({ rootDir: root, relPath: 'a.txt', content: Buffer.from('new\n'), mode: 0o644, expectedIdentity: null, hooks: {} }),
+      backend.writeFile({
+        rootDir: root,
+        relPath: 'a.txt',
+        content: Buffer.from('new\n'),
+        mode: 0o644,
+        expectedIdentity: null,
+        hooks: {},
+      }),
     ).toThrow(/expected a\.txt to be absent/);
   });
 
   it('refuses edit when the target vanished', () => {
     const root = mkdtempSync(join(tmpdir(), 'safe-apply-'));
     expect(() =>
-      backend.writeFile({ rootDir: root, relPath: 'nope.txt', content: Buffer.from('x\n'), mode: 0o644, expectedIdentity: { dev: 1, ino: 1, nlink: 1, digest: digest('x'), modeBits: 0o644 }, hooks: {} }),
+      backend.writeFile({
+        rootDir: root,
+        relPath: 'nope.txt',
+        content: Buffer.from('x\n'),
+        mode: 0o644,
+        expectedIdentity: { dev: 1, ino: 1, nlink: 1, digest: digest('x'), modeBits: 0o644 },
+        hooks: {},
+      }),
     ).toThrow(/expected nope\.txt to exist but it is absent/);
   });
 
@@ -41,7 +62,14 @@ describe('SafeApplyBackend verification branches', () => {
     const root = mkdtempSync(join(tmpdir(), 'safe-apply-'));
     mkdirSync(join(root, 'dir'));
     expect(() =>
-      backend.writeFile({ rootDir: root, relPath: 'dir', content: Buffer.from('x\n'), mode: 0o644, expectedIdentity: { dev: 1, ino: 1, nlink: 1, digest: null, modeBits: 0o644 }, hooks: {} }),
+      backend.writeFile({
+        rootDir: root,
+        relPath: 'dir',
+        content: Buffer.from('x\n'),
+        mode: 0o644,
+        expectedIdentity: { dev: 1, ino: 1, nlink: 1, digest: null, modeBits: 0o644 },
+        hooks: {},
+      }),
     ).toThrow(/expected dir to be a file/);
   });
 
@@ -50,7 +78,14 @@ describe('SafeApplyBackend verification branches', () => {
     writeFileSync(join(root, 'a.txt'), 'old\n');
     const id = identityOf(root, 'a.txt');
     expect(() =>
-      backend.writeFile({ rootDir: root, relPath: 'a.txt', content: Buffer.from('new\n'), mode: 0o644, expectedIdentity: { ...id, ino: id.ino + 1 }, hooks: {} }),
+      backend.writeFile({
+        rootDir: root,
+        relPath: 'a.txt',
+        content: Buffer.from('new\n'),
+        mode: 0o644,
+        expectedIdentity: { ...id, ino: id.ino + 1 },
+        hooks: {},
+      }),
     ).toThrow(/dev\/ino\/nlink/);
   });
 
@@ -59,7 +94,14 @@ describe('SafeApplyBackend verification branches', () => {
     writeFileSync(join(root, 'a.txt'), 'old\n');
     const id = identityOf(root, 'a.txt');
     expect(() =>
-      backend.writeFile({ rootDir: root, relPath: 'a.txt', content: Buffer.from('new\n'), mode: 0o644, expectedIdentity: { ...id, modeBits: (id.modeBits ^ 0o200) & 0o777 }, hooks: {} }),
+      backend.writeFile({
+        rootDir: root,
+        relPath: 'a.txt',
+        content: Buffer.from('new\n'),
+        mode: 0o644,
+        expectedIdentity: { ...id, modeBits: (id.modeBits ^ 0o200) & 0o777 },
+        hooks: {},
+      }),
     ).toThrow(/identity mode/);
   });
 
@@ -68,7 +110,14 @@ describe('SafeApplyBackend verification branches', () => {
     writeFileSync(join(root, 'a.txt'), 'old\n');
     const id = identityOf(root, 'a.txt');
     expect(() =>
-      backend.writeFile({ rootDir: root, relPath: 'a.txt', content: Buffer.from('new\n'), mode: 0o644, expectedIdentity: { ...id, digest: digest('tampered') }, hooks: {} }),
+      backend.writeFile({
+        rootDir: root,
+        relPath: 'a.txt',
+        content: Buffer.from('new\n'),
+        mode: 0o644,
+        expectedIdentity: { ...id, digest: digest('tampered') },
+        hooks: {},
+      }),
     ).toThrow(/identity digest/);
   });
 
@@ -81,7 +130,11 @@ describe('SafeApplyBackend verification branches', () => {
         content: Buffer.from('new\n'),
         mode: 0o644,
         expectedIdentity: null,
-        hooks: { afterMutation: () => { writeFileSync(join(root, 'a.txt'), 'tampered\n'); } },
+        hooks: {
+          afterMutation: () => {
+            writeFileSync(join(root, 'a.txt'), 'tampered\n');
+          },
+        },
       }),
     ).toThrow(/post-image digest mismatch/);
   });
@@ -89,12 +142,21 @@ describe('SafeApplyBackend verification branches', () => {
   it('refuses mutation through a symlinked ancestor', () => {
     // Symlink creation requires privileges on Windows; the Linux
     // coverage run exercises this path.
-    if (process.platform === 'win32') {return;}
+    if (process.platform === 'win32') {
+      return;
+    }
     const root = mkdtempSync(join(tmpdir(), 'safe-apply-'));
     const real = mkdtempSync(join(tmpdir(), 'safe-apply-real-'));
     symlinkSync(real, join(root, 'link'));
     expect(() =>
-      backend.writeFile({ rootDir: root, relPath: 'link/a.txt', content: Buffer.from('x\n'), mode: 0o644, expectedIdentity: null, hooks: {} }),
+      backend.writeFile({
+        rootDir: root,
+        relPath: 'link/a.txt',
+        content: Buffer.from('x\n'),
+        mode: 0o644,
+        expectedIdentity: null,
+        hooks: {},
+      }),
     ).toThrow(/symlinked path component/);
   });
 
@@ -123,7 +185,11 @@ describe('SafeApplyBackend verification branches', () => {
         toRelPath: 'b.txt',
         sourceIdentity: identityOf(root, 'a.txt'),
         destIdentity: null,
-        hooks: { afterMutation: () => { writeFileSync(join(root, 'b.txt'), 'tampered\n'); } },
+        hooks: {
+          afterMutation: () => {
+            writeFileSync(join(root, 'b.txt'), 'tampered\n');
+          },
+        },
       }),
     ).toThrow(/post-move digest mismatch/);
   });
@@ -157,7 +223,14 @@ describe('SafeApplyBackend verification branches', () => {
 
   it('creates a file with the requested mode', () => {
     const root = mkdtempSync(join(tmpdir(), 'safe-apply-'));
-    backend.writeFile({ rootDir: root, relPath: 'a.txt', content: Buffer.from('hi\n'), mode: 0o640, expectedIdentity: null, hooks: {} });
+    backend.writeFile({
+      rootDir: root,
+      relPath: 'a.txt',
+      content: Buffer.from('hi\n'),
+      mode: 0o640,
+      expectedIdentity: null,
+      hooks: {},
+    });
     expect(readFileSync(join(root, 'a.txt'), 'utf8')).toBe('hi\n');
     if (process.platform !== 'win32') {
       expect(lstatSync(join(root, 'a.txt')).mode & 0o777).toBe(0o640);
@@ -166,9 +239,23 @@ describe('SafeApplyBackend verification branches', () => {
 
   it('uses unique staging names (randomUUID)', () => {
     const root = mkdtempSync(join(tmpdir(), 'safe-apply-'));
-    backend.writeFile({ rootDir: root, relPath: 'a.txt', content: Buffer.from('one\n'), mode: 0o644, expectedIdentity: null, hooks: {} });
+    backend.writeFile({
+      rootDir: root,
+      relPath: 'a.txt',
+      content: Buffer.from('one\n'),
+      mode: 0o644,
+      expectedIdentity: null,
+      hooks: {},
+    });
     const id = identityOf(root, 'a.txt');
-    backend.writeFile({ rootDir: root, relPath: 'a.txt', content: Buffer.from('two\n'), mode: 0o644, expectedIdentity: id, hooks: {} });
+    backend.writeFile({
+      rootDir: root,
+      relPath: 'a.txt',
+      content: Buffer.from('two\n'),
+      mode: 0o644,
+      expectedIdentity: id,
+      hooks: {},
+    });
     expect(readFileSync(join(root, 'a.txt'), 'utf8')).toBe('two\n');
     void randomUUID;
   });

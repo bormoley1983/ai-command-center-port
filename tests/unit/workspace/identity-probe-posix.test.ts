@@ -6,11 +6,22 @@
  * Skipped on win32, where probeWindows runs instead.
  */
 import { describe, expect, it } from 'vitest';
-import { constants, lstatSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync, chmodSync } from 'node:fs';
+import {
+  constants,
+  lstatSync,
+  mkdtempSync,
+  readFileSync,
+  symlinkSync,
+  writeFileSync,
+  chmodSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
-import { probeIdentityBoundPrimitive, probePlatformApplyBackend } from '../../../src/server/workspace/identity-probe.js';
+import {
+  probeIdentityBoundPrimitive,
+  probePlatformApplyBackend,
+} from '../../../src/server/workspace/identity-probe.js';
 
 const digestOf = (p: string) => createHash('sha256').update(readFileSync(p)).digest('hex');
 
@@ -33,7 +44,11 @@ describe.skipIf(process.platform !== 'linux')('identity-probe POSIX (real files)
     writeFileSync(file, 'hello\n');
     chmodSync(file, 0o644);
     const result = probePlatformApplyBackend(file);
-    expect(result).toMatchObject({ platform: process.platform, available: false, reason: 'openat directory failed' });
+    expect(result).toMatchObject({
+      platform: process.platform,
+      available: false,
+      reason: 'openat directory failed',
+    });
     // File identity (mode/digest) is still observable by pathname for callers.
     expect(lstatSync(file).mode & 0o777).toBe(0o644);
     expect(digestOf(file)).toBe(createHash('sha256').update('hello\n').digest('hex'));
@@ -41,7 +56,10 @@ describe.skipIf(process.platform !== 'linux')('identity-probe POSIX (real files)
 
   it('refuses an absent path (openat fails)', () => {
     const missing = join(mkdtempSync(join(tmpdir(), 'identity-probe-posix-missing-')), 'nope');
-    expect(probePlatformApplyBackend(missing)).toMatchObject({ available: false, reason: 'openat directory failed' });
+    expect(probePlatformApplyBackend(missing)).toMatchObject({
+      available: false,
+      reason: 'openat directory failed',
+    });
   });
 
   it('refuses a symlinked directory (fail-closed via identity mismatch)', () => {
@@ -54,11 +72,16 @@ describe.skipIf(process.platform !== 'linux')('identity-probe POSIX (real files)
     // constants do not include O_NOFOLLOW as passed), but fstat then
     // reports the TARGET's dev/ino, which differs from lstat(link) —
     // so the probe still refuses, via the identity-mismatch branch.
-    expect(probePlatformApplyBackend(link)).toMatchObject({ available: false, reason: 'fstat identity differs from lstat' });
+    expect(probePlatformApplyBackend(link)).toMatchObject({
+      available: false,
+      reason: 'fstat identity differs from lstat',
+    });
   });
 
   it('probeIdentityBoundPrimitive is fail-closed on POSIX (no openat API)', () => {
-    const result = probeIdentityBoundPrimitive(mkdtempSync(join(tmpdir(), 'identity-probe-posix-primitive-')));
+    const result = probeIdentityBoundPrimitive(
+      mkdtempSync(join(tmpdir(), 'identity-probe-posix-primitive-')),
+    );
     expect(result).toMatchObject({ platform: process.platform, available: false });
     const hasNoFollow = typeof (constants as Record<string, unknown>).O_NOFOLLOW === 'number';
     expect(result.reason).toBe(

@@ -15,19 +15,21 @@ export const integrationMigration53: Migration = {
   // ADD COLUMN; databases that applied it keep that checksum. It is a
   // verified superset of this migration (same tables, plus the column
   // this up() adds conditionally), so it is accepted as a predecessor.
-  predecessorSql: [[
-    `ALTER TABLE integration_processed ADD COLUMN input_digest TEXT NOT NULL DEFAULT ''`,
-    `CREATE TABLE IF NOT EXISTS integration_intents (
+  predecessorSql: [
+    [
+      `ALTER TABLE integration_processed ADD COLUMN input_digest TEXT NOT NULL DEFAULT ''`,
+      `CREATE TABLE IF NOT EXISTS integration_intents (
        namespace TEXT NOT NULL, key TEXT NOT NULL, aggregate_id TEXT NOT NULL,
        expected_revision TEXT NOT NULL, expected_digest TEXT NOT NULL,
        created_at TEXT NOT NULL, PRIMARY KEY (namespace, key))`,
-    `CREATE TABLE IF NOT EXISTS integration_team_context (
+      `CREATE TABLE IF NOT EXISTS integration_team_context (
        team_id INTEGER PRIMARY KEY, session_id TEXT NOT NULL,
        base_json TEXT NOT NULL, current_json TEXT NOT NULL,
        parent_revision TEXT NOT NULL, plan_revision INTEGER,
        updated_at TEXT NOT NULL)`,
-    `UPDATE app_meta SET value = '53' WHERE key = 'schema_version'`,
-  ]],
+      `UPDATE app_meta SET value = '53' WHERE key = 'schema_version'`,
+    ],
+  ],
   sql: [
     `CREATE TABLE IF NOT EXISTS integration_intents (
        namespace TEXT NOT NULL, key TEXT NOT NULL, aggregate_id TEXT NOT NULL,
@@ -41,9 +43,14 @@ export const integrationMigration53: Migration = {
     `UPDATE app_meta SET value = '53' WHERE key = 'schema_version'`,
   ],
   up: (app) => {
-    const columns = app.statement<{ name: string }>('PRAGMA table_info(integration_processed)').all().map((r) => r.name);
+    const columns = app
+      .statement<{ name: string }>('PRAGMA table_info(integration_processed)')
+      .all()
+      .map((r) => r.name);
     if (!columns.includes('input_digest')) {
-      app.db.exec(`ALTER TABLE integration_processed ADD COLUMN input_digest TEXT NOT NULL DEFAULT ''`);
+      app.db.exec(
+        `ALTER TABLE integration_processed ADD COLUMN input_digest TEXT NOT NULL DEFAULT ''`,
+      );
     }
   },
 };

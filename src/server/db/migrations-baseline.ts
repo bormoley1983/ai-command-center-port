@@ -57,7 +57,13 @@ import { integrationMigration66 } from './migrations-integration-66.js';
 import { integrationMigration67 } from './migrations-integration-67.js';
 import { integrationMigration68 } from './migrations-integration-68.js';
 import { integrationMigration69 } from './migrations-integration-69.js';
-import { teamExecutionMigration, teamExecutionRepairMigration, teamExecutionUpgrade2Migration, teamExecutionUpgrade3Migration, teamExecutionUpgradeMigration } from './migrations-team-execution.js';
+import {
+  teamExecutionMigration,
+  teamExecutionRepairMigration,
+  teamExecutionUpgrade2Migration,
+  teamExecutionUpgrade3Migration,
+  teamExecutionUpgradeMigration,
+} from './migrations-team-execution.js';
 import { f6ApplyMigration } from './migrations-f6-apply.js';
 import { f6IntentMigration } from './migrations-f6-intent.js';
 import { reviewDispatchRecoveryMigration } from './migrations-review-dispatch-recovery.js';

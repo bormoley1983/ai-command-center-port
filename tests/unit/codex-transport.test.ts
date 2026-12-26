@@ -176,28 +176,31 @@ describe('attempt-7 read-only launch config and frame-loss signalling', () => {
 });
 
 describe('attempt-7 process-tree close', () => {
-  it.skipIf(process.platform !== 'win32')('awaits taskkill on Windows before signalling the parent', () => {
-    const child = new EventEmitter() as unknown as ChildProcessWithoutNullStreams;
-    const stdout = new EventEmitter();
-    (child as unknown as { stdout: unknown }).stdout = stdout;
-    (child as unknown as { stdin: unknown }).stdin = { write: (): void => undefined };
-    (child as unknown as { killed: boolean }).killed = false;
-    (child as unknown as { pid: number }).pid = 4242;
-    const kills: string[] = [];
-    (child as unknown as { kill: (s: string) => void }).kill = (s: string): void => {
-      kills.push(s);
-      (child as unknown as { killed: boolean }).killed = true;
-    };
-    const killer = new EventEmitter();
-    const spawnFn = vi.fn((cmd: string): unknown =>
-      cmd === 'taskkill' ? killer : child,
-    ) as unknown as never;
-    const transport = spawnStdioTransport('/fake/codex', spawnFn);
-    transport.close();
-    expect(kills).toEqual([]); // parent not signalled until taskkill exits
-    (killer as EventEmitter).emit('exit', 0);
-    expect(kills).toEqual(['SIGKILL']);
-  });
+  it.skipIf(process.platform !== 'win32')(
+    'awaits taskkill on Windows before signalling the parent',
+    () => {
+      const child = new EventEmitter() as unknown as ChildProcessWithoutNullStreams;
+      const stdout = new EventEmitter();
+      (child as unknown as { stdout: unknown }).stdout = stdout;
+      (child as unknown as { stdin: unknown }).stdin = { write: (): void => undefined };
+      (child as unknown as { killed: boolean }).killed = false;
+      (child as unknown as { pid: number }).pid = 4242;
+      const kills: string[] = [];
+      (child as unknown as { kill: (s: string) => void }).kill = (s: string): void => {
+        kills.push(s);
+        (child as unknown as { killed: boolean }).killed = true;
+      };
+      const killer = new EventEmitter();
+      const spawnFn = vi.fn((cmd: string): unknown =>
+        cmd === 'taskkill' ? killer : child,
+      ) as unknown as never;
+      const transport = spawnStdioTransport('/fake/codex', spawnFn);
+      transport.close();
+      expect(kills).toEqual([]); // parent not signalled until taskkill exits
+      (killer as EventEmitter).emit('exit', 0);
+      expect(kills).toEqual(['SIGKILL']);
+    },
+  );
 
   it('killProcessGroup falls back to the direct child when the group signal fails', async () => {
     const { killProcessGroup } = await import('../../src/server/provider/cli/codex-transport.js');
@@ -266,31 +269,37 @@ describe('attempt-7 taskkill timeout and error handler', () => {
     };
     return { child, kills };
   };
-  it.skipIf(process.platform !== 'win32')('falls back to a direct kill if taskkill never exits', () => {
-    vi.useFakeTimers();
-    try {
-      const { child, kills } = fakeChild();
+  it.skipIf(process.platform !== 'win32')(
+    'falls back to a direct kill if taskkill never exits',
+    () => {
+      vi.useFakeTimers();
+      try {
+        const { child, kills } = fakeChild();
+        const killer = new EventEmitter();
+        const spawnFn = vi.fn((cmd: string): unknown =>
+          cmd === 'taskkill' ? killer : child,
+        ) as unknown as never;
+        spawnStdioTransport('/fake/codex', spawnFn).close();
+        expect(kills).toEqual([]);
+        vi.advanceTimersByTime(5_001);
+        expect(kills).toEqual(['SIGKILL']);
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
+  it.skipIf(process.platform !== 'win32')(
+    'consumes a taskkill error event without throwing',
+    () => {
+      const { child } = fakeChild();
       const killer = new EventEmitter();
       const spawnFn = vi.fn((cmd: string): unknown =>
         cmd === 'taskkill' ? killer : child,
       ) as unknown as never;
       spawnStdioTransport('/fake/codex', spawnFn).close();
-      expect(kills).toEqual([]);
-      vi.advanceTimersByTime(5_001);
-      expect(kills).toEqual(['SIGKILL']);
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-  it.skipIf(process.platform !== 'win32')('consumes a taskkill error event without throwing', () => {
-    const { child } = fakeChild();
-    const killer = new EventEmitter();
-    const spawnFn = vi.fn((cmd: string): unknown =>
-      cmd === 'taskkill' ? killer : child,
-    ) as unknown as never;
-    spawnStdioTransport('/fake/codex', spawnFn).close();
-    expect(() => (killer as EventEmitter).emit('error', new Error('boom'))).not.toThrow();
-  });
+      expect(() => (killer as EventEmitter).emit('error', new Error('boom'))).not.toThrow();
+    },
+  );
 });
 
 describe('attempt-7 custom overrides and pid-less close', () => {
