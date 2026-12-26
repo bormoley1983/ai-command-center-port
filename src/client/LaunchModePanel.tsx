@@ -214,9 +214,11 @@ export function LaunchModePanel({
           uncertainRef.current = true;
           setRecovery('unresolved');
         } else {
-          // Successful retry: A is committed; retire only A's keys so a
-          // later in-flight planning B keeps its pending reference.
-          retireRecorded(retryKey);
+          // Successful retry: A is committed. Keep A's recorded key so a
+          // reload recovers its receipt (handleRecovered retires it once
+          // dispatched); mount recovery prefers a distinct pending key,
+          // so a later in-flight planning B still recovers first.
+          retirePending(retryKey);
           setRecovery('idle');
         }
         return;
