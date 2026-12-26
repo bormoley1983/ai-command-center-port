@@ -235,18 +235,55 @@ describe('M1-6 backup/restore drill', () => {
   });
 
   it.runIf(process.platform === 'win32')(
-    'refuses a case-variant of the target as backup source',
+    'refuses a case-variant of a reserved path holding a distinct backup',
     () => {
       seed(dbPath, 'live');
-      const variant = dbPath.toUpperCase().replace('LIVE', 'LIVE');
-      // Upper-case the whole path (Windows case-insensitive filesystem).
-      expect(() => restoreDatabase(dbPath.toUpperCase(), dbPath)).toThrow(
+      seed(`${dbPath}.pre-restore`, 'reserved-copy');
+      expect(() => restoreDatabase(`${dbPath}.pre-restore`.toUpperCase(), dbPath)).toThrow(
         /ambiguous filesystem alias/,
       );
       expect(markerOf(dbPath)).toBe('live');
-      expect(variant).toBeDefined();
+      expect(markerOf(`${dbPath}.pre-restore`)).toBe('reserved-copy');
     },
   );
+
+  it.runIf(process.platform !== 'win32')(
+    'refuses a dangling symlink reserved path pointing at an absent sidecar',
+    () => {
+      seed(dbPath, 'live');
+      seed(backupPath, 'backup');
+      symlinkSync(`${dbPath}-wal`, `${dbPath}.pre-restore`);
+      expect(() => restoreDatabase(backupPath, dbPath)).toThrow(/dangling symbolic link/);
+      expect(markerOf(dbPath)).toBe('live');
+      expect(markerOf(backupPath)).toBe('backup');
+    },
+  );
+
+  it.runIf(process.platform !== 'win32')(
+    'refuses a source that is a symlink alias of a target sidecar',
+    () => {
+      seed(dbPath, 'live');
+      seed(backupPath, 'backup');
+      writeFileSync(`${dbPath}-wal`, 'dummy wal');
+      const alias = join(sandbox.root, 'wal-alias');
+      symlinkSync(`${dbPath}-wal`, alias, process.platform === 'win32' ? 'file' : undefined);
+      expect(() => restoreDatabase(alias, dbPath)).toThrow(/ambiguous filesystem alias/);
+      expect(markerOf(dbPath)).toBe('live');
+      expect(markerOf(backupPath)).toBe('backup');
+    },
+  );
+
+  it('refuses a distinct backup reached through a linked parent as a reserved path', () => {
+    seed(dbPath, 'live');
+    seed(`${dbPath}.pre-restore`, 'reserved-copy');
+    const linkDir = join(sandbox.root, 'linked-reserved');
+    symlinkSync(sandbox.root, linkDir, process.platform === 'win32' ? 'junction' : 'dir');
+    expect(() => restoreDatabase(join(linkDir, 'live.sqlite.pre-restore'), dbPath)).toThrow(
+      /ambiguous filesystem alias/,
+    );
+    expect(markerOf(dbPath)).toBe('live');
+    expect(markerOf(`${dbPath}.pre-restore`)).toBe('reserved-copy');
+  });
 
   it('refuses a hard link to the target as backup source and preserves markers', () => {
     seed(dbPath, 'live');

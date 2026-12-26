@@ -15,6 +15,7 @@
 import {
   copyFileSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   realpathSync,
   renameSync,
@@ -279,11 +280,21 @@ export function restoreDatabase(backupPath: string, targetPath: string): void {
     }
   });
 
+  let stagingOwned = false;
   try {
     runRestoreStage('staging', () => {
       mkdirSync(dirname(resolvedTarget), { recursive: true });
-      mkdirSync(stagingDir, { recursive: true });
-      assertRestorePathsDistinct(resolvedSource, resolvedTarget, stagingDir, sidecarSuffixes);
+      // Exclusive leaf creation only: never adopt a pre-existing directory.
+      mkdirSync(stagingDir);
+      stagingOwned = true;
+      assertRestorePathsDistinct(
+        resolvedSource,
+        resolvedTarget,
+        stagingDir,
+        sidecarSuffixes,
+        stagedPath,
+        savedPath,
+      );
       copyFileSync(resolvedSource, stagedPath);
     });
     runRestoreStage('validation', () => {
@@ -293,8 +304,10 @@ export function restoreDatabase(backupPath: string, targetPath: string): void {
       assertTargetExclusivelyAccessible(resolvedTarget);
     });
   } catch (err) {
-    // Nothing has touched the target yet; drop only this restore's staging dir.
-    rmSync(stagingDir, { force: true, recursive: true });
+    // Nothing has touched the target yet; drop only a staging dir we created.
+    if (stagingOwned) {
+      rmSync(stagingDir, { force: true, recursive: true });
+    }
     throw err;
   }
 
@@ -364,19 +377,48 @@ export function restoreDatabase(backupPath: string, targetPath: string): void {
   }
 }
 
+function isEnoent(err: unknown): boolean {
+  return (
+    typeof err === 'object' &&
+    err !== null &&
+    'code' in err &&
+    (err as { code?: unknown }).code === 'ENOENT'
+  );
+}
+
 function canonicalPath(path: string): string {
   let current = resolve(path);
   const remainder: string[] = [];
   for (;;) {
     try {
       return resolve(realpathSync(current), ...remainder.reverse());
-    } catch {
-      const parent = dirname(current);
-      if (parent === current) {
-        return resolve(path).toLowerCase();
+    } catch (err) {
+      if (isEnoent(err)) {
+        // A dangling symbolic link is an ambiguous alias, not an absence:
+        // realpath fails ENOENT but the link itself exists.
+        try {
+          if (lstatSync(current).isSymbolicLink()) {
+            throw new Error(
+              `Restore refused: dangling symbolic link (ambiguous filesystem alias): ${current}`,
+            );
+          }
+        } catch (lerr) {
+          if (lerr instanceof Error && lerr.message.startsWith('Restore refused:')) {
+            throw lerr;
+          }
+          if (!isEnoent(lerr)) {
+            throw lerr;
+          }
+        }
+        const parent = dirname(current);
+        if (parent === current) {
+          return resolve(path).toLowerCase();
+        }
+        remainder.push(current.slice(parent.length).replace(/^[/\\]/, ''));
+        current = parent;
+        continue;
       }
-      remainder.push(current.slice(parent.length).replace(/^[/\\]/, ''));
-      current = parent;
+      throw err;
     }
   }
 }
@@ -384,9 +426,14 @@ function canonicalPath(path: string): string {
 function fileIdentity(path: string): string | undefined {
   try {
     const s = statSync(path);
-    return `${s.dev}:${s.ino}`;
-  } catch {
-    return undefined;
+    // Windows reports ino 0 for many files/directories; identity is
+    // only meaningful for regular files with a non-zero inode.
+    return s.isFile() && s.ino !== 0 ? `${s.dev}:${s.ino}` : undefined;
+  } catch (err) {
+    if (isEnoent(err)) {
+      return undefined;
+    }
+    throw err;
   }
 }
 
@@ -395,6 +442,8 @@ function assertRestorePathsDistinct(
   target: string,
   stagingDir: string,
   sidecarSuffixes: readonly string[],
+  stagedPath?: string,
+  savedPath?: string,
 ): void {
   const entries: { label: string; path: string }[] = [
     { label: 'backup source', path: source },
@@ -402,6 +451,13 @@ function assertRestorePathsDistinct(
     { label: 'staging directory', path: stagingDir },
     ...sidecarSuffixes.map((s) => ({ label: `source sidecar ${s}`, path: source + s })),
     ...sidecarSuffixes.map((s) => ({ label: `target sidecar ${s}`, path: target + s })),
+    ...(stagedPath ? [{ label: 'staged file', path: stagedPath }] : []),
+    ...(savedPath
+      ? [
+          { label: 'saved original', path: savedPath },
+          ...sidecarSuffixes.map((s) => ({ label: `saved sidecar ${s}`, path: savedPath + s })),
+        ]
+      : []),
     // Legacy reserved names remain reserved even though no longer written.
     { label: 'legacy staged path', path: `${target}.restore-staged` },
     { label: 'legacy saved path', path: `${target}.pre-restore` },
