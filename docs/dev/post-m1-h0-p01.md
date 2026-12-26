@@ -56,9 +56,15 @@ start-mode). No unmerged-PR files were bundled.
   24/24 PASS, UI capture 4/4 PASS with `--update-snapshots=all` and
   4/4 PASS on repeat compare with `--update-snapshots=none`
   (`UI_COMPARE_SCREENSHOTS=1 UI_STRICT_AXE=1`).
-- macOS pending jobs on the dispatch head (Test, Capability probes, E2E)
-  and E2E windows were still running at dispatch; superseded by the
-  closeout push — re-check on the new head.
+- On closeout head `9e3ba27` (runs 51942471480/51942471520) all 16 checks
+  pass except Capability probes (macos-latest): attempt 1 and a
+  `gh run rerun --failed` attempt 2 both `cancelled` at exactly 15m01s with
+  `runner_id 0` and 0 steps — no runner was assigned (macOS queue timeout),
+  no test executed. Baseline `develop` `a2dee32` run 51937307685:
+  Capability probes (macos-latest) success (runner 1000010137). The
+  closeout diff touches only test formatting and the UI harness mock, not
+  probe code. Remaining blocker for merge: rerun the macOS probes job
+  once a runner is available; do not merge until it passes.
 
 ## Live checks not run
 
