@@ -1,5 +1,5 @@
 import { EventEmitter } from 'node:events';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ScriptedCodexTransport } from '../../src/server/provider/cli/codex-transport.js';
 
 describe('scripted Codex transport', () => {
@@ -492,9 +492,22 @@ describe('attempt-9 terminateChild non-Windows paths', () => {
   });
 });
 
-describe.skipIf(process.platform !== 'win32')(
-  'attempt-9 terminateChild Windows killer completion',
-  () => {
+describe('attempt-9 terminateChild Windows killer completion', () => {
+  // The Windows killer path is exercised through spawnFn mocks; the
+  // only real OS interaction left is process.kill(pid, 0) liveness
+  // probing, so mock it for the whole lifecycle (ESRCH = dead).
+  let killSpy: ReturnType<typeof vi.spyOn>;
+  beforeEach(() => {
+    killSpy = vi.spyOn(process, 'kill').mockImplementation((): true => {
+      const err = new Error('no such process') as NodeJS.ErrnoException;
+      err.code = 'ESRCH';
+      throw err;
+    });
+  });
+  afterEach(() => {
+    killSpy.mockRestore();
+  });
+  {
     it('resolves once when the killer exits after the child was killed', async () => {
       const { terminateChild } = await import('../../src/server/provider/cli/codex-transport.js');
       const killer = new EventEmitter() as unknown as ChildProcessWithoutNullStreams;
@@ -530,8 +543,8 @@ describe.skipIf(process.platform !== 'win32')(
       await pending;
       expect(resolved).toBe(true);
     });
-  },
-);
+  }
+});
 
 describe('attempt-9 real transport surface', () => {
   it('exposes pid, whenClosed and onFrameLoss registration', async () => {

@@ -122,15 +122,34 @@ describe('M1-A04 populated M0 upgrade', () => {
     const all = readEvents(app, { afterSeq: 0 });
     expect(all.events.slice(0, preUpgradeSnapshot.length)).toEqual(preUpgradeSnapshot);
     const suffix = readEvents(app, { afterSeq: lastSeqBefore }).events;
-    expect(suffix.length).toBeGreaterThan(0);
-    expect(suffix[0]!.seq).toBeGreaterThan(lastSeqBefore);
-    // In-flight decision identity survives upgrade and restart.
+    // The cursor read returns exactly the post-upgrade suffix, and the
+    // two views of history agree event-for-event.
+    expect(suffix).toEqual(all.events.slice(preUpgradeSnapshot.length));
+    expect(suffix[0]!.type).toBe('card.created');
+    expect(suffix.map((e) => e.type)).toContain('card.updated');
+    // In-flight decision identity survives upgrade and restart:
+    // id, kind, decision value and expected run version all intact.
     const decision = app
-      .statement<{ id: string; run_id: number; outcome: string }>(
-        "SELECT id, run_id, outcome FROM run_decisions WHERE id = 'decision-fixture-1'",
+      .statement<{
+        id: string;
+        run_id: number;
+        kind: string;
+        decision: string;
+        expected_run_version: number;
+        outcome: string;
+      }>(
+        'SELECT id, run_id, kind, decision, expected_run_version, outcome ' +
+          "FROM run_decisions WHERE id = 'decision-fixture-1'",
       )
       .get();
-    expect(decision).toEqual({ id: 'decision-fixture-1', run_id: 1, outcome: 'pending' });
+    expect(decision).toEqual({
+      id: 'decision-fixture-1',
+      run_id: 1,
+      kind: 'command',
+      decision: 'pending',
+      expected_run_version: 1,
+      outcome: 'pending',
+    });
     const seqs = all.events.map((e) => e.seq);
     expect(seqs).toEqual([...seqs].sort((a, b) => a - b));
     expect(new Set(seqs).size).toBe(seqs.length);

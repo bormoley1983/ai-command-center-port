@@ -31,11 +31,16 @@ const ownedSmokeDirs = [];
 const ownedChildren = new Set();
 function trackChild(child) {
   ownedChildren.add(child);
+  // Retain until confirmed termination: an 'error' event means the
+  // child may still be alive (or own the database), so it is removed
+  // only on 'exit'/'close', never on 'error'.
   child.once('exit', () => ownedChildren.delete(child));
   child.once('close', () => ownedChildren.delete(child));
-  child.once('error', () => ownedChildren.delete(child));
   return child;
 }
+// Returns true only when every started child has been confirmed
+// terminated. A child still alive at the deadline is reported as a
+// failure rather than silently dropped.
 async function terminateAllChildren() {
   for (const child of [...ownedChildren]) {
     if (child.exitCode === null && child.signalCode === null) {
@@ -50,19 +55,23 @@ async function terminateAllChildren() {
   while (ownedChildren.size > 0 && Date.now() < deadline) {
     await delay(50);
   }
-  // Last resort: give up waiting rather than hanging the smoke run.
-  ownedChildren.clear();
+  return ownedChildren.size === 0;
 }
 
 // Guaranteed cleanup on any unexpected rejection (e.g. a rawGet that
 // throws or a malformed 403 body that breaks JSON.parse): terminate
 // every spawned server and remove temp dirs before exiting non-zero.
-process.on('unhandledRejection', async (reason) => {
-  await terminateAllChildren();
+async function failWithCleanup(reason) {
+  const allTerminated = await terminateAllChildren();
   cleanupSmokeDirs();
   console.error(`smoke:dist FAILED (unexpected error): ${String(reason)}`);
+  if (!allTerminated) {
+    console.error('smoke:dist FAILED: a spawned child did not terminate within 10s');
+  }
   process.exit(1);
-});
+}
+process.on('unhandledRejection', (reason) => void failWithCleanup(reason));
+process.on('uncaughtException', (reason) => void failWithCleanup(reason));
 function freshSmokeDb() {
   const dir = mkdtempSync(join(tmpdir(), 'smoke-dist-'));
   ownedSmokeDirs.push(dir);
@@ -398,7 +407,11 @@ for (const mode of ['development', 'test', 'production']) {
   }
 }
 
-await terminateAllChildren();
+if (!(await terminateAllChildren())) {
+  cleanupSmokeDirs();
+  console.error('smoke:dist FAILED: a spawned child did not terminate within 10s');
+  process.exit(1);
+}
 cleanupSmokeDirs();
 console.log('smoke:dist OK');
 process.exit(0);
