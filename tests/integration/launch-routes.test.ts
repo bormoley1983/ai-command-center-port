@@ -294,6 +294,73 @@ describe('launch routes', () => {
     await server.close();
   });
 
+  it('recovery lookup reports the durable planning intent state', async () => {
+    const { saveProviderSettings } = await import('../../src/server/provider/settings.js');
+    await saveProviderSettings(
+      app,
+      {
+        endpoint: 'https://litellm.example.com:4000',
+        defaultModel: 'local-main',
+        models: [{ alias: 'local-main', classification: 'local', operatorConfirmedLocal: true }],
+        roleOverrides: {},
+        reviewerAlternatives: [],
+      },
+      0,
+      { now: () => new Date('2026-12-26T10:00:00.000Z') },
+    );
+    const server = await buildServer();
+    const jar = await signIn(server);
+    const created = await server.inject({
+      method: 'POST',
+      url: `/api/v1/projects/${projectId}/task-launches`,
+      headers: mutHeaders(jar, 'k-state-1'),
+      payload: {
+        title: 'State',
+        goal: 'Do it',
+        inQueue: false,
+        startPlanning: true,
+        expectedModeRevision: 1,
+        expectedSettingsRevision: 1,
+      },
+    });
+    expect(created.statusCode).toBe(201);
+    const recovered = await server.inject({
+      method: 'GET',
+      url: `/api/v1/projects/${projectId}/task-launches/recovery?key=k-state-1`,
+      headers: { cookie: [...jar.entries()].map(([k, v]) => `${k}=${v}`).join('; ') },
+    });
+    expect(recovered.statusCode).toBe(200);
+    expect(['pending', 'claimed', 'dispatched', 'held']).toContain(
+      recovered.json().planningIntentState,
+    );
+    await server.close();
+  });
+
+  it('recovery lookup under another project is a 404', async () => {
+    const server = await buildServer();
+    const jar = await signIn(server);
+    const created = await server.inject({
+      method: 'POST',
+      url: `/api/v1/projects/${projectId}/task-launches`,
+      headers: mutHeaders(jar, 'k-xproj'),
+      payload: {
+        title: 'XProj',
+        goal: 'Do it',
+        inQueue: false,
+        startPlanning: false,
+        expectedModeRevision: 1,
+      },
+    });
+    expect(created.statusCode).toBe(201);
+    const other = await server.inject({
+      method: 'GET',
+      url: `/api/v1/projects/${projectId + 99}/task-launches/recovery?key=k-xproj`,
+      headers: { cookie: [...jar.entries()].map(([k, v]) => `${k}=${v}`).join('; ') },
+    });
+    expect(other.statusCode).toBe(404);
+    await server.close();
+  });
+
   it('recovery lookup without a key is a 400', async () => {
     const server = await buildServer();
     const jar = await signIn(server);

@@ -73,6 +73,7 @@ export function LaunchModePanel({
   const [busy, setBusy] = useState(false);
   const pendingKeyRef = useRef<string | null>(null);
   const recoveringRef = useRef(false);
+  const recoveryFailedRef = useRef(false);
 
   useEffect(() => {
     void (async (): Promise<void> => {
@@ -96,12 +97,31 @@ export function LaunchModePanel({
         setBusy(true);
         try {
           const recovered = await recoverTaskLaunch(projectId, stored);
-          window.sessionStorage.removeItem(pendingStorageKey(projectId));
           if (recovered !== null) {
-            setReceipt(recovered);
-            setRevision(recovered.modeRevision);
+            setReceipt(recovered.receipt);
+            setRevision(recovered.receipt.modeRevision);
+            // An unfinished intent is still owned by this key: keep the
+            // pending reference so the next Start replays the same
+            // launch (duplicate recovery) instead of creating a second.
+            if (
+              recovered.planningIntentState === 'pending' ||
+              recovered.planningIntentState === 'claimed'
+            ) {
+              pendingKeyRef.current = stored;
+              setError(
+                `Launch recorded; planning status: ${recovered.planningIntentState}. Start again to continue it.`,
+              );
+            } else {
+              window.sessionStorage.removeItem(pendingStorageKey(projectId));
+            }
+          } else {
+            window.sessionStorage.removeItem(pendingStorageKey(projectId));
           }
         } catch (err) {
+          // Lock the unresolved action to its original key: the next
+          // click must retry recovery, never allocate a fresh key.
+          pendingKeyRef.current = stored;
+          recoveryFailedRef.current = true;
           setError(errorMessage(err, 'Launch recovery failed; retry later'));
         } finally {
           recoveringRef.current = false;
@@ -141,6 +161,36 @@ export function LaunchModePanel({
     if (revision === null || recoveringRef.current) {
       return;
     }
+    if (recoveryFailedRef.current && pendingKeyRef.current !== null) {
+      // Retry recovery first; never POST a fresh launch for an
+      // unresolved action.
+      try {
+        const recovered = await recoverTaskLaunch(projectId, pendingKeyRef.current);
+        if (recovered !== null) {
+          setReceipt(recovered.receipt);
+          setRevision(recovered.receipt.modeRevision);
+          if (
+            recovered.planningIntentState === 'pending' ||
+            recovered.planningIntentState === 'claimed'
+          ) {
+            setError(
+              `Launch recorded; planning status: ${recovered.planningIntentState}. Start again to continue it.`,
+            );
+          } else {
+            pendingKeyRef.current = null;
+            recoveryFailedRef.current = false;
+            window.sessionStorage.removeItem(pendingStorageKey(projectId));
+          }
+        } else {
+          pendingKeyRef.current = null;
+          recoveryFailedRef.current = false;
+          window.sessionStorage.removeItem(pendingStorageKey(projectId));
+        }
+      } catch (err) {
+        setError(errorMessage(err, 'Launch recovery failed; retry later'));
+      }
+      return;
+    }
     const key = pendingKeyRef.current ?? nextKey('task-launch');
     pendingKeyRef.current = key;
     window.sessionStorage.setItem(pendingStorageKey(projectId), key);
@@ -153,6 +203,7 @@ export function LaunchModePanel({
       setRevision(result.receipt.modeRevision);
       // Completed: retire the pending reference so a deliberate identical
       // re-create gets a fresh key and does not replay this receipt.
+      recoveryFailedRef.current = false;
       pendingKeyRef.current = null;
       window.sessionStorage.removeItem(pendingStorageKey(projectId));
     } catch (err) {
@@ -188,7 +239,10 @@ export function LaunchModePanel({
     await launch({
       cardId: card.id,
       expectedCardRevision: card.revision,
-      goal: goal.trim() !== '' ? goal.trim() : (card.draftGoal ?? card.title),
+      // Existing-card actions are bound to this card's saved draft
+      // goal (or its title when undrafted) — never the shared
+      // new-card goal field, which belongs to a different card.
+      goal: card.draftGoal ?? card.title,
       inQueue: true,
       startPlanning,
       expectedModeRevision: revision,

@@ -79,6 +79,7 @@ afterEach(() => {
   root = undefined;
   container?.remove();
   calls.length = 0;
+  window.sessionStorage.clear();
 });
 
 describe('LaunchModePanel local-only + planned', () => {
@@ -684,6 +685,179 @@ describe('LaunchModePanel', () => {
     expect(container.querySelector('[data-testid="launch-error"]')?.textContent).toContain(
       'Server exploded',
     );
+  });
+
+  it('after a failed recovery, a click retries recovery instead of POSTing a fresh launch', async () => {
+    window.sessionStorage.setItem('launch-pending:7', 'task-launch-locked');
+    let recoveryCalls = 0;
+    vi.stubGlobal('fetch', async (input: unknown, init?: RequestInit): Promise<Response> => {
+      calls.push({ url: String(input), init });
+      if (String(input).includes('/task-launches/recovery')) {
+        recoveryCalls += 1;
+        if (recoveryCalls === 1) {
+          return jsonResponse({ ok: false, error: { message: 'Offline' } }, 500);
+        }
+        return jsonResponse({
+          ok: true,
+          data: {
+            receiptId: 'r-original',
+            projectId: 7,
+            cardId: 1,
+            runId: 2,
+            mode: 'manual',
+            modeRevision: 1,
+            placementOnly: true,
+            planningIntentId: null,
+            settingsSummary: {},
+            frozenRequest: {},
+            createdAt: '2026-12-26T10:00:00.000Z',
+          },
+          planningIntentState: null,
+        });
+      }
+      if (String(input).endsWith('/launch-mode')) {
+        return jsonResponse({ ok: true, data: { projectId: 7, mode: 'manual', revision: 1 } });
+      }
+      if (String(input).endsWith('/launch-settings-summary')) {
+        return jsonResponse({
+          ok: true,
+          data: {
+            rows: [],
+            workerModel: null,
+            reviewerModel: null,
+            localOnly: false,
+            localOnlyProminent: true,
+            providerConfigured: false,
+            gitDetected: true,
+            limits: { maxReviewCycles: 1, retryWindowSeconds: 60 },
+          },
+        });
+      }
+      return jsonResponse({ ok: false }, 404);
+    });
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    await act(async () => {
+      root!.render(
+        createElement(LaunchModePanel, {
+          projectId: 7,
+          cards: [{ id: 1, title: 'Card', revision: 1 }],
+        }),
+      );
+    });
+    expect(recoveryCalls).toBe(1);
+    const start = container.querySelector('[data-testid="start-card-1"]') as HTMLButtonElement;
+    await act(async () => {
+      start.click();
+    });
+    expect(
+      calls.filter((c) => c.init?.method === 'POST' && c.url.endsWith('/task-launches')),
+    ).toHaveLength(0);
+    expect(recoveryCalls).toBe(2);
+    expect(container.querySelector('[data-testid="launch-receipt"]')?.textContent).toContain(
+      'r-original',
+    );
+  });
+
+  it('keeps the pending reference when recovery finds an unfinished intent', async () => {
+    window.sessionStorage.setItem('launch-pending:7', 'task-launch-pending');
+    vi.stubGlobal('fetch', async (input: unknown, init?: RequestInit): Promise<Response> => {
+      calls.push({ url: String(input), init });
+      if (String(input).includes('/task-launches/recovery')) {
+        return jsonResponse({
+          ok: true,
+          data: {
+            receiptId: 'r-pending',
+            projectId: 7,
+            cardId: 1,
+            runId: 2,
+            mode: 'manual',
+            modeRevision: 1,
+            placementOnly: false,
+            planningIntentId: 5,
+            settingsSummary: {},
+            frozenRequest: {},
+            createdAt: '2026-12-26T10:00:00.000Z',
+          },
+          planningIntentState: 'pending',
+        });
+      }
+      if (String(input).endsWith('/launch-mode')) {
+        return jsonResponse({ ok: true, data: { projectId: 7, mode: 'manual', revision: 1 } });
+      }
+      if (String(input).endsWith('/launch-settings-summary')) {
+        return jsonResponse({
+          ok: true,
+          data: {
+            rows: [],
+            workerModel: null,
+            reviewerModel: null,
+            localOnly: false,
+            localOnlyProminent: true,
+            providerConfigured: false,
+            gitDetected: true,
+            limits: { maxReviewCycles: 1, retryWindowSeconds: 60 },
+          },
+        });
+      }
+      return jsonResponse({ ok: false }, 404);
+    });
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    await act(async () => {
+      root!.render(createElement(LaunchModePanel, { projectId: 7 }));
+    });
+    expect(window.sessionStorage.getItem('launch-pending:7')).toBe('task-launch-pending');
+    expect(container.querySelector('[data-testid="launch-receipt"]')?.textContent).toContain(
+      'r-pending',
+    );
+    expect(container.querySelector('[data-testid="launch-error"]')?.textContent).toContain(
+      'planning status: pending',
+    );
+  });
+
+  it('existing-card Start uses the card draft goal, never the shared new-card field', async () => {
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    await act(async () => {
+      root!.render(
+        createElement(LaunchModePanel, {
+          projectId: 7,
+          cards: [
+            { id: 1, title: 'Card B', revision: 1 },
+            { id: 2, title: 'Drafted', revision: 1, draftGoal: 'Saved goal for two' },
+          ],
+        }),
+      );
+    });
+    const goal = container.querySelector('[data-testid="launch-goal"]') as HTMLInputElement;
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+      setter.call(goal, 'Unrelated A');
+      goal.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    const startB = container.querySelector('[data-testid="start-card-1"]') as HTMLButtonElement;
+    await act(async () => {
+      startB.click();
+    });
+    let launchCalls = calls.filter((c) => c.url.endsWith('/task-launches'));
+    expect(JSON.parse(String(launchCalls[0]!.init?.body))).toMatchObject({
+      cardId: 1,
+      goal: 'Card B',
+    });
+    const placeTwo = container.querySelector('[data-testid="place-card-2"]') as HTMLButtonElement;
+    await act(async () => {
+      placeTwo.click();
+    });
+    launchCalls = calls.filter((c) => c.url.endsWith('/task-launches'));
+    expect(JSON.parse(String(launchCalls[1]!.init?.body))).toMatchObject({
+      cardId: 2,
+      goal: 'Saved goal for two',
+      startPlanning: false,
+    });
   });
 
   it('shows the persisted queue in order and Place only does not start planning', async () => {

@@ -37,6 +37,9 @@ import {
 
 export type LaunchMode = 'manual' | 'yolo';
 
+/** How long a claim is exclusively owned before a crashed dispatch may be reclaimed. */
+export const CLAIM_LEASE_MS = 60_000;
+
 export interface LaunchModeRecord {
   projectId: number;
   mode: LaunchMode;
@@ -568,7 +571,18 @@ export function claimPlanningIntent(
       .statement<PlanningIntentRow>('SELECT * FROM planning_intents WHERE id = ?')
       .get(planningIntentId);
     if (row?.state !== 'pending') {
-      return null;
+      // A claimed intent is exclusively owned only while its claim is
+      // fresh. A claim older than the lease belongs to a crashed
+      // dispatch and may be reclaimed by the explicit recovery path;
+      // a fresh claim is never stolen.
+      if (row?.state !== 'claimed' || row.claimed_at === null) {
+        return null;
+      }
+      const claimedAtMs = Date.parse(row.claimed_at);
+      const nowMs = deps.now !== undefined ? deps.now().getTime() : Date.now();
+      if (Number.isNaN(claimedAtMs) || nowMs - claimedAtMs <= CLAIM_LEASE_MS) {
+        return null;
+      }
     }
     // Re-check mode at the ownership boundary: a YOLO intent created
     // under an older mode revision holds if YOLO has since been disabled.
@@ -598,7 +612,7 @@ export function claimPlanningIntent(
     }
     const claimed = app
       .statement(
-        "UPDATE planning_intents SET state = 'claimed', claimed_at = ? WHERE id = ? AND state = 'pending'",
+        "UPDATE planning_intents SET state = 'claimed', claimed_at = ? WHERE id = ? AND state IN ('pending', 'claimed')",
       )
       .run(now, row.id);
     if (claimed.changes === 0) {

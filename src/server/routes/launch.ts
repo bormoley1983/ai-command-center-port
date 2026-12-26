@@ -289,14 +289,23 @@ export async function launchRoutes(
           error: { code: 'launch-not-found', message: 'No launch recorded for this key' },
         });
       }
-      const receipt = JSON.parse(row.result) as { projectId?: number };
+      const receipt = JSON.parse(row.result) as {
+        projectId?: number;
+        planningIntentId?: number | null;
+      };
       if (receipt.projectId !== Number(req.params.projectId)) {
         return reply.status(404).send({
           ok: false,
           error: { code: 'launch-not-found', message: 'No launch recorded for this key' },
         });
       }
-      return reply.send({ ok: true, data: receipt });
+      const intentState =
+        receipt.planningIntentId === undefined || receipt.planningIntentId === null
+          ? null
+          : (app
+              .statement<{ state: string }>('SELECT state FROM planning_intents WHERE id = ?')
+              .get(receipt.planningIntentId)?.state ?? null);
+      return reply.send({ ok: true, data: receipt, planningIntentState: intentState });
     },
   );
 }

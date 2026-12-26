@@ -158,16 +158,22 @@ export async function createTaskLaunch(
 }
 
 /** Authenticated recovery lookup for a launch whose response was dropped. */
+export interface RecoveredLaunch {
+  receipt: TaskLaunchReceipt;
+  planningIntentState: string | null;
+}
+
+/** Authenticated recovery lookup for a launch whose response was dropped. */
 export async function recoverTaskLaunch(
   projectId: number,
   key: string,
-): Promise<TaskLaunchReceipt | null> {
+): Promise<RecoveredLaunch | null> {
   try {
     const payload = (await requestJson(
       `/api/v1/projects/${projectId}/task-launches/recovery?key=${encodeURIComponent(key)}`,
       { credentials: 'same-origin' },
-    )) as { data: TaskLaunchReceipt };
-    return payload.data;
+    )) as { data: TaskLaunchReceipt; planningIntentState: string | null };
+    return { receipt: payload.data, planningIntentState: payload.planningIntentState ?? null };
   } catch (err) {
     // Only a confirmed absence retires the pending action; offline or
     // server errors keep it so a retry cannot create a second launch.

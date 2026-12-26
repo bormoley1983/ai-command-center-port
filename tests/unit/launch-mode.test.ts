@@ -863,6 +863,28 @@ describe('claimPlanningIntent by ID', () => {
     expect(claimPlanningIntent(app, 999999, deps)).toBeNull();
   });
 
+  it('reclaims a stale claim past the lease but never a fresh one', () => {
+    configureProvider();
+    const receipt = createTaskLaunch(
+      app,
+      projectId,
+      {
+        title: 'Lease',
+        goal: 'Go',
+        inQueue: false,
+        startPlanning: true,
+        expectedSettingsRevision: 1,
+        expectedModeRevision: 1,
+      },
+      deps,
+    );
+    expect(claimPlanningIntent(app, receipt.planningIntentId!, deps)?.state).toBe('claimed');
+    app
+      .statement("UPDATE planning_intents SET claimed_at = '2020-01-01T00:00:00.000Z' WHERE id = ?")
+      .run(receipt.planningIntentId);
+    expect(claimPlanningIntent(app, receipt.planningIntentId!, deps)?.state).toBe('claimed');
+  });
+
   it('accepts a null expectedSettingsRevision (summary did not expose one)', () => {
     const receipt = createTaskLaunch(
       app,

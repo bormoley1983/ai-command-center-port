@@ -182,3 +182,27 @@ Verification: focused 4 files 72 passed; typecheck/lint clean;
 `npm run test:coverage` global 97.1% lines / 93.31% branches, all 212
 modules >=90%; build + smoke:dist PASS; UI compare+strict-axe 4 passed
 twice after snapshot refresh.
+
+## Review 4 remediation (request e3276f4e-80f9-4000-8f4a-46bd9f54145c, REVIEW_FAILED)
+
+All three findings addressed:
+
+1. **Unresolved-action locking**: a recovery error now keeps the original
+   key in `pendingKeyRef` and sets a recovery-failed lock; the next click
+   retries recovery first and never allocates a fresh key. Test: dropped
+   response, 500 on reload, click, reconnect — no fresh POST, original
+   receipt recovered.
+2. **Claim-lease reconciliation**: claims are exclusively owned only
+   while fresh (60s lease, measured on `deps.now`); a stale claimed
+   intent may be reclaimed by the explicit recovery path. The recovery
+   lookup now reports `planningIntentState`, and the panel keeps the
+   pending key while an intent is pending/claimed so a Start replays the
+   same launch instead of conflicting with the pending draft.
+3. **Card-specific goal binding**: existing-card actions use only the
+   card's `draftGoal` (or its title), never the shared new-card goal
+   field. Tests cover typing A then starting/placing B.
+
+Verification: focused 4 files 80 passed; typecheck/lint clean;
+`npm run test:coverage` global 97.07% lines / 93.28% branches, all 212
+modules >=90%; build + smoke:dist PASS; UI compare+strict-axe 4 passed
+twice after snapshot refresh.
