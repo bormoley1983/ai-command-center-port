@@ -1,66 +1,153 @@
 /**
- * Operator restore (non-destructive): restore a database from a backup
- * taken with `backupDatabase` and verify it afterwards.
+ * Operator restore: restore a database from a backup taken with
+ * `backupDatabase`, installing exactly the validated/migrated snapshot.
  *
  *   npx tsx scripts/restore-operator.ts --backup <backup.sqlite> --target <app.sqlite>
  *
  * Preconditions: stop all writers first (no live server may hold the
  * target). Keep an independent copy of the backup outside the target
- * directory: `restoreDatabase` clears stale `.pre-restore` /
- * `.restore-staged` leftovers at the start of each restore, so a
- * failed restore's saved original can be lost on the next attempt.
- * The restore itself stages beside the target, validates integrity +
- * schema/migration metadata read-only, refuses a live write lock, and
- * moves the original aside (never deletes) until the replacement
- * rename succeeds. After restore this script re-opens the target,
- * re-runs `runMigrations` and verifies the schema marker.
+ * directory until the restore is verified.
+ *
+ * Safety contract (gap 2):
+ * - The backup is copied ONCE into a private staging directory. Every
+ *   later step uses that private copy, so swapping the original file
+ *   after staging cannot change what gets installed.
+ * - The private copy's original migration history is validated
+ *   (integrity + registry-prefix checksums) BEFORE migrating it.
+ * - The private copy is then migrated, and required tables plus the
+ *   expected schema_version (the last migration in the registry) are
+ *   verified on that migrated copy.
+ * - Only then is that same snapshot installed via restoreDatabase with
+ *   the saved original retained. The installed database is reopened
+ *   and re-verified (integrity + marker + required tables); on any
+ *   failure the retained original is rolled back into place.
  */
-import { copyFileSync, mkdtempSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
-import { openDatabase } from '../src/server/db/database.js';
-import { restoreDatabase } from '../src/server/db/database.js';
+import {
+  openDatabase,
+  restoreDatabase,
+  restoreSavedOriginal,
+  validateBackupFile,
+  type AppDatabase,
+} from '../src/server/db/database.js';
 import { runMigrations } from '../src/server/db/migrations.js';
 import { allMigrations } from '../src/server/db/migrations-baseline.js';
 
-const { values } = parseArgs({
-  args: process.argv.slice(2),
-  options: {
-    backup: { type: 'string' },
-    target: { type: 'string' },
-  },
-});
-if (!values.backup || !values.target) {
-  console.error('usage: npx tsx scripts/restore-operator.ts --backup <path> --target <path>');
-  process.exit(2);
+export const EXPECTED_SCHEMA_VERSION = String(Math.max(...allMigrations.map((m) => m.version)));
+
+export const REQUIRED_TABLES = ['schema_migrations', 'app_meta'] as const;
+
+export interface RestoreOperatorHooks {
+  /** Test hook: called after the private copy is made. */
+  onPrivateCopy?: () => void;
+  /** Test hook: called after install, before final verification. */
+  onInstalled?: () => void;
 }
-// Prove migration and schema compatibility on a private staged copy
-// FIRST: if this fails, the target (and any .pre-restore artifact)
-// is untouched. Only then replace the target.
-const stagedCopy = join(mkdtempSync(join(tmpdir(), 'restore-operator-')), 'staged.sqlite');
-copyFileSync(values.backup, stagedCopy);
-const probe = openDatabase({ path: stagedCopy });
-runMigrations(probe, allMigrations);
-const probeMarker = probe
-  .statement<{ value: string }>("SELECT value FROM app_meta WHERE key = 'schema_version'")
-  .get();
-probe.close();
-if (!probeMarker?.value) {
-  console.error('restore-operator: staged copy has no schema_version marker; refusing restore');
-  process.exit(1);
+
+function verifyDatabase(app: AppDatabase, context: string): void {
+  const integrity = app.prepare('PRAGMA integrity_check').get() as
+    { integrity_check?: string } | undefined;
+  if (integrity?.integrity_check !== 'ok') {
+    throw new Error(`${context}: integrity_check did not return ok`);
+  }
+  for (const table of REQUIRED_TABLES) {
+    const row = app
+      .prepare("SELECT COUNT(*) AS c FROM sqlite_master WHERE type = 'table' AND name = ?")
+      .get(table) as { c?: number } | undefined;
+    if ((row?.c ?? 0) === 0) {
+      throw new Error(`${context}: required table ${table} is missing`);
+    }
+  }
+  const marker = app
+    .statement<{ value: string }>("SELECT value FROM app_meta WHERE key = 'schema_version'")
+    .get();
+  if (marker?.value !== EXPECTED_SCHEMA_VERSION) {
+    throw new Error(
+      `${context}: schema_version marker is ${JSON.stringify(marker?.value)}, expected ${EXPECTED_SCHEMA_VERSION}`,
+    );
+  }
 }
-restoreDatabase(values.backup, values.target);
-const app = openDatabase({ path: values.target });
-runMigrations(app, allMigrations);
-const marker = app
-  .statement<{ value: string }>("SELECT value FROM app_meta WHERE key = 'schema_version'")
-  .get();
-app.close();
-if (!marker?.value) {
-  console.error('restore-operator: schema_version marker missing after restore');
-  process.exit(1);
+
+export function runRestoreOperator(
+  backupPath: string,
+  targetPath: string,
+  hooks: RestoreOperatorHooks = {},
+): void {
+  const stagingDir = mkdtempSync(join(tmpdir(), 'restore-operator-'));
+  const privateCopy = join(stagingDir, 'private.sqlite');
+  try {
+    // Copy the backup once; all later steps use this private copy.
+    copyFileSync(backupPath, privateCopy);
+    hooks.onPrivateCopy?.();
+    // Validate the copy's ORIGINAL history before migrating it.
+    validateBackupFile(privateCopy);
+    // Migrate the private copy, then verify the migrated snapshot.
+    let probe: AppDatabase | undefined;
+    try {
+      probe = openDatabase({ path: privateCopy });
+      runMigrations(probe, allMigrations);
+      verifyDatabase(probe, 'staged copy');
+    } finally {
+      probe?.close();
+    }
+    // Install exactly that migrated snapshot, retaining the saved
+    // original (and sidecars) until the installed DB is re-verified.
+    const retained = restoreDatabase(privateCopy, targetPath, { retainSavedOriginal: true });
+    hooks.onInstalled?.();
+    try {
+      const app = openDatabase({ path: targetPath });
+      try {
+        verifyDatabase(app, 'installed database');
+      } finally {
+        app.close();
+      }
+    } catch (err) {
+      if (retained) {
+        restoreSavedOriginal(retained, targetPath);
+      }
+      throw new Error(
+        `restore-operator: final verification failed; original restored: ${err instanceof Error ? err.message : String(err)}`,
+        { cause: err },
+      );
+    }
+    console.log(
+      `restore-operator: restored ${backupPath} -> ${targetPath} (schema_version ${EXPECTED_SCHEMA_VERSION})`,
+    );
+    if (retained && existsSync(retained)) {
+      rmSync(retained, { force: true, recursive: true });
+    }
+  } finally {
+    // Best-effort cleanup of the private staging copy (handles are
+    // closed above). A retained recovery staging dir is handled above
+    // via restoreSavedOriginal / the success path.
+    rmSync(stagingDir, { force: true, recursive: true });
+  }
 }
-console.log(
-  `restore-operator: restored ${values.backup} -> ${values.target} (schema_version ${marker.value})`,
-);
+
+function main(): void {
+  const { values } = parseArgs({
+    args: process.argv.slice(2),
+    options: {
+      backup: { type: 'string' },
+      target: { type: 'string' },
+    },
+  });
+  if (!values.backup || !values.target) {
+    console.error('usage: npx tsx scripts/restore-operator.ts --backup <path> --target <path>');
+    process.exit(2);
+  }
+  try {
+    runRestoreOperator(values.backup, values.target);
+  } catch (err) {
+    console.error(`restore-operator: ${err instanceof Error ? err.message : String(err)}`);
+    process.exit(1);
+  }
+}
+
+if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
+  main();
+}

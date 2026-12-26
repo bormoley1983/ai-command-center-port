@@ -260,7 +260,18 @@ export function backupDatabase(source: AppDatabase, targetPath: string): void {
  * The source database must be closed before restoring. Backups are
  * expected to be `VACUUM INTO` output (a consistent single file).
  */
-export function restoreDatabase(backupPath: string, targetPath: string): void {
+export interface RestoreDatabaseOptions {
+  /** Retain the staging directory (saved original + sidecars) after a
+   * successful replacement; the caller must verify the installed
+   * database and then call restoreSavedOriginal() or clean it up. */
+  retainSavedOriginal?: boolean;
+}
+
+export function restoreDatabase(
+  backupPath: string,
+  targetPath: string,
+  options?: RestoreDatabaseOptions,
+): string | undefined {
   const resolvedTarget = resolve(targetPath);
   const resolvedSource = resolve(backupPath);
   const sidecarSuffixes = ['-wal', '-shm'] as const;
@@ -368,13 +379,35 @@ export function restoreDatabase(backupPath: string, targetPath: string): void {
     );
   }
 
-  // Success: drop only this restore's staging directory (saved original).
-  // Cleanup failure must not fail the restore — the target is already correct.
+  // Success: drop only this restore's staging directory (saved original),
+  // unless the caller asked to retain it for post-install verification.
+  if (options?.retainSavedOriginal) {
+    return stagingDir;
+  }
   try {
     rmSync(stagingDir, { force: true, recursive: true });
   } catch {
     // Intentionally swallowed (see above).
   }
+  return undefined;
+}
+
+/** Roll back a retained restore: move the saved original (and sidecars)
+ * back into place and remove the staging directory. */
+export function restoreSavedOriginal(stagingDir: string, targetPath: string): void {
+  const resolvedTarget = resolve(targetPath);
+  const savedPath = `${stagingDir}/saved`;
+  if (existsSync(resolvedTarget)) {
+    rmSync(resolvedTarget, { force: true });
+  }
+  renameSync(savedPath, resolvedTarget);
+  for (const suffix of ['-wal', '-shm'] as const) {
+    const savedSidecar = savedPath + suffix;
+    if (existsSync(savedSidecar)) {
+      renameSync(savedSidecar, resolvedTarget + suffix);
+    }
+  }
+  rmSync(stagingDir, { force: true, recursive: true });
 }
 
 function isEnoent(err: unknown): boolean {
@@ -511,7 +544,7 @@ function runRestoreStage(stage: string, fn: () => void): void {
  * schema/migration metadata. A corrupt or foreign file fails here — before
  * the target is touched.
  */
-function validateBackupFile(path: string): void {
+export function validateBackupFile(path: string): void {
   const db = new DatabaseSyncCtor(path, { readOnly: true });
   try {
     const integrity = db.prepare('PRAGMA integrity_check').get() as
