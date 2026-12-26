@@ -32,6 +32,8 @@ const ownedChildren = new Set();
 function trackChild(child) {
   ownedChildren.add(child);
   child.once('exit', () => ownedChildren.delete(child));
+  child.once('close', () => ownedChildren.delete(child));
+  child.once('error', () => ownedChildren.delete(child));
   return child;
 }
 async function terminateAllChildren() {
@@ -44,10 +46,23 @@ async function terminateAllChildren() {
       }
     }
   }
-  while (ownedChildren.size > 0) {
+  const deadline = Date.now() + 10_000;
+  while (ownedChildren.size > 0 && Date.now() < deadline) {
     await delay(50);
   }
+  // Last resort: give up waiting rather than hanging the smoke run.
+  ownedChildren.clear();
 }
+
+// Guaranteed cleanup on any unexpected rejection (e.g. a rawGet that
+// throws or a malformed 403 body that breaks JSON.parse): terminate
+// every spawned server and remove temp dirs before exiting non-zero.
+process.on('unhandledRejection', async (reason) => {
+  await terminateAllChildren();
+  cleanupSmokeDirs();
+  console.error(`smoke:dist FAILED (unexpected error): ${String(reason)}`);
+  process.exit(1);
+});
 function freshSmokeDb() {
   const dir = mkdtempSync(join(tmpdir(), 'smoke-dist-'));
   ownedSmokeDirs.push(dir);
@@ -228,7 +243,14 @@ const rejected = await rawGet('/health', 'evil.example.com');
 if (rejected.status !== 403) {
   await fail(`external Host -> ${rejected.status}, expected 403`);
 }
-const envelope = JSON.parse(rejected.body);
+let envelope;
+try {
+  envelope = JSON.parse(rejected.body);
+} catch {
+  await fail(
+    `external Host -> ${rejected.status} with non-JSON body: ${rejected.body.slice(0, 200)}`,
+  );
+}
 if (envelope.code !== 'invalid_host' || !envelope.correlationId || envelope.retryable !== false) {
   await fail(`unexpected 403 envelope: ${rejected.body.slice(0, 200)}`);
 }

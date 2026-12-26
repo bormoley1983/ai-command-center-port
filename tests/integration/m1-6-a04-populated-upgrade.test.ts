@@ -60,14 +60,23 @@ describe('M1-A04 populated M0 upgrade', () => {
       deps,
     );
     const attempt = startAttempt(app, first.id, deps);
+    // Seed an in-flight decision (a run + pending decision) at fixture
+    // time, so its identity can be verified after upgrade and restart.
+    app
+      .statement(
+        'INSERT INTO runs (id, card_id, project_id, goal, state, state_version, created_at, updated_at) ' +
+          "VALUES (1, ?, ?, 'fixture goal', 'running', 1, ?, ?)",
+      )
+      .run(first.id, project.id, FIXED.toISOString(), FIXED.toISOString());
+    app
+      .statement(
+        'INSERT INTO run_decisions (id, run_id, actor, kind, decision, expected_run_version, created_at, outcome) ' +
+          "VALUES ('decision-fixture-1', 1, 'tester', 'command', 'pending', 1, ?, 'pending')",
+      )
+      .run(FIXED.toISOString());
     const eventsBefore = readEvents(app, { afterSeq: 0 });
     const lastSeqBefore = eventsBefore.events.at(-1)!.seq;
-    const preUpgradeSnapshot = eventsBefore.events.map((e) => ({
-      seq: e.seq,
-      eventId: e.eventId,
-      type: e.type,
-      actor: e.actor,
-    }));
+    const preUpgradeSnapshot = eventsBefore.events; // full records, incl. payload
 
     // Upgrade: apply the full registry over the populated v4 database.
     runMigrations(app, allMigrations);
@@ -108,23 +117,24 @@ describe('M1-A04 populated M0 upgrade', () => {
     expect(attempts.find((a) => a.id === attempt.id)!.status).toBe('running');
 
     // History + cursor continuity: the pre-upgrade event prefix is
-    // byte-identical (no event lost or rewritten), and the post-upgrade
-    // suffix continues strictly above the pre-upgrade cursor.
+    // byte-identical (full records, incl. payload), and a cursor read
+    // from the saved pre-upgrade cursor yields exactly the suffix.
     const all = readEvents(app, { afterSeq: 0 });
-    const prefix = all.events.slice(0, preUpgradeSnapshot.length).map((e) => ({
-      seq: e.seq,
-      eventId: e.eventId,
-      type: e.type,
-      actor: e.actor,
-    }));
-    expect(prefix).toEqual(preUpgradeSnapshot);
-    const suffix = all.events.slice(preUpgradeSnapshot.length);
+    expect(all.events.slice(0, preUpgradeSnapshot.length)).toEqual(preUpgradeSnapshot);
+    const suffix = readEvents(app, { afterSeq: lastSeqBefore }).events;
     expect(suffix.length).toBeGreaterThan(0);
     expect(suffix[0]!.seq).toBeGreaterThan(lastSeqBefore);
+    // In-flight decision identity survives upgrade and restart.
+    const decision = app
+      .statement<{ id: string; run_id: number; outcome: string }>(
+        "SELECT id, run_id, outcome FROM run_decisions WHERE id = 'decision-fixture-1'",
+      )
+      .get();
+    expect(decision).toEqual({ id: 'decision-fixture-1', run_id: 1, outcome: 'pending' });
     const seqs = all.events.map((e) => e.seq);
     expect(seqs).toEqual([...seqs].sort((a, b) => a - b));
     expect(new Set(seqs).size).toBe(seqs.length);
-    // Decision identity: the running attempt keeps its id across the upgrade.
+    // Attempt identity: the running attempt keeps its id across the upgrade.
     expect(attempts.find((a) => a.id === attempt.id)!.cardId).toBe(first.id);
   });
 });

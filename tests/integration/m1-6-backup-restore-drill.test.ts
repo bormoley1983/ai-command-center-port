@@ -7,7 +7,7 @@
  * recovery (stale .pre-restore artifacts).
  */
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { existsSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { backupDatabase, openDatabase, restoreDatabase } from '../../src/server/db/database.js';
 import { runMigrations } from '../../src/server/db/migrations.js';
@@ -76,6 +76,35 @@ describe('M1-6 backup/restore drill', () => {
     // Successful restore removes the stale artifacts.
     expect(existsSync(`${dbPath}.pre-restore`)).toBe(false);
     expect(existsSync(`${dbPath}.restore-staged`)).toBe(false);
+  });
+
+  it('keeps an independent copy outside the target directory and confirms its marker after a failed-then-successful restore', () => {
+    seed(dbPath, 'original');
+    const app = openDatabase({ path: dbPath });
+    backupDatabase(app, backupPath);
+    app.close();
+    // Independent copy, outside the target directory, kept until the
+    // restore is verified (restoreDatabase clears stale .pre-restore
+    // artifacts, so the target's own saved original is not reliable).
+    const independentPath = join(sandbox.root, 'independent', 'safe-copy.sqlite');
+    mkdirSync(join(sandbox.root, 'independent'), { recursive: true });
+    const src = openDatabase({ path: backupPath });
+    backupDatabase(src, independentPath);
+    src.close();
+    // First restore attempt from a corrupt backup fails; target untouched.
+    writeFileSync(backupPath, 'corrupt-not-a-database');
+    expect(() => restoreDatabase(backupPath, dbPath)).toThrow();
+    expect(markerOf(dbPath)).toBe('original');
+    // Recover the backup from the independent copy and restore for real.
+    writeFileSync(dbPath, 'corrupt');
+    rmSync(backupPath, { force: true }); // VACUUM INTO requires a fresh target
+    const recovery = openDatabase({ path: independentPath });
+    backupDatabase(recovery, backupPath);
+    recovery.close();
+    restoreDatabase(backupPath, dbPath);
+    expect(markerOf(dbPath)).toBe('original');
+    // The independent copy itself is still intact.
+    expect(markerOf(independentPath)).toBe('original');
   });
 
   it('round-trips through restart after restore', () => {
