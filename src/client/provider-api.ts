@@ -20,11 +20,14 @@ export interface ProviderSettingsInput {
   models: ModelRouteInput[];
   roleOverrides: Partial<Record<ProviderRole, string>>;
   reviewerAlternatives: string[];
+  retryConfig?: { retryDelaysSeconds: number[]; fallbackDelaySeconds: number };
   expectedRevision: number;
 }
 export interface ProviderSettings extends Omit<ProviderSettingsInput, 'expectedRevision'> {
   revision: number;
   updatedAt: string;
+  /** Preserved verbatim on save (server clears it when absent in PUT). */
+  retryConfig?: { retryDelaysSeconds: number[]; fallbackDelaySeconds: number };
 }
 export interface ProviderSettingsResponse {
   settings: ProviderSettings | null;

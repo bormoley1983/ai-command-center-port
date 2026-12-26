@@ -40,7 +40,7 @@ start-mode). No unmerged-PR files were bundled.
 - `SignedInShell.tsx`: Provider setup nav view. `Board.tsx`: readiness
   banner (configured / not configured).
 - Tests: `tests/unit/provider-api.test.ts`,
-  `tests/unit/provider-settings.test.tsx` (fake fetch only).
+  `tests/unit/provider-settings-view.test.tsx` (fake fetch only).
 
 ## Live checks not run
 

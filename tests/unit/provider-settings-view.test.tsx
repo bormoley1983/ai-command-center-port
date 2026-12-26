@@ -8,6 +8,7 @@ import { describe, it, expect, afterEach, beforeEach, vi } from 'vitest';
 import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { ProviderSettings } from '../../src/client/ProviderSettings.js';
+import type { ProbeReport } from '../../src/client/provider-api.js';
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 let root: Root | undefined;
@@ -82,7 +83,7 @@ describe('ProviderSettings', () => {
     expect(container.textContent).toContain('Choose a model to start planning.');
   });
   it('bad alias probe shows fix guidance, then recovery shows ready', async () => {
-    let probeResult = {
+    let probeResult: ProbeReport = {
       endpoint: settings.endpoint,
       probedAt: 't',
       allRolesPermitted: false,
@@ -204,6 +205,43 @@ describe('ProviderSettings', () => {
     });
     expect(container.textContent).not.toContain('Ready for analysis');
   });
+  it('save preserves other models, overrides and retryConfig', async () => {
+    const multi = {
+      ...settings,
+      models: [
+        settings.models[0],
+        { alias: 'second', classification: 'local', operatorConfirmedLocal: true },
+      ],
+      roleOverrides: { worker: 'second' },
+      reviewerAlternatives: ['second'],
+      retryConfig: { retryDelaysSeconds: [5], fallbackDelaySeconds: 60 },
+    };
+    let savedBody: Record<string, unknown> = {};
+    handler = async (url, init): Promise<Response> => {
+      if (init?.method === 'PUT') {
+        savedBody = JSON.parse(String(init.body)) as Record<string, unknown>;
+        return json({ settings: { ...multi, revision: 5 }, duplicate: false });
+      }
+      return url.includes('availability')
+        ? json(availability)
+        : json({ settings: multi, hasApiKey: true });
+    };
+    vi.stubGlobal('fetch', handler as unknown as typeof fetch);
+    render();
+    await flush();
+    await act(async () => {
+      (
+        container.querySelector('[data-testid="provider-save-button"]') as HTMLButtonElement
+      ).click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect((savedBody.models as unknown[]).length).toBe(2);
+    expect(savedBody.roleOverrides).toEqual({ worker: 'second' });
+    expect(savedBody.reviewerAlternatives).toEqual(['second']);
+    expect(savedBody.retryConfig).toEqual({ retryDelaysSeconds: [5], fallbackDelaySeconds: 60 });
+  });
+
   it('409 on save preserves the draft', async () => {
     handler = async (url, init): Promise<Response> => {
       if (init?.method === 'PUT') {

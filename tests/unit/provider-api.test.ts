@@ -71,6 +71,9 @@ describe('provider-api', () => {
     await probeProvider();
     expect(calls[0].url).toBe('/api/v1/provider/probe');
     expect(calls[0].init?.method).toBe('POST');
+    expect((calls[0].init?.headers as Record<string, string>)['x-csrf-token']).toBe(
+      'csrf-token-value',
+    );
     expect('idempotency-key' in (calls[0].init?.headers as Record<string, string>)).toBe(false);
   });
   it('GET availability', async () => {

@@ -20,7 +20,7 @@ import { BoardApiError } from './board-api.js';
 
 export function ProviderSettings(): JSX.Element {
   const [settings, setSettings] = useState<Settings | null>(null);
-  const [hasApiKey, setHasApiKey] = useState<boolean>(false);
+  const [hasApiKey, setHasApiKey] = useState<boolean | null>(null);
   const [availability, setAvailability] = useState<ProviderAvailability | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [endpoint, setEndpoint] = useState('');
@@ -36,6 +36,9 @@ export function ProviderSettings(): JSX.Element {
   // Probe ownership: settings revision + endpoint + default model captured
   // when the probe starts; a response whose owner no longer matches is stale.
   const probeOwner = useRef<string | null>(null);
+  const probeGeneration = useRef(0);
+  const saveKey = useRef<string | null>(null);
+  const loadedSettings = useRef<Settings | null>(null);
   const liveForm = useRef({ revision: 0, endpoint: '', defaultModel: '' });
   liveForm.current = { revision: settings?.revision ?? 0, endpoint, defaultModel };
   const ownerKey = (): string =>
@@ -43,6 +46,9 @@ export function ProviderSettings(): JSX.Element {
       liveForm.current.revision,
       liveForm.current.endpoint,
       liveForm.current.defaultModel,
+      alias,
+      classification,
+      confirmedLocal,
     ]);
 
   useEffect(() => {
@@ -53,6 +59,7 @@ export function ProviderSettings(): JSX.Element {
         if (cancelled) {
           return;
         }
+        loadedSettings.current = s.settings;
         setSettings(s.settings);
         setHasApiKey(s.hasApiKey);
         setAvailability(a);
@@ -77,25 +84,31 @@ export function ProviderSettings(): JSX.Element {
     };
   }, []);
 
-  const markDirty = (): void => setDirty(true);
+  const markDirty = (): void => {
+    setDirty(true);
+    saveKey.current = null;
+  };
 
   const handleProbe = async (): Promise<void> => {
+    const generation = ++probeGeneration.current;
     probeOwner.current = ownerKey();
     setProbing(true);
     try {
       const report = await probeProvider();
       // Discard stale responses: edits (or a newer save) superseded this probe.
-      if (probeOwner.current !== ownerKey()) {
+      if (generation !== probeGeneration.current || probeOwner.current !== ownerKey()) {
         return;
       }
       setProbe(report);
     } catch (error) {
-      if (probeOwner.current === ownerKey()) {
+      if (generation === probeGeneration.current && probeOwner.current === ownerKey()) {
         setProbe(null);
         setSaveMessage(error instanceof Error ? `Test failed: ${error.message}` : 'Test failed');
       }
     } finally {
-      setProbing(false);
+      if (generation === probeGeneration.current) {
+        setProbing(false);
+      }
     }
   };
 
@@ -107,16 +120,33 @@ export function ProviderSettings(): JSX.Element {
     setSaving(true);
     setSaveMessage(null);
     try {
-      const saved = await saveProviderSettings(crypto.randomUUID(), {
+      // Preserve the loaded document: only endpoint/default-model and the
+      // edited model change; other models, role overrides, reviewer
+      // alternatives and retryConfig carry forward (PUT replaces wholesale).
+      const base = loadedSettings.current;
+      const edited = {
+        alias: alias.trim(),
+        classification,
+        operatorConfirmedLocal: confirmedLocal,
+      };
+      const models =
+        base && base.models.length > 0
+          ? base.models.map((m, i) => (i === 0 ? edited : m))
+          : [edited];
+      saveKey.current ??= crypto.randomUUID();
+      const saved = await saveProviderSettings(saveKey.current, {
         endpoint: endpoint.trim(),
         defaultModel: defaultModel.trim(),
-        models: [{ alias: alias.trim(), classification, operatorConfirmedLocal: confirmedLocal }],
-        roleOverrides: {},
-        reviewerAlternatives: [],
+        models,
+        roleOverrides: base?.roleOverrides ?? {},
+        reviewerAlternatives: base?.reviewerAlternatives ?? [],
+        ...(base?.retryConfig ? { retryConfig: base.retryConfig } : {}),
         expectedRevision: settings?.revision ?? 0,
       });
+      loadedSettings.current = saved.settings;
       setSettings(saved.settings);
       setDirty(false);
+      saveKey.current = null;
       setProbe(null);
       setSaveMessage('Settings saved. Test the connection to check readiness.');
     } catch (error) {
@@ -156,7 +186,7 @@ export function ProviderSettings(): JSX.Element {
       {availability && availability.litellm.available && (
         <p>LiteLLM endpoint: {availability.litellm.destination ?? endpoint}</p>
       )}
-      {!hasApiKey && (
+      {hasApiKey === false && (
         <p role="status" data-testid="provider-missing-key">
           Set the provider key on this host, then test again. Set <code>ACC_LITELLM_API_KEY</code>{' '}
           in the host environment — the key is never entered here.
