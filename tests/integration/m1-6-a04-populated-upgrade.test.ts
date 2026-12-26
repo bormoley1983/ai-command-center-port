@@ -1,0 +1,113 @@
+/**
+ * M1-A04 / M1-6 remediation: upgrade a *populated* M0 fixture (schema
+ * v6, runs — the last version whose event writes predate the F6
+ * team-execution migrations) through runMigrations(allMigrations),
+ * then use the board multi-area during an active attempt, restart,
+ * and verify history, decision identity, lifecycle and cursor
+ * continuity.
+ */
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { mkdirSync } from 'node:fs';
+import { join } from 'node:path';
+import { openDatabase, type AppDatabase } from '../../src/server/db/database.js';
+import { runMigrations } from '../../src/server/db/migrations.js';
+import { allMigrations } from '../../src/server/db/migrations-baseline.js';
+import { createSandbox, type Sandbox } from '../fixtures/harness.js';
+import { createCard, getCard, updateCard } from '../../src/server/board/cards.js';
+import { listAttempts, startAttempt } from '../../src/server/board/attempts.js';
+import { readEvents } from '../../src/server/board/events.js';
+import { registerProject, type ProjectRecord } from '../../src/server/workspace/registration.js';
+
+let sandbox: Sandbox;
+let app: AppDatabase;
+let dbPath: string;
+let project: ProjectRecord;
+
+const FIXED = new Date('2026-06-01T12:00:00.000Z');
+const deps = { actor: 'tester', now: (): Date => FIXED };
+
+beforeEach(() => {
+  sandbox = createSandbox('m1-6-a04-');
+  dbPath = join(sandbox.root, 'test.sqlite');
+  app = openDatabase({ path: dbPath });
+  // Populate as an M0 database: only migrations up to v6 (runs).
+  runMigrations(
+    app,
+    allMigrations.filter((m) => m.version <= 6),
+  );
+  const projDir = join(sandbox.root, 'proj');
+  mkdirSync(projDir, { recursive: true });
+  const privateDir = join(sandbox.root, 'private-data');
+  mkdirSync(privateDir, { recursive: true });
+  project = registerProject(
+    app,
+    { path: projDir, alias: 'Upgrade Fixture' },
+    { privateDataDir: privateDir, now: (): Date => FIXED, actor: 'tester' },
+  );
+});
+
+afterEach(() => {
+  app.close();
+  sandbox.cleanup();
+});
+
+describe('M1-A04 populated M0 upgrade', () => {
+  it('upgrades populated fixture, adds areas, moves a card during a running attempt, survives restart', () => {
+    const first = createCard(app, { projectId: project.id, title: 'First card' }, deps);
+    const second = createCard(
+      app,
+      { projectId: project.id, title: 'Backend card', area: 'backend' },
+      deps,
+    );
+    const attempt = startAttempt(app, first.id, deps);
+    const eventsBefore = readEvents(app, { afterSeq: 0 });
+    const lastSeqBefore = eventsBefore.events.at(-1)!.seq;
+
+    // Upgrade: apply the full registry over the populated v4 database.
+    runMigrations(app, allMigrations);
+    const applied = app
+      .statement<{ c: number }>('SELECT COUNT(*) AS c FROM schema_migrations')
+      .get()!.c;
+    expect(applied).toBe(allMigrations.length);
+
+    // Multi-area use during the still-active attempt.
+    const third = createCard(
+      app,
+      { projectId: project.id, title: 'Frontend card', area: 'frontend' },
+      deps,
+    );
+    expect(third.area).toBe('frontend');
+    const moved = updateCard(
+      app,
+      first.id,
+      { status: 'in_progress', expectedRevision: first.revision },
+      deps,
+    );
+    expect(moved.status).toBe('in_progress');
+    expect(moved.revision).toBe(first.revision + 1);
+
+    // Restart: close and reopen the same file.
+    app.close();
+    app = openDatabase({ path: dbPath });
+    runMigrations(app, allMigrations);
+
+    const reloaded = getCard(app, first.id);
+    expect(reloaded).toBeDefined();
+    expect(reloaded!.status).toBe('in_progress');
+    expect(reloaded!.revision).toBe(first.revision + 1);
+    expect(getCard(app, second.id)!.area).toBe('backend');
+
+    const attempts = listAttempts(app, first.id);
+    expect(attempts.map((a) => a.id)).toContain(attempt.id);
+    expect(attempts.find((a) => a.id === attempt.id)!.status).toBe('running');
+
+    // History + cursor continuity: no event lost, seq strictly increasing.
+    const after = readEvents(app, { afterSeq: lastSeqBefore });
+    expect(after.events.length).toBeGreaterThan(0);
+    expect(after.events[0]!.seq).toBeGreaterThan(lastSeqBefore);
+    const all = readEvents(app, { afterSeq: 0 });
+    const seqs = all.events.map((e) => e.seq);
+    expect(seqs).toEqual([...seqs].sort((a, b) => a - b));
+    expect(new Set(seqs).size).toBe(seqs.length);
+  });
+});

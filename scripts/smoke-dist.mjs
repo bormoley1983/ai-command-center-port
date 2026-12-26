@@ -20,15 +20,22 @@
  * Exits non-zero on the first failure. Requires `npm run build` first.
  */
 import { spawn } from 'node:child_process';
-import { existsSync, mkdtempSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 // Each spawned server gets its own database so a forcibly terminated
 // child's ownership lease (heartbeat-based, 60s staleness) can never
 // block the next child.
+const ownedSmokeDirs = [];
 function freshSmokeDb() {
-  return join(mkdtempSync(join(tmpdir(), 'smoke-dist-')), 'smoke.sqlite');
+  const dir = mkdtempSync(join(tmpdir(), 'smoke-dist-'));
+  ownedSmokeDirs.push(dir);
+  return join(dir, 'smoke.sqlite');
+}
+function cleanupSmokeDirs() {
+  for (const dir of ownedSmokeDirs) rmSync(dir, { recursive: true, force: true });
+  ownedSmokeDirs.length = 0;
 }
 import { request } from 'node:http';
 import { connect, createServer as createNetServer } from 'node:net';
@@ -41,6 +48,7 @@ const LOOPBACK_HOST_HEADER = `${HOST}:${PORT}`;
 let serverStderr = '';
 
 function fail(message) {
+  cleanupSmokeDirs();
   console.error(`smoke:dist FAILED: ${message}`);
   if (serverStderr) {
     console.error(`--- server stderr ---\n${serverStderr}`);
@@ -339,5 +347,6 @@ for (const mode of ['development', 'test', 'production']) {
   }
 }
 
+cleanupSmokeDirs();
 console.log('smoke:dist OK');
 process.exit(0);
