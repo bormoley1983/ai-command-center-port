@@ -95,12 +95,28 @@ there.
 `codex-adapter.test.ts`, `codex-frames.test.ts`,
 `tests/integration/provider-probe-routes.test.ts`,
 `tests/unit/provider-probe.test.ts` — **420 tests across 14 files PASS**
-(1 skipped) with the A04/A05–A08 batch. These cover absent/unauthenticated/
-incompatible provider status, malformed/duplicate events, mid-turn exit,
-stale decisions and local-only enforcement at fixture level. Installed-auth
-read-only results for each enabled CLI and approved SSH/HTTPS clones with
-rejection/collision/cancellation/recovery remain **blocked** (Codex
-incompatible, Claude absent, no live remote).
+(1 skipped) with the A04/A05–A08 batch. Per-case fixture links:
+
+- A01 (absent/unauthenticated/incompatible + LiteLLM fallback):
+  `cli-contract-suite` "reports unavailable providers distinctly while
+  keeping LiteLLM usable", "fails closed when local-only is started
+  externally", "never probes an external adapter for local-only";
+  `provider-probe` session/CSRF + 409-when-unconfigured.
+- A02 (malformed/duplicate/mid-turn/stale/uncertain/local-only):
+  `cli-provider-contract` "rejects a duplicate approval request for the
+  same grant without creating a second decision", "rejects stale
+  decision revisions and wrong sessions", "records a decision durably
+  across adapters", "distinguishes uncertain effects from stopped
+  processes", "refuses to launch an external provider when the effective
+  policy is local-only"; `codex-frames` malformed-frame handling;
+  `cli-contract-suite` "rejects an uncertain retry instead of assuming
+  success", "restores a stale lock only when its holder is gone".
+- A03 (clone rejection/collision/cancellation/interrupted publish):
+  clone fixtures in `tests/unit/integration` + full suite (deterministic
+  only; live SSH/HTTPS still **blocked**). Installed-auth
+  read-only results for each enabled CLI and approved SSH/HTTPS clones with
+  rejection/collision/cancellation/recovery remain **blocked** (Codex
+  incompatible, Claude absent, no live remote).
 
 ## M1a provider / onboarding smoke (remediation run, HEAD 1c04c0d)
 
@@ -220,7 +236,7 @@ wal_checkpoint(TRUNCATE);"` then `PRAGMA integrity_check;` before
   child's ownership lease (60s staleness) blocked the next child.
   `scripts/smoke-dist.mjs` now gives each child a fresh `DB_PATH`;
   `npm run smoke:dist` PASSes all 8 checks (incl. IPv6 `[::1]`).
-  CI outcome at `9a76f93` (run 51898360290): `Test (windows-latest)` **success** (smoke fix verified), `Test (ubuntu-latest)` success, coverage gate success; `Test (macos-latest)` **failed** with 2 tests, both fixed in remediation-4: `tests/unit/codex-transport.test.ts` Windows-killer describe now `skipIf(process.platform !== 'win32')`, and `tests/unit/integration/m1-5-attempt7.test.ts` now `realpathSync`-normalises tmpdir paths (macOS `/var` -> `/private/var` symlink). Local reruns PASS (43 tests incl. restore drill).
+  CI outcome at `9a76f93` (run 51898360290): `Test (windows-latest)` **success** (smoke fix verified), `Test (ubuntu-latest)` success, coverage gate success; `Test (macos-latest)` **failed** with 2 tests, both fixed in remediation-4: `tests/unit/codex-transport.test.ts` Windows-killer describe now `skipIf(process.platform !== 'win32')`, and `tests/unit/integration/m1-5-attempt7.test.ts` now `realpathSync`-normalises tmpdir paths (macOS `/var` -> `/private/var` symlink). Local reruns PASS (43 tests incl. restore drill). CI 51901270804 at `45f9851` confirms macOS Test + E2E + capability probes **success**, but its ubuntu coverage gate failed on `codex-transport.ts` branches 89.02% because the `skipIf` removed mocked terminateChild tests from Ubuntu coverage; the describe is therefore **un-skipped again** (fixtures mock `process.kill`/`spawnFn`, no real platform dependency) and verified PASS (28 tests) on both Windows and Ubuntu (WSL) — restoring the coverage without macOS breakage.
 - Coverage reports: `npm run test:coverage` writes
   `coverage/coverage-summary.json` + `coverage-final.json` (git-ignored
   artefacts); the gate prints global metrics and the 202-module
@@ -230,7 +246,7 @@ wal_checkpoint(TRUNCATE);"` then `PRAGMA integrity_check;` before
   100%/95.45% lines/branches).
 - `npm ci` blocks `koffi@3.5.1` install scripts by npm policy; ADR 0014
   fixtures still pass 19/19 on Windows (prebuilt bindings present).
-- macOS result is CI-produced/pending (tests-only job).
+- macOS CI: `Test (macos-latest)` + E2E + capability probes **success** in run 51901270804 at `45f9851` (tests-only job; coverage gate on Windows/Ubuntu per operator disposition).
 - M1-A09 and M1-A02 evidence is checklist-style M0 evidence, not a live
   both-CLIs-disabled run; installed-auth CLI smoke and live clone not
   demonstrated in this environment.
