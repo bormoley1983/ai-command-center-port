@@ -1,5 +1,9 @@
 # Development status
 
+See the [M0?M3 checkpoint and next work](roadmap-checkpoint.md) for the review of develop and PR #33. F0?F6 and the M1-0 contracts have merged. M0 acceptance and M1 release verification remain open.
+
+## Historical F5 and early F6 checkpoint
+
 Status reviewed 2026-12-18 against `origin/develop` at `418eb45` (F5 merge
 `725c6f1`, PR #19, plus the docs-only archival delta #24). F5 is complete — its task records, the full-scope remediation record
 and the developer-role session handoff are archived in the `done/` folder
