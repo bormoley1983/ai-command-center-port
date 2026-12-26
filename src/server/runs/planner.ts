@@ -61,6 +61,7 @@ import {
   staleRunVersionError,
 } from './errors.js';
 import { listProposals, transitionProposal } from '../proposals/store.js';
+import { recordApprovedRelease } from '../launch/release.js';
 import { proposalConflictError } from '../proposals/errors.js';
 import { evaluateAcceptancePolicy, type AcceptancePolicyOutcome } from './acceptance-policy.js';
 
@@ -404,19 +405,27 @@ export function applyDecision(
             `plan revision ${String(input.targetPlanRevision)} is not the revision awaiting approval (latest is ${String(latest?.revision ?? 'none')}); approval must target the revision currently awaiting approval`,
           );
         }
-        // Freeze the approved revision, then move on.
+        // Freeze the approved revision. Launch-owned runs record a
+        // durable release (held for Manual, pending for YOLO) and wait
+        // for Proceed / a mode-revision-checked claim; legacy runs
+        // keep the historic approve -> executing transition.
         freezePlanRevision(app, input.runId, input.targetPlanRevision, deps);
-        transition = { from: runBefore.state, to: 'executing' };
-        run = transitionRun(
-          app,
-          input.runId,
-          {
-            to: 'executing',
-            expectedStateVersion: input.expectedRunVersion,
-            reason: `plan revision ${String(input.targetPlanRevision)} approved`,
-          },
-          deps,
-        );
+        if (recordApprovedRelease(app, input.runId, input.targetPlanRevision, decision.id, deps)) {
+          run = runBefore;
+          transition = null;
+        } else {
+          transition = { from: runBefore.state, to: 'executing' };
+          run = transitionRun(
+            app,
+            input.runId,
+            {
+              to: 'executing',
+              expectedStateVersion: input.expectedRunVersion,
+              reason: `plan revision ${String(input.targetPlanRevision)} approved`,
+            },
+            deps,
+          );
+        }
       } else if (input.decision === 'reject') {
         transition = { from: runBefore.state, to: 'planning' };
         run = transitionRun(

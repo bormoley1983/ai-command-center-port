@@ -25,6 +25,7 @@ import { createRun, getRun, listRunsForCard } from '../runs/store.js';
 import { isTerminalRunState } from '../runs/lifecycle.js';
 import { loadProviderSettings } from '../provider/settings.js';
 import { buildLaunchSettingsSummary, type LaunchSettingsSummary } from './settings-summary.js';
+import { supersedePendingReleases } from './release.js';
 import {
   foregroundRunConflictError,
   invalidLaunchError,
@@ -82,6 +83,7 @@ export function setLaunchMode(
     app
       .statement('UPDATE projects SET launch_mode = ?, launch_mode_revision = ? WHERE id = ?')
       .run(input.mode, next, projectId);
+    supersedePendingReleases(app, projectId, deps);
     appendEvent(
       app,
       {

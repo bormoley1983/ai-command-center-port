@@ -1,0 +1,211 @@
+import { describe, expect, it } from 'vitest';
+import { openDatabase, type AppDatabase } from '../../src/server/db/database.js';
+import { runMigrations } from '../../src/server/db/migrations.js';
+import { allMigrations } from '../../src/server/db/migrations-baseline.js';
+import { applyDecision } from '../../src/server/runs/planner.js';
+import { getRun } from '../../src/server/runs/store.js';
+import {
+  claimRelease,
+  getNextAction,
+  getLatestRelease,
+  proceedRelease,
+} from '../../src/server/launch/release.js';
+import { setLaunchMode } from '../../src/server/launch/store.js';
+
+function seed(mode: 'manual' | 'yolo'): { app: AppDatabase; runId: number } {
+  const app = openDatabase({ path: ':memory:' });
+  runMigrations(app, allMigrations);
+  const now = '2026-12-26T00:00:00.000Z';
+  app
+    .statement(
+      'INSERT INTO projects (alias, root_path, git_detected, registered_at, revision, launch_mode, launch_mode_revision) VALUES (?,?,?,?,1,?,1)',
+    )
+    .run('P', '/tmp/p', 1, now, mode);
+  app
+    .statement(
+      "INSERT INTO cards (project_id, title, status, revision, created_at, updated_at) VALUES (1,'T','todo',1,?,?)",
+    )
+    .run(now, now);
+  app
+    .statement(
+      "INSERT INTO runs (card_id, project_id, goal, state, state_version, created_at, updated_at) VALUES (1,1,'g','awaiting_plan_approval',3,?,?)",
+    )
+    .run(now, now);
+  app
+    .statement(
+      "INSERT INTO plan_revisions (run_id, revision, schema_version, goal, steps_json, role_assignments_json, read_scope_json, commands_json, created_at) VALUES (1,1,1,'g','[]','{}','{}','[]',?)",
+    )
+    .run(now);
+  app
+    .statement(
+      "INSERT INTO task_launches (receipt_id, idempotency_key, project_id, card_id, run_id, goal, mode, mode_revision, settings_summary_json, frozen_request_json, placement_only, created_at) VALUES ('r1','k',1,1,1,'g',?,1,'{}','{}',0,?)",
+    )
+    .run(mode, now);
+  app
+    .statement(
+      "INSERT INTO planning_intents (task_launch_id, run_id, mode, mode_revision, state, created_at) VALUES (1,1,?,1,'dispatched',?)",
+    )
+    .run(mode, now);
+  return { app, runId: 1 };
+}
+
+describe('P03 approved-work release (MODE-02/03)', () => {
+  it('Manual: approval holds, worker does not progress until Proceed', () => {
+    const { app, runId } = seed('manual');
+    const out = applyDecision(
+      app,
+      { runId, kind: 'plan', decision: 'approve', expectedRunVersion: 3, targetPlanRevision: 1 },
+      { actor: 'owner' },
+    );
+    expect(out.transition).toBeNull();
+    expect(getRun(app, runId)?.state).toBe('awaiting_plan_approval');
+    const next = getNextAction(app, runId);
+    expect(next.kind).toBe('release-approved-step');
+    if (next.kind !== 'release-approved-step') {
+      throw new Error('expected release action');
+    }
+    expect(() => proceedRelease(app, next.releaseId, 99, { actor: 'owner' })).toThrow();
+    const released = proceedRelease(app, next.releaseId, 3, { actor: 'owner' });
+    expect(released.run.state).toBe('executing');
+    expect(released.duplicate).toBe(false);
+    const again = proceedRelease(app, next.releaseId, 4, { actor: 'owner' });
+    expect(again.duplicate).toBe(true);
+    app.close();
+  });
+
+  it('YOLO: pending release claims only while mode revision matches', () => {
+    const { app, runId } = seed('yolo');
+    applyDecision(
+      app,
+      { runId, kind: 'plan', decision: 'approve', expectedRunVersion: 3, targetPlanRevision: 1 },
+      { actor: 'owner' },
+    );
+    expect(getRun(app, runId)?.state).toBe('awaiting_plan_approval');
+    const next = getNextAction(app, runId);
+    expect(next.kind).toBe('release-approved-step');
+    if (next.kind !== 'release-approved-step') {
+      throw new Error('expected release action');
+    }
+    expect(next.release.state).toBe('pending');
+    app
+      .statement("UPDATE projects SET launch_mode='manual', launch_mode_revision=2 WHERE id=1")
+      .run();
+    expect(claimRelease(app, next.releaseId, { actor: 'scheduler' })).toBeNull();
+    app.close();
+  });
+});
+
+describe('P03 release claim and next-action variants', () => {
+  it('YOLO claim releases when mode revision still matches', () => {
+    const { app, runId } = seed('yolo');
+    applyDecision(
+      app,
+      { runId, kind: 'plan', decision: 'approve', expectedRunVersion: 3, targetPlanRevision: 1 },
+      { actor: 'owner' },
+    );
+    const next = getNextAction(app, runId);
+    if (next.kind !== 'release-approved-step') {
+      throw new Error('expected release');
+    }
+    const out = claimRelease(app, next.releaseId, { actor: 'scheduler' });
+    expect(out?.run.state).toBe('executing');
+    expect(getLatestRelease(app, runId)?.state).toBe('released');
+    app.close();
+  });
+
+  it('mode switch supersedes pending YOLO releases', () => {
+    const { app, runId } = seed('yolo');
+    applyDecision(
+      app,
+      { runId, kind: 'plan', decision: 'approve', expectedRunVersion: 3, targetPlanRevision: 1 },
+      { actor: 'owner' },
+    );
+    setLaunchMode(app, 1, { mode: 'manual', expectedRevision: 1 }, { actor: 'owner' });
+    expect(getLatestRelease(app, runId)?.state).toBe('superseded');
+    app.close();
+  });
+
+  it('next-action maps blocker and result states', () => {
+    const { app, runId } = seed('manual');
+    app.statement("UPDATE runs SET state='awaiting_answer' WHERE id=1").run();
+    expect(getNextAction(app, runId).kind).toBe('open-decision');
+    app.statement("UPDATE runs SET state='paused' WHERE id=1").run();
+    expect(getNextAction(app, runId).kind).toBe('inspect-resume');
+    app.statement("UPDATE runs SET state='awaiting_acceptance' WHERE id=1").run();
+    expect(getNextAction(app, runId).kind).toBe('inspect-result');
+    app.statement("UPDATE runs SET state='executing' WHERE id=1").run();
+    expect(getNextAction(app, runId).kind).toBe('inspect-activity');
+    app.close();
+  });
+});
+
+describe('P03 release error paths', () => {
+  it('unknown release and legacy runs behave safely', () => {
+    const { app, runId } = seed('manual');
+    expect(() => proceedRelease(app, 999, 3, { actor: 'o' })).toThrow();
+    expect(claimRelease(app, 999, { actor: 'o' })).toBeNull();
+    expect(() => getNextAction(app, 999)).toThrow();
+    app.statement('DELETE FROM planning_intents').run();
+    app.statement('DELETE FROM task_launches').run();
+    const out = applyDecision(
+      app,
+      { runId, kind: 'plan', decision: 'approve', expectedRunVersion: 3, targetPlanRevision: 1 },
+      { actor: 'o' },
+    );
+    expect(out.transition).toEqual({ from: 'awaiting_plan_approval', to: 'executing' });
+    app.close();
+  });
+  it('proceed after release is idempotent', () => {
+    const { app, runId } = seed('manual');
+    applyDecision(
+      app,
+      { runId, kind: 'plan', decision: 'approve', expectedRunVersion: 3, targetPlanRevision: 1 },
+      { actor: 'o' },
+    );
+    const next = getNextAction(app, runId);
+    if (next.kind !== 'release-approved-step') {
+      throw new Error('expected release');
+    }
+    proceedRelease(app, next.releaseId, 3, { actor: 'o' });
+    expect(proceedRelease(app, next.releaseId, 4, { actor: 'o' }).duplicate).toBe(true);
+    app.close();
+  });
+});
+
+describe('P03 release plan revalidation', () => {
+  it('proceed refuses when the plan revision is no longer frozen', () => {
+    const { app, runId } = seed('manual');
+    applyDecision(
+      app,
+      { runId, kind: 'plan', decision: 'approve', expectedRunVersion: 3, targetPlanRevision: 1 },
+      { actor: 'o' },
+    );
+    const next = getNextAction(app, runId);
+    if (next.kind !== 'release-approved-step') {
+      throw new Error('expected release');
+    }
+    app.statement('UPDATE plan_revisions SET frozen = 0 WHERE run_id = 1').run();
+    expect(() => proceedRelease(app, next.releaseId, 3, { actor: 'o' })).toThrow(/not frozen/);
+    app.close();
+  });
+});
+
+describe('P03 release injected clock', () => {
+  it('uses injected now for release timestamps', () => {
+    const { app, runId } = seed('manual');
+    const now = () => new Date('2026-12-27T00:00:00.000Z');
+    applyDecision(
+      app,
+      { runId, kind: 'plan', decision: 'approve', expectedRunVersion: 3, targetPlanRevision: 1 },
+      { actor: 'o', now },
+    );
+    const next = getNextAction(app, runId);
+    if (next.kind !== 'release-approved-step') {
+      throw new Error('expected release');
+    }
+    expect(next.release.createdAt).toBe('2026-12-27T00:00:00.000Z');
+    const out = proceedRelease(app, next.releaseId, 3, { actor: 'o', now });
+    expect(out.run.state).toBe('executing');
+    app.close();
+  });
+});
