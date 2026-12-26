@@ -33,8 +33,9 @@ export function ProviderSettings(): JSX.Element {
   const [saving, setSaving] = useState(false);
   const [saveMessage, setSaveMessage] = useState<string | null>(null);
   const [dirty, setDirty] = useState(false);
-  // Probe ownership: settings revision + endpoint + default model captured
-  // when the probe starts; a response whose owner no longer matches is stale.
+  // Probe ownership: revision + endpoint + default model + edited model
+  // (alias, classification, confirmed-local) captured when the probe starts;
+  // a response whose owner no longer matches is stale.
   const probeOwner = useRef<string | null>(null);
   const probeGeneration = useRef(0);
   const saveKey = useRef<string | null>(null);
