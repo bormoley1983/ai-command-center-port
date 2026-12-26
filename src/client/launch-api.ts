@@ -133,6 +133,7 @@ export async function createTaskLaunch(
     inQueue: boolean;
     startPlanning: boolean;
     expectedModeRevision: number;
+    requestedRoute?: 'any' | 'local-only';
   },
 ): Promise<TaskLaunchReceipt> {
   const payload = (await requestJson(`/api/v1/projects/${projectId}/task-launches`, {

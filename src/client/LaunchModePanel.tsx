@@ -1,9 +1,12 @@
 /**
  * Start-mode panel (P02): Manual/YOLO switch (placement only — never
- * launches), Create-and-plan, and the run-settings summary shown before
- * launch. Local-only routing is shown prominently, never hidden.
+ * launches), Create-and-plan, Start on an existing card, and the
+ * run-settings summary shown before launch. Local-only routing is shown
+ * prominently, never hidden. Idempotency keys are retained per payload
+ * (sessionStorage) so a retry after a lost response replays the same
+ * receipt instead of creating a duplicate.
  */
-import { useEffect, useState, type JSX } from 'react';
+import { useEffect, useRef, useState, type JSX } from 'react';
 import type { LaunchMode, LaunchSettingsSummary, TaskLaunchReceipt } from './launch-api.js';
 import {
   createTaskLaunch,
@@ -19,7 +22,30 @@ function nextKey(prefix: string): string {
   return `${prefix}-${Date.now()}-${launchKeySeq}`;
 }
 
-export function LaunchModePanel({ projectId }: { projectId: number }): JSX.Element {
+export interface LaunchCardOption {
+  id: number;
+  title: string;
+  revision: number;
+}
+
+interface LaunchPayload {
+  title?: string;
+  cardId?: number;
+  expectedCardRevision?: number;
+  goal: string;
+  inQueue: boolean;
+  startPlanning: boolean;
+  expectedModeRevision: number;
+  requestedRoute?: 'any' | 'local-only';
+}
+
+export function LaunchModePanel({
+  projectId,
+  cards = [],
+}: {
+  projectId: number;
+  cards?: LaunchCardOption[];
+}): JSX.Element {
   const [mode, setMode] = useState<LaunchMode | null>(null);
   const [revision, setRevision] = useState<number | null>(null);
   const [summary, setSummary] = useState<LaunchSettingsSummary | null>(null);
@@ -27,6 +53,7 @@ export function LaunchModePanel({ projectId }: { projectId: number }): JSX.Eleme
   const [receipt, setReceipt] = useState<TaskLaunchReceipt | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const keyCache = useRef(new Map<string, string>());
 
   useEffect(() => {
     void (async (): Promise<void> => {
@@ -48,6 +75,12 @@ export function LaunchModePanel({ projectId }: { projectId: number }): JSX.Eleme
     if (revision === null || mode === next) {
       return;
     }
+    if (
+      next === 'yolo' &&
+      !window.confirm('Enable YOLO? New launches will queue and plan automatically.')
+    ) {
+      return;
+    }
     setBusy(true);
     setError(null);
     try {
@@ -64,21 +97,31 @@ export function LaunchModePanel({ projectId }: { projectId: number }): JSX.Eleme
     }
   }
 
-  async function createAndPlan(startPlanning: boolean): Promise<void> {
-    if (revision === null || goal.trim() === '') {
-      setError('Enter a goal before launching.');
+  function keyFor(payload: LaunchPayload): string {
+    const scope = `${projectId}:${JSON.stringify(payload)}`;
+    const cached = keyCache.current.get(scope);
+    if (cached !== undefined) {
+      return cached;
+    }
+    const stored = window.sessionStorage.getItem(`launch-key:${scope}`);
+    if (stored !== null) {
+      keyCache.current.set(scope, stored);
+      return stored;
+    }
+    const key = nextKey('task-launch');
+    keyCache.current.set(scope, key);
+    window.sessionStorage.setItem(`launch-key:${scope}`, key);
+    return key;
+  }
+
+  async function launch(payload: LaunchPayload): Promise<void> {
+    if (revision === null) {
       return;
     }
     setBusy(true);
     setError(null);
     try {
-      const result = await createTaskLaunch(nextKey('task-launch'), projectId, {
-        title: goal.trim().slice(0, 80),
-        goal: goal.trim(),
-        inQueue: true,
-        startPlanning,
-        expectedModeRevision: revision,
-      });
+      const result = await createTaskLaunch(keyFor(payload), projectId, payload);
       setReceipt(result);
       setRevision(result.modeRevision);
     } catch (err) {
@@ -86,6 +129,38 @@ export function LaunchModePanel({ projectId }: { projectId: number }): JSX.Eleme
     } finally {
       setBusy(false);
     }
+  }
+
+  async function createAndPlan(startPlanning: boolean): Promise<void> {
+    if (revision === null || goal.trim() === '') {
+      if (revision !== null) {
+        setError('Enter a goal before launching.');
+      }
+      return;
+    }
+    await launch({
+      title: goal.trim().slice(0, 80),
+      goal: goal.trim(),
+      inQueue: true,
+      startPlanning,
+      expectedModeRevision: revision,
+      requestedRoute: summary?.localOnly ? 'local-only' : 'any',
+    });
+  }
+
+  async function startExistingCard(card: LaunchCardOption): Promise<void> {
+    if (revision === null) {
+      return;
+    }
+    await launch({
+      cardId: card.id,
+      expectedCardRevision: card.revision,
+      goal: goal.trim() || card.title,
+      inQueue: true,
+      startPlanning: true,
+      expectedModeRevision: revision,
+      requestedRoute: summary?.localOnly ? 'local-only' : 'any',
+    });
   }
 
   return (
@@ -136,7 +211,7 @@ export function LaunchModePanel({ projectId }: { projectId: number }): JSX.Eleme
         onClick={() => void createAndPlan(true)}
         data-testid="create-and-plan"
       >
-        Create and plan
+        {mode === 'yolo' ? 'Queue for planning (YOLO)' : 'Create and plan'}
       </button>
       <button
         type="button"
@@ -146,6 +221,23 @@ export function LaunchModePanel({ projectId }: { projectId: number }): JSX.Eleme
       >
         Save placement only
       </button>
+      {cards.length > 0 && (
+        <ul data-testid="launch-card-list">
+          {cards.map((card) => (
+            <li key={card.id}>
+              <span>{card.title}</span>{' '}
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void startExistingCard(card)}
+                data-testid={`start-card-${card.id}`}
+              >
+                Start
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
       {error !== null && (
         <p data-testid="launch-error" role="alert">
           {error}

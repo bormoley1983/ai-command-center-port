@@ -674,7 +674,18 @@ export function Board(): JSX.Element {
                   </p>
                 </section>
 
-                <LaunchModePanel projectId={detail.project.id} />
+                <LaunchModePanel
+                  projectId={detail.project.id}
+                  cards={
+                    cards.length > 0 && detail.project.id === selectedProjectId
+                      ? cards.map((card) => ({
+                          id: card.id,
+                          title: card.title,
+                          revision: card.revision,
+                        }))
+                      : []
+                  }
+                />
 
                 <section aria-label="Default area" data-testid="default-area">
                   <h3>Default area</h3>

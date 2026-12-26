@@ -212,6 +212,7 @@ describe('LaunchModePanel error surfaces', () => {
       }
       return jsonResponse({ ok: false, error: { code: 'launch-error', message: 'boom' } }, 500);
     }) as unknown as typeof fetch);
+    vi.stubGlobal('confirm', () => true);
     container = document.createElement('div');
     document.body.appendChild(container);
     root = createRoot(container);
@@ -244,6 +245,7 @@ describe('LaunchModePanel', () => {
     );
   });
   it('shows Manual default, switches mode, and reports placement-only receipts', async () => {
+    vi.stubGlobal('confirm', () => true);
     container = document.createElement('div');
     document.body.appendChild(container);
     root = createRoot(container);
@@ -272,5 +274,161 @@ describe('LaunchModePanel', () => {
     expect(container.querySelector('[data-testid="launch-receipt"]')?.textContent).toContain(
       'Placement saved',
     );
+  });
+
+  it('Starts an existing card with its revision and reuses the idempotency key on retry', async () => {
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    await act(async () => {
+      root!.render(
+        createElement(LaunchModePanel, {
+          projectId: 7,
+          cards: [{ id: 42, title: 'Persisted card', revision: 3 }],
+        }),
+      );
+    });
+    const start = container.querySelector('[data-testid="start-card-42"]') as HTMLButtonElement;
+    await act(async () => {
+      start.click();
+    });
+    await act(async () => {
+      start.click();
+    });
+    const launchCalls = calls.filter((c) => c.url.endsWith('/task-launches'));
+    expect(launchCalls).toHaveLength(2);
+    const firstBody = JSON.parse(String(launchCalls[0]!.init?.body));
+    const secondBody = JSON.parse(String(launchCalls[1]!.init?.body));
+    expect(firstBody).toMatchObject({ cardId: 42, expectedCardRevision: 3, startPlanning: true });
+    expect(secondBody).toEqual(firstBody);
+    expect(launchCalls[0]!.init?.headers).toEqual(launchCalls[1]!.init?.headers);
+  });
+
+  it('reuses a sessionStorage-stored idempotency key for the same payload', async () => {
+    window.sessionStorage.clear();
+    const scope =
+      '7:{"title":"Stored","goal":"Stored","inQueue":true,"startPlanning":true,"expectedModeRevision":1,"requestedRoute":"any"}';
+    window.sessionStorage.setItem(`launch-key:${scope}`, 'task-launch-stored');
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    await act(async () => {
+      root!.render(createElement(LaunchModePanel, { projectId: 7 }));
+    });
+    const goal = container.querySelector('[data-testid="launch-goal"]') as HTMLInputElement;
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+      setter.call(goal, 'Stored');
+      goal.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    const plan = container.querySelector('[data-testid="create-and-plan"]') as HTMLButtonElement;
+    await act(async () => {
+      plan.click();
+    });
+    const launchCalls = calls.filter((c) => c.url.endsWith('/task-launches'));
+    expect(launchCalls).toHaveLength(1);
+    expect(JSON.stringify(launchCalls[0]!.init?.headers)).toContain('task-launch-stored');
+  });
+
+  it('Start on an existing card prefers the typed goal over the card title', async () => {
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    await act(async () => {
+      root!.render(
+        createElement(LaunchModePanel, {
+          projectId: 7,
+          cards: [{ id: 9, title: 'Card title', revision: 2 }],
+        }),
+      );
+    });
+    const goal = container.querySelector('[data-testid="launch-goal"]') as HTMLInputElement;
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+      setter.call(goal, 'Typed goal');
+      goal.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    const start = container.querySelector('[data-testid="start-card-9"]') as HTMLButtonElement;
+    await act(async () => {
+      start.click();
+    });
+    const launchCalls = calls.filter((c) => c.url.endsWith('/task-launches'));
+    expect(launchCalls).toHaveLength(1);
+    expect(JSON.parse(String(launchCalls[0]!.init?.body)).goal).toBe('Typed goal');
+  });
+
+  it('guards launches and mode switches while the initial load is pending', async () => {
+    const original = globalThis.fetch;
+    vi.stubGlobal('fetch', () => new Promise<Response>(() => undefined));
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    await act(async () => {
+      root!.render(createElement(LaunchModePanel, { projectId: 7 }));
+    });
+    const goal = container.querySelector('[data-testid="launch-goal"]') as HTMLInputElement;
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+      setter.call(goal, 'Early');
+      goal.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    const plan = container.querySelector('[data-testid="create-and-plan"]') as HTMLButtonElement;
+    await act(async () => {
+      plan.click();
+    });
+    expect(calls.filter((c) => c.init?.method === 'POST').length).toBe(0);
+    vi.stubGlobal('fetch', original);
+  });
+
+  it('labels the primary action as YOLO queue when YOLO is already enabled', async () => {
+    const original = globalThis.fetch;
+    vi.stubGlobal('fetch', async (input: unknown, init?: RequestInit): Promise<Response> => {
+      calls.push({ url: String(input), init });
+      if (String(input).endsWith('/launch-mode')) {
+        return jsonResponse({ ok: true, data: { projectId: 7, mode: 'yolo', revision: 5 } });
+      }
+      if (String(input).endsWith('/launch-settings-summary')) {
+        return jsonResponse({
+          ok: true,
+          data: {
+            rows: [],
+            workerModel: null,
+            reviewerModel: null,
+            localOnly: false,
+            localOnlyProminent: true,
+            providerConfigured: false,
+            gitDetected: true,
+            limits: { maxReviewCycles: 1, retryWindowSeconds: 60 },
+          },
+        });
+      }
+      return jsonResponse({ ok: false }, 404);
+    });
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    await act(async () => {
+      root!.render(createElement(LaunchModePanel, { projectId: 7 }));
+    });
+    expect(container.querySelector('[data-testid="create-and-plan"]')?.textContent).toContain(
+      'Queue for planning (YOLO)',
+    );
+    vi.stubGlobal('fetch', original);
+  });
+
+  it('cancelling the YOLO confirmation leaves the mode unchanged', async () => {
+    vi.stubGlobal('confirm', () => false);
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    await act(async () => {
+      root!.render(createElement(LaunchModePanel, { projectId: 7 }));
+    });
+    const callsBefore = calls.length;
+    const yolo = container.querySelector('[data-testid="launch-mode-yolo"]') as HTMLInputElement;
+    await act(async () => {
+      yolo.click();
+    });
+    expect(calls.length).toBe(callsBefore);
   });
 });

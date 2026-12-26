@@ -18,6 +18,7 @@ import type { LaunchMode } from '../launch/store.js';
 import { loadProviderSettings } from '../provider/settings.js';
 import { getProject } from '../workspace/registration.js';
 import { buildLaunchSettingsSummary } from '../launch/settings-summary.js';
+import { dispatchNextPlanningIntent } from '../launch/dispatcher.js';
 
 export async function launchRoutes(
   server: FastifyInstance,
@@ -80,7 +81,9 @@ export async function launchRoutes(
       assertCsrf(req);
       const body = (req.body ?? {}) as Record<string, unknown>;
       const key =
-        typeof req.headers['idempotency-key'] === 'string' ? req.headers['idempotency-key'] : undefined;
+        typeof req.headers['idempotency-key'] === 'string'
+          ? req.headers['idempotency-key']
+          : undefined;
       if (!key) {
         return reply.status(400).send({
           ok: false,
@@ -110,6 +113,7 @@ export async function launchRoutes(
             key,
             resourceType: 'launch.mode-switch',
             intent: {
+              actor,
               projectId: Number(req.params.projectId),
               mode: body.mode,
               expectedRevision: body.expectedRevision,
@@ -172,7 +176,9 @@ export async function launchRoutes(
       assertCsrf(req);
       const body = (req.body ?? {}) as Record<string, unknown>;
       const key =
-        typeof req.headers['idempotency-key'] === 'string' ? req.headers['idempotency-key'] : undefined;
+        typeof req.headers['idempotency-key'] === 'string'
+          ? req.headers['idempotency-key']
+          : undefined;
       if (!key) {
         return reply.status(400).send({
           ok: false,
@@ -189,7 +195,10 @@ export async function launchRoutes(
           {
             key,
             resourceType: 'task.launch',
-            intent: body,
+            // Bind the key to actor + project + normalized intent so the
+            // same key at a different project URL is a 409, never a
+            // replay of another project's receipt.
+            intent: { actor, projectId: Number(req.params.projectId), body },
             apply: () =>
               createTaskLaunch(
                 app,
@@ -214,9 +223,22 @@ export async function launchRoutes(
           },
           { now: opts.now },
         );
-        return reply
-          .code(outcome.duplicate ? 200 : 201)
-          .send({ ok: true, data: outcome.result, duplicate: outcome.duplicate });
+        // Explicit Start only: dispatch the just-committed intent through
+        // the existing planning gates. No automatic scheduling.
+        let dispatch: unknown;
+        if (
+          !outcome.duplicate &&
+          !outcome.result.placementOnly &&
+          outcome.result.planningIntentId !== null
+        ) {
+          dispatch = await dispatchNextPlanningIntent(app, { actor, now: opts.now });
+        }
+        return reply.code(outcome.duplicate ? 200 : 201).send({
+          ok: true,
+          data: outcome.result,
+          duplicate: outcome.duplicate,
+          ...(dispatch !== undefined ? { dispatch } : {}),
+        });
       } catch (err) {
         return launchErrorReply(err, reply as never);
       }

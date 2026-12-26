@@ -155,6 +155,33 @@ for (const width of [1440, 768, 390, 320]) {
         '/api/v1/retention/cleanup-intents': { intents: [] },
         '/api/v1/metrics/projection': showMetricsRecords ? populatedMetrics : metrics,
         '/api/v1/metrics/flow-issues': { issues: [] },
+        // P02 Start-mode panel fetches mode + settings summary on mount.
+        '/api/v1/projects/1/launch-mode': {
+          data: { projectId: 1, mode: 'manual', revision: 1 },
+        },
+        '/api/v1/projects/1/launch-settings-summary': {
+          data: {
+            rows: [
+              {
+                field: 'worker',
+                inherited: 'default model',
+                requested: 'default',
+                effective: 'no provider configured',
+                reason: 'provider settings not configured',
+              },
+            ],
+            workerModel: null,
+            reviewerModel: null,
+            coordinatorModel: null,
+            localOnly: false,
+            localOnlyProminent: true,
+            providerConfigured: false,
+            gitDetected: true,
+            settingsRevision: null,
+            assignment: { coordinator: null, worker: null, reviewer: null },
+            limits: { maxReviewCycles: 1, retryWindowSeconds: 60 },
+          },
+        },
         // P01 Board readiness banner fetches availability on mount.
         '/api/v1/provider/availability': {
           providers: {},

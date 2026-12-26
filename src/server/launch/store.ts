@@ -153,7 +153,10 @@ export function createTaskLaunch(
       if (card?.projectId !== projectId) {
         throw launchCardNotFoundError(input.cardId);
       }
-      if (input.expectedCardRevision === undefined || card.revision !== input.expectedCardRevision) {
+      if (
+        input.expectedCardRevision === undefined ||
+        card.revision !== input.expectedCardRevision
+      ) {
         throw staleCardRevisionError(input.expectedCardRevision ?? -1, card.revision);
       }
       cardId = card.id;
@@ -166,8 +169,11 @@ export function createTaskLaunch(
             "SELECT id FROM planning_intents WHERE run_id = ? AND state = 'pending'",
           )
           .get(active.id);
-        const reusable =
-          active.state === 'draft' && pendingIntent === undefined && !input.startPlanning;
+        // An idle draft saved by placement (or by a Start that found the
+        // provider unconfigured) is Start-able: reuse it and mint the
+        // planning intent now. Only a pending intent or a non-draft
+        // active run conflicts.
+        const reusable = active.state === 'draft' && pendingIntent === undefined;
         if (!reusable) {
           throw foregroundRunConflictError(cardId, active.id, active.state);
         }
@@ -241,9 +247,21 @@ export function createTaskLaunch(
       settingsRevision: settings?.revision ?? null,
       workerModel: summary.workerModel,
       reviewerModel: summary.reviewerModel,
+      coordinatorModel: summary.coordinatorModel,
+      assignment: summary.assignment,
+      localOnly: summary.localOnly,
     };
 
     const placementOnly = !input.startPlanning || settings === null;
+    if (
+      input.startPlanning &&
+      settings !== null &&
+      (summary.workerModel === null || summary.reviewerModel === null)
+    ) {
+      throw invalidLaunchError(
+        `provider assignment incomplete: worker=${summary.workerModel ?? 'unresolved'}, reviewer=${summary.reviewerModel ?? 'unresolved'}. Configure role assignments before planning.`,
+      );
+    }
     const receiptId = randomUUID();
     const launchResult = app
       .statement(
@@ -355,6 +373,65 @@ interface PlanningIntentRow {
   dispatched_at: string | null;
 }
 
+export function getFrozenRequest(
+  app: AppDatabase,
+  taskLaunchId: number,
+): Record<string, unknown> | null {
+  const row = app
+    .statement<{ frozen_request_json: string }>(
+      'SELECT frozen_request_json FROM task_launches WHERE id = ?',
+    )
+    .get(taskLaunchId);
+  return row === undefined
+    ? null
+    : (JSON.parse(row.frozen_request_json) as Record<string, unknown>);
+}
+
+export function holdPlanningIntent(
+  app: AppDatabase,
+  planningIntentId: number,
+  deps: LaunchDeps,
+  reason: string,
+): void {
+  withWriteTransaction(app, () => {
+    app
+      .statement("UPDATE planning_intents SET state = 'held' WHERE id = ? AND state = 'claimed'")
+      .run(planningIntentId);
+    appendEvent(
+      app,
+      { type: 'planning.held', actor: deps.actor, payload: { planningIntentId, reason } },
+      { now: deps.now },
+    );
+  });
+}
+
+export function releasePlanningIntent(
+  app: AppDatabase,
+  planningIntentId: number,
+  deps: LaunchDeps,
+  opts: { withEvent?: boolean } = {},
+): void {
+  withWriteTransaction(app, () => {
+    const row = app
+      .statement<{ run_id: number }>(
+        "UPDATE planning_intents SET state = 'pending' WHERE id = ? AND state = 'claimed' RETURNING run_id",
+      )
+      .get(planningIntentId);
+    if (row !== undefined && opts.withEvent !== false) {
+      appendEvent(
+        app,
+        {
+          type: 'planning.released',
+          actor: deps.actor,
+          runId: row.run_id,
+          payload: { planningIntentId, runId: row.run_id },
+        },
+        { now: deps.now },
+      );
+    }
+  });
+}
+
 export function listPlanningIntents(app: AppDatabase, runId?: number): PlanningIntentRecord[] {
   const rows: PlanningIntentRow[] =
     runId === undefined
@@ -418,16 +495,22 @@ export function claimNextPlanningIntent(
         "UPDATE planning_intents SET state = 'claimed', claimed_at = ? WHERE id = ? AND state = 'pending'",
       )
       .run(now, row.id);
-    appendEvent(
-      app,
-      {
-        type: 'planning.claimed',
-        actor: deps.actor,
-        runId: row.run_id,
-        payload: { planningIntentId: row.id, runId: row.run_id },
-      },
-      { now: deps.now },
-    );
+    // Orphaned intents (run deleted out-of-band) cannot append an event
+    // (events FK-reference runs); the dispatcher releases them silently.
+    const runExists =
+      app.statement('SELECT 1 AS one FROM runs WHERE id = ?').get(row.run_id) !== undefined;
+    if (runExists) {
+      appendEvent(
+        app,
+        {
+          type: 'planning.claimed',
+          actor: deps.actor,
+          runId: row.run_id,
+          payload: { planningIntentId: row.id, runId: row.run_id },
+        },
+        { now: deps.now },
+      );
+    }
     return {
       id: row.id,
       taskLaunchId: row.task_launch_id,

@@ -24,6 +24,8 @@ export interface LaunchSettingsSummary {
   localOnlyProminent: boolean;
   providerConfigured: boolean;
   gitDetected: boolean;
+  settingsRevision: number | null;
+  assignment: { coordinator: string | null; worker: string | null; reviewer: string | null };
   limits: { maxReviewCycles: number; retryWindowSeconds: number };
 }
 
@@ -37,9 +39,24 @@ export function buildLaunchSettingsSummary(input: {
   const roleModel = (role: 'coordinator' | 'worker' | 'reviewer'): string | null =>
     settings === null ? null : safeResolve(settings, role);
 
-  const localOnly =
-    requestedRoute === 'local-only' ||
-    (settings?.models.some((m) => m.operatorConfirmedLocal) ?? false);
+  const assignment = {
+    coordinator: roleModel('coordinator'),
+    worker: roleModel('worker'),
+    reviewer: roleModel('reviewer'),
+  };
+  // Local-only is a property of the ACTUAL destinations: every resolved
+  // role model must be operator-confirmed local. One unrelated local
+  // alias in the catalogue does not make a remote coordinator local.
+  const allResolvedLocal =
+    settings !== null &&
+    (Object.keys(assignment) as Array<keyof typeof assignment>).every((role) => {
+      const alias = assignment[role];
+      return (
+        alias !== null && settings.models.some((m) => m.alias === alias && m.operatorConfirmedLocal)
+      );
+    });
+  const localOnly = requestedRoute === 'local-only' || allResolvedLocal;
+  const retryWindowSeconds = settings?.retryConfig?.fallbackDelaySeconds ?? 60;
   const rows: LaunchSettingRow[] = [
     {
       field: 'provider',
@@ -127,9 +144,13 @@ export function buildLaunchSettingsSummary(input: {
     },
     {
       field: 'retry',
-      inherited: settings?.retryConfig ? 'operator retry window' : 'ADR 0008 defaults',
+      inherited: settings?.retryConfig
+        ? `${settings.retryConfig.fallbackDelaySeconds}s fallback window`
+        : 'ADR 0008 defaults',
       requested: 'default',
-      effective: settings?.retryConfig ? 'operator retry window' : 'ADR 0008 defaults',
+      effective: settings?.retryConfig
+        ? `${settings.retryConfig.fallbackDelaySeconds}s fallback window`
+        : 'ADR 0008 defaults',
       reason: 'retry timing inherited from provider settings',
     },
     {
@@ -142,14 +163,16 @@ export function buildLaunchSettingsSummary(input: {
   ];
   return {
     rows,
-    workerModel: roleModel('worker'),
-    reviewerModel: roleModel('reviewer'),
-    coordinatorModel: roleModel('coordinator'),
+    workerModel: assignment.worker,
+    reviewerModel: assignment.reviewer,
+    coordinatorModel: assignment.coordinator,
     localOnly,
     localOnlyProminent: true,
     providerConfigured: settings !== null,
     gitDetected,
-    limits: { maxReviewCycles: 1, retryWindowSeconds: 60 },
+    settingsRevision: settings?.revision ?? null,
+    assignment,
+    limits: { maxReviewCycles: 1, retryWindowSeconds },
   };
 }
 

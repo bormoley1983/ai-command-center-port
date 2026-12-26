@@ -12,6 +12,7 @@ import { listRunsForCard } from '../../src/server/runs/store.js';
 import {
   claimNextPlanningIntent,
   createTaskLaunch,
+  getFrozenRequest,
   getLaunchMode,
   listPlanningIntents,
   setLaunchMode,
@@ -138,7 +139,8 @@ describe('MODE-03/04 placement only (Manual, no provider setup)', () => {
 });
 
 describe('MODE-05/06 foreground rule and revisions', () => {
-  it('second launch against an active foreground run conflicts', () => {
+  it('second launch against an active foreground run with a pending intent conflicts', () => {
+    configureProvider();
     const card = createCard(app, { projectId, title: 'Busy', details: '' }, deps);
     createTaskLaunch(
       app,
@@ -292,10 +294,87 @@ describe('configured provider + dispatcher', () => {
       .run(receipt.runId, '2026-12-26T10:00:00.000Z');
     const result = await dispatchNextPlanningIntent(app, deps);
     expect(result?.dispatched).toBe(false);
-    expect(listPlanningIntents(app)[0]?.state).toBe('claimed');
-    markPlanningIntentDispatched(app, listPlanningIntents(app)[0]!.id, deps);
-    expect(listPlanningIntents(app)[0]?.state).toBe('dispatched');
-    await expect(dispatchNextPlanningIntent(app, deps)).resolves.toBeNull();
+    // No provider settings: the claimed intent is released back to
+    // pending (recoverable) rather than left claimed indefinitely.
+    expect(listPlanningIntents(app)[0]?.state).toBe('pending');
+    expect(() =>
+      markPlanningIntentDispatched(app, listPlanningIntents(app)[0]!.id, deps),
+    ).not.toThrow();
+    await expect(dispatchNextPlanningIntent(app, deps)).resolves.toMatchObject({
+      runId: receipt.runId,
+      dispatched: false,
+    });
+  });
+
+  it('frozen request carries assignment/localOnly; settings change holds dispatch', async () => {
+    configureProvider();
+    const receipt = createTaskLaunch(
+      app,
+      projectId,
+      { title: 'Frozen', goal: 'go', inQueue: false, startPlanning: true, expectedModeRevision: 1 },
+      deps,
+    );
+    expect(receipt.frozenRequest.localOnly).toBe(true);
+    expect(receipt.frozenRequest.assignment).toEqual({
+      coordinator: 'local-main',
+      worker: 'local-main',
+      reviewer: 'local-main',
+    });
+    const launchRow = app
+      .statement<{ id: number }>('SELECT id FROM task_launches WHERE receipt_id = ?')
+      .get(receipt.receiptId);
+    expect(getFrozenRequest(app, launchRow!.id)?.localOnly).toBe(true);
+    // Bump settings revision: dispatch must hold, not plan on stale assignments.
+    saveProviderSettings(
+      app,
+      {
+        endpoint: 'https://litellm.example.com:4000',
+        defaultModel: 'local-main',
+        models: [{ alias: 'local-main', classification: 'local', operatorConfirmedLocal: true }],
+        roleOverrides: {},
+        reviewerAlternatives: [],
+      },
+      1,
+      deps,
+    );
+    const result = await dispatchNextPlanningIntent(app, deps);
+    expect(result).toMatchObject({ dispatched: false, held: true });
+    expect(listPlanningIntents(app)[0]?.state).toBe('held');
+  });
+
+  it('startPlanning rejects unresolved worker/reviewer assignment', () => {
+    saveProviderSettings(
+      app,
+      {
+        endpoint: 'https://litellm.example.com:4000',
+        defaultModel: 'local-main',
+        models: [{ alias: 'local-main', classification: 'local', operatorConfirmedLocal: true }],
+        roleOverrides: {},
+        reviewerAlternatives: [],
+      },
+      0,
+      deps,
+    );
+    // Simulate a settings row whose worker override dangles (external
+    // tampering): the launch guard must reject Start, not freeze a
+    // phantom assignment.
+    app
+      .statement('UPDATE provider_settings SET role_overrides_json = ? WHERE id = 1')
+      .run(JSON.stringify({ worker: 'missing-alias' }));
+    expect(() =>
+      createTaskLaunch(
+        app,
+        projectId,
+        {
+          title: 'Unresolved',
+          goal: 'go',
+          inQueue: false,
+          startPlanning: true,
+          expectedModeRevision: 1,
+        },
+        deps,
+      ),
+    ).toThrow(/assignment incomplete/);
   });
 });
 
@@ -362,6 +441,47 @@ describe('error factories + store guard rails', () => {
     const result = await dispatchNextPlanningIntent(app, deps as never);
     expect(result?.dispatched).toBe(true);
     expect(listPlanningIntents(app)[0]?.state).toBe('dispatched');
+  });
+
+  it('releases the intent when planRun fails so a retry is recoverable', async () => {
+    configureProvider();
+    const receipt = createTaskLaunch(
+      app,
+      projectId,
+      { title: 'Fail', goal: 'Go', inQueue: false, startPlanning: true, expectedModeRevision: 1 },
+      deps,
+    );
+    const { planRun } = await import('../../src/server/runs/planner.js');
+    vi.mocked(planRun).mockRejectedValueOnce(new Error('planner boom'));
+    const result = await dispatchNextPlanningIntent(app, deps as never);
+    expect(result).toMatchObject({ planningIntentId: receipt.planningIntentId, dispatched: false });
+    expect(listPlanningIntents(app)[0]?.state).toBe('pending');
+  });
+
+  it('releases the intent when the run no longer exists', async () => {
+    configureProvider();
+    const receipt = createTaskLaunch(
+      app,
+      projectId,
+      { title: 'Gone', goal: 'Go', inQueue: false, startPlanning: true, expectedModeRevision: 1 },
+      deps,
+    );
+    app.statement('PRAGMA foreign_keys = OFF');
+    app.statement('DELETE FROM planning_intents WHERE run_id = ?').run(receipt.runId);
+    app.statement('DELETE FROM runs WHERE id = ?').run(receipt.runId);
+    // Re-create a pending intent pointing at the missing run.
+    const launchRow = app
+      .statement<{ id: number }>('SELECT id FROM task_launches WHERE receipt_id = ?')
+      .get(receipt.receiptId);
+    app
+      .statement(
+        "INSERT INTO planning_intents (task_launch_id, run_id, mode, mode_revision, state, created_at) VALUES (?, ?, 'manual', 1, 'pending', ?)",
+      )
+      .run(launchRow!.id, receipt.runId, '2026-12-26T10:00:00.000Z');
+    app.statement('PRAGMA foreign_keys = ON');
+    const result = await dispatchNextPlanningIntent(app, deps as never);
+    expect(result).toMatchObject({ dispatched: false });
+    expect(listPlanningIntents(app)[0]?.state).toBe('pending');
   });
 });
 
@@ -444,16 +564,22 @@ describe('store branch coverage', () => {
       settings: {
         endpoint: 'https://litellm.example.com:4000/',
         defaultModel: 'local-main',
-        models: [{ alias: 'local-main', classification: 'local', operatorConfirmedLocal: true }],
-        roleOverrides: {},
+        models: [
+          { alias: 'local-main', classification: 'local', operatorConfirmedLocal: true },
+          { alias: 'remote-main', classification: 'remote', operatorConfirmedLocal: false },
+        ],
+        roleOverrides: { worker: 'remote-main' },
         reviewerAlternatives: [],
-        retryConfig: { windowSeconds: 60, maxAttempts: 3 },
+        retryConfig: { windowSeconds: 60, maxAttempts: 3, fallbackDelaySeconds: 60 },
         revision: 1,
       } as never,
       gitDetected: false,
     });
     expect(summary.rows.find((r) => r.field === 'Git')?.effective).toBe('no Git');
-    expect(summary.rows.find((r) => r.field === 'retry')?.effective).toBe('operator retry window');
+    expect(summary.rows.find((r) => r.field === 'retry')?.effective).toBe('60s fallback window');
+    expect(summary.limits.retryWindowSeconds).toBe(60);
+    // A local catalogue alias does not make remote-resolved roles local.
+    expect(summary.localOnly).toBe(false);
   });
 });
 
@@ -482,12 +608,13 @@ describe('store foreground-run reuse and conflicts', () => {
     expect(listRunsForCard(app, first.cardId)).toHaveLength(1);
   });
 
-  it('conflicts when an active draft exists and planning is requested', () => {
+  it('Start on a saved placement draft reuses the draft and mints one planning intent', () => {
+    configureProvider();
     const first = createTaskLaunch(
       app,
       projectId,
       {
-        title: 'Conflict',
+        title: 'Saved',
         goal: 'a',
         inQueue: false,
         startPlanning: false,
@@ -495,21 +622,24 @@ describe('store foreground-run reuse and conflicts', () => {
       },
       deps,
     );
-    expect(() =>
-      createTaskLaunch(
-        app,
-        projectId,
-        {
-          cardId: first.cardId,
-          expectedCardRevision: getCard(app, first.cardId)!.revision,
-          goal: 'a',
-          inQueue: false,
-          startPlanning: true,
-          expectedModeRevision: 1,
-        },
-        deps,
-      ),
-    ).toThrow(/already has a foreground run/);
+    const started = createTaskLaunch(
+      app,
+      projectId,
+      {
+        cardId: first.cardId,
+        expectedCardRevision: getCard(app, first.cardId)!.revision,
+        goal: 'a',
+        inQueue: false,
+        startPlanning: true,
+        expectedModeRevision: 1,
+      },
+      deps,
+    );
+    expect(started.runId).toBe(first.runId);
+    expect(started.cardId).toBe(first.cardId);
+    expect(started.planningIntentId).not.toBeNull();
+    expect(listRunsForCard(app, first.cardId)).toHaveLength(1);
+    expect(listPlanningIntents(app, first.runId)).toHaveLength(1);
   });
 
   it('lists intents filtered by run and claims without an explicit now', async () => {

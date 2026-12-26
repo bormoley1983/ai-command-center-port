@@ -51,12 +51,51 @@ authenticated API, browser navigation). Full gate per
 `docs/post-m1-design/delivery.md` before handoff; CI failures attributed to
 baseline need comparable develop evidence.
 
+## Review remediation (f9571d6e-5028-430b-8d76-fc897a8b64cd, REVIEW_FAILED on 8b01518d)
+
+All 8 findings addressed on the same branch:
+
+1. Local-only now requires every resolved role model (coordinator/worker/
+   reviewer) to be operator-confirmed local, or an explicit local-only
+   requested route; the frozen request carries localOnly + assignment +
+   settings revision, and the dispatcher revalidates the settings
+   revision (hold on change) and plans with the frozen localOnly.
+2. A saved placement draft is Start-able: reuse requires only draft +
+   no pending intent; Start mints exactly one planning intent.
+3. Panel gains existing-card Start (card id + expected revision), a
+   persisted-card list, YOLO enable confirmation, and a YOLO queue
+   label; Board passes the selected project's cards.
+4. Idempotency intent binds actor + projectId + body on the server;
+   the client retains one key per payload in sessionStorage so a
+   lost-response retry replays the same receipt.
+5. The task-launch route explicitly dispatches the committed intent
+   (no automatic scheduling); planRun failure or a missing run
+   releases the intent back to pending instead of stranding it claimed.
+6. Start rejects unresolved worker/reviewer assignment; the summary
+   reports the real retry window from settings and the resolved
+   assignment + settings revision.
+7. `tests/ui/baseline.browser.ts` fixtures added for launch-mode and
+   launch-settings-summary (wrapped `{ data: ... }` shapes).
+8. Dependencies restored with `npm ci`; full gate re-run without
+   coverage exclusions (below).
+
 ## Attempt-2 verification (local, 2026-12-26)
 
 - Lint: `npm run lint` PASS. Build: `npm run build` PASS. Distribution
   smoke: `npm run smoke:dist` PASS (all checks).
-- Full test suite with coverage, excluding three baseline-environment
-  files (`tests/integration/f6-adr0014-identity-probe.test.ts`,
+- Remediation re-run after `npm ci` (no exclusions):
+  `npm run test:coverage` — 208 files passed, 3 skipped, 3747 passed,
+  36 skipped; global 97.13% lines / 93.38% branches;
+  `node scripts/check-coverage.mjs`: all 212 production modules meet
+  90% lines/branches. `npm run typecheck` PASS, `npm run lint` PASS,
+  `npm run build` PASS, `npm run smoke:dist` PASS. UI baseline
+  (4 widths, strict axe): `UI_COMPARE_SCREENSHOTS=1 UI_STRICT_AXE=1
+npx playwright test --config playwright.ui.config.ts
+--update-snapshots=all` then `--update-snapshots=none`: 4 passed
+  both runs.
+- Superseded first attempt-2 run (incomplete node_modules): full test
+  suite with coverage, excluding three baseline-environment files
+  (`tests/integration/f6-adr0014-identity-probe.test.ts`,
   `tests/integration/f6-adr0014-platform-backends.test.ts` — `koffi`
   unavailable; `tests/integration/f6-4-startup-reconciliation.test.ts` —
   `tsx` binary absent from this worktree's node_modules): 205 files
@@ -65,7 +104,7 @@ baseline need comparable develop evidence.
   settings-summary, dispatcher, routes, client panel, launch-api) passes
   the 90% lines/branches per-module gate.
 - Remaining gate exception (baseline, not P02): `src/server/workspace/
-  reconciliation.ts` is only covered by the excluded f6-4 tests; its
+reconciliation.ts` is only covered by the excluded f6-4 tests; its
   low numbers here are an artifact of the local node_modules layout.
   `npm run typecheck` reports pre-existing errors only in the
   unmodified `tests/ui/baseline.browser.ts` (identical to develop HEAD).

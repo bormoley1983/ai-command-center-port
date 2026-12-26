@@ -193,6 +193,68 @@ describe('launch routes', () => {
     await server.close();
   });
 
+  it('explicit Start dispatches through the planning gates via the route', async () => {
+    const { saveProviderSettings } = await import('../../src/server/provider/settings.js');
+    await saveProviderSettings(
+      app,
+      {
+        endpoint: 'https://litellm.example.com:4000',
+        defaultModel: 'local-main',
+        models: [{ alias: 'local-main', classification: 'local', operatorConfirmedLocal: true }],
+        roleOverrides: {},
+        reviewerAlternatives: [],
+      },
+      0,
+      { now: () => new Date('2026-12-26T10:00:00.000Z') },
+    );
+    const server = await buildServer();
+    const jar = await signIn(server);
+    const res = await server.inject({
+      method: 'POST',
+      url: `/api/v1/projects/${projectId}/task-launches`,
+      headers: mutHeaders(jar, 'k-dispatch-1'),
+      payload: {
+        title: 'Dispatch',
+        goal: 'Do it',
+        inQueue: true,
+        startPlanning: true,
+        expectedModeRevision: 1,
+      },
+    });
+    expect(res.statusCode).toBe(201);
+    expect(res.json().data.planningIntentId).not.toBeNull();
+    expect(res.json().dispatch).toBeDefined();
+    await server.close();
+  });
+
+  it('same idempotency key at a different project URL is a 409, not a replay', async () => {
+    const server = await buildServer();
+    const jar = await signIn(server);
+    const payload = {
+      title: 'T',
+      goal: 'Do it',
+      inQueue: false,
+      startPlanning: false,
+      expectedModeRevision: 1,
+    };
+    const first = await server.inject({
+      method: 'POST',
+      url: `/api/v1/projects/${projectId}/task-launches`,
+      headers: mutHeaders(jar, 'k-shared'),
+      payload,
+    });
+    expect(first.statusCode).toBe(201);
+    const other = await server.inject({
+      method: 'POST',
+      url: '/api/v1/projects/2/task-launches',
+      headers: mutHeaders(jar, 'k-shared'),
+      payload,
+    });
+    expect(other.statusCode).toBe(409);
+    expect(app.statement<{ c: number }>('SELECT COUNT(*) AS c FROM cards').get()?.c).toBe(1);
+    await server.close();
+  });
+
   it('validation: unknown project 404, bad mode 400, missing key 400, bad revision 400', async () => {
     const server = await buildServer();
     const jar = await signIn(server);
