@@ -29,9 +29,12 @@ describe('Board provider readiness', () => {
   it('shows not-configured banner when LiteLLM is unavailable', async () => {
     vi.stubGlobal('fetch', (async (input: unknown): Promise<Response> => {
       const url = String(input);
-      if (url.includes('availability'))
-        {return json({ providers: {}, litellm: { available: false } });}
-      if (url.includes('/events')) {return json({ events: [], nextCursor: 0 });}
+      if (url.includes('availability')) {
+        return json({ providers: {}, litellm: { available: false } });
+      }
+      if (url.includes('/events')) {
+        return json({ events: [], nextCursor: 0 });
+      }
       return json({ projects: [] });
     }) as unknown as typeof fetch);
     root = createRoot(container);
