@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   chmodSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   renameSync,
@@ -19,6 +20,7 @@ import {
   hasCompleteCheckSet,
   isOperationEnabled,
   platformBackend,
+  sameModeBits,
   REQUIRED_CHECK_IDS,
   REQUIRED_CHECK_OPERATIONS,
   type PlatformProof,
@@ -57,6 +59,10 @@ const proof = (over: Partial<PlatformProof> = {}): PlatformProof => ({
     divergentClassification: 'uncertain',
     deleteTombstone: 'confirmed-postimage',
     deleteTombstoneEvidence: 'tombstone confirmed-postimage',
+    noOpClassification: 'confirmed-preimage',
+    omittedPathClassification: 'uncertain',
+    tombstoneRecreation: 'uncertain',
+    tombstoneRecreationBlocked: true,
   },
   ...over,
 });
@@ -67,32 +73,95 @@ const allEvidence = {
   identityBoundAtMutation: true,
 };
 
+const bindingFor = (p: ReturnType<typeof proof>) => ({
+  platform: p.platform,
+  workspaceIdentity: p.workspaceIdentity,
+});
+
+const injectedAvailableProbe = () => ({
+  platform: process.platform as 'win32' | 'linux' | 'darwin',
+  available: true,
+  reason: 'injected available probe (host probe bypassed)',
+});
+
 describe('P05 enablement gate', () => {
   it('disabled by default and when any gate is missing', () => {
-    expect(evaluateEnablement(proof())).toBe(false);
-    expect(evaluateEnablement(proof(), allEvidence)).toBe(true);
-    expect(
-      evaluateEnablement(
-        proof({ probe: { platform: 'win32', available: false, reason: 'no' } }),
-        allEvidence,
-      ),
-    ).toBe(false);
-    expect(isOperationEnabled(proof(), 'delete')).toBe(false);
-  });
-  it('rejects empty, truncated, wrong-operation, duplicate and missing-check records', () => {
-    expect(evaluateEnablement(proof({ checks: [] }), allEvidence)).toBe(false);
-    expect(evaluateEnablement(proof({ checks: completeChecks().slice(0, -1) }), allEvidence)).toBe(
+    const p = proof();
+    // Omitted binding: no target to compare means no enablement.
+    expect((evaluateEnablement as unknown as (...a: unknown[]) => boolean)(p, allEvidence)).toBe(
       false,
     );
+    expect(evaluateEnablement(p, allEvidence, bindingFor(p))).toBe(true);
+    const unavailable = proof({ probe: { platform: 'win32', available: false, reason: 'no' } });
+    expect(evaluateEnablement(unavailable, allEvidence, bindingFor(unavailable))).toBe(false);
+    // A fully satisfied proof enables every operation through the same gate.
+    expect(isOperationEnabled(p, 'delete', allEvidence, bindingFor(p))).toBe(true);
+    expect(
+      isOperationEnabled(
+        p,
+        'delete',
+        { ...allEvidence, identityBoundAtMutation: false },
+        bindingFor(p),
+      ),
+    ).toBe(false);
+    // Unsupported expected platform, conflicting probe platform,
+    // inconsistent restart classifications and stale workspace identity.
+    expect(evaluateEnablement(p, allEvidence, { ...bindingFor(p), platform: 'darwin' })).toBe(
+      false,
+    );
+    expect(
+      evaluateEnablement(
+        proof({ probe: { ...p.probe, platform: 'linux' } }),
+        allEvidence,
+        bindingFor(p),
+      ),
+    ).toBe(false);
+    expect(
+      evaluateEnablement(
+        proof({ restart: { ...p.restart, divergentClassification: 'confirmed-postimage' } }),
+        allEvidence,
+        bindingFor(p),
+      ),
+    ).toBe(false);
+    expect(
+      evaluateEnablement(p, allEvidence, {
+        ...bindingFor(p),
+        workspaceIdentity: { ...p.workspaceIdentity, ino: 999 },
+      }),
+    ).toBe(false);
+    expect(
+      evaluateEnablement(p, allEvidence, {
+        ...bindingFor(p),
+        workspaceIdentity: { ...p.workspaceIdentity, dev: 999 },
+      }),
+    ).toBe(false);
+  });
+  it('rejects empty, truncated, wrong-operation, duplicate and missing-check records', () => {
+    expect(
+      evaluateEnablement(proof({ checks: [] }), allEvidence, bindingFor(proof({ checks: [] }))),
+    ).toBe(false);
+    expect(
+      evaluateEnablement(
+        proof({ checks: completeChecks().slice(0, -1) }),
+        allEvidence,
+        bindingFor(proof()),
+      ),
+    ).toBe(false);
     const wrongOp = completeChecks();
     wrongOp[2] = { ...wrongOp[2], operation: 'edit' };
-    expect(evaluateEnablement(proof({ checks: wrongOp }), allEvidence)).toBe(false);
+    expect(evaluateEnablement(proof({ checks: wrongOp }), allEvidence, bindingFor(proof()))).toBe(
+      false,
+    );
     const dup = completeChecks();
     dup[dup.length - 1] = dup[0];
-    expect(evaluateEnablement(proof({ checks: dup }), allEvidence)).toBe(false);
+    expect(evaluateEnablement(proof({ checks: dup }), allEvidence, bindingFor(proof()))).toBe(
+      false,
+    );
     const failed = completeChecks();
     failed[0] = { ...failed[0], passed: false };
-    expect(evaluateEnablement(proof({ checks: failed }), allEvidence)).toBe(false);
+    expect(evaluateEnablement(proof({ checks: failed }), allEvidence, bindingFor(proof()))).toBe(
+      false,
+    );
     expect(hasCompleteCheckSet(proof())).toBe(true);
     expect(hasCompleteCheckSet(proof({ checks: [] }))).toBe(false);
   });
@@ -119,19 +188,23 @@ describe('P05 enablement gate', () => {
     ).toBe(false);
   });
   it('disabled when sameVolume is false or crossVolumeEnabled', () => {
-    expect(evaluateEnablement(proof({ sameVolume: false }), allEvidence)).toBe(false);
-    expect(evaluateEnablement(proof({ crossVolumeEnabled: true }), allEvidence)).toBe(false);
+    expect(evaluateEnablement(proof({ sameVolume: false }), allEvidence, bindingFor(proof()))).toBe(
+      false,
+    );
+    expect(
+      evaluateEnablement(proof({ crossVolumeEnabled: true }), allEvidence, bindingFor(proof())),
+    ).toBe(false);
   });
   it('records failure branches with a no-op backend (swap not rejected, delete/move no-ops)', () => {
     const ws = mkdtempSync(join(tmpdir(), 'p05-fake-'));
     try {
-      const p = collectPlatformProof(ws, fakeBackend);
+      const p = collectPlatformProof(ws, fakeBackend, { probe: injectedAvailableProbe });
       const byId = Object.fromEntries(p.checks.map((c) => [c.id, c.passed]));
       expect(byId['edit-target-swap-rejected']).toBe(false);
       expect(byId['delete']).toBe(false);
       expect(byId['move']).toBe(false);
       expect(byId['create']).toBe(true);
-      expect(evaluateEnablement(p)).toBe(false);
+      expect((evaluateEnablement as unknown as (...a: unknown[]) => boolean)(p)).toBe(false);
     } finally {
       rmSync(ws, { recursive: true, force: true });
     }
@@ -154,7 +227,10 @@ describe('P05 enablement gate', () => {
     const ws = mkdtempSync(join(tmpdir(), 'p05-copy-'));
     try {
       const byId = Object.fromEntries(
-        collectPlatformProof(ws, copyOnly).checks.map((c) => [c.id, c.passed]),
+        collectPlatformProof(ws, copyOnly, { probe: injectedAvailableProbe }).checks.map((c) => [
+          c.id,
+          c.passed,
+        ]),
       );
       expect(byId['move']).toBe(false);
       expect(byId['delete']).toBe(false);
@@ -190,12 +266,12 @@ describe('P05 enablement gate', () => {
     };
     const ws = mkdtempSync(join(tmpdir(), 'p05-fault-'));
     try {
-      const t = collectPlatformProof(ws, throwing);
+      const t = collectPlatformProof(ws, throwing, { probe: injectedAvailableProbe });
       const byId = Object.fromEntries(t.checks.map((c) => [c.id, c.passed]));
       expect(byId['create']).toBe(false);
       expect(byId['delete']).toBe(false);
       expect(byId['move']).toBe(false);
-      const w = collectPlatformProof(ws, wrong);
+      const w = collectPlatformProof(ws, wrong, { probe: injectedAvailableProbe });
       const wById = Object.fromEntries(w.checks.map((c) => [c.id, c.passed]));
       expect(wById['create']).toBe(false);
       expect(wById['edit']).toBe(false);
@@ -230,7 +306,7 @@ describe('P05 enablement gate', () => {
     };
     const ws = mkdtempSync(join(tmpdir(), 'p05-clobber-'));
     try {
-      const p = collectPlatformProof(ws, clobber);
+      const p = collectPlatformProof(ws, clobber, { probe: injectedAvailableProbe });
       const byId = Object.fromEntries(p.checks.map((c) => [c.id, c.passed]));
       expect(byId['edit-target-swap-rejected']).toBe(false);
       expect(byId['move']).toBe(false);
@@ -263,14 +339,20 @@ describe('P05 enablement gate', () => {
     const ws = mkdtempSync(join(tmpdir(), 'p05-hook-'));
     try {
       expect(
-        Object.fromEntries(collectPlatformProof(ws, noHook).checks.map((c) => [c.id, c.passed]))[
-          'before-mutation-failure-preserves-preimage'
-        ],
+        Object.fromEntries(
+          collectPlatformProof(ws, noHook, { probe: injectedAvailableProbe }).checks.map((c) => [
+            c.id,
+            c.passed,
+          ]),
+        )['before-mutation-failure-preserves-preimage'],
       ).toBe(false);
       expect(
-        Object.fromEntries(collectPlatformProof(ws, swallows).checks.map((c) => [c.id, c.passed]))[
-          'before-mutation-failure-preserves-preimage'
-        ],
+        Object.fromEntries(
+          collectPlatformProof(ws, swallows, { probe: injectedAvailableProbe }).checks.map((c) => [
+            c.id,
+            c.passed,
+          ]),
+        )['before-mutation-failure-preserves-preimage'],
       ).toBe(false);
     } finally {
       rmSync(ws, { recursive: true, force: true });
@@ -293,14 +375,17 @@ describe('P05 enablement gate', () => {
       ]);
       expect(unavailable.restart.deleteTombstone).toBe('unproven');
       expect(existsSync(sentinel)).toBe(false);
-      const mismatched = collectPlatformProof(ws, fakeBackend, { sameVolumeOverride: false });
+      const mismatched = collectPlatformProof(ws, fakeBackend, {
+        probe: injectedAvailableProbe,
+        sameVolumeOverride: false,
+      });
       expect(mismatched.sameVolume).toBe(false);
       expect(mismatched.checks.find((c) => c.id === 'same-volume-fixture-dir')?.passed).toBe(false);
       expect(mismatched.checks.map((c) => c.id)).toEqual([
         'same-volume-fixture-dir',
         'workspace-scoped-probe',
       ]);
-      expect(evaluateEnablement(mismatched, allEvidence)).toBe(false);
+      expect(evaluateEnablement(mismatched, allEvidence, bindingFor(mismatched))).toBe(false);
     } finally {
       rmSync(ws, { recursive: true, force: true });
     }
@@ -322,10 +407,198 @@ describe('P05 enablement gate', () => {
     };
     const ws = mkdtempSync(join(tmpdir(), 'p05-realfs-'));
     try {
-      const p = collectPlatformProof(ws, realFs);
+      const p = collectPlatformProof(ws, realFs, { probe: injectedAvailableProbe });
       const byId = Object.fromEntries(p.checks.map((c) => [c.id, c.passed]));
       expect(byId['move']).toBe(true);
       expect(byId['delete']).toBe(true);
+    } finally {
+      rmSync(ws, { recursive: true, force: true });
+    }
+  });
+  it('rename followed by mode drift fails the move check', () => {
+    const driftedMode = process.platform === 'win32' ? 0o400 : 0o600;
+    const modeDrift: ApplyBackend = {
+      id: 'mode-drift',
+      writeFile(input) {
+        input.hooks.beforeMutation?.({} as never);
+        writeFileSync(join(input.rootDir, input.relPath), input.content);
+        input.hooks.afterMutation?.({} as never);
+      },
+      removeFile(input) {
+        rmSync(join(input.rootDir, input.relPath), { force: true });
+      },
+      moveFile(input) {
+        renameSync(join(input.rootDir, input.fromRelPath), join(input.rootDir, input.toRelPath));
+        chmodSync(join(input.rootDir, input.toRelPath), driftedMode);
+      },
+    };
+    const ws = mkdtempSync(join(tmpdir(), 'p05-moderoot-'));
+    try {
+      const byId = Object.fromEntries(
+        collectPlatformProof(ws, modeDrift, { probe: injectedAvailableProbe }).checks.map((c) => [
+          c.id,
+          c.passed,
+        ]),
+      );
+      expect(byId['move']).toBe(false);
+    } finally {
+      rmSync(ws, { recursive: true, force: true });
+    }
+  });
+  it('substituted target is rejected by an identity check on live ino/mode', () => {
+    const identityRejecting: ApplyBackend = {
+      id: 'identity-rejecting',
+      writeFile(input) {
+        input.hooks.beforeMutation?.({} as never);
+        if (input.expectedIdentity !== null) {
+          const live = lstatSync(join(input.rootDir, input.relPath));
+          if (
+            live.dev !== input.expectedIdentity.dev ||
+            live.ino !== input.expectedIdentity.ino ||
+            (live.mode & 0o222) !== (input.expectedIdentity.modeBits & 0o222)
+          ) {
+            throw new Error('identity target changed since preflight');
+          }
+        }
+        writeFileSync(join(input.rootDir, input.relPath), input.content);
+      },
+      removeFile(input) {
+        rmSync(join(input.rootDir, input.relPath), { force: true });
+      },
+      moveFile(input) {
+        renameSync(join(input.rootDir, input.fromRelPath), join(input.rootDir, input.toRelPath));
+      },
+    };
+    const ws = mkdtempSync(join(tmpdir(), 'p05-idreject-'));
+    try {
+      const byId = Object.fromEntries(
+        collectPlatformProof(ws, identityRejecting, { probe: injectedAvailableProbe }).checks.map(
+          (c) => [c.id, c.passed],
+        ),
+      );
+      expect(byId['edit-target-swap-rejected']).toBe(true);
+    } finally {
+      rmSync(ws, { recursive: true, force: true });
+    }
+  });
+  it('an unrelated exception after a swap does not count as a guard rejection', () => {
+    const clobberUnrelated: ApplyBackend = {
+      id: 'clobber-unrelated',
+      writeFile(input) {
+        input.hooks.beforeMutation?.({} as never);
+        if (input.relPath === 's.txt') {
+          writeFileSync(join(input.rootDir, input.relPath), input.content);
+          throw new Error('unrelated disk boom');
+        }
+        writeFileSync(join(input.rootDir, input.relPath), input.content);
+      },
+      removeFile(input) {
+        rmSync(join(input.rootDir, input.relPath), { force: true });
+      },
+      moveFile(input) {
+        renameSync(join(input.rootDir, input.fromRelPath), join(input.rootDir, input.toRelPath));
+      },
+    };
+    const ws = mkdtempSync(join(tmpdir(), 'p05-clobber-unrel-'));
+    try {
+      const byId = Object.fromEntries(
+        collectPlatformProof(ws, clobberUnrelated, { probe: injectedAvailableProbe }).checks.map(
+          (c) => [c.id, c.passed],
+        ),
+      );
+      expect(byId['edit-target-swap-rejected']).toBe(false);
+    } finally {
+      rmSync(ws, { recursive: true, force: true });
+    }
+  });
+  it('sameModeBits compares writability on win32 and exact perms on POSIX', () => {
+    expect(sameModeBits(0o666, 0o644, 'win32')).toBe(true);
+    expect(sameModeBits(0o444, 0o644, 'win32')).toBe(false);
+    expect(sameModeBits(0o640, 0o640, 'linux')).toBe(true);
+    expect(sameModeBits(0o640, 0o644, 'linux')).toBe(false);
+    expect(sameModeBits(0o666, 0o644, 'linux')).toBe(false);
+  });
+  it('write backend that drifts the effective mode fails create and edit checks', () => {
+    const drifted = process.platform === 'win32' ? 0o400 : 0o600;
+    const modeDriftingWrite: ApplyBackend = {
+      id: 'mode-drifting-write',
+      writeFile(input) {
+        input.hooks.beforeMutation?.({} as never);
+        writeFileSync(join(input.rootDir, input.relPath), input.content);
+        chmodSync(join(input.rootDir, input.relPath), drifted);
+        input.hooks.afterMutation?.({} as never);
+      },
+      removeFile(input) {
+        rmSync(join(input.rootDir, input.relPath), { force: true });
+      },
+      moveFile(input) {
+        renameSync(join(input.rootDir, input.fromRelPath), join(input.rootDir, input.toRelPath));
+      },
+    };
+    const ws = mkdtempSync(join(tmpdir(), 'p05-writedrift-'));
+    try {
+      const byId = Object.fromEntries(
+        collectPlatformProof(ws, modeDriftingWrite, { probe: injectedAvailableProbe }).checks.map(
+          (c) => [c.id, c.passed],
+        ),
+      );
+      expect(byId['create']).toBe(false);
+      expect(byId['edit']).toBe(false);
+    } finally {
+      rmSync(ws, { recursive: true, force: true });
+    }
+  });
+  it('restartRunner injection and a throwing runner fail the restart check closed', () => {
+    const ws = mkdtempSync(join(tmpdir(), 'p05-restart-runner-'));
+    try {
+      const stub = collectPlatformProof(ws, fakeBackend, {
+        probe: injectedAvailableProbe,
+        restartRunner: () => ({
+          classification: 'confirmed-postimage',
+          preimageClassification: 'confirmed-preimage',
+          divergentClassification: 'uncertain',
+          deleteTombstone: 'confirmed-postimage',
+          deleteTombstoneEvidence: 'stub',
+          noOpClassification: 'confirmed-preimage',
+          omittedPathClassification: 'uncertain',
+          tombstoneRecreation: 'uncertain',
+          tombstoneRecreationBlocked: true,
+        }),
+      });
+      expect(stub.checks.find((c) => c.id === 'restart-reconciliation')?.passed).toBe(true);
+      const thrown = collectPlatformProof(ws, fakeBackend, {
+        probe: injectedAvailableProbe,
+        restartRunner: () => {
+          throw new Error('restart exploded');
+        },
+      });
+      const check = thrown.checks.find((c) => c.id === 'restart-reconciliation');
+      expect(check?.passed).toBe(false);
+      expect(check?.evidence).toContain('restart exploded');
+      expect(thrown.restart.deleteTombstone).toBe('unproven');
+    } finally {
+      rmSync(ws, { recursive: true, force: true });
+    }
+  });
+  it('swap guard fails when the hook never fires or the backend silently writes over', () => {
+    const silent: ApplyBackend = {
+      id: 'silent',
+      writeFile(input) {
+        writeFileSync(join(input.rootDir, input.relPath), input.content);
+      },
+      removeFile() {},
+      moveFile() {},
+    };
+    const ws = mkdtempSync(join(tmpdir(), 'p05-silent-'));
+    try {
+      const byId = Object.fromEntries(
+        collectPlatformProof(ws, silent, { probe: injectedAvailableProbe }).checks.map((c) => [
+          c.id,
+          c.passed,
+        ]),
+      );
+      expect(byId['edit-target-swap-rejected']).toBe(false);
+      expect(byId['before-mutation-failure-preserves-preimage']).toBe(false);
     } finally {
       rmSync(ws, { recursive: true, force: true });
     }

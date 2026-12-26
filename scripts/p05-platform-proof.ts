@@ -38,11 +38,26 @@ console.log(
   JSON.stringify(
     {
       ...proof,
-      enabled: evaluateEnablement(proof),
+      enabled: evaluateEnablement(
+        proof,
+        {},
+        {
+          platform: proof.platform,
+          workspaceIdentity: proof.workspaceIdentity,
+        },
+      ),
       operationsEnabled: Object.fromEntries(
         (['create', 'edit', 'delete', 'move'] as const).map((op) => [
           op,
-          isOperationEnabled(proof, op),
+          isOperationEnabled(
+            proof,
+            op,
+            {},
+            {
+              platform: proof.platform,
+              workspaceIdentity: proof.workspaceIdentity,
+            },
+          ),
         ]),
       ),
     },

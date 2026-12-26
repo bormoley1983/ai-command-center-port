@@ -74,21 +74,33 @@ describe.skipIf(!runs)('P05 platform proof (ADR 0014)', () => {
     const ws = mkdtempSync(join(tmpdir(), 'p05-ws-'));
     try {
       const proof = collectPlatformProof(ws, platformBackend()!);
-      expect(evaluateEnablement(proof)).toBe(false);
-      expect(isOperationEnabled(proof, 'edit')).toBe(false);
+      const binding = {
+        platform: proof.platform,
+        workspaceIdentity: proof.workspaceIdentity,
+      };
+      expect(evaluateEnablement(proof, {}, binding)).toBe(false);
+      expect(isOperationEnabled(proof, 'edit', {}, binding)).toBe(false);
       expect(
-        evaluateEnablement(proof, {
-          independentReviewPassed: true,
-          allAdvertisedPlatformsProven: true,
-          identityBoundAtMutation: true,
-        }),
+        evaluateEnablement(
+          proof,
+          {
+            independentReviewPassed: true,
+            allAdvertisedPlatformsProven: true,
+            identityBoundAtMutation: true,
+          },
+          binding,
+        ),
       ).toBe(true);
       expect(
-        evaluateEnablement(proof, {
-          independentReviewPassed: true,
-          allAdvertisedPlatformsProven: false,
-          identityBoundAtMutation: true,
-        }),
+        evaluateEnablement(
+          proof,
+          {
+            independentReviewPassed: true,
+            allAdvertisedPlatformsProven: false,
+            identityBoundAtMutation: true,
+          },
+          binding,
+        ),
       ).toBe(false);
     } finally {
       rmSync(ws, { recursive: true, force: true });
@@ -101,7 +113,17 @@ describe.skipIf(!runs)('P05 platform proof (ADR 0014)', () => {
     try {
       const proof = defaultPlatformProof(ws);
       expect(proof).not.toBeNull();
-      expect(isOperationEnabled(proof!, 'create')).toBe(false);
+      expect(
+        isOperationEnabled(
+          proof!,
+          'create',
+          {},
+          {
+            platform: proof!.platform,
+            workspaceIdentity: proof!.workspaceIdentity,
+          },
+        ),
+      ).toBe(false);
       expect(existsSync(join(ws, 'sentinel'))).toBe(false);
     } finally {
       rmSync(ws, { recursive: true, force: true });

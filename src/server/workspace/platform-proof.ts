@@ -68,12 +68,20 @@ export interface WorkspaceIdentity {
 export type PathClassification = 'confirmed-postimage' | 'confirmed-preimage' | 'uncertain';
 
 export interface RestartProof {
-  classification: PathClassification;
-  preimageClassification: PathClassification;
-  divergentClassification: PathClassification;
+  classification: PathClassification | 'unproven';
+  preimageClassification: PathClassification | 'unproven';
+  divergentClassification: PathClassification | 'unproven';
   /** Delete tombstone: absent target with recorded absent postimage. */
   deleteTombstone: PathClassification | 'unproven';
   deleteTombstoneEvidence: string;
+  /** No-op write (postimage bytes equal preimage): must classify preimage, never postimage. */
+  noOpClassification: PathClassification | 'unproven';
+  /** Seeded path that never existed on disk: must classify uncertain. */
+  omittedPathClassification: PathClassification | 'unproven';
+  /** Recreating a tombstoned target after delete: must classify uncertain. */
+  tombstoneRecreation: PathClassification | 'unproven';
+  /** Whether the recreated tombstone blocks conflicting work. */
+  tombstoneRecreationBlocked: boolean;
 }
 
 export interface PlatformProof {
@@ -147,8 +155,18 @@ export function identityOf(path: string): MutationIdentity {
   };
 }
 
+export const sameModeBits = (a: number, b: number, platform: string = process.platform): boolean =>
+  platform === 'win32'
+    ? // Windows identity encodes writability only (writable -> 0o666).
+      ((a & 0o222) !== 0) === ((b & 0o222) !== 0)
+    : (a & 0o7777) === (b & 0o7777);
+
 const sameIdentity = (a: MutationIdentity, b: MutationIdentity): boolean =>
-  a.dev === b.dev && a.ino === b.ino && a.nlink === b.nlink && a.digest === b.digest;
+  a.dev === b.dev &&
+  a.ino === b.ino &&
+  a.nlink === b.nlink &&
+  a.digest === b.digest &&
+  sameModeBits(a.modeBits, b.modeBits);
 
 function lazyBackend<T extends ApplyBackend>(make: () => T): T {
   // Lazily constructed: both platform backends load native libraries
@@ -203,17 +221,11 @@ const unprovenRestart = (): RestartProof => ({
   divergentClassification: 'uncertain',
   deleteTombstone: 'unproven',
   deleteTombstoneEvidence: 'restart proof not run (probe/volume gate refused backend operations)',
+  noOpClassification: 'unproven',
+  omittedPathClassification: 'unproven',
+  tombstoneRecreation: 'unproven',
+  tombstoneRecreationBlocked: false,
 });
-
-interface RestartPhase {
-  relPath: string;
-  beforeIdentity: string;
-  afterIdentity: string;
-  preimageDigest: string | null;
-  expectedPostimageDigest: string | null;
-  seedState: 'absent' | 'file';
-  fileContent: string | null;
-}
 
 const fileIdentityJson = (content: string): string =>
   JSON.stringify({ kind: 'file', digest: digest(content), size: Buffer.byteLength(content) });
@@ -221,63 +233,97 @@ const absentIdentityJson = (): string => JSON.stringify({ kind: 'absent' });
 
 /**
  * Durable restart proof: for each phase, seed an in-flight operation in a
- * FRESH file-backed store, write the live file state, close the store,
- * reopen it on a new connection, then reconcileStartupOperations and
- * read the recorded path classification. No in-memory state crosses the
+ * FRESH file-backed store and close it, mutate the live file (or not),
+ * then reopen on a new connection and run reconcileStartupOperations
+ * against the untouched result. Persist-first, mutate, reopen, classify
+ * — the harness never writes the expected classification and never
+ * records what it wishes were on disk. No in-memory state crosses the
  * reopen boundary.
  */
 function runDurableRestartProof(root: string, backend: ApplyBackend): RestartProof {
   const dbPath = join(root, '.p05-restart.db');
-  const runPhase = (phase: RestartPhase): PathClassification => {
+  interface RestartPhaseSpec {
+    relPath: string;
+    beforeIdentity: string;
+    afterIdentity: string;
+    preimageDigest: string | null;
+    expectedPostimageDigest: string | null;
+    operationType: string;
+  }
+  interface ReconcileOutcome {
+    pathClassification: PathClassification | 'unproven';
+    operationClassification: string;
+    paused: boolean;
+    blocksConflictingWork: boolean;
+    evidence: string;
+  }
+  const seedOperation = (spec: RestartPhaseSpec): string => {
     rmSync(dbPath, { force: true });
     const opId = randomUUID();
-    {
-      const db = openDatabase({ path: dbPath });
-      runMigrations(db, allMigrations);
-      db.exec('PRAGMA foreign_keys = OFF');
-      db.prepare(
-        `INSERT INTO projects (alias, root_path, git_detected, registered_at, revision)
+    const db = openDatabase({ path: dbPath });
+    runMigrations(db, allMigrations);
+    db.exec('PRAGMA foreign_keys = OFF');
+    db.prepare(
+      `INSERT INTO projects (alias, root_path, git_detected, registered_at, revision)
          VALUES ('p05-proof', ?, 0, '2026-01-01T00:00:00.000Z', 1)`,
-      ).run(root);
-      const projectId = (db.prepare('SELECT last_insert_rowid() AS id').get() as { id: number }).id;
-      db.prepare(
-        `INSERT INTO operations (id, kind, run_id, project_id, status, intent_at)
+    ).run(root);
+    const projectId = (db.prepare('SELECT last_insert_rowid() AS id').get() as { id: number }).id;
+    db.prepare(
+      `INSERT INTO operations (id, kind, run_id, project_id, status, intent_at)
          VALUES (?, 'file_apply', 1, ?, 'started', '2026-01-01T00:00:00.000Z')`,
-      ).run(opId, projectId);
-      db.prepare(
-        `INSERT INTO operation_paths (operation_id, rel_path, before_identity, after_identity, state,
+    ).run(opId, projectId);
+    db.prepare(
+      `INSERT INTO operation_paths (operation_id, rel_path, before_identity, after_identity, state,
            operation_type, order_index, preimage_digest, expected_postimage_digest)
-         VALUES (?, ?, ?, ?, 'pending', 'edit', 0, ?, ?)`,
-      ).run(
-        opId,
-        phase.relPath,
-        phase.beforeIdentity,
-        phase.afterIdentity,
-        phase.preimageDigest,
-        phase.expectedPostimageDigest,
-      );
-      db.close();
-    }
-    if (phase.seedState === 'file' && phase.fileContent !== null) {
-      writeFileSync(join(root, phase.relPath), phase.fileContent);
-    } else {
-      rmSync(join(root, phase.relPath), { force: true });
-    }
-    const db2 = openDatabase({ path: dbPath });
+         VALUES (?, ?, ?, ?, 'pending', ?, 0, ?, ?)`,
+    ).run(
+      opId,
+      spec.relPath,
+      spec.beforeIdentity,
+      spec.afterIdentity,
+      spec.operationType,
+      spec.preimageDigest,
+      spec.expectedPostimageDigest,
+    );
+    db.close();
+    return opId;
+  };
+  const reconcile = (opId: string, relPath: string): ReconcileOutcome => {
+    const db = openDatabase({ path: dbPath });
     try {
-      const result = reconcileStartupOperations(db2);
+      const result = reconcileStartupOperations(db);
       const op = result.operations.find((o) => o.operationId === opId);
-      const path = op?.paths.find((p) => p.relPath === phase.relPath);
-      return path?.classification ?? 'uncertain';
+      const path = op?.paths.find((p) => p.relPath === relPath);
+      if (!op || !path) {
+        throw new Error(`reconciliation omitted seeded operation ${opId}/${relPath}`);
+      }
+      return {
+        pathClassification: path.classification,
+        operationClassification: op.classification,
+        paused: result.pausedOperationIds.includes(opId),
+        blocksConflictingWork: op.blocksConflictingWork,
+        evidence: path.evidence,
+      };
     } finally {
-      db2.close();
+      db.close();
     }
   };
 
   const preDigest = digest('pre\n');
   const postDigest = digest('post\n');
-  // Postimage: mutate through the real backend, then restart-classify.
+  const editSpec = (relPath: string): RestartPhaseSpec => ({
+    relPath,
+    beforeIdentity: fileIdentityJson('pre\n'),
+    afterIdentity: fileIdentityJson('post\n'),
+    preimageDigest: preDigest,
+    expectedPostimageDigest: postDigest,
+    operationType: 'edit',
+  });
+
+  // Postimage: seed first, close, mutate through the real backend,
+  // reopen and classify the untouched result.
   writeFileSync(join(root, 'r.txt'), 'pre\n');
+  const postOp = seedOperation(editSpec('r.txt'));
   backend.writeFile({
     rootDir: root,
     relPath: 'r.txt',
@@ -286,48 +332,71 @@ function runDurableRestartProof(root: string, backend: ApplyBackend): RestartPro
     expectedIdentity: identityOf(join(root, 'r.txt')),
     hooks: {},
   });
-  const post = runPhase({
+  const postOutcome = reconcile(postOp, 'r.txt');
+
+  // Preimage: seed, close, no mutation at all.
+  writeFileSync(join(root, 'r.txt'), 'pre\n');
+  const preOp = seedOperation(editSpec('r.txt'));
+  const preOutcome = reconcile(preOp, 'r.txt');
+
+  // Divergent: seed, close, then write bytes matching neither image.
+  writeFileSync(join(root, 'r.txt'), 'pre\n');
+  const divergentOp = seedOperation(editSpec('r.txt'));
+  writeFileSync(join(root, 'r.txt'), 'divergent\n');
+  const divergentOutcome = reconcile(divergentOp, 'r.txt');
+
+  // No-op write: backend writes preimage bytes back; must classify as
+  // preimage, never postimage (a no-op backend earns no postimage).
+  writeFileSync(join(root, 'r.txt'), 'pre\n');
+  const noOpOp = seedOperation(editSpec('r.txt'));
+  backend.writeFile({
+    rootDir: root,
     relPath: 'r.txt',
-    beforeIdentity: fileIdentityJson('pre\n'),
-    afterIdentity: fileIdentityJson('post\n'),
-    preimageDigest: preDigest,
-    expectedPostimageDigest: postDigest,
-    seedState: 'file',
-    fileContent: 'post\n',
+    content: Buffer.from('pre\n'),
+    mode: 0o644,
+    expectedIdentity: identityOf(join(root, 'r.txt')),
+    hooks: {},
   });
-  const pre = runPhase({
-    relPath: 'r.txt',
-    beforeIdentity: fileIdentityJson('pre\n'),
-    afterIdentity: fileIdentityJson('post\n'),
-    preimageDigest: preDigest,
-    expectedPostimageDigest: postDigest,
-    seedState: 'file',
-    fileContent: 'pre\n',
-  });
-  const divergent = runPhase({
-    relPath: 'r.txt',
-    beforeIdentity: fileIdentityJson('pre\n'),
-    afterIdentity: fileIdentityJson('post\n'),
-    preimageDigest: preDigest,
-    expectedPostimageDigest: postDigest,
-    seedState: 'file',
-    fileContent: 'divergent\n',
-  });
-  const tombstone = runPhase({
+  const noOpOutcome = reconcile(noOpOp, 'r.txt');
+
+  // Omitted path: seeded path never existed on disk; must classify
+  // uncertain (not the divergent criterion by default).
+  const omittedOp = seedOperation(editSpec('missing.txt'));
+  const omittedOutcome = reconcile(omittedOp, 'missing.txt');
+
+  // Delete tombstone: real delete through the backend, reopen and
+  // confirm absence, then recreate and require a mismatch that blocks
+  // competing work while preserving the recreated bytes.
+  writeFileSync(join(root, 'gone.txt'), 'gone\n');
+  const tombstoneOp = seedOperation({
     relPath: 'gone.txt',
     beforeIdentity: fileIdentityJson('gone\n'),
     afterIdentity: absentIdentityJson(),
     preimageDigest: digest('gone\n'),
     expectedPostimageDigest: null,
-    seedState: 'absent',
-    fileContent: null,
+    operationType: 'delete',
   });
+  backend.removeFile({
+    rootDir: root,
+    relPath: 'gone.txt',
+    expectedIdentity: identityOf(join(root, 'gone.txt')),
+    hooks: {},
+  });
+  const tombstoneOutcome = reconcile(tombstoneOp, 'gone.txt');
+  writeFileSync(join(root, 'gone.txt'), 'recreated\n');
+  const recreationOutcome = reconcile(tombstoneOp, 'gone.txt');
+  const recreatedPreserved = readFileSync(join(root, 'gone.txt'), 'utf8') === 'recreated\n';
+
   return {
-    classification: post,
-    preimageClassification: pre,
-    divergentClassification: divergent,
-    deleteTombstone: tombstone,
-    deleteTombstoneEvidence: `delete tombstone classification=${tombstone}`,
+    classification: postOutcome.pathClassification,
+    preimageClassification: preOutcome.pathClassification,
+    divergentClassification: divergentOutcome.pathClassification,
+    deleteTombstone: tombstoneOutcome.pathClassification,
+    deleteTombstoneEvidence: `delete tombstone classification=${tombstoneOutcome.pathClassification} op=${tombstoneOutcome.operationClassification}; recreation classification=${recreationOutcome.pathClassification} blocked=${recreationOutcome.blocksConflictingWork} bytesPreserved=${recreatedPreserved}`,
+    noOpClassification: noOpOutcome.pathClassification,
+    omittedPathClassification: omittedOutcome.pathClassification,
+    tombstoneRecreation: recreationOutcome.pathClassification,
+    tombstoneRecreationBlocked: recreationOutcome.blocksConflictingWork && recreatedPreserved,
   };
 }
 
@@ -391,23 +460,30 @@ export function collectPlatformProof(
       if (readFileSync(join(root, 'c.txt'), 'utf8') !== 'fresh\n') {
         throw new Error('post-image mismatch');
       }
-      return 'create post-image bytes verified';
+      if (!sameModeBits(identityOf(join(root, 'c.txt')).modeBits, 0o644)) {
+        throw new Error('create post-image mode mismatch');
+      }
+      return 'create post-image bytes and effective mode verified';
     });
     // edit
     tryCheck(checks, 'edit', 'edit', () => {
       writeFileSync(join(root, 'e.txt'), 'old\n');
+      chmodSync(join(root, 'e.txt'), 0o640);
       b.writeFile({
         rootDir: root,
         relPath: 'e.txt',
         content: Buffer.from('new\n'),
-        mode: 0o644,
+        mode: 0o640,
         expectedIdentity: identityOf(join(root, 'e.txt')),
         hooks: {},
       });
       if (readFileSync(join(root, 'e.txt'), 'utf8') !== 'new\n') {
         throw new Error('post-image mismatch');
       }
-      return 'edit post-image bytes verified';
+      if (!sameModeBits(identityOf(join(root, 'e.txt')).modeBits, 0o640)) {
+        throw new Error('edit post-image effective mode drifted');
+      }
+      return 'edit post-image bytes and effective mode verified';
     });
     // delete
     tryCheck(checks, 'delete', 'delete', () => {
@@ -454,7 +530,7 @@ export function collectPlatformProof(
       writeFileSync(join(root, 'attacker.txt'), 'attacker\n');
       let hookRan = false;
       let substituted: MutationIdentity | null = null;
-      let threw = false;
+      let thrown: unknown = null;
       try {
         b.writeFile({
           rootDir: root,
@@ -470,14 +546,19 @@ export function collectPlatformProof(
             },
           },
         });
-      } catch {
-        threw = true;
+      } catch (e) {
+        thrown = e;
       }
       if (!hookRan) {
         throw new Error('beforeMutation hook never fired; swap was never injected');
       }
-      if (!threw) {
+      if (thrown === null) {
         throw new Error('swap during write was NOT rejected');
+      }
+      if (!/identity/i.test((thrown as Error).message ?? '')) {
+        throw new Error(
+          `swap was not rejected by an identity check (got: ${(thrown as Error).message})`,
+        );
       }
       if (readFileSync(join(root, 's.txt'), 'utf8') !== 'attacker\n') {
         throw new Error('substituted target was clobbered');
@@ -556,7 +637,30 @@ export function collectPlatformProof(
     });
 
     // Restart reconciliation through a durable store (close/reopen).
-    const restart = (options.restartRunner ?? runDurableRestartProof)(root, b);
+    // A throwing restart runner fails the check closed, never the run.
+    let restart: RestartProof;
+    try {
+      restart = (options.restartRunner ?? runDurableRestartProof)(root, b);
+    } catch (e) {
+      restart = unprovenRestart();
+      restart.deleteTombstoneEvidence = `restart proof threw: ${(e as Error).message}`;
+      checks.push({
+        id: 'restart-reconciliation',
+        operation: 'restart',
+        passed: false,
+        evidence: `failed: ${(e as Error).message}`,
+      });
+      return {
+        platform: process.platform,
+        workspaceDir,
+        workspaceIdentity,
+        probe,
+        checks,
+        sameVolume,
+        crossVolumeEnabled: false,
+        restart,
+      };
+    }
     checks.push({
       id: 'restart-reconciliation',
       operation: 'restart',
@@ -564,8 +668,12 @@ export function collectPlatformProof(
         restart.classification === 'confirmed-postimage' &&
         restart.preimageClassification === 'confirmed-preimage' &&
         restart.divergentClassification === 'uncertain' &&
-        restart.deleteTombstone === 'confirmed-postimage',
-      evidence: `post=${restart.classification} pre=${restart.preimageClassification} divergent=${restart.divergentClassification} tombstone=${restart.deleteTombstone}`,
+        restart.deleteTombstone === 'confirmed-postimage' &&
+        restart.noOpClassification === 'confirmed-preimage' &&
+        restart.omittedPathClassification === 'uncertain' &&
+        restart.tombstoneRecreation === 'uncertain' &&
+        restart.tombstoneRecreationBlocked,
+      evidence: `post=${restart.classification} pre=${restart.preimageClassification} divergent=${restart.divergentClassification} tombstone=${restart.deleteTombstone} noop=${restart.noOpClassification} omitted=${restart.omittedPathClassification} recreation=${restart.tombstoneRecreation} blocked=${restart.tombstoneRecreationBlocked}`,
     });
     return {
       platform: process.platform,
@@ -614,32 +722,53 @@ export function hasCompleteCheckSet(proof: PlatformProof): boolean {
 
 export function evaluateEnablement(
   proof: PlatformProof,
-  evidence: EnablementEvidence = {},
-  expected?: ExpectedProofBinding,
+  evidence: EnablementEvidence,
+  expected: ExpectedProofBinding,
 ): boolean {
-  if (expected) {
-    if (
-      proof.platform !== expected.platform ||
-      proof.workspaceIdentity.canonicalDir !== expected.workspaceIdentity.canonicalDir ||
-      proof.workspaceIdentity.dev !== expected.workspaceIdentity.dev ||
-      proof.workspaceIdentity.ino !== expected.workspaceIdentity.ino
-    ) {
-      return false;
-    }
+  // A positive decision REQUIRES a fresh matching supported binding:
+  // no target to compare means no enablement, ever.
+  if (!expected || !evidence) {
+    return false;
   }
+  if (expected.platform !== 'win32' && expected.platform !== 'linux') {
+    return false;
+  }
+  if (proof.platform !== expected.platform || proof.probe.platform !== expected.platform) {
+    return false;
+  }
+  if (
+    proof.workspaceIdentity.canonicalDir !== expected.workspaceIdentity.canonicalDir ||
+    proof.workspaceIdentity.dev !== expected.workspaceIdentity.dev ||
+    proof.workspaceIdentity.ino !== expected.workspaceIdentity.ino
+  ) {
+    return false;
+  }
+  const r = proof.restart;
   return (
     proof.probe.available &&
     proof.sameVolume &&
     !proof.crossVolumeEnabled &&
     hasCompleteCheckSet(proof) &&
-    proof.restart.deleteTombstone === 'confirmed-postimage' &&
+    r.classification === 'confirmed-postimage' &&
+    r.preimageClassification === 'confirmed-preimage' &&
+    r.divergentClassification === 'uncertain' &&
+    r.deleteTombstone === 'confirmed-postimage' &&
+    r.noOpClassification === 'confirmed-preimage' &&
+    r.omittedPathClassification === 'uncertain' &&
+    r.tombstoneRecreation === 'uncertain' &&
+    r.tombstoneRecreationBlocked &&
     evidence.independentReviewPassed === true &&
     evidence.allAdvertisedPlatformsProven === true &&
     evidence.identityBoundAtMutation === true
   );
 }
 
-export function isOperationEnabled(proof: PlatformProof, _operation: PlatformOperation): boolean {
+export function isOperationEnabled(
+  proof: PlatformProof,
+  _operation: PlatformOperation,
+  evidence: EnablementEvidence,
+  expected: ExpectedProofBinding,
+): boolean {
   // All operations share the ADR 0014 gate; no per-operation enablement.
-  return evaluateEnablement(proof);
+  return evaluateEnablement(proof, evidence, expected);
 }

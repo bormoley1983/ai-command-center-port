@@ -62,25 +62,26 @@ substituted identity to survive at the target.
 Evidence commands (developer-run):
 
 ```sh
-npx vitest run tests/integration/p05-platform-proof.test.ts tests/unit/workspace/platform-proof.test.ts tests/integration/f6-adr0014-platform-backends.test.ts tests/integration/f6-adr0014-identity-probe.test.ts tests/integration/f6-4-startup-reconciliation.test.ts  # Windows: 117 passed; Linux (WSL): 117 passed
-npm run proof:p05 -- <isolated-workspace>
+npx vitest run tests/integration/p05-platform-proof.test.ts tests/unit/workspace/platform-proof.test.ts tests/integration/f6-adr0014-platform-backends.test.ts tests/integration/f6-adr0014-identity-probe.test.ts tests/integration/f6-4-startup-reconciliation.test.ts tests/integration/f6-primitives.test.ts  # Windows: 128 passed, 2 skipped (130); Linux (WSL): 130 passed (130)
+npx tsx scripts/p05-platform-proof.ts <isolated-workspace>
 npm run test:coverage
 ```
 
-Proof receipts (developer-run, revision-pinned to the remediation SHA):
+Proof receipts (developer-run, revision-pinned to the final SHA):
 
-- Windows (win32): `npm run proof:p05 -- <worktree>` exit 0, 10/10
-  checks passed, `enabled: false`, restart post/pre/divergent =
+- Windows (win32): `npx tsx scripts/p05-platform-proof.ts .` exit 0,
+  10/10 checks passed, `enabled: false`, restart post/pre/divergent =
   confirmed-postimage/confirmed-preimage/uncertain, delete tombstone =
-  confirmed-postimage. Workspace volume identifier (sanitized): `dev`
-  differs per host; proof records the canonical dir + dev + ino.
+  confirmed-postimage, no-op = confirmed-preimage, omitted path =
+  uncertain, tombstone recreation = uncertain and blocked. Workspace
+  identity: canonicalDir `D:\DEV\ai-command-center-port\workflows\post-m1-p05-platform-proof`, dev 4038179660, ino 281474977817781.
 - Linux (WSL Ubuntu): `tsx scripts/p05-platform-proof.ts /tmp/p05-linux-ws`
   exit 0, 10/10 checks passed, `enabled: false`, same restart outcomes.
-  Workspace identity: canonicalDir `/tmp/p05-linux-ws`, dev 73, ino 16.
-- Coverage (Windows full gate): global lines 97.14%, branches 93.35%,
-  functions 99.02%, statements 97.11%; `coverage:check`: all 205
-  production modules meet 90% thresholds. Full suite: 3716 passed,
-  36 skipped (3752). Skips are pre-existing platform-conditional suites
+  Workspace identity: canonicalDir `/tmp/p05-linux-ws`, dev 73, ino 1885.
+- Coverage (Windows full gate): global lines 97.14%, branches 93.36%,
+  functions 98.98%, statements 97.11%; `coverage:check`: all 205
+  production modules meet 90% thresholds. Full suite: 3723 passed,
+  36 skipped (3759). Skips are pre-existing platform-conditional suites
   (e.g. Windows-only / Linux-only / macOS-only tests on the host running
   them), not P05 checks; P05 tests run on both Windows and Linux.
 
