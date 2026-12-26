@@ -216,7 +216,7 @@ wal_checkpoint(TRUNCATE);"` then `PRAGMA integrity_check;` before
 - Invocation (entry points in `src/server/db/database.ts`): stop all
   writers first, then `backupDatabase(app, backupPath)` (VACUUM INTO)
   while the live app is open; close the app, then
-  `restoreDatabase(backupPath, dbPath)` — it stages beside the target,
+  `restoreDatabase(backupPath, dbPath)` — it stages in a fresh per-restore `*.restore-staging-<pid>-<uuid>` directory beside the target (identity-checked via `realpath` + dev/inode against the source, target, staging and `-wal`/`-shm` sidecars, so symlinks, junctions, case variants and hard links are refused before any cleanup; earlier recovery copies are never deleted by a retry),
   validates integrity + schema/migration metadata read-only, refuses a
   live write lock, moves the original aside (never deletes) until the replacement rename succeeds, then removes the saved copy — **but** clears stale `.pre-restore` / `.restore-staged` leftovers at the start of each restore, so a failed restore's saved original can be lost on the _next_ attempt; keep an independent backup outside the target directory until the restore is verified. Restart and re-run
   `runMigrations(app, allMigrations)`. Configured default path:

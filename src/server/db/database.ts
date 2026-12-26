@@ -12,8 +12,16 @@
  * Backup strategy: `VACUUM INTO ?` (online backup, verified in F0).
  * `serialize()/deserialize()` was found unreliable in Node 26 and is not used.
  */
-import { copyFileSync, existsSync, mkdirSync, renameSync, rmSync, statSync } from 'node:fs';
-import { createHash } from 'node:crypto';
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  statSync,
+} from 'node:fs';
+import { createHash, randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { allMigrations } from './migrations-baseline.js';
 import { dirname, resolve } from 'node:path';
@@ -253,31 +261,19 @@ export function backupDatabase(source: AppDatabase, targetPath: string): void {
  */
 export function restoreDatabase(backupPath: string, targetPath: string): void {
   const resolvedTarget = resolve(targetPath);
-  const stagedPath = `${resolvedTarget}.restore-staged`;
-  const savedPath = `${resolvedTarget}.pre-restore`;
+  const resolvedSource = resolve(backupPath);
   const sidecarSuffixes = ['-wal', '-shm'] as const;
+  // Each restore gets a fresh, uniquely-named staging directory beside the
+  // target. It is never deleted by a later restore, so a retry cannot
+  // erase an earlier recovery copy.
+  const stagingDir = `${resolvedTarget}.restore-staging-${process.pid}-${randomUUID()}`;
+  const stagedPath = `${stagingDir}/staged`;
+  const savedPath = `${stagingDir}/saved`;
 
-  // Reject reserved aliases BEFORE any cleanup: a caller that passes
-  // the staging/saved/sidecar path as the source must never cause a
-  // real recovery copy to be deleted. Compare canonical paths so
-  // platform-equivalent spellings (case, separators) cannot slip past.
-  const reserved = new Set(
-    [resolvedTarget, stagedPath, savedPath, ...sidecarSuffixes.map((s) => resolvedTarget + s)].map(
-      (p) => p.toLowerCase(),
-    ),
-  );
-  if (reserved.has(resolve(backupPath).toLowerCase())) {
-    throw new Error(
-      `Backup source must not be the target or a reserved restore path: ${backupPath}`,
-    );
-  }
-
-  // Clear leftovers from a previously crashed restore.
-  rmSync(stagedPath, { force: true });
-  rmSync(savedPath, { force: true });
+  assertRestorePathsDistinct(resolvedSource, resolvedTarget, stagingDir, sidecarSuffixes);
 
   runRestoreStage('source-check', () => {
-    const stats = statSync(backupPath);
+    const stats = statSync(resolvedSource);
     if (!stats.isFile()) {
       throw new Error(`Backup source is not a file: ${backupPath}`);
     }
@@ -286,7 +282,9 @@ export function restoreDatabase(backupPath: string, targetPath: string): void {
   try {
     runRestoreStage('staging', () => {
       mkdirSync(dirname(resolvedTarget), { recursive: true });
-      copyFileSync(backupPath, stagedPath);
+      mkdirSync(stagingDir, { recursive: true });
+      assertRestorePathsDistinct(resolvedSource, resolvedTarget, stagingDir, sidecarSuffixes);
+      copyFileSync(resolvedSource, stagedPath);
     });
     runRestoreStage('validation', () => {
       validateBackupFile(stagedPath);
@@ -295,8 +293,8 @@ export function restoreDatabase(backupPath: string, targetPath: string): void {
       assertTargetExclusivelyAccessible(resolvedTarget);
     });
   } catch (err) {
-    // Nothing has touched the target yet; drop the staged copy.
-    rmSync(stagedPath, { force: true });
+    // Nothing has touched the target yet; drop only this restore's staging dir.
+    rmSync(stagingDir, { force: true, recursive: true });
     throw err;
   }
 
@@ -319,7 +317,6 @@ export function restoreDatabase(backupPath: string, targetPath: string): void {
     });
   } catch (err) {
     if (movedAside) {
-      // Rollback: put the original (and its sidecars) back.
       let rollbackOk = false;
       let rollbackErr: unknown;
       try {
@@ -338,37 +335,95 @@ export function restoreDatabase(backupPath: string, targetPath: string): void {
         rollbackErr = e;
       }
       if (rollbackOk) {
-        rmSync(stagedPath, { force: true });
+        rmSync(stagingDir, { force: true, recursive: true });
         throw new Error(
           `Restore replacement failed; the previous database was restored to ${resolvedTarget}: ${restoreMessage(err)}`,
           { cause: err },
         );
       }
-      // Keep both artifacts for manual recovery.
       throw new Error(
         `Restore replacement failed AND rollback failed — manual recovery required. ` +
-          `Original database: ${savedPath}. Validated backup: ${stagedPath}. ` +
+          `Staging directory (original database and validated backup): ${stagingDir}. ` +
           `Underlying error: ${restoreMessage(err)}; rollback error: ${restoreMessage(rollbackErr)}`,
         { cause: err },
       );
     }
-    rmSync(stagedPath, { force: true });
+    rmSync(stagingDir, { force: true, recursive: true });
     throw new Error(
       `Restore failed during replacement; the existing database was not touched: ${restoreMessage(err)}`,
       { cause: err },
     );
   }
 
-  // Success: the replacement is in place. Drop the saved original and stale
-  // sidecars. Cleanup failures must not fail the restore — the target is
-  // already correct; worst case a .pre-restore file remains behind.
+  // Success: drop only this restore's staging directory (saved original).
+  // Cleanup failure must not fail the restore — the target is already correct.
   try {
-    rmSync(savedPath, { force: true });
-    for (const suffix of sidecarSuffixes) {
-      rmSync(savedPath + suffix, { force: true });
-    }
+    rmSync(stagingDir, { force: true, recursive: true });
   } catch {
     // Intentionally swallowed (see above).
+  }
+}
+
+function canonicalPath(path: string): string {
+  let current = resolve(path);
+  const remainder: string[] = [];
+  for (;;) {
+    try {
+      return resolve(realpathSync(current), ...remainder.reverse());
+    } catch {
+      const parent = dirname(current);
+      if (parent === current) {
+        return resolve(path).toLowerCase();
+      }
+      remainder.push(current.slice(parent.length).replace(/^[/\\]/, ''));
+      current = parent;
+    }
+  }
+}
+
+function fileIdentity(path: string): string | undefined {
+  try {
+    const s = statSync(path);
+    return `${s.dev}:${s.ino}`;
+  } catch {
+    return undefined;
+  }
+}
+
+function assertRestorePathsDistinct(
+  source: string,
+  target: string,
+  stagingDir: string,
+  sidecarSuffixes: readonly string[],
+): void {
+  const entries: { label: string; path: string }[] = [
+    { label: 'backup source', path: source },
+    { label: 'target', path: target },
+    { label: 'staging directory', path: stagingDir },
+    ...sidecarSuffixes.map((s) => ({ label: `source sidecar ${s}`, path: source + s })),
+    ...sidecarSuffixes.map((s) => ({ label: `target sidecar ${s}`, path: target + s })),
+    // Legacy reserved names remain reserved even though no longer written.
+    { label: 'legacy staged path', path: `${target}.restore-staged` },
+    { label: 'legacy saved path', path: `${target}.pre-restore` },
+  ];
+  const seen = new Map<string, string>();
+  for (const entry of entries) {
+    const canonical = canonicalPath(entry.path).toLowerCase();
+    const identity = fileIdentity(entry.path);
+    const keys = [canonical, ...(identity ? [`inode:${identity}`] : [])];
+    for (const key of keys) {
+      const prior = seen.get(key);
+      if (prior && prior !== entry.label) {
+        throw new Error(
+          `Restore refused: ambiguous filesystem alias (reserved restore path) — ${entry.label} (${entry.path}) aliases ${prior}`,
+        );
+      }
+      seen.set(key, entry.label);
+    }
+  }
+  // A fresh staging path must not be a legacy reserved name itself.
+  if (stagingDir.toLowerCase() === `${target}.restore-staged`.toLowerCase()) {
+    throw new Error('Restore refused: staging path is a reserved restore path');
   }
 }
 

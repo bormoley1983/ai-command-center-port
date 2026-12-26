@@ -7,7 +7,15 @@
  * recovery (stale .pre-restore artifacts).
  */
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  linkSync,
+  mkdirSync,
+  readdirSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { join } from 'node:path';
 import { backupDatabase, openDatabase, restoreDatabase } from '../../src/server/db/database.js';
 import { runMigrations } from '../../src/server/db/migrations.js';
@@ -62,7 +70,7 @@ describe('M1-6 backup/restore drill', () => {
     expect(markerOf(dbPath)).toBe('live');
   });
 
-  it('survives an interrupted restore: stale .pre-restore artifacts are cleared and a fresh restore succeeds', () => {
+  it('survives an interrupted restore: stale .pre-restore artifacts are preserved and a fresh restore succeeds', () => {
     seed(dbPath, 'before');
     const app = openDatabase({ path: dbPath });
     backupDatabase(app, backupPath);
@@ -73,9 +81,13 @@ describe('M1-6 backup/restore drill', () => {
     writeFileSync(dbPath, 'corrupted');
     restoreDatabase(backupPath, dbPath);
     expect(markerOf(dbPath)).toBe('before');
-    // Successful restore removes the stale artifacts.
-    expect(existsSync(`${dbPath}.pre-restore`)).toBe(false);
-    expect(existsSync(`${dbPath}.restore-staged`)).toBe(false);
+    // A fresh restore uses its own staging directory and must not erase
+    // recovery artifacts left by an earlier restore.
+    expect(existsSync(`${dbPath}.pre-restore`)).toBe(true);
+    expect(existsSync(`${dbPath}.restore-staged`)).toBe(true);
+    expect(readdirSync(sandbox.root).filter((n) => n.includes('.restore-staging-'))).toHaveLength(
+      0,
+    );
   });
 
   it('keeps an independent copy outside the target directory and confirms its marker after a failed-then-successful restore', () => {
@@ -84,8 +96,8 @@ describe('M1-6 backup/restore drill', () => {
     backupDatabase(app, backupPath);
     app.close();
     // Independent copy, outside the target directory, kept until the
-    // restore is verified (restoreDatabase clears stale .pre-restore
-    // artifacts, so the target's own saved original is not reliable).
+    // restore is verified (per-restore staging dirs are retained on
+    // failure, but an independent copy remains the reliable safeguard).
     const independentPath = join(sandbox.root, 'independent', 'safe-copy.sqlite');
     mkdirSync(join(sandbox.root, 'independent'), { recursive: true });
     const src = openDatabase({ path: backupPath });
@@ -195,5 +207,63 @@ describe('M1-6 backup/restore drill', () => {
     runMigrations(reopened, allMigrations);
     expect(reopened.statement<{ v: string }>('SELECT v FROM drill').get()!.v).toBe('v1');
     reopened.close();
+  });
+
+  it.runIf(process.platform !== 'win32')(
+    'refuses a symlink alias of the target as backup source and preserves the live marker',
+    () => {
+      seed(dbPath, 'live');
+      seed(backupPath, 'backup');
+      const alias = join(sandbox.root, 'alias.sqlite');
+      symlinkSync(dbPath, alias, process.platform === 'win32' ? 'file' : undefined);
+      expect(() => restoreDatabase(alias, dbPath)).toThrow(/ambiguous filesystem alias/);
+      expect(markerOf(dbPath)).toBe('live');
+      expect(markerOf(backupPath)).toBe('backup');
+    },
+  );
+
+  it('refuses a source reached through a linked parent directory pointing at the target', () => {
+    seed(dbPath, 'live');
+    seed(backupPath, 'backup');
+    const linkDir = join(sandbox.root, 'linked');
+    symlinkSync(sandbox.root, linkDir, process.platform === 'win32' ? 'junction' : 'dir');
+    expect(() => restoreDatabase(join(linkDir, 'live.sqlite'), dbPath)).toThrow(
+      /ambiguous filesystem alias/,
+    );
+    expect(markerOf(dbPath)).toBe('live');
+    expect(markerOf(backupPath)).toBe('backup');
+  });
+
+  it.runIf(process.platform === 'win32')(
+    'refuses a case-variant of the target as backup source',
+    () => {
+      seed(dbPath, 'live');
+      const variant = dbPath.toUpperCase().replace('LIVE', 'LIVE');
+      // Upper-case the whole path (Windows case-insensitive filesystem).
+      expect(() => restoreDatabase(dbPath.toUpperCase(), dbPath)).toThrow(
+        /ambiguous filesystem alias/,
+      );
+      expect(markerOf(dbPath)).toBe('live');
+      expect(variant).toBeDefined();
+    },
+  );
+
+  it('refuses a hard link to the target as backup source and preserves markers', () => {
+    seed(dbPath, 'live');
+    seed(backupPath, 'backup');
+    const hard = join(sandbox.root, 'hard.sqlite');
+    linkSync(dbPath, hard);
+    expect(() => restoreDatabase(hard, dbPath)).toThrow(/ambiguous filesystem alias/);
+    expect(markerOf(dbPath)).toBe('live');
+    expect(markerOf(backupPath)).toBe('backup');
+  });
+
+  it('refuses when a hard link makes a legacy reserved path alias the backup source', () => {
+    seed(dbPath, 'live');
+    seed(backupPath, 'backup');
+    linkSync(backupPath, `${dbPath}.pre-restore`);
+    expect(() => restoreDatabase(backupPath, dbPath)).toThrow(/ambiguous filesystem alias/);
+    expect(markerOf(dbPath)).toBe('live');
+    expect(markerOf(backupPath)).toBe('backup');
   });
 });

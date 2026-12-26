@@ -23,6 +23,7 @@ import {
   copyFileSync,
   renameSync,
   mkdirSync,
+  readdirSync,
 } from 'node:fs';
 import type { PathLike } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -637,15 +638,16 @@ describe('backup and restore', () => {
     const bakPath = join(dir, 'src.db');
     makeBackup(bakPath, 'fresh', 'from-backup');
 
-    // Fail only the success-cleanup removal of the saved original (the
-    // third rmSync call: two leftover-cleanup calls run first). The
-    // restore itself must still succeed — the target is already correct.
-    let rmCalls = 0;
+    // Fail only the success-cleanup removal of this restore's staging
+    // directory. The restore itself must still succeed — the target is
+    // already correct.
     const actualFs = await vi.importActual<typeof import('node:fs')>('node:fs');
     const realRm = actualFs.rmSync;
     vi.mocked(rmSync).mockImplementation(((target: PathLike, options?: unknown): void => {
-      rmCalls += 1;
-      if (rmCalls > 2 && String(target).endsWith('.pre-restore')) {
+      if (
+        String(target).includes('.restore-staging-') &&
+        (options as { recursive?: boolean })?.recursive
+      ) {
         throw new Error('simulated cleanup failure');
       }
       realRm(target, options as Parameters<typeof realRm>[1]);
@@ -660,9 +662,13 @@ describe('backup and restore', () => {
       ]);
     } finally {
       await resetFsMocks();
-      // The swallowed cleanup failure may leave the saved original behind;
+      // The swallowed cleanup failure may leave the staging dir behind;
       // remove it so the temp directory cleans up.
-      rmSync(`${dbPath}.pre-restore`, { force: true });
+      for (const n of readdirSync(dir)) {
+        if (n.includes('.restore-staging-')) {
+          rmSync(join(dir, n), { recursive: true, force: true });
+        }
+      }
     }
   });
 
@@ -696,13 +702,19 @@ describe('backup and restore', () => {
 
       expect(() => restoreDatabase(bakPath, dbPath)).toThrow(/manual recovery required/);
 
-      // The original and the validated backup are preserved for recovery.
-      expect(existsSync(`${dbPath}.pre-restore`)).toBe(true);
-      expect(existsSync(`${dbPath}.restore-staged`)).toBe(true);
+      // The original and the validated backup are preserved for recovery
+      // inside this restore's own staging directory.
+      const staging = readdirSync(dir).find((n) => n.includes('.restore-staging-'));
+      expect(staging).toBeDefined();
+      expect(existsSync(join(dir, staging!, 'saved'))).toBe(true);
+      expect(existsSync(join(dir, staging!, 'staged'))).toBe(true);
     } finally {
       await resetFsMocks();
-      rmSync(`${dbPath}.pre-restore`, { force: true });
-      rmSync(`${dbPath}.restore-staged`, { force: true });
+      for (const n of readdirSync(dir)) {
+        if (n.includes('.restore-staging-')) {
+          rmSync(join(dir, n), { recursive: true, force: true });
+        }
+      }
     }
   });
 
@@ -723,7 +735,7 @@ describe('backup and restore', () => {
       await resetFsMocks();
     }
 
-    expect(existsSync(`${freshTarget}.restore-staged`)).toBe(false);
+    expect(readdirSync(dir).filter((n) => n.includes('.restore-staging-'))).toHaveLength(0);
     expect(existsSync(freshTarget)).toBe(false);
   });
 
@@ -751,7 +763,7 @@ describe('backup and restore', () => {
     // sidecars for the restored file).
     expect(existsSync(`${dbPath}-wal`)).toBe(false);
     expect(existsSync(`${dbPath}-shm`)).toBe(false);
-    expect(existsSync(`${dbPath}.pre-restore`)).toBe(false);
+    expect(readdirSync(dir).filter((n) => n.includes('.restore-staging-'))).toHaveLength(0);
 
     const restored = openDatabase({ path: dbPath });
     app = restored;
