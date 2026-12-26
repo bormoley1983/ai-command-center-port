@@ -4,14 +4,14 @@
 
 ## Service boundaries
 
-Use the existing authenticated Fastify application, TypeScript domain services, SQLite connection and React shell. Extend services behind existing routes before adding endpoints. The reference tree is [the M1-6 candidate](https://github.com/bormoley1983/ai-command-center-port/tree/9a76f9397bc8218b6e3cd6cffc9a8c28b760973d). Everything explicitly described as proposed below is a design target. Confirm actual payload schemas and register ownership against the merged revision.
+Use the existing authenticated Fastify application, TypeScript domain services, SQLite connection and React shell. Extend services behind existing routes before adding endpoints. The reference tree is [the M1-6 candidate](https://github.com/bormoley1983/ai-command-center-port/tree/841f01ae7def0731f6a6ce1a466f231a513e250f). Everything explicitly described as proposed below is a design target. Confirm actual payload schemas and register ownership against the merged revision.
 
 | Existing interface under /api/v1 | Consumer and invariant |
 | --- | --- |
 | provider/settings GET and PUT, provider/availability GET, provider/probe POST | P01 consumes existing model settings, revision guard, authentication presence and capability data. Probe is stateless with CSRF and follows its existing special key rule. |
-| projects, cards, attempts, events | P02 and P07 use [board service](https://github.com/bormoley1983/ai-command-center-port/blob/9a76f9397bc8218b6e3cd6cffc9a8c28b760973d/src/server/routes/board.ts) IDs, revisions, attempt history and cursor. Manual entries retain their own identity. |
+| projects, cards, attempts, events | P02 and P07 use [board service](https://github.com/bormoley1983/ai-command-center-port/blob/841f01ae7def0731f6a6ce1a466f231a513e250f/src/server/routes/board.ts) IDs, revisions, attempt history and cursor. Manual entries retain their own identity. |
 | runs, runs/:id, runs/:id/events, runs/:id/proposals and proposal detail | P03 and P04 use immutable revisions and persisted state. The run ID and card ID occupy different namespaces. |
-| runs/:id/plan, decisions, questions and their answers, commands and command execution | Bind existing approval forms to current service evidence. Keep existing request fields and status semantics per [route](https://github.com/bormoley1983/ai-command-center-port/blob/9a76f9397bc8218b6e3cd6cffc9a8c28b760973d/src/server/routes/runs.ts). Plan decisions use the run version and target plan revision. Answer and planning routes use the expected state version. |
+| runs/:id/plan, decisions, questions and their answers, commands and command execution | Bind existing approval forms to current service evidence. Keep existing request fields and status semantics per [route](https://github.com/bormoley1983/ai-command-center-port/blob/841f01ae7def0731f6a6ce1a466f231a513e250f/src/server/routes/runs.ts). Plan decisions use the run version and target plan revision. Answer and planning routes use the expected state version. |
 | Worker proposal, correction, review dispatch, cycle decisions and cancellation | Invoke the supported service action. Keep reviewer evidence bound to the actual invocation. Pause when a role is unavailable. |
 | runs/:id/acceptance, runs/:id/apply-intent and candidate integration routes | Analysis uses a proposal digest. Patch intent also requires the expected run version. Combined approval and application use their own aggregate record. Require the production guard before durable intent for a disabled mode. |
 | Recovery, metrics, retention preview and deletion | Keep the service as authority for project boundaries, usage deduplication, protected rows, content claims and cleanup. |
@@ -31,7 +31,7 @@ POST /api/v1/runs/11/decisions
 { "kind": "plan", "decision": "approve", "expectedRunVersion": 3, "targetPlanRevision": 1 }
 ```
 
-Use a different idempotency key for each intent. An ambiguous response reuses that action's key and original body. Any changed input requires a new key and a fresh view. Treat the numbers as examples supplied by the latest response. Check required digest bindings and plan grant lists before turning the illustration into a fixture. Do not invent an approval payload to fill a missing service operation.
+Apply the current command-grant schema to every command decision. Use a different idempotency key for each intent. An ambiguous response reuses that action's key and original body. Any changed input requires a new key and a fresh view. Treat the numbers as examples supplied by the latest response. Check required digest bindings and plan grant lists before turning the illustration into a fixture. Do not invent an approval payload to fill a missing service operation.
 
 ## Launch transaction
 
@@ -63,7 +63,7 @@ For an uncertain client response, retain only the pending action ID, scope and m
 
 Tab A loads plan 1 at state version 3. Tab B requests changes and receives plan 2 at state version 6. Tab A posts the plan-1 decision above. Refuse the old request even if the revised plan has identical wording. Preserve both versions. A replay of an already committed launch returns its receipt and the current status, with separate labels for the two observations.
 
-The [team integration handler](https://github.com/bormoley1983/ai-command-center-port/blob/9a76f9397bc8218b6e3cd6cffc9a8c28b760973d/src/server/routes/integration.ts) receives aggregate identity in the path plus the run, expected revision, digest and an idempotency key in its accept input. Keep these distinct from ordinary run command bodies. Test both adapters against the integrated schema including approved digest, fresh review and authenticated actor binding.
+The [team integration handler](https://github.com/bormoley1983/ai-command-center-port/blob/841f01ae7def0731f6a6ce1a466f231a513e250f/src/server/routes/integration.ts) receives aggregate identity in the path plus the run, expected revision, digest and an idempotency key in its accept input. Keep these distinct from ordinary run command bodies. Test both adapters against the integrated schema including approved digest, fresh review and authenticated actor binding.
 
 ### Proposed operations by owner
 
@@ -124,7 +124,7 @@ Use the existing event cursor for board invalidation and the scoped run cursor f
 
 ## Persistence and change effects
 
-Conceptual record names below are proposals. Reuse an equivalent durable record where present. Choose actual migration versions only after H0. Use immutable checksummed changes in the existing [migration system](https://github.com/bormoley1983/ai-command-center-port/blob/9a76f9397bc8218b6e3cd6cffc9a8c28b760973d/src/server/db/migrations.ts).
+Conceptual record names below are proposals. Reuse an equivalent durable record where present. Choose actual migration versions only after H0. Use immutable checksummed changes in the existing [migration system](https://github.com/bormoley1983/ai-command-center-port/blob/841f01ae7def0731f6a6ce1a466f231a513e250f/src/server/db/migrations.ts).
 
 | Proposed records | Keys and constraints | Change event and retention |
 | --- | --- | --- |

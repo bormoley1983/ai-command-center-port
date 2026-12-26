@@ -17,7 +17,7 @@ Propose project archive settings with an expected revision, archive and restore 
 
 ## Statistics
 
-**D6b / W24 and W16.** Extend [S07](../ui-design/screens.md) and the [current projection](https://github.com/bormoley1983/ai-command-center-port/blob/9a76f9397bc8218b6e3cd6cffc9a8c28b760973d/src/server/metrics/projection.ts). Preserve the operator's selected project, model, outcome and dates. Add Agent, Service, Hour/day, Work time and Tokens. Link a task directly to History with its filters restored on return. Show top tasks by duration or reported tokens, drill into a day and show per-model cache statistics only when recorded.
+**D6b / W24 and W16.** Extend [S07](../ui-design/screens.md) and the [current projection](https://github.com/bormoley1983/ai-command-center-port/blob/841f01ae7def0731f6a6ce1a466f231a513e250f/src/server/metrics/projection.ts). Preserve the operator's selected project, model, outcome and dates. Add Agent, Service, Hour/day, Work time and Tokens. Link a task directly to History with its filters restored on return. Show top tasks by duration or reported tokens, drill into a day and show per-model cache statistics only when recorded.
 
 | Measure | Rule | Example assertion |
 | --- | --- | --- |

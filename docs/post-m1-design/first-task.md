@@ -16,7 +16,7 @@ The product test is an operator at a fresh Windows machine. They can finish a re
 | Test connection | Distinguish endpoint reachability, authentication, alias and role capabilities. Show observed time, tested alias and whether data leaves the machine. Keep a previously working setting available after a failed edit. | Unreachable, unauthenticated, alias unavailable, unsupported tools, structured output unavailable and unknown locality each explain the next action. A transport response cannot establish model locality. |
 | Optional adapters | Show one row each for host enablement, expected and detected version, authentication, supported roles, actual containment and last check. Offer refresh after host login. | Distinguish disabled, absent, incompatible, signed out, unprobed and restricted. No automatic installation or secret entry. A provider can be healthy and ineligible for writes. |
 
-Use the [provider routes](https://github.com/bormoley1983/ai-command-center-port/blob/9a76f9397bc8218b6e3cd6cffc9a8c28b760973d/src/server/routes/provider.ts). GET settings and availability on entry. Edit a local copy. Submit a CSRF-protected probe with the route's permitted body, no task content and no persistent change. PUT settings with the current expected revision and one durable mutation key. Reload availability after save. When the endpoint changes, invalidate model proof and old route confirmations. A response to an earlier probe cannot enable the new endpoint. On conflict compare the edited and saved aliases and require a conscious resubmission. Probe network I/O stays outside the settings transaction.
+Use the [provider routes](https://github.com/bormoley1983/ai-command-center-port/blob/841f01ae7def0731f6a6ce1a466f231a513e250f/src/server/routes/provider.ts). GET settings and availability on entry. Edit a local copy. Submit a CSRF-protected probe with the route's permitted body, no task content and no persistent change. PUT settings with the current expected revision and one durable mutation key. Reload availability after save. When the endpoint changes, invalidate model proof and old route confirmations. A response to an earlier probe cannot enable the new endpoint. On conflict compare the edited and saved aliases and require a conscious resubmission. Probe network I/O stays outside the settings transaction.
 
 **Ready to plan** requires an authenticated session, an accessible project, a valid goal and eligible planning route. Distinguish model setup from launch readiness. A provider outage during editing preserves the draft. At plan time recheck workspace identity, policy, route evidence and supported roles. An unavailable reviewer can block completion. Show this before launch along with permitted alternatives.
 
@@ -43,7 +43,7 @@ Start with component states using a fake probe and a real authenticated tests/e2
 
 ## Launch
 
-**D1b / W06, W18.** Extend [Board](https://github.com/bormoley1983/ai-command-center-port/blob/9a76f9397bc8218b6e3cd6cffc9a8c28b760973d/src/client/Board.tsx) and [Runs](https://github.com/bormoley1983/ai-command-center-port/blob/9a76f9397bc8218b6e3cd6cffc9a8c28b760973d/src/client/RunsPanel.tsx). Project and area appear above title and brief. If D4 is absent use the visible built-in role, scoped to that project. Allow an unassigned saved card. Select a valid role before planning. Offer one main action for the current step.
+**D1b / W06, W18.** Extend [Board](https://github.com/bormoley1983/ai-command-center-port/blob/841f01ae7def0731f6a6ce1a466f231a513e250f/src/client/Board.tsx) and [Runs](https://github.com/bormoley1983/ai-command-center-port/blob/841f01ae7def0731f6a6ce1a466f231a513e250f/src/client/RunsPanel.tsx). Project and area appear above title and brief. If D4 is absent use the visible built-in role, scoped to that project. Allow an unassigned saved card. Select a valid role before planning. Offer one main action for the current step.
 
 | Choice | Persisted result | What the user sees |
 | --- | --- | --- |
@@ -61,7 +61,7 @@ Show an expandable **Run settings** summary before launch and on the proposed pl
 
 ## Work
 
-**D1c / W22.** Map the [existing lifecycle](https://github.com/bormoley1983/ai-command-center-port/blob/9a76f9397bc8218b6e3cd6cffc9a8c28b760973d/src/server/runs/lifecycle.ts) to the task's persistent action area. The authenticated server computes eligible actions. On a stale version it returns a reason and new read link. The browser preserves a draft answer, clears stale checkmarks and returns focus to the changed heading.
+**D1c / W22.** Map the [existing lifecycle](https://github.com/bormoley1983/ai-command-center-port/blob/841f01ae7def0731f6a6ce1a466f231a513e250f/src/server/runs/lifecycle.ts) to the task's persistent action area. The authenticated server computes eligible actions. On a stale version it returns a reason and new read link. The browser preserves a draft answer, clears stale checkmarks and returns focus to the changed heading.
 
 | State | Information, action and next observable result |
 | --- | --- |
@@ -78,7 +78,7 @@ Show an expandable **Run settings** summary before launch and on the proposed pl
 
 ### Closing the worker gap
 
-Inventory the actual loop behind [run routes](https://github.com/bormoley1983/ai-command-center-port/blob/9a76f9397bc8218b6e3cd6cffc9a8c28b760973d/src/server/routes/runs.ts). Planning and approval alone cannot demonstrate a running service. Trace one synthetic run through launch, provider event, question, bounded tool, proposal, verified reviewer and result. Mark which transition is already driven, which requires an authenticated user action and which lacks a service driver. Use service-owned dispatch for missing model invocations. Never collect raw provider envelopes or reviewer verdicts from a browser form.
+Inventory the actual loop behind [run routes](https://github.com/bormoley1983/ai-command-center-port/blob/841f01ae7def0731f6a6ce1a466f231a513e250f/src/server/routes/runs.ts). Planning and approval alone cannot demonstrate a running service. Trace one synthetic run through launch, provider event, question, bounded tool, proposal, verified reviewer and result. Mark which transition is already driven, which requires an authenticated user action and which lacks a service driver. Use service-owned dispatch for missing model invocations. Never collect raw provider envelopes or reviewer verdicts from a browser form.
 
 A newly needed driver claims one pending step in a short transaction with expected state, approved plan, role, environment and operation identity. Reuse the existing invocation ledger, process ownership and F6 start gate. Release the database before model, file or command work. Publish each result only against its live claim. Unknown dispatch after a crash goes to reconciliation. Replay-safe reads can restart from a persisted checkpoint. Cancellation blocks new claims immediately and shows the worker as stopping until ownership is reconciled.
 
@@ -100,7 +100,7 @@ Keep one revision picker with a short identity for navigation, full digest avail
 
 ## Verified outcome
 
-**D1d / W22.** Production writes require the independent proof and per-operation platform evidence defined in [ADR 0014](../decisions/0014-f6-os-primitive-selection-and-proof.md). The [candidate selector](https://github.com/bormoley1983/ai-command-center-port/blob/9a76f9397bc8218b6e3cd6cffc9a8c28b760973d/src/server/workspace/apply.ts#L143) returns null. Use the capability block in both the UI and server. A stale positive probe cannot authorize application.
+**D1d / W22.** Production writes require the independent proof and per-operation platform evidence defined in [ADR 0014](../decisions/0014-f6-os-primitive-selection-and-proof.md). The [candidate selector](https://github.com/bormoley1983/ai-command-center-port/blob/841f01ae7def0731f6a6ce1a466f231a513e250f/src/server/workspace/apply.ts#L143) returns null. Use the capability block in both the UI and server. A stale positive probe cannot authorize application.
 
 1. Validate reviewer invocation, digest, user identity, plan, applicable grants, workspace identity, resource ownership, expected originals, proposal bytes, operation types and actual backend support before consent can create intent. Repeat the applicable checks at the guarded mutation boundary. If membership, checks or bytes change, invalidate the decision.
 2. Record authorized intent, including recovery references. Keep one writer. Show per-path pending, verified, restored, unchanged, conflicting or uncertain evidence from the operation journal. Verify the exact postimage and required absences before successful completion. An acknowledged HTTP response only establishes the recorded action it describes.
