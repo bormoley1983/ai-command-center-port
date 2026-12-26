@@ -43,6 +43,12 @@ A user creates a project by selecting a local folder or cloning a Git repository
 
 Minimum run lifecycle: draft → planning → awaiting plan approval → executing → review → awaiting user acceptance → accepted or rejected, with paused, interrupted, failed and cancelled outcomes as appropriate. Persist explicit state transitions with timestamps and causal events. A reviewer checks the result at least once by default, may request changes when configured, and cannot self-approve final user acceptance. Make failures and disabled integrations visible.
 
+### Proposed browser behavior after M1-6
+
+The [post-M1 design](post-m1-design/README.md) maps 29 user journeys to the existing requirements and proposed follow-ups. The [screen proposal](post-m1-design/screens.md) covers stage mapping, pending counts and task navigation. The [candidate checks](post-m1-design/delivery.md) define the evidence for the first integrated workflow. [ADR 0021](decisions/0021-post-m1-workflow-projections.md) is proposed for review. The agreed product scope and acceptance gates remain authoritative.
+
+The user requested a Manual/YOLO switch for card-driven agent work. Manual offers **Start** and **Proceed** on eligible cards. In YOLO a deliberate queue move can initiate planning and an approved step can proceed automatically. The [mode contract](post-m1-design/start-mode.md) proposes triggers, defaults and controls. Safety, disclosure, review and acceptance decisions retain their existing authority.
+
 ## 5. Orchestration and parallel work
 
 1. The coordinator creates a plan, tasks, assignments and proposed agent roles. Display provider/model, access modes, concurrency/runtime limits and anticipated Git actions where known.

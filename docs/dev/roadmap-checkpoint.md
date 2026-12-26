@@ -6,6 +6,8 @@ Reviewed 26 December 2026 against [develop at de8f29a](https://github.com/bormol
 
 **M0, M1a and M1b all have open release gates.** The largest risk to the first usable Windows workflow is applying an accepted edit to the original workspace. The two-worker demonstration applied the reviewed edits through a test path. The [production selector](https://github.com/bormoley1983/ai-command-center-port/blob/1c04c0d6e96920c0d0266681345426b382a47341/src/server/workspace/apply.ts#L143) returns null. This affects single-worker and combined proposals. Keep production mutation disabled until [ADR 0014](../decisions/0014-f6-os-primitive-selection-and-proof.md) is satisfied.
 
+**After merge.** [PR #33](https://github.com/bormoley1983/ai-command-center-port/pull/33) landed on develop as 1d60f11. The [current delivery queue](../post-m1-design/delivery.md) covers the remaining prerequisites and supersedes the sequencing below. The tables preserve the original review snapshots.
+
 ## Implementation inventory
 
 Checked rows mean the named implementation landed on develop. Backlog checkboxes track acceptance, including evidence and independent review. Branch-only work can still change or be lost during integration.
