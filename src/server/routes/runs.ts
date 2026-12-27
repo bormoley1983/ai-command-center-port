@@ -524,6 +524,38 @@ export function serviceEvidenceFor(
     } catch {
       return `missing:${rel}`;
     }
+    // Pre-open re-verification: the root re-sample and file
+    // lstat above are separated by the parent walk and
+    // realpath resolution, during which a replacement could
+    // be installed. Re-check the root identity and the file
+    // identity against the pre-open snapshot NOW — before
+    // any descriptor is opened — and refuse on any drift.
+    if (expectedRootIdentity !== undefined) {
+      try {
+        const rootBeforeOpen = fs.lstatSync(rootPath);
+        if (
+          rootBeforeOpen.isSymbolicLink() ||
+          !rootBeforeOpen.isDirectory() ||
+          `${String(rootBeforeOpen.dev)}:${String(rootBeforeOpen.ino)}` !== expectedRootIdentity
+        ) {
+          return `root-unstable:${rel}`;
+        }
+      } catch {
+        return `root-unstable:${rel}`;
+      }
+    }
+    try {
+      const fileBeforeOpen = fs.lstatSync(join(rootPath, normalized));
+      if (
+        !fileBeforeOpen.isFile() ||
+        `${String(fileBeforeOpen.dev)}:${String(fileBeforeOpen.ino)}:${String(fileBeforeOpen.size)}` !==
+          `${String(preOpen.dev)}:${String(preOpen.ino)}:${String(preOpen.size)}`
+      ) {
+        return `unstable:${rel}`;
+      }
+    } catch {
+      return `unstable:${rel}`;
+    }
     // Verified-handle read: open once, verify the handle's
     // identity (dev/ino) against the resolved path, then read
     // exclusively through the descriptor — the pathname is never
@@ -2042,30 +2074,27 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
                        AND target_plan_revision = ? AND requested_at >= ?`,
                   )
                   .all(runId, frozenRevision ?? -1, claimCreatedAt!);
-          if (candidates.length === 1) {
-            // Atomically bind the uniquely proven approval to
-            // this step before finalizing the ledger: a legacy
-            // NULL-key row must become keyed, or the next
-            // verifiedReceipt (which requires the exact key)
-            // would reject the just-recorded repair. Ambiguous
-            // or already-bound rows refuse before success.
-            // Keyed candidates already carry the key.
-            if (keyedAll.length === 0) {
-              const bound = db
-                .statement(
-                  "UPDATE command_approvals SET resume_step_key = ? WHERE id = ? AND status = 'pending' AND resume_step_key IS NULL",
-                )
-                .run(
-                  `worker-resume-${String(runId)}-${String(request.body.releaseId)}-${String(generation)}-${String(bodyApprovalCount)}`,
-                  candidates[0]!.id,
-                );
-              if (bound.changes !== 1) {
-                throw new RunError(
-                  409,
-                  `resume step for run ${String(runId)} has no completed receipt for the carried identity`,
-                );
-              }
+          // Ambiguous legacy ownership: a decided unkeyed
+          // approval for the same frozen revision window means
+          // this step may already have prompted once; never
+          // bind a later pending unkeyed row to it.
+          if (keyedAll.length === 0) {
+            const decidedLegacy = db
+              .statement<{ id: number }>(
+                `SELECT id FROM command_approvals
+                 WHERE run_id = ? AND status != 'pending'
+                   AND resume_step_key IS NULL
+                   AND target_plan_revision = ? AND requested_at >= ?`,
+              )
+              .all(runId, frozenRevision ?? -1, claimCreatedAt!);
+            if (decidedLegacy.length > 0) {
+              throw new RunError(
+                409,
+                `resume step for run ${String(runId)} has no completed receipt for the carried identity`,
+              );
             }
+          }
+          if (candidates.length === 1) {
             const reconciled = {
               requested: true,
               commandId: candidates[0]!.command_id,
@@ -2082,12 +2111,70 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
                 intentHash: historical.intentHash,
               },
             };
-            db.statement(
-              "UPDATE idempotency_keys SET result = ? WHERE key = ? AND result = '__idempotency_pending__'",
-            ).run(
-              JSON.stringify(reconciled),
-              `worker-resume-${String(runId)}-${String(request.body.releaseId)}-${String(generation)}-${String(bodyApprovalCount)}`,
-            );
+            // One write transaction: recheck the pending
+            // claim and the approval identity, then bind the
+            // approval (legacy only) and finalize the ledger
+            // atomically. Both conditional updates must
+            // affect exactly one row, or the whole repair
+            // rolls back and refuses — never a bound approval
+            // with a still-pending ledger, never a false
+            // success on a zero-change finalization.
+            withWriteTransaction(db, () => {
+              const claimRow = db
+                .statement<{ result: string }>('SELECT result FROM idempotency_keys WHERE key = ?')
+                .get(
+                  `worker-resume-${String(runId)}-${String(request.body.releaseId)}-${String(generation)}-${String(bodyApprovalCount)}`,
+                );
+              if (claimRow?.result !== '__idempotency_pending__') {
+                throw new RunError(
+                  409,
+                  `resume step for run ${String(runId)} has no completed receipt for the carried identity`,
+                );
+              }
+              try {
+                if (keyedAll.length === 0) {
+                  const bound = db
+                    .statement(
+                      "UPDATE command_approvals SET resume_step_key = ? WHERE id = ? AND status = 'pending' AND resume_step_key IS NULL",
+                    )
+                    .run(
+                      `worker-resume-${String(runId)}-${String(request.body.releaseId)}-${String(generation)}-${String(bodyApprovalCount)}`,
+                      candidates[0]!.id,
+                    );
+                  if (bound.changes !== 1) {
+                    throw new RunError(
+                      409,
+                      `resume step for run ${String(runId)} has no completed receipt for the carried identity`,
+                    );
+                  }
+                }
+                const finalized = db
+                  .statement(
+                    "UPDATE idempotency_keys SET result = ? WHERE key = ? AND result = '__idempotency_pending__'",
+                  )
+                  .run(
+                    JSON.stringify(reconciled),
+                    `worker-resume-${String(runId)}-${String(request.body.releaseId)}-${String(generation)}-${String(bodyApprovalCount)}`,
+                  );
+                if (finalized.changes !== 1) {
+                  throw new RunError(
+                    409,
+                    `resume step for run ${String(runId)} has no completed receipt for the carried identity`,
+                  );
+                }
+              } catch (error) {
+                // A failed write (constraint, trigger, lock)
+                // rolls the whole repair back; surface it as
+                // a retryable refusal, never a 500 or success.
+                if (error instanceof RunError) {
+                  throw error;
+                }
+                throw new RunError(
+                  409,
+                  `resume step for run ${String(runId)} has no completed receipt for the carried identity`,
+                );
+              }
+            });
             return reply
               .code(200)
               .send({ ...reconciled, duplicate: true, stepId: request.body.stepId });

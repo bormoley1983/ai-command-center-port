@@ -475,6 +475,196 @@ describe('P03 next-action / proceed / release-claim routes', () => {
     rmSync(dir, { recursive: true, force: true });
   });
 
+  it('legacy repair rolls back when the ledger finalization aborts or affects zero rows', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'p03-legacy-rollback-'));
+    writeFileSync(join(dir, 'data.txt'), 'v1');
+    const { app } = seed('manual');
+    app.statement('UPDATE projects SET root_path = ? WHERE id = 1').run(dir);
+    app.statement('UPDATE plan_revisions SET read_scope_json = ? WHERE id = 1').run('["data.txt"]');
+    app.statement('UPDATE plan_revisions SET commands_json = ? WHERE id = 1').run(
+      JSON.stringify([
+        {
+          id: 'cmd-a',
+          executable: process.execPath,
+          arguments: ['-e', 'process.exit(0)'],
+          workingDirectory: '.',
+          purpose: 'test command',
+        },
+      ]),
+    );
+    const releaseId = approve(app);
+    const { server, headers } = await authedServer(app);
+    expect(
+      (
+        await server.inject({
+          method: 'POST',
+          url: '/api/v1/runs/1/proceed',
+          headers: headers(),
+          payload: { releaseId, expectedRunVersion: 3 },
+        })
+      ).statusCode,
+    ).toBe(201);
+    const body = {
+      releaseId,
+      stepId: `resume-step-1-${releaseId}-1-0`,
+      approvalCount: 0,
+    };
+    const first = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/worker/resume-step',
+      headers: headers(),
+      payload: body,
+    });
+    expect(first.statusCode).toBe(200);
+    const approvalId = first.json().approvalId as string;
+    app
+      .statement("UPDATE idempotency_keys SET result = '__idempotency_pending__' WHERE key = ?")
+      .run(`worker-resume-1-${releaseId}-1-0`);
+    app
+      .statement('UPDATE command_approvals SET resume_step_key = NULL WHERE id = ?')
+      .run(approvalId);
+    // Forced second-write abort: the ledger finalization
+    // raises, so the approval bind must roll back too.
+    app.exec(
+      "CREATE TRIGGER p03_abort_finalize BEFORE UPDATE ON idempotency_keys BEGIN SELECT RAISE(ABORT, 'forced'); END",
+    );
+    const aborted = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/worker/resume-step',
+      headers: headers(),
+      payload: body,
+    });
+    expect(aborted.statusCode).toBe(409);
+    expect(
+      app
+        .statement<{ k: string | null }>(
+          'SELECT resume_step_key AS k FROM command_approvals WHERE id = ?',
+        )
+        .get(approvalId)!.k,
+    ).toBeNull();
+    expect(
+      app
+        .statement<{ result: string }>('SELECT result FROM idempotency_keys WHERE key = ?')
+        .get(`worker-resume-1-${releaseId}-1-0`)!.result,
+    ).toBe('__idempotency_pending__');
+    app.exec('DROP TRIGGER p03_abort_finalize');
+    // Zero-change finalization: claim no longer pending, so
+    // the repair refuses and the approval stays unbound.
+    app
+      .statement("UPDATE idempotency_keys SET result = 'sentinel' WHERE key = ?")
+      .run(`worker-resume-1-${releaseId}-1-0`);
+    const zeroChange = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/worker/resume-step',
+      headers: headers(),
+      payload: body,
+    });
+    expect(zeroChange.statusCode).toBe(409);
+    expect(
+      app
+        .statement<{ k: string | null }>(
+          'SELECT resume_step_key AS k FROM command_approvals WHERE id = ?',
+        )
+        .get(approvalId)!.k,
+    ).toBeNull();
+    // Restoring the pending claim lets the same repair succeed.
+    app
+      .statement("UPDATE idempotency_keys SET result = '__idempotency_pending__' WHERE key = ?")
+      .run(`worker-resume-1-${releaseId}-1-0`);
+    const repaired = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/worker/resume-step',
+      headers: headers(),
+      payload: body,
+    });
+    expect(repaired.statusCode).toBe(200);
+    expect(repaired.json()).toMatchObject({ requested: true, approvalId, duplicate: true });
+    await server.close();
+    app.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('legacy repair refuses decided unkeyed A with pending unkeyed B and leaves B unbound', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'p03-legacy-ambiguous-'));
+    writeFileSync(join(dir, 'data.txt'), 'v1');
+    const { app } = seed('manual');
+    app.statement('UPDATE projects SET root_path = ? WHERE id = 1').run(dir);
+    app.statement('UPDATE plan_revisions SET read_scope_json = ? WHERE id = 1').run('["data.txt"]');
+    app.statement('UPDATE plan_revisions SET commands_json = ? WHERE id = 1').run(
+      JSON.stringify([
+        {
+          id: 'cmd-a',
+          executable: process.execPath,
+          arguments: ['-e', 'process.exit(0)'],
+          workingDirectory: '.',
+          purpose: 'test command',
+        },
+      ]),
+    );
+    const releaseId = approve(app);
+    const { server, headers } = await authedServer(app);
+    expect(
+      (
+        await server.inject({
+          method: 'POST',
+          url: '/api/v1/runs/1/proceed',
+          headers: headers(),
+          payload: { releaseId, expectedRunVersion: 3 },
+        })
+      ).statusCode,
+    ).toBe(201);
+    const body = {
+      releaseId,
+      stepId: `resume-step-1-${releaseId}-1-0`,
+      approvalCount: 0,
+    };
+    const first = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/worker/resume-step',
+      headers: headers(),
+      payload: body,
+    });
+    expect(first.statusCode).toBe(200);
+    const approvalId = first.json().approvalId as number;
+    app
+      .statement("UPDATE idempotency_keys SET result = '__idempotency_pending__' WHERE key = ?")
+      .run(`worker-resume-1-${releaseId}-1-0`);
+    // A is decided and unkeyed; B is a later pending unkeyed
+    // row on the same frozen revision.
+    app
+      .statement(
+        "UPDATE command_approvals SET status = 'denied', resume_step_key = NULL WHERE id = ?",
+      )
+      .run(approvalId);
+    const b = app
+      .statement(
+        "INSERT INTO command_approvals (run_id, command_id, status, display_json, target_plan_revision, requested_at, resume_step_key) VALUES (1, 'cmd-b', 'pending', '{}', 1, '2026-12-26T00:00:01.000Z', NULL) RETURNING id",
+      )
+      .get() as { id: number };
+    const refused = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/worker/resume-step',
+      headers: headers(),
+      payload: body,
+    });
+    expect(refused.statusCode).toBe(409);
+    expect(
+      app
+        .statement<{ k: string | null }>(
+          'SELECT resume_step_key AS k FROM command_approvals WHERE id = ?',
+        )
+        .get(b.id)!.k,
+    ).toBeNull();
+    expect(
+      app
+        .statement<{ result: string }>('SELECT result FROM idempotency_keys WHERE key = ?')
+        .get(`worker-resume-1-${releaseId}-1-0`)!.result,
+    ).toBe('__idempotency_pending__');
+    await server.close();
+    app.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
   it('direct worker proposal gate rejects a moved root, then reauthorizes when the root returns', async () => {
     // Keep projects.root_path unchanged throughout: the
     // authorization must follow the directory identity, not

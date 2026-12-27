@@ -65,15 +65,18 @@ function fakeFs(state: {
   swapAfterOpens?: number;
   swapOnClose?: boolean;
   swapAfterLstats?: number;
+  swapOnRealpath?: boolean;
   counter?: { opens: number; reads: number };
   eof?: boolean;
 }): InspectFs {
   let opens = 0;
   let closes = 0;
   let lstats = 0;
+  let swappedOnRealpath = false;
   const current = (): { rootIno: number; subIno: number; fileIno: number } => {
-    const swapped =
-      state.swapAfterLstats !== undefined
+    const swapped = state.swapOnRealpath
+      ? swappedOnRealpath
+      : state.swapAfterLstats !== undefined
         ? lstats >= state.swapAfterLstats
         : state.swapOnClose
           ? closes >= 1
@@ -99,8 +102,17 @@ function fakeFs(state: {
   }) as unknown as InspectFs['lstatSync'];
   return {
     lstatSync,
-    realpathSync: ((p: string) => p) as unknown as InspectFs['realpathSync'],
+    realpathSync: ((p: string) => {
+      if (state.swapOnRealpath) {
+        swappedOnRealpath = true;
+      }
+      return p;
+    }) as unknown as InspectFs['realpathSync'],
     openSync: (() => {
+      if (state.swapOnRealpath) {
+        // Original directory restored before the post-open walk.
+        swappedOnRealpath = false;
+      }
       opens += 1;
       if (state.counter) {
         state.counter.opens += 1;
@@ -177,6 +189,32 @@ describe('serviceEvidenceFor fs injection', () => {
     expect(ev?.stepDigests).not.toContain(createHash('sha256').update('hello').digest('hex'));
     // The pre-open root re-sample catches the swap before
     // any replacement file is opened or read.
+    expect(counter.opens).toBe(0);
+    expect(counter.reads).toBe(0);
+  });
+
+  it('fails closed when a replacement is installed after resolution and restored before the post-open walk', () => {
+    const counter = { opens: 0, reads: 0 };
+    // Replacement (distinct root/sub/file identities) appears
+    // at realpath resolution and is restored by open time: the
+    // post-open walk would see the original, but the pre-open
+    // re-verification must refuse before any open or read.
+    const ev = serviceEvidenceFor(
+      seed(),
+      1,
+      fakeFs({
+        rootIno: 1,
+        subIno: 2,
+        fileIno: 3,
+        postOpen: { rootIno: 99, subIno: 77, fileIno: 88 },
+        swapOnRealpath: true,
+        counter,
+      }),
+      '1:1',
+    );
+    expect(ev?.contentOk).toBe(false);
+    expect(ev?.stepDigests).toContain('root-unstable:sub/data.txt');
+    expect(ev?.stepDigests).not.toContain(createHash('sha256').update('hello').digest('hex'));
     expect(counter.opens).toBe(0);
     expect(counter.reads).toBe(0);
   });
