@@ -251,14 +251,22 @@ export function Board(): JSX.Element {
     const rebuildId = ++deskRebuildIdRef.current;
     deskRebuildActiveRef.current = true;
     deskTargetPagesRef.current = target;
-    const isOwner = (activeToken: string | null = token): boolean =>
-      deskRebuildIdRef.current === rebuildId &&
-      deskProjectRef.current === projectId &&
-      deskTokenRef.current === activeToken &&
-      deskSeqRef.current === baseline.asOfSeq &&
-      deskViewedRevRef.current === baseline.viewedRev;
     void (async (): Promise<void> => {
       let currentBase = baseline;
+      // Ownership is judged against the live baseline: after a restart
+      // accepts a newer first page, continuations must be checked
+      // against that newer tuple, not the original confirmation.
+      const isOwner = (activeToken: string | null = currentToken): boolean =>
+        deskRebuildIdRef.current === rebuildId &&
+        deskProjectRef.current === projectId &&
+        deskTokenRef.current === activeToken &&
+        deskSeqRef.current === currentBase.asOfSeq &&
+        deskViewedRevRef.current === currentBase.viewedRev;
+      const releaseOwned = (): void => {
+        if (deskRebuildIdRef.current === rebuildId) {
+          deskRebuildActiveRef.current = false;
+        }
+      };
       let currentToken: string | null = token;
       let fetched = deskDisplayedPagesRef.current; // pages already committed
       let restarts = 0;
@@ -267,15 +275,15 @@ export function Board(): JSX.Element {
         try {
           cont = await fetchDesk(projectId, { pageToken: currentToken });
         } catch {
-          if (deskRebuildIdRef.current === rebuildId) {
-            deskRebuildActiveRef.current = false;
-          }
-          if (isOwner(currentToken)) {
+          const owned = isOwner(currentToken);
+          releaseOwned();
+          if (owned) {
             setDeskStale(true); // keep committed pages; mark unconfirmed tail
           }
           return;
         }
         if (!isOwner(currentToken)) {
+          releaseOwned();
           return; // superseded by a newer generation/project/install
         }
         if (
@@ -288,10 +296,9 @@ export function Board(): JSX.Element {
           try {
             fresh = await fetchDesk(projectId);
           } catch {
-            if (deskRebuildIdRef.current === rebuildId) {
-              deskRebuildActiveRef.current = false;
-            }
-            if (isOwner(currentToken)) {
+            const owned = isOwner(currentToken);
+            releaseOwned();
+            if (owned) {
               setDeskStale(true);
             }
             return;
@@ -305,6 +312,7 @@ export function Board(): JSX.Element {
             fresh.asOfSeq < deskSeqRef.current ||
             (fresh.asOfSeq === deskSeqRef.current && fresh.viewedRev < deskViewedRevRef.current)
           ) {
+            releaseOwned();
             return;
           }
           currentBase = { asOfSeq: fresh.asOfSeq, viewedRev: fresh.viewedRev };

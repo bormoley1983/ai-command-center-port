@@ -112,7 +112,12 @@ let deskSeqOverride: number | null = null;
 // Keyed `${projectId}|${pageToken ?? ''}` -> DeskResult, checked first in
 // the desk branch so tests can script multi-page, multi-project chains.
 let deskPlan: Record<string, unknown> | null = null;
-const deskDeferred: Array<{ key: string; resolve: (resp: unknown) => void }> = [];
+const deskDeferred: Array<{
+  key: string;
+  resolve: (resp: unknown) => void;
+  reject: (err: unknown) => void;
+  live: boolean;
+}> = [];
 const deskFailKeys = new Set<string>();
 const deskDeferOnce = new Map<string, number>(); // key -> fetches to skip before deferring once
 let deskViewedRevOverride: number | null = null;
@@ -237,14 +242,28 @@ function routeFetch(): (input: unknown, init?: RequestInit) => Promise<Response>
             deskDeferOnce.set(planKey, skip - 1);
           } else {
             deskDeferOnce.delete(planKey);
-            return new Promise<Response>((resolve) => {
-              deskDeferred.push({ key: planKey, resolve: (resp) => resolve(ok(resp)) });
+            return new Promise<Response>((resolve, reject) => {
+              deskDeferred.push({
+                key: planKey,
+                resolve: (resp) => resolve(ok(resp)),
+                reject: (err) => reject(err),
+                live: true,
+              });
             });
           }
         }
-        if (deskDeferred.some((d) => d.key === planKey)) {
-          return new Promise<Response>((resolve) => {
-            deskDeferred.push({ key: planKey, resolve: (resp) => resolve(ok(resp)) });
+        const deferredIdx = deskDeferred.findIndex((d) => d.key === planKey && !d.live);
+        if (deferredIdx !== -1) {
+          // Single-use intercept marker: consume it, then park this
+          // fetch as a live deferred promise the test resolves/rejects.
+          deskDeferred.splice(deferredIdx, 1);
+          return new Promise<Response>((resolve, reject) => {
+            deskDeferred.push({
+              key: planKey,
+              resolve: (resp) => resolve(ok(resp)),
+              reject: (err) => reject(err),
+              live: true,
+            });
           });
         }
         return ok(deskPlan[planKey]);
@@ -1457,7 +1476,12 @@ describe('P07 desk projection', () => {
       '1|': page(1, 4, 't2', [item(1, 11, 'Desk card')]),
       '1|t2': page(1, 4, null, [item(1, 12, 'Second desk card')]),
     };
-    deskDeferred.push({ key: '1|t2', resolve: () => undefined });
+    deskDeferred.push({
+      key: '1|t2',
+      resolve: () => undefined,
+      reject: () => undefined,
+      live: false,
+    });
     const refresh = (): void => {
       act(() => {
         (byTestId('desk-refresh') as HTMLElement).dispatchEvent(
@@ -1674,9 +1698,10 @@ describe('P07 desk projection', () => {
     seq: number,
     next: string | null,
     items: Record<string, unknown>[],
+    viewedRev = 0,
   ): Record<string, unknown> => ({
     asOfSeq: seq,
-    viewedRev: 0,
+    viewedRev,
     projectId,
     scope: 'desk',
     counts: { cards: items.length, pending: 1, unread: 0 },
@@ -1701,7 +1726,6 @@ describe('P07 desk projection', () => {
 
   it('rejects a delayed restart first page older than a manually installed revision', async () => {
     resetState();
-    // Load two pages at seq 3 first so the rebuild has a target depth.
     deskPlan = {
       '1|': deskPageOf(1, 3, 't2', [deskItemOf(1, 11, 'First desk card')]),
       '1|t2': deskPageOf(1, 3, null, [deskItemOf(1, 12, 'Second desk card')]),
@@ -1719,7 +1743,7 @@ describe('P07 desk projection', () => {
     await settle();
     expect(container.textContent).toContain('Second desk card');
     // Confirm seq 4; continuation reports seq 5, so the rebuild restarts
-    // from a fresh first page (deferred).
+    // from a fresh first page. Defer exactly that fresh fetch.
     deskPlan = {
       '1|': deskPageOf(1, 4, 't2', [deskItemOf(1, 11, 'First desk card')]),
       '1|t2': deskPageOf(1, 5, null, [deskItemOf(1, 12, 'Second desk card')]),
@@ -1730,6 +1754,8 @@ describe('P07 desk projection', () => {
     deskDeferOnce.set('1|', 1); // skip the confirm first-page fetch, defer the restart fresh fetch
     refreshDesk();
     await settle();
+    const deferred = deskDeferred.filter((d) => d.key === '1|');
+    expect(deferred.length).toBeGreaterThan(0); // the restart fresh fetch really was deferred
     // Manual advance to seq 6 installs before the fresh seq-5 page lands.
     deskPlan = {
       ...deskPlan,
@@ -1739,15 +1765,13 @@ describe('P07 desk projection', () => {
     await settle();
     refreshDesk();
     await settle();
-    const deferred = deskDeferred.splice(0).filter((d) => d.key === '1|');
+    expect(container.textContent).toContain('Sixth desk card');
+    // Release the older seq-5 fresh page: it must not overwrite seq 6,
+    // without another refresh.
     for (const d of deferred) {
       d.resolve(deskPageOf(1, 5, null, [deskItemOf(1, 12, 'Fifth desk card')]));
     }
     await settle(10);
-    refreshDesk();
-    await settle();
-    refreshDesk();
-    await settle();
     expect(container.textContent).toContain('Sixth desk card');
     expect(container.textContent).not.toContain('Fifth desk card');
   });
@@ -1774,29 +1798,38 @@ describe('P07 desk projection', () => {
     clickDeskMore();
     await settle();
     expect(container.textContent).toContain('Second desk card');
-    // Confirm seq 4 with the rebuild continuation deferred, then switch.
+    // Defer A's rebuild continuation, then confirm seq 4 so the rebuild
+    // is genuinely waiting on the deferred '1|t2' request.
     deskPlan = {
       ...deskPlan,
       '1|': deskPageOf(1, 4, 't2', [deskItemOf(1, 11, 'First desk card')]),
       '1|t2': deskPageOf(1, 4, null, [deskItemOf(1, 12, 'Second desk card')]),
     };
-    deskDeferred.push({ key: '1|t2', resolve: () => undefined });
+    deskDeferred.push({
+      key: '1|t2',
+      resolve: () => undefined,
+      reject: () => undefined,
+      live: false,
+    });
     refreshDesk();
     await settle();
     refreshDesk();
     await settle();
+    expect(calls.some((c) => c.url.includes('projectId=1&pageToken=t2'))).toBe(true);
+    const pending = deskDeferred.filter((d) => d.key === '1|t2');
+    expect(pending.length).toBeGreaterThan(0);
     setSelect('project-select', '2');
     await settle();
     expect(container.textContent).toContain('Beta desk card');
-    // A's deferred continuation now rejects; B must stay unmarked.
-    deskFailKeys.add('1|t2');
-    const deferred = deskDeferred.splice(0).filter((d) => d.key === '1|t2');
-    for (const d of deferred) {
-      d.resolve(deskPageOf(1, 4, null, [deskItemOf(1, 12, 'Second desk card')]));
+    // Reject A's outstanding continuation after B mounts: B must stay
+    // unmarked and fully usable.
+    for (const d of pending) {
+      d.reject(new Error('A continuation failed'));
     }
     await settle(10);
     expect(container.textContent).toContain('Beta desk card');
     expect(container.textContent).not.toContain('(stale)');
+    expect(calls.some((c) => c.url === '/api/v1/desk?projectId=2')).toBe(true);
   });
 
   it('preserves the rebuild across an intervening equal refresh', async () => {
@@ -1822,7 +1855,12 @@ describe('P07 desk projection', () => {
     await settle();
     expect(container.textContent).toContain('Third desk card');
     deskPlan = mk(4);
-    deskDeferred.push({ key: '1|t2', resolve: () => undefined });
+    deskDeferred.push({
+      key: '1|t2',
+      resolve: () => undefined,
+      reject: () => undefined,
+      live: false,
+    });
     refreshDesk();
     await settle();
     refreshDesk();
@@ -1900,16 +1938,64 @@ describe('P07 desk projection', () => {
     await settle();
     clickDeskMore();
     await settle();
-    // Confirm seq 4; continuation reports seq 5 -> restart from fresh
-    // first page at seq 5, then continue at seq 5.
+    // Confirm seq 4; the continuation reports seq 5, so the rebuild
+    // restarts from a fresh first page. Defer that fresh fetch and
+    // release it at seq 5, then continue at seq 5.
     deskPlan = {
-      '1|': deskPageOf(1, 5, 't2', [deskItemOf(1, 11, 'First desk card')]),
-      '1|t2': deskPageOf(1, 5, null, [deskItemOf(1, 12, 'Second desk card')]),
+      '1|': deskPageOf(1, 4, 't2', [deskItemOf(1, 11, 'First desk card')]),
+      '1|t2': deskPageOf(1, 5, 't3', [deskItemOf(1, 12, 'Second desk card')]),
+      '1|t3': deskPageOf(1, 5, null, [deskItemOf(1, 13, 'Third desk card')]),
     };
     refreshDesk();
-    await settle(); // pending (seq 4 via plan? plan is 5)
+    await settle(); // pending hold at seq 4
+    deskDeferOnce.set('1|', 1); // skip the confirm fetch, defer the restart fresh fetch
     refreshDesk();
+    await settle(); // confirm seq 4, rebuild hits seq-5 continuation
+    const deferred = deskDeferred.filter((d) => d.key === '1|' && d.live);
+    expect(deferred.length).toBe(1);
+    for (const d of deferred) {
+      d.resolve(deskPageOf(1, 5, 't2', [deskItemOf(1, 11, 'First desk card')]));
+    }
+    await settle(10);
+    expect(container.textContent).toContain('First desk card');
+    expect(container.textContent).toContain('Second desk card');
+    expect(container.textContent).not.toContain('Third desk card');
+    expect(container.textContent).not.toContain('(stale)');
+    // Manual paging still works on the rebuilt cursor.
+    clickDeskMore();
     await settle();
+    expect(container.textContent).toContain('Third desk card');
+    expect(container.textContent).not.toContain('(stale)');
+  });
+
+  it('restarts coherently on a viewedRev-only change', async () => {
+    resetState();
+    deskPlan = {
+      '1|': deskPageOf(1, 3, 't2', [deskItemOf(1, 11, 'First desk card')], 0),
+      '1|t2': deskPageOf(1, 3, null, [deskItemOf(1, 12, 'Second desk card')], 0),
+    };
+    state = {
+      ...state,
+      projects: [projectA],
+      cardsByProject: { 1: [card({ id: 11, title: 'Desk card' })] },
+      detailByProject: { 1: detailA },
+      cardById: {},
+    };
+    renderBoard();
+    await settle();
+    clickDeskMore();
+    await settle();
+    // Same asOfSeq 3, but viewedRev advances 0 -> 1 on the first page:
+    // confirmation rebuilds the range at the new viewedRev.
+    deskPlan = {
+      '1|': deskPageOf(1, 3, 't2', [deskItemOf(1, 11, 'First desk card')], 1),
+      '1|t2': deskPageOf(1, 3, null, [deskItemOf(1, 12, 'Second desk card')], 1),
+    };
+    refreshDesk();
+    await settle(); // pending hold at viewedRev 1
+    expect(container.textContent).toContain('(stale)');
+    refreshDesk();
+    await settle(); // confirm, rebuild at viewedRev 1
     expect(container.textContent).toContain('First desk card');
     expect(container.textContent).toContain('Second desk card');
     expect(container.textContent).not.toContain('(stale)');

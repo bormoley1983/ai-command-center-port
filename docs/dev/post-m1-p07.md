@@ -191,3 +191,19 @@ Tests: `tests/integration/board-projection.test.ts` (red case first: a waiting t
   3/3 Firefox with `--workers=1` and `--trace=retain-on-failure`); the
   earlier WebKit failure was flaky. Full suite 3949 passed / 36
   skipped; coverage all 217 modules >= 90%.
+
+## Attempt-13 remediation (review 162bc27e-93b4-4e2b-bdbb-42031d759db8)
+
+- Desk rebuild ownership now compares continuations against the live
+  baseline (`currentBase`) instead of the original confirmation, so
+  a 4-to-5 restart continues coherently at the new tuple instead of
+  failing ownership and wedging `deskRebuildActiveRef`. Every exit
+  still owned by the rebuild releases it via `releaseOwned`.
+- Regression tests now use individually controlled resolve/reject
+  deferred fetches: a real 4-to-5 restart with a further cursor and
+  manual paging, a viewedRev-only restart, seq 6 asserted visible
+  before and immediately after releasing the older seq-5 page, and
+  rejection of A's outstanding continuation after B mounts.
+- Full suite 3950 passed / 36 skipped; coverage all 217 modules
+  > = 90%; Playwright board journeys 9 passed across Chromium,
+  > Firefox and WebKit.
