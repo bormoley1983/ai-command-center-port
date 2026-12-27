@@ -29,13 +29,14 @@ export function AttentionPanel({
   const [asOfSeq, setAsOfSeq] = useState<number | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [lastChecked, setLastChecked] = useState<string | null>(null);
+  const [reconnectNotice, setReconnectNotice] = useState<string | null>(null);
+  const errorRef = useRef<string | null>(null);
+  const prevPendingRef = useRef<number | null>(null);
   const genRef = useRef(0);
   const snapshotVersionRef = useRef(0);
-  const loadMoreGenRef = useRef(0);
   const forceRef = useRef(false);
   const seqRef = useRef(-1);
   const viewedRevRef = useRef(-1);
-  const loadGenRef = useRef(0);
   const originRef = useRef<AttentionOrigin>({
     projectId: null,
     view: 'attention',
@@ -52,32 +53,51 @@ export function AttentionPanel({
     setError(null);
     let cancelled = false;
     const load = async (): Promise<void> => {
-      const loadId = ++loadGenRef.current;
       try {
         const result = await fetchAttention({}); // account-wide: never hide other projects
         if (cancelled || gen !== genRef.current || !result || !Array.isArray(result.items)) {
           return;
         }
-        const rev = result.viewedRev ?? 0;
+        const rev = result.viewedRev;
         if (
           forceRef.current ||
           result.asOfSeq > seqRef.current ||
           (result.asOfSeq === seqRef.current && rev > viewedRevRef.current)
         ) {
+          const wasError = errorRef.current !== null;
           forceRef.current = false;
           viewedRevRef.current = rev;
           snapshotVersionRef.current += 1;
           seqRef.current = result.asOfSeq;
           setItems(result.items);
           setCounts(result.counts);
+          prevPendingRef.current = result.counts?.pending ?? null;
           setNext(result.next ?? null);
           setAsOfSeq(result.asOfSeq);
           setLastChecked(new Date().toISOString());
+          errorRef.current = null;
+          setError(null);
+          if (wasError) {
+            setReconnectNotice(`Reconnected — pending ${String(result.counts.pending)}`);
+          } else {
+            setReconnectNotice(null);
+          }
+        } else if (result.asOfSeq === seqRef.current && rev === viewedRevRef.current) {
+          // Equal confirmation of the current snapshot: clear the error
+          // and advance Last checked without reinstalling paged rows.
+          if (errorRef.current !== null) {
+            setReconnectNotice(`Reconnected — pending ${String(result.counts.pending)}`);
+          }
+          setLastChecked(new Date().toISOString());
+          errorRef.current = null;
           setError(null);
         }
+        // Lower sequences are ignored entirely (no error clear).
       } catch {
-        if (!cancelled && gen === genRef.current && loadId === loadGenRef.current) {
-          setError('Attention unavailable — showing last confirmed data; decisions suspended');
+        if (!cancelled && gen === genRef.current) {
+          errorRef.current =
+            'Attention unavailable — showing last confirmed data; decisions suspended';
+          setError(errorRef.current);
         }
       }
     };
@@ -95,26 +115,28 @@ export function AttentionPanel({
     }
     const gen = genRef.current;
     const baseSeq = seqRef.current;
+    const baseViewedRev = viewedRevRef.current;
     const version = snapshotVersionRef.current;
-    const myGen = ++loadMoreGenRef.current;
     const token = next;
     try {
       const result = await fetchAttention({ pageToken: token });
-      if (
-        gen !== genRef.current ||
-        version !== snapshotVersionRef.current ||
-        myGen !== loadMoreGenRef.current
-      ) {
-        return; // snapshot replaced or a newer continuation started; discard
+      if (gen !== genRef.current || version !== snapshotVersionRef.current) {
+        return; // snapshot replaced; discard the late continuation
       }
       if (result.asOfSeq < baseSeq) {
         return; // late lower snapshot; keep the confirmed page
       }
-      if (result.asOfSeq !== baseSeq || (result.items.length === 0 && result.next === null)) {
-        // Watermark moved, or a restarted first page: replace, do not append.
+      if (
+        result.asOfSeq !== baseSeq ||
+        result.viewedRev !== baseViewedRev ||
+        (result.items.length === 0 && result.next === null)
+      ) {
+        // Watermark/receipt moved, or a restarted first page: replace, do not append.
         snapshotVersionRef.current += 1;
+        viewedRevRef.current = result.viewedRev;
         setItems(result.items);
         setCounts(result.counts);
+        prevPendingRef.current = result.counts?.pending ?? null;
         setNext(result.next ?? null);
         seqRef.current = result.asOfSeq;
         setAsOfSeq(result.asOfSeq);
@@ -128,11 +150,7 @@ export function AttentionPanel({
       setNext(result.next ?? null);
       setAsOfSeq(result.asOfSeq);
     } catch {
-      if (
-        gen === genRef.current &&
-        version === snapshotVersionRef.current &&
-        myGen === loadMoreGenRef.current
-      ) {
+      if (gen === genRef.current && version === snapshotVersionRef.current) {
         setError('Attention unavailable — showing last confirmed data; decisions suspended');
       }
     }
@@ -149,6 +167,11 @@ export function AttentionPanel({
       </h2>
       {lastChecked && <p>Last checked {lastChecked}</p>}
       {error && <p role="alert">{error}</p>}
+      {reconnectNotice && (
+        <p role="status" data-testid="attention-reconnected">
+          {reconnectNotice}
+        </p>
+      )}
       {items.length === 0 && !error ? (
         <p>No pending attention.</p>
       ) : (
@@ -180,6 +203,7 @@ export function AttentionPanel({
                   type="button"
                   disabled={error !== null}
                   onClick={async () => {
+                    const receiptVersion = snapshotVersionRef.current;
                     try {
                       await markViewed(item.resultRef!);
                       onViewed?.();
@@ -188,7 +212,7 @@ export function AttentionPanel({
                       const result = await fetchAttention({});
                       if (
                         result.asOfSeq === seqRef.current &&
-                        (result.viewedRev ?? 0) >= viewedRevRef.current
+                        result.viewedRev >= viewedRevRef.current
                       ) {
                         snapshotVersionRef.current += 1;
                         seqRef.current = result.asOfSeq;
@@ -196,15 +220,16 @@ export function AttentionPanel({
                         setCounts(result.counts);
                         setNext(result.next ?? null);
                         setAsOfSeq(result.asOfSeq);
-                        if (result.viewedRev !== undefined) {
-                          viewedRevRef.current = result.viewedRev;
-                        }
+                        viewedRevRef.current = result.viewedRev;
                         setError(null);
                       }
                     } catch {
-                      setError(
-                        'Attention unavailable — showing last confirmed data; decisions suspended',
-                      );
+                      // A late receipt failure must not override a newer poll.
+                      if (receiptVersion === snapshotVersionRef.current) {
+                        errorRef.current =
+                          'Attention unavailable — showing last confirmed data; decisions suspended';
+                        setError(errorRef.current);
+                      }
                     }
                   }}
                 >

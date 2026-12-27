@@ -54,6 +54,7 @@ describe('projection client api', () => {
     fetchMock.mockResolvedValue(
       ok({
         asOfSeq: 3,
+        counts: { pending: 1, unread: 0, cards: 1 },
         items: [
           {
             requestId: 'question-9',
@@ -674,6 +675,7 @@ describe('attention poll failure', () => {
               runId: 1,
               revision: 2,
               resultRef: 'run-1-2',
+              cycleCap: true,
             },
           ],
         }),
@@ -690,6 +692,141 @@ describe('attention poll failure', () => {
     });
     expect(container.textContent).toContain('review pending');
     expect(container.textContent).toContain('Attention unavailable');
+    await act(async () => {
+      root.unmount();
+    });
+    container.remove();
+  });
+
+  it('equal success after a failed poll clears the error without reinstalling rows', async () => {
+    vi.useFakeTimers();
+    const snapshot = {
+      asOfSeq: 5,
+      viewedRev: 0,
+      counts: { pending: 1, unread: 1, cards: 1 },
+      next: null,
+      items: [
+        {
+          requestId: 'review-1-2',
+          reason: 'review',
+          summary: 'review pending',
+          cardId: 1,
+          runId: 1,
+          revision: 2,
+          resultRef: 'run-1-2',
+        },
+      ],
+    };
+    fetchMock
+      .mockResolvedValueOnce(ok(snapshot))
+      .mockRejectedValueOnce(new Error('network down'))
+      .mockResolvedValueOnce(ok(snapshot));
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root: Root = createRoot(container);
+    await act(async () => {
+      root.render(createElement(AttentionPanel, { onNavigate: vi.fn() }));
+    });
+    await act(async () => {
+      vi.advanceTimersByTime(3000);
+    });
+    expect(container.textContent).toContain('Attention unavailable');
+    await act(async () => {
+      vi.advanceTimersByTime(3000);
+    });
+    expect(container.textContent).not.toContain('Attention unavailable');
+    expect(container.textContent).toContain('Last checked');
+    expect(container.querySelector('[data-testid="attention-reconnected"]')).not.toBeNull();
+    expect(container.textContent).toContain('review pending');
+    expect((container.querySelector('button') as HTMLButtonElement).disabled).toBe(false);
+    await act(async () => {
+      root.unmount();
+    });
+    container.remove();
+  });
+});
+it('installs a newer snapshot after a failed poll and announces the change', async () => {
+  vi.useFakeTimers();
+  const first = {
+    asOfSeq: 5,
+    viewedRev: 0,
+    counts: { pending: 1, unread: 1, cards: 1 },
+    next: null,
+    items: [{ requestId: 'q1', reason: 'answer', summary: 'First?', cardId: 1, runId: 1 }],
+  };
+  const second = {
+    asOfSeq: 6,
+    viewedRev: 0,
+    counts: { pending: 2, unread: 1, cards: 1 },
+    next: null,
+    items: [
+      { requestId: 'q1', reason: 'answer', summary: 'First?', cardId: 1, runId: 1 },
+      { requestId: 'q2', reason: 'answer', summary: 'Second?', cardId: 2, runId: 2 },
+    ],
+  };
+  fetchMock
+    .mockResolvedValueOnce(ok(first))
+    .mockRejectedValueOnce(new Error('network down'))
+    .mockResolvedValueOnce(ok(second));
+  const container = document.createElement('div');
+  document.body.appendChild(container);
+  const root: Root = createRoot(container);
+  await act(async () => {
+    root.render(createElement(AttentionPanel, { onNavigate: vi.fn() }));
+  });
+  await act(async () => {
+    vi.advanceTimersByTime(3000);
+  });
+  expect(container.textContent).toContain('Attention unavailable');
+  await act(async () => {
+    vi.advanceTimersByTime(3000);
+  });
+  expect(container.textContent).not.toContain('Attention unavailable');
+  expect(container.textContent).toContain('Second?');
+  expect(container.querySelector('[data-testid="attention-reconnected"]')?.textContent).toContain(
+    'pending 2',
+  );
+  await act(async () => {
+    root.unmount();
+  });
+  container.remove();
+});
+
+describe('attention loadMore viewedRev', () => {
+  it('replaces on a viewedRev mismatch instead of appending', async () => {
+    fetchMock
+      .mockResolvedValueOnce(
+        ok({
+          asOfSeq: 10,
+          viewedRev: 0,
+          counts: { pending: 2, unread: 1, cards: 1 },
+          next: 't2',
+          items: [{ requestId: 'q1', reason: 'answer', summary: 'First?', cardId: 1, runId: 1 }],
+        }),
+      )
+      .mockResolvedValueOnce(
+        ok({
+          asOfSeq: 10,
+          viewedRev: 1,
+          counts: { pending: 2, unread: 0, cards: 1 },
+          next: null,
+          items: [{ requestId: 'q2', reason: 'answer', summary: 'Second?', cardId: 2, runId: 2 }],
+        }),
+      );
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root: Root = createRoot(container);
+    await act(async () => {
+      root.render(createElement(AttentionPanel, { onNavigate: vi.fn() }));
+    });
+    const more = [...container.querySelectorAll('button')].find((b) =>
+      b.textContent?.includes('Load more attention'),
+    )!;
+    await act(async () => {
+      more.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    expect(container.textContent).toContain('Second?');
+    expect(container.textContent).not.toContain('First?');
     await act(async () => {
       root.unmount();
     });

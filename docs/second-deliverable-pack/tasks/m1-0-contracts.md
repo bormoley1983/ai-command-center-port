@@ -11,10 +11,10 @@
 
 ## Acceptance
 
-| ID | Observable result |
-| --- | --- |
-| M1-0.1 | Each downstream task can name its consumed M0 seams and evidence, or the missing prerequisite that keeps it gated. |
+| ID     | Observable result                                                                                                                                    |
+| ------ | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
+| M1-0.1 | Each downstream task can name its consumed M0 seams and evidence, or the missing prerequisite that keeps it gated.                                   |
 | M1-0.2 | Fixtures are reproducible without model subscriptions, real project data or host credentials. Source-adjusted cases cite revision and modifications. |
-| M1-0.3 | A contract change has an explicit consumer list, backward-compatibility decision, verification and migration/restore path. |
+| M1-0.3 | A contract change has an explicit consumer list, backward-compatibility decision, verification and migration/restore path.                           |
 
 **Handoff.** Deliver the seam matrix, fixture inventory and decision records in the relevant implementation PRs. M1-3 storage work can begin once F1/F2 are available. M1-1 and M1-2 can prepare fixtures before process gates are ready. [M1 plan](../development-plan.md) · [Source reuse](../../source-reuse.md)

@@ -7,9 +7,9 @@
 
 ## 1. What the product is
 
-**AI Command Center** (internal codename *Buro*, bundle id `app.aicommandcenter.desktop`)
+**AI Command Center** (internal codename _Buro_, bundle id `app.aicommandcenter.desktop`)
 is a **local-first project board for orchestrating AI coding agents**. The owner picks a
-project folder on disk, adds tasks (cards), assigns each card to an *agent* (a named role
+project folder on disk, adds tasks (cards), assigns each card to an _agent_ (a named role
 such as support / development / marketing), and the app runs the task through a real agent
 CLI — **OpenAI Codex CLI** or **Anthropic Claude Code** — inside the project folder. The
 owner reviews results, answers agent questions, approves or denies permission requests, and
@@ -76,16 +76,16 @@ ai-command-center/
 
 ## 3. Code metrics (pygount, excluding .git/node_modules/build artifacts)
 
-| Language | Files | Code lines | Notes |
-|----------|------:|-----------:|-------|
-| Swift | 100 | 16,494 | desktop app + test binaries; ~1.1% comments (Russian-language comments) |
-| JavaScript | 8 | 1,166 | Relay server (407 production: server/store/admin + 140 test lines) + phone PWA (app.js/relay.js/relay-crypto.js) |
-| Java | 1 | 176 | Android shell |
-| Bash | 4 | 179 | build.sh, install.sh, tools/verify.sh, sign-local.sh |
-| Groovy/YAML/XML/JSON/Docker | 14 | ~185 | Gradle, compose, Caddy, CI, Info.plist |
-| CSS / HTML | 2 | 251 | PWA styles |
-| Markdown | 27 | 0 code / 429 comment | docs are all prose |
-| **Total code** | **195 files** | **≈ 18,450** | |
+| Language                    |         Files |           Code lines | Notes                                                                                                            |
+| --------------------------- | ------------: | -------------------: | ---------------------------------------------------------------------------------------------------------------- |
+| Swift                       |           100 |               16,494 | desktop app + test binaries; ~1.1% comments (Russian-language comments)                                          |
+| JavaScript                  |             8 |                1,166 | Relay server (407 production: server/store/admin + 140 test lines) + phone PWA (app.js/relay.js/relay-crypto.js) |
+| Java                        |             1 |                  176 | Android shell                                                                                                    |
+| Bash                        |             4 |                  179 | build.sh, install.sh, tools/verify.sh, sign-local.sh                                                             |
+| Groovy/YAML/XML/JSON/Docker |            14 |                 ~185 | Gradle, compose, Caddy, CI, Info.plist                                                                           |
+| CSS / HTML                  |             2 |                  251 | PWA styles                                                                                                       |
+| Markdown                    |            27 | 0 code / 429 comment | docs are all prose                                                                                               |
+| **Total code**              | **195 files** |         **≈ 18,450** |                                                                                                                  |
 
 Concentration: `Runs.swift` (1,544), `Localization.swift` (1,147), `Workspace.swift` (882),
 `Desk.swift` (828), `Style.swift` (562), `Statistics.swift` (514), `Agents.swift` (462),
@@ -95,14 +95,14 @@ one table per language, keyed by the Russian source string.
 
 ## 4. Runtime shape (what actually runs)
 
-| Process | Tech | Role |
-|---------|------|------|
-| Desktop app | Swift 5, SwiftUI + AppKit, single binary `Buro` | board, orchestration, CLI spawning, HTTP servers, persistence |
-| `codex` CLI | external (OpenAI) | agent engine; `codex exec --json` or app-server JSON-RPC over stdio |
-| `claude` CLI | external (Anthropic) | agent engine; `claude -p --output-format stream-json` |
-| Phone browser / Android shell | PWA (vanilla JS) + WebView | board UI, sends commands to the Mac (LAN) or via relay |
-| Relay (optional) | Node.js ≥ 22 + SQLite | dumb encrypted frame router + device registry; self-hosted (Docker/Caddy) |
-| Embedded MCP server | inside the desktop app, 127.0.0.1 HTTP | browser/SSH/FTP tools exposed to agents |
+| Process                       | Tech                                            | Role                                                                      |
+| ----------------------------- | ----------------------------------------------- | ------------------------------------------------------------------------- |
+| Desktop app                   | Swift 5, SwiftUI + AppKit, single binary `Buro` | board, orchestration, CLI spawning, HTTP servers, persistence             |
+| `codex` CLI                   | external (OpenAI)                               | agent engine; `codex exec --json` or app-server JSON-RPC over stdio       |
+| `claude` CLI                  | external (Anthropic)                            | agent engine; `claude -p --output-format stream-json`                     |
+| Phone browser / Android shell | PWA (vanilla JS) + WebView                      | board UI, sends commands to the Mac (LAN) or via relay                    |
+| Relay (optional)              | Node.js ≥ 22 + SQLite                           | dumb encrypted frame router + device registry; self-hosted (Docker/Caddy) |
+| Embedded MCP server           | inside the desktop app, 127.0.0.1 HTTP          | browser/SSH/FTP tools exposed to agents                                   |
 
 Notable design choices visible in the code:
 
@@ -113,7 +113,7 @@ Notable design choices visible in the code:
   (`Stage.inbox.rawValue == "К разбору"`); `L()` maps to 12 languages. Persisted enums keep
   Russian raw values on purpose (comment in `Workspace.swift:18`).
 - **Crash-safety is first-class**: every agent process is wrapped in a `/bin/sh` gate whose
-  process-group id is recorded on disk *before* the agent may start (`RunProcess`), so a killed
+  process-group id is recorded on disk _before_ the agent may start (`RunProcess`), so a killed
   app leaves detectable orphans; on next launch the Coordinator recovers cards
   (`recoverAfterRestart`, `recoverInterruptedRuns`).
 - **Security is layered**: CLI discovery scrubs `OPENAI_*`/`ANTHROPIC_*` env vars; agents run
@@ -127,15 +127,15 @@ Notable design choices visible in the code:
 
 Location: `~/Library/Application Support/AI Command Center/` (mode 0700).
 
-| Item | Format | Purpose |
-|------|--------|---------|
-| `workspace.sqlite3` | SQLite (WAL, FK on, `user_version=1`) | `configuration` (projects + agent catalogue as JSON blob), `tasks` (cards; payload = JSON blob + indexed columns), `task_activity` (conversation blobs, lazy-loaded via NSCache), `archive_search` (FTS5) |
-| `workspace.json` | JSON (legacy) | migrated into SQLite on first run; kept for reference |
-| `run-processes/` | one file per live agent process group | orphan detection across restarts |
-| `Documents/<card-uuid>/<file>` | copies of attachments | read-only (0400), fed to agents as paths/images |
-| `mobile-token` | 32 hex chars, 0600 | LAN pairing token |
-| Keychain item `buro-relay-host-v1` | JSON | relay host registration + P-256 private key + pinned device keys |
-| `UserDefaults` | plist | UI prefs, mobile bridge enabled/port, last project/card |
+| Item                               | Format                                | Purpose                                                                                                                                                                                                   |
+| ---------------------------------- | ------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `workspace.sqlite3`                | SQLite (WAL, FK on, `user_version=1`) | `configuration` (projects + agent catalogue as JSON blob), `tasks` (cards; payload = JSON blob + indexed columns), `task_activity` (conversation blobs, lazy-loaded via NSCache), `archive_search` (FTS5) |
+| `workspace.json`                   | JSON (legacy)                         | migrated into SQLite on first run; kept for reference                                                                                                                                                     |
+| `run-processes/`                   | one file per live agent process group | orphan detection across restarts                                                                                                                                                                          |
+| `Documents/<card-uuid>/<file>`     | copies of attachments                 | read-only (0400), fed to agents as paths/images                                                                                                                                                           |
+| `mobile-token`                     | 32 hex chars, 0600                    | LAN pairing token                                                                                                                                                                                         |
+| Keychain item `buro-relay-host-v1` | JSON                                  | relay host registration + P-256 private key + pinned device keys                                                                                                                                          |
+| `UserDefaults`                     | plist                                 | UI prefs, mobile bridge enabled/port, last project/card                                                                                                                                                   |
 
 Scratch/temp: `$TMPDIR/Buro-<uuid>` per run (input, errors, schema, staged edits, gate file).
 

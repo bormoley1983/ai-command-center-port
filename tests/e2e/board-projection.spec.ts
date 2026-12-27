@@ -51,6 +51,11 @@ test('desk is scoped to the selected project and navigates by stable identity', 
   const desk = page.getByLabel('Desk projection');
   await expect(desk).toBeVisible({ timeout: 15_000 });
   await expect(desk.getByRole('button', { name: new RegExp(title) })).toHaveCount(1);
+  const bCardTestId = await desk
+    .locator('[data-testid^="desk-card-"]')
+    .first()
+    .getAttribute('data-testid');
+  expect(bCardTestId).toMatch(/^desk-card-\d+$/);
 
   // Keyboard: Tab to the desk button and activate with Enter.
   await desk.getByRole('button', { name: new RegExp(title) }).focus();
@@ -62,9 +67,20 @@ test('desk is scoped to the selected project and navigates by stable identity', 
   await page.getByTestId('back-to-board').click();
   await expect(desk.getByRole('button', { name: new RegExp(title) })).toHaveCount(1);
 
-  // Switching to project A shows its own card in the desk.
+  // Switching to project A shows its own card in the desk, under a
+  // different stable card ID (identity, not title, distinguishes them).
   await page.getByTestId('project-select').selectOption({ label: aliasA });
   await expect(desk.getByRole('button', { name: new RegExp(title) })).toHaveCount(1);
+  await expect
+    .poll(async () =>
+      desk.locator('[data-testid^="desk-card-"]').first().getAttribute('data-testid'),
+    )
+    .not.toBe(bCardTestId);
+  const aCardTestId = await desk
+    .locator('[data-testid^="desk-card-"]')
+    .first()
+    .getAttribute('data-testid');
+  expect(aCardTestId).toMatch(/^desk-card-\d+$/);
 });
 
 test('draft goal text is preserved when switching cards', async ({ page }) => {

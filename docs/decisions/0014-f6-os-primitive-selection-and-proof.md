@@ -198,7 +198,7 @@ and exact metadata evidence. Remediation:
   for edit (staged file ↔ target) and delete (target ↔ unique trash
   file), then re-verifies the swapped inode through a fresh
   `O_NOFOLLOW` fd and restores the exchange on mismatch — a target
-  substituted *before* the exchange is never destroyed. `RENAME_EXCHANGE`
+  substituted _before_ the exchange is never destroyed. `RENAME_EXCHANGE`
   itself is not identity-conditional (it swaps whatever inode currently
   occupies the name), and the post-exchange `unlinkat` of the trash
   name is by name, so a replacement between post-exchange verification
@@ -227,10 +227,10 @@ and exact metadata evidence. Remediation:
   Mode is represented by the readonly file attribute (set via
   `SetFileAttributesW`, cleared after verification to allow replacement).
 - **Evidence:** `tests/integration/f6-adr0014-platform-backends.test.ts`
-  + `f6-adr0014-identity-probe.test.ts` — 18/18 PASS on Windows and
-  18/18 PASS on Linux (WSL Ubuntu, Node 26.15.1), including
-  beforeMutation swap fixtures and exact-mode assertions (POSIX under
-  restrictive umask 0o077; Windows readonly attribute).
+  - `f6-adr0014-identity-probe.test.ts` — 18/18 PASS on Windows and
+    18/18 PASS on Linux (WSL Ubuntu, Node 26.15.1), including
+    beforeMutation swap fixtures and exact-mode assertions (POSIX under
+    restrictive umask 0o077; Windows readonly attribute).
 - **Enablement decision: still fail-closed.** Obligation (1) is met
   only for Windows deletion; POSIX carries the residual verify-to-unlink
   window above, Windows replacement/move are pathname-bound, and macOS

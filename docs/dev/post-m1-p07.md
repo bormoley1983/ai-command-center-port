@@ -106,3 +106,32 @@ Tests: `tests/integration/board-projection.test.ts` (red case first: a waiting t
   `onViewed`.
 - Attention and desk counts now include `active` (actionable,
   non-review requests) alongside pending, unread and distinct cards.
+
+## Attempt-9 remediation (review f40cc3a3-e710-4d63-a590-8f59116b9769, 5 findings)
+
+- Finding 1 (return focus): the origin focus is now tracked on `focusin` from
+  the last non-Attention control (`lastFocusRef`); Attention buttons are
+  excluded, so answering a question cannot capture the destination control
+  as the return target. On return, focus is restored after the detail mounts,
+  falling back from the recorded control to `run-<runId>`, then `run-answer`,
+  then the board heading.
+- Finding 2 (desk revision confirmation): pending revisions are compared by
+  the `(asOfSeq, viewedRev)` tuple, so an older receipt at the same watermark
+  cannot confirm a newer pending revision. A holding pending revision
+  schedules an automatic confirmation fetch after 800ms; on confirmation the
+  previously loaded continuation is rebuilt by card ID.
+- Finding 3 (unchanged reconnect): an equal `(asOfSeq, viewedRev)` response
+  now confirms the current snapshot — clearing the error and advancing
+  Last checked — without reinstalling paged rows, and announces the net
+  pending change once on reconnection. A late Mark-viewed failure is ignored
+  when a newer snapshot has been installed.
+- Finding 4 (receipt-versioned continuations): cursor tokens now bind
+  `viewedRev` as well as the event sequence; a receipt-only change invalidates
+  a continuation and rebuilds from page one. Client continuations replace
+  (not append) on a `viewedRev` mismatch.
+- Finding 5 (acceptance evidence): the desk journey now asserts distinct
+  stable card IDs for identical titles across projects. The provider-gated
+  cross-project answer journey remains integration-level (the E2E environment
+  does not wire the planner provider, as documented in runs.spec.ts); the
+  answer, return, and concurrent-resolution paths are covered by the
+  integration and unit suites.

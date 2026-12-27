@@ -27,31 +27,31 @@ staging/merging) has direct equivalents on all three platforms.
 
 Per-module audit of what must change (file → dependency → replacement):
 
-| Module | macOS dependency | Portability | Replacement strategy |
-|--------|------------------|-------------|----------------------|
-| `Workspace.swift`, `WorkspaceDatabase.swift`, `ActivityReference`, domain types | Foundation, SQLite3 C API, NSCache | **High** — logic is portable; SQLite identical everywhere | Keep model 1:1; NSCache → simple LRU; Foundation types → target language equivalents |
-| `Runs.swift` (Agents/CardRun), `Coordinator.swift` | Foundation, Darwin (`kill`, pgid) | **High** — pure orchestration; pgid works on Linux; Windows needs Job Objects | Port state machines as-is; isolate signal handling behind a `ProcessControl` interface |
-| `Agents.swift` (Job/LocalCLI/AgentOutput) | Foundation, Darwin, `/bin/sh`, `Process` | **High** for parsing; **Medium** for spawning | JSONL parser ports directly; gate-wrapper shell script → per-platform launcher (sh / powershell / native); CLI discovery → configurable + per-platform probe lists |
-| `CodexAppServer.swift`, Claude stdio channel | Foundation, `fcntl(F_SETNOSIGPIPE)`, pipes | **High** | JSON-RPC over stdio is OS-neutral; fcntl flag is `cfg(unix)` only |
-| `WritePlan.swift`, `WriteScope.swift`, `StagedEdits.swift`, `AtomicFile.swift` | Foundation, `realpath`, file I/O | **High** — staging+merge is already OS-agnostic | Port directly; this is the fallback safety layer on Windows |
-| `WriteIsolation` (sandbox-exec profiles) | **macOS-only** `sandbox-exec` | **None** | Linux: bubblewrap (bwrap) or Docker per run; Windows: WSL2 (reuse Linux path) or staged-edits-only mode + Job Object containment |
-| `RunProcess.swift` | POSIX process groups (`getpgid`, `kill(-pgid)`) | **High** on Linux; **Medium** on Windows | Linux: identical. Windows: Job Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, `TerminateProcess`, gate via named pipe/event |
-| `MobileServer/MobileBridge` | Network.framework NWListener/NWConnection | **None** (API-bound) | Target-language HTTP server (axum/actix/hyper, or Express/Fastify, or net/http); same JSON contract |
-| `MobileAPI.swift` | AppKit (NSColor for hex conversion) | **High** | Logic portable; color conversion → pure function |
-| `RemoteMobile.swift`, `RelayCrypto.swift` | CryptoKit (P-256, HKDF, AES-GCM), Security (Keychain) | **High** for crypto; Keychain is OS-specific | RustCrypto/ring or OpenSSL/libsodium; Keychain → `keyring` crate (Windows Credential Manager, macOS Keychain, Linux Secret Service) or encrypted file fallback |
-| `ProjectToolSession.swift` (MCP server) | reuses MobileServer | **High** | Same design on the new HTTP stack; MCP is just JSON-RPC |
-| `ProjectBrowser` (WKWebView) | **WebKit/AppKit** | **None** | WebView2 (Windows), WebKitGTK (Linux), WKWebView (macOS) via Tauri/Electron webview or CEF; or headless browser (playwright) for snapshot/click tools |
-| `ProjectRemoteTools` (SSH/FTP) | Process + Foundation | **High** | SSH via `ssh` binary or libssh2; FTP via crate/lib |
-| `Voice/ContinuousDictation/LegacyDictation` | **Speech + AVFoundation** | **None** | whisper.cpp (local — aligns with the local-AI goal) or platform STT; dictation dictionary logic ports |
-| `Statistics.swift` | Swift Charts | **None** | Web charts (Chart.js/ECharts) in the desktop UI; data layer (MeasuredActivity) ports |
-| `Style.swift`, `ThemeManager`, portraits, Markdown widgets | SwiftUI/AppKit | **None** | Redesign as CSS design tokens (colors already named: pine/ink/paper/…); Markdown → existing JS renderers |
-| All `*View.swift` (Desk, CardDetail, panels) | SwiftUI | **None** | Rebuild as web UI; the **phone PWA already defines the JSON contract** — extend it |
-| `Localization*.swift` | SwiftUI Text | **High** for tables | Keep the 12 tables; move to JSON message bundles; **decision needed** on Russian-keyed strings (see §6) |
-| `UserDefaults/@AppStorage` | Foundation | **High** | Settings JSON in the app dir (also makes settings portable/backupable) |
-| `install.sh`, `build.sh`, `sign-local.sh` | macOS tooling | **None** | Per-platform packaging: see §8 |
-| `Relay/` (Node) | Node ≥ 22, node:sqlite, ws | **Already cross-platform** | **No change** — runs on Windows/Linux/macOS as-is |
-| `Android/` | Android | **Already cross-platform** | **No change** |
-| `Resources/Mobile/` (PWA) | browser | **Already cross-platform** | **No change**; becomes the seed of the desktop UI too |
+| Module                                                                          | macOS dependency                                      | Portability                                                                   | Replacement strategy                                                                                                                                               |
+| ------------------------------------------------------------------------------- | ----------------------------------------------------- | ----------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `Workspace.swift`, `WorkspaceDatabase.swift`, `ActivityReference`, domain types | Foundation, SQLite3 C API, NSCache                    | **High** — logic is portable; SQLite identical everywhere                     | Keep model 1:1; NSCache → simple LRU; Foundation types → target language equivalents                                                                               |
+| `Runs.swift` (Agents/CardRun), `Coordinator.swift`                              | Foundation, Darwin (`kill`, pgid)                     | **High** — pure orchestration; pgid works on Linux; Windows needs Job Objects | Port state machines as-is; isolate signal handling behind a `ProcessControl` interface                                                                             |
+| `Agents.swift` (Job/LocalCLI/AgentOutput)                                       | Foundation, Darwin, `/bin/sh`, `Process`              | **High** for parsing; **Medium** for spawning                                 | JSONL parser ports directly; gate-wrapper shell script → per-platform launcher (sh / powershell / native); CLI discovery → configurable + per-platform probe lists |
+| `CodexAppServer.swift`, Claude stdio channel                                    | Foundation, `fcntl(F_SETNOSIGPIPE)`, pipes            | **High**                                                                      | JSON-RPC over stdio is OS-neutral; fcntl flag is `cfg(unix)` only                                                                                                  |
+| `WritePlan.swift`, `WriteScope.swift`, `StagedEdits.swift`, `AtomicFile.swift`  | Foundation, `realpath`, file I/O                      | **High** — staging+merge is already OS-agnostic                               | Port directly; this is the fallback safety layer on Windows                                                                                                        |
+| `WriteIsolation` (sandbox-exec profiles)                                        | **macOS-only** `sandbox-exec`                         | **None**                                                                      | Linux: bubblewrap (bwrap) or Docker per run; Windows: WSL2 (reuse Linux path) or staged-edits-only mode + Job Object containment                                   |
+| `RunProcess.swift`                                                              | POSIX process groups (`getpgid`, `kill(-pgid)`)       | **High** on Linux; **Medium** on Windows                                      | Linux: identical. Windows: Job Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, `TerminateProcess`, gate via named pipe/event                                     |
+| `MobileServer/MobileBridge`                                                     | Network.framework NWListener/NWConnection             | **None** (API-bound)                                                          | Target-language HTTP server (axum/actix/hyper, or Express/Fastify, or net/http); same JSON contract                                                                |
+| `MobileAPI.swift`                                                               | AppKit (NSColor for hex conversion)                   | **High**                                                                      | Logic portable; color conversion → pure function                                                                                                                   |
+| `RemoteMobile.swift`, `RelayCrypto.swift`                                       | CryptoKit (P-256, HKDF, AES-GCM), Security (Keychain) | **High** for crypto; Keychain is OS-specific                                  | RustCrypto/ring or OpenSSL/libsodium; Keychain → `keyring` crate (Windows Credential Manager, macOS Keychain, Linux Secret Service) or encrypted file fallback     |
+| `ProjectToolSession.swift` (MCP server)                                         | reuses MobileServer                                   | **High**                                                                      | Same design on the new HTTP stack; MCP is just JSON-RPC                                                                                                            |
+| `ProjectBrowser` (WKWebView)                                                    | **WebKit/AppKit**                                     | **None**                                                                      | WebView2 (Windows), WebKitGTK (Linux), WKWebView (macOS) via Tauri/Electron webview or CEF; or headless browser (playwright) for snapshot/click tools              |
+| `ProjectRemoteTools` (SSH/FTP)                                                  | Process + Foundation                                  | **High**                                                                      | SSH via `ssh` binary or libssh2; FTP via crate/lib                                                                                                                 |
+| `Voice/ContinuousDictation/LegacyDictation`                                     | **Speech + AVFoundation**                             | **None**                                                                      | whisper.cpp (local — aligns with the local-AI goal) or platform STT; dictation dictionary logic ports                                                              |
+| `Statistics.swift`                                                              | Swift Charts                                          | **None**                                                                      | Web charts (Chart.js/ECharts) in the desktop UI; data layer (MeasuredActivity) ports                                                                               |
+| `Style.swift`, `ThemeManager`, portraits, Markdown widgets                      | SwiftUI/AppKit                                        | **None**                                                                      | Redesign as CSS design tokens (colors already named: pine/ink/paper/…); Markdown → existing JS renderers                                                           |
+| All `*View.swift` (Desk, CardDetail, panels)                                    | SwiftUI                                               | **None**                                                                      | Rebuild as web UI; the **phone PWA already defines the JSON contract** — extend it                                                                                 |
+| `Localization*.swift`                                                           | SwiftUI Text                                          | **High** for tables                                                           | Keep the 12 tables; move to JSON message bundles; **decision needed** on Russian-keyed strings (see §6)                                                            |
+| `UserDefaults/@AppStorage`                                                      | Foundation                                            | **High**                                                                      | Settings JSON in the app dir (also makes settings portable/backupable)                                                                                             |
+| `install.sh`, `build.sh`, `sign-local.sh`                                       | macOS tooling                                         | **None**                                                                      | Per-platform packaging: see §8                                                                                                                                     |
+| `Relay/` (Node)                                                                 | Node ≥ 22, node:sqlite, ws                            | **Already cross-platform**                                                    | **No change** — runs on Windows/Linux/macOS as-is                                                                                                                  |
+| `Android/`                                                                      | Android                                               | **Already cross-platform**                                                    | **No change**                                                                                                                                                      |
+| `Resources/Mobile/` (PWA)                                                       | browser                                               | **Already cross-platform**                                                    | **No change**; becomes the seed of the desktop UI too                                                                                                              |
 
 The design target is to keep Relay, Android and the PWA unchanged; verify compatibility end to end. The work is (a) the desktop UI,
 (b) the daemon core port, (c) sandbox/STT/WebView replacements, (d) packaging.
@@ -81,7 +81,7 @@ Split the product into:
    pairing, relay client, embedded MCP server. Can run headless (systemd/launchd/Task
    Scheduler service) — the board becomes optional.
 2. **Desktop UI** — a web app (TypeScript) served by the daemon and hosted in a thin
-   shell (Tauri v2 recommended; Electron/wails alternatives) *or opened in a browser*.
+   shell (Tauri v2 recommended; Electron/wails alternatives) _or opened in a browser_.
    It is simply another client of the daemon API — exactly like the phone PWA, but with
    the full Desk feature set.
 3. **Phone & relay unchanged** — the PWA and Android shell keep working against the same
@@ -106,16 +106,16 @@ codebase (mitigated: daemon is pure logic, UI is pure presentation).
 
 ### Decision matrix
 
-| Criterion | A: forks | B: native rewrite | C: daemon+web UI |
-|-----------|:--:|:--:|:--:|
-| Reuse of Relay/PWA/Android | ✗ | ✗ | ✓✓ |
-| UI work | 3× | 1× (new paradigm) | 1× (web, extends PWA) |
-| Core logic port | 0 (shared Swift) | full | full (once) |
-| Headless/server deployment | ✗ | ✗ | ✓ |
-| Native feel | ✓✓ | ✓✓ | ✓ |
-| Solo-dev maintainability | ✗ | ~ | ✓ |
-| Footprint | ~ | ~ | ✓✓ (Tauri) |
-| Local AI integration surface | per-OS | per-OS | one daemon |
+| Criterion                    |     A: forks     | B: native rewrite |   C: daemon+web UI    |
+| ---------------------------- | :--------------: | :---------------: | :-------------------: |
+| Reuse of Relay/PWA/Android   |        ✗         |         ✗         |          ✓✓           |
+| UI work                      |        3×        | 1× (new paradigm) | 1× (web, extends PWA) |
+| Core logic port              | 0 (shared Swift) |       full        |      full (once)      |
+| Headless/server deployment   |        ✗         |         ✗         |           ✓           |
+| Native feel                  |        ✓✓        |        ✓✓         |           ✓           |
+| Solo-dev maintainability     |        ✗         |         ~         |           ✓           |
+| Footprint                    |        ~         |         ~         |      ✓✓ (Tauri)       |
+| Local AI integration surface |      per-OS      |      per-OS       |      one daemon       |
 
 **Recommendation: Option C with a Rust core + Tauri v2 shell.** If the team prefers one
 language and already maintains Node (the Relay), a **Node/TypeScript core with an
@@ -123,7 +123,7 @@ Electron shell (Wails is a Go-based alternative)** is an acceptable variant of C
 only the daemon implementation language differs. The rest of this document is
 implementation-language-neutral.
 
-### 3.4 Can this be done *without touching the project core*?
+### 3.4 Can this be done _without touching the project core_?
 
 A question worth answering explicitly, because it changes expectations for both goals
 (local LLM, Node-based Linux/Windows UI). Short answer: **for Linux/Windows, no — some
@@ -187,7 +187,6 @@ Relay is already Node with tests — heaviest footprint, simplest for a solo dev
 **Rust core + web UI** (Tauri; smaller/faster binary, two languages). The core-language
 choice is the real decision (§3 matrix); the UI being Node/web is low-risk either way.
 
-
 ## 4. Target architecture
 
 Diagrams: [target-context.puml](diagrams/target-context.puml) (L1),
@@ -196,17 +195,17 @@ Diagrams: [target-context.puml](diagrams/target-context.puml) (L1),
 
 ### 4.1 Containers (L2)
 
-| Container | Tech | Replaces / keeps |
-|-----------|------|------------------|
-| Desktop shell | Tauri v2 (WebView2/WKWebView/WebKitGTK) | SwiftUI app window; thin: window, menus, tray, updater |
-| **Core daemon `buro-core`** | Rust (axum/tokio, rusqlite, ring/RustCrypto) | Workspace + Agents + Runs + safety + MobileAPI + RemoteMobile + ProjectToolSession |
-| Desktop UI (bundled) | TypeScript web app | Desk/CardDetail/panels/Statistics (extends the phone PWA) |
-| Workspace store | SQLite (same schema) | unchanged — `workspace.sqlite3` is portable as-is |
-| Agent CLIs | codex / claude (external) | unchanged; discovery becomes configurable |
-| **Local AI runtime** | Ollama / llama.cpp server (OpenAI-compatible) | new — see §5 |
-| Relay | Node.js (unchanged) | unchanged |
-| Phone PWA + Android shell | unchanged | unchanged |
-| Project folder | filesystem | unchanged |
+| Container                   | Tech                                          | Replaces / keeps                                                                   |
+| --------------------------- | --------------------------------------------- | ---------------------------------------------------------------------------------- |
+| Desktop shell               | Tauri v2 (WebView2/WKWebView/WebKitGTK)       | SwiftUI app window; thin: window, menus, tray, updater                             |
+| **Core daemon `buro-core`** | Rust (axum/tokio, rusqlite, ring/RustCrypto)  | Workspace + Agents + Runs + safety + MobileAPI + RemoteMobile + ProjectToolSession |
+| Desktop UI (bundled)        | TypeScript web app                            | Desk/CardDetail/panels/Statistics (extends the phone PWA)                          |
+| Workspace store             | SQLite (same schema)                          | unchanged — `workspace.sqlite3` is portable as-is                                  |
+| Agent CLIs                  | codex / claude (external)                     | unchanged; discovery becomes configurable                                          |
+| **Local AI runtime**        | Ollama / llama.cpp server (OpenAI-compatible) | new — see §5                                                                       |
+| Relay                       | Node.js (unchanged)                           | unchanged                                                                          |
+| Phone PWA + Android shell   | unchanged                                     | unchanged                                                                          |
+| Project folder              | filesystem                                    | unchanged                                                                          |
 
 ### 4.2 Daemon components (L3)
 
@@ -233,7 +232,7 @@ buro-core
 └── recovery/      Coordinator: lease scan, orphan recovery, interrupted-run repair
 ```
 
-**API parity rule**: the daemon's LAN API must serve the *existing* phone PWA unchanged
+**API parity rule**: the daemon's LAN API must serve the _existing_ phone PWA unchanged
 (`/api/board`, `/api/cards/…`, same JSON fields incl. `started/paused/run/worked`), so the
 phone keeps working during the migration. New desktop-only endpoints go under `/api/desktop/*`.
 
@@ -265,7 +264,7 @@ Diagram: [target-local-ai.puml](diagrams/target-local-ai.puml).
 
 ### 5.1 What "local AI" means here (three layers)
 
-1. **Local agent engines** — run *tasks* with local models instead of Codex/Claude:
+1. **Local agent engines** — run _tasks_ with local models instead of Codex/Claude:
    Ollama (recommended default: `ollama serve` on `127.0.0.1:11434`, OpenAI-compatible
    `/v1/chat/completions` + tool calling, cross-platform, model management via
    `ollama pull/run`), llama.cpp `server` (GGUF, same OpenAI-compatible API),
@@ -287,20 +286,20 @@ Diagram: [target-local-ai.puml](diagrams/target-local-ai.puml).
     "local:ollama": {
       "kind": "openai-compatible",
       "endpoint": "http://127.0.0.1:11434/v1",
-      "apiKeyRef": "keyring:local-ollama",            // LM Studio/vLLM may require one
+      "apiKeyRef": "keyring:local-ollama", // LM Studio/vLLM may require one
       "models": ["qwen2.5-coder:14b", "llama3.1:8b"],
       "defaultModel": "qwen2.5-coder:14b",
       "contextWindow": 32768,
-      "tools": true,               // tool-calling support detected or declared
-      "quota": null                // local engines never report quota
+      "tools": true, // tool-calling support detected or declared
+      "quota": null, // local engines never report quota
     },
-    "codex":  { "path": "auto", "models": "auto" },
-    "claude": { "path": "auto", "models": "auto" }
+    "codex": { "path": "auto", "models": "auto" },
+    "claude": { "path": "auto", "models": "auto" },
   },
   "routing": {
-    "default": "cloud",            // or "local-first" | "hybrid"
-    "byArea": { "Разработка": "cloud", "Техподдержка": "local" }
-  }
+    "default": "cloud", // or "local-first" | "hybrid"
+    "byArea": { "Разработка": "cloud", "Техподдержка": "local" },
+  },
 }
 ```
 
@@ -313,18 +312,18 @@ Diagram: [target-local-ai.puml](diagrams/target-local-ai.puml).
 
 ### 5.3 Capabilities mapping (what local engines can and cannot do today)
 
-| Capability | codex CLI | claude CLI | Local (Ollama/llama.cpp) |
-|------------|:--:|:--:|:--:|
-| Chat/answer tasks | ✓ | ✓ | ✓ |
-| Repo reading/analysis | ✓ (sandbox) | ✓ | ✓ via tools (read/glob/grep equivalents) or RAG over the project folder |
-| File edits | ✓ (sandbox/exec) | ✓ | ✓ via tool bridge — **the app's own safety layer becomes the only gate** |
-| Bash/commands | ✓ | ✓ | partial — model-dependent; gate behind approvals always |
-| Streaming progress | ✓ JSONL | ✓ stream-json | ✓ SSE deltas → normalized `EngineEvent` |
-| Token usage | ✓ | ✓ | ✓ (`usage` in response; no cost) |
-| Quota/limits | ✓ | ✓ | none → `automatic` treats local as unlimited fallback |
-| Approvals protocol | app-server | stdio tool | **app-level only** (no provider protocol) — every state-changing tool call goes through `requireApproval` |
-| Structured output (WritePlan) | `--output-schema` | `--json-schema` | JSON mode / grammar-constrained decoding (llama.cpp GBNF, Ollama `format: json`) |
-| Agentic reliability | high | high | model-dependent — see risks §9 |
+| Capability                    |     codex CLI     |   claude CLI    |                                         Local (Ollama/llama.cpp)                                          |
+| ----------------------------- | :---------------: | :-------------: | :-------------------------------------------------------------------------------------------------------: |
+| Chat/answer tasks             |         ✓         |        ✓        |                                                     ✓                                                     |
+| Repo reading/analysis         |    ✓ (sandbox)    |        ✓        |                  ✓ via tools (read/glob/grep equivalents) or RAG over the project folder                  |
+| File edits                    | ✓ (sandbox/exec)  |        ✓        |                 ✓ via tool bridge — **the app's own safety layer becomes the only gate**                  |
+| Bash/commands                 |         ✓         |        ✓        |                          partial — model-dependent; gate behind approvals always                          |
+| Streaming progress            |      ✓ JSONL      |  ✓ stream-json  |                                  ✓ SSE deltas → normalized `EngineEvent`                                  |
+| Token usage                   |         ✓         |        ✓        |                                     ✓ (`usage` in response; no cost)                                      |
+| Quota/limits                  |         ✓         |        ✓        |                           none → `automatic` treats local as unlimited fallback                           |
+| Approvals protocol            |    app-server     |   stdio tool    | **app-level only** (no provider protocol) — every state-changing tool call goes through `requireApproval` |
+| Structured output (WritePlan) | `--output-schema` | `--json-schema` |             JSON mode / grammar-constrained decoding (llama.cpp GBNF, Ollama `format: json`)              |
+| Agentic reliability           |       high        |      high       |                                      model-dependent — see risks §9                                       |
 
 ### 5.4 Tool bridge for local engines
 
@@ -337,8 +336,8 @@ in the daemon (not via the CLIs' MCP injection):
   tool results → … → final answer; bounded iterations with progress events;
 - file edits still go through **StagedEdits + 3-way merge** and **WriteScope locks** —
   the safety model is engine-independent by design, which is exactly why it ports well;
-- sandboxing for local engines: Linux → bwrap/Docker wrapper around the *daemon-spawned
-  helpers*; Windows → staged-edits-only mode (no native sandbox) + approvals; macOS →
+- sandboxing for local engines: Linux → bwrap/Docker wrapper around the _daemon-spawned
+  helpers_; Windows → staged-edits-only mode (no native sandbox) + approvals; macOS →
   unchanged.
 
 ### 5.5 Offline mode
@@ -381,7 +380,7 @@ This is a differentiator worth marketing and a good test oracle for the port.
   on-disk lease file and gate pattern remain (gate waits on a named event or polls the
   file); `previous(in:)` lease scan uses `OpenProcess` and process identity checks; job membership does not survive daemon restart.
 - Abstract behind `trait ProcessControl { spawn, signal_graceful, signal_kill, group_alive,
-  record_lease, scan_orphans }` with unix/windows implementations.
+record_lease, scan_orphans }` with unix/windows implementations.
 
 ### 7.2 Sandboxing (`WriteIsolation`)
 
@@ -414,11 +413,11 @@ Staging and Job Objects do not restrict filesystem or network access. Disable ar
 
 ## 8. Build, packaging, distribution
 
-| Platform | Artifact | Tooling | Update channel |
-|----------|----------|---------|----------------|
-| macOS | `.app` (dmg + notarized) | keep swiftc path for the legacy app; new: Tauri bundler / cargo + bundle scripts | Tauri updater or Sparkle |
-| Windows | MSI + portable `.exe` | WiX v6 (MSI), winget submission; code-signing cert (EV or Azure Trusted Signing) | Tauri/Electron updater + winget |
-| Linux | AppImage + `.deb` + `.rpm` (+ Flatpak later) | cargo-dist / tauri bundler; optional systemd **user** service for headless daemon | AppImage update / distro packages |
+| Platform | Artifact                                     | Tooling                                                                           | Update channel                    |
+| -------- | -------------------------------------------- | --------------------------------------------------------------------------------- | --------------------------------- |
+| macOS    | `.app` (dmg + notarized)                     | keep swiftc path for the legacy app; new: Tauri bundler / cargo + bundle scripts  | Tauri updater or Sparkle          |
+| Windows  | MSI + portable `.exe`                        | WiX v6 (MSI), winget submission; code-signing cert (EV or Azure Trusted Signing)  | Tauri/Electron updater + winget   |
+| Linux    | AppImage + `.deb` + `.rpm` (+ Flatpak later) | cargo-dist / tauri bundler; optional systemd **user** service for headless daemon | AppImage update / distro packages |
 
 CI: GitHub Actions matrix `windows-latest / ubuntu-latest / macos-latest` running the
 ported equivalent of `tools/verify.sh` (daemon integration tests + UI e2e + relay tests +
@@ -429,26 +428,26 @@ phone/relay access works as today. This unlocks the "home server + local AI" dep
 
 ## 9. Risks & mitigations
 
-| Risk | Impact | Mitigation |
-|------|--------|------------|
-| Local models weak at agentic coding | poor task results → trust loss | hybrid routing default (local for analysis/read-only, cloud for writes); capability badges per engine/model; model recommendations per task type |
-| Webview rendering differences (WebKitGTK vs WebView2) | UI bugs on Linux | early e2e matrix in CI; Tauri v2 matured on all three; CSS subset discipline |
-| Windows containment weaker than sandbox-exec | security regression on Windows | staged-edits-only + mandatory approvals + clear UI labeling; WSL2 path for strong containment; never default `full` access |
-| Russian-keyed migration confusion | broken workspaces after port | keep raw values as data (§6); migration tool + tests against real 0.7.x DBs |
-| Two-language codebase (Rust+TS) slows solo dev | velocity | strict layering: daemon = logic (tested), UI = presentation; or choose the Node-core variant of Option C |
-| Ollama/llama.cpp API drift | broken local engine | pin OpenAI-compatible surface (`/v1/chat/completions`, tools, JSON mode); adapter isolates drift; conformance test per runtime |
-| Scope creep (headless server, embeddings, Flatpak…) | never shipping | phase plan §10 with cut lines; phases 1–3 deliver the port + local AI MVP |
+| Risk                                                  | Impact                         | Mitigation                                                                                                                                       |
+| ----------------------------------------------------- | ------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Local models weak at agentic coding                   | poor task results → trust loss | hybrid routing default (local for analysis/read-only, cloud for writes); capability badges per engine/model; model recommendations per task type |
+| Webview rendering differences (WebKitGTK vs WebView2) | UI bugs on Linux               | early e2e matrix in CI; Tauri v2 matured on all three; CSS subset discipline                                                                     |
+| Windows containment weaker than sandbox-exec          | security regression on Windows | staged-edits-only + mandatory approvals + clear UI labeling; WSL2 path for strong containment; never default `full` access                       |
+| Russian-keyed migration confusion                     | broken workspaces after port   | keep raw values as data (§6); migration tool + tests against real 0.7.x DBs                                                                      |
+| Two-language codebase (Rust+TS) slows solo dev        | velocity                       | strict layering: daemon = logic (tested), UI = presentation; or choose the Node-core variant of Option C                                         |
+| Ollama/llama.cpp API drift                            | broken local engine            | pin OpenAI-compatible surface (`/v1/chat/completions`, tools, JSON mode); adapter isolates drift; conformance test per runtime                   |
+| Scope creep (headless server, embeddings, Flatpak…)   | never shipping                 | phase plan §10 with cut lines; phases 1–3 deliver the port + local AI MVP                                                                        |
 
 ## 10. Migration plan (phased, solo-dev sized)
 
-| Phase | Deliverable | Key work | Est. |
-|-------|-------------|----------|------|
-| **0 — Decisions & spikes** | ADR + 2 spikes | (1) process control: pgid gate on Linux + Job Object on Windows; (2) Ollama tool-calling loop with approval gate + WritePlan JSON mode. Lock stack (Rust/Tauri vs Node/Electron), localization-key policy, first sandbox target | 1–2 wk |
-| **1 — Core daemon** | `buro-core` alpha | port domain+store (schema v1 kept), orchestration (Agents/CardRun/queues/writer locks), codex+claude adapters, safety (staged edits, WriteScope, leases), LAN API **parity with MobileAPI**, pairing; port smoke/routing/modes tests as integration tests | 4–6 wk |
-| **2 — Desktop UI + shell** | cross-platform app | Tauri shell; web UI: board, card detail, approvals, stats, settings, archive (reuse PWA components + design tokens from Style.swift); replace Desk/CardDetail features; macOS parity check | 4–6 wk |
-| **3 — Local AI** | local engines MVP | `local` adapter (OpenAI-compatible), engine registry UI, hybrid routing, whisper.cpp dictation, offline-mode test | 2–3 wk |
-| **4 — Platform safety + packaging** | shippable builds | Linux bwrap/Docker sandbox; Windows WSL2/staged-only modes; MSI/AppImage/dmg + signing; updater; CI matrix | 3–4 wk |
-| **5 — Parity & polish** | 1.0 | remaining panels (coordinator, statistics charts, tickets/feeds, agent import/export, release history), docs in 12 languages, `verify.sh` equivalents per OS | 2–3 wk |
+| Phase                               | Deliverable        | Key work                                                                                                                                                                                                                                                  | Est.   |
+| ----------------------------------- | ------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------ |
+| **0 — Decisions & spikes**          | ADR + 2 spikes     | (1) process control: pgid gate on Linux + Job Object on Windows; (2) Ollama tool-calling loop with approval gate + WritePlan JSON mode. Lock stack (Rust/Tauri vs Node/Electron), localization-key policy, first sandbox target                           | 1–2 wk |
+| **1 — Core daemon**                 | `buro-core` alpha  | port domain+store (schema v1 kept), orchestration (Agents/CardRun/queues/writer locks), codex+claude adapters, safety (staged edits, WriteScope, leases), LAN API **parity with MobileAPI**, pairing; port smoke/routing/modes tests as integration tests | 4–6 wk |
+| **2 — Desktop UI + shell**          | cross-platform app | Tauri shell; web UI: board, card detail, approvals, stats, settings, archive (reuse PWA components + design tokens from Style.swift); replace Desk/CardDetail features; macOS parity check                                                                | 4–6 wk |
+| **3 — Local AI**                    | local engines MVP  | `local` adapter (OpenAI-compatible), engine registry UI, hybrid routing, whisper.cpp dictation, offline-mode test                                                                                                                                         | 2–3 wk |
+| **4 — Platform safety + packaging** | shippable builds   | Linux bwrap/Docker sandbox; Windows WSL2/staged-only modes; MSI/AppImage/dmg + signing; updater; CI matrix                                                                                                                                                | 3–4 wk |
+| **5 — Parity & polish**             | 1.0                | remaining panels (coordinator, statistics charts, tickets/feeds, agent import/export, release history), docs in 12 languages, `verify.sh` equivalents per OS                                                                                              | 2–3 wk |
 
 Cut lines if time-boxed: Phase 5 tickets/feeds & release-history UI; Phase 4 Flatpak;
 Phase 3 whisper (keep macOS dictation only until Phase 5).

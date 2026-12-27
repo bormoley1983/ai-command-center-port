@@ -146,6 +146,8 @@ interface Token {
   scope: string;
   digest: string;
   asOfSeq: number;
+  /** Receipt revision the token was minted at; receipt-only changes restart the page. */
+  viewedRev: number;
   lastId: string;
 }
 function encodeToken(t: Token): string {
@@ -156,6 +158,7 @@ function decodeToken(
   scope: string,
   expectedDigest: string,
   currentSeq: number,
+  currentViewedRev: number,
 ): Token | null {
   if (raw === undefined) {
     return null;
@@ -167,7 +170,8 @@ function decodeToken(
       t.scope !== scope ||
       t.digest !== expectedDigest ||
       typeof t.lastId !== 'string' ||
-      t.asOfSeq !== currentSeq
+      t.asOfSeq !== currentSeq ||
+      t.viewedRev !== currentViewedRev
     ) {
       return null;
     }
@@ -509,7 +513,8 @@ function getDeskImpl(
     active: allItems.reduce((n, i) => n + i.badges.filter((b) => b.reason !== 'review').length, 0),
   };
   const clean = allItems;
-  const token = decodeToken(input.pageToken, 'desk', d, seq);
+  const deskViewedRev = viewedRevision(app, input.actor);
+  const token = decodeToken(input.pageToken, 'desk', d, seq, deskViewedRev);
   const idx = token ? clean.findIndex((i) => String(i.cardId) === token.lastId) : -1;
   const from = idx >= 0 ? idx + 1 : 0;
   const page = clean.slice(from, from + limit);
@@ -519,6 +524,7 @@ function getDeskImpl(
           scope: 'desk',
           digest: d,
           asOfSeq: seq,
+          viewedRev: deskViewedRev,
           lastId: String(page[page.length - 1]!.cardId),
         })
       : null;
@@ -526,7 +532,7 @@ function getDeskImpl(
     asOfSeq: seq,
     projectId: input.projectId,
     scope: 'desk',
-    viewedRev: viewedRevision(app, input.actor),
+    viewedRev: deskViewedRev,
     counts,
     items: page,
     next,
@@ -599,7 +605,8 @@ function getAttentionImpl(
   const seq = asOfSeq(app);
   const viewed = viewedRefs(app, input.actor);
   const all = collectAttention(app, input.projectId, input.reason, input.text);
-  const token = decodeToken(input.pageToken, 'attention', d, seq);
+  const attentionViewedRev = viewedRevision(app, input.actor);
+  const token = decodeToken(input.pageToken, 'attention', d, seq, attentionViewedRev);
   const idx = token ? all.findIndex((i) => i.requestId === token.lastId) : -1;
   const from = idx >= 0 ? idx + 1 : 0;
   const page = all.slice(from, from + limit);
@@ -609,13 +616,14 @@ function getAttentionImpl(
           scope: 'attention',
           digest: d,
           asOfSeq: seq,
+          viewedRev: attentionViewedRev,
           lastId: page[page.length - 1]!.requestId,
         })
       : null;
   return {
     asOfSeq: seq,
     scope: 'attention',
-    viewedRev: viewedRevision(app, input.actor),
+    viewedRev: attentionViewedRev,
     counts: {
       pending: all.length,
       unread: all.filter((i) => i.resultRef !== null && !viewed.has(i.resultRef)).length,

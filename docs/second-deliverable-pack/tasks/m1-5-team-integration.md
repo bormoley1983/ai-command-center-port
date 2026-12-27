@@ -38,16 +38,16 @@
 
 ## Conflict / recovery matrix
 
-| Situation | Behavior |
-|---|---|
-| Disjoint line edits | Three-way merge combines both contributions |
-| Same-line edits | Conflict persisted (base/current/candidate); descendants blocked |
-| Restart / duplicate delivery | Processed journal replays deterministically; same revision |
-| Resolution outside scope | Refused; conflict stays open |
-| Stale digest acceptance | Refused; originals untouched |
-| External edit before apply | Preimage mismatch; re-review required |
-| Mid-apply fault | Verified postimages rolled back; journal marked rolled_back |
-| Rejection | Originals preserved; apply refused |
+| Situation                    | Behavior                                                         |
+| ---------------------------- | ---------------------------------------------------------------- |
+| Disjoint line edits          | Three-way merge combines both contributions                      |
+| Same-line edits              | Conflict persisted (base/current/candidate); descendants blocked |
+| Restart / duplicate delivery | Processed journal replays deterministically; same revision       |
+| Resolution outside scope     | Refused; conflict stays open                                     |
+| Stale digest acceptance      | Refused; originals untouched                                     |
+| External edit before apply   | Preimage mismatch; re-review required                            |
+| Mid-apply fault              | Verified postimages rolled back; journal marked rolled_back      |
+| Rejection                    | Originals preserved; apply refused                               |
 
 ## Demonstration (Windows, this slice)
 
@@ -276,7 +276,6 @@ Developer evidence (attempt 8): 98 integration tests PASS; 246 related
 tests PASS; store.ts 99.74% lines / 90.18% branches / 100% functions;
 server tsc clean. Pinned schema inventories bumped 55 -> 56.
 
-
 ## Remediation (attempt 14, reviews de9786d463184dd293639ea4f9ad76ea and edde4654028c4968a3867ca6c80f5c4c)
 
 - Ownership/lease: `integration_ownership_leases` (v61) with
@@ -417,7 +416,7 @@ Remediation (attempt 12) — review bc78c8e6-5731-4891-8f09-5bbc811162fe
 - Recovery claims are generation-keyed (v59): `integration_apply_operations`
   and `integration_apply_journal` carry a `generation`; the claim uses an
   atomic `state = 'reclaiming'` UPDATE guarded by `owner_token IS ? AND
-  attempt_no = ? AND generation = ? AND state = ?` with a `changes === 1`
+attempt_no = ? AND generation = ? AND state = ?` with a `changes === 1`
   check, and every recovery write is generation-scoped. Retry rotates
   both token and generation. Operations with a NULL `workspace_root` are
   never probed; a throwing `fs.read` is classified uncertain.

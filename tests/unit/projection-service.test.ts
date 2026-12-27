@@ -6,7 +6,12 @@ import { registerProject } from '../../src/server/workspace/registration.js';
 import { createCard } from '../../src/server/board/cards.js';
 import { createRun, savePlanRevision, transitionRun } from '../../src/server/runs/store.js';
 import { askRunQuestion } from '../../src/server/runs/planner.js';
-import { clampLimit, getAttention, getDesk } from '../../src/server/board/projection.js';
+import {
+  clampLimit,
+  getAttention,
+  getDesk,
+  markViewed,
+} from '../../src/server/board/projection.js';
 
 function setup(): { app: AppDatabase; projectId: number } {
   const app = openDatabase({ path: ':memory:' });
@@ -108,6 +113,22 @@ describe('projection service', () => {
     const rebuilt = getDesk(app, { actor: 'o', projectId, pageToken: 'garbage' });
     expect(rebuilt.items[0]!.cardId).toBe(p1.items[0]!.cardId);
     expect(() => getDesk(app, { actor: 'o', projectId: 999 })).toThrow();
+    app.close();
+  });
+  it('continuation token restarts on a receipt-only viewedRev change', () => {
+    const { app, projectId } = setup();
+    const r1 = runTo(app, projectId, 'first', 'awaiting_acceptance');
+    runTo(app, projectId, 'second', 'awaiting_plan_approval');
+    const p1 = getAttention(app, { actor: 'o', limit: 1 });
+    expect(p1.next).not.toBeNull();
+    const p2 = getAttention(app, { actor: 'o', limit: 1, pageToken: p1.next! });
+    expect(p2.items).toHaveLength(1);
+    expect(p2.items[0]!.requestId).not.toBe(p1.items[0]!.requestId);
+    // Mark the first result viewed: event seq is unchanged, only viewedRev moves.
+    markViewed(app, 'o', `run-${r1.run.id}-${r1.run.stateVersion}`);
+    const stale = getAttention(app, { actor: 'o', limit: 1, pageToken: p1.next! });
+    expect(stale.items[0]!.requestId).toBe(p1.items[0]!.requestId);
+    expect(stale.viewedRev).toBe(1);
     app.close();
   });
   it('orders attention by priority then enqueue sequence', () => {

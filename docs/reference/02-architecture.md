@@ -9,7 +9,7 @@
 
 The system is a **local-first, single-process desktop application** with two thin network
 fronts (LAN HTTP server, outbound relay WebSocket) and two optional external processes
-(the agent CLIs). There is no backend service of its own: the Mac *is* the server.
+(the agent CLIs). There is no backend service of its own: the Mac _is_ the server.
 
 Principles observable in the code:
 
@@ -65,21 +65,21 @@ Principles observable in the code:
 Diagram: [domain-model.puml](diagrams/domain-model.puml) · state machine:
 [card-state-machine.puml](diagrams/card-state-machine.puml).
 
-| Type | File | Role |
-|------|------|------|
-| `Board` | `Sources/Workspace.swift:297` | root aggregate: `projects`, `cards`, `agentCatalogue`; Codable v1/v2 migration; `refreshAgents()` reconciles per-project area copies against the global agent catalogue by identity (area name + agent name) |
-| `Project` | `:58` | name, **folder** (absolute path on disk), area order, backdrop, archive policy, connections (browser/SSH/FTP), default full-access flag |
-| `Area` | `:33` | an *agent*: area name + agent name (identity), `RoleKind` (support/development/marketing/custom), rules text, default engine, model/effort defaults, prompt templates per `PromptPart`, team mode, rounds, approval policies per engine, `canEditProjectFiles` |
-| `Card` | `:148` | a *task*: project/area refs, title/detail/reference/source, `Stage`, engine + per-engine model/effort/speed, team mode/rounds, file-access overrides, draft text, `@TaskActivity activity` (lazy DB-backed), documents, `queuedMessages` (messages that arrive while a run is active), `remoteMessages` (idempotency for relay sends), `pendingHandoff`, `unreadResultID`, `running`, `interruptedCommand` |
-| `Activity` | `:115` | one history/conversation entry: label (Поручение/Запуск/Codex/Claude/Прервано/...), text, role (Вопрос/Итог/...), run id, requested/reported model, effort/speed, token usage + per-model measurements, worked seconds |
-| `Stage` | `:9` | `inbox → queued → active → awaitingAnswer → review → done`; `awaitingAnswer` is persisted by the orchestrator when a run finishes with a question (`Runs.swift` finish path) or crash recovery restores one (`recoverAfterRestart`); `Agents.stage(for:)` additionally overlays pending approvals and queue state on the stored stage; `columns` vs `manual` assignability |
-| `Engine` | `:4` | `codex` \| `claude` — the only two agent engines today (extension point for local AI: see 04) |
-| `TeamMode` | `Sources/Prompts.swift:48` | `single, automatic, parallel, sequence, rounds, peerReview`; `plan(first:limit:)` builds the `[[Engine]]` step plan; `resolved(writing:)` downgrades write-unsupported modes to `single` |
-| `TokenUsage` | `Workspace.swift:76` | input/cachedInput/output/total with engine-specific init semantics (Codex cache included in input; Claude cache separate) |
+| Type         | File                          | Role                                                                                                                                                                                                                                                                                                                                                                                                       |
+| ------------ | ----------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `Board`      | `Sources/Workspace.swift:297` | root aggregate: `projects`, `cards`, `agentCatalogue`; Codable v1/v2 migration; `refreshAgents()` reconciles per-project area copies against the global agent catalogue by identity (area name + agent name)                                                                                                                                                                                               |
+| `Project`    | `:58`                         | name, **folder** (absolute path on disk), area order, backdrop, archive policy, connections (browser/SSH/FTP), default full-access flag                                                                                                                                                                                                                                                                    |
+| `Area`       | `:33`                         | an _agent_: area name + agent name (identity), `RoleKind` (support/development/marketing/custom), rules text, default engine, model/effort defaults, prompt templates per `PromptPart`, team mode, rounds, approval policies per engine, `canEditProjectFiles`                                                                                                                                             |
+| `Card`       | `:148`                        | a _task_: project/area refs, title/detail/reference/source, `Stage`, engine + per-engine model/effort/speed, team mode/rounds, file-access overrides, draft text, `@TaskActivity activity` (lazy DB-backed), documents, `queuedMessages` (messages that arrive while a run is active), `remoteMessages` (idempotency for relay sends), `pendingHandoff`, `unreadResultID`, `running`, `interruptedCommand` |
+| `Activity`   | `:115`                        | one history/conversation entry: label (Поручение/Запуск/Codex/Claude/Прервано/...), text, role (Вопрос/Итог/...), run id, requested/reported model, effort/speed, token usage + per-model measurements, worked seconds                                                                                                                                                                                     |
+| `Stage`      | `:9`                          | `inbox → queued → active → awaitingAnswer → review → done`; `awaitingAnswer` is persisted by the orchestrator when a run finishes with a question (`Runs.swift` finish path) or crash recovery restores one (`recoverAfterRestart`); `Agents.stage(for:)` additionally overlays pending approvals and queue state on the stored stage; `columns` vs `manual` assignability                                 |
+| `Engine`     | `:4`                          | `codex` \| `claude` — the only two agent engines today (extension point for local AI: see 04)                                                                                                                                                                                                                                                                                                              |
+| `TeamMode`   | `Sources/Prompts.swift:48`    | `single, automatic, parallel, sequence, rounds, peerReview`; `plan(first:limit:)` builds the `[[Engine]]` step plan; `resolved(writing:)` downgrades write-unsupported modes to `single`                                                                                                                                                                                                                   |
+| `TokenUsage` | `Workspace.swift:76`          | input/cachedInput/output/total with engine-specific init semantics (Codex cache included in input; Claude cache separate)                                                                                                                                                                                                                                                                                  |
 
 Identity rules that matter:
 
-- An `Area` stored inside a `Project` is a *copy*; the authoritative record is `agentCatalogue`
+- An `Area` stored inside a `Project` is a _copy_; the authoritative record is `agentCatalogue`
   keyed by `catalogueID`, reconciled by `AgentIdentity(area, name)`.
 - A `Card` is unique by `(project, source, reference)` when imported from feeds/tickets
   (`Workspace.merge`), and by `id` otherwise.
@@ -133,7 +133,7 @@ Public surface: `launch`, `launchNewCard`, `launchHandoff`, `enqueue`, `enqueueM
   `withTokens`), worked-time segments (`takeSeconds`), per-engine worker activity feed
   (`reportActivity`, last 3 entries).
 - **Cancellation**: `stopped` flag + `Job.cancel()` (SIGINT → SIGKILL after 2 s on the
-  process *group*).
+  process _group_).
 
 ### 4.3 Run lifecycle (summary)
 
@@ -157,7 +157,7 @@ and records token/time totals.
 - `enqueue(ids:)` — triage queue (per project, one batch at a time; version-checked against
   `feedContext` so stale tickets are skipped).
 - `enqueueMessage` — owner sends a new instruction while a run is active: stored as
-  `queuedMessages` on the card, merged into the draft of the *next* run
+  `queuedMessages` on the card, merged into the draft of the _next_ run
   (`restoreQueuedMessages`). Phone sends with a `remoteID` record idempotency.
 
 ## 5. Agent integration (`Agents.swift`, `CodexAppServer.swift`)
@@ -177,17 +177,17 @@ Diagrams: [c4-l4-core-code.puml](diagrams/c4-l4-core-code.puml),
 - `args(engine:...)` — the full argument matrix (see table below). Codex runs
   `-a never exec --ignore-user-config --ephemeral --skip-git-repo-check --sandbox <mode> --json -`
   (prompt on stdin); Claude runs `-p --verbose --output-format stream-json
-  --include-partial-messages --no-session-persistence --strict-mcp-config --mcp-config <json>
-  --setting-sources ""` plus permission mode/tools.
+--include-partial-messages --no-session-persistence --strict-mcp-config --mcp-config <json>
+--setting-sources ""` plus permission mode/tools.
 
-| Access level | Codex flags | Claude flags |
-|--------------|-------------|--------------|
-| read-only | `--sandbox read-only` | `--permission-mode dontAsk`/`acceptEdits`, tools `Read,Glob,Grep(,…)` |
-| workspace-write | `--sandbox workspace-write` | `acceptEdits` + `Edit,Write` (+Bash for operations) |
-| planned-files | sandbox replaced by `WriteIsolation.codexArguments` (sandbox-exec profile over staged copies) | `/bin/sh` wrapper via `WriteIsolation.claudeArguments`, `TMPDIR` redirected |
-| full access | `--sandbox danger-full-access` | `--permission-mode bypassPermissions --tools <all>` |
-| approvals on-request | app-server transport (`CodexAppServer`) | `--input-format stream-json --permission-prompt-tool stdio --permission-mode auto/default` |
-| approvals automatic | app-server `auto_review` reviewer | `--permission-mode auto` (verifies `system/init` reports `permissionMode=auto`, else hard error) |
+| Access level         | Codex flags                                                                                   | Claude flags                                                                                     |
+| -------------------- | --------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------ |
+| read-only            | `--sandbox read-only`                                                                         | `--permission-mode dontAsk`/`acceptEdits`, tools `Read,Glob,Grep(,…)`                            |
+| workspace-write      | `--sandbox workspace-write`                                                                   | `acceptEdits` + `Edit,Write` (+Bash for operations)                                              |
+| planned-files        | sandbox replaced by `WriteIsolation.codexArguments` (sandbox-exec profile over staged copies) | `/bin/sh` wrapper via `WriteIsolation.claudeArguments`, `TMPDIR` redirected                      |
+| full access          | `--sandbox danger-full-access`                                                                | `--permission-mode bypassPermissions --tools <all>`                                              |
+| approvals on-request | app-server transport (`CodexAppServer`)                                                       | `--input-format stream-json --permission-prompt-tool stdio --permission-mode auto/default`       |
+| approvals automatic  | app-server `auto_review` reviewer                                                             | `--permission-mode auto` (verifies `system/init` reports `permissionMode=auto`, else hard error) |
 
 Model/effort/speed: Codex via `-c model_reasoning_effort=…`, `-c service_tier=…`,
 `--model`; Claude via `--effort`, `--settings '{"fastMode":true}'`. Images via `--image`
@@ -256,26 +256,26 @@ continuation steps never escalate beyond the owner-approved access of step 1.
 
 **Write isolation pipeline** (for `planned` access, the default for interactive writes):
 
-1. *Plan step*: read-only run with `WritePlan.schema` structured output →
+1. _Plan step_: read-only run with `WritePlan.schema` structured output →
    `WritePlan{kind, changes[edit/create/delete/move], dependencies, checks, reason}`.
    `kind` ∈ files/folder/operation/read/question decides the path forward
    (`WritePlan.files(in:)` validates paths inside the project root).
-2. *Reservation*: `CardRun.configureReservation` computes `StageFiles` (the allowed set)
+2. _Reservation_: `CardRun.configureReservation` computes `StageFiles` (the allowed set)
    and takes the **write lock** (`writers[cardID]`, conflict-checked via `WriteScope`).
-3. *Staged run*: agent works on **copies** in `$TMPDIR/Buro-edits-<uuid>` (`StagedEdits`
+3. _Staged run_: agent works on **copies** in `$TMPDIR/Buro-edits-<uuid>` (`StagedEdits`
    records base versions); Claude is wrapped so writes are redirected; Codex gets a
    `sandbox-exec` profile (`WriteIsolation.codexFilesystem`) allowing only staged paths.
-4. *Merge*: `StagedEdits` performs a **3-way merge** (base/current/proposal) back into the
+4. _Merge_: `StagedEdits` performs a **3-way merge** (base/current/proposal) back into the
    canonical folder; conflicts surface as `StagedEdits.Conflict` and block the merge
    (`mergeAttempts`); the owner approves the result via the UI.
-5. *Verification step*: second run executes the planned check commands inside the sandbox
+5. _Verification step_: second run executes the planned check commands inside the sandbox
    with `TMPDIR` redirection, one attempt per command, reporting done/blocked/failed.
 
 **Approvals at runtime**: CLI asks → `AgentApproval` (token, engine, title, reason,
 details, writeResources, reply closure) → published into `Agents.approvals` → UI panel
-(`AgentApprovalPanel`) or phone → `answerApproval`: on *allow*, the requested paths are
+(`AgentApprovalPanel`) or phone → `answerApproval`: on _allow_, the requested paths are
 added to the writer lock (refused if another run holds a conflict or a previous run's
-process is still alive); on *deny*, the CLI is told so and continues within its rights.
+process is still alive); on _deny_, the CLI is told so and continues within its rights.
 Project-tool state changes go through the same gate (`ProjectToolSession.requireApproval`,
 90 s timeout → deny).
 
@@ -343,27 +343,27 @@ Diagrams: [flow-relay-remote.puml](diagrams/flow-relay-remote.puml),
 **Design: the relay is a dumb router.** It never sees board data, never terminates the
 agent protocol, and stores only SHA-256 hashes of credentials.
 
-- *Registration*: operator runs the relay (Docker/Caddy), issues a **bootstrap code**
+- _Registration_: operator runs the relay (Docker/Caddy), issues a **bootstrap code**
   (`admin.mjs`, 10 min TTL) → Mac (`RemoteMobile.register`) POSTs it to
   `/v1/hosts/register` → receives `{id, token}` (43-char base64url bearer) + generates a
   **P-256 key pair** stored in Keychain (`buro-relay-host-v1`).
-- *Pairing*: Mac issues a **pair code** (`/v1/host/pair-code`, 5 min TTL) → encoded into a
+- _Pairing_: Mac issues a **pair code** (`/v1/host/pair-code`, 5 min TTL) → encoded into a
   `buropair://connect?relay=…&code=…&host=…&key=…` link (QR) → phone registers as a device
   (`/v1/devices/register`, ≤ 16 per host, 15 min unapproved TTL) → **Mac must approve** the
   device (`/v1/host/devices/<id>/approve`), which pins the device's public key.
-- *Connection*: both sides hold outbound WSS to `/v1/connect` (Bearer token; 20 s ping
+- _Connection_: both sides hold outbound WSS to `/v1/connect` (Bearer token; 20 s ping
   heartbeat; exponential backoff 1→30 s; relay enforces binary frames, 2 MiB payload).
-- *Framing & crypto* (`RelayCrypto.swift` / `relay-crypto.js`): every binary frame is
+- _Framing & crypto_ (`RelayCrypto.swift` / `relay-crypto.js`): every binary frame is
   `16-byte device UUID || AES-GCM(nonce+ct+tag)`. Keys derive from ECDH(P-256) shared
   secret via HKDF-SHA256, salt `buro-relay-v1`, info `"<host>:<device>:<direction>"`,
   producing **separate request/response keys** (direction separation). The relay only
   routes frames by the UUID prefix and cannot decrypt them.
-- *Protocol over the tunnel* (`RemoteMobile.receive`): `hello` → `ready(session)`; then
+- _Protocol over the tunnel_ (`RemoteMobile.receive`): `hello` → `ready(session)`; then
   `request{index, method, path:/api/…, body}` → Mac calls
   `MobileAPI.respondAuthenticated(remote:true)` → `response{body, status}`. Monotonic
   `index` per session prevents replay; replies > 1.5 MB are rejected with a hint;
   POST 200 responses are collapsed to `{"accepted":true}` when too large.
-- *Revocation*: deleting a device on the Mac (or relay) drops its key pin and terminates
+- _Revocation_: deleting a device on the Mac (or relay) drops its key pin and terminates
   the socket; `host`/`device` online events keep the UI honest.
 
 Relay server internals (`Relay/server.mjs`, `store.mjs`): Node ≥ 22 built-in
@@ -381,13 +381,13 @@ the app starts a **local MCP server** (reuses `MobileServer` on `127.0.0.1:<ephe
 path token `/mcp/<64-hex>`, Origin header rejected, Host header pinned) and injects it
 into the CLI (`-c mcp_servers.buro_project.url=…` / `--mcp-config`). Tools:
 
-| Tool | Effect | Approval |
-|------|--------|----------|
-| `browser_open`, `browser_snapshot` | read-only WKWebView (`ProjectBrowser`) | none |
-| `browser_click`, `browser_fill` | state-changing web actions | **yes** (on-request policy) |
-| `ssh_run` | remote command via `ProjectRemoteTools.ssh` | **yes** |
-| `ftp_list`, `ftp_read` | read ≤ 256 KiB via FTP/FTPS | none |
-| `ftp_upload` | write ≤ 256 KiB | **yes** |
+| Tool                               | Effect                                      | Approval                    |
+| ---------------------------------- | ------------------------------------------- | --------------------------- |
+| `browser_open`, `browser_snapshot` | read-only WKWebView (`ProjectBrowser`)      | none                        |
+| `browser_click`, `browser_fill`    | state-changing web actions                  | **yes** (on-request policy) |
+| `ssh_run`                          | remote command via `ProjectRemoteTools.ssh` | **yes**                     |
+| `ftp_list`, `ftp_read`             | read ≤ 256 KiB via FTP/FTPS                 | none                        |
+| `ftp_upload`                       | write ≤ 256 KiB                             | **yes**                     |
 
 Under `never` policy only read-only tools are exposed; under `automatic`, state-changing
 tools are excluded from `--allowedTools` but still gated by `requireApproval` at call time
@@ -398,7 +398,7 @@ tools are excluded from `--allowedTools` but still gated by `requireApproval` at
 Diagram: [flow-persistence-recovery.puml](diagrams/flow-persistence-recovery.puml).
 
 - While running: each agent process group id is recorded in `run-processes/<instance>-<uuid>`
-  *before* the gate file releases the child (`RunProcess.wrap/authorize`).
+  _before_ the gate file releases the child (`RunProcess.wrap/authorize`).
 - On launch/periodically: `Coordinator.refresh` scans leases of **previous app instances**,
   checks `kill(-pid, 0)` liveness; `Agents.coordinatorRecheck(recover:true)` →
   `Workspace.recoverInterruptedRuns` → `Card.recoverAfterRestart`:
@@ -433,14 +433,14 @@ Diagram: [flow-persistence-recovery.puml](diagrams/flow-persistence-recovery.pum
 
 ## 13. Key architectural decisions (ADRs, compressed)
 
-| # | Decision | Alternatives rejected | Why |
-|---|----------|----------------------|-----|
-| 1 | Single Swift binary built by `swiftc`, no SPM/Xcode project | SPM executable, Xcode project | zero-dependency reproducible build, trivial local signing; cost: macOS-only, no module boundaries enforced by the package manager |
-| 2 | SQLite with JSON blob payloads + indexed columns | fully normalized schema | schema stability across versions; activity lazy-loading; FTS5 archive; single-file backup |
-| 3 | Orchestration in-process (no daemon) | launchd service + client | simplicity for a personal tool; cost: board unavailable when app quits (mitigated by phone-over-relay only while app runs) |
-| 4 | Agents = CLI subprocesses with JSONL, not API SDKs | direct OpenAI/Anthropic APIs | owner keeps subscription billing & CLI features (sandbox, auth); cost: two transports to maintain |
-| 5 | Approvals via CLI-native mechanisms (app-server / stdio prompt tool) | wrapping with OS sandbox only | keeps provider semantics; cost: deep coupling to both CLIs' protocols |
-| 6 | Relay = opaque router + E2E crypto, self-hosted, no default endpoint | vendor cloud relay, STUN/TURN P2P | privacy, zero vendor lock, trivial audit surface; cost: owner must host |
-| 7 | Phone UI = PWA served by the Mac, Android shell adds native capabilities | native iOS/Android apps | one UI codebase, instant updates from the Mac; cost: WebView limits (fine for board+chat) |
-| 8 | Write isolation via plan → stage → 3-way merge + `sandbox-exec` | trust CLI sandbox alone, or full-access mode | parallel multi-agent writes without clobbering; cost: macOS-only sandbox layer (staged-edit fallback exists) |
-| 9 | Russian source language for UI keys and persisted stage raw values | English keys | original market; cost: migration burden on any rewrite (decide early — see 04 §5) |
+| #   | Decision                                                                 | Alternatives rejected                        | Why                                                                                                                               |
+| --- | ------------------------------------------------------------------------ | -------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------- |
+| 1   | Single Swift binary built by `swiftc`, no SPM/Xcode project              | SPM executable, Xcode project                | zero-dependency reproducible build, trivial local signing; cost: macOS-only, no module boundaries enforced by the package manager |
+| 2   | SQLite with JSON blob payloads + indexed columns                         | fully normalized schema                      | schema stability across versions; activity lazy-loading; FTS5 archive; single-file backup                                         |
+| 3   | Orchestration in-process (no daemon)                                     | launchd service + client                     | simplicity for a personal tool; cost: board unavailable when app quits (mitigated by phone-over-relay only while app runs)        |
+| 4   | Agents = CLI subprocesses with JSONL, not API SDKs                       | direct OpenAI/Anthropic APIs                 | owner keeps subscription billing & CLI features (sandbox, auth); cost: two transports to maintain                                 |
+| 5   | Approvals via CLI-native mechanisms (app-server / stdio prompt tool)     | wrapping with OS sandbox only                | keeps provider semantics; cost: deep coupling to both CLIs' protocols                                                             |
+| 6   | Relay = opaque router + E2E crypto, self-hosted, no default endpoint     | vendor cloud relay, STUN/TURN P2P            | privacy, zero vendor lock, trivial audit surface; cost: owner must host                                                           |
+| 7   | Phone UI = PWA served by the Mac, Android shell adds native capabilities | native iOS/Android apps                      | one UI codebase, instant updates from the Mac; cost: WebView limits (fine for board+chat)                                         |
+| 8   | Write isolation via plan → stage → 3-way merge + `sandbox-exec`          | trust CLI sandbox alone, or full-access mode | parallel multi-agent writes without clobbering; cost: macOS-only sandbox layer (staged-edit fallback exists)                      |
+| 9   | Russian source language for UI keys and persisted stage raw values       | English keys                                 | original market; cost: migration burden on any rewrite (decide early — see 04 §5)                                                 |

@@ -6,12 +6,12 @@
 
 **D3a / W10.** The question to answer is "What did we ask, what happened and what can I do now?" Retain the title, assignment, star, current state and next required action across tabs. Each task owns its conversation. A run owns its exact execution evidence. A follow-up links to a prior result.
 
-| View | Default content | Interaction and verification |
-| --- | --- | --- |
-| Conversation | Owner and agent turns, pending answers, timestamps, queued messages and related work. Show one summary for each completed operation. | Open at the first unread response or last read position. Jump to latest preserves a typed draft. Expanding a tool event reveals sanitized detail. |
-| Brief | Editable title, goal, reference, documents, agent, area, project and access summary | Store a new revision. Show the frozen brief of the active run beside later edits. A future edit never changes the already approved instructions. |
-| Result | Latest attributable reply, findings, checks and links to the exact revision | Switch between earlier replies, workers and team result. Read status follows the displayed result identity. Copy plain text or Markdown and open D1c before deciding. |
-| History | Ordered sent instructions where permitted, assignment changes, model actually used, usage, durations, corrections, decisions, integration and recovery | Filter by run, actor or event class. Jump to originating turn. A missing part shows withheld, unavailable or deleted with reason. |
+| View         | Default content                                                                                                                                        | Interaction and verification                                                                                                                                          |
+| ------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Conversation | Owner and agent turns, pending answers, timestamps, queued messages and related work. Show one summary for each completed operation.                   | Open at the first unread response or last read position. Jump to latest preserves a typed draft. Expanding a tool event reveals sanitized detail.                     |
+| Brief        | Editable title, goal, reference, documents, agent, area, project and access summary                                                                    | Store a new revision. Show the frozen brief of the active run beside later edits. A future edit never changes the already approved instructions.                      |
+| Result       | Latest attributable reply, findings, checks and links to the exact revision                                                                            | Switch between earlier replies, workers and team result. Read status follows the displayed result identity. Copy plain text or Markdown and open D1c before deciding. |
+| History      | Ordered sent instructions where permitted, assignment changes, model actually used, usage, durations, corrections, decisions, integration and recovery | Filter by run, actor or event class. Jump to originating turn. A missing part shows withheld, unavailable or deleted with reason.                                     |
 
 Use paged history ordered by server sequence. Initial proposal is 50 turns. Loading older entries preserves the visible anchor. On reconnect, reconcile by stable entry ID and version, deduplicate and retain scroll. Keep user text, provider replies, tool evidence and system decisions distinct in storage and presentation. Show the latest visible read-only summary while loading. Reject invalid project and card pairs as one unavailable resource without leaking another project's contents.
 
@@ -23,13 +23,13 @@ Use paged history ordered by server sequence. Initial proposal is 50 turns. Load
 
 **D3b / W11.** Keep the original [busy-run follow-up](https://github.com/bormoley1983/ai-command-center/blob/378fd7dad4a053d84dc1ab444d39d24011a690a6/Sources/Runs.swift) outcome and preserve the port's durable question semantics.
 
-| Composer state | Primary action | Durable behavior |
-| --- | --- | --- |
-| No foreground run | Start or Save draft | Reuse D1b, displaying the chosen analysis or proposed-edit mode. An empty launch requires an existing brief. |
-| Worker busy | Queue follow-up | Persist one ordered next-turn request. Display the target card, selection and pending count. Permit withdrawal until claimed. |
-| Waiting for a specific answer | Answer this question | POST to the existing question ID with the expected run state. A normal queued message cannot answer it. Never infer assent to a tool. |
-| Result available | Continue task | Start a linked attempt with an explicit goal preview and selected history. A follow-up never extends a prior run's authority. |
-| Cancel requested, paused or uncertain | Save draft, inspect or reconcile | Keep pending items undelivered. Offer explicit disposition after stop, interrupted send or revision change. |
+| Composer state                        | Primary action                   | Durable behavior                                                                                                                      |
+| ------------------------------------- | -------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------- |
+| No foreground run                     | Start or Save draft              | Reuse D1b, displaying the chosen analysis or proposed-edit mode. An empty launch requires an existing brief.                          |
+| Worker busy                           | Queue follow-up                  | Persist one ordered next-turn request. Display the target card, selection and pending count. Permit withdrawal until claimed.         |
+| Waiting for a specific answer         | Answer this question             | POST to the existing question ID with the expected run state. A normal queued message cannot answer it. Never infer assent to a tool. |
+| Result available                      | Continue task                    | Start a linked attempt with an explicit goal preview and selected history. A follow-up never extends a prior run's authority.         |
+| Cancel requested, paused or uncertain | Save draft, inspect or reconcile | Keep pending items undelivered. Offer explicit disposition after stop, interrupted send or revision change.                           |
 
 Propose GET and POST on `/api/v1/cards/:cardId/messages` and POST on `messages/:messageId/withdraw`. Input includes the visible draft revision, selected attachment IDs, expected target identity, delivery kind and a fresh client intent. Use the [common mutation rules](contracts.md#mutation-and-failure-contract). Reply with entry identity, order, status, consumed draft revision and next permitted action. Do not send full prompt bodies through invalidation events.
 

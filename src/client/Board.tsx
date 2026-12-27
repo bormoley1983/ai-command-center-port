@@ -147,17 +147,38 @@ export function Board(): JSX.Element {
   } | null>(null);
   const openRunSeqRef = useRef(0);
   const pendingFocusRef = useRef<string | null>(null);
+  const pendingFocusRunRef = useRef<number | null>(null);
+  const lastFocusRef = useRef<string>('board-heading');
+  useEffect(() => {
+    const onFocusIn = (event: FocusEvent): void => {
+      const el = event.target as HTMLElement | null;
+      const id = el?.dataset?.testid;
+      if (id !== undefined && !id.startsWith('attention-')) {
+        lastFocusRef.current = id;
+      }
+    };
+    document.addEventListener('focusin', onFocusIn);
+    return (): void => document.removeEventListener('focusin', onFocusIn);
+  }, []);
   useEffect(() => {
     if (pendingFocusRef.current === null) {
       return;
     }
-    const el = document.querySelector(`[data-testid="${pendingFocusRef.current}"]`);
-    if (el === null) {
-      return; // detail not mounted yet; keep the target for the next render
+    const candidates = [pendingFocusRef.current];
+    if (pendingFocusRunRef.current !== null) {
+      candidates.push(`run-${String(pendingFocusRunRef.current)}`);
     }
-    pendingFocusRef.current = null;
-    el?.scrollIntoView?.();
-    (el as HTMLElement | null)?.focus?.();
+    candidates.push('run-answer', 'board-heading');
+    for (const candidate of candidates) {
+      const el = document.querySelector(`[data-testid="${candidate}"]`);
+      if (el !== null) {
+        pendingFocusRef.current = null;
+        el?.scrollIntoView?.();
+        (el as HTMLElement).focus?.();
+        return;
+      }
+    }
+    // Detail not mounted yet; keep the target for the next render.
   });
   const draftsRef = useRef(new Map<number, { newGoal: string; answers: Record<string, string> }>());
 
@@ -223,38 +244,65 @@ export function Board(): JSX.Element {
         if (gen !== deskGenRef.current || r.projectId !== selectedProjectId) {
           return; // stale response for a previous generation/project
         }
-        if (r.asOfSeq < deskSeqRef.current) {
-          return; // older snapshot; keep last confirmed rows
+        const tupleLess =
+          r.asOfSeq < deskSeqRef.current ||
+          (r.asOfSeq === deskSeqRef.current && r.viewedRev < deskViewedRevRef.current);
+        if (tupleLess) {
+          return; // older (seq, viewedRev) snapshot; keep last confirmed rows
         }
-        if (r.asOfSeq === deskSeqRef.current && (r.viewedRev ?? 0) <= deskViewedRevRef.current) {
-          if (pendingDeskRef.current === null) {
-            setDeskStale(false); // confirmed equality: reconnect cleared the stale label
-          }
+        if (r.asOfSeq === deskSeqRef.current && r.viewedRev <= deskViewedRevRef.current) {
+          setDeskStale(false); // confirmed equality: reconnect cleared the stale label
           return;
         }
         if (deskItems.length > 0 && deskNext !== null) {
-          if (pendingDeskRef.current?.asOfSeq === r.asOfSeq) {
-            // Second sighting of this revision (explicit refresh or a
-            // later poll): rebuild the visible range from page one and
-            // advance rows and token together.
+          const pending = pendingDeskRef.current;
+          if (
+            pending !== null &&
+            r.asOfSeq === pending.asOfSeq &&
+            r.viewedRev >= pending.viewedRev
+          ) {
+            // Second sighting of this revision (explicit refresh, poll,
+            // or the scheduled confirmation): rebuild the visible range
+            // from page one and advance rows and token together.
             pendingDeskRef.current = null;
             deskSeqRef.current = r.asOfSeq;
-            deskViewedRevRef.current = r.viewedRev ?? 0;
+            deskViewedRevRef.current = r.viewedRev;
             setDeskItems(r.items);
             setDeskNext(r.next);
             deskTokenRef.current = r.next;
             setDeskStale(false);
+            // Rebuild the previously loaded continuation by card ID.
+            if (r.next !== null) {
+              void fetchDesk(selectedProjectId, { pageToken: r.next })
+                .then((cont): void => {
+                  if (deskTokenRef.current !== r.next || cont.viewedRev !== r.viewedRev) {
+                    return;
+                  }
+                  setDeskItems((prev) => {
+                    const seen = new Set(prev.map((i) => i.cardId));
+                    return [...prev, ...cont.items.filter((i) => !seen.has(i.cardId))];
+                  });
+                  setDeskNext(cont.next);
+                  deskTokenRef.current = cont.next;
+                })
+                .catch((): void => undefined);
+            }
             return;
           }
           // Hold the newer revision as pending without advancing the
           // confirmed watermark; actions stay disabled until confirmed.
+          // Schedule an automatic confirmation fetch so a quiet event
+          // stream still converges without another manual refresh.
           pendingDeskRef.current = r;
           setDeskStale(true);
+          window.setTimeout((): void => {
+            setDeskRefreshKey((k) => k + 1);
+          }, 800);
           return;
         }
         pendingDeskRef.current = null;
         deskSeqRef.current = r.asOfSeq;
-        deskViewedRevRef.current = r.viewedRev ?? 0;
+        deskViewedRevRef.current = r.viewedRev;
         setDeskItems(r.items);
         setDeskNext(r.next);
         deskTokenRef.current = r.next;
@@ -285,14 +333,20 @@ export function Board(): JSX.Element {
       if (
         deskTokenRef.current !== token ||
         r.projectId !== projectId ||
-        r.asOfSeq < deskSeqRef.current
+        r.asOfSeq < deskSeqRef.current ||
+        pendingDeskRef.current !== null
       ) {
         return;
       }
-      if (r.asOfSeq !== deskSeqRef.current || r.items.length === 0) {
-        // Watermark moved or restarted first page: replace, do not append.
+      if (
+        r.asOfSeq !== deskSeqRef.current ||
+        r.viewedRev !== deskViewedRevRef.current ||
+        r.items.length === 0
+      ) {
+        // Watermark/receipt moved or restarted first page: replace, do not append.
         pendingDeskRef.current = null;
         deskSeqRef.current = r.asOfSeq;
+        deskViewedRevRef.current = r.viewedRev;
         setDeskItems(r.items);
         setDeskNext(r.next);
         deskTokenRef.current = r.next;
@@ -649,8 +703,7 @@ export function Board(): JSX.Element {
           view: view.name,
           cardId: view.name === 'card' ? view.cardId : null,
           runId: focusedRun?.runId ?? null,
-          focusTestId:
-            (document.activeElement as HTMLElement | null)?.dataset?.testid ?? 'board-heading',
+          focusTestId: lastFocusRef.current,
         })}
         onNavigate={(item, origin) => {
           setAttentionOrigin(origin);
@@ -675,6 +728,7 @@ export function Board(): JSX.Element {
             setView(o.cardId !== null ? { name: 'card', cardId: o.cardId } : { name: 'board' });
             setAttentionOrigin(null);
             pendingFocusRef.current = o.focusTestId;
+            pendingFocusRunRef.current = o.runId;
           }}
         >
           Return to previous view
@@ -695,6 +749,7 @@ export function Board(): JSX.Element {
               <li key={i.cardId}>
                 <button
                   type="button"
+                  data-testid={`desk-card-${i.cardId}`}
                   disabled={deskStale}
                   onClick={() => setView({ name: 'card', cardId: i.cardId })}
                 >

@@ -9,13 +9,13 @@ Final HEAD for this evidence: `8dbd7c2eb8d8dcf2c348dfdb463f016420552dbe`.
 
 ### Windows (final HEAD `8dbd7c2e`)
 
-| Check | Command | Result |
-|---|---|---|
-| Lint | `npm run lint` (`eslint . --max-warnings 0`) | 0 errors (was 653 problems) |
-| Typecheck | `npx tsc --noEmit` | clean (was 29 errors in 13 legacy test files) |
-| Build | `npm run build` | 0 |
-| Full suite + coverage | `npx vitest run --coverage` | exit 0 — Test Files 196 passed \| 3 skipped (199); Tests 3642 passed \| 32 skipped (3674) |
-| Per-module gate | `node scripts/check-coverage.mjs` | exit 0 — "all 202 production modules meet 90% thresholds (inventory complete, metrics valid)" |
+| Check                 | Command                                      | Result                                                                                        |
+| --------------------- | -------------------------------------------- | --------------------------------------------------------------------------------------------- |
+| Lint                  | `npm run lint` (`eslint . --max-warnings 0`) | 0 errors (was 653 problems)                                                                   |
+| Typecheck             | `npx tsc --noEmit`                           | clean (was 29 errors in 13 legacy test files)                                                 |
+| Build                 | `npm run build`                              | 0                                                                                             |
+| Full suite + coverage | `npx vitest run --coverage`                  | exit 0 — Test Files 196 passed \| 3 skipped (199); Tests 3642 passed \| 32 skipped (3674)     |
+| Per-module gate       | `node scripts/check-coverage.mjs`            | exit 0 — "all 202 production modules meet 90% thresholds (inventory complete, metrics valid)" |
 
 Global coverage (Windows): Statements 97.17% (12568/12934), Branches
 93.42% (9038/9674), Functions 99.03% (2160/2181), Lines 97.13%
@@ -37,13 +37,13 @@ The committed CI command runs unmodified: `npx vitest run --coverage`
 (single script: `m15-linux-gate.sh` — extract, `npm install`, coverage,
 gate, POSIX module metrics).
 
-| Check | Result |
-|---|---|
-| Full suite + coverage | exit 0 — Test Files 198 passed \| 1 skipped (199); Tests 3663 passed \| 11 skipped (3674) |
-| Global coverage | Statements 97.40% (12598/12934), Branches 93.64% (9059/9674), Functions 98.89% (2157/2181), Lines 97.57% (12041/12340) |
-| Per-module gate | exit 0 — "all 202 production modules meet 90% thresholds" |
-| `src/server/workspace/identity-probe.ts` | 97.95% lines / 96.42% branches |
-| `src/server/workspace/posix-apply-backend.ts` | 100% lines / 95.45% branches |
+| Check                                         | Result                                                                                                                 |
+| --------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------- |
+| Full suite + coverage                         | exit 0 — Test Files 198 passed \| 1 skipped (199); Tests 3663 passed \| 11 skipped (3674)                              |
+| Global coverage                               | Statements 97.40% (12598/12934), Branches 93.64% (9059/9674), Functions 98.89% (2157/2181), Lines 97.57% (12041/12340) |
+| Per-module gate                               | exit 0 — "all 202 production modules meet 90% thresholds"                                                              |
+| `src/server/workspace/identity-probe.ts`      | 97.95% lines / 96.42% branches                                                                                         |
+| `src/server/workspace/posix-apply-backend.ts` | 100% lines / 95.45% branches                                                                                           |
 
 ## Per-module enforcement
 
@@ -92,7 +92,7 @@ Fixed in this task instead of baselined:
 
 - Migration-count / schema-version expectations in
   `tests/integration/{auth-migrations,board-persistence,f6-2-migration,
-  sqlite-driver,workspace-registration}.test.ts` — stale against
+sqlite-driver,workspace-registration}.test.ts` — stale against
   migrations v59–v69; tests now derive counts from the `allMigrations`
   registry.
 - `tests/integration/f6-4-startup-reconciliation.test.ts` (1 pre-existing

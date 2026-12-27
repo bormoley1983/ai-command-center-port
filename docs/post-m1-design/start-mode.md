@@ -39,19 +39,19 @@ Queued
 
 Resolve from authoritative evidence, most urgent first. The UI may show one primary action plus separate details, stop or recovery actions. Retain each affected run's identity.
 
-| Actual condition | Manual | YOLO | What happens |
-| --- | --- | --- | --- |
-| Uncertain owner, ambiguous external effect or recovery hold | Inspect recovery | Inspect recovery | No automatic launch or retry until reconciled. |
-| Missing goal, assignment, supported access or provider | Set up task | Set up task | The move can save placement with "Needs setup". There is no executable claim. |
-| Ready task in Inbox or manually queued | Start | Start or queue and start | Start launches the planner once. Changing mode leaves previously saved tasks idle. |
-| Admitted intent waiting on resources | View queue or withdraw | View queue or withdraw | No duplicate Start. Explain the blocker or estimated capacity when known. |
-| Plan, question or command pending | Proceed opens the correct panel | Review plan, Answer or Inspect command | Display the exact target. Opening a prompt cannot answer it, grant consent or execute. |
-| Approved plan and first worker ready | Proceed starts approved work | Dispatch when eligible | Check the same plan and effective authority again. |
-| Command granted, pending execution | Proceed to command | Same | Retain the separate explicit Execute action and revalidation. |
-| Running, stopping, verifying or bounded independent review | Inspect activity and Stop where supported | Same | No duplicate worker. Automatic verification, correction and reviewer behavior continue within the approved phase. |
-| Operator pause or applicable limit | Proceed opens the supported resume or extension dialog | Same | An explicit pause stays paused until deliberately resumed. Recheck limit, identity, version and scope. |
-| Awaiting final decision | Proceed opens Result | Inspect result | Verify the result and exact revision. Require a separate named decision for acceptance. |
-| Failed, cancelled, rejected or complete | New attempt or linked follow-up | Same | Dragging an old terminal result cannot replay work. |
+| Actual condition                                            | Manual                                                 | YOLO                                   | What happens                                                                                                      |
+| ----------------------------------------------------------- | ------------------------------------------------------ | -------------------------------------- | ----------------------------------------------------------------------------------------------------------------- |
+| Uncertain owner, ambiguous external effect or recovery hold | Inspect recovery                                       | Inspect recovery                       | No automatic launch or retry until reconciled.                                                                    |
+| Missing goal, assignment, supported access or provider      | Set up task                                            | Set up task                            | The move can save placement with "Needs setup". There is no executable claim.                                     |
+| Ready task in Inbox or manually queued                      | Start                                                  | Start or queue and start               | Start launches the planner once. Changing mode leaves previously saved tasks idle.                                |
+| Admitted intent waiting on resources                        | View queue or withdraw                                 | View queue or withdraw                 | No duplicate Start. Explain the blocker or estimated capacity when known.                                         |
+| Plan, question or command pending                           | Proceed opens the correct panel                        | Review plan, Answer or Inspect command | Display the exact target. Opening a prompt cannot answer it, grant consent or execute.                            |
+| Approved plan and first worker ready                        | Proceed starts approved work                           | Dispatch when eligible                 | Check the same plan and effective authority again.                                                                |
+| Command granted, pending execution                          | Proceed to command                                     | Same                                   | Retain the separate explicit Execute action and revalidation.                                                     |
+| Running, stopping, verifying or bounded independent review  | Inspect activity and Stop where supported              | Same                                   | No duplicate worker. Automatic verification, correction and reviewer behavior continue within the approved phase. |
+| Operator pause or applicable limit                          | Proceed opens the supported resume or extension dialog | Same                                   | An explicit pause stays paused until deliberately resumed. Recheck limit, identity, version and scope.            |
+| Awaiting final decision                                     | Proceed opens Result                                   | Inspect result                         | Verify the result and exact revision. Require a separate named decision for acceptance.                           |
+| Failed, cancelled, rejected or complete                     | New attempt or linked follow-up                        | Same                                   | Dragging an old terminal result cannot replay work.                                                               |
 
 **Manual stops at meaningful work boundaries.** A user must start a new task or release an approved plan into worker execution. A permitted safe continuation of an already started step, tool result, bounded correction or mandatory review does not require a click for every internal event. A fresh attempt, question, command decision, change in access or final acceptance remains identifiable. The Start/Proceed button never bypasses approved data routing, access policy, command consent, review, production write checks or Git push settings.
 
@@ -84,14 +84,14 @@ On a valid YOLO queue action, commit placement, context, draft run and planning 
 
 Keep the durable request distinct from its displayed stage. For one task the proposed ready-step identity includes the run, approved plan revision, phase and dispatch generation. The board and Attention open the same underlying question or decision.
 
-| Step | Manual placement | YOLO admission |
-| --- | --- | --- |
-| Save placement | Store the idle card preference without a run. | Store placement and an eligible planning intent together. |
-| Initial dispatch | Start creates or reuses a draft run. | Consume the move receipt. Hide Start after admission. |
-| Receive plan | Show Proceed to review the current plan. | Show Review plan. |
-| Approve plan | Store approval and a held release. "Approved. Press Proceed to run." | Store approval and one eligible release. Show "Waiting for slot" when capacity is busy. |
-| Operator releases an earlier hold | Convert a held request into one pending intent. | A pre-switch held task uses the same explicit Proceed. |
-| First worker claim | Acquire one versioned step and the applicable reservations. | Use the same service. An earlier unresolved operation keeps the hold in either mode. |
+| Step                              | Manual placement                                                     | YOLO admission                                                                          |
+| --------------------------------- | -------------------------------------------------------------------- | --------------------------------------------------------------------------------------- |
+| Save placement                    | Store the idle card preference without a run.                        | Store placement and an eligible planning intent together.                               |
+| Initial dispatch                  | Start creates or reuses a draft run.                                 | Consume the move receipt. Hide Start after admission.                                   |
+| Receive plan                      | Show Proceed to review the current plan.                             | Show Review plan.                                                                       |
+| Approve plan                      | Store approval and a held release. "Approved. Press Proceed to run." | Store approval and one eligible release. Show "Waiting for slot" when capacity is busy. |
+| Operator releases an earlier hold | Convert a held request into one pending intent.                      | A pre-switch held task uses the same explicit Proceed.                                  |
+| First worker claim                | Acquire one versioned step and the applicable reservations.          | Use the same service. An earlier unresolved operation keeps the hold in either mode.    |
 
 If three children are ready under one approved team plan, Proceed releases the approved phase once. The scheduler admits only permitted workers. A child cannot start simply because somebody moved its predecessor. If assignment, policy, model or workspace changed, explain the difference and return to the relevant check.
 
@@ -99,17 +99,17 @@ First ship Manual with Start and Proceed. Test automatic admission on synthetic 
 
 ## Required tests
 
-| ID | Action | Expected observation |
-| --- | --- | --- |
-| MODE-01 | Upgrade a populated board. Move a ready card to Queued under Manual and reload. | Manual remains selected, order persists, Start visible. Zero provider calls or claims from movement. |
-| MODE-02 | Double-click Start, lose its response, reload, approve the plan and wait. | Exactly one plan and zero worker calls until Proceed. One worker after Proceed. |
-| MODE-03 | Enable YOLO with two old queued cards. Move a new eligible card into Queued. | Original cards remain idle. Exactly one new plan. Approving it starts the worker once. |
-| MODE-04 | Reorder, change filter, switch area, import, reload and reconnect under YOLO. | No unintended launch. Replay leaves the same pending count. |
-| MODE-05 | Repeat via pointer, keyboard and touch. Race an extra Start from another tab on the same task. | Common action handling, a single launch identity and a single active claim. |
-| MODE-06 | Wait behind another worker and race Manual or dequeue against slot acquisition. | Either hold the request without a worker or show the existing owned operation. No silent stop or duplicate. |
-| MODE-07 | Use both modes with pending approval, question, provider failure, stale revision, write hold and recovery. | Identical permission and production gates. Pending decisions remain addressable. No unexpected disclosure or write. |
-| MODE-08 | Turn off YOLO during a live worker. Restart and open another project. | Existing claim reconciled, review continues safely, subsequent discretionary start requires Proceed and the other project retains its mode. |
-| MODE-09 | Change the mode from another tab while dragging. | Stale movement is refused. Re-render the new consequence before retry. |
-| MODE-10 | Save without starting directly in Queued under YOLO, then edit the brief. | Start is available. Nothing launches until explicit Start or another deliberate eligible queue entry. |
+| ID      | Action                                                                                                     | Expected observation                                                                                                                        |
+| ------- | ---------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
+| MODE-01 | Upgrade a populated board. Move a ready card to Queued under Manual and reload.                            | Manual remains selected, order persists, Start visible. Zero provider calls or claims from movement.                                        |
+| MODE-02 | Double-click Start, lose its response, reload, approve the plan and wait.                                  | Exactly one plan and zero worker calls until Proceed. One worker after Proceed.                                                             |
+| MODE-03 | Enable YOLO with two old queued cards. Move a new eligible card into Queued.                               | Original cards remain idle. Exactly one new plan. Approving it starts the worker once.                                                      |
+| MODE-04 | Reorder, change filter, switch area, import, reload and reconnect under YOLO.                              | No unintended launch. Replay leaves the same pending count.                                                                                 |
+| MODE-05 | Repeat via pointer, keyboard and touch. Race an extra Start from another tab on the same task.             | Common action handling, a single launch identity and a single active claim.                                                                 |
+| MODE-06 | Wait behind another worker and race Manual or dequeue against slot acquisition.                            | Either hold the request without a worker or show the existing owned operation. No silent stop or duplicate.                                 |
+| MODE-07 | Use both modes with pending approval, question, provider failure, stale revision, write hold and recovery. | Identical permission and production gates. Pending decisions remain addressable. No unexpected disclosure or write.                         |
+| MODE-08 | Turn off YOLO during a live worker. Restart and open another project.                                      | Existing claim reconciled, review continues safely, subsequent discretionary start requires Proceed and the other project retains its mode. |
+| MODE-09 | Change the mode from another tab while dragging.                                                           | Stale movement is refused. Re-render the new consequence before retry.                                                                      |
+| MODE-10 | Save without starting directly in Queued under YOLO, then edit the brief.                                  | Start is available. Nothing launches until explicit Start or another deliberate eligible queue entry.                                       |
 
 **Exit.** Demonstrate Manual and YOLO to the same reviewed analysis using the integrated browser, one real local route, two tabs, forced disconnect and a service restart. Record planning and worker counts for each. Include keyboard-only movement, 320 px layout, input focus, status announcement and the negative authority cases.
