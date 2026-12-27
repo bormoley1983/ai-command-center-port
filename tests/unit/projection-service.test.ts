@@ -405,13 +405,56 @@ describe('enqueueForQuestion earliest match', () => {
 
 describe('desk unread counts per result', () => {
   it('counts two unseen review results on one card as two unread', async () => {
-    const { getDesk } = await import('../../src/server/board/projection.js');
+    const { getDesk, getAttention, markViewed } =
+      await import('../../src/server/board/projection.js');
     const { app, projectId } = setup();
     const { card } = runTo(app, projectId, 'Two reviews', 'awaiting_acceptance');
+    // Second run on the same card, also awaiting acceptance.
+    const run2 = createRun(app, { cardId: card.id, projectId, goal: 'g2' }, { actor: 'o' });
+    let r2 = transitionRun(
+      app,
+      run2.id,
+      { to: 'planning', expectedStateVersion: 1, reason: 's' },
+      { actor: 'o' },
+    );
+    savePlanRevision(
+      app,
+      {
+        runId: run2.id,
+        plan: {
+          goal: 'g2',
+          steps: [],
+          roleAssignments: { coordinator: 'c', worker: 'w', reviewer: 'r' },
+          readScope: [],
+          commands: [],
+        },
+      },
+      { actor: 'o' },
+    );
+    for (const to of [
+      'awaiting_plan_approval',
+      'executing',
+      'reviewing',
+      'awaiting_acceptance',
+    ] as const) {
+      r2 = transitionRun(
+        app,
+        run2.id,
+        { to, expectedStateVersion: r2.stateVersion, reason: 'x' },
+        { actor: 'o' },
+      );
+    }
     const desk = getDesk(app, { actor: 'o', projectId });
     const item = desk.items.find((i) => i.cardId === card.id);
-    expect(item?.unreadCount).toBe(1);
-    expect(desk.counts.unread).toBe(1);
+    expect(item?.unreadCount).toBe(2);
+    expect(desk.counts.unread).toBe(2);
+    expect(desk.counts.cards).toBe(1);
+    const attn = getAttention(app, { actor: 'o' });
+    expect(attn.counts.unread).toBe(2);
+    expect(attn.counts.active).toBe(0);
+    markViewed(app, 'o', `run-${r2.id}-${r2.stateVersion}`);
+    expect(getAttention(app, { actor: 'o' }).counts.unread).toBe(1);
+    expect(getDesk(app, { actor: 'o', projectId }).counts.unread).toBe(1);
     app.close();
   });
 });

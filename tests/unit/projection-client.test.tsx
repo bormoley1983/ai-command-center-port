@@ -501,8 +501,9 @@ describe('attention loadMore guards', () => {
     await act(async () => {
       more.dispatchEvent(new MouseEvent('click', { bubbles: true }));
     });
-    expect(container.textContent).toContain('Stale?');
-    expect(container.textContent).not.toContain('First?');
+    // Late lower-sequence continuation: confirmed page at 10 survives.
+    expect(container.textContent).not.toContain('Stale?');
+    expect(container.textContent).toContain('First?');
     await act(async () => {
       root.unmount();
     });

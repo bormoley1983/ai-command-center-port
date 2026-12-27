@@ -103,6 +103,7 @@ interface RouterState {
 
 let state: RouterState;
 let attentionArmed = false;
+let runDetailFixture: { run: unknown; questions: unknown[] } | null = null;
 let deskWrongProject = false;
 let deskRestart = false;
 let deskSeqOverride: number | null = null;
@@ -293,9 +294,18 @@ function routeFetch(): (input: unknown, init?: RequestInit) => Promise<Response>
       });
     }
     if (url.startsWith('/api/v1/runs?')) {
-      return ok({ runs: [] });
+      return ok({ runs: runDetailFixture ? [runDetailFixture.run] : [] });
     }
     if (url.match(/^\/api\/v1\/runs\/\d+$/)) {
+      if (runDetailFixture) {
+        return ok({
+          ...runDetailFixture,
+          planRevisions: [],
+          decisions: [],
+          failureReason: null,
+          cycleCapPause: false,
+        });
+      }
       return envelope(404, { code: 'not_found', message: 'Run not found' });
     }
 
@@ -313,6 +323,7 @@ function resetState(): void {
   calls = [];
   deskWrongProject = false;
   deskRestart = false;
+  runDetailFixture = null;
   pendingCardResolvers = [];
   pendingCardDetailResolvers = [];
   vi.stubGlobal('fetch', routeFetch());
@@ -553,6 +564,99 @@ describe('P07 desk projection', () => {
     expect(container.querySelector('[data-testid="attention-return"]')).toBeNull();
   });
 
+  it('attention question link resolves the exact question by ID across versions', async () => {
+    resetState();
+    attentionArmed = true;
+    const runBase = {
+      id: 7,
+      cardId: 11,
+      projectId: 1,
+      goal: 'g',
+      state: 'awaiting_answer',
+      stateVersion: 3,
+      resumeState: null,
+      resumeReason: null,
+      createdAt: '2026-06-01T12:00:00.000Z',
+      updatedAt: '2026-06-01T12:00:00.000Z',
+      cycleExtension: 0,
+    };
+    runDetailFixture = {
+      run: runBase,
+      questions: [
+        {
+          id: 3,
+          runId: 7,
+          planRevisionId: 1,
+          question: 'Need answer?',
+          askedAt: '2026-06-01T12:00:00.000Z',
+          answeredAt: null,
+          answer: null,
+          state: 'open',
+        },
+      ],
+    };
+    state = {
+      ...state,
+      projects: [projectA],
+      cardsByProject: { 1: [card({ id: 11, title: 'Desk card' })] },
+      detailByProject: { 1: detailA },
+      cardById: { 11: { card: card({ id: 11, title: 'Desk card' }), attempts: [] } },
+    };
+    renderBoard();
+    await settle(30);
+    const attn = byTestId('attention-question-3') as HTMLElement;
+    act(() => {
+      attn.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    await settle(10);
+    // Link revision 2 vs run version 3: the still-open question stays visible.
+    expect(text('open-question')).toBe('Need answer?');
+    expect(byTestId('attention-link-resolved')).toBeNull();
+    // Answer it in another tab: version advances, exact question answered.
+    runDetailFixture = {
+      run: { ...runBase, stateVersion: 4, state: 'executing' },
+      questions: [
+        {
+          id: 3,
+          runId: 7,
+          planRevisionId: 1,
+          question: 'Need answer?',
+          askedAt: '2026-06-01T12:00:00.000Z',
+          answeredAt: '2026-06-01T13:00:00.000Z',
+          answer: 'Use label X',
+          state: 'answered',
+        },
+      ],
+    };
+    const ret = container.querySelector('[data-testid="attention-return"]') as HTMLElement;
+    act(() => {
+      ret.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    await settle();
+    const attn2 = byTestId('attention-question-3') as HTMLElement;
+    act(() => {
+      attn2.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    await settle(10);
+    expect(byTestId('attention-link-resolved')).not.toBeNull();
+    expect(text('attention-link-resolved')).toContain('Use label X');
+    expect(byTestId('question-controls')).toBeNull();
+    // Superseded: the question is gone entirely at a newer version.
+    runDetailFixture = { run: { ...runBase, stateVersion: 5, state: 'executing' }, questions: [] };
+    const ret2 = container.querySelector('[data-testid="attention-return"]') as HTMLElement;
+    act(() => {
+      ret2.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    await settle();
+    const attn3 = byTestId('attention-question-3') as HTMLElement;
+    act(() => {
+      attn3.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    await settle(10);
+    expect(byTestId('attention-link-superseded')).not.toBeNull();
+    expect(byTestId('question-controls')).toBeNull();
+  });
+
   it('ignores a desk response scoped to another project', async () => {
     resetState();
     deskWrongProject = true;
@@ -618,11 +722,22 @@ describe('P07 desk projection', () => {
     // Continuation still open: loaded rows and the Load more affordance
     // are preserved by card ID instead of being replaced by page one.
     expect(container.textContent).toContain('Desk card — waiting');
+    expect(container.textContent).toContain('(stale)');
     expect(
       [...container.querySelectorAll('button')].some((b) =>
         b.textContent?.includes('Load more desk'),
       ),
     ).toBe(true);
+    // Second refresh at the same newer revision confirms it: rows are
+    // rebuilt from page one and the stale label clears.
+    act(() => {
+      (byTestId('desk-refresh') as HTMLElement).dispatchEvent(
+        new MouseEvent('click', { bubbles: true }),
+      );
+    });
+    await settle();
+    expect(container.textContent).toContain('Desk card — waiting');
+    expect(container.textContent).not.toContain('(stale)');
   });
 
   it('desk refresh ignores a lower watermark and clears stale on equal reconnect', async () => {

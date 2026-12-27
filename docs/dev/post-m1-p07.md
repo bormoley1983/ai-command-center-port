@@ -86,3 +86,23 @@ Tests: `tests/integration/board-projection.test.ts` (red case first: a waiting t
   reachable. Cross-project answer journey covered by an integration
   test (answer via API, attention cleared, other project's desk
   unchanged).
+
+## Attempt-9 remediation (review 69f2d968-fc0a-4b05-a76b-9096ee5739f2)
+
+- Attention question links resolve the exact question by ID and run:
+  a still-open question stays visible across state-version changes;
+  an answered question shows its recorded outcome; an absent question
+  at a newer version shows a superseded notice and no answer controls.
+- RunsPanel reports auto-selection and creation to the board; the
+  board preserves the attention target when the reported run is the
+  same one, and pending focus is retained until the detail mounts.
+- Desk keeps confirmed and pending revisions separate: a newer
+  watermark with an open continuation is held pending and installed
+  only on a second sighting, advancing rows and token together;
+  continuations discard lower sequences and stale-token failures.
+- Attention loadMore discards late lower sequences, guards failures
+  by generation/snapshot/token, polls only update last-checked and
+  clear errors on install, and Mark viewed invalidates the desk via
+  `onViewed`.
+- Attention and desk counts now include `active` (actionable,
+  non-review requests) alongside pending, unread and distinct cards.

@@ -12,14 +12,19 @@ export interface AttentionOrigin {
 export function AttentionPanel({
   onNavigate,
   originProvider,
+  onViewed,
 }: {
   onNavigate: (item: AttentionItem, origin: AttentionOrigin) => void;
   originProvider?: () => AttentionOrigin;
+  onViewed?: () => void;
 }): JSX.Element {
   const [items, setItems] = useState<AttentionItem[]>([]);
-  const [counts, setCounts] = useState<{ pending: number; unread: number; cards: number } | null>(
-    null,
-  );
+  const [counts, setCounts] = useState<{
+    pending: number;
+    unread: number;
+    cards: number;
+    active?: number;
+  } | null>(null);
   const [next, setNext] = useState<string | null>(null);
   const [asOfSeq, setAsOfSeq] = useState<number | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -30,6 +35,7 @@ export function AttentionPanel({
   const forceRef = useRef(false);
   const seqRef = useRef(-1);
   const viewedRevRef = useRef(-1);
+  const loadGenRef = useRef(0);
   const originRef = useRef<AttentionOrigin>({
     projectId: null,
     view: 'attention',
@@ -46,6 +52,7 @@ export function AttentionPanel({
     setError(null);
     let cancelled = false;
     const load = async (): Promise<void> => {
+      const loadId = ++loadGenRef.current;
       try {
         const result = await fetchAttention({}); // account-wide: never hide other projects
         if (cancelled || gen !== genRef.current || !result || !Array.isArray(result.items)) {
@@ -66,11 +73,10 @@ export function AttentionPanel({
           setNext(result.next ?? null);
           setAsOfSeq(result.asOfSeq);
           setLastChecked(new Date().toISOString());
+          setError(null);
         }
-        setLastChecked(new Date().toISOString());
-        setError(null);
       } catch {
-        if (!cancelled && gen === genRef.current) {
+        if (!cancelled && gen === genRef.current && loadId === loadGenRef.current) {
           setError('Attention unavailable — showing last confirmed data; decisions suspended');
         }
       }
@@ -101,6 +107,9 @@ export function AttentionPanel({
       ) {
         return; // snapshot replaced or a newer continuation started; discard
       }
+      if (result.asOfSeq < baseSeq) {
+        return; // late lower snapshot; keep the confirmed page
+      }
       if (result.asOfSeq !== baseSeq || (result.items.length === 0 && result.next === null)) {
         // Watermark moved, or a restarted first page: replace, do not append.
         snapshotVersionRef.current += 1;
@@ -119,14 +128,23 @@ export function AttentionPanel({
       setNext(result.next ?? null);
       setAsOfSeq(result.asOfSeq);
     } catch {
-      setError('Attention unavailable — showing last confirmed data; decisions suspended');
+      if (
+        gen === genRef.current &&
+        version === snapshotVersionRef.current &&
+        myGen === loadMoreGenRef.current
+      ) {
+        setError('Attention unavailable — showing last confirmed data; decisions suspended');
+      }
     }
   };
 
   return (
     <section aria-label="Attention">
       <h2>
-        Attention {counts ? `(pending ${counts.pending}, unread ${counts.unread})` : ''}{' '}
+        Attention{' '}
+        {counts
+          ? `(pending ${counts.pending}, unread ${counts.unread}, active ${counts.active ?? 0})`
+          : ''}{' '}
         {asOfSeq !== null ? `(as of ${asOfSeq})` : ''}
       </h2>
       {lastChecked && <p>Last checked {lastChecked}</p>}
@@ -164,6 +182,7 @@ export function AttentionPanel({
                   onClick={async () => {
                     try {
                       await markViewed(item.resultRef!);
+                      onViewed?.();
                       // The receipt is authoritative for this snapshot;
                       // do not let a stale poll bypass the comparisons.
                       const result = await fetchAttention({});

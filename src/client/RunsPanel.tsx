@@ -131,6 +131,8 @@ export function RunsPanel(props: RunsPanelProps): JSX.Element {
   } = props;
   const [runs, setRuns] = useState<RunRecord[] | null>(null);
   const [selectedRunId, setSelectedRunId] = useState<number | null>(null);
+  const onSelectedRunChangeRef = useRef(onSelectedRunChange);
+  onSelectedRunChangeRef.current = onSelectedRunChange;
   const [detail, setDetail] = useState<RunDetail | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [newGoal, setNewGoal] = useState(initialDraft?.newGoal ?? '');
@@ -194,20 +196,23 @@ export function RunsPanel(props: RunsPanelProps): JSX.Element {
         return;
       }
       setRuns(list);
-      // Auto-select the latest run once (retry history: newest last).
-      setSelectedRunId((current) => {
-        if (current !== null && list.some((run) => run.id === current)) {
-          return current;
-        }
-        return list.length > 0 ? list[list.length - 1]!.id : null;
-      });
+      // Auto-select the latest run once (retry history: newest last),
+      // and report it so the parent origin keeps the live selection.
+      const nextSelection =
+        selectedRunId !== null && list.some((run) => run.id === selectedRunId)
+          ? selectedRunId
+          : list.length > 0
+            ? list[list.length - 1]!.id
+            : null;
+      setSelectedRunId(nextSelection);
+      onSelectedRunChangeRef.current?.(nextSelection);
       setLoadError(null);
     } catch (error) {
       if (runsGenRef.current === gen) {
         setLoadError(error instanceof Error ? error.message : 'Failed to load runs');
       }
     }
-  }, [cardId]);
+  }, [cardId, selectedRunId]);
 
   // Load runs on card mount + every event-driven refresh tick (the
   // loadRuns identity changes with cardId, so a card switch refetches).
@@ -307,6 +312,7 @@ export function RunsPanel(props: RunsPanelProps): JSX.Element {
         setNewGoal((current) => (current === rawGoal ? '' : current));
         clearSubmittedDraft(rawGoal, null, '');
         setSelectedRunId(result.run.id);
+        onSelectedRunChangeRef.current?.(result.run.id);
         await loadRuns();
       }),
     );
@@ -494,25 +500,32 @@ export function RunsPanel(props: RunsPanelProps): JSX.Element {
   // detail matches the current selection.
   const detailMatches = run !== null && selectedRunId !== null && run.id === selectedRunId;
   const revision = detailMatches && detail !== null ? latestRevision(detail) : null;
-  const focusedQuestionStale =
-    focusedActionRef?.startsWith('question-') === true &&
-    focusedRevision !== null &&
-    run !== null &&
-    focusedRevision !== run.stateVersion;
   const preferredQuestionId =
-    !focusedQuestionStale && focusedActionRef?.startsWith('question-') === true
+    focusedActionRef?.startsWith('question-') === true
       ? Number(focusedActionRef.slice('question-'.length))
       : null;
+  const focusedQuestion =
+    preferredQuestionId !== null && detailMatches && detail !== null
+      ? (detail.questions.find((question) => question.id === preferredQuestionId) ?? null)
+      : null;
+  // A still-open question survives a state-version change and must
+  // stay visible; only an answered/absent exact question is stale.
+  const focusedQuestionAnswered = focusedQuestion !== null && focusedQuestion.state !== 'open';
+  const focusedQuestionSuperseded =
+    preferredQuestionId !== null &&
+    focusedQuestion === null &&
+    detailMatches &&
+    detail !== null &&
+    focusedRevision !== null &&
+    focusedRevision !== run?.stateVersion;
   const openQuestion =
     detailMatches && detail !== null
-      ? (detail.questions.find(
-          (question) =>
-            question.state === 'open' &&
-            !focusedQuestionStale &&
-            (preferredQuestionId === null || question.id === preferredQuestionId),
-        ) ?? null)
+      ? preferredQuestionId !== null
+        ? focusedQuestion?.state === 'open'
+          ? focusedQuestion
+          : null
+        : (detail.questions.find((question) => question.state === 'open') ?? null)
       : null;
-  const focusedLinkResolved = focusedQuestionStale;
   const activeAnswerKey = openQuestion !== null ? `${run!.id}:${openQuestion.id}` : null;
   useEffect(() => {
     if (activeAnswerKey === null) {
@@ -531,9 +544,16 @@ export function RunsPanel(props: RunsPanelProps): JSX.Element {
 
   return (
     <section className="runs-panel" aria-label="Runs" data-testid="runs-panel">
-      {focusedLinkResolved && (
+      {focusedQuestionAnswered && focusedQuestion !== null && (
         <p data-testid="attention-link-resolved" role="status">
-          The attention item you opened has been resolved; showing the current run state.
+          The question you opened was answered: {focusedQuestion.answer ?? 'resolved'}. Showing the
+          current run state.
+        </p>
+      )}
+      {focusedQuestionSuperseded && (
+        <p data-testid="attention-link-superseded" role="status">
+          The question you opened is no longer present at this run version; pick a current question
+          explicitly before answering.
         </p>
       )}
       <h4>Runs</h4>
@@ -565,7 +585,7 @@ export function RunsPanel(props: RunsPanelProps): JSX.Element {
                 className={item.id === selectedRunId ? 'run-button run-selected' : 'run-button'}
                 onClick={() => {
                   setSelectedRunId(item.id);
-                  onSelectedRunChange?.(item.id);
+                  onSelectedRunChangeRef.current?.(item.id);
                   setAnswerText('');
                 }}
                 data-testid={`run-${item.id}`}

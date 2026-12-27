@@ -51,7 +51,7 @@ export interface DeskResult {
   projectId: number;
   scope: 'desk';
   viewedRev: number;
-  counts: { cards: number; pending: number; unread: number };
+  counts: { cards: number; pending: number; unread: number; active: number };
   items: DeskItem[];
   next: string | null;
 }
@@ -93,7 +93,7 @@ export interface AttentionResult {
   asOfSeq: number;
   scope: 'attention';
   viewedRev: number;
-  counts: { pending: number; unread: number; cards: number };
+  counts: { pending: number; unread: number; cards: number; active: number };
   items: AttentionItem[];
   next: string | null;
 }
@@ -506,6 +506,7 @@ function getDeskImpl(
     cards: allItems.length,
     pending: allItems.reduce((n, i) => n + i.pendingCount, 0),
     unread: allItems.reduce((n, i) => n + (i.unreadCount ?? 0), 0),
+    active: allItems.reduce((n, i) => n + i.badges.filter((b) => b.reason !== 'review').length, 0),
   };
   const clean = allItems;
   const token = decodeToken(input.pageToken, 'desk', d, seq);
@@ -618,6 +619,7 @@ function getAttentionImpl(
     counts: {
       pending: all.length,
       unread: all.filter((i) => i.resultRef !== null && !viewed.has(i.resultRef)).length,
+      active: all.filter((i) => i.reason !== 'review').length,
       cards: new Set(all.map((i) => i.cardId)).size,
     },
     items: page,
