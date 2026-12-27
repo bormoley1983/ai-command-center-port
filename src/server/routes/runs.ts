@@ -490,6 +490,25 @@ export function serviceEvidenceFor(
     if (preParents === null) {
       return `unstable:${rel}`;
     }
+    // Pre-open root re-sample: the parent walk above traverses
+    // by pathname, so a root swapped after the bound sample
+    // could have resolved the file under a replacement. Re-
+    // sample the root NOW and refuse before opening if it is
+    // no longer the reservation identity.
+    if (expectedRootIdentity !== undefined) {
+      try {
+        const rootBeforeOpen = fs.lstatSync(rootPath);
+        if (
+          rootBeforeOpen.isSymbolicLink() ||
+          !rootBeforeOpen.isDirectory() ||
+          `${String(rootBeforeOpen.dev)}:${String(rootBeforeOpen.ino)}` !== expectedRootIdentity
+        ) {
+          return `root-unstable:${rel}`;
+        }
+      } catch {
+        return `root-unstable:${rel}`;
+      }
+    }
     let preOpen: ReturnType<typeof lstatSync>;
     try {
       preOpen = fs.lstatSync(join(rootPath, normalized));
@@ -2024,6 +2043,29 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
                   )
                   .all(runId, frozenRevision ?? -1, claimCreatedAt!);
           if (candidates.length === 1) {
+            // Atomically bind the uniquely proven approval to
+            // this step before finalizing the ledger: a legacy
+            // NULL-key row must become keyed, or the next
+            // verifiedReceipt (which requires the exact key)
+            // would reject the just-recorded repair. Ambiguous
+            // or already-bound rows refuse before success.
+            // Keyed candidates already carry the key.
+            if (keyedAll.length === 0) {
+              const bound = db
+                .statement(
+                  "UPDATE command_approvals SET resume_step_key = ? WHERE id = ? AND status = 'pending' AND resume_step_key IS NULL",
+                )
+                .run(
+                  `worker-resume-${String(runId)}-${String(request.body.releaseId)}-${String(generation)}-${String(bodyApprovalCount)}`,
+                  candidates[0]!.id,
+                );
+              if (bound.changes !== 1) {
+                throw new RunError(
+                  409,
+                  `resume step for run ${String(runId)} has no completed receipt for the carried identity`,
+                );
+              }
+            }
             const reconciled = {
               requested: true,
               commandId: candidates[0]!.command_id,

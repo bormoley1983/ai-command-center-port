@@ -175,8 +175,10 @@ describe('serviceEvidenceFor fs injection', () => {
     expect(ev?.contentOk).toBe(false);
     expect(ev?.stepDigests).toContain('root-unstable:sub/data.txt');
     expect(ev?.stepDigests).not.toContain(createHash('sha256').update('hello').digest('hex'));
-    // Only the first file was opened, before the swap took hold.
-    expect(counter.opens).toBe(1);
+    // The pre-open root re-sample catches the swap before
+    // any replacement file is opened or read.
+    expect(counter.opens).toBe(0);
+    expect(counter.reads).toBe(0);
   });
 
   it('fails closed when the opened file identity differs from the pre-open snapshot', () => {

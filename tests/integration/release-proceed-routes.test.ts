@@ -14,6 +14,7 @@ import {
   openSync,
   readSync,
   realpathSync,
+  renameSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -371,11 +372,117 @@ describe('P03 next-action / proceed / release-claim routes', () => {
     rmSync(dir, { recursive: true, force: true });
   });
 
-  it('direct worker proposal gate rejects a moved root, then reauthorizes when the root returns', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'p03-direct-gate-'));
-    const repl = mkdtempSync(join(tmpdir(), 'p03-direct-gate-repl-'));
+  it('legacy NULL-key crash reconciliation binds the approval and replays durably', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'p03-legacy-binding-'));
     writeFileSync(join(dir, 'data.txt'), 'v1');
-    writeFileSync(join(repl, 'data.txt'), 'replacement');
+    const { app } = seed('manual');
+    app.statement('UPDATE projects SET root_path = ? WHERE id = 1').run(dir);
+    app.statement('UPDATE plan_revisions SET read_scope_json = ? WHERE id = 1').run('["data.txt"]');
+    app.statement('UPDATE plan_revisions SET commands_json = ? WHERE id = 1').run(
+      JSON.stringify([
+        {
+          id: 'cmd-a',
+          executable: process.execPath,
+          arguments: ['-e', 'process.exit(0)'],
+          workingDirectory: '.',
+          purpose: 'test command',
+        },
+      ]),
+    );
+    const releaseId = approve(app);
+    const counter = { opens: 0, reads: 0 };
+    const { server, headers } = await authedServer(app, undefined, countingFs(counter));
+    expect(
+      (
+        await server.inject({
+          method: 'POST',
+          url: '/api/v1/runs/1/proceed',
+          headers: headers(),
+          payload: { releaseId, expectedRunVersion: 3 },
+        })
+      ).statusCode,
+    ).toBe(201);
+    const body = {
+      releaseId,
+      stepId: `resume-step-1-${releaseId}-1-0`,
+      approvalCount: 0,
+    };
+    const first = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/worker/resume-step',
+      headers: headers(),
+      payload: body,
+    });
+    expect(first.statusCode).toBe(200);
+    const approvalId = first.json().approvalId as string;
+    // Legacy crash: outer ledger pending again and the
+    // approval row lost its key.
+    app
+      .statement("UPDATE idempotency_keys SET result = '__idempotency_pending__' WHERE key = ?")
+      .run(`worker-resume-1-${releaseId}-1-0`);
+    app
+      .statement('UPDATE command_approvals SET resume_step_key = NULL WHERE id = ?')
+      .run(approvalId);
+    const retry = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/worker/resume-step',
+      headers: headers(),
+      payload: body,
+    });
+    expect(retry.statusCode).toBe(200);
+    expect(retry.json()).toMatchObject({ requested: true, approvalId, duplicate: true });
+    // Second retry after a file mutation while still live:
+    // the bound approval + complete receipt replay durably.
+    writeFileSync(join(dir, 'data.txt'), 'v2-changed');
+    const opensAfterRepair = counter.opens;
+    const readsAfterRepair = counter.reads;
+    const second = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/worker/resume-step',
+      headers: headers(),
+      payload: body,
+    });
+    expect(second.statusCode).toBe(200);
+    expect(second.json()).toMatchObject({ requested: true, approvalId, duplicate: true });
+    expect(counter.opens).toBe(opensAfterRepair);
+    expect(counter.reads).toBe(readsAfterRepair);
+    // Settled moved-root retry replays the same approval.
+    app.statement("UPDATE projects SET root_path = '/tmp/moved-legacy-binding' WHERE id = 1").run();
+    const held = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/worker/resume-step',
+      headers: headers(),
+      payload: body,
+    });
+    expect(held.statusCode).toBe(409);
+    const settled = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/worker/resume-step',
+      headers: headers(),
+      payload: body,
+    });
+    expect(settled.statusCode).toBe(200);
+    expect(settled.json()).toMatchObject({ requested: true, approvalId, duplicate: true });
+    expect(
+      app
+        .statement<{ n: number }>(
+          "SELECT COUNT(*) AS n FROM command_approvals WHERE run_id = 1 AND status = 'pending'",
+        )
+        .get()!.n,
+    ).toBe(1);
+    await server.close();
+    app.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('direct worker proposal gate rejects a moved root, then reauthorizes when the root returns', async () => {
+    // Keep projects.root_path unchanged throughout: the
+    // authorization must follow the directory identity, not
+    // the pathname. Move the authorized directory aside and
+    // install a different directory at the SAME path.
+    const dir = mkdtempSync(join(tmpdir(), 'p03-direct-gate-'));
+    const moved = `${dir}-moved`;
+    writeFileSync(join(dir, 'data.txt'), 'v1');
     const { app } = seed('manual');
     app.statement('UPDATE projects SET root_path = ? WHERE id = 1').run(dir);
     app.statement('UPDATE plan_revisions SET read_scope_json = ?, steps_json = ? WHERE id = 1').run(
@@ -404,7 +511,9 @@ describe('P03 next-action / proceed / release-claim routes', () => {
         })
       ).statusCode,
     ).toBe(201);
-    app.statement('UPDATE projects SET root_path = ? WHERE id = 1').run(repl);
+    renameSync(dir, moved);
+    mkdirSync(dir);
+    writeFileSync(join(dir, 'data.txt'), 'replacement');
     const rejected = await server.inject({
       method: 'POST',
       url: '/api/v1/runs/1/worker/proposal',
@@ -415,10 +524,12 @@ describe('P03 next-action / proceed / release-claim routes', () => {
     expect(
       app.statement<{ n: number }>('SELECT COUNT(*) AS n FROM proposals WHERE run_id = 1').get()!.n,
     ).toBe(0);
-    app.statement('UPDATE projects SET root_path = ? WHERE id = 1').run(dir);
-    // Reauthorization: with the original root back, the same
-    // reservation gate admits the worker step again and the
-    // service-owned resume materializes the proposal.
+    // Reauthorization: with the original directory restored
+    // at the same path, the same reservation gate admits the
+    // worker step again and the service-owned resume
+    // materializes the proposal.
+    rmSync(dir, { recursive: true, force: true });
+    renameSync(moved, dir);
     const reauthorized = await server.inject({
       method: 'POST',
       url: '/api/v1/runs/1/worker/resume-step',
@@ -436,7 +547,7 @@ describe('P03 next-action / proceed / release-claim routes', () => {
     await server.close();
     app.close();
     rmSync(dir, { recursive: true, force: true });
-    rmSync(repl, { recursive: true, force: true });
+    rmSync(moved, { recursive: true, force: true });
   });
 
   it('service evidence refuses directory, out-of-scope, escape and oversize reads; all-missing analysis 409s', async () => {

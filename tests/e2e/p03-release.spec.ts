@@ -78,7 +78,28 @@ test.afterEach(async () => {
   sandbox.cleanup();
 });
 
-async function launchAndApprove(page: Page): Promise<number> {
+// Select the launched run's project (by alias), open its
+// card, then select the run by its launch-response
+// identity, never by title alone: the board shows one
+// project at a time, and both journeys create a card titled
+// 'P03 browser run' — the previous journey's card must not
+// be opened after a reload.
+async function selectRunById(page: Page, alias: string, runId: number): Promise<void> {
+  const projectSelect = page.getByTestId('project-select');
+  await expect(projectSelect).toBeVisible({ timeout: 15_000 });
+  await projectSelect.selectOption({ label: alias });
+  await expect(page.getByTestId('project-strip')).toBeVisible({ timeout: 15_000 });
+  const card = page.getByRole('button', { name: /P03 browser run/ }).first();
+  await expect(card).toBeVisible({ timeout: 15_000 });
+  await card.click();
+  await expect(page.getByTestId('runs-panel')).toBeVisible({ timeout: 15_000 });
+  const runButton = page.getByTestId(`run-${String(runId)}`);
+  await expect(runButton).toBeVisible({ timeout: 15_000 });
+  await runButton.click();
+  await expect(runButton).toHaveClass(/run-selected/);
+}
+
+async function launchAndApprove(page: Page): Promise<{ runId: number; alias: string }> {
   const alias = await ensureProjectWithPrefix(
     page,
     `e2e-p03-${randomUUID().slice(0, 6)}-`,
@@ -141,11 +162,9 @@ async function launchAndApprove(page: Page): Promise<number> {
   expect(secondDispatch.duplicate).toBe(true);
   expect(secondDispatch.data.runId).toBe(dispatch.data.runId);
 
-  // Open the card screen and approve through the UI.
-  const card = page.getByRole('button', { name: /P03 browser run/ }).first();
-  await expect(card).toBeVisible({ timeout: 15_000 });
-  await card.click();
-  await expect(page.getByTestId('runs-panel')).toBeVisible({ timeout: 15_000 });
+  // Open the launched run (by id, not by shared title) and
+  // approve through the UI.
+  await selectRunById(page, alias, dispatch.data.runId!);
   await expect(page.getByTestId('approve-plan')).toBeVisible({ timeout: 15_000 });
   const plannerCallsBeforeApprove = fake
     .requests()
@@ -163,18 +182,15 @@ async function launchAndApprove(page: Page): Promise<number> {
   // interrupted by a reload, not lost): the Proceed control is
   // still offered and the run is still awaiting plan approval.
   await page.reload();
-  const cardBeforeProceed = page.getByRole('button', { name: /P03 browser run/ }).first();
-  await expect(cardBeforeProceed).toBeVisible({ timeout: 15_000 });
-  await cardBeforeProceed.click();
-  await expect(page.getByTestId('runs-panel')).toBeVisible({ timeout: 15_000 });
+  await selectRunById(page, alias, dispatch.data.runId!);
   await expect(page.getByTestId('proceed-approved-plan')).toBeVisible({ timeout: 15_000 });
-  return dispatch.data.runId!;
+  return { runId: dispatch.data.runId!, alias };
 }
 
 test('Manual approval holds until UI Proceed, which releases exactly once', async ({ page }) => {
   test.setTimeout(90_000);
   await signIn(page);
-  const runId = await launchAndApprove(page);
+  const { runId } = await launchAndApprove(page);
   // Proceed through the ordinary UI control after reload.
   await page.getByTestId('proceed-approved-plan').click();
   await expect(page.getByTestId('run-detail-state')).toHaveText(/Executing/i, {
@@ -194,7 +210,7 @@ test('Manual approval holds until UI Proceed, which releases exactly once', asyn
 test('Overlapping Proceed Starts settle to a single release', async ({ page }) => {
   test.setTimeout(90_000);
   await signIn(page);
-  const runId = await launchAndApprove(page);
+  const { runId, alias } = await launchAndApprove(page);
   // Overlapping Starts: two concurrent Proceed API calls with the
   // same release identity and expected version must settle to a
   // single release (one 201, one duplicate 409/200).
@@ -233,9 +249,7 @@ test('Overlapping Proceed Starts settle to a single release', async ({ page }) =
   // second click cannot create a second release. Reload confirms
   // the released state persists and no duplicate release appears.
   await page.reload();
-  const cardAfterProceed = page.getByRole('button', { name: /P03 browser run/ }).first();
-  await expect(cardAfterProceed).toBeVisible({ timeout: 15_000 });
-  await cardAfterProceed.click();
+  await selectRunById(page, alias, runId);
   await expect(page.getByTestId('run-detail-state')).toHaveText(/Executing/i, {
     timeout: 15_000,
   });
@@ -244,10 +258,7 @@ test('Overlapping Proceed Starts settle to a single release', async ({ page }) =
   expect(fake.requests().filter((r) => r.url === '/v1/chat/completions').length).toBe(1);
   // Reload: the resume control survives (released work is not lost).
   await page.reload();
-  const cardAfterReload = page.getByRole('button', { name: /P03 browser run/ }).first();
-  await expect(cardAfterReload).toBeVisible({ timeout: 15_000 });
-  await cardAfterReload.click();
-  await expect(page.getByTestId('runs-panel')).toBeVisible({ timeout: 15_000 });
+  await selectRunById(page, alias, runId);
   await expect(page.getByTestId('run-detail-state')).toHaveText(/Executing/i, {
     timeout: 15_000,
   });
