@@ -206,30 +206,32 @@ export function settleStaleReservation(
   ) {
     return false;
   }
-  const res = app
-    .statement(
-      "UPDATE worker_step_reservations SET state = 'settled' WHERE run_id = ? AND release_id = ? AND state = 'reserved'",
-    )
-    .run(runId, releaseId);
-  if (res.changes === 0) {
-    return false;
-  }
-  // Durable, explained hold: re-hold the release at CURRENT
-  // authority so next-action offers Proceed as fresh
-  // authorization instead of a Resume that can never validate.
-  app
-    .statement(
-      "UPDATE execution_releases SET state = 'held', mode = 'manual', mode_revision = ? WHERE id = ? AND state = 'released'",
-    )
-    .run(project!.launch_mode_revision, releaseId);
-  // Rewind the run to the pre-release hold state so Proceed can
-  // reauthorize it as fresh work (doRelease requires it).
-  app
-    .statement(
-      "UPDATE runs SET state = 'awaiting_plan_approval', state_version = state_version + 1 WHERE id = ? AND state = 'executing'",
-    )
-    .run(runId);
-  return true;
+  // Atomic hold: all three writes commit together or none do.
+  // Only an executing run is rewound to awaiting_plan_approval;
+  // a run awaiting a command decision keeps its pending
+  // decision (the operator resolves it through the normal
+  // route, after which Proceed reauthorizes).
+  return withWriteTransaction(app, () => {
+    const res = app
+      .statement(
+        "UPDATE worker_step_reservations SET state = 'settled' WHERE run_id = ? AND release_id = ? AND state = 'reserved'",
+      )
+      .run(runId, releaseId);
+    if (res.changes === 0) {
+      return false;
+    }
+    app
+      .statement(
+        "UPDATE execution_releases SET state = 'held', mode = 'manual', mode_revision = ? WHERE id = ? AND state = 'released'",
+      )
+      .run(project!.launch_mode_revision, releaseId);
+    app
+      .statement(
+        "UPDATE runs SET state = 'awaiting_plan_approval', state_version = state_version + 1 WHERE id = ? AND state = 'executing'",
+      )
+      .run(runId);
+    return true;
+  });
 }
 
 export function getLatestRelease(app: AppDatabase, runId: number): ExecutionRelease | null {
@@ -485,7 +487,7 @@ export function getNextAction(app: AppDatabase, runId: number): NextAction {
         kind: 'resume-worker-step',
         releaseId: release.id,
         state: run.state,
-        stepId: workerResumeStepId(runId, release.id, approvalCount),
+        stepId: workerResumeStepId(runId, release.id, approvalCount, release.generation),
         expectedApprovalCount: approvalCount,
       };
     }
@@ -495,14 +497,18 @@ export function getNextAction(app: AppDatabase, runId: number): NextAction {
 }
 
 /** Server-issued resume step identity, bound to run + release +
- * command-approval progression. A retry carrying an older identity
- * is a replay of an already-superseded step, never a fresh action. */
+ * dispatch generation + command-approval progression. A retry
+ * carrying an older identity is a replay of an already-superseded
+ * step, never a fresh action — reauthorization bumps the
+ * generation, so a delayed pre-move Resume cannot act on the
+ * replacement workspace. */
 export function workerResumeStepId(
   runId: number,
   releaseId: number,
   approvalCount: number,
+  generation = 0,
 ): string {
-  return `resume-step-${String(runId)}-${String(releaseId)}-${String(approvalCount)}`;
+  return `resume-step-${String(runId)}-${String(releaseId)}-${String(generation)}-${String(approvalCount)}`;
 }
 
 function doRelease(
@@ -518,7 +524,14 @@ function doRelease(
   if (release.state === 'released' && run.state === 'executing') {
     return { run, duplicate: true };
   }
-  if (run.state !== 'awaiting_plan_approval' || run.stateVersion !== expectedRunVersion) {
+  // Reauthorization after an authority hold: a held release on an
+  // executing run (invalidation during a prompt, decision already
+  // resolved) is a fresh authorization, not a duplicate.
+  const reauthorizing = release.state === 'held' && run.state === 'executing';
+  if (
+    (!reauthorizing && run.state !== 'awaiting_plan_approval') ||
+    run.stateVersion !== expectedRunVersion
+  ) {
     throw new Error(
       `stale run version: expected ${expectedRunVersion}, current ${run.stateVersion} (${run.state})`,
     );

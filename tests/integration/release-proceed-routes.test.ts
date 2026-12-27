@@ -161,7 +161,7 @@ describe('P03 next-action / proceed / release-claim routes', () => {
       method: 'POST',
       url: '/api/v1/runs/1/worker/resume-step',
       headers: headers(),
-      payload: { releaseId, stepId: `resume-step-1-${releaseId}-0`, approvalCount: 0 },
+      payload: { releaseId, stepId: `resume-step-1-${releaseId}-1-0`, approvalCount: 0 },
     });
     expect(resume.statusCode).toBe(200);
     const proposal = app
@@ -180,7 +180,7 @@ describe('P03 next-action / proceed / release-claim routes', () => {
       method: 'POST',
       url: '/api/v1/runs/1/worker/resume-step',
       headers: headers(),
-      payload: { releaseId, stepId: `resume-step-1-${releaseId}-0`, approvalCount: 0 },
+      payload: { releaseId, stepId: `resume-step-1-${releaseId}-1-0`, approvalCount: 0 },
     });
     expect(resume2.statusCode).not.toBe(200); // reservation settled: no re-execution
     await server.close();
@@ -216,7 +216,7 @@ describe('P03 next-action / proceed / release-claim routes', () => {
       method: 'POST',
       url: '/api/v1/runs/1/worker/resume-step',
       headers: headers(),
-      payload: { releaseId, stepId: `resume-step-1-${releaseId}-0`, approvalCount: 0 },
+      payload: { releaseId, stepId: `resume-step-1-${releaseId}-1-0`, approvalCount: 0 },
     });
     expect(first.statusCode).toBe(200);
     expect(first.json()).toMatchObject({ requested: true, commandId: 'cmd-a' });
@@ -224,12 +224,12 @@ describe('P03 next-action / proceed / release-claim routes', () => {
     // is durable, outer row back to pending.
     app
       .statement("UPDATE idempotency_keys SET result = '__idempotency_pending__' WHERE key = ?")
-      .run(`worker-resume-1-${releaseId}-0`);
+      .run(`worker-resume-1-${releaseId}-1-0`);
     const retry = await server.inject({
       method: 'POST',
       url: '/api/v1/runs/1/worker/resume-step',
       headers: headers(),
-      payload: { releaseId, stepId: `resume-step-1-${releaseId}-0`, approvalCount: 0 },
+      payload: { releaseId, stepId: `resume-step-1-${releaseId}-1-0`, approvalCount: 0 },
     });
     expect(retry.statusCode).toBe(200);
     expect(retry.json()).toMatchObject({ requested: true, commandId: 'cmd-a', duplicate: true });
@@ -272,7 +272,7 @@ describe('P03 next-action / proceed / release-claim routes', () => {
       method: 'POST',
       url: '/api/v1/runs/1/worker/resume-step',
       headers: headers(),
-      payload: { releaseId, stepId: `resume-step-1-${releaseId}-0`, approvalCount: 0 },
+      payload: { releaseId, stepId: `resume-step-1-${releaseId}-1-0`, approvalCount: 0 },
     });
     // One readable file never masks failed required checks:
     // marker evidence is not a verified inspection.
@@ -318,7 +318,7 @@ describe('P03 next-action / proceed / release-claim routes', () => {
       method: 'POST',
       url: '/api/v1/runs/1/worker/resume-step',
       headers: headers(),
-      payload: { releaseId, stepId: `resume-step-1-${releaseId}-0`, approvalCount: 0 },
+      payload: { releaseId, stepId: `resume-step-1-${releaseId}-1-0`, approvalCount: 0 },
     });
     expect(resume.statusCode).toBe(409);
     expect(app.statement('SELECT 1 AS one FROM proposals WHERE run_id = 1').get()).toBeUndefined();
@@ -355,7 +355,7 @@ describe('P03 next-action / proceed / release-claim routes', () => {
       method: 'POST',
       url: '/api/v1/runs/1/worker/resume-step',
       headers: headers(),
-      payload: { releaseId, stepId: `resume-step-1-${releaseId}-0`, approvalCount: 0 },
+      payload: { releaseId, stepId: `resume-step-1-${releaseId}-1-0`, approvalCount: 0 },
     });
     expect(resume.statusCode).toBe(200);
     expect(resume.json()).toMatchObject({ requested: true, commandId: 'cmd-ws' });
@@ -379,7 +379,7 @@ describe('P03 next-action / proceed / release-claim routes', () => {
       method: 'POST',
       url: '/api/v1/runs/1/worker/resume-step',
       headers: headers(),
-      payload: { releaseId, stepId: `resume-step-1-${releaseId}-0`, approvalCount: 0 },
+      payload: { releaseId, stepId: `resume-step-1-${releaseId}-1-0`, approvalCount: 0 },
     });
     expect(first.statusCode).toBe(200);
     app
@@ -394,7 +394,7 @@ describe('P03 next-action / proceed / release-claim routes', () => {
       method: 'POST',
       url: '/api/v1/runs/1/worker/resume-step',
       headers: headers(),
-      payload: { releaseId, stepId: `resume-step-1-${releaseId}-0`, approvalCount: 0 },
+      payload: { releaseId, stepId: `resume-step-1-${releaseId}-1-0`, approvalCount: 0 },
     });
     expect(stale.statusCode).toBe(409);
     await server.close();
@@ -436,7 +436,7 @@ describe('P03 next-action / proceed / release-claim routes', () => {
       method: 'POST',
       url: '/api/v1/runs/1/worker/resume-step',
       headers: headers(),
-      payload: { releaseId, stepId: `resume-step-1-${releaseId}-0`, approvalCount: 0 },
+      payload: { releaseId, stepId: `resume-step-1-${releaseId}-1-0`, approvalCount: 0 },
     });
     expect(first.statusCode).toBe(200);
     expect(first.json()).toMatchObject({ requested: true, commandId: 'cmd-a' });
@@ -447,19 +447,19 @@ describe('P03 next-action / proceed / release-claim routes', () => {
       .run();
     app
       .statement("UPDATE idempotency_keys SET result = '__idempotency_pending__' WHERE key = ?")
-      .run(`worker-resume-1-${releaseId}-0`);
+      .run(`worker-resume-1-${releaseId}-1-0`);
     app
       .statement(
         "INSERT INTO command_approvals (run_id, command_id, status, display_json, requested_at, resume_step_key) VALUES (1,'cmd-b','pending','{}','2026-12-27T00:00:00.000Z',?)",
       )
-      .run(`worker-resume-1-${releaseId}-1`);
+      .run(`worker-resume-1-${releaseId}-1-1`);
     // Reconciliation must refuse: A's keyed row is no longer
     // pending, and B belongs to a different step.
     const retry = await server.inject({
       method: 'POST',
       url: '/api/v1/runs/1/worker/resume-step',
       headers: headers(),
-      payload: { releaseId, stepId: `resume-step-1-${releaseId}-0`, approvalCount: 0 },
+      payload: { releaseId, stepId: `resume-step-1-${releaseId}-1-0`, approvalCount: 0 },
     });
     expect(retry.statusCode).toBe(409);
     await server.close();
@@ -501,7 +501,7 @@ describe('P03 next-action / proceed / release-claim routes', () => {
       method: 'POST',
       url: '/api/v1/runs/1/worker/resume-step',
       headers: headers(),
-      payload: { releaseId, stepId: `resume-step-1-${releaseId}-0`, approvalCount: 0 },
+      payload: { releaseId, stepId: `resume-step-1-${releaseId}-1-0`, approvalCount: 0 },
     });
     expect(resume.statusCode).toBe(409);
     await server.close();
@@ -525,7 +525,7 @@ describe('P03 next-action / proceed / release-claim routes', () => {
       method: 'POST',
       url: '/api/v1/runs/1/worker/resume-step',
       headers: headers(),
-      payload: { releaseId, stepId: `resume-step-1-${releaseId}-0`, approvalCount: 0 },
+      payload: { releaseId, stepId: `resume-step-1-${releaseId}-1-0`, approvalCount: 0 },
     });
     expect(resume.statusCode).toBe(409);
     const releaseRow = app
@@ -552,6 +552,131 @@ describe('P03 next-action / proceed / release-claim routes', () => {
     app.close();
   });
 
+  it('invalidation during a prompt preserves the pending decision and holds the release', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'p03-prompt-hold-'));
+    const { app } = seed('manual');
+    app.statement('UPDATE projects SET root_path = ? WHERE id = 1').run(dir);
+    app.statement('UPDATE plan_revisions SET commands_json = ? WHERE id = 1').run(
+      JSON.stringify([
+        {
+          id: 'cmd-a',
+          executable: process.execPath,
+          arguments: ['-e', 'process.exit(0)'],
+          workingDirectory: '.',
+          purpose: 'prompt command',
+        },
+      ]),
+    );
+    const releaseId = approve(app);
+    const { server, headers } = await authedServer(app);
+    const proceed = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/proceed',
+      headers: headers(),
+      payload: { releaseId, expectedRunVersion: 3 },
+    });
+    expect(proceed.statusCode).toBe(201);
+    const first = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/worker/resume-step',
+      headers: headers(),
+      payload: { releaseId, stepId: `resume-step-1-${releaseId}-1-0`, approvalCount: 0 },
+    });
+    expect(first.statusCode).toBe(200);
+    expect(first.json()).toMatchObject({ requested: true, commandId: 'cmd-a' });
+    // Authority changes while the prompt is pending.
+    app.statement("UPDATE projects SET root_path = '/tmp/moved' WHERE id = 1").run();
+    const retry = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/worker/resume-step',
+      headers: headers(),
+      payload: { releaseId, stepId: `resume-step-1-${releaseId}-1-0`, approvalCount: 0 },
+    });
+    expect(retry.statusCode).toBe(409);
+    // The pending decision is preserved and the run is NOT
+    // rewound: it stays awaiting the operator's decision.
+    const run = app.statement<{ state: string }>('SELECT state FROM runs WHERE id = 1').get();
+    expect(run?.state).toBe('awaiting_command_approval');
+    const pending = app
+      .statement<{ n: number }>(
+        "SELECT COUNT(*) AS n FROM command_approvals WHERE run_id = 1 AND status = 'pending'",
+      )
+      .get();
+    expect(pending?.n).toBe(1);
+    const releaseRow = app
+      .statement<{ state: string }>('SELECT state FROM execution_releases WHERE id = ?')
+      .get(releaseId);
+    expect(releaseRow?.state).toBe('held');
+    await server.close();
+    app.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('a delayed pre-move Resume is rejected after reauthorization; fresh step succeeds once', async () => {
+    const { app } = seed('manual');
+    const releaseId = approve(app);
+    const { server, headers } = await authedServer(app);
+    const proceed = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/proceed',
+      headers: headers(),
+      payload: { releaseId, expectedRunVersion: 3 },
+    });
+    expect(proceed.statusCode).toBe(201);
+    const staleBody = {
+      releaseId,
+      stepId: `resume-step-1-${releaseId}-1-0`,
+      approvalCount: 0,
+    };
+    app.statement("UPDATE projects SET root_path = '/tmp/moved' WHERE id = 1").run();
+    const hold = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/worker/resume-step',
+      headers: headers(),
+      payload: staleBody,
+    });
+    expect(hold.statusCode).toBe(409);
+    const nextAction = await server.inject({
+      method: 'GET',
+      url: '/api/v1/runs/1/next-action',
+      headers: headers(),
+    });
+    const reProceed = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/proceed',
+      headers: headers(),
+      payload: {
+        releaseId,
+        expectedRunVersion: nextAction.json().nextAction.expectedRunVersion,
+      },
+    });
+    expect(reProceed.statusCode).toBe(201);
+    // Delayed pre-move submission: old generation, same release.
+    const delayed = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/worker/resume-step',
+      headers: headers(),
+      payload: staleBody,
+    });
+    expect(delayed.statusCode).toBe(409);
+    // Fresh step from next-action succeeds exactly once.
+    const freshAction = await server.inject({
+      method: 'GET',
+      url: '/api/v1/runs/1/next-action',
+      headers: headers(),
+    });
+    const fresh = freshAction.json().nextAction;
+    const freshResume = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/worker/resume-step',
+      headers: headers(),
+      payload: { releaseId, stepId: fresh.stepId, approvalCount: fresh.expectedApprovalCount },
+    });
+    expect(freshResume.statusCode).toBe(200);
+    await server.close();
+    app.close();
+  });
+
   it('mode switch after Proceed settles the stale reservation instead of blocking the project', async () => {
     const { app } = seed('manual');
     const releaseId = approve(app);
@@ -569,7 +694,7 @@ describe('P03 next-action / proceed / release-claim routes', () => {
       method: 'POST',
       url: '/api/v1/runs/1/worker/resume-step',
       headers: headers(),
-      payload: { releaseId, stepId: `resume-step-1-${releaseId}-0`, approvalCount: 0 },
+      payload: { releaseId, stepId: `resume-step-1-${releaseId}-1-0`, approvalCount: 0 },
     });
     expect(resume.statusCode).toBe(409);
     const row = app
@@ -589,14 +714,14 @@ describe('P03 next-action / proceed / release-claim routes', () => {
     const noCookie = await server.inject({
       method: 'POST',
       url: '/api/v1/runs/1/worker/resume-step',
-      payload: { releaseId, stepId: `resume-step-1-${releaseId}-0`, approvalCount: 0 },
+      payload: { releaseId, stepId: `resume-step-1-${releaseId}-1-0`, approvalCount: 0 },
     });
     expect(noCookie.statusCode).toBe(401);
     const badToken = await server.inject({
       method: 'POST',
       url: '/api/v1/runs/1/worker/resume-step',
       headers: { cookie: 'acc_session=bogus', 'x-csrf-token': 'x' },
-      payload: { releaseId, stepId: `resume-step-1-${releaseId}-0`, approvalCount: 0 },
+      payload: { releaseId, stepId: `resume-step-1-${releaseId}-1-0`, approvalCount: 0 },
     });
     expect(badToken.statusCode).toBe(401);
     await server.close();
@@ -642,7 +767,7 @@ describe('P03 next-action / proceed / release-claim routes', () => {
       method: 'POST',
       url: '/api/v1/runs/1/worker/resume-step',
       headers: headers(),
-      payload: { releaseId, stepId: `resume-step-1-${releaseId}-0`, approvalCount: 0 },
+      payload: { releaseId, stepId: `resume-step-1-${releaseId}-1-0`, approvalCount: 0 },
     });
     expect(unfrozen.statusCode).not.toBe(200);
     // Malformed read scope / step without checkFiles on the frozen rev.
@@ -665,7 +790,7 @@ describe('P03 next-action / proceed / release-claim routes', () => {
       method: 'POST',
       url: '/api/v1/runs/1/worker/resume-step',
       headers: headers(),
-      payload: { releaseId, stepId: `resume-step-1-${releaseId}-0`, approvalCount: 0 },
+      payload: { releaseId, stepId: `resume-step-1-${releaseId}-1-0`, approvalCount: 0 },
     });
     expect(malformed.statusCode).toBe(200);
     const proposal = app
@@ -782,14 +907,14 @@ describe('P03 next-action / proceed / release-claim routes', () => {
       method: 'POST',
       url: '/api/v1/runs/1/worker/resume-step',
       headers: headers(),
-      payload: { releaseId, stepId: `resume-step-1-${releaseId}-0`, approvalCount: 0 },
+      payload: { releaseId, stepId: `resume-step-1-${releaseId}-1-0`, approvalCount: 0 },
     });
     expect(resumeEarly.statusCode).toBe(409);
     const resumeMissing = await server.inject({
       method: 'POST',
       url: '/api/v1/runs/999/worker/resume-step',
       headers: headers(),
-      payload: { releaseId, stepId: `resume-step-1-${releaseId}-0`, approvalCount: 0 },
+      payload: { releaseId, stepId: `resume-step-1-${releaseId}-1-0`, approvalCount: 0 },
     });
     expect(resumeMissing.statusCode).toBe(404);
     const proceed = await server.inject({
@@ -815,7 +940,7 @@ describe('P03 next-action / proceed / release-claim routes', () => {
       headers: headers(),
       payload: {
         releaseId,
-        stepId: `resume-step-1-${releaseId}-0`,
+        stepId: `resume-step-1-${releaseId}-1-0`,
         approvalCount: 0,
       },
     });
@@ -839,7 +964,7 @@ describe('P03 next-action / proceed / release-claim routes', () => {
       method: 'POST',
       url: '/api/v1/runs/1/worker/resume-step',
       headers: headers(),
-      payload: { releaseId, stepId: `resume-step-1-${releaseId}-0`, approvalCount: 0 },
+      payload: { releaseId, stepId: `resume-step-1-${releaseId}-1-0`, approvalCount: 0 },
     });
     expect(resumeAwaiting.statusCode).toBe(200);
     // The stored receipt replays (requested:false from the completed
@@ -865,7 +990,7 @@ describe('P03 next-action / proceed / release-claim routes', () => {
       method: 'POST',
       url: '/api/v1/runs/1/worker/resume-step',
       headers: headers(),
-      payload: { releaseId, stepId: 'resume-step-1-1-0', approvalCount: 0 },
+      payload: { releaseId, stepId: 'resume-step-1-1-1-0', approvalCount: 0 },
     });
     expect(first.statusCode).toBe(200);
     // One command approval has been recorded (e.g. a denial): current
@@ -880,7 +1005,7 @@ describe('P03 next-action / proceed / release-claim routes', () => {
       method: 'POST',
       url: '/api/v1/runs/1/worker/resume-step',
       headers: headers(),
-      payload: { releaseId, stepId: 'resume-step-1-1-0', approvalCount: 0 },
+      payload: { releaseId, stepId: 'resume-step-1-1-1-0', approvalCount: 0 },
     });
     expect(stale.statusCode).toBe(200);
     expect(stale.json()).toMatchObject({ duplicate: true });
@@ -896,7 +1021,7 @@ describe('P03 next-action / proceed / release-claim routes', () => {
       method: 'POST',
       url: '/api/v1/runs/1/worker/resume-step',
       headers: headers(),
-      payload: { releaseId, stepId: 'resume-step-1-1-99', approvalCount: 1 },
+      payload: { releaseId, stepId: 'resume-step-1-1-1-99', approvalCount: 1 },
     });
     expect(wrongStep.statusCode).toBe(409);
     // A settled reservation no longer validates.
@@ -907,7 +1032,7 @@ describe('P03 next-action / proceed / release-claim routes', () => {
       method: 'POST',
       url: '/api/v1/runs/1/worker/resume-step',
       headers: headers(),
-      payload: { releaseId, stepId: `resume-step-1-${releaseId}-1`, approvalCount: 1 },
+      payload: { releaseId, stepId: `resume-step-1-${releaseId}-1-1`, approvalCount: 1 },
     });
     expect(settled.statusCode).toBe(409);
     await server.close();
@@ -944,7 +1069,7 @@ describe('P03 next-action / proceed / release-claim routes', () => {
       headers: headers(),
       payload: {
         releaseId,
-        stepId: `resume-step-1-${releaseId}-0`,
+        stepId: `resume-step-1-${releaseId}-1-0`,
         approvalCount: 0,
       },
     });
@@ -1002,7 +1127,7 @@ describe('P03 next-action / proceed / release-claim routes', () => {
       headers: headers(),
       payload: {
         releaseId,
-        stepId: `resume-step-1-${releaseId}-0`,
+        stepId: `resume-step-1-${releaseId}-1-0`,
         approvalCount: 0,
       },
     });
@@ -1046,7 +1171,7 @@ describe('P03 next-action / proceed / release-claim routes', () => {
       method: 'POST',
       url: '/api/v1/runs/1/worker/resume-step',
       headers: headers(),
-      payload: { releaseId, stepId: 'resume-step-1-1-99', approvalCount: 0 },
+      payload: { releaseId, stepId: 'resume-step-1-1-1-99', approvalCount: 0 },
     });
     expect(wrong.statusCode).toBe(409);
     await server.close();
@@ -1115,7 +1240,7 @@ describe('P03 next-action / proceed / release-claim routes', () => {
     expect(proceed.statusCode).toBe(201);
     const body = {
       releaseId,
-      stepId: `resume-step-1-${String(releaseId)}-0`,
+      stepId: `resume-step-1-${String(releaseId)}-1-0`,
       approvalCount: 0,
     };
     const first = await server.inject({
@@ -1175,7 +1300,7 @@ describe('P03 next-action / proceed / release-claim routes', () => {
       method: 'POST',
       url: '/api/v1/runs/1/worker/resume-step',
       headers: headers(),
-      payload: { releaseId, stepId: `resume-step-1-${releaseId}-0`, approvalCount: 0 },
+      payload: { releaseId, stepId: `resume-step-1-${releaseId}-1-0`, approvalCount: 0 },
     });
     expect(stale.statusCode).toBe(409);
     await server.close();
@@ -1199,7 +1324,7 @@ describe('P03 next-action / proceed / release-claim routes', () => {
       method: 'POST',
       url: '/api/v1/runs/1/worker/resume-step',
       headers: headers(),
-      payload: { releaseId, stepId: `resume-step-1-${releaseId}-0`, approvalCount: 0 },
+      payload: { releaseId, stepId: `resume-step-1-${releaseId}-1-0`, approvalCount: 0 },
     });
     expect(resume.statusCode).toBe(409);
     await server.close();
@@ -1224,7 +1349,7 @@ describe('P03 next-action / proceed / release-claim routes', () => {
         method: 'POST',
         url: '/api/v1/runs/1/worker/resume-step',
         headers: headers(),
-        payload: { releaseId, stepId: `resume-step-1-${releaseId}-0`, approvalCount: 0 },
+        payload: { releaseId, stepId: `resume-step-1-${releaseId}-1-0`, approvalCount: 0 },
       });
       expect(resume.statusCode).toBe(409);
       await server.close();
@@ -1253,7 +1378,7 @@ describe('P03 next-action / proceed / release-claim routes', () => {
         method: 'POST',
         url: '/api/v1/runs/1/worker/resume-step',
         headers: headers(),
-        payload: { releaseId, stepId: `resume-step-1-${releaseId}-0`, approvalCount: 0 },
+        payload: { releaseId, stepId: `resume-step-1-${releaseId}-1-0`, approvalCount: 0 },
       });
       expect(resume.statusCode).toBe(409);
       await server.close();
@@ -1279,7 +1404,7 @@ describe('P03 next-action / proceed / release-claim routes', () => {
       method: 'POST',
       url: '/api/v1/runs/1/worker/resume-step',
       headers: headers(),
-      payload: { releaseId, stepId: `resume-step-1-${releaseId}-0`, approvalCount: 0 },
+      payload: { releaseId, stepId: `resume-step-1-${releaseId}-1-0`, approvalCount: 0 },
     });
     expect(first.statusCode).toBe(200);
     app
@@ -1291,7 +1416,7 @@ describe('P03 next-action / proceed / release-claim routes', () => {
       method: 'POST',
       url: '/api/v1/runs/1/worker/resume-step',
       headers: headers(),
-      payload: { releaseId, stepId: `resume-step-1-${releaseId}-0`, approvalCount: 0 },
+      payload: { releaseId, stepId: `resume-step-1-${releaseId}-1-0`, approvalCount: 0 },
     });
     expect(retry.statusCode).toBe(200);
     expect(retry.json()).toMatchObject({ duplicate: true });
@@ -1348,7 +1473,7 @@ describe('P03 next-action / proceed / release-claim routes', () => {
       headers: headers(),
       payload: {
         releaseId,
-        stepId: `resume-step-1-${String(releaseId)}-0`,
+        stepId: `resume-step-1-${String(releaseId)}-1-0`,
         approvalCount: 0,
       },
     });

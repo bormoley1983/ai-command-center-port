@@ -24,7 +24,15 @@
  * variant (`runIdempotentAsync`); every other mutation is synchronous
  * (`runIdempotent`).
  */
-import { closeSync, fstatSync, lstatSync, openSync, readSync, realpathSync } from 'node:fs';
+import {
+  closeSync,
+  fstatSync,
+  lstatSync,
+  openSync,
+  readSync,
+  realpathSync,
+  statSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, sep } from 'node:path';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
@@ -205,8 +213,16 @@ function serviceEvidenceFor(
   const stepDigests = steps.map((step) =>
     createHash('sha256').update(JSON.stringify(step)).digest('hex'),
   );
-  if (rootPath === undefined) {
-    return { source: 'service-owned', inspectedPaths, stepDigests, contentOk: false };
+  if (rootPath === undefined || inspectedPaths.length === 0) {
+    // No root (or nothing to read): digests only, never a
+    // content claim. The all-readable gate in the caller
+    // rejects declared-but-unread paths.
+    return {
+      source: 'service-owned',
+      inspectedPaths,
+      stepDigests,
+      contentOk: inspectedPaths.length === 0,
+    };
   }
   let realRoot: string;
   try {
@@ -248,11 +264,6 @@ function serviceEvidenceFor(
       }
       fd = openSync(real, 'r');
       const before = fstatSync(fd);
-      // Identity must match the lstat snapshot (guards against a
-      // concurrent swap between resolution and open).
-      if (before.dev !== st.dev || before.ino !== st.ino) {
-        return `unstable:${rel}`;
-      }
       if (before.size > MAX_INSPECTED_BYTES) {
         return `oversize:${rel}`;
       }
@@ -265,8 +276,25 @@ function serviceEvidenceFor(
         }
         offset += n;
       }
-      const after = fstatSync(fd);
-      if (after.dev !== before.dev || after.ino !== before.ino || after.size !== before.size) {
+      // Post-read containment recheck binding to the OPENED
+      // object: the fd must be unchanged, and the pathname must
+      // still resolve to the same object. A parent swapped at
+      // any point (before open or during the read) leaves the
+      // fd valid but the path pointing elsewhere — refuse
+      // instead of trusting the pre-read containment verdict.
+      try {
+        const after = fstatSync(fd);
+        const nowResolved = statSync(real);
+        if (
+          after.dev !== before.dev ||
+          after.ino !== before.ino ||
+          after.size !== before.size ||
+          nowResolved.dev !== before.dev ||
+          nowResolved.ino !== before.ino
+        ) {
+          return `unstable:${rel}`;
+        }
+      } catch {
         return `unstable:${rel}`;
       }
       return createHash('sha256').update(buffer.subarray(0, offset)).digest('hex');
@@ -1487,24 +1515,31 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
         );
       }
       // The supplied stepId must be the one issued for this exact
-      // (run, release, count) triple, and the release must belong
-      // to this run — validated before either shortcut, so a stale
-      // or awaiting replay cannot be forged with a derived string.
-      if (
-        request.body.stepId !== workerResumeStepId(runId, request.body.releaseId, bodyApprovalCount)
-      ) {
-        throw new RunError(
-          409,
-          `resume step for run ${String(runId)} does not match the issued step identity`,
-        );
-      }
+      // (run, release, generation, count) identity, and the
+      // release must belong to this run — validated before either
+      // shortcut, so a stale or awaiting replay cannot be forged
+      // with a derived string. Binding the generation means a
+      // delayed pre-move Resume (old generation) never matches
+      // the reauthorized step.
       const releaseRow = db
-        .statement<{ id: number }>('SELECT id FROM execution_releases WHERE id = ? AND run_id = ?')
+        .statement<{ id: number; generation: number }>(
+          'SELECT id, generation FROM execution_releases WHERE id = ? AND run_id = ?',
+        )
         .get(request.body.releaseId, runId);
       if (releaseRow === undefined) {
         throw new RunError(
           409,
           `worker resume for run ${String(runId)} references a release that does not belong to this run`,
+        );
+      }
+      const generation = releaseRow.generation;
+      if (
+        request.body.stepId !==
+        workerResumeStepId(runId, request.body.releaseId, bodyApprovalCount, generation)
+      ) {
+        throw new RunError(
+          409,
+          `resume step for run ${String(runId)} does not match the issued step identity`,
         );
       }
       const approvalCount = Number(
@@ -1521,7 +1556,7 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
             'SELECT intent_hash AS intentHash, result FROM idempotency_keys WHERE key = ?',
           )
           .get(
-            `worker-resume-${String(runId)}-${String(request.body.releaseId)}-${String(bodyApprovalCount)}`,
+            `worker-resume-${String(runId)}-${String(request.body.releaseId)}-${String(generation)}-${String(bodyApprovalCount)}`,
           );
         // Authority before fresh I/O: a reservation whose
         // authority was invalidated is settled and the replay
@@ -1581,7 +1616,7 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
               'SELECT created_at FROM idempotency_keys WHERE key = ?',
             )
             .get(
-              `worker-resume-${String(runId)}-${String(request.body.releaseId)}-${String(bodyApprovalCount)}`,
+              `worker-resume-${String(runId)}-${String(request.body.releaseId)}-${String(generation)}-${String(bodyApprovalCount)}`,
             )?.created_at;
           const frozenRevision = listPlanRevisions(db, runId)
             .filter((r) => r.frozen)
@@ -1591,17 +1626,21 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
           // for another step can never be mistaken for this one.
           // Legacy rows (NULL key) fall back to the exactly-one
           // revision + created-after rule.
-          const keyed = db
-            .statement<{ id: number; command_id: string }>(
-              `SELECT id, command_id FROM command_approvals
-               WHERE run_id = ? AND status = 'pending' AND resume_step_key = ?`,
+          // Look up A across statuses: a decided keyed approval
+          // means this step's prompt already happened — refuse
+          // (never fall back to a later unkeyed pending row).
+          const keyedAll = db
+            .statement<{ id: number; command_id: string; status: string }>(
+              `SELECT id, command_id, status FROM command_approvals
+               WHERE run_id = ? AND resume_step_key = ?`,
             )
             .all(
               runId,
-              `worker-resume-${String(runId)}-${String(request.body.releaseId)}-${String(bodyApprovalCount)}`,
+              `worker-resume-${String(runId)}-${String(request.body.releaseId)}-${String(generation)}-${String(bodyApprovalCount)}`,
             );
+          const keyed = keyedAll.filter((row) => row.status === 'pending');
           const candidates =
-            keyed.length > 0
+            keyedAll.length > 0
               ? keyed
               : db
                   .statement<{ id: number; command_id: string }>(
@@ -1621,7 +1660,7 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
               "UPDATE idempotency_keys SET result = ? WHERE key = ? AND result = '__idempotency_pending__'",
             ).run(
               JSON.stringify(reconciled),
-              `worker-resume-${String(runId)}-${String(request.body.releaseId)}-${String(bodyApprovalCount)}`,
+              `worker-resume-${String(runId)}-${String(request.body.releaseId)}-${String(generation)}-${String(bodyApprovalCount)}`,
             );
             return reply
               .code(200)
@@ -1665,6 +1704,17 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
           stepId: request.body.stepId,
         });
       }
+      // Authority before fresh filesystem inspection: an
+      // invalidated reservation is settled and refused WITHOUT
+      // reading the (possibly moved) root. A normally-settled
+      // reservation (settle returns false) still falls through
+      // so completed/inner receipt replays work.
+      if (settleStaleReservation(db, runId, request.body.releaseId)) {
+        throw new RunError(
+          409,
+          `resume step for run ${String(runId)} was held: authority changed after acquisition; reauthorize through Proceed`,
+        );
+      }
       // Service-owned evidence, gathered by the server from the
       // frozen revision at resume time (read scope + step digests).
       // Bound into the intent so a replay can only reproduce the
@@ -1700,7 +1750,7 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
           'SELECT intent_hash AS intentHash, result FROM idempotency_keys WHERE key = ?',
         )
         .get(
-          `worker-resume-${String(runId)}-${String(request.body.releaseId)}-${String(approvalCount)}`,
+          `worker-resume-${String(runId)}-${String(request.body.releaseId)}-${String(generation)}-${String(approvalCount)}`,
         );
       if (
         completed?.intentHash === intentHash(resumeIntent) &&
@@ -1721,7 +1771,7 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
           'SELECT intent_hash AS intentHash, result FROM idempotency_keys WHERE key = ?',
         )
         .get(
-          `worker-resume-proposal-${String(runId)}-${String(request.body.releaseId)}-${String(approvalCount)}`,
+          `worker-resume-proposal-${String(runId)}-${String(request.body.releaseId)}-${String(generation)}-${String(approvalCount)}`,
         );
       if (
         inner?.intentHash === intentHash(resumeIntent) &&
@@ -1753,7 +1803,7 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
       const outcome = await runIdempotentAsync(
         db,
         {
-          key: `worker-resume-${String(runId)}-${String(reservation.releaseId)}-${String(approvalCount)}`,
+          key: `worker-resume-${String(runId)}-${String(reservation.releaseId)}-${String(generation)}-${String(approvalCount)}`,
           resourceType: 'run.worker.resume-step',
           intent: resumeIntent,
           apply: async () => {
@@ -1761,7 +1811,7 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
               workspaceRoot: opts.workspaceRoot ?? defaultRunWorkspaceRoot(),
               actor,
               now: opts.now,
-              resumeStepKey: `worker-resume-${String(runId)}-${String(reservation.releaseId)}-${String(approvalCount)}`,
+              resumeStepKey: `worker-resume-${String(runId)}-${String(reservation.releaseId)}-${String(generation)}-${String(approvalCount)}`,
             });
             if (next.requested) {
               // Persist the originating approval ID with the step
@@ -1784,14 +1834,14 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
                 "UPDATE idempotency_keys SET result = ? WHERE key = ? AND result = '__idempotency_pending__'",
               ).run(
                 JSON.stringify(result),
-                `worker-resume-${String(runId)}-${String(reservation.releaseId)}-${String(approvalCount)}`,
+                `worker-resume-${String(runId)}-${String(reservation.releaseId)}-${String(generation)}-${String(approvalCount)}`,
               );
               return result;
             }
             const proposal = runIdempotent(
               db,
               {
-                key: `worker-resume-proposal-${String(runId)}-${String(reservation.releaseId)}-${String(approvalCount)}`,
+                key: `worker-resume-proposal-${String(runId)}-${String(reservation.releaseId)}-${String(generation)}-${String(approvalCount)}`,
                 resourceType: 'run.worker.proposal',
                 intent: resumeIntent,
                 apply: () =>
@@ -1800,7 +1850,12 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
                     {
                       runId,
                       releaseId: reservation.releaseId,
-                      stepId: workerResumeStepId(runId, reservation.releaseId, approvalCount),
+                      stepId: workerResumeStepId(
+                        runId,
+                        reservation.releaseId,
+                        approvalCount,
+                        generation,
+                      ),
                       serviceEvidence,
                     },
                     { actor, now: opts.now },
@@ -1816,7 +1871,7 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
       return reply.code(200).send({
         ...outcome.result,
         duplicate: outcome.duplicate,
-        stepId: workerResumeStepId(runId, reservation.releaseId, approvalCount),
+        stepId: workerResumeStepId(runId, reservation.releaseId, approvalCount, generation),
       });
     },
   );

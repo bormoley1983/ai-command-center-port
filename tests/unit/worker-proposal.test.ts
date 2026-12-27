@@ -84,7 +84,7 @@ describe('materializeWorkerProposal', () => {
     freezeAndExecute();
     const result = materializeWorkerProposal(
       app,
-      { runId: 1, releaseId: 1, stepId: 'resume-step-1-1-0' },
+      { runId: 1, releaseId: 1, stepId: 'resume-step-1-1-1-0' },
       { actor: 'test' },
     );
     expect(result.run.state).toBe('reviewing');
@@ -104,7 +104,7 @@ describe('materializeWorkerProposal', () => {
     freezeAndExecute();
     const result = materializeWorkerProposal(
       app,
-      { runId: 1, releaseId: 1, stepId: 'resume-step-1-1-0' },
+      { runId: 1, releaseId: 1, stepId: 'resume-step-1-1-1-0' },
       { actor: 'test' },
     );
     const paths = app
@@ -136,14 +136,14 @@ describe('materializeWorkerProposal', () => {
     freezeAndExecute();
     const first = materializeWorkerProposal(
       app,
-      { runId: 1, releaseId: 1, stepId: 'resume-step-1-1-0' },
+      { runId: 1, releaseId: 1, stepId: 'resume-step-1-1-1-0' },
       { actor: 'test' },
     );
     expect(first.run.state).toBe('reviewing');
     app.statement("UPDATE runs SET state = 'executing' WHERE id = 1").run();
     const second = materializeWorkerProposal(
       app,
-      { runId: 1, releaseId: 1, stepId: 'resume-step-1-1-1' },
+      { runId: 1, releaseId: 1, stepId: 'resume-step-1-1-1-1' },
       { actor: 'test' },
     );
     expect(second.run.state).toBe('reviewing');
@@ -167,7 +167,7 @@ describe('materializeWorkerProposal', () => {
     expect(() =>
       materializeWorkerProposal(
         app,
-        { runId: 1, releaseId: 1, stepId: 'resume-step-1-1-0' },
+        { runId: 1, releaseId: 1, stepId: 'resume-step-1-1-1-0' },
         { actor: 'test' },
       ),
     ).toThrow(/service-owned evidence.*missing/);
@@ -177,7 +177,7 @@ describe('materializeWorkerProposal', () => {
         {
           runId: 1,
           releaseId: 1,
-          stepId: 'resume-step-1-1-0',
+          stepId: 'resume-step-1-1-1-0',
           serviceEvidence: { ...SERVICE_EVIDENCE, contentOk: false },
         },
         { actor: 'test' },
@@ -200,7 +200,7 @@ describe('materializeWorkerProposal', () => {
     freezeAndExecute();
     const result = materializeWorkerProposal(
       app,
-      { runId: 1, releaseId: 1, stepId: 'resume-step-1-1-0', serviceEvidence: SERVICE_EVIDENCE },
+      { runId: 1, releaseId: 1, stepId: 'resume-step-1-1-1-0', serviceEvidence: SERVICE_EVIDENCE },
       { actor: 'test' },
     );
     expect(result.run.state).toBe('reviewing');

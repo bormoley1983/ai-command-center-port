@@ -336,3 +336,32 @@ resume_step_key` is written atomically with the prompt;
   worker-proposal 8, retention-releases 1, retention-deletion
   12 — 83 total. Full suite 3939 passed / 36 skipped;
   coverage all 220 modules ≥90%.
+
+## Attempt-11 (review 2e2d39253f1d4a61ad9a64b86bba4abc)
+
+- Authority before inspection on both resume paths: the
+  current-count path now settles/refuses on authority
+  invalidation before reading the root (completed/inner
+  receipt replays still work when settling returns false).
+- Wrong-approval fail-closed: reconciliation looks the keyed
+  approval up across statuses; a decided keyed row refuses
+  instead of falling back to a later unkeyed pending row.
+- Atomic durable hold: all three hold writes commit in one
+  transaction; only executing runs rewind to
+  `awaiting_plan_approval`, pending decisions are preserved.
+  `doRelease` accepts held+executing as reauthorization.
+- Generation binding: step identities and ledger keys carry
+  the release generation; a delayed pre-move Resume never
+  matches the reauthorized step. Opened-object containment
+  is rechecked after the read against the fd and re-resolved
+  target.
+- Still open: invocation-bound worker-output binding,
+  MODE-01 and MODE-03–MODE-10 browser journeys, two tabs,
+  disconnect, restart, keyboard-only, 320 px, focus/
+  announcements, effective assignment/model validation,
+  Firefox/WebKit.
+- Corrected test counts: release-proceed 27, release-proceed-
+  routes 32, runs-api-proceed 3, runs-panel-proceed 2,
+  worker-proposal 8, retention-releases 1, retention-deletion
+  12 — 85 total. Full suite 3941 passed / 36 skipped;
+  coverage all 220 modules ≥90%.
