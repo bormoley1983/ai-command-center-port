@@ -407,7 +407,7 @@ describe('attention mark viewed', () => {
 });
 
 describe('attention loadMore guards', () => {
-  it('rejects a lower-watermark continuation and a restarted first page', async () => {
+  it('replaces the snapshot when a continuation belongs to a different watermark', async () => {
     fetchMock
       .mockResolvedValueOnce(
         ok({
@@ -439,8 +439,8 @@ describe('attention loadMore guards', () => {
     await act(async () => {
       more.dispatchEvent(new MouseEvent('click', { bubbles: true }));
     });
-    expect(container.textContent).toContain('First?');
-    expect(container.textContent).not.toContain('Stale?');
+    expect(container.textContent).toContain('Stale?');
+    expect(container.textContent).not.toContain('First?');
     await act(async () => {
       root.unmount();
     });
@@ -585,6 +585,89 @@ describe('attention poll accepts receipt-only changes', () => {
       vi.advanceTimersByTime(3000);
     });
     expect(container.textContent).toContain('unread 0');
+    await act(async () => {
+      root.unmount();
+    });
+    container.remove();
+  });
+});
+
+describe('attention poll failure', () => {
+  it('shows the unavailable error but keeps last confirmed data on a failed poll', async () => {
+    vi.useFakeTimers();
+    fetchMock
+      .mockResolvedValueOnce(
+        ok({
+          asOfSeq: 5,
+          viewedRev: 0,
+          counts: { pending: 1, unread: 1, cards: 1 },
+          next: null,
+          items: [
+            {
+              requestId: 'review-1-2',
+              reason: 'review',
+              summary: 'review pending',
+              cardId: 1,
+              runId: 1,
+              revision: 2,
+              resultRef: 'run-1-2',
+            },
+          ],
+        }),
+      )
+      .mockRejectedValue(new Error('network down'));
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root: Root = createRoot(container);
+    await act(async () => {
+      root.render(createElement(AttentionPanel, { onNavigate: vi.fn() }));
+    });
+    await act(async () => {
+      vi.advanceTimersByTime(3000);
+    });
+    expect(container.textContent).toContain('review pending');
+    expect(container.textContent).toContain('Attention unavailable');
+    await act(async () => {
+      root.unmount();
+    });
+    container.remove();
+  });
+});
+
+describe('attention loadMore restart', () => {
+  it('replaces the list on an empty restarted first page', async () => {
+    fetchMock
+      .mockResolvedValueOnce(
+        ok({
+          asOfSeq: 10,
+          viewedRev: 0,
+          counts: { pending: 2, unread: 0, cards: 2 },
+          next: 't2',
+          items: [{ requestId: 'q1', reason: 'answer', summary: 'First?', cardId: 1, runId: 1 }],
+        }),
+      )
+      .mockResolvedValueOnce(
+        ok({
+          asOfSeq: 10,
+          viewedRev: 0,
+          counts: { pending: 0, unread: 0, cards: 0 },
+          next: null,
+          items: [],
+        }),
+      );
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root: Root = createRoot(container);
+    await act(async () => {
+      root.render(createElement(AttentionPanel, { onNavigate: vi.fn() }));
+    });
+    const more = [...container.querySelectorAll('button')].find((b) =>
+      b.textContent?.includes('Load more attention'),
+    )!;
+    await act(async () => {
+      more.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    expect(container.textContent).toContain('No pending attention');
     await act(async () => {
       root.unmount();
     });

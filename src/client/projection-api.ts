@@ -16,6 +16,7 @@ export interface DeskItem {
   allowedActions: string[];
   blockedReason: string | null;
   cycleCap?: boolean;
+  unreadCount?: number;
   queueOrder: number | null;
   updatedAt: string;
   pendingCount?: number;

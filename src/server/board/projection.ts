@@ -44,6 +44,7 @@ export interface DeskItem {
   pendingCount: number;
   badges: Badge[];
   cycleCap?: boolean;
+  unreadCount?: number;
 }
 export interface DeskResult {
   asOfSeq: number;
@@ -391,7 +392,24 @@ function outstandingForCard(app: AppDatabase, card: CardRow): AttentionItem[] {
           allowedActions: ['open', 'answer'],
         });
       }
-    } else {
+    }
+    // Open questions surface in every state, not only awaiting_answer.
+    if (reason !== 'answer') {
+      for (const q of openQuestions(app, run.id)) {
+        const qev = enqueueForQuestion(app, run.id, q.id);
+        items.push({
+          ...base,
+          requestId: `question-${q.id}`,
+          actionRef: `question-${q.id}`,
+          resultRef: null,
+          enqueuedAt: q.asked_at,
+          enqueueSeq: qev?.seq ?? 0,
+          summary: q.question,
+          allowedActions: ['open', 'answer'],
+        });
+      }
+    }
+    if (reason !== 'answer') {
       const ev = enqueueForState(app, run.id, run.state, run.state_version);
       // Distinct per state+run+revision: plan and command approvals never collide.
       const actionRef = `${reason}-${run.state}-${run.id}-${run.state_version}`;
@@ -479,7 +497,9 @@ function getDeskImpl(
     if (!stateOk) {
       continue;
     }
-    const unread = outstanding.some((o) => o.resultRef !== null && !viewed.has(o.resultRef));
+    const unreadCount = outstanding.filter(
+      (o) => o.resultRef !== null && !viewed.has(o.resultRef),
+    ).length;
     allItems.push({
       cardId: c.id,
       revision: c.revision,
@@ -501,18 +521,15 @@ function getDeskImpl(
       pendingCount: outstanding.length,
       cycleCap: outstanding.some((o) => o.cycleCap === true),
       badges: outstanding.map((o) => ({ reason: o.reason, actionRef: o.actionRef })),
-      ...(unread ? { _unread: true } : {}),
+      unreadCount,
     } as DeskItem);
   }
   const counts = {
     cards: allItems.length,
     pending: allItems.reduce((n, i) => n + i.pendingCount, 0),
-    unread: allItems.filter((i) => (i as unknown as { _unread?: boolean })._unread).length,
+    unread: allItems.reduce((n, i) => n + (i.unreadCount ?? 0), 0),
   };
-  const clean = allItems.map(({ ...i }) => {
-    delete (i as unknown as Record<string, unknown>)._unread;
-    return i as DeskItem;
-  });
+  const clean = allItems;
   const token = decodeToken(input.pageToken, 'desk', d, seq);
   const idx = token ? clean.findIndex((i) => String(i.cardId) === token.lastId) : -1;
   const from = idx >= 0 ? idx + 1 : 0;

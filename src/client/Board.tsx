@@ -64,7 +64,7 @@ import { getRun } from './runs-api.js';
 import { RetentionPanel } from './RetentionPanel.js';
 import { RecoveryPanel } from './RecoveryPanel.js';
 import { AttentionPanel, type AttentionOrigin } from './AttentionPanel.js';
-import { fetchDesk, type DeskItem } from './projection-api.js';
+import { fetchDesk, type DeskItem, type DeskResult } from './projection-api.js';
 import './styles/board.css';
 
 /** The card lifecycle transitions mirrored from the server
@@ -139,8 +139,23 @@ export function Board(): JSX.Element {
   // Recovery deep-link target, SCOPED to its card: RunsPanel only
   // receives it while viewing that card, so a stale request can
   // never initialize an unrelated card's selection.
-  const [focusedRun, setFocusedRun] = useState<{ runId: number; cardId: number } | null>(null);
+  const [focusedRun, setFocusedRun] = useState<{
+    runId: number;
+    cardId: number;
+    actionRef?: string;
+    revision?: number;
+  } | null>(null);
   const openRunSeqRef = useRef(0);
+  const pendingFocusRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (pendingFocusRef.current === null) {
+      return;
+    }
+    const el = document.querySelector(`[data-testid="${pendingFocusRef.current}"]`);
+    pendingFocusRef.current = null;
+    el?.scrollIntoView?.();
+    (el as HTMLElement | null)?.focus?.();
+  });
   const draftsRef = useRef(new Map<number, { newGoal: string; answers: Record<string, string> }>());
 
   // Recovery deep-link: resolve the run's card, open the card view,
@@ -173,37 +188,42 @@ export function Board(): JSX.Element {
   // of truth; the panel never mutates state optimistically).
   const [runsTick, setRunsTick] = useState(0);
   const deskGenRef = useRef(0);
-  const deskSeqRef = useRef<number | null>(null);
-  const deskViewedRevRef = useRef<number | null>(null);
+  const deskSeqRef = useRef(-1);
+  const deskViewedRevRef = useRef(-1);
+  const deskProjectRef = useRef<number | null>(null);
   useEffect(() => {
     const gen = ++deskGenRef.current;
     if (selectedProjectId === null) {
+      deskProjectRef.current = null;
       setDeskItems([]);
       setDeskNext(null);
       return;
     }
-    // Clear other-project rows immediately on selection change.
-    setDeskItems([]);
-    setDeskNext(null);
+    if (deskProjectRef.current !== selectedProjectId) {
+      // Clear other-project rows immediately on selection change only.
+      deskProjectRef.current = selectedProjectId;
+      deskSeqRef.current = -1;
+      deskViewedRevRef.current = -1;
+      setDeskItems([]);
+      setDeskNext(null);
+    }
     void fetchDesk(selectedProjectId)
-      .then(
-        (r: {
-          items: DeskItem[];
-          next: string | null;
-          projectId?: number;
-          asOfSeq?: number;
-          viewedRev?: number;
-        }): void => {
-          if (gen !== deskGenRef.current || r.projectId !== selectedProjectId) {
-            return; // stale response for a previous generation/project
-          }
-          deskSeqRef.current = r.asOfSeq ?? null;
-          deskViewedRevRef.current = r.viewedRev ?? null;
-          setDeskItems(r.items);
-          setDeskNext(r.next);
-          setDeskStale(false);
-        },
-      )
+      .then((r: DeskResult): void => {
+        if (gen !== deskGenRef.current || r.projectId !== selectedProjectId) {
+          return; // stale response for a previous generation/project
+        }
+        if (
+          r.asOfSeq < deskSeqRef.current ||
+          (r.asOfSeq === deskSeqRef.current && (r.viewedRev ?? 0) <= deskViewedRevRef.current)
+        ) {
+          return; // older-or-equal snapshot; keep last confirmed rows
+        }
+        deskSeqRef.current = r.asOfSeq;
+        deskViewedRevRef.current = r.viewedRev ?? 0;
+        setDeskItems(r.items);
+        setDeskNext(r.next);
+        setDeskStale(false);
+      })
       .catch((): void => {
         if (gen === deskGenRef.current) {
           setDeskStale(true); // keep last confirmed desk, marked stale
@@ -224,13 +244,9 @@ export function Board(): JSX.Element {
       if (gen !== deskGenRef.current || r.projectId !== projectId) {
         return;
       }
-      if (
-        r.next === null &&
-        r.items.length > 0 &&
-        deskItems.length > 0 &&
-        r.items[0]?.cardId === deskItems[0]?.cardId
-      ) {
-        // Restarted first page: replace, do not append stale rows.
+      if (r.asOfSeq !== deskSeqRef.current || r.items.length === 0) {
+        // Watermark moved or restarted first page: replace, do not append.
+        deskSeqRef.current = r.asOfSeq;
         setDeskItems(r.items);
         setDeskNext(r.next);
         return;
@@ -590,7 +606,12 @@ export function Board(): JSX.Element {
         onNavigate={(item, origin) => {
           setAttentionOrigin(origin);
           setSelectedProjectId(item.projectId);
-          setFocusedRun({ runId: item.runId, cardId: item.cardId });
+          setFocusedRun({
+            runId: item.runId,
+            cardId: item.cardId,
+            actionRef: item.actionRef,
+            revision: item.revision,
+          });
           setView({ name: 'card', cardId: item.cardId });
         }}
       />
@@ -601,10 +622,12 @@ export function Board(): JSX.Element {
           onClick={() => {
             const o = attentionOrigin;
             setSelectedProjectId(o.projectId);
-            setFocusedRun(o.cardId !== null ? { runId: o.runId ?? 0, cardId: o.cardId } : null);
+            setFocusedRun(
+              o.cardId !== null && o.runId !== null ? { runId: o.runId, cardId: o.cardId } : null,
+            );
             setView(o.cardId !== null ? { name: 'card', cardId: o.cardId } : { name: 'board' });
             setAttentionOrigin(null);
-            document.querySelector(`[data-testid="${o.focusTestId}"]`)?.scrollIntoView();
+            pendingFocusRef.current = o.focusTestId;
           }}
         >
           Return to previous view
@@ -1042,6 +1065,16 @@ export function Board(): JSX.Element {
                 focusedRunId={
                   focusedRun !== null && focusedRun.cardId === cardDetail.card.id
                     ? focusedRun.runId
+                    : null
+                }
+                focusedActionRef={
+                  focusedRun !== null && focusedRun.cardId === cardDetail.card.id
+                    ? (focusedRun.actionRef ?? null)
+                    : null
+                }
+                focusedRevision={
+                  focusedRun !== null && focusedRun.cardId === cardDetail.card.id
+                    ? (focusedRun.revision ?? null)
                     : null
                 }
               />

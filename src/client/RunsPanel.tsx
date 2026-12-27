@@ -103,6 +103,10 @@ export interface RunsPanelProps {
   refreshTick: number;
   /** Run to open on arrival (recovery deep-link). */
   focusedRunId?: number | null;
+  /** Attention actionRef the run was opened for (`question-<id>` for answers). */
+  focusedActionRef?: string | null;
+  /** Run state version the attention item was resolved at. */
+  focusedRevision?: number | null;
   /** Draft text restored when returning to this card (P07). */
   initialDraft?: { newGoal: string; answers: Record<string, string> };
   /** Reports draft edits so the board can preserve them across navigation. */
@@ -117,6 +121,8 @@ export function RunsPanel(props: RunsPanelProps): JSX.Element {
     onSubmit,
     refreshTick,
     focusedRunId = null,
+    focusedActionRef = null,
+    focusedRevision = null,
     initialDraft,
     onDraftChange,
   } = props;
@@ -135,17 +141,36 @@ export function RunsPanel(props: RunsPanelProps): JSX.Element {
   // (run id + the confirmation's own run version + proposal digest) — a
   // refreshed confirmation for a different pause invalidates an older
   // consent, so a stale checkmark can never authorize a new revision.
+  const draftRef = useRef(initialDraft);
   const reportDraft = useCallback(
     (goal: string, answerKey: string | null, answer: string): void => {
-      onDraftChange?.({
+      const next = {
         newGoal: goal,
         answers: {
-          ...(initialDraft?.answers ?? {}),
+          ...(draftRef.current?.answers ?? {}),
           ...(answerKey ? { [answerKey]: answer } : {}),
         },
-      });
+      };
+      draftRef.current = next;
+      onDraftChange?.(next);
     },
-    [initialDraft, onDraftChange],
+    [onDraftChange],
+  );
+  const clearSubmittedDraft = useCallback(
+    (submittedGoal: string | null, answerKey: string | null, answer: string): void => {
+      const current = draftRef.current ?? { newGoal: '', answers: {} };
+      const answers = { ...current.answers };
+      if (answerKey && answers[answerKey] === answer) {
+        delete answers[answerKey];
+      }
+      const next = {
+        newGoal: submittedGoal !== null && current.newGoal === submittedGoal ? '' : current.newGoal,
+        answers,
+      };
+      draftRef.current = next;
+      onDraftChange?.(next);
+    },
+    [onDraftChange],
   );
   const [cycleCap, setCycleCap] = useState<CycleCapOptions | null>(null);
   const [cycleConsentKey, setCycleConsentKey] = useState<string | null>(null);
@@ -276,6 +301,7 @@ export function RunsPanel(props: RunsPanelProps): JSX.Element {
     await onSubmit('create run', (key) =>
       createRun(key, { cardId, projectId, goal }).then(async (result) => {
         setNewGoal('');
+        clearSubmittedDraft(goal, null, '');
         setSelectedRunId(result.run.id);
         await loadRuns();
       }),
@@ -325,6 +351,7 @@ export function RunsPanel(props: RunsPanelProps): JSX.Element {
         expectedStateVersion: run.stateVersion,
       }).then(async () => {
         setAnswerText('');
+        clearSubmittedDraft(null, `${run.id}:${questionId}`, answer);
         await loadDetail(run.id);
       }),
     );
@@ -462,10 +489,23 @@ export function RunsPanel(props: RunsPanelProps): JSX.Element {
   // detail matches the current selection.
   const detailMatches = run !== null && selectedRunId !== null && run.id === selectedRunId;
   const revision = detailMatches && detail !== null ? latestRevision(detail) : null;
+  const preferredQuestionId =
+    focusedActionRef?.startsWith('question-') && focusedRevision === run?.stateVersion
+      ? Number(focusedActionRef.slice('question-'.length))
+      : null;
   const openQuestion =
     detailMatches && detail !== null
-      ? (detail.questions.find((question) => question.state === 'open') ?? null)
+      ? (detail.questions.find(
+          (question) =>
+            question.state === 'open' &&
+            (preferredQuestionId === null || question.id === preferredQuestionId),
+        ) ?? null)
       : null;
+  const focusedLinkResolved =
+    focusedActionRef?.startsWith('question-') === true &&
+    focusedRevision !== null &&
+    run !== null &&
+    focusedRevision !== run.stateVersion;
   const activeAnswerKey = openQuestion !== null ? `${run!.id}:${openQuestion.id}` : null;
   useEffect(() => {
     if (activeAnswerKey === null) {
@@ -484,6 +524,11 @@ export function RunsPanel(props: RunsPanelProps): JSX.Element {
 
   return (
     <section className="runs-panel" aria-label="Runs" data-testid="runs-panel">
+      {focusedLinkResolved && (
+        <p data-testid="attention-link-resolved" role="status">
+          The attention item you opened has been resolved; showing the current run state.
+        </p>
+      )}
       <h4>Runs</h4>
 
       {loadError !== null && (

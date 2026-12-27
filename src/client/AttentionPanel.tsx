@@ -27,7 +27,7 @@ export function AttentionPanel({
   const genRef = useRef(0);
   const forceRef = useRef(false);
   const seqRef = useRef(-1);
-  const viewedRevRef = useRef<number | null>(null);
+  const viewedRevRef = useRef(-1);
   const originRef = useRef<AttentionOrigin>({
     projectId: null,
     view: 'attention',
@@ -49,13 +49,14 @@ export function AttentionPanel({
         if (cancelled || gen !== genRef.current || !result || !Array.isArray(result.items)) {
           return;
         }
+        const rev = result.viewedRev ?? 0;
         if (
           forceRef.current ||
           result.asOfSeq > seqRef.current ||
-          (result.viewedRev ?? null) !== viewedRevRef.current
+          (result.asOfSeq === seqRef.current && rev > viewedRevRef.current)
         ) {
           forceRef.current = false;
-          viewedRevRef.current = result.viewedRev ?? null;
+          viewedRevRef.current = rev;
           seqRef.current = result.asOfSeq;
           setItems(result.items);
           setCounts(result.counts);
@@ -82,21 +83,18 @@ export function AttentionPanel({
     if (!next) {
       return;
     }
+    const gen = genRef.current;
+    const baseSeq = seqRef.current;
     try {
       const result = await fetchAttention({ pageToken: next });
-      if (result.asOfSeq < seqRef.current) {
-        return; // a newer snapshot replaced the list; this page belongs to the old one
+      if (gen !== genRef.current) {
+        return;
       }
-      if (
-        result.next === null &&
-        result.items.length > 0 &&
-        items.length > 0 &&
-        result.items[0]?.requestId === items[0]?.requestId
-      ) {
-        // Restarted first page: replace, do not append stale rows.
+      if (result.asOfSeq !== baseSeq || (result.items.length === 0 && result.next === null)) {
+        // Watermark moved, or a restarted first page: replace, do not append.
         setItems(result.items);
         setCounts(result.counts);
-        setNext(null);
+        setNext(result.next ?? null);
         seqRef.current = result.asOfSeq;
         setAsOfSeq(result.asOfSeq);
         return;
@@ -155,7 +153,11 @@ export function AttentionPanel({
                       await markViewed(item.resultRef!);
                       forceRef.current = true;
                       const result = await fetchAttention({});
-                      if (result && Array.isArray(result.items)) {
+                      if (
+                        result &&
+                        Array.isArray(result.items) &&
+                        result.asOfSeq >= seqRef.current
+                      ) {
                         seqRef.current = result.asOfSeq;
                         setItems(result.items);
                         setCounts(result.counts);

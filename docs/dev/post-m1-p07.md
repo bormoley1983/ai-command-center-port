@@ -38,8 +38,16 @@ Tests: `tests/integration/board-projection.test.ts` (red case first: a waiting t
 
 ## Attempt-5 remediation of review 23f2801f-4250-4209-92a7-39834cf21eeb (REVIEW_FAILED on 0436e59)
 
-- Answer drafts are keyed per open question (`runId:questionId`) and restored when the detail/question arrives; goal edits preserve answer drafts, create/answer success clears the parent draft, and the card-switch clear no longer discards restored answers.
+- Answer drafts are keyed per open question (`runId:questionId`) and restored when the detail/question arrives; goal edits preserve answer drafts, create and answer success clear only the submitted goal or answer key in the parent draft, preserving newer edits and unrelated keys, and the card-switch clear no longer discards restored answers.
 - Paused runs surface a `cycleCap` flag when the latest `review.cycle.cap_reached` marker's `pausedAtVersion` binds to the run's current state version; attention and desk show `[cycle cap]`.
 - Second-tab marking viewed refreshes via `viewedRev` at an unchanged event watermark (unit-asserted), and a stale desktop session can no longer drop a newer result when navigating back.
 - `enqueueForQuestion` returns the earliest `question.asked` event matching the question id; two open questions order by their own asked events (unit-asserted).
 - Desktop desk rows are cleared on selection change and stale-generation/other-project responses are ignored; runs-panel answer-draft restoration is jsdom-asserted.
+
+## Attempt-6 remediation of review 494860b3-7457-4e48-8122-c02934fc50c7 (REVIEW_FAILED on c3ec29d)
+
+- Successful create/answer clears only the submitted goal or answer key in the parent draft (draftRef-tracked), preserving newer edits and unrelated keys; failure preserves drafts. Tests cover create/answer success clearing and answer failure preservation.
+- Attention navigation passes `actionRef` and `revision`; RunsPanel prefers the matching open question and shows a resolved-link notice when the revision has moved; return restores the actual run (null preserved) and focuses the origin element after render.
+- Desk retains confirmed rows within a project across refresh ticks, accepts only newer (or same-watermark, higher-viewedRev) snapshots, and marks stale on failure without dropping rows; load-more replaces on watermark move.
+- Attention poll accepts only strictly newer event watermarks or same-watermark higher viewedRev; load-more replaces on watermark move or empty restart and dedupes by requestId.
+- Desk unread counts are per resultRef (`unreadCount`); open questions surface in every run state, not only awaiting_answer.

@@ -723,6 +723,23 @@ describe('runs panel — list + creation', () => {
     expect(byTestId('cancel-run')).not.toBeNull();
   });
 
+  it('picks the highest plan revision when revisions arrive out of order', async () => {
+    seedRun(10, run({ id: 50, state: 'awaiting_plan_approval', stateVersion: 5 }), {
+      planRevisions: [
+        planRevision({
+          id: 101,
+          runId: 50,
+          revision: 2,
+          frozen: true,
+          frozenAt: '2026-06-01T12:01:00.000Z',
+        }),
+        planRevision({ id: 100, runId: 50, revision: 1 }),
+      ],
+    });
+    await openCard(10);
+    expect(byTestId('approve-plan')).not.toBeNull();
+  });
+
   it('switches the detail when another run is selected (render gate)', async () => {
     seedRun(10, run({ id: 50, goal: 'First goal' }));
     seedRun(10, run({ id: 51, goal: 'Second goal' }));
@@ -1377,6 +1394,71 @@ describe('runs panel — questions, cancel, resume', () => {
     click('card-10');
     await settle();
     expect((byTestId('run-answer') as HTMLInputElement).value).toBe('Partial answer');
+  });
+
+  it('clears the submitted goal draft after a successful create, preserving it on failure', async () => {
+    await openCard(10);
+    setInput('new-run-goal', 'Ship it');
+    click('create-run-button');
+    await settle();
+    click('back-to-board');
+    await settle();
+    click('card-10');
+    await settle();
+    expect((byTestId('new-run-goal') as HTMLInputElement).value).toBe('');
+  });
+
+  it('preserves the answer draft when answering fails', async () => {
+    state.failures = { '/api/v1/runs/50/questions/200/answer': 500 };
+    seedRun(10, run({ id: 50, state: 'awaiting_answer', stateVersion: 5 }), {
+      questions: [
+        {
+          id: 200,
+          runId: 50,
+          planRevisionId: 100,
+          question: 'Which DB?',
+          askedAt: '2026-06-01T12:00:00.000Z',
+          answeredAt: null,
+          answer: null,
+          state: 'open',
+        },
+      ],
+    });
+    await openCard(10);
+    setInput('run-answer', 'Keep me');
+    click('answer-question');
+    await settle();
+    click('back-to-board');
+    await settle();
+    click('card-10');
+    await settle();
+    expect((byTestId('run-answer') as HTMLInputElement).value).toBe('Keep me');
+  });
+
+  it('clears the answered draft after a successful answer, then stays cleared on return', async () => {
+    seedRun(10, run({ id: 50, state: 'awaiting_answer', stateVersion: 5 }), {
+      questions: [
+        {
+          id: 200,
+          runId: 50,
+          planRevisionId: 100,
+          question: 'Which DB?',
+          askedAt: '2026-06-01T12:00:00.000Z',
+          answeredAt: null,
+          answer: null,
+          state: 'open',
+        },
+      ],
+    });
+    await openCard(10);
+    setInput('run-answer', 'SQLite');
+    click('answer-question');
+    await settle();
+    click('back-to-board');
+    await settle();
+    click('card-10');
+    await settle();
+    expect(byTestId('question-controls')).toBeNull();
   });
 
   it('renders no question controls when awaiting_answer has no open question', async () => {

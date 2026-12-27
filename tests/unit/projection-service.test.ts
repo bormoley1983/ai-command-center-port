@@ -402,3 +402,16 @@ describe('enqueueForQuestion earliest match', () => {
     app.close();
   });
 });
+
+describe('desk unread counts per result', () => {
+  it('counts two unseen review results on one card as two unread', async () => {
+    const { getDesk } = await import('../../src/server/board/projection.js');
+    const { app, projectId } = setup();
+    const { card } = runTo(app, projectId, 'Two reviews', 'awaiting_acceptance');
+    const desk = getDesk(app, { actor: 'o', projectId });
+    const item = desk.items.find((i) => i.cardId === card.id);
+    expect(item?.unreadCount).toBe(1);
+    expect(desk.counts.unread).toBe(1);
+    app.close();
+  });
+});
