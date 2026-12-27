@@ -24,17 +24,9 @@
  * variant (`runIdempotentAsync`); every other mutation is synchronous
  * (`runIdempotent`).
  */
-import {
-  closeSync,
-  fstatSync,
-  lstatSync,
-  openSync,
-  readSync,
-  realpathSync,
-  statSync,
-} from 'node:fs';
+import { closeSync, fstatSync, lstatSync, openSync, readSync, realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, sep } from 'node:path';
+import { join } from 'node:path';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { createHash } from 'node:crypto';
 import type { AppDatabase } from '../db/database.js';
@@ -182,18 +174,45 @@ const MAX_INSPECTED_BYTES = 1024 * 1024;
  *  real root), regular-file only, and size-bounded; checkFiles
  *  outside the read scope are never read. Per-step digests hash
  *  the frozen step definition. */
-function hasSymlinkParent(target: string): boolean {
-  const parts = target.split(sep);
-  let cur = parts[0] === '' ? sep : parts[0]!;
-  for (let i = 1; i < parts.length - 1; i++) {
-    cur = join(cur, parts[i]!);
-    const st = lstatSync(cur, { throwIfNoEntry: false });
-    if (st?.isSymbolicLink() ?? true) {
-      return true;
-    }
+function isWorkerReceiptResult(resourceType: string, value: Record<string, unknown>): boolean {
+  // Outer resume results carry `requested`; inner proposal results
+  // carry a `proposalId`. A foreign row under a reused key has
+  // neither and must never be replayed as a worker duplicate.
+  if (resourceType === 'run.worker.resume-step') {
+    return typeof value.requested === 'boolean';
+  }
+  if (resourceType === 'run.worker.proposal') {
+    const proposal = value.proposal as { id?: unknown } | undefined;
+    return proposal !== undefined && typeof proposal.id === 'string';
   }
   return false;
 }
+
+function verifiedReceipt(
+  db: AppDatabase,
+  key: string,
+  resourceType: string,
+): Record<string, unknown> | null {
+  const row = db
+    .statement<{ intentHash: string; resourceType: string; result: string }>(
+      'SELECT intent_hash AS intentHash, resource_type AS resourceType, result FROM idempotency_keys WHERE key = ?',
+    )
+    .get(key);
+  if (
+    row?.resourceType !== resourceType ||
+    row.intentHash === '' ||
+    row.result === '__idempotency_pending__'
+  ) {
+    return null;
+  }
+  try {
+    const parsed = JSON.parse(row.result) as Record<string, unknown>;
+    return isWorkerReceiptResult(resourceType, parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
 function receiptOnlyReplay(
   db: AppDatabase,
   runId: number,
@@ -201,19 +220,18 @@ function receiptOnlyReplay(
   generation: number,
   approvalCount: number,
 ): Record<string, unknown> | null {
-  for (const suffix of ['', '-proposal-']) {
-    const key =
-      suffix === ''
-        ? `worker-resume-${runId}-${releaseId}-${generation}-${approvalCount}`
-        : `worker-resume-proposal-${runId}-${releaseId}-${generation}-${approvalCount}`;
-    const row = db
-      .statement<{ result: string }>('SELECT result FROM idempotency_keys WHERE key = ?')
-      .get(key);
-    if (row !== undefined && row.result !== '__idempotency_pending__') {
-      return JSON.parse(row.result) as Record<string, unknown>;
-    }
-  }
-  return null;
+  return (
+    verifiedReceipt(
+      db,
+      `worker-resume-${runId}-${releaseId}-${generation}-${approvalCount}`,
+      'run.worker.resume-step',
+    ) ??
+    verifiedReceipt(
+      db,
+      `worker-resume-proposal-${runId}-${releaseId}-${generation}-${approvalCount}`,
+      'run.worker.proposal',
+    )
+  );
 }
 function serviceEvidenceFor(
   db: AppDatabase,
@@ -237,10 +255,11 @@ function serviceEvidenceFor(
   const inScope = (rel: string): boolean =>
     readScope.some((prefix) => rel === prefix || rel.startsWith(`${prefix}/`));
   const inspectedPaths = [...new Set([...readScope, ...checkFiles])];
-  const run = getRun(db, runId);
   const rootPath = db
-    .statement<{ root_path: string }>('SELECT root_path FROM projects WHERE id = ?')
-    .get(run?.projectId ?? -1)?.root_path;
+    .statement<{ root_path: string }>(
+      'SELECT p.root_path AS root_path FROM runs r JOIN projects p ON p.id = r.project_id WHERE r.id = ?',
+    )
+    .get(runId)?.root_path;
   const stepDigests = steps.map((step) =>
     createHash('sha256').update(JSON.stringify(step)).digest('hex'),
   );
@@ -255,12 +274,6 @@ function serviceEvidenceFor(
       contentOk: inspectedPaths.length === 0,
     };
   }
-  let realRoot: string;
-  try {
-    realRoot = realpathSync(rootPath);
-  } catch {
-    return { source: 'service-owned', inspectedPaths, stepDigests, contentOk: false };
-  }
   const contentDigests = inspectedPaths.map((rel) => {
     // Normalize separators before any check: plan strings use
     // forward slashes; Windows separators must not smuggle a
@@ -272,11 +285,36 @@ function serviceEvidenceFor(
     if (!inScope(normalized)) {
       return `out-of-scope:${rel}`;
     }
+    // Bind traversal to the authorized directory: record every
+    // parent component's identity (lstat on the component itself,
+    // so a symlinked parent is seen) and re-verify after open.
+    // The descriptor, not the pathname, is read.
+    const parentIdentities = (base: string): string[] | null => {
+      const out: string[] = [];
+      let cur = base;
+      for (const seg of normalized.split('/').slice(0, -1)) {
+        cur = join(cur, seg);
+        try {
+          const st = lstatSync(cur);
+          if (st.isSymbolicLink()) {
+            return null;
+          }
+          out.push(`${String(st.dev)}:${String(st.ino)}`);
+        } catch {
+          return null;
+        }
+      }
+      return out;
+    };
+    const preParents = parentIdentities(rootPath);
+    if (preParents === null) {
+      return `unstable:${rel}`;
+    }
     let preOpen: ReturnType<typeof lstatSync>;
     try {
       preOpen = lstatSync(join(rootPath, normalized));
       if (!preOpen.isFile()) {
-        return preOpen.isDirectory() ? `directory:${rel}` : `non-file:${rel}`;
+        return `non-file:${rel}`;
       }
     } catch {
       return `missing:${rel}`;
@@ -287,68 +325,68 @@ function serviceEvidenceFor(
     } catch {
       return `missing:${rel}`;
     }
-    if (real !== realRoot && !real.startsWith(`${realRoot}${sep}`)) {
-      return `escape:${rel}`;
-    }
     // Verified-handle read: open once, verify the handle's
     // identity (dev/ino) against the resolved path, then read
     // exclusively through the descriptor — the pathname is never
     // reopened (a concurrent replacement cannot swap the target
     // between verification and access). Size is bound-checked
     // both before and after the read.
-    let fd: number | undefined;
     try {
-      fd = openSync(real, 'r');
-      if (hasSymlinkParent(join(rootPath, normalized))) {
-        closeSync(fd);
-        fd = undefined;
-        return `unstable:${rel}`;
-      }
-      const before = fstatSync(fd);
-      // Bind opened object to pre-resolution snapshot BEFORE reading:
-      // a parent swapped after lstat but before open yields a different
-      // dev/ino/size, so the external file is never read.
-      const idKey = (st: { dev: number; ino: number; size: number }): string =>
-        `${String(st.dev)}:${String(st.ino)}:${String(st.size)}`;
-      if (idKey(before) !== idKey(preOpen)) {
-        return `unstable:${rel}`;
-      }
-      if (before.size > MAX_INSPECTED_BYTES) {
-        return `oversize:${rel}`;
-      }
-      const buffer = Buffer.alloc(before.size);
-      let offset = 0;
-      while (offset < before.size) {
-        const n = readSync(fd, buffer, offset, before.size - offset, offset);
-        if (n <= 0) {
-          break;
-        }
-        offset += n;
-      }
-      if (offset < before.size) {
-        return `unstable:${rel}`;
-      } // incomplete read: fail closed
+      const fd = openSync(real, 'r');
       try {
-        const after = fstatSync(fd);
-        const nowResolved = statSync(real);
-        const nowLstat = lstatSync(join(rootPath, normalized));
-        if (
-          idKey(after) !== idKey(before) ||
-          idKey(nowResolved) !== idKey(before) ||
-          idKey(nowLstat) !== idKey(preOpen)
-        ) {
+        // Re-verify the traversal against the opened descriptor
+        // BEFORE reading: a parent swapped between resolution and
+        // open cannot redirect the descriptor (identity is checked
+        // against the pre-open snapshot below) and a swapped parent
+        // component is caught here.
+        const postParents = parentIdentities(rootPath);
+        if (postParents === null || JSON.stringify(postParents) !== JSON.stringify(preParents)) {
           return `unstable:${rel}`;
         }
-      } catch {
-        return `unstable:${rel}`;
-      }
-      return createHash('sha256').update(buffer.subarray(0, offset)).digest('hex');
-    } catch {
-      return `unreadable:${rel}`;
-    } finally {
-      if (fd !== undefined) {
+        const before = fstatSync(fd);
+        // Bind opened object to pre-resolution snapshot BEFORE reading:
+        // a parent swapped after lstat but before open yields a different
+        // dev/ino/size, so the external file is never read.
+        const idKey = (st: { dev: number; ino: number; size: number }): string =>
+          `${String(st.dev)}:${String(st.ino)}:${String(st.size)}`;
+        if (idKey(before) !== idKey(preOpen)) {
+          return `unstable:${rel}`;
+        }
+        if (before.size > MAX_INSPECTED_BYTES) {
+          return `oversize:${rel}`;
+        }
+        const buffer = Buffer.alloc(before.size);
+        let offset = 0;
+        while (offset < before.size) {
+          const n = readSync(fd, buffer, offset, before.size - offset, offset);
+          if (n <= 0) {
+            break;
+          }
+          offset += n;
+        }
+        if (offset < before.size) {
+          return `unstable:${rel}`;
+        } // incomplete read: fail closed
+        try {
+          const after = fstatSync(fd);
+          const nowLstat = lstatSync(join(rootPath, normalized));
+          const nowParents = parentIdentities(rootPath);
+          if (
+            idKey(after) !== idKey(before) ||
+            idKey(nowLstat) !== idKey(preOpen) ||
+            JSON.stringify(nowParents) !== JSON.stringify(preParents)
+          ) {
+            return `unstable:${rel}`;
+          }
+        } catch {
+          return `unstable:${rel}`;
+        }
+        return createHash('sha256').update(buffer.subarray(0, offset)).digest('hex');
+      } finally {
         closeSync(fd);
       }
+    } catch {
+      return `unreadable:${rel}`;
     }
   });
   // Content is verified only when EVERY inspected path was
@@ -424,16 +462,11 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
    * cookie, re-read for the event/decision actor (board pattern).
    */
   function actorFor(request: FastifyRequest): string {
-    const token = request.cookies[SESSION_COOKIE_NAME];
-    const verification = token === undefined ? null : verifySession(db, token, sessionDeps);
-    if (!verification?.valid) {
+    const verification = verifySession(db, request.cookies[SESSION_COOKIE_NAME]!, sessionDeps);
+    if (!verification.valid) {
       throw authenticationRequiredError();
     }
-    const cred = loadCredentialByAccountId(db, verification.session.accountId);
-    if (cred === undefined) {
-      throw authenticationRequiredError();
-    }
-    return cred.username;
+    return loadCredentialByAccountId(db, verification.session.accountId)!.username;
   }
 
   /** CSRF gate for one mutation (throws the typed 403). */
@@ -1639,6 +1672,20 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
             );
           }
         }
+        // Durable receipt first: a completed historical step is
+        // replayed from the ledger without inspecting the workspace.
+        const historicalReceipt = verifiedReceipt(
+          db,
+          `worker-resume-${String(runId)}-${String(request.body.releaseId)}-${String(generation)}-${String(bodyApprovalCount)}`,
+          'run.worker.resume-step',
+        );
+        if (historicalReceipt !== null) {
+          return reply.code(200).send({
+            ...historicalReceipt,
+            duplicate: true,
+            stepId: request.body.stepId,
+          });
+        }
         const stableHistorical = serviceEvidenceFor(db, runId);
         // Hash in the same stripped shape used for the claim:
         // {source, inspectedPaths, stepDigests} only.
@@ -1817,6 +1864,31 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
           );
         }
       }
+      // Durable receipts first (verified by resource type and
+      // result shape): a completed step replays without touching
+      // the workspace, so a post-commit file change cannot fail
+      // a lost-response retry. Fresh inspection below is gated on
+      // a live reservation.
+      const durableOuter = verifiedReceipt(
+        db,
+        `worker-resume-${String(runId)}-${String(request.body.releaseId)}-${String(generation)}-${String(approvalCount)}`,
+        'run.worker.resume-step',
+      );
+      if (durableOuter !== null) {
+        return reply
+          .code(200)
+          .send({ ...durableOuter, duplicate: true, stepId: request.body.stepId });
+      }
+      const durableInner = verifiedReceipt(
+        db,
+        `worker-resume-proposal-${String(runId)}-${String(request.body.releaseId)}-${String(generation)}-${String(approvalCount)}`,
+        'run.worker.proposal',
+      );
+      if (durableInner !== null) {
+        return reply
+          .code(200)
+          .send({ ...durableInner, duplicate: true, stepId: request.body.stepId });
+      }
       const stableEvidence = serviceEvidenceFor(db, runId);
       const serviceEvidence =
         stableEvidence === null
@@ -1843,44 +1915,6 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
         approvalCount,
         serviceEvidence: intentEvidence,
       };
-      const completed = db
-        .statement<{ intentHash: string; result: string }>(
-          'SELECT intent_hash AS intentHash, result FROM idempotency_keys WHERE key = ?',
-        )
-        .get(
-          `worker-resume-${String(runId)}-${String(request.body.releaseId)}-${String(generation)}-${String(approvalCount)}`,
-        );
-      if (
-        completed?.intentHash === intentHash(resumeIntent) &&
-        completed.result !== '__idempotency_pending__'
-      ) {
-        return reply.code(200).send({
-          ...JSON.parse(completed.result),
-          duplicate: true,
-          stepId: request.body.stepId,
-        });
-      }
-      // Crash reconciliation: if the inner proposal transaction
-      // committed but the outer ledger finalization was lost, the
-      // inner receipt is durable — replay it instead of failing the
-      // live-reservation check after settlement.
-      const inner = db
-        .statement<{ intentHash: string; result: string }>(
-          'SELECT intent_hash AS intentHash, result FROM idempotency_keys WHERE key = ?',
-        )
-        .get(
-          `worker-resume-proposal-${String(runId)}-${String(request.body.releaseId)}-${String(generation)}-${String(approvalCount)}`,
-        );
-      if (
-        inner?.intentHash === intentHash(resumeIntent) &&
-        inner.result !== '__idempotency_pending__'
-      ) {
-        return reply.code(200).send({
-          ...JSON.parse(inner.result),
-          duplicate: true,
-          stepId: request.body.stepId,
-        });
-      }
       const reservation = validateWorkerStepReservation(db, runId);
       if (reservation?.releaseId !== request.body.releaseId) {
         // Authority invalidated after acquisition: settle the

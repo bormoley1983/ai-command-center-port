@@ -171,9 +171,9 @@ describe('P03 next-action / proceed / release-claim routes', () => {
       .get();
     const digests = JSON.parse(proposal!.analysis_result!).evidence.stepDigests as string[];
     expect(digests).toContain(createHash('sha256').update('v1').digest('hex'));
-    // A changed file yields different evidence: remove the proposal
-    // and re-resume with mutated content — the recorded evidence
-    // must no longer contain the old digest.
+    // Durable receipt first: a changed file after commit does not
+    // fail a lost-response retry — the stored result replays as a
+    // duplicate and no new proposal is materialized.
     app.statement('DELETE FROM proposals WHERE run_id = 1').run();
     writeFileSync(join(dir, 'data.txt'), 'v2-changed');
     const resume2 = await server.inject({
@@ -182,7 +182,14 @@ describe('P03 next-action / proceed / release-claim routes', () => {
       headers: headers(),
       payload: { releaseId, stepId: `resume-step-1-${releaseId}-1-0`, approvalCount: 0 },
     });
-    expect(resume2.statusCode).not.toBe(200); // reservation settled: no re-execution
+    expect(resume2.statusCode).toBe(200);
+    expect(resume2.json().duplicate).toBe(true);
+    expect(
+      (
+        app.statement('SELECT COUNT(*) AS n FROM proposals WHERE run_id = 1').get() as
+          { n: number } | undefined
+      )?.n,
+    ).toBe(0);
     await server.close();
     app.close();
     rmSync(dir, { recursive: true, force: true });
@@ -387,8 +394,9 @@ describe('P03 next-action / proceed / release-claim routes', () => {
         "INSERT INTO command_approvals (run_id, command_id, status, display_json, requested_at) VALUES (1,'cmd-1','pending','{}','2026-12-26T00:00:00.000Z')",
       )
       .run();
-    // Unfreeze + malformed steps: no usable evidence for the
-    // historical intent, so the stale replay is refused.
+    // Durable receipt first: even with the revision unfrozen and
+    // malformed, the completed historical step replays from the
+    // ledger without inspecting evidence.
     app.statement("UPDATE plan_revisions SET frozen = 0, steps_json = '{}' WHERE run_id = 1").run();
     const stale = await server.inject({
       method: 'POST',
@@ -396,7 +404,8 @@ describe('P03 next-action / proceed / release-claim routes', () => {
       headers: headers(),
       payload: { releaseId, stepId: `resume-step-1-${releaseId}-1-0`, approvalCount: 0 },
     });
-    expect(stale.statusCode).toBe(409);
+    expect(stale.statusCode).toBe(200);
+    expect(stale.json().duplicate).toBe(true);
     await server.close();
     app.close();
   });
@@ -2081,5 +2090,264 @@ describe('P03 next-action / proceed / release-claim routes', () => {
     await server.close();
     app.close();
     rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('never replays a foreign receipt under a reused worker key', async () => {
+    const { app } = seed('manual');
+    const releaseId = approve(app);
+    const { server, headers } = await authedServer(app);
+    expect(
+      (
+        await server.inject({
+          method: 'POST',
+          url: '/api/v1/runs/1/proceed',
+          headers: headers(),
+          payload: { releaseId, expectedRunVersion: 3 },
+        })
+      ).statusCode,
+    ).toBe(201);
+    expect(
+      (
+        await server.inject({
+          method: 'POST',
+          url: '/api/v1/runs/1/worker/resume-step',
+          headers: headers(),
+          payload: { releaseId, stepId: `resume-step-1-${releaseId}-1-0`, approvalCount: 0 },
+        })
+      ).statusCode,
+    ).toBe(200);
+    const key = `worker-resume-1-${releaseId}-1-0`;
+    app
+      .statement(
+        'UPDATE idempotency_keys SET resource_type = \'board.note\', result = \'{"note":"foreign"}\' WHERE key = ?',
+      )
+      .run(key);
+    app
+      .statement('UPDATE idempotency_keys SET result = \'{"note":"foreign"}\' WHERE key = ?')
+      .run(`worker-resume-proposal-1-${releaseId}-1-0`);
+    const retry = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/worker/resume-step',
+      headers: headers(),
+      payload: { releaseId, stepId: `resume-step-1-${releaseId}-1-0`, approvalCount: 0 },
+    });
+    expect(retry.statusCode).toBe(409);
+    expect(JSON.stringify(retry.json())).not.toContain('foreign');
+    await server.close();
+    app.close();
+  });
+
+  it('replays an inner-only receipt after a root move', async () => {
+    const { app } = seed('manual');
+    const releaseId = approve(app);
+    const { server, headers } = await authedServer(app);
+    expect(
+      (
+        await server.inject({
+          method: 'POST',
+          url: '/api/v1/runs/1/proceed',
+          headers: headers(),
+          payload: { releaseId, expectedRunVersion: 3 },
+        })
+      ).statusCode,
+    ).toBe(201);
+    const first = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/worker/resume-step',
+      headers: headers(),
+      payload: { releaseId, stepId: `resume-step-1-${releaseId}-1-0`, approvalCount: 0 },
+    });
+    expect(first.statusCode).toBe(200);
+    expect(first.json().proposal.id).toBeTypeOf('string');
+    app
+      .statement(
+        "DELETE FROM idempotency_keys WHERE key LIKE 'worker-resume-%' AND key NOT LIKE 'worker-resume-proposal-%'",
+      )
+      .run();
+    app
+      .statement('UPDATE projects SET root_path = ? WHERE id = 1')
+      .run(join(tmpdir(), 'p03-moved-away-xyz'));
+    const retry = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/worker/resume-step',
+      headers: headers(),
+      payload: { releaseId, stepId: `resume-step-1-${releaseId}-1-0`, approvalCount: 0 },
+    });
+    expect(retry.statusCode).toBe(200);
+    expect(retry.json().duplicate).toBe(true);
+    await server.close();
+    app.close();
+  });
+
+  it('replays a completed receipt with the workspace root deleted', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'p03-deleted-root-'));
+    writeFileSync(join(dir, 'data.txt'), 'v1');
+    const { app } = seed('manual');
+    app.statement('UPDATE projects SET root_path = ? WHERE id = 1').run(dir);
+    app.statement('UPDATE plan_revisions SET read_scope_json = ? WHERE id = 1').run('["data.txt"]');
+    const releaseId = approve(app);
+    const { server, headers } = await authedServer(app);
+    expect(
+      (
+        await server.inject({
+          method: 'POST',
+          url: '/api/v1/runs/1/proceed',
+          headers: headers(),
+          payload: { releaseId, expectedRunVersion: 3 },
+        })
+      ).statusCode,
+    ).toBe(201);
+    expect(
+      (
+        await server.inject({
+          method: 'POST',
+          url: '/api/v1/runs/1/worker/resume-step',
+          headers: headers(),
+          payload: { releaseId, stepId: `resume-step-1-${releaseId}-1-0`, approvalCount: 0 },
+        })
+      ).statusCode,
+    ).toBe(200);
+    rmSync(dir, { recursive: true, force: true });
+    const retry = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/worker/resume-step',
+      headers: headers(),
+      payload: { releaseId, stepId: `resume-step-1-${releaseId}-1-0`, approvalCount: 0 },
+    });
+    expect(retry.statusCode).toBe(200);
+    expect(retry.json().duplicate).toBe(true);
+    await server.close();
+    app.close();
+  });
+
+  it('evidence refuses a missing in-scope file and an oversize file', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'p03-evidence-guards-'));
+    writeFileSync(join(dir, 'big.bin'), Buffer.alloc(1024 * 1024 + 1, 65));
+    const { app } = seed('manual');
+    app.statement('UPDATE projects SET root_path = ? WHERE id = 1').run(dir);
+    app.statement('UPDATE plan_revisions SET read_scope_json = ? WHERE id = 1').run('["nope.txt"]');
+    const releaseId = approve(app);
+    const { server, headers } = await authedServer(app);
+    expect(
+      (
+        await server.inject({
+          method: 'POST',
+          url: '/api/v1/runs/1/proceed',
+          headers: headers(),
+          payload: { releaseId, expectedRunVersion: 3 },
+        })
+      ).statusCode,
+    ).toBe(201);
+    const missing = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/worker/resume-step',
+      headers: headers(),
+      payload: { releaseId, stepId: `resume-step-1-${releaseId}-1-0`, approvalCount: 0 },
+    });
+    expect(missing.statusCode).toBe(409);
+    app.statement('UPDATE plan_revisions SET read_scope_json = ? WHERE id = 1').run('["big.bin"]');
+    const oversize = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/worker/resume-step',
+      headers: headers(),
+      payload: { releaseId, stepId: `resume-step-1-${releaseId}-1-0`, approvalCount: 0 },
+    });
+    expect(oversize.statusCode).toBe(409);
+    await server.close();
+    app.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('replays an inner receipt in proposalId shape', async () => {
+    const { app } = seed('manual');
+    const releaseId = approve(app);
+    const { server, headers } = await authedServer(app);
+    expect(
+      (
+        await server.inject({
+          method: 'POST',
+          url: '/api/v1/runs/1/proceed',
+          headers: headers(),
+          payload: { releaseId, expectedRunVersion: 3 },
+        })
+      ).statusCode,
+    ).toBe(201);
+    expect(
+      (
+        await server.inject({
+          method: 'POST',
+          url: '/api/v1/runs/1/worker/resume-step',
+          headers: headers(),
+          payload: { releaseId, stepId: `resume-step-1-${releaseId}-1-0`, approvalCount: 0 },
+        })
+      ).statusCode,
+    ).toBe(200);
+    app
+      .statement(
+        "DELETE FROM idempotency_keys WHERE key LIKE 'worker-resume-%' AND key NOT LIKE 'worker-resume-proposal-%'",
+      )
+      .run();
+    app
+      .statement('UPDATE idempotency_keys SET result = \'{"proposal":{"id":"p-x"}}\' WHERE key = ?')
+      .run(`worker-resume-proposal-1-${releaseId}-1-0`);
+    const retry = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/worker/resume-step',
+      headers: headers(),
+      payload: { releaseId, stepId: `resume-step-1-${releaseId}-1-0`, approvalCount: 0 },
+    });
+    expect(retry.statusCode).toBe(200);
+    expect(retry.json()).toMatchObject({ proposal: { id: 'p-x' }, duplicate: true });
+    await server.close();
+    app.close();
+  });
+
+  it('historical authority mismatch replays an inner-only receipt', async () => {
+    const { app } = seed('manual');
+    const releaseId = approve(app);
+    const { server, headers } = await authedServer(app);
+    expect(
+      (
+        await server.inject({
+          method: 'POST',
+          url: '/api/v1/runs/1/proceed',
+          headers: headers(),
+          payload: { releaseId, expectedRunVersion: 3 },
+        })
+      ).statusCode,
+    ).toBe(201);
+    expect(
+      (
+        await server.inject({
+          method: 'POST',
+          url: '/api/v1/runs/1/worker/resume-step',
+          headers: headers(),
+          payload: { releaseId, stepId: `resume-step-1-${releaseId}-1-0`, approvalCount: 0 },
+        })
+      ).statusCode,
+    ).toBe(200);
+    app
+      .statement(
+        "INSERT INTO command_approvals (run_id, command_id, status, display_json, requested_at) VALUES (1,'cmd-1','pending','{}','2026-12-26T00:00:00.000Z')",
+      )
+      .run();
+    app
+      .statement(
+        "DELETE FROM idempotency_keys WHERE key LIKE 'worker-resume-%' AND key NOT LIKE 'worker-resume-proposal-%'",
+      )
+      .run();
+    app
+      .statement('UPDATE projects SET root_path = ? WHERE id = 1')
+      .run(join(tmpdir(), 'p03-hist-moved-xyz'));
+    const retry = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/worker/resume-step',
+      headers: headers(),
+      payload: { releaseId, stepId: `resume-step-1-${releaseId}-1-0`, approvalCount: 0 },
+    });
+    expect(retry.statusCode).toBe(200);
+    expect(retry.json().duplicate).toBe(true);
+    await server.close();
+    app.close();
   });
 });
