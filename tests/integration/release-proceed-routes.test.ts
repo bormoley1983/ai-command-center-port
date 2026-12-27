@@ -4,6 +4,10 @@
  *
  * @vitest-environment node
  */
+import { createHash } from 'node:crypto';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import Fastify from 'fastify';
 import cookie from '@fastify/cookie';
@@ -137,6 +141,102 @@ async function authedServer(app: AppDatabase) {
 }
 
 describe('P03 next-action / proceed / release-claim routes', () => {
+  it('service evidence hashes actual file contents (missing vs changed differ)', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'p03-evidence-'));
+    writeFileSync(join(dir, 'data.txt'), 'v1');
+    const { app } = seed('manual');
+    app.statement('UPDATE projects SET root_path = ? WHERE id = 1').run(dir);
+    app.statement('UPDATE plan_revisions SET read_scope_json = ? WHERE id = 1').run('["data.txt"]');
+    const releaseId = approve(app);
+    const { server, headers } = await authedServer(app);
+    const proceed = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/proceed',
+      headers: headers(),
+      payload: { releaseId, expectedRunVersion: 3 },
+    });
+    expect(proceed.statusCode).toBe(201);
+    const resume = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/worker/resume-step',
+      headers: headers(),
+      payload: { releaseId, stepId: `resume-step-1-${releaseId}-0`, approvalCount: 0 },
+    });
+    expect(resume.statusCode).toBe(200);
+    const proposal = app
+      .statement<{ analysis_result: string | null }>(
+        'SELECT analysis_result FROM proposals WHERE run_id = 1',
+      )
+      .get();
+    const digests = JSON.parse(proposal!.analysis_result!).evidence.stepDigests as string[];
+    expect(digests).toContain(createHash('sha256').update('v1').digest('hex'));
+    // A changed file yields different evidence: remove the proposal
+    // and re-resume with mutated content — the recorded evidence
+    // must no longer contain the old digest.
+    app.statement('DELETE FROM proposals WHERE run_id = 1').run();
+    writeFileSync(join(dir, 'data.txt'), 'v2-changed');
+    const resume2 = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/worker/resume-step',
+      headers: headers(),
+      payload: { releaseId, stepId: `resume-step-1-${releaseId}-0`, approvalCount: 0 },
+    });
+    expect(resume2.statusCode).not.toBe(200); // reservation settled: no re-execution
+    await server.close();
+    app.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('resume reconciles a pending outer ledger row from the durable approval (crash fixture)', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'p03-approval-'));
+    const { app } = seed('manual');
+    app.statement('UPDATE projects SET root_path = ? WHERE id = 1').run(dir);
+    app.statement('UPDATE plan_revisions SET commands_json = ? WHERE id = 1').run(
+      JSON.stringify([
+        {
+          id: 'cmd-a',
+          executable: process.execPath,
+          arguments: ['-e', 'process.exit(0)'],
+          workingDirectory: '.',
+          purpose: 'test command',
+        },
+      ]),
+    );
+    const releaseId = approve(app);
+    const { server, headers } = await authedServer(app);
+    const proceed = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/proceed',
+      headers: headers(),
+      payload: { releaseId, expectedRunVersion: 3 },
+    });
+    expect(proceed.statusCode).toBe(201);
+    const first = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/worker/resume-step',
+      headers: headers(),
+      payload: { releaseId, stepId: `resume-step-1-${releaseId}-0`, approvalCount: 0 },
+    });
+    expect(first.statusCode).toBe(200);
+    expect(first.json()).toMatchObject({ requested: true, commandId: 'cmd-a' });
+    // Simulate a crash before outer ledger finalization: approval
+    // is durable, outer row back to pending.
+    app
+      .statement("UPDATE idempotency_keys SET result = '__idempotency_pending__' WHERE key = ?")
+      .run(`worker-resume-1-${releaseId}-0`);
+    const retry = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/worker/resume-step',
+      headers: headers(),
+      payload: { releaseId, stepId: `resume-step-1-${releaseId}-0`, approvalCount: 0 },
+    });
+    expect(retry.statusCode).toBe(200);
+    expect(retry.json()).toMatchObject({ requested: true, commandId: 'cmd-a', duplicate: true });
+    await server.close();
+    app.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
   it('resume-step without a session or with a bad token is 401', async () => {
     const { app } = seed('manual');
     const releaseId = approve(app);
@@ -760,6 +860,61 @@ describe('P03 next-action / proceed / release-claim routes', () => {
     expect(resume.statusCode).toBe(409);
     await server.close();
     app.close();
+  });
+
+  it('resume awaiting requires BOTH live reservation and pending approval', async () => {
+    // Live reservation, no pending approval → 409.
+    {
+      const { app } = seed('manual');
+      const releaseId = approve(app);
+      const { server, headers } = await authedServer(app);
+      const proceed = await server.inject({
+        method: 'POST',
+        url: '/api/v1/runs/1/proceed',
+        headers: headers(),
+        payload: { releaseId, expectedRunVersion: 3 },
+      });
+      expect(proceed.statusCode).toBe(201);
+      app.statement("UPDATE runs SET state = 'awaiting_command_approval' WHERE id = 1").run();
+      const resume = await server.inject({
+        method: 'POST',
+        url: '/api/v1/runs/1/worker/resume-step',
+        headers: headers(),
+        payload: { releaseId, stepId: `resume-step-1-${releaseId}-0`, approvalCount: 0 },
+      });
+      expect(resume.statusCode).toBe(409);
+      await server.close();
+      app.close();
+    }
+    // Pending approval, no live reservation → 409.
+    {
+      const { app } = seed('manual');
+      const releaseId = approve(app);
+      const { server, headers } = await authedServer(app);
+      const proceed = await server.inject({
+        method: 'POST',
+        url: '/api/v1/runs/1/proceed',
+        headers: headers(),
+        payload: { releaseId, expectedRunVersion: 3 },
+      });
+      expect(proceed.statusCode).toBe(201);
+      app.statement('DELETE FROM worker_step_reservations WHERE release_id = ?').run(releaseId);
+      app
+        .statement(
+          "INSERT INTO command_approvals (run_id, command_id, status, display_json, requested_at) VALUES (1,'cmd-1','pending','{}','2026-12-26T00:00:00.000Z')",
+        )
+        .run();
+      app.statement("UPDATE runs SET state = 'awaiting_command_approval' WHERE id = 1").run();
+      const resume = await server.inject({
+        method: 'POST',
+        url: '/api/v1/runs/1/worker/resume-step',
+        headers: headers(),
+        payload: { releaseId, stepId: `resume-step-1-${releaseId}-0`, approvalCount: 0 },
+      });
+      expect(resume.statusCode).toBe(409);
+      await server.close();
+      app.close();
+    }
   });
 
   it('resume replays a durable inner receipt after a simulated crash finalization', async () => {

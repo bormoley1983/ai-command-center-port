@@ -24,6 +24,7 @@
  * variant (`runIdempotentAsync`); every other mutation is synchronous
  * (`runIdempotent`).
  */
+import { readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
@@ -159,8 +160,11 @@ interface IdParams {
   Params: { id: string };
 }
 
-/** Service-owned evidence for a frozen revision: inspected paths
- *  (read scope + step check files) and per-step digests. */
+/** Service-owned evidence for a frozen revision: the server
+ *  actually reads each inspected path (read scope + step check
+ *  files) under the project's root and hashes the bytes, so a
+ *  missing file and a changed file yield different evidence.
+ *  Per-step digests hash the frozen step definition. */
 function serviceEvidenceFor(
   db: AppDatabase,
   runId: number,
@@ -176,17 +180,39 @@ function serviceEvidenceFor(
     return null;
   }
   const steps = Array.isArray(rev.steps) ? rev.steps : [];
+  const inspectedPaths = [
+    ...new Set([
+      ...(Array.isArray(rev.readScope) ? rev.readScope : []),
+      ...steps.flatMap((step) => step.checkFiles ?? []),
+    ]),
+  ];
+  const run = getRun(db, runId);
+  const rootPath =
+    run === undefined
+      ? undefined
+      : db
+          .statement<{ root_path: string }>('SELECT root_path FROM projects WHERE id = ?')
+          .get(run.projectId)?.root_path;
+  const stepDigests = steps.map((step) =>
+    createHash('sha256').update(JSON.stringify(step)).digest('hex'),
+  );
+  if (rootPath === undefined) {
+    return { source: 'service-owned', inspectedPaths, stepDigests };
+  }
+  // Content-sensitive digests: read each path once; missing or
+  // unreadable paths get a distinct marker digest.
+  const contentDigests = inspectedPaths.map((rel) => {
+    try {
+      const bytes = readFileSync(join(rootPath, rel));
+      return createHash('sha256').update(bytes).digest('hex');
+    } catch {
+      return `missing:${rel}`;
+    }
+  });
   return {
     source: 'service-owned',
-    inspectedPaths: [
-      ...new Set([
-        ...(Array.isArray(rev.readScope) ? rev.readScope : []),
-        ...steps.flatMap((step) => step.checkFiles ?? []),
-      ]),
-    ],
-    stepDigests: steps.map((step) =>
-      createHash('sha256').update(JSON.stringify(step)).digest('hex'),
-    ),
+    inspectedPaths,
+    stepDigests: [...stepDigests, ...contentDigests],
   };
 }
 
@@ -1440,6 +1466,40 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
             stepId: request.body.stepId,
           });
         }
+        // Crash reconciliation: the outer ledger row is still
+        // pending because the applier created the approval but
+        // crashed before finalizing. If the intent hash matches
+        // and a pending approval exists, finalize the outer row
+        // from that durable approval instead of 409ing a prompt
+        // that already happened.
+        if (
+          historical?.result === '__idempotency_pending__' &&
+          historical.intentHash ===
+            intentHash({
+              runId,
+              releaseId: request.body.releaseId,
+              approvalCount: bodyApprovalCount,
+              serviceEvidence: historicalEvidence,
+            })
+        ) {
+          const pendingApproval = db
+            .statement<{ command_id: string }>(
+              "SELECT command_id FROM command_approvals WHERE run_id = ? AND status = 'pending' ORDER BY id LIMIT 1",
+            )
+            .get(runId);
+          if (pendingApproval !== undefined) {
+            const reconciled = { requested: true, commandId: pendingApproval.command_id };
+            db.statement(
+              "UPDATE idempotency_keys SET result = ? WHERE key = ? AND result = '__idempotency_pending__'",
+            ).run(
+              JSON.stringify(reconciled),
+              `worker-resume-${String(runId)}-${String(request.body.releaseId)}-${String(bodyApprovalCount)}`,
+            );
+            return reply
+              .code(200)
+              .send({ ...reconciled, duplicate: true, stepId: request.body.stepId });
+          }
+        }
         throw new RunError(
           409,
           `resume step for run ${String(runId)} has no completed receipt for the carried identity`,
@@ -1469,7 +1529,11 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
             "SELECT COUNT(*) AS n FROM command_approvals WHERE run_id = ? AND status = 'pending'",
           )
           .get(runId)?.n;
-        if (live?.releaseId !== request.body.releaseId && (pending ?? 0) === 0) {
+        // BOTH conditions are required: the live reservation for
+        // this release AND a pending approval for it. A pending
+        // prompt for another release, or a bare reservation with no
+        // prompt, does not authorize a duplicate replay.
+        if (live?.releaseId !== request.body.releaseId || (pending ?? 0) === 0) {
           throw new RunError(
             409,
             `worker resume for run ${String(runId)} has no matching live reservation`,

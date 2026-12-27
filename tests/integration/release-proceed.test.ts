@@ -514,6 +514,27 @@ describe('P03 worker-step reservation (attempt-3 finding 2)', () => {
     app.close();
   });
 
+  it('YOLO to Manual switch: demoted hold Proceeds against current revision and validates', () => {
+    const { app, runId } = seed('yolo');
+    applyDecision(
+      app,
+      { runId, kind: 'plan', decision: 'approve', expectedRunVersion: 3, targetPlanRevision: 1 },
+      { actor: 'owner' },
+    );
+    const next = getNextAction(app, runId);
+    if (next.kind !== 'release-approved-step') {
+      throw new Error('expected release action');
+    }
+    const releaseId = next.releaseId;
+    expect(getLatestRelease(app, runId)?.state).toBe('pending');
+    setLaunchMode(app, 1, { mode: 'manual', expectedRevision: 1 }, { actor: 'owner' });
+    expect(getLatestRelease(app, runId)?.state).toBe('held');
+    const released = proceedRelease(app, runId, releaseId, 3, { actor: 'owner' });
+    expect(released.run.state).toBe('executing');
+    expect(validateWorkerStepReservation(app, runId)).not.toBeNull();
+    app.close();
+  });
+
   it('duplicate approval returns true without a second release', () => {
     const { app, runId } = seed('manual');
     expect(recordApprovedRelease(app, runId, 1, 'd1', { actor: 'owner' })).toBe(true);

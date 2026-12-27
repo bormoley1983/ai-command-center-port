@@ -145,13 +145,51 @@ test('Manual approval holds until Proceed, which releases exactly once', async (
   await cardBeforeProceed.click();
   await expect(page.getByTestId('runs-panel')).toBeVisible({ timeout: 15_000 });
   await expect(page.getByTestId('proceed-approved-plan')).toBeVisible({ timeout: 15_000 });
-  // Proceed through the UI after reload: releases exactly once.
-  await page.getByTestId('proceed-approved-plan').click();
+  // Overlapping Starts: two concurrent Proceed API calls with the
+  // same release identity and expected version must settle to a
+  // single release (one 201, one duplicate 409/200).
+  const nextActionRes = await page.request.get(
+    `/api/v1/runs/${String(dispatch.data.runId)}/next-action`,
+    { headers: { [CSRF_HEADER_NAME]: await csrfHeader(page) } },
+  );
+  expect(nextActionRes.ok(), await nextActionRes.text()).toBeTruthy();
+  const nextActionBody = (await nextActionRes.json()) as {
+    nextAction: { releaseId: number; expectedRunVersion: number };
+  };
+  const nextAction = nextActionBody.nextAction;
+  expect(nextAction.releaseId).toBeGreaterThan(0);
+  const proceedCsrf = await csrfHeader(page);
+  const overlapping = await Promise.all(
+    [1, 2].map(() =>
+      page.request.post(`/api/v1/runs/${String(dispatch.data.runId)}/proceed`, {
+        headers: {
+          [CSRF_HEADER_NAME]: proceedCsrf,
+          'content-type': 'application/json',
+        },
+        data: {
+          releaseId: nextAction.releaseId,
+          expectedRunVersion: nextAction.expectedRunVersion,
+        },
+      }),
+    ),
+  );
+  const statuses = overlapping.map((r) => r.status());
+  expect(statuses).toContain(201);
+  expect(statuses.filter((s) => s !== 201)).toHaveLength(1);
+  expect([200, 409]).toContain(statuses.find((s) => s !== 201));
   await expect(page.getByTestId('run-detail-state')).toHaveText(/Executing/i, {
     timeout: 15_000,
   });
   // Double-Start: the Proceed control is gone after release, so a
-  // second click cannot create a second release.
+  // second click cannot create a second release. Reload confirms
+  // the released state persists and no duplicate release appears.
+  await page.reload();
+  const cardAfterProceed = page.getByRole('button', { name: /P03 browser run/ }).first();
+  await expect(cardAfterProceed).toBeVisible({ timeout: 15_000 });
+  await cardAfterProceed.click();
+  await expect(page.getByTestId('run-detail-state')).toHaveText(/Executing/i, {
+    timeout: 15_000,
+  });
   await expect(page.getByTestId('proceed-approved-plan')).toHaveCount(0);
   await expect(page.getByTestId('resume-worker-step')).toBeVisible({ timeout: 15_000 });
   expect(fake.requests().filter((r) => r.url === '/v1/chat/completions').length).toBe(1);

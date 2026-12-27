@@ -318,17 +318,26 @@ export function supersedePendingReleases(
     return;
   }
   const rows = app
-    .statement<{ id: number; run_id: number }>(
-      `SELECT er.id, er.run_id FROM execution_releases er JOIN runs r ON r.id = er.run_id
+    .statement<{ id: number; run_id: number; mode_revision: number }>(
+      `SELECT er.id, er.run_id, er.mode_revision FROM execution_releases er JOIN runs r ON r.id = er.run_id
       WHERE r.project_id = ? AND er.state = 'pending' AND er.mode = 'yolo'`,
     )
     .all(projectId);
+  // Reauthorize against CURRENT authority: a demoted hold must
+  // carry the project's current mode revision, or Proceed would
+  // reserve a stale revision that claim validation then rejects
+  // (and the reserved row would block other runs in the project).
+  const currentRevision = app
+    .statement<{ launch_mode_revision: number }>(
+      'SELECT launch_mode_revision FROM projects WHERE id = ?',
+    )
+    .get(projectId)?.launch_mode_revision;
   for (const row of rows) {
     app
       .statement(
-        "UPDATE execution_releases SET state = 'held', mode = 'manual' WHERE id = ? AND state = 'pending'",
+        "UPDATE execution_releases SET state = 'held', mode = 'manual', mode_revision = ? WHERE id = ? AND state = 'pending'",
       )
-      .run(row.id);
+      .run(currentRevision ?? row.mode_revision, row.id);
     appendEvent(
       app,
       {
@@ -494,6 +503,17 @@ function doRelease(
   if (Number(claimed.changes) !== 1) {
     throw new Error('release was already claimed by another operator');
   }
+  // Reauthorize a deliberate Proceed against CURRENT authority:
+  // a hold recorded before a mode switch carries a stale revision;
+  // reserve (and record) the current project revision instead of
+  // minting a reservation claim validation would reject.
+  const current = getLaunchMode(app, run.projectId);
+  const effectiveModeRevision = release.state === 'held' ? current.revision : release.modeRevision;
+  if (effectiveModeRevision !== release.modeRevision) {
+    app
+      .statement('UPDATE execution_releases SET mode_revision = ? WHERE id = ?')
+      .run(effectiveModeRevision, release.id);
+  }
   // Reserve the version-bound worker step atomically with the
   // release, BEFORE entering executing: worker endpoints validate
   // against this server-side reservation, never client keys alone.
@@ -509,7 +529,7 @@ function doRelease(
       release.planRevision,
       'reserved',
       (deps.now?.() ?? new Date()).toISOString(),
-      release.modeRevision,
+      effectiveModeRevision,
       app
         .statement<{ root_path: string }>('SELECT root_path FROM projects WHERE id = ?')
         .get(run.projectId)?.root_path ?? null,

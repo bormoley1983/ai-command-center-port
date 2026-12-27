@@ -246,3 +246,30 @@ approval to worker execution without a second lifecycle.
   worker-proposal 7, retention-releases 1, retention-deletion
   12 — 70 total. Full suite 3926 passed / 36 skipped;
   coverage 97.09% lines, all 219 modules ≥90%.
+
+## Attempt-8 (review b656c017ea87456cbf1ea8b738afbd06)
+
+- Finding 0: service evidence now reads inspected paths under
+  the project root and hashes file contents (`missing:<path>`
+  marker when absent), so changed/missing files alter the
+  replay-bound evidence hash.
+- Finding 1: the awaiting shortcut requires BOTH the live
+  reservation for the release and a pending command approval
+  (either alone → 409); a pending outer ledger row whose intent
+  hash matches is reconciled from the durable pending approval.
+- Finding 3: mode demotion reauthorizes pending YOLO holds at
+  the current launch-mode revision and held-release Proceed
+  reauthorizes against current authority (release row and
+  reservation updated together).
+- Finding 4: Chromium e2e fires two overlapping Proceed API
+  calls (same release/version) and asserts exactly one 201 and
+  one duplicate 200/409; the Proceed control is absent after.
+- Still open: effective assignment/model validation beyond
+  mode+root, MODE-01/03–10 browser journeys, two tabs,
+  disconnect, restart, keyboard-only, 320 px, WebKit
+  `project-select` (pre-existing on `origin/develop`).
+- Corrected test counts: release-proceed 27, release-proceed-
+  routes 22, runs-api-proceed 3, runs-panel-proceed 2,
+  worker-proposal 7, retention-releases 1, retention-deletion
+  12 — 74 total. Full suite 3930 passed / 36 skipped;
+  coverage 97.08% lines, all 219 modules ≥90%.
