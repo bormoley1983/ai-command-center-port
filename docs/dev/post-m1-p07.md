@@ -156,3 +156,21 @@ Tests: `tests/integration/board-projection.test.ts` (red case first: a waiting t
   question in a second tab, and returns to A with draft and focus
   restored. Full suite 3939 passed / 36 skipped; coverage all 217
   modules >= 90%; journeys 9 passed across Chromium, Firefox, WebKit.
+
+## Attempt-11 remediation (review 4e535fd6-bb73-4049-9ab4-802f93ce05e2)
+
+- Desk rebuild validates active project, generation, snapshot and cursor
+  after each await before committing; a delayed continuation from a
+  superseded generation or project is discarded.
+- The rebuild re-fetches exactly the previously displayed range,
+  tracked independently of `deskNext` (fully loaded desks with a null
+  cursor still rebuild), and re-baselines the comparison after a
+  restart so a stable newer revision does not loop.
+- Attention resets the recovery notice and announcement guard on every
+  outage entry (poll, Load more, Mark viewed), remounts the live region
+  via a monotonic counter so identical messages re-announce, and
+  clears the notice on healthy repeats. Full suite 3944 passed /
+  36 skipped; coverage all 217 modules >= 90%; Chromium and Firefox
+  journeys 3/3 each. WebKit's first journey fails identically on the
+  clean prior HEAD in this environment (project picker never appears);
+  the other two WebKit journeys pass when run individually.

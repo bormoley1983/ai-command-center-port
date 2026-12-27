@@ -119,7 +119,9 @@ describe('projection client api', () => {
       r1.unmount();
     });
     c1.remove();
-    fetchMock.mockResolvedValueOnce(ok({ asOfSeq: 5, counts: { pending: 0, unread: 0, cards: 0 }, items: [] }));
+    fetchMock.mockResolvedValueOnce(
+      ok({ asOfSeq: 5, counts: { pending: 0, unread: 0, cards: 0 }, items: [] }),
+    );
     const container = document.createElement('div');
     document.body.appendChild(container);
     const root: Root = createRoot(container);
@@ -829,30 +831,33 @@ it('announces the net pending change once on recovery from 5 to 3', async () => 
   expect(container.querySelector('[data-testid="attention-reconnected"]')?.textContent).toContain(
     'pending 3 (was 5)',
   );
-  // Repeated equal poll: no duplicate or stale announcement.
+  // Repeated healthy poll: the recovery notice is cleared (silence).
   await act(async () => {
     vi.advanceTimersByTime(3000);
   });
-  expect(container.querySelectorAll('[data-testid="attention-reconnected"]').length).toBe(1);
+  expect(container.querySelector('[data-testid="attention-reconnected"]')).toBeNull();
   await act(async () => {
     root.unmount();
   });
   container.remove();
 });
 
-it('announces recovery without a previous count when the first poll failed', async () => {
+it('announces each successive equal recovery, not only the first', async () => {
   vi.useFakeTimers();
+  const snap = {
+    asOfSeq: 5,
+    viewedRev: 0,
+    counts: { pending: 3, unread: 1, cards: 3 },
+    next: null,
+    items: [],
+  };
   fetchMock
+    .mockResolvedValueOnce(ok(snap))
     .mockRejectedValueOnce(new Error('network down'))
-    .mockResolvedValueOnce(
-      ok({
-        asOfSeq: 1,
-        viewedRev: 0,
-        counts: { pending: 2, unread: 0, cards: 1 },
-        next: null,
-        items: [],
-      }),
-    );
+    .mockResolvedValueOnce(ok(snap))
+    .mockRejectedValueOnce(new Error('network down'))
+    .mockResolvedValueOnce(ok(snap))
+    .mockResolvedValueOnce(ok(snap));
   const container = document.createElement('div');
   document.body.appendChild(container);
   const root: Root = createRoot(container);
@@ -862,9 +867,124 @@ it('announces recovery without a previous count when the first poll failed', asy
   await act(async () => {
     vi.advanceTimersByTime(3000);
   });
-  expect(
-    container.querySelector('[data-testid="attention-reconnected"]')?.textContent,
-  ).toBe('Reconnected — pending 2');
+  expect(container.textContent).toContain('Attention unavailable');
+  await act(async () => {
+    vi.advanceTimersByTime(3000);
+  });
+  expect(container.querySelector('[data-testid="attention-reconnected"]')?.textContent).toContain(
+    'pending 3',
+  );
+  // Second outage, same counts: a fresh announcement must appear.
+  await act(async () => {
+    vi.advanceTimersByTime(3000);
+  });
+  expect(container.textContent).toContain('Attention unavailable');
+  await act(async () => {
+    vi.advanceTimersByTime(3000);
+  });
+  expect(container.querySelectorAll('[data-testid="attention-reconnected"]').length).toBe(1);
+  expect(container.querySelector('[data-testid="attention-reconnected"]')?.textContent).toContain(
+    'pending 3 (was 3)',
+  );
+  // Healthy repeat: silence.
+  await act(async () => {
+    vi.advanceTimersByTime(3000);
+  });
+  expect(container.querySelector('[data-testid="attention-reconnected"]')).toBeNull();
+  await act(async () => {
+    root.unmount();
+  });
+  container.remove();
+});
+
+it('announces a changed count after a failed Mark viewed', async () => {
+  vi.useFakeTimers();
+  const item = {
+    requestId: 'r1',
+    revision: 1,
+    priority: 1,
+    reason: 'awaiting_answer',
+    projectId: 1,
+    cardId: 11,
+    runId: 7,
+    actionRef: 'question-3',
+    resultRef: 'result-1',
+    enqueuedAt: '2026-06-01T12:00:00.000Z',
+    enqueueSeq: 1,
+    summary: 'Need answer?',
+    allowedActions: ['open'],
+    blockedReason: null,
+  };
+  const snap = (pending: number, items: unknown[]): Record<string, unknown> => ({
+    asOfSeq: 5,
+    viewedRev: 0,
+    counts: { pending, unread: pending, cards: 1 },
+    next: null,
+    items,
+  });
+  fetchMock
+    .mockResolvedValueOnce(ok(snap(3, [item]))) // initial
+    .mockRejectedValueOnce(new Error('network down')) // poll fails
+    .mockResolvedValueOnce(ok(snap(3, [item]))) // recovery, equal
+    .mockRejectedValueOnce(new Error('viewed failed')) // Mark viewed POST fails
+    .mockResolvedValueOnce(ok(snap(2, [item]))); // next poll: pending changed
+  const container = document.createElement('div');
+  document.body.appendChild(container);
+  const root: Root = createRoot(container);
+  await act(async () => {
+    root.render(createElement(AttentionPanel, { onNavigate: vi.fn() }));
+  });
+  await act(async () => {
+    vi.advanceTimersByTime(3000);
+  });
+  await act(async () => {
+    vi.advanceTimersByTime(3000);
+  });
+  expect(container.querySelector('[data-testid="attention-reconnected"]')?.textContent).toContain(
+    'pending 3',
+  );
+  const viewedBtn = [...container.querySelectorAll('button')].find(
+    (b) => b.textContent === 'Mark viewed',
+  )!;
+  await act(async () => {
+    viewedBtn.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+  });
+  expect(container.textContent).toContain('Attention unavailable');
+  await act(async () => {
+    vi.advanceTimersByTime(3000);
+  });
+  expect(container.querySelector('[data-testid="attention-reconnected"]')?.textContent).toContain(
+    'pending 2 (was 3)',
+  );
+  await act(async () => {
+    root.unmount();
+  });
+  container.remove();
+});
+
+it('announces recovery without a previous count when the first poll failed', async () => {
+  vi.useFakeTimers();
+  fetchMock.mockRejectedValueOnce(new Error('network down')).mockResolvedValueOnce(
+    ok({
+      asOfSeq: 1,
+      viewedRev: 0,
+      counts: { pending: 2, unread: 0, cards: 1 },
+      next: null,
+      items: [],
+    }),
+  );
+  const container = document.createElement('div');
+  document.body.appendChild(container);
+  const root: Root = createRoot(container);
+  await act(async () => {
+    root.render(createElement(AttentionPanel, { onNavigate: vi.fn() }));
+  });
+  await act(async () => {
+    vi.advanceTimersByTime(3000);
+  });
+  expect(container.querySelector('[data-testid="attention-reconnected"]')?.textContent).toBe(
+    'Reconnected — pending 2',
+  );
   await act(async () => {
     root.unmount();
   });

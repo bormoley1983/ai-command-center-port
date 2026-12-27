@@ -229,6 +229,10 @@ export function Board(): JSX.Element {
   const deskViewedRevRef = useRef(-1);
   const deskProjectRef = useRef<number | null>(null);
   const pendingDeskRef = useRef<DeskResult | null>(null);
+  // Number of pages currently displayed (first page + continuations).
+  // Tracked independently of deskNext so a fully loaded desk (next null)
+  // still rebuilds its range on confirmation.
+  const deskLoadedPagesRef = useRef(0);
   useEffect(() => {
     const gen = ++deskGenRef.current;
     if (selectedProjectId === null) {
@@ -245,6 +249,7 @@ export function Board(): JSX.Element {
       deskSeqRef.current = -1;
       deskViewedRevRef.current = -1;
       pendingDeskRef.current = null;
+      deskLoadedPagesRef.current = 0;
       setDeskItems([]);
       setDeskNext(null);
       deskTokenRef.current = null;
@@ -279,7 +284,7 @@ export function Board(): JSX.Element {
           // blocked until the pending revision is confirmed.
           return;
         }
-        if (deskItems.length > 0 && deskNext !== null) {
+        if (deskItems.length > 0 && (deskNext !== null || deskLoadedPagesRef.current > 1)) {
           if (
             pending !== null &&
             r.asOfSeq === pending.asOfSeq &&
@@ -288,54 +293,86 @@ export function Board(): JSX.Element {
             // Second sighting of this revision (explicit refresh, poll,
             // or the scheduled confirmation): rebuild the visible range
             // from page one and advance rows and token together.
+            // Capture the displayed range before resetting the count:
+            // the rebuild below re-fetches exactly this many pages.
+            const targetPages = deskLoadedPagesRef.current;
             pendingDeskRef.current = null;
             deskSeqRef.current = r.asOfSeq;
             deskViewedRevRef.current = r.viewedRev;
             setDeskItems(r.items);
             setDeskNext(r.next);
             deskTokenRef.current = r.next;
+            deskLoadedPagesRef.current = 1;
             setDeskStale(false);
-            // Rebuild the previously loaded range page by page until
-            // the chain exhausts. Every page must match the confirmed
-            // (project, asOfSeq, viewedRev) tuple; a mismatch means an
+            // Rebuild exactly the previously displayed range: one
+            // continuation per page already loaded. Every page must
+            // match the current baseline (project, asOfSeq, viewedRev)
+            // and the active generation/cursor; a mismatch means an
             // event landed mid-rebuild, so restart coherently from a
-            // fresh first page and preserve the new range.
-            if (r.next !== null) {
+            // fresh first page and re-baseline the comparison.
+            if (r.next !== null && targetPages > 1) {
               void (async (): Promise<void> => {
+                let base = { asOfSeq: r.asOfSeq, viewedRev: r.viewedRev };
                 let token: string | null = r.next;
+                let fetched = 0;
                 let restarts = 0;
-                while (token !== null && restarts < 3) {
+                while (token !== null && fetched < targetPages - 1 && restarts < 3) {
+                  let cont;
                   try {
-                    const cont = await fetchDesk(selectedProjectId, { pageToken: token });
-                    if (
-                      cont.projectId !== selectedProjectId ||
-                      cont.asOfSeq !== r.asOfSeq ||
-                      cont.viewedRev !== r.viewedRev
-                    ) {
-                      restarts += 1;
-                      const fresh = await fetchDesk(selectedProjectId);
-                      if (fresh.projectId !== selectedProjectId || deskGenRef.current !== gen) {
-                        return;
-                      }
-                      deskSeqRef.current = fresh.asOfSeq;
-                      deskViewedRevRef.current = fresh.viewedRev;
-                      setDeskItems(fresh.items);
-                      setDeskNext(fresh.next);
-                      deskTokenRef.current = fresh.next;
-                      token = fresh.next;
-                      continue;
-                    }
-                    setDeskItems((prev) => {
-                      const seen = new Set(prev.map((i) => i.cardId));
-                      return [...prev, ...cont.items.filter((i) => !seen.has(i.cardId))];
-                    });
-                    setDeskNext(cont.next);
-                    deskTokenRef.current = cont.next;
-                    token = cont.next;
+                    cont = await fetchDesk(selectedProjectId, { pageToken: token });
                   } catch {
+                    setDeskStale(true); // keep committed pages; mark unconfirmed tail
                     return;
                   }
+                  if (
+                    deskGenRef.current !== gen ||
+                    deskProjectRef.current !== selectedProjectId ||
+                    deskTokenRef.current !== token ||
+                    deskSeqRef.current !== base.asOfSeq ||
+                    deskViewedRevRef.current !== base.viewedRev
+                  ) {
+                    return; // superseded by a newer generation/project/install
+                  }
+                  if (
+                    cont.projectId !== selectedProjectId ||
+                    cont.asOfSeq !== base.asOfSeq ||
+                    cont.viewedRev !== base.viewedRev
+                  ) {
+                    restarts += 1;
+                    let fresh;
+                    try {
+                      fresh = await fetchDesk(selectedProjectId);
+                    } catch {
+                      setDeskStale(true);
+                      return;
+                    }
+                    if (
+                      deskGenRef.current !== gen ||
+                      deskProjectRef.current !== selectedProjectId ||
+                      fresh.projectId !== selectedProjectId
+                    ) {
+                      return;
+                    }
+                    base = { asOfSeq: fresh.asOfSeq, viewedRev: fresh.viewedRev };
+                    deskSeqRef.current = fresh.asOfSeq;
+                    deskViewedRevRef.current = fresh.viewedRev;
+                    setDeskItems(fresh.items);
+                    setDeskNext(fresh.next);
+                    deskTokenRef.current = fresh.next;
+                    token = fresh.next;
+                    fetched = 0;
+                    continue;
+                  }
+                  setDeskItems((prev) => {
+                    const seen = new Set(prev.map((i) => i.cardId));
+                    return [...prev, ...cont.items.filter((i) => !seen.has(i.cardId))];
+                  });
+                  setDeskNext(cont.next);
+                  deskTokenRef.current = cont.next;
+                  token = cont.next;
+                  fetched += 1;
                 }
+                deskLoadedPagesRef.current = fetched + 1;
               })();
             }
             return;
@@ -357,6 +394,7 @@ export function Board(): JSX.Element {
         setDeskItems(r.items);
         setDeskNext(r.next);
         deskTokenRef.current = r.next;
+        deskLoadedPagesRef.current = 1;
         setDeskStale(false);
       })
       .catch((): void => {
@@ -401,6 +439,7 @@ export function Board(): JSX.Element {
         setDeskItems(r.items);
         setDeskNext(r.next);
         deskTokenRef.current = r.next;
+        deskLoadedPagesRef.current = 1;
         return;
       }
       setDeskItems((prev) => {
@@ -409,6 +448,7 @@ export function Board(): JSX.Element {
       });
       setDeskNext(r.next);
       deskTokenRef.current = r.next;
+      deskLoadedPagesRef.current += 1;
     } catch {
       if (gen === deskGenRef.current && deskTokenRef.current === token) {
         setDeskStale(true);

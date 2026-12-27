@@ -30,6 +30,9 @@ export function AttentionPanel({
   const [error, setError] = useState<string | null>(null);
   const [lastChecked, setLastChecked] = useState<string | null>(null);
   const [reconnectNotice, setReconnectNotice] = useState<string | null>(null);
+  // Monotonic announcement counter: remounts the live region so an
+  // identical recovery message still registers as a new announcement.
+  const [noticeSeq, setNoticeSeq] = useState(0);
   const errorRef = useRef<string | null>(null);
   // Last confirmed pending count before an outage; retained across
   // failures so recovery can announce the net change once.
@@ -83,6 +86,7 @@ export function AttentionPanel({
           setError(null);
           if (wasError && !reconnectAnnouncedRef.current) {
             reconnectAnnouncedRef.current = true;
+            setNoticeSeq((n) => n + 1);
             setReconnectNotice(
               wasPending === null
                 ? `Reconnected — pending ${String(result.counts.pending)}`
@@ -98,12 +102,16 @@ export function AttentionPanel({
           // confirmed count (unchanged counts announce the same total).
           if (errorRef.current !== null && !reconnectAnnouncedRef.current) {
             reconnectAnnouncedRef.current = true;
+            setNoticeSeq((n) => n + 1);
             const was = prevPendingRef.current;
             setReconnectNotice(
               was === null
                 ? `Reconnected — pending ${String(result.counts.pending)}`
                 : `Reconnected — pending ${String(result.counts.pending)} (was ${String(was)})`,
             );
+          } else {
+            // Healthy equal poll: clear any stale recovery notice.
+            setReconnectNotice(null);
           }
           setLastChecked(new Date().toISOString());
           errorRef.current = null;
@@ -115,6 +123,7 @@ export function AttentionPanel({
           errorRef.current =
             'Attention unavailable — showing last confirmed data; decisions suspended';
           reconnectAnnouncedRef.current = false;
+          setReconnectNotice(null);
           setError(errorRef.current);
         }
       }
@@ -174,6 +183,7 @@ export function AttentionPanel({
         errorRef.current =
           'Attention unavailable — showing last confirmed data; decisions suspended';
         reconnectAnnouncedRef.current = false;
+        setReconnectNotice(null);
         setError(errorRef.current);
       }
     }
@@ -191,7 +201,7 @@ export function AttentionPanel({
       {lastChecked && <p>Last checked {lastChecked}</p>}
       {error && <p role="alert">{error}</p>}
       {reconnectNotice && (
-        <p role="status" data-testid="attention-reconnected">
+        <p key={noticeSeq} role="status" data-testid="attention-reconnected">
           {reconnectNotice}
         </p>
       )}
@@ -251,6 +261,8 @@ export function AttentionPanel({
                       if (receiptVersion === snapshotVersionRef.current) {
                         errorRef.current =
                           'Attention unavailable — showing last confirmed data; decisions suspended';
+                        reconnectAnnouncedRef.current = false;
+                        setReconnectNotice(null);
                         setError(errorRef.current);
                       }
                     }
