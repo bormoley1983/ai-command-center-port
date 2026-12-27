@@ -182,6 +182,39 @@ const MAX_INSPECTED_BYTES = 1024 * 1024;
  *  real root), regular-file only, and size-bounded; checkFiles
  *  outside the read scope are never read. Per-step digests hash
  *  the frozen step definition. */
+function hasSymlinkParent(target: string): boolean {
+  const parts = target.split(sep);
+  let cur = parts[0] === '' ? sep : parts[0]!;
+  for (let i = 1; i < parts.length - 1; i++) {
+    cur = join(cur, parts[i]!);
+    const st = lstatSync(cur, { throwIfNoEntry: false });
+    if (st?.isSymbolicLink() ?? true) {
+      return true;
+    }
+  }
+  return false;
+}
+function receiptOnlyReplay(
+  db: AppDatabase,
+  runId: number,
+  releaseId: number,
+  generation: number,
+  approvalCount: number,
+): Record<string, unknown> | null {
+  for (const suffix of ['', '-proposal-']) {
+    const key =
+      suffix === ''
+        ? `worker-resume-${runId}-${releaseId}-${generation}-${approvalCount}`
+        : `worker-resume-proposal-${runId}-${releaseId}-${generation}-${approvalCount}`;
+    const row = db
+      .statement<{ result: string }>('SELECT result FROM idempotency_keys WHERE key = ?')
+      .get(key);
+    if (row !== undefined && row.result !== '__idempotency_pending__') {
+      return JSON.parse(row.result) as Record<string, unknown>;
+    }
+  }
+  return null;
+}
 function serviceEvidenceFor(
   db: AppDatabase,
   runId: number,
@@ -205,12 +238,9 @@ function serviceEvidenceFor(
     readScope.some((prefix) => rel === prefix || rel.startsWith(`${prefix}/`));
   const inspectedPaths = [...new Set([...readScope, ...checkFiles])];
   const run = getRun(db, runId);
-  const rootPath =
-    run === undefined
-      ? undefined
-      : db
-          .statement<{ root_path: string }>('SELECT root_path FROM projects WHERE id = ?')
-          .get(run.projectId)?.root_path;
+  const rootPath = db
+    .statement<{ root_path: string }>('SELECT root_path FROM projects WHERE id = ?')
+    .get(run?.projectId ?? -1)?.root_path;
   const stepDigests = steps.map((step) =>
     createHash('sha256').update(JSON.stringify(step)).digest('hex'),
   );
@@ -269,15 +299,18 @@ function serviceEvidenceFor(
     let fd: number | undefined;
     try {
       fd = openSync(real, 'r');
+      if (hasSymlinkParent(join(rootPath, normalized))) {
+        closeSync(fd);
+        fd = undefined;
+        return `unstable:${rel}`;
+      }
       const before = fstatSync(fd);
       // Bind opened object to pre-resolution snapshot BEFORE reading:
       // a parent swapped after lstat but before open yields a different
       // dev/ino/size, so the external file is never read.
-      if (
-        before.dev !== preOpen.dev ||
-        before.ino !== preOpen.ino ||
-        before.size !== preOpen.size
-      ) {
+      const idKey = (st: { dev: number; ino: number; size: number }): string =>
+        `${String(st.dev)}:${String(st.ino)}:${String(st.size)}`;
+      if (idKey(before) !== idKey(preOpen)) {
         return `unstable:${rel}`;
       }
       if (before.size > MAX_INSPECTED_BYTES) {
@@ -300,13 +333,9 @@ function serviceEvidenceFor(
         const nowResolved = statSync(real);
         const nowLstat = lstatSync(join(rootPath, normalized));
         if (
-          after.dev !== before.dev ||
-          after.ino !== before.ino ||
-          after.size !== before.size ||
-          nowResolved.dev !== before.dev ||
-          nowResolved.ino !== before.ino ||
-          nowLstat.dev !== preOpen.dev ||
-          nowLstat.ino !== preOpen.ino
+          idKey(after) !== idKey(before) ||
+          idKey(nowResolved) !== idKey(before) ||
+          idKey(nowLstat) !== idKey(preOpen)
         ) {
           return `unstable:${rel}`;
         }
@@ -396,11 +425,8 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
    */
   function actorFor(request: FastifyRequest): string {
     const token = request.cookies[SESSION_COOKIE_NAME];
-    if (token === undefined) {
-      throw authenticationRequiredError();
-    }
-    const verification = verifySession(db, token, sessionDeps);
-    if (!verification.valid) {
+    const verification = token === undefined ? null : verifySession(db, token, sessionDeps);
+    if (!verification?.valid) {
       throw authenticationRequiredError();
     }
     const cred = loadCredentialByAccountId(db, verification.session.accountId);
@@ -1583,8 +1609,6 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
             `resume step for run ${String(runId)} was held: authority changed after acquisition; reauthorize through Proceed`,
           );
         }
-        // Historical completed receipt replays without workspace I/O
-        // when the reservation is no longer live.
         {
           const hResv = getWorkerStepReservation(db, request.body.releaseId);
           const hProj = db
@@ -1593,18 +1617,26 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
             )
             .get(runId);
           if (
-            hResv?.state !== 'reserved' &&
             hResv !== null &&
             (hProj?.launch_mode_revision !== hResv.modeRevision ||
-              hProj?.root_path !== hResv.workspaceRoot) &&
-            historical !== undefined &&
-            historical.result !== '__idempotency_pending__'
+              hProj?.root_path !== hResv.workspaceRoot)
           ) {
-            return reply.code(200).send({
-              ...JSON.parse(historical.result),
-              duplicate: true,
-              stepId: request.body.stepId,
-            });
+            const replay = receiptOnlyReplay(
+              db,
+              runId,
+              request.body.releaseId,
+              generation,
+              bodyApprovalCount,
+            );
+            if (replay !== null) {
+              return reply
+                .code(200)
+                .send({ ...replay, duplicate: true, stepId: request.body.stepId });
+            }
+            throw new RunError(
+              409,
+              `resume step for run ${String(runId)} has no durable receipt for the carried identity after authority change`,
+            );
           }
         }
         const stableHistorical = serviceEvidenceFor(db, runId);
@@ -1755,36 +1787,34 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
           `resume step for run ${String(runId)} was held: authority changed after acquisition; reauthorize through Proceed`,
         );
       }
-      // Receipt replay separated from live inspection: a settled
-      // reservation with a completed receipt replays WITHOUT any
-      // workspace I/O (the root may have moved since). Live steps
-      // require a still-reserved reservation with matching authority
-      // before any filesystem inspection.
       {
         const resv = getWorkerStepReservation(db, request.body.releaseId);
-        const receipt = db
-          .statement<{ result: string }>('SELECT result FROM idempotency_keys WHERE key = ?')
-          .get(
-            `worker-resume-${String(runId)}-${String(request.body.releaseId)}-${String(generation)}-${String(approvalCount)}`,
-          );
         const proj = db
           .statement<{ launch_mode_revision: number; root_path: string }>(
             'SELECT p.launch_mode_revision AS launch_mode_revision, p.root_path AS root_path FROM runs r JOIN projects p ON p.id = r.project_id WHERE r.id = ?',
           )
           .get(runId);
-        const authorityMismatch =
+        if (
           resv !== null &&
           (proj?.launch_mode_revision !== resv.modeRevision ||
-            proj?.root_path !== resv.workspaceRoot);
-        if (
-          resv?.state !== 'reserved' &&
-          authorityMismatch &&
-          receipt !== undefined &&
-          receipt.result !== '__idempotency_pending__'
+            proj?.root_path !== resv.workspaceRoot)
         ) {
-          return reply
-            .code(200)
-            .send({ ...JSON.parse(receipt.result), duplicate: true, stepId: request.body.stepId });
+          const replay = receiptOnlyReplay(
+            db,
+            runId,
+            request.body.releaseId,
+            generation,
+            approvalCount,
+          );
+          if (replay !== null) {
+            return reply
+              .code(200)
+              .send({ ...replay, duplicate: true, stepId: request.body.stepId });
+          }
+          throw new RunError(
+            409,
+            `resume step for run ${String(runId)} has no durable receipt for the carried identity after authority change`,
+          );
         }
       }
       const stableEvidence = serviceEvidenceFor(db, runId);
