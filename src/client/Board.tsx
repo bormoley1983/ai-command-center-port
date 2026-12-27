@@ -224,6 +224,7 @@ export function Board(): JSX.Element {
   const [runsTick, setRunsTick] = useState(0);
   const [deskRefreshKey, setDeskRefreshKey] = useState(0);
   const deskGenRef = useRef(0);
+  const deskConfirmTimerRef = useRef<number | null>(null);
   const deskTokenRef = useRef<string | null>(null);
   const deskSeqRef = useRef(-1);
   const deskViewedRevRef = useRef(-1);
@@ -355,6 +356,7 @@ export function Board(): JSX.Element {
   };
 
   useEffect(() => {
+    let cancelled = false;
     const gen = ++deskGenRef.current;
     if (selectedProjectId === null) {
       deskProjectRef.current = null;
@@ -383,7 +385,7 @@ export function Board(): JSX.Element {
     }
     void fetchDesk(selectedProjectId)
       .then((r: DeskResult): void => {
-        if (gen !== deskGenRef.current || r.projectId !== selectedProjectId) {
+        if (cancelled || gen !== deskGenRef.current || r.projectId !== selectedProjectId) {
           return; // stale response for a previous generation/project
         }
         const pending = pendingDeskRef.current;
@@ -470,8 +472,14 @@ export function Board(): JSX.Element {
           // stream still converges without another manual refresh.
           pendingDeskRef.current = r;
           setDeskStale(true);
-          window.setTimeout((): void => {
-            setDeskRefreshKey((k) => k + 1);
+          if (deskConfirmTimerRef.current !== null) {
+            window.clearTimeout(deskConfirmTimerRef.current);
+          }
+          deskConfirmTimerRef.current = window.setTimeout((): void => {
+            deskConfirmTimerRef.current = null;
+            if (!cancelled) {
+              setDeskRefreshKey((k) => k + 1);
+            }
           }, 800);
           return;
         }
@@ -488,11 +496,17 @@ export function Board(): JSX.Element {
         setDeskStale(false);
       })
       .catch((): void => {
-        if (gen === deskGenRef.current) {
+        if (!cancelled && gen === deskGenRef.current) {
           setDeskStale(true); // keep last confirmed desk, marked stale
         }
       });
-    return (): void => undefined;
+    return (): void => {
+      cancelled = true;
+      if (deskConfirmTimerRef.current !== null) {
+        window.clearTimeout(deskConfirmTimerRef.current);
+        deskConfirmTimerRef.current = null;
+      }
+    };
   }, [selectedProjectId, runsTick, pollingStatus, deskRefreshKey]);
 
   const loadMoreDesk = async (): Promise<void> => {
