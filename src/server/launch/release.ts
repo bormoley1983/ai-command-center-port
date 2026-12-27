@@ -626,6 +626,28 @@ function doRelease(
     },
     { now: deps.now },
   );
+  if (reauthorizing) {
+    // Already executing (prompt resolved): no executing->executing
+    // edge exists. Bump version only, preserving state.
+    const bump = app
+      .statement(
+        'UPDATE runs SET state_version = state_version + 1, updated_at = ? WHERE id = ? AND state = ? AND state_version = ?',
+      )
+      .run(
+        (deps.now?.() ?? new Date()).toISOString(),
+        release.runId,
+        'executing',
+        expectedRunVersion,
+      );
+    if (Number(bump.changes) !== 1) {
+      throw new Error(`stale run version: expected ${expectedRunVersion} (${run.state})`);
+    }
+    const updated = getRun(app, release.runId);
+    if (!updated) {
+      throw new Error(`run ${release.runId} not found`);
+    }
+    return { run: updated, duplicate: false };
+  }
   const updated = transitionRun(
     app,
     release.runId,

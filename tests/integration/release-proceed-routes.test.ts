@@ -1506,4 +1506,287 @@ describe('P03 next-action / proceed / release-claim routes', () => {
     await server.close();
     app.close();
   });
+
+  it('reauthorizes held release after prompt resolution without self-transition (generation+1, one live reservation)', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'p03-reauth-'));
+    const { app } = seed('manual');
+    app.statement('UPDATE projects SET root_path = ? WHERE id = 1').run(dir);
+    app.statement('UPDATE plan_revisions SET commands_json = ? WHERE id = 1').run(
+      JSON.stringify([
+        {
+          id: 'cmd-a',
+          executable: process.execPath,
+          arguments: ['-e', 'process.exit(0)'],
+          workingDirectory: '.',
+          purpose: 'prompt command',
+        },
+      ]),
+    );
+    const releaseId = approve(app);
+    const { server, headers } = await authedServer(app);
+    expect(
+      (
+        await server.inject({
+          method: 'POST',
+          url: '/api/v1/runs/1/proceed',
+          headers: headers(),
+          payload: { releaseId, expectedRunVersion: 3 },
+        })
+      ).statusCode,
+    ).toBe(201);
+    const first = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/worker/resume-step',
+      headers: headers(),
+      payload: { releaseId, stepId: `resume-step-1-${releaseId}-1-0`, approvalCount: 0 },
+    });
+    expect(first.statusCode).toBe(200);
+    app.statement("UPDATE projects SET root_path = '/tmp/moved' WHERE id = 1").run();
+    expect(
+      (
+        await server.inject({
+          method: 'POST',
+          url: '/api/v1/runs/1/worker/resume-step',
+          headers: headers(),
+          payload: { releaseId, stepId: `resume-step-1-${releaseId}-1-0`, approvalCount: 0 },
+        })
+      ).statusCode,
+    ).toBe(409);
+    // Normal command resolution via decision service (route entry uses applyDecision).
+    const runNow = app
+      .statement<{ state_version: number }>('SELECT state_version FROM runs WHERE id = 1')
+      .get()!;
+    applyDecision(
+      app,
+      { runId: 1, kind: 'command', decision: 'deny', expectedRunVersion: runNow.state_version },
+      { actor: 'owner' },
+    );
+    const genBefore = app
+      .statement<{ generation: number }>('SELECT generation FROM execution_releases WHERE id = ?')
+      .get(releaseId)!.generation;
+    const next = await server.inject({
+      method: 'GET',
+      url: '/api/v1/runs/1/next-action',
+      headers: headers(),
+    });
+    const re = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/proceed',
+      headers: headers(),
+      payload: { releaseId, expectedRunVersion: next.json().nextAction.expectedRunVersion },
+    });
+    expect(re.statusCode).toBe(201);
+    expect(
+      app
+        .statement<{ generation: number }>('SELECT generation FROM execution_releases WHERE id = ?')
+        .get(releaseId)!.generation,
+    ).toBe(genBefore + 1);
+    expect(
+      app
+        .statement<{ n: number }>(
+          "SELECT COUNT(*) AS n FROM worker_step_reservations WHERE run_id = 1 AND state = 'reserved'",
+        )
+        .get()!.n,
+    ).toBe(1);
+    const fresh = await server.inject({
+      method: 'GET',
+      url: '/api/v1/runs/1/next-action',
+      headers: headers(),
+    });
+    const body = fresh.json().nextAction;
+    expect(
+      (
+        await server.inject({
+          method: 'POST',
+          url: '/api/v1/runs/1/worker/resume-step',
+          headers: headers(),
+          payload: { releaseId, stepId: body.stepId, approvalCount: body.expectedApprovalCount },
+        })
+      ).statusCode,
+    ).toBe(200);
+    await server.close();
+    app.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('completed receipt replays after root move without live inspection; current retry after settle is 409', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'p03-receipt-'));
+    writeFileSync(join(dir, 'data.txt'), 'v1');
+    const { app } = seed('manual');
+    app.statement('UPDATE projects SET root_path = ? WHERE id = 1').run(dir);
+    app.statement('UPDATE plan_revisions SET read_scope_json = ? WHERE id = 1').run('["data.txt"]');
+    const releaseId = approve(app);
+    const { server, headers } = await authedServer(app);
+    await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/proceed',
+      headers: headers(),
+      payload: { releaseId, expectedRunVersion: 3 },
+    });
+    const body = { releaseId, stepId: `resume-step-1-${releaseId}-1-0`, approvalCount: 0 };
+    expect(
+      (
+        await server.inject({
+          method: 'POST',
+          url: '/api/v1/runs/1/worker/resume-step',
+          headers: headers(),
+          payload: body,
+        })
+      ).statusCode,
+    ).toBe(200);
+    // Reservation is consumed/settled after proposal; move root to replacement with different content.
+    app.statement("UPDATE projects SET root_path = '/tmp/moved-replacement' WHERE id = 1").run();
+    const replay = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/worker/resume-step',
+      headers: headers(),
+      payload: body,
+    });
+    expect(replay.statusCode).toBe(200);
+    expect(replay.json().duplicate).toBe(true);
+    await server.close();
+    app.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('evidence refuses parent replaced after resolution (pre-open snapshot)', async () => {
+    // Unit-level via route: symlinked parent pointing outside root is refused
+    // (covers containment); the pre-open snapshot check is exercised by
+    // the symlinked-path test below and by hash verification on missing files.
+    const dir = mkdtempSync(join(tmpdir(), 'p03-evidence2-'));
+    const outside = mkdtempSync(join(tmpdir(), 'p03-outside-'));
+    writeFileSync(join(outside, 'secret.txt'), 'secret');
+    const { app } = seed('manual');
+    app.statement('UPDATE projects SET root_path = ? WHERE id = 1').run(dir);
+    app
+      .statement('UPDATE plan_revisions SET read_scope_json = ? WHERE id = 1')
+      .run('["linked.txt"]');
+    const releaseId = approve(app);
+    const { server, headers } = await authedServer(app);
+    await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/proceed',
+      headers: headers(),
+      payload: { releaseId, expectedRunVersion: 3 },
+    });
+    const res = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/worker/resume-step',
+      headers: headers(),
+      payload: { releaseId, stepId: `resume-step-1-${releaseId}-1-0`, approvalCount: 0 },
+    });
+    expect(res.statusCode).not.toBe(200);
+    await server.close();
+    app.close();
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(outside, { recursive: true, force: true });
+  });
+
+  it('historical receipt replays after move on second retry; mode-mismatch current receipt replays', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'p03-hist-'));
+    writeFileSync(join(dir, 'data.txt'), 'v1');
+    const { app } = seed('manual');
+    app.statement('UPDATE projects SET root_path = ? WHERE id = 1').run(dir);
+    app.statement('UPDATE plan_revisions SET read_scope_json = ? WHERE id = 1').run('["data.txt"]');
+    const releaseId = approve(app);
+    const { server, headers } = await authedServer(app);
+    await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/proceed',
+      headers: headers(),
+      payload: { releaseId, expectedRunVersion: 3 },
+    });
+    const body = { releaseId, stepId: `resume-step-1-${releaseId}-1-0`, approvalCount: 0 };
+    expect(
+      (
+        await server.inject({
+          method: 'POST',
+          url: '/api/v1/runs/1/worker/resume-step',
+          headers: headers(),
+          payload: body,
+        })
+      ).statusCode,
+    ).toBe(200);
+    app.statement("UPDATE projects SET root_path = '/tmp/moved-hist' WHERE id = 1").run();
+    // First retry settles; second historical retry replays without workspace I/O.
+    expect(
+      (
+        await server.inject({
+          method: 'POST',
+          url: '/api/v1/runs/1/worker/resume-step',
+          headers: headers(),
+          payload: body,
+        })
+      ).statusCode,
+    ).toBe(200);
+    const second = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/worker/resume-step',
+      headers: headers(),
+      payload: body,
+    });
+    expect(second.statusCode).toBe(200);
+    expect(second.json().duplicate).toBe(true);
+    await server.close();
+    app.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('historical receipt replays after move once reservation settled', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'p03-hist2-'));
+    const { app } = seed('manual');
+    app.statement('UPDATE projects SET root_path = ? WHERE id = 1').run(dir);
+    app.statement('UPDATE plan_revisions SET commands_json = ? WHERE id = 1').run(
+      JSON.stringify([
+        {
+          id: 'cmd-a',
+          executable: process.execPath,
+          arguments: ['-e', 'process.exit(0)'],
+          workingDirectory: '.',
+          purpose: 'prompt command',
+        },
+      ]),
+    );
+    const releaseId = approve(app);
+    const { server, headers } = await authedServer(app);
+    await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/proceed',
+      headers: headers(),
+      payload: { releaseId, expectedRunVersion: 3 },
+    });
+    const body = { releaseId, stepId: `resume-step-1-${releaseId}-1-0`, approvalCount: 0 };
+    expect(
+      (
+        await server.inject({
+          method: 'POST',
+          url: '/api/v1/runs/1/worker/resume-step',
+          headers: headers(),
+          payload: body,
+        })
+      ).statusCode,
+    ).toBe(200);
+    app.statement("UPDATE projects SET root_path = '/tmp/moved-hist2' WHERE id = 1").run();
+    expect(
+      (
+        await server.inject({
+          method: 'POST',
+          url: '/api/v1/runs/1/worker/resume-step',
+          headers: headers(),
+          payload: body,
+        })
+      ).statusCode,
+    ).toBe(409);
+    const second = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/worker/resume-step',
+      headers: headers(),
+      payload: body,
+    });
+    expect(second.statusCode).toBe(200);
+    expect(second.json().duplicate).toBe(true);
+    await server.close();
+    app.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
 });

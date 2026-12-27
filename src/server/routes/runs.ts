@@ -113,6 +113,7 @@ import {
   proceedRelease,
   isWorkerStepBound,
   settleStaleReservation,
+  getWorkerStepReservation,
   validateWorkerStepReservation,
   workerResumeStepId,
 } from '../launch/release.js';
@@ -241,6 +242,15 @@ function serviceEvidenceFor(
     if (!inScope(normalized)) {
       return `out-of-scope:${rel}`;
     }
+    let preOpen: ReturnType<typeof lstatSync>;
+    try {
+      preOpen = lstatSync(join(rootPath, normalized));
+      if (!preOpen.isFile()) {
+        return preOpen.isDirectory() ? `directory:${rel}` : `non-file:${rel}`;
+      }
+    } catch {
+      return `missing:${rel}`;
+    }
     let real: string;
     try {
       real = realpathSync(join(rootPath, normalized));
@@ -258,12 +268,18 @@ function serviceEvidenceFor(
     // both before and after the read.
     let fd: number | undefined;
     try {
-      const st = lstatSync(join(rootPath, normalized));
-      if (!st.isFile()) {
-        return st.isDirectory() ? `directory:${rel}` : `non-file:${rel}`;
-      }
       fd = openSync(real, 'r');
       const before = fstatSync(fd);
+      // Bind opened object to pre-resolution snapshot BEFORE reading:
+      // a parent swapped after lstat but before open yields a different
+      // dev/ino/size, so the external file is never read.
+      if (
+        before.dev !== preOpen.dev ||
+        before.ino !== preOpen.ino ||
+        before.size !== preOpen.size
+      ) {
+        return `unstable:${rel}`;
+      }
       if (before.size > MAX_INSPECTED_BYTES) {
         return `oversize:${rel}`;
       }
@@ -276,21 +292,21 @@ function serviceEvidenceFor(
         }
         offset += n;
       }
-      // Post-read containment recheck binding to the OPENED
-      // object: the fd must be unchanged, and the pathname must
-      // still resolve to the same object. A parent swapped at
-      // any point (before open or during the read) leaves the
-      // fd valid but the path pointing elsewhere — refuse
-      // instead of trusting the pre-read containment verdict.
+      if (offset < before.size) {
+        return `unstable:${rel}`;
+      } // incomplete read: fail closed
       try {
         const after = fstatSync(fd);
         const nowResolved = statSync(real);
+        const nowLstat = lstatSync(join(rootPath, normalized));
         if (
           after.dev !== before.dev ||
           after.ino !== before.ino ||
           after.size !== before.size ||
           nowResolved.dev !== before.dev ||
-          nowResolved.ino !== before.ino
+          nowResolved.ino !== before.ino ||
+          nowLstat.dev !== preOpen.dev ||
+          nowLstat.ino !== preOpen.ino
         ) {
           return `unstable:${rel}`;
         }
@@ -1567,6 +1583,30 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
             `resume step for run ${String(runId)} was held: authority changed after acquisition; reauthorize through Proceed`,
           );
         }
+        // Historical completed receipt replays without workspace I/O
+        // when the reservation is no longer live.
+        {
+          const hResv = getWorkerStepReservation(db, request.body.releaseId);
+          const hProj = db
+            .statement<{ launch_mode_revision: number; root_path: string }>(
+              'SELECT p.launch_mode_revision AS launch_mode_revision, p.root_path AS root_path FROM runs r JOIN projects p ON p.id = r.project_id WHERE r.id = ?',
+            )
+            .get(runId);
+          if (
+            hResv?.state !== 'reserved' &&
+            hResv !== null &&
+            (hProj?.launch_mode_revision !== hResv.modeRevision ||
+              hProj?.root_path !== hResv.workspaceRoot) &&
+            historical !== undefined &&
+            historical.result !== '__idempotency_pending__'
+          ) {
+            return reply.code(200).send({
+              ...JSON.parse(historical.result),
+              duplicate: true,
+              stepId: request.body.stepId,
+            });
+          }
+        }
         const stableHistorical = serviceEvidenceFor(db, runId);
         // Hash in the same stripped shape used for the claim:
         // {source, inspectedPaths, stepDigests} only.
@@ -1715,10 +1755,38 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
           `resume step for run ${String(runId)} was held: authority changed after acquisition; reauthorize through Proceed`,
         );
       }
-      // Service-owned evidence, gathered by the server from the
-      // frozen revision at resume time (read scope + step digests).
-      // Bound into the intent so a replay can only reproduce the
-      // receipt this evidence produced.
+      // Receipt replay separated from live inspection: a settled
+      // reservation with a completed receipt replays WITHOUT any
+      // workspace I/O (the root may have moved since). Live steps
+      // require a still-reserved reservation with matching authority
+      // before any filesystem inspection.
+      {
+        const resv = getWorkerStepReservation(db, request.body.releaseId);
+        const receipt = db
+          .statement<{ result: string }>('SELECT result FROM idempotency_keys WHERE key = ?')
+          .get(
+            `worker-resume-${String(runId)}-${String(request.body.releaseId)}-${String(generation)}-${String(approvalCount)}`,
+          );
+        const proj = db
+          .statement<{ launch_mode_revision: number; root_path: string }>(
+            'SELECT p.launch_mode_revision AS launch_mode_revision, p.root_path AS root_path FROM runs r JOIN projects p ON p.id = r.project_id WHERE r.id = ?',
+          )
+          .get(runId);
+        const authorityMismatch =
+          resv !== null &&
+          (proj?.launch_mode_revision !== resv.modeRevision ||
+            proj?.root_path !== resv.workspaceRoot);
+        if (
+          resv?.state !== 'reserved' &&
+          authorityMismatch &&
+          receipt !== undefined &&
+          receipt.result !== '__idempotency_pending__'
+        ) {
+          return reply
+            .code(200)
+            .send({ ...JSON.parse(receipt.result), duplicate: true, stepId: request.body.stepId });
+        }
+      }
       const stableEvidence = serviceEvidenceFor(db, runId);
       const serviceEvidence =
         stableEvidence === null
