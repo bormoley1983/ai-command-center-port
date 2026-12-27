@@ -24,9 +24,9 @@
  * variant (`runIdempotentAsync`); every other mutation is synchronous
  * (`runIdempotent`).
  */
-import { readFileSync } from 'node:fs';
+import { lstatSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, sep } from 'node:path';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { createHash } from 'node:crypto';
 import type { AppDatabase } from '../db/database.js';
@@ -104,6 +104,7 @@ import {
   getNextAction,
   proceedRelease,
   isWorkerStepBound,
+  settleStaleReservation,
   validateWorkerStepReservation,
   workerResumeStepId,
 } from '../launch/release.js';
@@ -160,11 +161,18 @@ interface IdParams {
   Params: { id: string };
 }
 
+/** Max bytes read for one inspected path: larger files are
+ *  refused with an oversize marker, never truncated. */
+const MAX_INSPECTED_BYTES = 1024 * 1024;
+
 /** Service-owned evidence for a frozen revision: the server
  *  actually reads each inspected path (read scope + step check
  *  files) under the project's root and hashes the bytes, so a
  *  missing file and a changed file yield different evidence.
- *  Per-step digests hash the frozen step definition. */
+ *  Reads are containment-checked (realpath must stay under the
+ *  real root), regular-file only, and size-bounded; checkFiles
+ *  outside the read scope are never read. Per-step digests hash
+ *  the frozen step definition. */
 function serviceEvidenceFor(
   db: AppDatabase,
   runId: number,
@@ -172,6 +180,7 @@ function serviceEvidenceFor(
   source: 'service-owned';
   inspectedPaths: string[];
   stepDigests: string[];
+  contentOk: boolean;
 } | null {
   const rev = listPlanRevisions(db, runId)
     .filter((r) => r.frozen)
@@ -180,12 +189,12 @@ function serviceEvidenceFor(
     return null;
   }
   const steps = Array.isArray(rev.steps) ? rev.steps : [];
-  const inspectedPaths = [
-    ...new Set([
-      ...(Array.isArray(rev.readScope) ? rev.readScope : []),
-      ...steps.flatMap((step) => step.checkFiles ?? []),
-    ]),
-  ];
+  const readScope = Array.isArray(rev.readScope) ? rev.readScope : [];
+  const checkFiles = steps.flatMap((step) => step.checkFiles ?? []);
+  // checkFiles must be inside the declared read scope to be read.
+  const inScope = (rel: string): boolean =>
+    readScope.some((prefix) => rel === prefix || rel.startsWith(`${prefix}/`));
+  const inspectedPaths = [...new Set([...readScope, ...checkFiles])];
   const run = getRun(db, runId);
   const rootPath =
     run === undefined
@@ -197,22 +206,52 @@ function serviceEvidenceFor(
     createHash('sha256').update(JSON.stringify(step)).digest('hex'),
   );
   if (rootPath === undefined) {
-    return { source: 'service-owned', inspectedPaths, stepDigests };
+    return { source: 'service-owned', inspectedPaths, stepDigests, contentOk: false };
   }
-  // Content-sensitive digests: read each path once; missing or
-  // unreadable paths get a distinct marker digest.
+  let realRoot: string;
+  try {
+    realRoot = realpathSync(rootPath);
+  } catch {
+    return { source: 'service-owned', inspectedPaths, stepDigests, contentOk: false };
+  }
+  let contentOk = false;
   const contentDigests = inspectedPaths.map((rel) => {
+    if (rel.startsWith('/') || rel.split('/').includes('..')) {
+      return `escape:${rel}`;
+    }
+    if (!inScope(rel)) {
+      return `out-of-scope:${rel}`;
+    }
+    let real: string;
     try {
-      const bytes = readFileSync(join(rootPath, rel));
-      return createHash('sha256').update(bytes).digest('hex');
+      real = realpathSync(join(rootPath, rel));
     } catch {
       return `missing:${rel}`;
+    }
+    if (real !== realRoot && !real.startsWith(`${realRoot}${sep}`)) {
+      return `escape:${rel}`;
+    }
+    try {
+      const st = lstatSync(join(rootPath, rel));
+      if (!st.isFile()) {
+        return st.isDirectory() ? `directory:${rel}` : `non-file:${rel}`;
+      }
+      const size = statSync(real).size;
+      if (size > MAX_INSPECTED_BYTES) {
+        return `oversize:${rel}`;
+      }
+      const bytes = readFileSync(real);
+      contentOk = true;
+      return createHash('sha256').update(bytes).digest('hex');
+    } catch {
+      return `unreadable:${rel}`;
     }
   });
   return {
     source: 'service-owned',
     inspectedPaths,
     stepDigests: [...stepDigests, ...contentDigests],
+    contentOk,
   };
 }
 
@@ -1435,7 +1474,7 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
       const approvalCount = Number(
         db
           .statement<{ n: number }>('SELECT COUNT(*) AS n FROM command_approvals WHERE run_id = ?')
-          .get(runId)?.n ?? 0,
+          .get(runId)!.n,
       );
       // A superseded step replays as a duplicate ONLY against its
       // own completed receipt (intent-bound); an invented historical
@@ -1448,7 +1487,16 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
           .get(
             `worker-resume-${String(runId)}-${String(request.body.releaseId)}-${String(bodyApprovalCount)}`,
           );
-        const historicalEvidence = serviceEvidenceFor(db, runId);
+        const stableHistorical = serviceEvidenceFor(db, runId);
+        // Hash in the same stripped shape used for the claim:
+        // {source, inspectedPaths, stepDigests} only.
+        const historicalEvidence = stableHistorical
+          ? {
+              source: stableHistorical.source,
+              inspectedPaths: stableHistorical.inspectedPaths,
+              stepDigests: stableHistorical.stepDigests,
+            }
+          : null;
         if (
           historical !== undefined &&
           historical.result !== '__idempotency_pending__' &&
@@ -1468,10 +1516,11 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
         }
         // Crash reconciliation: the outer ledger row is still
         // pending because the applier created the approval but
-        // crashed before finalizing. If the intent hash matches
-        // and a pending approval exists, finalize the outer row
-        // from that durable approval instead of 409ing a prompt
-        // that already happened.
+        // crashed before finalizing. Only reconcile when the
+        // intent hash matches AND exactly one pending approval
+        // for this run's current frozen revision was created
+        // after this claim (so a later approval B can never be
+        // recorded as the result of step A).
         if (
           historical?.result === '__idempotency_pending__' &&
           historical.intentHash ===
@@ -1482,13 +1531,31 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
               serviceEvidence: historicalEvidence,
             })
         ) {
-          const pendingApproval = db
-            .statement<{ command_id: string }>(
-              "SELECT command_id FROM command_approvals WHERE run_id = ? AND status = 'pending' ORDER BY id LIMIT 1",
+          const claimCreatedAt = db
+            .statement<{ created_at: string }>(
+              'SELECT created_at FROM idempotency_keys WHERE key = ?',
             )
-            .get(runId);
-          if (pendingApproval !== undefined) {
-            const reconciled = { requested: true, commandId: pendingApproval.command_id };
+            .get(
+              `worker-resume-${String(runId)}-${String(request.body.releaseId)}-${String(bodyApprovalCount)}`,
+            )?.created_at;
+          const frozenRevision = listPlanRevisions(db, runId)
+            .filter((r) => r.frozen)
+            .at(-1)?.revision;
+          // historical !== undefined guarantees the claim row
+          // (and its created_at) exists.
+          const candidates = db
+            .statement<{ id: number; command_id: string }>(
+              `SELECT id, command_id FROM command_approvals
+               WHERE run_id = ? AND status = 'pending'
+                 AND target_plan_revision = ? AND requested_at >= ?`,
+            )
+            .all(runId, frozenRevision ?? -1, claimCreatedAt!);
+          if (candidates.length === 1) {
+            const reconciled = {
+              requested: true,
+              commandId: candidates[0]!.command_id,
+              approvalId: candidates[0]!.id,
+            };
             db.statement(
               "UPDATE idempotency_keys SET result = ? WHERE key = ? AND result = '__idempotency_pending__'",
             ).run(
@@ -1509,14 +1576,6 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
         throw new RunError(
           409,
           `resume step for run ${String(runId)} is ahead of current progression`,
-        );
-      }
-      if (
-        request.body.stepId !== workerResumeStepId(runId, request.body.releaseId, approvalCount)
-      ) {
-        throw new RunError(
-          409,
-          `resume step for run ${String(runId)} does not match the issued step identity`,
         );
       }
       // Correctly issued identity while awaiting a command approval:
@@ -1615,9 +1674,13 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
       }
       const reservation = validateWorkerStepReservation(db, runId);
       if (reservation?.releaseId !== request.body.releaseId) {
+        // Authority invalidated after acquisition: settle the
+        // stale row so it stops blocking other runs, and explain
+        // the hold instead of leaving a dead reservation.
+        settleStaleReservation(db, runId, request.body.releaseId);
         throw new RunError(
           409,
-          `worker resume for run ${String(runId)} has no matching released reservation`,
+          `worker resume for run ${String(runId)} has no matching released reservation (authority may have changed; the stale reservation was settled)`,
         );
       }
       if (existing.state !== 'executing') {
@@ -1639,7 +1702,29 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
               now: opts.now,
             });
             if (next.requested) {
-              return { requested: true, commandId: next.commandId };
+              // Persist the originating approval ID with the step
+              // atomically with the prompt, so a later replay can
+              // verify identity instead of guessing a pending row.
+              const approvalRow =
+                next.commandId === undefined
+                  ? undefined
+                  : db
+                      .statement<{ id: number }>(
+                        "SELECT id FROM command_approvals WHERE run_id = ? AND command_id = ? AND status = 'pending' ORDER BY id DESC LIMIT 1",
+                      )
+                      .get(runId, next.commandId);
+              const result = {
+                requested: true,
+                commandId: next.commandId,
+                ...(approvalRow !== undefined ? { approvalId: approvalRow.id } : {}),
+              };
+              db.statement(
+                "UPDATE idempotency_keys SET result = ? WHERE key = ? AND result = '__idempotency_pending__'",
+              ).run(
+                JSON.stringify(result),
+                `worker-resume-${String(runId)}-${String(reservation.releaseId)}-${String(approvalCount)}`,
+              );
+              return result;
             }
             const proposal = runIdempotent(
               db,

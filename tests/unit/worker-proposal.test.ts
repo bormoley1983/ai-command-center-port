@@ -13,11 +13,18 @@ import { materializeWorkerProposal } from '../../src/server/launch/worker-propos
 
 let app: AppDatabase;
 
-const SERVICE_EVIDENCE = {
+const SERVICE_EVIDENCE: {
+  source: 'service-owned';
+  observedAt: string;
+  inspectedPaths: string[];
+  stepDigests: string[];
+  contentOk: boolean;
+} = {
   source: 'service-owned' as const,
   observedAt: '2026-12-26T00:00:00.000Z',
   inspectedPaths: ['src/index.ts'],
   stepDigests: ['digest-1'],
+  contentOk: true,
 };
 
 function seedPlan(steps: unknown[]): void {
@@ -142,6 +149,40 @@ describe('materializeWorkerProposal', () => {
     expect(second.run.state).toBe('reviewing');
     const ops = app.statement<{ n: number }>('SELECT COUNT(*) AS n FROM operations').get();
     expect(ops!.n).toBe(2);
+  });
+
+  it('refuses write-free plans without service evidence or with unread evidence', () => {
+    seedPlan([
+      {
+        kind: 'read',
+        changes: [],
+        dependencies: [],
+        checkResources: [],
+        checkFiles: ['src/missing.ts'],
+        checks: 'inspect',
+        reason: 'read',
+      },
+    ]);
+    freezeAndExecute();
+    expect(() =>
+      materializeWorkerProposal(
+        app,
+        { runId: 1, releaseId: 1, stepId: 'resume-step-1-1-0' },
+        { actor: 'test' },
+      ),
+    ).toThrow(/service-owned evidence.*missing/);
+    expect(() =>
+      materializeWorkerProposal(
+        app,
+        {
+          runId: 1,
+          releaseId: 1,
+          stepId: 'resume-step-1-1-0',
+          serviceEvidence: { ...SERVICE_EVIDENCE, contentOk: false },
+        },
+        { actor: 'test' },
+      ),
+    ).toThrow(/read no inspected files/);
   });
 
   it('persists service-owned evidence for write-free plans', () => {

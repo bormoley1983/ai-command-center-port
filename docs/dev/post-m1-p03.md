@@ -273,3 +273,33 @@ approval to worker execution without a second lifecycle.
   worker-proposal 7, retention-releases 1, retention-deletion
   12 — 74 total. Full suite 3930 passed / 36 skipped;
   coverage 97.08% lines, all 219 modules ≥90%.
+
+## Attempt-9 (review c28497c01d9a4d859953755a2b47322e)
+
+- Evidence containment (finding 1): service evidence reads are
+  realpath-checked against the real project root, regular-file
+  only, 1 MiB-bounded, and checkFiles outside the declared read
+  scope are never read (explicit `escape:`, `out-of-scope:`,
+  `directory:`, `oversize:`, `non-file:`, `unreadable:`
+  markers). Analysis-only proposals require at least one
+  actually-read file when inspected paths were declared.
+- Pending-ledger reconciliation (finding 2): the first approval
+  result persists `approvalId` with the step; reconciliation
+  accepts exactly one pending approval for the current frozen
+  revision created at/after the claim, never a later approval B
+  for step A.
+- Stale reservation hygiene (finding 4): resume settles a
+  still-reserved row only when authority was invalidated after
+  acquisition (mode revision or workspace root moved); transient
+  holds (unfrozen revision, unresolved operations) keep it.
+- E2E: the overlapping-Starts test was split into its own
+  browser test (2 Chromium tests, both passing).
+- Still open: effective assignment/model validation beyond
+  mode+root; MODE-01/03–10 browser journeys, two tabs,
+  disconnect, restart, keyboard-only, 320 px, WebKit
+  `project-select` (pre-existing on `origin/develop`).
+- Corrected test counts: release-proceed 27, release-proceed-
+  routes 27, runs-api-proceed 3, runs-panel-proceed 2,
+  worker-proposal 8, retention-releases 1, retention-deletion
+  12 — 80 total. Full suite 3936 passed / 36 skipped;
+  coverage 97.08% lines, all 219 modules ≥90%.

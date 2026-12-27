@@ -78,9 +78,7 @@ test.afterEach(async () => {
   sandbox.cleanup();
 });
 
-test('Manual approval holds until Proceed, which releases exactly once', async ({ page }) => {
-  test.setTimeout(90_000);
-  await signIn(page);
+async function launchAndApprove(page: Page): Promise<number> {
   const alias = await ensureProjectWithPrefix(
     page,
     `e2e-p03-${randomUUID().slice(0, 6)}-`,
@@ -145,13 +143,39 @@ test('Manual approval holds until Proceed, which releases exactly once', async (
   await cardBeforeProceed.click();
   await expect(page.getByTestId('runs-panel')).toBeVisible({ timeout: 15_000 });
   await expect(page.getByTestId('proceed-approved-plan')).toBeVisible({ timeout: 15_000 });
+  return dispatch.data.runId!;
+}
+
+test('Manual approval holds until UI Proceed, which releases exactly once', async ({ page }) => {
+  test.setTimeout(90_000);
+  await signIn(page);
+  const runId = await launchAndApprove(page);
+  // Proceed through the ordinary UI control after reload.
+  await page.getByTestId('proceed-approved-plan').click();
+  await expect(page.getByTestId('run-detail-state')).toHaveText(/Executing/i, {
+    timeout: 15_000,
+  });
+  await expect(page.getByTestId('resume-worker-step')).toBeVisible({ timeout: 15_000 });
+  // Resume through the UI: the worker materializes recorded file
+  // intents from the frozen plan (src/x.ts) and submits a real
+  // proposal, moving the run to Reviewing.
+  await page.getByTestId('resume-worker-step').click();
+  await expect(page.getByTestId('run-detail-state')).toHaveText(/Reviewing/i, {
+    timeout: 15_000,
+  });
+  void runId;
+});
+
+test('Overlapping Proceed Starts settle to a single release', async ({ page }) => {
+  test.setTimeout(90_000);
+  await signIn(page);
+  const runId = await launchAndApprove(page);
   // Overlapping Starts: two concurrent Proceed API calls with the
   // same release identity and expected version must settle to a
   // single release (one 201, one duplicate 409/200).
-  const nextActionRes = await page.request.get(
-    `/api/v1/runs/${String(dispatch.data.runId)}/next-action`,
-    { headers: { [CSRF_HEADER_NAME]: await csrfHeader(page) } },
-  );
+  const nextActionRes = await page.request.get(`/api/v1/runs/${String(runId)}/next-action`, {
+    headers: { [CSRF_HEADER_NAME]: await csrfHeader(page) },
+  });
   expect(nextActionRes.ok(), await nextActionRes.text()).toBeTruthy();
   const nextActionBody = (await nextActionRes.json()) as {
     nextAction: { releaseId: number; expectedRunVersion: number };
@@ -161,7 +185,7 @@ test('Manual approval holds until Proceed, which releases exactly once', async (
   const proceedCsrf = await csrfHeader(page);
   const overlapping = await Promise.all(
     [1, 2].map(() =>
-      page.request.post(`/api/v1/runs/${String(dispatch.data.runId)}/proceed`, {
+      page.request.post(`/api/v1/runs/${String(runId)}/proceed`, {
         headers: {
           [CSRF_HEADER_NAME]: proceedCsrf,
           'content-type': 'application/json',
@@ -210,12 +234,9 @@ test('Manual approval holds until Proceed, which releases exactly once', async (
   await expect(page.getByTestId('run-detail-state')).toHaveText(/Reviewing/i, {
     timeout: 15_000,
   });
-  const proposalsRes = await page.request.get(
-    `/api/v1/runs/${String(dispatch.data.runId)}/proposals`,
-    {
-      headers: { [CSRF_HEADER_NAME]: await csrfHeader(page) },
-    },
-  );
+  const proposalsRes = await page.request.get(`/api/v1/runs/${String(runId)}/proposals`, {
+    headers: { [CSRF_HEADER_NAME]: await csrfHeader(page) },
+  });
   expect(proposalsRes.ok(), await proposalsRes.text()).toBeTruthy();
   const proposalsBody = (await proposalsRes.json()) as { proposals: { id: string }[] };
   expect(proposalsBody.proposals).toHaveLength(1);

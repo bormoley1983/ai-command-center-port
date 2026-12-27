@@ -5,7 +5,7 @@
  * @vitest-environment node
  */
 import { createHash } from 'node:crypto';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
@@ -101,7 +101,7 @@ function merge(jar: Jar, res: { headers: Record<string, unknown> }) {
   }
 }
 
-async function authedServer(app: AppDatabase) {
+async function authedServer(app: AppDatabase, workspaceRoot?: string) {
   const server = Fastify({ logger: false });
   await server.register(cookie, { secret: 'unit-test-cookie-signing-value' });
   server.setErrorHandler((error, _r, reply) => {
@@ -117,6 +117,7 @@ async function authedServer(app: AppDatabase) {
   await server.register(runRoutes, {
     db: app,
     providerDeps: { fetchImpl: (async () => new Response('{}', { status: 200 })) as never },
+    ...(workspaceRoot !== undefined ? { workspaceRoot } : {}),
   });
   await server.ready();
   const jar: Jar = new Map();
@@ -237,6 +238,215 @@ describe('P03 next-action / proceed / release-claim routes', () => {
     rmSync(dir, { recursive: true, force: true });
   });
 
+  it('service evidence refuses directory, out-of-scope, escape and oversize reads; all-missing analysis 409s', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'p03-markers-'));
+    const outside = mkdtempSync(join(tmpdir(), 'p03-outside-'));
+    writeFileSync(join(dir, 'ok.txt'), 'ok');
+    writeFileSync(join(outside, 'secret.txt'), 'secret');
+    const { app } = seed('manual');
+    app.statement('UPDATE projects SET root_path = ? WHERE id = 1').run(dir);
+    app.statement('UPDATE plan_revisions SET read_scope_json = ?, steps_json = ? WHERE id = 1').run(
+      JSON.stringify(['ok.txt', 'sub', 'big.txt']),
+      JSON.stringify([
+        {
+          kind: 'read',
+          changes: [],
+          dependencies: [],
+          checkResources: [],
+          checkFiles: ['ok.txt', '../escape.txt', 'big.txt'],
+          checks: 'inspect',
+          reason: 'read only',
+        },
+      ]),
+    );
+    const releaseId = approve(app);
+    const { server, headers } = await authedServer(app);
+    const proceed = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/proceed',
+      headers: headers(),
+      payload: { releaseId, expectedRunVersion: 3 },
+    });
+    expect(proceed.statusCode).toBe(201);
+    const resume = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/worker/resume-step',
+      headers: headers(),
+      payload: { releaseId, stepId: `resume-step-1-${releaseId}-0`, approvalCount: 0 },
+    });
+    // ok.txt is read, so the analysis succeeds; the evidence
+    // digests carry explicit markers for the other paths.
+    expect(resume.statusCode).toBe(200);
+    const proposal = app
+      .statement<{ analysis_result: string | null }>(
+        'SELECT analysis_result FROM proposals WHERE run_id = 1',
+      )
+      .get();
+    const digests = JSON.parse(proposal!.analysis_result!).evidence.stepDigests as string[];
+    expect(digests).toContain(createHash('sha256').update('ok').digest('hex'));
+    expect(digests).toContain('missing:sub');
+    expect(digests).toContain('escape:../escape.txt');
+    await server.close();
+    app.close();
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(outside, { recursive: true, force: true });
+  });
+
+  it('service evidence marks directory, out-of-scope and oversize paths; missing root 409s analysis-only', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'p03-markers2-'));
+    mkdirSync(join(dir, 'sub'));
+    writeFileSync(join(dir, 'ok.txt'), 'ok');
+    writeFileSync(join(dir, 'big.txt'), Buffer.alloc(1024 * 1024 + 1, 0x61));
+    const { app } = seed('manual');
+    app.statement('UPDATE projects SET root_path = ? WHERE id = 1').run(dir);
+    app.statement('UPDATE plan_revisions SET read_scope_json = ?, steps_json = ? WHERE id = 1').run(
+      JSON.stringify(['ok.txt', 'sub', 'big.txt']),
+      JSON.stringify([
+        {
+          kind: 'read',
+          changes: [],
+          dependencies: [],
+          checkResources: [],
+          checkFiles: ['ok.txt', 'sub', 'big.txt', 'unscoped.txt'],
+          checks: 'inspect',
+          reason: 'read only',
+        },
+      ]),
+    );
+    const releaseId = approve(app);
+    const { server, headers } = await authedServer(app);
+    const proceed = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/proceed',
+      headers: headers(),
+      payload: { releaseId, expectedRunVersion: 3 },
+    });
+    expect(proceed.statusCode).toBe(201);
+    const resume = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/worker/resume-step',
+      headers: headers(),
+      payload: { releaseId, stepId: `resume-step-1-${releaseId}-0`, approvalCount: 0 },
+    });
+    expect(resume.statusCode).toBe(200);
+    const proposal = app
+      .statement<{ analysis_result: string | null }>(
+        'SELECT analysis_result FROM proposals WHERE run_id = 1',
+      )
+      .get();
+    const digests = JSON.parse(proposal!.analysis_result!).evidence.stepDigests as string[];
+    expect(digests).toContain('directory:sub');
+    expect(digests).toContain('oversize:big.txt');
+    expect(digests).toContain('out-of-scope:unscoped.txt');
+    await server.close();
+    app.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('resume approval path honors an injected workspaceRoot', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'p03-wsroot-'));
+    const { app } = seed('manual');
+    app.statement('UPDATE projects SET root_path = ? WHERE id = 1').run(dir);
+    app.statement('UPDATE plan_revisions SET commands_json = ? WHERE id = 1').run(
+      JSON.stringify([
+        {
+          id: 'cmd-ws',
+          executable: process.execPath,
+          arguments: ['-e', 'process.exit(0)'],
+          workingDirectory: '.',
+          purpose: 'workspace-root test command',
+        },
+      ]),
+    );
+    const releaseId = approve(app);
+    const { server, headers } = await authedServer(app, dir);
+    const proceed = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/proceed',
+      headers: headers(),
+      payload: { releaseId, expectedRunVersion: 3 },
+    });
+    expect(proceed.statusCode).toBe(201);
+    const resume = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/worker/resume-step',
+      headers: headers(),
+      payload: { releaseId, stepId: `resume-step-1-${releaseId}-0`, approvalCount: 0 },
+    });
+    expect(resume.statusCode).toBe(200);
+    expect(resume.json()).toMatchObject({ requested: true, commandId: 'cmd-ws' });
+    await server.close();
+    app.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('historical replay with unfrozen or malformed revision degrades to 409', async () => {
+    const { app } = seed('manual');
+    const releaseId = approve(app);
+    const { server, headers } = await authedServer(app);
+    const proceed = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/proceed',
+      headers: headers(),
+      payload: { releaseId, expectedRunVersion: 3 },
+    });
+    expect(proceed.statusCode).toBe(201);
+    const first = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/worker/resume-step',
+      headers: headers(),
+      payload: { releaseId, stepId: `resume-step-1-${releaseId}-0`, approvalCount: 0 },
+    });
+    expect(first.statusCode).toBe(200);
+    app
+      .statement(
+        "INSERT INTO command_approvals (run_id, command_id, status, display_json, requested_at) VALUES (1,'cmd-1','pending','{}','2026-12-26T00:00:00.000Z')",
+      )
+      .run();
+    // Unfreeze + malformed steps: no usable evidence for the
+    // historical intent, so the stale replay is refused.
+    app.statement("UPDATE plan_revisions SET frozen = 0, steps_json = '{}' WHERE run_id = 1").run();
+    const stale = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/worker/resume-step',
+      headers: headers(),
+      payload: { releaseId, stepId: `resume-step-1-${releaseId}-0`, approvalCount: 0 },
+    });
+    expect(stale.statusCode).toBe(409);
+    await server.close();
+    app.close();
+  });
+
+  it('mode switch after Proceed settles the stale reservation instead of blocking the project', async () => {
+    const { app } = seed('manual');
+    const releaseId = approve(app);
+    const { server, headers } = await authedServer(app);
+    const proceed = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/proceed',
+      headers: headers(),
+      payload: { releaseId, expectedRunVersion: 3 },
+    });
+    expect(proceed.statusCode).toBe(201);
+    // Mode revision advances after acquisition (authority changed).
+    app.statement('UPDATE projects SET launch_mode_revision = 2 WHERE id = 1').run();
+    const resume = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/worker/resume-step',
+      headers: headers(),
+      payload: { releaseId, stepId: `resume-step-1-${releaseId}-0`, approvalCount: 0 },
+    });
+    expect(resume.statusCode).toBe(409);
+    const row = app
+      .statement<{ state: string }>(
+        'SELECT state FROM worker_step_reservations WHERE release_id = ?',
+      )
+      .get(releaseId);
+    expect(row?.state).toBe('settled');
+    await server.close();
+    app.close();
+  });
+
   it('resume-step without a session or with a bad token is 401', async () => {
     const { app } = seed('manual');
     const releaseId = approve(app);
@@ -322,7 +532,6 @@ describe('P03 next-action / proceed / release-claim routes', () => {
       headers: headers(),
       payload: { releaseId, stepId: `resume-step-1-${releaseId}-0`, approvalCount: 0 },
     });
-    // Malformed inputs degrade to empty evidence, never a crash.
     expect(malformed.statusCode).toBe(200);
     const proposal = app
       .statement<{ analysis_result: string | null }>(

@@ -48,6 +48,9 @@ export interface WorkerProposalInput {
     observedAt: string;
     inspectedPaths: string[];
     stepDigests: string[];
+    /** True when at least one inspected path was actually read
+     *  and hashed (not a missing/oversize/escape marker). */
+    contentOk?: boolean;
   };
 }
 
@@ -77,6 +80,19 @@ export function materializeWorkerProposal(
     // instead of persisting caller-authored text.
     if (input.serviceEvidence === undefined) {
       throw new RunError(409, `service-owned evidence for run ${String(input.runId)} is missing`);
+    }
+    // An analysis result must be backed by at least one actually
+    // read file when the frozen plan declared inspected paths:
+    // all-marker evidence (missing/oversize/escape) is not a
+    // verified inspection and must not become a proposal.
+    if (
+      input.serviceEvidence.inspectedPaths.length > 0 &&
+      input.serviceEvidence.contentOk !== true
+    ) {
+      throw new RunError(
+        409,
+        `service-owned evidence for run ${String(input.runId)} read no inspected files`,
+      );
     }
     const result = submitRunProposal(
       app,

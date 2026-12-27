@@ -175,6 +175,45 @@ export function validateWorkerStepReservation(
   return reservation;
 }
 
+/** Settle a still-reserved row whose authority was invalidated
+ *  after acquisition (mode switch, policy change, root move).
+ *  Validation alone would leave it blocking every other run in
+ *  the project; settling frees the slot and the run keeps its
+ *  checkpoint for a fresh authorization. Returns true when a
+ *  stale reservation was settled. */
+export function settleStaleReservation(
+  app: AppDatabase,
+  runId: number,
+  releaseId: number,
+): boolean {
+  const reservation = getWorkerStepReservation(app, releaseId);
+  if (reservation?.runId !== runId || reservation?.state !== 'reserved') {
+    return false;
+  }
+  // Only authority invalidation (mode revision or workspace root
+  // moved since acquisition) settles the row. Transient holds
+  // (unfrozen revision, unresolved operations, non-executing run)
+  // keep the reservation so a later valid resume still works.
+  const project = app
+    .statement<{ launch_mode_revision: number; root_path: string }>(
+      `SELECT p.launch_mode_revision AS launch_mode_revision, p.root_path AS root_path
+       FROM runs r JOIN projects p ON p.id = r.project_id WHERE r.id = ?`,
+    )
+    .get(runId);
+  if (
+    project?.launch_mode_revision === reservation.modeRevision &&
+    project?.root_path === reservation.workspaceRoot
+  ) {
+    return false;
+  }
+  const res = app
+    .statement(
+      "UPDATE worker_step_reservations SET state = 'settled' WHERE run_id = ? AND release_id = ? AND state = 'reserved'",
+    )
+    .run(runId, releaseId);
+  return res.changes > 0;
+}
+
 export function getLatestRelease(app: AppDatabase, runId: number): ExecutionRelease | null {
   const row = app
     .statement<Row>('SELECT * FROM execution_releases WHERE run_id = ? ORDER BY id DESC LIMIT 1')
