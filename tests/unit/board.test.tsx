@@ -102,6 +102,8 @@ interface RouterState {
 }
 
 let state: RouterState;
+let attentionArmed = false;
+let deskWrongProject = false;
 let calls: Array<{ url: string; init: RequestInit | undefined }>;
 let pendingCardResolvers: Array<(cards: CardWithLatest[]) => void> = [];
 let pendingCardDetailResolvers: Array<
@@ -210,32 +212,33 @@ function routeFetch(): (input: unknown, init?: RequestInit) => Promise<Response>
     }
 
     if (url.startsWith('/api/v1/desk')) {
+      const page2 = url.includes('pageToken=t2');
       return ok({
-        asOfSeq: 1,
-        projectId: 1,
+        asOfSeq: page2 ? 2 : 1,
+        projectId: deskWrongProject ? 999 : 1,
         scope: 'desk',
         counts: { cards: 1, pending: 2, unread: 0 },
-        next: null,
+        next: page2 ? null : 't2',
         items: [
           {
-            cardId: 11,
+            cardId: page2 ? 12 : 11,
             revision: 1,
             projectId: 1,
             area: 'default',
-            title: 'Desk card',
+            title: page2 ? 'Second desk card' : 'Desk card',
             lane: 'waiting',
             status: 'open',
             assignee: null,
             runId: 7,
             stateVersion: 2,
-            reason: 'answer',
+            reason: page2 ? null : 'answer',
             actionRef: 'question-3',
             resultRef: null,
             allowedActions: ['open', 'answer'],
             blockedReason: 'awaiting_answer',
             queueOrder: null,
             updatedAt: '2026-06-01T12:00:00.000Z',
-            pendingCount: 2,
+            pendingCount: page2 ? undefined : 2,
             badges: [],
           },
         ],
@@ -245,8 +248,22 @@ function routeFetch(): (input: unknown, init?: RequestInit) => Promise<Response>
       return ok({
         asOfSeq: 1,
         scope: 'attention',
-        counts: { pending: 0, unread: 0, cards: 0 },
-        items: [],
+        counts: { pending: attentionArmed ? 1 : 0, unread: 0, cards: attentionArmed ? 1 : 0 },
+        items: attentionArmed
+          ? [
+              {
+                requestId: 'question-3',
+                reason: 'answer',
+                summary: 'Need answer?',
+                cardId: 11,
+                runId: 7,
+                projectId: 1,
+                revision: 2,
+                actionRef: 'question-3',
+                resultRef: null,
+              },
+            ]
+          : [],
         next: null,
       });
     }
@@ -292,6 +309,7 @@ function resetState(): void {
     cardById: {},
   };
   calls = [];
+  deskWrongProject = false;
   pendingCardResolvers = [];
   pendingCardDetailResolvers = [];
   vi.stubGlobal('fetch', routeFetch());
@@ -497,6 +515,131 @@ describe('Add project action (F2 review finding 1)', () => {
 });
 
 describe('P07 desk projection', () => {
+  it('attention navigate captures origin and return restores the card view', async () => {
+    resetState();
+    attentionArmed = true;
+    state = {
+      ...state,
+      projects: [projectA],
+      cardsByProject: { 1: [card({ id: 11, title: 'Desk card' })] },
+      detailByProject: { 1: detailA },
+      cardById: { 11: { card: card({ id: 11, title: 'Desk card' }), attempts: [] } },
+    };
+    renderBoard();
+    await settle(30);
+    const deskBtn = [...container.querySelectorAll('button')].find((b) =>
+      b.textContent?.includes('Desk card — waiting'),
+    )!;
+    act(() => {
+      deskBtn.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    await settle();
+    const attnBtn = [...container.querySelectorAll('button')].find((b) =>
+      b.textContent?.includes('Need answer?'),
+    )!;
+    act(() => {
+      attnBtn.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    await settle();
+    expect(container.querySelector('[data-testid="attention-return"]')).not.toBeNull();
+    const ret = container.querySelector('[data-testid="attention-return"]') as HTMLElement;
+    act(() => {
+      ret.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    await settle();
+    expect(container.querySelector('[data-testid="attention-return"]')).toBeNull();
+  });
+
+  it('ignores a desk response scoped to another project', async () => {
+    resetState();
+    deskWrongProject = true;
+    state = {
+      ...state,
+      projects: [projectA],
+      cardsByProject: { 1: [card({ id: 11, title: 'Desk card' })] },
+      detailByProject: { 1: detailA },
+      cardById: {},
+    };
+    renderBoard();
+    await settle();
+    expect(container.textContent).not.toContain('Desk card — waiting');
+    expect(container.querySelector('[aria-label="Desk projection"]')).toBeNull();
+  });
+
+  it('desk failure keeps confirmed desk and marks it stale', async () => {
+    resetState();
+    state = {
+      ...state,
+      projects: [projectA],
+      cardsByProject: { 1: [card({ id: 11, title: 'Desk card' })] },
+      detailByProject: { 1: detailA },
+      cardById: {},
+    };
+    renderBoard();
+    await settle();
+    expect(container.textContent).toContain('Desk card — waiting');
+    state.failures = { '/api/v1/desk': 500 };
+    const more = [...container.querySelectorAll('button')].find((b) =>
+      b.textContent?.includes('Load more desk'),
+    )!;
+    act(() => {
+      more.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    await settle();
+    expect(container.textContent).toContain('Desk (stale)');
+    expect(container.textContent).toContain('Desk card — waiting');
+  });
+
+  it('attention return from board origin restores board view', async () => {
+    resetState();
+    attentionArmed = true;
+    state = {
+      ...state,
+      projects: [projectA],
+      cardsByProject: { 1: [card({ id: 11, title: 'Desk card' })] },
+      detailByProject: { 1: detailA },
+      cardById: {},
+    };
+    renderBoard();
+    await settle();
+    const attnBtn = [...container.querySelectorAll('button')].find((b) =>
+      b.textContent?.includes('Need answer?'),
+    )!;
+    act(() => {
+      attnBtn.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    await settle();
+    const ret = container.querySelector('[data-testid="attention-return"]') as HTMLElement;
+    expect(ret).not.toBeNull();
+    act(() => {
+      ret.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    await settle();
+    expect(container.querySelector('[data-testid="attention-return"]')).toBeNull();
+    expect(container.textContent).toContain('Desk card — waiting');
+  });
+
+  it('pages the desk projection with Load more desk', async () => {
+    resetState();
+    state = {
+      ...state,
+      projects: [projectA],
+      cardsByProject: { 1: [card({ id: 11, title: 'Desk card' })] },
+      detailByProject: { 1: detailA },
+      cardById: {},
+    };
+    renderBoard();
+    await settle();
+    const more = [...container.querySelectorAll('button')].find((b) =>
+      b.textContent?.includes('Load more desk'),
+    )!;
+    act(() => {
+      more.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    await settle();
+    expect(container.textContent).toContain('Second desk card');
+  });
+
   it('renders desk lane, reason and pending count for the selected project', async () => {
     resetState();
     state = {

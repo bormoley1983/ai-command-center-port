@@ -19,3 +19,10 @@ Tests: `tests/integration/board-projection.test.ts` (red case first: a waiting t
 - Projections derive from all runs/questions per card: distinct identities per question and per state+run+revision; enqueue uses the earliest event; stale-watermark tokens restart from page one; synchronous single-snapshot computation.
 - Unread counts are per-actor viewed receipts bound to exact `run-<id>-<stateVersion>` result revisions via `POST /api/v1/attention/viewed` (stored in `app_meta`, no schema migration).
 - `limit=0` and negative limits return typed 400 on both GET routes.
+
+## Remediation of review 23d9293f-4d92-4003-aefc-e709635235e6 (REVIEW_FAILED on 43d97c5)
+
+- AttentionPanel captures the live origin via originProvider (project, view, card, focused run, focus target); navigation focuses the exact run/card and return restores project, view, focused run and focus. Polls replace only on strictly newer watermarks; delayed Load more pages are discarded when the snapshot changed.
+- Desk is keyed to the selected project, re-fetched on runsTick/polling changes, marked stale on failure, paged via Load more desk, and stale-project responses are ignored.
+- POST /api/v1/attention/viewed now requires CSRF and validates the exact `run-<id>-<stateVersion>` against an awaiting_acceptance run (typed 400 otherwise). A client markViewed helper posts with the CSRF token.
+- Enqueue identity uses the earliest question.asked event for questions and the earliest run.transitioned into the current state for approvals, inside a single read transaction.

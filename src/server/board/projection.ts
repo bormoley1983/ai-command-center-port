@@ -10,7 +10,8 @@
  */
 import { createHash } from 'node:crypto';
 import type { AppDatabase } from '../db/database.js';
-import { projectNotFoundError } from './errors.js';
+import { projectNotFoundError, invalidIdError } from './errors.js';
+import { withReadTransaction } from '../db/transaction.js';
 
 export const DEFAULT_PAGE_LIMIT = 50;
 export const MAX_PAGE_LIMIT = 100;
@@ -233,12 +234,46 @@ function openQuestions(app: AppDatabase, runId: number): QuestionRow[] {
     )
     .all(runId);
 }
-function earliestEvent(
+function enqueueForQuestion(
   app: AppDatabase,
   runId: number,
+  questionId: number,
 ): { seq: number; occurred_at: string } | undefined {
-  // Original enqueue event: earliest event for the run, never the latest
-  // (an unrelated later event must not move queue age).
+  const rows = app
+    .statement<{ seq: number; occurred_at: string; payload: string }>(
+      "SELECT seq, occurred_at, payload FROM events WHERE run_id = ? AND type = 'question.asked' ORDER BY seq ASC",
+    )
+    .all(runId);
+  for (const r of rows) {
+    try {
+      if ((JSON.parse(r.payload) as { questionId?: number }).questionId === questionId) {
+        return r;
+      }
+    } catch {
+      /* skip */
+    }
+  }
+  return undefined;
+}
+function enqueueForState(
+  app: AppDatabase,
+  runId: number,
+  state: string,
+): { seq: number; occurred_at: string } | undefined {
+  const rows = app
+    .statement<{ seq: number; occurred_at: string; payload: string }>(
+      "SELECT seq, occurred_at, payload FROM events WHERE run_id = ? AND type = 'run.transitioned' ORDER BY seq ASC",
+    )
+    .all(runId);
+  for (const r of rows) {
+    try {
+      if ((JSON.parse(r.payload) as { to?: string }).to === state) {
+        return r;
+      }
+    } catch {
+      /* skip */
+    }
+  }
   return app
     .statement<{ seq: number; occurred_at: string }>(
       'SELECT seq, occurred_at FROM events WHERE run_id = ? ORDER BY seq ASC LIMIT 1',
@@ -257,8 +292,22 @@ function viewedRefs(app: AppDatabase, actor: string): Set<string> {
   }
 }
 export function markViewed(app: AppDatabase, actor: string, resultRef: string): void {
-  if (!resultRef || resultRef.length > 128) {
-    throw new Error('invalid resultRef');
+  const m = /^run-(\d+)-(\d+)$/.exec(resultRef);
+  const run = m
+    ? app
+        .statement<{ state: string; state_version: number }>(
+          'SELECT state, state_version FROM runs WHERE id = ?',
+        )
+        .get(Number(m[1]))
+    : undefined;
+  if (
+    !resultRef ||
+    resultRef.length > 128 ||
+    !m ||
+    run?.state !== 'awaiting_acceptance' ||
+    run?.state_version !== Number(m[2])
+  ) {
+    throw invalidIdError('resultRef');
   }
   const seen = viewedRefs(app, actor);
   seen.add(resultRef);
@@ -279,7 +328,6 @@ function outstandingForCard(app: AppDatabase, card: CardRow): AttentionItem[] {
     if (!reason) {
       continue;
     }
-    const ev = earliestEvent(app, run.id);
     const base = {
       priority: PRIORITY[reason],
       reason,
@@ -296,18 +344,20 @@ function outstandingForCard(app: AppDatabase, card: CardRow): AttentionItem[] {
         continue;
       } // awaiting_answer with no open question is not an answer request
       for (const q of qs) {
+        const qev = enqueueForQuestion(app, run.id, q.id);
         items.push({
           ...base,
           requestId: `question-${q.id}`,
           actionRef: `question-${q.id}`,
           resultRef: null,
           enqueuedAt: q.asked_at,
-          enqueueSeq: ev?.seq ?? 0,
+          enqueueSeq: qev?.seq ?? 0,
           summary: q.question,
           allowedActions: ['open', 'answer'],
         });
       }
     } else {
+      const ev = enqueueForState(app, run.id, run.state);
       // Distinct per state+run+revision: plan and command approvals never collide.
       const actionRef = `${reason}-${run.state}-${run.id}-${run.state_version}`;
       items.push({
@@ -331,7 +381,7 @@ const PRIORITY: Record<AttentionReason, number> = {
   review: 3,
 };
 
-export function getDesk(
+function getDeskImpl(
   app: AppDatabase,
   input: {
     actor: string;
@@ -479,7 +529,7 @@ function collectAttention(
   );
   return items;
 }
-export function getAttention(
+function getAttentionImpl(
   app: AppDatabase,
   input: {
     actor: string;
@@ -534,3 +584,13 @@ export function getAttention(
   };
 }
 export { decodeToken as _decodeTokenForTests };
+
+export function getDesk(app: AppDatabase, input: Parameters<typeof getDeskImpl>[1]): DeskResult {
+  return withReadTransaction(app, () => getDeskImpl(app, input));
+}
+export function getAttention(
+  app: AppDatabase,
+  input: Parameters<typeof getAttentionImpl>[1],
+): AttentionResult {
+  return withReadTransaction(app, () => getAttentionImpl(app, input));
+}

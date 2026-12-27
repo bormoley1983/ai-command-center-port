@@ -1,3 +1,4 @@
+import { readCsrfToken } from './auth.js';
 export interface DeskItem {
   cardId: number;
   revision: number;
@@ -130,4 +131,16 @@ export function retainSelected<T extends { cardId: number }>(
   return selectedCardId !== null && items.some((i) => i.cardId === selectedCardId)
     ? selectedCardId
     : null;
+}
+
+export async function markViewed(resultRef: string): Promise<{ ok: boolean }> {
+  return readJson<{ ok: boolean }>(
+    await fetch('/api/v1/attention/viewed', {
+      method: 'POST',
+      cache: 'no-store',
+      credentials: 'same-origin',
+      headers: { 'content-type': 'application/json', 'x-csrf-token': readCsrfToken() ?? '' },
+      body: JSON.stringify({ resultRef }),
+    }),
+  );
 }

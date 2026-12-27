@@ -225,6 +225,11 @@ describe('projection branches', () => {
     expect(cl(999)).toBe(100);
     expect(cl(undefined)).toBe(50);
     expect(() => markViewed(app, 'o', '')).toThrow();
+    expect(() => markViewed(app, 'o', 'garbage')).toThrow();
+    expect(() => markViewed(app, 'o', 'run-999-1')).toThrow();
+    expect(() => markViewed(app, 'o', 'run-1-999')).toThrow();
+    const { asOfSeq: seq } = await import('../../src/server/board/projection.js');
+    expect(seq(app)).toBeGreaterThan(0);
     app.close();
   });
 });

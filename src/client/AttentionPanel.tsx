@@ -5,12 +5,16 @@ export interface AttentionOrigin {
   projectId: number | null;
   view: string;
   cardId: number | null;
+  runId: number | null;
+  focusTestId: string | null;
 }
 
 export function AttentionPanel({
   onNavigate,
+  originProvider,
 }: {
   onNavigate: (item: AttentionItem, origin: AttentionOrigin) => void;
+  originProvider?: () => AttentionOrigin;
 }): JSX.Element {
   const [items, setItems] = useState<AttentionItem[]>([]);
   const [counts, setCounts] = useState<{ pending: number; unread: number; cards: number } | null>(
@@ -22,7 +26,13 @@ export function AttentionPanel({
   const [lastChecked, setLastChecked] = useState<string | null>(null);
   const genRef = useRef(0);
   const seqRef = useRef<number | null>(null);
-  const originRef = useRef<AttentionOrigin>({ projectId: null, view: 'attention', cardId: null });
+  const originRef = useRef<AttentionOrigin>({
+    projectId: null,
+    view: 'attention',
+    cardId: null,
+    runId: null,
+    focusTestId: null,
+  });
 
   useEffect(() => {
     const gen = ++genRef.current;
@@ -37,7 +47,7 @@ export function AttentionPanel({
         if (cancelled || gen !== genRef.current || !result || !Array.isArray(result.items)) {
           return;
         }
-        if (seqRef.current === null || result.asOfSeq >= seqRef.current) {
+        if (seqRef.current === null || result.asOfSeq > seqRef.current) {
           seqRef.current = result.asOfSeq;
           setItems(result.items);
           setCounts(result.counts);
@@ -65,10 +75,11 @@ export function AttentionPanel({
       return;
     }
     const gen = genRef.current;
+    const expectedSeq = seqRef.current;
     try {
       const result = await fetchAttention({ pageToken: next });
-      if (gen !== genRef.current) {
-        return;
+      if (gen !== genRef.current || seqRef.current !== expectedSeq) {
+        return; // a newer snapshot replaced the list; this page belongs to the old one
       }
       setItems((prev) => [
         ...prev,
@@ -100,7 +111,15 @@ export function AttentionPanel({
                 type="button"
                 disabled={error !== null}
                 onClick={() => {
-                  originRef.current = { projectId: null, view: 'attention', cardId: null };
+                  originRef.current = originProvider
+                    ? originProvider()
+                    : {
+                        projectId: null,
+                        view: 'attention',
+                        cardId: null,
+                        runId: null,
+                        focusTestId: null,
+                      };
                   onNavigate(item, originRef.current);
                 }}
               >

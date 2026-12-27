@@ -110,9 +110,10 @@ describe('projection client api', () => {
     await act(async () => {
       vi.advanceTimersByTime(3000);
     });
-    // Same-watermark snapshot is authoritative for the account-wide scope;
-    // the poll refreshes to the latest snapshot (equal-seq recovery).
-    expect(c1.textContent).toContain('Second?');
+    // Equal-watermark polls preserve already-loaded pages; only a strictly
+    // newer snapshot replaces the list.
+    expect(c1.textContent).toContain('First?');
+    expect(c1.textContent).not.toContain('Second?');
     await act(async () => {
       r1.unmount();
     });
@@ -278,6 +279,64 @@ describe('attention panel stale snapshot', () => {
     });
     expect(container.textContent).toContain('New?');
     expect(container.textContent).not.toContain('Old?');
+    await act(async () => {
+      root.unmount();
+    });
+    container.remove();
+  });
+});
+
+describe('attention panel origin capture', () => {
+  it('passes the supplied origin through on navigate', async () => {
+    fetchMock.mockResolvedValue(
+      ok({
+        asOfSeq: 1,
+        counts: { pending: 1, unread: 0, cards: 1 },
+        next: null,
+        items: [
+          {
+            requestId: 'q1',
+            reason: 'answer',
+            summary: 'Origin?',
+            cardId: 2,
+            runId: 3,
+            projectId: 7,
+            revision: 4,
+          },
+        ],
+      }),
+    );
+    const onNavigate = vi.fn();
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root: Root = createRoot(container);
+    await act(async () => {
+      root.render(
+        createElement(AttentionPanel, {
+          onNavigate,
+          originProvider: () => ({
+            projectId: 7,
+            view: 'card',
+            cardId: 9,
+            runId: 8,
+            focusTestId: 'board-heading',
+          }),
+        }),
+      );
+    });
+    const btn = [...container.querySelectorAll('button')].find((b) =>
+      b.textContent?.includes('Origin?'),
+    )!;
+    await act(async () => {
+      btn.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    expect(onNavigate).toHaveBeenCalledWith(expect.objectContaining({ cardId: 2, runId: 3 }), {
+      projectId: 7,
+      view: 'card',
+      cardId: 9,
+      runId: 8,
+      focusTestId: 'board-heading',
+    });
     await act(async () => {
       root.unmount();
     });

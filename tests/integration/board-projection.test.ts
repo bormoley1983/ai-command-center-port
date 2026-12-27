@@ -332,7 +332,7 @@ describe('P07 projections', () => {
           method: 'POST',
           url: '/api/v1/attention/viewed',
           payload: { resultRef: ref },
-          headers: headers(jar),
+          headers: headers(jar, { 'x-csrf-token': jar.get(CSRF_COOKIE_NAME) ?? '' }),
         })
       ).statusCode,
     ).toBe(200);
@@ -351,10 +351,10 @@ describe('P07 projections', () => {
           method: 'POST',
           url: '/api/v1/attention/viewed',
           payload: { resultRef: 'run-999-1' },
-          headers: headers(jar),
+          headers: headers(jar, { 'x-csrf-token': jar.get(CSRF_COOKIE_NAME) ?? '' }),
         })
       ).statusCode,
-    ).toBe(200);
+    ).toBe(400);
     expect(
       (
         (

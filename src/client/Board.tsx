@@ -131,6 +131,8 @@ export function Board(): JSX.Element {
   const [view, setView] = useState<View>({ name: 'board' });
   const [attentionOrigin, setAttentionOrigin] = useState<AttentionOrigin | null>(null);
   const [deskItems, setDeskItems] = useState<DeskItem[]>([]);
+  const [deskNext, setDeskNext] = useState<string | null>(null);
+  const [deskStale, setDeskStale] = useState(false);
   // Bumped on every event batch and on reconnect so the read-only
   // RecoveryPanel re-fetches evidence that may have changed.
   const [recoveryRefresh, setRecoveryRefresh] = useState(0);
@@ -172,23 +174,50 @@ export function Board(): JSX.Element {
   useEffect(() => {
     if (selectedProjectId === null) {
       setDeskItems([]);
+      setDeskNext(null);
       return;
     }
-    let cancelled = false;
     void fetchDesk(selectedProjectId)
-      .then((r: { items: DeskItem[] }): void => {
-        if (!cancelled) {
-          setDeskItems(Array.isArray(r.items) ? r.items : []);
-        }
-      })
+      .then(
+        (r: {
+          items: DeskItem[];
+          next: string | null;
+          projectId?: number;
+          asOfSeq?: number;
+        }): void => {
+          if (r.projectId !== selectedProjectId) {
+            return; // stale response for a previous project
+          }
+          setDeskItems(r.items);
+          setDeskNext(r.next);
+          setDeskStale(false);
+        },
+      )
       .catch((): void => {
-        /* keep last confirmed desk */
+        setDeskStale(true); // keep last confirmed desk, marked stale
       });
-    return (): void => {
-      cancelled = true;
-    };
-  }, [selectedProjectId]);
+    return (): void => undefined;
+  }, [selectedProjectId, runsTick, pollingStatus]);
 
+  const loadMoreDesk = async (): Promise<void> => {
+    if (!deskNext) {
+      return;
+    }
+    const token = deskNext;
+    try {
+      const r = await fetchDesk(selectedProjectId ?? 0, { pageToken: token });
+      if (r.projectId !== selectedProjectId) {
+        return;
+      }
+      setDeskItems((prev) => {
+        const seen = new Set(prev.map((p) => p.cardId));
+        return [...prev, ...r.items.filter((i) => !seen.has(i.cardId))];
+      });
+      setDeskNext(r.next);
+    } catch {
+      setDeskStale(true);
+    }
+  };
   // Registration form state.
   const [regPath, setRegPath] = useState('');
   const [regAlias, setRegAlias] = useState('');
@@ -514,16 +543,24 @@ export function Board(): JSX.Element {
   return (
     <section className="board" aria-label="Board" data-testid="board">
       <header className="board-header">
-        <h2>Board</h2>
+        <h2 data-testid="board-heading">Board</h2>
         <span className="polling-status" data-testid="polling-status" aria-live="polite">
           {pollingStatus === 'connected' ? 'Live' : 'Reconnecting…'}
         </span>
       </header>
 
       <AttentionPanel
+        originProvider={() => ({
+          projectId: selectedProjectId,
+          view: view.name,
+          cardId: view.name === 'card' ? view.cardId : null,
+          runId: focusedRun?.runId ?? null,
+          focusTestId: 'board-heading',
+        })}
         onNavigate={(item, origin) => {
           setAttentionOrigin(origin);
           setSelectedProjectId(item.projectId);
+          setFocusedRun({ runId: item.runId, cardId: item.cardId });
           setView({ name: 'card', cardId: item.cardId });
         }}
       />
@@ -532,9 +569,12 @@ export function Board(): JSX.Element {
           type="button"
           data-testid="attention-return"
           onClick={() => {
-            setSelectedProjectId(attentionOrigin.projectId);
-            setView({ name: 'board' });
+            const o = attentionOrigin;
+            setSelectedProjectId(o.projectId);
+            setFocusedRun(o.cardId !== null ? { runId: o.runId ?? 0, cardId: o.cardId } : null);
+            setView(o.cardId !== null ? { name: 'card', cardId: o.cardId } : { name: 'board' });
             setAttentionOrigin(null);
+            document.querySelector(`[data-testid="${o.focusTestId}"]`)?.scrollIntoView();
           }}
         >
           Return to previous view
@@ -542,7 +582,7 @@ export function Board(): JSX.Element {
       )}
       {deskItems.length > 0 && (
         <section aria-label="Desk projection">
-          <h2>Desk</h2>
+          <h2>Desk {deskStale ? '(stale)' : ''}</h2>
           <ul>
             {deskItems.map((i) => (
               <li key={i.cardId}>
@@ -554,6 +594,11 @@ export function Board(): JSX.Element {
               </li>
             ))}
           </ul>
+          {deskNext && (
+            <button type="button" onClick={() => void loadMoreDesk()}>
+              Load more desk
+            </button>
+          )}
         </section>
       )}
       {readiness?.litellm !== undefined && !readiness.litellm.available && (
