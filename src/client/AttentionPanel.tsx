@@ -25,6 +25,7 @@ export function AttentionPanel({
   const [error, setError] = useState<string | null>(null);
   const [lastChecked, setLastChecked] = useState<string | null>(null);
   const genRef = useRef(0);
+  const snapshotVersionRef = useRef(0);
   const forceRef = useRef(false);
   const seqRef = useRef(-1);
   const viewedRevRef = useRef(-1);
@@ -57,6 +58,7 @@ export function AttentionPanel({
         ) {
           forceRef.current = false;
           viewedRevRef.current = rev;
+          snapshotVersionRef.current += 1;
           seqRef.current = result.asOfSeq;
           setItems(result.items);
           setCounts(result.counts);
@@ -64,6 +66,7 @@ export function AttentionPanel({
           setAsOfSeq(result.asOfSeq);
           setLastChecked(new Date().toISOString());
         }
+        setLastChecked(new Date().toISOString());
         setError(null);
       } catch {
         if (!cancelled && gen === genRef.current) {
@@ -85,10 +88,12 @@ export function AttentionPanel({
     }
     const gen = genRef.current;
     const baseSeq = seqRef.current;
+    const version = snapshotVersionRef.current;
+    const token = next;
     try {
-      const result = await fetchAttention({ pageToken: next });
-      if (gen !== genRef.current) {
-        return;
+      const result = await fetchAttention({ pageToken: token });
+      if (gen !== genRef.current || version !== snapshotVersionRef.current) {
+        return; // snapshot replaced by a poll while paging; discard obsolete page
       }
       if (result.asOfSeq !== baseSeq || (result.items.length === 0 && result.next === null)) {
         // Watermark moved, or a restarted first page: replace, do not append.

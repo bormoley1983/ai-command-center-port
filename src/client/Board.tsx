@@ -187,7 +187,9 @@ export function Board(): JSX.Element {
   // runs + the selected run's detail (A7: the server stays the source
   // of truth; the panel never mutates state optimistically).
   const [runsTick, setRunsTick] = useState(0);
+  const [deskRefreshKey, setDeskRefreshKey] = useState(0);
   const deskGenRef = useRef(0);
+  const deskTokenRef = useRef<string | null>(null);
   const deskSeqRef = useRef(-1);
   const deskViewedRevRef = useRef(-1);
   const deskProjectRef = useRef<number | null>(null);
@@ -199,29 +201,42 @@ export function Board(): JSX.Element {
       setDeskNext(null);
       return;
     }
-    if (deskProjectRef.current !== selectedProjectId) {
-      // Clear other-project rows immediately on selection change only.
+    if (deskProjectRef.current !== null && deskProjectRef.current !== selectedProjectId) {
+      // Genuine project change: clear other-project rows and watermarks.
+      // A transient null (projects still loading) must not reset the
+      // watermark, or a late first-page fetch can reinstall over paged rows.
       deskProjectRef.current = selectedProjectId;
       deskSeqRef.current = -1;
       deskViewedRevRef.current = -1;
       setDeskItems([]);
       setDeskNext(null);
+      deskTokenRef.current = null;
+    } else {
+      deskProjectRef.current = selectedProjectId;
     }
     void fetchDesk(selectedProjectId)
       .then((r: DeskResult): void => {
         if (gen !== deskGenRef.current || r.projectId !== selectedProjectId) {
           return; // stale response for a previous generation/project
         }
-        if (
-          r.asOfSeq < deskSeqRef.current ||
-          (r.asOfSeq === deskSeqRef.current && (r.viewedRev ?? 0) <= deskViewedRevRef.current)
-        ) {
-          return; // older-or-equal snapshot; keep last confirmed rows
+        if (r.asOfSeq < deskSeqRef.current) {
+          return; // older snapshot; keep last confirmed rows
+        }
+        if (r.asOfSeq === deskSeqRef.current && (r.viewedRev ?? 0) <= deskViewedRevRef.current) {
+          setDeskStale(false); // confirmed equality: reconnect cleared the stale label
+          return;
         }
         deskSeqRef.current = r.asOfSeq;
         deskViewedRevRef.current = r.viewedRev ?? 0;
+        if (deskItems.length > 0 && deskNext !== null) {
+          // Preserve the loaded range and focus by card ID; refresh on
+          // the next explicit load-more or selection change.
+          setDeskStale(false);
+          return;
+        }
         setDeskItems(r.items);
         setDeskNext(r.next);
+        deskTokenRef.current = r.next;
         setDeskStale(false);
       })
       .catch((): void => {
@@ -230,7 +245,7 @@ export function Board(): JSX.Element {
         }
       });
     return (): void => undefined;
-  }, [selectedProjectId, runsTick, pollingStatus]);
+  }, [selectedProjectId, runsTick, pollingStatus, deskRefreshKey]);
 
   const loadMoreDesk = async (): Promise<void> => {
     if (!deskNext) {
@@ -241,7 +256,9 @@ export function Board(): JSX.Element {
     const token = deskNext;
     try {
       const r = await fetchDesk(projectId ?? 0, { pageToken: token });
-      if (gen !== deskGenRef.current || r.projectId !== projectId) {
+      // A continuation is valid only while its token is the active one;
+      // a newer first page (refresh or selection change) supersedes it.
+      if (deskTokenRef.current !== token || r.projectId !== projectId) {
         return;
       }
       if (r.asOfSeq !== deskSeqRef.current || r.items.length === 0) {
@@ -249,6 +266,7 @@ export function Board(): JSX.Element {
         deskSeqRef.current = r.asOfSeq;
         setDeskItems(r.items);
         setDeskNext(r.next);
+        deskTokenRef.current = r.next;
         return;
       }
       setDeskItems((prev) => {
@@ -256,6 +274,7 @@ export function Board(): JSX.Element {
         return [...prev, ...r.items.filter((i) => !seen.has(i.cardId))];
       });
       setDeskNext(r.next);
+      deskTokenRef.current = r.next;
     } catch {
       if (gen === deskGenRef.current) {
         setDeskStale(true);
@@ -636,10 +655,21 @@ export function Board(): JSX.Element {
       {deskItems.length > 0 && (
         <section aria-label="Desk projection">
           <h2>Desk {deskStale ? '(stale)' : ''}</h2>
+          <button
+            type="button"
+            data-testid="desk-refresh"
+            onClick={() => setDeskRefreshKey((k) => k + 1)}
+          >
+            Refresh desk
+          </button>
           <ul>
             {deskItems.map((i) => (
               <li key={i.cardId}>
-                <button type="button" onClick={() => setView({ name: 'card', cardId: i.cardId })}>
+                <button
+                  type="button"
+                  disabled={deskStale}
+                  onClick={() => setView({ name: 'card', cardId: i.cardId })}
+                >
                   {i.title} — {i.lane}
                   {i.reason ? ` (${i.reason})` : ''}
                   {i.cycleCap ? ' [cycle cap]' : ''}
@@ -1062,6 +1092,11 @@ export function Board(): JSX.Element {
                 busy={mutation.busy}
                 onSubmit={submitMutation}
                 refreshTick={runsTick}
+                onSelectedRunChange={(runId) => {
+                  if (focusedRun !== null && focusedRun.cardId === cardDetail.card.id) {
+                    setFocusedRun({ ...focusedRun, runId: runId ?? focusedRun.runId });
+                  }
+                }}
                 focusedRunId={
                   focusedRun !== null && focusedRun.cardId === cardDetail.card.id
                     ? focusedRun.runId

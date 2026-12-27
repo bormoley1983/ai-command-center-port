@@ -109,6 +109,8 @@ export interface RunsPanelProps {
   focusedRevision?: number | null;
   /** Draft text restored when returning to this card (P07). */
   initialDraft?: { newGoal: string; answers: Record<string, string> };
+  /** Reports the live manual selection so the board can return to it. */
+  onSelectedRunChange?: (runId: number | null) => void;
   /** Reports draft edits so the board can preserve them across navigation. */
   onDraftChange?: (draft: { newGoal: string; answers: Record<string, string> }) => void;
 }
@@ -123,6 +125,7 @@ export function RunsPanel(props: RunsPanelProps): JSX.Element {
     focusedRunId = null,
     focusedActionRef = null,
     focusedRevision = null,
+    onSelectedRunChange,
     initialDraft,
     onDraftChange,
   } = props;
@@ -294,14 +297,15 @@ export function RunsPanel(props: RunsPanelProps): JSX.Element {
   // --- mutations -----------------------------------------------------------
 
   const handleCreateRun = async (): Promise<void> => {
-    const goal = newGoal.trim();
+    const rawGoal = newGoal;
+    const goal = rawGoal.trim();
     if (goal === '') {
       return;
     }
     await onSubmit('create run', (key) =>
       createRun(key, { cardId, projectId, goal }).then(async (result) => {
-        setNewGoal('');
-        clearSubmittedDraft(goal, null, '');
+        setNewGoal((current) => (current === rawGoal ? '' : current));
+        clearSubmittedDraft(rawGoal, null, '');
         setSelectedRunId(result.run.id);
         await loadRuns();
       }),
@@ -341,7 +345,8 @@ export function RunsPanel(props: RunsPanelProps): JSX.Element {
   };
 
   const handleAnswer = async (run: RunRecord, questionId: number): Promise<void> => {
-    const answer = answerText.trim();
+    const rawAnswer = answerText;
+    const answer = rawAnswer.trim();
     if (answer === '') {
       return;
     }
@@ -350,8 +355,8 @@ export function RunsPanel(props: RunsPanelProps): JSX.Element {
         answer,
         expectedStateVersion: run.stateVersion,
       }).then(async () => {
-        setAnswerText('');
-        clearSubmittedDraft(null, `${run.id}:${questionId}`, answer);
+        setAnswerText((current) => (current === rawAnswer ? '' : current));
+        clearSubmittedDraft(null, `${run.id}:${questionId}`, rawAnswer);
         await loadDetail(run.id);
       }),
     );
@@ -489,8 +494,13 @@ export function RunsPanel(props: RunsPanelProps): JSX.Element {
   // detail matches the current selection.
   const detailMatches = run !== null && selectedRunId !== null && run.id === selectedRunId;
   const revision = detailMatches && detail !== null ? latestRevision(detail) : null;
+  const focusedQuestionStale =
+    focusedActionRef?.startsWith('question-') === true &&
+    focusedRevision !== null &&
+    run !== null &&
+    focusedRevision !== run.stateVersion;
   const preferredQuestionId =
-    focusedActionRef?.startsWith('question-') && focusedRevision === run?.stateVersion
+    !focusedQuestionStale && focusedActionRef?.startsWith('question-') === true
       ? Number(focusedActionRef.slice('question-'.length))
       : null;
   const openQuestion =
@@ -498,14 +508,11 @@ export function RunsPanel(props: RunsPanelProps): JSX.Element {
       ? (detail.questions.find(
           (question) =>
             question.state === 'open' &&
+            !focusedQuestionStale &&
             (preferredQuestionId === null || question.id === preferredQuestionId),
         ) ?? null)
       : null;
-  const focusedLinkResolved =
-    focusedActionRef?.startsWith('question-') === true &&
-    focusedRevision !== null &&
-    run !== null &&
-    focusedRevision !== run.stateVersion;
+  const focusedLinkResolved = focusedQuestionStale;
   const activeAnswerKey = openQuestion !== null ? `${run!.id}:${openQuestion.id}` : null;
   useEffect(() => {
     if (activeAnswerKey === null) {
@@ -558,6 +565,7 @@ export function RunsPanel(props: RunsPanelProps): JSX.Element {
                 className={item.id === selectedRunId ? 'run-button run-selected' : 'run-button'}
                 onClick={() => {
                   setSelectedRunId(item.id);
+                  onSelectedRunChange?.(item.id);
                   setAnswerText('');
                 }}
                 data-testid={`run-${item.id}`}

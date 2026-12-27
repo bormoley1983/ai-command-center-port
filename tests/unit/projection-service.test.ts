@@ -415,3 +415,43 @@ describe('desk unread counts per result', () => {
     app.close();
   });
 });
+
+describe('questions independent of run state', () => {
+  it('surfaces an open question on an approval run with answer reason and open-only actions', async () => {
+    const { getAttention } = await import('../../src/server/board/projection.js');
+    const { appendEvent } = await import('../../src/server/board/events.js');
+    const { app, projectId } = setup();
+    const { card, run } = runTo(app, projectId, 'Q + approval', 'awaiting_plan_approval');
+    const rev = (
+      app
+        .statement<{ id: number }>(
+          'SELECT id FROM plan_revisions WHERE run_id = ? ORDER BY id DESC LIMIT 1',
+        )
+        .get(run.id) as { id: number }
+    ).id;
+    app
+      .statement(
+        "INSERT INTO run_questions (run_id, plan_revision_id, question, state, asked_at) VALUES (?, ?, 'Side question?', 'open', '2026-01-01T00:00:00Z')",
+      )
+      .run(run.id, rev);
+    const qid = Number(
+      (
+        app
+          .statement<{ id: number }>('SELECT id FROM run_questions WHERE run_id = ?')
+          .get(run.id) as { id: number }
+      ).id,
+    );
+    appendEvent(app, {
+      type: 'question.asked',
+      actor: 'o',
+      runId: run.id,
+      payload: { questionId: qid, runId: run.id, planRevisionId: rev },
+    });
+    const items = getAttention(app, { actor: 'o' }).items.filter((i) => i.cardId === card.id);
+    const q = items.find((i) => i.actionRef.startsWith('question-'));
+    expect(q?.reason).toBe('answer');
+    expect(q?.allowedActions).toEqual(['open']);
+    expect(items.some((i) => i.reason === 'approval')).toBe(true);
+    app.close();
+  });
+});

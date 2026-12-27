@@ -1408,6 +1408,18 @@ describe('runs panel — questions, cancel, resume', () => {
     expect((byTestId('new-run-goal') as HTMLInputElement).value).toBe('');
   });
 
+  it('clears a padded goal draft after a successful create', async () => {
+    await openCard(10);
+    setInput('new-run-goal', '  Ship it  ');
+    click('create-run-button');
+    await settle();
+    click('back-to-board');
+    await settle();
+    click('card-10');
+    await settle();
+    expect((byTestId('new-run-goal') as HTMLInputElement).value).toBe('');
+  });
+
   it('preserves the answer draft when answering fails', async () => {
     state.failures = { '/api/v1/runs/50/questions/200/answer': 500 };
     seedRun(10, run({ id: 50, state: 'awaiting_answer', stateVersion: 5 }), {

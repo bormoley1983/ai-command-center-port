@@ -361,12 +361,9 @@ function outstandingForCard(app: AppDatabase, card: CardRow): AttentionItem[] {
   const items: AttentionItem[] = [];
   for (const run of runsForCard(app, card.id)) {
     const reason = reasonForState(run.state);
-    if (!reason) {
-      continue;
-    }
-    const base = {
-      priority: PRIORITY[reason],
-      reason,
+    const qbase = {
+      priority: PRIORITY.answer,
+      reason: 'answer' as const,
       projectId: card.project_id,
       cardId: card.id,
       runId: run.id,
@@ -374,57 +371,38 @@ function outstandingForCard(app: AppDatabase, card: CardRow): AttentionItem[] {
       blockedReason: run.state,
       lane: laneFor(card, run),
     };
-    if (reason === 'answer') {
-      const qs = openQuestions(app, run.id);
-      if (qs.length === 0) {
-        continue;
-      } // awaiting_answer with no open question is not an answer request
-      for (const q of qs) {
-        const qev = enqueueForQuestion(app, run.id, q.id);
-        items.push({
-          ...base,
-          requestId: `question-${q.id}`,
-          actionRef: `question-${q.id}`,
-          resultRef: null,
-          enqueuedAt: q.asked_at,
-          enqueueSeq: qev?.seq ?? 0,
-          summary: q.question,
-          allowedActions: ['open', 'answer'],
-        });
-      }
-    }
-    // Open questions surface in every state, not only awaiting_answer.
-    if (reason !== 'answer') {
-      for (const q of openQuestions(app, run.id)) {
-        const qev = enqueueForQuestion(app, run.id, q.id);
-        items.push({
-          ...base,
-          requestId: `question-${q.id}`,
-          actionRef: `question-${q.id}`,
-          resultRef: null,
-          enqueuedAt: q.asked_at,
-          enqueueSeq: qev?.seq ?? 0,
-          summary: q.question,
-          allowedActions: ['open', 'answer'],
-        });
-      }
-    }
-    if (reason !== 'answer') {
-      const ev = enqueueForState(app, run.id, run.state, run.state_version);
-      // Distinct per state+run+revision: plan and command approvals never collide.
-      const actionRef = `${reason}-${run.state}-${run.id}-${run.state_version}`;
+    for (const q of openQuestions(app, run.id)) {
+      const qev = enqueueForQuestion(app, run.id, q.id);
       items.push({
-        ...base,
-        requestId: actionRef,
-        actionRef,
-        resultRef: reason === 'review' ? `run-${run.id}-${run.state_version}` : null,
-        enqueuedAt: ev?.occurred_at ?? run.updated_at,
-        enqueueSeq: ev?.seq ?? 0,
-        summary: `${reason} pending for run ${run.id} (${run.state}${run.resume_reason ? ` — ${run.resume_reason}` : ''})`,
-        cycleCap: run.state === 'paused' && isCycleCapPause(app, run.id, run.state_version),
-        allowedActions: ['open'],
+        ...qbase,
+        requestId: `question-${q.id}`,
+        actionRef: `question-${q.id}`,
+        resultRef: null,
+        enqueuedAt: q.asked_at,
+        enqueueSeq: qev?.seq ?? 0,
+        summary: q.question,
+        // Answering is lifecycle-gated to awaiting_answer; other states
+        // surface the question read-only so its identity stays visible.
+        allowedActions: run.state === 'awaiting_answer' ? ['open', 'answer'] : ['open'],
       });
     }
+    if (!reason || reason === 'answer') {
+      continue; // no state request; awaiting_answer with no open question is not one
+    }
+    const base = { ...qbase, priority: PRIORITY[reason], reason };
+    const ev = enqueueForState(app, run.id, run.state, run.state_version);
+    const actionRef = `${reason}-${run.state}-${run.id}-${run.state_version}`;
+    items.push({
+      ...base,
+      requestId: actionRef,
+      actionRef,
+      resultRef: reason === 'review' ? `run-${run.id}-${run.state_version}` : null,
+      enqueuedAt: ev?.occurred_at ?? run.updated_at,
+      enqueueSeq: ev?.seq ?? 0,
+      summary: `${reason} pending for run ${run.id} (${run.state}${run.resume_reason ? ` — ${run.resume_reason}` : ''})`,
+      cycleCap: run.state === 'paused' && isCycleCapPause(app, run.id, run.state_version),
+      allowedActions: ['open'],
+    });
   }
   return items;
 }

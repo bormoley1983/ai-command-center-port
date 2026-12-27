@@ -105,6 +105,7 @@ let state: RouterState;
 let attentionArmed = false;
 let deskWrongProject = false;
 let deskRestart = false;
+let deskSeqOverride: number | null = null;
 let calls: Array<{ url: string; init: RequestInit | undefined }>;
 let pendingCardResolvers: Array<(cards: CardWithLatest[]) => void> = [];
 let pendingCardDetailResolvers: Array<
@@ -215,7 +216,7 @@ function routeFetch(): (input: unknown, init?: RequestInit) => Promise<Response>
     if (url.startsWith('/api/v1/desk')) {
       const page2 = url.includes('pageToken=t2');
       return ok({
-        asOfSeq: page2 ? 2 : 1,
+        asOfSeq: deskSeqOverride ?? (page2 ? 2 : 1),
         projectId: deskWrongProject ? 999 : 1,
         scope: 'desk',
         counts: { cards: 1, pending: 2, unread: 0 },
@@ -593,6 +594,65 @@ describe('P07 desk projection', () => {
         b.textContent?.includes('Second desk card'),
       ).length,
     ).toBe(1);
+  });
+
+  it('desk refresh preserves the loaded range on a newer watermark', async () => {
+    resetState();
+    state = {
+      ...state,
+      projects: [projectA],
+      cardsByProject: { 1: [card({ id: 11, title: 'Desk card' })] },
+      detailByProject: { 1: detailA },
+      cardById: {},
+    };
+    renderBoard();
+    await settle();
+    expect(container.textContent).toContain('Desk card — waiting');
+    deskSeqOverride = 3;
+    act(() => {
+      (byTestId('desk-refresh') as HTMLElement).dispatchEvent(
+        new MouseEvent('click', { bubbles: true }),
+      );
+    });
+    await settle();
+    // Continuation still open: loaded rows and the Load more affordance
+    // are preserved by card ID instead of being replaced by page one.
+    expect(container.textContent).toContain('Desk card — waiting');
+    expect(
+      [...container.querySelectorAll('button')].some((b) =>
+        b.textContent?.includes('Load more desk'),
+      ),
+    ).toBe(true);
+  });
+
+  it('desk refresh ignores a lower watermark and clears stale on equal reconnect', async () => {
+    resetState();
+    state = {
+      ...state,
+      projects: [projectA],
+      cardsByProject: { 1: [card({ id: 11, title: 'Desk card' })] },
+      detailByProject: { 1: detailA },
+      cardById: {},
+    };
+    renderBoard();
+    await settle();
+    state.failures = { '/api/v1/desk': 500 };
+    act(() => {
+      (byTestId('desk-refresh') as HTMLElement).dispatchEvent(
+        new MouseEvent('click', { bubbles: true }),
+      );
+    });
+    await settle();
+    expect(container.textContent).toContain('Desk (stale)');
+    delete state.failures['/api/v1/desk'];
+    act(() => {
+      (byTestId('desk-refresh') as HTMLElement).dispatchEvent(
+        new MouseEvent('click', { bubbles: true }),
+      );
+    });
+    await settle();
+    expect(container.textContent).not.toContain('(stale)');
+    expect(container.textContent).toContain('Desk card — waiting');
   });
 
   it('desk failure keeps confirmed desk and marks it stale', async () => {

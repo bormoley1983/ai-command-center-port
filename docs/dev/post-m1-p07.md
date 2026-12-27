@@ -51,3 +51,21 @@ Tests: `tests/integration/board-projection.test.ts` (red case first: a waiting t
 - Desk retains confirmed rows within a project across refresh ticks, accepts only newer (or same-watermark, higher-viewedRev) snapshots, and marks stale on failure without dropping rows; load-more replaces on watermark move.
 - Attention poll accepts only strictly newer event watermarks or same-watermark higher viewedRev; load-more replaces on watermark move or empty restart and dedupes by requestId.
 - Desk unread counts are per resultRef (`unreadCount`); open questions surface in every run state, not only awaiting_answer.
+
+## Attempt-7 remediation (review 2b57c673-5700-4fad-86fd-935b21b42930)
+
+- Draft clearing compares raw input text (not trimmed submission text) and
+  only clears local state when it still equals the submitted value, so
+  in-flight edits survive success; failure preserves drafts.
+- A stale question link (revision moved) no longer falls back to any open
+  question: the panel shows the resolved notice and no answer controls.
+- RunsPanel reports live manual run selection (`onSelectedRunChange`) so
+  attention return restores the older manually selected run.
+- Desk: equal-watermark reconnect clears the stale label; stale desk
+  actions are disabled; a newer watermark preserves the loaded range
+  while a continuation is open; a transient `null` project selection no
+  longer resets the watermark; continuations are validated against the
+  active token, not the effect generation. A Refresh desk affordance
+  exercises these paths.
+- Open questions surface on every run state with `answer` reason and
+  priority, with `answer` actions only while `awaiting_answer`.
