@@ -365,3 +365,28 @@ resume_step_key` is written atomically with the prompt;
   worker-proposal 8, retention-releases 1, retention-deletion
   12 — 85 total. Full suite 3941 passed / 36 skipped;
   coverage all 220 modules ≥90%.
+
+## Attempt-15 remediation (review 156f6094)
+
+- Receipt binding: `verifiedReceipt` now requires resource type,
+  non-pending state, expected intent hash, result shape, and
+  persisted-claim binding — requested outer receipts match a
+  `command_approvals` row by `resume_step_key` (and `approvalId`
+  when present); proposal receipts match a `proposals` row for
+  the same run and the reservation's `planRevision`. The raw-JSON
+  historical fallback is gone; both durable keys are bound.
+- Root-bound inspection: `parentIdentities` walks the authorized
+  root itself before any parent segment, and `serviceEvidenceFor`
+  takes an injectable `InspectFs` so root replacement, mid-open
+  parent/file swaps, and premature EOF fail closed in unit tests.
+- Durable-first order: both durable keys resolve (bound) before
+  any fresh workspace inspection; live reservation authority is
+  checked before evidence on the current-step path, and the
+  historical path settles stale authority first, then replays
+  bound receipts without inspection.
+- Full suite 3965 passed / 36 skipped; coverage all 220 modules
+  ≥90% (runs.ts branches 90.2%). Browser: Chromium and Firefox
+  P03 specs pass; the combined three-browser run fails on WebKit
+  UI timing (`project-select` not visible within 15s) with
+  traces retained under `test-results/` — pre-existing, not
+  P03 logic.

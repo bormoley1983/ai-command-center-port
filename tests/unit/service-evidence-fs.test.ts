@@ -1,0 +1,149 @@
+/**
+ * Deterministic fs-injection tests for serviceEvidenceFor: root
+ * replacement, mid-open parent swap, and premature EOF must fail
+ * closed (unstable / contentOk false) rather than hash foreign bytes.
+ *
+ * @vitest-environment node
+ */
+import { createHash } from 'node:crypto';
+import { describe, expect, it } from 'vitest';
+import { openDatabase, type AppDatabase } from '../../src/server/db/database.js';
+import { runMigrations } from '../../src/server/db/migrations.js';
+import { allMigrations } from '../../src/server/db/migrations-baseline.js';
+import { serviceEvidenceFor, type InspectFs } from '../../src/server/routes/runs.js';
+
+function seed(): AppDatabase {
+  const app = openDatabase({ path: ':memory:' });
+  runMigrations(app, allMigrations);
+  const now = '2026-12-26T00:00:00.000Z';
+  app
+    .statement(
+      'INSERT INTO projects (alias, root_path, git_detected, registered_at, revision, launch_mode, launch_mode_revision) VALUES (?,?,?,?,1,?,1)',
+    )
+    .run('P', '/root', 1, now, 'manual');
+  app
+    .statement(
+      "INSERT INTO cards (project_id, title, status, revision, created_at, updated_at) VALUES (1,'T','todo',1,?,?)",
+    )
+    .run(now, now);
+  app
+    .statement(
+      "INSERT INTO runs (card_id, project_id, goal, state, state_version, created_at, updated_at) VALUES (1,1,'g','awaiting_plan_approval',3,?,?)",
+    )
+    .run(now, now);
+  app
+    .statement(
+      "INSERT INTO plan_revisions (run_id, revision, schema_version, goal, steps_json, role_assignments_json, read_scope_json, commands_json, frozen, created_at) VALUES (1,1,1,'g','[]','{}','[\"sub/data.txt\"]','[]',1,?)",
+    )
+    .run(now);
+  return app;
+}
+
+interface FakeStat {
+  dev: number;
+  ino: number;
+  size: number;
+  isSymbolicLink: () => boolean;
+  isFile: () => boolean;
+}
+
+const stat = (ino: number, size = 5, isFile = true): FakeStat => ({
+  dev: 1,
+  ino,
+  size,
+  isSymbolicLink: () => false,
+  isFile: () => isFile,
+});
+
+function fakeFs(state: {
+  rootIno: number;
+  subIno: number;
+  fileIno: number;
+  postOpen?: { rootIno?: number; subIno?: number; fileIno?: number };
+  eof?: boolean;
+}): InspectFs {
+  let opened = false;
+  const current = (): { rootIno: number; subIno: number; fileIno: number } =>
+    opened && state.postOpen
+      ? { rootIno: state.rootIno, subIno: state.subIno, fileIno: state.fileIno, ...state.postOpen }
+      : { rootIno: state.rootIno, subIno: state.subIno, fileIno: state.fileIno };
+  const lstatSync = ((raw: string): FakeStat => {
+    const p = raw.replace(/\\/g, '/');
+    const c = current();
+    if (p === '/root') {
+      return stat(c.rootIno);
+    }
+    if (p === '/root/sub') {
+      return stat(c.subIno);
+    }
+    if (p === '/root/sub/data.txt') {
+      return stat(c.fileIno, 5);
+    }
+    throw new Error(`ENOENT ${p}`);
+  }) as unknown as InspectFs['lstatSync'];
+  return {
+    lstatSync,
+    realpathSync: ((p: string) => p) as unknown as InspectFs['realpathSync'],
+    openSync: (() => {
+      opened = true;
+      return 42;
+    }) as unknown as InspectFs['openSync'],
+    fstatSync: (() => stat(current().fileIno, 5)) as unknown as InspectFs['fstatSync'],
+    readSync: ((_fd: number, buffer: Buffer, offset: number, length: number) => {
+      if (state.eof) {
+        return 0;
+      }
+      Buffer.from('hello').copy(buffer, offset);
+      return Math.min(length, 5);
+    }) as unknown as InspectFs['readSync'],
+    closeSync: (() => undefined) as unknown as InspectFs['closeSync'],
+  };
+}
+
+describe('serviceEvidenceFor fs injection', () => {
+  it('hashes content when identities are stable', () => {
+    const ev = serviceEvidenceFor(seed(), 1, fakeFs({ rootIno: 1, subIno: 2, fileIno: 3 }));
+    expect(ev?.contentOk).toBe(true);
+    expect(ev?.stepDigests).toContain(createHash('sha256').update('hello').digest('hex'));
+  });
+
+  it('fails closed when the authorized root is replaced after the pre-open walk', () => {
+    const ev = serviceEvidenceFor(
+      seed(),
+      1,
+      fakeFs({ rootIno: 1, subIno: 2, fileIno: 3, postOpen: { rootIno: 99 } }),
+    );
+    expect(ev?.contentOk).toBe(false);
+    expect(ev?.stepDigests).toContain('unstable:sub/data.txt');
+  });
+
+  it('fails closed when a parent directory is swapped between resolution and open', () => {
+    const ev = serviceEvidenceFor(
+      seed(),
+      1,
+      fakeFs({ rootIno: 1, subIno: 2, fileIno: 3, postOpen: { subIno: 77 } }),
+    );
+    expect(ev?.contentOk).toBe(false);
+    expect(ev?.stepDigests).toContain('unstable:sub/data.txt');
+  });
+
+  it('fails closed when the opened file identity differs from the pre-open snapshot', () => {
+    const ev = serviceEvidenceFor(
+      seed(),
+      1,
+      fakeFs({ rootIno: 1, subIno: 2, fileIno: 3, postOpen: { fileIno: 88 } }),
+    );
+    expect(ev?.contentOk).toBe(false);
+    expect(ev?.stepDigests).toContain('unstable:sub/data.txt');
+  });
+
+  it('fails closed on premature EOF', () => {
+    const ev = serviceEvidenceFor(
+      seed(),
+      1,
+      fakeFs({ rootIno: 1, subIno: 2, fileIno: 3, eof: true }),
+    );
+    expect(ev?.contentOk).toBe(false);
+    expect(ev?.stepDigests).toContain('unstable:sub/data.txt');
+  });
+});

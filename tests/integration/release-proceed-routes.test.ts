@@ -174,7 +174,10 @@ describe('P03 next-action / proceed / release-claim routes', () => {
     // Durable receipt first: a changed file after commit does not
     // fail a lost-response retry — the stored result replays as a
     // duplicate and no new proposal is materialized.
-    app.statement('DELETE FROM proposals WHERE run_id = 1').run();
+    const proposalsBefore = (
+      app.statement('SELECT COUNT(*) AS n FROM proposals WHERE run_id = 1').get() as
+        { n: number } | undefined
+    )?.n;
     writeFileSync(join(dir, 'data.txt'), 'v2-changed');
     const resume2 = await server.inject({
       method: 'POST',
@@ -189,7 +192,7 @@ describe('P03 next-action / proceed / release-claim routes', () => {
         app.statement('SELECT COUNT(*) AS n FROM proposals WHERE run_id = 1').get() as
           { n: number } | undefined
       )?.n,
-    ).toBe(0);
+    ).toBe(proposalsBefore);
     await server.close();
     app.close();
     rmSync(dir, { recursive: true, force: true });
@@ -2282,14 +2285,13 @@ describe('P03 next-action / proceed / release-claim routes', () => {
         })
       ).statusCode,
     ).toBe(200);
+    // Genuine inner-only retry: outer receipt removed, the real
+    // committed inner result (proposal row persisted) replays.
     app
       .statement(
         "DELETE FROM idempotency_keys WHERE key LIKE 'worker-resume-%' AND key NOT LIKE 'worker-resume-proposal-%'",
       )
       .run();
-    app
-      .statement('UPDATE idempotency_keys SET result = \'{"proposal":{"id":"p-x"}}\' WHERE key = ?')
-      .run(`worker-resume-proposal-1-${releaseId}-1-0`);
     const retry = await server.inject({
       method: 'POST',
       url: '/api/v1/runs/1/worker/resume-step',
@@ -2297,7 +2299,8 @@ describe('P03 next-action / proceed / release-claim routes', () => {
       payload: { releaseId, stepId: `resume-step-1-${releaseId}-1-0`, approvalCount: 0 },
     });
     expect(retry.statusCode).toBe(200);
-    expect(retry.json()).toMatchObject({ proposal: { id: 'p-x' }, duplicate: true });
+    expect(retry.json().duplicate).toBe(true);
+    expect(typeof retry.json().proposal.id).toBe('string');
     await server.close();
     app.close();
   });

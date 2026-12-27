@@ -188,10 +188,61 @@ function isWorkerReceiptResult(resourceType: string, value: Record<string, unkno
   return false;
 }
 
+interface WorkerReceiptBinding {
+  runId: number;
+  releaseId: number;
+}
+
+/** Bind a durable worker receipt to the persisted claim data of
+ *  its originating operation — never to the ledger row alone.
+ *  A `requested` outer result must name the command_approvals row
+ *  persisted atomically under this key; a proposal result must
+ *  name a proposals row for this run on the reservation's plan
+ *  revision. The key itself encodes run/release/generation/
+ *  approvalCount, so a same-resource, same-shape row planted by
+ *  a different intent fails these checks. */
+function bindsToClaim(
+  db: AppDatabase,
+  key: string,
+  resourceType: string,
+  value: Record<string, unknown>,
+  binding: WorkerReceiptBinding | undefined,
+): boolean {
+  if (binding === undefined) {
+    return true;
+  }
+  if (resourceType === 'run.worker.resume-step' && value.requested === true) {
+    const approval = db
+      .statement<{ id: number }>(
+        'SELECT id FROM command_approvals WHERE run_id = ? AND resume_step_key = ?',
+      )
+      .get(binding.runId, key);
+    return (
+      approval !== undefined && (value.approvalId === undefined || approval.id === value.approvalId)
+    );
+  }
+  const proposal = value.proposal as { id?: unknown } | undefined;
+  if (typeof proposal?.id !== 'string') {
+    return false;
+  }
+  const row = db
+    .statement<{ run_id: number; plan_revision_id: number }>(
+      'SELECT run_id, plan_revision_id FROM proposals WHERE id = ?',
+    )
+    .get(proposal.id);
+  if (row?.run_id !== binding.runId) {
+    return false;
+  }
+  const reservation = getWorkerStepReservation(db, binding.releaseId);
+  return row.plan_revision_id === reservation?.planRevision;
+}
+
 function verifiedReceipt(
   db: AppDatabase,
   key: string,
   resourceType: string,
+  binding?: WorkerReceiptBinding,
+  expectedIntentHash?: string,
 ): Record<string, unknown> | null {
   const row = db
     .statement<{ intentHash: string; resourceType: string; result: string }>(
@@ -201,13 +252,17 @@ function verifiedReceipt(
   if (
     row?.resourceType !== resourceType ||
     row.intentHash === '' ||
-    row.result === '__idempotency_pending__'
+    row.result === '__idempotency_pending__' ||
+    (expectedIntentHash !== undefined && row.intentHash !== expectedIntentHash)
   ) {
     return null;
   }
   try {
     const parsed = JSON.parse(row.result) as Record<string, unknown>;
-    return isWorkerReceiptResult(resourceType, parsed) ? parsed : null;
+    return isWorkerReceiptResult(resourceType, parsed) &&
+      bindsToClaim(db, key, resourceType, parsed, binding)
+      ? parsed
+      : null;
   } catch {
     return null;
   }
@@ -220,22 +275,42 @@ function receiptOnlyReplay(
   generation: number,
   approvalCount: number,
 ): Record<string, unknown> | null {
+  const binding = { runId, releaseId };
   return (
     verifiedReceipt(
       db,
       `worker-resume-${runId}-${releaseId}-${generation}-${approvalCount}`,
       'run.worker.resume-step',
+      binding,
     ) ??
     verifiedReceipt(
       db,
       `worker-resume-proposal-${runId}-${releaseId}-${generation}-${approvalCount}`,
       'run.worker.proposal',
+      binding,
     )
   );
 }
-function serviceEvidenceFor(
+export interface InspectFs {
+  lstatSync: typeof import('node:fs').lstatSync;
+  realpathSync: typeof import('node:fs').realpathSync;
+  openSync: typeof import('node:fs').openSync;
+  fstatSync: typeof import('node:fs').fstatSync;
+  readSync: typeof import('node:fs').readSync;
+  closeSync: typeof import('node:fs').closeSync;
+}
+
+export function serviceEvidenceFor(
   db: AppDatabase,
   runId: number,
+  fsx: InspectFs = {
+    lstatSync,
+    realpathSync,
+    openSync,
+    fstatSync,
+    readSync,
+    closeSync,
+  },
 ): {
   source: 'service-owned';
   inspectedPaths: string[];
@@ -289,13 +364,18 @@ function serviceEvidenceFor(
     // parent component's identity (lstat on the component itself,
     // so a symlinked parent is seen) and re-verify after open.
     // The descriptor, not the pathname, is read.
+    // The authorized root itself is part of the identity walk:
+    // replacing the root by a junction at the same pathname is
+    // detected even for top-level files (empty parent walk).
     const parentIdentities = (base: string): string[] | null => {
       const out: string[] = [];
       let cur = base;
-      for (const seg of normalized.split('/').slice(0, -1)) {
-        cur = join(cur, seg);
+      for (const seg of ['', ...normalized.split('/').slice(0, -1)]) {
+        if (seg !== '') {
+          cur = join(cur, seg);
+        }
         try {
-          const st = lstatSync(cur);
+          const st = fsx.lstatSync(cur);
           if (st.isSymbolicLink()) {
             return null;
           }
@@ -310,9 +390,9 @@ function serviceEvidenceFor(
     if (preParents === null) {
       return `unstable:${rel}`;
     }
-    let preOpen: ReturnType<typeof lstatSync>;
+    let preOpen: ReturnType<typeof fsx.lstatSync>;
     try {
-      preOpen = lstatSync(join(rootPath, normalized));
+      preOpen = fsx.lstatSync(join(rootPath, normalized));
       if (!preOpen.isFile()) {
         return `non-file:${rel}`;
       }
@@ -321,7 +401,7 @@ function serviceEvidenceFor(
     }
     let real: string;
     try {
-      real = realpathSync(join(rootPath, normalized));
+      real = fsx.realpathSync(join(rootPath, normalized));
     } catch {
       return `missing:${rel}`;
     }
@@ -332,7 +412,7 @@ function serviceEvidenceFor(
     // between verification and access). Size is bound-checked
     // both before and after the read.
     try {
-      const fd = openSync(real, 'r');
+      const fd = fsx.openSync(real, 'r');
       try {
         // Re-verify the traversal against the opened descriptor
         // BEFORE reading: a parent swapped between resolution and
@@ -343,7 +423,7 @@ function serviceEvidenceFor(
         if (postParents === null || JSON.stringify(postParents) !== JSON.stringify(preParents)) {
           return `unstable:${rel}`;
         }
-        const before = fstatSync(fd);
+        const before = fsx.fstatSync(fd);
         // Bind opened object to pre-resolution snapshot BEFORE reading:
         // a parent swapped after lstat but before open yields a different
         // dev/ino/size, so the external file is never read.
@@ -358,7 +438,7 @@ function serviceEvidenceFor(
         const buffer = Buffer.alloc(before.size);
         let offset = 0;
         while (offset < before.size) {
-          const n = readSync(fd, buffer, offset, before.size - offset, offset);
+          const n = fsx.readSync(fd, buffer, offset, before.size - offset, offset);
           if (n <= 0) {
             break;
           }
@@ -368,8 +448,8 @@ function serviceEvidenceFor(
           return `unstable:${rel}`;
         } // incomplete read: fail closed
         try {
-          const after = fstatSync(fd);
-          const nowLstat = lstatSync(join(rootPath, normalized));
+          const after = fsx.fstatSync(fd);
+          const nowLstat = fsx.lstatSync(join(rootPath, normalized));
           const nowParents = parentIdentities(rootPath);
           if (
             idKey(after) !== idKey(before) ||
@@ -383,7 +463,7 @@ function serviceEvidenceFor(
         }
         return createHash('sha256').update(buffer.subarray(0, offset)).digest('hex');
       } finally {
-        closeSync(fd);
+        fsx.closeSync(fd);
       }
     } catch {
       return `unreadable:${rel}`;
@@ -1472,16 +1552,26 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
       // Replay a completed direct proposal before requiring a fresh
       // claim, so a lost response returns the stored receipt instead
       // of a 409 after settlement.
-      const completedProposal = db
-        .statement<{ intentHash: string; result: string }>(
-          'SELECT intent_hash AS intentHash, result FROM idempotency_keys WHERE key = ?',
-        )
-        .get(idempotencyKeyHeader(request) ?? '');
-      if (
-        completedProposal?.intentHash ===
-        intentHash({ runId, analysisResult: body.analysisResult ?? null })
-      ) {
-        return reply.code(200).send({ ...JSON.parse(completedProposal.result), duplicate: true });
+      // Replay only a receipt bound to this intent, resource and
+      // a proposal row belonging to this run.
+      const completedProposal = verifiedReceipt(
+        db,
+        idempotencyKeyHeader(request) ?? '',
+        'run.worker.proposal',
+        undefined,
+        intentHash({ runId, analysisResult: body.analysisResult ?? null }),
+      );
+      if (completedProposal !== null) {
+        const proposalId = (completedProposal.proposal as { id?: unknown } | undefined)?.id;
+        const proposalRow =
+          typeof proposalId === 'string'
+            ? db
+                .statement<{ run_id: number }>('SELECT run_id FROM proposals WHERE id = ?')
+                .get(proposalId)
+            : undefined;
+        if (proposalRow?.run_id === runId) {
+          return reply.code(200).send({ ...completedProposal, duplicate: true });
+        }
       }
       if (isWorkerStepBound(db, runId) && validateWorkerStepReservation(db, runId) === null) {
         throw new RunError(409, `worker step for run ${String(runId)} has no released reservation`);
@@ -1626,65 +1716,65 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
       // own completed receipt (intent-bound); an invented historical
       // count or a superseded release without a receipt is refused.
       if (bodyApprovalCount < approvalCount) {
+        const historicalKey = `worker-resume-${String(runId)}-${String(request.body.releaseId)}-${String(generation)}-${String(bodyApprovalCount)}`;
         const historical = db
           .statement<{ intentHash: string; result: string }>(
             'SELECT intent_hash AS intentHash, result FROM idempotency_keys WHERE key = ?',
           )
-          .get(
-            `worker-resume-${String(runId)}-${String(request.body.releaseId)}-${String(generation)}-${String(bodyApprovalCount)}`,
-          );
+          .get(historicalKey);
         // Authority before fresh I/O: a reservation whose
         // authority was invalidated is settled and the replay
         // refused WITHOUT reading the (possibly moved) root.
+        // Once settled, a bound durable receipt (either key) still
+        // replays without workspace access.
         if (settleStaleReservation(db, runId, request.body.releaseId)) {
           throw new RunError(
             409,
             `resume step for run ${String(runId)} was held: authority changed after acquisition; reauthorize through Proceed`,
           );
         }
-        {
-          const hResv = getWorkerStepReservation(db, request.body.releaseId);
-          const hProj = db
-            .statement<{ launch_mode_revision: number; root_path: string }>(
-              'SELECT p.launch_mode_revision AS launch_mode_revision, p.root_path AS root_path FROM runs r JOIN projects p ON p.id = r.project_id WHERE r.id = ?',
-            )
-            .get(runId);
-          if (
-            hResv !== null &&
-            (hProj?.launch_mode_revision !== hResv.modeRevision ||
-              hProj?.root_path !== hResv.workspaceRoot)
-          ) {
-            const replay = receiptOnlyReplay(
-              db,
-              runId,
-              request.body.releaseId,
-              generation,
-              bodyApprovalCount,
-            );
-            if (replay !== null) {
-              return reply
-                .code(200)
-                .send({ ...replay, duplicate: true, stepId: request.body.stepId });
-            }
-            throw new RunError(
-              409,
-              `resume step for run ${String(runId)} has no durable receipt for the carried identity after authority change`,
-            );
+        const hResv = getWorkerStepReservation(db, request.body.releaseId);
+        const hProj = db
+          .statement<{ launch_mode_revision: number; root_path: string }>(
+            'SELECT p.launch_mode_revision AS launch_mode_revision, p.root_path AS root_path FROM runs r JOIN projects p ON p.id = r.project_id WHERE r.id = ?',
+          )
+          .get(runId);
+        if (
+          hResv !== null &&
+          (hProj?.launch_mode_revision !== hResv.modeRevision ||
+            hProj?.root_path !== hResv.workspaceRoot)
+        ) {
+          const replay = receiptOnlyReplay(
+            db,
+            runId,
+            request.body.releaseId,
+            generation,
+            bodyApprovalCount,
+          );
+          if (replay !== null) {
+            return reply
+              .code(200)
+              .send({ ...replay, duplicate: true, stepId: request.body.stepId });
           }
+          throw new RunError(
+            409,
+            `resume step for run ${String(runId)} has no durable receipt for the carried identity after authority change`,
+          );
         }
-        // Durable receipt first: a completed historical step is
-        // replayed from the ledger without inspecting the workspace.
-        const historicalReceipt = verifiedReceipt(
+        // Both durable keys (bound) before fresh inspection, so
+        // unchanged-authority historical retries never read the
+        // workspace for a completed step.
+        const durableReplay = receiptOnlyReplay(
           db,
-          `worker-resume-${String(runId)}-${String(request.body.releaseId)}-${String(generation)}-${String(bodyApprovalCount)}`,
-          'run.worker.resume-step',
+          runId,
+          request.body.releaseId,
+          generation,
+          bodyApprovalCount,
         );
-        if (historicalReceipt !== null) {
-          return reply.code(200).send({
-            ...historicalReceipt,
-            duplicate: true,
-            stepId: request.body.stepId,
-          });
+        if (durableReplay !== null) {
+          return reply
+            .code(200)
+            .send({ ...durableReplay, duplicate: true, stepId: request.body.stepId });
         }
         const stableHistorical = serviceEvidenceFor(db, runId);
         // Hash in the same stripped shape used for the claim:
@@ -1696,19 +1786,23 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
               stepDigests: stableHistorical.stepDigests,
             }
           : null;
-        if (
-          historical !== undefined &&
-          historical.result !== '__idempotency_pending__' &&
-          historical.intentHash ===
-            intentHash({
-              runId,
-              releaseId: request.body.releaseId,
-              approvalCount: bodyApprovalCount,
-              serviceEvidence: historicalEvidence,
-            })
-        ) {
+        // Hash-bound replay only through the verified, claim-bound
+        // receipt — never raw ledger JSON after a failed check.
+        const hashBound = verifiedReceipt(
+          db,
+          historicalKey,
+          'run.worker.resume-step',
+          { runId, releaseId: request.body.releaseId },
+          intentHash({
+            runId,
+            releaseId: request.body.releaseId,
+            approvalCount: bodyApprovalCount,
+            serviceEvidence: historicalEvidence,
+          }),
+        );
+        if (hashBound !== null) {
           return reply.code(200).send({
-            ...JSON.parse(historical.result),
+            ...hashBound,
             duplicate: true,
             stepId: request.body.stepId,
           });
@@ -1873,6 +1967,7 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
         db,
         `worker-resume-${String(runId)}-${String(request.body.releaseId)}-${String(generation)}-${String(approvalCount)}`,
         'run.worker.resume-step',
+        { runId, releaseId: request.body.releaseId },
       );
       if (durableOuter !== null) {
         return reply
@@ -1883,11 +1978,28 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
         db,
         `worker-resume-proposal-${String(runId)}-${String(request.body.releaseId)}-${String(generation)}-${String(approvalCount)}`,
         'run.worker.proposal',
+        { runId, releaseId: request.body.releaseId },
       );
       if (durableInner !== null) {
         return reply
           .code(200)
           .send({ ...durableInner, duplicate: true, stepId: request.body.stepId });
+      }
+      // Live authority before fresh inspection: a missing, invalid
+      // or pending claim must never cause workspace I/O.
+      const reservation = validateWorkerStepReservation(db, runId);
+      if (reservation?.releaseId !== request.body.releaseId) {
+        settleStaleReservation(db, runId, request.body.releaseId);
+        throw new RunError(
+          409,
+          `worker resume for run ${String(runId)} has no matching released reservation (authority may have changed; the stale reservation was settled)`,
+        );
+      }
+      if (existing.state !== 'executing') {
+        throw new RunError(
+          409,
+          `resume step for run ${String(runId)} requires executing (got ${existing.state})`,
+        );
       }
       const stableEvidence = serviceEvidenceFor(db, runId);
       const serviceEvidence =
@@ -1915,23 +2027,6 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
         approvalCount,
         serviceEvidence: intentEvidence,
       };
-      const reservation = validateWorkerStepReservation(db, runId);
-      if (reservation?.releaseId !== request.body.releaseId) {
-        // Authority invalidated after acquisition: settle the
-        // stale row so it stops blocking other runs, and explain
-        // the hold instead of leaving a dead reservation.
-        settleStaleReservation(db, runId, request.body.releaseId);
-        throw new RunError(
-          409,
-          `worker resume for run ${String(runId)} has no matching released reservation (authority may have changed; the stale reservation was settled)`,
-        );
-      }
-      if (existing.state !== 'executing') {
-        throw new RunError(
-          409,
-          `resume step for run ${String(runId)} requires executing (got ${existing.state})`,
-        );
-      }
       const outcome = await runIdempotentAsync(
         db,
         {
