@@ -1473,6 +1473,27 @@ describe('runs panel — questions, cancel, resume', () => {
     expect(byTestId('question-controls')).toBeNull();
   });
 
+  it('shows an open question read-only when the run awaits approval', async () => {
+    seedRun(10, run({ id: 50, state: 'awaiting_plan_approval', stateVersion: 3 }), {
+      questions: [
+        {
+          id: 200,
+          runId: 50,
+          planRevisionId: 100,
+          question: 'Side question?',
+          askedAt: '2026-06-01T12:00:00.000Z',
+          answeredAt: null,
+          answer: null,
+          state: 'open',
+        },
+      ],
+    });
+    await openCard(10);
+    expect(byTestId('open-question-readonly')).not.toBeNull();
+    expect(text('open-question')).toBe('Side question?');
+    expect(byTestId('question-controls')).toBeNull();
+  });
+
   it('renders no question controls when awaiting_answer has no open question', async () => {
     seedRun(10, run({ id: 50, state: 'awaiting_answer', stateVersion: 5 }));
     await openCard(10);

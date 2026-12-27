@@ -69,3 +69,20 @@ Tests: `tests/integration/board-projection.test.ts` (red case first: a waiting t
   exercises these paths.
 - Open questions surface on every run state with `answer` reason and
   priority, with `answer` actions only while `awaiting_answer`.
+
+## Attempt-8 remediation (review 18a4d6e7-0511-4c7a-89af-3dc5ef19533f)
+
+- Switching runs clears the targeted actionRef/revision so a question
+  from run B never filters run C's questions; normal card entry seeds a
+  focusedRun hint so manual selection is recorded and restored.
+- Desk preserve-range now marks the preserved range stale instead of
+  confirming the unrendered revision as current.
+- Attention Load more is generation-bound: a newer continuation
+  supersedes an in-flight one, and restart installs bump the snapshot
+  version. Mark viewed installs only an exact-watermark receipt with a
+  non-decreasing viewedRev, without a stale-poll bypass flag.
+- Open questions render read-only (exact question text) on runs in any
+  non-awaiting_answer state, keeping the decision independently
+  reachable. Cross-project answer journey covered by an integration
+  test (answer via API, attention cleared, other project's desk
+  unchanged).

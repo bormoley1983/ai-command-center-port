@@ -406,6 +406,68 @@ describe('attention mark viewed', () => {
   });
 });
 
+describe('attention mark viewed stale snapshot', () => {
+  it('ignores a Mark viewed refresh from a different watermark', async () => {
+    fetchMock
+      .mockResolvedValueOnce(
+        ok({
+          asOfSeq: 1,
+          viewedRev: 0,
+          counts: { pending: 1, unread: 1, cards: 1 },
+          next: null,
+          items: [
+            {
+              requestId: 'review-1-2',
+              reason: 'review',
+              summary: 'review pending',
+              cardId: 1,
+              runId: 1,
+              revision: 2,
+              resultRef: 'run-1-2',
+            },
+          ],
+        }),
+      )
+      .mockResolvedValueOnce(ok({ ok: true }))
+      .mockResolvedValueOnce(
+        ok({
+          asOfSeq: 2,
+          viewedRev: 1,
+          counts: { pending: 1, unread: 0, cards: 1 },
+          next: null,
+          items: [
+            {
+              requestId: 'review-1-2',
+              reason: 'review',
+              summary: 'review pending',
+              cardId: 1,
+              runId: 1,
+              revision: 2,
+              resultRef: 'run-1-2',
+            },
+          ],
+        }),
+      );
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root: Root = createRoot(container);
+    await act(async () => {
+      root.render(createElement(AttentionPanel, { onNavigate: vi.fn() }));
+    });
+    const btn = [...container.querySelectorAll('button')].find((b) =>
+      b.textContent?.includes('Mark viewed'),
+    )!;
+    await act(async () => {
+      btn.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    expect(container.textContent).toContain('unread 1');
+    await act(async () => {
+      root.unmount();
+    });
+    container.remove();
+  });
+});
+
 describe('attention loadMore guards', () => {
   it('replaces the snapshot when a continuation belongs to a different watermark', async () => {
     fetchMock

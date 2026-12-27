@@ -886,6 +886,14 @@ export function RunsPanel(props: RunsPanelProps): JSX.Element {
               </div>
             )}
 
+            {openQuestion !== null && run.state !== 'awaiting_answer' && (
+              <div data-testid="open-question-readonly">
+                <p className="open-question" data-testid="open-question">
+                  {openQuestion.question}
+                </p>
+              </div>
+            )}
+
             {run.state === 'awaiting_answer' && openQuestion !== null && (
               <div className="question-controls" data-testid="question-controls">
                 <p className="open-question" data-testid="open-question">

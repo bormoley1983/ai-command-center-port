@@ -26,6 +26,7 @@ export function AttentionPanel({
   const [lastChecked, setLastChecked] = useState<string | null>(null);
   const genRef = useRef(0);
   const snapshotVersionRef = useRef(0);
+  const loadMoreGenRef = useRef(0);
   const forceRef = useRef(false);
   const seqRef = useRef(-1);
   const viewedRevRef = useRef(-1);
@@ -89,14 +90,20 @@ export function AttentionPanel({
     const gen = genRef.current;
     const baseSeq = seqRef.current;
     const version = snapshotVersionRef.current;
+    const myGen = ++loadMoreGenRef.current;
     const token = next;
     try {
       const result = await fetchAttention({ pageToken: token });
-      if (gen !== genRef.current || version !== snapshotVersionRef.current) {
-        return; // snapshot replaced by a poll while paging; discard obsolete page
+      if (
+        gen !== genRef.current ||
+        version !== snapshotVersionRef.current ||
+        myGen !== loadMoreGenRef.current
+      ) {
+        return; // snapshot replaced or a newer continuation started; discard
       }
       if (result.asOfSeq !== baseSeq || (result.items.length === 0 && result.next === null)) {
         // Watermark moved, or a restarted first page: replace, do not append.
+        snapshotVersionRef.current += 1;
         setItems(result.items);
         setCounts(result.counts);
         setNext(result.next ?? null);
@@ -132,6 +139,7 @@ export function AttentionPanel({
             <li key={item.requestId}>
               <button
                 type="button"
+                data-testid={`attention-${item.actionRef}`}
                 disabled={error !== null}
                 onClick={() => {
                   originRef.current = originProvider
@@ -156,13 +164,14 @@ export function AttentionPanel({
                   onClick={async () => {
                     try {
                       await markViewed(item.resultRef!);
-                      forceRef.current = true;
+                      // The receipt is authoritative for this snapshot;
+                      // do not let a stale poll bypass the comparisons.
                       const result = await fetchAttention({});
                       if (
-                        result &&
-                        Array.isArray(result.items) &&
-                        result.asOfSeq >= seqRef.current
+                        result.asOfSeq === seqRef.current &&
+                        (result.viewedRev ?? 0) >= viewedRevRef.current
                       ) {
+                        snapshotVersionRef.current += 1;
                         seqRef.current = result.asOfSeq;
                         setItems(result.items);
                         setCounts(result.counts);

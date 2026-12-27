@@ -16,6 +16,7 @@ import {
 } from '../../src/server/auth/credentials.js';
 import { authRoutes } from '../../src/server/routes/auth.js';
 import { boardRoutes } from '../../src/server/routes/board.js';
+import { runRoutes } from '../../src/server/routes/runs.js';
 import { LoginRateLimiter } from '../../src/server/auth/rate-limit.js';
 import { mapErrorToEnvelope, sendError } from '../../src/server/errors.js';
 import { createCard } from '../../src/server/board/cards.js';
@@ -65,6 +66,7 @@ async function build() {
     cookieSecure: false,
   });
   await s.register(boardRoutes, { db: app });
+  await s.register(runRoutes, { db: app });
   await s.ready();
   return s;
 }
@@ -388,5 +390,58 @@ describe('P07 projections', () => {
       ).counts.unread,
     ).toBe(0);
     await s.close();
+  });
+});
+
+describe('P07 cross-project answer journey', () => {
+  it('answers a question from another project through the API and clears it from attention', async () => {
+    await createAccount(app, {
+      username: USERNAME,
+      credential: await hashPassword(PASSWORD, FLOOR),
+    });
+    const { mkdirSync } = await import('node:fs');
+    const dirA = join(root, 'a');
+    const dirB = join(root, 'b');
+    mkdirSync(dirA);
+    mkdirSync(dirB);
+    const pA = registerProject(app, { path: dirA, alias: 'A' }, { isReadable: () => true });
+    const pB = registerProject(app, { path: dirB, alias: 'B' }, { isReadable: () => true });
+    const waiting = await seedWaiting(pB.id, 'Waiting elsewhere');
+    const s = await build();
+    const jar = await signIn(s);
+    const before = await s.inject({
+      method: 'GET',
+      url: '/api/v1/attention?reason=answer',
+      headers: headers(jar),
+    });
+    expect(
+      before.json().items.some((i: any) => i.actionRef === `question-${waiting.question.id}`),
+    ).toBe(true);
+    const csrf = jar.get(CSRF_COOKIE_NAME);
+    const res = await s.inject({
+      method: 'POST',
+      url: `/api/v1/runs/${waiting.run.id}/questions/${waiting.question.id}/answer`,
+      headers: headers(jar, {
+        'x-csrf-token': csrf ?? '',
+        'content-type': 'application/json',
+        'idempotency-key': 'cross-project-answer-1',
+      }),
+      payload: { answer: 'Use label X', expectedStateVersion: waiting.run.stateVersion },
+    });
+    expect(res.statusCode).toBe(200);
+    const after = await s.inject({
+      method: 'GET',
+      url: '/api/v1/attention?reason=answer',
+      headers: headers(jar),
+    });
+    expect(
+      after.json().items.some((i: any) => i.actionRef === `question-${waiting.question.id}`),
+    ).toBe(false);
+    const desk = await s.inject({
+      method: 'GET',
+      url: `/api/v1/desk?projectId=${pA.id}`,
+      headers: headers(jar),
+    });
+    expect(desk.json().items.map((i: any) => i.cardId)).not.toContain(waiting.card.id);
   });
 });

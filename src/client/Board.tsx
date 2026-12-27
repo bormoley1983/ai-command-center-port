@@ -140,7 +140,7 @@ export function Board(): JSX.Element {
   // receives it while viewing that card, so a stale request can
   // never initialize an unrelated card's selection.
   const [focusedRun, setFocusedRun] = useState<{
-    runId: number;
+    runId: number | null;
     cardId: number;
     actionRef?: string;
     revision?: number;
@@ -229,9 +229,11 @@ export function Board(): JSX.Element {
         deskSeqRef.current = r.asOfSeq;
         deskViewedRevRef.current = r.viewedRev ?? 0;
         if (deskItems.length > 0 && deskNext !== null) {
-          // Preserve the loaded range and focus by card ID; refresh on
-          // the next explicit load-more or selection change.
-          setDeskStale(false);
+          // Preserve the loaded range and focus by card ID, but mark it
+          // stale: the unrendered newer revision may have resolved a
+          // visible item, so its actions stay disabled until Load more
+          // or an explicit refresh confirms the current page.
+          setDeskStale(true);
           return;
         }
         setDeskItems(r.items);
@@ -897,7 +899,7 @@ export function Board(): JSX.Element {
                           // view.cardId) hides the previous card's controls
                           // while this one loads.
                           openRunSeqRef.current++;
-                          setFocusedRun(null);
+                          setFocusedRun({ cardId: card.id, runId: null });
                           setView({ name: 'card', cardId: card.id });
                         }}
                         data-testid={`card-${card.id}`}
@@ -1094,7 +1096,13 @@ export function Board(): JSX.Element {
                 refreshTick={runsTick}
                 onSelectedRunChange={(runId) => {
                   if (focusedRun !== null && focusedRun.cardId === cardDetail.card.id) {
-                    setFocusedRun({ ...focusedRun, runId: runId ?? focusedRun.runId });
+                    setFocusedRun(
+                      runId === focusedRun.runId
+                        ? { ...focusedRun }
+                        : { cardId: focusedRun.cardId, runId: runId ?? focusedRun.runId },
+                    );
+                  } else {
+                    setFocusedRun({ cardId: cardDetail.card.id, runId });
                   }
                 }}
                 focusedRunId={
