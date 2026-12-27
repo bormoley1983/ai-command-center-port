@@ -556,6 +556,34 @@ export function serviceEvidenceFor(
     } catch {
       return `unstable:${rel}`;
     }
+    // Authorized-directory handle: hold a descriptor for the
+    // root itself across the file open, so the authorization
+    // check is against the directory object, not a pathname
+    // that can be re-bound between checks. The fd's identity
+    // is verified before the file open and again before any
+    // byte is read; the file descriptor's identity is then
+    // verified against the pre-open snapshot.
+    let rootFd: number | undefined;
+    if (expectedRootIdentity !== undefined) {
+      try {
+        rootFd = fs.openSync(rootPath, 'r');
+        const rootStat = fs.fstatSync(rootFd);
+        if (
+          rootStat.isSymbolicLink() ||
+          !rootStat.isDirectory() ||
+          `${String(rootStat.dev)}:${String(rootStat.ino)}` !== expectedRootIdentity
+        ) {
+          fs.closeSync(rootFd);
+          rootFd = undefined;
+          return `root-unstable:${rel}`;
+        }
+      } catch {
+        if (rootFd !== undefined) {
+          fs.closeSync(rootFd);
+        }
+        return `root-unstable:${rel}`;
+      }
+    }
     // Verified-handle read: open once, verify the handle's
     // identity (dev/ino) against the resolved path, then read
     // exclusively through the descriptor — the pathname is never
@@ -565,6 +593,18 @@ export function serviceEvidenceFor(
     try {
       const fd = fs.openSync(real, 'r');
       try {
+        if (rootFd !== undefined) {
+          const rootStat = fs.fstatSync(rootFd);
+          fs.closeSync(rootFd);
+          rootFd = undefined;
+          if (
+            rootStat.isSymbolicLink() ||
+            !rootStat.isDirectory() ||
+            `${String(rootStat.dev)}:${String(rootStat.ino)}` !== expectedRootIdentity
+          ) {
+            return `root-unstable:${rel}`;
+          }
+        }
         // Re-verify the traversal against the opened descriptor
         // BEFORE reading: a parent swapped between resolution and
         // open cannot redirect the descriptor (identity is checked
@@ -2120,16 +2160,76 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
             // with a still-pending ledger, never a false
             // success on a zero-change finalization.
             withWriteTransaction(db, () => {
+              // Revalidate the ORIGINAL claim identity and
+              // approval eligibility inside the transaction: a
+              // competing writer may have replaced the pending
+              // claim or changed ownership between the lookup
+              // above and this write — never finalize a stale
+              // binding.
               const claimRow = db
-                .statement<{ result: string }>('SELECT result FROM idempotency_keys WHERE key = ?')
+                .statement<{
+                  intentHash: string;
+                  resourceType: string;
+                  result: string;
+                  createdAt: string;
+                }>(
+                  'SELECT intent_hash AS intentHash, resource_type AS resourceType, result, created_at AS createdAt FROM idempotency_keys WHERE key = ?',
+                )
                 .get(
                   `worker-resume-${String(runId)}-${String(request.body.releaseId)}-${String(generation)}-${String(bodyApprovalCount)}`,
                 );
-              if (claimRow?.result !== '__idempotency_pending__') {
+              if (
+                claimRow?.result !== '__idempotency_pending__' ||
+                claimRow.intentHash !== historical.intentHash ||
+                claimRow.resourceType !== 'run.worker.resume-step' ||
+                claimRow.createdAt !== claimCreatedAt
+              ) {
                 throw new RunError(
                   409,
                   `resume step for run ${String(runId)} has no completed receipt for the carried identity`,
                 );
+              }
+              const fresh = db
+                .statement<{
+                  command_id: string;
+                  status: string;
+                  resume_step_key: string | null;
+                  target_plan_revision: number | null;
+                  requested_at: string;
+                }>(
+                  'SELECT command_id, status, resume_step_key, target_plan_revision, requested_at FROM command_approvals WHERE id = ?',
+                )
+                .get(candidates[0]!.id);
+              const eligible =
+                fresh?.status === 'pending' &&
+                fresh.command_id === candidates[0]!.command_id &&
+                (keyedAll.length > 0
+                  ? fresh.resume_step_key ===
+                    `worker-resume-${String(runId)}-${String(request.body.releaseId)}-${String(generation)}-${String(bodyApprovalCount)}`
+                  : fresh.resume_step_key === null &&
+                    fresh.target_plan_revision === frozenRevision &&
+                    fresh.requested_at >= claimCreatedAt);
+              if (!eligible) {
+                throw new RunError(
+                  409,
+                  `resume step for run ${String(runId)} has no completed receipt for the carried identity`,
+                );
+              }
+              if (keyedAll.length === 0) {
+                const decidedNow = db
+                  .statement<{ id: number }>(
+                    `SELECT id FROM command_approvals
+                     WHERE run_id = ? AND status != 'pending' AND id != ?
+                       AND resume_step_key IS NULL
+                       AND target_plan_revision = ? AND requested_at >= ?`,
+                  )
+                  .all(runId, candidates[0]!.id, frozenRevision ?? -1, claimCreatedAt);
+                if (decidedNow.length > 0) {
+                  throw new RunError(
+                    409,
+                    `resume step for run ${String(runId)} has no completed receipt for the carried identity`,
+                  );
+                }
               }
               try {
                 if (keyedAll.length === 0) {

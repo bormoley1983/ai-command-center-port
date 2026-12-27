@@ -66,21 +66,28 @@ function fakeFs(state: {
   swapOnClose?: boolean;
   swapAfterLstats?: number;
   swapOnRealpath?: boolean;
+  swapOnOpen?: boolean;
+  rootFdBad?: boolean;
   counter?: { opens: number; reads: number };
   eof?: boolean;
 }): InspectFs {
-  let opens = 0;
   let closes = 0;
   let lstats = 0;
+  let fileOpens = 0;
   let swappedOnRealpath = false;
+  let swappedOnOpen = false;
+  const fdStats = new Map<number, FakeStat>();
+  let nextFd = 42;
   const current = (): { rootIno: number; subIno: number; fileIno: number } => {
-    const swapped = state.swapOnRealpath
-      ? swappedOnRealpath
-      : state.swapAfterLstats !== undefined
-        ? lstats >= state.swapAfterLstats
-        : state.swapOnClose
-          ? closes >= 1
-          : opens >= (state.swapAfterOpens ?? 1);
+    const swapped = state.swapOnOpen
+      ? swappedOnOpen
+      : state.swapOnRealpath
+        ? swappedOnRealpath
+        : state.swapAfterLstats !== undefined
+          ? lstats >= state.swapAfterLstats
+          : state.swapOnClose
+            ? closes >= 1
+            : fileOpens >= (state.swapAfterOpens ?? 1);
     return swapped && state.postOpen
       ? { rootIno: state.rootIno, subIno: state.subIno, fileIno: state.fileIno, ...state.postOpen }
       : { rootIno: state.rootIno, subIno: state.subIno, fileIno: state.fileIno };
@@ -108,18 +115,38 @@ function fakeFs(state: {
       }
       return p;
     }) as unknown as InspectFs['realpathSync'],
-    openSync: (() => {
-      if (state.swapOnRealpath) {
-        // Original directory restored before the post-open walk.
+    openSync: ((raw: string) => {
+      const p = raw.replace(/\\/g, '/');
+      const isRoot = p === '/root';
+      if (!isRoot) {
+        fileOpens += 1;
+      }
+      if (state.swapOnOpen && !isRoot && fileOpens === 1) {
+        // Late replacement: the descriptor captures the
+        // replacement identity; pathname lookups afterwards
+        // see the swapped state, but the fd keeps its own.
+        swappedOnOpen = true;
+      }
+      if ((state.swapOnOpen || state.swapOnRealpath) && !isRoot && fileOpens > 1) {
+        // Original directory restored before the next file.
+        swappedOnOpen = false;
         swappedOnRealpath = false;
       }
-      opens += 1;
       if (state.counter) {
         state.counter.opens += 1;
       }
-      return 42;
+      const fd = nextFd++;
+      const c = current();
+      fdStats.set(
+        fd,
+        isRoot ? stat(state.rootFdBad ? 99 : c.rootIno, 0, false) : stat(c.fileIno, 5),
+      );
+      return fd;
     }) as unknown as InspectFs['openSync'],
-    fstatSync: (() => stat(current().fileIno, 5)) as unknown as InspectFs['fstatSync'],
+    fstatSync: ((fd: number) => {
+      const captured = fdStats.get(fd);
+      return captured ?? stat(current().fileIno, 5);
+    }) as unknown as InspectFs['fstatSync'],
     readSync: ((_fd: number, buffer: Buffer, offset: number, length: number) => {
       if (state.counter) {
         state.counter.reads += 1;
@@ -130,8 +157,12 @@ function fakeFs(state: {
       Buffer.from('hello').copy(buffer, offset);
       return Math.min(length, 5);
     }) as unknown as InspectFs['readSync'],
-    closeSync: (() => {
-      closes += 1;
+    closeSync: ((fd: number) => {
+      // Only file-descriptor closes trip the swap; the
+      // authorized-directory handle is infrastructure.
+      if (!fdStats.get(fd)?.isDirectory()) {
+        closes += 1;
+      }
     }) as unknown as InspectFs['closeSync'],
   };
 }
@@ -216,6 +247,44 @@ describe('serviceEvidenceFor fs injection', () => {
     expect(ev?.stepDigests).toContain('root-unstable:sub/data.txt');
     expect(ev?.stepDigests).not.toContain(createHash('sha256').update('hello').digest('hex'));
     expect(counter.opens).toBe(0);
+    expect(counter.reads).toBe(0);
+  });
+
+  it('fails closed when the authorized-directory handle itself carries a foreign identity', () => {
+    const counter = { opens: 0, reads: 0 };
+    const ev = serviceEvidenceFor(
+      seed(),
+      1,
+      fakeFs({ rootIno: 1, subIno: 2, fileIno: 3, rootFdBad: true, counter }),
+      '1:1',
+    );
+    expect(ev?.contentOk).toBe(false);
+    expect(ev?.stepDigests).toContain('root-unstable:sub/data.txt');
+    expect(counter.reads).toBe(0);
+  });
+
+  it('fails closed when the replacement lands at the file open itself (descriptor-captured identity)', () => {
+    const counter = { opens: 0, reads: 0 };
+    // All pathname checks see the original; the descriptor
+    // captured at open describes the replacement (distinct
+    // file identity). The fd-captured fstat must refuse
+    // before any byte is read.
+    const ev = serviceEvidenceFor(
+      seed(),
+      1,
+      fakeFs({
+        rootIno: 1,
+        subIno: 2,
+        fileIno: 3,
+        postOpen: { fileIno: 88 },
+        swapOnOpen: true,
+        counter,
+      }),
+      '1:1',
+    );
+    expect(ev?.contentOk).toBe(false);
+    expect(ev?.stepDigests).toContain('unstable:sub/data.txt');
+    expect(ev?.stepDigests).not.toContain(createHash('sha256').update('hello').digest('hex'));
     expect(counter.reads).toBe(0);
   });
 

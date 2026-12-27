@@ -548,11 +548,12 @@ describe('P03 next-action / proceed / release-claim routes', () => {
         .get(`worker-resume-1-${releaseId}-1-0`)!.result,
     ).toBe('__idempotency_pending__');
     app.exec('DROP TRIGGER p03_abort_finalize');
-    // Zero-change finalization: claim no longer pending, so
-    // the repair refuses and the approval stays unbound.
-    app
-      .statement("UPDATE idempotency_keys SET result = 'sentinel' WHERE key = ?")
-      .run(`worker-resume-1-${releaseId}-1-0`);
+    // Zero-change finalization: claim stays pending, but a
+    // RAISE(IGNORE) trigger silently drops the ledger UPDATE,
+    // so finalized.changes === 0 and the bind must roll back.
+    app.exec(
+      "CREATE TRIGGER p03_ignore_finalize BEFORE UPDATE ON idempotency_keys WHEN NEW.result != '__idempotency_pending__' BEGIN SELECT RAISE(IGNORE); END",
+    );
     const zeroChange = await server.inject({
       method: 'POST',
       url: '/api/v1/runs/1/worker/resume-step',
@@ -567,10 +568,39 @@ describe('P03 next-action / proceed / release-claim routes', () => {
         )
         .get(approvalId)!.k,
     ).toBeNull();
-    // Restoring the pending claim lets the same repair succeed.
+    expect(
+      app
+        .statement<{ result: string }>('SELECT result FROM idempotency_keys WHERE key = ?')
+        .get(`worker-resume-1-${releaseId}-1-0`)!.result,
+    ).toBe('__idempotency_pending__');
+    app.exec('DROP TRIGGER p03_ignore_finalize');
+    // Changed claim: a competing writer replaced the pending
+    // claim's intent hash — the in-transaction revalidation
+    // must refuse with no stale receipt and no bind.
+    const originalHash = app
+      .statement<{ h: string }>('SELECT intent_hash AS h FROM idempotency_keys WHERE key = ?')
+      .get(`worker-resume-1-${releaseId}-1-0`)!.h;
     app
-      .statement("UPDATE idempotency_keys SET result = '__idempotency_pending__' WHERE key = ?")
-      .run(`worker-resume-1-${releaseId}-1-0`);
+      .statement('UPDATE idempotency_keys SET intent_hash = ? WHERE key = ?')
+      .run('changed-intent', `worker-resume-1-${releaseId}-1-0`);
+    const changedClaim = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/worker/resume-step',
+      headers: headers(),
+      payload: body,
+    });
+    expect(changedClaim.statusCode).toBe(409);
+    expect(
+      app
+        .statement<{ k: string | null }>(
+          'SELECT resume_step_key AS k FROM command_approvals WHERE id = ?',
+        )
+        .get(approvalId)!.k,
+    ).toBeNull();
+    app
+      .statement('UPDATE idempotency_keys SET intent_hash = ? WHERE key = ?')
+      .run(originalHash, `worker-resume-1-${releaseId}-1-0`);
+    // The same repair now succeeds.
     const repaired = await server.inject({
       method: 'POST',
       url: '/api/v1/runs/1/worker/resume-step',
@@ -579,6 +609,91 @@ describe('P03 next-action / proceed / release-claim routes', () => {
     });
     expect(repaired.statusCode).toBe(200);
     expect(repaired.json()).toMatchObject({ requested: true, approvalId, duplicate: true });
+    await server.close();
+    app.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('legacy repair refuses a changed claim resource or changed candidate status inside the transaction', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'p03-legacy-revalidate-'));
+    writeFileSync(join(dir, 'data.txt'), 'v1');
+    const { app } = seed('manual');
+    app.statement('UPDATE projects SET root_path = ? WHERE id = 1').run(dir);
+    app.statement('UPDATE plan_revisions SET read_scope_json = ? WHERE id = 1').run('["data.txt"]');
+    app.statement('UPDATE plan_revisions SET commands_json = ? WHERE id = 1').run(
+      JSON.stringify([
+        {
+          id: 'cmd-a',
+          executable: process.execPath,
+          arguments: ['-e', 'process.exit(0)'],
+          workingDirectory: '.',
+          purpose: 'test command',
+        },
+      ]),
+    );
+    const releaseId = approve(app);
+    const { server, headers } = await authedServer(app);
+    expect(
+      (
+        await server.inject({
+          method: 'POST',
+          url: '/api/v1/runs/1/proceed',
+          headers: headers(),
+          payload: { releaseId, expectedRunVersion: 3 },
+        })
+      ).statusCode,
+    ).toBe(201);
+    const body = {
+      releaseId,
+      stepId: `resume-step-1-${releaseId}-1-0`,
+      approvalCount: 0,
+    };
+    const first = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/worker/resume-step',
+      headers: headers(),
+      payload: body,
+    });
+    expect(first.statusCode).toBe(200);
+    const approvalId = first.json().approvalId as number;
+    app
+      .statement("UPDATE idempotency_keys SET result = '__idempotency_pending__' WHERE key = ?")
+      .run(`worker-resume-1-${releaseId}-1-0`);
+    app
+      .statement('UPDATE command_approvals SET resume_step_key = NULL WHERE id = ?')
+      .run(approvalId);
+    // Changed claim resource type: revalidation refuses.
+    app
+      .statement("UPDATE idempotency_keys SET resource_type = 'other' WHERE key = ?")
+      .run(`worker-resume-1-${releaseId}-1-0`);
+    const badResource = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/worker/resume-step',
+      headers: headers(),
+      payload: body,
+    });
+    expect(badResource.statusCode).toBe(409);
+    app
+      .statement(
+        "UPDATE idempotency_keys SET resource_type = 'run.worker.resume-step' WHERE key = ?",
+      )
+      .run(`worker-resume-1-${releaseId}-1-0`);
+    // Changed candidate status: revalidation refuses, no bind.
+    app.statement("UPDATE command_approvals SET status = 'granted' WHERE id = ?").run(approvalId);
+    const badCandidate = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/worker/resume-step',
+      headers: headers(),
+      payload: body,
+    });
+    expect(badCandidate.statusCode).toBe(409);
+    expect(
+      app
+        .statement<{ k: string | null }>(
+          'SELECT resume_step_key AS k FROM command_approvals WHERE id = ?',
+        )
+        .get(approvalId)!.k,
+    ).toBeNull();
     await server.close();
     app.close();
     rmSync(dir, { recursive: true, force: true });
