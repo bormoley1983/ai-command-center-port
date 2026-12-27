@@ -283,6 +283,162 @@ describe('P03 next-action / proceed / release-claim routes', () => {
     rmSync(dir, { recursive: true, force: true });
   });
 
+  it('crash-reconciled receipt replays durably after file change and root move (complete binding)', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'p03-crash-binding-'));
+    writeFileSync(join(dir, 'data.txt'), 'v1');
+    const { app } = seed('manual');
+    app.statement('UPDATE projects SET root_path = ? WHERE id = 1').run(dir);
+    app.statement('UPDATE plan_revisions SET read_scope_json = ? WHERE id = 1').run('["data.txt"]');
+    app.statement('UPDATE plan_revisions SET commands_json = ? WHERE id = 1').run(
+      JSON.stringify([
+        {
+          id: 'cmd-a',
+          executable: process.execPath,
+          arguments: ['-e', 'process.exit(0)'],
+          workingDirectory: '.',
+          purpose: 'test command',
+        },
+      ]),
+    );
+    const releaseId = approve(app);
+    const counter = { opens: 0, reads: 0 };
+    const { server, headers } = await authedServer(app, undefined, countingFs(counter));
+    expect(
+      (
+        await server.inject({
+          method: 'POST',
+          url: '/api/v1/runs/1/proceed',
+          headers: headers(),
+          payload: { releaseId, expectedRunVersion: 3 },
+        })
+      ).statusCode,
+    ).toBe(201);
+    const body = {
+      releaseId,
+      stepId: `resume-step-1-${releaseId}-1-0`,
+      approvalCount: 0,
+    };
+    const first = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/worker/resume-step',
+      headers: headers(),
+      payload: body,
+    });
+    expect(first.statusCode).toBe(200);
+    const approvalId = first.json().approvalId as string;
+    app
+      .statement("UPDATE idempotency_keys SET result = '__idempotency_pending__' WHERE key = ?")
+      .run(`worker-resume-1-${releaseId}-1-0`);
+    const retry = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/worker/resume-step',
+      headers: headers(),
+      payload: body,
+    });
+    expect(retry.statusCode).toBe(200);
+    expect(retry.json()).toMatchObject({ requested: true, approvalId, duplicate: true });
+    writeFileSync(join(dir, 'data.txt'), 'v2-changed');
+    app.statement("UPDATE projects SET root_path = '/tmp/moved-crash-binding' WHERE id = 1").run();
+    // First moved retry settles the stale reservation and holds.
+    const held = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/worker/resume-step',
+      headers: headers(),
+      payload: body,
+    });
+    expect(held.statusCode).toBe(409);
+    const opensAfterSettle = counter.opens;
+    const readsAfterSettle = counter.reads;
+    // Once settled, the reconciled (complete-binding) receipt
+    // replays durably — identical approval, zero further I/O.
+    const second = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/worker/resume-step',
+      headers: headers(),
+      payload: body,
+    });
+    expect(second.statusCode).toBe(200);
+    expect(second.json()).toMatchObject({ requested: true, approvalId, duplicate: true });
+    expect(counter.opens).toBe(opensAfterSettle);
+    expect(counter.reads).toBe(readsAfterSettle);
+    expect(
+      app
+        .statement<{ n: number }>('SELECT COUNT(*) AS n FROM command_approvals WHERE run_id = 1')
+        .get()!.n,
+    ).toBe(1);
+    await server.close();
+    app.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('direct worker proposal gate rejects a moved root, then reauthorizes when the root returns', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'p03-direct-gate-'));
+    const repl = mkdtempSync(join(tmpdir(), 'p03-direct-gate-repl-'));
+    writeFileSync(join(dir, 'data.txt'), 'v1');
+    writeFileSync(join(repl, 'data.txt'), 'replacement');
+    const { app } = seed('manual');
+    app.statement('UPDATE projects SET root_path = ? WHERE id = 1').run(dir);
+    app.statement('UPDATE plan_revisions SET read_scope_json = ?, steps_json = ? WHERE id = 1').run(
+      '["data.txt"]',
+      JSON.stringify([
+        {
+          kind: 'files',
+          changes: [{ operation: 'create', path: 'src/x.ts' }],
+          dependencies: [],
+          checkResources: [],
+          checkFiles: [],
+          checks: '',
+          reason: 'create x',
+        },
+      ]),
+    );
+    const releaseId = approve(app);
+    const { server, headers } = await authedServer(app);
+    expect(
+      (
+        await server.inject({
+          method: 'POST',
+          url: '/api/v1/runs/1/proceed',
+          headers: headers(),
+          payload: { releaseId, expectedRunVersion: 3 },
+        })
+      ).statusCode,
+    ).toBe(201);
+    app.statement('UPDATE projects SET root_path = ? WHERE id = 1').run(repl);
+    const rejected = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/worker/proposal',
+      headers: { ...headers(), 'idempotency-key': 'direct-gate-rejected' },
+      payload: {},
+    });
+    expect(rejected.statusCode).toBe(409);
+    expect(
+      app.statement<{ n: number }>('SELECT COUNT(*) AS n FROM proposals WHERE run_id = 1').get()!.n,
+    ).toBe(0);
+    app.statement('UPDATE projects SET root_path = ? WHERE id = 1').run(dir);
+    // Reauthorization: with the original root back, the same
+    // reservation gate admits the worker step again and the
+    // service-owned resume materializes the proposal.
+    const reauthorized = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/worker/resume-step',
+      headers: headers(),
+      payload: {
+        releaseId,
+        stepId: `resume-step-1-${releaseId}-1-0`,
+        approvalCount: 0,
+      },
+    });
+    expect(reauthorized.statusCode).toBe(200);
+    expect(
+      app.statement<{ n: number }>('SELECT COUNT(*) AS n FROM proposals WHERE run_id = 1').get()!.n,
+    ).toBe(1);
+    await server.close();
+    app.close();
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(repl, { recursive: true, force: true });
+  });
+
   it('service evidence refuses directory, out-of-scope, escape and oversize reads; all-missing analysis 409s', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'p03-markers-'));
     const outside = mkdtempSync(join(tmpdir(), 'p03-outside-'));

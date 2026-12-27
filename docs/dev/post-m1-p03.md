@@ -436,3 +436,19 @@ resume_step_key` is written atomically with the prompt;
   created roots, and historical retries against absent / settled /
   superseded reservations with a counting inspectFs spy asserting
   zero opens and reads.
+
+## Attempt-18 remediation (review be2606fe)
+
+- Crash reconciliation now persists the same complete
+  `claimBinding` as normal prompt creation, using the verified
+  pending claim's intent hash, so retries after repair replay
+  durably (verified purely from the ledger, after settlement)
+  instead of falling through to fresh inspection.
+- `serviceEvidenceFor` samples the root ONCE per file and binds
+  that sample into the parent walk; final verification rejects
+  root-entry drift in either traversal. Regression: a root
+  swapped after the identity observation but before the parent
+  snapshot is refused with no replacement digest.
+- Direct worker gate: a moved root rejects `/worker/proposal`
+  with 409 and no proposal; restoring the original root
+  reauthorizes the same reservation through resume-step.

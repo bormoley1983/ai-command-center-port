@@ -64,15 +64,26 @@ function fakeFs(state: {
   postOpen?: { rootIno?: number; subIno?: number; fileIno?: number };
   swapAfterOpens?: number;
   swapOnClose?: boolean;
+  swapAfterLstats?: number;
+  counter?: { opens: number; reads: number };
   eof?: boolean;
 }): InspectFs {
   let opens = 0;
   let closes = 0;
-  const current = (): { rootIno: number; subIno: number; fileIno: number } =>
-    (state.swapOnClose ? closes >= 1 : opens >= (state.swapAfterOpens ?? 1)) && state.postOpen
+  let lstats = 0;
+  const current = (): { rootIno: number; subIno: number; fileIno: number } => {
+    const swapped =
+      state.swapAfterLstats !== undefined
+        ? lstats >= state.swapAfterLstats
+        : state.swapOnClose
+          ? closes >= 1
+          : opens >= (state.swapAfterOpens ?? 1);
+    return swapped && state.postOpen
       ? { rootIno: state.rootIno, subIno: state.subIno, fileIno: state.fileIno, ...state.postOpen }
       : { rootIno: state.rootIno, subIno: state.subIno, fileIno: state.fileIno };
+  };
   const lstatSync = ((raw: string): FakeStat => {
+    lstats += 1;
     const p = raw.replace(/\\/g, '/');
     const c = current();
     if (p === '/root') {
@@ -91,10 +102,16 @@ function fakeFs(state: {
     realpathSync: ((p: string) => p) as unknown as InspectFs['realpathSync'],
     openSync: (() => {
       opens += 1;
+      if (state.counter) {
+        state.counter.opens += 1;
+      }
       return 42;
     }) as unknown as InspectFs['openSync'],
     fstatSync: (() => stat(current().fileIno, 5)) as unknown as InspectFs['fstatSync'],
     readSync: ((_fd: number, buffer: Buffer, offset: number, length: number) => {
+      if (state.counter) {
+        state.counter.reads += 1;
+      }
       if (state.eof) {
         return 0;
       }
@@ -132,6 +149,34 @@ describe('serviceEvidenceFor fs injection', () => {
     );
     expect(ev?.contentOk).toBe(false);
     expect(ev?.stepDigests).toContain('unstable:sub/data.txt');
+  });
+
+  it('fails closed when the root is swapped after the identity observation, before the parent snapshot', () => {
+    const counter = { opens: 0, reads: 0 };
+    // lstat #1 is the initial root check, lstat #2 is the
+    // per-file root observation (bound into the walk); the
+    // replacement takes effect from lstat #3 onward and stays
+    // stable. The descriptor check agrees with the replacement,
+    // but the bound root entry must still reject it at final
+    // verification.
+    const ev = serviceEvidenceFor(
+      seed(),
+      1,
+      fakeFs({
+        rootIno: 1,
+        subIno: 2,
+        fileIno: 3,
+        postOpen: { rootIno: 99 },
+        swapAfterLstats: 3,
+        counter,
+      }),
+      '1:1',
+    );
+    expect(ev?.contentOk).toBe(false);
+    expect(ev?.stepDigests).toContain('root-unstable:sub/data.txt');
+    expect(ev?.stepDigests).not.toContain(createHash('sha256').update('hello').digest('hex'));
+    // Only the first file was opened, before the swap took hold.
+    expect(counter.opens).toBe(1);
   });
 
   it('fails closed when the opened file identity differs from the pre-open snapshot', () => {

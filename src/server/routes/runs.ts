@@ -442,7 +442,10 @@ export function serviceEvidenceFor(
     // The authorized root itself is part of the identity walk:
     // replacing the root by a junction at the same pathname is
     // detected even for top-level files (empty parent walk).
-    const parentIdentities = (base: string): string[] | null => {
+    const parentIdentities = (
+      base: string,
+      firstStat?: ReturnType<typeof lstatSync>,
+    ): string[] | null => {
       const out: string[] = [];
       let cur = base;
       for (const seg of ['', ...normalized.split('/').slice(0, -1)]) {
@@ -450,7 +453,11 @@ export function serviceEvidenceFor(
           cur = join(cur, seg);
         }
         try {
-          const st = fs.lstatSync(cur);
+          // The root entry is sampled ONCE per file and bound
+          // into this walk: the identity check and the parent
+          // walk never independently sample the root, so a swap
+          // between them cannot let both agree on a replacement.
+          const st = seg === '' && firstStat !== undefined ? firstStat : fs.lstatSync(cur);
           if (st.isSymbolicLink()) {
             return null;
           }
@@ -461,16 +468,17 @@ export function serviceEvidenceFor(
       }
       return out;
     };
-    // Per-traversal root re-check: a root swapped between the
-    // initial check and this file (or between two files) must
-    // stop here, before any parent walk or open for this path.
+    // Per-traversal root re-check: sample the root ONCE, verify
+    // it against the reservation identity, and bind that sample
+    // into the parent walk below.
+    let rootSample: ReturnType<typeof lstatSync> | undefined;
     if (expectedRootIdentity !== undefined) {
       try {
-        const rootNow = fs.lstatSync(rootPath);
+        rootSample = fs.lstatSync(rootPath);
         if (
-          rootNow.isSymbolicLink() ||
-          !rootNow.isDirectory() ||
-          `${String(rootNow.dev)}:${String(rootNow.ino)}` !== expectedRootIdentity
+          rootSample.isSymbolicLink() ||
+          !rootSample.isDirectory() ||
+          `${String(rootSample.dev)}:${String(rootSample.ino)}` !== expectedRootIdentity
         ) {
           return `root-unstable:${rel}`;
         }
@@ -478,7 +486,7 @@ export function serviceEvidenceFor(
         return `root-unstable:${rel}`;
       }
     }
-    const preParents = parentIdentities(rootPath);
+    const preParents = parentIdentities(rootPath, rootSample);
     if (preParents === null) {
       return `unstable:${rel}`;
     }
@@ -512,6 +520,15 @@ export function serviceEvidenceFor(
         // against the pre-open snapshot below) and a swapped parent
         // component is caught here.
         const postParents = parentIdentities(rootPath);
+        // Final verification: the actual root entry of this
+        // traversal must still be the reservation identity.
+        if (
+          postParents !== null &&
+          expectedRootIdentity !== undefined &&
+          (preParents[0] !== expectedRootIdentity || postParents[0] !== expectedRootIdentity)
+        ) {
+          return `root-unstable:${rel}`;
+        }
         if (postParents === null || JSON.stringify(postParents) !== JSON.stringify(preParents)) {
           return `unstable:${rel}`;
         }
@@ -1829,13 +1846,26 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
         // Authority before fresh I/O: a reservation whose
         // authority was invalidated is settled and the replay
         // refused WITHOUT reading the (possibly moved) root.
-        // Once settled, a bound durable receipt (either key) still
-        // replays without workspace access.
+        // Once settled, a bound durable receipt replays purely
+        // from the ledger — never via fresh inspection.
         if (settleStaleReservation(db, runId, request.body.releaseId)) {
           throw new RunError(
             409,
             `resume step for run ${String(runId)} was held: authority changed after acquisition; reauthorize through Proceed`,
           );
+        }
+        const durable = verifiedReceipt(db, historicalKey, 'run.worker.resume-step', {
+          runId,
+          releaseId: request.body.releaseId,
+          generation,
+          approvalCount: bodyApprovalCount,
+        });
+        if (durable !== null) {
+          return reply.code(200).send({
+            ...durable,
+            duplicate: true,
+            stepId: request.body.stepId,
+          });
         }
         const hResv = getWorkerStepReservation(db, request.body.releaseId);
         const hProj = db
@@ -1998,6 +2028,17 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
               requested: true,
               commandId: candidates[0]!.command_id,
               approvalId: candidates[0]!.id,
+              // Same complete binding as normal prompt creation,
+              // using the verified pending claim's intent hash, so
+              // later retries replay durably instead of falling
+              // through to fresh inspection.
+              claimBinding: {
+                runId,
+                releaseId: request.body.releaseId,
+                generation,
+                approvalCount: bodyApprovalCount,
+                intentHash: historical.intentHash,
+              },
             };
             db.statement(
               "UPDATE idempotency_keys SET result = ? WHERE key = ? AND result = '__idempotency_pending__'",
