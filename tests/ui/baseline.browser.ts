@@ -110,6 +110,23 @@ for (const width of [1440, 768, 390, 320]) {
     const unexpected: string[] = [];
     const findings: Record<string, unknown> = {};
     await page.setViewportSize({ width, height: 900 });
+    // Freeze the page wall clock (timers keep running) so client-rendered
+    // timestamps such as AttentionPanel's `Last checked` are deterministic
+    // across consecutive captures. See P07 Issue 4.
+    await page.addInitScript((fixed: string): void => {
+      const RealDate = Date;
+      class FrozenDate extends RealDate {
+        constructor();
+        constructor(value: number | string | Date);
+        constructor(value?: number | string | Date) {
+          super(value ?? fixed);
+        }
+        static override now(): number {
+          return new RealDate(fixed).getTime();
+        }
+      }
+      (globalThis as { Date: unknown }).Date = FrozenDate;
+    }, timestamp);
     await page.route('**/*', async (route) => {
       const request = route.request();
       const url = new URL(request.url());
@@ -224,6 +241,16 @@ for (const width of [1440, 768, 390, 320]) {
 
     async function capture(name: string, hook: string): Promise<void> {
       await expect(page.getByTestId(hook)).toBeVisible();
+      // Settle the P07 AttentionPanel before screenshotting: it fetches
+      // /api/v1/attention asynchronously and renders `Last checked` only
+      // after the first response. Capturing mid-flight makes consecutive
+      // captures differ. Only wait when the panel is mounted (signed-in
+      // Board captures); do not use networkidle — the panel polls every 3s.
+      const attention = page.getByRole('region', { name: 'Attention' });
+      await attention.waitFor({ state: 'visible', timeout: 1000 }).catch((): void => undefined);
+      if (await attention.isVisible().catch((): boolean => false)) {
+        await expect(attention).toContainText('(as of 0)');
+      }
       await page.evaluate(async () => {
         await document.fonts.ready;
       });
