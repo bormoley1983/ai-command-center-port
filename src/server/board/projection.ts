@@ -1,8 +1,12 @@
 /**
  * P07 board read-model projections (D2a desk / D2b attention).
  * Rebuildable from canonical tables only; never mutates execution state.
+ * Derived from ALL outstanding records (every run of a card, every open
+ * question) grouped by actual business identity, not latest-run-only.
  * Cursor tokens bind account scope, filter digest, order and asOfSeq;
- * a mismatched/expired token rebuilds from page one (contracts.md).
+ * a token whose asOfSeq no longer matches the current watermark rebuilds
+ * from page one (so insertions/reordering cannot hide rows). Computation
+ * is synchronous over one better-sqlite3 connection, i.e. one snapshot.
  */
 import { createHash } from 'node:crypto';
 import type { AppDatabase } from '../db/database.js';
@@ -14,6 +18,10 @@ export const MAX_PAGE_LIMIT = 100;
 export type DeskLane = 'inbox' | 'queued' | 'active' | 'waiting' | 'review' | 'done';
 export type AttentionReason = 'recovery' | 'approval' | 'answer' | 'review';
 
+export interface Badge {
+  reason: AttentionReason;
+  actionRef: string;
+}
 export interface DeskItem {
   cardId: number;
   revision: number;
@@ -32,6 +40,8 @@ export interface DeskItem {
   blockedReason: string | null;
   queueOrder: number | null;
   updatedAt: string;
+  pendingCount: number;
+  badges: Badge[];
 }
 export interface DeskResult {
   asOfSeq: number;
@@ -93,7 +103,7 @@ interface QuestionRow {
   state: string;
 }
 
-function asOfSeq(app: AppDatabase): number {
+export function asOfSeq(app: AppDatabase): number {
   return app.statement<{ m: number | null }>('SELECT MAX(seq) AS m FROM events').get()?.m ?? 0;
 }
 export function clampLimit(limit: number | undefined): number {
@@ -117,13 +127,24 @@ interface Token {
 function encodeToken(t: Token): string {
   return Buffer.from(JSON.stringify(t), 'utf8').toString('base64url');
 }
-function decodeToken(raw: string | undefined, scope: string, expectedDigest: string): Token | null {
+function decodeToken(
+  raw: string | undefined,
+  scope: string,
+  expectedDigest: string,
+  currentSeq: number,
+): Token | null {
   if (raw === undefined) {
     return null;
   }
   try {
     const t = JSON.parse(Buffer.from(raw, 'base64url').toString('utf8')) as Token;
-    if (t.scope !== scope || t.digest !== expectedDigest || typeof t.lastId !== 'string') {
+    // Stale watermark, wrong scope/digest, or malformed token: rebuild from page one.
+    if (
+      t.scope !== scope ||
+      t.digest !== expectedDigest ||
+      typeof t.lastId !== 'string' ||
+      t.asOfSeq !== currentSeq
+    ) {
       return null;
     }
     return t;
@@ -131,13 +152,16 @@ function decodeToken(raw: string | undefined, scope: string, expectedDigest: str
     return null;
   }
 }
-
-function latestRun(app: AppDatabase, cardId: number): RunRow | undefined {
+function runsForCard(app: AppDatabase, cardId: number): RunRow[] {
   return app
     .statement<RunRow>(
-      'SELECT id, card_id, project_id, state, state_version, updated_at FROM runs WHERE card_id = ? ORDER BY id DESC LIMIT 1',
+      'SELECT id, card_id, project_id, state, state_version, updated_at FROM runs WHERE card_id = ? ORDER BY id ASC',
     )
-    .get(cardId);
+    .all(cardId);
+}
+function latestRun(app: AppDatabase, cardId: number): RunRow | undefined {
+  const r = runsForCard(app, cardId);
+  return r[r.length - 1];
 }
 function assigneeFor(app: AppDatabase, runId: number | undefined): string | null {
   if (runId === undefined) {
@@ -187,48 +211,125 @@ function laneFor(card: CardRow, run: RunRow | undefined): DeskLane {
   }
   return 'inbox';
 }
-function reasonForRun(run: RunRow | undefined): AttentionReason | null {
-  if (!run) {
-    return null;
-  }
-  if (['recovery_required', 'conflicted', 'paused'].includes(run.state)) {
+export function reasonForState(state: string): AttentionReason | null {
+  if (['recovery_required', 'conflicted', 'paused'].includes(state)) {
     return 'recovery';
   }
-  if (run.state === 'awaiting_answer') {
+  if (state === 'awaiting_answer') {
     return 'answer';
   }
-  if (run.state === 'awaiting_plan_approval' || run.state === 'awaiting_command_approval') {
+  if (state === 'awaiting_plan_approval' || state === 'awaiting_command_approval') {
     return 'approval';
   }
-  if (run.state === 'awaiting_acceptance') {
+  if (state === 'awaiting_acceptance') {
     return 'review';
   }
   return null;
 }
-function openQuestion(app: AppDatabase, runId: number): QuestionRow | undefined {
+function openQuestions(app: AppDatabase, runId: number): QuestionRow[] {
   return app
     .statement<QuestionRow>(
-      "SELECT id, run_id, question, asked_at, state FROM run_questions WHERE run_id = ? AND state = 'open' ORDER BY id ASC LIMIT 1",
+      "SELECT id, run_id, question, asked_at, state FROM run_questions WHERE run_id = ? AND state = 'open' ORDER BY id ASC",
+    )
+    .all(runId);
+}
+function earliestEvent(
+  app: AppDatabase,
+  runId: number,
+): { seq: number; occurred_at: string } | undefined {
+  // Original enqueue event: earliest event for the run, never the latest
+  // (an unrelated later event must not move queue age).
+  return app
+    .statement<{ seq: number; occurred_at: string }>(
+      'SELECT seq, occurred_at FROM events WHERE run_id = ? ORDER BY seq ASC LIMIT 1',
     )
     .get(runId);
 }
-function attentionForCard(
-  app: AppDatabase,
-  card: CardRow,
-): { reason: AttentionReason | null; actionRef: string | null; run: RunRow | undefined } {
-  const run = latestRun(app, card.id);
-  const reason = reasonForRun(run);
-  if (reason === 'answer' && run) {
-    const q = openQuestion(app, run.id);
-    if (q) {
-      return { reason, actionRef: `question-${q.id}`, run };
+function viewedRefs(app: AppDatabase, actor: string): Set<string> {
+  try {
+    const row = app
+      .statement<{ value: string }>('SELECT value FROM app_meta WHERE key = ?')
+      .get(`attention_viewed:${actor}`);
+    const parsed = row ? (JSON.parse(row.value) as Record<string, string>) : {};
+    return new Set(Object.keys(parsed));
+  } catch {
+    return new Set();
+  }
+}
+export function markViewed(app: AppDatabase, actor: string, resultRef: string): void {
+  if (!resultRef || resultRef.length > 128) {
+    throw new Error('invalid resultRef');
+  }
+  const seen = viewedRefs(app, actor);
+  seen.add(resultRef);
+  const value = JSON.stringify(
+    Object.fromEntries([...seen].map((k) => [k, new Date().toISOString()])),
+  );
+  app
+    .statement(
+      'INSERT INTO app_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value',
+    )
+    .run(`attention_viewed:${actor}`, value);
+}
+/** All outstanding attention items for one card, across all its runs. */
+function outstandingForCard(app: AppDatabase, card: CardRow): AttentionItem[] {
+  const items: AttentionItem[] = [];
+  for (const run of runsForCard(app, card.id)) {
+    const reason = reasonForState(run.state);
+    if (!reason) {
+      continue;
+    }
+    const ev = earliestEvent(app, run.id);
+    const base = {
+      priority: PRIORITY[reason],
+      reason,
+      projectId: card.project_id,
+      cardId: card.id,
+      runId: run.id,
+      revision: run.state_version,
+      blockedReason: run.state,
+      lane: laneFor(card, run),
+    };
+    if (reason === 'answer') {
+      const qs = openQuestions(app, run.id);
+      if (qs.length === 0) {
+        continue;
+      } // awaiting_answer with no open question is not an answer request
+      for (const q of qs) {
+        items.push({
+          ...base,
+          requestId: `question-${q.id}`,
+          actionRef: `question-${q.id}`,
+          resultRef: null,
+          enqueuedAt: q.asked_at,
+          enqueueSeq: ev?.seq ?? 0,
+          summary: q.question,
+          allowedActions: ['open', 'answer'],
+        });
+      }
+    } else {
+      // Distinct per state+run+revision: plan and command approvals never collide.
+      const actionRef = `${reason}-${run.state}-${run.id}-${run.state_version}`;
+      items.push({
+        ...base,
+        requestId: actionRef,
+        actionRef,
+        resultRef: reason === 'review' ? `run-${run.id}-${run.state_version}` : null,
+        enqueuedAt: ev?.occurred_at ?? run.updated_at,
+        enqueueSeq: ev?.seq ?? 0,
+        summary: `${reason} pending for run ${run.id} (${run.state})`,
+        allowedActions: ['open'],
+      });
     }
   }
-  if (reason && run) {
-    return { reason, actionRef: `${reason}-${run.id}`, run };
-  }
-  return { reason: null, actionRef: null, run };
+  return items;
 }
+const PRIORITY: Record<AttentionReason, number> = {
+  recovery: 0,
+  approval: 1,
+  answer: 2,
+  review: 3,
+};
 
 export function getDesk(
   app: AppDatabase,
@@ -258,6 +359,8 @@ export function getDesk(
     state: input.state ?? null,
     order: 'queueOrder,id',
   });
+  const seq = asOfSeq(app);
+  const viewed = viewedRefs(app, input.actor);
   const cards = app
     .statement<CardRow>(
       'SELECT * FROM cards WHERE project_id = ? ORDER BY CASE WHEN in_queue = 1 THEN 0 ELSE 1 END ASC, queue_order ASC, id ASC',
@@ -266,27 +369,32 @@ export function getDesk(
     .filter((c) => input.area === undefined || c.area === input.area)
     .filter(
       (c) =>
-        input.state === undefined ||
-        c.status === input.state ||
-        laneFor(c, latestRun(app, c.id)) === input.state,
-    )
-    .filter(
-      (c) =>
         input.assignee === undefined ||
         assigneeFor(app, latestRun(app, c.id)?.id) === input.assignee,
     );
-  const seq = asOfSeq(app);
-  const counts = { cards: cards.length, pending: 0, unread: 0 };
-  const allItems: DeskItem[] = cards.map((c) => {
-    const { reason, actionRef, run } = attentionForCard(app, c);
-    const lane = laneFor(c, run);
-    if (reason) {
-      counts.pending += 1;
+  const allItems: DeskItem[] = [];
+  for (const c of cards) {
+    const outstanding = outstandingForCard(app, c).sort(
+      (a, b) =>
+        a.priority - b.priority ||
+        a.enqueueSeq - b.enqueueSeq ||
+        a.requestId.localeCompare(b.requestId),
+    );
+    const primary = outstanding[0];
+    const run = primary
+      ? runsForCard(app, c.id).find((r) => r.id === primary.runId)
+      : latestRun(app, c.id);
+    const lane = primary ? primary.lane : laneFor(c, run);
+    const stateOk =
+      input.state === undefined ||
+      c.status === input.state ||
+      lane === input.state ||
+      outstanding.some((o) => o.reason === input.state);
+    if (!stateOk) {
+      continue;
     }
-    if (lane === 'review') {
-      counts.unread += 1;
-    }
-    return {
+    const unread = outstanding.some((o) => o.resultRef !== null && !viewed.has(o.resultRef));
+    allItems.push({
       cardId: c.id,
       revision: c.revision,
       projectId: c.project_id,
@@ -297,21 +405,33 @@ export function getDesk(
       assignee: assigneeFor(app, run?.id),
       runId: run?.id ?? null,
       stateVersion: run?.state_version ?? null,
-      reason,
-      actionRef,
-      resultRef: lane === 'review' && run ? `run-${run.id}` : null,
-      allowedActions: reason === 'answer' ? ['open', 'answer'] : ['open'],
-      blockedReason: reason ? (run?.state ?? null) : null,
+      reason: primary?.reason ?? null,
+      actionRef: primary?.actionRef ?? null,
+      resultRef: primary?.resultRef ?? null,
+      allowedActions: primary ? [...primary.allowedActions] : ['open'],
+      blockedReason: primary?.blockedReason ?? null,
       queueOrder: c.queue_order,
       updatedAt: c.updated_at,
-    };
+      pendingCount: outstanding.length,
+      badges: outstanding.map((o) => ({ reason: o.reason, actionRef: o.actionRef })),
+      ...(unread ? { _unread: true } : {}),
+    } as DeskItem);
+  }
+  const counts = {
+    cards: allItems.length,
+    pending: allItems.reduce((n, i) => n + i.pendingCount, 0),
+    unread: allItems.filter((i) => (i as unknown as { _unread?: boolean })._unread).length,
+  };
+  const clean = allItems.map(({ ...i }) => {
+    delete (i as unknown as Record<string, unknown>)._unread;
+    return i as DeskItem;
   });
-  const token = decodeToken(input.pageToken, 'desk', d);
-  const idx = token ? allItems.findIndex((i) => String(i.cardId) === token.lastId) : -1;
-  const from = idx >= 0 ? idx + 1 : 0; // expired/unknown token rebuilds from first page
-  const page = allItems.slice(from, from + limit);
+  const token = decodeToken(input.pageToken, 'desk', d, seq);
+  const idx = token ? clean.findIndex((i) => String(i.cardId) === token.lastId) : -1;
+  const from = idx >= 0 ? idx + 1 : 0;
+  const page = clean.slice(from, from + limit);
   const next =
-    from + limit < allItems.length && page.length > 0
+    from + limit < clean.length && page.length > 0
       ? encodeToken({
           scope: 'desk',
           digest: d,
@@ -322,17 +442,11 @@ export function getDesk(
   return { asOfSeq: seq, projectId: input.projectId, scope: 'desk', counts, items: page, next };
 }
 
-const PRIORITY: Record<AttentionReason, number> = {
-  recovery: 0,
-  approval: 1,
-  answer: 2,
-  review: 3,
-};
 function collectAttention(
   app: AppDatabase,
-  projectId?: number,
-  reason?: AttentionReason,
-  text?: string,
+  projectId: number | undefined,
+  reason: AttentionReason | undefined,
+  text: string | undefined,
 ): AttentionItem[] {
   const cards =
     projectId === undefined
@@ -342,49 +456,19 @@ function collectAttention(
           .all(projectId);
   const items: AttentionItem[] = [];
   for (const c of cards) {
-    const run = latestRun(app, c.id);
-    if (!run) {
-      continue;
+    for (const item of outstandingForCard(app, c)) {
+      if (reason && item.reason !== reason) {
+        continue;
+      }
+      if (
+        text &&
+        !item.summary.toLowerCase().includes(text.toLowerCase()) &&
+        !c.title.toLowerCase().includes(text.toLowerCase())
+      ) {
+        continue;
+      }
+      items.push(item);
     }
-    const r = reasonForRun(run);
-    if (!r || (reason && r !== reason)) {
-      continue;
-    }
-    const q = r === 'answer' ? openQuestion(app, run.id) : undefined;
-    if (r === 'answer' && !q) {
-      continue;
-    }
-    const summary = q?.question ?? `${r} pending for run ${run.id}`;
-    if (
-      text &&
-      !summary.toLowerCase().includes(text.toLowerCase()) &&
-      !c.title.toLowerCase().includes(text.toLowerCase())
-    ) {
-      continue;
-    }
-    // enqueue event: latest event for this run, else run updated_at with seq 0
-    const ev = app
-      .statement<{ seq: number; occurred_at: string }>(
-        'SELECT seq, occurred_at FROM events WHERE run_id = ? ORDER BY seq DESC LIMIT 1',
-      )
-      .get(run.id);
-    items.push({
-      requestId: q ? `question-${q.id}` : `${r}-${run.id}`,
-      revision: run.state_version,
-      priority: PRIORITY[r],
-      reason: r,
-      projectId: c.project_id,
-      cardId: c.id,
-      runId: run.id,
-      actionRef: q ? `question-${q.id}` : `${r}-${run.id}`,
-      resultRef: r === 'review' ? `run-${run.id}` : null,
-      enqueuedAt: q?.asked_at ?? ev?.occurred_at ?? run.updated_at,
-      enqueueSeq: ev?.seq ?? 0,
-      summary,
-      allowedActions: r === 'answer' ? ['open', 'answer'] : ['open'],
-      blockedReason: run.state,
-      lane: laneFor(c, run),
-    });
   }
   items.sort(
     (a, b) =>
@@ -421,11 +505,12 @@ export function getAttention(
     text: input.text ?? null,
     order: 'priority,enqueueSeq,requestId',
   });
-  const all = collectAttention(app, input.projectId, input.reason, input.text);
   const seq = asOfSeq(app);
-  const token = decodeToken(input.pageToken, 'attention', d);
+  const viewed = viewedRefs(app, input.actor);
+  const all = collectAttention(app, input.projectId, input.reason, input.text);
+  const token = decodeToken(input.pageToken, 'attention', d, seq);
   const idx = token ? all.findIndex((i) => i.requestId === token.lastId) : -1;
-  const from = idx >= 0 ? idx + 1 : 0; // expired/unknown token rebuilds from first page
+  const from = idx >= 0 ? idx + 1 : 0;
   const page = all.slice(from, from + limit);
   const next =
     from + limit < all.length && page.length > 0
@@ -441,7 +526,7 @@ export function getAttention(
     scope: 'attention',
     counts: {
       pending: all.length,
-      unread: all.filter((i) => i.reason === 'review').length,
+      unread: all.filter((i) => i.resultRef !== null && !viewed.has(i.resultRef)).length,
       cards: new Set(all.map((i) => i.cardId)).size,
     },
     items: page,

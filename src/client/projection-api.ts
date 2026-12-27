@@ -16,6 +16,8 @@ export interface DeskItem {
   blockedReason: string | null;
   queueOrder: number | null;
   updatedAt: string;
+  pendingCount?: number;
+  badges?: { reason: string; actionRef: string }[];
 }
 export interface DeskResult {
   asOfSeq: number;

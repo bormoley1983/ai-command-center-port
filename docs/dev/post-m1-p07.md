@@ -11,3 +11,11 @@ D2a desk and D2b attention projections, derived read-only from canonical tables 
 Out of scope (not implemented): P03 Proceed/release, P04 review UI, P06 application, P08 conversation/history, P09 operations.
 
 Tests: `tests/integration/board-projection.test.ts` (red case first: a waiting task in another project is hidden from that project's desk while visible in attention; pagination bound, guarded search, 401), `tests/unit/projection-api.test.ts`.
+
+## Remediation of review 72e4851480614478a6e55da40d7faca2 (REVIEW_FAILED on f696f51)
+
+- Attention is account-wide (no home-project filter), paged via `next`, with counts; generation-scoped snapshots, equal/newer-watermark acceptance, older-snapshot rejection, confirmed data preserved with decisions suspended on poll error.
+- Board stores the attention origin and offers a return control; desk projection is fetched and rendered with lane, reason and pending count, preserving selection by card ID.
+- Projections derive from all runs/questions per card: distinct identities per question and per state+run+revision; enqueue uses the earliest event; stale-watermark tokens restart from page one; synchronous single-snapshot computation.
+- Unread counts are per-actor viewed receipts bound to exact `run-<id>-<stateVersion>` result revisions via `POST /api/v1/attention/viewed` (stored in `app_meta`, no schema migration).
+- `limit=0` and negative limits return typed 400 on both GET routes.

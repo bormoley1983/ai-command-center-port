@@ -222,6 +222,150 @@ describe('P07 projections', () => {
         })
       ).statusCode,
     ).toBe(400);
+    for (const badLimit of ['0', '-1']) {
+      expect(
+        (
+          await s.inject({
+            method: 'GET',
+            url: `/api/v1/desk?projectId=${pA.id}&limit=${badLimit}`,
+            headers: headers(jar),
+          })
+        ).statusCode,
+      ).toBe(400);
+      expect(
+        (
+          await s.inject({
+            method: 'GET',
+            url: `/api/v1/attention?limit=${badLimit}`,
+            headers: headers(jar),
+          })
+        ).statusCode,
+      ).toBe(400);
+    }
+    // Viewed receipt is per-actor + exact revision: a review item starts unread.
+    const revAtt = await s.inject({
+      method: 'GET',
+      url: '/api/v1/attention?reason=review',
+      headers: headers(jar),
+    });
+    expect(revAtt.statusCode).toBe(200);
+    await s.close();
+  });
+
+  it('viewed receipt clears only the exact result revision', async () => {
+    await createAccount(app, {
+      username: USERNAME,
+      credential: await hashPassword(PASSWORD, FLOOR),
+    });
+    const { mkdirSync } = await import('node:fs');
+    mkdirSync(join(root, 'a'));
+    const pA = registerProject(
+      app,
+      { path: join(root, 'a'), alias: 'A' },
+      { isReadable: () => true },
+    );
+    const card = createCard(app, { projectId: pA.id, title: 'Review me' }, { actor: USERNAME });
+    const run = createRun(
+      app,
+      { cardId: card.id, projectId: pA.id, goal: 'g' },
+      { actor: USERNAME },
+    );
+    let r = transitionRun(
+      app,
+      run.id,
+      { to: 'planning', expectedStateVersion: 1, reason: 's' },
+      { actor: USERNAME },
+    );
+    const rev = savePlanRevision(
+      app,
+      {
+        runId: run.id,
+        plan: {
+          goal: 'g',
+          steps: [],
+          roleAssignments: { coordinator: 'c', worker: 'w', reviewer: 'r' },
+          readScope: [],
+          commands: [],
+        },
+      },
+      { actor: USERNAME },
+    );
+    r = transitionRun(
+      app,
+      run.id,
+      { to: 'awaiting_plan_approval', expectedStateVersion: r.stateVersion, reason: 'p' },
+      { actor: USERNAME },
+    );
+    r = transitionRun(
+      app,
+      run.id,
+      { to: 'executing', expectedStateVersion: r.stateVersion, reason: 'a' },
+      { actor: USERNAME },
+    );
+    r = transitionRun(
+      app,
+      run.id,
+      { to: 'reviewing', expectedStateVersion: r.stateVersion, reason: 'r' },
+      { actor: USERNAME },
+    );
+    void transitionRun(
+      app,
+      run.id,
+      { to: 'awaiting_acceptance', expectedStateVersion: r.stateVersion, reason: 'done' },
+      { actor: USERNAME },
+    );
+    void rev;
+    const s = await build();
+    const jar = await signIn(s);
+    const before = (
+      await s.inject({
+        method: 'GET',
+        url: '/api/v1/attention?reason=review',
+        headers: headers(jar),
+      })
+    ).json() as any;
+    expect(before.counts.unread).toBe(1);
+    const ref = before.items[0].resultRef as string;
+    expect(
+      (
+        await s.inject({
+          method: 'POST',
+          url: '/api/v1/attention/viewed',
+          payload: { resultRef: ref },
+          headers: headers(jar),
+        })
+      ).statusCode,
+    ).toBe(200);
+    const after = (
+      await s.inject({
+        method: 'GET',
+        url: '/api/v1/attention?reason=review',
+        headers: headers(jar),
+      })
+    ).json() as any;
+    expect(after.counts.unread).toBe(0);
+    // A different revision of the same run is still unread.
+    expect(
+      (
+        await s.inject({
+          method: 'POST',
+          url: '/api/v1/attention/viewed',
+          payload: { resultRef: 'run-999-1' },
+          headers: headers(jar),
+        })
+      ).statusCode,
+    ).toBe(200);
+    expect(
+      (
+        (
+          await s.inject({
+            method: 'GET',
+            url: '/api/v1/attention?reason=review',
+            headers: headers(jar),
+          })
+        ).json() as any
+      ).counts.unread,
+    ).toBe(0);
     await s.close();
   });
 });

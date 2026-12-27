@@ -72,6 +72,7 @@ import { exclusionsForProject } from '../workspace/exclusions.js';
 import {
   getAttention,
   getDesk,
+  markViewed,
   MAX_PAGE_LIMIT,
   type AttentionReason,
 } from '../board/projection.js';
@@ -570,7 +571,7 @@ export async function boardRoutes(
       throw invalidIdError('projectId');
     }
     const limit = request.query.limit === undefined ? undefined : Number(request.query.limit);
-    if (limit !== undefined && !Number.isSafeInteger(limit)) {
+    if (limit !== undefined && (!Number.isSafeInteger(limit) || limit < 1)) {
       throw invalidIdError('limit');
     }
     return getDesk(db, {
@@ -587,7 +588,7 @@ export async function boardRoutes(
     Querystring: { projectId?: string; reason?: string; pageToken?: string; limit?: string };
   }>('/api/v1/attention', { preHandler: guard }, async (request) => {
     const limit = request.query.limit === undefined ? undefined : Number(request.query.limit);
-    if (limit !== undefined && !Number.isSafeInteger(limit)) {
+    if (limit !== undefined && (!Number.isSafeInteger(limit) || limit < 1)) {
       throw invalidIdError('limit');
     }
     if (
@@ -605,6 +606,17 @@ export async function boardRoutes(
       limit,
     });
   });
+  server.post<{ Body: { resultRef: string } }>(
+    '/api/v1/attention/viewed',
+    { preHandler: guard },
+    async (request) => {
+      if (typeof request.body?.resultRef !== 'string' || !request.body.resultRef) {
+        throw invalidIdError('resultRef');
+      }
+      markViewed(db, actorFor(request), request.body.resultRef);
+      return { ok: true };
+    },
+  );
   // Guarded read body: conversation/question search only via POST body (never URL/logs).
   server.post<{
     Body: { q: string; projectId?: number; reason?: string; pageToken?: string; limit?: number };

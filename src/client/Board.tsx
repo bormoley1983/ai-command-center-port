@@ -63,7 +63,8 @@ import { LaunchModePanel } from './LaunchModePanel.js';
 import { getRun } from './runs-api.js';
 import { RetentionPanel } from './RetentionPanel.js';
 import { RecoveryPanel } from './RecoveryPanel.js';
-import { AttentionPanel } from './AttentionPanel.js';
+import { AttentionPanel, type AttentionOrigin } from './AttentionPanel.js';
+import { fetchDesk, type DeskItem } from './projection-api.js';
 import './styles/board.css';
 
 /** The card lifecycle transitions mirrored from the server
@@ -128,6 +129,8 @@ export function Board(): JSX.Element {
   const [detail, setDetail] = useState<ProjectDetail | null>(null);
   const [cards, setCards] = useState<CardWithLatest[] | null>(null);
   const [view, setView] = useState<View>({ name: 'board' });
+  const [attentionOrigin, setAttentionOrigin] = useState<AttentionOrigin | null>(null);
+  const [deskItems, setDeskItems] = useState<DeskItem[]>([]);
   // Bumped on every event batch and on reconnect so the read-only
   // RecoveryPanel re-fetches evidence that may have changed.
   const [recoveryRefresh, setRecoveryRefresh] = useState(0);
@@ -166,6 +169,25 @@ export function Board(): JSX.Element {
   // runs + the selected run's detail (A7: the server stays the source
   // of truth; the panel never mutates state optimistically).
   const [runsTick, setRunsTick] = useState(0);
+  useEffect(() => {
+    if (selectedProjectId === null) {
+      setDeskItems([]);
+      return;
+    }
+    let cancelled = false;
+    void fetchDesk(selectedProjectId)
+      .then((r: { items: DeskItem[] }): void => {
+        if (!cancelled) {
+          setDeskItems(Array.isArray(r.items) ? r.items : []);
+        }
+      })
+      .catch((): void => {
+        /* keep last confirmed desk */
+      });
+    return (): void => {
+      cancelled = true;
+    };
+  }, [selectedProjectId]);
 
   // Registration form state.
   const [regPath, setRegPath] = useState('');
@@ -499,12 +521,41 @@ export function Board(): JSX.Element {
       </header>
 
       <AttentionPanel
-        projectId={selectedProjectId}
-        onNavigate={(item) => {
+        onNavigate={(item, origin) => {
+          setAttentionOrigin(origin);
           setSelectedProjectId(item.projectId);
           setView({ name: 'card', cardId: item.cardId });
         }}
       />
+      {attentionOrigin && (
+        <button
+          type="button"
+          data-testid="attention-return"
+          onClick={() => {
+            setSelectedProjectId(attentionOrigin.projectId);
+            setView({ name: 'board' });
+            setAttentionOrigin(null);
+          }}
+        >
+          Return to previous view
+        </button>
+      )}
+      {deskItems.length > 0 && (
+        <section aria-label="Desk projection">
+          <h2>Desk</h2>
+          <ul>
+            {deskItems.map((i) => (
+              <li key={i.cardId}>
+                <button type="button" onClick={() => setView({ name: 'card', cardId: i.cardId })}>
+                  {i.title} — {i.lane}
+                  {i.reason ? ` (${i.reason})` : ''}
+                  {(i.pendingCount ?? 0) > 1 ? ` — ${i.pendingCount} pending` : ''}
+                </button>
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
       {readiness?.litellm !== undefined && !readiness.litellm.available && (
         <p role="status" data-testid="board-provider-readiness">
           No provider configured — choose a model in Provider setup to start planning.

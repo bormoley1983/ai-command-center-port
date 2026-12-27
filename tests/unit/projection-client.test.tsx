@@ -70,7 +70,7 @@ describe('projection client api', () => {
     const root: Root = createRoot(container);
     const onNavigate = vi.fn();
     await act(async () => {
-      root.render(createElement(AttentionPanel, { projectId: 7, onNavigate }));
+      root.render(createElement(AttentionPanel, { onNavigate }));
     });
     expect(container.textContent).toContain('Pick one?');
     const button = container.querySelector('button')!;
@@ -79,7 +79,7 @@ describe('projection client api', () => {
     });
     expect(onNavigate).toHaveBeenCalledWith(
       expect.objectContaining({ cardId: 42 }),
-      expect.objectContaining({ projectId: 7 }),
+      expect.objectContaining({ projectId: null }),
     );
     await act(async () => {
       root.unmount();
@@ -105,13 +105,14 @@ describe('projection client api', () => {
     document.body.appendChild(c1);
     const r1: Root = createRoot(c1);
     await act(async () => {
-      r1.render(createElement(AttentionPanel, { projectId: 7, onNavigate: vi.fn() }));
+      r1.render(createElement(AttentionPanel, { onNavigate: vi.fn() }));
     });
     await act(async () => {
       vi.advanceTimersByTime(3000);
     });
-    expect(c1.textContent).toContain('First?');
-    expect(c1.textContent).not.toContain('Second?');
+    // Same-watermark snapshot is authoritative for the account-wide scope;
+    // the poll refreshes to the latest snapshot (equal-seq recovery).
+    expect(c1.textContent).toContain('Second?');
     await act(async () => {
       r1.unmount();
     });
@@ -121,7 +122,7 @@ describe('projection client api', () => {
     document.body.appendChild(container);
     const root: Root = createRoot(container);
     await act(async () => {
-      root.render(createElement(AttentionPanel, { projectId: 7, onNavigate: vi.fn() }));
+      root.render(createElement(AttentionPanel, { onNavigate: vi.fn() }));
     });
     expect(container.textContent).toContain('No pending attention.');
     await act(async () => {
@@ -136,9 +137,147 @@ describe('projection client api', () => {
     document.body.appendChild(container);
     const root: Root = createRoot(container);
     await act(async () => {
-      root.render(createElement(AttentionPanel, { projectId: null, onNavigate: vi.fn() }));
+      root.render(createElement(AttentionPanel, { onNavigate: vi.fn() }));
     });
     expect(container.textContent).toContain('Attention unavailable');
+    await act(async () => {
+      root.unmount();
+    });
+    container.remove();
+  });
+});
+
+describe('attention panel paging and error preservation', () => {
+  it('loads next page, dedupes, and preserves confirmed data on poll error', async () => {
+    vi.useFakeTimers();
+    fetchMock
+      .mockResolvedValueOnce(
+        ok({
+          asOfSeq: 1,
+          counts: { pending: 2, unread: 0, cards: 2 },
+          next: 't2',
+          items: [{ requestId: 'q1', reason: 'answer', summary: 'One?', cardId: 1, runId: 1 }],
+        }),
+      )
+      .mockResolvedValueOnce(
+        ok({
+          asOfSeq: 1,
+          counts: { pending: 2, unread: 0, cards: 2 },
+          next: null,
+          items: [
+            { requestId: 'q1', reason: 'answer', summary: 'One?', cardId: 1, runId: 1 },
+            { requestId: 'q2', reason: 'answer', summary: 'Two?', cardId: 2, runId: 2 },
+          ],
+        }),
+      )
+      .mockRejectedValue(new Error('down'));
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root: Root = createRoot(container);
+    await act(async () => {
+      root.render(createElement(AttentionPanel, { onNavigate: vi.fn() }));
+    });
+    expect(container.textContent).toContain('Load more');
+    const more = [...container.querySelectorAll('button')].find((b) =>
+      b.textContent?.includes('Load more'),
+    )!;
+    await act(async () => {
+      more.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    expect(container.textContent).toContain('Two?');
+    expect(container.querySelectorAll('li').length).toBe(2);
+    await act(async () => {
+      vi.advanceTimersByTime(3000);
+    });
+    expect(container.textContent).toContain('Two?'); // preserved on error
+    expect(container.textContent).toContain('decisions suspended');
+    await act(async () => {
+      root.unmount();
+    });
+    container.remove();
+  });
+  it('keeps error state with no confirmed data', async () => {
+    vi.useFakeTimers();
+    fetchMock.mockRejectedValue(new Error('down'));
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root: Root = createRoot(container);
+    await act(async () => {
+      root.render(createElement(AttentionPanel, { onNavigate: vi.fn() }));
+    });
+    expect(container.textContent).toContain('Attention unavailable');
+    await act(async () => {
+      root.unmount();
+    });
+    container.remove();
+  });
+});
+
+describe('attention panel load-more error', () => {
+  it('preserves items when load-more fails', async () => {
+    vi.useFakeTimers();
+    fetchMock
+      .mockResolvedValueOnce(
+        ok({
+          asOfSeq: 1,
+          counts: { pending: 1, unread: 0, cards: 1 },
+          next: 't2',
+          items: [{ requestId: 'q1', reason: 'answer', summary: 'One?', cardId: 1, runId: 1 }],
+        }),
+      )
+      .mockRejectedValue(new Error('down'));
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root: Root = createRoot(container);
+    await act(async () => {
+      root.render(createElement(AttentionPanel, { onNavigate: vi.fn() }));
+    });
+    const more = [...container.querySelectorAll('button')].find((b) =>
+      b.textContent?.includes('Load more'),
+    )!;
+    await act(async () => {
+      more.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    expect(container.textContent).toContain('One?');
+    expect(container.textContent).toContain('decisions suspended');
+    await act(async () => {
+      root.unmount();
+    });
+    container.remove();
+  });
+});
+
+describe('attention panel stale snapshot', () => {
+  it('ignores an older snapshot after a newer one', async () => {
+    vi.useFakeTimers();
+    fetchMock
+      .mockResolvedValueOnce(
+        ok({
+          asOfSeq: 5,
+          counts: { pending: 1, unread: 0, cards: 1 },
+          next: null,
+          items: [{ requestId: 'q1', reason: 'answer', summary: 'New?', cardId: 1, runId: 1 }],
+        }),
+      )
+      .mockResolvedValue(
+        ok({
+          asOfSeq: 4,
+          counts: { pending: 1, unread: 0, cards: 1 },
+          next: null,
+          items: [{ requestId: 'q9', reason: 'answer', summary: 'Old?', cardId: 9, runId: 9 }],
+        }),
+      );
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root: Root = createRoot(container);
+    await act(async () => {
+      root.render(createElement(AttentionPanel, { onNavigate: vi.fn() }));
+    });
+    await act(async () => {
+      vi.advanceTimersByTime(3000);
+    });
+    expect(container.textContent).toContain('New?');
+    expect(container.textContent).not.toContain('Old?');
     await act(async () => {
       root.unmount();
     });

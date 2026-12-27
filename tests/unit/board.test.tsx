@@ -209,6 +209,47 @@ function routeFetch(): (input: unknown, init?: RequestInit) => Promise<Response>
       return ok({ attempt: { ...runningAttempt, id: 60, status: 'succeeded' }, duplicate: false });
     }
 
+    if (url.startsWith('/api/v1/desk')) {
+      return ok({
+        asOfSeq: 1,
+        projectId: 1,
+        scope: 'desk',
+        counts: { cards: 1, pending: 2, unread: 0 },
+        next: null,
+        items: [
+          {
+            cardId: 11,
+            revision: 1,
+            projectId: 1,
+            area: 'default',
+            title: 'Desk card',
+            lane: 'waiting',
+            status: 'open',
+            assignee: null,
+            runId: 7,
+            stateVersion: 2,
+            reason: 'answer',
+            actionRef: 'question-3',
+            resultRef: null,
+            allowedActions: ['open', 'answer'],
+            blockedReason: 'awaiting_answer',
+            queueOrder: null,
+            updatedAt: '2026-06-01T12:00:00.000Z',
+            pendingCount: 2,
+            badges: [],
+          },
+        ],
+      });
+    }
+    if (url.startsWith('/api/v1/attention')) {
+      return ok({
+        asOfSeq: 1,
+        scope: 'attention',
+        counts: { pending: 0, unread: 0, cards: 0 },
+        items: [],
+        next: null,
+      });
+    }
     if (url.startsWith('/api/v1/events')) {
       const pages = state.eventPages;
       if (pages === undefined || pages.length === 0) {
@@ -452,6 +493,23 @@ describe('Add project action (F2 review finding 1)', () => {
     click('cancel-register-button');
     expect(byTestId('registration-panel')).toBeNull();
     expect(byTestId('add-project-button')).not.toBeNull();
+  });
+});
+
+describe('P07 desk projection', () => {
+  it('renders desk lane, reason and pending count for the selected project', async () => {
+    resetState();
+    state = {
+      ...state,
+      projects: [projectA],
+      cardsByProject: { 1: [card({ id: 11, title: 'Desk card' })] },
+      detailByProject: { 1: detailA },
+      cardById: {},
+    };
+    renderBoard();
+    await settle();
+    expect(container.textContent).toContain('Desk card — waiting (answer)');
+    expect(container.textContent).toContain('2 pending');
   });
 });
 

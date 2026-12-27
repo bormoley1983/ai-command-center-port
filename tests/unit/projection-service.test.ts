@@ -201,3 +201,30 @@ describe('projection service', () => {
     app.close();
   });
 });
+
+describe('projection branches', () => {
+  it('distinct approval identities, stale token restart, markViewed validation, clampLimit', async () => {
+    const {
+      getAttention: ga,
+      clampLimit: cl,
+      markViewed,
+    } = await import('../../src/server/board/projection.js');
+    const { app, projectId } = setup();
+    const a = runTo(app, projectId, 'Plan card', 'awaiting_plan_approval');
+    runTo(app, projectId, 'Second card', 'awaiting_plan_approval');
+    const res = ga(app, { actor: 'o' });
+    expect(res.items[0]?.actionRef).toContain('awaiting_plan_approval');
+    expect(res.items[0]?.requestId).toContain('-' + String(a.run.id) + '-');
+    const first = ga(app, { actor: 'o', limit: 1 });
+    expect(first.next).not.toBeNull();
+    // A token for a different actor digest rebuilds from page one (no throw).
+    const again = ga(app, { actor: 'someone-else', pageToken: first.next ?? undefined, limit: 1 });
+    expect(again.items.length).toBeGreaterThanOrEqual(1);
+    expect(() => cl(0)).toThrow();
+    expect(() => cl(1.5)).toThrow();
+    expect(cl(999)).toBe(100);
+    expect(cl(undefined)).toBe(50);
+    expect(() => markViewed(app, 'o', '')).toThrow();
+    app.close();
+  });
+});
