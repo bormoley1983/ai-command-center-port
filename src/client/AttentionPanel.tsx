@@ -31,7 +31,10 @@ export function AttentionPanel({
   const [lastChecked, setLastChecked] = useState<string | null>(null);
   const [reconnectNotice, setReconnectNotice] = useState<string | null>(null);
   const errorRef = useRef<string | null>(null);
+  // Last confirmed pending count before an outage; retained across
+  // failures so recovery can announce the net change once.
   const prevPendingRef = useRef<number | null>(null);
+  const reconnectAnnouncedRef = useRef(false);
   const genRef = useRef(0);
   const snapshotVersionRef = useRef(0);
   const forceRef = useRef(false);
@@ -65,28 +68,42 @@ export function AttentionPanel({
           (result.asOfSeq === seqRef.current && rev > viewedRevRef.current)
         ) {
           const wasError = errorRef.current !== null;
+          const wasPending = prevPendingRef.current;
           forceRef.current = false;
           viewedRevRef.current = rev;
           snapshotVersionRef.current += 1;
           seqRef.current = result.asOfSeq;
           setItems(result.items);
           setCounts(result.counts);
-          prevPendingRef.current = result.counts?.pending ?? null;
+          prevPendingRef.current = result.counts.pending;
           setNext(result.next ?? null);
           setAsOfSeq(result.asOfSeq);
           setLastChecked(new Date().toISOString());
           errorRef.current = null;
           setError(null);
-          if (wasError) {
-            setReconnectNotice(`Reconnected — pending ${String(result.counts.pending)}`);
-          } else {
+          if (wasError && !reconnectAnnouncedRef.current) {
+            reconnectAnnouncedRef.current = true;
+            setReconnectNotice(
+              wasPending === null
+                ? `Reconnected — pending ${String(result.counts.pending)}`
+                : `Reconnected — pending ${String(result.counts.pending)} (was ${String(wasPending)})`,
+            );
+          } else if (!wasError) {
             setReconnectNotice(null);
           }
         } else if (result.asOfSeq === seqRef.current && rev === viewedRevRef.current) {
           // Equal confirmation of the current snapshot: clear the error
           // and advance Last checked without reinstalling paged rows.
-          if (errorRef.current !== null) {
-            setReconnectNotice(`Reconnected — pending ${String(result.counts.pending)}`);
+          // Announce recovery once per outage, against the pre-outage
+          // confirmed count (unchanged counts announce the same total).
+          if (errorRef.current !== null && !reconnectAnnouncedRef.current) {
+            reconnectAnnouncedRef.current = true;
+            const was = prevPendingRef.current;
+            setReconnectNotice(
+              was === null
+                ? `Reconnected — pending ${String(result.counts.pending)}`
+                : `Reconnected — pending ${String(result.counts.pending)} (was ${String(was)})`,
+            );
           }
           setLastChecked(new Date().toISOString());
           errorRef.current = null;
@@ -97,6 +114,7 @@ export function AttentionPanel({
         if (!cancelled && gen === genRef.current) {
           errorRef.current =
             'Attention unavailable — showing last confirmed data; decisions suspended';
+          reconnectAnnouncedRef.current = false;
           setError(errorRef.current);
         }
       }
@@ -136,7 +154,7 @@ export function AttentionPanel({
         viewedRevRef.current = result.viewedRev;
         setItems(result.items);
         setCounts(result.counts);
-        prevPendingRef.current = result.counts?.pending ?? null;
+        prevPendingRef.current = result.counts.pending;
         setNext(result.next ?? null);
         seqRef.current = result.asOfSeq;
         setAsOfSeq(result.asOfSeq);
@@ -151,7 +169,12 @@ export function AttentionPanel({
       setAsOfSeq(result.asOfSeq);
     } catch {
       if (gen === genRef.current && version === snapshotVersionRef.current) {
-        setError('Attention unavailable — showing last confirmed data; decisions suspended');
+        // A failed Load more is an outage too: record it so the next
+        // successful poll announces recovery instead of skipping it.
+        errorRef.current =
+          'Attention unavailable — showing last confirmed data; decisions suspended';
+        reconnectAnnouncedRef.current = false;
+        setError(errorRef.current);
       }
     }
   };

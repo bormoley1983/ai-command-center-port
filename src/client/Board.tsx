@@ -168,17 +168,28 @@ export function Board(): JSX.Element {
     if (pendingFocusRunRef.current !== null) {
       candidates.push(`run-${String(pendingFocusRunRef.current)}`);
     }
-    candidates.push('run-answer', 'board-heading');
+    candidates.push('run-answer');
+    // board-heading is always mounted, so it may only be used when the
+    // origin view is the board itself or it was the recorded target;
+    // otherwise the restored input must win once the detail mounts.
+    if (view.name === 'board' || pendingFocusRef.current === 'board-heading') {
+      candidates.push('board-heading');
+    }
     for (const candidate of candidates) {
       const el = document.querySelector(`[data-testid="${candidate}"]`);
       if (el !== null) {
-        pendingFocusRef.current = null;
-        el?.scrollIntoView?.();
+        el.scrollIntoView?.();
         (el as HTMLElement).focus?.();
-        return;
+        // Only clear the pending target once focus actually landed;
+        // non-focusable elements (e.g. an h2) must not consume it.
+        if (document.activeElement === el) {
+          pendingFocusRef.current = null;
+          pendingFocusRunRef.current = null;
+          return;
+        }
       }
     }
-    // Detail not mounted yet; keep the target for the next render.
+    // Target not mounted yet; keep it for the next render.
   });
   const draftsRef = useRef(new Map<number, { newGoal: string; answers: Record<string, string> }>());
 
@@ -233,6 +244,7 @@ export function Board(): JSX.Element {
       deskProjectRef.current = selectedProjectId;
       deskSeqRef.current = -1;
       deskViewedRevRef.current = -1;
+      pendingDeskRef.current = null;
       setDeskItems([]);
       setDeskNext(null);
       deskTokenRef.current = null;
@@ -244,6 +256,14 @@ export function Board(): JSX.Element {
         if (gen !== deskGenRef.current || r.projectId !== selectedProjectId) {
           return; // stale response for a previous generation/project
         }
+        const pending = pendingDeskRef.current;
+        if (
+          pending !== null &&
+          (r.asOfSeq < pending.asOfSeq ||
+            (r.asOfSeq === pending.asOfSeq && r.viewedRev < pending.viewedRev))
+        ) {
+          return; // regression against the highest pending tuple; never replace it
+        }
         const tupleLess =
           r.asOfSeq < deskSeqRef.current ||
           (r.asOfSeq === deskSeqRef.current && r.viewedRev < deskViewedRevRef.current);
@@ -251,11 +271,15 @@ export function Board(): JSX.Element {
           return; // older (seq, viewedRev) snapshot; keep last confirmed rows
         }
         if (r.asOfSeq === deskSeqRef.current && r.viewedRev <= deskViewedRevRef.current) {
-          setDeskStale(false); // confirmed equality: reconnect cleared the stale label
+          if (pending === null) {
+            setDeskStale(false); // confirmed equality: reconnect cleared the stale label
+          }
+          // While a pending revision is held, an equal confirmed
+          // snapshot must not clear the stale label: Load more stays
+          // blocked until the pending revision is confirmed.
           return;
         }
         if (deskItems.length > 0 && deskNext !== null) {
-          const pending = pendingDeskRef.current;
           if (
             pending !== null &&
             r.asOfSeq === pending.asOfSeq &&
@@ -271,21 +295,48 @@ export function Board(): JSX.Element {
             setDeskNext(r.next);
             deskTokenRef.current = r.next;
             setDeskStale(false);
-            // Rebuild the previously loaded continuation by card ID.
+            // Rebuild the previously loaded range page by page until
+            // the chain exhausts. Every page must match the confirmed
+            // (project, asOfSeq, viewedRev) tuple; a mismatch means an
+            // event landed mid-rebuild, so restart coherently from a
+            // fresh first page and preserve the new range.
             if (r.next !== null) {
-              void fetchDesk(selectedProjectId, { pageToken: r.next })
-                .then((cont): void => {
-                  if (deskTokenRef.current !== r.next || cont.viewedRev !== r.viewedRev) {
+              void (async (): Promise<void> => {
+                let token: string | null = r.next;
+                let restarts = 0;
+                while (token !== null && restarts < 3) {
+                  try {
+                    const cont = await fetchDesk(selectedProjectId, { pageToken: token });
+                    if (
+                      cont.projectId !== selectedProjectId ||
+                      cont.asOfSeq !== r.asOfSeq ||
+                      cont.viewedRev !== r.viewedRev
+                    ) {
+                      restarts += 1;
+                      const fresh = await fetchDesk(selectedProjectId);
+                      if (fresh.projectId !== selectedProjectId || deskGenRef.current !== gen) {
+                        return;
+                      }
+                      deskSeqRef.current = fresh.asOfSeq;
+                      deskViewedRevRef.current = fresh.viewedRev;
+                      setDeskItems(fresh.items);
+                      setDeskNext(fresh.next);
+                      deskTokenRef.current = fresh.next;
+                      token = fresh.next;
+                      continue;
+                    }
+                    setDeskItems((prev) => {
+                      const seen = new Set(prev.map((i) => i.cardId));
+                      return [...prev, ...cont.items.filter((i) => !seen.has(i.cardId))];
+                    });
+                    setDeskNext(cont.next);
+                    deskTokenRef.current = cont.next;
+                    token = cont.next;
+                  } catch {
                     return;
                   }
-                  setDeskItems((prev) => {
-                    const seen = new Set(prev.map((i) => i.cardId));
-                    return [...prev, ...cont.items.filter((i) => !seen.has(i.cardId))];
-                  });
-                  setDeskNext(cont.next);
-                  deskTokenRef.current = cont.next;
-                })
-                .catch((): void => undefined);
+                }
+              })();
             }
             return;
           }

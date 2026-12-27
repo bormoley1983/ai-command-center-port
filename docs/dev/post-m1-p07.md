@@ -135,3 +135,24 @@ Tests: `tests/integration/board-projection.test.ts` (red case first: a waiting t
   does not wire the planner provider, as documented in runs.spec.ts); the
   answer, return, and concurrent-resolution paths are covered by the
   integration and unit suites.
+
+## Attempt-10 remediation (review 5e0e7a33-2ad9-4273-bbf9-d6414f5137bc)
+
+- Focus restoration waits for the origin view's controls to mount and only
+  clears the pending target once `document.activeElement` actually lands
+  on a candidate; `board-heading` is used only for board origins.
+- Desk pending revisions are never replaced by a regression against the
+  highest pending tuple; equal confirmed snapshots do not clear the
+  stale label while a pending revision is held; pending state clears on
+  project change.
+- Desk continuation rebuild walks the whole page chain, validating
+  project and both revisions on every page, and restarts coherently
+  from a fresh first page when an event lands mid-rebuild.
+- Attention recovery announces the net pending change once per outage
+  against the last confirmed pre-outage count, including recovery via
+  equal polls and after a failed Load more.
+- A seeded cross-project browser journey (production run stores, no
+  provider) opens B from A via Attention, answers, resolves A's
+  question in a second tab, and returns to A with draft and focus
+  restored. Full suite 3939 passed / 36 skipped; coverage all 217
+  modules >= 90%; journeys 9 passed across Chromium, Firefox, WebKit.

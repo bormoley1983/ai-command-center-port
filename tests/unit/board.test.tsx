@@ -1206,6 +1206,91 @@ describe('P07 desk projection', () => {
     expect(container.textContent).toContain('Desk card — waiting');
   });
 
+  it('desk pending regression keeps the highest pending tuple and blocks Load more', async () => {
+    resetState();
+    state = {
+      ...state,
+      projects: [projectA],
+      cardsByProject: { 1: [card({ id: 11, title: 'Desk card' })] },
+      detailByProject: { 1: detailA },
+      cardById: {},
+    };
+    renderBoard();
+    await settle();
+    const refresh = (): void => {
+      act(() => {
+        (byTestId('desk-refresh') as HTMLElement).dispatchEvent(
+          new MouseEvent('click', { bubbles: true }),
+        );
+      });
+    };
+    deskSeqOverride = 2;
+    deskViewedRevOverride = 8;
+    refresh();
+    await settle();
+    expect(container.textContent).toContain('(stale)');
+    // A regression to (2,7) must not replace the pending (2,8).
+    deskViewedRevOverride = 7;
+    refresh();
+    await settle();
+    expect(container.textContent).toContain('(stale)');
+    expect((byTestId('desk-card-11') as HTMLElement).hasAttribute('disabled')).toBe(true);
+    // An equal confirmed (1,0) must not clear the stale label either.
+    deskSeqOverride = 1;
+    deskViewedRevOverride = 0;
+    refresh();
+    await settle();
+    expect(container.textContent).toContain('(stale)');
+    // Re-sighting (2,8) confirms and re-enables paging.
+    deskSeqOverride = 2;
+    deskViewedRevOverride = 8;
+    refresh();
+    await settle();
+    expect(container.textContent).not.toContain('(stale)');
+  });
+
+  it('focus waits for the restored input when the detail loads late', async () => {
+    resetState();
+    attentionArmed = true;
+    state = {
+      ...state,
+      projects: [projectA],
+      cardsByProject: { 1: [card({ id: 11, title: 'Desk card' })] },
+      detailByProject: { 1: detailA },
+      cardById: { 11: { card: card({ id: 11, title: 'Desk card' }), attempts: [] } },
+      deferCardDetailsFor: 11,
+    };
+    renderBoard();
+    await settle();
+    const deskBtn = byTestId('desk-card-11') as HTMLElement;
+    act(() => {
+      deskBtn.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+      deskBtn.focus();
+    });
+    const attnBtn = [...container.querySelectorAll('button')].find((b) =>
+      b.textContent?.includes('Need answer?'),
+    )!;
+    act(() => {
+      attnBtn.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    await settle();
+    act(() => {
+      (container.querySelector('[data-testid="attention-return"]') as HTMLElement).dispatchEvent(
+        new MouseEvent('click', { bubbles: true }),
+      );
+    });
+    await settle();
+    // Detail still pending: focus must not be stolen by board-heading.
+    expect(document.activeElement?.getAttribute('data-testid')).not.toBe('board-heading');
+    const resolvers = pendingCardDetailResolvers;
+    pendingCardDetailResolvers = [];
+    for (const resolve of resolvers) {
+      resolve({ card: card({ id: 11, title: 'Desk card' }), attempts: [] });
+    }
+    await settle(10);
+    expect(document.activeElement?.getAttribute('data-testid')).toBe('desk-card-11');
+  });
+
   it('pages the desk projection with Load more desk', async () => {
     resetState();
     state = {
