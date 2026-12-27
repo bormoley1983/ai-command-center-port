@@ -103,17 +103,30 @@ export interface RunsPanelProps {
   refreshTick: number;
   /** Run to open on arrival (recovery deep-link). */
   focusedRunId?: number | null;
+  /** Draft text restored when returning to this card (P07). */
+  initialDraft?: { newGoal: string; answerText: string };
+  /** Reports draft edits so the board can preserve them across navigation. */
+  onDraftChange?: (draft: { newGoal: string; answerText: string }) => void;
 }
 
 export function RunsPanel(props: RunsPanelProps): JSX.Element {
-  const { cardId, projectId, busy, onSubmit, refreshTick, focusedRunId = null } = props;
+  const {
+    cardId,
+    projectId,
+    busy,
+    onSubmit,
+    refreshTick,
+    focusedRunId = null,
+    initialDraft,
+    onDraftChange,
+  } = props;
   const [runs, setRuns] = useState<RunRecord[] | null>(null);
   const [selectedRunId, setSelectedRunId] = useState<number | null>(null);
   const [detail, setDetail] = useState<RunDetail | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
-  const [newGoal, setNewGoal] = useState('');
+  const [newGoal, setNewGoal] = useState(initialDraft?.newGoal ?? '');
   const [localOnly, setLocalOnly] = useState(false);
-  const [answerText, setAnswerText] = useState('');
+  const [answerText, setAnswerText] = useState(initialDraft?.answerText ?? '');
   // F5-2: the cycle-cap confirmation content (loaded while the selected
   // run is paused) + the explicit consent for the accept-unresolved
   // option (the confirmation shows the findings / failed + skipped
@@ -122,6 +135,12 @@ export function RunsPanel(props: RunsPanelProps): JSX.Element {
   // (run id + the confirmation's own run version + proposal digest) — a
   // refreshed confirmation for a different pause invalidates an older
   // consent, so a stale checkmark can never authorize a new revision.
+  const reportDraft = useCallback(
+    (goal: string, answer: string): void => {
+      onDraftChange?.({ newGoal: goal, answerText: answer });
+    },
+    [onDraftChange],
+  );
   const [cycleCap, setCycleCap] = useState<CycleCapOptions | null>(null);
   const [cycleConsentKey, setCycleConsentKey] = useState<string | null>(null);
   const cycleCapGenRef = useRef(0);
@@ -502,7 +521,10 @@ export function RunsPanel(props: RunsPanelProps): JSX.Element {
           id="new-run-goal"
           type="text"
           value={newGoal}
-          onChange={(event) => setNewGoal(event.target.value)}
+          onChange={(event) => {
+            setNewGoal(event.target.value);
+            reportDraft(event.target.value, answerText);
+          }}
           data-testid="new-run-goal"
           placeholder="What should this run achieve?"
         />
@@ -804,7 +826,10 @@ export function RunsPanel(props: RunsPanelProps): JSX.Element {
                   id="run-answer"
                   type="text"
                   value={answerText}
-                  onChange={(event) => setAnswerText(event.target.value)}
+                  onChange={(event) => {
+                    setAnswerText(event.target.value);
+                    reportDraft(newGoal, event.target.value);
+                  }}
                   data-testid="run-answer"
                 />
                 <button

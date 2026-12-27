@@ -104,6 +104,7 @@ interface RouterState {
 let state: RouterState;
 let attentionArmed = false;
 let deskWrongProject = false;
+let deskRestart = false;
 let calls: Array<{ url: string; init: RequestInit | undefined }>;
 let pendingCardResolvers: Array<(cards: CardWithLatest[]) => void> = [];
 let pendingCardDetailResolvers: Array<
@@ -221,7 +222,7 @@ function routeFetch(): (input: unknown, init?: RequestInit) => Promise<Response>
         next: page2 ? null : 't2',
         items: [
           {
-            cardId: page2 ? 12 : 11,
+            cardId: page2 && !deskRestart ? 12 : 11,
             revision: 1,
             projectId: 1,
             area: 'default',
@@ -310,6 +311,7 @@ function resetState(): void {
   };
   calls = [];
   deskWrongProject = false;
+  deskRestart = false;
   pendingCardResolvers = [];
   pendingCardDetailResolvers = [];
   vi.stubGlobal('fetch', routeFetch());
@@ -564,6 +566,33 @@ describe('P07 desk projection', () => {
     await settle();
     expect(container.textContent).not.toContain('Desk card — waiting');
     expect(container.querySelector('[aria-label="Desk projection"]')).toBeNull();
+  });
+
+  it('desk load-more replaces on a restarted first page', async () => {
+    resetState();
+    deskRestart = true;
+    state = {
+      ...state,
+      projects: [projectA],
+      cardsByProject: { 1: [card({ id: 11, title: 'Desk card' })] },
+      detailByProject: { 1: detailA },
+      cardById: {},
+    };
+    renderBoard();
+    await settle();
+    const more = [...container.querySelectorAll('button')].find((b) =>
+      b.textContent?.includes('Load more desk'),
+    )!;
+    act(() => {
+      more.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    await settle();
+    const desk = container.querySelector('[aria-label="Desk projection"]')!;
+    expect(
+      [...desk.querySelectorAll('button')].filter((b) =>
+        b.textContent?.includes('Second desk card'),
+      ).length,
+    ).toBe(1);
   });
 
   it('desk failure keeps confirmed desk and marks it stale', async () => {

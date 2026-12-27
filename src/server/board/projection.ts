@@ -48,6 +48,7 @@ export interface DeskResult {
   asOfSeq: number;
   projectId: number;
   scope: 'desk';
+  viewedRev: number;
   counts: { cards: number; pending: number; unread: number };
   items: DeskItem[];
   next: string | null;
@@ -72,6 +73,7 @@ export interface AttentionItem {
 export interface AttentionResult {
   asOfSeq: number;
   scope: 'attention';
+  viewedRev: number;
   counts: { pending: number; unread: number; cards: number };
   items: AttentionItem[];
   next: string | null;
@@ -86,6 +88,7 @@ interface CardRow {
   revision: number;
   in_queue: number;
   queue_order: number | null;
+  resume_reason: string | null;
   updated_at: string;
 }
 interface RunRow {
@@ -94,6 +97,7 @@ interface RunRow {
   project_id: number;
   state: string;
   state_version: number;
+  resume_reason: string | null;
   updated_at: string;
 }
 interface QuestionRow {
@@ -156,7 +160,7 @@ function decodeToken(
 function runsForCard(app: AppDatabase, cardId: number): RunRow[] {
   return app
     .statement<RunRow>(
-      'SELECT id, card_id, project_id, state, state_version, updated_at FROM runs WHERE card_id = ? ORDER BY id ASC',
+      'SELECT id, card_id, project_id, state, state_version, resume_reason, updated_at FROM runs WHERE card_id = ? ORDER BY id ASC',
     )
     .all(cardId);
 }
@@ -259,6 +263,7 @@ function enqueueForState(
   app: AppDatabase,
   runId: number,
   state: string,
+  stateVersion: number,
 ): { seq: number; occurred_at: string } | undefined {
   const rows = app
     .statement<{ seq: number; occurred_at: string; payload: string }>(
@@ -267,7 +272,8 @@ function enqueueForState(
     .all(runId);
   for (const r of rows) {
     try {
-      if ((JSON.parse(r.payload) as { to?: string }).to === state) {
+      const parsed = JSON.parse(r.payload) as { to?: string; stateVersion?: number };
+      if (parsed.to === state && parsed.stateVersion === stateVersion) {
         return r;
       }
     } catch {
@@ -279,6 +285,12 @@ function enqueueForState(
       'SELECT seq, occurred_at FROM events WHERE run_id = ? ORDER BY seq ASC LIMIT 1',
     )
     .get(runId);
+}
+export function viewedRevision(app: AppDatabase, actor: string): number {
+  const row = app
+    .statement<{ value: string }>('SELECT value FROM app_meta WHERE key = ?')
+    .get(`attention_viewed_rev:${actor}`);
+  return row ? Number(row.value) || 0 : 0;
 }
 function viewedRefs(app: AppDatabase, actor: string): Set<string> {
   try {
@@ -319,6 +331,11 @@ export function markViewed(app: AppDatabase, actor: string, resultRef: string): 
       'INSERT INTO app_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value',
     )
     .run(`attention_viewed:${actor}`, value);
+  app
+    .statement(
+      "INSERT INTO app_meta (key, value) VALUES (?, '1') ON CONFLICT(key) DO UPDATE SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT)",
+    )
+    .run(`attention_viewed_rev:${actor}`);
 }
 /** All outstanding attention items for one card, across all its runs. */
 function outstandingForCard(app: AppDatabase, card: CardRow): AttentionItem[] {
@@ -357,7 +374,7 @@ function outstandingForCard(app: AppDatabase, card: CardRow): AttentionItem[] {
         });
       }
     } else {
-      const ev = enqueueForState(app, run.id, run.state);
+      const ev = enqueueForState(app, run.id, run.state, run.state_version);
       // Distinct per state+run+revision: plan and command approvals never collide.
       const actionRef = `${reason}-${run.state}-${run.id}-${run.state_version}`;
       items.push({
@@ -367,7 +384,7 @@ function outstandingForCard(app: AppDatabase, card: CardRow): AttentionItem[] {
         resultRef: reason === 'review' ? `run-${run.id}-${run.state_version}` : null,
         enqueuedAt: ev?.occurred_at ?? run.updated_at,
         enqueueSeq: ev?.seq ?? 0,
-        summary: `${reason} pending for run ${run.id} (${run.state})`,
+        summary: `${reason} pending for run ${run.id} (${run.state}${run.resume_reason ? ` — ${run.resume_reason}` : ''})`,
         allowedActions: ['open'],
       });
     }
@@ -489,7 +506,15 @@ function getDeskImpl(
           lastId: String(page[page.length - 1]!.cardId),
         })
       : null;
-  return { asOfSeq: seq, projectId: input.projectId, scope: 'desk', counts, items: page, next };
+  return {
+    asOfSeq: seq,
+    projectId: input.projectId,
+    scope: 'desk',
+    viewedRev: viewedRevision(app, input.actor),
+    counts,
+    items: page,
+    next,
+  };
 }
 
 function collectAttention(
@@ -574,6 +599,7 @@ function getAttentionImpl(
   return {
     asOfSeq: seq,
     scope: 'attention',
+    viewedRev: viewedRevision(app, input.actor),
     counts: {
       pending: all.length,
       unread: all.filter((i) => i.resultRef !== null && !viewed.has(i.resultRef)).length,

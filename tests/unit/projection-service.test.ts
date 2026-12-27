@@ -233,3 +233,76 @@ describe('projection branches', () => {
     app.close();
   });
 });
+
+describe('enqueue identity by stateVersion', () => {
+  it('second command approval enqueues at its own transition, not the first', async () => {
+    const { getAttention } = await import('../../src/server/board/projection.js');
+    const { app, projectId } = setup();
+    const { card, run } = runTo(app, projectId, 'Cmd card', 'awaiting_plan_approval');
+    let version = run.stateVersion;
+    const step = (to: string): { stateVersion: number } => {
+      const out = transitionRun(
+        app,
+        run.id,
+        { to: to as never, expectedStateVersion: version, reason: 'x' },
+        { actor: 'o' },
+      );
+      version = out.stateVersion;
+      return out;
+    };
+    let r = step('executing');
+    r = step('awaiting_command_approval');
+    const firstSeq = (
+      app
+        .statement<{ seq: number }>(
+          "SELECT seq FROM events WHERE run_id = ? AND type = 'run.transitioned' AND payload LIKE '%awaiting_command_approval%' ORDER BY seq ASC",
+        )
+        .all(run.id) as { seq: number }[]
+    )[0]!.seq;
+    r = step('executing');
+    r = step('awaiting_command_approval');
+    const items = getAttention(app, { actor: 'o' }).items.filter((i) => i.cardId === card.id);
+    expect(items).toHaveLength(1);
+    expect(items[0]!.enqueueSeq).toBeGreaterThan(firstSeq);
+    expect(items[0]!.requestId).toContain(`-${r.stateVersion}`);
+    app.close();
+  });
+});
+
+describe('awaiting_answer without open question', () => {
+  it('emits no answer item', async () => {
+    const { getAttention } = await import('../../src/server/board/projection.js');
+    const { app, projectId } = setup();
+    const { run } = runTo(app, projectId, 'No question', 'awaiting_plan_approval');
+    let r = transitionRun(
+      app,
+      run.id,
+      { to: 'executing', expectedStateVersion: run.stateVersion, reason: 'x' },
+      { actor: 'o' },
+    );
+    r = transitionRun(
+      app,
+      run.id,
+      { to: 'awaiting_answer', expectedStateVersion: r.stateVersion, reason: 'x' },
+      { actor: 'o' },
+    );
+    void r;
+    expect(getAttention(app, { actor: 'o' }).items).toHaveLength(0);
+    app.close();
+  });
+});
+
+describe('viewedRevision fallback', () => {
+  it('treats a corrupt revision value as zero', async () => {
+    const { getAttention } = await import('../../src/server/board/projection.js');
+    const { app, projectId } = setup();
+    runTo(app, projectId, 'Rev card', 'awaiting_plan_approval');
+    app
+      .statement(
+        "INSERT INTO app_meta (key, value) VALUES ('attention_viewed_rev:bad', 'not-a-number')",
+      )
+      .run();
+    expect(getAttention(app, { actor: 'bad' }).viewedRev).toBe(0);
+    app.close();
+  });
+});

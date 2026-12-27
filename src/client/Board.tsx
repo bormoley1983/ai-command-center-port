@@ -141,6 +141,7 @@ export function Board(): JSX.Element {
   // never initialize an unrelated card's selection.
   const [focusedRun, setFocusedRun] = useState<{ runId: number; cardId: number } | null>(null);
   const openRunSeqRef = useRef(0);
+  const draftsRef = useRef(new Map<number, { newGoal: string; answerText: string }>());
 
   // Recovery deep-link: resolve the run's card, open the card view,
   // and let RunsPanel select the run (no /runs/:id route exists).
@@ -171,12 +172,19 @@ export function Board(): JSX.Element {
   // runs + the selected run's detail (A7: the server stays the source
   // of truth; the panel never mutates state optimistically).
   const [runsTick, setRunsTick] = useState(0);
+  const deskGenRef = useRef(0);
+  const deskSeqRef = useRef<number | null>(null);
+  const deskViewedRevRef = useRef<number | null>(null);
   useEffect(() => {
+    const gen = ++deskGenRef.current;
     if (selectedProjectId === null) {
       setDeskItems([]);
       setDeskNext(null);
       return;
     }
+    // Clear other-project rows immediately on selection change.
+    setDeskItems([]);
+    setDeskNext(null);
     void fetchDesk(selectedProjectId)
       .then(
         (r: {
@@ -184,17 +192,22 @@ export function Board(): JSX.Element {
           next: string | null;
           projectId?: number;
           asOfSeq?: number;
+          viewedRev?: number;
         }): void => {
-          if (r.projectId !== selectedProjectId) {
-            return; // stale response for a previous project
+          if (gen !== deskGenRef.current || r.projectId !== selectedProjectId) {
+            return; // stale response for a previous generation/project
           }
+          deskSeqRef.current = r.asOfSeq ?? null;
+          deskViewedRevRef.current = r.viewedRev ?? null;
           setDeskItems(r.items);
           setDeskNext(r.next);
           setDeskStale(false);
         },
       )
       .catch((): void => {
-        setDeskStale(true); // keep last confirmed desk, marked stale
+        if (gen === deskGenRef.current) {
+          setDeskStale(true); // keep last confirmed desk, marked stale
+        }
       });
     return (): void => undefined;
   }, [selectedProjectId, runsTick, pollingStatus]);
@@ -203,10 +216,23 @@ export function Board(): JSX.Element {
     if (!deskNext) {
       return;
     }
+    const gen = deskGenRef.current;
+    const projectId = selectedProjectId;
     const token = deskNext;
     try {
-      const r = await fetchDesk(selectedProjectId ?? 0, { pageToken: token });
-      if (r.projectId !== selectedProjectId) {
+      const r = await fetchDesk(projectId ?? 0, { pageToken: token });
+      if (gen !== deskGenRef.current || r.projectId !== projectId) {
+        return;
+      }
+      if (
+        r.next === null &&
+        r.items.length > 0 &&
+        deskItems.length > 0 &&
+        r.items[0]?.cardId === deskItems[0]?.cardId
+      ) {
+        // Restarted first page: replace, do not append stale rows.
+        setDeskItems(r.items);
+        setDeskNext(r.next);
         return;
       }
       setDeskItems((prev) => {
@@ -215,9 +241,12 @@ export function Board(): JSX.Element {
       });
       setDeskNext(r.next);
     } catch {
-      setDeskStale(true);
+      if (gen === deskGenRef.current) {
+        setDeskStale(true);
+      }
     }
   };
+
   // Registration form state.
   const [regPath, setRegPath] = useState('');
   const [regAlias, setRegAlias] = useState('');
@@ -555,7 +584,8 @@ export function Board(): JSX.Element {
           view: view.name,
           cardId: view.name === 'card' ? view.cardId : null,
           runId: focusedRun?.runId ?? null,
-          focusTestId: 'board-heading',
+          focusTestId:
+            (document.activeElement as HTMLElement | null)?.dataset?.testid ?? 'board-heading',
         })}
         onNavigate={(item, origin) => {
           setAttentionOrigin(origin);
@@ -998,6 +1028,11 @@ export function Board(): JSX.Element {
                   card screen — runs belong to their card (identities stay
                   separate; the panel owns its own load/generation state). */}
               <RunsPanel
+                key={cardDetail.card.id}
+                initialDraft={draftsRef.current.get(cardDetail.card.id)}
+                onDraftChange={(draft) => {
+                  draftsRef.current.set(cardDetail.card.id, draft);
+                }}
                 cardId={cardDetail.card.id}
                 projectId={cardDetail.card.projectId}
                 busy={mutation.busy}

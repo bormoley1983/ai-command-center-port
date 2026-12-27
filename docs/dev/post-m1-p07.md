@@ -26,3 +26,12 @@ Tests: `tests/integration/board-projection.test.ts` (red case first: a waiting t
 - Desk is keyed to the selected project, re-fetched on runsTick/polling changes, marked stale on failure, paged via Load more desk, and stale-project responses are ignored.
 - POST /api/v1/attention/viewed now requires CSRF and validates the exact `run-<id>-<stateVersion>` against an awaiting_acceptance run (typed 400 otherwise). A client markViewed helper posts with the CSRF token.
 - Enqueue identity uses the earliest question.asked event for questions and the earliest run.transitioned into the current state for approvals, inside a single read transaction.
+
+## Attempt-4 remediation of review 2d8ffe81-bf5a-4f77-bd0b-07c750f4bfd9 (REVIEW_FAILED on 5d730c8)
+
+- POST /api/v1/attention/viewed now asserts CSRF; missing/mismatched tokens return 403 (integration-asserted). A client Mark viewed action posts the exact resultRef and refreshes via a receipt-aware `viewedRev`, so marking viewed in one tab refreshes unread counts even at an unchanged event watermark.
+- Desk rows/tokens are generation- and project-scoped: rows clear on selection change, stale-generation or other-project responses are ignored, and Load more validates generation/project and replaces on a restarted first page.
+- Load more (attention and desk) validates the returned watermark: lower watermarks are ignored; restarted first pages replace instead of appending; cursor loss restarts from page one.
+- Enqueue identity matches the actual `stateVersion` of the transition into the current state, so a second command approval enqueues at its own transition; recovery summaries include the resume reason.
+- Navigation captures the live focused element, selected run, and per-card RunsPanel drafts (goal/answer text), and return restores project, view, focused run, draft, and focus.
+- Browser journeys (tests/e2e/board-projection.spec.ts, chromium/firefox/webkit) cover desk project scoping, identical titles, keyboard navigation, and draft preservation; the awaiting_answer journey remains integration-level because E2E does not wire the planner provider.

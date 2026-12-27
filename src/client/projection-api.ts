@@ -24,6 +24,7 @@ export interface DeskResult {
   asOfSeq: number;
   projectId: number;
   scope: 'desk';
+  viewedRev?: number;
   counts: { cards: number; pending: number; unread: number };
   items: DeskItem[];
   next: string | null;
@@ -48,6 +49,7 @@ export interface AttentionItem {
 export interface AttentionResult {
   asOfSeq: number;
   scope: 'attention';
+  viewedRev?: number;
   counts: { pending: number; unread: number; cards: number };
   items: AttentionItem[];
   next: string | null;

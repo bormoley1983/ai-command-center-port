@@ -610,6 +610,7 @@ export async function boardRoutes(
     '/api/v1/attention/viewed',
     { preHandler: guard },
     async (request) => {
+      assertCsrf(request);
       if (typeof request.body?.resultRef !== 'string' || !request.body.resultRef) {
         throw invalidIdError('resultRef');
       }

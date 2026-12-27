@@ -343,3 +343,192 @@ describe('attention panel origin capture', () => {
     container.remove();
   });
 });
+
+describe('attention mark viewed', () => {
+  it('marks a review result viewed and refreshes counts', async () => {
+    fetchMock
+      .mockResolvedValueOnce(
+        ok({
+          asOfSeq: 1,
+          viewedRev: 0,
+          counts: { pending: 1, unread: 1, cards: 1 },
+          next: null,
+          items: [
+            {
+              requestId: 'review-1-2',
+              reason: 'review',
+              summary: 'review pending',
+              cardId: 1,
+              runId: 1,
+              revision: 2,
+              resultRef: 'run-1-2',
+            },
+          ],
+        }),
+      )
+      .mockResolvedValueOnce(ok({ ok: true }))
+      .mockResolvedValueOnce(
+        ok({
+          asOfSeq: 1,
+          viewedRev: 1,
+          counts: { pending: 1, unread: 0, cards: 1 },
+          next: null,
+          items: [
+            {
+              requestId: 'review-1-2',
+              reason: 'review',
+              summary: 'review pending',
+              cardId: 1,
+              runId: 1,
+              revision: 2,
+              resultRef: 'run-1-2',
+            },
+          ],
+        }),
+      );
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root: Root = createRoot(container);
+    await act(async () => {
+      root.render(createElement(AttentionPanel, { onNavigate: vi.fn() }));
+    });
+    const btn = [...container.querySelectorAll('button')].find((b) =>
+      b.textContent?.includes('Mark viewed'),
+    )!;
+    await act(async () => {
+      btn.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    expect(container.textContent).toContain('unread 0');
+    await act(async () => {
+      root.unmount();
+    });
+    container.remove();
+  });
+});
+
+describe('attention loadMore guards', () => {
+  it('rejects a lower-watermark continuation and a restarted first page', async () => {
+    fetchMock
+      .mockResolvedValueOnce(
+        ok({
+          asOfSeq: 10,
+          viewedRev: 0,
+          counts: { pending: 2, unread: 0, cards: 2 },
+          next: 't2',
+          items: [{ requestId: 'q1', reason: 'answer', summary: 'First?', cardId: 1, runId: 1 }],
+        }),
+      )
+      .mockResolvedValueOnce(
+        ok({
+          asOfSeq: 9,
+          viewedRev: 0,
+          counts: { pending: 2, unread: 0, cards: 2 },
+          next: 't3',
+          items: [{ requestId: 'qX', reason: 'answer', summary: 'Stale?', cardId: 9, runId: 9 }],
+        }),
+      );
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root: Root = createRoot(container);
+    await act(async () => {
+      root.render(createElement(AttentionPanel, { onNavigate: vi.fn() }));
+    });
+    const more = [...container.querySelectorAll('button')].find((b) =>
+      b.textContent?.includes('Load more attention'),
+    )!;
+    await act(async () => {
+      more.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    expect(container.textContent).toContain('First?');
+    expect(container.textContent).not.toContain('Stale?');
+    await act(async () => {
+      root.unmount();
+    });
+    container.remove();
+  });
+});
+
+describe('attention mark viewed error', () => {
+  it('keeps confirmed data and suspends decisions when marking fails', async () => {
+    fetchMock
+      .mockResolvedValueOnce(
+        ok({
+          asOfSeq: 1,
+          viewedRev: 0,
+          counts: { pending: 1, unread: 1, cards: 1 },
+          next: null,
+          items: [
+            {
+              requestId: 'review-1-2',
+              reason: 'review',
+              summary: 'review pending',
+              cardId: 1,
+              runId: 1,
+              revision: 2,
+              resultRef: 'run-1-2',
+            },
+          ],
+        }),
+      )
+      .mockRejectedValue(new Error('down'));
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root: Root = createRoot(container);
+    await act(async () => {
+      root.render(createElement(AttentionPanel, { onNavigate: vi.fn() }));
+    });
+    const btn = [...container.querySelectorAll('button')].find((b) =>
+      b.textContent?.includes('Mark viewed'),
+    )!;
+    await act(async () => {
+      btn.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    expect(container.textContent).toContain('review pending');
+    expect(container.textContent).toContain('decisions suspended');
+    await act(async () => {
+      root.unmount();
+    });
+    container.remove();
+  });
+});
+
+describe('attention loadMore dedupe', () => {
+  it('does not append duplicate requestIds', async () => {
+    fetchMock
+      .mockResolvedValueOnce(
+        ok({
+          asOfSeq: 1,
+          viewedRev: 0,
+          counts: { pending: 2, unread: 0, cards: 2 },
+          next: 't2',
+          items: [{ requestId: 'q1', reason: 'answer', summary: 'First?', cardId: 1, runId: 1 }],
+        }),
+      )
+      .mockResolvedValueOnce(
+        ok({
+          asOfSeq: 1,
+          viewedRev: 0,
+          counts: { pending: 2, unread: 0, cards: 2 },
+          next: 't3',
+          items: [{ requestId: 'q1', reason: 'answer', summary: 'First?', cardId: 1, runId: 1 }],
+        }),
+      );
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root: Root = createRoot(container);
+    await act(async () => {
+      root.render(createElement(AttentionPanel, { onNavigate: vi.fn() }));
+    });
+    const more = [...container.querySelectorAll('button')].find((b) =>
+      b.textContent?.includes('Load more attention'),
+    )!;
+    await act(async () => {
+      more.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    expect(container.textContent.match(/First\?/g)).toHaveLength(1);
+    await act(async () => {
+      root.unmount();
+    });
+    container.remove();
+  });
+});

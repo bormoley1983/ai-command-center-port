@@ -344,6 +344,27 @@ describe('P07 projections', () => {
       })
     ).json() as any;
     expect(after.counts.unread).toBe(0);
+    // CSRF: missing and mismatched tokens are rejected with 403 and receipts unchanged.
+    expect(
+      (
+        await s.inject({
+          method: 'POST',
+          url: '/api/v1/attention/viewed',
+          payload: { resultRef: ref },
+          headers: headers(jar),
+        })
+      ).statusCode,
+    ).toBe(403);
+    expect(
+      (
+        await s.inject({
+          method: 'POST',
+          url: '/api/v1/attention/viewed',
+          payload: { resultRef: ref },
+          headers: headers(jar, { 'x-csrf-token': 'wrong' }),
+        })
+      ).statusCode,
+    ).toBe(403);
     // A different revision of the same run is still unread.
     expect(
       (

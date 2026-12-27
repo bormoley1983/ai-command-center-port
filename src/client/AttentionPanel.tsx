@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type JSX } from 'react';
-import { fetchAttention, type AttentionItem } from './projection-api.js';
+import { fetchAttention, markViewed, type AttentionItem } from './projection-api.js';
 
 export interface AttentionOrigin {
   projectId: number | null;
@@ -25,7 +25,9 @@ export function AttentionPanel({
   const [error, setError] = useState<string | null>(null);
   const [lastChecked, setLastChecked] = useState<string | null>(null);
   const genRef = useRef(0);
+  const forceRef = useRef(false);
   const seqRef = useRef<number | null>(null);
+  const viewedRevRef = useRef<number | null>(null);
   const originRef = useRef<AttentionOrigin>({
     projectId: null,
     view: 'attention',
@@ -47,7 +49,14 @@ export function AttentionPanel({
         if (cancelled || gen !== genRef.current || !result || !Array.isArray(result.items)) {
           return;
         }
-        if (seqRef.current === null || result.asOfSeq > seqRef.current) {
+        if (
+          forceRef.current ||
+          seqRef.current === null ||
+          result.asOfSeq > seqRef.current ||
+          (result.viewedRev ?? null) !== viewedRevRef.current
+        ) {
+          forceRef.current = false;
+          viewedRevRef.current = result.viewedRev ?? null;
           seqRef.current = result.asOfSeq;
           setItems(result.items);
           setCounts(result.counts);
@@ -74,12 +83,24 @@ export function AttentionPanel({
     if (!next) {
       return;
     }
-    const gen = genRef.current;
-    const expectedSeq = seqRef.current;
     try {
       const result = await fetchAttention({ pageToken: next });
-      if (gen !== genRef.current || seqRef.current !== expectedSeq) {
+      if (result.asOfSeq < (seqRef.current ?? -1)) {
         return; // a newer snapshot replaced the list; this page belongs to the old one
+      }
+      if (
+        result.next === null &&
+        result.items.length > 0 &&
+        items.length > 0 &&
+        result.items[0]?.requestId === items[0]?.requestId
+      ) {
+        // Restarted first page: replace, do not append stale rows.
+        setItems(result.items);
+        setCounts(result.counts);
+        setNext(null);
+        seqRef.current = result.asOfSeq;
+        setAsOfSeq(result.asOfSeq);
+        return;
       }
       setItems((prev) => [
         ...prev,
@@ -126,6 +147,36 @@ export function AttentionPanel({
                 {item.reason}: {item.summary} (card {item.cardId}, run {item.runId},{' '}
                 {item.actionRef})
               </button>
+              {item.resultRef && (
+                <button
+                  type="button"
+                  disabled={error !== null}
+                  onClick={async () => {
+                    try {
+                      await markViewed(item.resultRef!);
+                      forceRef.current = true;
+                      const result = await fetchAttention({});
+                      if (result && Array.isArray(result.items)) {
+                        seqRef.current = result.asOfSeq;
+                        setItems(result.items);
+                        setCounts(result.counts);
+                        setNext(result.next ?? null);
+                        setAsOfSeq(result.asOfSeq);
+                        if (result.viewedRev !== undefined) {
+                          viewedRevRef.current = result.viewedRev;
+                        }
+                        setError(null);
+                      }
+                    } catch {
+                      setError(
+                        'Attention unavailable — showing last confirmed data; decisions suspended',
+                      );
+                    }
+                  }}
+                >
+                  Mark viewed
+                </button>
+              )}
             </li>
           ))}
         </ul>
