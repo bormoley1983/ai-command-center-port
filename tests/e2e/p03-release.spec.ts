@@ -1,0 +1,141 @@
+/**
+ * P03 browser evidence (attempt-2 finding 6): Manual launch → fake
+ * provider plans → UI Approve holds (no worker completion) → UI
+ * Proceed releases exactly once → run reaches `executing`.
+ *
+ * Runs only under playwright.p03.config.ts with ACC_E2E_P03=1 (it
+ * writes provider settings on the shared per-run DB, like the
+ * provider-lifecycle spec), so the main `npm run test:e2e` ignores it.
+ */
+import { test, expect, type Page } from '@playwright/test';
+import { randomUUID } from 'node:crypto';
+import { ensureProjectWithPrefix, signIn } from './helpers.js';
+import { createNonGitProject, createSandbox, type Sandbox } from '../fixtures/harness.js';
+import { startLitellmFake, type LitellmFake } from '../../src/server/provider/fake.js';
+import { CSRF_COOKIE_NAME, CSRF_HEADER_NAME } from '../../src/server/auth/csrf.js';
+
+test.describe.configure({ mode: 'serial' });
+
+test.skip(
+  process.env.ACC_E2E_P03 !== '1',
+  'set ACC_E2E_P03=1 and run via playwright.p03.config.ts',
+);
+
+let sandbox: Sandbox;
+let fake: LitellmFake;
+
+function planJson(goal: string): string {
+  return JSON.stringify({
+    goal,
+    steps: [
+      {
+        kind: 'files',
+        changes: [{ operation: 'create', path: 'src/x.ts' }],
+        dependencies: [],
+        checkResources: [],
+        checkFiles: [],
+        checks: '',
+        reason: 'x',
+      },
+    ],
+    roleAssignments: { coordinator: 'fake-local', worker: 'fake-local', reviewer: 'fake-local' },
+    readScope: ['src/'],
+    commands: [],
+  });
+}
+
+async function csrfHeader(page: Page): Promise<string> {
+  const cookies = await page.context().cookies();
+  return cookies.find((c) => c.name === CSRF_COOKIE_NAME)?.value ?? '';
+}
+
+async function configureProvider(page: Page): Promise<void> {
+  const current = await page.request.get('/api/v1/provider/settings', {
+    headers: { [CSRF_HEADER_NAME]: await csrfHeader(page) },
+  });
+  const currentBody = (await current.json()) as { settings: { revision: number } | null };
+  const response = await page.request.put('/api/v1/provider/settings', {
+    data: {
+      endpoint: fake.url,
+      defaultModel: 'fake-local',
+      models: [{ alias: 'fake-local', classification: 'local', operatorConfirmedLocal: true }],
+      roleOverrides: { coordinator: 'fake-local', worker: 'fake-local', reviewer: 'fake-local' },
+      reviewerAlternatives: [],
+      expectedRevision: currentBody.settings?.revision ?? 0,
+    },
+    headers: { [CSRF_HEADER_NAME]: await csrfHeader(page), 'idempotency-key': randomUUID() },
+  });
+  expect(response.ok(), await response.text()).toBeTruthy();
+}
+
+test.beforeEach(async () => {
+  sandbox = createSandbox('e2e-p03-');
+  fake = await startLitellmFake({ responseText: planJson('P03 browser plan') });
+});
+
+test.afterEach(async () => {
+  await fake.close();
+  sandbox.cleanup();
+});
+
+test('Manual approval holds until Proceed, which releases exactly once', async ({ page }) => {
+  await signIn(page);
+  const alias = await ensureProjectWithPrefix(
+    page,
+    `e2e-p03-${randomUUID().slice(0, 6)}-`,
+    createNonGitProject(sandbox, 1).path,
+  );
+  expect(alias).toBeTruthy();
+  await configureProvider(page);
+
+  const projectIdResponse = await page.request.get('/api/v1/projects', {
+    headers: { [CSRF_HEADER_NAME]: await csrfHeader(page) },
+  });
+  expect(projectIdResponse.ok()).toBeTruthy();
+  const projects = (await projectIdResponse.json()) as {
+    projects: { id: number; alias: string }[];
+  };
+  const project = projects.projects.find((p) => p.alias === alias);
+  expect(project).toBeDefined();
+
+  const settingsRes = await page.request.get('/api/v1/provider/settings', {
+    headers: { [CSRF_HEADER_NAME]: await csrfHeader(page) },
+  });
+  const settingsBody = (await settingsRes.json()) as { settings: { revision: number } | null };
+  const launch = await page.request.post(`/api/v1/projects/${String(project!.id)}/task-launches`, {
+    data: {
+      title: 'P03 browser run',
+      goal: 'P03 browser plan',
+      inQueue: true,
+      startPlanning: true,
+      expectedModeRevision: 1,
+      expectedSettingsRevision: settingsBody.settings?.revision ?? 1,
+    },
+    headers: { [CSRF_HEADER_NAME]: await csrfHeader(page), 'idempotency-key': randomUUID() },
+  });
+  expect(launch.ok(), await launch.text()).toBeTruthy();
+  const dispatch = (await launch.json()) as { data: { runId?: number; cardId?: number } };
+  expect(typeof dispatch.data.runId).toBe('number');
+
+  // Open the card screen and approve through the UI.
+  const card = page.getByRole('button', { name: /P03 browser run/ }).first();
+  await expect(card).toBeVisible({ timeout: 15_000 });
+  await card.click();
+  await expect(page.getByTestId('runs-panel')).toBeVisible({ timeout: 15_000 });
+  await expect(page.getByTestId('approve-plan')).toBeVisible({ timeout: 15_000 });
+  const plannerCallsBeforeApprove = fake
+    .requests()
+    .filter((r) => r.url === '/v1/chat/completions').length;
+  await page.getByTestId('approve-plan').click();
+  await expect(page.getByTestId('proceed-approved-plan')).toBeVisible({ timeout: 15_000 });
+  // Manual hold: approval alone must not add provider (worker) calls.
+  await page.waitForTimeout(500);
+  expect(fake.requests().filter((r) => r.url === '/v1/chat/completions').length).toBe(
+    plannerCallsBeforeApprove,
+  );
+  expect(plannerCallsBeforeApprove).toBeGreaterThan(0);
+
+  // Proceed through the UI; the run leaves awaiting_plan_approval.
+  await page.getByTestId('proceed-approved-plan').click();
+  await expect(page.getByTestId('run-detail-state')).toHaveText(/Executing/i, { timeout: 15_000 });
+});

@@ -55,6 +55,7 @@ export const EVENT_TYPES: Readonly<Record<string, number>> = Object.freeze({
   'planning.released': 1,
   'planning.failed': 1,
   'planning.superseded': 1,
+  'execution.release-held': 1,
   'execution.release-recorded': 1,
   'execution.release-superseded': 1,
   'execution.release-released': 1,

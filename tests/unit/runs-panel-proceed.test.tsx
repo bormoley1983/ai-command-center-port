@@ -12,12 +12,15 @@ import type { RunDetail, RunRecord } from '../../src/client/runs-api.js';
 
 const hoisted = vi.hoisted(() => ({
   proceedRunMock: vi.fn(async () => ({ ok: true, data: { duplicate: false }, duplicate: false })),
+  workerStepMock: vi.fn(async () => ({ ok: true, duplicate: false })),
 }));
 const proceedRunMock = hoisted.proceedRunMock;
+const workerStepMock = hoisted.workerStepMock;
 vi.mock('../../src/client/runs-api.js', () => ({
   listRuns: vi.fn(async () => ({ runs: [runFixture] })),
   getRun: vi.fn(async () => detailFixture),
   proceedRun: hoisted.proceedRunMock,
+  requestWorkerStep: hoisted.workerStepMock,
   getCycleCap: vi.fn(async () => ({ available: false })),
 }));
 
@@ -61,6 +64,7 @@ afterEach(async () => {
   });
   container.remove();
   proceedRunMock.mockClear();
+  workerStepMock.mockClear();
 });
 
 describe('RunsPanel Proceed', () => {
@@ -88,5 +92,7 @@ describe('RunsPanel Proceed', () => {
     });
     expect(onSubmit).toHaveBeenCalledWith('proceed', expect.any(Function));
     expect(proceedRunMock).toHaveBeenCalledWith(1, 7, 3);
+    expect(workerStepMock).toHaveBeenCalledTimes(1);
+    expect(workerStepMock).toHaveBeenCalledWith(1, 7);
   });
 });

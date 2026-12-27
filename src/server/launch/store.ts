@@ -83,7 +83,7 @@ export function setLaunchMode(
     app
       .statement('UPDATE projects SET launch_mode = ?, launch_mode_revision = ? WHERE id = ?')
       .run(input.mode, next, projectId);
-    supersedePendingReleases(app, projectId, deps);
+    supersedePendingReleases(app, projectId, deps, input.mode);
     appendEvent(
       app,
       {

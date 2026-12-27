@@ -47,6 +47,7 @@ import {
   planRun,
   resumeRun,
   proceedRun,
+  requestWorkerStep,
   type CycleCapOptions,
   type CycleDecision,
   type PlanRevisionRecord,
@@ -340,13 +341,17 @@ export function RunsPanel(props: RunsPanelProps): JSX.Element {
       detail.nextAction?.kind !== 'release-approved-step' ||
       detail.nextAction.releaseId === undefined ||
       detail.nextAction.expectedRunVersion === undefined
-    )
-      {return;}
+    ) {
+      return;
+    }
     const run = detail.run;
     const releaseId = detail.nextAction.releaseId;
     const expectedRunVersion = detail.nextAction.expectedRunVersion;
     await onSubmit('proceed', () =>
       proceedRun(run.id, releaseId, expectedRunVersion).then(async () => {
+        // Proceed authorized execution: drive exactly one first worker
+        // step (idempotent per release). No worker call before this.
+        await requestWorkerStep(run.id, releaseId).catch(() => undefined);
         await loadDetail(run.id);
       }),
     );

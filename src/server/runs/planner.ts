@@ -61,7 +61,7 @@ import {
   staleRunVersionError,
 } from './errors.js';
 import { listProposals, transitionProposal } from '../proposals/store.js';
-import { recordApprovedRelease } from '../launch/release.js';
+import { recordApprovedRelease, supersedeReleasesForRun } from '../launch/release.js';
 import { proposalConflictError } from '../proposals/errors.js';
 import { evaluateAcceptancePolicy, type AcceptancePolicyOutcome } from './acceptance-policy.js';
 
@@ -427,6 +427,10 @@ export function applyDecision(
           );
         }
       } else if (input.decision === 'reject') {
+        // Rejection makes any unreleased release for the old revision
+        // stale: invalidate it so a stale tab cannot Proceed/claim it
+        // after replan produces a newer revision.
+        supersedeReleasesForRun(app, input.runId, deps, 'plan-rejected');
         transition = { from: runBefore.state, to: 'planning' };
         run = transitionRun(
           app,
@@ -439,6 +443,7 @@ export function applyDecision(
           deps,
         );
       } else {
+        supersedeReleasesForRun(app, input.runId, deps, 'plan-rejected-terminated');
         transition = { from: runBefore.state, to: 'rejected' };
         run = transitionRun(
           app,

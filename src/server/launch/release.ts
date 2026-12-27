@@ -14,6 +14,7 @@ import { appendEvent } from '../board/events.js';
 import {
   getPlanRevision,
   getRun,
+  listPlanRevisions,
   transitionRun,
   type RunDeps,
   type RunRecord,
@@ -88,14 +89,25 @@ export function recordApprovedRelease(
   decisionId: string,
   deps: RunDeps,
 ): boolean {
+  // Launch ownership is not only 'dispatched': a plan can be committed
+  // while the intent is still claimed/sent (dispatcher marks dispatched
+  // only after planRun returns) or held/pending. Any non-terminal
+  // intent proves launch ownership — treating only 'dispatched' as
+  // owned let approval fall through to the legacy executing transition
+  // during the claimed window, bypassing the release gate. Absent /
+  // terminal intents (failed/superseded) keep the legacy behaviour.
   const intent = app
     .statement<{ mode: string; mode_revision: number }>(
-      "SELECT mode, mode_revision FROM planning_intents WHERE run_id = ? AND state = 'dispatched' ORDER BY id DESC LIMIT 1",
+      "SELECT mode, mode_revision FROM planning_intents WHERE run_id = ? AND state IN ('dispatched', 'claimed', 'held', 'pending') ORDER BY id DESC LIMIT 1",
     )
     .get(runId);
   if (intent === undefined) {
     return false;
   }
+  // A fresh approval supersedes any older unreleased release for this
+  // run (stale revision / stale tab): only the newest release is
+  // actionable, and it is bound to the approved revision.
+  supersedeReleasesForRun(app, runId, deps, 'replaced-by-newer-approval');
   if (
     app
       .statement('SELECT 1 AS one FROM execution_releases WHERE run_id = ? AND plan_revision = ?')
@@ -138,8 +150,57 @@ export function recordApprovedRelease(
   return true;
 }
 
-/** Supersede unclaimed automatic (pending YOLO) releases for a project after a mode switch. */
-export function supersedePendingReleases(app: AppDatabase, projectId: number, deps: RunDeps): void {
+/**
+ * Supersede every unreleased (held|pending) release for a run, plain
+ * statements only (caller holds the write transaction). Used when a
+ * rejection/replan makes the approved revision stale.
+ */
+export function supersedeReleasesForRun(
+  app: AppDatabase,
+  runId: number,
+  deps: RunDeps,
+  reason: string,
+): void {
+  const rows = app
+    .statement<{ id: number }>(
+      "SELECT id FROM execution_releases WHERE run_id = ? AND state IN ('held', 'pending')",
+    )
+    .all(runId);
+  for (const row of rows) {
+    app
+      .statement(
+        "UPDATE execution_releases SET state = 'superseded' WHERE id = ? AND state IN ('held', 'pending')",
+      )
+      .run(row.id);
+    appendEvent(
+      app,
+      {
+        type: 'execution.release-superseded',
+        actor: deps.actor,
+        runId,
+        payload: { releaseId: row.id, runId, reason },
+      },
+      { now: deps.now },
+    );
+  }
+}
+
+/**
+ * Mode switch: revoking automatic authority must not strand a run.
+ * Switching to Manual converts pending YOLO releases to `held` (same
+ * release id, manually releasable by Proceed) instead of superseding
+ * them. Switching to YOLO leaves held Manual releases held — re-enabling
+ * YOLO never turns a Manual hold into an automatic release.
+ */
+export function supersedePendingReleases(
+  app: AppDatabase,
+  projectId: number,
+  deps: RunDeps,
+  toMode: 'manual' | 'yolo' = 'manual',
+): void {
+  if (toMode !== 'manual') {
+    return;
+  }
   const rows = app
     .statement<{ id: number; run_id: number }>(
       `SELECT er.id, er.run_id FROM execution_releases er JOIN runs r ON r.id = er.run_id
@@ -149,16 +210,16 @@ export function supersedePendingReleases(app: AppDatabase, projectId: number, de
   for (const row of rows) {
     app
       .statement(
-        "UPDATE execution_releases SET state = 'superseded' WHERE id = ? AND state = 'pending'",
+        "UPDATE execution_releases SET state = 'held', mode = 'manual' WHERE id = ? AND state = 'pending'",
       )
       .run(row.id);
     appendEvent(
       app,
       {
-        type: 'execution.release-superseded',
+        type: 'execution.release-held',
         actor: deps.actor,
         runId: row.run_id,
-        payload: { releaseId: row.id, runId: row.run_id, reason: 'mode-changed' },
+        payload: { releaseId: row.id, runId: row.run_id, reason: 'mode-changed-to-manual' },
       },
       { now: deps.now },
     );
@@ -232,6 +293,15 @@ function doRelease(
   if (!plan?.frozen) {
     throw new Error('approved plan revision is not frozen');
   }
+  // Bind to the CURRENT latest revision: a release for an older
+  // revision (stale tab / reject-replan) must never start work, even
+  // with a fresh run version.
+  const latest = listPlanRevisions(app, release.runId).at(-1);
+  if (latest?.revision !== release.planRevision) {
+    throw new Error(
+      `release ${release.id} targets stale plan revision ${release.planRevision} (latest is ${String(latest?.revision ?? 'none')})`,
+    );
+  }
   const claimed = app
     .statement(
       "UPDATE execution_releases SET state = 'released', released_at = ?, generation = generation + 1 WHERE id = ? AND state IN ('held','pending')",
@@ -266,6 +336,7 @@ function doRelease(
 /** Explicit operator Proceed (Manual or pre-switch held release). */
 export function proceedRelease(
   app: AppDatabase,
+  runId: number,
   releaseId: number,
   expectedRunVersion: number,
   deps: RunDeps,
@@ -274,6 +345,11 @@ export function proceedRelease(
     const release = getRelease(app, releaseId);
     if (release === null) {
       throw new Error(`release ${releaseId} not found`);
+    }
+    // Bind to the URL run BEFORE any return or mutation: a release
+    // belonging to another run is refused (409) with no state change.
+    if (release.runId !== runId) {
+      throw new Error(`release ${releaseId} does not belong to run ${runId}`);
     }
     if (release.state !== 'held' && release.state !== 'pending' && release.state !== 'released') {
       throw new Error(`release ${releaseId} is ${release.state} and cannot proceed`);
@@ -285,12 +361,16 @@ export function proceedRelease(
 /** Automatic claim (YOLO only): re-checks current mode + revision at claim time. Returns null when held/superseded. */
 export function claimRelease(
   app: AppDatabase,
+  runId: number,
   releaseId: number,
   deps: RunDeps,
 ): { run: RunRecord; duplicate: boolean } | null {
   return withWriteTransaction(app, () => {
     const release = getRelease(app, releaseId);
-    if (release?.state !== 'pending') {
+    if (release?.runId !== runId) {
+      return null;
+    }
+    if (release.state !== 'pending') {
       return null;
     }
     const run = getRun(app, release.runId);

@@ -412,10 +412,16 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
         throw runNotFoundError(id);
       }
       try {
-        const out = proceedRelease(db, request.body.releaseId, request.body.expectedRunVersion, {
-          actor: actorFor(request),
-          now: opts.now,
-        });
+        const out = proceedRelease(
+          db,
+          id,
+          request.body.releaseId,
+          request.body.expectedRunVersion,
+          {
+            actor: actorFor(request),
+            now: opts.now,
+          },
+        );
         return reply
           .code(out.duplicate ? 200 : 201)
           .send({ ok: true, data: out, duplicate: out.duplicate });
@@ -444,7 +450,7 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
       if (getRun(db, id) === undefined) {
         throw runNotFoundError(id);
       }
-      const out = claimRelease(db, request.body.releaseId, {
+      const out = claimRelease(db, id, request.body.releaseId, {
         actor: actorFor(request),
         now: opts.now,
       });

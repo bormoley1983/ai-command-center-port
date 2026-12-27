@@ -356,6 +356,25 @@ export function proceedRun(
   );
 }
 
+/**
+ * First worker step after Proceed: request approval for the next
+ * unresolved command in the approved plan (POST worker/commands/
+ * approval). The deterministic idempotency key binds the step to the
+ * release that authorized it, so duplicate Proceed/refresh retries
+ * replay the same ledger entry instead of invoking the worker twice.
+ * Never called before Proceed — no worker progress before release.
+ */
+export function requestWorkerStep(
+  runId: number,
+  releaseId: number,
+): Promise<{ ok: boolean; duplicate: boolean }> {
+  return mutate(
+    `/api/v1/runs/${String(runId)}/worker/commands/approval`,
+    `worker-step-${String(runId)}-${String(releaseId)}`,
+    {},
+  );
+}
+
 export function getRun(runId: number): Promise<RunDetail> {
   return request(`/api/v1/runs/${String(runId)}`, { method: 'GET' });
 }
