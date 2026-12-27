@@ -145,6 +145,12 @@ export interface RunRoutesOptions {
   providerDeps?: RoleCallDeps;
   /** Injectable workspace-inspection fs (tests: spy on file access). */
   inspectFs?: InspectFs;
+  /**
+   * Test-only boundary invoked immediately before the crash-
+   * reconciliation write transaction, simulating a competing
+   * writer that changes ownership between lookup and write.
+   */
+  onBeforeRepairTransaction?: () => void;
   /** Injectable capability-probe deps (F5-1 tests: fetchImpl/timeoutMs). */
   probeDeps?: ProbeDeps;
   /**
@@ -486,6 +492,18 @@ export function serviceEvidenceFor(
         return `root-unstable:${rel}`;
       }
     }
+    // First observation of the file itself, before the parent
+    // walk: every later file observation (pre-open, pre-open
+    // re-verification, descriptor fstat) must match this one.
+    let firstFile: ReturnType<typeof lstatSync>;
+    try {
+      firstFile = fs.lstatSync(join(rootPath, normalized));
+      if (!firstFile.isFile()) {
+        return `non-file:${rel}`;
+      }
+    } catch {
+      return `missing:${rel}`;
+    }
     const preParents = parentIdentities(rootPath, rootSample);
     if (preParents === null) {
       return `unstable:${rel}`;
@@ -512,8 +530,12 @@ export function serviceEvidenceFor(
     let preOpen: ReturnType<typeof lstatSync>;
     try {
       preOpen = fs.lstatSync(join(rootPath, normalized));
-      if (!preOpen.isFile()) {
-        return `non-file:${rel}`;
+      if (
+        !preOpen.isFile() ||
+        `${String(preOpen.dev)}:${String(preOpen.ino)}:${String(preOpen.size)}` !==
+          `${String(firstFile.dev)}:${String(firstFile.ino)}:${String(firstFile.size)}`
+      ) {
+        return `unstable:${rel}`;
       }
     } catch {
       return `missing:${rel}`;
@@ -549,7 +571,7 @@ export function serviceEvidenceFor(
       if (
         !fileBeforeOpen.isFile() ||
         `${String(fileBeforeOpen.dev)}:${String(fileBeforeOpen.ino)}:${String(fileBeforeOpen.size)}` !==
-          `${String(preOpen.dev)}:${String(preOpen.ino)}:${String(preOpen.size)}`
+          `${String(firstFile.dev)}:${String(firstFile.ino)}:${String(firstFile.size)}`
       ) {
         return `unstable:${rel}`;
       }
@@ -589,7 +611,9 @@ export function serviceEvidenceFor(
     // exclusively through the descriptor — the pathname is never
     // reopened (a concurrent replacement cannot swap the target
     // between verification and access). Size is bound-checked
-    // both before and after the read.
+    // both before and after the read. The root handle is
+    // released in the outer finally on EVERY path, including
+    // a throwing file open or root fstat.
     try {
       const fd = fs.openSync(real, 'r');
       try {
@@ -667,6 +691,10 @@ export function serviceEvidenceFor(
       }
     } catch {
       return `unreadable:${rel}`;
+    } finally {
+      if (rootFd !== undefined) {
+        fs.closeSync(rootFd);
+      }
     }
   });
   // Content is verified only when EVERY inspected path was
@@ -2159,6 +2187,7 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
             // rolls back and refuses — never a bound approval
             // with a still-pending ledger, never a false
             // success on a zero-change finalization.
+            opts.onBeforeRepairTransaction?.();
             withWriteTransaction(db, () => {
               // Revalidate the ORIGINAL claim identity and
               // approval eligibility inside the transaction: a
@@ -2189,50 +2218,56 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
                   `resume step for run ${String(runId)} has no completed receipt for the carried identity`,
                 );
               }
-              const fresh = db
-                .statement<{
-                  command_id: string;
-                  status: string;
-                  resume_step_key: string | null;
-                  target_plan_revision: number | null;
-                  requested_at: string;
-                }>(
-                  'SELECT command_id, status, resume_step_key, target_plan_revision, requested_at FROM command_approvals WHERE id = ?',
+              // Recompute the exact candidate sets and the
+              // current frozen revision inside the transaction:
+              // the earlier lookup may be stale. Require the
+              // same single eligible row for THIS run.
+              const keyedInTx = db
+                .statement<{ id: number; command_id: string; status: string }>(
+                  `SELECT id, command_id, status FROM command_approvals
+                   WHERE run_id = ? AND resume_step_key = ?`,
                 )
-                .get(candidates[0]!.id);
-              const eligible =
-                fresh?.status === 'pending' &&
-                fresh.command_id === candidates[0]!.command_id &&
-                (keyedAll.length > 0
-                  ? fresh.resume_step_key ===
-                    `worker-resume-${String(runId)}-${String(request.body.releaseId)}-${String(generation)}-${String(bodyApprovalCount)}`
-                  : fresh.resume_step_key === null &&
-                    fresh.target_plan_revision === frozenRevision &&
-                    fresh.requested_at >= claimCreatedAt);
-              if (!eligible) {
+                .all(
+                  runId,
+                  `worker-resume-${String(runId)}-${String(request.body.releaseId)}-${String(generation)}-${String(bodyApprovalCount)}`,
+                );
+              const frozenInTx = listPlanRevisions(db, runId)
+                .filter((r) => r.frozen)
+                .at(-1)?.revision;
+              const candidatesInTx =
+                keyedInTx.length > 0
+                  ? keyedInTx.filter((row) => row.status === 'pending')
+                  : db
+                      .statement<{ id: number; command_id: string }>(
+                        `SELECT id, command_id FROM command_approvals
+                         WHERE run_id = ? AND status = 'pending'
+                           AND resume_step_key IS NULL
+                           AND target_plan_revision = ? AND requested_at >= ?`,
+                      )
+                      .all(runId, frozenInTx ?? -1, claimCreatedAt);
+              const decidedInTx =
+                keyedInTx.length === 0
+                  ? db
+                      .statement<{ id: number }>(
+                        `SELECT id FROM command_approvals
+                         WHERE run_id = ? AND status != 'pending'
+                           AND resume_step_key IS NULL
+                           AND target_plan_revision = ? AND requested_at >= ?`,
+                      )
+                      .all(runId, frozenInTx ?? -1, claimCreatedAt)
+                  : [];
+              if (
+                candidatesInTx.length !== 1 ||
+                candidatesInTx[0]!.id !== candidates[0]!.id ||
+                decidedInTx.length > 0
+              ) {
                 throw new RunError(
                   409,
                   `resume step for run ${String(runId)} has no completed receipt for the carried identity`,
                 );
               }
-              if (keyedAll.length === 0) {
-                const decidedNow = db
-                  .statement<{ id: number }>(
-                    `SELECT id FROM command_approvals
-                     WHERE run_id = ? AND status != 'pending' AND id != ?
-                       AND resume_step_key IS NULL
-                       AND target_plan_revision = ? AND requested_at >= ?`,
-                  )
-                  .all(runId, candidates[0]!.id, frozenRevision ?? -1, claimCreatedAt);
-                if (decidedNow.length > 0) {
-                  throw new RunError(
-                    409,
-                    `resume step for run ${String(runId)} has no completed receipt for the carried identity`,
-                  );
-                }
-              }
               try {
-                if (keyedAll.length === 0) {
+                if (keyedInTx.length === 0) {
                   const bound = db
                     .statement(
                       "UPDATE command_approvals SET resume_step_key = ? WHERE id = ? AND status = 'pending' AND resume_step_key IS NULL",

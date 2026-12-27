@@ -136,6 +136,7 @@ async function authedServer(
   app: AppDatabase,
   workspaceRoot?: string,
   inspectFs?: import('../../src/server/routes/runs.js').InspectFs,
+  onBeforeRepairTransaction?: () => void,
 ) {
   const server = Fastify({ logger: false });
   await server.register(cookie, { secret: 'unit-test-cookie-signing-value' });
@@ -154,6 +155,7 @@ async function authedServer(
     providerDeps: { fetchImpl: (async () => new Response('{}', { status: 200 })) as never },
     ...(workspaceRoot !== undefined ? { workspaceRoot } : {}),
     ...(inspectFs !== undefined ? { inspectFs } : {}),
+    ...(onBeforeRepairTransaction !== undefined ? { onBeforeRepairTransaction } : {}),
   });
   await server.ready();
   const jar: Jar = new Map();
@@ -612,6 +614,73 @@ describe('P03 next-action / proceed / release-claim routes', () => {
     await server.close();
     app.close();
     rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('legacy repair refuses a competing writer that adds an eligible approval before the write transaction', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'p03-legacy-competitor-'));
+    writeFileSync(join(dir, 'data.txt'), 'v1');
+    const { app } = seed('manual');
+    app.statement('UPDATE projects SET root_path = ? WHERE id = 1').run(dir);
+    app.statement('UPDATE plan_revisions SET read_scope_json = ? WHERE id = 1').run('["data.txt"]');
+    app.statement('UPDATE plan_revisions SET commands_json = ? WHERE id = 1').run(
+      JSON.stringify([
+        {
+          id: 'cmd-a',
+          executable: process.execPath,
+          arguments: ['-e', 'process.exit(0)'],
+          workingDirectory: '.',
+          purpose: 'test command',
+        },
+      ]),
+    );
+    const releaseId = approve(app);
+    let competitor = false;
+    const { server, headers } = await authedServer(app, undefined, undefined, () => {
+      if (!competitor) {
+        competitor = true;
+        app
+          .statement(
+            "INSERT INTO command_approvals (run_id, command_id, status, display_json, target_plan_revision, requested_at, resume_step_key) VALUES (1, 'cmd-b', 'pending', '{}', 1, '2027-01-01T00:00:00.000Z', NULL)",
+          )
+          .run();
+      }
+    });
+    expect(
+      (
+        await server.inject({
+          method: 'POST',
+          url: '/api/v1/runs/1/proceed',
+          headers: headers(),
+          payload: { releaseId, expectedRunVersion: 3 },
+        })
+      ).statusCode,
+    ).toBe(201);
+    const body = {
+      releaseId,
+      stepId: `resume-step-1-${releaseId}-1-0`,
+      approvalCount: 0,
+    };
+    const first = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/worker/resume-step',
+      headers: headers(),
+      payload: body,
+    });
+    expect(first.statusCode).toBe(200);
+    const approvalId = first.json().approvalId as number;
+    app
+      .statement("UPDATE idempotency_keys SET result = '__idempotency_pending__' WHERE key = ?")
+      .run(`worker-resume-1-${releaseId}-1-0`);
+    app
+      .statement('UPDATE command_approvals SET resume_step_key = NULL WHERE id = ?')
+      .run(approvalId);
+    const refused = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/worker/resume-step',
+      headers: headers(),
+      payload: body,
+    });
+    expect(refused.statusCode).toBe(409);
   });
 
   it('legacy repair refuses a changed claim resource or changed candidate status inside the transaction', async () => {

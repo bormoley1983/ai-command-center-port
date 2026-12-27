@@ -68,6 +68,8 @@ function fakeFs(state: {
   swapOnRealpath?: boolean;
   swapOnOpen?: boolean;
   rootFdBad?: boolean;
+  rootFstatThrows?: boolean;
+  firstFileMissing?: boolean;
   counter?: { opens: number; reads: number };
   eof?: boolean;
 }): InspectFs {
@@ -103,6 +105,9 @@ function fakeFs(state: {
       return stat(c.subIno, 0, false);
     }
     if (p === '/root/sub/data.txt' || p === '/root/top.txt') {
+      if (state.firstFileMissing && lstats <= 3) {
+        throw new Error(`ENOENT ${p}`);
+      }
       return stat(c.fileIno, 5);
     }
     throw new Error(`ENOENT ${p}`);
@@ -145,6 +150,9 @@ function fakeFs(state: {
     }) as unknown as InspectFs['openSync'],
     fstatSync: ((fd: number) => {
       const captured = fdStats.get(fd);
+      if (state.rootFstatThrows && captured && !captured.isFile()) {
+        throw new Error('root fstat failure');
+      }
       return captured ?? stat(current().fileIno, 5);
     }) as unknown as InspectFs['fstatSync'],
     readSync: ((_fd: number, buffer: Buffer, offset: number, length: number) => {
@@ -248,6 +256,28 @@ describe('serviceEvidenceFor fs injection', () => {
     expect(ev?.stepDigests).not.toContain(createHash('sha256').update('hello').digest('hex'));
     expect(counter.opens).toBe(0);
     expect(counter.reads).toBe(0);
+  });
+
+  it('fails closed when the authorized-directory handle fstat throws', () => {
+    const ev = serviceEvidenceFor(
+      seed(),
+      1,
+      fakeFs({ rootIno: 1, subIno: 2, fileIno: 3, rootFstatThrows: true }),
+      '1:1',
+    );
+    expect(ev?.contentOk).toBe(false);
+    expect(ev?.stepDigests).toContain('root-unstable:sub/data.txt');
+  });
+
+  it('reports missing when the first file observation finds no file', () => {
+    const ev = serviceEvidenceFor(
+      seed(),
+      1,
+      fakeFs({ rootIno: 1, subIno: 2, fileIno: 3, firstFileMissing: true }),
+      '1:1',
+    );
+    expect(ev?.contentOk).toBe(false);
+    expect(ev?.stepDigests).toContain('missing:sub/data.txt');
   });
 
   it('fails closed when the authorized-directory handle itself carries a foreign identity', () => {
