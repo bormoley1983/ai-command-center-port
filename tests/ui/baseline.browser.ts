@@ -187,6 +187,25 @@ for (const width of [1440, 768, 390, 320]) {
           providers: {},
           litellm: { available: false },
         },
+        // P07 Desk/Attention projections: empty results keep the desk section
+        // omitted (Board.tsx gates on deskItems.length > 0), preserving baselines.
+        '/api/v1/desk': {
+          asOfSeq: 0,
+          projectId: 1,
+          scope: 'desk',
+          viewedRev: 0,
+          counts: { cards: 0, pending: 0, unread: 0 },
+          items: [],
+          next: null,
+        },
+        '/api/v1/attention': {
+          asOfSeq: 0,
+          scope: 'attention',
+          viewedRev: 0,
+          counts: { pending: 0, unread: 0, cards: 0 },
+          items: [],
+          next: null,
+        },
         // F6-5 RecoveryPanel polls this when a project is populated.
         '/api/v1/recovery': {
           operations: [],
