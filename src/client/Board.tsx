@@ -233,6 +233,110 @@ export function Board(): JSX.Element {
   // Tracked independently of deskNext so a fully loaded desk (next null)
   // still rebuilds its range on confirmation.
   const deskLoadedPagesRef = useRef(0);
+  // Requested depth (survives confirm/failure until a coherent rebuild
+  // commits), committed depth, and rebuild ownership. A rebuild is
+  // keyed by deskRebuildIdRef so an equal first-page refresh does not
+  // invalidate an in-flight continuation.
+  const deskTargetPagesRef = useRef(0);
+  const deskDisplayedPagesRef = useRef(0);
+  const deskRebuildIdRef = useRef(0);
+  const deskRebuildActiveRef = useRef(false);
+
+  const startDeskRebuild = (
+    projectId: number,
+    baseline: { asOfSeq: number; viewedRev: number },
+    token: string,
+    target: number,
+  ): void => {
+    const rebuildId = ++deskRebuildIdRef.current;
+    deskRebuildActiveRef.current = true;
+    deskTargetPagesRef.current = target;
+    const isOwner = (activeToken: string | null = token): boolean =>
+      deskRebuildIdRef.current === rebuildId &&
+      deskProjectRef.current === projectId &&
+      deskTokenRef.current === activeToken &&
+      deskSeqRef.current === baseline.asOfSeq &&
+      deskViewedRevRef.current === baseline.viewedRev;
+    void (async (): Promise<void> => {
+      let currentBase = baseline;
+      let currentToken: string | null = token;
+      let fetched = deskDisplayedPagesRef.current; // pages already committed
+      let restarts = 0;
+      while (currentToken !== null && fetched < target && restarts < 3) {
+        let cont;
+        try {
+          cont = await fetchDesk(projectId, { pageToken: currentToken });
+        } catch {
+          if (deskRebuildIdRef.current === rebuildId) {
+            deskRebuildActiveRef.current = false;
+          }
+          if (isOwner(currentToken)) {
+            setDeskStale(true); // keep committed pages; mark unconfirmed tail
+          }
+          return;
+        }
+        if (!isOwner(currentToken)) {
+          return; // superseded by a newer generation/project/install
+        }
+        if (
+          cont.projectId !== projectId ||
+          cont.asOfSeq !== currentBase.asOfSeq ||
+          cont.viewedRev !== currentBase.viewedRev
+        ) {
+          restarts += 1;
+          let fresh;
+          try {
+            fresh = await fetchDesk(projectId);
+          } catch {
+            if (deskRebuildIdRef.current === rebuildId) {
+              deskRebuildActiveRef.current = false;
+            }
+            if (isOwner(currentToken)) {
+              setDeskStale(true);
+            }
+            return;
+          }
+          // Reject a fresh first page that is older than the watermark
+          // a concurrent Load more already installed, or that arrives
+          // after the restart token stopped being active.
+          if (
+            !isOwner(currentToken) ||
+            fresh.projectId !== projectId ||
+            fresh.asOfSeq < deskSeqRef.current ||
+            (fresh.asOfSeq === deskSeqRef.current && fresh.viewedRev < deskViewedRevRef.current)
+          ) {
+            return;
+          }
+          currentBase = { asOfSeq: fresh.asOfSeq, viewedRev: fresh.viewedRev };
+          deskSeqRef.current = fresh.asOfSeq;
+          deskViewedRevRef.current = fresh.viewedRev;
+          setDeskItems(fresh.items);
+          setDeskNext(fresh.next);
+          deskTokenRef.current = fresh.next;
+          deskDisplayedPagesRef.current = 1;
+          currentToken = fresh.next;
+          fetched = 1;
+          continue;
+        }
+        setDeskItems((prev) => {
+          const seen = new Set(prev.map((i) => i.cardId));
+          return [...prev, ...cont.items.filter((i) => !seen.has(i.cardId))];
+        });
+        setDeskNext(cont.next);
+        deskTokenRef.current = cont.next;
+        fetched += 1;
+        deskDisplayedPagesRef.current = fetched;
+        currentToken = cont.next;
+      }
+      if (deskRebuildIdRef.current === rebuildId) {
+        deskLoadedPagesRef.current = fetched;
+        deskDisplayedPagesRef.current = fetched;
+        deskRebuildActiveRef.current = false;
+        setDeskStale(false);
+      }
+    })();
+  };
+
   useEffect(() => {
     const gen = ++deskGenRef.current;
     if (selectedProjectId === null) {
@@ -250,6 +354,10 @@ export function Board(): JSX.Element {
       deskViewedRevRef.current = -1;
       pendingDeskRef.current = null;
       deskLoadedPagesRef.current = 0;
+      deskTargetPagesRef.current = 0;
+      deskDisplayedPagesRef.current = 0;
+      deskRebuildIdRef.current += 1;
+      deskRebuildActiveRef.current = false;
       setDeskItems([]);
       setDeskNext(null);
       deskTokenRef.current = null;
@@ -276,6 +384,23 @@ export function Board(): JSX.Element {
           return; // older (seq, viewedRev) snapshot; keep last confirmed rows
         }
         if (r.asOfSeq === deskSeqRef.current && r.viewedRev <= deskViewedRevRef.current) {
+          // Resume a rebuild truncated by a failed tail: the requested
+          // depth is preserved until a coherent rebuild commits.
+          if (
+            pending === null &&
+            !deskRebuildActiveRef.current &&
+            deskLoadedPagesRef.current > deskDisplayedPagesRef.current &&
+            deskNext !== null &&
+            deskTokenRef.current !== null
+          ) {
+            startDeskRebuild(
+              selectedProjectId,
+              { asOfSeq: r.asOfSeq, viewedRev: r.viewedRev },
+              deskTokenRef.current,
+              deskLoadedPagesRef.current,
+            );
+            return;
+          }
           if (pending === null) {
             setDeskStale(false); // confirmed equality: reconnect cleared the stale label
           }
@@ -302,81 +427,26 @@ export function Board(): JSX.Element {
             setDeskItems(r.items);
             setDeskNext(r.next);
             deskTokenRef.current = r.next;
-            deskLoadedPagesRef.current = 1;
+            deskDisplayedPagesRef.current = 1;
+            // Preserve the requested depth until a coherent rebuild
+            // commits; do not drop a multi-page desk to one page here.
             setDeskStale(false);
-            // Rebuild exactly the previously displayed range: one
-            // continuation per page already loaded. Every page must
-            // match the current baseline (project, asOfSeq, viewedRev)
-            // and the active generation/cursor; a mismatch means an
-            // event landed mid-rebuild, so restart coherently from a
-            // fresh first page and re-baseline the comparison.
             if (r.next !== null && targetPages > 1) {
-              void (async (): Promise<void> => {
-                let base = { asOfSeq: r.asOfSeq, viewedRev: r.viewedRev };
-                let token: string | null = r.next;
-                let fetched = 0;
-                let restarts = 0;
-                while (token !== null && fetched < targetPages - 1 && restarts < 3) {
-                  let cont;
-                  try {
-                    cont = await fetchDesk(selectedProjectId, { pageToken: token });
-                  } catch {
-                    setDeskStale(true); // keep committed pages; mark unconfirmed tail
-                    return;
-                  }
-                  if (
-                    deskGenRef.current !== gen ||
-                    deskProjectRef.current !== selectedProjectId ||
-                    deskTokenRef.current !== token ||
-                    deskSeqRef.current !== base.asOfSeq ||
-                    deskViewedRevRef.current !== base.viewedRev
-                  ) {
-                    return; // superseded by a newer generation/project/install
-                  }
-                  if (
-                    cont.projectId !== selectedProjectId ||
-                    cont.asOfSeq !== base.asOfSeq ||
-                    cont.viewedRev !== base.viewedRev
-                  ) {
-                    restarts += 1;
-                    let fresh;
-                    try {
-                      fresh = await fetchDesk(selectedProjectId);
-                    } catch {
-                      setDeskStale(true);
-                      return;
-                    }
-                    if (
-                      deskGenRef.current !== gen ||
-                      deskProjectRef.current !== selectedProjectId ||
-                      fresh.projectId !== selectedProjectId
-                    ) {
-                      return;
-                    }
-                    base = { asOfSeq: fresh.asOfSeq, viewedRev: fresh.viewedRev };
-                    deskSeqRef.current = fresh.asOfSeq;
-                    deskViewedRevRef.current = fresh.viewedRev;
-                    setDeskItems(fresh.items);
-                    setDeskNext(fresh.next);
-                    deskTokenRef.current = fresh.next;
-                    token = fresh.next;
-                    fetched = 0;
-                    continue;
-                  }
-                  setDeskItems((prev) => {
-                    const seen = new Set(prev.map((i) => i.cardId));
-                    return [...prev, ...cont.items.filter((i) => !seen.has(i.cardId))];
-                  });
-                  setDeskNext(cont.next);
-                  deskTokenRef.current = cont.next;
-                  token = cont.next;
-                  fetched += 1;
-                }
-                deskLoadedPagesRef.current = fetched + 1;
-              })();
+              startDeskRebuild(
+                selectedProjectId,
+                { asOfSeq: r.asOfSeq, viewedRev: r.viewedRev },
+                r.next,
+                targetPages,
+              );
+            } else {
+              deskRebuildIdRef.current += 1;
+              deskRebuildActiveRef.current = false;
+              deskLoadedPagesRef.current = 1;
             }
             return;
           }
+          deskRebuildIdRef.current += 1;
+          deskRebuildActiveRef.current = false;
           // Hold the newer revision as pending without advancing the
           // confirmed watermark; actions stay disabled until confirmed.
           // Schedule an automatic confirmation fetch so a quiet event
@@ -389,11 +459,14 @@ export function Board(): JSX.Element {
           return;
         }
         pendingDeskRef.current = null;
+        deskRebuildIdRef.current += 1;
+        deskRebuildActiveRef.current = false;
         deskSeqRef.current = r.asOfSeq;
         deskViewedRevRef.current = r.viewedRev;
         setDeskItems(r.items);
         setDeskNext(r.next);
         deskTokenRef.current = r.next;
+        deskDisplayedPagesRef.current = 1;
         deskLoadedPagesRef.current = 1;
         setDeskStale(false);
       })
@@ -415,6 +488,9 @@ export function Board(): JSX.Element {
     if (pendingDeskRef.current !== null) {
       return; // a newer first page is held pending; explicit refresh confirms it
     }
+    if (deskRebuildActiveRef.current) {
+      return; // a rebuild owns the cursor until it commits or is superseded
+    }
     try {
       const r = await fetchDesk(projectId ?? 0, { pageToken: token });
       // A continuation is valid only while its token is the active one;
@@ -434,11 +510,14 @@ export function Board(): JSX.Element {
       ) {
         // Watermark/receipt moved or restarted first page: replace, do not append.
         pendingDeskRef.current = null;
+        deskRebuildIdRef.current += 1;
+        deskRebuildActiveRef.current = false;
         deskSeqRef.current = r.asOfSeq;
         deskViewedRevRef.current = r.viewedRev;
         setDeskItems(r.items);
         setDeskNext(r.next);
         deskTokenRef.current = r.next;
+        deskDisplayedPagesRef.current = 1;
         deskLoadedPagesRef.current = 1;
         return;
       }
@@ -448,9 +527,17 @@ export function Board(): JSX.Element {
       });
       setDeskNext(r.next);
       deskTokenRef.current = r.next;
-      deskLoadedPagesRef.current += 1;
+      deskDisplayedPagesRef.current += 1;
+      deskLoadedPagesRef.current = Math.max(
+        deskLoadedPagesRef.current,
+        deskDisplayedPagesRef.current,
+      );
     } catch {
-      if (gen === deskGenRef.current && deskTokenRef.current === token) {
+      if (
+        gen === deskGenRef.current &&
+        deskProjectRef.current === projectId &&
+        deskTokenRef.current === token
+      ) {
         setDeskStale(true);
       }
     }

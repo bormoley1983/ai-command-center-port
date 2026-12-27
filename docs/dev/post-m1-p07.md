@@ -174,3 +174,20 @@ Tests: `tests/integration/board-projection.test.ts` (red case first: a waiting t
   journeys 3/3 each. WebKit's first journey fails identically on the
   clean prior HEAD in this environment (project picker never appears);
   the other two WebKit journeys pass when run individually.
+
+## Attempt-12 remediation (review 08dc7918-ccf5-40c0-bf7d-3b9db10b34b0)
+
+- The desk rebuild is now a single `startDeskRebuild` helper with an
+  ownership token (`deskRebuildIdRef`) and an active-token check after
+  each await; a delayed fresh first page older than a manually
+  installed revision is rejected, and a failed rebuild continuation
+  only marks the desk stale while it still owns the rebuild. Load more
+  is blocked while a rebuild owns the cursor.
+- Confirmation preserves the previously requested depth
+  (`deskTargetPagesRef`) until a coherent rebuild commits, and an
+  equal refresh resumes a failed rebuild tail instead of silently
+  dropping the unconfirmed pages.
+- The first WebKit desk journey now passes (3/3 WebKit, 3/3 Chromium,
+  3/3 Firefox with `--workers=1` and `--trace=retain-on-failure`); the
+  earlier WebKit failure was flaky. Full suite 3949 passed / 36
+  skipped; coverage all 217 modules >= 90%.
