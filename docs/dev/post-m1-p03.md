@@ -92,3 +92,45 @@ approval to worker execution without a second lifecycle.
   no proposal expose `resume-worker-step` for reload recovery.
 - Open: full MODE-01/03-10 browser exit demonstration (two tabs,
   disconnect, restart, keyboard, 320 px) remains an open gate.
+
+## Attempt-4 (review a7a1de5cdad14492b9b8a7a87fe6d67d)
+
+- Real worker output (finding 0): `POST /worker/resume-step` now
+  materializes the proposal from the frozen plan via
+  `src/server/launch/worker-proposal.ts` — write-kind steps become
+  recorded INTENT file operations bound to the plan revision and the
+  exact release/step, aggregated into one proposal; write-free plans
+  submit a persisted analysis result derived from the approved plan
+  itself. The empty-patch error is kept for absent output (no frozen
+  revision). Route tests assert the persisted `file_create` operation
+  for `src/x.ts` and the persisted plan-derived analysis result.
+- Step identity (finding 1): `nextAction.resume-worker-step` carries
+  a server-issued `stepId` (`resume-step-<run>-<release>-<approvalCount>`)
+  plus `expectedApprovalCount`; the client passes both back. A retry
+  with a superseded step replays as a duplicate no-op; a future step
+  is refused (409). Route test: denial advances progression, stale
+  retry duplicates, future step refused, settled reservation refused.
+- Binding and lifecycle (finding 2): named-command execution now
+  applies the same live-reservation gate as the worker steps;
+  `doRelease` refuses a second live reservation per run (capacity);
+  a successful materialized proposal settles the reservation.
+- Retention (finding 3): preview counts `execution_releases` and
+  `worker_step_reservations` children; live ones (held/pending
+  releases, reserved steps, releases with a reserved reservation)
+  protect the run row, deletable ones are deleted reservations-first
+  before run rows. Integration test
+  `tests/integration/retention-releases.test.ts` verifies a terminal
+  released run deletes with children while a reserved run is
+  preserved, with `PRAGMA foreign_key_check` clean.
+- Browser (finding 4): `tests/e2e/p03-release.spec.ts` now clicks
+  Resume after reload and asserts Reviewing plus exactly one
+  persisted proposal (chromium PASS, 20.1s). WebKit fails before any
+  P03 interaction at `project-select` visibility in
+  `ensureProjectWithPrefix` (same pre-existing setup failure as
+  attempt-3, retry included). MODE-01/03–10 browser journeys,
+  two-tab, disconnect, restart, keyboard-only and 320 px remain open
+  exit gates.
+- Test counts (finding 5): `runs-api-proceed` (2 cases) and
+  `runs-panel-proceed` (2 cases) are the focused client suites;
+  resume-after-denial / stale / future progression is covered by the
+  new resume-step route test.

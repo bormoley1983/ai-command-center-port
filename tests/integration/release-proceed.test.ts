@@ -149,6 +149,8 @@ describe('P03 release claim and next-action variants', () => {
       kind: 'resume-worker-step',
       releaseId: release.id,
       state: 'executing',
+      stepId: `resume-step-${String(runId)}-${String(release.id)}-0`,
+      expectedApprovalCount: 0,
     });
     app.close();
   });

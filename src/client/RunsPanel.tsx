@@ -371,7 +371,12 @@ export function RunsPanel(props: RunsPanelProps): JSX.Element {
     const run = detail.run;
     const releaseId = detail.nextAction.releaseId;
     await onSubmit('resume-worker-step', () =>
-      resumeWorkerStep(run.id, releaseId).then(async () => {
+      resumeWorkerStep(
+        run.id,
+        releaseId,
+        detail.nextAction?.stepId,
+        detail.nextAction?.expectedApprovalCount,
+      ).then(async () => {
         await loadDetail(run.id);
       }),
     );

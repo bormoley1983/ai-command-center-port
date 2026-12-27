@@ -165,7 +165,14 @@ export interface RunDetail {
    * only (no scope escalation). Omitted otherwise.
    */
   fixCycle?: FixCycleContext;
-  nextAction?: { kind: string; releaseId?: number; expectedRunVersion?: number; state?: string };
+  nextAction?: {
+    kind: string;
+    releaseId?: number;
+    expectedRunVersion?: number;
+    state?: string;
+    stepId?: string;
+    expectedApprovalCount?: number;
+  };
 }
 
 // --- F5-2 cycle-cap options + fix-cycle delivery ----------------------------
@@ -389,15 +396,19 @@ export async function requestWorkerStep(
   return approval;
 }
 
-/** Progression-aware resume via the server-owned resume-step endpoint. */
+/** Progression-aware resume via the server-owned resume-step endpoint.
+ * Passes the server-issued stepId/expectedApprovalCount from
+ * nextAction so a delayed retry is replayed, not advanced. */
 export async function resumeWorkerStep(
   runId: number,
   releaseId: number,
+  stepId?: string,
+  expectedApprovalCount?: number,
 ): Promise<{ ok: boolean; duplicate: boolean }> {
   return mutate(
     `/api/v1/runs/${String(runId)}/worker/resume-step`,
-    `worker-resume-${String(runId)}-${String(releaseId)}`,
-    { releaseId },
+    `worker-resume-${String(runId)}-${String(releaseId)}-${String(expectedApprovalCount ?? 0)}`,
+    { releaseId, stepId, approvalCount: expectedApprovalCount },
   );
 }
 

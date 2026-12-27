@@ -133,6 +133,6 @@ describe('RunsPanel resume worker step', () => {
     });
     expect(onSubmit).toHaveBeenCalledWith('resume-worker-step', expect.any(Function));
     expect(resumeWorkerStepMock).toHaveBeenCalledTimes(1);
-    expect(resumeWorkerStepMock).toHaveBeenCalledWith(1, 7);
+    expect(resumeWorkerStepMock).toHaveBeenCalledWith(1, 7, undefined, undefined);
   });
 });

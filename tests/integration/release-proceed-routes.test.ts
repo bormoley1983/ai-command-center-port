@@ -265,16 +265,24 @@ describe('P03 next-action / proceed / release-claim routes', () => {
       payload: { releaseId: 999 },
     });
     expect(resumeWrongRelease.statusCode).toBe(409);
-    // Command-free plan with no operations: resume reaches the
-    // proposal step and surfaces the empty-patch error honestly
-    // (no fabricated analysisResult).
+    // Command-free plan with no write changes: resume reaches the
+    // proposal step and submits a persisted plan-derived analysis
+    // result (the analysis-only path) — no fabricated worker output.
     const resume = await server.inject({
       method: 'POST',
       url: '/api/v1/runs/1/worker/resume-step',
       headers: headers(),
       payload: { releaseId },
     });
-    expect(resume.statusCode).toBe(400);
+    expect(resume.statusCode).toBe(200);
+    const analysisProposal = app
+      .statement<{ analysis_result: string | null }>(
+        'SELECT analysis_result FROM proposals WHERE run_id = 1',
+      )
+      .get();
+    expect(JSON.parse(analysisProposal!.analysis_result!)).toMatchObject({
+      source: 'approved-plan',
+    });
     // While awaiting a command approval, resume is a no-op replay.
     app.statement("UPDATE runs SET state = 'awaiting_command_approval' WHERE id = 1").run();
     const resumeAwaiting = await server.inject({
@@ -285,6 +293,189 @@ describe('P03 next-action / proceed / release-claim routes', () => {
     });
     expect(resumeAwaiting.statusCode).toBe(200);
     expect(resumeAwaiting.json()).toMatchObject({ requested: true, duplicate: true });
+    await server.close();
+    app.close();
+  });
+
+  it('resume-step replays superseded steps and refuses future steps / settled reservations', async () => {
+    const { app } = seed('manual');
+    const releaseId = approve(app);
+    const { server, headers } = await authedServer(app);
+    const proceed = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/proceed',
+      headers: headers(),
+      payload: { releaseId, expectedRunVersion: 3 },
+    });
+    expect(proceed.statusCode).toBe(201);
+    // One command approval has been recorded (e.g. a denial): current
+    // progression is 1. A delayed retry for the old step (count 0)
+    // must replay as a duplicate no-op, never advance to the next command.
+    app
+      .statement(
+        "INSERT INTO command_approvals (run_id, command_id, status, display_json, requested_at, resolved_at, target_plan_revision) VALUES (1, 'cmd-a', 'denied', '{}', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z', 1)",
+      )
+      .run();
+    const stale = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/worker/resume-step',
+      headers: headers(),
+      payload: { releaseId, approvalCount: 0 },
+    });
+    expect(stale.statusCode).toBe(200);
+    expect(stale.json()).toMatchObject({ requested: true, duplicate: true });
+    const future = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/worker/resume-step',
+      headers: headers(),
+      payload: { releaseId, approvalCount: 5 },
+    });
+    expect(future.statusCode).toBe(409);
+    // A mismatched server-issued stepId replays as a duplicate no-op.
+    const wrongStep = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/worker/resume-step',
+      headers: headers(),
+      payload: { releaseId, stepId: 'resume-step-1-1-99', approvalCount: 1 },
+    });
+    expect(wrongStep.statusCode).toBe(200);
+    expect(wrongStep.json()).toMatchObject({ requested: true, duplicate: true });
+    // A settled reservation no longer validates.
+    app
+      .statement("UPDATE worker_step_reservations SET state = 'settled' WHERE release_id = ?")
+      .run(releaseId);
+    const settled = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/worker/resume-step',
+      headers: headers(),
+      payload: { releaseId },
+    });
+    expect(settled.statusCode).toBe(409);
+    await server.close();
+    app.close();
+  });
+
+  it('resume materializes recorded file intents from the frozen plan and submits a real proposal', async () => {
+    const { app } = seed('manual');
+    app.statement('UPDATE plan_revisions SET steps_json = ? WHERE id = 1').run(
+      JSON.stringify([
+        {
+          kind: 'files',
+          changes: [{ operation: 'create', path: 'src/x.ts' }],
+          dependencies: [],
+          checkResources: [],
+          checkFiles: [],
+          checks: '',
+          reason: 'create x',
+        },
+      ]),
+    );
+    const releaseId = approve(app);
+    const { server, headers } = await authedServer(app);
+    const proceed = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/proceed',
+      headers: headers(),
+      payload: { releaseId, expectedRunVersion: 3 },
+    });
+    expect(proceed.statusCode).toBe(201);
+    const resume = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/worker/resume-step',
+      headers: headers(),
+      payload: { releaseId },
+    });
+    expect(resume.statusCode).toBe(200);
+    expect(resume.json().requested).toBe(false);
+    const proposal = app
+      .statement<{ id: string; analysis_result: string | null }>(
+        'SELECT id, analysis_result FROM proposals WHERE run_id = 1',
+      )
+      .get();
+    expect(proposal).toBeDefined();
+    expect(proposal!.analysis_result).toBeNull();
+    const paths = app
+      .statement<{ kind: string; rel_path: string }>(
+        `SELECT o.kind AS kind, p.rel_path AS rel_path FROM proposal_operations po
+         JOIN operations o ON o.id = po.operation_id
+         JOIN operation_paths p ON p.operation_id = o.id
+         WHERE po.proposal_id = ?`,
+      )
+      .all(proposal!.id);
+    expect(paths).toEqual([{ kind: 'file_create', rel_path: 'src/x.ts' }]);
+    const run = app.statement<{ state: string }>('SELECT state FROM runs WHERE id = 1').get();
+    expect(run!.state).toBe('reviewing');
+    await server.close();
+    app.close();
+  });
+
+  it('resume submits a persisted plan-derived analysis result for an analysis-only plan', async () => {
+    const { app } = seed('manual');
+    app.statement('UPDATE plan_revisions SET steps_json = ? WHERE id = 1').run(
+      JSON.stringify([
+        {
+          kind: 'read',
+          changes: [],
+          dependencies: [],
+          checkResources: [],
+          checkFiles: [],
+          checks: 'inspect',
+          reason: 'read only',
+        },
+      ]),
+    );
+    const releaseId = approve(app);
+    const { server, headers } = await authedServer(app);
+    const proceed = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/proceed',
+      headers: headers(),
+      payload: { releaseId, expectedRunVersion: 3 },
+    });
+    expect(proceed.statusCode).toBe(201);
+    const resume = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/worker/resume-step',
+      headers: headers(),
+      payload: { releaseId },
+    });
+    expect(resume.statusCode).toBe(200);
+    const proposal = app
+      .statement<{ analysis_result: string | null }>(
+        'SELECT analysis_result FROM proposals WHERE run_id = 1',
+      )
+      .get();
+    expect(proposal).toBeDefined();
+    expect(JSON.parse(proposal!.analysis_result!)).toMatchObject({
+      source: 'approved-plan',
+      goal: 'g',
+      planRevision: 1,
+    });
+    await server.close();
+    app.close();
+  });
+
+  it('named-command execution refuses a release-bound run without a live reservation', async () => {
+    const { app } = seed('manual');
+    const releaseId = approve(app);
+    const { server, headers } = await authedServer(app);
+    const proceed = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/proceed',
+      headers: headers(),
+      payload: { releaseId, expectedRunVersion: 3 },
+    });
+    expect(proceed.statusCode).toBe(201);
+    app
+      .statement("UPDATE worker_step_reservations SET state = 'settled' WHERE release_id = ?")
+      .run(releaseId);
+    const execute = await server.inject({
+      method: 'POST',
+      url: '/api/v1/runs/1/commands/11111111-1111-1111-1111-111111111111/execute',
+      headers: headers(),
+      payload: {},
+    });
+    expect(execute.statusCode).toBe(409);
     await server.close();
     app.close();
   });

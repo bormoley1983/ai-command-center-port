@@ -103,7 +103,9 @@ import {
   proceedRelease,
   isWorkerStepBound,
   validateWorkerStepReservation,
+  workerResumeStepId,
 } from '../launch/release.js';
+import { materializeWorkerProposal } from '../launch/worker-proposal.js';
 import { buildProposalDiff } from '../workspace/fix-diff.js';
 import type { ProbeDeps } from '../provider/probe.js';
 import {
@@ -1253,7 +1255,10 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
   // cached requested:true for the release. When no commands remain,
   // assembles the proposal with NO fabricated analysisResult — an
   // analysis-only run surfaces the server's empty-patch error honestly.
-  server.post<{ Body: { releaseId?: number }; Params: { id: string } }>(
+  server.post<{
+    Body: { releaseId?: number; stepId?: string; approvalCount?: number };
+    Params: { id: string };
+  }>(
     '/api/v1/runs/:id/worker/resume-step',
     {
       preHandler: guard,
@@ -1261,7 +1266,11 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
         body: {
           type: 'object' as const,
           additionalProperties: false,
-          properties: { releaseId: { type: 'integer' } },
+          properties: {
+            releaseId: { type: 'integer' },
+            stepId: { type: 'string' },
+            approvalCount: { type: 'integer' },
+          },
         },
       },
     },
@@ -1273,6 +1282,15 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
       if (existing === undefined) {
         throw runNotFoundError(runId);
       }
+      // A run already awaiting a command approval needs no live step:
+      // resume is a no-op replay (its reservation may have settled).
+      if (existing.state === 'awaiting_command_approval') {
+        return reply.code(200).send({
+          requested: true,
+          duplicate: true,
+          stepId: request.body.stepId ?? 'awaiting-command-approval',
+        });
+      }
       const reservation = validateWorkerStepReservation(db, runId);
       if (reservation === null || request.body.releaseId !== reservation.releaseId) {
         throw new RunError(
@@ -1280,14 +1298,40 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
           `worker resume for run ${String(runId)} has no matching released reservation`,
         );
       }
-      if (existing.state === 'awaiting_command_approval') {
-        return reply.code(200).send({ requested: true, duplicate: true });
-      }
       const approvalCount = Number(
         db
           .statement<{ n: number }>('SELECT COUNT(*) AS n FROM command_approvals WHERE run_id = ?')
           .get(runId)?.n ?? 0,
       );
+      // Step identity: a retry carrying a superseded step (older
+      // approval count) replays as a duplicate no-op; a future step
+      // is refused.
+      const bodyApprovalCount = request.body.approvalCount;
+      if (bodyApprovalCount !== undefined && bodyApprovalCount < approvalCount) {
+        return reply.code(200).send({
+          requested: true,
+          duplicate: true,
+          stepId: workerResumeStepId(runId, reservation.releaseId, bodyApprovalCount),
+        });
+      }
+      if (bodyApprovalCount !== undefined && bodyApprovalCount > approvalCount) {
+        throw new RunError(
+          409,
+          `resume step for run ${String(runId)} is ahead of current progression`,
+        );
+      }
+      if (
+        request.body.stepId !== undefined &&
+        request.body.stepId !== workerResumeStepId(runId, reservation.releaseId, approvalCount)
+      ) {
+        return reply.code(200).send({ requested: true, duplicate: true });
+      }
+      if (existing.state !== 'executing') {
+        throw new RunError(
+          409,
+          `resume step for run ${String(runId)} requires executing (got ${existing.state})`,
+        );
+      }
       const outcome = await runIdempotentAsync(
         db,
         {
@@ -1308,8 +1352,17 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
               {
                 key: `worker-resume-proposal-${String(runId)}-${String(reservation.releaseId)}-${String(approvalCount)}`,
                 resourceType: 'run.worker.proposal',
-                intent: { runId, analysisResult: null },
-                apply: () => submitRunProposal(db, runId, {}, { actor, now: opts.now }),
+                intent: { runId, releaseId: reservation.releaseId, approvalCount },
+                apply: () =>
+                  materializeWorkerProposal(
+                    db,
+                    {
+                      runId,
+                      releaseId: reservation.releaseId,
+                      stepId: workerResumeStepId(runId, reservation.releaseId, approvalCount),
+                    },
+                    { actor, now: opts.now },
+                  ),
               },
               { now: opts.now },
             );
@@ -1318,7 +1371,11 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
         },
         { now: opts.now },
       );
-      return reply.code(200).send({ ...outcome.result, duplicate: outcome.duplicate });
+      return reply.code(200).send({
+        ...outcome.result,
+        duplicate: outcome.duplicate,
+        stepId: workerResumeStepId(runId, reservation.releaseId, approvalCount),
+      });
     },
   );
 
@@ -2148,6 +2205,14 @@ export async function runRoutes(server: FastifyInstance, opts: RunRoutesOptions)
       const existing = getRun(db, runId);
       if (existing === undefined) {
         throw runNotFoundError(runId);
+      }
+      // P03 attempt-4: a release-bound run may only execute through its
+      // live reservation (same gate as the worker command/proposal steps).
+      if (isWorkerStepBound(db, runId) && validateWorkerStepReservation(db, runId) === null) {
+        throw new RunError(
+          409,
+          `command execution for run ${String(runId)} has no released reservation`,
+        );
       }
       const body = request.body;
       const outcome = await runIdempotentAsync(

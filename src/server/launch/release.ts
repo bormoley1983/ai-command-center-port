@@ -125,7 +125,9 @@ export function validateWorkerStepReservation(
     return null;
   }
   const reservation = getWorkerStepReservation(app, release.id);
-  if (reservation?.runId !== runId) {
+  // Inactive reservations (consumed/settled) never validate: only a
+  // still-reserved step bound to this release and run may proceed.
+  if (reservation?.runId !== runId || reservation.state !== 'reserved') {
     return null;
   }
   const latest = listPlanRevisions(app, runId).at(-1);
@@ -313,7 +315,13 @@ export type NextAction =
   | { kind: 'inspect-resume'; state: string }
   | { kind: 'inspect-result'; state: string }
   | { kind: 'inspect-activity'; state: string }
-  | { kind: 'resume-worker-step'; releaseId: number; state: string }
+  | {
+      kind: 'resume-worker-step';
+      releaseId: number;
+      state: string;
+      stepId: string;
+      expectedApprovalCount: number;
+    }
   | { kind: 'none'; state: string };
 
 export function getNextAction(app: AppDatabase, runId: number): NextAction {
@@ -352,11 +360,33 @@ export function getNextAction(app: AppDatabase, runId: number): NextAction {
       app.statement('SELECT 1 AS one FROM proposals WHERE run_id = ? LIMIT 1').get(runId) !==
       undefined;
     if (release !== null && release.state === 'released' && !hasProposal) {
-      return { kind: 'resume-worker-step', releaseId: release.id, state: run.state };
+      const approvalCount = Number(
+        app
+          .statement<{ n: number }>('SELECT COUNT(*) AS n FROM command_approvals WHERE run_id = ?')
+          .get(runId)?.n ?? 0,
+      );
+      return {
+        kind: 'resume-worker-step',
+        releaseId: release.id,
+        state: run.state,
+        stepId: workerResumeStepId(runId, release.id, approvalCount),
+        expectedApprovalCount: approvalCount,
+      };
     }
     return { kind: 'inspect-activity', state: run.state };
   }
   return { kind: 'none', state: run.state };
+}
+
+/** Server-issued resume step identity, bound to run + release +
+ * command-approval progression. A retry carrying an older identity
+ * is a replay of an already-superseded step, never a fresh action. */
+export function workerResumeStepId(
+  runId: number,
+  releaseId: number,
+  approvalCount: number,
+): string {
+  return `resume-step-${String(runId)}-${String(releaseId)}-${String(approvalCount)}`;
 }
 
 function doRelease(
@@ -384,6 +414,19 @@ function doRelease(
   // Bind to the CURRENT latest revision: a release for an older
   // revision (stale tab / reject-replan) must never start work, even
   // with a fresh run version.
+  // Capacity: at most one live worker step per run. A second release
+  // for the same run must wait for the current reservation to settle
+  // rather than stacking concurrent worker authority.
+  const liveReservation = app
+    .statement<{ id: number }>(
+      "SELECT id FROM worker_step_reservations WHERE run_id = ? AND state = 'reserved' LIMIT 1",
+    )
+    .get(release.runId);
+  if (liveReservation !== undefined) {
+    throw new Error(
+      `run ${release.runId} already has a live worker-step reservation (${liveReservation.id}); release is blocked until it settles`,
+    );
+  }
   const latest = listPlanRevisions(app, release.runId).at(-1);
   if (latest?.revision !== release.planRevision) {
     throw new Error(

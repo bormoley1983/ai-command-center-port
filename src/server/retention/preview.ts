@@ -176,6 +176,8 @@ export const protectedRunNotExists = (
    AND NOT EXISTS (SELECT 1 FROM reservations r WHERE r.run_id = runs.id)
    AND NOT EXISTS (SELECT 1 FROM operations op WHERE op.run_id = runs.id)
    AND NOT EXISTS (SELECT 1 FROM attempts a WHERE a.run_id = runs.id)
+   AND NOT EXISTS (SELECT 1 FROM execution_releases e WHERE e.run_id = runs.id AND e.state IN ('held', 'pending'))
+   AND NOT EXISTS (SELECT 1 FROM worker_step_reservations w WHERE w.run_id = runs.id AND w.state = 'reserved')
    AND NOT EXISTS (SELECT 1 FROM proposals p WHERE p.run_id = runs.id AND (
      EXISTS (SELECT 1 FROM reviewer_retry_schedule s2 WHERE s2.proposal_id = p.id AND s2.status IN (${unresolvedSchedule}))
      OR EXISTS (SELECT 1 FROM flow_issues f2 WHERE f2.proposal_id = p.id AND f2.status = 'open')
@@ -317,6 +319,9 @@ export function computeRetentionScope(db: AppDatabase, projectId: number): Reten
     `SELECT COUNT(*) AS count FROM events WHERE run_id IN (${ids})`,
     eligibleRuns,
   );
+  // Release/reservation children FK-reference runs (restrictive):
+  // preview counts them for eligible runs; deletion removes them in
+  // dependency order (reservations before releases).
   for (const table of ['run_decisions', 'run_questions', 'verification_resources']) {
     affected[table] = countRows(
       db,
@@ -324,6 +329,17 @@ export function computeRetentionScope(db: AppDatabase, projectId: number): Reten
       eligibleRuns,
     );
   }
+  // Only non-live children are deletable (live ones protect the run row).
+  affected['worker_step_reservations'] = countRows(
+    db,
+    `SELECT COUNT(*) AS count FROM worker_step_reservations WHERE run_id IN (${ids}) AND state <> 'reserved'`,
+    eligibleRuns,
+  );
+  affected['execution_releases'] = countRows(
+    db,
+    `SELECT COUNT(*) AS count FROM execution_releases WHERE run_id IN (${ids}) AND state NOT IN ('held', 'pending') AND NOT EXISTS (SELECT 1 FROM worker_step_reservations w WHERE w.release_id = execution_releases.id AND w.state = 'reserved')`,
+    eligibleRuns,
+  );
   affected['proposals'] = countRows(
     db,
     `SELECT COUNT(*) AS count FROM proposals WHERE run_id IN (${ids}) AND ${preservedProposalNotExists(unresolvedSchedule)}`,
